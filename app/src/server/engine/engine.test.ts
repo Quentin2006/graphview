@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -52,6 +52,21 @@ const createGraph = (name: string, goal = "Build the thing") =>
   json("/api/graphs", { method: "POST", body: JSON.stringify({ name, goal }), headers: { "content-type": "application/json" } });
 const getGraph = (name: string) => json(`/api/graphs/${name}`);
 
+/** Runtime state lives in the data dir, under the single <project-hash> folder. */
+const stateFile = (data: string, name: string, file: string) => {
+  const hash = readdirSync(data, { withFileTypes: true }).find((d) => d.isDirectory())!.name;
+  return join(data, hash, "graphs", name, file);
+};
+
+function initRepo() {
+  execFileSync("git", ["init", "-q"], { cwd: dir });
+  execFileSync("git", ["config", "user.name", "Graphview Test"], { cwd: dir });
+  execFileSync("git", ["config", "user.email", "test@example.invalid"], { cwd: dir });
+  writeFileSync(join(dir, "README.md"), "tiny project\n");
+  execFileSync("git", ["add", "README.md"], { cwd: dir });
+  execFileSync("git", ["commit", "-q", "-m", "initial"], { cwd: dir });
+}
+
 async function pendingProposal(name: string) {
   return until("a pending proposal", async () => (await getGraph(name)).body.proposal);
 }
@@ -63,13 +78,7 @@ async function conversationItems(name: string) {
 
 describe("Architect proposals", () => {
   it("rejects an invalid proposal, accepts the retry, then applies and commits only graph.json", async () => {
-    // A temp git repo with an unrelated initial commit.
-    execFileSync("git", ["init", "-q"], { cwd: dir });
-    execFileSync("git", ["config", "user.name", "Graphview Test"], { cwd: dir });
-    execFileSync("git", ["config", "user.email", "test@example.invalid"], { cwd: dir });
-    writeFileSync(join(dir, "README.md"), "tiny project\n");
-    execFileSync("git", ["add", "README.md"], { cwd: dir });
-    execFileSync("git", ["commit", "-q", "-m", "initial"], { cwd: dir });
+    initRepo();
 
     expect((await createGraph("g")).status).toBe(201);
     const proposal = await pendingProposal("g");
@@ -87,6 +96,10 @@ describe("Architect proposals", () => {
     expect(proposal.graph.defaultModel).toBe(`${modelRef.provider}/${modelRef.modelId}`);
     expect(proposal.diff.join("\n")).toMatch(/\+ node "a"/);
     expect(existsSync(join(dir, ".graph/g/graph.json"))).toBe(false); // never written by propose_graph
+    // Runtime state is outside the project: only the design lands in .graph/<name>/.
+    expect(existsSync(stateFile(dataDir, "g", "proposal.json"))).toBe(true);
+    expect(existsSync(join(dir, ".graph/g/proposal.json"))).toBe(false);
+    expect(existsSync(join(dir, ".graph/g/architect.json"))).toBe(false);
 
     const approved = await json("/api/graphs/g/proposal/approve", { method: "POST" });
     expect(approved.status).toBe(200);
@@ -95,7 +108,8 @@ describe("Architect proposals", () => {
     const saved = JSON.parse(readFileSync(join(dir, ".graph/g/graph.json"), "utf8"));
     expect(saved.version).toBe(1);
     expect(saved.nodes).toHaveLength(2);
-    expect(existsSync(join(dir, ".graph/g/proposal.json"))).toBe(false);
+    expect(existsSync(stateFile(dataDir, "g", "proposal.json"))).toBe(false);
+    expect(readdirSync(join(dir, ".graph/g"))).toEqual(["graph.json"]);
 
     const files = execFileSync("git", ["show", "--name-only", "--format=", "HEAD"], { cwd: dir, encoding: "utf8" }).trim().split("\n").filter(Boolean);
     expect(files).toEqual([".graph/g/graph.json"]);
@@ -108,7 +122,7 @@ describe("Architect proposals", () => {
 
     const res = await json("/api/graphs/g/proposal/discard", { method: "POST" });
     expect(res.status).toBe(200);
-    expect(existsSync(join(dir, ".graph/g/proposal.json"))).toBe(false);
+    expect(existsSync(stateFile(dataDir, "g", "proposal.json"))).toBe(false);
     expect(existsSync(join(dir, ".graph/g/graph.json"))).toBe(false);
 
     // notify() submits an input, so the Architect actually answers the discard.
@@ -129,9 +143,72 @@ describe("Architect proposals", () => {
     expect(existsSync(join(dir, ".graph/g/graph.json"))).toBe(true);
   });
 
-  it("returns 404 for approve/discard with nothing pending", async () => {
+  it("returns 404 for approve/discard of a graph that does not exist", async () => {
     expect((await json("/api/graphs/nope/proposal/approve", { method: "POST" })).status).toBe(404);
     expect((await json("/api/graphs/nope/proposal/discard", { method: "POST" })).status).toBe(404);
+  });
+
+  it("serializes concurrent approves: one write, one commit, the other gets 409", async () => {
+    initRepo();
+    expect((await createGraph("g")).status).toBe(201);
+    await pendingProposal("g");
+
+    const [a, b] = await Promise.all([
+      json("/api/graphs/g/proposal/approve", { method: "POST" }),
+      json("/api/graphs/g/proposal/approve", { method: "POST" }),
+    ]);
+    expect([a.status, b.status].sort()).toEqual([200, 409]);
+    expect([a.body.committed, b.body.committed].filter(Boolean)).toHaveLength(1);
+    expect((b.status === 409 ? b.body.errors : a.body.errors).join(" ")).toMatch(/no pending proposal/);
+
+    const commits = execFileSync("git", ["log", "--format=%s"], { cwd: dir, encoding: "utf8" })
+      .split("\n").filter((l) => l.startsWith("graphview:"));
+    expect(commits).toEqual(["graphview: g v1"]);
+    expect(execFileSync("git", ["rev-list", "--count", "HEAD"], { cwd: dir, encoding: "utf8" }).trim()).toBe("2");
+  });
+
+  it("refuses a stale approve (graph.json edited meanwhile) with 409 and keeps the graph", async () => {
+    initRepo();
+    expect((await createGraph("g")).status).toBe(201);
+    await pendingProposal("g");
+    expect((await json("/api/graphs/g/proposal/approve", { method: "POST" })).status).toBe(200);
+    const saved = JSON.parse(readFileSync(join(dir, ".graph/g/graph.json"), "utf8"));
+
+    // A second proposal, based on v1.
+    const meta = await readArchitect(dir, "g");
+    await engine.sendMessage(meta!.conversationId, "improve the graph");
+    const second = await until("a second proposal", async () => {
+      const p = (await getGraph("g")).body.proposal;
+      return p && p.graph.version === 2 ? p : null;
+    });
+    expect(second.base.hash).toBeTruthy();
+
+    // Someone edits the design through the UI while the proposal is pending.
+    const edited = { ...saved, goal: "edited while a proposal was pending" };
+    const put = await json("/api/graphs/g", {
+      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(edited),
+    });
+    expect(put.status).toBe(200);
+
+    const res = await json("/api/graphs/g/proposal/approve", { method: "POST" });
+    expect(res.status).toBe(409);
+    expect(res.body.errors.join(" ")).toMatch(/graph changed since this proposal/);
+    expect(JSON.parse(readFileSync(join(dir, ".graph/g/graph.json"), "utf8")).goal).toBe(edited.goal);
+    expect(existsSync(stateFile(dataDir, "g", "proposal.json"))).toBe(true); // still pending
+  });
+
+  it("drops the watcher when the SSE client disconnects", async () => {
+    expect((await createGraph("g")).status).toBe(201);
+    await pendingProposal("g");
+
+    const res = await app.request("/api/graphs/g/architect/stream");
+    expect(res.status).toBe(200);
+    const reader = res.body!.getReader();
+    await reader.read(); // the snapshot
+    await until("the watch to register", () => engine.activeWatches() === 1);
+
+    await reader.cancel();
+    await until("the watcher to be removed", () => engine.activeWatches() === 0);
   });
 });
 
@@ -204,6 +281,7 @@ describe("restart with a proposal pending", () => {
     const data = mkdtempSync(join(tmpdir(), "graphview-restart-data-"));
 
     const first = await startWorker(project, data);
+    const proposalPath = stateFile(data, "g", "proposal.json");
     try {
       const res = await fetch(`http://127.0.0.1:${first.port}/api/graphs`, {
         method: "POST",
@@ -211,11 +289,11 @@ describe("restart with a proposal pending", () => {
         body: JSON.stringify({ name: "g", goal: "Build the thing" }),
       });
       expect(res.status).toBe(201);
-      await until("proposal.json on disk", () => existsSync(join(project, ".graph/g/proposal.json")), 25_000);
+      await until("proposal.json on disk", () => existsSync(proposalPath), 25_000);
       // Wait for the valid proposal so the transcript holds both propose_graph calls.
       await until("valid proposal", () => {
         try {
-          const p = JSON.parse(readFileSync(join(project, ".graph/g/proposal.json"), "utf8"));
+          const p = JSON.parse(readFileSync(proposalPath, "utf8"));
           return p.graph.nodes.length === 2;
         } catch {
           return false;
@@ -229,6 +307,9 @@ describe("restart with a proposal pending", () => {
     try {
       const g = await (await fetch(`http://127.0.0.1:${second.port}/api/graphs/g`)).json() as any;
       expect(g.proposal).toBeTruthy();
+      // The project holds the design only; the Architect and proposal survive in the data dir.
+      expect(existsSync(join(project, ".graph/g/architect.json"))).toBe(false);
+      expect(existsSync(join(project, ".graph/g/proposal.json"))).toBe(false);
       expect(g.proposal.graph.nodes.map((n: any) => n.id)).toEqual(["a", "b"]);
 
       const snapshot = await firstEvent(second.port, "g", "snapshot");

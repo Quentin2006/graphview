@@ -39,6 +39,8 @@ export interface Engine {
   items(conversationId: number): Promise<{ items: ArchItem[]; busy: boolean }>;
   /** Streams a snapshot, then item/delta/remove/busy events. Returns a stop function. */
   watch(conversationId: number, listener: (e: StreamEvent) => void): Promise<() => Promise<void>>;
+  /** Number of live SSE watchers — used by tests to prove a disconnect releases its watch. */
+  activeWatches(): number;
   hasConversation(conversationId: number): Promise<boolean>;
   close(): Promise<void>;
 }
@@ -141,6 +143,7 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
 
   return {
     dataDir,
+    activeWatches: () => watches.size,
     async createArchitect({ graphName, model }) {
       const c = await harness.createConversation(
         { ownership: { kind: "ownerless" }, agent: { model, instructions: architectPrompt(graphName), cwd: opts.projectDir, maxTurns: 40 } },

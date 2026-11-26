@@ -40,6 +40,23 @@ describe("Architect tool confinement", () => {
     await rejects(() => resolveInside(dir, "passwd-link"), /outside the project/);
   });
 
+  it("caps the search pattern length", async () => {
+    await rejects(() => searchTool(dir, "a".repeat(501)), /too long/);
+  });
+
+  it("times out a catastrophic regex quickly without blocking the event loop", async () => {
+    writeFileSync(join(dir, "catastrophic.txt"), "a".repeat(3000) + "b\n");
+    const t0 = Date.now();
+    const pending = searchTool(dir, "(a+)+$", { regex: true });
+    await new Promise((r) => setTimeout(r, 100));
+    // The timer fired while the search was running: the main thread was not blocked.
+    expect(Date.now() - t0).toBeLessThan(1000);
+    await expect(pending).rejects.toThrow(/timed out/);
+    expect(Date.now() - t0).toBeLessThan(5000);
+    // The worker was terminated; later searches still work.
+    expect(await searchTool(dir, "answer")).toContain("src/app.ts:1");
+  });
+
   it("rejects glob escapes in list_files and search", async () => {
     await rejects(() => listFilesTool(dir, "../*"), /\.\./);
     await rejects(() => listFilesTool(dir, "/etc/*"), /relative/);

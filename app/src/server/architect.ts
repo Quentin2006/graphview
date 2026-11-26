@@ -1,11 +1,13 @@
 // The Architect's durable side: its conversation id per graph, the pending proposal, and applying it.
 import { execFile } from "node:child_process";
-import { mkdir, readdir, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { canonical, readJson, writeAtomic } from "./fsutil.ts";
 import { validateGraph } from "../shared/validate.ts";
 import type { Graph, GraphNode } from "../shared/types.ts";
 import type { Engine, ProposeResult } from "./engine/engine.ts";
+import { projectDataDir } from "./engine/paths.ts";
 import { formatModel, type ModelRef } from "./engine/settings.ts";
 
 export interface ArchitectMeta {
@@ -15,30 +17,42 @@ export interface ArchitectMeta {
   model: string;
 }
 
+/** What the proposal was built on: approving is refused if graph.json no longer matches. */
+export interface ProposalBase {
+  version: number;
+  /** sha256 of graph.json at propose time, or null when no graph.json existed yet. */
+  hash: string | null;
+}
+
 export interface Proposal {
   graph: Graph;
   /** Human lines: added / changed / removed nodes (and edges). */
   diff: string[];
   createdAt: string;
+  base: ProposalBase;
 }
 
 const graphDir = (projectDir: string, name: string) => join(projectDir, ".graph", name);
-const metaPath = (projectDir: string, name: string) => join(graphDir(projectDir, name), "architect.json");
-const proposalPath = (projectDir: string, name: string) => join(graphDir(projectDir, name), "proposal.json");
+const graphJsonPath = (projectDir: string, name: string) => join(graphDir(projectDir, name), "graph.json");
+// Runtime state (architect.json, proposal.json) lives OUTSIDE the project, next to the SQLite database,
+// under the same per-project data dir — the project holds only .graph/<name>/graph.json.
+const stateGraphDir = (projectDir: string, name: string) => join(projectDataDir(projectDir), "graphs", name);
+const metaPath = (projectDir: string, name: string) => join(stateGraphDir(projectDir, name), "architect.json");
+const proposalPath = (projectDir: string, name: string) => join(stateGraphDir(projectDir, name), "proposal.json");
 
 export const readArchitect = (projectDir: string, name: string) => readJson<ArchitectMeta>(metaPath(projectDir, name));
 export const readProposal = (projectDir: string, name: string) => readJson<Proposal>(proposalPath(projectDir, name));
 
 export async function writeArchitect(projectDir: string, name: string, meta: ArchitectMeta): Promise<void> {
-  await mkdir(graphDir(projectDir, name), { recursive: true });
+  await mkdir(stateGraphDir(projectDir, name), { recursive: true, mode: 0o700 });
   await writeAtomic(metaPath(projectDir, name), JSON.stringify(meta, null, 2) + "\n");
 }
 
-/** Every graph folder that has an Architect, as [name, meta]. */
+/** Every graph that has an Architect, as [name, meta], derived from the data dir (drafts included). */
 export async function listArchitects(projectDir: string): Promise<Array<[string, ArchitectMeta]>> {
   let names: string[] = [];
   try {
-    names = (await readdir(join(projectDir, ".graph"), { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => d.name);
+    names = (await readdir(join(projectDataDir(projectDir), "graphs"), { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => d.name);
   } catch {
     return [];
   }
@@ -97,7 +111,9 @@ export function createProposeHandler(projectDir: string, log: (msg: string) => v
     const [name, meta] = found;
     if (!isObj(raw)) return { ok: false, text: "graph must be an object" };
 
-    const current = await readJson<Graph>(join(graphDir(projectDir, name), "graph.json")).catch(() => null);
+    const base = await proposeBase(projectDir, name);
+    let current: Graph | null = null;
+    if (base.hash !== null) current = await readJson<Graph>(graphJsonPath(projectDir, name)).catch(() => null);
     const candidate: Record<string, unknown> = { ...raw };
     if (typeof candidate.name === "string" && candidate.name !== name) {
       return { ok: false, text: `The graph name must be exactly "${name}", not "${candidate.name}".` };
@@ -113,7 +129,7 @@ export function createProposeHandler(projectDir: string, log: (msg: string) => v
     }
     const graph = result.graph;
     const diff = diffGraphs(current, graph);
-    const proposal: Proposal = { graph, diff, createdAt: new Date().toISOString() };
+    const proposal: Proposal = { graph, diff, createdAt: new Date().toISOString(), base };
     await writeAtomic(proposalPath(projectDir, name), JSON.stringify(proposal, null, 2) + "\n");
     log(`proposal stored for "${name}" v${graph.version}: ${graph.nodes.length} nodes`);
     return { ok: true, text: `proposal shown to the user (v${graph.version}, ${graph.nodes.length} nodes, ${graph.edges.length} edges). The user decides whether to apply it; do not propose again until they reply.` };
@@ -150,20 +166,41 @@ export interface ApplyResult {
   reason?: string;
 }
 
-/** Write the pending proposal to graph.json atomically, commit only that file, drop the proposal, tell the Architect. */
-export async function applyProposal(projectDir: string, name: string, engine: Engine | null): Promise<ApplyResult | null> {
+export type ApplyOutcome =
+  | { ok: false; status: 409; error: string }
+  | { ok: true; result: ApplyResult };
+
+/** graph.json content at propose time, as { version, sha256 }; null hash means no graph.json yet. */
+async function proposeBase(projectDir: string, name: string): Promise<ProposalBase> {
+  const raw = await readFile(graphJsonPath(projectDir, name), "utf8").catch(() => null);
+  if (raw === null) return { version: 0, hash: null };
+  let version = 0;
+  try { version = (JSON.parse(raw) as Graph).version ?? 0; } catch { /* unreadable graph.json still gets a hash */ }
+  return { version, hash: createHash("sha256").update(raw).digest("hex") };
+}
+
+/**
+ * Apply the pending proposal: re-read graph.json and refuse if it changed since the proposal was made
+ * (someone edited the design meanwhile), write it atomically, commit only that file, drop the proposal,
+ * tell the Architect. Callers must serialize per graph so only one approve lands.
+ */
+export async function applyProposal(projectDir: string, name: string, engine: Engine | null): Promise<ApplyOutcome> {
   const proposal = await readProposal(projectDir, name);
-  if (!proposal) return null;
+  if (!proposal) return { ok: false, status: 409, error: "no pending proposal" };
+  const base = await proposeBase(projectDir, name);
+  if (base.hash !== (proposal.base?.hash ?? null)) {
+    return { ok: false, status: 409, error: "graph changed since this proposal — ask the Architect to re-propose" };
+  }
   const graph = proposal.graph;
   await mkdir(graphDir(projectDir, name), { recursive: true });
-  await writeAtomic(join(graphDir(projectDir, name), "graph.json"), JSON.stringify(graph, null, 2) + "\n");
+  await writeAtomic(graphJsonPath(projectDir, name), JSON.stringify(graph, null, 2) + "\n");
   const commit = await commitGraphFile(projectDir, name, graph.version);
   await rm(proposalPath(projectDir, name), { force: true });
   const meta = await readArchitect(projectDir, name);
   if (meta && engine) {
     await engine.note(meta.conversationId, `Proposal approved and saved as v${graph.version}${commit.committed ? " (committed to git)" : ` (${commit.reason})`}.`).catch(() => {});
   }
-  return { graph, committed: commit.committed, reason: commit.reason };
+  return { ok: true, result: { graph, committed: commit.committed, reason: commit.reason } };
 }
 
 /** Drop the pending proposal and tell the Architect, which may then re-plan. */

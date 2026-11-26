@@ -2,6 +2,7 @@
 import { execFile } from "node:child_process";
 import { open, readdir, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
+import { Worker } from "node:worker_threads";
 import picomatch from "picomatch";
 
 export class ConfineError extends Error {}
@@ -138,6 +139,37 @@ export async function listFilesTool(projectDir: string, glob?: string): Promise<
 }
 
 export async function searchTool(projectDir: string, pattern: string, opts: { regex?: boolean; glob?: string; ignoreCase?: boolean } = {}): Promise<string> {
+  if (typeof pattern !== "string" || pattern === "") throw new ConfineError("pattern must be a non-empty string");
+  if (pattern.length > 500) throw new ConfineError("pattern too long");
+  // The pattern is untrusted: a catastrophic regex would hang the event loop, so the search runs in a worker
+  // that is killed at the timeout instead.
+  const w = new Worker(new URL("search-worker.ts", import.meta.url));
+  const result = new Promise<string>((resolve, reject) => {
+    w.on("message", (m: { ok: boolean; out?: string; error?: string; confine?: boolean }) => {
+      if (m.ok) resolve(m.out!);
+      else reject(m.confine ? new ConfineError(m.error) : new Error(m.error ?? "search failed"));
+    });
+    w.on("error", (e) => reject(e));
+    w.on("exit", (code) => { if (code !== 0) reject(new ConfineError("search worker failed")); });
+  });
+  result.catch(() => {}); // the timeout may reject first; don't leave this dangling
+  w.postMessage({ projectDir, pattern, opts });
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      result,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new ConfineError("search timed out (2 s) — narrow the glob or simplify the pattern")), 2000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    await w.terminate();
+  }
+}
+
+/** The search body, run inside the worker thread (see searchTool). */
+export async function searchFiles(projectDir: string, pattern: string, opts: { regex?: boolean; glob?: string; ignoreCase?: boolean } = {}): Promise<string> {
   if (!pattern) throw new ConfineError("pattern must not be empty");
   if (pattern.length > 500) throw new ConfineError("pattern too long");
   if (opts.glob !== undefined && (isAbsolute(opts.glob) || opts.glob.split(/[\\/]/).includes(".."))) throw new ConfineError("glob must be relative and contain no \"..\"");
@@ -169,7 +201,7 @@ export async function searchTool(projectDir: string, pattern: string, opts: { re
     const lines = text.split("\n");
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]!;
-      if (line.length > 2000 ? re.test(line.slice(0, 2000)) : re.test(line)) {
+      if (re.test(line)) {
         matches.push(`${f}:${i + 1}: ${line.length > 300 ? line.slice(0, 300) + "…" : line}`);
         if (matches.length >= MAX_MATCHES) return matches.join("\n") + `\n… stopped at ${MAX_MATCHES} matches`;
       }

@@ -11,7 +11,7 @@ import type { Graph } from "../shared/types.ts";
 import type { RunState } from "../shared/runstate.ts";
 import { canonical, readJson, writeAtomic } from "./fsutil.ts";
 import {
-  applyProposal, createArchitectForGraph, discardProposal, readArchitect, readProposal, writeArchitect,
+  applyProposal, createArchitectForGraph, discardProposal, listArchitects, readArchitect, readProposal,
 } from "./architect.ts";
 import type { Engine } from "./engine/engine.ts";
 import type { ModelRef } from "./engine/settings.ts";
@@ -65,12 +65,14 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel }
   app.get("/api/project", (c) => c.json({ name: basename(projectDir) }));
 
   app.get("/api/graphs", async (c) => {
-    let names: string[] = [];
+    // Graph folders in the project (graph.json) plus every graph with an Architect in the data dir (drafts).
+    const names = new Set<string>();
     try {
-      names = (await readdir(graphsRoot, { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => d.name);
+      for (const d of await readdir(graphsRoot, { withFileTypes: true })) if (d.isDirectory()) names.add(d.name);
     } catch {}
+    for (const [name] of await listArchitects(projectDir)) names.add(name);
     const list = [];
-    for (const name of names.sort()) {
+    for (const name of [...names].sort()) {
       try {
         if (!NAME_RE.test(name)) throw new Error("directory name is not a valid graph name");
         const graph = await readJson<Graph>(join(graphsRoot, name, "graph.json"));
@@ -133,7 +135,6 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel }
     if (!defaultModel) return c.json({ errors: ["no default model configured"] }, 503);
     if (await readMeta(name)) return c.json({ errors: [`graph "${name}" already exists`] }, 409);
     if (await readJson<Graph>(join(graphsRoot, name, "graph.json"))) return c.json({ errors: [`graph "${name}" already exists`] }, 409);
-    await mkdir(join(graphsRoot, name), { recursive: true });
     try {
       await createArchitectForGraph(projectDir, name, goal.trim(), defaultModel, engine);
     } catch (e) {
@@ -170,31 +171,69 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel }
     if (!(await engine.hasConversation(meta.conversationId))) return c.json({ errors: ["the Architect conversation is missing"] }, 404);
     c.header("cache-control", "no-cache");
     return streamSSE(c, async (stream) => {
-      const closed = new Promise<void>((resolve) => stream.onAbort(() => resolve()));
-      const stop = await engine.watch(meta.conversationId, (e) => {
-        stream.writeSSE({ event: e.type, data: JSON.stringify(e) }).catch(() => {});
+      // A dead client must drop the watch: hono swallows write errors, so cleanup rides on the abort signals
+      // (reader cancel in tests, the request signal under the node server) and a heartbeat that notices them.
+      const signal = c.req.raw.signal;
+      const closed = new Promise<void>((resolve) => {
+        stream.onAbort(() => resolve());
+        signal.addEventListener("abort", () => resolve(), { once: true });
       });
+      let stop: () => Promise<void> = () => Promise.resolve();
+      let done = false;
+      let heartbeat: ReturnType<typeof setInterval> | undefined;
+      const cleanup = async () => {
+        if (done) return;
+        done = true;
+        if (heartbeat !== undefined) clearInterval(heartbeat);
+        await stop().catch(() => {});
+        await stream.close().catch(() => {});
+      };
+      stop = await engine.watch(meta.conversationId, (e) => {
+        void stream.writeSSE({ event: e.type, data: JSON.stringify(e) }).catch(() => void cleanup());
+        if (stream.aborted) void cleanup();
+      });
+      heartbeat = setInterval(() => {
+        if (signal.aborted || stream.aborted || stream.closed) return void cleanup();
+        void stream.writeSSE({ event: "heartbeat", data: new Date().toISOString() }).catch(() => void cleanup());
+      }, 15_000);
       try {
         await closed;
       } finally {
-        await stop().catch(() => {});
+        await cleanup();
       }
     });
   });
 
+  // One approve or discard per graph at a time: a second concurrent caller finds nothing pending and gets a 409.
+  const pendingOps = new Map<string, Promise<unknown>>();
+  const keyed = <T>(name: string, fn: () => Promise<T>): Promise<T> => {
+    const run = (pendingOps.get(name) ?? Promise.resolve()).catch(() => {}).then(fn);
+    pendingOps.set(name, run);
+    return run.finally(() => { if (pendingOps.get(name) === run) pendingOps.delete(name); });
+  };
+
   app.post("/api/graphs/:name/proposal/approve", async (c) => {
     const name = c.req.param("name");
     if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
-    if (!(await readProposal(projectDir, name))) return c.json({ errors: ["no pending proposal"] }, 404);
-    const result = await applyProposal(projectDir, name, engine);
-    return c.json(result);
+    return keyed(name, async () => {
+      if (!(await readJson<Graph>(join(graphsRoot, name, "graph.json"))) && !(await readMeta(name))) {
+        return c.json({ errors: ["no such graph"] }, 404);
+      }
+      const outcome = await applyProposal(projectDir, name, engine);
+      return outcome.ok ? c.json(outcome.result) : c.json({ errors: [outcome.error] }, outcome.status);
+    });
   });
 
   app.post("/api/graphs/:name/proposal/discard", async (c) => {
     const name = c.req.param("name");
     if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
-    if (!(await discardProposal(projectDir, name, engine))) return c.json({ errors: ["no pending proposal"] }, 404);
-    return c.json({ ok: true });
+    return keyed(name, async () => {
+      if (!(await readJson<Graph>(join(graphsRoot, name, "graph.json"))) && !(await readMeta(name))) {
+        return c.json({ errors: ["no such graph"] }, 404);
+      }
+      if (!(await discardProposal(projectDir, name, engine))) return c.json({ errors: ["no pending proposal"] }, 409);
+      return c.json({ ok: true });
+    });
   });
 
   app.put("/api/graphs/:name", async (c) => {

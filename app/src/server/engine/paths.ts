@@ -11,9 +11,14 @@ export const settingsPath = (): string => join(configDir(), "settings.json");
 /** Databases live OUTSIDE the repo (it may sit in a synced folder). GRAPHVIEW_DATA_DIR overrides (tests only). */
 export const dataRoot = (): string => process.env.GRAPHVIEW_DATA_DIR ?? join(homedir(), ".local", "share", "graphview");
 
-/** Stable per-project data dir: <dataRoot>/<sha256 of the real absolute project path, first 16 hex>. */
-export function projectDataDir(projectDir: string): string {
+/** Stable per-project id: sha256 of the real absolute project path, first 16 hex. Also the route id. */
+export function projectId(projectDir: string): string {
   let real = resolve(projectDir);
   try { real = realpathSync(real); } catch {}
-  return join(dataRoot(), createHash("sha256").update(real).digest("hex").slice(0, 16));
+  return createHash("sha256").update(real).digest("hex").slice(0, 16);
+}
+
+/** Stable per-project data dir: <dataRoot>/<projectId>. */
+export function projectDataDir(projectDir: string): string {
+  return join(dataRoot(), projectId(projectDir));
 }

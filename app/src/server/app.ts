@@ -4,22 +4,26 @@ import { streamSSE } from "hono/streaming";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { basename, join } from "node:path";
 import { existsSync } from "node:fs";
-import { mkdir, readdir } from "node:fs/promises";
+import { mkdir, readdir, stat } from "node:fs/promises";
 import { validateGraph } from "../shared/validate.ts";
 import { inboxItems, statusCounts } from "../shared/inbox.ts";
 import type { Graph } from "../shared/types.ts";
-import type { RunState } from "../shared/runstate.ts";
+import type { RunState, LiveRunState } from "../shared/runstate.ts";
 import { canonical, readJson, writeAtomic } from "./fsutil.ts";
 import { prepareRunBranch } from "./git.ts";
 import {
   applyProposal, createArchitectForGraph, discardProposal, listArchitects, readArchitect, readProposal,
 } from "./architect.ts";
+import { readArchived, setArchived } from "./archive.ts";
+import { addProject, readProjects } from "./projects.ts";
 import type { Engine } from "./engine/engine.ts";
-import type { ModelRef } from "./engine/settings.ts";
+import { projectId } from "./engine/paths.ts";
+import { formatModel, parseModel, type ModelRef } from "./engine/settings.ts";
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
 export interface AppOptions {
+  /** The default (first) project; PROJECT_DIR in production. */
   projectDir: string;
   /** Directory of the built client; omit in dev (vite serves it). */
   staticDir?: string;
@@ -27,7 +31,19 @@ export interface AppOptions {
   engine?: Engine | null;
   /** Model for a new graph's Architect (and the header pill before graph.json exists). */
   defaultModel?: ModelRef;
+  /** Phase 5: lazily open an engine per project, with its own database lock. */
+  openEngine?: (projectDir: string) => Promise<Engine>;
 }
+
+interface ProjectEntry {
+  id: string;
+  projectDir: string;
+  engine: Engine | null;
+  defaultModel?: ModelRef;
+}
+
+type GContext = Context<{ Variables: { project: ProjectEntry } }>;
+export type GraphviewApp = Hono & { close(): Promise<void> };
 
 const incoming = (g: Graph, id: string) =>
   g.edges.filter((e) => e.to === id).map((e) => canonical(e)).sort().join("|");
@@ -36,9 +52,8 @@ const draftGraph = (name: string, goal: string, model?: string): Graph => ({
   name, goal, version: 0, ...(model ? { defaultModel: model } : {}), parallelCap: 3, nodes: [], edges: [],
 });
 
-export function createApp({ projectDir, staticDir, engine = null, defaultModel }: AppOptions) {
-  const graphsRoot = join(projectDir, ".graph");
-  const app = new Hono();
+export function createApp({ projectDir, staticDir, engine = null, defaultModel, openEngine }: AppOptions): GraphviewApp {
+  const app = new Hono() as GraphviewApp;
 
   // Local-only app: refuse requests addressed to any other host name (DNS rebinding).
   app.use("*", async (c, next) => {
@@ -61,32 +76,93 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel }
   });
   app.use("/api/*", bodyLimit({ maxSize: 1024 * 1024, onError: (c) => c.json({ errors: ["request body too large (max 1 MB)"] }, 413) }));
 
-  const readMeta = (name: string) => readArchitect(projectDir, name);
+  const owned: Engine[] = [];
+  const root: ProjectEntry = { id: projectId(projectDir), projectDir, engine, defaultModel };
+  const entries = new Map<string, ProjectEntry>([[root.id, root]]);
+  const opening = new Map<string, Promise<ProjectEntry>>();
 
-  app.get("/api/project", (c) => c.json({ name: basename(projectDir) }));
+  /** One engine (and one DB lock) per project, opened on first use. */
+  const ensureEngine = async (p: ProjectEntry): Promise<Engine | null> => {
+    if (p.engine) return p.engine;
+    if (!openEngine) return null;
+    let pending = opening.get(p.id);
+    if (!pending) {
+      pending = openEngine(p.projectDir).then((e) => {
+        p.engine = e;
+        owned.push(e);
+        return p;
+      }).finally(() => { if (opening.get(p.id) === pending) opening.delete(p.id); });
+      opening.set(p.id, pending);
+    }
+    await pending;
+    return p.engine;
+  };
 
-  app.get("/api/graphs", async (c) => {
-    // Graph folders in the project (graph.json) plus every graph with an Architect in the data dir (drafts).
+  const byId = async (id: string): Promise<ProjectEntry | null> => {
+    const known = entries.get(id);
+    if (known) return known;
+    for (const p of await readProjects()) {
+      if (projectId(p) === id) {
+        const e: ProjectEntry = { id, projectDir: p, engine: null, defaultModel };
+        entries.set(id, e);
+        return e;
+      }
+    }
+    return null;
+  };
+
+  /** All open projects: the default one first, then the registry. */
+  const projectPaths = async (): Promise<ProjectEntry[]> => {
+    const out = [root];
+    for (const p of await readProjects()) {
+      const id = projectId(p);
+      if (!entries.has(id)) entries.set(id, { id, projectDir: p, engine: null, defaultModel });
+      if (id !== root.id) out.push(entries.get(id)!);
+    }
+    return out;
+  };
+
+  const graphNames = async (dir: string): Promise<string[]> => {
     const names = new Set<string>();
     try {
-      for (const d of await readdir(graphsRoot, { withFileTypes: true })) if (d.isDirectory()) names.add(d.name);
+      for (const d of await readdir(join(dir, ".graph"), { withFileTypes: true })) if (d.isDirectory()) names.add(d.name);
     } catch {}
-    for (const [name] of await listArchitects(projectDir)) names.add(name);
+    for (const [name] of await listArchitects(dir)) names.add(name);
+    return [...names].sort();
+  };
+
+  const lastActivity = async (dir: string, name: string, effective: RunState | null, live: LiveRunState | null, proposalCreated?: string) => {
+    const times = [
+      ...(effective ? Object.values(effective.nodes).map((n) => n.finishedAt) : []),
+      ...(live ? Object.values(live.nodes).map((n) => n.finishedAt) : []),
+      proposalCreated,
+    ].filter((x): x is string => typeof x === "string" && x.length > 0).sort();
+    if (times.length) return times.at(-1)!;
+    try { return (await stat(join(dir, ".graph", name, "graph.json"))).mtime.toISOString(); } catch { return ""; }
+  };
+
+  /** The graph cards on the home screen and behind both /api/graphs aliases. */
+  const listGraphs = async (p: ProjectEntry, includeArchived = false) => {
+    const { projectDir: dir } = p;
+    const eng = await ensureEngine(p).catch(() => null);
+    const archived = new Set(await readArchived(dir));
     const list = [];
-    for (const name of [...names].sort()) {
+    for (const name of await graphNames(dir)) {
+      if (archived.has(name) && !includeArchived) continue;
       try {
         if (!NAME_RE.test(name)) throw new Error("directory name is not a valid graph name");
-        const graph = await readJson<Graph>(join(graphsRoot, name, "graph.json"));
-        const meta = await readMeta(name);
+        const graph = await readJson<Graph>(join(dir, ".graph", name, "graph.json"));
+        const meta = await readArchitect(dir, name);
         if (!graph) {
           if (!meta) continue; // not a graph folder
-          const proposal = await readProposal(projectDir, name);
-          list.push({ name, goal: meta.goal, version: 0, status: "draft", counts: { waiting: 0 }, needYou: proposal ? 1 : 0, model: meta.model, draft: true });
+          const proposal = await readProposal(dir, name);
+          list.push({ name, goal: meta.goal, version: 0, status: "draft", counts: { waiting: 0 }, needYou: proposal ? 1 : 0, model: meta.model, draft: true,
+            archived: archived.has(name), lastActivity: await lastActivity(dir, name, null, null, proposal?.createdAt) });
           continue;
         }
-        const rs = await readJson<RunState>(join(graphsRoot, name, "runstate.json"));
-        const proposal = await readProposal(projectDir, name);
-        const live = engine ? await engine.run.runView(name).catch(() => null) : null;
+        const rs = await readJson<RunState>(join(dir, ".graph", name, "runstate.json"));
+        const proposal = await readProposal(dir, name);
+        const live = eng ? await eng.run.runView(name).catch(() => null) : null;
         const effective: RunState | null = live
           ? { graph: name, status: live.status === "running" ? "running" : live.status === "done" ? "done" : "draft", branch: live.branch,
               nodes: Object.fromEntries(Object.entries(live.nodes).map(([id, n]) => [id, { status: n.status, finishedAt: n.finishedAt }])),
@@ -101,41 +177,111 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel }
           needYou: (effective ? inboxItems(effective).length : 0) + (live?.inbox.filter((i) => !i.resolved).length ?? 0) + (proposal ? 1 : 0),
           model: graph.defaultModel ?? meta?.model,
           draft: !rs && !live,
+          archived: archived.has(name),
+          lastActivity: await lastActivity(dir, name, effective, live, proposal?.createdAt),
         });
       } catch (e) {
-        list.push({ name, goal: "", version: 0, status: "draft", counts: {}, needYou: 0, invalid: true, error: String((e as Error).message ?? e) });
+        list.push({ name, goal: "", version: 0, status: "draft", counts: {}, needYou: 0, invalid: true, error: String((e as Error).message ?? e),
+          archived: archived.has(name), lastActivity: "" });
       }
     }
-    return c.json(list);
+    return list;
+  };
+
+  /** Needs-you items from every graph of every open project, for the inbox's "All graphs" scope. */
+  const allInbox = async () => {
+    const out: Array<Record<string, unknown>> = [];
+    for (const p of await projectPaths()) {
+      const eng = await ensureEngine(p).catch(() => null);
+      const archived = new Set(await readArchived(p.projectDir));
+      for (const name of await graphNames(p.projectDir)) {
+        if (!NAME_RE.test(name) || archived.has(name)) continue;
+        const where = { projectId: p.id, project: basename(p.projectDir), graph: name };
+        const live = eng ? await eng.run.runView(name).catch(() => null) : null;
+        for (const item of (live?.inbox ?? []).filter((i) => !i.resolved)) {
+          out.push({ ...where, id: item.id, kind: item.kind, node: item.node, text: item.text });
+        }
+        const proposal = await readProposal(p.projectDir, name).catch(() => null);
+        if (proposal) out.push({ ...where, id: `proposal-${name}`, kind: "proposal", node: "", text: `Proposal v${proposal.graph.version} — review it` });
+      }
+    }
+    return out;
+  };
+
+  // ---- projects and home screen --------------------------------------------------------
+
+  app.get("/api/projects", async (c) => {
+    const out = [];
+    for (const p of await projectPaths()) {
+      const cards = await listGraphs(p, true);
+      out.push({
+        id: p.id, name: basename(p.projectDir), path: p.projectDir,
+        graphs: cards.filter((g) => !g.archived), archived: cards.filter((g) => g.archived),
+      });
+    }
+    return c.json(out);
   });
 
-  app.get("/api/graphs/:name", async (c) => {
+  app.post("/api/projects", async (c) => {
+    let body: unknown;
+    try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
+    const result = await addProject((body as { path?: unknown } | null)?.path, [root.id]);
+    return result.ok
+      ? c.json({ id: result.id, path: result.path, name: basename(result.path) }, 201)
+      : c.json({ errors: [result.error] }, result.status);
+  });
+
+  app.get("/api/inbox/all", async (c) => c.json(await allInbox()));
+
+  // The graph API is mounted twice: unscoped aliases address the default project, and
+  // /api/projects/:projectId/... addresses any other open project.
+  const api = new Hono<{ Variables: { project: ProjectEntry } }>();
+  api.use("*", async (c, next) => {
+    const id = c.req.param("projectId");
+    const p = id ? await byId(id) : root;
+    if (!p) return c.json({ errors: ["no such project"] }, 404);
+    try { await ensureEngine(p); } catch (e) {
+      return c.json({ errors: [`could not open the project: ${(e as Error).message}`] }, 503);
+    }
+    c.set("project", p);
+    await next();
+  });
+
+  api.get("/project", (c) => c.json({ name: basename(c.get("project").projectDir) }));
+
+  api.get("/graphs", async (c) => c.json(await listGraphs(c.get("project"), c.req.query("archived") === "1")));
+
+  api.get("/graphs/:name", async (c) => {
     const name = c.req.param("name");
+    const { projectDir: dir, engine: eng } = c.get("project");
     if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
     try {
-      const graph = await readJson<Graph>(join(graphsRoot, name, "graph.json"));
-      const meta = await readMeta(name);
-      const proposal = await readProposal(projectDir, name);
+      const graph = await readJson<Graph>(join(dir, ".graph", name, "graph.json"));
+      const meta = await readArchitect(dir, name);
+      const proposal = await readProposal(dir, name);
       if (!graph) {
         if (!meta) return c.json({ errors: ["no such graph"] }, 404);
-        return c.json({ graph: draftGraph(name, meta.goal, meta.model), runstate: null, proposal, draft: true, architect: true });
+        return c.json({ graph: draftGraph(name, meta.goal, meta.model), runstate: null, proposal, draft: true, architect: true,
+          archived: (await readArchived(dir)).includes(name) });
       }
-      const runstate = await readJson<RunState>(join(graphsRoot, name, "runstate.json"));
+      const runstate = await readJson<RunState>(join(dir, ".graph", name, "runstate.json"));
       // Phase 3: live run state comes from the engine's durable store (runstate.json keeps the old sample data).
-      const live = engine ? await engine.run.runView(name) : null;
+      const live = eng ? await eng.run.runView(name) : null;
       // Phase 4: tell the proposal card which nodes would be invalidated before the user applies it.
-      const impact = proposal && engine
-        ? await engine.run.previewStale(name, proposal.graph).catch(() => ({ rerun: [], stale: [] }))
+      const impact = proposal && eng
+        ? await eng.run.previewStale(name, proposal.graph).catch(() => ({ rerun: [], stale: [] }))
         : { rerun: [], stale: [] };
       const proposalView = proposal ? { ...proposal, ...impact } : proposal;
-      return c.json({ graph, runstate, live, proposal: proposalView, draft: false, architect: meta !== null });
+      return c.json({ graph, runstate, live, proposal: proposalView, draft: !runstate && !live, architect: meta !== null,
+        archived: (await readArchived(dir)).includes(name) });
     } catch (e) {
       return c.json({ errors: [`graph files are unreadable: ${(e as Error).message}`] }, 422);
     }
   });
 
   // New graph: a folder plus an Architect; the goal is the first message.
-  app.post("/api/graphs", async (c) => {
+  api.post("/graphs", async (c) => {
+    const { projectDir: dir, engine: eng, defaultModel: model } = c.get("project");
     let body: unknown;
     try {
       body = await c.req.json();
@@ -145,23 +291,79 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel }
     const { name, goal } = (body ?? {}) as { name?: unknown; goal?: unknown };
     if (typeof name !== "string" || !NAME_RE.test(name)) return c.json({ errors: ["name must be a simple identifier (letters, digits, - _)"] }, 400);
     if (typeof goal !== "string" || goal.trim() === "") return c.json({ errors: ["goal must be a non-empty string"] }, 400);
-    if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
-    if (!defaultModel) return c.json({ errors: ["no default model configured"] }, 503);
-    if (await readMeta(name)) return c.json({ errors: [`graph "${name}" already exists`] }, 409);
-    if (await readJson<Graph>(join(graphsRoot, name, "graph.json"))) return c.json({ errors: [`graph "${name}" already exists`] }, 409);
+    if (!eng) return c.json({ errors: ["the engine is not running"] }, 503);
+    if (!model) return c.json({ errors: ["no default model configured"] }, 503);
+    if (await readArchitect(dir, name)) return c.json({ errors: [`graph "${name}" already exists`] }, 409);
+    if (await readJson<Graph>(join(dir, ".graph", name, "graph.json"))) return c.json({ errors: [`graph "${name}" already exists`] }, 409);
     try {
-      await createArchitectForGraph(projectDir, name, goal.trim(), defaultModel, engine);
+      await createArchitectForGraph(dir, name, goal.trim(), model, eng);
     } catch (e) {
       return c.json({ errors: [`could not start the Architect: ${(e as Error).message}`] }, 500);
     }
-    return c.json({ name, goal: goal.trim(), model: `${defaultModel.provider}/${defaultModel.modelId}` }, 201);
+    return c.json({ name, goal: goal.trim(), model: formatModel(model) }, 201);
   });
 
-  app.post("/api/graphs/:name/architect/messages", async (c) => {
+  /** Fork: a copy of graph.json under a new name, a fresh Architect and no run state. */
+  api.post("/graphs/:name/fork", async (c) => {
     const name = c.req.param("name");
+    const { projectDir: dir, engine: eng, defaultModel: fallback } = c.get("project");
     if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
-    if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
-    const meta = await readMeta(name);
+    let body: unknown;
+    try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
+    const next = (body as { name?: unknown } | null)?.name;
+    if (typeof next !== "string" || !NAME_RE.test(next)) return c.json({ errors: ["name must be a simple identifier (letters, digits, - _)"] }, 400);
+    const source = await readJson<Graph>(join(dir, ".graph", name, "graph.json"));
+    if (!source) return c.json({ errors: ["no such graph"] }, 404);
+    if (next === name || await readJson<Graph>(join(dir, ".graph", next, "graph.json")) || await readArchitect(dir, next)) {
+      return c.json({ errors: [`graph "${next}" already exists`] }, 409);
+    }
+    if (!eng) return c.json({ errors: ["the engine is not running"] }, 503);
+    let model: ModelRef | undefined;
+    try { model = source.defaultModel ? parseModel(source.defaultModel) : fallback; } catch { model = undefined; }
+    if (!model) return c.json({ errors: ["no model configured for the source graph"] }, 503);
+
+    const copy: Graph = { ...source, name: next, version: 0 };
+    const target = join(dir, ".graph", next);
+    await mkdir(target, { recursive: true });
+    await writeAtomic(join(target, "graph.json"), JSON.stringify(copy, null, 2) + "\n");
+    // The Architect's first message carries a summary of what it forked, so the user can redirect it.
+    const summary = `Fork of graph "${name}" — ${source.goal}. The source graph has ${source.nodes.length} nodes (${source.nodes.map((n) => n.id).join(", ")}) and ${source.edges.length} edges. Describe what should change in this fork, then propose its graph.`;
+    try {
+      await createArchitectForGraph(dir, next, summary, model, eng);
+    } catch (e) {
+      return c.json({ errors: [`could not start the Architect: ${(e as Error).message}`] }, 500);
+    }
+    return c.json({ name: next, goal: source.goal, draft: true }, 201);
+  });
+
+  /** Archive/unarchive are reversible and stored outside the repo. */
+  api.post("/graphs/:name/archive", async (c) => {
+    const name = c.req.param("name");
+    const { projectDir: dir, engine: eng } = c.get("project");
+    if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+    const graph = await readJson<Graph>(join(dir, ".graph", name, "graph.json"));
+    if (!graph && !await readArchitect(dir, name)) return c.json({ errors: ["no such graph"] }, 404);
+    const live = eng ? await eng.run.runView(name).catch(() => null) : null;
+    const rs = await readJson<RunState>(join(dir, ".graph", name, "runstate.json"));
+    if (live?.status === "running" || rs?.status === "running") return c.json({ errors: ["a running graph cannot be archived — pause it first"] }, 409);
+    await setArchived(dir, name, true);
+    return c.json({ ok: true, archived: true });
+  });
+
+  api.post("/graphs/:name/unarchive", async (c) => {
+    const name = c.req.param("name");
+    const dir = c.get("project").projectDir;
+    if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+    await setArchived(dir, name, false);
+    return c.json({ ok: true, archived: false });
+  });
+
+  api.post("/graphs/:name/architect/messages", async (c) => {
+    const name = c.req.param("name");
+    const { projectDir: dir, engine: eng } = c.get("project");
+    if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+    if (!eng) return c.json({ errors: ["the engine is not running"] }, 503);
+    const meta = await readArchitect(dir, name);
     if (!meta) return c.json({ errors: ["no such graph"] }, 404);
     let body: unknown;
     try {
@@ -171,18 +373,19 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel }
     }
     const { text } = (body ?? {}) as { text?: unknown };
     if (typeof text !== "string" || text.trim() === "") return c.json({ errors: ["text must be a non-empty string"] }, 400);
-    if (!(await engine.hasConversation(meta.conversationId))) return c.json({ errors: ["the Architect conversation is missing"] }, 404);
-    await engine.sendMessage(meta.conversationId, text.trim());
+    if (!(await eng.hasConversation(meta.conversationId))) return c.json({ errors: ["the Architect conversation is missing"] }, 404);
+    await eng.sendMessage(meta.conversationId, text.trim());
     return c.json({ ok: true });
   });
 
-  app.get("/api/graphs/:name/architect/stream", async (c) => {
+  api.get("/graphs/:name/architect/stream", async (c) => {
     const name = c.req.param("name");
+    const { projectDir: dir, engine: eng } = c.get("project");
     if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
-    if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
-    const meta = await readMeta(name);
+    if (!eng) return c.json({ errors: ["the engine is not running"] }, 503);
+    const meta = await readArchitect(dir, name);
     if (!meta) return c.json({ errors: ["no such graph"] }, 404);
-    if (!(await engine.hasConversation(meta.conversationId))) return c.json({ errors: ["the Architect conversation is missing"] }, 404);
+    if (!(await eng.hasConversation(meta.conversationId))) return c.json({ errors: ["the Architect conversation is missing"] }, 404);
     c.header("cache-control", "no-cache");
     return streamSSE(c, async (stream) => {
       // A dead client must drop the watch: hono swallows write errors, so cleanup rides on the abort signals
@@ -202,7 +405,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel }
         await stop().catch(() => {});
         await stream.close().catch(() => {});
       };
-      stop = await engine.watch(meta.conversationId, (e) => {
+      stop = await eng.watch(meta.conversationId, (e) => {
         void stream.writeSSE({ event: e.type, data: JSON.stringify(e) }).catch(() => void cleanup());
         if (stream.aborted) void cleanup();
       });
@@ -220,45 +423,49 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel }
 
   // One approve or discard per graph at a time: a second concurrent caller finds nothing pending and gets a 409.
   const pendingOps = new Map<string, Promise<unknown>>();
-  const keyed = <T>(name: string, fn: () => Promise<T>): Promise<T> => {
-    const run = (pendingOps.get(name) ?? Promise.resolve()).catch(() => {}).then(fn);
-    pendingOps.set(name, run);
-    return run.finally(() => { if (pendingOps.get(name) === run) pendingOps.delete(name); });
+  const keyed = <T>(c: GContext, name: string, fn: () => Promise<T>): Promise<T> => {
+    const key = `${c.get("project").id}/${name}`;
+    const run = (pendingOps.get(key) ?? Promise.resolve()).catch(() => {}).then(fn);
+    pendingOps.set(key, run);
+    return run.finally(() => { if (pendingOps.get(key) === run) pendingOps.delete(key); });
   };
 
-  app.post("/api/graphs/:name/proposal/approve", async (c) => {
+  api.post("/graphs/:name/proposal/approve", async (c) => {
     const name = c.req.param("name");
+    const { projectDir: dir, engine: eng } = c.get("project");
     if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
-    return keyed(name, async () => {
-      if (!(await readJson<Graph>(join(graphsRoot, name, "graph.json"))) && !(await readMeta(name))) {
+    return keyed(c, name, async () => {
+      if (!(await readJson<Graph>(join(dir, ".graph", name, "graph.json"))) && !(await readArchitect(dir, name))) {
         return c.json({ errors: ["no such graph"] }, 404);
       }
-      const outcome = await applyProposal(projectDir, name, engine);
+      const outcome = await applyProposal(dir, name, eng);
       return outcome.ok ? c.json(outcome.result) : c.json({ errors: [outcome.error] }, outcome.status);
     });
   });
 
-  app.post("/api/graphs/:name/proposal/discard", async (c) => {
+  api.post("/graphs/:name/proposal/discard", async (c) => {
     const name = c.req.param("name");
+    const { projectDir: dir, engine: eng } = c.get("project");
     if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
-    return keyed(name, async () => {
-      if (!(await readJson<Graph>(join(graphsRoot, name, "graph.json"))) && !(await readMeta(name))) {
+    return keyed(c, name, async () => {
+      if (!(await readJson<Graph>(join(dir, ".graph", name, "graph.json"))) && !(await readArchitect(dir, name))) {
         return c.json({ errors: ["no such graph"] }, 404);
       }
-      if (!(await discardProposal(projectDir, name, engine))) return c.json({ errors: ["no pending proposal"] }, 409);
+      if (!(await discardProposal(dir, name, eng))) return c.json({ errors: ["no pending proposal"] }, 409);
       return c.json({ ok: true });
     });
   });
 
-  app.put("/api/graphs/:name", async (c) => {
+  api.put("/graphs/:name", async (c) => {
     const name = c.req.param("name");
+    const { projectDir: dir, engine: eng } = c.get("project");
     if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
-    const dir = join(graphsRoot, name);
+    const graphDir = join(dir, ".graph", name);
     let old: Graph | null;
     let rs: RunState | null;
     try {
-      old = await readJson<Graph>(join(dir, "graph.json"));
-      rs = await readJson<RunState>(join(dir, "runstate.json"));
+      old = await readJson<Graph>(join(graphDir, "graph.json"));
+      rs = await readJson<RunState>(join(graphDir, "runstate.json"));
     } catch (e) {
       return c.json({ errors: [`graph files are unreadable: ${(e as Error).message}`] }, 422);
     }
@@ -277,7 +484,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel }
 
     // Once a graph is running, started nodes (any status but waiting) are frozen:
     // not edited, not removed, and their incoming edges unchanged. Live edits are allowed on unstarted nodes.
-    const liveForEdit = engine ? await engine.run.runView(name).catch(() => null) : null;
+    const liveForEdit = eng ? await eng.run.runView(name).catch(() => null) : null;
     const statusOf = (id: string) =>
       liveForEdit?.nodes[id]?.status ?? (rs && rs.status !== "draft" ? rs.nodes[id]?.status ?? "waiting" : "waiting");
     if ((rs && rs.status !== "draft") || liveForEdit) {
@@ -293,8 +500,8 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel }
       if (locked.length) return c.json({ errors: locked }, 409);
     }
 
-    await mkdir(dir, { recursive: true });
-    await writeAtomic(join(dir, "graph.json"), JSON.stringify(graph, null, 2) + "\n");
+    await mkdir(graphDir, { recursive: true });
+    await writeAtomic(join(graphDir, "graph.json"), JSON.stringify(graph, null, 2) + "\n");
     return c.json({ graph, runstate: rs });
   });
 
@@ -334,67 +541,72 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel }
     });
   };
 
-  app.post("/api/graphs/:name/run", async (c) => {
+  api.post("/graphs/:name/run", async (c) => {
     const name = c.req.param("name");
+    const { projectDir: dir, engine: eng } = c.get("project");
     if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
-    return keyed(name, async () => {
-      if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
-      const graph = await readJson<Graph>(join(graphsRoot, name, "graph.json"));
+    return keyed(c, name, async () => {
+      if (!eng) return c.json({ errors: ["the engine is not running"] }, 503);
+      const graph = await readJson<Graph>(join(dir, ".graph", name, "graph.json"));
       if (!graph) return c.json({ errors: ["no such graph"] }, 404);
-      if (await readProposal(projectDir, name)) return c.json({ errors: ["there is a pending proposal — apply or discard it first"] }, 409);
-      const branch = await prepareRunBranch(projectDir, name);
+      if (await readProposal(dir, name)) return c.json({ errors: ["there is a pending proposal — apply or discard it first"] }, 409);
+      const branch = await prepareRunBranch(dir, name);
       if (!branch.ok) return c.json({ errors: [branch.error] }, branch.status);
-      const started = await engine.run.startRun(name, branch.branch);
+      const started = await eng.run.startRun(name, branch.branch);
       return started.ok ? c.json({ ok: true, branch: branch.branch }) : c.json({ errors: [started.error] }, 409);
     });
   });
 
-  app.post("/api/graphs/:name/run/pause", async (c) => {
+  api.post("/graphs/:name/run/pause", async (c) => {
     const name = c.req.param("name");
+    const { projectDir: dir, engine: eng } = c.get("project");
     if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
-    return keyed(name, async () => {
-      if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
-      if (!(await readJson<Graph>(join(graphsRoot, name, "graph.json")))) return c.json({ errors: ["no such graph"] }, 404);
-      const paused = await engine.run.pauseRun(name);
+    return keyed(c, name, async () => {
+      if (!eng) return c.json({ errors: ["the engine is not running"] }, 503);
+      if (!(await readJson<Graph>(join(dir, ".graph", name, "graph.json")))) return c.json({ errors: ["no such graph"] }, 404);
+      const paused = await eng.run.pauseRun(name);
       return paused.ok ? c.json({ ok: true }) : c.json({ errors: [paused.error] }, 409);
     });
   });
 
-  app.post("/api/graphs/:name/nodes/:node/answer", async (c) => {
+  api.post("/graphs/:name/nodes/:node/answer", async (c) => {
     const name = c.req.param("name");
     const node = c.req.param("node");
+    const { engine: eng } = c.get("project");
     if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
-    if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+    if (!eng) return c.json({ errors: ["the engine is not running"] }, 503);
     let body: unknown;
     try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
     const { taskId, text } = (body ?? {}) as { taskId?: unknown; text?: unknown };
     if (typeof taskId !== "number" || typeof text !== "string" || !text.trim()) return c.json({ errors: ["taskId (number) and text are required"] }, 400);
-    return (await engine.run.answerQuestion(name, node, taskId, text.trim()))
+    return (await eng.run.answerQuestion(name, node, taskId, text.trim()))
       ? c.json({ ok: true })
       : c.json({ errors: ["no open question for that node and taskId"] }, 404);
   });
 
-  app.post("/api/graphs/:name/nodes/:node/held", async (c) => {
+  api.post("/graphs/:name/nodes/:node/held", async (c) => {
     const name = c.req.param("name");
     const node = c.req.param("node");
+    const { engine: eng } = c.get("project");
     if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
-    if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+    if (!eng) return c.json({ errors: ["the engine is not running"] }, 503);
     let body: unknown;
     try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
     const { taskId, allow } = (body ?? {}) as { taskId?: unknown; allow?: unknown };
     if (typeof taskId !== "number" || typeof allow !== "boolean") return c.json({ errors: ["taskId (number) and allow (boolean) are required"] }, 400);
-    return (await engine.run.decideHeld(name, node, taskId, allow))
+    return (await eng.run.decideHeld(name, node, taskId, allow))
       ? c.json({ ok: true })
       : c.json({ errors: ["no held command for that node and taskId"] }, 404);
   });
 
-  app.post("/api/graphs/:name/nodes/:node/retry", async (c) => {
+  api.post("/graphs/:name/nodes/:node/retry", async (c) => {
     const name = c.req.param("name");
     const node = c.req.param("node");
+    const { engine: eng } = c.get("project");
     if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
-    if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
-    return keyed(name, async () => {
-      const retried = await engine.run.retryNode(name, node);
+    if (!eng) return c.json({ errors: ["the engine is not running"] }, 503);
+    return keyed(c, name, async () => {
+      const retried = await eng.run.retryNode(name, node);
       return retried.ok ? c.json({ ok: true }) : c.json({ errors: [retried.error] }, 409);
     });
   });
@@ -409,89 +621,104 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel }
     return typeof notes === "string" ? notes.trim() : null;
   };
 
-  app.post("/api/graphs/:name/nodes/:node/checkpoint/approve", async (c) => {
+  api.post("/graphs/:name/nodes/:node/checkpoint/approve", async (c) => {
     const name = c.req.param("name");
     const node = c.req.param("node");
+    const { engine: eng } = c.get("project");
     if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
-    if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
-    return keyed(name, async () => {
-      const approved = await engine.run.approveCheckpoint(name, node);
+    if (!eng) return c.json({ errors: ["the engine is not running"] }, 503);
+    return keyed(c, name, async () => {
+      const approved = await eng.run.approveCheckpoint(name, node);
       return approved.ok ? c.json({ ok: true }) : c.json({ errors: [approved.error] }, 409);
     });
   });
 
-  app.post("/api/graphs/:name/nodes/:node/checkpoint/send-back", async (c) => {
+  api.post("/graphs/:name/nodes/:node/checkpoint/send-back", async (c) => {
     const name = c.req.param("name");
     const node = c.req.param("node");
+    const { engine: eng } = c.get("project");
     if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
-    if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+    if (!eng) return c.json({ errors: ["the engine is not running"] }, 503);
     const notes = await notesOf(c);
     if (notes === null) return c.json({ errors: ["notes must be a string"] }, 400);
-    return keyed(name, async () => {
-      const back = await engine.run.sendBackCheckpoint(name, node, notes);
+    return keyed(c, name, async () => {
+      const back = await eng.run.sendBackCheckpoint(name, node, notes);
       return back.ok ? c.json({ ok: true }) : c.json({ errors: [back.error] }, 409);
     });
   });
 
-  app.post("/api/graphs/:name/nodes/:node/resume", async (c) => {
+  api.post("/graphs/:name/nodes/:node/resume", async (c) => {
     const name = c.req.param("name");
     const node = c.req.param("node");
+    const { engine: eng } = c.get("project");
     if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
-    if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+    if (!eng) return c.json({ errors: ["the engine is not running"] }, 503);
     const notes = await notesOf(c);
     if (notes === null) return c.json({ errors: ["notes must be a string"] }, 400);
-    return keyed(name, async () => {
-      const resumed = await engine.run.resumeSpecIssue(name, node, notes);
+    return keyed(c, name, async () => {
+      const resumed = await eng.run.resumeSpecIssue(name, node, notes);
       return resumed.ok ? c.json({ ok: true }) : c.json({ errors: [resumed.error] }, 409);
     });
   });
 
-  app.post("/api/graphs/:name/nodes/:node/rerun", async (c) => {
+  api.post("/graphs/:name/nodes/:node/rerun", async (c) => {
     const name = c.req.param("name");
     const node = c.req.param("node");
+    const { engine: eng } = c.get("project");
     if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
-    if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+    if (!eng) return c.json({ errors: ["the engine is not running"] }, 503);
     let body: unknown;
     try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
     const yes = (body as { yes?: unknown } | null)?.yes;
     if (typeof yes !== "boolean") return c.json({ errors: ["yes (boolean) is required"] }, 400);
-    return keyed(name, async () => {
-      const decided = await engine.run.decideRerun(name, node, yes);
+    return keyed(c, name, async () => {
+      const decided = await eng.run.decideRerun(name, node, yes);
       return decided.ok ? c.json({ ok: true }) : c.json({ errors: [decided.error] }, 409);
     });
   });
 
-  app.post("/api/graphs/:name/inbox/:item/resolve", async (c) => {
+  api.post("/graphs/:name/inbox/:item/resolve", async (c) => {
     const name = c.req.param("name");
+    const { engine: eng } = c.get("project");
     if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
-    if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
-    return (await engine.run.resolveItem(name, c.req.param("item")))
+    if (!eng) return c.json({ errors: ["the engine is not running"] }, 503);
+    return (await eng.run.resolveItem(name, c.req.param("item")))
       ? c.json({ ok: true })
       : c.json({ errors: ["no such open inbox item"] }, 404);
   });
 
-  app.get("/api/graphs/:name/run/stream", async (c) => {
+  api.get("/graphs/:name/run/stream", async (c) => {
     const name = c.req.param("name");
+    const { engine: eng } = c.get("project");
     if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
-    if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+    if (!eng) return c.json({ errors: ["the engine is not running"] }, 503);
     return openStream(c, async (emit) => {
-      const stop = await engine!.run.watchRun(name, (run) => emit("state", run));
+      const stop = await eng!.run.watchRun(name, (run) => emit("state", run));
       return stop;
     });
   });
 
-  app.get("/api/graphs/:name/nodes/:node/stream", async (c) => {
+  api.get("/graphs/:name/nodes/:node/stream", async (c) => {
     const name = c.req.param("name");
     const node = c.req.param("node");
+    const { engine: eng } = c.get("project");
     if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
-    if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
-    const conversationId = await engine.run.nodeConversation(name, node);
+    if (!eng) return c.json({ errors: ["the engine is not running"] }, 503);
+    const conversationId = await eng.run.nodeConversation(name, node);
     if (conversationId === null) return c.json({ errors: ["this node has no session yet"] }, 404);
     return openStream(c, async (emit) => {
-      const stop = await engine!.watch(conversationId, (e) => emit(e.type, e));
+      const stop = await eng!.watch(conversationId, (e) => emit(e.type, e));
       return stop;
     });
   });
+
+  app.route("/api", api);
+  app.route("/api/projects/:projectId", api);
+
+  app.close = async () => {
+    for (const e of owned) await e.close().catch(() => {});
+    owned.length = 0;
+  };
 
   if (staticDir && existsSync(staticDir)) {
     app.use("*", serveStatic({ root: staticDir }));

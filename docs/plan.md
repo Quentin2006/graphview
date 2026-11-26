@@ -67,8 +67,8 @@ A standalone local app (its own agent harness, built on Pi Durable, so runs surv
    *Check:* a 3-node sample graph runs end to end on a throwaway repo, with two nodes running in parallel and their test commands not overlapping; stopping the app mid-run and starting it again finishes the graph without redoing completed nodes.
 4. **Checkpoints, spec issues, stale re-runs and live edits.**
    *Check:* sending a checkpoint back re-runs that node and its consumers.
-5. **Multiple graphs:** home screen, new/fork/archive, node worktrees under each graph, inbox across all graphs.
-   *Check:* two graphs in one project run side by side.
+5. **Multiple graphs and projects:** node worktrees were already per node in phase 3 (each created from the current tip of the graph branch), so this phase adds the projects registry (`~/.config/graphview/projects.json`, several projects open at once with one engine/DB lock each), the home screen of projects and graph cards, graph fork/archive (reversible, outside the repo), and the inbox across all graphs of all open projects.
+   *Check:* two graphs in one project run side by side; two projects open at once with separate databases.
 
 ## Out of scope for v1
 Subgraphs, multi-repo graphs, importing existing sessions, OpenCode integration, cost tracking, packaging as an installed app, an app launcher entry, and the LangGraph library.

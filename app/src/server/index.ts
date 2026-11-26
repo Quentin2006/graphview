@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createApp } from "./app.ts";
 import { createProposeHandler } from "./architect.ts";
-import { createEngine, type Engine } from "./engine/engine.ts";
+import { createEngine } from "./engine/engine.ts";
 import { createGraphviewModels } from "./engine/models.ts";
 import { loadDefaultModel } from "./engine/settings.ts";
 
@@ -23,38 +23,33 @@ if (!projectDir) {
 const { models } = createGraphviewModels();
 const defaultModel = await loadDefaultModel(models);
 
-let engine: Engine;
-try {
-  engine = await createEngine({
-    projectDir,
-    models,
-    onPropose: createProposeHandler(projectDir, (m) => console.log(`[architect] ${m}`)),
-  });
-} catch (e) {
-  console.error(`Graphview could not open its engine: ${(e as Error).message}`);
-  process.exit(1);
-}
+// Phase 5: one engine per project, opened on first use, each with its own DB lock.
+const openEngine = (dir: string) => createEngine({
+  projectDir: dir,
+  models,
+  onPropose: createProposeHandler(dir, (m) => console.log(`[${dir}] ${m}`)),
+});
 
 const port = Number(process.env.PORT ?? 4317);
 const app = createApp({
   projectDir,
   staticDir: process.env.NODE_ENV === "production" ? join(appDir, "dist") : undefined,
-  engine,
+  openEngine,
   defaultModel,
 });
 
 // 127.0.0.1 only: no login, never exposed to the network.
 const server = serve({ fetch: app.fetch, hostname: "127.0.0.1", port }, (info) => {
-  console.log(`Graphview server on http://127.0.0.1:${info.port}  project: ${projectDir}`);
+  console.log(`Graphview server on http://127.0.0.1:${info.port}  default project: ${projectDir}`);
 });
 
 let closing = false;
 async function shutdown(signal: string) {
   if (closing) return;
   closing = true;
-  console.log(`\n${signal}: closing the engine…`);
+  console.log(`\n${signal}: closing the engines…`);
   server.close();
-  await engine.close().catch((e: unknown) => console.error(String(e)));
+  await app.close().catch((e: unknown) => console.error(String(e)));
   process.exit(0);
 }
 process.on("SIGINT", () => void shutdown("SIGINT"));

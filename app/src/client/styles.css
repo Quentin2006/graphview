@@ -103,3 +103,22 @@ textarea { min-height:54px; }
 .newg textarea { min-height:44px; }
 .newg .btns { margin-top:0; }
 .empty .newg { max-width:420px; margin-top:12px; background:var(--panel); border:1px solid var(--line); border-radius:8px; }
+
+/* phase 5: home screen, graph cards, inbox scope */
+.home { display:contents; }
+.homebody { flex:1; overflow:auto; padding:18px 24px; }
+.homebody h2 { font-size:15px; margin:0 0 8px; } .homebody h2 small { font-weight:400; color:var(--muted); font-size:11px; }
+.addp { max-width:440px; background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; margin-bottom:16px; }
+.addp label { display:block; font-size:11px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); margin-bottom:6px; }
+.proj { margin-bottom:20px; }
+.cards { display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:10px; margin-bottom:10px; }
+.gcard { background:var(--panel); border:1px solid var(--line); border-left:4px solid var(--arch); border-radius:8px; padding:10px 12px; cursor:pointer; }
+.gcard:hover { background:#232730; } .gcard.bad { border-left-color:var(--you); }
+.gcard .t { display:flex; gap:6px; align-items:center; } .gcard .goal { color:var(--text); margin:3px 0; font-size:13px; }
+.gcard .meta { color:var(--muted); font-size:12px; }
+.tag { font-size:10px; text-transform:uppercase; padding:1px 6px; border:1px solid var(--line); border-radius:999px; color:var(--muted); }
+.tag.bad, .meta.bad { color:var(--you); }
+.arch summary { color:var(--muted); cursor:pointer; font-size:12px; }
+.scope { display:flex; gap:6px; padding:10px 12px; border-bottom:1px solid var(--line); }
+.item .n { overflow-wrap:anywhere; }
+

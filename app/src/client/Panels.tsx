@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { Graph, GraphNode } from "../shared/types.ts";
-import type { ConvItem, NodeStatus, RunState } from "../shared/runstate.ts";
+import type { ConvItem, LiveInboxItem, LiveNode, NodeStatus, RunState } from "../shared/runstate.ts";
 import type { ArchItem, StreamEvent } from "../shared/arch.ts";
 import { api, ApiError, type Proposal } from "./api.ts";
-import { Conversation } from "./Conversation.tsx";
+import { Conversation, rich } from "./Conversation.tsx";
 import { ST } from "./status.ts";
 
 export type Save = (g: Graph) => Promise<void>;
@@ -16,9 +16,9 @@ function Errors({ errors }: { errors: string[] }) {
 
 const lines = (s: string) => s.split("\n").map((x) => x.trim()).filter(Boolean);
 
-// ---- Architect ---------------------------------------------------------
+// ---- conversation stream (phase-2 pattern, shared by the Architect and node panels) -----
 /** Live transcript over SSE: snapshot first, then item/delta/remove/busy. */
-function useArchitectStream(name: string, onSettled: () => void) {
+export function useConversationStream(url: string, onSettled: () => void) {
   const [items, setItems] = useState<ArchItem[]>([]);
   const [busy, setBusy] = useState(false);
   const [connected, setConnected] = useState(true);
@@ -28,8 +28,8 @@ function useArchitectStream(name: string, onSettled: () => void) {
   useEffect(() => {
     setItems([]);
     setBusy(false);
-    if (!name) return;
-    const es = new EventSource(api.architectStream(name));
+    if (!url) return;
+    const es = new EventSource(url);
     const data = <T,>(e: MessageEvent): T => JSON.parse(e.data) as T;
     const upsert = (item: ArchItem) =>
       setItems((prev) => {
@@ -65,7 +65,7 @@ function useArchitectStream(name: string, onSettled: () => void) {
     es.onopen = () => setConnected(true);
     es.onerror = () => setConnected(false); // EventSource reconnects and resends a snapshot
     return () => es.close();
-  }, [name]);
+  }, [url]);
 
   return { items, busy, connected };
 }
@@ -95,7 +95,7 @@ export function ArchitectPanel({ graph, proposal, previewing, hasArchitect, onAp
   onShow: () => void;
   onRefresh: () => void;
 }) {
-  const { items, busy, connected } = useArchitectStream(hasArchitect ? graph.name : "", onRefresh);
+  const { items, busy, connected } = useConversationStream(hasArchitect ? api.architectStream(graph.name) : "", onRefresh);
   const [text, setText] = useState("");
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -201,16 +201,30 @@ export function ArchitectPanel({ graph, proposal, previewing, hasArchitect, onAp
 // ---- Node --------------------------------------------------------------
 type Mode = "view" | "prompt" | "contracts";
 
-export function NodePanel({ graph, node, status, convo, onSave, onBack }: {
-  graph: Graph; node: GraphNode; status: NodeStatus; convo: ConvItem[]; onSave: Save; onBack: () => void;
+function ArchLines({ items }: { items: ArchItem[] }) {
+  return <>{items.map((it) => <ArchLine key={it.id} item={it} />)}</>;
+}
+
+export function NodePanel({ graph, node, status, convo, live, inbox, onAction, onSave, onBack }: {
+  graph: Graph; node: GraphNode; status: NodeStatus; convo: ConvItem[];
+  /** Phase 3 live record; null for a graph that has never run (the old sample runstate). */
+  live: LiveNode | null;
+  /** This node's open inbox items (questions, held commands, spec issues). */
+  inbox: LiveInboxItem[];
+  onAction: () => void;
+  onSave: Save; onBack: () => void;
 }) {
   const [mode, setMode] = useState<Mode>("view");
   const [errors, setErrors] = useState<string[]>([]);
+  const [answer, setAnswer] = useState("");
+  const [busy, setBusy] = useState(false);
   const [prompt, setPrompt] = useState(node.prompt);
   const [inp, setInp] = useState(node.input.files.join("\n"));
   const [outp, setOutp] = useState(node.output.files.join("\n"));
   const [check, setCheck] = useState(node.output.check ?? "");
   const st = ST[status];
+  const hasSession = (live?.conversationId ?? 0) !== 0;
+  const stream = useConversationStream(hasSession ? api.nodeStream(graph.name, node.id) : "", onAction);
 
   const update = async (patch: (n: GraphNode) => GraphNode) => {
     const next: Graph = { ...graph, nodes: graph.nodes.map((n) => (n.id === node.id ? patch(structuredClone(n)) : n)) };
@@ -223,6 +237,26 @@ export function NodePanel({ graph, node, status, convo, onSave, onBack }: {
     }
   };
   const cancel = () => { setMode("view"); setErrors([]); setPrompt(node.prompt); setInp(node.input.files.join("\n")); setOutp(node.output.files.join("\n")); setCheck(node.output.check ?? ""); };
+
+  const act = async (fn: () => Promise<unknown>) => {
+    if (busy) return;
+    setBusy(true);
+    setErrors([]);
+    try {
+      await fn();
+      setAnswer("");
+      onAction();
+    } catch (e) {
+      setErrors(e instanceof ApiError ? e.errors : [String(e)]);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const open = (kind: LiveInboxItem["kind"]) => inbox.find((i) => !i.resolved && i.kind === kind);
+  const question = open("question");
+  const held = open("held");
+  const spec = open("spec-issue");
 
   let composer: ReactNode;
   if (status === "waiting" && mode === "prompt") {
@@ -268,16 +302,61 @@ export function NodePanel({ graph, node, status, convo, onSave, onBack }: {
         <Errors errors={errors} />
       </>
     );
-  } else if (status === "checkpoint") {
-    composer = (<><textarea placeholder="Notes if sending back…" /><div className="btns"><button className="primary">Approve &amp; hand off</button><button>Send back with notes</button></div></>);
-  } else if (status === "needs-you") {
-    composer = (<><textarea placeholder="Add context…" /><div className="btns"><button className="primary">Send</button></div></>);
+  } else if (question) {
+    composer = (
+      <>
+        <div className="card you" style={{ margin: 8 }}>
+          <h4>? {question.text}</h4>
+        </div>
+        <textarea value={answer} onChange={(e) => setAnswer(e.target.value)} placeholder="Your answer…" />
+        <div className="btns">
+          <button className="primary" disabled={busy || !answer.trim()}
+            onClick={() => void act(() => api.answer(graph.name, node.id, question.taskId!, answer.trim()))}>Send answer</button>
+        </div>
+        <Errors errors={errors} />
+      </>
+    );
+  } else if (held) {
+    composer = (
+      <>
+        <div className="card you" style={{ margin: 8 }}>
+          <h4>⛔ Wants to run</h4><code>{held.text}</code>
+        </div>
+        <div className="btns">
+          <button className="primary" disabled={busy} onClick={() => void act(() => api.decideHeld(graph.name, node.id, held.taskId!, true))}>Allow once</button>
+          <button className="danger" disabled={busy} onClick={() => void act(() => api.decideHeld(graph.name, node.id, held.taskId!, false))}>Deny</button>
+        </div>
+        <Errors errors={errors} />
+      </>
+    );
+  } else if (spec) {
+    composer = (
+      <>
+        <div className="card you" style={{ margin: 8 }}>
+          <h4>⚑ Spec issue</h4>{spec.text}
+        </div>
+        <div className="btns">
+          <button className="primary" disabled={busy}
+            onClick={() => void act(() => api.resolveItem(graph.name, spec.id))}>Acknowledge</button>
+          <button disabled={busy} onClick={() => void act(() => api.retryNode(graph.name, node.id))}>Re-run node</button>
+        </div>
+        <Errors errors={errors} />
+      </>
+    );
   } else if (status === "failed") {
-    composer = (<div className="btns"><button className="primary">Retry node</button><button>Ask Architect to fix</button><button>Edit contract</button></div>);
+    composer = (
+      <>
+        {live?.failure && <div className="card fail" style={{ margin: 8 }}><h4>Failed</h4>{rich(live.failure)}</div>}
+        <div className="btns">
+          <button className="primary" disabled={busy} onClick={() => void act(() => api.retryNode(graph.name, node.id))}>Retry node</button>
+        </div>
+        <Errors errors={errors} />
+      </>
+    );
   } else if (status === "running") {
-    composer = (<><textarea placeholder="Message this session…" /><div className="btns"><button className="primary">Send</button><button>Pause</button><button>⚑ Flag to Architect</button></div></>);
+    composer = <div className="msg sys">Running… {stream.busy ? "" : "(idle)"}</div>;
   } else {
-    composer = (<><textarea placeholder="Message this session…" /><div className="btns"><button className="primary">Send</button></div></>);
+    composer = <div className="msg sys">{status === "done" ? (live?.summary ? `Done: ${live.summary}` : "Done.") : status}</div>;
   }
 
   return (
@@ -298,7 +377,14 @@ export function NodePanel({ graph, node, status, convo, onSave, onBack }: {
         </div>
         <details><summary>Prompt</summary><div>{node.prompt}</div></details>
       </div>
-      <Conversation items={convo} resetKey={"node-" + node.id} />
+      {hasSession
+        ? (
+          <div id="convo">
+            {stream.items.length === 0 && <div className="msg sys">{stream.connected ? "Starting the session…" : "reconnecting…"}</div>}
+            <ArchLines items={stream.items} />
+          </div>
+        )
+        : <Conversation items={convo} resetKey={"node-" + node.id} />}
       <div className="composer">{composer}</div>
     </aside>
   );

@@ -7,11 +7,14 @@ import type { Models } from "@earendil-works/pi-ai";
 import { bool, int, obj, opt, str, unknown } from "@earendil-works/pi-schema";
 import { createRegistry, defineExtension, defineTool, Harness, LiveDoc } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { ConfineError, listFilesTool, readFileTool, searchTool } from "./confined.ts";
 import { acquireFileLock, LockHeldError } from "./filelock.ts";
 import { buildItems, diffItems, type ArchItem, type EntryLike, type StreamEvent } from "./items.ts";
 import { architectPrompt } from "./prompt.ts";
 import { projectDataDir } from "./paths.ts";
+import { createRunEngine, type RunApi } from "./run.ts";
+import type { LiveRunState } from "../../shared/runstate.ts";
 import type { ModelRef } from "./settings.ts";
 
 const ctx = BACKGROUND_CONTEXT;
@@ -42,6 +45,8 @@ export interface Engine {
   /** Number of live SSE watchers — used by tests to prove a disconnect releases its watch. */
   activeWatches(): number;
   hasConversation(conversationId: number): Promise<boolean>;
+  /** Phase 3: running graphs. */
+  run: RunApi;
   close(): Promise<void>;
 }
 
@@ -105,17 +110,36 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
   });
 
   const registry = createRegistry();
-  registry.install(defineExtension({ name: "graphview-architect", tools: [readTool, listTool, searchT, proposeTool] as any }));
+  // Phase 3: the scheduler task (registered under its own extension; it selects nothing) and the node tools.
+  const architectExtension = defineExtension({ name: "graphview-architect", tools: [readTool, listTool, searchT, proposeTool] as any });
+  const run = createRunEngine({
+    projectDir: opts.projectDir,
+    context: BACKGROUND_CONTEXT,
+    note: async (conversationId, text) => {
+      const c = await harness.conversation(conversationId as never, ctx);
+      if (c) await c.submit({ type: "write", entry: { kind: "app.note", model: [{ role: "user", content: `[Graphview] ${text}`, timestamp: Date.now() }] } } as any, ctx);
+    },
+  });
+  registry.install(defineExtension({ name: "graphview-run", tasks: [run.runTask] as any }));
+  registry.install(architectExtension);
 
   let harness: Harness;
   try {
     const storage = await openNodeSqliteStorage(join(dataDir, "graphview.sqlite"));
-    harness = await Harness.open(storage, { models: opts.models, registry }, ctx);
+    harness = await Harness.open(storage, {
+      models: opts.models,
+      registry,
+      // The node sessions' coding tools (read/write/edit/bash) run against the conversation's cwd.
+      env: (target) => new NodeExecutionEnv({ cwd: target.cwd ?? opts.projectDir }),
+    }, ctx);
   } catch (e) {
     await release();
     throw e;
   }
   try {
+    run.api.setHarness(harness);
+    await harness.root(ctx); // the run task's owner conversation
+    await run.api.reconcile(); // heal crash windows, prune the command locks — BEFORE resume()
     harness.resume(); // continue any run the last process left unfinished
   } catch (e) {
     await harness.close(ctx).catch(() => {});
@@ -144,9 +168,17 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
   return {
     dataDir,
     activeWatches: () => watches.size,
+    run: run.api,
     async createArchitect({ graphName, model }) {
       const c = await harness.createConversation(
-        { ownership: { kind: "ownerless" }, agent: { model, instructions: architectPrompt(graphName), cwd: opts.projectDir, maxTurns: 40 } },
+        {
+          ownership: { kind: "ownerless" },
+          agent: {
+            model, instructions: architectPrompt(graphName), cwd: opts.projectDir, maxTurns: 40,
+            // only the read-only Architect tools — never the node extension's bash/submit_output
+            extensions: [architectExtension] as any,
+          },
+        },
         ctx,
       );
       return Number(c.id);

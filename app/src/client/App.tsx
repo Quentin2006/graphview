@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { ReactFlowProvider } from "@xyflow/react";
 import type { Graph } from "../shared/types.ts";
-import type { NodeStatus } from "../shared/runstate.ts";
+import type { LiveRunState, NodeStatus } from "../shared/runstate.ts";
 import { inboxItems, type InboxItem } from "../shared/inbox.ts";
 import { api, ApiError, type GraphData, type GraphSummary, type Proposal } from "./api.ts";
 import { Canvas, type Selection } from "./Canvas.tsx";
@@ -11,6 +11,12 @@ import { ST } from "./status.ts";
 const KIND_COLOR: Record<InboxItem["kind"], string> = {
   question: "var(--you)", "spec issue": "var(--you)", "held command": "var(--you)",
   checkpoint: "var(--check)", failed: "var(--failed)", "graph change": "var(--arch)", proposal: "var(--arch)",
+};
+const LIVE_KIND_COLOR: Record<string, string> = {
+  question: "var(--you)", held: "var(--you)", "spec-issue": "var(--you)", failed: "var(--failed)",
+};
+const LIVE_KIND_LABEL: Record<string, string> = {
+  question: "question", held: "held command", "spec-issue": "spec issue", failed: "failed",
 };
 
 function summaryLine(g: GraphSummary) {
@@ -84,6 +90,8 @@ export function App() {
   const [menu, setMenu] = useState(false);
   const [preview, setPreview] = useState(false);
   const [error, setError] = useState("");
+  /** Phase 3 live run state, streamed over SSE; null when the graph has never run (or no run doc yet). */
+  const [live, setLive] = useState<LiveRunState | null>(null);
 
   const refreshList = useCallback(() => api.graphs().then(setGraphs), []);
 
@@ -107,6 +115,7 @@ export function App() {
   useEffect(() => {
     if (!name) return;
     const ctl = new AbortController(); // a slow response for a previous graph must not overwrite this one
+    setLive(null);
     api.graph(name, ctl.signal).then(setData).catch((e) => {
       if (!ctl.signal.aborted) setError(String(e));
     });
@@ -115,6 +124,14 @@ export function App() {
   useEffect(() => {
     if (!data?.proposal && preview) setPreview(false);
   }, [data?.proposal, preview]);
+
+  // The run stream attaches only once a run doc exists (data.live non-null); Run refreshes it.
+  useEffect(() => {
+    if (!name || !data?.live) return;
+    const es = new EventSource(api.runStream(name));
+    es.addEventListener("state", (e) => setLive(JSON.parse((e as MessageEvent).data) as LiveRunState | null));
+    return () => es.close();
+  }, [name, Boolean(data?.live)]);
 
   // A selected node or edge that no longer exists falls back to the Architect.
   useEffect(() => {
@@ -145,13 +162,25 @@ export function App() {
   }
   if (!data) return <div className="empty">Loading…</div>;
   const { graph, runstate, proposal } = data;
-  const status = (id: string): NodeStatus => runstate?.nodes[id]?.status ?? "waiting";
-  const inbox = runstate ? inboxItems(runstate) : [];
+  const status = (id: string): NodeStatus => live?.nodes[id]?.status ?? runstate?.nodes[id]?.status ?? "waiting";
   const running = graph.nodes.filter((n) => status(n.id) === "running").length;
+  const isRunning = live?.status === "running";
+  const toggleRun = async () => {
+    try {
+      if (isRunning) await api.pause(name); else await api.run(name);
+      await refresh();
+    } catch (e) {
+      setError(e instanceof ApiError ? e.errors.join("; ") : String(e));
+    }
+  };
+  // Live inbox items when a run exists; the sample runstate's mock items otherwise.
+  const mockInbox: InboxItem[] = !live && runstate ? inboxItems(runstate) : [];
+  const liveInbox = live?.inbox.filter((i) => !i.resolved) ?? [];
+  const inboxCount = mockInbox.length + liveInbox.length;
   const others = graphs.filter((g) => g.name !== name && g.needYou > 0).length;
   const finished = graph.nodes
     .filter((n) => status(n.id) === "done")
-    .sort((a, b) => (runstate?.nodes[b.id]?.finishedAt ?? "").localeCompare(runstate?.nodes[a.id]?.finishedAt ?? ""));
+    .sort((a, b) => (live?.nodes[b.id]?.finishedAt ?? runstate?.nodes[b.id]?.finishedAt ?? "").localeCompare(live?.nodes[a.id]?.finishedAt ?? runstate?.nodes[a.id]?.finishedAt ?? ""));
   const nodeById = (id: string) => graph.nodes.find((n) => n.id === id);
   const previewData = preview && proposal ? previewOf(graph, proposal) : null;
 
@@ -180,7 +209,11 @@ export function App() {
   } else if (sel.type === "node" && nodeById(sel.id)) {
     const n = nodeById(sel.id)!;
     panel = <NodePanel key={graph.name + n.id} graph={graph} node={n} status={status(n.id)}
-      convo={runstate?.conversations[n.id] ?? []} onSave={save} onBack={() => select({ type: "architect" })} />;
+      convo={runstate?.conversations[n.id] ?? []}
+      live={live?.nodes[n.id] ?? null}
+      inbox={(live?.inbox ?? []).filter((i) => i.node === n.id)}
+      onAction={() => void refresh()}
+      onSave={save} onBack={() => select({ type: "architect" })} />;
   } else if (sel.type === "edge" && nodeById(sel.from) && nodeById(sel.to)) {
     panel = <EdgePanel graph={graph} from={nodeById(sel.from)!} to={nodeById(sel.to)!} status={status(sel.from)}
       onOpen={(id) => select({ type: "node", id })} onBack={() => select({ type: "architect" })} />;
@@ -228,17 +261,19 @@ export function App() {
             </div>
           )}
         </span>
-        <span className="pill" title={`worktree: ${project}.graphs/${graph.name}`}>⎇ {runstate?.branch ?? `graph/${graph.name}`} · own worktree</span>
+        <span className="pill" title={`working copy: the project directory on ${live?.branch || `graph/${graph.name}`} (own worktree in phase 5)`}>⎇ {live?.branch || runstate?.branch || `graph/${graph.name}`} · {live ? live.status : "not run yet"}</span>
         <span className="goal">Goal: <b>{graph.goal}</b></span>
-        <span className="pill ver">v{graph.version} · {running}/{graph.parallelCap} running · {inbox.length} waiting on you</span>
+        <span className="pill ver">v{graph.version} · {running}/{graph.parallelCap} running · {inboxCount} waiting on you</span>
         <span className="pill" title="graphs with items waiting on you">other graphs: {others}{others > 0 && " ⚠"}</span>
-        <button className="sm">⏸ Pause all</button>
+        <button className={"sm" + (isRunning ? "" : " primary")} onClick={() => void toggleRun()} disabled={!graph.nodes.length}>
+          {isRunning ? "⏸ Pause" : live ? "▶ Resume run" : "▶ Run graph"}
+        </button>
         <button className="sm primary" onClick={() => select({ type: "architect" })}>◈ Architect</button>
         <span className="pill ok" title="graph default model; nodes can override">● {graph.defaultModel ?? "no model"} ▾</span>
       </header>
       <main>
         <nav id="inbox">
-          <h3>Needs you · {inbox.length + (proposal ? 1 : 0)}</h3>
+          <h3>Needs you · {inboxCount + (proposal ? 1 : 0)}</h3>
           {proposal && (
             <div className="item" style={{ borderLeftColor: KIND_COLOR.proposal }} onClick={() => select({ type: "architect" })}>
               <div className="k" style={{ color: KIND_COLOR.proposal }}>proposal</div>
@@ -246,16 +281,28 @@ export function App() {
               <div className="p">Proposal v{proposal.graph.version} · {proposal.graph.nodes.length} nodes — review it</div>
             </div>
           )}
-          {inbox.map((it, i) => {
+          {mockInbox.map((it, i) => {
             const isArch = it.nodeId === null;
             const selected = isArch ? sel.type === "architect" : sel.type === "node" && sel.id === it.nodeId;
             const c = KIND_COLOR[it.kind];
             return (
-              <div key={i} className={"item" + (selected ? " sel" : "")} style={{ borderLeftColor: c }}
+              <div key={"m" + i} className={"item" + (selected ? " sel" : "")} style={{ borderLeftColor: c }}
                 onClick={() => select(isArch ? { type: "architect" } : { type: "node", id: it.nodeId! })}>
                 <div className="k" style={{ color: c }}>{it.kind}</div>
                 <div className="n">{isArch ? "Architect" : nodeById(it.nodeId!)?.title}</div>
                 <div className="p">{it.preview}</div>
+              </div>
+            );
+          })}
+          {liveInbox.map((it) => {
+            const selected = sel.type === "node" && sel.id === it.node;
+            const c = LIVE_KIND_COLOR[it.kind] ?? "var(--you)";
+            return (
+              <div key={it.id} className={"item" + (selected ? " sel" : "")} style={{ borderLeftColor: c }}
+                onClick={() => select({ type: "node", id: it.node })}>
+                <div className="k" style={{ color: c }}>{LIVE_KIND_LABEL[it.kind] ?? it.kind}</div>
+                <div className="n">{nodeById(it.node)?.title ?? it.node}</div>
+                <div className="p">{it.kind === "failed" ? (it.text.split("\n")[0] ?? "").slice(0, 120) : it.text.slice(0, 120)}</div>
               </div>
             );
           })}
@@ -270,7 +317,16 @@ export function App() {
           ))}
         </nav>
         <ReactFlowProvider key={name}>
-          <Canvas graph={previewData?.graph ?? graph} runstate={previewData ? null : runstate} selection={sel}
+          <Canvas graph={previewData?.graph ?? graph}
+            runstate={previewData ? null : (live
+              ? {
+                graph: name, status: live.status === "running" ? "running" : live.status === "done" ? "done" : "draft",
+                branch: live.branch,
+                nodes: Object.fromEntries(Object.entries(live.nodes).map(([id, n]) => [id, { status: n.status, finishedAt: n.finishedAt }])),
+                architect: [], conversations: {},
+              }
+              : runstate)}
+            selection={sel}
             onSelect={select} change={previewData?.change ?? null} />
         </ReactFlowProvider>
         {panel}

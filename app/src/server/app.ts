@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { streamSSE } from "hono/streaming";
 import { serveStatic } from "@hono/node-server/serve-static";
@@ -10,6 +10,7 @@ import { inboxItems, statusCounts } from "../shared/inbox.ts";
 import type { Graph } from "../shared/types.ts";
 import type { RunState } from "../shared/runstate.ts";
 import { canonical, readJson, writeAtomic } from "./fsutil.ts";
+import { prepareRunBranch } from "./git.ts";
 import {
   applyProposal, createArchitectForGraph, discardProposal, listArchitects, readArchitect, readProposal,
 } from "./architect.ts";
@@ -85,15 +86,21 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel }
         }
         const rs = await readJson<RunState>(join(graphsRoot, name, "runstate.json"));
         const proposal = await readProposal(projectDir, name);
+        const live = engine ? await engine.run.runView(name).catch(() => null) : null;
+        const effective: RunState | null = live
+          ? { graph: name, status: live.status === "running" ? "running" : live.status === "done" ? "done" : "draft", branch: live.branch,
+              nodes: Object.fromEntries(Object.entries(live.nodes).map(([id, n]) => [id, { status: n.status, finishedAt: n.finishedAt }])),
+              architect: [], conversations: {} }
+          : rs;
         list.push({
           name,
           goal: graph.goal,
           version: graph.version,
-          status: rs?.status ?? "draft",
-          counts: rs ? statusCounts(rs) : { waiting: graph.nodes.length },
-          needYou: (rs ? inboxItems(rs).length : 0) + (proposal ? 1 : 0),
+          status: live?.status === "running" ? "running" : live?.status === "done" ? "done" : (effective?.status ?? "draft"),
+          counts: effective ? statusCounts(effective) : { waiting: graph.nodes.length },
+          needYou: (effective ? inboxItems(effective).length : 0) + (live?.inbox.filter((i) => !i.resolved).length ?? 0) + (proposal ? 1 : 0),
           model: graph.defaultModel ?? meta?.model,
-          draft: !rs,
+          draft: !rs && !live,
         });
       } catch (e) {
         list.push({ name, goal: "", version: 0, status: "draft", counts: {}, needYou: 0, invalid: true, error: String((e as Error).message ?? e) });
@@ -114,7 +121,9 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel }
         return c.json({ graph: draftGraph(name, meta.goal, meta.model), runstate: null, proposal, draft: true, architect: true });
       }
       const runstate = await readJson<RunState>(join(graphsRoot, name, "runstate.json"));
-      return c.json({ graph, runstate, proposal, draft: false, architect: meta !== null });
+      // Phase 3: live run state comes from the engine's durable store (runstate.json keeps the old sample data).
+      const live = engine ? await engine.run.runView(name) : null;
+      return c.json({ graph, runstate, live, proposal, draft: false, architect: meta !== null });
     } catch (e) {
       return c.json({ errors: [`graph files are unreadable: ${(e as Error).message}`] }, 422);
     }
@@ -279,6 +288,139 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel }
     await mkdir(dir, { recursive: true });
     await writeAtomic(join(dir, "graph.json"), JSON.stringify(graph, null, 2) + "\n");
     return c.json({ graph, runstate: rs });
+  });
+
+  // ---- running (phase 3) -------------------------------------------------------
+
+  /** SSE with the phase-2 cleanup pattern: abort signals + heartbeat, so a dead client drops its watch. */
+  const openStream = (c: Context, attach: (emit: (event: string, data: unknown) => void) => Promise<() => Promise<void>>) => {
+    c.header("cache-control", "no-cache");
+    return streamSSE(c, async (stream) => {
+      const signal = c.req.raw.signal;
+      const closed = new Promise<void>((resolve) => {
+        stream.onAbort(() => resolve());
+        signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+      const emit = (event: string, data: unknown) => {
+        void stream.writeSSE({ event, data: JSON.stringify(data) }).catch(() => {});
+      };
+      let stop = await attach(emit);
+      let done = false;
+      let heartbeat: ReturnType<typeof setInterval> | undefined;
+      const cleanup = async () => {
+        if (done) return;
+        done = true;
+        if (heartbeat !== undefined) clearInterval(heartbeat);
+        await stop().catch(() => {});
+        await stream.close().catch(() => {});
+      };
+      heartbeat = setInterval(() => {
+        if (signal.aborted || stream.aborted || stream.closed) return void cleanup();
+        void stream.writeSSE({ event: "heartbeat", data: new Date().toISOString() }).catch(() => void cleanup());
+      }, 15_000);
+      try {
+        await closed;
+      } finally {
+        await cleanup();
+      }
+    });
+  };
+
+  app.post("/api/graphs/:name/run", async (c) => {
+    const name = c.req.param("name");
+    if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+    return keyed(name, async () => {
+      if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+      const graph = await readJson<Graph>(join(graphsRoot, name, "graph.json"));
+      if (!graph) return c.json({ errors: ["no such graph"] }, 404);
+      if (await readProposal(projectDir, name)) return c.json({ errors: ["there is a pending proposal — apply or discard it first"] }, 409);
+      const branch = await prepareRunBranch(projectDir, name);
+      if (!branch.ok) return c.json({ errors: [branch.error] }, branch.status);
+      const started = await engine.run.startRun(name, branch.branch);
+      return started.ok ? c.json({ ok: true, branch: branch.branch }) : c.json({ errors: [started.error] }, 409);
+    });
+  });
+
+  app.post("/api/graphs/:name/run/pause", async (c) => {
+    const name = c.req.param("name");
+    if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+    return keyed(name, async () => {
+      if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+      if (!(await readJson<Graph>(join(graphsRoot, name, "graph.json")))) return c.json({ errors: ["no such graph"] }, 404);
+      const paused = await engine.run.pauseRun(name);
+      return paused.ok ? c.json({ ok: true }) : c.json({ errors: [paused.error] }, 409);
+    });
+  });
+
+  app.post("/api/graphs/:name/nodes/:node/answer", async (c) => {
+    const name = c.req.param("name");
+    const node = c.req.param("node");
+    if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+    if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+    let body: unknown;
+    try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
+    const { taskId, text } = (body ?? {}) as { taskId?: unknown; text?: unknown };
+    if (typeof taskId !== "number" || typeof text !== "string" || !text.trim()) return c.json({ errors: ["taskId (number) and text are required"] }, 400);
+    return (await engine.run.answerQuestion(name, node, taskId, text.trim()))
+      ? c.json({ ok: true })
+      : c.json({ errors: ["no open question for that node and taskId"] }, 404);
+  });
+
+  app.post("/api/graphs/:name/nodes/:node/held", async (c) => {
+    const name = c.req.param("name");
+    const node = c.req.param("node");
+    if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+    if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+    let body: unknown;
+    try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
+    const { taskId, allow } = (body ?? {}) as { taskId?: unknown; allow?: unknown };
+    if (typeof taskId !== "number" || typeof allow !== "boolean") return c.json({ errors: ["taskId (number) and allow (boolean) are required"] }, 400);
+    return (await engine.run.decideHeld(name, node, taskId, allow))
+      ? c.json({ ok: true })
+      : c.json({ errors: ["no held command for that node and taskId"] }, 404);
+  });
+
+  app.post("/api/graphs/:name/nodes/:node/retry", async (c) => {
+    const name = c.req.param("name");
+    const node = c.req.param("node");
+    if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+    if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+    return keyed(name, async () => {
+      const retried = await engine.run.retryNode(name, node);
+      return retried.ok ? c.json({ ok: true }) : c.json({ errors: [retried.error] }, 409);
+    });
+  });
+
+  app.post("/api/graphs/:name/inbox/:item/resolve", async (c) => {
+    const name = c.req.param("name");
+    if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+    if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+    return (await engine.run.resolveItem(name, c.req.param("item")))
+      ? c.json({ ok: true })
+      : c.json({ errors: ["no such open inbox item"] }, 404);
+  });
+
+  app.get("/api/graphs/:name/run/stream", async (c) => {
+    const name = c.req.param("name");
+    if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+    if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+    return openStream(c, async (emit) => {
+      const stop = await engine!.run.watchRun(name, (run) => emit("state", run));
+      return stop;
+    });
+  });
+
+  app.get("/api/graphs/:name/nodes/:node/stream", async (c) => {
+    const name = c.req.param("name");
+    const node = c.req.param("node");
+    if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+    if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+    const conversationId = await engine.run.nodeConversation(name, node);
+    if (conversationId === null) return c.json({ errors: ["this node has no session yet"] }, 404);
+    return openStream(c, async (emit) => {
+      const stop = await engine!.watch(conversationId, (e) => emit(e.type, e));
+      return stop;
+    });
   });
 
   if (staticDir && existsSync(staticDir)) {

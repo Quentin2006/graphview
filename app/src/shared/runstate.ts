@@ -93,3 +93,42 @@ export interface RunState {
   /** Per-node conversations, keyed by node id. */
   conversations: Record<string, ConvItem[]>;
 }
+
+// ---- live run state (phase 3): durable, in the engine's SQLite database ----
+
+/** A node's live record. Checkpoint nodes are marked done for now; `checkpoint` keeps the flag. */
+export interface LiveNode {
+  status: NodeStatus;
+  /** The node's Pi conversation, null before it starts. */
+  conversationId: number | null;
+  finishedAt?: string;
+  summary?: string;
+  outputFiles?: string[];
+  /** Why the node failed (check output or contract violation). */
+  failure?: string;
+  checkpoint?: boolean;
+}
+
+export type LiveInboxKind = "question" | "held" | "spec-issue" | "failed";
+
+export interface LiveInboxItem {
+  id: string;
+  kind: LiveInboxKind;
+  node: string;
+  conversationId: number;
+  /** The parked tool task to signal for question/held items; null for failed/spec issues. */
+  taskId: number | null;
+  /** The question, the command, the issue, or the failure text. */
+  text: string;
+  reason?: string;
+  resolved?: boolean;
+}
+
+export type LiveRunStatus = "running" | "paused" | "done" | "attention";
+
+export interface LiveRunState {
+  status: LiveRunStatus;
+  branch: string;
+  nodes: Record<string, LiveNode>;
+  inbox: LiveInboxItem[];
+}

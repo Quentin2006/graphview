@@ -1,5 +1,5 @@
 import type { Graph } from "../shared/types.ts";
-import type { GraphStatus, RunState } from "../shared/runstate.ts";
+import type { GraphStatus, LiveRunState, RunState } from "../shared/runstate.ts";
 
 export interface Proposal {
   graph: Graph;
@@ -25,6 +25,8 @@ export interface GraphSummary {
 export interface GraphData {
   graph: Graph;
   runstate: RunState | null;
+  /** Phase 3: live run state from the engine, when the graph has ever run. */
+  live?: LiveRunState | null;
   proposal?: Proposal | null;
   draft?: boolean;
   /** false for a graph created before phase 2 (no Architect conversation yet). */
@@ -70,4 +72,18 @@ export const api = {
     post(`/api/graphs/${encodeURIComponent(name)}/proposal/approve`).then((r) => json<{ graph: Graph; committed: boolean; reason?: string }>(r)),
   discard: (name: string) =>
     post(`/api/graphs/${encodeURIComponent(name)}/proposal/discard`).then((r) => json<{ ok: true }>(r)),
+  run: (name: string) =>
+    post(`/api/graphs/${encodeURIComponent(name)}/run`).then((r) => json<{ ok: true; branch: string }>(r)),
+  pause: (name: string) =>
+    post(`/api/graphs/${encodeURIComponent(name)}/run/pause`).then((r) => json<{ ok: true }>(r)),
+  answer: (name: string, node: string, taskId: number, text: string) =>
+    post(`/api/graphs/${encodeURIComponent(name)}/nodes/${encodeURIComponent(node)}/answer`, { taskId, text }).then((r) => json<{ ok: true }>(r)),
+  decideHeld: (name: string, node: string, taskId: number, allow: boolean) =>
+    post(`/api/graphs/${encodeURIComponent(name)}/nodes/${encodeURIComponent(node)}/held`, { taskId, allow }).then((r) => json<{ ok: true }>(r)),
+  retryNode: (name: string, node: string) =>
+    post(`/api/graphs/${encodeURIComponent(name)}/nodes/${encodeURIComponent(node)}/retry`).then((r) => json<{ ok: true }>(r)),
+  resolveItem: (name: string, item: string) =>
+    post(`/api/graphs/${encodeURIComponent(name)}/inbox/${encodeURIComponent(item)}/resolve`).then((r) => json<{ ok: true }>(r)),
+  runStream: (name: string) => `/api/graphs/${encodeURIComponent(name)}/run/stream`,
+  nodeStream: (name: string, node: string) => `/api/graphs/${encodeURIComponent(name)}/nodes/${encodeURIComponent(node)}/stream`,
 };

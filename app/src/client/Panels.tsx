@@ -145,7 +145,14 @@ export function NodePanel({ graph, node, status, convo, onSave, onBack }: {
 export function EdgePanel({ graph, from, to, status, onOpen, onBack }: {
   graph: Graph; from: GraphNode; to: GraphNode; status: NodeStatus; onOpen: (id: string) => void; onBack: () => void;
 }) {
-  const edge = graph.edges.find((e) => e.from === from.id && e.to === to.id)!;
+  const edge = graph.edges.find((e) => e.from === from.id && e.to === to.id);
+  if (!edge) {
+    return (
+      <aside>
+        <div className="ph"><span className="back" onClick={onBack}>← Architect</span><h2>Contract no longer exists</h2></div>
+      </aside>
+    );
+  }
   return (
     <aside>
       <div className="ph">

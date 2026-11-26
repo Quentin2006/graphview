@@ -1,8 +1,10 @@
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
+import { randomBytes } from "node:crypto";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { basename, join } from "node:path";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rename, unlink } from "node:fs/promises";
 import { validateGraph } from "../shared/validate.ts";
 import { inboxItems, statusCounts } from "../shared/inbox.ts";
 import type { Graph } from "../shared/types.ts";
@@ -25,12 +27,33 @@ async function readJson<T>(path: string): Promise<T | null> {
   }
 }
 
-/** Atomic write: temp file in the same directory, then rename. */
+/** Atomic write: unique temp file in the same directory, fsync, then rename. */
 async function writeAtomic(path: string, data: string) {
-  const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(tmp, data, "utf8");
-  await rename(tmp, path);
+  const tmp = `${path}.${randomBytes(8).toString("hex")}.tmp`;
+  try {
+    const fh = await open(tmp, "wx", 0o644);
+    try {
+      await fh.writeFile(data, "utf8");
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+    await rename(tmp, path);
+  } catch (e) {
+    await unlink(tmp).catch(() => {});
+    throw e;
+  }
 }
+
+/** Key-order-independent serialization, for comparing graph parts. */
+function canonical(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canonical).join(",")}]`;
+  if (v && typeof v === "object")
+    return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonical((v as Record<string, unknown>)[k])}`).join(",")}}`;
+  return JSON.stringify(v);
+}
+const incoming = (g: Graph, id: string) =>
+  g.edges.filter((e) => e.to === id).map((e) => canonical(e)).sort().join("|");
 
 export function createApp({ projectDir, staticDir }: AppOptions) {
   const graphsRoot = join(projectDir, ".graph");
@@ -43,6 +66,20 @@ export function createApp({ projectDir, staticDir }: AppOptions) {
     await next();
   });
 
+  // Writes must come from our own page (when the browser says where from) and stay small.
+  app.use("/api/*", async (c, next) => {
+    if (c.req.method !== "GET" && c.req.method !== "HEAD") {
+      const origin = c.req.header("origin");
+      if (origin !== undefined) {
+        let ok = false;
+        try { ok = new URL(origin).host === c.req.header("host"); } catch {}
+        if (!ok) return c.json({ errors: ["cross-origin request refused"] }, 403);
+      }
+    }
+    await next();
+  });
+  app.use("/api/*", bodyLimit({ maxSize: 1024 * 1024, onError: (c) => c.json({ errors: ["request body too large (max 1 MB)"] }, 413) }));
+
   app.get("/api/project", (c) => c.json({ name: basename(projectDir) }));
 
   app.get("/api/graphs", async (c) => {
@@ -52,17 +89,21 @@ export function createApp({ projectDir, staticDir }: AppOptions) {
     } catch {}
     const list = [];
     for (const name of names.sort()) {
-      const graph = await readJson<Graph>(join(graphsRoot, name, "graph.json"));
-      if (!graph) continue;
-      const rs = await readJson<RunState>(join(graphsRoot, name, "runstate.json"));
-      list.push({
-        name,
-        goal: graph.goal,
-        version: graph.version,
-        status: rs?.status ?? "draft",
-        counts: rs ? statusCounts(rs) : { waiting: graph.nodes.length },
-        needYou: rs ? inboxItems(rs).length : 0,
-      });
+      try {
+        const graph = await readJson<Graph>(join(graphsRoot, name, "graph.json"));
+        if (!graph) continue;
+        const rs = await readJson<RunState>(join(graphsRoot, name, "runstate.json"));
+        list.push({
+          name,
+          goal: graph.goal,
+          version: graph.version,
+          status: rs?.status ?? "draft",
+          counts: rs ? statusCounts(rs) : { waiting: graph.nodes.length },
+          needYou: rs ? inboxItems(rs).length : 0,
+        });
+      } catch (e) {
+        list.push({ name, goal: "", version: 0, status: "draft", counts: {}, needYou: 0, invalid: true, error: String((e as Error).message ?? e) });
+      }
     }
     return c.json(list);
   });
@@ -70,17 +111,28 @@ export function createApp({ projectDir, staticDir }: AppOptions) {
   app.get("/api/graphs/:name", async (c) => {
     const name = c.req.param("name");
     if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
-    const graph = await readJson<Graph>(join(graphsRoot, name, "graph.json"));
-    if (!graph) return c.json({ errors: ["no such graph"] }, 404);
-    const runstate = await readJson<RunState>(join(graphsRoot, name, "runstate.json"));
-    return c.json({ graph, runstate });
+    try {
+      const graph = await readJson<Graph>(join(graphsRoot, name, "graph.json"));
+      if (!graph) return c.json({ errors: ["no such graph"] }, 404);
+      const runstate = await readJson<RunState>(join(graphsRoot, name, "runstate.json"));
+      return c.json({ graph, runstate });
+    } catch (e) {
+      return c.json({ errors: [`graph files are unreadable: ${(e as Error).message}`] }, 422);
+    }
   });
 
   app.put("/api/graphs/:name", async (c) => {
     const name = c.req.param("name");
     if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
     const dir = join(graphsRoot, name);
-    const old = await readJson<Graph>(join(dir, "graph.json"));
+    let old: Graph | null;
+    let rs: RunState | null;
+    try {
+      old = await readJson<Graph>(join(dir, "graph.json"));
+      rs = await readJson<RunState>(join(dir, "runstate.json"));
+    } catch (e) {
+      return c.json({ errors: [`graph files are unreadable: ${(e as Error).message}`] }, 422);
+    }
     if (!old) return c.json({ errors: ["no such graph"] }, 404);
 
     let body: unknown;
@@ -94,13 +146,18 @@ export function createApp({ projectDir, staticDir }: AppOptions) {
     const graph = result.graph;
     if (graph.name !== name) return c.json({ errors: [`graph.name must be "${name}"`] }, 400);
 
-    // Only nodes that haven't started may be edited or removed once a graph is running.
-    const rs = await readJson<RunState>(join(dir, "runstate.json"));
+    // Once a graph is running, started nodes (any status but waiting) are frozen:
+    // not edited, not removed, and their incoming edges unchanged.
     if (rs && rs.status !== "draft") {
-      const next = new Map(graph.nodes.map((n) => [n.id, JSON.stringify(n)]));
-      const locked = old.nodes
-        .filter((n) => (rs.nodes[n.id]?.status ?? "waiting") !== "waiting" && next.get(n.id) !== JSON.stringify(n))
-        .map((n) => `node "${n.id}" has started and cannot be edited or removed`);
+      const next = new Map(graph.nodes.map((n) => [n.id, n]));
+      const locked: string[] = [];
+      for (const n of old.nodes) {
+        if ((rs.nodes[n.id]?.status ?? "waiting") === "waiting") continue;
+        const m = next.get(n.id);
+        if (!m) locked.push(`node "${n.id}" has started and cannot be removed`);
+        else if (canonical(m) !== canonical(n)) locked.push(`node "${n.id}" has started and cannot be edited`);
+        else if (incoming(graph, n.id) !== incoming(old, n.id)) locked.push(`node "${n.id}" has started and its incoming edges cannot change`);
+      }
       if (locked.length) return c.json({ errors: locked }, 409);
     }
 

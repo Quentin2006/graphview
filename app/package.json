@@ -18,11 +18,13 @@
     "@hono/node-server": "2.1.11",
     "@xyflow/react": "13.0.3",
     "hono": "4.13.22",
+    "picomatch": "4.0.7",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },
   "devDependencies": {
     "@types/node": "22.20.7",
+    "@types/picomatch": "4.0.3",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.3.0",

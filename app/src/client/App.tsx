@@ -14,6 +14,7 @@ const KIND_COLOR: Record<InboxItem["kind"], string> = {
 };
 
 function summaryLine(g: GraphSummary) {
+  if (g.invalid) return `⚠ invalid: ${g.error ?? "unreadable"}`;
   return g.needYou ? `${g.status} · ${g.needYou} need you` : g.status;
 }
 
@@ -35,12 +36,26 @@ export function App() {
     api.project().then((p) => setProject(p.name));
     api.graphs().then((l) => {
       setGraphs(l);
-      setName((cur) => cur ?? l.find((g) => g.status === "running")?.name ?? l[0]?.name ?? null);
+      setName((cur) => cur ?? (l.find((g) => g.status === "running" && !g.invalid) ?? l.find((g) => !g.invalid))?.name ?? null);
     }).catch((e) => setError(String(e)));
   }, []);
   useEffect(() => {
-    if (name) api.graph(name).then(setData).catch((e) => setError(String(e)));
+    if (!name) return;
+    const ctl = new AbortController(); // a slow response for a previous graph must not overwrite this one
+    api.graph(name, ctl.signal).then(setData).catch((e) => {
+      if (!ctl.signal.aborted) setError(String(e));
+    });
+    return () => ctl.abort();
   }, [name]);
+
+  // A selected node or edge that no longer exists falls back to the Architect.
+  useEffect(() => {
+    if (!data) return;
+    const has = (id: string) => data.graph.nodes.some((n) => n.id === id);
+    if ((sel.type === "node" && !has(sel.id)) ||
+        (sel.type === "edge" && !data.graph.edges.some((e) => e.from === sel.from && e.to === sel.to)))
+      setSel({ type: "architect" });
+  }, [data, sel]);
 
   const save = useCallback(async (g: Graph) => {
     const next = await api.save(g);
@@ -83,7 +98,8 @@ export function App() {
             <div className="gmenu" onClick={(e) => e.stopPropagation()}>
               {graphs.map((g) => (
                 <div key={g.name} className={"gi" + (g.name === name ? " cur" : "")}
-                  onClick={() => { setName(g.name); setData(null); select({ type: "architect" }); }}>
+                  style={g.invalid ? { opacity: 0.6, cursor: "not-allowed" } : undefined}
+                  onClick={() => { if (g.invalid) return; setName(g.name); setData(null); select({ type: "architect" }); }}>
                   <b>{g.name}</b><span>{summaryLine(g)}</span>
                 </div>
               ))}

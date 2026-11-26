@@ -8,6 +8,9 @@ export interface GraphSummary {
   status: GraphStatus;
   counts: Record<string, number>;
   needYou: number;
+  /** graph.json could not be read; `error` says why. */
+  invalid?: boolean;
+  error?: string;
 }
 export interface GraphData {
   graph: Graph;
@@ -32,7 +35,7 @@ export class ApiError extends Error {
 export const api = {
   project: () => fetch("/api/project").then((r) => json<{ name: string }>(r)),
   graphs: () => fetch("/api/graphs").then((r) => json<GraphSummary[]>(r)),
-  graph: (name: string) => fetch(`/api/graphs/${encodeURIComponent(name)}`).then((r) => json<GraphData>(r)),
+  graph: (name: string, signal?: AbortSignal) => fetch(`/api/graphs/${encodeURIComponent(name)}`, { signal }).then((r) => json<GraphData>(r)),
   save: (graph: Graph) =>
     fetch(`/api/graphs/${encodeURIComponent(graph.name)}`, {
       method: "PUT",

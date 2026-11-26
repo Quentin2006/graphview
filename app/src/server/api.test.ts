@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { cpSync, mkdtempSync, readdirSync } from "node:fs";
+import { cpSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "./app.ts";
@@ -75,5 +75,71 @@ describe("API", () => {
     const res = await app.request("/api/graphs/recipe-app-v1", { method: "PUT", body: "{nope" });
     expect(res.status).toBe(400);
     expect((await app.request("/api/graphs", { headers: { host: "evil.example" } })).status).toBe(403);
+  });
+
+  it("locks the incoming edges of started nodes (P1.3)", async () => {
+    const { graph } = await (await get("/api/graphs/recipe-app-v1")).json();
+    // started node 'api' (needs-you) gains an incoming edge
+    const g1 = structuredClone(graph);
+    g1.edges.push({ from: "seed", to: "api", label: "extra" });
+    expect(await (await put("recipe-app-v1", g1)).json()).toEqual({ errors: ['node "api" has started and its incoming edges cannot change'] });
+    // started node 'auth' has its incoming edge relabelled (still a valid graph)
+    const g2 = structuredClone(graph);
+    g2.edges.find((e: any) => e.to === "auth").label = "something-else";
+    expect((await put("recipe-app-v1", g2)).status).toBe(409);
+    // removing a started node
+    const g3 = structuredClone(graph);
+    g3.nodes = g3.nodes.filter((n: any) => n.id !== "seed");
+    g3.edges = g3.edges.filter((e: any) => e.from !== "seed" && e.to !== "seed");
+    g3.nodes.find((n: any) => n.id === "integ").input.files = ["tests/api/**", "tests/e2e/**", "src/auth/**"];
+    expect((await put("recipe-app-v1", g3)).status).toBe(409);
+  });
+
+  it("compares canonically: key order alone is not a change (P1.3)", async () => {
+    const { graph } = await (await get("/api/graphs/recipe-app-v1")).json();
+    const reordered = structuredClone(graph);
+    reordered.nodes = reordered.nodes.map((n: any) => ({
+      checkpoint: n.checkpoint, output: { check: n.output.check, summary: true, files: n.output.files },
+      input: n.input, prompt: n.prompt, title: n.title, id: n.id,
+    }));
+    reordered.edges = [...reordered.edges].reverse();
+    expect((await put("recipe-app-v1", reordered)).status).toBe(200);
+  });
+
+  it("rejects unsafe output paths over the API (P1.4)", async () => {
+    const { graph } = await (await get("/api/graphs/recipe-app-v1")).json();
+    graph.nodes.find((n: any) => n.id === "apitest").output.files = ["../escape/**"];
+    const res = await put("recipe-app-v1", graph);
+    expect(res.status).toBe(400);
+    expect((await res.json()).errors.join()).toMatch(/\.\./);
+  });
+
+  it("requires a same-origin Origin on PUT (P2)", async () => {
+    const { graph } = await (await get("/api/graphs/recipe-app-v1")).json();
+    const send = (origin?: string) =>
+      app.request("/api/graphs/recipe-app-v1", {
+        method: "PUT", body: JSON.stringify(graph),
+        headers: { "content-type": "application/json", host: "127.0.0.1:4317", ...(origin ? { origin } : {}) },
+      });
+    expect((await send("http://evil.example")).status).toBe(403);
+    expect((await send("http://127.0.0.1:4317")).status).toBe(200);
+    expect((await send()).status).toBe(200);
+  });
+
+  it("caps the request body at 1 MB (P2)", async () => {
+    const { graph } = await (await get("/api/graphs/recipe-app-v1")).json();
+    graph.goal = "x".repeat(1_100_000);
+    expect((await put("recipe-app-v1", graph)).status).toBe(413);
+  });
+
+  it("one corrupt graph.json does not break the list (P2)", async () => {
+    writeFileSync(join(dir, ".graph/add-dark-mode/graph.json"), "{ not json");
+    const res = await get("/api/graphs");
+    expect(res.status).toBe(200);
+    const list = await res.json();
+    const bad = list.find((g: any) => g.name === "add-dark-mode");
+    expect(bad.invalid).toBe(true);
+    expect(bad.error).toMatch(/JSON/i);
+    expect(list.find((g: any) => g.name === "recipe-app-v1").invalid).toBeUndefined();
   });
 });

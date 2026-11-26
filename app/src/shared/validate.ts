@@ -1,36 +1,66 @@
+import picomatch from "picomatch";
 import type { Graph, GraphNode } from "./types.ts";
 
 export type ValidationResult = { ok: true; graph: Graph } | { ok: false; errors: string[] };
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
-const isStrArr = (v: unknown): v is string[] =>
-  Array.isArray(v) && v.every((x) => typeof x === "string" && x.length > 0);
 
 // ---- glob helpers --------------------------------------------------------
-function globToRegExp(glob: string): RegExp {
-  let re = "";
-  for (let i = 0; i < glob.length; i++) {
-    const c = glob[i]!;
-    if (c === "*") {
-      if (glob[i + 1] === "*") {
-        re += ".*";
-        i++;
-      } else re += "[^/]*";
-    } else if (c === "?") re += "[^/]";
-    else re += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-  }
-  return new RegExp(`^${re}$`);
+/** Strip leading "./", collapse duplicate slashes and "/./" segments, drop a trailing slash. */
+export function normalizePath(p: string): string {
+  let out = p.replace(/\/{2,}/g, "/").replace(/(^|\/)(\.\/)+/g, "$1");
+  if (out.length > 1 && out.endsWith("/")) out = out.slice(0, -1);
+  return out;
+}
+
+const matchers = new Map<string, (s: string) => boolean>();
+function matcher(glob: string) {
+  let m = matchers.get(glob);
+  if (!m) matchers.set(glob, (m = picomatch(glob, { dot: true })));
+  return m;
 }
 
 /** Does pattern `outer` cover everything named by `inner`? (inner treated as a path/pattern string) */
 export function covers(outer: string, inner: string): boolean {
-  return outer === inner || globToRegExp(outer).test(inner);
+  const o = normalizePath(outer), i = normalizePath(inner);
+  return o === i || matcher(o)(i);
 }
 
-/** Could two output patterns write the same file? */
+const isLiteral = (p: string) => !picomatch.scan(p).isGlob;
+const segs = (p: string) => p.split("/").filter(Boolean);
+/** Static leading directory segments (the whole path for a literal). */
+function staticBase(p: string): string[] {
+  return isLiteral(p) ? segs(p) : segs(picomatch.scan(p).base);
+}
+const extOf = (p: string) => /^\*\.([A-Za-z0-9]+)$/.exec(segs(p).at(-1) ?? "")?.[1];
+
+/**
+ * Could two output patterns write the same file? Conservative: false only when provably disjoint.
+ */
 export function overlaps(a: string, b: string): boolean {
-  return covers(a, b) || covers(b, a);
+  const x = normalizePath(a), y = normalizePath(b);
+  if (x === y) return true;
+  const lx = isLiteral(x), ly = isLiteral(y);
+  if (lx && ly) return false; // two different literal files
+  if (lx) return matcher(y)(x); // a literal names exactly one file
+  if (ly) return matcher(x)(y);
+  // both globs: disjoint if their static base directories don't nest
+  const bx = staticBase(x), by = staticBase(y);
+  const n = Math.min(bx.length, by.length);
+  for (let i = 0; i < n; i++) if (bx[i] !== by[i]) return false;
+  // or both end in "*.ext" with different literal extensions
+  const ex = extOf(x), ey = extOf(y);
+  if (ex && ey && ex !== ey) return false;
+  return true; // unsure: report overlap
+}
+
+/** Why a declared path is unsafe, or null. */
+export function pathProblem(p: string): string | null {
+  if (typeof p !== "string" || p.trim() === "") return "is empty";
+  if (p.startsWith("/") || p.startsWith("\\") || /^[A-Za-z]:/.test(p) || p.startsWith("~")) return "is an absolute path";
+  if (p.split(/[\\/]/).includes("..")) return 'contains a ".." segment';
+  return null;
 }
 
 // ---- shape ---------------------------------------------------------------
@@ -56,9 +86,14 @@ function checkShape(g: unknown, errors: string[]): g is Graph {
       if (typeof n.prompt !== "string") errors.push(`${w}: prompt must be a string`);
       if (typeof n.checkpoint !== "boolean") errors.push(`${w}: checkpoint must be a boolean`);
       if (n.model !== undefined && typeof n.model !== "string") errors.push(`${w}: model must be a string`);
-      if (!isObj(n.input) || !isStrArr(n.input.files)) errors.push(`${w}: input.files must be an array of strings`);
-      if (!isObj(n.output) || !isStrArr(n.output.files)) errors.push(`${w}: output.files must be an array of strings`);
+      if (!isObj(n.input) || !Array.isArray(n.input.files) || !n.input.files.every((f) => typeof f === "string"))
+        errors.push(`${w}: input.files must be an array of strings`);
+      else for (const f of n.input.files as string[]) { const pr = pathProblem(f); if (pr) errors.push(`${w}: input path "${f}" ${pr}`); }
+      if (!isObj(n.output) || !Array.isArray(n.output.files) || !n.output.files.every((f) => typeof f === "string"))
+        errors.push(`${w}: output.files must be an array of strings`);
       else {
+        if (n.output.files.length === 0) errors.push(`${w}: must declare at least one output file`);
+        for (const f of n.output.files as string[]) { const pr = pathProblem(f); if (pr) errors.push(`${w}: output path "${f}" ${pr}`); }
         if (n.output.summary !== true) errors.push(`${w}: output.summary must be true`);
         if (n.output.check !== undefined && typeof n.output.check !== "string") errors.push(`${w}: output.check must be a string`);
       }
@@ -151,7 +186,7 @@ export function validateGraph(input: unknown): ValidationResult {
       for (const fa of a.output.files)
         for (const fb of b.output.files)
           if (overlaps(fa, fb))
-            errors.push(`nodes "${a.id}" and "${b.id}" can run in parallel but both write "${fa}" / "${fb}"`);
+            errors.push(`nodes "${a.id}" and "${b.id}" can run in parallel but may both write "${fa}" / "${fb}"; make the outputs more specific so they cannot overlap`);
     }
   }
 

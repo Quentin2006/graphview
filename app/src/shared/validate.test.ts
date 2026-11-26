@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
-import { validateGraph } from "./validate.ts";
+import { covers, overlaps, validateGraph } from "./validate.ts";
 import type { Graph, GraphNode } from "./types.ts";
 
 const node = (id: string, input: string[], output: string[]): GraphNode => ({
@@ -77,5 +77,67 @@ describe("validateGraph", () => {
     expect(errs(null)).toEqual(["graph must be an object"]);
     const g = base([node("a", [], ["a.md"]), node("a", [], ["b.md"])], []);
     expect(errs(g).join("\n")).toMatch(/duplicate node id/);
+  });
+});
+
+describe("glob coverage (P1.1)", () => {
+  it("handles ** correctly", () => {
+    expect(covers("src/**/*.ts", "src/a.ts")).toBe(true);
+    expect(covers("src/**/*.ts", "src/x/y/a.ts")).toBe(true);
+    expect(covers("**/*.ts", "a.ts")).toBe(true);
+    expect(covers("src/**/*.ts", "src/a.js")).toBe(false);
+    expect(covers("src/*.ts", "src/x/a.ts")).toBe(false);
+  });
+  it("normalizes ./ and duplicate slashes", () => {
+    expect(covers("./src//api/**", "src/api/a.ts")).toBe(true);
+    expect(covers("src/api/**", "./src/api//a.ts")).toBe(true);
+  });
+  it("lets an upstream glob produce an input through the validator", () => {
+    const g = base([node("a", [], ["src/**/*.ts"]), node("b", ["src/a.ts", "./src/b/c.ts"], ["b.md"])], [["a", "b"]]);
+    expect(errs(g)).toEqual([]);
+  });
+});
+
+describe("glob overlap (P1.2)", () => {
+  it("detects overlaps that must not be missed", () => {
+    expect(overlaps("out/*.json", "out/r*")).toBe(true);
+    expect(overlaps("src/**/x.ts", "src/x.ts")).toBe(true);
+    expect(overlaps("./out/a.md", "out/a.md")).toBe(true);
+    expect(overlaps("**/*.ts", "src/*.ts")).toBe(true);
+  });
+  it("still passes provably disjoint outputs", () => {
+    expect(overlaps("src/api/**", "src/pages/**")).toBe(false);
+    expect(overlaps("tests/api/**", "tests/e2e/**")).toBe(false);
+    expect(overlaps("a.md", "b.md")).toBe(false);
+    expect(overlaps("out/*.json", "out/*.md")).toBe(false);
+    expect(overlaps("src/**/*.ts", "src/**/*.css")).toBe(false);
+  });
+  it("reports parallel overlaps with advice, and accepts disjoint ones", () => {
+    const mk = (x: string, y: string) =>
+      base([node("a", [], ["a.md"]), node("b", ["a.md"], [x]), node("c", ["a.md"], [y])], [["a", "b"], ["a", "c"]]);
+    expect(errs(mk("out/*.json", "out/r*")).join("\n")).toMatch(/more specific/);
+    expect(errs(mk("./out/a.md", "out/a.md")).length).toBe(1);
+    expect(errs(mk("src/**/x.ts", "src/x.ts")).length).toBe(1);
+    expect(errs(mk("src/api/**", "src/pages/**"))).toEqual([]);
+    expect(errs(mk("tests/api/**", "tests/e2e/**"))).toEqual([]);
+  });
+});
+
+describe("path safety (P1.4)", () => {
+  const withOut = (files: string[], input: string[] = []) => base([node("a", input, files)], []);
+  it("rejects absolute, .., empty paths", () => {
+    expect(errs(withOut(["/etc/passwd"])).join()).toMatch(/absolute/);
+    expect(errs(withOut(["src/../../x"])).join()).toMatch(/\.\./);
+    expect(errs(withOut([".."])).join()).toMatch(/\.\./);
+    expect(errs(withOut([""])).length).toBeGreaterThan(0);
+    expect(errs(withOut(["C:\\x"])).join()).toMatch(/absolute/);
+    expect(errs(withOut(["ok.md"], ["/abs"])).join()).toMatch(/absolute/);
+    expect(errs(withOut(["ok.md"], ["../x"])).join()).toMatch(/\.\./);
+  });
+  it("requires at least one output file", () => {
+    expect(errs(withOut([])).join()).toMatch(/at least one output/);
+  });
+  it("still accepts dotted names", () => {
+    expect(errs(withOut([".github/x.yml", "a..b.md"]))).toEqual([]);
   });
 });

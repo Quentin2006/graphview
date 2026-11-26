@@ -30,6 +30,9 @@ export interface Proposal {
   diff: string[];
   createdAt: string;
   base: ProposalBase;
+  /** Computed at read time from live run state: consumers that would go stale if applied. */
+  stale?: string[];
+  rerun?: string[];
 }
 
 const graphDir = (projectDir: string, name: string) => join(projectDir, ".graph", name);
@@ -192,6 +195,8 @@ export async function applyProposal(projectDir: string, name: string, engine: En
     return { ok: false, status: 409, error: "graph changed since this proposal — ask the Architect to re-propose" };
   }
   const graph = proposal.graph;
+  // Work out the blast radius BEFORE graph.json changes, then apply the edit and trigger the re-runs.
+  const impact = engine ? await engine.run.previewStale(name, graph).catch(() => ({ rerun: [], stale: [] })) : { rerun: [], stale: [] };
   await mkdir(graphDir(projectDir, name), { recursive: true });
   await writeAtomic(graphJsonPath(projectDir, name), JSON.stringify(graph, null, 2) + "\n");
   const commit = await commitGraphFile(projectDir, name, graph.version);
@@ -199,6 +204,13 @@ export async function applyProposal(projectDir: string, name: string, engine: En
   const meta = await readArchitect(projectDir, name);
   if (meta && engine) {
     await engine.note(meta.conversationId, `Proposal approved and saved as v${graph.version}${commit.committed ? " (committed to git)" : ` (${commit.reason})`}.`).catch(() => {});
+  }
+  if (engine && impact.rerun.length) {
+    const changed = await engine.run.applyGraphChange(name, graph, impact);
+    if (!changed.ok) {
+      if (meta && engine) await engine.note(meta.conversationId, `Could not re-run the changed nodes: ${changed.error}`).catch(() => {});
+      return { ok: false, status: 409, error: `graph saved, but the stale re-run could not start: ${changed.error}` };
+    }
   }
   return { ok: true, result: { graph, committed: commit.committed, reason: commit.reason } };
 }

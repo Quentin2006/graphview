@@ -6,6 +6,9 @@ export interface Proposal {
   /** Added / changed / removed nodes (and edges), as human lines. */
   diff: string[];
   createdAt: string;
+  /** Nodes computed server-side that would go stale if this proposal is applied. */
+  stale?: string[];
+  rerun?: string[];
 }
 
 export interface GraphSummary {
@@ -82,6 +85,14 @@ export const api = {
     post(`/api/graphs/${encodeURIComponent(name)}/nodes/${encodeURIComponent(node)}/held`, { taskId, allow }).then((r) => json<{ ok: true }>(r)),
   retryNode: (name: string, node: string) =>
     post(`/api/graphs/${encodeURIComponent(name)}/nodes/${encodeURIComponent(node)}/retry`).then((r) => json<{ ok: true }>(r)),
+  approveCheckpoint: (name: string, node: string) =>
+    post(`/api/graphs/${encodeURIComponent(name)}/nodes/${encodeURIComponent(node)}/checkpoint/approve`).then((r) => json<{ ok: true }>(r)),
+  sendBackCheckpoint: (name: string, node: string, notes: string) =>
+    post(`/api/graphs/${encodeURIComponent(name)}/nodes/${encodeURIComponent(node)}/checkpoint/send-back`, { notes }).then((r) => json<{ ok: true }>(r)),
+  resumeSpecIssue: (name: string, node: string, notes: string) =>
+    post(`/api/graphs/${encodeURIComponent(name)}/nodes/${encodeURIComponent(node)}/resume`, { notes }).then((r) => json<{ ok: true }>(r)),
+  decideRerun: (name: string, node: string, yes: boolean) =>
+    post(`/api/graphs/${encodeURIComponent(name)}/nodes/${encodeURIComponent(node)}/rerun`, { yes }).then((r) => json<{ ok: true }>(r)),
   resolveItem: (name: string, item: string) =>
     post(`/api/graphs/${encodeURIComponent(name)}/inbox/${encodeURIComponent(item)}/resolve`).then((r) => json<{ ok: true }>(r)),
   runStream: (name: string) => `/api/graphs/${encodeURIComponent(name)}/run/stream`,

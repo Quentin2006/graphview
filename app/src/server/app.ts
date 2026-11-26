@@ -123,7 +123,12 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel }
       const runstate = await readJson<RunState>(join(graphsRoot, name, "runstate.json"));
       // Phase 3: live run state comes from the engine's durable store (runstate.json keeps the old sample data).
       const live = engine ? await engine.run.runView(name) : null;
-      return c.json({ graph, runstate, live, proposal, draft: false, architect: meta !== null });
+      // Phase 4: tell the proposal card which nodes would be invalidated before the user applies it.
+      const impact = proposal && engine
+        ? await engine.run.previewStale(name, proposal.graph).catch(() => ({ rerun: [], stale: [] }))
+        : { rerun: [], stale: [] };
+      const proposalView = proposal ? { ...proposal, ...impact } : proposal;
+      return c.json({ graph, runstate, live, proposal: proposalView, draft: false, architect: meta !== null });
     } catch (e) {
       return c.json({ errors: [`graph files are unreadable: ${(e as Error).message}`] }, 422);
     }
@@ -271,12 +276,15 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel }
     if (graph.name !== name) return c.json({ errors: [`graph.name must be "${name}"`] }, 400);
 
     // Once a graph is running, started nodes (any status but waiting) are frozen:
-    // not edited, not removed, and their incoming edges unchanged.
-    if (rs && rs.status !== "draft") {
+    // not edited, not removed, and their incoming edges unchanged. Live edits are allowed on unstarted nodes.
+    const liveForEdit = engine ? await engine.run.runView(name).catch(() => null) : null;
+    const statusOf = (id: string) =>
+      liveForEdit?.nodes[id]?.status ?? (rs && rs.status !== "draft" ? rs.nodes[id]?.status ?? "waiting" : "waiting");
+    if ((rs && rs.status !== "draft") || liveForEdit) {
       const next = new Map(graph.nodes.map((n) => [n.id, n]));
       const locked: string[] = [];
       for (const n of old.nodes) {
-        if ((rs.nodes[n.id]?.status ?? "waiting") === "waiting") continue;
+        if (statusOf(n.id) === "waiting") continue;
         const m = next.get(n.id);
         if (!m) locked.push(`node "${n.id}" has started and cannot be removed`);
         else if (canonical(m) !== canonical(n)) locked.push(`node "${n.id}" has started and cannot be edited`);
@@ -388,6 +396,68 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel }
     return keyed(name, async () => {
       const retried = await engine.run.retryNode(name, node);
       return retried.ok ? c.json({ ok: true }) : c.json({ errors: [retried.error] }, 409);
+    });
+  });
+
+  // ---- phase 4: checkpoint, spec issue and stale re-run decisions ---------------------
+
+  /** Read a `{ notes }` body; empty notes are allowed for a plain re-run. */
+  const notesOf = async (c: Context): Promise<string | null> => {
+    let body: unknown;
+    try { body = await c.req.json(); } catch { return null; }
+    const notes = (body as { notes?: unknown } | null)?.notes;
+    return typeof notes === "string" ? notes.trim() : null;
+  };
+
+  app.post("/api/graphs/:name/nodes/:node/checkpoint/approve", async (c) => {
+    const name = c.req.param("name");
+    const node = c.req.param("node");
+    if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+    if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+    return keyed(name, async () => {
+      const approved = await engine.run.approveCheckpoint(name, node);
+      return approved.ok ? c.json({ ok: true }) : c.json({ errors: [approved.error] }, 409);
+    });
+  });
+
+  app.post("/api/graphs/:name/nodes/:node/checkpoint/send-back", async (c) => {
+    const name = c.req.param("name");
+    const node = c.req.param("node");
+    if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+    if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+    const notes = await notesOf(c);
+    if (notes === null) return c.json({ errors: ["notes must be a string"] }, 400);
+    return keyed(name, async () => {
+      const back = await engine.run.sendBackCheckpoint(name, node, notes);
+      return back.ok ? c.json({ ok: true }) : c.json({ errors: [back.error] }, 409);
+    });
+  });
+
+  app.post("/api/graphs/:name/nodes/:node/resume", async (c) => {
+    const name = c.req.param("name");
+    const node = c.req.param("node");
+    if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+    if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+    const notes = await notesOf(c);
+    if (notes === null) return c.json({ errors: ["notes must be a string"] }, 400);
+    return keyed(name, async () => {
+      const resumed = await engine.run.resumeSpecIssue(name, node, notes);
+      return resumed.ok ? c.json({ ok: true }) : c.json({ errors: [resumed.error] }, 409);
+    });
+  });
+
+  app.post("/api/graphs/:name/nodes/:node/rerun", async (c) => {
+    const name = c.req.param("name");
+    const node = c.req.param("node");
+    if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+    if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+    let body: unknown;
+    try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
+    const yes = (body as { yes?: unknown } | null)?.yes;
+    if (typeof yes !== "boolean") return c.json({ errors: ["yes (boolean) is required"] }, 400);
+    return keyed(name, async () => {
+      const decided = await engine.run.decideRerun(name, node, yes);
+      return decided.ok ? c.json({ ok: true }) : c.json({ errors: [decided.error] }, 409);
     });
   });
 

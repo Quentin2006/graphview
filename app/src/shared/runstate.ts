@@ -107,9 +107,15 @@ export interface LiveNode {
   /** Why the node failed (check output or contract violation). */
   failure?: string;
   checkpoint?: boolean;
+  /** The node-branch commit held at a checkpoint, applied only on approval. */
+  pendingCommit?: string;
+  /** Set after an approved checkpoint, so it can still be sent back with notes. */
+  checkpointApproved?: boolean;
+  /** Why this node was marked stale (kept after it re-runs, for its panel). */
+  staleReason?: string;
 }
 
-export type LiveInboxKind = "question" | "held" | "spec-issue" | "failed";
+export type LiveInboxKind = "question" | "held" | "spec-issue" | "failed" | "checkpoint" | "rerun";
 
 export interface LiveInboxItem {
   id: string;
@@ -118,8 +124,10 @@ export interface LiveInboxItem {
   conversationId: number;
   /** The parked tool task to signal for question/held items; null for failed/spec issues. */
   taskId: number | null;
-  /** The question, the command, the issue, or the failure text. */
+  /** The question, the command, the issue, the failure text, the checkpoint summary or the re-run prompt. */
   text: string;
+  /** Changed files shown on a checkpoint card. */
+  files?: string[];
   reason?: string;
   resolved?: boolean;
 }

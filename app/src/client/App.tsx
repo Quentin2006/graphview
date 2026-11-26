@@ -14,9 +14,11 @@ const KIND_COLOR: Record<InboxItem["kind"], string> = {
 };
 const LIVE_KIND_COLOR: Record<string, string> = {
   question: "var(--you)", held: "var(--you)", "spec-issue": "var(--you)", failed: "var(--failed)",
+  checkpoint: "var(--check)", rerun: "var(--stale)",
 };
 const LIVE_KIND_LABEL: Record<string, string> = {
   question: "question", held: "held command", "spec-issue": "spec issue", failed: "failed",
+  checkpoint: "checkpoint", rerun: "re-run?",
 };
 
 function summaryLine(g: GraphSummary) {
@@ -199,6 +201,9 @@ export function App() {
           <ul className="diff">
             {proposal!.diff.map((l, i) => <li key={i} className={l[0] === "+" ? "add" : l[0] === "~" ? "chg" : l[0] === "-" ? "del" : ""}>{l}</li>)}
           </ul>
+          {(proposal!.stale?.length || proposal!.rerun?.length) && (
+            <div className="msg sys">will go stale: {(proposal!.stale ?? []).join(", ") || "none for consumers"}{proposal!.rerun?.length ? ` · re-run: ${proposal!.rerun.join(", ")}` : ""}</div>
+          )}
         </div>
         <div className="composer"><div className="btns">
           <button className="primary" onClick={() => { void api.approve(name).then(() => { setPreview(false); return refresh(); }).catch((e) => setError(String(e))); }}>Apply</button>

@@ -175,6 +175,12 @@ export function ArchitectPanel({ graph, proposal, previewing, hasArchitect, onAp
           <div className="card arch">
             <h4>Proposal v{proposal.graph.version} · {proposal.graph.nodes.length} nodes · {proposal.graph.edges.length} edges</h4>
             <ul>{proposal.diff.map((l, i) => <li key={i} className={l[0] === "+" ? "add" : l[0] === "~" ? "chg" : l[0] === "-" ? "del" : ""}>{l}</li>)}</ul>
+            {(proposal.stale?.length || proposal.rerun?.length) ? (
+              <div style={{ fontSize: 12, color: "var(--stale)" }}>
+                will go stale: {(proposal.stale ?? []).join(", ") || "none for consumers"}
+                {proposal.rerun?.length ? ` · re-run: ${proposal.rerun.join(", ")}` : ""}
+              </div>
+            ) : null}
             <div className="btns">
               <button className="primary sm" disabled={acting} onClick={apply}>Apply</button>
               <button className="sm" onClick={onShow}>{previewing ? "Hide preview" : "Show on graph"}</button>
@@ -217,6 +223,7 @@ export function NodePanel({ graph, node, status, convo, live, inbox, onAction, o
   const [mode, setMode] = useState<Mode>("view");
   const [errors, setErrors] = useState<string[]>([]);
   const [answer, setAnswer] = useState("");
+  const [notes, setNotes] = useState("");
   const [busy, setBusy] = useState(false);
   const [prompt, setPrompt] = useState(node.prompt);
   const [inp, setInp] = useState(node.input.files.join("\n"));
@@ -257,6 +264,8 @@ export function NodePanel({ graph, node, status, convo, live, inbox, onAction, o
   const question = open("question");
   const held = open("held");
   const spec = open("spec-issue");
+  const checkpoint = open("checkpoint");
+  const rerun = open("rerun");
 
   let composer: ReactNode;
   if (status === "waiting" && mode === "prompt") {
@@ -302,6 +311,55 @@ export function NodePanel({ graph, node, status, convo, live, inbox, onAction, o
         <Errors errors={errors} />
       </>
     );
+  } else if (rerun) {
+    composer = (
+      <>
+        <div className="card check" style={{ margin: 8 }}>
+          <h4>⟳ Re-run?</h4>{rerun.text}
+          {live?.staleReason && <div style={{ fontSize: 12, marginTop: 4 }}>{live.staleReason}</div>}
+        </div>
+        <div className="btns">
+          <button className="primary" disabled={busy} onClick={() => void act(() => api.decideRerun(graph.name, node.id, true))}>Yes, re-run</button>
+          <button disabled={busy} onClick={() => void act(() => api.decideRerun(graph.name, node.id, false))}>Skip</button>
+        </div>
+        <Errors errors={errors} />
+      </>
+    );
+  } else if (checkpoint) {
+    composer = (
+      <>
+        <div className="card check" style={{ margin: 8 }}>
+          <h4>⛳ Checkpoint — ready to hand off</h4>
+          <div>{checkpoint.text}</div>
+          <ul>{(checkpoint.files ?? live?.outputFiles ?? []).map((f) => <li key={f}><code>{f}</code></li>)}</ul>
+          <div className="btns">
+            <button className="primary" disabled={busy} onClick={() => void act(() => api.approveCheckpoint(graph.name, node.id))}>Approve &amp; hand off</button>
+          </div>
+        </div>
+        <label>Notes for a re-run</label>
+        <textarea value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="What should change before it flows on?" />
+        <div className="btns">
+          <button disabled={busy || !notes.trim()} onClick={() => void act(() => api.sendBackCheckpoint(graph.name, node.id, notes))}>Send back with notes</button>
+        </div>
+        <Errors errors={errors} />
+      </>
+    );
+  } else if (status === "done" && node.checkpoint && live?.checkpointApproved) {
+    composer = (
+      <>
+        <div className="card check" style={{ margin: 8 }}>
+          <h4>⛳ Approved checkpoint</h4>
+          {live.summary && <div>{live.summary}</div>}
+          <ul>{(live.outputFiles ?? []).map((f) => <li key={f}><code>{f}</code></li>)}</ul>
+        </div>
+        <label>Notes to send it back with</label>
+        <textarea value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="What should change?" />
+        <div className="btns">
+          <button disabled={busy || !notes.trim()} onClick={() => void act(() => api.sendBackCheckpoint(graph.name, node.id, notes))}>Send back with notes</button>
+        </div>
+        <Errors errors={errors} />
+      </>
+    );
   } else if (question) {
     composer = (
       <>
@@ -334,10 +392,13 @@ export function NodePanel({ graph, node, status, convo, live, inbox, onAction, o
       <>
         <div className="card you" style={{ margin: 8 }}>
           <h4>⚑ Spec issue</h4>{spec.text}
+          <div style={{ fontSize: 12, marginTop: 4 }}>The Architect has been told and can propose a graph fix.</div>
         </div>
+        <textarea value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Notes to continue with…" />
         <div className="btns">
-          <button className="primary" disabled={busy}
-            onClick={() => void act(() => api.resolveItem(graph.name, spec.id))}>Acknowledge</button>
+          <button className="primary" disabled={busy || !notes.trim()}
+            onClick={() => void act(() => api.resumeSpecIssue(graph.name, node.id, notes))}>Resume with notes</button>
+          <button disabled={busy} onClick={() => void act(() => api.resolveItem(graph.name, spec.id))}>Acknowledge</button>
           <button disabled={busy} onClick={() => void act(() => api.retryNode(graph.name, node.id))}>Re-run node</button>
         </div>
         <Errors errors={errors} />
@@ -370,6 +431,7 @@ export function NodePanel({ graph, node, status, convo, live, inbox, onAction, o
             {MODELS.map((m) => <option key={m}>{m === "graph default" ? `graph default (${graph.defaultModel ?? "—"})` : m}</option>)}
           </select>
         </div>
+        {live?.staleReason && <div className="msg sys" style={{ fontSize: 12 }}>Went stale: {live.staleReason}</div>}
         <div className="contract">
           <div><h5>Input contract</h5><ul>{node.input.files.length ? node.input.files.map((f) => <li key={f}>{f}</li>) : <li>Goal and requirements (from Architect)</li>}</ul></div>
           <div><h5>Output contract</h5><ul>{[...node.output.files, "summary"].map((f) => <li key={f}>{f}</li>)}</ul>

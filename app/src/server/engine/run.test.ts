@@ -46,6 +46,8 @@ afterEach(async () => {
   engine = undefined;
   delete process.env.GRAPHVIEW_DATA_DIR;
   delete process.env.GV_CHECK_LOG;
+  delete process.env.GV_TEST_CRASH_AT;
+  delete process.env.GV_TEST_CRASH_NODE;
 });
 
 function git(args: string[]): string {
@@ -468,5 +470,62 @@ describe("Phase 3: running graphs", () => {
     expect(blocked).toHaveLength(4);
     expect(blocked.every((i) => /blocked: git history is the app's/.test(i.result ?? ""))).toBe(true);
     expect(nodeCommits()).toEqual(["graphview: A"]);
+  }, 120_000);
+
+  it("recovers a crash after apply even when a sibling already moved the graph branch", async () => {
+    const graph: Graph = {
+      name: "g", goal: "idempotent apply", version: 1, parallelCap: 3, nodes: [
+        node("a", "A", "WRITE src/a.ts|a; SUBMIT", ["src/a.ts"]),
+        node("b", "B", "WRITE src/b.ts|b; SUBMIT", ["src/b.ts"], undefined, ["src/a.ts"]),
+        // B lands first; C is still working when the process is killed after its cherry-pick.
+        node("c", "C", "BASH sleep 3; WRITE src/c.ts|c; SUBMIT", ["src/c.ts"], undefined, ["src/a.ts"]),
+      ],
+      edges: [{ from: "a", to: "b", label: "src/a.ts" }, { from: "a", to: "c", label: "src/a.ts" }],
+    };
+    initProject({ ...graph, defaultModel: "faux/faux-1" });
+    process.env.GV_TEST_CRASH_AT = "after-apply";
+    process.env.GV_TEST_CRASH_NODE = "c";
+    const first = await startWorker(dir);
+    try {
+      expect((await postApi(first.port, "/api/graphs/g/run")).status).toBe(200);
+      await until("B to land before C", () => git(["log", "--format=%s", "graph/g"]).includes("graphview: B"), 60_000);
+      await until("C's apply to land", () => git(["log", "--format=%s", "graph/g"]).includes("graphview: C"), 60_000);
+      await until("the crashed worker to exit", () => first.proc.exitCode !== null || first.proc.signalCode !== null, 10_000);
+    } finally {
+      await stopWorker(first.proc);
+      delete process.env.GV_TEST_CRASH_AT;
+      delete process.env.GV_TEST_CRASH_NODE;
+    }
+    const second = await startWorker(dir);
+    try {
+      const done = await waitApiDone(second.port, "g", (v) => v.status === "done" || v.status === "attention");
+      expect(done.nodes.c.status).toBe("done");
+      expect(Object.values(done.nodes).map((n: any) => n.status)).toEqual(["done", "done", "done"]);
+      expect(nodeCommits().filter((s) => s === "graphview: C")).toHaveLength(1);
+      expect(git(["log", "--format=%B", "graph/g"])).toMatch(/Graphview-Node: g\/c/);
+      expect(nodeCommits().sort()).toEqual(["graphview: A", "graphview: B", "graphview: C"]);
+    } finally {
+      await stopWorker(second.proc);
+    }
+  }, 180_000);
+
+  it("prunes worktrees and branches for nodes removed from the graph on the next run start", async () => {
+    await setup({ name: "g", goal: "prune demo", version: 1, parallelCap: 3,
+      nodes: [
+        node("a", "A", "WRITE src/a.ts|a; SUBMIT", ["src/a.ts"]),
+        node("b", "B", "WRITE src/b.ts|b; WRITE evil.txt|oops; SUBMIT", ["src/b.ts"]),
+      ], edges: [] });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const first = await waitDone("g");
+    expect(first.nodes.b.status).toBe("failed");
+    expect(existsSync(worktreeOf("b"))).toBe(true);
+
+    const path = join(dir, ".graph/g/graph.json");
+    const saved = JSON.parse(readFileSync(path, "utf8"));
+    writeFileSync(path, JSON.stringify({ ...saved, nodes: saved.nodes.filter((n: any) => n.id === "a"), edges: [] }, null, 2));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    expect(existsSync(worktreeOf("b"))).toBe(false);
+    expect(git(["branch", "--list", "node/g/b"]).trim()).toBe("");
+    expect((await view("g"))?.nodes.b).toBeUndefined();
   }, 120_000);
 });

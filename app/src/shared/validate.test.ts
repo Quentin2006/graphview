@@ -78,6 +78,13 @@ describe("validateGraph", () => {
     const g = base([node("a", [], ["a.md"]), node("a", [], ["b.md"])], []);
     expect(errs(g).join("\n")).toMatch(/duplicate node id/);
   });
+
+  it("rejects node ids that are unsafe as git refs and worktree folders", () => {
+    for (const id of ["a..b", "a/b", "a~b", "a^b", "a b"]) {
+      const got = errs(base([node(id, [], ["a.md"])], [])).join("\n");
+      expect(got, `id ${JSON.stringify(id)}`).toMatch(/node id must/);
+    }
+  });
 });
 
 describe("glob coverage (P1.1)", () => {

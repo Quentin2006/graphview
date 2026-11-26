@@ -18,6 +18,7 @@ import picomatch from "picomatch";
 import { readArchitect } from "../architect.ts";
 import { git } from "../git.ts";
 import { readJson } from "../fsutil.ts";
+import { NODE_ID_RE } from "../../shared/validate.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState, NodeStatus } from "../../shared/runstate.ts";
 import { parseModel } from "./settings.ts";
@@ -296,6 +297,9 @@ export function createRunEngine(opts: RunEngineOptions): {
   async function ensureNodeWorktree(name: string, id: string, rec: NodeRunRec): Promise<string | null> {
     const dir = worktreeDir(name, id);
     const branch = nodeBranch(name, id);
+    // Defense in depth: graph.json may have been hand-edited past the validator.
+    if (!NODE_ID_RE.test(id) || !(await git(projectDir, ["check-ref-format", "--branch", branch])).ok) return null;
+    if (!(await git(projectDir, ["check-ref-format", "--branch", graphBranch(name)])).ok) return null;
     const tip = await git(projectDir, ["rev-parse", "--verify", "--quiet", `refs/heads/${graphBranch(name)}`]);
     if (!tip.ok) return null;
     const base = tip.out.trim();
@@ -328,8 +332,16 @@ export function createRunEngine(opts: RunEngineOptions): {
     await git(projectDir, ["branch", "-D", nodeBranch(name, id)]).catch(() => {});
   }
 
+  /** Find a node's apply commit by its trailers, not by ancestry (a cherry-pick changes the hash). */
+  async function alreadyApplied(name: string, id: string, source: string): Promise<boolean> {
+    const log = await git(projectDir, ["log", "--format=%B%x1e", `refs/heads/${graphBranch(name)}`]);
+    return log.ok && log.out.split("\x1e").some((body) =>
+      body.includes(`Graphview-Node: ${name}/${id}`) && body.includes(`Graphview-Source: ${source}`));
+  }
+
   /** Cherry-pick the node's commit onto graph/<name> in a detached worktree; no checkout in the project dir. */
-  async function applyToGraph(name: string, commit: string): Promise<{ ok: true } | { ok: false; error: string }> {
+  async function applyToGraph(name: string, id: string, title: string, commit: string): Promise<{ ok: true } | { ok: false; error: string }> {
+    if (await alreadyApplied(name, id, commit)) return { ok: true };
     const branch = graphBranch(name);
     const tip = await git(projectDir, ["rev-parse", "--verify", `refs/heads/${branch}`]);
     if (!tip.ok) return { ok: false, error: `the graph branch ${branch} is missing` };
@@ -339,10 +351,18 @@ export function createRunEngine(opts: RunEngineOptions): {
     const add = await git(projectDir, ["worktree", "add", "--detach", dir, tip.out.trim()]);
     if (!add.ok) return { ok: false, error: `could not open ${branch}: ${add.out.split("\n")[0]}` };
     try {
-      const pick = await git(dir, ["cherry-pick", commit]);
+      const pick = await git(dir, ["cherry-pick", "--no-commit", commit]);
       if (!pick.ok) {
         await git(dir, ["cherry-pick", "--abort"]).catch(() => {});
+        // An already-applied patch is an empty cherry-pick, not a conflict.
+        if (/now empty|nothing to commit/i.test(pick.out) && await alreadyApplied(name, id, commit)) return { ok: true };
         return { ok: false, error: `could not apply the node's output to ${branch}: ${pick.out.split("\n")[0]}` };
+      }
+      const message = `graphview: ${title}\n\nGraphview-Node: ${name}/${id}\nGraphview-Source: ${commit}`;
+      const applied = await git(dir, ["commit", "-m", message]);
+      if (!applied.ok) {
+        await git(dir, ["reset", "--hard", tip.out.trim()]).catch(() => {});
+        return { ok: false, error: `could not record the applied output: ${applied.out.split("\n")[0]}` };
       }
       const head = await git(dir, ["rev-parse", "HEAD"]);
       const update = await git(projectDir, ["update-ref", `refs/heads/${branch}`, head.out.trim()]);
@@ -489,9 +509,9 @@ export function createRunEngine(opts: RunEngineOptions): {
           const head = await git(wt, ["log", "-1", "--format=%H%x1f%s"]);
           if (head.ok && head.out.split("\x1f")[1] === `graphview: ${node.title}`) {
             const hash = head.out.split("\x1f")[0];
-            const applied = await git(projectDir, ["merge-base", "--is-ancestor", hash, `refs/heads/${graphBranch(name)}`]);
-            if (!applied.ok) {
-              const result = await applyToGraph(name, hash);
+            // A cherry-pick changes the hash, so look for the trailers instead of asking git about ancestry.
+            if (!await alreadyApplied(name, where.node, hash)) {
+              const result = await applyToGraph(name, where.node, node.title, hash);
               if (!result.ok) return text(result.error, true);
             }
             await api.commit(async (tx) => {
@@ -541,13 +561,17 @@ export function createRunEngine(opts: RunEngineOptions): {
         const commit = add.ok ? await git(wt, ["commit", "-m", `graphview: ${node.title}`, "--", ...matching]) : { ok: false, out: add.out };
         if (!commit.ok) return text(`could not commit your output: ${commit.out.split("\n")[0]}`, true);
         const hash = (await git(wt, ["rev-parse", "HEAD"])).out.trim();
-        const applied = await applyToGraph(name, hash);
+        const applied = await applyToGraph(name, where.node, node.title, hash);
         if (!applied.ok) {
           await api.commit(async (tx) => {
             const doc = await tx.doc(RunDoc, name, name);
             failNode(doc, where.node, doc.nodes[where.node]?.seq ?? 0, applied.error);
           }, context);
           return text(applied.error, true);
+        }
+        // Test-only fault injection: die after the cherry-pick but before the durable done record.
+        if (process.env.GV_TEST_CRASH_AT === "after-apply" && process.env.GV_TEST_CRASH_NODE === where.node) {
+          process.kill(process.pid, "SIGKILL");
         }
 
         await api.commit(async (tx) => {
@@ -892,6 +916,13 @@ export function createRunEngine(opts: RunEngineOptions): {
     async startRun(name, branch) {
       const doc = await harness.snapshot(RunDoc, name, ctx);
       if (doc?.runTaskId && (await taskState(doc.runTaskId)) === "live") return { ok: true };
+      const graph = await readGraph(name);
+      const stale = graph ? Object.keys(doc?.nodes ?? {}).filter((id) => !graph.nodes.some((n) => n.id === id)) : [];
+      for (const id of stale) await removeNodeWorktree(name, id); // deleted nodes / discarded proposals
+      if (stale.length) await harness.commit(async (tx) => {
+        const d = await tx.doc(RunDoc, name, name);
+        for (const id of stale) delete d.nodes[id];
+      }, ctx);
       for (const [id, rec] of Object.entries(doc?.nodes ?? {})) {
         if (rec.status === "done") await removeNodeWorktree(name, id);
       }
@@ -1010,6 +1041,15 @@ export function createRunEngine(opts: RunEngineOptions): {
       for (const d of dirs.filter((x) => x.isDirectory())) {
         const name = d.name;
         const doc = await harness.snapshot(RunDoc, name, ctx);
+        const graph = await readGraph(name);
+        if (doc && graph) {
+          const stale = Object.keys(doc.nodes).filter((id) => !graph.nodes.some((n) => n.id === id));
+          for (const id of stale) await removeNodeWorktree(name, id);
+          if (stale.length) await harness.commit(async (tx) => {
+            const d = await tx.doc(RunDoc, name, name);
+            for (const id of stale) delete d.nodes[id];
+          }, ctx);
+        }
         if (!doc || doc.status !== "running") {
           if (doc) {
             for (const [id, rec] of Object.entries(doc.nodes)) if (rec.status === "done") await removeNodeWorktree(name, id);

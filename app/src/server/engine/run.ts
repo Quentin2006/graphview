@@ -17,12 +17,13 @@ import {
 import { createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-durable/tools";
 import picomatch from "picomatch";
 import { readArchitect } from "../architect.ts";
-import { git } from "../git.ts";
+import { git, withRepoGit } from "../git.ts";
 import { canonical, readJson } from "../fsutil.ts";
 import { NODE_ID_RE } from "../../shared/validate.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState, NodeStatus } from "../../shared/runstate.ts";
 import { parseModel } from "./settings.ts";
+import { projectId } from "./paths.ts";
 
 // ---- durable shapes -----------------------------------------------------------------
 
@@ -128,21 +129,7 @@ export const LockDoc = defineDocFamily<LockState, string>({
 
 const plain = <T>(v: T): T => JSON.parse(JSON.stringify(v));
 
-/** One queue per graph for every mutation of graph/<name> and its worktrees. */
-const gitWriters = new Map<string, Promise<void>>();
-async function withGitWrite<T>(name: string, fn: () => Promise<T>): Promise<T> {
-  const previous = gitWriters.get(name) ?? Promise.resolve();
-  let release!: () => void;
-  const gate = new Promise<void>((r) => { release = r; });
-  gitWriters.set(name, gate);
-  await previous;
-  try {
-    return await fn();
-  } finally {
-    release();
-    if (gitWriters.get(name) === gate) gitWriters.delete(name);
-  }
-}
+export { repoGitStats, resetRepoGitStats, withRepoGit } from "../git.ts";
 
 /** Crash hooks are test-only; a production process must never be killed by a stray GV_TEST_* variable. */
 const testMode = () => process.env.NODE_ENV === "test" || Boolean(process.env.VITEST);
@@ -330,6 +317,24 @@ export function createRunEngine(opts: RunEngineOptions): {
 } {
   const { projectDir, dataDir } = opts;
   const ctx = opts.context;
+  /** One queue per project+graph for graph/<name>; all of them share the repository-wide lock. */
+  const gitWriters = new Map<string, Promise<void>>();
+  async function withGitWrite<T>(name: string, fn: () => Promise<T>): Promise<T> {
+    const key = `${projectId(projectDir)}/${name}`;
+    return withRepoGit(projectDir, async () => {
+      const previous = gitWriters.get(key) ?? Promise.resolve();
+      let release!: () => void;
+      const gate = new Promise<void>((r) => { release = r; });
+      gitWriters.set(key, gate);
+      await previous;
+      try {
+        return await fn();
+      } finally {
+        release();
+        if (gitWriters.get(key) === gate) gitWriters.delete(key);
+      }
+    });
+  }
   let harness: Harness;
   const locks = new Map<string, LockManager>();
   const lockFor = (graph: string) => {
@@ -1408,7 +1413,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       for (const [id, rec] of Object.entries(doc?.nodes ?? {})) {
         if (rec.status === "done") await removeNodeWorktree(name, id);
       }
-      await git(projectDir, ["worktree", "prune"]).catch(() => {});
+      await withRepoGit(projectDir, () => git(projectDir, ["worktree", "prune"]).catch(() => {}));
       await createRunTask(name, branch);
       return { ok: true };
     },
@@ -1620,20 +1625,22 @@ export function createRunEngine(opts: RunEngineOptions): {
       }
       // Keep the worktree, but bring it up to the graph tip so fixes committed since the failure are visible.
       let base = rec.baseCommit;
-      const tip = await git(projectDir, ["rev-parse", "--verify", `refs/heads/${graphBranch(name)}`]);
-      if (tip.ok && rec.baseCommit && tip.out.trim() !== rec.baseCommit) {
-        const wt = worktreeDir(name, node);
-        const sync = existsSync(wt)
-          ? await git(wt, ["read-tree", "-u", "-m", rec.baseCommit, tip.out.trim()])
-          : { ok: false, out: "worktree missing" };
-        if (sync.ok) {
-          await git(wt, ["reset", "--soft", tip.out.trim()]); // move HEAD so the updated files are not "outside"
-          base = tip.out.trim();
-        } else {
-          await git(wt, ["reset", "--hard", tip.out.trim()]).catch(() => {});
-          base = tip.out.trim();
+      await withRepoGit(projectDir, async () => {
+        const tip = await git(projectDir, ["rev-parse", "--verify", `refs/heads/${graphBranch(name)}`]);
+        if (tip.ok && rec.baseCommit && tip.out.trim() !== rec.baseCommit) {
+          const wt = worktreeDir(name, node);
+          const sync = existsSync(wt)
+            ? await git(wt, ["read-tree", "-u", "-m", rec.baseCommit, tip.out.trim()])
+            : { ok: false, out: "worktree missing" };
+          if (sync.ok) {
+            await git(wt, ["reset", "--soft", tip.out.trim()]); // move HEAD so the updated files are not "outside"
+            base = tip.out.trim();
+          } else {
+            await git(wt, ["reset", "--hard", tip.out.trim()]).catch(() => {});
+            base = tip.out.trim();
+          }
         }
-      }
+      });
       const nextBase = base;
       await harness.commit(async (tx) => {
         const d = await tx.doc(RunDoc, name, name);
@@ -1681,7 +1688,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         if (!doc || doc.status !== "running") {
           if (doc) {
             for (const [id, rec] of Object.entries(doc.nodes)) if (rec.status === "done") await removeNodeWorktree(name, id);
-            await git(projectDir, ["worktree", "prune"]).catch(() => {});
+            await withRepoGit(projectDir, () => git(projectDir, ["worktree", "prune"]).catch(() => {}));
             await lockFor(name).reconcile(ctx); // a paused run may still hold the lock
             if (runnableStale) await wakeRun(name);
           }
@@ -1702,7 +1709,7 @@ export function createRunEngine(opts: RunEngineOptions): {
             if (!rec.submitted) await startNodeSubmission(name, id, doc.runTaskId ?? 0);
           }
         }
-        await git(projectDir, ["worktree", "prune"]).catch(() => {});
+        await withRepoGit(projectDir, () => git(projectDir, ["worktree", "prune"]).catch(() => {}));
         await lockFor(name).reconcile(ctx);
         if (runnableStale) await wakeRun(name);
       }

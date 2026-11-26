@@ -175,7 +175,7 @@ describe("Phase 5: projects", () => {
     expect((await post("/api/graphs/ga/run")).status).toBe(200);
   }, 60_000);
 
-  it("project cards report fork, archive and unarchive state outside the repo", async () => {
+  it("archive refuses while running, hides a graph from the default list and unarchive restores it outside the repo", async () => {
     const p = initProject([graphOf("g", [node("a", "BASH sleep 2; WRITE src/a.ts|a; SUBMIT", ["src/a.ts"])])]);
     app = createApp({ projectDir: p, openEngine, defaultModel: modelRef });
 

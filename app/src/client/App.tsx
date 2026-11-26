@@ -122,7 +122,7 @@ export function App() {
   const [addPath, setAddPath] = useState("");
 
   const refreshProjects = useCallback(async () => {
-    const [list, inbox] = await Promise.all([api.projects(), api.inboxAll()]);
+    const { projects: list, inbox } = await api.poll();
     setProjects(list);
     setAllInbox(inbox);
     return list;
@@ -138,8 +138,13 @@ export function App() {
     }
   }, [name, refreshProjects]);
 
+  // One poll for home and graph views, paused while the tab is hidden.
   useEffect(() => {
-    refreshProjects().catch((e) => setError(String(e)));
+    const poll = () => { if (document.visibilityState !== "hidden") void refreshProjects().catch(() => {}); };
+    poll();
+    const id = setInterval(poll, 5000);
+    document.addEventListener("visibilitychange", poll);
+    return () => { clearInterval(id); document.removeEventListener("visibilitychange", poll); };
   }, [refreshProjects]);
 
   useEffect(() => {
@@ -159,13 +164,6 @@ export function App() {
     es.addEventListener("state", (e) => setLive(JSON.parse((e as MessageEvent).data) as LiveRunState | null));
     return () => es.close();
   }, [home, name, Boolean(data?.live)]);
-
-  // Cross-graph counts and cards stay fresh while a run progresses.
-  useEffect(() => {
-    if (home) return;
-    const id = setInterval(() => { void refreshProjects().catch(() => {}); }, 5000);
-    return () => clearInterval(id);
-  }, [home, refreshProjects]);
 
   useEffect(() => {
     if (!data?.proposal && preview) setPreview(false);

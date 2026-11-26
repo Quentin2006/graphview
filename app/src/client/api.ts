@@ -40,6 +40,10 @@ export interface GraphData {
   architect?: boolean;
   archived?: boolean;
 }
+export interface PollData {
+  projects: ProjectView[];
+  inbox: CrossInboxItem[];
+}
 export interface ProjectView {
   id: string;
   name: string;
@@ -86,9 +90,9 @@ const graphPath = (name: string) => `${base()}/graphs/${encodeURIComponent(name)
 
 export const api = {
   setProject: (projectId: string | null) => { currentProject = projectId; },
-  projects: () => fetch("/api/projects").then((r) => json<ProjectView[]>(r)),
+  /** One request drives the 5 s poll on both home and graph views. */
+  poll: () => fetch("/api/poll").then((r) => json<PollData>(r)),
   addProject: (path: string) => post("/api/projects", { path }).then((r) => json<{ id: string; name: string }>(r)),
-  inboxAll: () => fetch("/api/inbox/all").then((r) => json<CrossInboxItem[]>(r)),
   project: () => fetch(`${base()}/project`).then((r) => json<{ name: string }>(r)),
   graphs: () => fetch(`${base()}/graphs`).then((r) => json<GraphSummary[]>(r)),
   graph: (name: string, signal?: AbortSignal) => fetch(graphPath(name), { signal }).then((r) => json<GraphData>(r)),

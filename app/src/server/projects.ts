@@ -27,9 +27,25 @@ export function validateProjectPath(input: unknown): PathCheck {
   } catch (e) {
     return { ok: false, error: `path cannot be read: ${(e as Error).message}` };
   }
-  const inside = (root: string) => real === root || real.startsWith(root.endsWith(sep) ? root : root + sep);
-  if (inside(resolve(homedir(), ".pi"))) return { ok: false, error: "path is inside ~/.pi, which is private and cannot be a project" };
-  if (inside(resolve(configDir()))) return { ok: false, error: "path is inside Graphview's config directory, which cannot be a project" };
+  // Segment-aware containment, after realpath on both sides: never let a project own or be owned by
+  // ~/.pi or Graphview's config (including the home directory and / themselves).
+  const segments = (p: string) => {
+    let r = resolve(p);
+    try { r = realpathSync(r); } catch {}
+    return r.split(sep).filter(Boolean);
+  };
+  const contains = (parent: string, child: string) => {
+    const a = segments(parent);
+    const b = segments(child);
+    return a.length > 0 && b.length >= a.length && a.every((part, i) => b[i] === part);
+  };
+  if (segments(real).length === 0) return { ok: false, error: "path is the filesystem root, which cannot be a project" };
+  if (contains(real, resolve(homedir()))) return { ok: false, error: "path contains the home directory and cannot be a project" };
+  for (const protectedDir of [resolve(homedir(), ".pi"), resolve(configDir())]) {
+    if (contains(protectedDir, real) || contains(real, protectedDir)) {
+      return { ok: false, error: `path overlaps the protected directory ${protectedDir}` };
+    }
+  }
   return { ok: true, path: real };
 }
 

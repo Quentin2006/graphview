@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { link, mkdir, readFile, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { link, mkdir, readdir, readFile, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { basename, dirname } from "node:path";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -27,6 +28,16 @@ const ownerAlive = (owner: string): boolean => {
 	return start === "" || now === "" || start === now; // unknown start time: fall back to "pid exists"
 };
 
+/** Remove `<lock>.<pid>.<uuid>.tmp` files left by a process that died between writing and link(). */
+async function sweepStaleTemps(path: string): Promise<void> {
+	const prefix = `${basename(path)}.`;
+	for (const name of await readdir(dirname(path)).catch(() => [] as string[])) {
+		if (!name.startsWith(prefix) || !name.endsWith(".tmp")) continue;
+		const pid = Number.parseInt(name.slice(prefix.length), 10);
+		if (Number.isInteger(pid) && pid !== process.pid && !ownerAlive(`${pid}:`)) await rm(`${dirname(path)}/${name}`, { force: true });
+	}
+}
+
 export class LockHeldError extends Error {}
 
 /**
@@ -38,6 +49,7 @@ export class LockHeldError extends Error {}
 export async function acquireFileLock(path: string, options: { waitMs?: number } = {}): Promise<() => Promise<void>> {
 	const token = `${process.pid}:${startTime(process.pid)}:${randomUUID()}`;
 	const deadline = Date.now() + (options.waitMs ?? 0);
+	await sweepStaleTemps(path);
 	for (;;) {
 		const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
 		await writeFile(tmp, token, { mode: 0o600 });

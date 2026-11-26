@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 
-const checks = ["test:credentials", "spike:1", "spike:2", "spike:3", "spike:4", "spike:4n", "spike:6", "spike:5"];
+const checks = ["test:credentials", "spike:1", "spike:2", "spike:3", "spike:4", "spike:4n", "spike:6", "spike:7", "spike:5"];
 let failed = 0;
 let skipped = 0;
 for (const c of checks) {
@@ -13,4 +13,5 @@ for (const c of checks) {
 if (failed > 0) console.log(`${failed} CHECK(S) FAILED`);
 else if (skipped > 0) console.log("ALL RUNNABLE CHECKS PASSED; check5 UNVERIFIED (no credentials)");
 else console.log("ALL CHECKS PASSED");
-process.exit(failed === 0 ? 0 : 1);
+// 0 = everything ran and passed, 1 = a failure, 2 = nothing failed but a check was skipped (not fully verified).
+process.exit(failed > 0 ? 1 : skipped > 0 ? 2 : 0);

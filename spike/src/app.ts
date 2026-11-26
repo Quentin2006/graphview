@@ -1,7 +1,7 @@
 // The Graphview-side extension used by the spike: slow/ask_user/bash tools + the command-lock beforeTool hook.
 import { appendFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Context } from "@earendil-works/chord/context";
+import { type Context, withoutAbortSignal } from "@earendil-works/chord/context";
 import { bool, num, obj, str } from "@earendil-works/pi-schema";
 import {
 	createRegistry,
@@ -67,6 +67,8 @@ export type TestOptions = {
 	lockEnabled?: boolean;
 	/** Test only: fault injection, SIGKILL this process right after the named commit. */
 	crashAt?: "after-release" | "after-acquire";
+	/** Test only: a bash that keeps running after its call was abort-marked (hits the aborted-context release path). */
+	ignoreAbort?: boolean;
 };
 
 export class LockManager {
@@ -114,6 +116,14 @@ export class LockManager {
 		const live = new Set(Object.values(watch.value.tasks).map((n) => Number(n.id)));
 		await watch.stop();
 		await this.harness.commit((tx) => this.#rebalance(tx, (id) => live.has(id)), context);
+	}
+
+	/** Test only: put arbitrary waiters into the queue (to exercise the dead-waiter drop path). */
+	async testInjectWaiters(entries: Entry[], context: Context): Promise<void> {
+		await this.harness.commit(async (tx) => {
+			const doc = await tx.doc(LockDoc);
+			doc.queue = [...entries, ...plain(doc.queue)];
+		}, context);
 	}
 
 	async state(context: Context): Promise<LockState> {
@@ -186,7 +196,7 @@ export function buildRegistry(dir: string, lock: LockManager) {
 				if (!held.granted) return { kind: "sleep", signals: [Grant.key(held.key)] } as any;
 			}
 			logEvent(dir, `bash-${api.taskId}`, "START");
-			const aborted = await abortableSleep(2000, context.abortSignal);
+			const aborted = await abortableSleep(2000, lock.test.ignoreAbort ? undefined : context.abortSignal);
 			logEvent(dir, `bash-${api.taskId}`, "END"); // an aborted run ends its interval at the abort
 			if (aborted) return { output: [{ type: "text", text: "aborted" }], isError: true };
 			return { output: [{ type: "text", text: `ran: ${command}` }] };
@@ -209,7 +219,9 @@ export function buildRegistry(dir: string, lock: LockManager) {
 				// Runs for results, errors and aborts alike, so aborting a queued call or the holder frees the lock.
 				afterTool: async (call, _result, api, context) => {
 					const base = lockKeyOf(call.arguments as Record<string, unknown>);
-					if (call.name === "bash" && base !== undefined && lock.test.lockEnabled !== false) await lock.release(Number(api.taskId), context);
+					if (call.name === "bash" && base !== undefined && lock.test.lockEnabled !== false) // An abort-marked task's invocation context is already aborted and Pi's commit path refuses to write on an
+					// aborted context, so release with the signal stripped (as Pi's own abort cleanup does).
+					await lock.release(Number(api.taskId), withoutAbortSignal(context));
 					return undefined;
 				},
 			}),

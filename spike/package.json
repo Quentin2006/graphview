@@ -16,7 +16,8 @@
     "spike:5": "node src/check5-real-model.ts",
     "spike:all": "node src/run-all.ts",
     "spike:4n": "node src/check4n-negative-control.ts",
-    "spike:6": "node src/check6-lock-abort.ts"
+    "spike:6": "node src/check6-lock-abort.ts",
+    "spike:7": "node src/check7-lock-drop.ts"
   },
   "dependencies": {
     "@earendil-works/chord": "1.6.1",

@@ -26,6 +26,7 @@ const { models, model } = scriptedModels();
 // Test-only knobs come from the worker's environment, never from production code paths.
 const lock = new LockManager({
 	lockEnabled: process.env.GV_TEST_LOCK_OFF ? false : true,
+	ignoreAbort: Boolean(process.env.GV_TEST_IGNORE_ABORT),
 	crashAt: (process.env.GV_TEST_CRASH_AT as "after-release" | "after-acquire" | undefined) || undefined,
 });
 const registry = buildRegistry(dir, lock);
@@ -113,6 +114,44 @@ try {
 			await Promise.all(convs.map((c) => c.submit({ type: "input", content: "npm test" }, ctx)));
 			const answers = await Promise.all(convs.map((c) => until("answer", () => answerText(c), 40_000)));
 			say("RESULT", { answers });
+			break;
+		}
+		case "lock-abort-holder": {
+			// Abort a holder whose bash does not stop on abort (GV_TEST_IGNORE_ABORT): the tool finishes under an
+			// aborted invocation context, which is where a release with the hook's own context would be refused.
+			const [c1, c2] = await newConvs(2);
+			await c1!.submit({ type: "input", content: "npm test" }, ctx);
+			await until("holder running", () => readEvents(dir).some((e) => e.kind === "START"));
+			await c2!.submit({ type: "input", content: "npm test" }, ctx);
+			await until("waiter asleep", async () => (await lockSleepers()).length === 1);
+			await c1!.abort(ctx);
+			const c2Answer = await until("waiter runs after holder abort", () => answerText(c2!), 40_000);
+			const final = await until("lock idle", async () => {
+				const st = await lock.state(ctx);
+				return st.holder === null && st.queue.length === 0 ? st : undefined;
+			});
+			say("RESULT", { c2Answer, final });
+			break;
+		}
+		case "lock-drop": {
+			// A finished task id (-> closed/not_found) and a made-up id sit ahead of the real waiter; the hand-over
+			// must drop both inside the release commit and grant the real waiter.
+			const [c0, c1, c2] = await newConvs(3);
+			await (await c0!.submit({ type: "input", content: "slow:50" }, ctx)).wait(ctx);
+			const finished = readEvents(dir).find((e) => e.label.startsWith("slow-"))!.label.slice(5);
+			await c1!.submit({ type: "input", content: "npm test" }, ctx);
+			await until("holder running", () => readEvents(dir).some((e) => e.label.startsWith("bash-")));
+			await c2!.submit({ type: "input", content: "npm test" }, ctx);
+			await until("waiter asleep", async () => (await lockSleepers()).length === 1);
+			const real = await lock.state(ctx);
+			await lock.testInjectWaiters([{ taskId: Number(finished), key: "lock.dead.0" }, { taskId: 999_999, key: "lock.dead.1" }], ctx);
+			const injected = await lock.state(ctx);
+			const c2Answer = await until("real waiter granted after dead ones dropped", () => answerText(c2!), 40_000);
+			const final = await until("lock idle", async () => {
+				const st = await lock.state(ctx);
+				return st.holder === null && st.queue.length === 0 ? st : undefined;
+			});
+			say("RESULT", { realQueue: real.queue.length, injectedQueue: injected.queue.length, c2Answer, final });
 			break;
 		}
 		case "lock-crash-1": {

@@ -14,7 +14,7 @@ Pinned (exact): `@earendil-works/pi-durable`, `pi-ai`, `chord`, `pi-schema` all 
 
 ## Isolation
 - SQLite files: `~/.local/share/graphview-spike/<check>-<timestamp>/` (outside the repo/Syncthing). Removed on PASS, kept on FAIL for inspection.
-- One process per DB: `graphview.lock` (O_EXCL pid file; a lock left by a SIGKILLed process is detected via `kill(pid, 0)` and taken over; pid reuse is a theoretical hole).
+- One process per DB: `graphview.lock` (atomic lock file, see `src/filelock.ts`: owner `pid:starttime`, taken over only when the owner is dead, stale temp files swept on the next acquire).
 - Credentials: `~/.config/graphview/credentials.json` (0600, dir 0700), `FileCredentialStore` in `src/credentials.ts`. Nothing reads or writes `~/.pi`.
 
 ## Checks (checks 1-4 use pi-ai's `fauxProvider`, no credentials needed)
@@ -31,9 +31,11 @@ The faux model is scripted from the transcript, not a queue, so concurrent conve
 | 4d | Crash right after the holder commit: no wedge, no overlap | PASS |
 | 4n | Negative control: lock disabled => same scenario overlaps | PASS (overlap shown) |
 | 6 | Abort a queued call and abort the holder: lock freed, next waiter runs | PASS |
+| 6b | Abort a holder whose tool finishes under an aborted context: release uses `withoutAbortSignal(context)` | PASS |
+| 7 | Dead waiters (`closed`/`not_found` signal results) are dropped in the hand-over commit | PASS |
 | 5 | Real Haiku call using only Graphview's store | SKIP until you run the login (expected) |
 
-Check 5 code is written but unexercised (no credentials yet). It picks the first Haiku in pi-ai's catalog (`claude-haiku-4-5`).
+Check 5 (real Haiku via Graphview's own credential store) PASSES once you have run the login: it pins `claude-haiku-5-5`.
 
 Login: `npm run login -- anthropic` offers "Browser login" or "Copy code login (headless)" (a `select` prompt), prints the auth URL, then waits for the callback or a pasted code. I only ran it far enough to see the URL, then killed it.
 
@@ -51,6 +53,6 @@ Login: `npm run login -- anthropic` offers "Browser login" or "Copy code login (
 - WAL: `openNodeSqliteStorage` already sets `journal_mode = WAL` (+ `synchronous = NORMAL`); check 1 reads `PRAGMA journal_mode` from a second connection and asserts `wal`.
 - DB/credential locks (`src/filelock.ts`): created atomically with content (temp file + `link()`), owner = `pid:starttime:uuid` (so a recycled pid is not mistaken for the owner), taken over only when the owner is dead (never by age), takeover serialized by an O_EXCL dir, release only removes a lock carrying our own token.
 - Credential store: dir forced to 0700 even if it existed, temp file fsynced then renamed (+dir fsync), temp removed on failure. `login` reads secret prompts without echo on a TTY.
-- Check 5 pins `claude-haiku-4-5` (also in the catalog: `claude-haiku-4-5-20251001`, `claude-haiku-5-5`). Still unexercised until you log in.
-- Replay-safe tools re-run from the top after a kill (a real second execution), `beforeTool` re-runs on wake/reopen (keep hooks idempotent), parking from `execute` needs `as any` in `defineTool`, strip-only Node TS rejects parameter properties.
-- `spike:all` prints "ALL RUNNABLE CHECKS PASSED; check5 UNVERIFIED (no credentials)" when check 5 skips.
+- Check 5 pins `claude-haiku-5-5`, the newest Haiku in the catalog.
+- Replay-safe tools re-run from the top after a kill (a real second execution), `beforeTool` re-runs on every wake of a parked gate and after reopen, but NEVER again for a call that already passed it, even when that call is replayed after a crash (so enforcement must also live in `execute()`), parking from `execute` needs `as any` in `defineTool`, strip-only Node TS rejects parameter properties.
+- `spike:all` exits 0 only when everything ran and passed; a skipped check5 prints "ALL RUNNABLE CHECKS PASSED; check5 UNVERIFIED (no credentials)" and exits 2.

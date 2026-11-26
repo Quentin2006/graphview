@@ -113,6 +113,12 @@ export interface LiveNode {
   checkpointApproved?: boolean;
   /** Why this node was marked stale (kept after it re-runs, for its panel). */
   staleReason?: string;
+  /** Revert is deferred until the user answers a stale checkpoint's "Re-run?". */
+  pendingRevert?: boolean;
+  /** Node ids whose output changed or was skipped; used to un-stale safely on Skip. */
+  staleCauses?: string[];
+  /** Human note after a Skip: the old applied output was kept. */
+  skipNote?: string;
 }
 
 export type LiveInboxKind = "question" | "held" | "spec-issue" | "failed" | "checkpoint" | "rerun";

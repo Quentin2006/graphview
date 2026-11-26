@@ -432,6 +432,7 @@ export function NodePanel({ graph, node, status, convo, live, inbox, onAction, o
           </select>
         </div>
         {live?.staleReason && <div className="msg sys" style={{ fontSize: 12 }}>Went stale: {live.staleReason}</div>}
+        {live?.skipNote && <div className="msg sys" style={{ fontSize: 12 }}>{live.skipNote}</div>}
         <div className="contract">
           <div><h5>Input contract</h5><ul>{node.input.files.length ? node.input.files.map((f) => <li key={f}>{f}</li>) : <li>Goal and requirements (from Architect)</li>}</ul></div>
           <div><h5>Output contract</h5><ul>{[...node.output.files, "summary"].map((f) => <li key={f}>{f}</li>)}</ul>

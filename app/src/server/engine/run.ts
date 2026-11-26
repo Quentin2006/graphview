@@ -4,6 +4,7 @@
 // with tx.signal, per-acquire grant keys, the execute()-level re-check that Pi Durable's replay needs because
 // beforeTool is never re-run for a call that already passed it, and withoutAbortSignal release in afterTool).
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readdir, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -56,6 +57,24 @@ export type NodeRunRec = {
   staleReason: string | null;
   /** Notes for the next submission (checkpoint send-back / spec-issue resume). */
   nextNotes: string | null;
+  /** A re-run is pending: its commit must not be reverted until the user answers "Re-run?". */
+  pendingRevert: boolean;
+  /** Status and causes remembered when a node went stale, so Skip can restore it safely. */
+  priorStatus: NodeStatus | null;
+  staleCauses: string[] | null;
+  skipNote: string | null;
+};
+
+/** Durable git intent: written before the git work, cleared only once it has landed. */
+export type GitOp = {
+  kind: "revert" | "apply";
+  node: string;
+  hash: string;
+  title: string;
+  summary: string;
+  files: string[];
+  nodes: string[];
+  hashes: string[];
 };
 
 export type InboxRec = {
@@ -81,11 +100,13 @@ export type RunDocState = {
   pokeSeq: number;
   nodes: Record<string, NodeRunRec>;
   inbox: InboxRec[];
+  /** In-flight graph-branch write, committed before git so a crash can finish or redo it deterministically. */
+  gitOp: GitOp | null;
 };
 
 export const RunDoc = defineDocFamily<RunDocState, string>({
   kind: "gv.run", version: 1, scope: "session", family: true,
-  initial: () => ({ runTaskId: null, status: "paused" as const, branch: "", pokeSeq: 0, nodes: {}, inbox: [] }),
+  initial: () => ({ runTaskId: null, status: "paused" as const, branch: "", pokeSeq: 0, nodes: {}, inbox: [], gitOp: null }),
   checkpointWhen: () => false,
 });
 
@@ -106,6 +127,25 @@ export const LockDoc = defineDocFamily<LockState, string>({
 });
 
 const plain = <T>(v: T): T => JSON.parse(JSON.stringify(v));
+
+/** One queue per graph for every mutation of graph/<name> and its worktrees. */
+const gitWriters = new Map<string, Promise<void>>();
+async function withGitWrite<T>(name: string, fn: () => Promise<T>): Promise<T> {
+  const previous = gitWriters.get(name) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  gitWriters.set(name, gate);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (gitWriters.get(name) === gate) gitWriters.delete(name);
+  }
+}
+
+/** Crash hooks are test-only; a production process must never be killed by a stray GV_TEST_* variable. */
+const testMode = () => process.env.NODE_ENV === "test" || Boolean(process.env.VITEST);
 
 /** The spike's command lock, one instance per graph (doc family key = graph name). */
 export class LockManager {
@@ -317,6 +357,10 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   /** Create or reuse the node's worktree from the current tip of the graph branch. */
   async function ensureNodeWorktree(name: string, id: string, rec: NodeRunRec): Promise<string | null> {
+    return withGitWrite(name, () => ensureNodeWorktreeUnlocked(name, id, rec));
+  }
+
+  async function ensureNodeWorktreeUnlocked(name: string, id: string, rec: NodeRunRec): Promise<string | null> {
     const dir = worktreeDir(name, id);
     const branch = nodeBranch(name, id);
     // Defense in depth: graph.json may have been hand-edited past the validator.
@@ -350,8 +394,10 @@ export function createRunEngine(opts: RunEngineOptions): {
   }
 
   async function removeNodeWorktree(name: string, id: string): Promise<void> {
-    await git(projectDir, ["worktree", "remove", "--force", worktreeDir(name, id)]).catch(() => {});
-    await git(projectDir, ["branch", "-D", nodeBranch(name, id)]).catch(() => {});
+    await withGitWrite(name, async () => {
+      await git(projectDir, ["worktree", "remove", "--force", worktreeDir(name, id)]).catch(() => {});
+      await git(projectDir, ["branch", "-D", nodeBranch(name, id)]).catch(() => {});
+    });
   }
 
   /** Find a node's apply commit by its trailers, not by ancestry (a cherry-pick changes the hash). */
@@ -363,11 +409,15 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   /** Cherry-pick the node's commit onto graph/<name> in a detached worktree; no checkout in the project dir. */
   async function applyToGraph(name: string, id: string, title: string, commit: string): Promise<{ ok: true } | { ok: false; error: string }> {
+    return withGitWrite(name, () => applyToGraphUnlocked(name, id, title, commit));
+  }
+
+  async function applyToGraphUnlocked(name: string, id: string, title: string, commit: string): Promise<{ ok: true } | { ok: false; error: string }> {
     if (await alreadyApplied(name, id, commit)) return { ok: true };
     const branch = graphBranch(name);
     const tip = await git(projectDir, ["rev-parse", "--verify", `refs/heads/${branch}`]);
     if (!tip.ok) return { ok: false, error: `the graph branch ${branch} is missing` };
-    const dir = join(dataDir, "worktrees", name, "_apply");
+    const dir = join(dataDir, "worktrees", name, `_apply-${randomUUID().slice(0, 8)}`);
     await rm(dir, { recursive: true, force: true }).catch(() => {});
     await mkdir(dirname(dir), { recursive: true });
     const add = await git(projectDir, ["worktree", "add", "--detach", dir, tip.out.trim()]);
@@ -498,18 +548,92 @@ export function createRunEngine(opts: RunEngineOptions): {
     return out;
   }
 
+  async function revertedHashes(name: string): Promise<Set<string>> {
+    const log = await git(projectDir, ["log", "--format=%B%x1e", `refs/heads/${graphBranch(name)}`]);
+    const out = new Set<string>();
+    if (!log.ok) return out;
+    for (const body of log.out.split("\x1e")) {
+      for (const m of body.matchAll(/^Graphview-Revert: (\S+)/gm)) out.add(m[1]!);
+    }
+    return out;
+  }
+
+  /** Revert already-scheduled hashes after a checkpoint decision, keeping the intent/crash protocol. */
+  async function finishPendingReverts(name: string, ids: string[]): Promise<{ ok: true } | { ok: false; error: string }> {
+    return withGitWrite(name, async () => {
+      const hashes = await unrevertedCommits(name, ids);
+      if (!hashes.length) return { ok: true as const };
+      await harness.commit(async (tx) => {
+        (await tx.doc(RunDoc, name, name)).gitOp = {
+          kind: "revert", node: "", hash: "", title: "", summary: "", files: [], nodes: ids, hashes,
+        };
+      }, ctx);
+      const result = await revertHashesUnlocked(name, hashes, ids);
+      await harness.commit(async (tx) => { (await tx.doc(RunDoc, name, name)).gitOp = null; }, ctx);
+      return result;
+    });
+  }
+
+  /** Finish or redo an in-flight graph write after a restart, then wake the scheduler. */
+  async function recoverGitOp(name: string): Promise<void> {
+    const op = (await harness.snapshot(RunDoc, name, ctx))?.gitOp;
+    if (!op) return;
+    if (op.kind === "revert") {
+      const doneHashes = await revertedHashes(name);
+      const missing = op.hashes.filter((h) => !doneHashes.has(h));
+      if (missing.length) {
+        const result = await revertHashes(name, missing, op.nodes);
+        if (!result.ok) return; // leave the intent for the next restart
+      }
+    } else {
+      if (!await alreadyApplied(name, op.node, op.hash)) {
+        const applied = await applyToGraph(name, op.node, op.title, op.hash);
+        if (!applied.ok) return;
+      }
+    }
+    await harness.commit(async (tx) => {
+      const d = await tx.doc(RunDoc, name, name);
+      d.gitOp = null;
+      if (op.kind === "apply") {
+        const rec = d.nodes[op.node];
+        if (rec) {
+          markDone(d, op.node, op.summary, op.files);
+          rec.pendingCommit = null;
+          rec.checkpointApproved = true;
+          for (const i of d.inbox) if (!i.resolved && i.kind === "checkpoint" && i.node === op.node) i.resolved = true;
+        }
+      }
+    }, ctx);
+    const fresh = await harness.snapshot(RunDoc, name, ctx);
+    for (const id of new Set([...op.nodes, op.node].filter(Boolean))) {
+      if (fresh?.nodes[id]?.status === "done") await removeNodeWorktree(name, id);
+    }
+    await wakeRun(name);
+  }
+
   /** Revert the nodes' landed outputs on graph/<name> in ONE commit with Graphview-Revert trailers. */
   async function revertApplied(name: string, ids: string[]): Promise<{ ok: true } | { ok: false; error: string }> {
-    const hashes = await unrevertedCommits(name, ids);
+    return withGitWrite(name, async () => {
+      const hashes = await unrevertedCommits(name, ids);
+      return hashes.length ? revertHashesUnlocked(name, hashes, ids) : { ok: true as const };
+    });
+  }
+
+  /** Revert an explicit set of hashes (used by intent recovery); safe to call after a partial crash. */
+  async function revertHashes(name: string, hashes: string[], ids: string[]): Promise<{ ok: true } | { ok: false; error: string }> {
+    return withGitWrite(name, () => revertHashesUnlocked(name, hashes, ids));
+  }
+
+  async function revertHashesUnlocked(name: string, hashes: string[], ids: string[]): Promise<{ ok: true } | { ok: false; error: string }> {
     if (hashes.length === 0) return { ok: true };
     const branch = graphBranch(name);
     const tip = await git(projectDir, ["rev-parse", "--verify", `refs/heads/${branch}`]);
     if (!tip.ok) return { ok: false, error: `the graph branch ${branch} is missing` };
-    const dir = join(dataDir, "worktrees", name, "_revert");
-    await rm(dir, { recursive: true, force: true }).catch(() => {});
+    const dir = join(dataDir, "worktrees", name, `_revert-${randomUUID().slice(0, 8)}`);
     await mkdir(dirname(dir), { recursive: true });
     const add = await git(projectDir, ["worktree", "add", "--detach", dir, tip.out.trim()]);
     if (!add.ok) return { ok: false, error: `could not open ${branch}: ${add.out.split("\n")[0]}` };
+    let crashAfterCommit = false;
     try {
       for (const hash of [...hashes].reverse()) {
         const reverted = await git(dir, ["revert", "--no-commit", hash]);
@@ -524,10 +648,13 @@ export function createRunEngine(opts: RunEngineOptions): {
       const head = await git(dir, ["rev-parse", "HEAD"]);
       const update = await git(projectDir, ["update-ref", `refs/heads/${branch}`, head.out.trim()]);
       if (!update.ok) return { ok: false, error: `could not advance ${branch}: ${update.out.split("\n")[0]}` };
+      // Test-only: die after the revert is durable but before the intent is marked complete.
+      crashAfterCommit = testMode() && process.env.GV_TEST_CRASH_AT === "after-revert";
       return { ok: true };
     } finally {
       await git(projectDir, ["worktree", "remove", "--force", dir]).catch(() => {});
       await rm(dir, { recursive: true, force: true }).catch(() => {});
+      if (crashAfterCommit) process.kill(process.pid, "SIGKILL");
     }
   }
 
@@ -551,20 +678,55 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   /** Reset the node branch/worktree to the current graph tip without changing its directory. */
   async function resetWorktreeToTip(name: string, id: string, rec: NodeRunRec): Promise<{ ok: true } | { ok: false; error: string }> {
-    const tip = await git(projectDir, ["rev-parse", "--verify", `refs/heads/${graphBranch(name)}`]);
-    if (!tip.ok) return { ok: false, error: `the graph branch ${graphBranch(name)} is missing` };
-    const wt = worktreeDir(name, id);
-    if (existsSync(wt)) {
-      const reset = await git(wt, ["reset", "--hard", tip.out.trim()]);
-      if (!reset.ok) return { ok: false, error: `could not reset the node worktree: ${reset.out.split("\n")[0]}` };
+    return withGitWrite(name, async () => {
+      const tip = await git(projectDir, ["rev-parse", "--verify", `refs/heads/${graphBranch(name)}`]);
+      if (!tip.ok) return { ok: false as const, error: `the graph branch ${graphBranch(name)} is missing` };
+      const wt = worktreeDir(name, id);
+      if (existsSync(wt)) {
+        const reset = await git(wt, ["reset", "--hard", tip.out.trim()]);
+        if (!reset.ok) return { ok: false as const, error: `could not reset the node worktree: ${reset.out.split("\n")[0]}` };
+      }
+      rec.baseCommit = tip.out.trim();
+      return { ok: true as const };
+    });
+  }
+
+  /** Reasons a node went stale: changed upstream nodes directly, or ask-first checkpoints on the path. */
+  function staleCauseMap(graph: Graph, sources: string[]): Record<string, string[]> {
+    const out: Record<string, string[]> = {};
+    for (const source of sources) {
+      const queue = [source];
+      const seen = new Set([source]);
+      while (queue.length) {
+        const id = queue.shift()!;
+        for (const e of graph.edges.filter((edge) => edge.from === id)) {
+          if (seen.has(e.to)) continue;
+          seen.add(e.to);
+          (out[e.to] ??= []).push(source);
+          // A path past an ask-first checkpoint does not invalidate its consumers until the user answers.
+          if (nodeOf(graph, e.to)?.checkpoint) continue;
+          queue.push(e.to);
+        }
+      }
     }
-    rec.baseCommit = tip.out.trim();
-    return { ok: true };
+    return out;
+  }
+
+  function makeFresh(rec: NodeRunRec, keepConversation = false): void {
+    rec.status = "waiting";
+    rec.submitted = false;
+    if (!keepConversation) rec.conversationId = null;
+    rec.baseCommit = null;
+    rec.pendingCommit = null;
+    rec.checkpointApproved = false;
+    rec.pendingRevert = false;
+    rec.priorStatus = null;
+    rec.staleCauses = null;
   }
 
   /**
-   * Invalidate `changed` nodes (their old applied output is reverted) and every transitive consumer that already
-   * started. Ordinary consumers re-run from a fresh worktree; checkpoint consumers ask first via the inbox.
+   * Invalidate `changed` nodes and their started consumers. Nodes behind an ask-first checkpoint keep their
+   * applied commits until the user answers; everyone else is reverted and re-runs from a fresh worktree.
    */
   async function invalidate(
     name: string, graph: Graph, changed: string[], reason: string,
@@ -572,49 +734,75 @@ export function createRunEngine(opts: RunEngineOptions): {
   ): Promise<{ ok: true } | { ok: false; error: string }> {
     const doc = await harness.snapshot(RunDoc, name, ctx);
     if (!doc) return { ok: false, error: "no such run" };
-    const stale = descendants(graph, changed).filter((id) =>
+    const allStale = descendants(graph, changed).filter((id) =>
       !changed.includes(id) && (doc.nodes[id]?.status ?? "waiting") !== "waiting");
-    const reverted = await revertApplied(name, [...changed, ...stale]);
-    if (!reverted.ok) return reverted;
-    const affected = await harness.commit(async (tx) => {
-      const d = await tx.doc(RunDoc, name, name);
-      for (const id of stale) {
-        const rec = d.nodes[id];
-        if (!rec) continue;
-        rec.staleReason = `${reason}: ${changed.join(", ")} changed`;
-        if (nodeOf(graph, id)?.checkpoint) {
+    const askFirst = allStale.filter((id) => nodeOf(graph, id)?.checkpoint);
+    const askSet = new Set(askFirst);
+    const deferred = descendants(graph, askFirst).filter((id) =>
+      !changed.includes(id) && !askSet.has(id) && (doc.nodes[id]?.status ?? "waiting") !== "waiting");
+    const deferredSet = new Set(deferred);
+    const immediate = allStale.filter((id) => !askSet.has(id) && !deferredSet.has(id));
+    const causes = staleCauseMap(graph, [...changed, ...askFirst]);
+    const revertIds = [...changed, ...immediate];
+    let failed: { ok: false; error: string } | null = null;
+
+    // Intent first, then git, then mark complete — all under one per-graph git queue.
+    await withGitWrite(name, async () => {
+      const hashes = await unrevertedCommits(name, revertIds);
+      const intent: GitOp = {
+        kind: "revert", node: "", hash: "", title: "", summary: "", files: [],
+        nodes: revertIds, hashes,
+      };
+      await harness.commit(async (tx) => {
+        const d = await tx.doc(RunDoc, name, name);
+        for (const id of askFirst) {
+          const rec = d.nodes[id];
+          if (!rec) continue;
+          rec.priorStatus = rec.status;
           rec.status = "stale";
+          rec.pendingRevert = true;
+          rec.staleCauses = plain(causes[id] ?? []);
+          rec.staleReason = `${reason}: ${changed.join(", ")} changed`;
           pushInbox(d, {
             id: `rerun-${id}.${rec.seq}`, kind: "rerun", node: id,
             conversationId: rec.conversationId ?? 0, taskId: null,
             text: `Re-run ${id}? ${rec.staleReason}`, resolved: false,
           });
-        } else {
-          rec.status = "waiting";
-          rec.submitted = false;
-          rec.conversationId = null;
-          rec.baseCommit = null;
-          rec.pendingCommit = null;
-          rec.checkpointApproved = false;
         }
+        for (const id of deferred) {
+          const rec = d.nodes[id];
+          if (!rec) continue;
+          rec.priorStatus = rec.status;
+          rec.status = "stale";
+          rec.pendingRevert = true;
+          rec.staleCauses = plain(causes[id] ?? []);
+          rec.staleReason = `${reason}: ${changed.join(", ")} changed; waiting for checkpoint decision: ${askFirst.join(", ")}`;
+        }
+        for (const id of immediate) {
+          const rec = d.nodes[id];
+          if (!rec) continue;
+          rec.staleReason = `${reason}: ${changed.join(", ")} changed`;
+          makeFresh(rec);
+        }
+        for (const id of changed) {
+          const rec = d.nodes[id];
+          if (!rec) continue;
+          makeFresh(rec, opts.keepConversation?.includes(id));
+          rec.failure = null;
+        }
+        if (d.status === "done" || d.status === "attention") d.status = "running";
+        if (hashes.length) d.gitOp = intent;
+      }, ctx);
+      if (hashes.length) {
+        const reverted = await revertHashesUnlocked(name, hashes, revertIds);
+        await harness.commit(async (tx) => { (await tx.doc(RunDoc, name, name)).gitOp = null; }, ctx);
+        if (!reverted.ok) failed = reverted;
       }
-      for (const id of changed) {
-        const rec = d.nodes[id];
-        if (!rec) continue;
-        rec.status = "waiting";
-        rec.submitted = false;
-        rec.pendingCommit = null;
-        rec.failure = null;
-        rec.staleReason = null;
-        if (!opts.keepConversation?.includes(id)) rec.conversationId = null;
-      }
-      if (d.status === "done" || d.status === "attention") d.status = "running";
-      return [...stale, ...changed];
-    }, ctx);
-    // Teardown outside the durable commit: a fresh worktree is created from the reverted graph tip.
-    for (const id of affected) {
+    });
+    if (failed) return failed;
+    // Teardown outside the git queue: the re-run gets a fresh worktree off the reverted graph tip.
+    for (const id of [...immediate, ...changed]) {
       if (opts.keepWorktree?.includes(id)) continue;
-      if (stale.includes(id) && nodeOf(graph, id)?.checkpoint) continue; // ask first: keep its worktree
       await abortConversation(doc.nodes[id]!);
       await removeNodeWorktree(name, id);
     }
@@ -822,21 +1010,30 @@ export function createRunEngine(opts: RunEngineOptions): {
           }, context);
           return text(`Passed checks. Waiting at a checkpoint for approval: ${matching.join(", ")}. Nothing was applied to ${graphBranch(name)} yet.`);
         }
+        await api.commit(async (tx) => {
+          (await tx.doc(RunDoc, name, name)).gitOp = {
+            kind: "apply", node: where.node, hash, title: node.title,
+            summary: String(args.summary), files: plain(matching), nodes: [], hashes: [],
+          };
+        }, context);
         const applied = await applyToGraph(name, where.node, node.title, hash);
         if (!applied.ok) {
           await api.commit(async (tx) => {
             const doc = await tx.doc(RunDoc, name, name);
+            doc.gitOp = null;
             failNode(doc, where.node, doc.nodes[where.node]?.seq ?? 0, applied.error);
           }, context);
           return text(applied.error, true);
         }
         // Test-only fault injection: die after the cherry-pick but before the durable done record.
-        if (process.env.GV_TEST_CRASH_AT === "after-apply" && process.env.GV_TEST_CRASH_NODE === where.node) {
+        if (testMode() && process.env.GV_TEST_CRASH_AT === "after-apply" && process.env.GV_TEST_CRASH_NODE === where.node) {
           process.kill(process.pid, "SIGKILL");
         }
 
         await api.commit(async (tx) => {
-          markDone(await tx.doc(RunDoc, name, name), where.node, String(args.summary), matching);
+          const d = await tx.doc(RunDoc, name, name);
+          markDone(d, where.node, String(args.summary), matching);
+          d.gitOp = null;
         }, context);
         await removeNodeWorktree(name, where.node);
         return text(`Accepted. Applied to ${graphBranch(name)}: ${matching.join(", ")}. The node is done.`);
@@ -1038,7 +1235,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         // Stale ordinary nodes re-run on their own; stale checkpoints wait for the user's "Re-run?" answer.
         const ready = (id: string): boolean => {
           const s = statusOf(id);
-          return s === "waiting" || (s === "stale" && !nodeOf(graph, id)?.checkpoint);
+          return s === "waiting" || (s === "stale" && !nodeOf(graph, id)?.checkpoint && !afterFails?.nodes[id]?.pendingRevert);
         };
         const cap = graph.parallelCap && graph.parallelCap > 0 ? graph.parallelCap : 3;
         let slots = cap - graph.nodes.filter((n) => statusOf(n.id) === "running").length;
@@ -1124,6 +1321,10 @@ export function createRunEngine(opts: RunEngineOptions): {
             checkpointApproved: false,
             staleReason: null,
             nextNotes: null,
+            pendingRevert: false,
+            priorStatus: null,
+            staleCauses: null,
+            skipNote: null,
           };
         }
       }
@@ -1167,6 +1368,9 @@ export function createRunEngine(opts: RunEngineOptions): {
           pendingCommit: r.pendingCommit ?? undefined,
           checkpointApproved: r.checkpointApproved ?? undefined,
           staleReason: r.staleReason ?? undefined,
+          pendingRevert: r.pendingRevert ?? undefined,
+          staleCauses: r.staleCauses ?? undefined,
+          skipNote: r.skipNote ?? undefined,
         }])),
       }
       : null;
@@ -1278,14 +1482,25 @@ export function createRunEngine(opts: RunEngineOptions): {
       const graph = await readGraph(name);
       const def = graph && nodeOf(graph, node);
       if (!graph || !def) return { ok: false, error: "the graph design is unreadable" };
-      const applied = await applyToGraph(name, node, def.title, rec.pendingCommit);
-      if (!applied.ok) return { ok: false, error: applied.error };
+      const hash = rec.pendingCommit;
+      await harness.commit(async (tx) => {
+        (await tx.doc(RunDoc, name, name)).gitOp = {
+          kind: "apply", node, hash, title: def.title, summary: rec.summary ?? "",
+          files: plain(rec.outputFiles ?? []), nodes: [], hashes: [],
+        };
+      }, ctx);
+      const applied = await applyToGraph(name, node, def.title, hash);
+      if (!applied.ok) {
+        await harness.commit(async (tx) => { (await tx.doc(RunDoc, name, name)).gitOp = null; }, ctx);
+        return { ok: false, error: applied.error };
+      }
       await harness.commit(async (tx) => {
         const d = await tx.doc(RunDoc, name, name);
         const r = d.nodes[node];
         markDone(d, node, r.summary ?? "", r.outputFiles ?? undefined);
         r.pendingCommit = null;
         r.checkpointApproved = true;
+        d.gitOp = null;
         for (const i of d.inbox) if (!i.resolved && i.kind === "checkpoint" && i.node === node) i.resolved = true;
       }, ctx);
       await removeNodeWorktree(name, node);
@@ -1328,25 +1543,55 @@ export function createRunEngine(opts: RunEngineOptions): {
       if (!doc || !rec || rec.status !== "stale" || !graph || !nodeOf(graph, node)?.checkpoint) {
         return { ok: false, error: `node "${node}" has no pending re-run question` };
       }
+      // Descendants held behind this checkpoint; their own commits were deliberately not reverted yet.
+      const waitingBehind = Object.entries(doc.nodes)
+        .filter(([id, r]) => id !== node && r.status === "stale" && r.pendingRevert && (r.staleCauses ?? []).includes(node))
+        .map(([id]) => id);
+      const stillStale: string[] = [];
       await harness.commit(async (tx) => {
         const d = await tx.doc(RunDoc, name, name);
         const r = d.nodes[node];
         for (const i of d.inbox) if (!i.resolved && i.kind === "rerun" && i.node === node) i.resolved = true;
         if (yes) {
-          r.status = "waiting";
-          r.submitted = false;
-          r.conversationId = null;
-          r.baseCommit = null;
-          r.pendingCommit = null;
-          r.checkpointApproved = false;
+          makeFresh(r); // re-run: its commit (and its consumers') may now be reverted
         } else {
-          r.status = r.checkpointApproved ? "done" : "checkpoint";
+          r.status = r.priorStatus ?? (r.checkpointApproved ? "done" : "checkpoint");
+          r.pendingRevert = false;
+          r.staleCauses = null;
+          r.staleReason = null;
+          r.skipNote = `skipped re-run (kept output from ${r.finishedAt ?? new Date().toISOString()})`;
+        }
+        for (const id of waitingBehind) {
+          const behind = d.nodes[id];
+          if (!behind) continue;
+          if (yes) {
+            makeFresh(behind);
+          } else {
+            const remaining = (behind.staleCauses ?? []).filter((cause) => cause !== node);
+            if (remaining.length === 0) {
+              behind.status = behind.priorStatus ?? (behind.checkpointApproved ? "done" : "checkpoint");
+              behind.pendingRevert = false;
+              behind.staleCauses = null;
+              behind.staleReason = null;
+            } else {
+              behind.staleCauses = remaining;
+              behind.staleReason = `${behind.staleReason ?? "stale"}; checkpoint "${node}" skipped; still stale from ${remaining.join(", ")}`;
+              makeFresh(behind); // its remaining cause still requires a re-run
+              stillStale.push(id);
+            }
+          }
         }
       }, ctx);
-      if (yes) {
-        await removeNodeWorktree(name, node);
-        await wakeRun(name);
+      const toRevert = yes ? [node, ...waitingBehind] : stillStale;
+      if (toRevert.length) {
+        const reverted = await finishPendingReverts(name, toRevert);
+        if (!reverted.ok) return { ok: false, error: reverted.error };
       }
+      for (const id of toRevert) {
+        await abortConversation(doc.nodes[id]!);
+        await removeNodeWorktree(name, id);
+      }
+      await wakeRun(name); // both Yes and Skip must let the scheduler move on
       return { ok: true };
     },
 
@@ -1416,8 +1661,13 @@ export function createRunEngine(opts: RunEngineOptions): {
       try { dirs = await readdir(join(projectDir, ".graph"), { withFileTypes: true }); } catch { return; }
       for (const d of dirs.filter((x) => x.isDirectory())) {
         const name = d.name;
-        const doc = await harness.snapshot(RunDoc, name, ctx);
+        let doc = await harness.snapshot(RunDoc, name, ctx);
         const graph = await readGraph(name);
+        // Deterministic crash recovery: finish or redo the git write whose intent was committed before it.
+        if (doc?.gitOp) {
+          await recoverGitOp(name);
+          doc = await harness.snapshot(RunDoc, name, ctx);
+        }
         if (doc && graph) {
           const stale = Object.keys(doc.nodes).filter((id) => !graph.nodes.some((n) => n.id === id));
           for (const id of stale) await removeNodeWorktree(name, id);
@@ -1427,7 +1677,7 @@ export function createRunEngine(opts: RunEngineOptions): {
           }, ctx);
         }
         const runnableStale = doc && graph && Object.entries(doc.nodes).some(([id, r]) =>
-          r.status === "stale" && !graph.nodes.find((n) => n.id === id)?.checkpoint);
+          r.status === "stale" && !r.pendingRevert && !graph.nodes.find((n) => n.id === id)?.checkpoint);
         if (!doc || doc.status !== "running") {
           if (doc) {
             for (const [id, rec] of Object.entries(doc.nodes)) if (rec.status === "done") await removeNodeWorktree(name, id);

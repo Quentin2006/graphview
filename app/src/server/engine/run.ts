@@ -5,8 +5,8 @@
 // beforeTool is never re-run for a call that already passed it, and withoutAbortSignal release in afterTool).
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readdir, rm } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import { withoutAbortSignal, type Context } from "@earendil-works/chord/context";
 import { arr, bool, num, obj, opt, str } from "@earendil-works/pi-schema";
 import {
@@ -45,6 +45,8 @@ export type NodeRunRec = {
   notifyKey: string | null;
   /** Set once the start submission is admitted; the startup reconcile heals a crash in that window. */
   submitted: boolean;
+  /** The graph-branch commit the node's worktree was created from; submit diffs everything against it. */
+  baseCommit: string | null;
 };
 
 export type InboxRec = {
@@ -153,21 +155,37 @@ export class LockManager {
   }
 }
 
-// ---- command classification (best effort, un-anchored so `cd x && npm test` is caught) ----------------
+// ---- command classification ------------------------------------------------------------
+// Best effort, not a sandbox: scripts, `node -e` and npm lifecycle scripts can still run git, and symlinks
+// can escape a worktree. A hard guarantee needs an OS sandbox. With per-node worktrees the app still commits
+// only contract files and graph/<name> is written only by the app.
 
-const GIT_BLOCK = /(^|[;&|(`]\s*|\$\(\s*)git\s+(commit|push|reset|checkout|switch|branch|merge|rebase|restore)\b/;
+// Un-anchored so `cd x && npm test`, `GIT_DIR=.git git commit` and `git -C . commit` are all caught.
+const GIT_BLOCK = /\bgit(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*\s+(commit|push|reset|checkout|switch|branch|merge|rebase|restore)\b/i;
 const OUTSIDE_WRITE = /\b(rm|mv|cp|mkdir|touch|tee|ln)\b[^;&|]*\s(\/[A-Za-z0-9_]|\.\.\/)/;
 const HOLD = /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b|curl[^|;&]*\|\s*(sudo\s+)?(ba)?sh\b|wget[^|;&]*\|\s*(ba)?sh\b|\bnpm\s+publish\b/;
-const LOCK = /\b(npm|pnpm|yarn|bun)\s+(install|ci|test|run\s+build|run\s+test)\b|\bnpx\s+(?:--yes\s+)?prisma\s+(migrate|db)\b|\bdocker(\s+compose)?\s+/;
+const LOCK = /\b(npm|pnpm|yarn|bun)\s+(install|ci|publish|test|run\s+build|run\s+test)\b|\bnpx\s+(?:--yes\s+)?prisma\s+(migrate|db)\b|\bdocker(\s+compose)?\s+/;
+const SHELL_WRAP = /(?:^|[\s;&|`(])(?:(?:bash|sh|zsh|dash)\s+-c|eval)\s+(['"])([\s\S]*?)\1/i;
+
+/** Look inside `bash -c "…"` / `eval "…"` strings too (bounded so a hostile string cannot spin). */
+function unwrap(command: string): string {
+  let s = command;
+  for (let i = 0; i < 3; i++) {
+    const m = SHELL_WRAP.exec(s);
+    if (!m) break;
+    s = m[2]!;
+  }
+  return s;
+}
 
 export interface Classified { block?: string; hold?: boolean; lock?: boolean }
 
 export function classify(command: string): Classified {
-  if (GIT_BLOCK.test(command)) return { block: "git history is the app's; never commit, push, reset, check out or branch" };
-  if (OUTSIDE_WRITE.test(command)) return { block: "the command writes outside the project directory" };
-  if (HOLD.test(command)) return { hold: true };
-  if (LOCK.test(command)) return { lock: true };
-  return {};
+  const inner = unwrap(command);
+  if (GIT_BLOCK.test(inner) || GIT_BLOCK.test(command)) return { block: "git history is the app's; never commit, push, reset, check out or branch" };
+  if (OUTSIDE_WRITE.test(inner)) return { block: "the command writes outside the node's worktree" };
+  // Hold and lock are independent: an approved `npm publish` still waits for the graph's command lock.
+  return { ...(HOLD.test(inner) ? { hold: true } : {}), ...(LOCK.test(inner) ? { lock: true } : {}) };
 }
 
 // ---- prompts ------------------------------------------------------------------------
@@ -205,6 +223,8 @@ Do the work now.`;
 
 export interface RunEngineOptions {
   projectDir: string;
+  /** Where this project's SQLite file and the per-node worktrees live. */
+  dataDir: string;
   /** The engine's background context. */
   context: Context;
   /** The engine's note() into the Architect conversation (spec issues are routed there). */
@@ -245,7 +265,7 @@ export function createRunEngine(opts: RunEngineOptions): {
   runTask: RunTaskDef;
   api: RunApi;
 } {
-  const { projectDir } = opts;
+  const { projectDir, dataDir } = opts;
   const ctx = opts.context;
   let harness: Harness;
   const locks = new Map<string, LockManager>();
@@ -260,6 +280,79 @@ export function createRunEngine(opts: RunEngineOptions): {
   const graphJsonPath = (name: string) => join(projectDir, ".graph", name, "graph.json");
   const readGraph = (name: string): Promise<Graph | null> => readJson<Graph>(graphJsonPath(name));
   const nodeOf = (g: Graph, id: string) => g.nodes.find((n) => n.id === id);
+
+  // ---- one worktree per node ------------------------------------------------------------
+  const graphBranch = (name: string) => `graph/${name}`;
+  // Git forbids refs/heads/graph/<name>/node/<id> while refs/heads/graph/<name> exists, so use a sibling tree.
+  const nodeBranch = (name: string, id: string) => `node/${name}/${id}`;
+  const worktreeDir = (name: string, id: string) => join(dataDir, "worktrees", name, id);
+
+  async function worktreeRegistered(dir: string): Promise<boolean> {
+    const list = await git(projectDir, ["worktree", "list", "--porcelain"]);
+    return list.ok && list.out.split("\n").some((l) => l.startsWith("worktree ") && resolve(l.slice(9)) === resolve(dir));
+  }
+
+  /** Create or reuse the node's worktree from the current tip of the graph branch. */
+  async function ensureNodeWorktree(name: string, id: string, rec: NodeRunRec): Promise<string | null> {
+    const dir = worktreeDir(name, id);
+    const branch = nodeBranch(name, id);
+    const tip = await git(projectDir, ["rev-parse", "--verify", "--quiet", `refs/heads/${graphBranch(name)}`]);
+    if (!tip.ok) return null;
+    const base = tip.out.trim();
+    await mkdir(dirname(dir), { recursive: true });
+    if (await worktreeRegistered(dir)) {
+      if (existsSync(dir)) {
+        if (!rec.baseCommit) {
+          const head = await git(dir, ["rev-parse", "HEAD"]);
+          rec.baseCommit = head.ok ? head.out.trim() : base;
+        }
+        return dir;
+      }
+      await git(projectDir, ["worktree", "prune"]); // a stale registration would block re-adding the branch
+    }
+    if (existsSync(dir)) await rm(dir, { recursive: true, force: true });
+    const exists = await git(projectDir, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]);
+    const added = exists.ok
+      ? await git(projectDir, ["worktree", "add", dir, branch])
+      : await git(projectDir, ["worktree", "add", "-b", branch, dir, base]);
+    if (!added.ok) return null;
+    if (!rec.baseCommit) {
+      const merge = await git(dir, ["merge-base", branch, graphBranch(name)]);
+      rec.baseCommit = merge.ok ? merge.out.trim() : base;
+    }
+    return dir;
+  }
+
+  async function removeNodeWorktree(name: string, id: string): Promise<void> {
+    await git(projectDir, ["worktree", "remove", "--force", worktreeDir(name, id)]).catch(() => {});
+    await git(projectDir, ["branch", "-D", nodeBranch(name, id)]).catch(() => {});
+  }
+
+  /** Cherry-pick the node's commit onto graph/<name> in a detached worktree; no checkout in the project dir. */
+  async function applyToGraph(name: string, commit: string): Promise<{ ok: true } | { ok: false; error: string }> {
+    const branch = graphBranch(name);
+    const tip = await git(projectDir, ["rev-parse", "--verify", `refs/heads/${branch}`]);
+    if (!tip.ok) return { ok: false, error: `the graph branch ${branch} is missing` };
+    const dir = join(dataDir, "worktrees", name, "_apply");
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+    await mkdir(dirname(dir), { recursive: true });
+    const add = await git(projectDir, ["worktree", "add", "--detach", dir, tip.out.trim()]);
+    if (!add.ok) return { ok: false, error: `could not open ${branch}: ${add.out.split("\n")[0]}` };
+    try {
+      const pick = await git(dir, ["cherry-pick", commit]);
+      if (!pick.ok) {
+        await git(dir, ["cherry-pick", "--abort"]).catch(() => {});
+        return { ok: false, error: `could not apply the node's output to ${branch}: ${pick.out.split("\n")[0]}` };
+      }
+      const head = await git(dir, ["rev-parse", "HEAD"]);
+      const update = await git(projectDir, ["update-ref", `refs/heads/${branch}`, head.out.trim()]);
+      if (!update.ok) return { ok: false, error: `could not advance ${branch}: ${update.out.split("\n")[0]}` };
+      return { ok: true };
+    } finally {
+      await git(projectDir, ["worktree", "remove", "--force", dir]).catch(() => {});
+      await rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
 
   async function lookupNode(conversationId: number): Promise<{ graph: string; node: string } | null> {
     const idx = await harness.snapshot(NodeIndex, String(conversationId), ctx);
@@ -295,9 +388,9 @@ export function createRunEngine(opts: RunEngineOptions): {
     rec.finishedAt = new Date().toISOString();
   };
 
-  const runShell = (command: string, timeoutMs: number): Promise<{ ok: boolean; out: string; code: number }> =>
+  const runShell = (command: string, timeoutMs: number, cwd: string): Promise<{ ok: boolean; out: string; code: number }> =>
     new Promise((resolve) => {
-      execFile("bash", ["-c", command], { cwd: projectDir, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+      execFile("bash", ["-c", command], { cwd, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
         resolve({ ok: !err, out: `${stdout ?? ""}${stderr ?? ""}`.slice(-8000), code: (err as { code?: number } | null)?.code ?? 0 });
       });
     });
@@ -374,29 +467,43 @@ export function createRunEngine(opts: RunEngineOptions): {
       const held = await lock.acquire(Number(api.taskId), "lock.submit", context);
       if (!held.granted) return { kind: "sleep", signals: [Grant.key(held.key)] } as any;
 
+      const rec = (await harness.snapshot(RunDoc, name, ctx))?.nodes[where.node];
+      const wt = rec ? await ensureNodeWorktree(name, where.node, rec) : null;
+      if (!wt || !rec) return text("the node worktree is missing and could not be recreated", true);
+      const baseCommit = rec.baseCommit ?? "";
+
       try {
-        // -uall: otherwise a new output file shows up as its untracked parent directory, outside the contract.
-        const status = await git(projectDir, ["status", "--porcelain", "--untracked-files=all"]);
+        // Every change in this worktree is the node's own, including bash side effects. -uall keeps new
+        // output files as files, not their untracked parent directory.
+        const status = await git(wt, ["status", "--porcelain", "--untracked-files=all"]);
         if (!status.ok) return text(`git status failed: ${status.out.split("\n")[0]}`, true);
-        const changed = status.out.split("\n").filter(Boolean).map((l) => l.slice(3).split(" -> ").at(-1)!);
+        const diff = baseCommit ? await git(wt, ["diff", "--name-only", baseCommit, "--"]) : { ok: true, out: "" };
+        const changed = [...new Set([
+          ...status.out.split("\n").filter(Boolean).map((l) => l.slice(3).split(" -> ").at(-1)!),
+          ...diff.out.split("\n").filter(Boolean),
+        ])];
         const outGlobs = node.output.files;
 
-        // Crash-replay heal: nothing changed and our commit is already HEAD -> mark done, don't fail.
+        // Crash-replay heal: a committed-but-not-applied node still has its commit on the node branch.
         if (changed.length === 0) {
-          const head = await git(projectDir, ["log", "-1", "--format=%s"]);
-          if (head.ok && head.out.trim() === `graphview: ${node.title}`) {
+          const head = await git(wt, ["log", "-1", "--format=%H%x1f%s"]);
+          if (head.ok && head.out.split("\x1f")[1] === `graphview: ${node.title}`) {
+            const hash = head.out.split("\x1f")[0];
+            const applied = await git(projectDir, ["merge-base", "--is-ancestor", hash, `refs/heads/${graphBranch(name)}`]);
+            if (!applied.ok) {
+              const result = await applyToGraph(name, hash);
+              if (!result.ok) return text(result.error, true);
+            }
             await api.commit(async (tx) => {
               markDone(await tx.doc(RunDoc, name, name), where.node, String(args.summary), undefined);
             }, context);
+            await removeNodeWorktree(name, where.node);
             return text("accepted (recovered after a restart): your output was already committed.");
           }
         }
 
-        // A parallel sibling's output is uncommitted in the shared worktree until its own submit; it is not
-        // this node's violation. Only changes nobody declared are.
-        const siblingGlobs = graph.nodes.filter((n) => n.id !== where.node).flatMap((n) => n.output.files);
         const matching = changed.filter((p) => matchesAny(outGlobs, p));
-        const outside = changed.filter((p) => !matchesAny(outGlobs, p) && !matchesAny(siblingGlobs, p));
+        const outside = changed.filter((p) => !matchesAny(outGlobs, p));
         if (outside.length > 0 || matching.length === 0) {
           const why = outside.length
             ? `Changes outside your output contract: ${outside.join(", ")}. Only ${outGlobs.join(", ")} may change.`
@@ -408,7 +515,7 @@ export function createRunEngine(opts: RunEngineOptions): {
           return text(why, true);
         }
         for (const g of outGlobs) {
-          if (isLiteralPath(g) && !existsSync(join(projectDir, g))) {
+          if (isLiteralPath(g) && !existsSync(join(wt, g))) {
             const why = `Declared output "${g}" does not exist.`;
             await api.commit(async (tx) => {
               const doc = await tx.doc(RunDoc, name, name);
@@ -419,7 +526,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         }
 
         if (node.output.check) {
-          const check = await runShell(node.output.check, 10 * 60_000);
+          const check = await runShell(node.output.check, 10 * 60_000, wt);
           if (!check.ok || check.code !== 0) {
             const why = `Check command failed (${node.output.check}, exit ${check.ok ? check.code : "none"}):\n${check.out}`;
             await api.commit(async (tx) => {
@@ -430,14 +537,24 @@ export function createRunEngine(opts: RunEngineOptions): {
           }
         }
 
-        const add = await git(projectDir, ["add", "--", ...matching]);
-        const commit = add.ok ? await git(projectDir, ["commit", "-m", `graphview: ${node.title}`, "--", ...matching]) : { ok: false, out: add.out };
+        const add = await git(wt, ["add", "--", ...matching]);
+        const commit = add.ok ? await git(wt, ["commit", "-m", `graphview: ${node.title}`, "--", ...matching]) : { ok: false, out: add.out };
         if (!commit.ok) return text(`could not commit your output: ${commit.out.split("\n")[0]}`, true);
+        const hash = (await git(wt, ["rev-parse", "HEAD"])).out.trim();
+        const applied = await applyToGraph(name, hash);
+        if (!applied.ok) {
+          await api.commit(async (tx) => {
+            const doc = await tx.doc(RunDoc, name, name);
+            failNode(doc, where.node, doc.nodes[where.node]?.seq ?? 0, applied.error);
+          }, context);
+          return text(applied.error, true);
+        }
 
         await api.commit(async (tx) => {
           markDone(await tx.doc(RunDoc, name, name), where.node, String(args.summary), matching);
         }, context);
-        return text(`Accepted. Committed on ${before?.branch || "the graph branch"}: ${matching.join(", ")}. The node is done.`);
+        await removeNodeWorktree(name, where.node);
+        return text(`Accepted. Applied to ${graphBranch(name)}: ${matching.join(", ")}. The node is done.`);
       } finally {
         // An abort-marked invocation context cannot write; release with the signal stripped (as the spike does).
         await lock.release(Number(api.taskId), withoutAbortSignal(context)).catch(() => {});
@@ -449,7 +566,7 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   const bashTool = defineTool({
     name: "bash",
-    description: "Run a shell command in the project directory. Returns combined stdout and stderr; a nonzero exit is an error. Git history commands and writes outside the project are blocked; risky commands wait for the user's approval; shared-state commands (install, test, build, migrate, docker) wait for a per-graph lock.",
+    description: "Run a shell command in this node's worktree. Returns combined stdout and stderr; a nonzero exit is an error. Git history commands and writes outside the worktree are blocked; risky commands wait for the user's approval; shared-state commands (install, test, build, migrate, docker, publish) wait for a per-graph lock.",
     parameters: obj({ command: str(), timeout: opt(num({ description: "Timeout in seconds" })) }),
     replay: "safe",
     outputLimits: { retain: "tail" },
@@ -551,6 +668,12 @@ export function createRunEngine(opts: RunEngineOptions): {
     const node = graph && nodeOf(graph, nodeId);
     if (!rec || !graph || !node || rec.submitted) return;
 
+    const wt = await ensureNodeWorktree(name, nodeId, rec);
+    if (!wt) return;
+    await harness.commit(async (tx) => {
+      (await tx.doc(RunDoc, name, name)).nodes[nodeId].baseCommit = rec.baseCommit;
+    }, ctx);
+
     let convId = rec.conversationId;
     if (convId === null) {
       const conv = await harness.createConversation({
@@ -558,7 +681,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         agent: {
           model: parseModel(node.model ?? graph.defaultModel ?? "anthropic/claude-sonnet-5-5"),
           instructions: nodePrompt(node),
-          cwd: projectDir,
+          cwd: wt,
           extensions: [nodeExtension] as any,
           maxTurns: 40,
         },
@@ -636,7 +759,7 @@ export function createRunEngine(opts: RunEngineOptions): {
             const d = await tx.doc(RunDoc, name, name);
             d.nodes[node.id] = {
               ...(d.nodes[node.id] ?? { checkpoint: node.checkpoint }),
-              status: "running", conversationId: null, submitted: false, seq,
+              status: "running", conversationId: null, submitted: false, seq, baseCommit: null,
               notifyKey: `node.${node.id}.${seq}`,
             };
           }, context);
@@ -695,6 +818,7 @@ export function createRunEngine(opts: RunEngineOptions): {
             conversationId: null,
             submitted: false,
             seq: 0,
+            baseCommit: null,
             checkpoint: node.checkpoint ?? false,
             finishedAt: null,
             summary: null,
@@ -768,6 +892,10 @@ export function createRunEngine(opts: RunEngineOptions): {
     async startRun(name, branch) {
       const doc = await harness.snapshot(RunDoc, name, ctx);
       if (doc?.runTaskId && (await taskState(doc.runTaskId)) === "live") return { ok: true };
+      for (const [id, rec] of Object.entries(doc?.nodes ?? {})) {
+        if (rec.status === "done") await removeNodeWorktree(name, id);
+      }
+      await git(projectDir, ["worktree", "prune"]).catch(() => {});
       await createRunTask(name, branch);
       return { ok: true };
     },
@@ -838,12 +966,30 @@ export function createRunEngine(opts: RunEngineOptions): {
       if (!doc || !rec || rec.status === "running" || rec.status === "done") {
         return { ok: false, error: `node "${node}" cannot be re-run now` };
       }
+      // Keep the worktree, but bring it up to the graph tip so fixes committed since the failure are visible.
+      let base = rec.baseCommit;
+      const tip = await git(projectDir, ["rev-parse", "--verify", `refs/heads/${graphBranch(name)}`]);
+      if (tip.ok && rec.baseCommit && tip.out.trim() !== rec.baseCommit) {
+        const wt = worktreeDir(name, node);
+        const sync = existsSync(wt)
+          ? await git(wt, ["read-tree", "-u", "-m", rec.baseCommit, tip.out.trim()])
+          : { ok: false, out: "worktree missing" };
+        if (sync.ok) {
+          await git(wt, ["reset", "--soft", tip.out.trim()]); // move HEAD so the updated files are not "outside"
+          base = tip.out.trim();
+        } else {
+          await git(wt, ["reset", "--hard", tip.out.trim()]).catch(() => {});
+          base = tip.out.trim();
+        }
+      }
+      const nextBase = base;
       await harness.commit(async (tx) => {
         const d = await tx.doc(RunDoc, name, name);
         d.nodes[node].status = "waiting";
         d.nodes[node].submitted = false;
         d.nodes[node].conversationId = null;
         d.nodes[node].failure = null;
+        d.nodes[node].baseCommit = nextBase;
         if (d.status === "attention" || d.status === "done") d.status = "running";
       }, ctx);
       await pokeUntil(name, async () => {
@@ -865,12 +1011,29 @@ export function createRunEngine(opts: RunEngineOptions): {
         const name = d.name;
         const doc = await harness.snapshot(RunDoc, name, ctx);
         if (!doc || doc.status !== "running") {
-          if (doc) await lockFor(name).reconcile(ctx); // a paused run may still hold the lock
+          if (doc) {
+            for (const [id, rec] of Object.entries(doc.nodes)) if (rec.status === "done") await removeNodeWorktree(name, id);
+            await git(projectDir, ["worktree", "prune"]).catch(() => {});
+            await lockFor(name).reconcile(ctx); // a paused run may still hold the lock
+          }
           continue;
         }
         for (const [id, rec] of Object.entries(doc.nodes)) {
-          if (rec.status === "running" && !rec.submitted) await startNodeSubmission(name, id, doc.runTaskId ?? 0);
+          if (rec.status === "done") {
+            await removeNodeWorktree(name, id);
+            continue;
+          }
+          if (rec.status === "running") {
+            if (!existsSync(worktreeDir(name, id))) {
+              const created = await ensureNodeWorktree(name, id, rec);
+              if (created) await harness.commit(async (tx) => {
+                (await tx.doc(RunDoc, name, name)).nodes[id].baseCommit = rec.baseCommit;
+              }, ctx);
+            }
+            if (!rec.submitted) await startNodeSubmission(name, id, doc.runTaskId ?? 0);
+          }
         }
+        await git(projectDir, ["worktree", "prune"]).catch(() => {});
         await lockFor(name).reconcile(ctx);
       }
     },

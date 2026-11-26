@@ -18,27 +18,18 @@ export type BranchOutcome =
   | { ok: true; branch: string; created: boolean };
 
 /**
- * Phase 3 working copy: the project directory itself, on the graph's branch `graph/<name>`.
- * Refuses a dirty tree (a run must never sweep uncommitted work into its commits); creates the branch from HEAD
- * when missing. Per-graph worktrees come in phase 5.
+ * The graph branch `graph/<name>` is created from the project's HEAD commit when missing. The project working
+ * copy is never checked out or written: each node edits its own worktree under the app data dir.
  */
 export async function prepareRunBranch(projectDir: string, name: string): Promise<BranchOutcome> {
   const inside = await git(projectDir, ["rev-parse", "--is-inside-work-tree"]);
   if (!inside.ok || inside.out.trim() !== "true") return { ok: false, status: 409, error: "the project is not a git repository — a run needs git" };
-  const dirty = await git(projectDir, ["status", "--porcelain"]);
-  if (!dirty.ok) return { ok: false, status: 409, error: `git status failed: ${dirty.out.split("\n")[0]}` };
-  if (dirty.out !== "") {
-    const offenders = dirty.out.split("\n").slice(0, 5).map((l) => l.slice(3)).join(", ");
-    return { ok: false, status: 409, error: `the working tree is dirty (${offenders}${dirty.out.split("\n").length > 5 ? ", …" : ""}) — commit or stash first` };
-  }
   const branch = `graph/${name}`;
-  const current = await git(projectDir, ["rev-parse", "--abbrev-ref", "HEAD"]);
-  if (current.ok && current.out.trim() === branch) return { ok: true, branch, created: false };
   const exists = await git(projectDir, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]);
-  const created = !exists.ok;
-  const checkout = created
-    ? await git(projectDir, ["checkout", "-b", branch])
-    : await git(projectDir, ["checkout", branch]);
-  if (!checkout.ok) return { ok: false, status: 409, error: `could not ${created ? "create" : "check out"} ${branch}: ${checkout.out.split("\n")[0]}` };
-  return { ok: true, branch, created };
+  if (exists.ok) return { ok: true, branch, created: false };
+  const head = await git(projectDir, ["rev-parse", "HEAD"]);
+  if (!head.ok) return { ok: false, status: 409, error: `the project has no HEAD commit: ${head.out.split("\n")[0]}` };
+  const created = await git(projectDir, ["branch", branch, head.out.trim()]);
+  if (!created.ok) return { ok: false, status: 409, error: `could not create ${branch}: ${created.out.split("\n")[0]}` };
+  return { ok: true, branch, created: true };
 }

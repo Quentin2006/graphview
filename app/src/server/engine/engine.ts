@@ -114,6 +114,7 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
   const architectExtension = defineExtension({ name: "graphview-architect", tools: [readTool, listTool, searchT, proposeTool] as any });
   const run = createRunEngine({
     projectDir: opts.projectDir,
+    dataDir,
     context: BACKGROUND_CONTEXT,
     note: async (conversationId, text) => {
       const c = await harness.conversation(conversationId as never, ctx);

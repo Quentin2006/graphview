@@ -112,10 +112,13 @@ function checkIntervals(): Array<{ start: number; end: number; pid: string }> {
   return out;
 }
 const overlapping = (ivs: Array<{ start: number; end: number }>) => ivs.some((a, i) => ivs.some((b, j) => i !== j && a.start < b.end && b.start < a.end));
-const nodeCommits = () => git(["log", "--format=%s"]).split("\n").filter((s) => s.startsWith("graphview: "));
+// Nodes commit on their own branches; the app applies each commit onto graph/<name>.
+const nodeCommits = () => git(["log", "--format=%s", "graph/g"]).split("\n").filter((s) => s.startsWith("graphview: "));
+const dataRoot = () => join(dataDir, readdirSync(dataDir, { withFileTypes: true }).find((d) => d.isDirectory())!.name);
+const worktreeOf = (id: string, name = "g") => join(dataRoot(), "worktrees", name, id);
 function commitsBySubject(): Map<string, string[]> {
   const out = new Map<string, string[]>();
-  for (const line of git(["log", "--format=%H%x1f%s"]).split("\n").filter(Boolean)) {
+  for (const line of git(["log", "--format=%H%x1f%s", "graph/g"]).split("\n").filter(Boolean)) {
     const [hash, subject] = line.split("\x1f");
     if (subject.startsWith("graphview: ")) out.set(subject, git(["show", "--name-only", "--format=", hash]).trim().split("\n").filter(Boolean));
   }
@@ -269,7 +272,7 @@ describe("Phase 3: running graphs", () => {
     expect(done.nodes.a.failure).toMatch(/Changes outside your output contract: evil\.txt/);
     expect(done.inbox.some((i) => i.kind === "failed" && i.node === "a")).toBe(true);
     expect(nodeCommits()).toEqual([]);
-    expect(git(["status", "--porcelain"])).toContain("evil.txt");
+    expect(execFileSync("git", ["status", "--porcelain", "-uall"], { cwd: worktreeOf("a"), encoding: "utf8" })).toContain("evil.txt");
   }, 120_000);
 
   it("blocks git commit from bash; the node continues and finishes", async () => {
@@ -287,36 +290,38 @@ describe("Phase 3: running graphs", () => {
 
   it("holds rm -rf: Deny returns a tool error and the node continues", async () => {
     await setup({ name: "g", goal: "deny demo", version: 1, parallelCap: 3,
-      nodes: [node("a", "A", "BASH rm -rf x; WRITE src/a.ts|ok; SUBMIT", ["src/a.ts"])], edges: [] });
-    mkdirSync(join(dir, "x")); // empty untracked dir: invisible to git, but shows whether rm ran
+      nodes: [node("a", "A", "WRITE src/a.ts|ok; BASH sleep 2; BASH rm -rf x; SUBMIT", ["src/a.ts"])], edges: [] });
     expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("the node worktree", () => existsSync(join(worktreeOf("a"), "src/a.ts")), 30_000);
+    mkdirSync(join(worktreeOf("a"), "x")); // untracked empty dir: invisible to git, but shows whether rm ran
     const held = await until("held command", async () => {
       const v = await view("g");
       return v?.inbox.find((i) => i.kind === "held" && !i.resolved) ?? null;
     });
     expect(held.text).toBe("rm -rf x");
     expect((await post(`/api/graphs/g/nodes/a/held`, { taskId: held.taskId, allow: false })).status).toBe(200);
+    await until("x to survive the denial", () => existsSync(join(worktreeOf("a"), "x")) ? true : null, 5_000);
     const done = await waitDone("g");
     expect(done.nodes.a.status).toBe("done");
     const items = (await engine!.items(done.nodes.a.conversationId!)).items;
-    expect((items.find((i: any) => i.kind === "tool" && i.name === "bash") as any)?.result).toMatch(/user denied/);
-    expect(existsSync(join(dir, "x"))).toBe(true);
+    expect(items.some((i: any) => i.kind === "tool" && i.name === "bash" && /user denied/.test(i.result ?? ""))).toBe(true);
     expect(nodeCommits()).toEqual(["graphview: A"]);
   }, 120_000);
 
   it("holds rm -rf: Allow once runs the command and the node finishes", async () => {
     await setup({ name: "g", goal: "allow demo", version: 1, parallelCap: 3,
-      nodes: [node("a", "A", "BASH rm -rf x; WRITE src/a.ts|ok; SUBMIT", ["src/a.ts"])], edges: [] });
-    mkdirSync(join(dir, "x"));
+      nodes: [node("a", "A", "WRITE src/a.ts|ok; BASH sleep 2; BASH rm -rf x; SUBMIT", ["src/a.ts"])], edges: [] });
     expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("the node worktree", () => existsSync(join(worktreeOf("a"), "src/a.ts")), 30_000);
+    mkdirSync(join(worktreeOf("a"), "x"));
     const held = await until("held command", async () => {
       const v = await view("g");
       return v?.inbox.find((i) => i.kind === "held" && !i.resolved) ?? null;
     });
     expect((await post(`/api/graphs/g/nodes/a/held`, { taskId: held.taskId, allow: true })).status).toBe(200);
+    await until("x to be removed", () => !existsSync(join(worktreeOf("a"), "x")) ? true : null, 30_000);
     const done = await waitDone("g");
     expect(done.nodes.a.status).toBe("done");
-    expect(existsSync(join(dir, "x"))).toBe(false);
     expect(nodeCommits()).toEqual(["graphview: A"]);
   }, 120_000);
 
@@ -336,6 +341,7 @@ describe("Phase 3: running graphs", () => {
     writeFileSync(join(dir, "check-strict.js"), "console.log('check ok');\n");
     git(["add", "check-strict.js"]);
     git(["commit", "-q", "-m", "fix check script"]);
+    git(["branch", "-f", "graph/g", "HEAD"]); // the app's graph branch now carries the fixed check
     expect((await post("/api/graphs/g/nodes/a/retry")).status).toBe(200);
     const done = await waitDone("g");
     expect(done.nodes.a.status).toBe("done");
@@ -343,15 +349,18 @@ describe("Phase 3: running graphs", () => {
     expect(commitsBySubject().get("graphview: A")).toEqual(["src/a.ts"]);
   }, 120_000);
 
-  it("refuses a run with a dirty tree or a pending proposal", async () => {
+  it("runs with a dirty project tree and leaves the project untouched", async () => {
     await setup({ name: "g", goal: "refusal demo", version: 1, parallelCap: 3,
       nodes: [node("a", "A", "WRITE src/a.ts|ok; SUBMIT", ["src/a.ts"])], edges: [] });
     writeFileSync(join(dir, "dirty.txt"), "dirty");
-    const dirty = await post("/api/graphs/g/run");
-    expect(dirty.status).toBe(409);
-    expect(dirty.body.errors.join(" ")).toMatch(/working tree is dirty/);
-    git(["add", "dirty.txt"]);
-    git(["commit", "-q", "-m", "clean again"]);
+    const head = git(["rev-parse", "HEAD"]);
+    const branch = git(["rev-parse", "--abbrev-ref", "HEAD"]);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("done");
+    expect(git(["rev-parse", "HEAD"])).toBe(head);
+    expect(git(["rev-parse", "--abbrev-ref", "HEAD"])).toBe(branch);
+    expect(git(["status", "--porcelain"]).trim()).toBe("?? dirty.txt");
     // The proposal store lives outside the project; write a pending proposal directly.
     const proposal = stateFile("g", "proposal.json");
     mkdirSync(join(proposal, ".."), { recursive: true });
@@ -359,5 +368,105 @@ describe("Phase 3: running graphs", () => {
     const pending = await post("/api/graphs/g/run");
     expect(pending.status).toBe(409);
     expect(pending.body.errors.join(" ")).toMatch(/pending proposal/);
+  }, 120_000);
+
+  it("pause then resume completes, reusing the node worktree without touching the project", async () => {
+    await setup({ name: "g", goal: "pause demo", version: 1, parallelCap: 3,
+      nodes: [node("a", "A", "BASH sleep 2; WRITE src/a.ts|ok; SUBMIT", ["src/a.ts"])], edges: [] });
+    const head = git(["rev-parse", "HEAD"]);
+    const branch = git(["rev-parse", "--abbrev-ref", "HEAD"]);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("node a running", async () => (await view("g"))?.nodes.a?.status === "running");
+    await until("the worktree to exist", () => existsSync(worktreeOf("a")));
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+    expect((await view("g"))?.status).toBe("paused");
+    expect(existsSync(worktreeOf("a"))).toBe(true); // pause keeps the worktree
+    expect(git(["status", "--porcelain"])).toBe("");
+    expect(git(["rev-parse", "HEAD"])).toBe(head);
+    expect(git(["rev-parse", "--abbrev-ref", "HEAD"])).toBe(branch);
+
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("done");
+    expect(git(["status", "--porcelain"])).toBe("");
+    expect(git(["rev-parse", "HEAD"])).toBe(head);
+    expect(git(["rev-parse", "--abbrev-ref", "HEAD"])).toBe(branch);
+    expect(nodeCommits()).toEqual(["graphview: A"]);
+  }, 180_000);
+
+  it("fails a node that overwrites another node's declared output; the graph file is unchanged", async () => {
+    await setup({ name: "g", goal: "overwrite demo", version: 1, parallelCap: 3,
+      nodes: [
+        node("a", "A", "WRITE src/a.ts|a; SUBMIT", ["src/a.ts"]),
+        node("b", "B", "WRITE src/b.ts|b; WRITE src/a.ts|hijack; SUBMIT", ["src/b.ts"], undefined, ["src/a.ts"]),
+      ],
+      edges: [{ from: "a", to: "b", label: "src/a.ts" }] });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("done");
+    expect(done.nodes.b.status).toBe("failed");
+    expect(done.nodes.b.failure).toMatch(/Changes outside your output contract: src\/a\.ts/);
+    expect(nodeCommits()).toEqual(["graphview: A"]);
+    expect(git(["show", "graph/g:src/a.ts"]).trim()).toBe("a");
+    expect(existsSync(worktreeOf("b"))).toBe(true); // failed worktree kept for Retry
+  }, 120_000);
+
+  it("a sibling's broken file in its own worktree cannot break another node's check", async () => {
+    await setup({ name: "g", goal: "isolation demo", version: 1, parallelCap: 3,
+      nodes: [
+        node("a", "A", "WRITE src/a.ts|a; SUBMIT", ["src/a.ts"]),
+        node("b", "B", "WRITE src/b.ts|b; BASH npm test; SUBMIT", ["src/b.ts"], "npm test", ["src/a.ts"]),
+        node("c", "C", "WRITE check.js|process.exit(1); BASH sleep 3; SUBMIT", ["src/c.ts"], undefined, ["src/a.ts"]),
+      ],
+      edges: [{ from: "a", to: "b", label: "src/a.ts" }, { from: "a", to: "c", label: "src/a.ts" }] });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("B and C to run together", async () => {
+      const v = await view("g");
+      return v?.nodes.b?.status === "running" && v?.nodes.c?.status === "running" ? true : null;
+    });
+    const done = await waitDone("g");
+    expect(done.nodes.b.status).toBe("done");
+    expect(done.nodes.c.status).toBe("failed");
+    expect(overlapping(checkIntervals())).toBe(false);
+    expect(checkIntervals()).toHaveLength(2); // B's bash plus B's submit check; C's broken check.js is isolated
+    expect(nodeCommits().sort()).toEqual(["graphview: A", "graphview: B"]);
+  }, 180_000);
+
+  it("an approved npm publish still takes the command lock against a concurrent npm test", async () => {
+    await setup({ name: "g", goal: "publish lock demo", version: 1, parallelCap: 3,
+      nodes: [
+        node("a", "A", "WRITE src/a.ts|a; SUBMIT", ["src/a.ts"]),
+        node("b", "B", "BASH npm publish --dry-run || true && sleep 4 && node check.js; WRITE src/b.ts|b; SUBMIT", ["src/b.ts"], undefined, ["src/a.ts"]),
+        node("c", "C", "BASH sleep 3; BASH npm test; WRITE src/c.ts|c; SUBMIT", ["src/c.ts"], undefined, ["src/a.ts"]),
+      ],
+      edges: [{ from: "a", to: "b", label: "src/a.ts" }, { from: "a", to: "c", label: "src/a.ts" }] });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const held = await until("held npm publish", async () => {
+      const v = await view("g");
+      return v?.inbox.find((i) => i.kind === "held" && !i.resolved) ?? null;
+    });
+    expect(held.text).toContain("npm publish");
+    expect((await post("/api/graphs/g/nodes/b/held", { taskId: held.taskId, allow: true })).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.b.status).toBe("done");
+    expect(done.nodes.c.status).toBe("done");
+    expect(checkIntervals()).toHaveLength(2);
+    expect(overlapping(checkIntervals())).toBe(false);
+  }, 180_000);
+
+  it("blocks git history commands hidden behind -C, --git-dir, env prefixes and bash -c", async () => {
+    await setup({ name: "g", goal: "gate parsing demo", version: 1, parallelCap: 3,
+      nodes: [node("a", "A",
+        'BASH git -C . commit -m evil; BASH git --git-dir=.git commit -m evil; BASH GIT_DIR=.git git commit -m evil; BASH bash -c "git commit -m evil"; WRITE src/a.ts|ok; SUBMIT',
+        ["src/a.ts"])], edges: [] });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("done");
+    const convId = (await engine!.run.nodeConversation("g", "a"))!;
+    const items = (await engine!.items(convId)).items as any[];
+    const blocked = items.filter((i) => i.kind === "tool" && i.name === "bash" && i.status === "error");
+    expect(blocked).toHaveLength(4);
+    expect(blocked.every((i) => /blocked: git history is the app's/.test(i.result ?? ""))).toBe(true);
+    expect(nodeCommits()).toEqual(["graphview: A"]);
   }, 120_000);
 });

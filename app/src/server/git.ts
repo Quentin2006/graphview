@@ -6,7 +6,9 @@ export interface GitResult { ok: boolean; out: string }
 export function git(cwd: string, args: string[], timeout = 60_000): Promise<GitResult> {
   return new Promise((resolve) => {
     execFile("git", args, { cwd, maxBuffer: 16 * 1024 * 1024, timeout }, (err, stdout, stderr) => {
-      resolve({ ok: !err, out: `${stdout ?? ""}${stderr ?? ""}`.trim() || String(err?.message ?? "") });
+      // Keep leading whitespace: `git status --porcelain` marks modified files with a leading space,
+      // and callers slice the status code off the front of each line.
+      resolve({ ok: !err, out: `${stdout ?? ""}${stderr ?? ""}`.replace(/\n+$/, "") || String(err?.message ?? "") });
     });
   });
 }

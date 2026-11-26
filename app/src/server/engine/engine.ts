@@ -120,6 +120,8 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
       if (c) await c.submit({ type: "write", entry: { kind: "app.note", model: [{ role: "user", content: `[Graphview] ${text}`, timestamp: Date.now() }] } } as any, ctx);
     },
   });
+  // Node conversations select "graphview-node" by name, so it must be in the registry too.
+  registry.install(run.nodeExtension);
   registry.install(defineExtension({ name: "graphview-run", tasks: [run.runTask] as any }));
   registry.install(architectExtension);
 

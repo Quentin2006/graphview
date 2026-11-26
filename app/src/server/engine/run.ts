@@ -252,6 +252,8 @@ export function createRunEngine(opts: RunEngineOptions): {
   const lockFor = (graph: string) => {
     let l = locks.get(graph);
     if (!l) locks.set(graph, (l = new LockManager(graph)));
+    // setHarness() only wired the locks that existed at the time; fresh ones need it too.
+    if (harness) l.harness = harness;
     return l;
   };
 
@@ -373,7 +375,8 @@ export function createRunEngine(opts: RunEngineOptions): {
       if (!held.granted) return { kind: "sleep", signals: [Grant.key(held.key)] } as any;
 
       try {
-        const status = await git(projectDir, ["status", "--porcelain"]);
+        // -uall: otherwise a new output file shows up as its untracked parent directory, outside the contract.
+        const status = await git(projectDir, ["status", "--porcelain", "--untracked-files=all"]);
         if (!status.ok) return text(`git status failed: ${status.out.split("\n")[0]}`, true);
         const changed = status.out.split("\n").filter(Boolean).map((l) => l.slice(3).split(" -> ").at(-1)!);
         const outGlobs = node.output.files;
@@ -389,8 +392,11 @@ export function createRunEngine(opts: RunEngineOptions): {
           }
         }
 
+        // A parallel sibling's output is uncommitted in the shared worktree until its own submit; it is not
+        // this node's violation. Only changes nobody declared are.
+        const siblingGlobs = graph.nodes.filter((n) => n.id !== where.node).flatMap((n) => n.output.files);
         const matching = changed.filter((p) => matchesAny(outGlobs, p));
-        const outside = changed.filter((p) => !matchesAny(outGlobs, p));
+        const outside = changed.filter((p) => !matchesAny(outGlobs, p) && !matchesAny(siblingGlobs, p));
         if (outside.length > 0 || matching.length === 0) {
           const why = outside.length
             ? `Changes outside your output contract: ${outside.join(", ")}. Only ${outGlobs.join(", ")} may change.`

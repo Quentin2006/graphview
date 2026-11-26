@@ -3,7 +3,7 @@ import { ReactFlowProvider } from "@xyflow/react";
 import type { Graph } from "../shared/types.ts";
 import type { NodeStatus } from "../shared/runstate.ts";
 import { inboxItems, type InboxItem } from "../shared/inbox.ts";
-import { api, type GraphData, type GraphSummary } from "./api.ts";
+import { api, ApiError, type GraphData, type GraphSummary, type Proposal } from "./api.ts";
 import { Canvas, type Selection } from "./Canvas.tsx";
 import { ArchitectPanel, EdgePanel, NodePanel } from "./Panels.tsx";
 import { ST } from "./status.ts";
@@ -18,6 +18,60 @@ function summaryLine(g: GraphSummary) {
   return g.needYou ? `${g.status} · ${g.needYou} need you` : g.status;
 }
 
+export type Preview = { graph: Graph; change: Record<string, "added" | "changed" | "removed"> };
+
+/** The proposal drawn on top of the current graph: removed nodes stay visible, greyed out. */
+function previewOf(current: Graph, proposal: Proposal): Preview {
+  const old = new Map(current.nodes.map((n) => [n.id, n]));
+  const next = new Map(proposal.graph.nodes.map((n) => [n.id, n]));
+  const change: Preview["change"] = {};
+  for (const n of proposal.graph.nodes) {
+    const o = old.get(n.id);
+    if (!o) change[n.id] = "added";
+    else if (JSON.stringify(o) !== JSON.stringify(n)) change[n.id] = "changed";
+  }
+  const removed = current.nodes.filter((n) => !next.has(n.id));
+  for (const n of removed) change[n.id] = "removed";
+  return { graph: { ...proposal.graph, nodes: [...proposal.graph.nodes, ...removed] }, change };
+}
+
+function NewGraph({ project, onCreated }: { project: string; onCreated: (name: string) => void }) {
+  const [name, setName] = useState("");
+  const [goal, setGoal] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const create = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const r = await api.createGraph(name.trim(), goal.trim());
+      setName("");
+      setGoal("");
+      onCreated(r.name);
+    } catch (e) {
+      setError(e instanceof ApiError ? e.errors.join("; ") : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="newg" onClick={(e) => e.stopPropagation()}>
+      <label>New graph in {project}</label>
+      <input className="txt" value={name} placeholder="name (letters, digits, - _)" onChange={(e) => setName(e.target.value)} />
+      <textarea value={goal} placeholder="Goal: what should this graph build?" onChange={(e) => setGoal(e.target.value)} />
+      <div className="btns">
+        <button className="primary sm" disabled={busy || !name.trim() || !goal.trim()} onClick={() => void create()}>
+          {busy ? "Starting the Architect…" : "Create graph"}
+        </button>
+      </div>
+      {error && <div className="errors">{error}</div>}
+    </div>
+  );
+}
+
 export function App() {
   const [project, setProject] = useState("");
   const [graphs, setGraphs] = useState<GraphSummary[]>([]);
@@ -28,9 +82,20 @@ export function App() {
     return h ? { type: "node", id: h } : { type: "architect" };
   });
   const [menu, setMenu] = useState(false);
+  const [preview, setPreview] = useState(false);
   const [error, setError] = useState("");
 
   const refreshList = useCallback(() => api.graphs().then(setGraphs), []);
+
+  const refresh = useCallback(async () => {
+    if (!name) return;
+    try {
+      const [d] = await Promise.all([api.graph(name), refreshList()]);
+      setData(d);
+    } catch (e) {
+      setError(String(e));
+    }
+  }, [name, refreshList]);
 
   useEffect(() => {
     api.project().then((p) => setProject(p.name));
@@ -47,6 +112,9 @@ export function App() {
     });
     return () => ctl.abort();
   }, [name]);
+  useEffect(() => {
+    if (!data?.proposal && preview) setPreview(false);
+  }, [data?.proposal, preview]);
 
   // A selected node or edge that no longer exists falls back to the Architect.
   useEffect(() => {
@@ -59,13 +127,24 @@ export function App() {
 
   const save = useCallback(async (g: Graph) => {
     const next = await api.save(g);
-    setData(next);
+    setData((cur) => (cur ? { ...cur, ...next } : next)); // keep proposal/architect from the last GET
     refreshList();
   }, [refreshList]);
 
+  const select = (s: Selection) => { setSel(s); setMenu(false); };
+  const created = (n: string) => { setName(n); setData(null); setMenu(false); select({ type: "architect" }); refreshList(); };
+
   if (error) return <div className="empty">Could not load: {error}</div>;
-  if (!data || !name) return <div className="empty">Loading…</div>;
-  const { graph, runstate } = data;
+  if (!name) {
+    return (
+      <div className="empty">
+        <p>No graphs in {project || "this project"}.</p>
+        <NewGraph project={project} onCreated={created} />
+      </div>
+    );
+  }
+  if (!data) return <div className="empty">Loading…</div>;
+  const { graph, runstate, proposal } = data;
   const status = (id: string): NodeStatus => runstate?.nodes[id]?.status ?? "waiting";
   const inbox = runstate ? inboxItems(runstate) : [];
   const running = graph.nodes.filter((n) => status(n.id) === "running").length;
@@ -74,10 +153,31 @@ export function App() {
     .filter((n) => status(n.id) === "done")
     .sort((a, b) => (runstate?.nodes[b.id]?.finishedAt ?? "").localeCompare(runstate?.nodes[a.id]?.finishedAt ?? ""));
   const nodeById = (id: string) => graph.nodes.find((n) => n.id === id);
-  const select = (s: Selection) => { setSel(s); setMenu(false); };
+  const previewData = preview && proposal ? previewOf(graph, proposal) : null;
 
   let panel;
-  if (sel.type === "node" && nodeById(sel.id)) {
+  if (previewData) {
+    panel = (
+      <aside>
+        <div className="ph">
+          <h2>◈ Proposal preview</h2>
+          <div className="meta">
+            v{proposal!.graph.version} · <span className="add">added</span> · <span className="chg">changed</span> · <span className="del">removed</span> · nothing is saved until you Apply
+          </div>
+          <div className="btns"><button className="sm" onClick={() => setPreview(false)}>Exit preview</button></div>
+        </div>
+        <div id="convo">
+          <ul className="diff">
+            {proposal!.diff.map((l, i) => <li key={i} className={l[0] === "+" ? "add" : l[0] === "~" ? "chg" : l[0] === "-" ? "del" : ""}>{l}</li>)}
+          </ul>
+        </div>
+        <div className="composer"><div className="btns">
+          <button className="primary" onClick={() => { void api.approve(name).then(() => { setPreview(false); return refresh(); }).catch((e) => setError(String(e))); }}>Apply</button>
+          <button onClick={() => { void api.discard(name).then(() => { setPreview(false); return refresh(); }).catch((e) => setError(String(e))); }}>Discard</button>
+        </div></div>
+      </aside>
+    );
+  } else if (sel.type === "node" && nodeById(sel.id)) {
     const n = nodeById(sel.id)!;
     panel = <NodePanel key={graph.name + n.id} graph={graph} node={n} status={status(n.id)}
       convo={runstate?.conversations[n.id] ?? []} onSave={save} onBack={() => select({ type: "architect" })} />;
@@ -85,7 +185,27 @@ export function App() {
     panel = <EdgePanel graph={graph} from={nodeById(sel.from)!} to={nodeById(sel.to)!} status={status(sel.from)}
       onOpen={(id) => select({ type: "node", id })} onBack={() => select({ type: "architect" })} />;
   } else {
-    panel = <ArchitectPanel graph={graph} runstate={runstate} />;
+    panel = (
+      <ArchitectPanel
+        key={graph.name}
+        graph={graph}
+        proposal={proposal ?? null}
+        previewing={preview}
+        hasArchitect={data.architect !== false}
+        onRefresh={() => void refresh()}
+        onShow={() => setPreview((p) => !p)}
+        onApprove={async () => {
+          const r = await api.approve(graph.name);
+          await refresh();
+          return { committed: r.committed, reason: r.reason };
+        }}
+        onDiscard={async () => {
+          await api.discard(graph.name);
+          setPreview(false);
+          await refresh();
+        }}
+      />
+    );
   }
 
   return (
@@ -103,7 +223,7 @@ export function App() {
                   <b>{g.name}</b><span>{summaryLine(g)}</span>
                 </div>
               ))}
-              <div className="gi muted">+ New graph in {project}</div>
+              <NewGraph project={project} onCreated={created} />
               <div className="gi muted">⌂ All projects…</div>
             </div>
           )}
@@ -118,7 +238,14 @@ export function App() {
       </header>
       <main>
         <nav id="inbox">
-          <h3>Needs you · {inbox.length}</h3>
+          <h3>Needs you · {inbox.length + (proposal ? 1 : 0)}</h3>
+          {proposal && (
+            <div className="item" style={{ borderLeftColor: KIND_COLOR.proposal }} onClick={() => select({ type: "architect" })}>
+              <div className="k" style={{ color: KIND_COLOR.proposal }}>proposal</div>
+              <div className="n">Architect</div>
+              <div className="p">Proposal v{proposal.graph.version} · {proposal.graph.nodes.length} nodes — review it</div>
+            </div>
+          )}
           {inbox.map((it, i) => {
             const isArch = it.nodeId === null;
             const selected = isArch ? sel.type === "architect" : sel.type === "node" && sel.id === it.nodeId;
@@ -143,7 +270,8 @@ export function App() {
           ))}
         </nav>
         <ReactFlowProvider key={name}>
-          <Canvas graph={graph} runstate={runstate} selection={sel} onSelect={select} />
+          <Canvas graph={previewData?.graph ?? graph} runstate={previewData ? null : runstate} selection={sel}
+            onSelect={select} change={previewData?.change ?? null} />
         </ReactFlowProvider>
         {panel}
       </main>

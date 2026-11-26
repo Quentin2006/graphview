@@ -1,0 +1,179 @@
+// Read-only project access for the Architect, confined to the project directory.
+import { execFile } from "node:child_process";
+import { open, readdir, realpath, stat } from "node:fs/promises";
+import { isAbsolute, join, relative, sep } from "node:path";
+import picomatch from "picomatch";
+
+export class ConfineError extends Error {}
+
+const MAX_READ_BYTES = 50_000;
+const MAX_READ_LINES = 2000;
+const MAX_LIST = 500;
+const MAX_WALK = 20_000;
+const MAX_MATCHES = 100;
+const MAX_FILE_BYTES = 1_000_000;
+const MAX_SEARCH_FILES = 5000;
+const SKIP_DIRS = new Set([".git", "node_modules", "dist", "build", ".next", ".venv", "__pycache__", "target", "coverage"]);
+
+const inside = (root: string, p: string) => p === root || p.startsWith(root + sep);
+
+/**
+ * Resolve a user-supplied relative path to a real path inside the project. Rejects absolute paths, `..` segments,
+ * NUL bytes, and anything whose real location (symlinks resolved) is outside the project.
+ */
+export async function resolveInside(projectDir: string, p: string): Promise<{ abs: string; rel: string }> {
+  if (typeof p !== "string" || p === "" || p.includes("\0")) throw new ConfineError("path must be a non-empty string");
+  if (isAbsolute(p) || p.startsWith("~") || /^[A-Za-z]:/.test(p) || p.startsWith("\\")) throw new ConfineError(`"${p}" is an absolute path; use a path relative to the project`);
+  if (p.split(/[\\/]/).includes("..")) throw new ConfineError(`"${p}" contains ".."; paths must stay inside the project`);
+  const root = await realpath(projectDir);
+  const abs = join(root, p);
+  let real: string;
+  try {
+    real = await realpath(abs);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") throw new ConfineError(`"${p}" does not exist`);
+    throw new ConfineError(`cannot access "${p}"`);
+  }
+  if (!inside(root, real)) throw new ConfineError(`"${p}" resolves outside the project (symlink); refused`);
+  return { abs: real, rel: relative(root, real) || "." };
+}
+
+async function looksBinary(path: string): Promise<boolean> {
+  const fh = await open(path, "r");
+  try {
+    const buf = Buffer.alloc(4096);
+    const { bytesRead } = await fh.read(buf, 0, 4096, 0);
+    return buf.subarray(0, bytesRead).includes(0);
+  } finally {
+    await fh.close();
+  }
+}
+
+export async function readFileTool(projectDir: string, p: string, offset?: number, limit?: number): Promise<string> {
+  const { abs, rel } = await resolveInside(projectDir, p);
+  const st = await stat(abs);
+  if (st.isDirectory()) throw new ConfineError(`"${rel}" is a directory; use list_files`);
+  if (!st.isFile()) throw new ConfineError(`"${rel}" is not a regular file`);
+  if (await looksBinary(abs)) throw new ConfineError(`"${rel}" looks like a binary file`);
+  const fh = await open(abs, "r");
+  let text: string;
+  try {
+    const size = Math.min(st.size, 4_000_000);
+    const buf = Buffer.alloc(size);
+    const { bytesRead } = await fh.read(buf, 0, size, 0);
+    text = buf.subarray(0, bytesRead).toString("utf8");
+  } finally {
+    await fh.close();
+  }
+  const lines = text.split("\n");
+  const start = Math.max(1, Math.floor(offset ?? 1));
+  const max = Math.min(MAX_READ_LINES, Math.max(1, Math.floor(limit ?? MAX_READ_LINES)));
+  let out = "";
+  let n = 0;
+  for (let i = start - 1; i < lines.length && n < max; i++, n++) {
+    const next = `${i + 1}\t${lines[i]}\n`;
+    if (out.length + next.length > MAX_READ_BYTES) { out += `… output cut at ${MAX_READ_BYTES} bytes; continue with offset=${i + 1}\n`; return out; }
+    out += next;
+  }
+  if (start - 1 + n < lines.length) out += `… ${lines.length - (start - 1 + n)} more lines; continue with offset=${start + n}\n`;
+  return out || "(empty file or offset past the end)\n";
+}
+
+function git(cwd: string, args: string[]): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile("git", args, { cwd, maxBuffer: 16 * 1024 * 1024, timeout: 15_000 }, (err, stdout) => resolve(err ? null : stdout));
+  });
+}
+
+/** Project files (relative, forward slashes), gitignore-aware: `git ls-files` in a repo, else a bounded walk. */
+export async function listProjectFiles(projectDir: string): Promise<{ files: string[]; truncated: boolean }> {
+  const root = await realpath(projectDir);
+  const out = await git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
+  let files: string[];
+  let truncated = false;
+  if (out !== null) {
+    files = [...new Set(out.split("\0").filter(Boolean))].sort();
+    if (files.length > MAX_WALK) { files = files.slice(0, MAX_WALK); truncated = true; }
+  } else {
+    files = [];
+    const walk = async (dir: string): Promise<void> => {
+      if (files.length >= MAX_WALK) { truncated = true; return; }
+      let entries;
+      try { entries = await readdir(join(root, dir), { withFileTypes: true }); } catch { return; }
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const e of entries) {
+        const rel = dir ? `${dir}/${e.name}` : e.name;
+        if (e.isDirectory()) { if (!SKIP_DIRS.has(e.name)) await walk(rel); }
+        else if (e.isFile()) { if (files.length < MAX_WALK) files.push(rel); else truncated = true; }
+        // symlinks are never followed or listed
+      }
+    };
+    await walk("");
+  }
+  return { files, truncated };
+}
+
+/** Drop entries whose real location is outside the project (symlinked files). Cheap: lstat-free realpath per file. */
+async function confineList(root: string, files: string[]): Promise<string[]> {
+  const real = await realpath(root);
+  const keep: string[] = [];
+  for (const f of files) {
+    try {
+      if (inside(real, await realpath(join(real, f)))) keep.push(f);
+    } catch { /* deleted but still tracked */ }
+  }
+  return keep;
+}
+
+export async function listFilesTool(projectDir: string, glob?: string): Promise<string> {
+  if (glob !== undefined && (isAbsolute(glob) || glob.split(/[\\/]/).includes(".."))) throw new ConfineError("glob must be relative and contain no \"..\"");
+  const { files, truncated } = await listProjectFiles(projectDir);
+  const match = glob ? picomatch(glob, { dot: true }) : () => true;
+  const hit = files.filter((f) => match(f));
+  const shown = (await confineList(projectDir, hit.slice(0, MAX_LIST)));
+  let out = shown.join("\n");
+  if (!out) out = "(no files match)";
+  if (hit.length > MAX_LIST || truncated) out += `\n… showing ${shown.length} of ${hit.length}${truncated ? "+" : ""} files; narrow the glob`;
+  return out;
+}
+
+export async function searchTool(projectDir: string, pattern: string, opts: { regex?: boolean; glob?: string; ignoreCase?: boolean } = {}): Promise<string> {
+  if (!pattern) throw new ConfineError("pattern must not be empty");
+  if (pattern.length > 500) throw new ConfineError("pattern too long");
+  if (opts.glob !== undefined && (isAbsolute(opts.glob) || opts.glob.split(/[\\/]/).includes(".."))) throw new ConfineError("glob must be relative and contain no \"..\"");
+  let re: RegExp;
+  try {
+    const src = opts.regex ? pattern : pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    re = new RegExp(src, opts.ignoreCase ? "i" : "");
+  } catch (e) {
+    throw new ConfineError(`invalid regular expression: ${(e as Error).message}`);
+  }
+  const root = await realpath(projectDir);
+  const { files } = await listProjectFiles(root);
+  const match = opts.glob ? picomatch(opts.glob, { dot: true }) : () => true;
+  const matches: string[] = [];
+  let scanned = 0;
+  for (const f of files) {
+    if (!match(f)) continue;
+    if (++scanned > MAX_SEARCH_FILES) { matches.push(`… stopped after ${MAX_SEARCH_FILES} files; narrow with glob`); break; }
+    let real: string;
+    try { real = await realpath(join(root, f)); } catch { continue; }
+    if (!inside(root, real)) continue;
+    let st;
+    try { st = await stat(real); } catch { continue; }
+    if (!st.isFile() || st.size > MAX_FILE_BYTES) continue;
+    if (await looksBinary(real).catch(() => true)) continue;
+    const fh = await open(real, "r");
+    let text: string;
+    try { text = (await fh.readFile("utf8")); } finally { await fh.close(); }
+    const lines = text.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!;
+      if (line.length > 2000 ? re.test(line.slice(0, 2000)) : re.test(line)) {
+        matches.push(`${f}:${i + 1}: ${line.length > 300 ? line.slice(0, 300) + "…" : line}`);
+        if (matches.length >= MAX_MATCHES) return matches.join("\n") + `\n… stopped at ${MAX_MATCHES} matches`;
+      }
+    }
+  }
+  return matches.length ? matches.join("\n") : "(no matches)";
+}

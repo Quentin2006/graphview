@@ -1,7 +1,8 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { Graph, GraphNode } from "../shared/types.ts";
 import type { ConvItem, NodeStatus, RunState } from "../shared/runstate.ts";
-import { ApiError } from "./api.ts";
+import type { ArchItem, StreamEvent } from "../shared/arch.ts";
+import { api, ApiError, type Proposal } from "./api.ts";
 import { Conversation } from "./Conversation.tsx";
 import { ST } from "./status.ts";
 
@@ -16,20 +17,182 @@ function Errors({ errors }: { errors: string[] }) {
 const lines = (s: string) => s.split("\n").map((x) => x.trim()).filter(Boolean);
 
 // ---- Architect ---------------------------------------------------------
-export function ArchitectPanel({ graph, runstate }: { graph: Graph; runstate: RunState | null }) {
+/** Live transcript over SSE: snapshot first, then item/delta/remove/busy. */
+function useArchitectStream(name: string, onSettled: () => void) {
+  const [items, setItems] = useState<ArchItem[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [connected, setConnected] = useState(true);
+  const settled = useRef(onSettled);
+  settled.current = onSettled;
+
+  useEffect(() => {
+    setItems([]);
+    setBusy(false);
+    if (!name) return;
+    const es = new EventSource(api.architectStream(name));
+    const data = <T,>(e: MessageEvent): T => JSON.parse(e.data) as T;
+    const upsert = (item: ArchItem) =>
+      setItems((prev) => {
+        const i = prev.findIndex((p) => p.id === item.id);
+        return i < 0 ? [...prev, item] : prev.map((p) => (p.id === item.id ? item : p));
+      });
+
+    es.addEventListener("snapshot", (e) => {
+      const x = data<Extract<StreamEvent, { type: "snapshot" }>>(e);
+      setItems(x.items);
+      setBusy(x.busy);
+      if (!x.busy) settled.current();
+    });
+    es.addEventListener("item", (e) => {
+      const x = data<Extract<StreamEvent, { type: "item" }>>(e);
+      upsert(x.item);
+      // The proposal file is written while propose_graph runs; fetch it when the call settles.
+      if (x.item.kind === "tool" && x.item.name === "propose_graph" && x.item.status !== "running") settled.current();
+    });
+    es.addEventListener("delta", (e) => {
+      const x = data<Extract<StreamEvent, { type: "delta" }>>(e);
+      setItems((prev) => prev.map((p) => (p.id === x.id && p.kind === "ai" ? { ...p, text: p.text + x.text } : p)));
+    });
+    es.addEventListener("remove", (e) => {
+      const x = data<Extract<StreamEvent, { type: "remove" }>>(e);
+      setItems((prev) => prev.filter((p) => p.id !== x.id));
+    });
+    es.addEventListener("busy", (e) => {
+      const x = data<Extract<StreamEvent, { type: "busy" }>>(e);
+      setBusy(x.busy);
+      if (!x.busy) settled.current();
+    });
+    es.onopen = () => setConnected(true);
+    es.onerror = () => setConnected(false); // EventSource reconnects and resends a snapshot
+    return () => es.close();
+  }, [name]);
+
+  return { items, busy, connected };
+}
+
+function ArchLine({ item }: { item: ArchItem }) {
+  switch (item.kind) {
+    case "user": return <div className="msg user">{item.text}</div>;
+    case "ai": return <div className="msg ai">{item.text}</div>;
+    case "sys": return <div className="msg sys">{item.text}</div>;
+    case "tool":
+      return (
+        <div className={"tool" + (item.status === "error" ? " bad" : "")} title={item.result ?? ""}>
+          ⚙ {item.summary}
+          <span className="ts">{item.status === "running" ? " · running" : item.status === "error" ? " · error" : ""}</span>
+        </div>
+      );
+  }
+}
+
+export function ArchitectPanel({ graph, proposal, previewing, hasArchitect, onApprove, onDiscard, onShow, onRefresh }: {
+  graph: Graph;
+  proposal: Proposal | null;
+  hasArchitect: boolean;
+  previewing: boolean;
+  onApprove: () => Promise<{ committed: boolean; reason?: string }>;
+  onDiscard: () => Promise<void>;
+  onShow: () => void;
+  onRefresh: () => void;
+}) {
+  const { items, busy, connected } = useArchitectStream(hasArchitect ? graph.name : "", onRefresh);
+  const [text, setText] = useState("");
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const [sending, setSending] = useState(false);
+  const [acting, setActing] = useState(false);
+  const convo = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const c = convo.current;
+    if (c) c.scrollTop = c.scrollHeight;
+  }, [items, proposal]);
+
+  const send = async () => {
+    const t = text.trim();
+    if (!t || sending) return;
+    setSending(true);
+    setError("");
+    try {
+      await api.architectMessage(graph.name, t);
+      setText("");
+    } catch (e) {
+      setError(e instanceof ApiError ? e.errors.join("; ") : String(e));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const apply = async () => {
+    setActing(true);
+    setNotice("");
+    setError("");
+    try {
+      const r = await onApprove();
+      setNotice(r.committed ? "Applied and committed to git." : `Applied. ${r.reason ?? "Not committed."}`);
+    } catch (e) {
+      setError(e instanceof ApiError ? e.errors.join("; ") : String(e));
+    } finally {
+      setActing(false);
+    }
+  };
+
+  const discard = async () => {
+    setActing(true);
+    setNotice("");
+    setError("");
+    try {
+      await onDiscard();
+      setNotice("Proposal discarded; the Architect was told.");
+    } catch (e) {
+      setError(e instanceof ApiError ? e.errors.join("; ") : String(e));
+    } finally {
+      setActing(false);
+    }
+  };
+
+  const toolCalls = items.filter((i) => i.kind === "tool").length;
+
   return (
     <aside>
       <div className="ph">
         <h2>◈ Architect</h2>
         <div className="meta">
-          Designs and edits the graph · v{graph.version} · {graph.nodes.length} nodes · one branch, no overlapping files ✓ ·{" "}
-          <a style={{ color: "var(--arch)" }} href="#history">history (git)</a>
+          Designs and edits the graph · v{graph.version} · {graph.nodes.length} nodes ·{" "}
+          {hasArchitect ? (connected ? (busy ? "thinking…" : "idle") : "reconnecting…") : "no Architect yet"}
+          {toolCalls > 0 && <> · {toolCalls} tool calls</>}
         </div>
       </div>
-      <Conversation items={runstate?.architect ?? []} resetKey={"arch-" + graph.name} />
+      <div id="convo" ref={convo}>
+        {items.length === 0 && (
+          <div className="msg sys">
+            {hasArchitect
+              ? busy ? "The Architect is reading the project…" : "Send a message to start planning."
+              : "This graph has no Architect (it was created before phase 2). Create a new graph to plan with the Architect."}
+          </div>
+        )}
+        {items.map((it) => <ArchLine key={it.id} item={it} />)}
+        {proposal && (
+          <div className="card arch">
+            <h4>Proposal v{proposal.graph.version} · {proposal.graph.nodes.length} nodes · {proposal.graph.edges.length} edges</h4>
+            <ul>{proposal.diff.map((l, i) => <li key={i} className={l[0] === "+" ? "add" : l[0] === "~" ? "chg" : l[0] === "-" ? "del" : ""}>{l}</li>)}</ul>
+            <div className="btns">
+              <button className="primary sm" disabled={acting} onClick={apply}>Apply</button>
+              <button className="sm" onClick={onShow}>{previewing ? "Hide preview" : "Show on graph"}</button>
+              <button className="sm" disabled={acting} onClick={discard}>Discard</button>
+            </div>
+          </div>
+        )}
+        {notice && <div className="msg sys">{notice}</div>}
+        {error && <Errors errors={[error]} />}
+      </div>
       <div className="composer">
-        <textarea placeholder="Talk to the Architect: ask why, request changes, re-plan…" />
-        <div className="btns"><button className="primary">Send</button></div>
+        <textarea
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void send(); } }}
+          placeholder="Talk to the Architect: ask why, request changes, re-plan…"
+        />
+        <div className="btns"><button className="primary" disabled={!hasArchitect || sending || !text.trim()} onClick={() => void send()}>Send</button></div>
       </div>
     </aside>
   );

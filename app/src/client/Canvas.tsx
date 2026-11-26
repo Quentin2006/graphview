@@ -8,8 +8,9 @@ import type { NodeStatus, RunState } from "../shared/runstate.ts";
 import { layoutGraph } from "./layout.ts";
 import { ST } from "./status.ts";
 
+type Change = "added" | "changed" | "removed";
 interface NodeData extends Record<string, unknown> {
-  title: string; status: NodeStatus; checkpoint: boolean; selected: boolean;
+  title: string; status: NodeStatus; checkpoint: boolean; selected: boolean; change?: Change;
 }
 interface EdgeData extends Record<string, unknown> {
   label: string; dashed: boolean; hot: boolean; selected: boolean; onPick: () => void;
@@ -19,12 +20,13 @@ function GNode({ data }: NodeProps<Node<NodeData>>) {
   const st = ST[data.status];
   return (
     <div
-      className={"node" + (data.selected ? " sel" : "")}
+      className={"node" + (data.selected ? " sel" : "") + (data.change ? ` ${data.change}` : "")}
       style={{
         borderLeftColor: st.color,
         boxShadow: data.status === "needs-you" ? "0 0 0 2px #ff5d5d55, 0 0 18px #ff5d5d55" : undefined,
       }}
     >
+      {data.change && <span className={"chg-badge " + data.change}>{data.change}</span>}
       <Handle type="target" position={Position.Top} />
       <div className="t">{data.title}</div>
       <div className="s">
@@ -68,8 +70,9 @@ const edgeTypes = { g: GEdge };
 
 export type Selection = { type: "architect" } | { type: "node"; id: string } | { type: "edge"; from: string; to: string };
 
-export function Canvas({ graph, runstate, selection, onSelect }: {
+export function Canvas({ graph, runstate, selection, onSelect, change = null }: {
   graph: Graph; runstate: RunState | null; selection: Selection; onSelect: (s: Selection) => void;
+  change?: Record<string, Change> | null;
 }) {
   const positions = useMemo(() => layoutGraph(graph), [graph.nodes.map((n) => n.id).join(), graph.edges.map((e) => e.from + e.to).join()]);
   const status = (id: string): NodeStatus => runstate?.nodes[id]?.status ?? "waiting";
@@ -77,7 +80,7 @@ export function Canvas({ graph, runstate, selection, onSelect }: {
 
   const nodes: Node<NodeData>[] = graph.nodes.map((n) => ({
     id: n.id, type: "g", position: positions[n.id]!,
-    data: { title: n.title, status: status(n.id), checkpoint: n.checkpoint, selected: selId === n.id },
+    data: { title: n.title, status: status(n.id), checkpoint: n.checkpoint, selected: selId === n.id, change: change?.[n.id] },
     draggable: false, connectable: false,
   }));
   const edges: Edge<EdgeData>[] = graph.edges.map((e) => {
@@ -85,7 +88,7 @@ export function Canvas({ graph, runstate, selection, onSelect }: {
     return {
       id: `${e.from}->${e.to}`, source: e.from, target: e.to, type: "g",
       data: {
-        label: e.label, dashed: status(e.from) !== "done",
+        label: e.label, dashed: change === null && status(e.from) !== "done",
         hot: isSel || (selId !== null && (e.from === selId || e.to === selId)), selected: isSel,
         onPick: () => onSelect({ type: "edge", from: e.from, to: e.to }),
       },

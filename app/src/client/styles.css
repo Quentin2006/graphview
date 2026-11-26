@@ -85,3 +85,21 @@ textarea { min-height:54px; }
 .editor textarea { font:12px monospace; min-height:44px; }
 .errors { margin:8px 0 0; padding:8px 10px 8px 26px; border:1px solid var(--you); border-radius:6px; color:var(--you); font-size:12px; }
 .empty { padding:24px; color:var(--muted); }
+
+/* proposal preview */
+.node { position:relative; }
+.node.added { outline:2px solid var(--done); }
+.node.changed { outline:2px solid var(--check); }
+.node.removed { outline:2px dashed var(--you); opacity:.45; }
+.chg-badge { position:absolute; top:-9px; right:-6px; font-size:10px; padding:0 5px; border-radius:8px; color:#fff; }
+.chg-badge.added { background:var(--done); } .chg-badge.changed { background:var(--check); color:#111; } .chg-badge.removed { background:var(--you); }
+.del { color:var(--you); }
+.diff { margin:0; padding-left:18px; font-size:12px; }
+.diff li { margin:2px 0; }
+.tool .ts { color:var(--muted); }
+.tool.bad { border-color:var(--you); color:var(--you); }
+.newg { padding:10px 12px; border-top:1px solid var(--line); display:flex; flex-direction:column; gap:6px; }
+.newg label { font-size:11px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); }
+.newg textarea { min-height:44px; }
+.newg .btns { margin-top:0; }
+.empty .newg { max-width:420px; margin-top:12px; background:var(--panel); border:1px solid var(--line); border-radius:8px; }

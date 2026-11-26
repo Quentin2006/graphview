@@ -141,3 +141,39 @@ describe("path safety (P1.4)", () => {
     expect(errs(withOut([".github/x.yml", "a..b.md"]))).toEqual([]);
   });
 });
+
+describe("covers() is sound for glob inputs (P1)", () => {
+  it("does not let * match the text of **", () => {
+    expect(covers("src/*", "src/**")).toBe(false);
+    expect(covers("?/**", "*/**/*.ts")).toBe(false);
+    expect(covers("src/**/*.ts", "src/**")).toBe(false);
+    expect(covers("src/*.ts", "src/**/*.ts")).toBe(false);
+  });
+  it("accepts exact (normalized) equality and X/** over anything under X", () => {
+    expect(covers("src/**", "./src//**")).toBe(true);
+    expect(covers("src/**", "src/api/**/*.ts")).toBe(true);
+    expect(covers("src/**", "src/*.ts")).toBe(true);
+    expect(covers("**", "src/*.ts")).toBe(true);
+    expect(covers("src/api/**", "src/**")).toBe(false);
+    expect(covers("src/**", "srcx/**")).toBe(false);
+  });
+  it("is enforced by the validator", () => {
+    const g = base([node("a", [], ["src/*"]), node("b", ["src/**"], ["b.md"])], [["a", "b"]]);
+    expect(errs(g).join()).toMatch(/input "src\/\*\*" is not produced/);
+  });
+});
+
+describe("more path and overlap checks (P2)", () => {
+  const withOut = (files: string[], input: string[] = []) => base([node("a", input, files)], []);
+  it("rejects root and negation outputs, negation inputs", () => {
+    expect(errs(withOut(["."])).join()).toMatch(/project root/);
+    expect(errs(withOut(["./"])).join()).toMatch(/project root/);
+    expect(errs(withOut(["!x.md"])).join()).toMatch(/negation/);
+    expect(errs(withOut(["ok.md"], ["!x"])).join()).toMatch(/negation/);
+  });
+  it("treats case variants as overlapping, but coverage stays case-sensitive", () => {
+    expect(overlaps("out/*.JSON", "out/*.json")).toBe(true);
+    expect(overlaps("Out/A.md", "out/a.md")).toBe(true);
+    expect(covers("out/*.json", "out/a.JSON")).toBe(false);
+  });
+});

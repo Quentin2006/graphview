@@ -21,10 +21,21 @@ function matcher(glob: string) {
   return m;
 }
 
-/** Does pattern `outer` cover everything named by `inner`? (inner treated as a path/pattern string) */
+/**
+ * Does pattern `outer` cover everything named by `inner`? Sound: a glob `inner` is never
+ * matched as text (so `src/*` does not cover `src/**`). A literal inner goes through the
+ * matcher; a glob inner is covered only by equality or by a literal-prefix `X/**` (or `**`).
+ */
 export function covers(outer: string, inner: string): boolean {
   const o = normalizePath(outer), i = normalizePath(inner);
-  return o === i || matcher(o)(i);
+  if (o === i) return true;
+  if (isLiteral(i)) return matcher(o)(i);
+  if (o === "**") return true;
+  if (o.endsWith("/**")) {
+    const x = o.slice(0, -3);
+    return isLiteral(x) && i.startsWith(x + "/");
+  }
+  return false;
 }
 
 const isLiteral = (p: string) => !picomatch.scan(p).isGlob;
@@ -39,7 +50,8 @@ const extOf = (p: string) => /^\*\.([A-Za-z0-9]+)$/.exec(segs(p).at(-1) ?? "")?.
  * Could two output patterns write the same file? Conservative: false only when provably disjoint.
  */
 export function overlaps(a: string, b: string): boolean {
-  const x = normalizePath(a), y = normalizePath(b);
+  // case-insensitive for this decision only (case-folding file systems): lower-case both
+  const x = normalizePath(a).toLowerCase(), y = normalizePath(b).toLowerCase();
   if (x === y) return true;
   const lx = isLiteral(x), ly = isLiteral(y);
   if (lx && ly) return false; // two different literal files
@@ -56,10 +68,12 @@ export function overlaps(a: string, b: string): boolean {
 }
 
 /** Why a declared path is unsafe, or null. */
-export function pathProblem(p: string): string | null {
+export function pathProblem(p: string, kind: "input" | "output" = "input"): string | null {
   if (typeof p !== "string" || p.trim() === "") return "is empty";
   if (p.startsWith("/") || p.startsWith("\\") || /^[A-Za-z]:/.test(p) || p.startsWith("~")) return "is an absolute path";
   if (p.split(/[\\/]/).includes("..")) return 'contains a ".." segment';
+  if (p.startsWith("!")) return "is a negation pattern";
+  if (kind === "output" && ["", "."].includes(normalizePath(p))) return "refers to the whole project root";
   return null;
 }
 
@@ -93,7 +107,7 @@ function checkShape(g: unknown, errors: string[]): g is Graph {
         errors.push(`${w}: output.files must be an array of strings`);
       else {
         if (n.output.files.length === 0) errors.push(`${w}: must declare at least one output file`);
-        for (const f of n.output.files as string[]) { const pr = pathProblem(f); if (pr) errors.push(`${w}: output path "${f}" ${pr}`); }
+        for (const f of n.output.files as string[]) { const pr = pathProblem(f, "output"); if (pr) errors.push(`${w}: output path "${f}" ${pr}`); }
         if (n.output.summary !== true) errors.push(`${w}: output.summary must be true`);
         if (n.output.check !== undefined && typeof n.output.check !== "string") errors.push(`${w}: output.check must be a string`);
       }

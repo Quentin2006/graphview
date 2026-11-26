@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { randomBytes } from "node:crypto";
 import { serveStatic } from "@hono/node-server/serve-static";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { existsSync } from "node:fs";
 import { mkdir, open, readdir, readFile, rename, unlink } from "node:fs/promises";
 import { validateGraph } from "../shared/validate.ts";
@@ -20,7 +20,9 @@ export interface AppOptions {
 
 async function readJson<T>(path: string): Promise<T | null> {
   try {
-    return JSON.parse(await readFile(path, "utf8")) as T;
+    const v: unknown = JSON.parse(await readFile(path, "utf8"));
+    if (typeof v !== "object" || v === null || Array.isArray(v)) throw new Error(`${basename(path)} is not a JSON object`);
+    return v as T;
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw e;
@@ -39,6 +41,12 @@ async function writeAtomic(path: string, data: string) {
       await fh.close();
     }
     await rename(tmp, path);
+    const dh = await open(dirname(path), "r"); // make the rename itself durable
+    try {
+      await dh.sync();
+    } finally {
+      await dh.close();
+    }
   } catch (e) {
     await unlink(tmp).catch(() => {});
     throw e;
@@ -90,6 +98,7 @@ export function createApp({ projectDir, staticDir }: AppOptions) {
     const list = [];
     for (const name of names.sort()) {
       try {
+        if (!NAME_RE.test(name)) throw new Error("directory name is not a valid graph name");
         const graph = await readJson<Graph>(join(graphsRoot, name, "graph.json"));
         if (!graph) continue;
         const rs = await readJson<RunState>(join(graphsRoot, name, "runstate.json"));

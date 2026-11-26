@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { cpSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "./app.ts";
@@ -141,5 +141,15 @@ describe("API", () => {
     expect(bad.invalid).toBe(true);
     expect(bad.error).toMatch(/JSON/i);
     expect(list.find((g: any) => g.name === "recipe-app-v1").invalid).toBeUndefined();
+  });
+
+  it("lists odd directories and non-object graph.json as invalid, not hidden (P2)", async () => {
+    writeFileSync(join(dir, ".graph/add-dark-mode/graph.json"), "null");
+    mkdirSync(join(dir, ".graph/bad name"));
+    writeFileSync(join(dir, ".graph/bad name/graph.json"), "{}");
+    const list = await (await get("/api/graphs")).json();
+    expect(list.find((g: any) => g.name === "add-dark-mode")).toMatchObject({ invalid: true });
+    expect(list.find((g: any) => g.name === "bad name")).toMatchObject({ invalid: true });
+    expect((await get("/api/graphs/add-dark-mode")).status).toBe(422);
   });
 });

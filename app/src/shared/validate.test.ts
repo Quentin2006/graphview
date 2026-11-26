@@ -1,0 +1,81 @@
+import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { validateGraph } from "./validate.ts";
+import type { Graph, GraphNode } from "./types.ts";
+
+const node = (id: string, input: string[], output: string[]): GraphNode => ({
+  id, title: id, prompt: "p", input: { files: input }, output: { files: output, summary: true }, checkpoint: false,
+});
+const base = (nodes: GraphNode[], edges: [string, string][]): Graph => ({
+  name: "t", goal: "g", version: 1, parallelCap: 3, nodes,
+  edges: edges.map(([from, to]) => ({ from, to, label: "x" })),
+});
+const errs = (g: unknown) => {
+  const r = validateGraph(g);
+  return r.ok ? [] : r.errors;
+};
+
+describe("validateGraph", () => {
+  it("accepts a valid chain", () => {
+    const g = base([node("a", [], ["a.md"]), node("b", ["a.md"], ["b.md"])], [["a", "b"]]);
+    expect(validateGraph(g).ok).toBe(true);
+  });
+
+  it("accepts the shipped fixtures", () => {
+    for (const n of ["recipe-app-v1", "add-dark-mode"]) {
+      const g = JSON.parse(readFileSync(new URL(`../../fixtures/recipe-app/.graph/${n}/graph.json`, import.meta.url), "utf8"));
+      expect(errs(g)).toEqual([]);
+    }
+  });
+
+  it("rejects cycles", () => {
+    const g = base(
+      [node("a", ["c.md"], ["a.md"]), node("b", ["a.md"], ["b.md"]), node("c", ["b.md"], ["c.md"])],
+      [["a", "b"], ["b", "c"], ["c", "a"]],
+    );
+    expect(errs(g).join("\n")).toMatch(/cycle/);
+  });
+
+  it("rejects an input no upstream node produces", () => {
+    const g = base([node("a", [], ["a.md"]), node("b", ["missing.md"], ["b.md"])], [["a", "b"]]);
+    expect(errs(g)).toEqual(['node "b": input "missing.md" is not produced by any upstream node']);
+  });
+
+  it("rejects an input produced only by a non-upstream node", () => {
+    const g = base([node("a", [], ["a.md"]), node("b", [], ["b.md"]), node("c", ["b.md"], ["c.md"])], [["a", "c"]]);
+    expect(errs(g).join("\n")).toMatch(/input "b.md" is not produced/);
+  });
+
+  it("accepts inputs covered by an upstream glob, transitively", () => {
+    const g = base(
+      [node("a", [], ["src/**"]), node("b", ["src/x.ts"], ["b.md"]), node("c", ["src/x.ts"], ["c.md"])],
+      [["a", "b"], ["b", "c"]],
+    );
+    expect(errs(g)).toEqual([]);
+  });
+
+  it("rejects overlapping outputs between parallel nodes", () => {
+    const g = base(
+      [node("a", [], ["a.md"]), node("b", ["a.md"], ["src/**"]), node("c", ["a.md"], ["src/x.ts"])],
+      [["a", "b"], ["a", "c"]],
+    );
+    expect(errs(g).join("\n")).toMatch(/"b" and "c" can run in parallel/);
+  });
+
+  it("allows overlapping outputs when one node is downstream of the other", () => {
+    const g = base([node("a", [], ["src/**"]), node("b", ["src/**"], ["src/x.ts"])], [["a", "b"]]);
+    expect(errs(g)).toEqual([]);
+  });
+
+  it("rejects dangling edge ids", () => {
+    const g = base([node("a", [], ["a.md"])], [["a", "ghost"]]);
+    expect(errs(g).join("\n")).toMatch(/unknown node "ghost"/);
+  });
+
+  it("rejects bad shape and duplicate ids", () => {
+    expect(errs({}).length).toBeGreaterThan(0);
+    expect(errs(null)).toEqual(["graph must be an object"]);
+    const g = base([node("a", [], ["a.md"]), node("a", [], ["b.md"])], []);
+    expect(errs(g).join("\n")).toMatch(/duplicate node id/);
+  });
+});

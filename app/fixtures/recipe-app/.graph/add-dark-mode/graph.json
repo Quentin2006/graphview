@@ -1,0 +1,74 @@
+{
+  "name": "add-dark-mode",
+  "goal": "Add a dark mode with a toggle that remembers the user's choice",
+  "version": 1,
+  "parallelCap": 3,
+  "nodes": [
+    {
+      "id": "tokens",
+      "title": "Define theme tokens",
+      "prompt": "Define light and dark colour tokens as CSS variables.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "src/theme/tokens.css",
+          "theme.md"
+        ],
+        "summary": true,
+        "check": "npm run build"
+      },
+      "checkpoint": false
+    },
+    {
+      "id": "apply",
+      "title": "Apply tokens to components",
+      "prompt": "Replace hard-coded colours in components with the theme tokens.",
+      "input": {
+        "files": [
+          "src/theme/tokens.css"
+        ]
+      },
+      "output": {
+        "files": [
+          "src/components/**"
+        ],
+        "summary": true,
+        "check": "npm run build"
+      },
+      "checkpoint": false
+    },
+    {
+      "id": "toggle",
+      "title": "Add toggle & persistence",
+      "prompt": "Add a theme toggle to the header and persist the choice in localStorage.",
+      "input": {
+        "files": [
+          "src/theme/tokens.css",
+          "theme.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "src/settings/ThemeToggle.tsx"
+        ],
+        "summary": true,
+        "check": "npm test -- theme"
+      },
+      "checkpoint": true
+    }
+  ],
+  "edges": [
+    {
+      "from": "tokens",
+      "to": "apply",
+      "label": "tokens.css"
+    },
+    {
+      "from": "tokens",
+      "to": "toggle",
+      "label": "tokens.css, theme.md"
+    }
+  ]
+}

@@ -1,0 +1,31 @@
+{
+  "name": "graphview-spike",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.19"
+  },
+  "scripts": {
+    "login": "node src/login.ts",
+    "typecheck": "tsc -p .",
+    "test:credentials": "node src/credentials-selftest.ts",
+    "spike:1": "node src/check1-concurrent.ts",
+    "spike:2": "node src/check2-ask-user.ts",
+    "spike:3": "node src/check3-kill-mid-tool.ts",
+    "spike:4": "node src/check4-command-lock.ts",
+    "spike:5": "node src/check5-real-model.ts",
+    "spike:all": "node src/run-all.ts",
+    "spike:4n": "node src/check4n-negative-control.ts",
+    "spike:6": "node src/check6-lock-abort.ts"
+  },
+  "dependencies": {
+    "@earendil-works/chord": "1.6.1",
+    "@earendil-works/pi-ai": "1.6.1",
+    "@earendil-works/pi-durable": "1.6.1",
+    "@earendil-works/pi-schema": "1.6.1"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "typescript": "7.0.2"
+  }
+}

@@ -1,0 +1,237 @@
+{
+  "name": "recipe-app-v1",
+  "goal": "A small recipe-sharing web app with accounts, a REST API and tests",
+  "version": 3,
+  "defaultModel": "Pi · sonnet-5.5",
+  "parallelCap": 3,
+  "nodes": [
+    {
+      "id": "schema",
+      "title": "Design data schema",
+      "prompt": "Design the database schema for users, recipes, ingredients and favorites using Prisma + SQLite.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "prisma/schema.prisma",
+          "schema.md"
+        ],
+        "summary": true,
+        "check": "npx prisma validate"
+      },
+      "checkpoint": false
+    },
+    {
+      "id": "spec",
+      "title": "Write API spec",
+      "prompt": "Write an API spec for recipes and ingredients based on the schema.",
+      "input": {
+        "files": [
+          "schema.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "api-spec.md"
+        ],
+        "summary": true
+      },
+      "checkpoint": true
+    },
+    {
+      "id": "auth",
+      "title": "Accounts & auth",
+      "prompt": "Add sign-up, login and session handling. Protect write routes.",
+      "input": {
+        "files": [
+          "prisma/schema.prisma"
+        ]
+      },
+      "output": {
+        "files": [
+          "src/auth/**",
+          "auth.md"
+        ],
+        "summary": true,
+        "check": "npm test -- auth"
+      },
+      "checkpoint": true
+    },
+    {
+      "id": "seed",
+      "title": "Seed sample data",
+      "prompt": "Create seed data: 3 users, 20 recipes.",
+      "input": {
+        "files": [
+          "prisma/schema.prisma"
+        ]
+      },
+      "output": {
+        "files": [
+          "prisma/seed.ts"
+        ],
+        "summary": true,
+        "check": "npx prisma db seed"
+      },
+      "checkpoint": false
+    },
+    {
+      "id": "api",
+      "title": "Build recipes API",
+      "prompt": "Implement the routes in api-spec.md.",
+      "input": {
+        "files": [
+          "api-spec.md",
+          "prisma/schema.prisma"
+        ]
+      },
+      "output": {
+        "files": [
+          "src/api/**"
+        ],
+        "summary": true,
+        "check": "npm test -- api"
+      },
+      "checkpoint": false
+    },
+    {
+      "id": "fe",
+      "title": "Build frontend pages",
+      "prompt": "Build the recipe list, recipe detail and settings pages against api-spec.md.",
+      "input": {
+        "files": [
+          "api-spec.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "src/pages/**"
+        ],
+        "summary": true,
+        "check": "npm run build"
+      },
+      "checkpoint": false
+    },
+    {
+      "id": "apitest",
+      "title": "Add API tests",
+      "prompt": "Write integration tests for every route.",
+      "input": {
+        "files": [
+          "src/api/**"
+        ]
+      },
+      "output": {
+        "files": [
+          "tests/api/**"
+        ],
+        "summary": true,
+        "check": "npm test -- tests/api"
+      },
+      "checkpoint": false
+    },
+    {
+      "id": "fetest",
+      "title": "Add frontend tests",
+      "prompt": "Playwright tests for list and detail pages.",
+      "input": {
+        "files": [
+          "src/pages/**",
+          "src/api/**"
+        ]
+      },
+      "output": {
+        "files": [
+          "tests/e2e/**"
+        ],
+        "summary": true,
+        "check": "npx playwright test"
+      },
+      "checkpoint": false
+    },
+    {
+      "id": "integ",
+      "title": "Integrate & test",
+      "prompt": "Merge all branches, resolve conflicts, run every test, write a report.",
+      "input": {
+        "files": [
+          "tests/api/**",
+          "tests/e2e/**",
+          "src/auth/**",
+          "prisma/seed.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "test-report.md"
+        ],
+        "summary": true,
+        "check": "npm test && npm run build"
+      },
+      "checkpoint": true
+    }
+  ],
+  "edges": [
+    {
+      "from": "schema",
+      "to": "spec",
+      "label": "schema.md"
+    },
+    {
+      "from": "schema",
+      "to": "auth",
+      "label": "schema.prisma"
+    },
+    {
+      "from": "schema",
+      "to": "seed",
+      "label": "schema.prisma"
+    },
+    {
+      "from": "spec",
+      "to": "api",
+      "label": "api-spec.md"
+    },
+    {
+      "from": "spec",
+      "to": "fe",
+      "label": "api-spec.md"
+    },
+    {
+      "from": "api",
+      "to": "apitest",
+      "label": "src/api/**"
+    },
+    {
+      "from": "fe",
+      "to": "fetest",
+      "label": "src/pages/**"
+    },
+    {
+      "from": "api",
+      "to": "fetest",
+      "label": "src/api/**"
+    },
+    {
+      "from": "apitest",
+      "to": "integ",
+      "label": "tests/api"
+    },
+    {
+      "from": "fetest",
+      "to": "integ",
+      "label": "tests/e2e"
+    },
+    {
+      "from": "auth",
+      "to": "integ",
+      "label": "src/auth"
+    },
+    {
+      "from": "seed",
+      "to": "integ",
+      "label": "seed.ts"
+    }
+  ]
+}

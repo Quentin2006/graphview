@@ -1,6 +1,6 @@
 // Run-engine tests: a deterministic faux model in a plain temp folder (no git repo required).
 // Spawned workers make SIGKILL real: the process holding SQLite really dies and a second one resumes.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -40,6 +40,8 @@ beforeEach(() => {
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
 });
 afterEach(async () => {
+  vi.restoreAllMocks();
+  delete process.env.GV_TEST_ABORT_NODE;
   await engine?.close().catch(() => {});
   engine = undefined;
   for (const k of ["GRAPHVIEW_DATA_DIR", "GV_CHECK_LOG", "GV_TEST_CRASH_AT", "GV_TEST_CRASH_NODE"]) delete process.env[k];
@@ -360,6 +362,46 @@ fs.appendFileSync(process.env.GV_CHECK_LOG, 'IGNORESTART ' + n + '\\n');
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     await until("B's check", () => readFileSync(process.env.GV_CHECK_LOG!, "utf8").includes("IGNORESTART"), 30_000);
     expect(/^IGNORESTART 0$/m.test(readFileSync(process.env.GV_CHECK_LOG!, "utf8"))).toBe(true);
+  }, 120_000);
+
+  it("releases the lock and fails when a check group cannot be confirmed stopped", async () => {
+    await setup({ name: "g", goal: "unkillable check", version: 1, parallelCap: 2, nodes: [
+      node("a", "A", "WRITE src/a.ts|a; SUBMIT", ["src/a.ts"], "node survives.js"),
+      node("b", "B", "BASH sleep 1; WRITE src/b.ts|b; SUBMIT", ["src/b.ts"], "node bcheck.js"),
+    ], edges: [] });
+    writeFileSync(join(dir, "survives.js"), `const fs = require('fs');
+const cp = require('child_process');
+const group = cp.execFileSync('ps', ['-o', 'pgid=', '-p', String(process.pid)]).toString().trim();
+fs.writeFileSync('survives.pid', group);
+setTimeout(() => process.exit(0), 500);
+`);
+    writeFileSync(join(dir, "bcheck.js"), `require('fs').appendFileSync(process.env.GV_CHECK_LOG, 'SURVIVOR_NEXT\\n');\n`);
+    let group = 0;
+    const realKill = process.kill.bind(process);
+    vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+      if (group && pid === -group && signal === 0) return true; // the group never becomes ESRCH in this simulation
+      return realKill(pid, signal);
+    });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("the simulated surviving group", () => existsSync(join(dir, "survives.pid")), 10_000);
+    group = Number(readFileSync(join(dir, "survives.pid"), "utf8"));
+    await until("the next waiter to run", () => readFileSync(process.env.GV_CHECK_LOG!, "utf8").includes("SURVIVOR_NEXT"), 12_000);
+    const done = await until("B to finish", async () => (await view("g"))?.nodes.b?.status === "done" ? view("g") : null, 10_000);
+    const message = `check process could not be stopped (pid ${group}); kill it manually`;
+    expect(done!.nodes.a.status).toBe("failed");
+    expect(done!.nodes.a.failure).toBe(message);
+    expect(done!.inbox.some((i) => i.kind === "failed" && i.node === "a" && !i.resolved && i.text === message)).toBe(true);
+  }, 30_000);
+
+  it("records the real failure when a tool task is aborted concurrently", async () => {
+    await setup({ name: "g", goal: "concurrent abort", version: 1, parallelCap: 2,
+      nodes: [node("a", "A", "WRITE src/a.ts|ok; SUBMIT", ["src/a.ts"], "false")], edges: [] });
+    process.env.GV_TEST_ABORT_NODE = "a";
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("failed");
+    expect(done.nodes.a.failure).toMatch(/^Check command failed \(false,/);
+    expect(done.inbox.some((i) => i.kind === "failed" && i.node === "a" && !i.resolved && /^Check command failed \(false,/.test(i.text))).toBe(true);
   }, 120_000);
 
   it("keeps the last 64 KiB of check output and shows its tail", async () => {

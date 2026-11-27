@@ -339,26 +339,32 @@ export function createRunEngine(opts: RunEngineOptions): {
     await harness.signal(doc.runTaskId as never, RunPoke, `poke.${now?.pokeSeq ?? 0}`, { ok: true }, ctx).catch(() => {});
   }
 
+  /** Conversation ids aborted by an explicit Pause/Retry, whose in-flight failure is no longer relevant. */
+  const requestedNodeAborts = new Set<number>();
+
   /** Abort a node's previous conversation and wait until its tools have stopped before reusing the node. */
   async function abortConversation(rec: NodeRunRec): Promise<void> {
     if (rec.conversationId === null) return;
     const id = rec.conversationId;
     const conv = await harness.conversation(id as never, ctx).catch(() => undefined);
     if (!conv) return;
-    await conv.abort(ctx).catch(() => {});
-    await activeChecks.get(id)?.catch(() => {}); // the signal kills the check child; wait for it to exit
-    for (let i = 0; i < 100; i++) {
-      const live = await harness.snapshot(LiveDoc, id as never, ctx).catch(() => undefined);
-      if (!live || (live as { run?: unknown }).run === undefined) return;
-      await nap(50); // bounded: a stuck tool must not block Retry forever
+    requestedNodeAborts.add(id);
+    try {
+      await conv.abort(ctx).catch(() => {});
+      await activeChecks.get(id)?.catch(() => {}); // the signal kills the check child; wait for it to exit
+      for (let i = 0; i < 100; i++) {
+        const live = await harness.snapshot(LiveDoc, id as never, ctx).catch(() => undefined);
+        if (!live || (live as { run?: unknown }).run === undefined) return;
+        await nap(50); // bounded: a stuck tool must not block Retry forever
+      }
+    } finally {
+      requestedNodeAborts.delete(id);
     }
   }
 
   /** A check child can outlive an aborted tool call: track it so abort/lock release wait for its exit. */
   const activeChecks = new Map<number, Promise<void>>();
   const activeCheckGroups = new Map<number, { stop: () => void; exited: Promise<void> }>();
-  /** A timed-out check that is still alive keeps its command lock until the process group really exits. */
-  const pinnedLocks = new Set<number>();
   const trackCheck = <T,>(conversationId: number, check: Promise<T>): Promise<T> => {
     const exited = check.then(() => {}, () => {});
     activeChecks.set(conversationId, exited);
@@ -373,7 +379,7 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   /** Run `bash -c <command>` in its own process group; abort/timeout kills the whole group, TERM then KILL. */
   const runShell = (command: string, timeoutMs: number, signal?: AbortSignal): Promise<{
-    ok: boolean; out: string; code: number; groupAlive: boolean; exited: Promise<void>;
+    ok: boolean; out: string; code: number; pid: number | undefined; groupAlive: boolean;
   }> =>
     new Promise((resolve) => {
       // A hard server crash cannot run close(): this detached group may survive until manually stopped.
@@ -386,6 +392,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       const group = { stop: () => {}, exited };
       const tailBytes = 64 * 1024;
       let out = Buffer.alloc(0);
+      let childError = "";
       let settled = false;
       let forceKill: NodeJS.Timeout | undefined;
       let closeWait: NodeJS.Timeout | undefined;
@@ -415,7 +422,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         if (closeWait) clearTimeout(closeWait);
         if (!alive && exitPoll) clearTimeout(exitPoll);
         signal?.removeEventListener("abort", stop);
-        resolve({ ok, out: decodeTail(extra), code, groupAlive: alive, exited });
+        resolve({ ok, out: decodeTail(extra + (childError ? ` ${childError}` : "")), code, pid, groupAlive: alive });
       };
       const pollExit = () => {
         if (confirmExit()) { if (exitPoll) clearTimeout(exitPoll); exitPoll = undefined; return; }
@@ -429,7 +436,7 @@ export function createRunEngine(opts: RunEngineOptions): {
           forceKill = undefined;
           try { process.kill(-pid, "SIGKILL"); } catch {}
         }, 3000);
-        // Bound the tool's wait, but never report success or release its lock while the group is still alive.
+        // Bound the tool's wait; the caller reports a surviving group and releases its lock anyway.
         if (!closeWait) closeWait = setTimeout(() => {
           closeWait = undefined;
           const alive = groupAlive(pid);
@@ -444,7 +451,10 @@ export function createRunEngine(opts: RunEngineOptions): {
       if (signal?.aborted) stop();
       child.stdout!.on("data", append);
       child.stderr!.on("data", append);
-      child.on("error", (e: NodeJS.ErrnoException) => { if (pid) stop(); else finish(false, 0, String(e.message)); });
+      child.on("error", (e: NodeJS.ErrnoException) => {
+        childError ||= String(e.message);
+        if (pid) stop(); else finish(false, 0);
+      });
       child.on("close", (code, sig) => {
         if (!confirmExit()) { stop(); return; } // a detached descendant inherited the group
         finish(code === 0 && !sig, code ?? 0, sig ? ` (${sig})` : "");
@@ -497,15 +507,19 @@ export function createRunEngine(opts: RunEngineOptions): {
         return text(`Already recorded as done. Summary: ${rec.summary ?? ""} Files: ${(rec.outputFiles ?? []).join(", ")}`);
 
       const fail = async (why: string) => {
-        try {
-          await api.commit(async (tx) => {
-            const doc = await tx.doc(RunDoc, name, name);
-            failNode(doc, where.node, doc.nodes[where.node]?.seq ?? 0, why);
-          }, context);
-        } catch (e) {
-          // Pause/abort invalidates this context; the node is already waiting, so there is no failure to record.
-          if (!context.abortSignal?.aborted) throw e;
+        if (testMode() && process.env.GV_TEST_ABORT_NODE === where.node) {
+          void harness.abortTask(Number(api.taskId) as never, ctx).catch(() => {});
+          for (let i = 0; i < 100 && !context.abortSignal?.aborted; i++) await nap(5);
+          if (!context.abortSignal?.aborted) throw new Error("test abort did not reach the tool task");
         }
+        // A concurrent task abort must not erase a real failure; only this node's Pause/Retry makes it irrelevant.
+        await harness.commit(async (tx) => {
+          const doc = await tx.doc(RunDoc, name, name);
+          const current = doc.nodes[where.node];
+          const requested = requestedNodeAborts.has(Number(api.conversationId)) ||
+            (current?.status === "waiting" && current.conversationId === null);
+          if (!requested) failNode(doc, where.node, current?.seq ?? 0, why);
+        }, ctx);
         return text(why, true);
       };
 
@@ -535,7 +549,6 @@ export function createRunEngine(opts: RunEngineOptions): {
       const held = await lockFor(name).acquire(Number(api.taskId), "lock.submit", context);
       if (!held.granted) return { kind: "sleep", signals: [Grant.key(held.key)] } as any;
 
-      let pinLock = false;
       try {
         // Validation without git: every literal output exists; every glob matches a safe file.
         const found: string[] = [];
@@ -561,14 +574,7 @@ export function createRunEngine(opts: RunEngineOptions): {
           // An aborted conversation kills the check child; the await below keeps the lock until it exits.
           const check = await trackCheck(Number(api.conversationId), runShell(node.output.check, 10 * 60_000, context.abortSignal));
           if (check.groupAlive) {
-            const taskId = Number(api.taskId);
-            pinLock = true;
-            pinnedLocks.add(taskId);
-            void check.exited.then(() => {
-              pinnedLocks.delete(taskId);
-              return lockFor(name).release(taskId, ctx);
-            }).catch(() => {});
-            return fail(`check process could not be stopped; the command lock remains held until its process group exits:\n${check.out}`);
+            return fail(`check process could not be stopped (pid ${check.pid}); kill it manually`);
           }
           if (!check.ok || check.code !== 0) {
             return fail(`Check command failed (${node.output.check}, exit ${check.ok ? check.code : "none"}):\n${check.out}`);
@@ -589,7 +595,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         return text(`Accepted. ${files.join(", ")}. The node is done.`);
       } finally {
         await activeChecks.get(Number(api.conversationId))?.catch(() => {});
-        if (!pinLock) await lockFor(name).release(Number(api.taskId), withoutAbortSignal(context)).catch(() => {});
+        await lockFor(name).release(Number(api.taskId), withoutAbortSignal(context)).catch(() => {});
       }
     },
   });
@@ -670,10 +676,9 @@ export function createRunEngine(opts: RunEngineOptions): {
           if (call.name !== "submit_output" && !classify(command).lock) return undefined;
           const where = await lookupNode(api.conversationId);
           if (where) {
-            // afterTool also runs on abort: never hand the lock on while a check child is still alive.
+            // afterTool also runs on abort: wait for the tracked check before handing off its lock.
             await activeChecks.get(Number(api.conversationId))?.catch(() => {});
-            const taskId = Number(api.taskId);
-            if (!pinnedLocks.has(taskId)) await lockFor(where.graph).release(taskId, withoutAbortSignal(context)).catch(() => {});
+            await lockFor(where.graph).release(Number(api.taskId), withoutAbortSignal(context)).catch(() => {});
           }
           return undefined;
         },

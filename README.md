@@ -45,7 +45,7 @@ This is how the MVP earns its keep: have it change its own repo.
 
 Start on a throwaway repo first. The gate is best effort, not an OS sandbox: a node can still run git through a script it writes, `node -e` or npm lifecycle scripts.
 
-Check commands run in their own process groups. Pause, timeout and normal server shutdown terminate the whole group (SIGTERM, then SIGKILL). A hard server crash can leave a check process running; inspect and stop any leftover process before restarting Graphview.
+Check commands run in their own process groups. Pause, timeout and normal server shutdown terminate the whole group (SIGTERM, then SIGKILL). If a check cannot be stopped, Graphview reports it and releases its command lock, but you may need to kill it manually. A hard server crash can also leave a check process running; inspect and stop any leftover process before restarting Graphview.
 
 ## Layout
 

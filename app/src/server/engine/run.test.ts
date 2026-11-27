@@ -1,6 +1,6 @@
 // Run-engine tests: a deterministic faux model in a plain temp folder (no git repo required).
 // Spawned workers make SIGKILL real: the process holding SQLite really dies and a second one resumes.
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -327,14 +327,16 @@ fs.appendFileSync(process.env.GV_CHECK_LOG, 'BGSTART ' + n + '\\n');
     expect(/^BGSTART 0$/m.test(readFileSync(process.env.GV_CHECK_LOG!, "utf8"))).toBe(true);
   }, 120_000);
 
-  it("pause SIGKILLs a check that ignores SIGTERM within ~5s and releases the lock", async () => {
+  it("pause SIGKILLs a check that ignores SIGTERM and releases the lock after its group exits", async () => {
     await setup({ name: "g", goal: "ignore term", version: 1, parallelCap: 2, nodes: [
       node("a", "A", "WRITE src/a.ts|a; SUBMIT", ["src/a.ts"], "node ignorecheck.js"),
       node("b", "B", "WRITE src/b.ts|b; SUBMIT", ["src/b.ts"], "node bcheck.js"),
     ], edges: [] });
     writeFileSync(join(dir, "ignorecheck.js"), `const fs = require('fs');
+const cp = require('child_process');
 process.on('SIGTERM', () => {});
-fs.writeFileSync('ignore.pid', String(process.pid));
+const group = cp.execFileSync('ps', ['-o', 'pgid=', '-p', String(process.pid)]).toString().trim();
+fs.writeFileSync('ignore.pid', group);
 setTimeout(() => process.exit(0), 30000);
 `);
     writeFileSync(join(dir, "bcheck.js"), `const fs = require('fs');
@@ -344,11 +346,13 @@ fs.appendFileSync(process.env.GV_CHECK_LOG, 'IGNORESTART ' + n + '\\n');
 `);
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     await until("the TERM-ignoring check", () => existsSync(join(dir, "ignore.pid")), 30_000);
-    const paused = await Promise.race([
-      post("/api/graphs/g/run/pause").then(() => true),
-      sleep(5_000).then(() => false),
-    ]);
-    expect(paused).toBe(true);
+    const group = Number(readFileSync(join(dir, "ignore.pid"), "utf8"));
+    const paused = post("/api/graphs/g/run/pause");
+    await until("the TERM-ignoring check's process group to exit", () => {
+      try { process.kill(-group, 0); return false; }
+      catch (e) { return (e as NodeJS.ErrnoException).code === "ESRCH"; }
+    }, 30_000);
+    expect((await paused).status).toBe(200);
     const path = join(dir, ".graph/g/graph.json");
     const saved = JSON.parse(readFileSync(path, "utf8"));
     delete saved.nodes.find((n: any) => n.id === "a").output.check;
@@ -369,6 +373,22 @@ fs.appendFileSync(process.env.GV_CHECK_LOG, 'IGNORESTART ' + n + '\\n');
     expect(fail).toContain("TAILMARK");
     expect(fail.length).toBeGreaterThan(65_000);
     expect(fail.length).toBeLessThan(65_650);
+  }, 120_000);
+
+  it("keeps UTF-8 intact when multibyte output crosses the 64 KiB tail boundary", async () => {
+    await setup({ name: "g", goal: "utf8 tail", version: 1, parallelCap: 2,
+      nodes: [node("a", "A", "WRITE src/a.ts|ok; SUBMIT", ["src/a.ts"], "node huge-utf8.js")], edges: [] });
+    // 65,538 bytes puts the 64 KiB window's first byte inside a three-byte € sequence.
+    writeFileSync(join(dir, "huge-utf8.js"), `process.stdout.write('€'.repeat(21846) + 'UTF8TAIL'); process.exit(1);\n`);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("failed");
+    const fail = done.nodes.a.failure!;
+    const output = fail.slice(fail.indexOf(":\n") + 2);
+    expect(output.startsWith("€")).toBe(true);
+    expect(output).not.toContain("\uFFFD");
+    expect(output.endsWith("UTF8TAIL")).toBe(true);
+    expect(Buffer.byteLength(output)).toBeLessThanOrEqual(64 * 1024);
   }, 120_000);
 
   it("check fail → Retry passes, keeping the node's edits and telling it to repair", async () => {

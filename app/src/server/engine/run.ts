@@ -356,51 +356,99 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   /** A check child can outlive an aborted tool call: track it so abort/lock release wait for its exit. */
   const activeChecks = new Map<number, Promise<void>>();
-  const activeCheckGroups = new Set<() => void>();
+  const activeCheckGroups = new Map<number, { stop: () => void; exited: Promise<void> }>();
+  /** A timed-out check that is still alive keeps its command lock until the process group really exits. */
+  const pinnedLocks = new Set<number>();
   const trackCheck = <T,>(conversationId: number, check: Promise<T>): Promise<T> => {
     const exited = check.then(() => {}, () => {});
     activeChecks.set(conversationId, exited);
     return check.finally(() => { if (activeChecks.get(conversationId) === exited) activeChecks.delete(conversationId); });
   };
 
+  const groupAlive = (pid: number | undefined): boolean => {
+    if (!pid) return false;
+    try { process.kill(-pid, 0); return true; }
+    catch (e) { return (e as NodeJS.ErrnoException).code !== "ESRCH"; } // EPERM still means it exists
+  };
+
   /** Run `bash -c <command>` in its own process group; abort/timeout kills the whole group, TERM then KILL. */
-  const runShell = (command: string, timeoutMs: number, signal?: AbortSignal): Promise<{ ok: boolean; out: string; code: number }> =>
+  const runShell = (command: string, timeoutMs: number, signal?: AbortSignal): Promise<{
+    ok: boolean; out: string; code: number; groupAlive: boolean; exited: Promise<void>;
+  }> =>
     new Promise((resolve) => {
+      // A hard server crash cannot run close(): this detached group may survive until manually stopped.
       const child = spawn("bash", ["-c", command], {
         cwd: projectDir, detached: true, stdio: ["ignore", "pipe", "pipe"],
       });
-      let out = "";
+      const pid = child.pid;
+      let resolveExited!: () => void;
+      const exited = new Promise<void>((r) => { resolveExited = r; });
+      const group = { stop: () => {}, exited };
+      const tailBytes = 64 * 1024;
+      let out = Buffer.alloc(0);
       let settled = false;
       let forceKill: NodeJS.Timeout | undefined;
       let closeWait: NodeJS.Timeout | undefined;
-      const tail = (s: string) => s.slice(-64 * 1024); // last 64 KiB; never buffer the whole check output
+      let exitPoll: NodeJS.Timeout | undefined;
+      const append = (chunk: Buffer) => {
+        const bytes = chunk.length > tailBytes ? chunk.subarray(-tailBytes) : chunk;
+        out = out.length === 0 ? Buffer.from(bytes) : Buffer.concat([out, bytes]).subarray(-tailBytes);
+      };
+      const confirmExit = (): boolean => {
+        if (groupAlive(pid)) return false;
+        if (pid && activeCheckGroups.get(pid) === group) activeCheckGroups.delete(pid);
+        resolveExited();
+        return true;
+      };
+      const decodeTail = (extra: string): string => {
+        const bytes = Buffer.concat([out, Buffer.from(extra)]).subarray(-tailBytes);
+        let start = 0;
+        while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start++; // skip a cut UTF-8 sequence
+        return bytes.subarray(start).toString("utf8");
+      };
       const finish = (ok: boolean, code: number, extra = "") => {
         if (settled) return;
+        const alive = !confirmExit();
         settled = true;
         clearTimeout(timer);
         if (forceKill) clearTimeout(forceKill);
         if (closeWait) clearTimeout(closeWait);
+        if (!alive && exitPoll) clearTimeout(exitPoll);
         signal?.removeEventListener("abort", stop);
-        activeCheckGroups.delete(stop);
-        resolve({ ok, out: tail(`${out}${extra}`), code });
+        resolve({ ok, out: decodeTail(extra), code, groupAlive: alive, exited });
+      };
+      const pollExit = () => {
+        if (confirmExit()) { if (exitPoll) clearTimeout(exitPoll); exitPoll = undefined; return; }
+        exitPoll = setTimeout(pollExit, 100);
+        exitPoll.unref();
       };
       const stop = () => {
-        if (settled || !child.pid) return;
-        try { process.kill(-child.pid, "SIGTERM"); } catch {}
+        if (!pid || !groupAlive(pid)) { confirmExit(); return; }
+        try { process.kill(-pid, "SIGTERM"); } catch {}
         if (!forceKill) forceKill = setTimeout(() => {
-          try { process.kill(-child.pid!, "SIGKILL"); } catch {}
+          forceKill = undefined;
+          try { process.kill(-pid, "SIGKILL"); } catch {}
         }, 3000);
-        // Even an uninterruptible process must not hold the graph's lock forever.
-        if (!closeWait) closeWait = setTimeout(() => finish(false, 0, "\ncheck did not exit after SIGKILL"), 6000);
+        // Bound the tool's wait, but never report success or release its lock while the group is still alive.
+        if (!closeWait) closeWait = setTimeout(() => {
+          closeWait = undefined;
+          const alive = groupAlive(pid);
+          finish(false, 0, alive ? "\ncheck process could not be stopped" : "\ncheck did not exit after SIGKILL");
+        }, 6000);
+        if (!exitPoll) pollExit();
       };
+      group.stop = stop;
+      if (pid) activeCheckGroups.set(pid, group);
       const timer = setTimeout(stop, timeoutMs);
       signal?.addEventListener("abort", stop, { once: true });
       if (signal?.aborted) stop();
-      activeCheckGroups.add(stop);
-      child.stdout!.on("data", (d: Buffer) => { out = tail(out + d.toString()); });
-      child.stderr!.on("data", (d: Buffer) => { out = tail(out + d.toString()); });
-      child.on("error", (e: NodeJS.ErrnoException) => finish(false, 0, String(e.message)));
-      child.on("close", (code, sig) => finish(code === 0 && !sig, code ?? 0, sig ? ` (${sig})` : ""));
+      child.stdout!.on("data", append);
+      child.stderr!.on("data", append);
+      child.on("error", (e: NodeJS.ErrnoException) => { if (pid) stop(); else finish(false, 0, String(e.message)); });
+      child.on("close", (code, sig) => {
+        if (!confirmExit()) { stop(); return; } // a detached descendant inherited the group
+        finish(code === 0 && !sig, code ?? 0, sig ? ` (${sig})` : "");
+      });
     });
 
   // ---- the app tools a node conversation gets ----------------------------------------
@@ -448,11 +496,16 @@ export function createRunEngine(opts: RunEngineOptions): {
       if (rec.status === "done")
         return text(`Already recorded as done. Summary: ${rec.summary ?? ""} Files: ${(rec.outputFiles ?? []).join(", ")}`);
 
-      const fail = (why: string) => {
-        void api.commit(async (tx) => {
-          const doc = await tx.doc(RunDoc, name, name);
-          failNode(doc, where.node, doc.nodes[where.node]?.seq ?? 0, why);
-        }, context);
+      const fail = async (why: string) => {
+        try {
+          await api.commit(async (tx) => {
+            const doc = await tx.doc(RunDoc, name, name);
+            failNode(doc, where.node, doc.nodes[where.node]?.seq ?? 0, why);
+          }, context);
+        } catch (e) {
+          // Pause/abort invalidates this context; the node is already waiting, so there is no failure to record.
+          if (!context.abortSignal?.aborted) throw e;
+        }
         return text(why, true);
       };
 
@@ -482,6 +535,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       const held = await lockFor(name).acquire(Number(api.taskId), "lock.submit", context);
       if (!held.granted) return { kind: "sleep", signals: [Grant.key(held.key)] } as any;
 
+      let pinLock = false;
       try {
         // Validation without git: every literal output exists; every glob matches a safe file.
         const found: string[] = [];
@@ -506,6 +560,16 @@ export function createRunEngine(opts: RunEngineOptions): {
         if (node.output.check) {
           // An aborted conversation kills the check child; the await below keeps the lock until it exits.
           const check = await trackCheck(Number(api.conversationId), runShell(node.output.check, 10 * 60_000, context.abortSignal));
+          if (check.groupAlive) {
+            const taskId = Number(api.taskId);
+            pinLock = true;
+            pinnedLocks.add(taskId);
+            void check.exited.then(() => {
+              pinnedLocks.delete(taskId);
+              return lockFor(name).release(taskId, ctx);
+            }).catch(() => {});
+            return fail(`check process could not be stopped; the command lock remains held until its process group exits:\n${check.out}`);
+          }
           if (!check.ok || check.code !== 0) {
             return fail(`Check command failed (${node.output.check}, exit ${check.ok ? check.code : "none"}):\n${check.out}`);
           }
@@ -525,7 +589,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         return text(`Accepted. ${files.join(", ")}. The node is done.`);
       } finally {
         await activeChecks.get(Number(api.conversationId))?.catch(() => {});
-        await lockFor(name).release(Number(api.taskId), withoutAbortSignal(context)).catch(() => {});
+        if (!pinLock) await lockFor(name).release(Number(api.taskId), withoutAbortSignal(context)).catch(() => {});
       }
     },
   });
@@ -608,7 +672,8 @@ export function createRunEngine(opts: RunEngineOptions): {
           if (where) {
             // afterTool also runs on abort: never hand the lock on while a check child is still alive.
             await activeChecks.get(Number(api.conversationId))?.catch(() => {});
-            await lockFor(where.graph).release(Number(api.taskId), withoutAbortSignal(context)).catch(() => {});
+            const taskId = Number(api.taskId);
+            if (!pinnedLocks.has(taskId)) await lockFor(where.graph).release(taskId, withoutAbortSignal(context)).catch(() => {});
           }
           return undefined;
         },
@@ -905,8 +970,14 @@ export function createRunEngine(opts: RunEngineOptions): {
     },
 
     async close() {
-      for (const stop of [...activeCheckGroups]) stop();
-      await Promise.all([...activeChecks.values()].map((p) => p.catch(() => {})));
+      for (const group of [...activeCheckGroups.values()]) group.stop();
+      await Promise.race([
+        Promise.all([
+          ...activeChecks.values(),
+          ...[...activeCheckGroups.values()].map((group) => group.exited),
+        ].map((p) => p.catch(() => {}))),
+        nap(6000),
+      ]);
     },
 
     async reconcile() {

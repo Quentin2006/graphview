@@ -84,7 +84,7 @@ export function Canvas({ graph, statuses, selection, onSelect }: {
         onNodeClick={(_, n) => onSelect({ type: "node", id: n.id })}
         onPaneClick={() => onSelect({ type: "architect" })} />
       <div className="legend">
-        {(["waiting", "running", "done", "needs-you", "failed"] as NodeStatus[]).map((s) => (
+        {(["waiting", "running", "done", "failed"] as NodeStatus[]).map((s) => (
           <span key={s}><i className="dot" style={{ background: ST[s].color }} />{ST[s].label.split(" ·")[0]}</span>
         ))}
         <br />edge label = the contract handed over · click empty space for the Architect

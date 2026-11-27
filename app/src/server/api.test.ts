@@ -33,6 +33,23 @@ describe("API", () => {
     expect(again.graph.nodes.find((n: any) => n.id === "apitest").prompt).toBe("EDITED prompt");
   });
 
+  it("serializes two concurrent creates of the same graph name", async () => {
+    let creates = 0;
+    const fake = {
+      createArchitect: async () => { creates++; return creates; },
+      sendMessage: async () => {},
+      hasConversation: async () => true,
+    };
+    app = createApp({ projectDir: dir, engine: fake as any, defaultModel: { provider: "faux", modelId: "m" } });
+    const create = () => app.request("/api/graphs", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "dup", goal: "Build it" }),
+    });
+    const results = await Promise.all([create(), create()]);
+    expect(results.map((r) => r.status).sort()).toEqual([201, 409]);
+    expect(creates).toBe(1);
+  });
+
   it("PUT reads the live run view, not a cache", async () => {
     let reads = 0;
     const fake = { run: { runView: async () => { reads++; return { status: "running", nodes: {}, inbox: [] }; } } };

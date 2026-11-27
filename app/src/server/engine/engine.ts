@@ -14,7 +14,6 @@ import { buildItems, diffItems, type ArchItem, type EntryLike, type StreamEvent 
 import { architectPrompt } from "./prompt.ts";
 import { projectDataDir } from "./paths.ts";
 import { createRunEngine, type RunApi } from "./run.ts";
-import type { LiveRunState } from "../../shared/runstate.ts";
 import type { ModelRef } from "./settings.ts";
 
 const ctx = BACKGROUND_CONTEXT;

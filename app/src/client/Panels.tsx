@@ -119,7 +119,6 @@ export function ArchitectPanel({ graph, proposal, hasArchitect, onApprove, onDis
         {proposal && (
           <div className="card arch">
             <h4>Proposal v{proposal.graph.version} · {proposal.graph.nodes.length} nodes · {proposal.graph.edges.length} edges</h4>
-            <ul>{proposal.diff.map((l, i) => <li key={i} className={l[0] === "+" ? "add" : l[0] === "~" ? "chg" : l[0] === "-" ? "del" : ""}>{l}</li>)}</ul>
             <div className="btns">
               <button className="primary sm" disabled={acting} onClick={() => void act(onApprove, "Applied. Review git diff and commit it yourself.")}>Apply</button>
               <button className="sm" disabled={acting} onClick={() => void act(onDiscard, "Proposal discarded.")}>Discard</button>

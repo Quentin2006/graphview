@@ -144,15 +144,17 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel }
     if (typeof goal !== "string" || goal.trim() === "") return c.json({ errors: ["goal must be a non-empty string"] }, 400);
     if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
     if (!defaultModel) return c.json({ errors: ["no default model configured"] }, 503);
-    if (await readArchitect(projectDir, name) || await readJson<Graph>(join(projectDir, ".graph", name, "graph.json"))) {
-      return c.json({ errors: [`graph "${name}" already exists`] }, 409);
-    }
-    try {
-      await createArchitectForGraph(projectDir, name, goal.trim(), defaultModel, engine);
-    } catch (e) {
-      return c.json({ errors: [`could not start the Architect: ${(e as Error).message}`] }, 500);
-    }
-    return c.json({ name, goal: goal.trim(), model: formatModel(defaultModel) }, 201);
+    return keyed(name, async () => {
+      if (await readArchitect(projectDir, name) || await readJson<Graph>(join(projectDir, ".graph", name, "graph.json"))) {
+        return c.json({ errors: [`graph "${name}" already exists`] }, 409);
+      }
+      try {
+        await createArchitectForGraph(projectDir, name, goal.trim(), defaultModel, engine);
+      } catch (e) {
+        return c.json({ errors: [`could not start the Architect: ${(e as Error).message}`] }, 500);
+      }
+      return c.json({ name, goal: goal.trim(), model: formatModel(defaultModel) }, 201);
+    });
   });
 
   api.post("/graphs/:name/architect/messages", async (c) => {

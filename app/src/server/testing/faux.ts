@@ -17,8 +17,8 @@ export const invalidGraph = (name: string) => ({
   version: 1,
   parallelCap: 3,
   nodes: [
-    { id: "a", title: "A", prompt: "write a", input: { files: [] }, output: { files: ["src/**"], summary: true }, checkpoint: false },
-    { id: "b", title: "B", prompt: "write b", input: { files: ["missing.md"] }, output: { files: ["src/x.ts"], summary: true }, checkpoint: false },
+    { id: "a", title: "A", prompt: "write a", input: { files: [] }, output: { files: ["src/**"], summary: true } },
+    { id: "b", title: "B", prompt: "write b", input: { files: ["missing.md"] }, output: { files: ["src/x.ts"], summary: true } },
   ],
   edges: [],
 });
@@ -29,8 +29,8 @@ export const validGraph = (name: string) => ({
   version: 1,
   parallelCap: 3,
   nodes: [
-    { id: "a", title: "A", prompt: "write a", input: { files: [] }, output: { files: ["src/a.ts"], summary: true }, checkpoint: false },
-    { id: "b", title: "B", prompt: "write b", input: { files: ["src/a.ts"] }, output: { files: ["src/b.ts"], summary: true }, checkpoint: false },
+    { id: "a", title: "A", prompt: "write a", input: { files: [] }, output: { files: ["src/a.ts"], summary: true } },
+    { id: "b", title: "B", prompt: "write b", input: { files: ["src/a.ts"] }, output: { files: ["src/b.ts"], summary: true } },
   ],
   edges: [{ from: "a", to: "b", label: "src/a.ts" }],
 });

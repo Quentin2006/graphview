@@ -182,11 +182,9 @@ describe("MVP run engine", () => {
     initProject({ name: "g", goal: "after-done", version: 1, parallelCap: 2, defaultModel: "faux/faux-1",
       nodes: [node("b", "B", "WRITE src/b.ts|b; SUBMIT", ["src/b.ts"], "npm test")], edges: [] });
     const first = await startRunWorker({ GV_TEST_CRASH_AT: "after-done", GV_TEST_CRASH_NODE: "b" });
-    let before: any;
     try {
       expect((await postApi(first.port, "/api/graphs/g/run")).status).toBe(200);
       await until("crashed worker to exit", () => first.proc.exitCode !== null || first.proc.signalCode !== null, 60_000);
-      before = (await api(first.port, "/api/graphs/g").catch(() => ({ body: {} }))).body?.live;
     } finally { await stopWorker(first.proc); }
     const checksAfterCrash = startCount();
     const second = await startRunWorker();
@@ -220,6 +218,69 @@ describe("MVP run engine", () => {
       expect(existsSync(join(dir, "src/a.ts"))).toBe(true);
     } finally { await stopWorker(second.proc); }
   }, 180_000);
+
+  it("Retry aborts the failed attempt before starting a new session", async () => {
+    await setup({ name: "g", goal: "retry abort", version: 1, parallelCap: 2,
+      nodes: [node("a", "A", "WRITE src/a.ts|ok; SUBMIT; BASH sleep 20", ["src/a.ts"], "node check-strict.js")], edges: [] });
+    writeFileSync(join(dir, "check-strict.js"), "process.exit(1);\n");
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("the node to fail", async () => (await view("g"))?.nodes.a?.status === "failed" ? true : null, 40_000);
+    const oldId = (await view("g"))!.nodes.a.conversationId!;
+    await until("the failed attempt to stay active", async () => (await engine!.items(oldId)).busy ? true : null, 10_000);
+
+    writeFileSync(join(dir, "check-strict.js"), "console.log('ok');\n");
+    expect((await post("/api/graphs/g/nodes/a/retry")).status).toBe(200);
+    await until("the old conversation to be aborted", async () => !(await engine!.items(oldId)).busy ? true : null, 10_000);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("done");
+    expect(done.nodes.a.conversationId).not.toBe(oldId);
+  }, 120_000);
+
+  it("Retry and completion resolve the node's stale fail item", async () => {
+    await setup({ name: "g", goal: "fail item", version: 1, parallelCap: 2,
+      nodes: [node("a", "A", "WRITE src/a.ts|ok; SUBMIT", ["src/a.ts"], "node check-strict.js")], edges: [] });
+    writeFileSync(join(dir, "check-strict.js"), "process.exit(1);\n");
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const failed = await waitDone("g");
+    expect(failed.inbox.some((i: any) => i.kind === "failed" && !i.resolved)).toBe(true);
+    writeFileSync(join(dir, "check-strict.js"), "console.log('ok');\n");
+    expect((await post("/api/graphs/g/nodes/a/retry")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("done");
+    expect(done.inbox.some((i: any) => i.kind === "failed" && !i.resolved)).toBe(false);
+  }, 120_000);
+
+  it("pause during a long check releases the lock only after the check process exits", async () => {
+    await setup({ name: "g", goal: "lock abort", version: 1, parallelCap: 2, nodes: [
+      node("a", "A", "WRITE src/a.ts|a; SUBMIT", ["src/a.ts"], "node longcheck.js"),
+      node("b", "B", "WRITE src/b.ts|b; SUBMIT", ["src/b.ts"], "node bcheck.js"),
+    ], edges: [] });
+    writeFileSync(join(dir, "longcheck.js"), `const fs = require('fs');
+const log = process.env.GV_CHECK_LOG;
+fs.appendFileSync(log, 'ASTART ' + process.pid + '\\n');
+const end = () => { fs.appendFileSync(log, 'AEND ' + process.pid + '\\n'); process.exit(0); };
+process.on('SIGTERM', () => setTimeout(end, 3000));
+setTimeout(end, 30000);
+`);
+    writeFileSync(join(dir, "bcheck.js"), `const fs = require('fs');
+const cp = require('child_process');
+let n = 0;
+try { n = Number(cp.execSync("ps -eo args | grep -c '[l]ongcheck.js' || true").toString().trim()) || 0; } catch {}
+fs.appendFileSync(process.env.GV_CHECK_LOG, 'BSTART ' + process.pid + ' ' + n + '\\n');
+`);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("A's check to start", () => readFileSync(process.env.GV_CHECK_LOG!, "utf8").includes("ASTART"), 30_000);
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+    // On resume A has no check, so B is the next lock holder.
+    const path = join(dir, ".graph/g/graph.json");
+    const saved = JSON.parse(readFileSync(path, "utf8"));
+    delete saved.nodes.find((n: any) => n.id === "a").output.check;
+    writeFileSync(path, JSON.stringify(saved, null, 2));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("B's check to start", () => readFileSync(process.env.GV_CHECK_LOG!, "utf8").includes("BSTART"), 30_000);
+    const line = /^BSTART (\d+) (\d+)$/m.exec(readFileSync(process.env.GV_CHECK_LOG!, "utf8"))!;
+    expect(line[2]).toBe("0"); // the aborted check process had exited before B took the lock
+  }, 120_000);
 
   it("check fail → Retry passes, keeping the node's edits and telling it to repair", async () => {
     await setup({ name: "g", goal: "check demo", version: 1, parallelCap: 2,
@@ -280,13 +341,16 @@ describe("MVP run engine", () => {
     const items = (await engine!.items(done.nodes.a.conversationId!)).items as any[];
     const blocked = items.filter((i) => i.kind === "tool" && i.name === "bash" && i.status === "error");
     expect(blocked).toHaveLength(8);
-    expect(blocked.every((i) => /blocked: git history is the app's/.test(i.result ?? ""))).toBe(true);
+    expect(blocked.every((i) => /blocked: the user owns git history/.test(i.result ?? ""))).toBe(true);
   }, 120_000);
 
   it("checks raw and unwrapped commands for holds and locks, and holds a wrapped rm -rf", async () => {
     expect(classify('bash -c ":"; npm test').lock).toBe(true);
     expect(classify('bash -c ":"; rm -rf x').hold).toBe(true);
     expect(classify('bash -c "git clean -fd"').block).toMatch(/git history/);
+    expect(classify('bash -c "npm test"').lock).toBe(true); // unwrapped LOCK
+    expect(classify("rm x ../y").block).toMatch(/outside the project/); // raw OUTSIDE_WRITE
+    expect(classify('bash -c "cp a /tmp/b"').block).toMatch(/outside the project/); // unwrapped OUTSIDE_WRITE
     await setup({ name: "g", goal: "wrapped hold", version: 1, parallelCap: 2,
       nodes: [node("a", "A", "WRITE src/a.ts|ok; BASH bash -c 'rm -rf x'; SUBMIT", ["src/a.ts"])], edges: [] });
     expect((await post("/api/graphs/g/run")).status).toBe(200);

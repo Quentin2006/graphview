@@ -1,5 +1,5 @@
 :root { --bg:#14161a; --panel:#1c1f25; --line:#3a3f48; --text:#d8dde5; --muted:#8a93a0;
-        --waiting:#6b7280; --ready:#9aa4b2; --running:#a970ff; --done:#3fb97f; --you:#ff5d5d; --check:#e0b341; --failed:#ff8a3d; --arch:#4f8cff; --stale:#2bb3c0; }
+        --waiting:#6b7280; --ready:#9aa4b2; --running:#a970ff; --done:#3fb97f; --you:#ff5d5d; --check:#e0b341; --failed:#ff8a3d; --arch:#4f8cff; }
 * { box-sizing:border-box; }
 html, body, #root { height:100%; }
 body { margin:0; font:14px/1.4 system-ui, sans-serif; background:var(--bg); color:var(--text); }

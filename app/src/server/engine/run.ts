@@ -1,15 +1,15 @@
 // Running a graph: one durable Pi Durable task per graph ("gv.run"). Node statuses, the command-lock queue and
 // the inbox are session document families of the same SQLite file, so a restart resumes the schedule.
 // Nodes share the project folder: they edit it directly and the app never commits. The user reviews with git diff.
-import { execFile } from "node:child_process";
-import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { lstatSync, realpathSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { withoutAbortSignal, type Context } from "@earendil-works/chord/context";
 import { arr, bool, num, obj, opt, str } from "@earendil-works/pi-schema";
 import {
   defineDocFamily, defineExtension, defineSignal, defineTask, defineTool, hook,
-  type Extension, type Harness, type Task, ROOT_CONVERSATION_ID, SubmissionSettled, ToolTask,
+  type Extension, type Harness, type Task, ROOT_CONVERSATION_ID, LiveDoc, SubmissionSettled, ToolTask,
 } from "@earendil-works/pi-durable";
 import { createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-durable/tools";
 import picomatch from "picomatch";
@@ -87,6 +87,7 @@ export const LockDoc = defineDocFamily<LockState, string>({
 });
 
 const plain = <T>(v: T): T => JSON.parse(JSON.stringify(v));
+const nap = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const testMode = () => process.env.NODE_ENV === "test" || Boolean(process.env.VITEST);
 
 /** One durable command-lock queue per graph: install/test/build and submit checks take turns. */
@@ -166,7 +167,7 @@ export interface Classified { block?: string; hold?: boolean; lock?: boolean }
 export function classify(command: string): Classified {
   const inner = unwrap(command);
   if (GIT_BLOCK.test(command) || GIT_BLOCK.test(inner))
-    return { block: "git history is the app's; never commit, push, reset, check out, branch, clean, worktree or update-ref" };
+    return { block: "the user owns git history; Graphview never commits, pushes, resets, checks out, branches, cleans or edits worktrees/refs" };
   if (OUTSIDE_WRITE.test(command) || OUTSIDE_WRITE.test(inner))
     return { block: "the command writes outside the project folder" };
   // Hold and lock are independent: an approved `npm publish` still waits for the graph's command lock.
@@ -256,7 +257,6 @@ export interface RunApi {
   watchRun(name: string, listener: (run: LiveRunState | null) => void): Promise<() => Promise<void>>;
   answerQuestion(name: string, node: string, taskId: number, text: string): Promise<boolean>;
   decideHeld(name: string, node: string, taskId: number, allow: boolean): Promise<boolean>;
-  resolveItem(name: string, item: string): Promise<boolean>;
   /** Re-run a failed node in place: its files stay, the scheduler starts it again with repair notes. */
   retryNode(name: string, node: string): Promise<{ ok: true } | { ok: false; error: string }>;
   nodeConversation(name: string, node: string): Promise<number | null>;
@@ -309,6 +309,11 @@ export function createRunEngine(opts: RunEngineOptions): {
     return why;
   };
 
+  /** A finished or re-run node must not leave its old failure card in the user's inbox. */
+  const resolveFailItems = (doc: RunDocState, nodeId: string): void => {
+    for (const i of doc.inbox) if (i.node === nodeId && i.kind === "failed" && !i.resolved) i.resolved = true;
+  };
+
   /** The completion boundary: status, summary and recorded files land in ONE commit. */
   const markDone = (doc: RunDocState, nodeId: string, summary: string, files: string[]): void => {
     const rec = doc.nodes[nodeId];
@@ -317,6 +322,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     rec.summary = summary;
     rec.outputFiles = files;
     rec.finishedAt = new Date().toISOString();
+    resolveFailItems(doc, nodeId);
   };
 
   /** Wake (or recreate) the durable scheduler after an outside change to node statuses. */
@@ -331,17 +337,50 @@ export function createRunEngine(opts: RunEngineOptions): {
     await harness.signal(doc.runTaskId as never, RunPoke, `poke.${now?.pokeSeq ?? 0}`, { ok: true }, ctx).catch(() => {});
   }
 
+  /** Abort a node's previous conversation and wait until its tools have stopped before reusing the node. */
   async function abortConversation(rec: NodeRunRec): Promise<void> {
     if (rec.conversationId === null) return;
-    const conv = await harness.conversation(rec.conversationId as never, ctx).catch(() => undefined);
-    if (conv) await conv.abort(ctx).catch(() => {});
+    const id = rec.conversationId;
+    const conv = await harness.conversation(id as never, ctx).catch(() => undefined);
+    if (!conv) return;
+    await conv.abort(ctx).catch(() => {});
+    await activeChecks.get(id)?.catch(() => {}); // the signal kills the check child; wait for it to exit
+    for (let i = 0; i < 100; i++) {
+      const live = await harness.snapshot(LiveDoc, id as never, ctx).catch(() => undefined);
+      if (!live || (live as { run?: unknown }).run === undefined) return;
+      await nap(50); // bounded: a stuck tool must not block Retry forever
+    }
   }
 
-  const runShell = (command: string, timeoutMs: number): Promise<{ ok: boolean; out: string; code: number }> =>
+  /** A check child can outlive an aborted tool call: track it so abort/lock release wait for its exit. */
+  const activeChecks = new Map<number, Promise<void>>();
+  const trackCheck = <T,>(conversationId: number, check: Promise<T>): Promise<T> => {
+    const exited = check.then(() => {}, () => {});
+    activeChecks.set(conversationId, exited);
+    return check.finally(() => { if (activeChecks.get(conversationId) === exited) activeChecks.delete(conversationId); });
+  };
+
+  /** Resolve on `close`, not on abort: the child may still be alive after an aborted execFile callback. */
+  const runShell = (command: string, timeoutMs: number, signal?: AbortSignal): Promise<{ ok: boolean; out: string; code: number }> =>
     new Promise((resolve) => {
-      execFile("bash", ["-c", command], { cwd: projectDir, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
-        resolve({ ok: !err, out: `${stdout ?? ""}${stderr ?? ""}`.slice(-8000), code: (err as { code?: number } | null)?.code ?? 0 });
+      // `exec` makes the shell become the check process, so the signal reaches it (and no grandchild is orphaned).
+      const child = spawn("bash", ["-c", `exec ${command}`], {
+        cwd: projectDir, stdio: ["ignore", "pipe", "pipe"], ...(signal ? { signal } : {}),
       });
+      let out = "";
+      let settled = false;
+      const finish = (ok: boolean, code: number, extra = "") => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ ok, out: `${out}${extra}`.slice(-8000), code });
+      };
+      const timer = setTimeout(() => child.kill("SIGTERM"), timeoutMs);
+      child.stdout!.on("data", (d: Buffer) => { out += d.toString(); });
+      child.stderr!.on("data", (d: Buffer) => { out += d.toString(); });
+      // An abort error fires immediately; the close event below is the real exit.
+      child.on("error", (e: NodeJS.ErrnoException) => { if (e.code !== "ABORT_ERR") finish(false, 0, String(e.message)); });
+      child.on("close", (code, sig) => finish(code === 0 && !sig, code ?? 0, sig ? ` (${sig})` : ""));
     });
 
   // ---- the app tools a node conversation gets ----------------------------------------
@@ -445,7 +484,8 @@ export function createRunEngine(opts: RunEngineOptions): {
         files = [...new Set(found)];
 
         if (node.output.check) {
-          const check = await runShell(node.output.check, 10 * 60_000);
+          // An aborted conversation kills the check child; the await below keeps the lock until it exits.
+          const check = await trackCheck(Number(api.conversationId), runShell(node.output.check, 10 * 60_000, context.abortSignal));
           if (!check.ok || check.code !== 0) {
             return fail(`Check command failed (${node.output.check}, exit ${check.ok ? check.code : "none"}):\n${check.out}`);
           }
@@ -464,6 +504,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         }
         return text(`Accepted. ${files.join(", ")}. The node is done.`);
       } finally {
+        await activeChecks.get(Number(api.conversationId))?.catch(() => {});
         await lockFor(name).release(Number(api.taskId), withoutAbortSignal(context)).catch(() => {});
       }
     },
@@ -544,7 +585,11 @@ export function createRunEngine(opts: RunEngineOptions): {
           const command = String((call.arguments as { command?: string }).command ?? "");
           if (call.name !== "submit_output" && !classify(command).lock) return undefined;
           const where = await lookupNode(api.conversationId);
-          if (where) await lockFor(where.graph).release(Number(api.taskId), withoutAbortSignal(context)).catch(() => {});
+          if (where) {
+            // afterTool also runs on abort: never hand the lock on while a check child is still alive.
+            await activeChecks.get(Number(api.conversationId))?.catch(() => {});
+            await lockFor(where.graph).release(Number(api.taskId), withoutAbortSignal(context)).catch(() => {});
+          }
           return undefined;
         },
       }),
@@ -812,12 +857,12 @@ export function createRunEngine(opts: RunEngineOptions): {
       return true;
     },
 
-    resolveItem: resolveInboxItem,
-
     async retryNode(name, node) {
       const doc = await harness.snapshot(RunDoc, name, ctx);
       const rec = doc?.nodes[node];
       if (!doc || !rec || rec.status === "running") return { ok: false, error: `node "${node}" cannot be retried now` };
+      // Stop the old attempt (including its parked tools) before the scheduler can start a new one.
+      await abortConversation(rec);
       const notes = `Your previous attempt failed${rec.failure ? `: ${rec.failure}` : ""}. Inspect the files you already wrote in the project folder, repair them, then call submit_output again.`;
       await harness.commit(async (tx) => {
         const d = await tx.doc(RunDoc, name, name);
@@ -828,6 +873,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         r.failure = null;
         r.finishedAt = null;
         r.nextNotes = notes;
+        resolveFailItems(d, node);
         if (d.status === "attention" || d.status === "done") d.status = "running";
       }, ctx);
       await wakeRun(name);

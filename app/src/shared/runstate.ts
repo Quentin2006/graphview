@@ -1,6 +1,6 @@
 // Live run state: durable in the engine's SQLite database, never written to graph.json.
 
-export type NodeStatus = "waiting" | "running" | "done" | "needs-you" | "failed";
+export type NodeStatus = "waiting" | "running" | "done" | "failed";
 export type GraphStatus = "draft" | "running" | "paused" | "done" | "attention";
 
 export interface LiveNode {

@@ -1,13 +1,13 @@
 {
   "name": "update-providers",
   "goal": "Add OpenAI subscription (ChatGPT Codex) login and custom OpenAI-compatible endpoints to Graphview, with a Settings/login page in the web app to manage auth and the default model.",
-  "version": 1,
+  "version": 2,
   "parallelCap": 3,
   "nodes": [
     {
       "id": "contract",
       "title": "Settings API wire types",
-      "prompt": "You are working in the Graphview repo (TypeScript, Node >= 22.19 runs .ts files directly with explicit '.ts' import suffixes; the app lives in app/). Your job is ONLY to write one file, app/src/shared/settings.ts: the shared wire contract (types + a doc comment route table) for a new Settings API. Other agents will implement the server side and the web UI in parallel against exactly this file, so be precise and complete. No runtime code except tiny helpers/consts (e.g. a `CUSTOM_PROVIDER_PREFIX` constant and an `isValidProviderId(id: string): boolean` using /^[a-z0-9][a-z0-9-]{0,39}$/ — ids must not contain '/', because model refs are 'provider/modelId' split at the first '/').\n\nBackground: Graphview (see README.md, app/src/server/engine/models.ts, settings.ts, credentials.ts) uses @earendil-works/pi-ai 1.6.1. Today only the `anthropic` provider is registered and login is a CLI helper. We are adding: (1) the `openai-codex` provider (ChatGPT Plus/Pro subscription OAuth; pi-ai export `openaiCodexProvider` from '@earendil-works/pi-ai/providers/openai-codex'), (2) user-defined custom OpenAI-compatible endpoints (pi-ai `createProvider` with the 'openai-completions' API; base URL, optional API key, a model list), and (3) a Settings page in the web UI. Custom endpoint configs persist in ~/.config/graphview/providers.json (no secrets); API keys and OAuth tokens live only in the existing credential store; the API must NEVER return a secret, only booleans like `hasKey`/`configured`.\n\nDefine and export these types (names are fixed; add fields if needed but keep these):\n- `ModelInfo { id: string; name: string; reasoning?: boolean; contextWindow?: number; maxTokens?: number; input?: ('text'|'image')[] }`\n- `AuthKind = 'oauth' | 'api_key' | 'none'`\n- `EndpointConfig { id: string; name: string; baseUrl: string; models: ModelInfo[]; supportsDeveloperRole?: boolean; supportsReasoningEffort?: boolean; headers?: Record<string,string> }` (api is always openai-completions; document that)\n- `EndpointInput` = EndpointConfig plus optional `apiKey?: string` (write-only; empty string/undefined = leave unchanged; separate explicit clear via the credential route)\n- `ProviderStatus { id: string; name: string; kind: 'builtin' | 'custom'; authKinds: AuthKind[]; configured: boolean; credentialType?: 'oauth' | 'api_key'; source?: string; models: ModelInfo[]; endpoint?: Omit<EndpointConfig,'headers'> & { hasKey: boolean; headerNames: string[] } }`\n- `SettingsView { defaultModel: string | null; providers: ProviderStatus[] }`\n- Login session types for a poll-based web OAuth flow: `LoginPrompt { id: string; type: 'text'|'secret'|'select'|'manual_code'; message: string; options?: {id:string;label:string;description?:string}[] }`, `LoginNotice = { type:'auth_url'; url:string } | { type:'info'; message:string; links?:{label?:string;url:string}[] } | { type:'device_code'; userCode:string; verificationUri:string } | { type:'progress'; message:string }`, `LoginSessionView { id: string; providerId: string; status: 'running'|'done'|'error'|'cancelled'; notices: LoginNotice[]; prompt: LoginPrompt | null; error?: string }`.\n- `DiscoverResult { models: ModelInfo[] }`.\n- Error shape is the app's existing `{ errors: string[] }`.\n\nIn a top-of-file doc comment, document this route table (all under /api/settings, global — NOT project-scoped; JSON bodies):\n GET  /api/settings -> SettingsView\n PUT  /api/settings/default-model {model:'provider/modelId'} -> {defaultModel}  (400 if unknown provider/model or provider not configured)\n POST /api/settings/providers/:id/api-key {apiKey} -> ProviderStatus   (stores credential)\n DELETE /api/settings/providers/:id/credential -> ProviderStatus   (logout / remove key)\n POST /api/settings/providers/:id/login -> LoginSessionView  (starts OAuth; only for providers with oauth)\n GET  /api/settings/login/:sessionId -> LoginSessionView  (client polls ~1s)\n POST /api/settings/login/:sessionId/answer {promptId, value} -> LoginSessionView\n DELETE /api/settings/login/:sessionId -> LoginSessionView  (cancel)\n POST /api/settings/endpoints EndpointInput -> ProviderStatus (201)\n PUT  /api/settings/endpoints/:id EndpointInput -> ProviderStatus\n DELETE /api/settings/endpoints/:id -> {ok:true} (also removes its stored key; refused with 409 if it is the default model's provider)\n POST /api/settings/endpoints/:id/discover -> DiscoverResult (calls GET {baseUrl}/models with the stored key; doubles as a connectivity test; does not save)\nAlso document validation rules (id via isValidProviderId, must not collide with builtin ids 'anthropic' or 'openai-codex'; baseUrl must be http(s); at least one model unless discovered; model ids non-empty, unique).\n\nDone = the file typechecks (`cd app && npm run typecheck`) and contains the types, helpers and doc comment above.",
+      "prompt": "You are working in the Graphview repo (TypeScript, Node >= 22.19 runs .ts files directly with explicit '.ts' import suffixes; the app lives in app/). Your job is ONLY to write one file, app/src/shared/settings.ts: the shared wire contract (types + a doc comment route table) for a new Settings API. Other agents will implement the server side and the web UI in parallel against exactly this file, so be precise and complete. No runtime code except tiny helpers/consts (e.g. a `CUSTOM_PROVIDER_PREFIX` constant and an `isValidProviderId(id: string): boolean` using /^[a-z0-9][a-z0-9-]{0,39}$/ — ids must not contain '/', because model refs are 'provider/modelId' split at the first '/').\n\nBackground: Graphview (see README.md, app/src/server/engine/models.ts, settings.ts, credentials.ts) uses @earendil-works/pi-ai 1.6.1. Today only the `anthropic` provider is registered and login is a CLI helper. We are adding: (1) the `openai-codex` provider (ChatGPT Plus/Pro subscription OAuth; pi-ai export `openaiCodexProvider` from '@earendil-works/pi-ai/providers/openai-codex'), (2) user-defined custom OpenAI-compatible endpoints (pi-ai `createProvider` with the 'openai-completions' API; base URL, optional API key, a model list), and (3) a Settings page in the web UI. Custom endpoint configs persist in ~/.config/graphview/providers.json (no secrets); API keys and OAuth tokens live only in the existing credential store; the API must NEVER return a secret, only booleans like `hasKey`/`configured`.\n\nDefine and export these types (names are fixed; add fields if needed but keep these):\n- `ModelInfo { id: string; name: string; reasoning?: boolean; contextWindow?: number; maxTokens?: number; input?: ('text'|'image')[] }`\n- `AuthKind = 'oauth' | 'api_key' | 'none'`\n- `EndpointConfig { id: string; name: string; baseUrl: string; models: ModelInfo[]; supportsDeveloperRole?: boolean; supportsReasoningEffort?: boolean; headers?: Record<string,string> }` (api is always openai-completions; document that)\n- `EndpointInput` = EndpointConfig plus optional `apiKey?: string` (write-only; empty string/undefined = leave unchanged; separate explicit clear via the credential route)\n- `ProviderStatus { id: string; name: string; kind: 'builtin' | 'custom'; authKinds: AuthKind[]; configured: boolean; credentialType?: 'oauth' | 'api_key'; source?: string; models: ModelInfo[]; endpoint?: Omit<EndpointConfig,'headers'> & { hasKey: boolean; headerNames: string[] } }`\n- `SettingsView { defaultModel: string | null; providers: ProviderStatus[] }`\n- Login session types for a poll-based web OAuth flow: `LoginPrompt { id: string; type: 'text'|'secret'|'select'|'manual_code'; message: string; options?: {id:string;label:string;description?:string}[] }`, `LoginNotice = { type:'auth_url'; url:string } | { type:'info'; message:string; links?:{label?:string;url:string}[] } | { type:'device_code'; userCode:string; verificationUri:string } | { type:'progress'; message:string }`, `LoginSessionView { id: string; providerId: string; status: 'running'|'done'|'error'|'cancelled'; notices: LoginNotice[]; prompt: LoginPrompt | null; error?: string }`.\n- `DiscoverResult { models: ModelInfo[] }`.\n- Error shape is the app's existing `{ errors: string[] }`.\n\nIn a top-of-file doc comment, document this route table (all under /api/settings, global — NOT project-scoped; JSON bodies):\n GET  /api/settings -> SettingsView\n PUT  /api/settings/default-model {model:'provider/modelId'} -> {defaultModel}  (400 if unknown provider/model or provider not configured)\n POST /api/settings/providers/:id/api-key {apiKey} -> ProviderStatus   (stores credential)\n DELETE /api/settings/providers/:id/credential -> ProviderStatus   (logout / remove key)\n POST /api/settings/providers/:id/login -> LoginSessionView  (starts OAuth; only for providers with oauth)\n GET  /api/settings/login/:sessionId -> LoginSessionView  (client polls ~1s)\n POST /api/settings/login/:sessionId/answer {promptId, value} -> LoginSessionView\n DELETE /api/settings/login/:sessionId -> LoginSessionView  (cancel)\n POST /api/settings/endpoints EndpointInput -> ProviderStatus (201)\n PUT  /api/settings/endpoints/:id EndpointInput -> ProviderStatus\n DELETE /api/settings/endpoints/:id -> {ok:true} (also removes its stored key; refused with 409 if it is the default model's provider)\n POST /api/settings/endpoints/:id/discover -> DiscoverResult (calls GET {baseUrl}/models with the stored key; doesn't save; doubles as a connectivity test)\nAlso document validation rules (id via isValidProviderId, must not collide with builtin ids 'anthropic' or 'openai-codex'; baseUrl must be http(s); at least one model unless discovered; model ids non-empty, unique).\n\nDone = the file typechecks (`cd app && npm run typecheck`) and contains the types, helpers and doc comment above.",
       "input": {
         "files": []
       },
@@ -128,6 +128,38 @@
         "check": "cd app && npm run build && npm test"
       },
       "checkpoint": false
+    },
+    {
+      "id": "fix-endpoint-edit",
+      "title": "Fix endpoint edit semantics (headers) and Fetch models on add",
+      "prompt": "You are working in the Graphview repo (TypeScript, Node >= 22.19 runs .ts directly with explicit '.ts' import suffixes; app in app/; vitest tests: `cd app && npx vitest run <name>`). The Settings feature (custom OpenAI-compatible endpoints + Settings page) is already implemented and merged on your branch. An integration review found two problems caused by an ambiguous contract. Fix them without changing anything else.\n\nProblem 1 (data loss): `PUT /api/settings/endpoints/:id` with `headers` omitted currently DROPS the saved headers (providers.ts normalizeEndpoint only sets config.headers when the body has them, and updateEndpoint replaces the whole stored config). The API never returns header VALUES (only `headerNames`), so the UI cannot resend them; Settings.tsx correctly sends `headers` only when the user adds rows or ticks 'remove all saved headers' (`{}`). Define and implement these semantics for PUT: `headers` omitted/undefined = keep the existing saved headers unchanged; `headers: {}` = clear all; a non-empty object = replace the whole set. (POST create has no existing headers, so omitted = none.) Same philosophy as `apiKey` (omitted/empty = keep).\n\nProblem 2: the 'Fetch models' button is disabled while ADDING an endpoint because the route is `POST /api/settings/endpoints/:id/discover` with no body, so it only works for saved endpoints. The server's ProviderService.discoverModels already accepts an EndpointInput, and settings-routes.ts may already accept an optional body on that route — check. Make the contract and both sides agree: the discover route takes an OPTIONAL JSON body `{ baseUrl?, apiKey?, headers? }` (unsaved form values override the saved ones for that call only; never persisted, never echoed back); with no body it uses the saved endpoint. For adding a new endpoint the UI needs to call discover before the endpoint exists: add `POST /api/settings/endpoints/discover` (no :id; body REQUIRED `{ baseUrl, apiKey?, headers? }`) — place that route so it is not shadowed by `/endpoints/:id/...` and validate baseUrl is http(s). Update api.ts (`discoverModels` variants) and Settings.tsx so 'Fetch models' works in both the add form and the edit form (in edit form: send only fields the user changed; empty = use saved).\n\nSteps:\n1. app/src/shared/settings.ts: update the doc comment route table and the `EndpointInput`/`headers` docs with the exact semantics above (keep every existing exported type name/shape compatible; add a `DiscoverInput` type).\n2. app/src/server/engine/providers.ts: implement keep/clear/replace headers in updateEndpoint; extend discoverModels for the unsaved-form overrides; add a regression test in app/src/server/engine/providers.test.ts (create endpoint with headers, update name only, assert headers still persisted in providers.json and still sent on a request to the local fake server; then `{}` clears; then replace). Also make sure `view()` still never exposes header values.\n3. app/src/server/settings-routes.ts + app/src/server/settings-api.test.ts: add/adjust the routes and tests (PUT without headers keeps them; discover with body; discover for a new endpoint; 400 on missing/invalid baseUrl; no secret ever echoed in any response).\n4. app/src/client/api.ts and app/src/client/Settings.tsx: wire the discover variants and enable 'Fetch models' in the add form (disabled only while base URL is empty/invalid or a request is in flight).\n5. README.md: only if it describes endpoint editing or 'Fetch models', add one sentence on the keep/clear/replace behaviour; otherwise leave it.\nDone = `cd app && npm run build && npm test` pass.",
+      "input": {
+        "files": [
+          "app/src/shared/settings.ts",
+          "app/src/server/engine/providers.ts",
+          "app/src/server/engine/providers.test.ts",
+          "app/src/server/settings-routes.ts",
+          "app/src/server/settings-api.test.ts",
+          "app/src/client/Settings.tsx",
+          "app/src/client/api.ts",
+          "README.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/shared/settings.ts",
+          "app/src/server/engine/providers.ts",
+          "app/src/server/engine/providers.test.ts",
+          "app/src/server/settings-routes.ts",
+          "app/src/server/settings-api.test.ts",
+          "app/src/client/Settings.tsx",
+          "app/src/client/api.ts",
+          "README.md"
+        ],
+        "summary": true,
+        "check": "cd app && npm run build && npm test"
+      },
+      "checkpoint": true
     }
   ],
   "edges": [
@@ -175,6 +207,31 @@
       "from": "settings-ui",
       "to": "verify-docs",
       "label": "Settings.tsx, client api.ts"
+    },
+    {
+      "from": "contract",
+      "to": "fix-endpoint-edit",
+      "label": "app/src/shared/settings.ts"
+    },
+    {
+      "from": "providers-core",
+      "to": "fix-endpoint-edit",
+      "label": "providers.ts, providers.test.ts"
+    },
+    {
+      "from": "settings-api",
+      "to": "fix-endpoint-edit",
+      "label": "settings-routes.ts, settings-api.test.ts"
+    },
+    {
+      "from": "settings-ui",
+      "to": "fix-endpoint-edit",
+      "label": "Settings.tsx, client api.ts"
+    },
+    {
+      "from": "verify-docs",
+      "to": "fix-endpoint-edit",
+      "label": "README.md"
     }
   ],
   "defaultModel": "anthropic/claude-sonnet-5-5"

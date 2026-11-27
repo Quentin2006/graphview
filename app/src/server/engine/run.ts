@@ -436,7 +436,8 @@ export function createRunEngine(opts: RunEngineOptions): {
           } else {
             let matcher: (s: string) => boolean;
             try { matcher = picomatch(pattern, { dot: true }); } catch { return fail(`Invalid output glob "${pattern}".`); }
-            const hits = (await projectFiles(projectDir)).filter(matcher);
+            // picomatch's second argument means "return index", so never pass filter's index into it.
+            const hits = (await projectFiles(projectDir)).filter((f) => matcher(f));
             if (hits.length === 0) return fail(`Declared output "${pattern}" did not match any file in the project.`);
             found.push(...hits);
           }

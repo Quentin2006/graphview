@@ -241,12 +241,20 @@ describe("MVP run engine", () => {
     expect(firstUser.text).toMatch(/Inspect the files you already wrote.*repair/s);
   }, 120_000);
 
-  it("fails a node whose literal output is missing and one whose glob matches nothing", async () => {
+  it("fails a node whose literal output is missing", async () => {
     await setup({ name: "g", goal: "validation demo", version: 1, parallelCap: 2,
       nodes: [node("a", "A", "SUBMIT", ["src/missing.ts"])], edges: [] });
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const failed = await waitDone("g");
     expect(failed.nodes.a.failure).toMatch(/does not exist/);
+  }, 120_000);
+
+  it("fails a node whose output glob matches no safe file", async () => {
+    await setup({ name: "g", goal: "glob demo", version: 1, parallelCap: 2,
+      nodes: [node("a", "A", "SUBMIT", ["src/*.ts"]) ], edges: [] });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const failed = await waitDone("g");
+    expect(failed.nodes.a.failure).toMatch(/did not match any file/);
   }, 120_000);
 
   it("fails a node when its check command is blocked by the gate", async () => {

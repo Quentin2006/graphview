@@ -20,7 +20,6 @@ export interface GraphNode {
   prompt: string;
   input: InputContract;
   output: OutputContract;
-  checkpoint: boolean;
   model?: string;
 }
 

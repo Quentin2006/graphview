@@ -114,12 +114,7 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
   const architectExtension = defineExtension({ name: "graphview-architect", tools: [readTool, listTool, searchT, proposeTool] as any });
   const run = createRunEngine({
     projectDir: opts.projectDir,
-    dataDir,
     context: BACKGROUND_CONTEXT,
-    note: async (conversationId, text) => {
-      const c = await harness.conversation(conversationId as never, ctx);
-      if (c) await c.submit({ type: "write", entry: { kind: "app.note", model: [{ role: "user", content: `[Graphview] ${text}`, timestamp: Date.now() }] } } as any, ctx);
-    },
   });
   // Node conversations select "graphview-node" by name, so it must be in the registry too.
   registry.install(run.nodeExtension);

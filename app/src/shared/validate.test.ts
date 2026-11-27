@@ -4,7 +4,7 @@ import { covers, overlaps, validateGraph } from "./validate.ts";
 import type { Graph, GraphNode } from "./types.ts";
 
 const node = (id: string, input: string[], output: string[]): GraphNode => ({
-  id, title: id, prompt: "p", input: { files: input }, output: { files: output, summary: true }, checkpoint: false,
+  id, title: id, prompt: "p", input: { files: input }, output: { files: output, summary: true },
 });
 const base = (nodes: GraphNode[], edges: [string, string][]): Graph => ({
   name: "t", goal: "g", version: 1, parallelCap: 3, nodes,

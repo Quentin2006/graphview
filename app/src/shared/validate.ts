@@ -6,7 +6,7 @@ export type ValidationResult = { ok: true; graph: Graph } | { ok: false; errors:
 const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
-/** Node ids become git branch names and worktree folder names: no dots, slashes, tildes, carets or spaces. */
+/** Simple, safe node ids: no dots, slashes, tildes, carets or spaces. */
 export const NODE_ID_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
 // ---- glob helpers --------------------------------------------------------
@@ -102,7 +102,6 @@ function checkShape(g: unknown, errors: string[]): g is Graph {
         errors.push(`${w}: node id must match ^[a-z0-9][a-z0-9-]{0,62}$ (lowercase letters, digits and hyphens)`);
       if (typeof n.title !== "string" || !n.title) errors.push(`${w}: title must be a non-empty string`);
       if (typeof n.prompt !== "string") errors.push(`${w}: prompt must be a string`);
-      if (typeof n.checkpoint !== "boolean") errors.push(`${w}: checkpoint must be a boolean`);
       if (n.model !== undefined && typeof n.model !== "string") errors.push(`${w}: model must be a string`);
       if (!isObj(n.input) || !Array.isArray(n.input.files) || !n.input.files.every((f) => typeof f === "string"))
         errors.push(`${w}: input.files must be an array of strings`);

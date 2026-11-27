@@ -1,5 +1,5 @@
 // The Architect's durable side: its conversation id per graph, the pending proposal, and applying it.
-import { execFile } from "node:child_process";
+// Applying writes .graph/<name>/graph.json only. Git history belongs to the user.
 import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -13,15 +13,13 @@ import { formatModel, type ModelRef } from "./engine/settings.ts";
 export interface ArchitectMeta {
   conversationId: number;
   goal: string;
-  /** provider/modelId, so the header can show the model before graph.json exists. */
   model: string;
 }
 
 /** What the proposal was built on: approving is refused if graph.json no longer matches. */
 export interface ProposalBase {
   version: number;
-  /** sha256 of graph.json at propose time, or null when no graph.json existed yet. */
-  hash: string | null;
+  sha256: string | null;
 }
 
 export interface Proposal {
@@ -30,15 +28,11 @@ export interface Proposal {
   diff: string[];
   createdAt: string;
   base: ProposalBase;
-  /** Computed at read time from live run state: consumers that would go stale if applied. */
-  stale?: string[];
-  rerun?: string[];
 }
 
 const graphDir = (projectDir: string, name: string) => join(projectDir, ".graph", name);
 const graphJsonPath = (projectDir: string, name: string) => join(graphDir(projectDir, name), "graph.json");
-// Runtime state (architect.json, proposal.json) lives OUTSIDE the project, next to the SQLite database,
-// under the same per-project data dir — the project holds only .graph/<name>/graph.json.
+// Runtime state (architect.json, proposal.json) lives OUTSIDE the project, next to the SQLite database.
 const stateGraphDir = (projectDir: string, name: string) => join(projectDataDir(projectDir), "graphs", name);
 const metaPath = (projectDir: string, name: string) => join(stateGraphDir(projectDir, name), "architect.json");
 const proposalPath = (projectDir: string, name: string) => join(stateGraphDir(projectDir, name), "proposal.json");
@@ -56,9 +50,7 @@ export async function listArchitects(projectDir: string): Promise<Array<[string,
   let names: string[] = [];
   try {
     names = (await readdir(join(projectDataDir(projectDir), "graphs"), { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => d.name);
-  } catch {
-    return [];
-  }
+  } catch { return []; }
   const out: Array<[string, ArchitectMeta]> = [];
   for (const name of names) {
     const meta = await readArchitect(projectDir, name).catch(() => null);
@@ -72,7 +64,6 @@ function nodeChanged(a: GraphNode, b: GraphNode): string[] {
   const out: string[] = [];
   if (a.title !== b.title) out.push("title");
   if (a.prompt !== b.prompt) out.push("prompt");
-  if (a.checkpoint !== b.checkpoint) out.push("checkpoint");
   if (canonical(a.input) !== canonical(b.input)) out.push("input");
   if (canonical(a.output) !== canonical(b.output)) out.push("output");
   if (a.model !== b.model) out.push("model");
@@ -103,10 +94,7 @@ export function diffGraphs(oldGraph: Graph | null, next: Graph): string[] {
 // ---- propose_graph --------------------------------------------------------
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
-/**
- * The `onPropose` callback for the engine: validate against the current graph, store a pending proposal, never write
- * graph.json. Errors go back to the Architect as the tool result.
- */
+/** Validate and store a proposal; never write graph.json. Errors go back to the Architect. */
 export function createProposeHandler(projectDir: string, log: (msg: string) => void = () => {}) {
   return async (conversationId: number, raw: unknown): Promise<ProposeResult> => {
     const found = (await listArchitects(projectDir)).find(([, m]) => m.conversationId === conversationId);
@@ -116,7 +104,7 @@ export function createProposeHandler(projectDir: string, log: (msg: string) => v
 
     const base = await proposeBase(projectDir, name);
     let current: Graph | null = null;
-    if (base.hash !== null) current = await readJson<Graph>(graphJsonPath(projectDir, name)).catch(() => null);
+    if (base.sha256 !== null) current = await readJson<Graph>(graphJsonPath(projectDir, name)).catch(() => null);
     const candidate: Record<string, unknown> = { ...raw };
     if (typeof candidate.name === "string" && candidate.name !== name) {
       return { ok: false, text: `The graph name must be exactly "${name}", not "${candidate.name}".` };
@@ -124,7 +112,7 @@ export function createProposeHandler(projectDir: string, log: (msg: string) => v
     candidate.name = name;
     candidate.version = (current?.version ?? 0) + 1; // the app owns the version
     candidate.defaultModel = meta.model;
-    if (candidate.parallelCap === undefined) candidate.parallelCap = 3;
+    if (candidate.parallelCap === undefined) candidate.parallelCap = 2;
 
     const result = validateGraph(candidate);
     if (!result.ok) {
@@ -140,79 +128,42 @@ export function createProposeHandler(projectDir: string, log: (msg: string) => v
 }
 
 // ---- apply / discard ------------------------------------------------------
-async function git(cwd: string, args: string[]): Promise<{ ok: boolean; out: string }> {
-  return new Promise((resolve) => {
-    execFile("git", args, { cwd, maxBuffer: 4 * 1024 * 1024, timeout: 20_000 }, (err, stdout, stderr) => {
-      resolve({ ok: !err, out: `${stdout ?? ""}${stderr ?? ""}`.trim() || String(err?.message ?? "") });
-    });
-  });
+
+/** graph.json content at propose time, as { version, sha256 }; null hash means no graph.json yet. */
+async function proposeBase(projectDir: string, name: string): Promise<ProposalBase> {
+  const raw = await readFile(graphJsonPath(projectDir, name), "utf8").catch(() => null);
+  if (raw === null) return { version: 0, sha256: null };
+  let version = 0;
+  try { version = (JSON.parse(raw) as Graph).version ?? 0; } catch { /* unreadable graph.json still gets a hash */ }
+  return { version, sha256: createHash("sha256").update(raw).digest("hex") };
 }
 
-/** Commit ONLY the graph file. A project that is not a git repo is not an error: the graph is still saved. */
-export async function commitGraphFile(projectDir: string, name: string, version: number): Promise<{ committed: boolean; reason?: string }> {
-  const rel = `.graph/${name}/graph.json`;
-  const top = await git(projectDir, ["rev-parse", "--is-inside-work-tree"]);
-  if (!top.ok || top.out.trim() !== "true") return { committed: false, reason: "not a git repository — graph saved without a commit" };
-  const added = await git(projectDir, ["add", "--", rel]);
-  if (!added.ok) return { committed: false, reason: `graph saved but git add failed: ${added.out.split("\n")[0]}` };
-  const c = await git(projectDir, ["commit", "-m", `graphview: ${name} v${version}`, "--", rel]);
-  if (!c.ok) {
-    if (/nothing to commit|no changes added/i.test(c.out)) return { committed: false, reason: "graph saved; nothing to commit" };
-    return { committed: false, reason: `graph saved but git commit failed: ${c.out.split("\n")[0]}` };
-  }
-  return { committed: true };
-}
-
-export interface ApplyResult {
-  graph: Graph;
-  committed: boolean;
-  reason?: string;
-}
+export interface ApplyResult { graph: Graph }
 
 export type ApplyOutcome =
   | { ok: false; status: 409; error: string }
   | { ok: true; result: ApplyResult };
 
-/** graph.json content at propose time, as { version, sha256 }; null hash means no graph.json yet. */
-async function proposeBase(projectDir: string, name: string): Promise<ProposalBase> {
-  const raw = await readFile(graphJsonPath(projectDir, name), "utf8").catch(() => null);
-  if (raw === null) return { version: 0, hash: null };
-  let version = 0;
-  try { version = (JSON.parse(raw) as Graph).version ?? 0; } catch { /* unreadable graph.json still gets a hash */ }
-  return { version, hash: createHash("sha256").update(raw).digest("hex") };
-}
-
 /**
- * Apply the pending proposal: re-read graph.json and refuse if it changed since the proposal was made
- * (someone edited the design meanwhile), write it atomically, commit only that file, drop the proposal,
- * tell the Architect. Callers must serialize per graph so only one approve lands.
+ * Apply the pending proposal: refuse if graph.json changed since the proposal was made, write it
+ * atomically, drop the proposal and tell the Architect. Callers serialize per graph.
  */
 export async function applyProposal(projectDir: string, name: string, engine: Engine | null): Promise<ApplyOutcome> {
   const proposal = await readProposal(projectDir, name);
   if (!proposal) return { ok: false, status: 409, error: "no pending proposal" };
   const base = await proposeBase(projectDir, name);
-  if (base.hash !== (proposal.base?.hash ?? null)) {
+  if (base.sha256 !== (proposal.base?.sha256 ?? null)) {
     return { ok: false, status: 409, error: "graph changed since this proposal — ask the Architect to re-propose" };
   }
   const graph = proposal.graph;
-  // Work out the blast radius BEFORE graph.json changes, then apply the edit and trigger the re-runs.
-  const impact = engine ? await engine.run.previewStale(name, graph).catch(() => ({ rerun: [], stale: [] })) : { rerun: [], stale: [] };
   await mkdir(graphDir(projectDir, name), { recursive: true });
   await writeAtomic(graphJsonPath(projectDir, name), JSON.stringify(graph, null, 2) + "\n");
-  const commit = await commitGraphFile(projectDir, name, graph.version);
   await rm(proposalPath(projectDir, name), { force: true });
   const meta = await readArchitect(projectDir, name);
   if (meta && engine) {
-    await engine.note(meta.conversationId, `Proposal approved and saved as v${graph.version}${commit.committed ? " (committed to git)" : ` (${commit.reason})`}.`).catch(() => {});
+    await engine.note(meta.conversationId, `Proposal saved as v${graph.version}. Review your git diff and commit when you're ready.`).catch(() => {});
   }
-  if (engine && impact.rerun.length) {
-    const changed = await engine.run.applyGraphChange(name, graph, impact);
-    if (!changed.ok) {
-      if (meta && engine) await engine.note(meta.conversationId, `Could not re-run the changed nodes: ${changed.error}`).catch(() => {});
-      return { ok: false, status: 409, error: `graph saved, but the stale re-run could not start: ${changed.error}` };
-    }
-  }
-  return { ok: true, result: { graph, committed: commit.committed, reason: commit.reason } };
+  return { ok: true, result: { graph } };
 }
 
 /** Drop the pending proposal and tell the Architect, which may then re-plan. */

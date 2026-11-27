@@ -1,15 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { createApp } from "../app.ts";
 import { createProposeHandler, readArchitect } from "../architect.ts";
 import { createEngine, type Engine } from "./engine.ts";
 import { proposalModels } from "../testing/faux.ts";
+import { startWorker, stopWorker } from "../testing/worker.ts";
 
-const appDir = fileURLToPath(new URL("../../../", import.meta.url));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 async function until<T>(what: string, fn: () => Promise<T | undefined | null | false> | T | undefined | null | false, ms = 20_000): Promise<T> {
@@ -77,7 +76,7 @@ async function conversationItems(name: string) {
 }
 
 describe("Architect proposals", () => {
-  it("rejects an invalid proposal, accepts the retry, then applies and commits only graph.json", async () => {
+  it("rejects an invalid proposal, accepts the retry, then applies graph.json without a commit", async () => {
     initRepo();
 
     expect((await createGraph("g")).status).toBe(201);
@@ -103,17 +102,14 @@ describe("Architect proposals", () => {
 
     const approved = await json("/api/graphs/g/proposal/approve", { method: "POST" });
     expect(approved.status).toBe(200);
-    expect(approved.body.committed).toBe(true);
 
     const saved = JSON.parse(readFileSync(join(dir, ".graph/g/graph.json"), "utf8"));
     expect(saved.version).toBe(1);
     expect(saved.nodes).toHaveLength(2);
     expect(existsSync(stateFile(dataDir, "g", "proposal.json"))).toBe(false);
     expect(readdirSync(join(dir, ".graph/g"))).toEqual(["graph.json"]);
-
-    const files = execFileSync("git", ["show", "--name-only", "--format=", "HEAD"], { cwd: dir, encoding: "utf8" }).trim().split("\n").filter(Boolean);
-    expect(files).toEqual([".graph/g/graph.json"]);
-    expect(execFileSync("git", ["log", "-1", "--format=%s"], { cwd: dir, encoding: "utf8" }).trim()).toBe("graphview: g v1");
+    // The project's git history is untouched: no app commit.
+    expect(execFileSync("git", ["log", "-1", "--format=%s"], { cwd: dir, encoding: "utf8" }).trim()).toBe("initial");
   });
 
   it("discards the proposal, tells the Architect, and leaves graph.json absent", async () => {
@@ -133,13 +129,11 @@ describe("Architect proposals", () => {
     expect(note).toBeTruthy();
   });
 
-  it("saves without a commit when the project is not a git repo", async () => {
+  it("applies in a plain folder that is not a git repo", async () => {
     expect((await createGraph("g")).status).toBe(201);
     await pendingProposal("g");
     const res = await json("/api/graphs/g/proposal/approve", { method: "POST" });
     expect(res.status).toBe(200);
-    expect(res.body.committed).toBe(false);
-    expect(res.body.reason).toMatch(/not a git repository/);
     expect(existsSync(join(dir, ".graph/g/graph.json"))).toBe(true);
   });
 
@@ -148,7 +142,7 @@ describe("Architect proposals", () => {
     expect((await json("/api/graphs/nope/proposal/discard", { method: "POST" })).status).toBe(404);
   });
 
-  it("serializes concurrent approves: one write, one commit, the other gets 409", async () => {
+  it("serializes concurrent approves: one write, the other gets 409", async () => {
     initRepo();
     expect((await createGraph("g")).status).toBe(201);
     await pendingProposal("g");
@@ -158,13 +152,9 @@ describe("Architect proposals", () => {
       json("/api/graphs/g/proposal/approve", { method: "POST" }),
     ]);
     expect([a.status, b.status].sort()).toEqual([200, 409]);
-    expect([a.body.committed, b.body.committed].filter(Boolean)).toHaveLength(1);
     expect((b.status === 409 ? b.body.errors : a.body.errors).join(" ")).toMatch(/no pending proposal/);
-
-    const commits = execFileSync("git", ["log", "--format=%s"], { cwd: dir, encoding: "utf8" })
-      .split("\n").filter((l) => l.startsWith("graphview:"));
-    expect(commits).toEqual(["graphview: g v1"]);
-    expect(execFileSync("git", ["rev-list", "--count", "HEAD"], { cwd: dir, encoding: "utf8" }).trim()).toBe("2");
+    expect(JSON.parse(readFileSync(join(dir, ".graph/g/graph.json"), "utf8")).version).toBe(1);
+    expect(execFileSync("git", ["rev-list", "--count", "HEAD"], { cwd: dir, encoding: "utf8" }).trim()).toBe("1");
   });
 
   it("refuses a stale approve (graph.json edited meanwhile) with 409 and keeps the graph", async () => {
@@ -181,7 +171,7 @@ describe("Architect proposals", () => {
       const p = (await getGraph("g")).body.proposal;
       return p && p.graph.version === 2 ? p : null;
     });
-    expect(second.base.hash).toBeTruthy();
+    expect(second.base.sha256).toBeTruthy();
 
     // Someone edits the design through the UI while the proposal is pending.
     const edited = { ...saved, goal: "edited while a proposal was pending" };
@@ -213,36 +203,8 @@ describe("Architect proposals", () => {
 });
 
 // ---- kill and restart -----------------------------------------------------
-function startWorker(projectDir: string, data: string): Promise<{ proc: ChildProcess; port: number }> {
-  const proc = spawn(process.execPath, ["src/server/testing/restart-worker.ts"], {
-    cwd: appDir,
-    env: { ...process.env, PROJECT_DIR: projectDir, GRAPHVIEW_DATA_DIR: data, PORT: "0" },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  return new Promise((resolve, reject) => {
-    let out = "";
-    let settled = false;
-    const onData = (d: Buffer) => {
-      out += d.toString();
-      const m = /LISTENING (\d+)/.exec(out);
-      if (m && !settled) {
-        settled = true;
-        resolve({ proc, port: Number(m[1]) });
-      }
-    };
-    proc.stdout!.on("data", onData);
-    proc.stderr!.on("data", (d) => { out += d.toString(); });
-    proc.on("exit", (code) => { if (!settled) reject(new Error(`worker exited ${code}: ${out}`)); });
-    setTimeout(() => { if (!settled) reject(new Error(`worker did not start: ${out}`)); }, 20_000);
-  });
-}
-
-async function stopWorker(proc: ChildProcess) {
-  if (proc.exitCode !== null) return;
-  const exited = new Promise<void>((r) => proc.once("exit", () => r()));
-  proc.kill("SIGKILL");
-  await exited;
-}
+const startRestartWorker = (projectDir: string, data: string) =>
+  startWorker("restart-worker.ts", { PROJECT_DIR: projectDir, GRAPHVIEW_DATA_DIR: data });
 
 /** First SSE event of a given name from the stream. */
 async function firstEvent(port: number, name: string, event: string, ms = 20_000): Promise<any> {
@@ -280,7 +242,7 @@ describe("restart with a proposal pending", () => {
     mkdirSync(join(project, ".graph"), { recursive: true });
     const data = mkdtempSync(join(tmpdir(), "graphview-restart-data-"));
 
-    const first = await startWorker(project, data);
+    const first = await startRestartWorker(project, data);
     const proposalPath = stateFile(data, "g", "proposal.json");
     try {
       const res = await fetch(`http://127.0.0.1:${first.port}/api/graphs`, {
@@ -303,7 +265,7 @@ describe("restart with a proposal pending", () => {
       await stopWorker(first.proc);
     }
 
-    const second = await startWorker(project, data);
+    const second = await startRestartWorker(project, data);
     try {
       const g = await (await fetch(`http://127.0.0.1:${second.port}/api/graphs/g`)).json() as any;
       expect(g.proposal).toBeTruthy();

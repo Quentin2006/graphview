@@ -1,84 +1,47 @@
-# Graphview: a harness that runs a project as a factory of agent sessions
+# Graphview MVP plan
 
-Status: design approved, not yet implemented.
+Status: implemented. The previous, larger v1 lives in the git tag `v1-full`.
 
-## Summary
-A standalone local app (its own agent harness, built on Pi Durable, so runs survive crashes and reboots) where you chat with an Architect that designs your project as a graph. Each node is an agent with a prompt, an input contract and an output contract. Each edge is a contract: the next node takes in exactly what the previous one produced, like stations on a factory line. You see the whole graph before anything runs. Then nodes start as soon as their inputs are ready and independent nodes run in parallel, each as a Pi session the app owns. Checkpoints pause for your OK, any node can stop and ask you something, the Architect stays live so a wrong plan can be fixed mid-run, and when an upstream output changes everything built on it re-runs, like a build system.
+## Goal
 
-## The model
-- **Graph:** one goal in one project folder. A project can hold many graphs. Each graph has its own branch `graph/<name>` and stores `.graph/<name>/graph.json` in git; run state lives in the local Pi Durable database. The project working copy itself is never written by nodes. Graph statuses: draft → running → done, or archived. Fork copies a graph to edit and re-run. No multi-repo graphs and no subgraphs in v1.
-- **Architect:** one Pi Durable conversation per graph, with its own system prompt and read-only tools plus `propose_graph`. It reads the repo, talks with you, and proposes the graph. You approve it to start. It stays live during the run and can edit anything that hasn't started.
-- **Node:** a name, a prompt, an input contract, an output contract, a checkpoint on/off switch, and a status. Each node is one Pi Durable conversation, with the node prompt as its system prompt, its own git worktree (created from the current tip of `graph/<name>`) as its working folder, coding tools plus the app's tools, and sessions stored under the graph.
-- **No subagents.** Parallel work is separate nodes, each with its own contract.
-- **Contract:** file paths/globs + a written summary + an optional check command (e.g. `npm test -- auth`).
-- **Edge = contract.** A node's input must match what its upstream nodes output. A node can take several inputs. Order comes from the edges alone.
-- **Handoff:** a downstream node receives only its inputs' files and summaries, never upstream conversations.
-- **Each node runs in its own git worktree,** created from the current tip of the graph branch (all finished upstream commits are already there). When the node's output passes, the app commits only its contract files on the node branch and applies that commit to `graph/<name>` — clean because outputs are disjoint; on a conflict the node fails and the graph branch is untouched. The project directory itself is never touched by nodes. Parallel nodes still must not declare overlapping files (shared files like package.json belong to one node); this is checked when the graph is proposed or edited.
-- **Command lock:** commands that touch shared state (install, build, test, migrate, dev servers) run one at a time per graph. A `beforeTool` hook parks them on a durable signal until the lock is free (so queued commands survive a restart), and the app's own check commands go through the same queue. File edits stay parallel.
-- **Only the app commits.** The hook blocks `git commit`/`git push` from nodes. When a node's output passes its check, the app commits just that node's files. Graph edits are committed separately (only `graph.json`).
-- **Finishing a node:** the node calls `submit_output(files, summary)`, then the app checks the files against the contract and runs the check command. Pass → done, or `checkpoint` if flagged. Fail → failed, sent to the inbox.
-- **Stale re-runs:** when a node's output changes, every node that consumed the old output becomes stale and re-runs. Checkpoint nodes ask you first.
-- **Node statuses:** waiting → running → done, plus needs-you, checkpoint, failed, stale.
-- **Parallel cap:** at most N nodes run at once (default 3, set per graph).
+Shrink Graphview to the smallest useful thing: chat with the Architect, propose a graph, apply it, run the nodes (dependency order, a few at a time), and let nodes ask the user questions. Nodes edit the project folder directly; the user reviews with `git diff` and commits. Then use Graphview on its own repo to add back only what proves necessary.
 
-## Agent ↔ app tools (registered by the app as a Pi Durable extension, executed inside the app)
-- `propose_graph(graph)` (Architect only): validated for shape, no cycles, every input produced upstream, no overlapping files. Errors are returned to the Architect.
-- `submit_output(files, summary)` (nodes): finish a node.
-- `ask_user(question, options?)` (all sessions): the tool parks on a durable signal until you answer in the inbox or conversation panel, and is declared `replay: "safe"` so a crash just before parking re-asks cleanly.
-- `flag_spec_issue(message)` (nodes): routed to the Architect and your inbox.
-- **Risky-command gate:** a `beforeTool` hook blocks or asks you about commands on a small list (e.g. `rm -rf` outside the worktree, network deploys). Pi has no permission prompts of its own; this hook is the permission system.
+## Kept
 
-## Keeping a wrong graph from getting stuck
-1. The Architect stays live, and you or it can edit, replace or rewire any node that hasn't started.
-2. Nodes call `flag_spec_issue` instead of guessing.
-3. Checkpoints let you approve an output, or send it back with notes, before it flows on.
-4. Check commands prove the work is done.
-5. Stale re-runs keep downstream consistent after a fix.
-6. Every graph edit is a git commit, so you can roll back.
+- Architect chat per graph: read-only confined tools, `propose_graph`, validation. Apply writes `.graph/<name>/graph.json`; no git commit. Discard stays available.
+- Validator: no cycles, inputs produced upstream, parallel nodes cannot share outputs, safe relative paths and ids.
+- Run: one durable Pi Durable task per graph, dependency scheduler with parallel cap (default 2), survives restart.
+- Node: prompt + input contract + upstream summaries; tools are the coding tools, `ask_user` and `submit_output`. Node cwd is the project folder.
+- `submit_output`: every literal output exists, every glob matches a safe file, optional check command; status + summary + recorded files commit atomically. A replay of an already-done node returns its recorded result without re-running the check. Retry clears failure/submission state, marks the node waiting and tells its next first message to inspect and repair the files already on disk.
+- Command gate: block git history/branch/worktree commands; hold `rm -rf`, `curl | sh`, `npm publish`; check both the raw command and the unwrapped `bash -c`/`eval` string; check commands go through the gate (blocked fails the node, held needs Allow).
+- Command lock for install/test/build and for submit checks: one at a time per graph.
+- Own credentials and settings (`~/.config/graphview`), database under `~/.local/share/graphview`, 127.0.0.1 with Host/Origin checks, `npm run login -- anthropic` inside `app/`.
+- UI: read-only canvas with status colors, Architect chat with Apply/Discard, node panel (live conversation, answer/allow/deny, Retry), Run/Pause, small "needs you" list, simple graph switcher.
 
-## UI (as in mockup v3)
-- **Header:** project ▸ graph switcher, branch, running slots, items waiting in other graphs, Pause all, the Architect button, and model/provider status (replaces "OpenCode :4096").
-- **Left: inbox** (this graph / all graphs): ask_user questions, gated commands, spec issues, checkpoints, failed nodes, Architect proposals, recently finished.
-- **Center: the graph,** with contract-labelled edges (dashed until delivered), status colors and ⛳ checkpoints.
-- **Right panel:** the Architect chat by default. With a node selected: contracts, check command, prompt, live conversation, and state-specific buttons. With an edge selected: the upstream output next to the downstream expectation. There's no "open in OpenCode"; the app's conversation view is the only view.
-- **Home screen:** projects with their graph cards.
+## Removed
 
-## Tech
-- Vite + React + TypeScript, React Flow plus auto-layout.
-- A Node server whose engine is **Pi Durable** (`@earendil-works/pi-durable`, pinned to an exact version because it is marked experimental), so everything survives crashes and reboots:
-  - **Storage:** one local SQLite file per project (`openNodeSqliteStorage`), kept outside any synced folder (e.g. Syncthing or Dropbox), at `~/.local/share/graphview/`. It is never synced, since a live database copied by Syncthing can corrupt. On startup the app reopens it and calls `harness.resume()`, so unfinished runs continue where they stopped. A lock file makes sure only one app instance opens a project's database (Pi Durable has no cross-process locking). SQLite runs in WAL mode: commits survive crashes; the very latest may be lost on a power cut, which is fine for v1.
-  - **Sessions:** the Architect and each node are a Pi Durable conversation, configured with their own model, instructions (system prompt), tools and `cwd` (the node's worktree under the app data dir). `submit`, `steer`, `abort` and `watch` cover messaging, pause, send-back and live streaming to the UI.
-  - **Tools** are a Pi Durable extension (`defineTool`). `ask_user` is a tool that parks on a durable signal: the question survives reboots with nothing running, and answering in the inbox calls `harness.signal(...)`. `submit_output`, `flag_spec_issue` and `propose_graph` are normal tools, limited per conversation.
-  - **Command gate and lock:** `beforeTool` hooks. The gate blocks or holds risky commands and `git commit`/`push`. The lock parks shared-state commands with `{ sleep: { signals } }`: the app keeps the queue and signals the next waiter (a fresh key per acquire) when the lock is released. Parked calls hold no process and survive restarts. (A `wrapTool` wrapper can't park, so it isn't used.) The lock key is derived inside the hook from the command's arguments, so a gate that re-parks after a restart lands on the same key; on `resume()` the app rebuilds its queue and key→task map from `watchTaskGraph()`.
-  - **Graph runs are durable tasks** (`defineTask`): scheduling state (which nodes are done, running or stale) is checkpointed in the same SQLite file, so a reboot mid-graph resumes the schedule too. `graph.json` (the design) stays in git.
-  - **Fully separate from any Pi install:** Graphview never reads `~/.pi` (no shared login, settings, extensions, skills or sessions). It has its own file-backed credential store at `~/.config/graphview/credentials.json` (permissions 0600), passed to `createModels({ credentials })`, and its own settings in `~/.config/graphview/`. A Settings screen adds providers by API key, or by subscription login where pi-ai supports it. The model is chosen per graph, with an optional override per node.
-  - Pi Durable sits behind a small Graphview-owned interface (start run, resume, signal, watch), so an API change touches one module.
-- Fallback if Pi Durable doesn't work out in the spike: the plain Pi SDK (`@earendil-works/pi-coding-agent`) sessions plus a small SQLite journal of our own.
-- **Not in v1:** NAS hosting, syncing or backing up the run database (e.g. Litestream), and a Postgres backend.
-- The app is served on 127.0.0.1 only, with no login.
-- Location: this repository.
+- Git workflow: worktrees, graph/node branches, app commits of graph.json or node output, cherry-pick/apply/revert, trailers, git-intent recovery, repository git lock, pruning.
+- Checkpoints, stale re-runs and stale computation for live edits, `flag_spec_issue`.
+- Multi-project: registry, home screen, fork, archive, cross-graph inbox, `/api/poll`. One project per server (`PROJECT_DIR`, default `process.cwd()`), several graphs per project as a list.
+- UI: proposal diff preview overlay, edge panel, model picker, contract/prompt editing, fixture views.
+- `spike/`, fixture runstate and conversation views, `docs/mockup.html`, duplicated test harnesses.
 
-## Build phases (v1 = all five)
-1. **Spike, graph view and data model.** First a small Pi Durable check on SQLite: 3 conversations run at once; `ask_user` parks on a signal, the process is killed, and after restart answering the signal resumes it; a run killed mid-tool resumes after `harness.resume()`; the command-lock gate makes a second `npm test` wait for the first, and a command still queued when the app is killed runs after restart; a model call works using only Graphview's own credential store, with `~/.pi` untouched. If any fails, switch to the fallback before going further. Then graph.json, the canvas, inbox, panels and switcher with a hand-written sample.
-   *Check:* the spike passes, including the kill-and-restart steps, and the sample renders like the mockup.
-2. **Architect:** Pi Durable conversation, `propose_graph` validation, approval, git commit per edit.
-   *Check:* a real goal produces a valid graph, and overlapping files or an unproduced input is rejected.
-3. **Running:** node sessions, scheduler with the cap and command lock, `submit_output` checks, `ask_user`, the command gate, app-only commits.
-   *Check:* a 3-node sample graph runs end to end on a throwaway repo, with two nodes running in parallel and their test commands not overlapping; stopping the app mid-run and starting it again finishes the graph without redoing completed nodes.
-4. **Checkpoints, spec issues, stale re-runs and live edits.**
-   *Check:* sending a checkpoint back re-runs that node and its consumers.
-5. **Multiple graphs and projects:** node worktrees were already per node in phase 3 (each created from the current tip of the graph branch), so this phase adds the projects registry (`~/.config/graphview/projects.json`, several projects open at once with one engine/DB lock each), the home screen of projects and graph cards, graph fork/archive (reversible, outside the repo), and the inbox across all graphs of all open projects.
-   *Check:* two graphs in one project run side by side; two projects open at once with separate databases.
+## Trade-off
 
-## Out of scope for v1
-Subgraphs, multi-repo graphs, importing existing sessions, OpenCode integration, cost tracking, packaging as an installed app, an app launcher entry, and the LangGraph library.
+Nodes share the folder, so the app cannot prove a node only touched its own files, and one node's half-written file can break another's check. Kept mitigations: non-overlapping outputs, command lock, and the user's `git diff` review. The app never commits.
 
-## Notes
-- Two earlier reviews' findings are carried over: worktree per node, command lock, and app-only commits. The OpenCode-specific findings no longer apply.
-- Unverified until the phase-1 spike: Pi Durable's behaviour with 3 parallel conversations, signal-parked `ask_user` across a restart, the parked `beforeTool` command lock, and Graphview's own credential store (and which providers support subscription login through pi-ai).
+## Bootstrap
 
-## Implementation notes (from plan review)
-- Set each session's system prompt with `systemPromptOverride` and also set `appendSystemPromptOverride: () => []`, so a repo's own `APPEND_SYSTEM.md` doesn't leak into node prompts.
-- Set `defaultProjectTrust` explicitly in the settings the app passes to Pi, so a repo's own `.pi` resources aren't silently skipped in non-interactive sessions.
-- When a node finishes, diff what it actually changed against its declared output files. Changes outside its contract fail the node instead of being silently left out of the commit.
-- The command-lock wait inside the `tool_call` hook must honour `ctx.signal`, so an aborted session can't hang the queue.
+1. Run Graphview with `PROJECT_DIR` set to this repo.
+2. Create a graph with one small goal.
+3. Apply the Architect's proposal.
+4. Run it, answer the "needs you" items, retry failures.
+5. Review `git diff` and commit the result yourself.
+
+## Verification
+
+`cd app && npm test && npm run typecheck && npm run build` must pass. Tests use a faux model in a plain temp folder (not necessarily a git repo): propose → apply writes graph.json without a commit; a three-node graph with cap 2 runs B and C in parallel with serialized checks; SIGKILL just before and just after the completion commit; `ask_user` across restart; failed check → Retry keeps edits; gate blocks git commit/reset/clean/worktree/update-ref including `git -C`, `GIT_DIR=` and `bash -c`, and holds wrapped risky commands; a blocked check command fails the node.
+
+## Done criteria
+
+Tests, typecheck and build pass; the MVP flow works on a throwaway repo and on Graphview's own repo; `run.ts` is well under the old size with no worktree/branch/revert code; no commit on main carries a real email address.

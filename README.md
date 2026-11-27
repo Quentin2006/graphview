@@ -1,92 +1,55 @@
 # Graphview
 
-Graphview is a local harness that runs a software project as a graph of agent sessions. It is built on Pi Durable (`@earendil-works/pi-durable` 1.6.1), so runs, questions and queued commands survive crashes and restarts. It is fully separate from any Pi install: it never reads `~/.pi` and keeps its own credentials and settings.
+Graphview is a local harness for turning a goal into a graph of short-lived agent sessions. You chat with an Architect, it proposes a graph, you apply it, and the nodes run in dependency order — a few at a time — directly in your project folder. Runs, questions and held commands survive crashes and restarts.
 
-![Graphview home screen](docs/screenshot.png)
+It is standalone: it never reads `~/.pi`, and keeps its own credentials, settings and run database.
 
-## How it works
+## What it does
 
-### Design
+- **Architect chat.** Its read-only tools are confined to one project. It proposes the complete graph with `propose_graph`; the app validates it (no cycles, inputs produced upstream, parallel nodes cannot share outputs, safe relative paths). Apply writes `.graph/<name>/graph.json` only — no git commit. Apply/Discard is your decision.
+- **Nodes.** Each node gets its prompt, input contract and upstream summaries. Independent nodes run in parallel, capped at 2 by default (`parallelCap` per graph). A node can `ask_user` and wait for your answer.
+- **Finishing.** `submit_output` checks that every declared literal output exists and every declared glob matches at least one file, runs the node's check command if it has one, then records status, summary and files in one atomic write. Failures go to the inbox with a Retry button; a retry keeps the files already on disk and tells the node to inspect and repair its previous attempt.
+- **Command gate.** Git history commands (`commit`, `push`, `reset`, `checkout`, `switch`, `branch`, `merge`, `rebase`, `restore`, `clean`, `worktree`, `update-ref`) are blocked; `rm -rf`, `curl | sh` and `npm publish` need your Allow/Deny. Raw commands and the inside of `bash -c "…"`/`eval "…"` are both checked, and check commands go through the gate too. Install/test/build commands take a per-graph lock.
+- **UI.** A read-only canvas with status colors, Architect chat, a node panel with the live conversation and answer/allow/deny/Retry controls, Run/Pause, and a small "needs you" list. Several graphs in one project appear in a simple switcher.
 
-For each graph you chat with an Architect whose read-only tools are confined to the project. It designs the graph and proposes it with `propose_graph`. The app validates the proposal:
+## The trade-off
 
-- no cycles;
-- every input produced by an upstream node;
-- parallel nodes never share output files;
-- safe, relative paths.
+**Nodes share your project folder.** There are no worktrees, graph branches or app commits: a node's edits land straight in your working tree. Graphview cannot prove a node touched only its own files, and one node's half-written file can break another's check. The mitigations are non-overlapping output contracts, the command lock, and **your review**: look at `git diff`, then commit (or discard) yourself. Graphview only writes the graph design under `.graph/<name>/`; it never commits it.
 
-Approving a proposal commits only `.graph/<name>/graph.json`. You see the whole graph before anything runs.
-
-### Running
-
-- Each node runs in its own git worktree off the `graph/<name>` branch. Independent nodes run in parallel, up to a per-graph cap.
-- A node starts with its input contract plus the written summaries of its upstream nodes; it never sees their conversations.
-- On `submit_output`, the app checks that the node changed only its contract files, runs its check command, commits on the node branch and applies that commit to `graph/<name>`.
-
-### Staying in the loop
-
-- A command gate blocks git history commands and holds `rm -rf`, `curl | sh` and `npm publish` for Allow/Deny.
-- A command lock makes install, test and build commands take turns per graph.
-- Nodes can call `ask_user` and `flag_spec_issue`; both surface in the inbox.
-- Checkpoints let you approve a node's result or send it back with notes.
-- When an upstream output changes, downstream nodes revert and re-run. Stale checkpoints ask first.
-
-### More than one graph
-
-Multiple projects, a home screen, fork/archive, and an inbox spanning every graph of every open project. Runs, questions and queued commands are durable across restarts.
-
-Your project directory itself is never modified by nodes: work lands on `graph/<name>` for you to review and merge.
+The old v1 — with per-node worktrees, the app's own git workflow, checkpoints, stale re-runs and multi-project support — is preserved as the git tag **`v1-full`**.
 
 ## Requirements
 
 - Node >= 22.19
-- git
+- A folder to work in (git optional, but recommended so you can review with `git diff`)
 
 ## Setup
 
-There is no login or Settings screen in the app yet (planned). Create credentials with the helper in `spike`:
-
 ```sh
-cd spike && npm install && npm run login -- anthropic
+cd app && npm install && npm run login -- anthropic && npm run build && npm start
 ```
 
-`anthropic` is the only provider the helper supports (subscription OAuth). It writes `~/.config/graphview/credentials.json` with mode `0600` — the same file the app reads.
+`npm run login -- anthropic` uses subscription OAuth and writes `~/.config/graphview/credentials.json` with mode `0600`. The server listens on `127.0.0.1:4317` (`PORT` changes the port). It serves one project: set `PROJECT_DIR` to its absolute path, or start it in that directory.
 
-- `~/.config/graphview/settings.json` — `defaultModel`, created on first run.
-- `~/.config/graphview/projects.json` — the project registry.
-- `~/.local/share/graphview/` — run databases and per-node worktrees.
+Other app files: `~/.config/graphview/settings.json` (`defaultModel`, created on first run) and `~/.local/share/graphview/` (the run database, outside synced folders — copying a live SQLite file can corrupt it).
 
-Keep the data directory out of synced folders: copying a live database can corrupt it.
+## Bootstrap: use Graphview on Graphview
 
-## Run
+This is how the MVP earns its keep: have it change its own repo.
 
-```sh
-cd app && npm install && npm run build && npm start
-```
+1. `cd /path/to/graphview && PROJECT_DIR="$PWD" npm --prefix app start` (or `cd app && PROJECT_DIR=.. npm start`).
+2. Open http://127.0.0.1:4317, create a graph and give it one small, concrete goal, e.g. *"Add a `--dry-run` flag to scripts/screenshot.ts and write a test for it"*.
+3. Talk to the Architect until its proposal looks right; click **Apply**.
+4. Click **Run graph**. Answer questions in the "needs you" list, allow or deny held commands, and retry failed nodes after fixing the cause.
+5. Inspect `git diff` in the repo. Commit what you want to keep yourself; Graphview does not commit.
 
-Open http://127.0.0.1:4317 . Set `PORT` to change the port, or `PROJECT_DIR` to open a project on startup.
-
-- Development: `npm run dev`
-- Tests: `npm test`
-
-## Safety notes
-
-The app is served on `127.0.0.1` only, with Host and Origin checks on writes, and has no login. Do not expose it to the network. The command gate is best effort, not an OS sandbox: a node can still run git through a script it writes, `node -e` or npm scripts. Only the app commits to `graph/<name>`. Try Graphview on a throwaway repository first.
-
-## Status
-
-v1 is implemented (phases 1–5 of the design plan) and experimental. Pi Durable is pinned to an exact version because its API is experimental.
+Start on a throwaway repo first. The gate is best effort, not an OS sandbox: a node can still run git through a script it writes, `node -e` or npm lifecycle scripts.
 
 ## Layout
 
-- `app/` — the application
-- `spike/` — the Pi Durable feasibility spike and the login helper
-- `docs/` — the design plan and the clickable mockup
-
-## Links
-
-- [Design plan](docs/plan.md)
-- [Clickable mockup](https://quentin2006.github.io/graphview/mockup.html)
+- `app/` — the application (`scripts/login.ts` is the login helper)
+- `docs/plan.md` — the current MVP plan and the original design notes
+- `v1-full` — git tag with the old, full v1
 
 ## License
 

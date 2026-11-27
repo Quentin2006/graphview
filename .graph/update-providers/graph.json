@@ -1,0 +1,181 @@
+{
+  "name": "update-providers",
+  "goal": "Add OpenAI subscription (ChatGPT Codex) login and custom OpenAI-compatible endpoints to Graphview, with a Settings/login page in the web app to manage auth and the default model.",
+  "version": 1,
+  "parallelCap": 3,
+  "nodes": [
+    {
+      "id": "contract",
+      "title": "Settings API wire types",
+      "prompt": "You are working in the Graphview repo (TypeScript, Node >= 22.19 runs .ts files directly with explicit '.ts' import suffixes; the app lives in app/). Your job is ONLY to write one file, app/src/shared/settings.ts: the shared wire contract (types + a doc comment route table) for a new Settings API. Other agents will implement the server side and the web UI in parallel against exactly this file, so be precise and complete. No runtime code except tiny helpers/consts (e.g. a `CUSTOM_PROVIDER_PREFIX` constant and an `isValidProviderId(id: string): boolean` using /^[a-z0-9][a-z0-9-]{0,39}$/ — ids must not contain '/', because model refs are 'provider/modelId' split at the first '/').\n\nBackground: Graphview (see README.md, app/src/server/engine/models.ts, settings.ts, credentials.ts) uses @earendil-works/pi-ai 1.6.1. Today only the `anthropic` provider is registered and login is a CLI helper. We are adding: (1) the `openai-codex` provider (ChatGPT Plus/Pro subscription OAuth; pi-ai export `openaiCodexProvider` from '@earendil-works/pi-ai/providers/openai-codex'), (2) user-defined custom OpenAI-compatible endpoints (pi-ai `createProvider` with the 'openai-completions' API; base URL, optional API key, a model list), and (3) a Settings page in the web UI. Custom endpoint configs persist in ~/.config/graphview/providers.json (no secrets); API keys and OAuth tokens live only in the existing credential store; the API must NEVER return a secret, only booleans like `hasKey`/`configured`.\n\nDefine and export these types (names are fixed; add fields if needed but keep these):\n- `ModelInfo { id: string; name: string; reasoning?: boolean; contextWindow?: number; maxTokens?: number; input?: ('text'|'image')[] }`\n- `AuthKind = 'oauth' | 'api_key' | 'none'`\n- `EndpointConfig { id: string; name: string; baseUrl: string; models: ModelInfo[]; supportsDeveloperRole?: boolean; supportsReasoningEffort?: boolean; headers?: Record<string,string> }` (api is always openai-completions; document that)\n- `EndpointInput` = EndpointConfig plus optional `apiKey?: string` (write-only; empty string/undefined = leave unchanged; separate explicit clear via the credential route)\n- `ProviderStatus { id: string; name: string; kind: 'builtin' | 'custom'; authKinds: AuthKind[]; configured: boolean; credentialType?: 'oauth' | 'api_key'; source?: string; models: ModelInfo[]; endpoint?: Omit<EndpointConfig,'headers'> & { hasKey: boolean; headerNames: string[] } }`\n- `SettingsView { defaultModel: string | null; providers: ProviderStatus[] }`\n- Login session types for a poll-based web OAuth flow: `LoginPrompt { id: string; type: 'text'|'secret'|'select'|'manual_code'; message: string; options?: {id:string;label:string;description?:string}[] }`, `LoginNotice = { type:'auth_url'; url:string } | { type:'info'; message:string; links?:{label?:string;url:string}[] } | { type:'device_code'; userCode:string; verificationUri:string } | { type:'progress'; message:string }`, `LoginSessionView { id: string; providerId: string; status: 'running'|'done'|'error'|'cancelled'; notices: LoginNotice[]; prompt: LoginPrompt | null; error?: string }`.\n- `DiscoverResult { models: ModelInfo[] }`.\n- Error shape is the app's existing `{ errors: string[] }`.\n\nIn a top-of-file doc comment, document this route table (all under /api/settings, global — NOT project-scoped; JSON bodies):\n GET  /api/settings -> SettingsView\n PUT  /api/settings/default-model {model:'provider/modelId'} -> {defaultModel}  (400 if unknown provider/model or provider not configured)\n POST /api/settings/providers/:id/api-key {apiKey} -> ProviderStatus   (stores credential)\n DELETE /api/settings/providers/:id/credential -> ProviderStatus   (logout / remove key)\n POST /api/settings/providers/:id/login -> LoginSessionView  (starts OAuth; only for providers with oauth)\n GET  /api/settings/login/:sessionId -> LoginSessionView  (client polls ~1s)\n POST /api/settings/login/:sessionId/answer {promptId, value} -> LoginSessionView\n DELETE /api/settings/login/:sessionId -> LoginSessionView  (cancel)\n POST /api/settings/endpoints EndpointInput -> ProviderStatus (201)\n PUT  /api/settings/endpoints/:id EndpointInput -> ProviderStatus\n DELETE /api/settings/endpoints/:id -> {ok:true} (also removes its stored key; refused with 409 if it is the default model's provider)\n POST /api/settings/endpoints/:id/discover -> DiscoverResult (calls GET {baseUrl}/models with the stored key; doubles as a connectivity test; does not save)\nAlso document validation rules (id via isValidProviderId, must not collide with builtin ids 'anthropic' or 'openai-codex'; baseUrl must be http(s); at least one model unless discovered; model ids non-empty, unique).\n\nDone = the file typechecks (`cd app && npm run typecheck`) and contains the types, helpers and doc comment above.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/shared/settings.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck"
+      },
+      "checkpoint": true
+    },
+    {
+      "id": "providers-core",
+      "title": "Provider registry: Codex + custom endpoints",
+      "prompt": "You are working in the Graphview repo (TypeScript, Node >= 22.19 runs .ts directly with explicit '.ts' import suffixes; app in app/; tests are vitest, run with `cd app && npx vitest run <name>`). Implement the server-side provider layer. First read app/src/shared/settings.ts (the contract written by an upstream node), app/src/server/engine/{models,settings,credentials,paths}.ts, app/src/server/index.ts, and pi-ai docs at app/node_modules/@earendil-works/pi-ai/README.md (sections 'Custom Providers', 'OAuth Providers', 'OpenAI Compatibility Settings') plus its dist/*.d.ts. Graphview must stay fully separate from ~/.pi (never read it).\n\nBuild:\n1. app/src/server/engine/paths.ts: add `providersPath()` = join(configDir(), 'providers.json') (honours GRAPHVIEW_CONFIG_DIR like the others).\n2. app/src/server/engine/providers.ts exporting a `ProviderService` (class or factory) constructed with a mutable pi-ai `Models` (from createModels) and the FileCredentialStore:\n   - Registers builtin providers `anthropic` (existing) and `openai-codex` (`openaiCodexProvider()` from '@earendil-works/pi-ai/providers/openai-codex').\n   - Loads custom endpoints from providers.json (`{ \"endpoints\": EndpointConfig[] }`, created lazily, file mode 0600, atomic write via the existing writeAtomic in app/src/server/fsutil.ts or equivalent; missing file = no endpoints; a malformed entry is skipped with a warning, not fatal) and registers each as a pi-ai provider via `createProvider` with `api: openAICompletionsApi()` from '@earendil-works/pi-ai/api/openai-completions.lazy', its models mapped to Model<'openai-completions'> (sane defaults: contextWindow 128000, maxTokens 32000, zero cost, input ['text'], compat from supportsDeveloperRole/supportsReasoningEffort, headers). Auth: a stored API key credential if present, else keyless-OK (many local servers need no key) — check how envApiKeyAuth / ApiKeyAuth.resolve work in the d.ts and choose so that `models.stream` sends the stored key as Bearer and works without a key. IMPORTANT: update the SAME Models instance in place with setProvider/deleteProvider so already-open engines see changes without restart.\n   - Methods: `view(): Promise<ProviderStatus[]>` (configured state from the credential store, never any secret), `setApiKey(id, key)`, `clearCredential(id)`, `createEndpoint(input)`, `updateEndpoint(id, input)`, `deleteEndpoint(id)`, `discoverModels(id | EndpointInput)` (GET {baseUrl}/models with Bearer key, 10s timeout via AbortSignal, parse OpenAI-style `{data:[{id}]}`; tolerate failures with a clear Error), `getDefaultModel()/setDefaultModel('provider/modelId')` validating the provider exists, is configured (credential, or keyless custom endpoint) and has that model. Validate per the rules in the contract's doc comment; throw an error class carrying an HTTP status (400/404/409) and message list that a route layer can map to `{errors:[...]}`. Serialize writes to providers.json with an in-process promise chain.\n3. app/src/server/engine/models.ts: `createGraphviewModels(store)` now builds the ProviderService, registers builtin + custom providers, and returns `{ models, store, providers }` (keep `models` and `store` so existing callers/tests keep working).\n4. app/src/server/engine/settings.ts: add `saveDefaultModel(ref)` writing settings.json atomically (preserve other keys); make `loadDefaultModel` keep its behaviour (settings.json first, else newest anthropic sonnet). Do not break existing exports.\n5. app/src/server/engine/providers.test.ts: vitest tests using a temp GRAPHVIEW_CONFIG_DIR and the faux provider/in-memory pieces where needed; NO network (stub global fetch for discoverModels with a local http.createServer on 127.0.0.1 or vi.stubGlobal). Cover: custom endpoint create/update/delete persists and (de)registers on the live Models; validation errors; a streamed request to a local fake OpenAI-compatible server (http.createServer returning an SSE chat.completions stream) works with and without a key and sends the Authorization header when a key is stored; secrets never appear in view(); default model validation; providers.json file mode 0600.\nFollow the repo's existing style per file (credentials.ts uses tabs; most server files use 2 spaces). Do not touch app.ts, index.ts, client code or login flows (another node owns OAuth login). Done = check passes.",
+      "input": {
+        "files": [
+          "app/src/shared/settings.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/providers.ts",
+          "app/src/server/engine/providers.test.ts",
+          "app/src/server/engine/models.ts",
+          "app/src/server/engine/settings.ts",
+          "app/src/server/engine/paths.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run providers && npm run typecheck"
+      },
+      "checkpoint": false
+    },
+    {
+      "id": "login-manager",
+      "title": "Web OAuth login session manager",
+      "prompt": "You are working in the Graphview repo (TypeScript, Node >= 22.19 runs .ts directly with explicit '.ts' import suffixes; app in app/; vitest tests, run with `cd app && npx vitest run <name>`). Implement a server-side login session manager that drives pi-ai's provider-owned OAuth login through a poll-based web protocol. Read app/src/shared/settings.ts first (LoginSessionView, LoginPrompt, LoginNotice — the contract from an upstream node), then spike/src/login.ts (the existing CLI version: it calls `models.login(provider, 'oauth', { prompt, notify })`, where prompt gets types text|secret|select|manual_code with an optional abort `signal`, and notify gets auth_url|info|device_code|progress events), and app/node_modules/@earendil-works/pi-ai/README.md ('OAuth Providers') and dist/auth/types.d.ts for the exact AuthInteraction shape.\n\nCreate app/src/server/engine/login.ts exporting `LoginManager` (class or factory) taking a pi-ai `Models`-like object (only needs `login(providerId, 'oauth', interaction)` and `getProvider`): \n- `start(providerId): LoginSessionView` — rejects (throws an Error with a `status` property 404/400) for unknown providers or providers without `auth.oauth`; allows only ONE running session per provider (a second start cancels the first or returns 409 — pick one and document it). Starts models.login in the background with an AbortController.\n- The interaction's `notify` appends to the session's `notices` (cap at 50). The interaction's `prompt` creates `session.prompt` (with a fresh id) and returns a promise resolved by `answer(sessionId, promptId, value)`; a `select` prompt must receive one of its option ids; honour `p.signal` (a manual_code prompt is aborted when the local callback server wins — then clear the prompt). Only one prompt at a time.\n- `get(sessionId)`, `answer(...)`, `cancel(sessionId)` (aborts, rejects pending prompt, status 'cancelled'). Status becomes 'done' on success or 'error' with a message (never include tokens) on failure. Finished sessions are garbage-collected after 10 minutes; sessions are in-memory only and the manager has a `close()` that cancels everything (so tests/servers shut down cleanly).\n- Views returned never contain secrets other than what the contract already allows (auth URL/device code are fine; prompt `secret` answers are never echoed back).\nWrite app/src/server/engine/login.test.ts with a fake Models whose `login` calls interaction.notify/prompt with scripted flows (no network): success path, select prompt, manual_code aborted by signal, error path, cancel, one-session-per-provider rule, unknown provider, GC/close. Do not edit any other file. Done = check passes.",
+      "input": {
+        "files": [
+          "app/src/shared/settings.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/login.ts",
+          "app/src/server/engine/login.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run login"
+      },
+      "checkpoint": false
+    },
+    {
+      "id": "settings-api",
+      "title": "Settings HTTP routes and server wiring",
+      "prompt": "You are working in the Graphview repo (TypeScript, Hono server in app/src/server, Node >= 22.19 runs .ts directly with explicit '.ts' import suffixes; vitest tests, run with `cd app && npx vitest run <name>`). Expose the provider layer over HTTP. Read: app/src/shared/settings.ts (route table + types — implement EXACTLY that), app/src/server/engine/providers.ts and models.ts and settings.ts (ProviderService, createGraphviewModels now returning {models, store, providers}, saveDefaultModel), app/src/server/engine/login.ts (LoginManager), app/src/server/app.ts and index.ts, and app/src/server/api.test.ts for how the app is tested.\n\nDo:\n1. Create app/src/server/settings-routes.ts exporting a function that builds a Hono sub-app for /api/settings/* given `{ providers: ProviderService, login: LoginManager, getDefaultModel, setDefaultModel }`. Map the provider layer's status-carrying errors to `c.json({errors:[...]}, status)`; invalid JSON -> 400 `{errors:['body is not valid JSON']}`. Never return secrets. Setting the default model must persist it (settings.json) AND update the in-memory default used for new graphs/Architects.\n2. Edit app/src/server/app.ts: add an optional `settings` option to AppOptions (so existing tests that call createApp without it still pass; when absent, /api/settings is simply not mounted), mount the sub-app under '/api/settings' BEFORE the project-scoped `api` mounts, and make the default model mutable: ProjectEntry.defaultModel is currently a snapshot used by POST /graphs and fork — change it so a model changed via settings is seen by all project entries (e.g. a shared getter/holder on the app), without breaking existing behaviour or tests. The existing Host/Origin/body-size middleware already covers /api/* and must apply to the new routes.\n3. Edit app/src/server/index.ts: use `createGraphviewModels()`'s `providers`, create a LoginManager over the same Models, pass `settings` into createApp, and close the LoginManager in shutdown. Keep loadDefaultModel behaviour; if settings.json names a model whose provider is no longer registered, log a warning and fall back instead of crashing startup.\n4. Create app/src/server/settings-api.test.ts: build the app with a temp GRAPHVIEW_CONFIG_DIR, real ProviderService on a createModels() instance, fake Models for login, and a local fake OpenAI-compatible http server; cover every route in the contract (success + 400/404/409 cases), that no response ever contains a stored key or token (assert on the raw response text), cross-origin write refusal, that changing the default model affects `POST /api/graphs` model selection, and deleting an endpoint that is the default model's provider returns 409.\nKeep all existing tests green (`cd app && npm test`). Do not edit client files. Done = check passes.",
+      "input": {
+        "files": [
+          "app/src/shared/settings.ts",
+          "app/src/server/engine/providers.ts",
+          "app/src/server/engine/models.ts",
+          "app/src/server/engine/settings.ts",
+          "app/src/server/engine/login.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/server/settings-routes.ts",
+          "app/src/server/settings-api.test.ts",
+          "app/src/server/app.ts",
+          "app/src/server/index.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npm test"
+      },
+      "checkpoint": false
+    },
+    {
+      "id": "settings-ui",
+      "title": "Settings / login page in the web app",
+      "prompt": "You are working in the Graphview repo; the web client is React 19 + Vite in app/src/client (App.tsx holds all routing via useState — `home` flag, no router — plus header bars; api.ts is the fetch wrapper with ApiError; styles.css holds all styling; look at how the home screen, NewGraph form and header pills are built and reuse their CSS classes/look). Read app/src/shared/settings.ts first: it is the contract for the Settings API (route table + types) that another agent is implementing on the server in parallel — code against it exactly; you cannot run the server, so verify by typecheck/build only.\n\nBuild a Settings page:\n1. app/src/client/api.ts: add typed functions for every /api/settings route in the contract (settings(), setDefaultModel, setApiKey, clearCredential, startLogin, pollLogin, answerLogin, cancelLogin, createEndpoint, updateEndpoint, deleteEndpoint, discoverModels), reusing the existing `json`/`post` helpers and ApiError (add PUT/DELETE helpers as needed). These routes are global (not project-scoped): use '/api/settings/...' directly, not base().\n2. app/src/client/Settings.tsx (new, default-style named export `Settings({ onClose })`): full-page view (like the home screen: header with '◈ Graphview', a 'Settings' title and a Back button) with sections:\n   - Default model: dropdown of `provider/modelId` over models from configured providers, Save; shows current value.\n   - Providers list (cards): for each ProviderStatus show name, a configured/not-configured pill, credential source/type, and actions. Builtin OAuth providers (Anthropic, OpenAI Codex = 'ChatGPT subscription'): 'Sign in' button that starts a login session and runs a modal/inline flow polling the session every ~1s: show auth_url as a clickable link (opens in new tab, rel=noopener), device codes, info/progress lines, render the pending prompt (text / secret as password input / select as buttons / manual_code as a text field with explanation 'paste the code or redirect URL if the browser cannot reach this machine'), Cancel, and the final success/error; stop polling on unmount; refresh settings on done. 'Sign out' (clearCredential) with confirm. Providers with api_key auth also get a masked API key field + Save/Remove.\n   - Custom OpenAI-compatible endpoints: list with Edit/Delete, and an 'Add endpoint' form: id (validated live with isValidProviderId from the contract), display name, base URL (placeholder https://host/v1), optional API key (write-only; edit form shows 'key saved' when hasKey and only sends a key if the user types one), optional headers, compat checkboxes (supports developer role / reasoning effort), a model list editor (add/remove rows: id, display name, optional context window/max tokens, reasoning checkbox) and a 'Fetch models' button calling discoverModels that merges results into the editor and doubles as a connectivity test. Show server `errors` inline (ApiError.errors). Never display or log a stored secret; clear key fields after save.\n3. app/src/client/App.tsx: add a `settings` boolean state; render <Settings onClose=.../> when true (before home/graph rendering, without breaking hooks order); add a '⚙ Settings' button to BOTH the home header and the graph view header; make the existing default-model pill in the graph header (shows graph.defaultModel) non-misleading as-is, and when there is no default model configured/available show a hint linking to Settings. Also after Settings closes, refresh the projects poll.\n4. app/src/client/styles.css: add the styles needed, matching the existing dark theme variables and class conventions; keep the layout responsive within the existing width.\nOnly edit those four files. Done = `cd app && npm run typecheck` and `cd app && npx vite build` both succeed and the page covers every route in the contract.",
+      "input": {
+        "files": [
+          "app/src/shared/settings.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/client/Settings.tsx",
+          "app/src/client/api.ts",
+          "app/src/client/App.tsx",
+          "app/src/client/styles.css"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npx vite build"
+      },
+      "checkpoint": false
+    },
+    {
+      "id": "verify-docs",
+      "title": "Integration check and README",
+      "prompt": "You are the final integration node in the Graphview repo (app/ is the TypeScript app; Node >= 22.19). All upstream work is merged on your branch: server provider layer (app/src/server/engine/providers.ts, login.ts, models.ts, settings.ts), HTTP routes (app/src/server/settings-routes.ts, app.ts, index.ts) and the web Settings page (app/src/client/Settings.tsx, api.ts, App.tsx). The contract is app/src/shared/settings.ts.\n1. Review for contract drift: compare every route in the contract's doc comment against settings-routes.ts and against the functions in app/src/client/api.ts (paths, methods, bodies, status codes, field names). You may NOT edit those files (you only own README.md); if you find a mismatch or a leaked secret path, describe it precisely in your summary and call flag_spec_issue if available.\n2. Update README.md: replace the 'Setup' section's claim that there is no login/Settings screen and that `anthropic` is the only provider. Document: the Settings page (⚙ Settings in the header) for signing in to Anthropic and OpenAI Codex (ChatGPT Plus/Pro subscription) via OAuth, adding custom OpenAI-compatible endpoints (base URL, optional key, models, 'Fetch models'), and choosing the default model; the new file ~/.config/graphview/providers.json (endpoint config, no secrets, mode 0600) next to credentials.json (secrets, 0600) and settings.json; and that the `spike` CLI login still works for anthropic. Mention that Google Antigravity is not supported (pi-ai has no provider for it). Keep the README's tone and size; also note in 'Safety notes' that the Settings API writes credentials, so the existing 127.0.0.1-only / Host / Origin checks matter.\n3. Run `cd app && npm run build && npm test` (the check does this too). Report results in the summary.",
+      "input": {
+        "files": [
+          "app/src/shared/settings.ts",
+          "app/src/server/settings-routes.ts",
+          "app/src/server/app.ts",
+          "app/src/client/Settings.tsx",
+          "app/src/client/api.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "README.md"
+        ],
+        "summary": true,
+        "check": "cd app && npm run build && npm test"
+      },
+      "checkpoint": false
+    }
+  ],
+  "edges": [
+    {
+      "from": "contract",
+      "to": "providers-core",
+      "label": "app/src/shared/settings.ts"
+    },
+    {
+      "from": "contract",
+      "to": "login-manager",
+      "label": "app/src/shared/settings.ts"
+    },
+    {
+      "from": "contract",
+      "to": "settings-api",
+      "label": "app/src/shared/settings.ts"
+    },
+    {
+      "from": "contract",
+      "to": "settings-ui",
+      "label": "app/src/shared/settings.ts"
+    },
+    {
+      "from": "contract",
+      "to": "verify-docs",
+      "label": "app/src/shared/settings.ts"
+    },
+    {
+      "from": "providers-core",
+      "to": "settings-api",
+      "label": "ProviderService, models.ts, settings.ts"
+    },
+    {
+      "from": "login-manager",
+      "to": "settings-api",
+      "label": "LoginManager (login.ts)"
+    },
+    {
+      "from": "settings-api",
+      "to": "verify-docs",
+      "label": "settings-routes.ts, app.ts"
+    },
+    {
+      "from": "settings-ui",
+      "to": "verify-docs",
+      "label": "Settings.tsx, client api.ts"
+    }
+  ],
+  "defaultModel": "anthropic/claude-sonnet-5-5"
+}

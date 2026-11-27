@@ -236,6 +236,7 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
     },
     async close() {
       for (const stop of [...watches]) await stop().catch(() => {});
+      await run.api.close().catch(() => {}); // no check process may outlive the server
       try {
         await harness.close(ctx);
       } finally {

@@ -261,6 +261,8 @@ export interface RunApi {
   retryNode(name: string, node: string): Promise<{ ok: true } | { ok: false; error: string }>;
   nodeConversation(name: string, node: string): Promise<number | null>;
   reconcile(): Promise<void>;
+  /** Stop any check processes before the engine/server closes. */
+  close(): Promise<void>;
   setHarness(h: Harness): void;
 }
 
@@ -354,32 +356,50 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   /** A check child can outlive an aborted tool call: track it so abort/lock release wait for its exit. */
   const activeChecks = new Map<number, Promise<void>>();
+  const activeCheckGroups = new Set<() => void>();
   const trackCheck = <T,>(conversationId: number, check: Promise<T>): Promise<T> => {
     const exited = check.then(() => {}, () => {});
     activeChecks.set(conversationId, exited);
     return check.finally(() => { if (activeChecks.get(conversationId) === exited) activeChecks.delete(conversationId); });
   };
 
-  /** Resolve on `close`, not on abort: the child may still be alive after an aborted execFile callback. */
+  /** Run `bash -c <command>` in its own process group; abort/timeout kills the whole group, TERM then KILL. */
   const runShell = (command: string, timeoutMs: number, signal?: AbortSignal): Promise<{ ok: boolean; out: string; code: number }> =>
     new Promise((resolve) => {
-      // `exec` makes the shell become the check process, so the signal reaches it (and no grandchild is orphaned).
-      const child = spawn("bash", ["-c", `exec ${command}`], {
-        cwd: projectDir, stdio: ["ignore", "pipe", "pipe"], ...(signal ? { signal } : {}),
+      const child = spawn("bash", ["-c", command], {
+        cwd: projectDir, detached: true, stdio: ["ignore", "pipe", "pipe"],
       });
       let out = "";
       let settled = false;
+      let forceKill: NodeJS.Timeout | undefined;
+      let closeWait: NodeJS.Timeout | undefined;
+      const tail = (s: string) => s.slice(-64 * 1024); // last 64 KiB; never buffer the whole check output
       const finish = (ok: boolean, code: number, extra = "") => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        resolve({ ok, out: `${out}${extra}`.slice(-8000), code });
+        if (forceKill) clearTimeout(forceKill);
+        if (closeWait) clearTimeout(closeWait);
+        signal?.removeEventListener("abort", stop);
+        activeCheckGroups.delete(stop);
+        resolve({ ok, out: tail(`${out}${extra}`), code });
       };
-      const timer = setTimeout(() => child.kill("SIGTERM"), timeoutMs);
-      child.stdout!.on("data", (d: Buffer) => { out += d.toString(); });
-      child.stderr!.on("data", (d: Buffer) => { out += d.toString(); });
-      // An abort error fires immediately; the close event below is the real exit.
-      child.on("error", (e: NodeJS.ErrnoException) => { if (e.code !== "ABORT_ERR") finish(false, 0, String(e.message)); });
+      const stop = () => {
+        if (settled || !child.pid) return;
+        try { process.kill(-child.pid, "SIGTERM"); } catch {}
+        if (!forceKill) forceKill = setTimeout(() => {
+          try { process.kill(-child.pid!, "SIGKILL"); } catch {}
+        }, 3000);
+        // Even an uninterruptible process must not hold the graph's lock forever.
+        if (!closeWait) closeWait = setTimeout(() => finish(false, 0, "\ncheck did not exit after SIGKILL"), 6000);
+      };
+      const timer = setTimeout(stop, timeoutMs);
+      signal?.addEventListener("abort", stop, { once: true });
+      if (signal?.aborted) stop();
+      activeCheckGroups.add(stop);
+      child.stdout!.on("data", (d: Buffer) => { out = tail(out + d.toString()); });
+      child.stderr!.on("data", (d: Buffer) => { out = tail(out + d.toString()); });
+      child.on("error", (e: NodeJS.ErrnoException) => finish(false, 0, String(e.message)));
       child.on("close", (code, sig) => finish(code === 0 && !sig, code ?? 0, sig ? ` (${sig})` : ""));
     });
 
@@ -882,6 +902,11 @@ export function createRunEngine(opts: RunEngineOptions): {
 
     async nodeConversation(name, node) {
       return (await harness.snapshot(RunDoc, name, ctx))?.nodes[node]?.conversationId ?? null;
+    },
+
+    async close() {
+      for (const stop of [...activeCheckGroups]) stop();
+      await Promise.all([...activeChecks.values()].map((p) => p.catch(() => {})));
     },
 
     async reconcile() {

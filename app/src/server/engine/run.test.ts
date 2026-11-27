@@ -1,6 +1,6 @@
 // Run-engine tests: a deterministic faux model in a plain temp folder (no git repo required).
 // Spawned workers make SIGKILL real: the process holding SQLite really dies and a second one resumes.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -280,6 +280,95 @@ fs.appendFileSync(process.env.GV_CHECK_LOG, 'BSTART ' + process.pid + ' ' + n + 
     await until("B's check to start", () => readFileSync(process.env.GV_CHECK_LOG!, "utf8").includes("BSTART"), 30_000);
     const line = /^BSTART (\d+) (\d+)$/m.exec(readFileSync(process.env.GV_CHECK_LOG!, "utf8"))!;
     expect(line[2]).toBe("0"); // the aborted check process had exited before B took the lock
+  }, 120_000);
+
+  it("runs shell compounds exactly: false && true fails", async () => {
+    await setup({ name: "g", goal: "compound failure", version: 1, parallelCap: 2,
+      nodes: [node("a", "A", "WRITE src/a.ts|ok; SUBMIT", ["src/a.ts"], "false && true")], edges: [] });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("failed");
+    expect(done.nodes.a.failure).toMatch(/Check command failed/);
+  }, 120_000);
+
+  it("runs cd sub && test -f x in the project subfolder", async () => {
+    await setup({ name: "g", goal: "compound cwd", version: 1, parallelCap: 2,
+      nodes: [node("a", "A", "WRITE sub/x|ok; SUBMIT", ["sub/x"], "cd sub && test -f x")], edges: [] });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("done");
+  }, 120_000);
+
+  it("pause kills a check's background child process group", async () => {
+    await setup({ name: "g", goal: "child group", version: 1, parallelCap: 2, nodes: [
+      node("a", "A", "WRITE src/a.ts|a; SUBMIT", ["src/a.ts"], "node childcheck.js"),
+      node("b", "B", "WRITE src/b.ts|b; SUBMIT", ["src/b.ts"], "node bcheck.js"),
+    ], edges: [] });
+    writeFileSync(join(dir, "childcheck.js"), `const fs = require('fs');
+const cp = require('child_process');
+const bg = cp.spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+fs.writeFileSync('bg.pid', String(bg.pid));
+setTimeout(() => { bg.kill(); process.exit(0); }, 30000);
+`);
+    writeFileSync(join(dir, "bcheck.js"), `const fs = require('fs');
+let n = 0;
+try { process.kill(Number(fs.readFileSync('bg.pid', 'utf8')), 0); n = 1; } catch {}
+fs.appendFileSync(process.env.GV_CHECK_LOG, 'BGSTART ' + n + '\\n');
+`);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("the background child", () => existsSync(join(dir, "bg.pid")), 30_000);
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+    const path = join(dir, ".graph/g/graph.json");
+    const saved = JSON.parse(readFileSync(path, "utf8"));
+    delete saved.nodes.find((n: any) => n.id === "a").output.check;
+    writeFileSync(path, JSON.stringify(saved, null, 2));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("B's check", () => readFileSync(process.env.GV_CHECK_LOG!, "utf8").includes("BGSTART"), 30_000);
+    expect(/^BGSTART 0$/m.test(readFileSync(process.env.GV_CHECK_LOG!, "utf8"))).toBe(true);
+  }, 120_000);
+
+  it("pause SIGKILLs a check that ignores SIGTERM within ~5s and releases the lock", async () => {
+    await setup({ name: "g", goal: "ignore term", version: 1, parallelCap: 2, nodes: [
+      node("a", "A", "WRITE src/a.ts|a; SUBMIT", ["src/a.ts"], "node ignorecheck.js"),
+      node("b", "B", "WRITE src/b.ts|b; SUBMIT", ["src/b.ts"], "node bcheck.js"),
+    ], edges: [] });
+    writeFileSync(join(dir, "ignorecheck.js"), `const fs = require('fs');
+process.on('SIGTERM', () => {});
+fs.writeFileSync('ignore.pid', String(process.pid));
+setTimeout(() => process.exit(0), 30000);
+`);
+    writeFileSync(join(dir, "bcheck.js"), `const fs = require('fs');
+let n = 0;
+try { process.kill(Number(fs.readFileSync('ignore.pid', 'utf8')), 0); n = 1; } catch {}
+fs.appendFileSync(process.env.GV_CHECK_LOG, 'IGNORESTART ' + n + '\\n');
+`);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("the TERM-ignoring check", () => existsSync(join(dir, "ignore.pid")), 30_000);
+    const paused = await Promise.race([
+      post("/api/graphs/g/run/pause").then(() => true),
+      sleep(5_000).then(() => false),
+    ]);
+    expect(paused).toBe(true);
+    const path = join(dir, ".graph/g/graph.json");
+    const saved = JSON.parse(readFileSync(path, "utf8"));
+    delete saved.nodes.find((n: any) => n.id === "a").output.check;
+    writeFileSync(path, JSON.stringify(saved, null, 2));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("B's check", () => readFileSync(process.env.GV_CHECK_LOG!, "utf8").includes("IGNORESTART"), 30_000);
+    expect(/^IGNORESTART 0$/m.test(readFileSync(process.env.GV_CHECK_LOG!, "utf8"))).toBe(true);
+  }, 120_000);
+
+  it("keeps the last 64 KiB of check output and shows its tail", async () => {
+    await setup({ name: "g", goal: "output tail", version: 1, parallelCap: 2,
+      nodes: [node("a", "A", "WRITE src/a.ts|ok; SUBMIT", ["src/a.ts"], "node huge.js")], edges: [] });
+    writeFileSync(join(dir, "huge.js"), `process.stdout.write('A'.repeat(70000) + 'TAILMARK'); process.exit(1);\n`);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("failed");
+    const fail = done.nodes.a.failure!;
+    expect(fail).toContain("TAILMARK");
+    expect(fail.length).toBeGreaterThan(65_000);
+    expect(fail.length).toBeLessThan(65_650);
   }, 120_000);
 
   it("check fail → Retry passes, keeping the node's edits and telling it to repair", async () => {

@@ -11,6 +11,7 @@
     "start": "NODE_ENV=production node src/server/index.ts",
     "typecheck": "tsc -p .",
     "test": "vitest run",
+    "login": "node scripts/login.ts",
     "screenshot": "npm run build && node scripts/screenshot.ts"
   },
   "dependencies": {

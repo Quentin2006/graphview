@@ -9,7 +9,6 @@ import { createApp } from "../src/server/app.ts";
 import { createProposeHandler, readArchitect } from "../src/server/architect.ts";
 import { createEngine } from "../src/server/engine/engine.ts";
 import { createGraphviewModels } from "../src/server/engine/models.ts";
-import { loadDefaultModel } from "../src/server/engine/settings.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -29,8 +28,8 @@ execFileSync("git", ["config", "user.email", "e2e@example.invalid"], { cwd: proj
 execFileSync("git", ["add", "."], { cwd: project });
 execFileSync("git", ["commit", "-q", "-m", "initial"], { cwd: project });
 
-const { models } = createGraphviewModels();
-const defaultModel = await loadDefaultModel(models);
+const { models, settings } = createGraphviewModels();
+const defaultModel = await settings.resolveArchitectModel();
 process.env.GRAPHVIEW_DATA_DIR ??= mkdtempSync(join(tmpdir(), "graphview-e2e-data-"));
 const engine = await createEngine({ projectDir: project, models, onPropose: createProposeHandler(project, (m) => console.log(`[propose] ${m}`)) });
 const app = createApp({ projectDir: project, engine, defaultModel });

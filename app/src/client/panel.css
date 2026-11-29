@@ -1,0 +1,204 @@
+/* ==========================================================================
+   Right-hand conversation panel (Architect + node chat), OpenCode-style:
+   user bubbles on the right, assistant prose flat on the background, tool
+   calls as a quiet timeline (timeline.css), a rounded composer card.
+   Everything is scoped under aside.panel so it cannot leak into the canvas
+   or sidebar. Uses the tokens from styles.css.
+   ========================================================================== */
+
+aside.panel {
+  overflow: hidden;
+  width: var(--panel-w, 440px); min-width: 0; flex: none; display: flex; flex-direction: column; min-height: 0;
+  background: var(--bg); border-left: 1px solid var(--line-soft);
+}
+.panel .col { width: 100%; max-width: 720px; margin: 0 auto; }
+
+/* --- Header: slim, title + quiet status --------------------------------- */
+.panel .ph { flex: none; min-width: 0; padding: 6px 16px 6px; border-bottom: 1px solid var(--line-soft); background: var(--bg); }
+.panel .phrow { display: flex; align-items: center; gap: 8px; min-height: 28px; }
+.panel .ph h2 {
+  flex: 1; min-width: 0; margin: 0; display: flex; align-items: center; gap: 8px;
+  font-size: 13px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere;
+}
+.panel .ph .hico { display: inline-flex; flex: none; color: var(--muted); }
+.panel .ph .hico svg.ic { width: 14px; height: 14px; }
+.panel .ph .meta { margin: 0 0 4px; font-size: 12px; line-height: 1.4; color: var(--muted); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.panel .ph .back { margin-left: -6px; flex: none; }
+.panel .ph .back svg.ic { width: 15px; height: 15px; }
+
+/* node header: model row, with the picker as a quiet text button */
+.panel .phmodel { display: flex; align-items: center; gap: 6px; min-width: 0; margin: 0 0 2px -6px; }
+.panel .phmodel .phlabel { flex: none; padding-left: 6px; font-size: 12px; color: var(--muted); }
+.panel .phmodel button.mp-trigger { flex: 0 1 auto; min-width: 0; max-width: 100%; }
+.panel .phmodel-err { margin: 2px 0 4px; font-size: 11.5px; line-height: 1.4; color: var(--you); overflow-wrap: anywhere; }
+.panel .dock .phmodel-err { margin: 0; }
+
+/* status chip: quiet text with a dot, no pill */
+.panel .chip {
+  --c: var(--muted);
+  flex: none; display: inline-flex; align-items: center; gap: 6px; font-size: 12px; line-height: 1.4; color: var(--muted); white-space: nowrap;
+}
+.panel .chip .cdot { width: 6px; height: 6px; border-radius: 50%; background: var(--c); }
+
+/* collapsibles in the node header */
+.panel details.fold { border-top: 1px solid var(--line-soft); margin: 4px -16px 0; padding: 0 16px; min-width: 0; }
+.panel details.fold:first-of-type { margin-top: 4px; }
+.panel details.fold > summary {
+  display: flex; align-items: center; gap: 8px; list-style: none; cursor: pointer; min-height: 28px; padding: 4px 0;
+  color: var(--muted); font-size: 12px; user-select: none; transition: color var(--t);
+}
+.panel details.fold > summary::-webkit-details-marker { display: none; }
+.panel details.fold > summary::before {
+  content: ""; width: 5px; height: 5px; flex: none; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg); transition: transform var(--t); margin: 0 2px 0 1px;
+}
+.panel details.fold[open] > summary::before { transform: rotate(45deg); }
+.panel details.fold > summary:hover { color: var(--text); }
+.panel .cmeta { margin-left: auto; color: var(--muted); font-size: 11.5px; font-weight: 400; font-variant-numeric: tabular-nums; }
+.panel .contract { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; padding: 2px 0 10px; font-size: 12px; }
+.panel .contract > div { min-width: 0; }
+.panel .contract h5 { margin: 0 0 4px; font-size: 11.5px; font-weight: 500; color: var(--muted); }
+.panel .contract ul { margin: 0; padding: 0; list-style: none; }
+.panel .contract li { font: 11.5px/1.5 var(--font-mono); color: var(--text); overflow-wrap: anywhere; padding: 1px 0; }
+.panel .contract .check { margin-top: 6px; color: var(--muted); font-size: 11.5px; overflow-wrap: anywhere; }
+.panel .prompt {
+  max-height: 200px; overflow: auto; margin-bottom: 10px; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere;
+  background: var(--surface); border-radius: var(--radius-sm); color: var(--muted); font-size: 12px; line-height: 1.55;
+}
+
+/* --- Conversation: one calm column with generous spacing ---------------- */
+.panel #convo { flex: 1; min-height: 0; min-width: 0; overflow-x: hidden; overflow-y: auto; padding: 20px 16px 8px; }
+.panel #convo .col { display: flex; flex-direction: column; gap: 16px; }
+.panel #convo .col > * { min-width: 0; max-width: 100%; }
+
+.panel .msg { overflow-wrap: anywhere; }
+.panel .msg.user { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; margin-top: 8px; }
+.panel .msg.user .bubble {
+  max-width: 85%; min-width: 0; padding: 8px 14px; background: var(--bubble); color: var(--text);
+  border-radius: var(--radius); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; font-size: 13.5px;
+}
+/* queued (steering) message: dimmed, with a small clock until the agent consumes it */
+.panel .msg.user.queued .bubble { opacity: .55; }
+.panel .msg.user .qlabel { display: inline-flex; align-items: center; gap: 4px; padding-right: 4px; font-size: 11px; color: var(--muted); }
+.panel .msg.user .qlabel svg.ic { width: 11px; height: 11px; }
+/* assistant: flat on the background, full width */
+.panel .msg.ai { font-size: 13.5px; line-height: 1.55; color: var(--text); }
+.panel .msg.ai .md { font-size: 13.5px; line-height: 1.55; }
+.panel .msg.ai .md p, .panel .msg.ai .md ul, .panel .msg.ai .md ol, .panel .msg.ai .md blockquote,
+.panel .msg.ai .md .md-code, .panel .msg.ai .md .md-table { margin-bottom: 10px; }
+.panel .msg.ai .md > :last-child { margin-bottom: 0; }
+.panel .msg.ai.done { position: relative; overflow: hidden; padding: 8px 12px 8px 14px; border-radius: var(--radius); background: var(--surface); }
+.panel .msg.ai.done::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 2px; background: var(--done); }
+.panel .msg.sys { font-size: 12px; line-height: 1.5; color: var(--muted); text-align: center; padding: 2px 8px; }
+.panel .msg.sys.status { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 4px 8px 8px; }
+
+/* tool/reasoning timeline groups (timeline.css) sit tight above the assistant text they led to */
+.panel #convo .col > .tl { margin-bottom: -8px; }
+
+/* CSS-only spinner */
+.panel .spin {
+  display: inline-block; width: 11px; height: 11px; flex: none; border-radius: 50%;
+  border: 1.5px solid color-mix(in srgb, var(--running) 28%, transparent); border-top-color: var(--running);
+  animation: panel-spin .75s linear infinite;
+}
+.panel .spin.sm { width: 10px; height: 10px; }
+.panel .chip .spin { border-color: color-mix(in srgb, var(--c) 28%, transparent); border-top-color: var(--c); }
+@keyframes panel-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .panel .spin { animation-duration: 2.5s; } }
+
+/* --- Cards: proposal, question, held command, failure -------------------
+   Slim --surface cards with a thin coloured left accent. */
+.panel .card {
+  --k: var(--muted);
+  position: relative; overflow: hidden; min-width: 0;
+  padding: 10px 14px 10px 16px; display: flex; flex-direction: column; gap: 8px; border-radius: var(--radius);
+  background: var(--surface); border: 1px solid var(--line-soft);
+}
+.panel .card::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 2px; background: var(--k); }
+.panel .card.arch { --k: var(--arch); }
+.panel .card.you { --k: var(--check); }
+.panel .card.attn { --k: var(--attention); }
+.panel .card.fail { --k: var(--failed); }
+.panel .card.fail h4 { color: var(--failed); }
+/* automatic resume notice: amber, same card shape as question/held */
+.panel .card.resume { --k: var(--attention, #f2b84b); font-variant-numeric: tabular-nums; }
+.panel .card.resume h4 { color: var(--k); }
+.panel .card.resume .cbody { color: var(--text); overflow-wrap: anywhere; }
+.panel .card .chead { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.panel .card .chead svg.ic { width: 14px; height: 14px; color: var(--k); }
+.panel .card h4 { margin: 0; font-size: 13px; font-weight: 600; }
+.panel .card .cbody { font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; min-width: 0; }
+.panel .card .cbody .md { font-size: 13px; }
+.panel .card .cmeta { margin-left: auto; }
+.panel .card .cmd {
+  margin: 0; padding: 8px 10px; max-height: 160px; overflow: auto; background: var(--bg); border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm); font: 12px/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.panel .card .cmd code { padding: 0; background: none; }
+.panel .cactions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+.panel .cactions button { min-width: 72px; }
+
+/* --- Dock + composer: one large rounded card ---------------------------- */
+.panel .dock { flex: none; min-width: 0; padding: 8px 16px 16px; background: var(--bg); }
+.panel .dock .col { display: flex; flex-direction: column; gap: 10px; }
+.panel .dock .errors { margin: 0; }
+.panel .composer {
+  display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 12px 10px 8px 14px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+  transition: border-color var(--t), background var(--t);
+}
+.panel .composer:focus-within { border-color: color-mix(in srgb, var(--text) 32%, var(--line)); }
+.panel .composer textarea {
+  display: block; width: 100%; min-width: 0; min-height: 24px; max-height: 200px; padding: 0; margin: 0; resize: none;
+  background: transparent; border: 0; border-radius: 0; outline: none; box-shadow: none;
+  font: inherit; font-size: 13.5px; line-height: 1.5; color: var(--text);
+}
+.panel .composer textarea:focus { border: 0; outline: none; }
+/* toolbar row inside the card: attach + model on the left, hint, round send on the right */
+.panel .composer .cbar { display: flex; align-items: center; gap: 4px; min-height: 28px; min-width: 0; }
+.panel .composer .cbar .att-btn { margin-left: -6px; }
+.panel .composer .cbar button.mp-trigger { flex: 0 1 auto; min-width: 0; }
+.panel .composer .chint { flex: 1; min-width: 0; padding-left: 4px; font-size: 11.5px; color: var(--muted); opacity: 0; transition: opacity var(--t); user-select: none; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.panel .composer:focus-within .chint, .panel .composer.has-hint .chint { opacity: 1; }
+.panel .composer .send {
+  flex: none; width: 28px; height: 28px; min-height: 28px; padding: 0; margin-left: auto; border-radius: 50%;
+  background: var(--accent); border-color: var(--accent); color: var(--accent-fg);
+}
+.panel .composer .send svg.ic { width: 15px; height: 15px; stroke-width: 2; }
+.panel .composer .send:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 88%, var(--text)); }
+.panel .composer .send:disabled { background: var(--bg-active); border-color: transparent; color: var(--muted); opacity: 1; }
+
+/* attachments in the composer */
+.panel .composer.drag-over, .panel .composer.drag-over:focus-within {
+  border-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, var(--surface));
+}
+.panel .composer.drag-over.blocked, .panel .composer.drag-over.blocked:focus-within { border-color: var(--you); }
+.panel .composer .att-strip { padding: 0 0 4px; }
+.panel .msg.user .bubble .chat-images { max-width: 100%; }
+
+/* --- New graph: empty state --------------------------------------------- */
+.panel .empty-new { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 48px 16px 24px; text-align: center; }
+.panel .empty-new .hico { display: inline-flex; width: 32px; height: 32px; align-items: center; justify-content: center; margin-bottom: 6px; color: var(--muted);
+  border-radius: var(--radius-sm); background: var(--surface); border: 1px solid var(--line-soft); }
+.panel .empty-new .hico svg.ic { width: 16px; height: 16px; }
+.panel .empty-new h3 { margin: 0; font-size: 15px; font-weight: 600; }
+.panel .empty-new p { margin: 0; max-width: 32ch; font-size: 12.5px; line-height: 1.55; color: var(--muted); }
+
+/* --- Narrow / wide safety (panel is resizable 320-900px) ---------------- */
+.panel .msg.ai .md pre, .panel .card .md pre, .panel .msg.ai .md .md-code, .panel .card .md .md-code { max-width: 100%; }
+.panel .errors { overflow-wrap: anywhere; min-width: 0; }
+
+/* --- Node kind details in the header ------------------------------------ */
+.panel .kindrow { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-height: 20px; font-size: 12px; color: var(--muted); }
+.panel .kindrow .kindname { color: var(--text); font-weight: 500; }
+.panel .kindrow .kindmode, .panel .kindrow .kindws { font: 11.5px/1.5 var(--font-mono); }
+.panel .kindrow .kindattempt { font-variant-numeric: tabular-nums; }
+.panel .worktree { display: flex; align-items: center; gap: 4px; min-width: 0; margin: 2px 0; }
+.panel .worktree .wpath { min-width: 0; flex: 1; font: 11.5px/1.5 var(--font-mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.panel .worktree .copy svg.ic { width: 12px; height: 12px; }
+
+/* --- Kind result cards -------------------------------------------------- */
+.panel .card.cmd-result, .panel .card.kind-result { --k: var(--accent); }
+.panel .card .cbody b { color: var(--muted); font-weight: 500; }
+.panel .card .commit-files, .panel .card .commits { margin: 0; padding: 0; list-style: none; font: 11.5px/1.6 var(--font-mono); overflow-wrap: anywhere; }
+.panel .card .commit-files li::before { content: "· "; color: var(--muted); }

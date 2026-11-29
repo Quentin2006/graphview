@@ -1,0 +1,93 @@
+{
+  "name": "commit-all-changes",
+  "goal": "Give the Architect a read-only inspect_run tool, fix node first-message and milestone commit bugs, and add a milestone scope that can commit all working-tree changes.",
+  "version": 3,
+  "parallelCap": 2,
+  "nodes": [
+    {
+      "id": "inspect-tool",
+      "title": "Add inspect_run Architect tool",
+      "prompt": "You are working in the Graphview repo (TypeScript, Node >= 22.19, ESM with .ts imports, vitest; the app lives in app/). Today the Architect (the planning agent) only has read, list_files, search and propose_graph (defined in app/src/server/engine/engine.ts, registered in `architectExtension`). It cannot see what happened when a graph ran: run state lives in the Pi Durable SQLite database, not in project files. Add a read-only tool so it can. Another node works in parallel on app/src/server/engine/run.ts, milestone.ts, app/src/shared/types.ts and validate.ts: do NOT edit those files.\n\n## The tool: `inspect_run`\nParameters: `{ node?: string, items?: int (1..200, default 40) }`. `replay: \"safe\"`. It never changes anything.\n- Graph scope: only the graph owned by the calling Architect conversation (`api.conversationId`). The engine does not know that mapping today; the app does (`listArchitects(projectDir)` in app/src/server/architect.ts, used the same way by `createProposeHandler`). Add an optional EngineOptions callback, e.g. `graphOfConversation?(conversationId: number): Promise<string | null>`, and pass an implementation based on `listArchitects` from app/src/server/index.ts and app/src/server/projects.ts. If the callback is missing or returns null, the tool returns an error text. Keep every existing `createEngine({...})` call in tests compiling (the option must be optional).\n- Data sources (already exist): `run.api.runView(name)` (LiveRunState from app/src/shared/runstate.ts: status, nodes, inbox), the graph from `.graph/<name>/graph.json` (node ids, titles, kinds; read with readJson like run.ts does), `run.api.nodeConversation(name, node)` for a node's conversation id, and the transcript items built by `buildItems` (app/src/server/engine/items.ts) exactly as the engine's `items(id)` method does (entries + pi.live + pi.inbox).\n- Without `node`: a compact plain-text report: graph run status (or \"This graph has not run yet\" when runView is null), then one block per graph node in graph order: id, title, kind, status, attempt/maxAttempts, exitCode, commits, resumes/lastModelError/resumeAt when present, failure (truncated to ~1500 chars), summary (truncated to ~800 chars), outputFiles (count + first 20). Then all UNRESOLVED inbox items (kind, node, reason, text truncated). Nodes in the graph but absent from the run show as \"waiting (not started)\".\n- With `node`: the same block for that node with failure/summary untruncated up to ~8000 chars each, all outputFiles up to 200, its inbox items (resolved too, marked), then the LAST `items` transcript items rendered as text: user/ai/sys text (head-truncated ~1500 chars), reasoning omitted or one line, tool items as `[tool name] summary -> status (exit N)` followed by result/output truncated to ~1500 chars. The first user message of a node transcript matters for debugging: always include it (truncated) even when it falls outside the last `items`. Command nodes have no conversation: say so (their output tail is already in summary/failure). An unknown node id returns an error listing the valid ids.\n- Cap the whole result at ~40000 chars (cut and say it was truncated).\n- Put the formatting in a new pure module app/src/server/engine/inspect.ts (e.g. `formatRunOverview(graph, run)` and `formatNodeDetail(graph, run, nodeId, items, limit)`), and only the wiring (graph lookup, data fetching, tool definition) in engine.ts. Use the existing `text(...)` helper shape for results and error results (`isError: true`).\n\n## Also update\n- app/src/server/engine/items.ts: `summarize` should show `inspect_run <node>` or `inspect_run (all nodes)`; map the tool to an existing ToolKind (\"other\" is fine; do not add new ToolKinds requiring client changes).\n- app/src/server/engine/prompt.ts (the Architect system prompt):\n  1. In \"How to work\", mention inspect_run among the read-only tools and add a short rule: when the user asks what happened in a run, why a node failed, or what a node did, call inspect_run (overview first, then the node) before answering, and quote the actual failure text instead of guessing.\n  2. Document a new milestone option that the parallel node implements, with exactly this shape: `\"milestone\": { \"approve\": true, \"scope\": \"working-tree\" }`. `scope` is optional, `\"graph\"` (default: only files recorded as outputs by nodes of this graph) or `\"working-tree\"` (every uncommitted change in the main tree vs HEAD, including the user's own edits, deletions and untracked non-ignored files). Update the MILESTONE bullet (replace the sentence saying it only commits graph-produced files with the two scopes), and the `\"milestone\"` line in the propose_graph JSON example. Add guidance: use scope \"working-tree\" when the user asks to commit their own/all changes (a single milestone node is then enough; never add a fake node just to record files), and prefer approve: true with it.\n\n## Tests\nWrite app/src/server/engine/inspect.test.ts: unit tests for the pure formatters (overview with done/failed/waiting/command/milestone nodes, inbox filtering, truncation, unknown node error, no-run case, first user message kept). If practical, also one integration test through a real engine using the faux model helpers in app/src/server/testing/faux.ts (see app/src/server/engine/engine.test.ts for how an engine and an Architect are set up), proving the tool is registered for the Architect and returns run info; otherwise test the wiring function directly. Do not edit shared testing helpers; put helpers in your test file.\n\nFollow the repo's style: small focused functions, comments explaining why, no new dependencies. Done means: the tool exists and is registered only for the Architect (never for node conversations), the prompt documents it and the milestone scope, and the new tests pass.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/inspect.ts",
+          "app/src/server/engine/inspect.test.ts",
+          "app/src/server/engine/engine.ts",
+          "app/src/server/engine/items.ts",
+          "app/src/server/engine/prompt.ts",
+          "app/src/server/index.ts",
+          "app/src/server/projects.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/server/engine/inspect.test.ts"
+      }
+    },
+    {
+      "id": "run-fixes",
+      "title": "Fix first message, milestone approval, add milestone scope",
+      "prompt": "You are working in the Graphview repo (TypeScript, Node >= 22.19, ESM with .ts imports, vitest; the app lives in app/). Graphview runs graphs of nodes (agent, command, join, milestone) via the run engine in app/src/server/engine/run.ts. Another node works in parallel on app/src/server/engine/engine.ts, items.ts, prompt.ts, index.ts, projects.ts and a new inspect.ts: do NOT edit those files, and do not edit shared helpers under app/src/server/testing/ (put test helpers in your own test file). Command nodes stay as they are.\n\n## 1. Bug: new conversations get the \"continue\" message instead of their first message\nIn `startConversation` (run.ts, around lines 1202-1289), `convId` starts as `rec.conversationId`; when it is null a conversation is created and `convId` is reassigned. Afterwards the first message is chosen with `convId !== null && !rec.freshNext ? <continue note> : <full first message>`. Since convId is non-null after creation, a BRAND-NEW conversation receives \"[Graphview] Continue where you left off and finish with submit_output.\" instead of its real first message. Agent nodes mostly survive (their task is in the instructions) but lose upstream handoffs and repair notes; milestone nodes lose their candidate-files list and commit guidance (observed in practice: a milestone said it had no candidate list and committed nothing); joins lose their first message. Fix it by tracking whether the conversation was created in this call (e.g. `let created = false`): a newly created conversation always gets the full first message (`opts.firstMessage ?? nodeFirstMessage(...)`, including `rec.nextNotes`), and only a kept, existing conversation gets the continuation note. Keep the existing semantics for every other path (freshNext, model change, invalid index).\n\n## 2. Milestone resume must still see its candidates\nWhen a milestone conversation is genuinely continued (paused/resumed, retried, restarted), the continuation note alone does not contain the candidate list, which can also change between runs. For milestones, make the continuation message include the freshly computed candidate-files list (and the approval note when approve is on), e.g. via a `resumeMessage` option passed from the milestone start path (around lines 1585-1617) into `startConversation`. Add a helper for that text in app/src/server/engine/milestone.ts next to `milestoneFirstMessage`.\n\n## 3. Check: approval of several commits in one milestone\nThe `commit` tool (run.ts ~1005-1124) keys the user's Allow/Deny as `held.${api.taskId}`. Determine (by reading pi-durable usage in this file and with a test) whether `api.taskId` is unique per tool call. Write a test where a milestone with approve: true makes TWO commit calls: each must create its own held inbox item, and denying one must not decide the other. If the test fails, fix the key (e.g. include the commit index or a hash of message+files, consistent with the replay-safe `key` already computed there). If it passes as is, leave the code alone and say so in your summary.\n\n## 4. Feature: milestone scope\nAdd `scope?: \"graph\" | \"working-tree\"` to `MilestoneSpec` in app/src/shared/types.ts (default \"graph\"). Validation in app/src/shared/validate.ts (~lines 185-191): accept `scope` with exactly those two values, error otherwise, keep rejecting unknown fields; add cases to app/src/shared/validate.test.ts. In milestone.ts `candidateFiles`, for scope \"working-tree\" the candidates are every path in the project's main tree that differs from HEAD (`git diff --name-only -z HEAD`, deletions included) plus untracked non-ignored files (`git ls-files --others --exclude-standard -z`), still filtered to paths inside the project; for \"graph\" keep today's behavior. Pass the node (or its scope) to `candidateFiles` at both call sites in run.ts (the commit tool and the milestone start). Mention the scope in the milestone first message so the agent knows what the candidates are. `commitFiles` in worktree.ts already handles deletions via `git add -A --`; do not change it unless a test shows it must. Update docs/node-kinds.md (the milestone section) to describe both scopes.\n\n## Tests\nPut run-engine tests in a new file app/src/server/engine/run-milestone.test.ts, modeled on the existing app/src/server/engine/run.test.ts / run-resume.test.ts setup (temporary git repo, faux model). Cover: a new agent node's first user message contains its upstream handoffs (not the continue note); a new milestone's first message lists its candidates; a resumed milestone's continuation lists the current candidates; item 3 above; a working-tree milestone commits a user edit, a deletion and an untracked file that no node produced, while a graph-scope milestone does not offer them. Done means these tests and validate.test.ts pass.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/run.ts",
+          "app/src/server/engine/milestone.ts",
+          "app/src/server/engine/run-milestone.test.ts",
+          "app/src/shared/types.ts",
+          "app/src/shared/validate.ts",
+          "app/src/shared/validate.test.ts",
+          "docs/node-kinds.md"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/server/engine/run-milestone.test.ts src/shared/validate.test.ts"
+      }
+    },
+    {
+      "id": "verify",
+      "title": "Typecheck and full test suite",
+      "prompt": "You verify two changes in the Graphview repo (TypeScript, vitest, app/ folder). Read both upstream summaries and the changed files.\n1. A read-only `inspect_run` tool for the Architect: formatters in app/src/server/engine/inspect.ts, wiring in app/src/server/engine/engine.ts (an optional EngineOptions callback mapping an Architect conversation id to its graph, passed from app/src/server/index.ts and app/src/server/projects.ts), a summary entry in items.ts, and Architect prompt text in prompt.ts (inspect_run usage and the new milestone `scope`).\n2. Run-engine fixes in app/src/server/engine/run.ts and milestone.ts: new conversations get their full first message, resumed milestones see their current candidates, multiple approved commits in one milestone are decided independently, and a new milestone option `scope: \"graph\" | \"working-tree\"` (types.ts, validate.ts, docs/node-kinds.md).\n\nRun `cd app && npm run typecheck` and `cd app && npm test`. Fix every failure with minimal, focused edits. Existing tests that assert the Architect's exact tool list, prompt text, or the old first-message behavior may need updating; that is expected, but do not weaken or delete unrelated tests. Also check consistency: the prompt.ts documentation of `milestone.scope` must match what validate.ts accepts and what milestone.ts does; inspect_run must be read-only, scoped to the caller's own graph, never registered for node conversations, and size-capped. Done means typecheck and the full test suite pass. In your summary, list what you changed (or that nothing needed changing).",
+      "input": {
+        "files": [
+          "app/src/server/engine/inspect.ts",
+          "app/src/server/engine/inspect.test.ts",
+          "app/src/server/engine/engine.ts",
+          "app/src/server/engine/items.ts",
+          "app/src/server/engine/prompt.ts",
+          "app/src/server/index.ts",
+          "app/src/server/projects.ts",
+          "app/src/server/engine/run.ts",
+          "app/src/server/engine/milestone.ts",
+          "app/src/server/engine/run-milestone.test.ts",
+          "app/src/shared/types.ts",
+          "app/src/shared/validate.ts",
+          "app/src/shared/validate.test.ts",
+          "docs/node-kinds.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/**"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npm test"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "inspect-tool",
+      "to": "verify",
+      "label": "inspect_run tool + prompt docs"
+    },
+    {
+      "from": "run-fixes",
+      "to": "verify",
+      "label": "run.ts fixes + milestone scope"
+    }
+  ],
+  "defaultModel": "opencode-go/hy4-flash-free"
+}

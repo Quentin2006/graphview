@@ -1,0 +1,47 @@
+/* Markdown renderer (Markdown.tsx). Everything is scoped under .md. */
+.md { color: var(--text); font-size: 13px; line-height: 1.5; min-width: 0; overflow-wrap: anywhere; }
+.md > :first-child { margin-top: 0; }
+.md > :last-child { margin-bottom: 0; }
+.md p, .md ul, .md ol, .md blockquote, .md .md-code, .md .md-table, .md hr { margin: 0 0 8px; }
+.md li > :first-child { margin-top: 0; }
+.md li > :last-child { margin-bottom: 0; }
+
+.md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { margin: 12px 0 4px; font-weight: 600; line-height: 1.3; color: var(--text); }
+.md h1 { font-size: 16px; }
+.md h2 { font-size: 15px; }
+.md h3 { font-size: 14px; }
+.md h4, .md h5, .md h6 { font-size: 13px; }
+.md h5, .md h6 { color: var(--muted); }
+
+.md a { color: var(--accent); text-decoration: none; overflow-wrap: anywhere; }
+.md a:hover { text-decoration: underline; }
+.md strong { font-weight: 600; }
+.md del { color: var(--muted); }
+
+.md code { font: 12px var(--font-mono); background: var(--bg-active); padding: 1px 5px; border-radius: var(--radius-xs); }
+
+.md ul, .md ol { padding-left: 20px; }
+.md li { margin: 2px 0; }
+.md li > ul, .md li > ol { margin: 2px 0 0; }
+.md li::marker { color: var(--muted); }
+.md li.task { list-style: none; margin-left: -20px; padding-left: 20px; position: relative; }
+.md li.task > input[type="checkbox"] { position: absolute; left: 2px; top: 4px; margin: 0; accent-color: var(--accent); }
+
+.md blockquote { padding: 0 0 0 12px; border-left: 2px solid var(--line); color: var(--muted); }
+.md hr { border: 0; border-top: 1px solid var(--line); margin: 12px 0; }
+
+.md .md-code { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; }
+.md .md-code-head { display: flex; align-items: center; justify-content: space-between; padding: 2px 4px 2px 10px; border-bottom: 1px solid var(--line); }
+.md .md-code-lang { font: 11px var(--font-mono); color: var(--muted); }
+.md .md-code-copy {
+  font: 11px var(--font-sans); color: var(--muted); background: none; border: 0; border-radius: var(--radius-xs);
+  min-height: 24px; padding: 2px 8px; cursor: pointer; transition: color var(--t), background var(--t);
+}
+.md .md-code-copy:hover:not(:disabled) { color: var(--text); background: var(--bg-active); }
+.md pre { margin: 0; padding: 8px 10px; overflow-x: auto; background: var(--surface); }
+.md pre code { display: block; width: max-content; min-width: 100%; padding: 0; background: none; border-radius: 0; font-size: 12px; line-height: 1.5; white-space: pre; overflow-wrap: normal; }
+
+.md .md-table { overflow-x: auto; max-width: 100%; border-radius: var(--radius-sm); }
+.md table { border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+.md th, .md td { border: 1px solid var(--line); padding: 3px 8px; text-align: left; vertical-align: top; }
+.md th { background: var(--surface); font-weight: 600; white-space: nowrap; }

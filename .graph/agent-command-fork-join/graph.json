@@ -1,0 +1,223 @@
+{
+  "name": "agent-command-fork-join",
+  "goal": "Add node kinds (Agent, Command, Join, Milestone), fork edges that run branches in isolated git worktrees, and automatic retries to Graphview, and remove the agent turn limit.",
+  "version": 3,
+  "parallelCap": 3,
+  "nodes": [
+    {
+      "id": "contract",
+      "title": "Graph schema, run-state fields and validator rules for kinds and fork edges",
+      "model": "opencode-go/hy4-flash-free",
+      "prompt": "You are working in the Graphview repo (TypeScript, Node >= 22.19, ESM, vitest; the app lives in app/). Graphview runs a graph of agent nodes. Today every node is an implicit agent node and edges are file contracts (see app/src/shared/types.ts, app/src/shared/validate.ts, app/src/shared/validate.test.ts, app/src/shared/runstate.ts). We are adding node kinds and fork edges. Your job is the CONTRACT that later nodes build on: the types, the validator and a spec document. Do NOT touch the engine (app/src/server/**) or the client.\n\n## 1. Write docs/node-kinds.md (the spec every later node reads)\nWrite down everything below precisely, with a small example graph.json for: a 2-branch fork with merge-all; a 3-branch best-of-N with pick-one; a nested fork; a milestone after a join.\n\n### Schema (all additive and backwards compatible: an old graph.json must stay valid unchanged)\n- GraphNode.kind?: \"agent\" | \"command\" | \"join\" | \"milestone\". Missing means \"agent\".\n- GraphNode.maxAttempts?: integer 1..5, default 1. Agent and Join: after a failure (check failed, invalid outputs, session ended without submit_output) the engine automatically retries with repair notes until the attempt count reaches maxAttempts; then it fails into the inbox as today (manual Retry still works). Command: plain re-run. Not allowed on milestone.\n- There is NO turn limit on agent sessions (agent, join and milestone conversations, and the Architect, run until they finish or the user pauses them). Do not add a maxTurns field.\n- Agent: exactly today's node. output.files must be non-empty.\n- Command: `command: string` (required, non-empty, run with bash in the node's workspace, no LLM). `timeoutSec?: number` (1..3600, default 600). `prompt` may be \"\" and is ignored. `model` is NOT allowed. output.files may be [] (if declared they are validated like an agent's). output.check optional. A non-zero exit fails the node. The command goes through the same command gate as agent shell commands (git history blocked, risky commands held for Allow) and always takes the graph's command lock.\n- Join: `join: { mode: \"merge-all\" | \"pick-one\", pickBy?: \"agent\" | \"user\", criteria?: string }`. pickBy is required when mode is pick-one and forbidden for merge-all; criteria is required when pickBy is agent. `prompt` = extra instructions for the Join's resolver/picker agent (may be \"\"). `model` optional. output.files may be []. output.check optional and runs in the Join's (parent) workspace after merging. Semantics: merge-all applies every branch's changes (diff against the fork snapshot) to the parent workspace; pick-one merges exactly one branch, chosen by an agent using the criteria or by the user (the Join agent asks with ask_user and options). Merge conflicts are always handed to the Join's resolver agent. When a merge is clean and there is no check (or it passes), the Join completes without any LLM call. After the Join, the group's worktrees are removed.\n- Milestone: `milestone?: { approve?: boolean }` (approve default false). An agent that writes commit message(s) and commits through an engine-owned `commit(message, files)` tool; it never gets a shell. It may only commit files recorded as outputs by nodes of this graph. With approve:true the proposed commit goes to the user's inbox (as a held item) for Allow/Deny first. `prompt` = optional guidance for messages (may be \"\"). `model` optional. output.files MUST be [] and output.check is NOT allowed. Commits use the user's own git identity.\n- Kind-specific fields (command, timeoutSec, join, milestone) are errors on other kinds.\n- GraphEdge.fork?: boolean. A fork edge from S to B means: when S finishes, B starts a BRANCH that runs in its own detached git worktree created from a snapshot of S's workspace. All fork edges leaving the same node S form one FORK GROUP (snapshotted once, so every branch starts from the same state).\n- Graphs with any fork edge or milestone need the project to be a git repo (the engine checks at run start, not the validator).\n\n### Workspace rules (validator)\nEvery node has a workspace: \"main\" (the project folder) or a branch. Compute it like this:\n- A node that is the target of a fork edge is a BRANCH ROOT: it must have exactly one incoming edge (that fork edge), and must be kind agent or command. Its workspace is the new branch `<sourceId>/<rootId>`, whose parent workspace is S's workspace.\n- A fork group needs at least 2 fork edges. A fork edge may not target a join or a milestone.\n- Any other non-join node: all of its parents must be in the same workspace W, and its workspace is W; a root node is in \"main\". Otherwise error: `node \"x\" takes inputs from different workspaces (...); only a join can bring branches back`.\n- A join: all its parents must be in branches of exactly one fork group G (each parent's workspace is exactly one of G's branches; nested groups must be joined first), every branch of G must feed it, and each fork group has exactly one join. The join's workspace is G's parent workspace. A join whose parents are not branches of a fork group is an error.\n- Every node inside a branch of G must be an ancestor of G's join (no dangling branch work).\n- A milestone must be in workspace \"main\".\n- Nesting follows from these rules (a fork edge from a node inside a branch starts a nested group).\n\n### Overlap rule change\nToday parallel nodes must not have overlapping outputs. Keep that, with one exception: two nodes whose workspaces are DIFFERENT BRANCHES OF THE SAME FORK GROUP (at any nesting depth, i.e. their workspace chains diverge at one group into different branches) may overlap, because they write separate worktrees. A node inside a branch and a parallel node outside that fork group must still not overlap.\n\n### Input rule\nUnchanged (inputs must be covered by an upstream node's outputs); the workspace rules above already ensure branch files are only consumed inside the branch or after the join. Join, command and milestone nodes may have input files like any node.\n\n### Run state (app/src/shared/runstate.ts, additive optional fields on LiveNode)\n`kind?`, `attempt?: number` (current attempt, 1-based), `maxAttempts?: number`, `workspace?: string` (\"main\" or the branch id), `workspaceDir?: string` (absolute folder the node runs in, for branch nodes), `exitCode?: number` (command), `commits?: string[]` (milestone commit hashes), `picked?: string` (pick-one: the chosen branch root id), `mergedBranches?: string[]` and `conflicts?: string[]` (join). LiveInboxKind stays \"question\" | \"held\" | \"failed\": a user pick reuses \"question\" (ask_user with options), a milestone approval reuses \"held\" with reason \"milestone commit\" and text holding the message and file list.\n\n## 2. Implement\n- app/src/shared/types.ts: the new optional fields and a `NodeKind` type. Keep `prompt: string` and `output.files: string[]` required in the type (use \"\" / [] for kinds that do not need them) so existing code keeps compiling.\n- app/src/shared/runstate.ts: the LiveNode fields above.\n- app/src/shared/validate.ts: shape checks per kind and every rule above, with clear error messages in the existing style (they are shown to the Architect model, which must be able to fix the graph from the message alone). Keep the existing rules and messages for plain agent graphs. Export helpers the engine and UI will use: `nodeKind(n: GraphNode): NodeKind`, and `analyzeWorkspaces(g: Graph)` returning `{ workspaceOf: Record<string, string>; groups: Array<{ source: string; parentWorkspace: string; join: string; branches: Array<{ root: string; workspace: string; nodes: string[] }> }> }` (only valid to call on a graph that passed validation; document that). Document the export signatures in docs/node-kinds.md.\n- app/src/shared/validate.test.ts: tests for every rule (valid: old graphs unchanged, 2-branch merge-all, pick-one, nested fork, milestone after join, overlapping outputs across sibling branches; invalid: one fork edge, branch root with two inputs, fork edge to a join, mixing workspaces without a join, join over two different groups, missing branch into join, two joins for one group, dangling branch node, milestone in a branch, milestone with outputs or check, command without command or with model, pick-one without pickBy, agent pickBy without criteria, kind fields on wrong kind, maxAttempts out of range or on a milestone, overlap between a branch node and an outside parallel node).\n\nDone when docs/node-kinds.md is complete, the validator enforces everything, and `cd app && npx vitest run src/shared && npm run typecheck` passes. In your summary list the exact exported helper signatures and the new type fields.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "docs/node-kinds.md",
+          "app/src/shared/types.ts",
+          "app/src/shared/runstate.ts",
+          "app/src/shared/validate.ts",
+          "app/src/shared/validate.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/shared && npm run typecheck"
+      }
+    },
+    {
+      "id": "git-worktree",
+      "title": "Engine-owned git helpers: snapshots, worktrees, merges and commits",
+      "model": "opencode-go/hy4-flash-free",
+      "prompt": "You are working in the Graphview repo (TypeScript, Node >= 22.19, ESM, vitest; the app lives in app/, engine code in app/src/server/engine/). Graphview is adding fork edges: branches of a graph run in isolated, detached git worktrees and a Join node merges them back; a Milestone node commits. Graphview never commits through agents and never moves the user's branch or index except for an explicit milestone commit. Your job is a self-contained helper module with NO dependency on the rest of the engine: app/src/server/engine/worktree.ts plus app/src/server/engine/worktree.test.ts. Do not edit any other file.\n\nUse `execFile`/`spawn` of `git` with an args array (never a shell string), cwd set explicitly, and readable Error messages (include the git stderr). These calls are made by the engine itself, not by agents, so they do not go through the node command gate in run.ts.\n\nExports (keep these names and signatures; later nodes code against them):\n- `gitInfo(dir: string): Promise<{ ok: true; topLevel: string; version: string } | { ok: false; error: string }>`: is dir inside a git work tree, and is git new enough for `git merge-tree --write-tree --merge-base` (git >= 2.40; verify the real capability on this machine and state the exact minimum in a comment). Readable errors like \"forks need a git repository\" / \"git 2.40 or newer is required for forks (found 2.34)\".\n- `snapshot(dir: string): Promise<string>`: a commit sha that captures the whole current working tree of dir (tracked files with their uncommitted changes, untracked non-ignored files, deletions). Use a TEMPORARY index (GIT_INDEX_FILE pointing to a temp file; seed it with `read-tree HEAD`, or empty when HEAD is unborn), `add -A`, `write-tree`, `commit-tree` (parent HEAD when it exists). Set GIT_AUTHOR_*/GIT_COMMITTER_* env to a fixed identity `Graphview <graphview@localhost.invalid>` for this internal object. It must NEVER modify the real index, HEAD, any ref or the working tree. Works when dir is a linked worktree too.\n- `addWorktree(repoDir: string, path: string, commit: string): Promise<void>`: `git worktree add --detach <path> <commit>`, creating parent dirs; idempotent (if path already is a worktree at any commit, leave it).\n- `linkDeps(fromDir: string, toDir: string): Promise<string[]>`: symlink every `node_modules` directory found in fromDir (depth <= 3, skip .git, do not descend into node_modules) to the same relative path in toDir when missing there; return the linked relative paths.\n- `removeWorktree(repoDir: string, path: string): Promise<void>`: `git worktree remove --force` then `git worktree prune`; idempotent when already gone.\n- `changedFiles(repoDir: string, base: string, commit: string): Promise<string[]>` and `diffStat(repoDir: string, base: string, commit: string): Promise<string>`.\n- `mergeInto(targetDir: string, base: string, branchCommit: string): Promise<{ changed: string[]; conflicts: string[] }>`: apply the branch's changes relative to base onto targetDir's CURRENT working tree (which may itself have uncommitted changes and may be the main tree or a worktree). Recommended: T = snapshot(targetDir); `git merge-tree --write-tree --merge-base=<base> T <branchCommit>` (use the form that reports conflicted paths); then write the result tree's differing paths into targetDir (write changed/added files including conflict-marker contents, delete removed files) using a temporary index and checkout-index or cat-file, never touching the real index or HEAD. `changed` = paths written or deleted; `conflicts` = paths left with conflict markers. Merging two branches one after another must work.\n- `commitFiles(repoDir: string, files: string[], message: string): Promise<string>`: the only function that touches the user's history: `git add -A -- <files>` then `git commit -m <message> -- <files>` (pathspec commit: other staged changes stay staged and uncommitted), using the user's configured identity; return the new HEAD sha. Readable error when the identity is not configured or nothing changed.\n\nTests (worktree.test.ts, vitest) each in a fresh temp dir with `git init`, a LOCAL test identity (`git config user.name Test`, `user.email test@example.invalid`; never a real email) and an initial commit: snapshot captures modified + untracked + deleted files and leaves `git status --porcelain`, the index and HEAD unchanged; two worktrees from one snapshot are isolated and do not change the main tree or the current branch; linkDeps links node_modules; mergeInto of two branches that edit different files gives both changes; mergeInto of conflicting edits reports the conflict and leaves markers; mergeInto onto a target with its own uncommitted edits keeps them; removeWorktree is idempotent; commitFiles commits only the given files and leaves another staged file staged; a nested worktree (worktree from a snapshot of a worktree) works. Skip the merge tests with a clear message if gitInfo says git is too old.\n\nDone when `cd app && npx vitest run src/server/engine/worktree.test.ts` passes and typecheck is clean for this file. In your summary list the exact exports and the minimum git version.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/worktree.ts",
+          "app/src/server/engine/worktree.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/server/engine/worktree.test.ts"
+      }
+    },
+    {
+      "id": "engine-fork-command",
+      "title": "Engine: per-node workspaces, fork branches, Command nodes, auto-retry, no turn limit",
+      "prompt": "You are working in the Graphview repo (TypeScript, ESM, vitest; app in app/). Read docs/node-kinds.md first: it is the spec for node kinds, fork edges, workspaces and run-state fields. Use the helpers exported from app/src/shared/validate.ts (`nodeKind`, `analyzeWorkspaces`) and app/src/server/engine/worktree.ts (snapshot, addWorktree, linkDeps, removeWorktree, gitInfo, ...). The engine is app/src/server/engine/run.ts (a durable Pi Durable scheduler task `gv.run`, node conversations with the `graphview-node` extension, submit_output, the command gate `classify`, the per-graph command LockManager, `runShell`) and app/src/server/engine/engine.ts wires it up. Read run.ts fully and follow its patterns: durable state in RunDoc, null instead of undefined in docs, replay-safe tools, idempotent steps that survive SIGKILL and restart, the existing test style in app/src/server/engine/run.test.ts and the faux model in app/src/server/testing/.\n\nImplement in this node (Join and Milestone are done by a LATER node; do not implement them here):\n0. Remove the turn limit entirely. Today node conversations are created with `maxTurns: 40` in run.ts (startNodeSubmission) and the Architect conversation with `maxTurns: 40` in engine.ts. Graphview must have NO turn limit at all: sessions run until they finish or the user pauses them. Check in app/node_modules/@earendil-works/pi-durable (its types and the code that reads maxTurns) what omitting maxTurns means. If omitting it means unlimited, remove the option; if pi-durable applies its own default when omitted, pass whatever value it documents or implements as unlimited (e.g. Infinity or 0 if that is what it treats as no limit; read the code to be sure). Leave a one-line comment explaining the choice. Do not add any maxTurns setting, field or constant anywhere. Add a test that proves a node conversation is created without a finite turn limit (e.g. a faux node that needs more than 40 tool rounds completes), if feasible with the faux model; otherwise assert on the created agent options.\n1. Per-node workspace. Each node runs in its workspace folder: \"main\" = projectDir; a branch = its worktree folder. Use that folder as the conversation cwd, for runShell (checks, commands), and for submit_output validation (safeFile/projectFiles root). Add `worktreeRoot` to RunEngineOptions; engine.ts passes a folder under the per-project data dir (e.g. join(dataDir, \"worktrees\")), never inside the project. Tests may pass a temp dir. Record `kind`, `workspace`, `workspaceDir`, `attempt`, `maxAttempts`, `exitCode` in the run doc and expose them in the LiveNode view (runstate.ts already has the fields).\n2. Forks. When a fork-group source S is done, the group's branches must be created before any branch root starts: wait until no other node is running in S's workspace and do not start new nodes in that workspace while the snapshot is pending (the quiet rule), then snapshot S's workspace once, create one detached worktree per branch under worktreeRoot/<graph>/<source>/<root>, linkDeps from the parent workspace, and record { snapshot, parentDir, branches: {root: dir} } durably in RunDoc so a restart reuses it (each step idempotent). Nested forks snapshot the branch's worktree. startRun fails with a readable error when the graph has fork edges or milestones and gitInfo fails. Pause keeps worktrees; forgetGraph removes the graph's worktrees. Keep the existing parallelCap.\n3. Command nodes. Run `command` with bash in the node's workspace with no LLM and no conversation, without blocking the scheduler (e.g. in its own durable task that notifies the run task, or another design that survives restart and Pause, consistent with the codebase). Apply the gate: blocked fails the node; held creates a \"held\" inbox item and waits for decideHeld; always take the graph command lock; timeout from timeoutSec (default 600); kill the process group on Pause/close like checks. Summary = `exit <code>` plus the tail of output; non-zero exit fails the node; then validate declared outputs and run output.check like submit_output does.\n4. Auto-retry. On failure of an agent or command node, if attempt < maxAttempts (default 1), automatically restart it: agents get the same repair notes as retryNode (\"Your previous attempt failed: ... inspect and repair\"), commands re-run. Only after the last attempt does the failure go to the inbox. Manual Retry still works and gives one more attempt.\n5. Scheduling: a node whose kind is join or milestone must, for now, fail with \"<kind> nodes are not implemented yet\" so the run does not hang; put the dispatch in one clearly named place (e.g. `startJoin`/`startMilestone`) that the next node will fill in. Put new workspace/fork logic in a new file app/src/server/engine/workspaces.ts where reasonable, to keep run.ts readable.\n6. Node prompt (`nodePrompt`) stays correct: in a branch, the folder the node works in is its worktree; agents still never run git history commands.\n\nTests: add app/src/server/engine/run-fork.test.ts (temp dir with `git init`, a local test identity using an example.invalid email, initial commit): an upstream node's uncommitted output is visible in both branches; two branches write the same file differently without affecting each other or the main tree; HEAD, the current branch and the real index are unchanged; a restart after the snapshot reuses the worktrees; command node success, non-zero failure, blocked command; maxAttempts=2 auto-retries a failing check once then succeeds; a graph with a fork in a non-git folder fails startRun readably; the no-turn-limit test from step 0. All existing tests must keep passing.\n\nDone when `cd app && npx vitest run src/server && npm run typecheck` passes. In your summary describe how the turn limit was removed, the RunDoc additions, where the join/milestone dispatch hooks are, and how the Join node should find a group's snapshot and branch dirs.",
+      "input": {
+        "files": [
+          "docs/node-kinds.md",
+          "app/src/shared/types.ts",
+          "app/src/shared/runstate.ts",
+          "app/src/shared/validate.ts",
+          "app/src/server/engine/worktree.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/run.ts",
+          "app/src/server/engine/workspaces.ts",
+          "app/src/server/engine/engine.ts",
+          "app/src/server/engine/run-fork.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/server && npm run typecheck"
+      },
+      "model": "opencode-go/hy4-flash-free"
+    },
+    {
+      "id": "engine-join-milestone",
+      "title": "Engine: Join (merge-all, pick-one, resolver) and Milestone commits",
+      "model": "opencode-go/hy4-flash-free",
+      "prompt": "You are working in the Graphview repo (TypeScript, ESM, vitest; app in app/). Read docs/node-kinds.md (the spec), app/src/server/engine/run.ts and app/src/server/engine/workspaces.ts (an earlier node added per-node workspaces, fork snapshots/worktrees in RunDoc, Command nodes, auto-retry, removed the agent turn limit, and added `startJoin`/`startMilestone` hooks that currently fail with \"not implemented yet\"; its summary in your handoff tells you where), and app/src/server/engine/worktree.ts (mergeInto, changedFiles, diffStat, removeWorktree, commitFiles). Follow run.ts patterns: durable RunDoc state, replay-safe idempotent tools, survive SIGKILL/restart, existing inbox kinds (no new API endpoints and no client changes: a user pick reuses \"question\" via ask_user with options, a milestone approval reuses \"held\" with reason \"milestone commit\"). Join and milestone conversations must be created the same way as node conversations, WITHOUT any turn limit (Graphview has no maxTurns anywhere; do not reintroduce one).\n\nImplement:\n1. Join. A join starts when all its parents are done and its (parent) workspace is quiet (no other node running there; no new ones start while the merge is pending).\n   - merge-all: mergeInto the parent workspace from each branch in a stable order (branch commit = snapshot of the branch worktree, base = the group's fork snapshot), recording progress durably so a restart does not merge a branch twice. If there are no conflicts and there is no check, or the check passes, mark the join done WITHOUT an LLM conversation: summary lists merged branches and changed files; recorded files = changed files plus declared outputs. Otherwise start the Join's resolver conversation in the parent workspace (model per node/graph/default as today) with: the conflicted files, the check failure, each branch's root id, summary and changed files, and the node prompt; tools: read/write/edit/bash/ask_user/submit_output (same gate). maxAttempts auto-retry applies to it.\n   - pick-one: start the conversation in the parent workspace with each branch's root id, worktree path, upstream summaries, changed files and diffStat (it may read files in the worktrees). pickBy agent: pick by the criteria; pickBy user: the prompt tells it to call ask_user with the branch root ids as options and follow the answer. Add a replay-safe `pick_branch(branch, reason)` tool (only for pick-one joins) that merges exactly that branch once, records `picked`, and returns changed files and conflicts; the agent resolves conflicts, then calls submit_output.\n   - Record `mergedBranches`, `picked`, `conflicts` for the LiveNode view. When the join is done, removeWorktree every worktree of that group (and any leftovers of nested groups).\n2. Milestone. Starts when its parents are done and the MAIN workspace is quiet. Conversation with read-only tools (read, plus a list of candidate files) and a `commit(message, files)` tool, NO bash/write/edit. The first message gives upstream summaries and the candidate files = union of outputFiles recorded by done nodes of this graph (including joins' changed files) that currently differ from HEAD. `commit` rejects files outside the candidates; with milestone.approve true it first creates a \"held\" inbox item (reason \"milestone commit\", text = message + file list) and waits for Allow/Deny (deny returns an error result the agent can react to); then commitFiles in projectDir; record each sha in `commits` durably and replay-safely (a replay after the commit must not commit again). Several commits per milestone are allowed. It finishes with submit_output (no files). Readable failure when git identity is missing.\n3. Update nodePrompt (or kind-specific prompts) so join and milestone agents get correct fixed rules for their tools.\n\nTests: add app/src/server/engine/run-join.test.ts (temp git repo, local test identity with an example.invalid email): merge-all of two non-conflicting branches finishes with no conversation and removes the worktrees; conflicting branches start the resolver, which resolves and passes the check; pick-one by agent merges only the picked branch; pick-one by user asks a question with options and merges the answered branch; a restart mid-join does not merge twice; milestone commits only graph-produced files (a user's unrelated edit stays uncommitted), rejects other files, and with approve waits for Allow; a replayed commit call does not create a second commit. All existing tests must keep passing.\n\nDone when `cd app && npx vitest run src/server && npm run typecheck` passes. Summarize the behaviour and any limits (e.g. crash windows) for the docs.",
+      "input": {
+        "files": [
+          "docs/node-kinds.md",
+          "app/src/shared/types.ts",
+          "app/src/shared/runstate.ts",
+          "app/src/shared/validate.ts",
+          "app/src/server/engine/worktree.ts",
+          "app/src/server/engine/run.ts",
+          "app/src/server/engine/workspaces.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/run.ts",
+          "app/src/server/engine/workspaces.ts",
+          "app/src/server/engine/join.ts",
+          "app/src/server/engine/milestone.ts",
+          "app/src/server/engine/run-join.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/server && npm run typecheck"
+      }
+    },
+    {
+      "id": "architect-prompt",
+      "title": "Teach the Architect the new node kinds and fork edges",
+      "model": "opencode-go/hy4-flash-free",
+      "prompt": "You are working in the Graphview repo (app in app/). The Architect's system prompt is built in app/src/server/engine/prompt.ts (`architectPrompt`). Read docs/node-kinds.md (the spec for node kinds agent/command/join/milestone, fork edges, workspaces, maxAttempts and the validator rules) and app/src/shared/validate.ts. Update ONLY app/src/server/engine/prompt.ts so the Architect can design graphs with the new features. Keep the existing tone, structure and all still-true rules; keep it concise.\n\nAdd or change:\n- \"The model\" section: the four kinds and when to use each (Agent = default LLM work; Command = deterministic shell steps like codegen, install, formatters, migrations, no tokens; Join = brings fork branches back; Milestone = commits finished work at a meaningful point with a good message, only files the graph produced).\n- Fork edges: `\"fork\": true` on an edge; when to use them (alternatives of the same thing, e.g. best-of-N UI variants that must edit the same files; NOT for different features that touch different files, which plain parallel nodes already handle); the rules (>= 2 fork edges per source, a branch root has exactly one incoming edge, every group closed by exactly one join, nodes may only mix workspaces through a join, nesting allowed, milestone only in the main tree); sibling branches may write the same files. Forks and milestones need a git repo. For comparisons, suggest each branch outputs evidence (e.g. a screenshot or a short report) so the picker can compare.\n- Join modes: merge-all vs pick-one; for pick-one the Architect must settle with the user while designing whether an agent (with explicit criteria) or the user picks.\n- maxAttempts: suggest 2 to 3 for agent nodes with a real check that may need iteration; leave default otherwise.\n- The propose_graph argument example: show the new optional fields (kind, command, timeoutSec, join, milestone, maxAttempts, edge fork) with comments, and fix the sentence \"Every node needs at least one output file\" (only agent nodes need one; milestone has none).\n- Remove or correct any statement that the user always commits everything themselves: milestones may commit, still never agents directly.\n- Do not mention any turn limit (there is none).\n\nDone when the prompt is accurate against docs/node-kinds.md and `cd app && npx vitest run src/server/graph-models.test.ts` passes.",
+      "input": {
+        "files": [
+          "docs/node-kinds.md",
+          "app/src/shared/validate.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/prompt.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/server/graph-models.test.ts"
+      }
+    },
+    {
+      "id": "canvas-ui",
+      "title": "Canvas and node panel: kinds, fork edges, attempts, merges and commits",
+      "model": "opencode-go/hy4-flash-free",
+      "prompt": "You are working in the Graphview client (React 19, @xyflow/react, plain CSS; app/src/client/). Read docs/node-kinds.md (node kinds agent/command/join/milestone, fork edges, run-state fields), app/src/shared/types.ts, app/src/shared/runstate.ts and app/src/shared/validate.ts (`nodeKind`, `analyzeWorkspaces`). Edit only the client files listed in your output contract; keep the existing visual language (CSS variables in styles.css/canvas.css, the ST status map in status.ts, the I.* icon set in Panels.tsx, small cards).\n\nCanvas (Canvas.tsx, canvas.css, layout.ts if needed):\n- Show a node's kind: agent stays as today; command gets a small \"$\" mono glyph and the command text truncated under the title; join gets a merge glyph and its mode (\"merge all\" / \"pick one\"); milestone gets a flag/commit glyph. Keep card width NODE_W; update estimateNodeHeight usage if the extra line changes height (and layout.test.ts if you change layout.ts).\n- Fork edges (edge.fork === true) must be visually distinct from normal edges: use an accent-tinted stroke and a small fork marker near the source. Note the existing dashed style already means \"source not done\"; keep that meaning and combine it with the fork color.\n- Optionally tint nodes inside a branch subtly by branch (from analyzeWorkspaces) so parallel branches read as lanes; keep it subtle and readable in both themes.\n\nNode panel (Panels.tsx, panel.css):\n- Header/body shows the kind; \"attempt N of M\" when maxAttempts > 1; for branch nodes the worktree folder (workspaceDir) with a copy button.\n- Command nodes have no conversation: show the command, exit code and the output tail (the summary) instead of an empty stream.\n- Join: mode, picked branch, merged branches, conflicts list.\n- Milestone: commit hashes (short) and messages if available in the summary.\n- A held inbox item with reason \"milestone commit\" shows a \"Wants to commit\" card (message + file list from its text) with Allow / Deny, reusing decideHeld; other held items stay \"Wants to run a command\". A pick question from a pick-one join is just the existing question card.\n- Client unit tests for any new pure helper (e.g. a kindLabel/edge style helper) in a *.test.ts next to it.\n\nDone when `cd app && npx vitest run src/client` passes. Do not run the full typecheck as your check (engine nodes may be mid-edit); the final node verifies everything.",
+      "input": {
+        "files": [
+          "docs/node-kinds.md",
+          "app/src/shared/types.ts",
+          "app/src/shared/runstate.ts",
+          "app/src/shared/validate.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/client/Canvas.tsx",
+          "app/src/client/canvas.css",
+          "app/src/client/layout.ts",
+          "app/src/client/layout.test.ts",
+          "app/src/client/Panels.tsx",
+          "app/src/client/panel.css",
+          "app/src/client/kinds.ts",
+          "app/src/client/kinds.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/client"
+      }
+    },
+    {
+      "id": "verify-docs",
+      "title": "Full verification, integration fixes and docs",
+      "model": "opencode-go/hy4-flash-free",
+      "prompt": "You are the final node for Graphview's new node kinds (agent, command, join, milestone), fork edges with git worktrees, auto-retry, and the removal of the agent turn limit. Read docs/node-kinds.md and the summaries of all upstream nodes.\n\n1. Run `cd app && npm test && npm run typecheck && npm run build`. Fix integration problems with the smallest change in the file that is wrong (type mismatches between client and shared types, missed run-state fields, failing tests); do not redesign anything and do not weaken or delete tests.\n2. Review for spec drift: the validator, engine, Architect prompt (app/src/server/engine/prompt.ts) and UI must agree with docs/node-kinds.md; fix small drift, and update docs/node-kinds.md where the implementation made a reasonable different choice (note it). Confirm with `grep -rn maxTurns app/src` that no finite turn limit remains (a comment or an explicit unlimited value is fine).\n3. Update README.md: describe the node kinds, fork edges and worktrees (detached, made from a snapshot of the current tree, stored under the per-project data dir, node_modules linked, removed after the join), Join modes and resolver, Milestone commits (the only way Graphview commits: through an approved graph, only graph-produced files, your git identity, optional approval), auto-retry, that agent sessions have no turn limit (they run until they finish or you pause them), and the git requirements (repo + minimum git version). Replace statements that Graphview never commits with the accurate rule, and update the trade-off section (branches are isolated; the main tree is still shared).\n4. Update docs/plan.md: a short section on what was added back (engine-owned worktrees for forks, milestone commits) and why, the removed turn limit, and adjust Kept/Removed/Verification accordingly.\n\nDone when the full suite, typecheck and build pass. In your summary list anything you fixed outside docs.",
+      "input": {
+        "files": [
+          "docs/node-kinds.md",
+          "app/src/server/engine/run.ts",
+          "app/src/server/engine/join.ts",
+          "app/src/server/engine/milestone.ts",
+          "app/src/server/engine/prompt.ts",
+          "app/src/client/Canvas.tsx",
+          "app/src/client/Panels.tsx"
+        ]
+      },
+      "output": {
+        "files": [
+          "README.md",
+          "docs/plan.md"
+        ],
+        "summary": true,
+        "check": "cd app && npm test && npm run typecheck && npm run build"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "contract",
+      "to": "engine-fork-command",
+      "label": "types, validator helpers, node-kinds.md"
+    },
+    {
+      "from": "git-worktree",
+      "to": "engine-fork-command",
+      "label": "worktree.ts API"
+    },
+    {
+      "from": "engine-fork-command",
+      "to": "engine-join-milestone",
+      "label": "workspaces, fork state, join/milestone hooks"
+    },
+    {
+      "from": "contract",
+      "to": "engine-join-milestone",
+      "label": "spec and types"
+    },
+    {
+      "from": "git-worktree",
+      "to": "engine-join-milestone",
+      "label": "mergeInto, commitFiles"
+    },
+    {
+      "from": "contract",
+      "to": "architect-prompt",
+      "label": "node-kinds.md, validator rules"
+    },
+    {
+      "from": "contract",
+      "to": "canvas-ui",
+      "label": "types, runstate, helpers"
+    },
+    {
+      "from": "engine-join-milestone",
+      "to": "verify-docs",
+      "label": "complete engine"
+    },
+    {
+      "from": "architect-prompt",
+      "to": "verify-docs",
+      "label": "prompt.ts"
+    },
+    {
+      "from": "canvas-ui",
+      "to": "verify-docs",
+      "label": "UI"
+    }
+  ],
+  "defaultModel": "opencode-go/hy4-flash-free"
+}

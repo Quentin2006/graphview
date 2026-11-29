@@ -1,0 +1,124 @@
+/* ==========================================================================
+   Tool-call timeline in the chat (OpenCode style). Inline above the assistant
+   reply: a quiet muted summary row with a chevron; expanded, a tight timeline
+   joined by a 1px vertical line with a small dot per step. Shell = bordered
+   container (command + mono output), file edit = compact bordered row with
+   path and +/- counts and an expandable tinted diff, other tools = plain
+   expandable entries. Flat: no shadows. Colours come from the tokens
+   --add, --del, --file, --surface-2, --line, --muted, --text (styles.css).
+   ========================================================================== */
+
+.tl { min-width: 0; max-width: 100%; font-size: 13px; line-height: 1.45; color: var(--muted); }
+
+/* buttons: undo the global button look */
+.tl button.tl-sumrow, .tl button.tl-row, .tl button.tl-more {
+  min-height: 0; background: transparent; border: 0; border-radius: var(--radius-sm); padding: 0 6px; margin: 0;
+  color: inherit; font: inherit; text-align: left; justify-content: flex-start;
+}
+.tl button.tl-sumrow:hover:not(:disabled), .tl button.tl-row:hover:not(:disabled), .tl button.tl-more:hover:not(:disabled) {
+  background: var(--bg-hover); color: var(--text);
+}
+.tl button:disabled { opacity: 1; cursor: default; }
+
+/* summary row: "3 tools · shell, edit" + chevron, quiet until hovered */
+.tl button.tl-sumrow { display: flex; align-items: center; min-width: 0; max-width: 100%; gap: 6px; height: 24px; margin-left: -6px; padding: 0 6px; }
+.tl button.tl-sumrow:hover:not(:disabled) { background: none; }
+.tl-sumtext { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.tl-sumnames { color: var(--text); }
+.tl-chev { flex: none; width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; opacity: .8; transition: transform var(--t); }
+.tl button.tl-sumrow > .tl-chev { order: 2; }
+.tl button.tl-sumrow > .tl-baddot { order: 3; }
+.tl [aria-expanded="true"] > .tl-chev { transform: rotate(90deg); }
+.tl-baddot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--del); }
+.tl.failed .tl-sumtext { color: color-mix(in srgb, var(--del) 60%, var(--muted)); }
+
+/* timeline: subtle 1px vertical line on the left, a small dot per step */
+.tl-steps { position: relative; list-style: none; margin: 4px 0 6px 2px; padding: 0 0 0 18px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.tl-steps::before { content: ""; position: absolute; left: 0; top: 2px; bottom: 2px; width: 1px; background: var(--line); }
+.tl-step { position: relative; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.tl-step::before {
+  content: ""; position: absolute; left: -21px; top: 9px; width: 7px; height: 7px; border-radius: 50%;
+  background: var(--bg); border: 1px solid color-mix(in srgb, var(--muted) 60%, var(--line));
+}
+.tl-step.running::before { border-color: var(--running); }
+.tl-step.bad::before { border-color: var(--del); background: var(--del); }
+
+/* generic row (reasoning, other tools) */
+.tl button.tl-row { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; min-height: 24px; padding: 2px 6px; margin-left: -6px; }
+.tl button.tl-row.muted { color: var(--muted); }
+.tl button.tl-row.bad { color: var(--del); }
+.tl-label { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.tl-name { flex: none; font-weight: 500; color: var(--text); }
+.tl-sum { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 11.5px var(--font-mono); }
+.tl button.tl-row > .tl-chev { margin-left: 0; }
+
+/* reasoning: muted text, no box */
+.tl-reasoning {
+  margin: 0 0 2px; padding: 0; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere;
+  font-size: 12.5px; line-height: 1.55; max-height: 240px; overflow: auto;
+}
+
+/* spinner */
+.tl-spin {
+  display: inline-block; flex: none; width: 11px; height: 11px; border-radius: 50%;
+  border: 1.5px solid color-mix(in srgb, var(--running) 28%, transparent); border-top-color: var(--running);
+  animation: tl-spin .75s linear infinite;
+}
+@keyframes tl-spin { to { transform: rotate(360deg); } }
+
+/* shell: bordered container, command on top, monospaced output below */
+.tl-shell {
+  min-width: 0; max-width: 100%; display: flex; flex-direction: column; overflow: hidden;
+  background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--radius-sm);
+}
+.tl-shell.bad { border-color: color-mix(in srgb, var(--del) 45%, var(--line)); }
+.tl-cmd { display: flex; align-items: flex-start; gap: 8px; padding: 7px 10px; min-width: 0; }
+.tl-cmdtext {
+  flex: 1; min-width: 0; padding: 0; background: none; color: var(--text); font: 12px/1.55 var(--font-mono);
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.tl-prompt { color: var(--muted); user-select: none; }
+.tl-dur { flex: none; font-size: 11px; color: var(--muted); line-height: 18px; font-variant-numeric: tabular-nums; }
+.tl-tag { flex: none; padding: 0 6px; border-radius: var(--radius-xs); font-size: 11px; line-height: 18px; font-variant-numeric: tabular-nums; }
+.tl-tag.bad { color: var(--del); background: color-mix(in srgb, var(--del) 14%, transparent); }
+.tl-out {
+  margin: 0; padding: 7px 10px; max-height: 240px; overflow: auto; scrollbar-width: thin;
+  font: 11.5px/1.55 var(--font-mono); color: var(--muted); white-space: pre; tab-size: 4;
+  background: color-mix(in srgb, var(--text) 3%, var(--surface-2));
+}
+.tl-shell .tl-out { border-top: 1px solid var(--line); }
+.tl-out.all { max-height: none; }
+.tl-out.boxed { border: 1px solid var(--line); border-radius: var(--radius-sm); }
+.tl button.tl-more { align-self: flex-start; margin: 0 4px 4px; padding: 1px 6px; font-size: 11.5px; color: var(--muted); }
+
+/* file edits: compact bordered row with path, +added -removed and chevron */
+.tl-ic { flex: none; width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
+.tl-file { color: var(--file); }
+.tl button.tl-row.file { margin-left: 0; width: 100%; min-height: 30px; padding: 4px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm); }
+.tl button.tl-row.file.bad { border-color: color-mix(in srgb, var(--del) 45%, var(--line)); }
+.tl button.tl-row.file > .tl-chev { margin-left: 0; }
+.tl-path { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12px var(--font-mono); direction: ltr; }
+.tl-dir { color: var(--muted); }
+.tl-fname { color: var(--text); }
+.tl-counts { flex: none; display: inline-flex; gap: 6px; font: 11.5px var(--font-mono); font-variant-numeric: tabular-nums; }
+.tl-add { color: var(--add); }
+.tl-del { color: var(--del); }
+
+/* diff: tinted add/remove lines, mono */
+.tl-diff { min-width: 0; background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; }
+.tl-diff-scroll { max-height: 320px; overflow: auto; scrollbar-width: thin; }
+.tl-diff-in { width: max-content; min-width: 100%; padding: 4px 0; font: 11.5px/1.55 var(--font-mono); }
+.tl-df { display: flex; white-space: pre; color: var(--muted); }
+.tl-dp { flex: none; width: 20px; text-align: center; user-select: none; }
+.tl-dt { flex: 1; padding-right: 10px; }
+.tl-df.add { background: color-mix(in srgb, var(--add) 14%, transparent); color: var(--text); }
+.tl-df.add .tl-dp { color: var(--add); }
+.tl-df.del { background: color-mix(in srgb, var(--del) 14%, transparent); color: var(--text); }
+.tl-df.del .tl-dp { color: var(--del); }
+.tl-df.gap { opacity: .6; }
+.tl-note { padding: 3px 10px 4px; font-size: 11px; color: var(--muted); border-top: 1px solid var(--line); }
+
+@media (prefers-reduced-motion: reduce) {
+  .tl-spin { animation-duration: 2.5s; }
+  .tl-chev { transition: none; }
+}

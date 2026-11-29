@@ -7,6 +7,7 @@ import { createApp } from "../app.ts";
 import { createProposeHandler, readArchitect } from "../architect.ts";
 import { createEngine, type Engine } from "./engine.ts";
 import { proposalModels } from "../testing/faux.ts";
+import { nodeModels } from "../testing/nodemodels.ts";
 import { startWorker, stopWorker } from "../testing/worker.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -235,6 +236,82 @@ async function firstEvent(port: number, name: string, event: string, ms = 20_000
     clearTimeout(timer);
   }
 }
+
+describe("deleting a graph", () => {
+  const del = (name: string) => json(`/api/graphs/${name}`, { method: "DELETE" });
+
+  it("forgets the Architect conversation and proposal: a new graph of the same name starts clean", async () => {
+    expect((await createGraph("g", "First goal")).status).toBe(201);
+    await pendingProposal("g");
+    const firstId = (await readArchitect(dir, "g"))!.conversationId;
+    expect((await json("/api/graphs/g/proposal/approve", { method: "POST" })).status).toBe(200);
+    const graphsDir = stateFile(dataDir, "g", "architect.json");
+    expect(existsSync(graphsDir)).toBe(true);
+
+    const res = await del("g");
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ ok: true });
+    expect(existsSync(join(dir, ".graph/g"))).toBe(false);
+    expect(existsSync(graphsDir)).toBe(false);
+    expect(await readArchitect(dir, "g")).toBeNull();
+    expect((await getGraph("g")).status).toBe(404);
+    expect((await json("/api/graphs")).body.map((g: any) => g.name)).not.toContain("g");
+    expect((await del("g")).status).toBe(404);
+
+    expect((await createGraph("g", "Second goal")).status).toBe(201);
+    const secondId = (await readArchitect(dir, "g"))!.conversationId;
+    expect(secondId).not.toBe(firstId);
+    const fresh = await getGraph("g");
+    expect(fresh.body).toMatchObject({ draft: true, live: null });
+    const users = (await conversationItems("g")).filter((i: any) => i.kind === "user").map((i: any) => i.text);
+    expect(users).toEqual(["Second goal"]);
+    await until("a fresh proposal", async () => (await getGraph("g")).body.proposal);
+    expect(existsSync(join(dir, ".graph/g/graph.json"))).toBe(false); // the old applied design did not come back
+  });
+
+  it("forgets run status, inbox and node sessions of a finished run", async () => {
+    await engine.close();
+    const { models, model } = nodeModels();
+    const graph = {
+      name: "r", goal: "one node", version: 1, parallelCap: 1, defaultModel: `${model.provider}/${model.modelId}`,
+      nodes: [{ id: "a", title: "A", prompt: "DIRECTIVE: WRITE out.txt|hi; SUBMIT", input: { files: [] }, output: { files: ["out.txt"], summary: true } }],
+      edges: [],
+    };
+    mkdirSync(join(dir, ".graph/r"), { recursive: true });
+    writeFileSync(join(dir, ".graph/r/graph.json"), JSON.stringify(graph, null, 2) + "\n");
+    engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
+    app = createApp({ projectDir: dir, engine, defaultModel: model });
+
+    expect((await json("/api/graphs/r/run", { method: "POST" })).status).toBe(200);
+    const done = await until("run to finish", async () => {
+      const v = (await getGraph("r")).body.live;
+      return v && (v.status === "done" || v.status === "attention") ? v : null;
+    }, 60_000);
+    expect(done.status).toBe("done");
+    expect(done.nodes.a.conversationId).not.toBeNull();
+
+    expect((await del("r")).status).toBe(200);
+    expect(await engine.run.runView("r")).toBeNull();
+    expect(await engine.run.nodeConversation("r", "a")).toBeNull();
+    expect((await getGraph("r")).status).toBe(404);
+
+    // Re-create the same name: the design is new, the run state is not inherited.
+    mkdirSync(join(dir, ".graph/r"), { recursive: true });
+    writeFileSync(join(dir, ".graph/r/graph.json"), JSON.stringify(graph, null, 2) + "\n");
+    const again = await getGraph("r");
+    expect(again.status).toBe(200);
+    expect(again.body.live).toBeNull();
+    expect((await json("/api/graphs")).body.find((g: any) => g.name === "r")).toMatchObject({ status: "draft" });
+    // And it can run again from scratch.
+    expect((await json("/api/graphs/r/run", { method: "POST" })).status).toBe(200);
+    const second = await until("second run to finish", async () => {
+      const v = (await getGraph("r")).body.live;
+      return v && (v.status === "done" || v.status === "attention") ? v : null;
+    }, 60_000);
+    expect(second.status).toBe("done");
+    expect(second.nodes.a.conversationId).not.toBe(done.nodes.a.conversationId);
+  }, 150_000);
+});
 
 describe("restart with a proposal pending", () => {
   it("survives SIGKILL: proposal and transcript are still there", async () => {

@@ -1,0 +1,27 @@
+{
+  "name": "go-commit-all",
+  "goal": "Commit every current uncommitted change in the working tree with a clear commit message.",
+  "version": 1,
+  "parallelCap": 2,
+  "nodes": [
+    {
+      "id": "commit-all",
+      "title": "Commit all changes",
+      "kind": "milestone",
+      "prompt": "Commit every uncommitted change in the working tree (modified, deleted and untracked non-ignored files). Look at the diff and write a clear, conventional commit message: a short summary line (under 72 chars) followed by a body listing the main areas changed (e.g. app/src/server engine, app/src/client UI, docs, .graph definitions). If the changes span several unrelated topics, summarize each briefly in the body.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [],
+        "summary": true
+      },
+      "milestone": {
+        "scope": "working-tree",
+        "approve": true
+      }
+    }
+  ],
+  "edges": [],
+  "defaultModel": "opencode-go/hy4-flash-free"
+}

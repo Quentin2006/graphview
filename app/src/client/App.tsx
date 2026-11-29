@@ -1,189 +1,531 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { ReactFlowProvider } from "@xyflow/react";
 import type { LiveRunState, NodeStatus } from "../shared/runstate.ts";
-import { api, ApiError, type GraphData, type GraphSummary } from "./api.ts";
+import type { Graph } from "../shared/types.ts";
+import { api, ApiError, projectApi, type GraphData, type GraphSummary, type ProjectSummary } from "./api.ts";
 import { Canvas, type Selection } from "./Canvas.tsx";
-import { ArchitectPanel, NodePanel } from "./Panels.tsx";
-import { ST } from "./status.ts";
+import {
+  disableNotifications, enableNotifications, getNotifyPrefs, notifyPermission, useNotifier,
+  type GraphSnapshot, type NotifyPermission,
+} from "./notifications.ts";
+import { ArchitectPanel, NewGraphPanel, NodePanel } from "./Panels.tsx";
+import { SettingsDialog } from "./SettingsDialog.tsx";
+import { Icon, Sidebar, type ActivityRow, type NotifyState } from "./Sidebar.tsx";
 
-const LIVE_KIND_COLOR: Record<string, string> = {
-  question: "var(--you)", held: "var(--you)", failed: "var(--failed)",
-};
+const LS_CURRENT = "graphview:current";
+const LS_EXPANDED = "graphview:expanded";
+const LS_PANEL_W = "graphview:panel-w";
+const LS_SIDEBAR = "graphview:sidebar-collapsed";
+const HIDDEN_POLL_MS = 10_000;
+function lsGet(key: string): string | null {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+function lsSet(key: string, value: string) {
+  try { localStorage.setItem(key, value); } catch { /* storage unavailable */ }
+}
+function lsJson<T>(key: string, fallback: T): T {
+  try { const v = lsGet(key); return v ? (JSON.parse(v) as T) : fallback; } catch { return fallback; }
+}
 
-function NewGraph({ onCreated }: { onCreated: (name: string) => void }) {
-  const [name, setName] = useState("");
-  const [goal, setGoal] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const create = async () => {
-    if (busy) return;
-    setBusy(true); setError("");
-    try {
-      const r = await api.createGraph(name.trim(), goal.trim());
-      setName(""); setGoal(""); onCreated(r.name);
-    } catch (e) {
-      setError(e instanceof ApiError ? e.errors.join("; ") : String(e));
-    } finally { setBusy(false); }
+interface Current { projectId: string; name: string | null }
+
+const EMPTY_GRAPH: Graph = { name: "", goal: "", version: 0, parallelCap: 1, nodes: [], edges: [] };
+const NO_STATUSES: Record<string, NodeStatus> = {};
+
+const PANEL_MIN = 320;
+const PANEL_DEFAULT = 440;
+const PANEL_MAX = 900;
+
+/** Canvas | drag handle | right panel. The panel width is the CSS variable --panel-w on <main>. */
+function Workspace({ canvas, panel }: { canvas: ReactNode; panel: ReactNode }) {
+  const mainRef = useRef<HTMLElement>(null);
+  const drag = useRef<{ x: number; w: number } | null>(null);
+  const [pref, setPref] = useState(() => {
+    const n = Number(lsGet(LS_PANEL_W));
+    return Number.isFinite(n) && n > 0 ? n : PANEL_DEFAULT;
+  });
+  const [mainW, setMainW] = useState(0);
+  const [resizing, setResizing] = useState(false);
+
+  // main's width changes with the window and with the sidebar (collapse animation): the effective width is
+  // re-clamped on every change, while the preferred width is kept.
+  useLayoutEffect(() => {
+    const el = mainRef.current;
+    if (!el) return;
+    setMainW(el.clientWidth);
+    const ro = new ResizeObserver(() => setMainW(el.clientWidth));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const max = mainW ? Math.max(PANEL_MIN, Math.min(PANEL_MAX, Math.floor(mainW * 0.7))) : PANEL_MAX;
+  const clamp = (w: number) => Math.round(Math.max(PANEL_MIN, Math.min(max, w)));
+  const width = clamp(pref);
+
+  useEffect(() => { if (!resizing) lsSet(LS_PANEL_W, String(pref)); }, [pref, resizing]);
+
+  const down = (e: PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    drag.current = { x: e.clientX, w: width };
+    setResizing(true);
   };
+  const move = (e: PointerEvent<HTMLDivElement>) => {
+    const d = drag.current;
+    if (d) setPref(clamp(d.w + d.x - e.clientX));
+  };
+  const up = (e: PointerEvent<HTMLDivElement>) => {
+    if (!drag.current) return;
+    drag.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+    setResizing(false);
+  };
+  const key = (e: KeyboardEvent<HTMLDivElement>) => {
+    const step = e.shiftKey ? 48 : 16;
+    if (e.key === "ArrowLeft") { e.preventDefault(); setPref(clamp(width + step)); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); setPref(clamp(width - step)); }
+  };
+
   return (
-    <div className="newg" onClick={(e) => e.stopPropagation()}>
-      <label>New graph</label>
-      <input className="txt" value={name} placeholder="name (letters, digits, - _)" onChange={(e) => setName(e.target.value)} />
-      <textarea value={goal} placeholder="Goal: what should this graph build?" onChange={(e) => setGoal(e.target.value)} />
-      <div className="btns">
-        <button className="primary sm" disabled={busy || !name.trim() || !goal.trim()} onClick={() => void create()}>
-          {busy ? "Starting the Architect…" : "Create graph"}
-        </button>
-      </div>
-      {error && <div className="errors">{error}</div>}
-    </div>
+    <main ref={mainRef} className={resizing ? "resizing" : undefined} style={{ "--panel-w": `${width}px` } as CSSProperties}>
+      {canvas}
+      <div className="resizer" role="separator" aria-orientation="vertical" aria-label="Resize panel" tabIndex={0}
+        aria-valuenow={width} aria-valuemin={PANEL_MIN} aria-valuemax={max} title="Drag to resize (double-click to reset)"
+        onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onKeyDown={key}
+        onDoubleClick={() => setPref(PANEL_DEFAULT)} />
+      {panel}
+    </main>
   );
 }
 
+/** Renders nothing; mounts the notifier only once the first full load is done (the first diff is a silent baseline). */
+function Notifier({ snapshots, onOpen }: { snapshots: GraphSnapshot[]; onOpen: (key: string) => void }) {
+  useNotifier(snapshots, onOpen);
+  return null;
+}
+
 export function App() {
-  const [graphs, setGraphs] = useState<GraphSummary[]>([]);
-  const [name, setName] = useState<string | null>(null);
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [projectsLoaded, setProjectsLoaded] = useState(false);
+  const [current, setCurrent] = useState<Current | null>(null);
+  /** Project id of the "new graph" draft (empty canvas + NewGraphPanel); null when not drafting. */
+  const [draft, setDraft] = useState<{ projectId: string; n: number } | null>(null);
+  const [expanded, setExpanded] = useState<Record<string, boolean>>(() => lsJson<Record<string, boolean>>(LS_EXPANDED, {}));
+  const [graphsByProject, setGraphsByProject] = useState<Record<string, GraphSummary[] | undefined>>({});
   const [data, setData] = useState<GraphData | null>(null);
   const [live, setLive] = useState<LiveRunState | null>(null);
   const [sel, setSel] = useState<Selection>({ type: "architect" });
-  const [menu, setMenu] = useState(false);
   const [error, setError] = useState("");
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [collapsed, setCollapsed] = useState(() => {
+    const saved = lsGet(LS_SIDEBAR);
+    if (saved === "1" || saved === "0") return saved === "1";
+    return typeof window !== "undefined" && window.innerWidth < 900;
+  });
+  const [notifyOn, setNotifyOn] = useState(() => getNotifyPrefs().enabled);
+  const [notifyPerm, setNotifyPerm] = useState<NotifyPermission>(() => notifyPermission());
+  const [notifyHint, setNotifyHint] = useState("");
 
-  const refreshGraphs = useCallback(async () => {
-    setGraphs(await api.graphs());
+  const projectId = current?.projectId ?? null;
+  const name = current?.name ?? null;
+  const client = useMemo(() => (projectId ? projectApi(projectId) : null), [projectId]);
+  const curKey = projectId && name ? `${projectId}/${name}` : null;
+  const curKeyRef = useRef(curKey);
+  curKeyRef.current = curKey;
+  const notifyActive = notifyOn && notifyPerm === "granted";
+  const notifyActiveRef = useRef(notifyActive);
+  notifyActiveRef.current = notifyActive;
+
+  // Projects + restore the last selection.
+  useEffect(() => {
+    api.projects().then((list) => {
+      setProjects(list);
+      const saved = lsJson<Current | null>(LS_CURRENT, null);
+      const savedProject = saved ? list.find((p) => p.id === saved.projectId && !p.missing) : undefined;
+      const pick = savedProject ?? list.find((p) => p.isDefault && !p.missing) ?? list.find((p) => !p.missing) ?? list[0];
+      // A saved graph that no longer exists is handled by the 404 path of the graph loader.
+      if (pick) setCurrent({ projectId: pick.id, name: savedProject && saved && typeof saved.name === "string" ? saved.name : null });
+      else setError("no projects available");
+      setProjectsLoaded(true);
+    }).catch((e) => setError(String(e)));
   }, []);
-  const refresh = useCallback(async () => {
-    if (!name) return;
-    try { setData(await api.graph(name)); }
-    catch (e) { setError(String(e)); }
-  }, [name]);
 
+  useEffect(() => { if (current) lsSet(LS_CURRENT, JSON.stringify(current)); }, [current]);
+  useEffect(() => { lsSet(LS_EXPANDED, JSON.stringify(expanded)); }, [expanded]);
+  useEffect(() => { lsSet(LS_SIDEBAR, collapsed ? "1" : "0"); }, [collapsed]);
+  // Auto-expand the active project.
   useEffect(() => {
-    const poll = () => { if (document.visibilityState !== "hidden") void refreshGraphs().catch(() => {}); };
+    if (projectId) setExpanded((e) => (e[projectId] ? e : { ...e, [projectId]: true }));
+  }, [projectId]);
+
+  // Ctrl/Cmd+B toggles the sidebar. Only contenteditable would give it another meaning (bold).
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== "b") return;
+      const t = e.target as HTMLElement | null;
+      if (t?.isContentEditable) return;
+      e.preventDefault();
+      setCollapsed((c) => !c);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  // Browser permission can change behind our back.
+  useEffect(() => {
+    const sync = () => setNotifyPerm(notifyPermission());
+    window.addEventListener("focus", sync);
+    return () => window.removeEventListener("focus", sync);
+  }, []);
+
+  const refreshProjectGraphs = useCallback(async (id: string) => {
+    try {
+      const list = await projectApi(id).graphs();
+      setGraphsByProject((m) => ({ ...m, [id]: list }));
+    } catch { /* keep the previous list; the next poll retries */ }
+  }, []);
+
+  // Poll the graph lists of every expanded project (all of them when notifications are on) and the open one.
+  const pollKey = projects
+    .filter((p) => !p.missing && (notifyActive || expanded[p.id] || p.id === projectId)).map((p) => p.id).join("|");
+  useEffect(() => {
+    if (!pollKey) return;
+    const ids = pollKey.split("|");
+    let last = 0;
+    const poll = () => {
+      const now = Date.now();
+      if (document.visibilityState === "hidden" && (!notifyActiveRef.current || now - last < HIDDEN_POLL_MS - 500)) return;
+      last = now;
+      ids.forEach((id) => void refreshProjectGraphs(id));
+    };
     poll();
-    const id = setInterval(poll, 5000);
+    const timer = setInterval(poll, 5000);
     document.addEventListener("visibilitychange", poll);
-    return () => { clearInterval(id); document.removeEventListener("visibilitychange", poll); };
-  }, [refreshGraphs]);
+    return () => { clearInterval(timer); document.removeEventListener("visibilitychange", poll); };
+  }, [pollKey, refreshProjectGraphs]);
+
+  // No graph open in the active project: open the first one (never while drafting a new graph).
+  const activeGraphs = projectId ? graphsByProject[projectId] : undefined;
+  useEffect(() => {
+    if (draft || !projectId || name || !activeGraphs?.length) return;
+    setCurrent({ projectId, name: activeGraphs[0]!.name });
+  }, [draft, projectId, name, activeGraphs]);
+
+  const refresh = useCallback(async () => {
+    if (!name || !client) return;
+    const key = curKeyRef.current;
+    try {
+      const d = await client.graph(name);
+      if (key === curKeyRef.current) setData(d);
+    }
+    catch (e) { setError(String(e)); }
+  }, [client, name]);
 
   useEffect(() => {
-    if (!name) return;
+    if (!name || !client) return;
     const ctl = new AbortController();
     setLive(null);
-    api.graph(name, ctl.signal).then(setData).catch((e) => { if (!ctl.signal.aborted) setError(String(e)); });
+    client.graph(name, ctl.signal).then(setData).catch((e) => {
+      if (ctl.signal.aborted) return;
+      if (e instanceof ApiError && e.status === 404 && projectId) {
+        // Deleted elsewhere: drop it from the (possibly stale) list so the first-graph effect cannot reopen it.
+        setGraphsByProject((m) => ({ ...m, [projectId]: m[projectId]?.filter((g) => g.name !== name) }));
+        setCurrent({ projectId, name: null });
+        void refreshProjectGraphs(projectId);
+      } else setError(String(e));
+    });
     return () => ctl.abort();
-  }, [name]);
+  }, [client, name, projectId, refreshProjectGraphs]);
 
   useEffect(() => {
-    if (!name || !data?.live) return;
-    const es = new EventSource(api.runStream(name));
+    if (!name || !client || !data?.live) return;
+    const es = new EventSource(client.runStream(name));
     es.addEventListener("state", (e) => setLive(JSON.parse((e as MessageEvent).data) as LiveRunState | null));
     return () => es.close();
-  }, [name, Boolean(data?.live)]);
+  }, [client, name, Boolean(data?.live)]);
 
   useEffect(() => {
     if (!data) return;
     if (sel.type === "node" && !data.graph.nodes.some((n) => n.id === sel.id)) setSel({ type: "architect" });
   }, [data, sel]);
 
-  const select = (s: Selection) => { setSel(s); setMenu(false); };
-  const openGraph = (graphName: string) => {
-    setName(graphName); setData(null); setLive(null); select({ type: "architect" }); setError("");
+  const select = (s: Selection) => setSel(s);
+  const openGraph = (pid: string, graphName: string | null) => {
+    setDraft(null);
+    if (pid === projectId && graphName === name) return;
+    setCurrent({ projectId: pid, name: graphName });
+    setData(null); setLive(null); setSel({ type: "architect" }); setError("");
   };
-  const created = (graphName: string) => { openGraph(graphName); void refreshGraphs().catch(() => {}); };
-
-  if (error) return <div className="empty">Could not load: {error}</div>;
-  if (!name || !data) return <div className="empty">No graphs yet. <NewGraph onCreated={created} /></div>;
-
-  const { graph, proposal } = data;
-  const statuses: Record<string, NodeStatus> = Object.fromEntries(
-    graph.nodes.map((n) => [n.id, live?.nodes[n.id]?.status ?? "waiting"]),
-  );
-  const running = Object.values(statuses).filter((s) => s === "running").length;
-  const isRunning = live?.status === "running";
-  const toggleRun = async () => {
-    try {
-      if (isRunning) await api.pause(name); else await api.run(name);
-      await refresh();
-    } catch (e) { setError(e instanceof ApiError ? e.errors.join("; ") : String(e)); }
+  const startDraft = (pid: string) => {
+    setExpanded((e) => (e[pid] ? e : { ...e, [pid]: true }));
+    setDraft((d) => ({ projectId: pid, n: (d?.n ?? 0) + 1 }));
+    if (pid !== projectId || name) {
+      setCurrent({ projectId: pid, name: null });
+      setData(null); setLive(null); setSel({ type: "architect" });
+    }
+    setError("");
   };
+  const toggle = (id: string) => setExpanded((e) => ({ ...e, [id]: !e[id] }));
+  const projectAdded = (p: ProjectSummary) => {
+    setProjects((l) => (l.some((x) => x.id === p.id) ? l : [...l, p]));
+    setExpanded((e) => ({ ...e, [p.id]: true }));
+  };
+  const projectRemoved = (id: string) => {
+    const rest = projects.filter((p) => p.id !== id);
+    setProjects(rest);
+    setGraphsByProject((m) => { const { [id]: _gone, ...others } = m; return others; });
+    setExpanded((e) => { const { [id]: _gone, ...others } = e; return others; });
+    if (draft?.projectId === id) setDraft(null);
+    if (id === projectId) {
+      const next = rest.find((p) => p.isDefault) ?? rest[0];
+      if (next) openGraph(next.id, null); else setCurrent(null);
+    }
+  };
+  const graphCreated = (pid: string, graphName: string) => {
+    setExpanded((e) => ({ ...e, [pid]: true }));
+    openGraph(pid, graphName);
+    void refreshProjectGraphs(pid);
+  };
+  const graphDeleted = (pid: string, graphName: string) => {
+    const rest = (graphsByProject[pid] ?? []).filter((g) => g.name !== graphName);
+    setGraphsByProject((m) => ({ ...m, [pid]: rest }));
+    if (pid === projectId && graphName === name) {
+      const next = rest[0]?.name ?? null;
+      setCurrent({ projectId: pid, name: next });
+      setData(null); setLive(null); setSel({ type: "architect" });
+    }
+    void refreshProjectGraphs(pid);
+  };
+
+  // ---- derived view state ----
+  const graph = data?.graph;
+  const proposal = data?.proposal;
+  const statuses: Record<string, NodeStatus> = graph
+    ? Object.fromEntries(graph.nodes.map((n) => [n.id, live?.nodes[n.id]?.status ?? "waiting"]))
+    : NO_STATUSES;
   const inbox = live?.inbox.filter((i) => !i.resolved) ?? [];
-  const nodeById = (id: string) => graph.nodes.find((n) => n.id === id);
-  const finished = graph.nodes.filter((n) => statuses[n.id] === "done");
+  const nodeById = (id: string) => graph?.nodes.find((n) => n.id === id);
+  /** Nodes waiting on the user: an unresolved question or held command (failures are shown as failed). */
+  const attention: Record<string, boolean> = {};
+  for (const it of inbox) if (it.kind !== "failed") attention[it.node] = true;
 
-  let panel;
-  if (sel.type === "node" && nodeById(sel.id)) {
-    const node = nodeById(sel.id)!;
-    panel = <NodePanel key={graph.name + node.id} graph={graph} node={node} status={statuses[node.id]}
-      live={live?.nodes[node.id] ?? null} inbox={inbox.filter((i) => i.node === node.id)}
-      onAction={() => void refresh()} onBack={() => select({ type: "architect" })} />;
-  } else {
-    panel = <ArchitectPanel key={graph.name} graph={graph} proposal={proposal ?? null}
-      hasArchitect={data.architect !== false} onRefresh={() => void refresh()}
-      onApprove={async () => { await api.approve(graph.name); await refresh(); }}
-      onDiscard={async () => { await api.discard(graph.name); await refresh(); }} />;
+  const failedRows: ActivityRow[] = [];
+  const attentionRows: ActivityRow[] = [];
+  const runningRows: ActivityRow[] = [];
+  const doneRows: ActivityRow[] = [];
+  if (graph) {
+    for (const n of graph.nodes) {
+      const st = statuses[n.id]!;
+      const row = (group: ActivityRow["group"], text: string): ActivityRow => ({
+        key: n.id, group, title: n.title, text,
+        selected: sel.type === "node" && sel.id === n.id, onClick: () => select({ type: "node", id: n.id }),
+      });
+      if (st === "failed") {
+        const why = live?.nodes[n.id]?.failure ?? inbox.find((i) => i.node === n.id && i.kind === "failed")?.text ?? "";
+        failedRows.push(row("failed", why.slice(0, 120)));
+      } else if (attention[n.id]) {
+        const it = inbox.find((i) => i.node === n.id && i.kind !== "failed");
+        attentionRows.push(row("attention", it ? (it.kind === "held" ? "Held command: " : "") + it.text.slice(0, 120) : ""));
+      } else if (st === "running") runningRows.push(row("running", ""));
+      else if (st === "done") doneRows.push(row("done", ""));
+    }
+  }
+  const proposalRows: ActivityRow[] = graph && proposal ? [{
+    key: "proposal", group: "proposal", title: "Architect proposal",
+    text: `v${proposal.graph.version} · ${proposal.graph.nodes.length} nodes: review it`,
+    selected: sel.type === "architect", onClick: () => select({ type: "architect" }),
+  }] : [];
+  const activityRows = [...failedRows, ...attentionRows, ...proposalRows, ...runningRows];
+
+  // Polled summaries with the open graph's live state merged over them (SSE is faster than the poll).
+  const mergedGraphs = useMemo(() => {
+    const out: Record<string, GraphSummary[] | undefined> = {};
+    for (const [pid, list] of Object.entries(graphsByProject)) {
+      out[pid] = list?.map((g) => {
+        if (!live || !data || `${pid}/${g.name}` !== curKey) return g;
+        const counts: Record<string, number> = {};
+        for (const n of Object.values(live.nodes)) counts[n.status] = (counts[n.status] ?? 0) + 1;
+        return {
+          ...g, status: live.status, counts: Object.keys(counts).length ? counts : g.counts,
+          needYou: live.inbox.filter((i) => !i.resolved).length + (data.proposal ? 1 : 0),
+        };
+      });
+    }
+    return out;
+  }, [graphsByProject, live, data, curKey]);
+
+  const railAlert = useMemo(() => {
+    let need = false;
+    for (const list of Object.values(mergedGraphs)) {
+      for (const g of list ?? []) {
+        if ((g.counts.failed ?? 0) > 0) return "failed" as const;
+        if (g.needYou > 0) need = true;
+      }
+    }
+    return need ? ("attention" as const) : null;
+  }, [mergedGraphs]);
+
+  const snapshots = useMemo<GraphSnapshot[]>(() => Object.entries(mergedGraphs).flatMap(([pid, list]) =>
+    (list ?? []).filter((g) => !g.invalid).map((g) => ({
+      key: `${pid}/${g.name}`, name: g.name, status: g.status, needYou: g.needYou, failed: g.counts.failed ?? 0,
+    }))), [mergedGraphs]);
+  const polledIds = pollKey ? pollKey.split("|") : [];
+  const notifierReady = projectsLoaded && polledIds.length > 0 && polledIds.every((id) => graphsByProject[id] !== undefined);
+
+  // Open a graph from a notification, then select what needs attention once it has loaded.
+  const pendingFocus = useRef<string | null>(null);
+  const openFromNotification = useCallback((key: string) => {
+    const cut = key.lastIndexOf("/");
+    if (cut < 0) return;
+    pendingFocus.current = key;
+    openGraph(key.slice(0, cut), key.slice(cut + 1));
+    setSettingsOpen(false);
+  }, [projectId, name]); // eslint-disable-line react-hooks/exhaustive-deps
+  const openFromNotificationRef = useRef(openFromNotification);
+  openFromNotificationRef.current = openFromNotification;
+  useEffect(() => {
+    if (!pendingFocus.current || pendingFocus.current !== curKey || !data || (data.live && !live)) return;
+    pendingFocus.current = null;
+    const target = data.graph.nodes.find((n) => attention[n.id]) ?? data.graph.nodes.find((n) => statuses[n.id] === "failed");
+    setSel(target ? { type: "node", id: target.id } : { type: "architect" });
+  }); // runs after every render; cheap and guarded by the ref
+
+  const toggleNotify = async () => {
+    if (notifyActive) {
+      disableNotifications(); setNotifyOn(false); setNotifyHint("");
+      return;
+    }
+    const perm = await enableNotifications(); // must be the first thing in the click handler (user gesture)
+    setNotifyPerm(perm);
+    setNotifyOn(perm === "granted" && getNotifyPrefs().enabled);
+    setNotifyHint(
+      perm === "denied" ? "Notifications are blocked: allow them in the browser's site settings."
+        : perm === "unsupported" ? "This browser does not support notifications."
+          : perm === "default" ? "Permission was not granted."
+            : "");
+  };
+  const notifyState: NotifyState = notifyPerm === "denied" || notifyPerm === "unsupported" ? "blocked" : notifyActive ? "on" : "off";
+  const notifyHintShown = notifyHint || (notifyState === "blocked" && notifyOn
+    ? "Notifications are blocked in the browser." : "");
+
+  const sidebar = (
+    <Sidebar projects={projects} graphsByProject={mergedGraphs} expanded={expanded} current={current}
+      onToggle={toggle} onOpen={openGraph} onProjectAdded={projectAdded} onProjectRemoved={projectRemoved}
+      onGraphDeleted={graphDeleted} onNewGraph={startDraft}
+      activity={graph && !draft ? { graph: graph.name, rows: activityRows, done: doneRows } : null}
+      collapsed={collapsed} onToggleCollapsed={() => setCollapsed((c) => !c)} railAlert={railAlert}
+      onOpenSettings={() => setSettingsOpen(true)}
+      notify={{ state: notifyState, hint: notifyHintShown, onToggle: () => void toggleNotify() }} />
+  );
+
+  const errorBar = error && (
+    <div className="errors" style={{ margin: 12, cursor: "pointer" }} title="Click to dismiss" onClick={() => setError("")}>{error}</div>
+  );
+  const empty = (title: string, hint: string, action?: ReactNode) => (
+    <div className="maincol">
+      <div className="empty center"><h2>{title}</h2><div>{hint}</div>{action}</div>
+      {errorBar}
+    </div>
+  );
+  const newGraphButton = projectId && (
+    <button className="primary sm" onClick={() => startDraft(projectId)}><Icon.Plus /> New graph</button>
+  );
+
+  let content;
+  if (!projectsLoaded && !error) content = empty("Loading…", "");
+  else if (draft && projects.some((p) => p.id === draft.projectId)) {
+    const dClient = projectApi(draft.projectId);
+    const dName = projects.find((p) => p.id === draft.projectId)?.name ?? draft.projectId;
+    content = (
+      <div className="maincol">
+        <header>
+          <div className="crumb">
+            <span className="proj" title="project">{dName}</span>
+            <span className="sep">/</span>
+            <b>New graph</b>
+          </div>
+        </header>
+        {errorBar}
+        <Workspace
+          canvas={<ReactFlowProvider key={"draft" + draft.projectId + draft.n}>
+            <Canvas graph={EMPTY_GRAPH} statuses={NO_STATUSES} selection={{ type: "architect" }} onSelect={() => {}}
+              emptyHint="Your graph will appear here" />
+          </ReactFlowProvider>}
+          panel={<NewGraphPanel key={draft.projectId + draft.n} client={dClient}
+            onCreated={(created) => graphCreated(draft.projectId, created)} />} />
+      </div>
+    );
+  }
+  else if (!client || !projectId) content = empty("No project", "Add a project folder from the sidebar.");
+  else if (!name) {
+    content = activeGraphs === undefined && !error
+      ? empty("Loading graphs…", "")
+      : empty("No graph open", activeGraphs?.length ? "Pick a graph from the sidebar, or start a new one." : "Start your first graph.",
+        newGraphButton);
+  } else if (!data || !graph) content = empty(error ? "Could not load" : "Loading…", name,
+    error ? newGraphButton : undefined);
+  else {
+    const running = Object.values(statuses).filter((s) => s === "running").length;
+    const isRunning = live?.status === "running";
+    const toggleRun = async () => {
+      try {
+        if (isRunning) await client.pause(name); else await client.run(name);
+        await refresh();
+      } catch (e) { setError(e instanceof ApiError ? e.errors.join("; ") : String(e)); }
+    };
+    const projectName = projects.find((p) => p.id === projectId)?.name ?? projectId;
+    const waiting = inbox.length + (proposal ? 1 : 0);
+
+    let panel;
+    if (sel.type === "node" && nodeById(sel.id)) {
+      const node = nodeById(sel.id)!;
+      panel = <NodePanel key={projectId + graph.name + node.id} client={client} graph={graph} node={node} status={statuses[node.id]!}
+        live={live?.nodes[node.id] ?? null} inbox={inbox.filter((i) => i.node === node.id)}
+        onAction={() => void refresh()} onBack={() => select({ type: "architect" })} />;
+    } else {
+      panel = <ArchitectPanel key={projectId + graph.name} client={client} graph={graph} proposal={proposal ?? null}
+        hasArchitect={data.architect !== false} architectModel={data.architectModel || graph.defaultModel}
+        onRefresh={() => void refresh()}
+        onApprove={async () => { await client.approve(graph.name); await refresh(); }}
+        onDiscard={async () => { await client.discard(graph.name); await refresh(); }} />;
+    }
+
+    content = (
+      <div className="maincol">
+        <header>
+          <div className="crumb">
+            <span className="proj" title="project">{projectName}</span>
+            <span className="sep">/</span>
+            <b title={graph.goal || graph.name}>{graph.name}</b>
+          </div>
+          <span className="spacer" />
+          <span className={"runstat " + (live?.status ?? "idle")} title="nodes run in the project folder; review with git diff">
+            {live ? `${live.status} · ${running}/${graph.parallelCap}` : "not run yet"}
+          </span>
+          {waiting > 0 && <span className="waiting-note"><span className="bang">!</span>{waiting} waiting on you</span>}
+          <button className={"sm" + (isRunning ? "" : " primary")} onClick={() => void toggleRun()} disabled={!graph.nodes.length}>
+            {isRunning ? <><Icon.Pause /> Pause</> : <><Icon.Play /> {live ? "Resume run" : "Run graph"}</>}
+          </button>
+        </header>
+        {errorBar}
+        <Workspace
+          canvas={<ReactFlowProvider key={projectId + graph.name}>
+            <Canvas graph={graph} statuses={statuses} selection={sel} onSelect={select} attention={attention} />
+          </ReactFlowProvider>}
+          panel={panel} />
+      </div>
+    );
   }
 
   return (
-    <div style={{ display: "contents" }} onClick={() => setMenu(false)}>
-      <header>
-        <strong>◈ Graphview</strong>
-        <span className="switch" onClick={(e) => { e.stopPropagation(); setMenu((m) => !m); }}>
-          <b>{graph.name}</b> ▾
-          {menu && (
-            <div className="gmenu" onClick={(e) => e.stopPropagation()}>
-              {graphs.map((g) => (
-                <div key={g.name} className={"gi" + (g.name === name ? " cur" : "")} onClick={() => openGraph(g.name)}>
-                  <b>{g.name}</b><span>{g.status}{g.needYou ? ` · ${g.needYou} need you` : ""}</span>
-                </div>
-              ))}
-              <NewGraph onCreated={created} />
-            </div>
-          )}
-        </span>
-        <span className="pill" title="nodes run in the project folder; review with git diff">{live?.status ?? "not run yet"} · {running}/{graph.parallelCap} running</span>
-        <span className="goal">Goal: <b>{graph.goal}</b></span>
-        <span className="pill ver">v{graph.version} · {inbox.length + (proposal ? 1 : 0)} waiting on you</span>
-        <button className={"sm" + (isRunning ? "" : " primary")} onClick={() => void toggleRun()} disabled={!graph.nodes.length}>
-          {isRunning ? "⏸ Pause" : live ? "▶ Resume run" : "▶ Run graph"}
-        </button>
-        <button className="sm primary" onClick={() => select({ type: "architect" })}>◈ Architect</button>
-      </header>
-      <main>
-        <nav id="inbox">
-          <h3>Needs you · {inbox.length + (proposal ? 1 : 0)}</h3>
-          {proposal && (
-            <div className="item" style={{ borderLeftColor: "var(--arch)" }} onClick={() => select({ type: "architect" })}>
-              <div className="k" style={{ color: "var(--arch)" }}>proposal</div>
-              <div className="n">Architect</div>
-              <div className="p">Proposal v{proposal.graph.version} · {proposal.graph.nodes.length} nodes — review it</div>
-            </div>
-          )}
-          {inbox.map((it) => (
-            <div key={it.id} className={"item" + (sel.type === "node" && sel.id === it.node ? " sel" : "")}
-              style={{ borderLeftColor: LIVE_KIND_COLOR[it.kind] ?? "var(--you)" }}
-              onClick={() => select({ type: "node", id: it.node })}>
-              <div className="k">{it.kind === "held" ? "held command" : it.kind}</div>
-              <div className="n">{nodeById(it.node)?.title ?? it.node}</div>
-              <div className="p">{it.text.slice(0, 120)}</div>
-            </div>
-          ))}
-          {!inbox.length && !proposal && <div className="meta">Nothing waiting on you.</div>}
-          <h3>Recently finished</h3>
-          {finished.map((n) => (
-            <div key={n.id} className={"item" + (sel.type === "node" && sel.id === n.id ? " sel" : "")}
-              style={{ borderLeftColor: ST.done.color, opacity: 0.75 }} onClick={() => select({ type: "node", id: n.id })}>
-              <div className="k" style={{ color: ST.done.color }}>done</div>
-              <div className="n">{n.title}</div>
-              <div className="p">{[...n.output.files, "summary"].join(", ")}</div>
-            </div>
-          ))}
-        </nav>
-        <ReactFlowProvider key={graph.name}>
-          <Canvas graph={graph} statuses={statuses} selection={sel} onSelect={select} />
-        </ReactFlowProvider>
-        {panel}
-      </main>
-    </div>
+    <>
+      {sidebar}
+      {content}
+      {notifierReady && (
+        <Notifier key={pollKey} snapshots={snapshots} onOpen={(k) => openFromNotificationRef.current(k)} />
+      )}
+      {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
+    </>
   );
 }

@@ -1,0 +1,404 @@
+import { randomUUID } from "node:crypto";
+import { Hono, type Context } from "hono";
+import type { AuthEvent, AuthPrompt, CredentialStore } from "@earendil-works/pi-ai";
+import type { MutableModels, Provider } from "@earendil-works/pi-ai/models";
+import {
+  BUILTIN_PROVIDER_IDS, ENDPOINT_APIS, MODEL_ROLES,
+  type CustomEndpoint, type EndpointApi, type LoginEvent, type LoginPrompt, type LoginState, type LoginType, type ModelOption,
+  type ProbeResult, type ProviderStatus, type SettingsView, type TestResult,
+} from "../shared/settings.ts";
+import { checkBaseUrl, loginOptions } from "./engine/providers.ts";
+import { SettingsError, checkApiKey, type SettingsService } from "./engine/settings.ts";
+
+export interface SettingsApiDeps {
+  models: MutableModels;
+  store: CredentialStore;
+  settings: SettingsService;
+  /** For probe/test requests; tests inject a stub. Default: global fetch. */
+  fetch?: typeof fetch;
+  /** Login sessions expire after this long. Default 10 minutes. */
+  loginTtlMs?: number;
+  /** Timeout of POST /endpoints/probe. Default 8000. */
+  probeTimeoutMs?: number;
+}
+
+export type SettingsApi = Hono & { dispose(): void };
+
+const PROBE_MAX_BYTES = 5_000_000;
+const MAX_EVENTS = 200;
+
+interface PendingPrompt { prompt: LoginPrompt; resolve(text: string): void; reject(e: Error): void }
+interface Session {
+  id: string;
+  providerId: string;
+  type: LoginType;
+  status: "running" | "done" | "error";
+  events: LoginEvent[];
+  pending: Map<string, PendingPrompt>;
+  error?: string;
+  abort: AbortController;
+  timer: ReturnType<typeof setTimeout>;
+  /** Answers given to prompts: kept only to scrub them out of error messages, never exposed. */
+  secrets: Set<string>;
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+function toEvent(e: AuthEvent): LoginEvent {
+  switch (e.type) {
+    case "info": return { type: "info", message: e.message, ...(e.links ? { links: e.links.map((l) => ({ url: l.url, ...(l.label ? { label: l.label } : {}) })) } : {}) };
+    case "auth_url": return { type: "auth_url", url: e.url, ...(e.instructions ? { instructions: e.instructions } : {}) };
+    case "device_code":
+      return {
+        type: "device_code", userCode: e.userCode, verificationUri: e.verificationUri,
+        ...(e.intervalSeconds !== undefined ? { intervalSeconds: e.intervalSeconds } : {}),
+        ...(e.expiresInSeconds !== undefined ? { expiresInSeconds: e.expiresInSeconds } : {}),
+      };
+    case "progress": return { type: "progress", message: e.message };
+  }
+}
+
+function toPrompt(id: string, p: AuthPrompt): LoginPrompt {
+  const base: LoginPrompt = { id, type: p.type, message: p.message };
+  if (p.type !== "select" && p.placeholder) base.placeholder = p.placeholder;
+  if (p.type === "select") base.options = p.options.map((o) => ({ id: o.id, label: o.label, ...(o.description ? { description: o.description } : {}) }));
+  return base;
+}
+
+/** The settings/providers/login routes, relative to /api. */
+export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
+  const { models, store, settings } = deps;
+  const doFetch = deps.fetch ?? fetch;
+  const ttl = deps.loginTtlMs ?? 10 * 60_000;
+  const probeTimeout = deps.probeTimeoutMs ?? 8000;
+  const api = new Hono() as SettingsApi;
+  const sessions = new Map<string, Session>();
+
+  api.onError((e, c) => {
+    if (e instanceof SettingsError) return c.json({ errors: e.errors }, e.status);
+    // Name only: messages can carry request fragments.
+    console.error(`[graphview] settings api error: ${e instanceof Error ? e.name : "unknown"}`);
+    return c.json({ errors: ["internal error"] }, 500);
+  });
+
+  const bad = (c: Context, errors: string | string[], status: 400 | 404 | 409 | 502 = 400) =>
+    c.json({ errors: Array.isArray(errors) ? errors : [errors] }, status);
+
+  async function body(c: Context): Promise<Record<string, unknown> | null> {
+    try {
+      const v: unknown = await c.req.json();
+      return isRecord(v) ? v : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // ---------------------------------------------------------------- views
+
+  const providerList = (): Provider[] => {
+    const all = [...models.getProviders()];
+    const rank = (p: Provider) => { const i = BUILTIN_PROVIDER_IDS.indexOf(p.id); return i < 0 ? BUILTIN_PROVIDER_IDS.length : i; };
+    return all.map((p, i) => ({ p, i })).sort((a, b) => rank(a.p) - rank(b.p) || a.i - b.i).map((x) => x.p);
+  };
+
+  async function statusOf(p: Provider): Promise<ProviderStatus> {
+    const check = await models.checkAuth(p.id).catch(() => undefined);
+    const ep = settings.endpoint(p.id);
+    return {
+      id: p.id,
+      name: p.name,
+      configured: !!check,
+      ...(check ? { authType: check.type, ...(check.source ? { source: check.source } : {}) } : {}),
+      supportsOAuth: !!p.auth.oauth,
+      supportsApiKey: !!p.auth.apiKey,
+      ...(p.auth.oauth?.isSubscription ? { subscription: true } : {}),
+      ...(p.auth.oauth ? { oauthName: p.auth.oauth.name } : {}),
+      ...(ep ? { custom: true, ...(ep.keyless ? { keyless: true } : {}) } : {}),
+    };
+  }
+
+  async function endpointView(id: string): Promise<CustomEndpoint> {
+    const ep = settings.endpoint(id)!;
+    return { ...ep, hasKey: await settings.hasKey(id) };
+  }
+
+  async function settingsView(): Promise<SettingsView> {
+    const s = settings.get();
+    const customEndpoints: CustomEndpoint[] = [];
+    for (const e of s.customEndpoints) customEndpoints.push({ ...e, hasKey: await settings.hasKey(e.id) });
+    return {
+      architectModel: s.architectModel ?? null,
+      defaultNodeModel: s.defaultNodeModel ?? null,
+      titleModel: s.titleModel ?? null,
+      effective: await settings.effective(),
+      ready: (await models.getAvailable().catch(() => [])).length > 0,
+      customEndpoints,
+    };
+  }
+
+  const providerOr404 = (c: Context): Provider | undefined => models.getProvider(c.req.param("id") ?? "");
+
+  // ---------------------------------------------------------------- settings + models
+
+  api.get("/settings", async (c) => c.json(await settingsView()));
+
+  api.put("/settings", async (c) => {
+    const b = await body(c);
+    if (!b) return bad(c, "body must be a JSON object");
+    const patch: Partial<Record<(typeof MODEL_ROLES)[number], string | null>> = {};
+    const errors: string[] = [];
+    for (const role of MODEL_ROLES) {
+      const v = b[role];
+      if (v === undefined) continue;
+      if (v !== null && typeof v !== "string") errors.push(`${role} must be a "provider/modelId" string or null`);
+      else patch[role] = v;
+    }
+    if (errors.length) return bad(c, errors);
+    await settings.update(patch);
+    return c.json(await settingsView());
+  });
+
+  api.get("/models", async (c) => {
+    const available = await models.getAvailable().catch(() => []);
+    const order = new Map(providerList().map((p, i) => [p.id, i]));
+    const names = new Map(providerList().map((p) => [p.id, p.name]));
+    const out: ModelOption[] = available.map((m) => ({
+      ref: `${m.provider}/${m.id}`,
+      provider: m.provider,
+      providerName: names.get(m.provider) ?? m.provider,
+      id: m.id,
+      name: m.name || m.id,
+      ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}),
+      ...(m.reasoning ? { reasoning: true } : {}),
+      images: m.input.includes("image"),
+      ...(settings.endpoint(m.provider) ? { custom: true } : {}),
+    }));
+    out.sort((a, b) => (order.get(a.provider) ?? 99) - (order.get(b.provider) ?? 99));
+    return c.json(out);
+  });
+
+  // ---------------------------------------------------------------- providers
+
+  api.get("/providers", async (c) => c.json(await Promise.all(providerList().map(statusOf))));
+
+  api.put("/providers/:id/key", async (c) => {
+    const p = providerOr404(c);
+    if (!p) return bad(c, "no such provider", 404);
+    const b = await body(c);
+    if (!b) return bad(c, "body must be a JSON object like {\"key\": \"...\"}");
+    if (!p.auth.apiKey) return bad(c, `${p.name} has no API-key sign-in; use the login route`);
+    const key = checkApiKey(b.key);
+    await store.modify(p.id, async () => ({ type: "api_key", key }));
+    return c.json(await statusOf(p));
+  });
+
+  api.delete("/providers/:id/credential", async (c) => {
+    const p = providerOr404(c);
+    if (!p) return bad(c, "no such provider", 404);
+    await models.logout(p.id);
+    return c.json(await statusOf(p));
+  });
+
+  // ---------------------------------------------------------------- login sessions
+
+  function finish(s: Session, status: "done" | "error", error?: string) {
+    s.status = status;
+    if (error !== undefined) s.error = error;
+    for (const pend of s.pending.values()) pend.reject(new Error("login finished"));
+    s.pending.clear();
+  }
+
+  function drop(s: Session) {
+    clearTimeout(s.timer);
+    s.abort.abort();
+    for (const pend of s.pending.values()) pend.reject(new Error("login cancelled"));
+    s.pending.clear();
+    sessions.delete(s.id);
+  }
+
+  const scrub = (s: Session, message: string): string => {
+    let out = message;
+    for (const secret of s.secrets) if (secret.length >= 6) out = out.split(secret).join("[hidden]");
+    return out.length > 500 ? `${out.slice(0, 500)}…` : out;
+  };
+
+  function startLogin(p: Provider, type: LoginType): Session {
+    for (const old of [...sessions.values()]) if (old.providerId === p.id) drop(old);
+    const abort = new AbortController();
+    const s: Session = {
+      id: randomUUID(), providerId: p.id, type, status: "running", events: [], pending: new Map(), abort, secrets: new Set(),
+      timer: setTimeout(() => drop(s), ttl),
+    };
+    s.timer.unref?.();
+    sessions.set(s.id, s);
+    const interaction = {
+      signal: abort.signal,
+      notify: (e: AuthEvent) => {
+        if (s.events.length < MAX_EVENTS) s.events.push(toEvent(e));
+      },
+      prompt: (prompt: AuthPrompt) => new Promise<string>((resolve, reject) => {
+        if (abort.signal.aborted || s.status !== "running") return reject(new Error("login cancelled"));
+        const id = randomUUID();
+        s.pending.set(id, { prompt: toPrompt(id, prompt), resolve, reject });
+        prompt.signal?.addEventListener("abort", () => {
+          if (s.pending.delete(id)) reject(new Error("prompt cancelled"));
+        }, { once: true });
+      }),
+    };
+    models.login(p.id, type, interaction, loginOptions()).then(
+      () => finish(s, "done"),
+      (e: unknown) => finish(s, "error", scrub(s, e instanceof Error ? e.message : "login failed")),
+    );
+    return s;
+  }
+
+  api.post("/providers/:id/login", async (c) => {
+    const p = providerOr404(c);
+    if (!p) return bad(c, "no such provider", 404);
+    const b = await body(c);
+    if (!b) return bad(c, "body must be a JSON object like {\"type\": \"oauth\"}");
+    if (b.type !== "oauth" && b.type !== "api_key") return bad(c, 'type must be "oauth" or "api_key"');
+    if (b.type === "oauth" && !p.auth.oauth) return bad(c, `${p.name} does not support OAuth sign-in`);
+    if (b.type === "api_key" && !p.auth.apiKey?.login) return bad(c, `${p.name} does not support API-key sign-in`);
+    return c.json({ sessionId: startLogin(p, b.type).id }, 201);
+  });
+
+  const sessionOr404 = (c: Context): Session | undefined => sessions.get(c.req.param("sid") ?? "");
+
+  api.get("/logins/:sid", (c) => {
+    const s = sessionOr404(c);
+    if (!s) return bad(c, "no such login session (it may have expired)", 404);
+    const first = s.pending.values().next().value as PendingPrompt | undefined;
+    const state: LoginState = {
+      sessionId: s.id, providerId: s.providerId, type: s.type, status: s.status, events: [...s.events],
+      prompt: first ? first.prompt : null, ...(s.error !== undefined ? { error: s.error } : {}),
+    };
+    return c.json(state);
+  });
+
+  api.post("/logins/:sid/answer", async (c) => {
+    const s = sessionOr404(c);
+    if (!s) return bad(c, "no such login session (it may have expired)", 404);
+    const b = await body(c);
+    if (!b || typeof b.promptId !== "string" || typeof b.text !== "string") return bad(c, "promptId and text (strings) are required");
+    const pend = s.pending.get(b.promptId);
+    if (!pend) return bad(c, "that prompt is not waiting for an answer", 409);
+    if (b.text.length > 20_000) return bad(c, "answer is too long");
+    if (pend.prompt.type === "select" && !pend.prompt.options?.some((o) => o.id === b.text)) return bad(c, "text must be one of the option ids");
+    if (pend.prompt.type !== "text" && b.text.trim() === "") return bad(c, "answer must not be empty");
+    s.pending.delete(b.promptId);
+    s.secrets.add(b.text);
+    pend.resolve(b.text);
+    return c.json({ ok: true });
+  });
+
+  api.delete("/logins/:sid", (c) => {
+    const s = sessionOr404(c);
+    if (!s) return bad(c, "no such login session (it may have expired)", 404);
+    drop(s);
+    return c.json({ ok: true });
+  });
+
+  // ---------------------------------------------------------------- custom endpoints
+
+  api.post("/endpoints", async (c) => {
+    const b = await body(c);
+    if (!b) return bad(c, "body must be a JSON object");
+    const ep = await settings.addEndpoint(b as never);
+    return c.json(await endpointView(ep.id), 201);
+  });
+
+  // Registered before /endpoints/:id so "probe" is never read as an id.
+  api.post("/endpoints/probe", async (c) => {
+    const b = await body(c);
+    if (!b) return bad(c, "body must be a JSON object");
+    const url = checkBaseUrl(b.baseUrl);
+    if (!url.ok) return bad(c, url.errors);
+    let api2: EndpointApi = "openai-completions";
+    if (b.api !== undefined) {
+      if (typeof b.api !== "string" || !(ENDPOINT_APIS as readonly string[]).includes(b.api)) return bad(c, `api must be one of ${ENDPOINT_APIS.join(", ")}`);
+      api2 = b.api as EndpointApi;
+    }
+    let key: string | undefined;
+    if (b.apiKey !== undefined && b.apiKey !== null && b.apiKey !== "") key = checkApiKey(b.apiKey);
+    else if (typeof b.endpointId === "string") {
+      const cred = await store.read(b.endpointId).catch(() => undefined);
+      if (cred?.type === "api_key" && cred.key) key = cred.key;
+    }
+    const headers: Record<string, string> = { accept: "application/json" };
+    if (key) {
+      if (api2 === "anthropic-messages") { headers["x-api-key"] = key; headers["anthropic-version"] = "2023-06-01"; } else headers.authorization = `Bearer ${key}`;
+    }
+    let res: Response;
+    try {
+      res = await doFetch(`${url.value}/models`, { headers, signal: AbortSignal.timeout(probeTimeout), redirect: "manual" });
+    } catch (e) {
+      const timedOut = e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError");
+      return bad(c, timedOut ? `no answer from ${url.value} within ${Math.round(probeTimeout / 1000)}s` : `cannot reach ${url.value}`, 502);
+    }
+    if (!res.ok) return bad(c, `${url.value}/models answered ${res.status}${res.status === 401 || res.status === 403 ? " (check the API key)" : ""}`, 502);
+    let text: string;
+    try { text = await res.text(); } catch { return bad(c, "the server closed the connection", 502); }
+    if (text.length > PROBE_MAX_BYTES) return bad(c, "the model list is too large", 502);
+    let json: unknown;
+    try { json = JSON.parse(text); } catch { return bad(c, `${url.value}/models did not return JSON`, 502); }
+    const list: unknown = Array.isArray(json) ? json : isRecord(json) ? (json.data ?? json.models) : undefined;
+    if (!Array.isArray(list)) return bad(c, `${url.value}/models did not return a model list`, 502);
+    const ids = new Set<string>();
+    for (const m of list) {
+      const id = typeof m === "string" ? m : isRecord(m) ? (typeof m.id === "string" ? m.id : typeof m.name === "string" ? m.name : undefined) : undefined;
+      if (id && id.length <= 200 && !/\s/.test(id)) ids.add(id);
+      if (ids.size >= 1000) break;
+    }
+    const result: ProbeResult = { models: [...ids] };
+    return c.json(result);
+  });
+
+  api.put("/endpoints/:id", async (c) => {
+    const id = c.req.param("id");
+    if (!settings.endpoint(id)) return bad(c, `no such endpoint "${id}"`, 404);
+    const b = await body(c);
+    if (!b) return bad(c, "body must be a JSON object");
+    await settings.updateEndpoint(id, b as never);
+    return c.json(await endpointView(id));
+  });
+
+  api.delete("/endpoints/:id", async (c) => {
+    await settings.removeEndpoint(c.req.param("id"));
+    return c.json({ ok: true });
+  });
+
+  api.post("/endpoints/:id/test", async (c) => {
+    const id = c.req.param("id");
+    const ep = settings.endpoint(id);
+    if (!ep) return bad(c, `no such endpoint "${id}"`, 404);
+    const b = (await body(c)) ?? {};
+    const wanted = typeof b.model === "string" ? b.model : ep.models[0]?.id;
+    const model = wanted ? models.getModel(id, wanted) : undefined;
+    if (!model) return bad(c, `the endpoint has no model "${wanted ?? ""}"`);
+    const cred = await store.read(id).catch(() => undefined);
+    const redact = (s: string) => {
+      const k = cred?.type === "api_key" ? cred.key : undefined;
+      const out = k && k.length >= 6 ? s.split(k).join("[hidden]") : s;
+      return out.length > 400 ? `${out.slice(0, 400)}…` : out;
+    };
+    const done = (r: TestResult) => c.json(r);
+    try {
+      const reply = await models.completeSimple(
+        model,
+        { messages: [{ role: "user", content: "say ok", timestamp: Date.now() }] },
+        { maxTokens: Math.min(model.maxTokens, 256), signal: AbortSignal.timeout(30_000), sessionId: randomUUID() },
+      );
+      if (reply.stopReason === "error" || reply.stopReason === "aborted") {
+        return done({ ok: false, message: redact(reply.errorMessage || `the request ended with "${reply.stopReason}"`) });
+      }
+      const text = reply.content.map((p) => (p.type === "text" ? p.text : "")).join("").trim();
+      return done({ ok: true, message: text ? `${ep.name} answered: ${redact(text.slice(0, 100))}` : `${ep.name} answered (no text)` });
+    } catch (e) {
+      return done({ ok: false, message: redact(e instanceof Error ? e.message : "request failed") });
+    }
+  });
+
+  api.dispose = () => { for (const s of [...sessions.values()]) drop(s); };
+  return api;
+}

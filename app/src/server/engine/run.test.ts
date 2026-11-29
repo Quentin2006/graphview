@@ -119,7 +119,7 @@ const waitApiDone = (port: number, name: string, predicate: (v: any) => boolean,
 const graph3 = (cap?: number): Graph => ({
   name: "g", goal: "parallel demo", version: 1, parallelCap: cap ?? 2, nodes: [
     node("a", "A", "WRITE src/a.ts|a; SUBMIT", ["src/a.ts"]),
-    node("b", "B", "WRITE src/b.ts|b; BASH npm test; SUBMIT", ["src/b.ts"], "npm test", ["src/a.ts"]),
+    node("b", "B", "WRITE src/b.ts|b; BASH npm test; SUBMIT; SUBMIT", ["src/b.ts"], "npm test", ["src/a.ts"]),
     node("c", "C", "WRITE src/c.ts|c; BASH npm test; SUBMIT", ["src/c.ts"], "npm test", ["src/a.ts"]),
   ],
   edges: [{ from: "a", to: "b", label: "src/a.ts" }, { from: "a", to: "c", label: "src/a.ts" }],
@@ -223,7 +223,7 @@ describe("MVP run engine", () => {
 
   it("Retry aborts the failed attempt before starting a new session", async () => {
     await setup({ name: "g", goal: "retry abort", version: 1, parallelCap: 2,
-      nodes: [node("a", "A", "WRITE src/a.ts|ok; SUBMIT; BASH sleep 20", ["src/a.ts"], "node check-strict.js")], edges: [] });
+      nodes: [{ ...node("a", "A", "WRITE src/a.ts|ok; SUBMIT; SUBMIT; SUBMIT; SUBMIT; BASH sleep 20", ["src/a.ts"], "node check-strict.js"), maxAttempts: 1 }], edges: [] });
     writeFileSync(join(dir, "check-strict.js"), "process.exit(1);\n");
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     await until("the node to fail", async () => (await view("g"))?.nodes.a?.status === "failed" ? true : null, 40_000);
@@ -233,20 +233,22 @@ describe("MVP run engine", () => {
     writeFileSync(join(dir, "check-strict.js"), "console.log('ok');\n");
     expect((await post("/api/graphs/g/nodes/a/retry")).status).toBe(200);
     await until("the old conversation to be aborted", async () => !(await engine!.items(oldId)).busy ? true : null, 10_000);
+    await until("the retry to be scheduled", async () => (await view("g"))?.nodes.a?.status === "running" ? true : null, 10_000);
     const done = await waitDone("g");
     expect(done.nodes.a.status).toBe("done");
-    expect(done.nodes.a.conversationId).not.toBe(oldId);
+    expect(done.nodes.a.conversationId).toBe(oldId); // Retry resumes the same conversation
   }, 120_000);
 
   it("Retry and completion resolve the node's stale fail item", async () => {
     await setup({ name: "g", goal: "fail item", version: 1, parallelCap: 2,
-      nodes: [node("a", "A", "WRITE src/a.ts|ok; SUBMIT", ["src/a.ts"], "node check-strict.js")], edges: [] });
+      nodes: [{ ...node("a", "A", "WRITE src/a.ts|ok; SUBMIT; SUBMIT; SUBMIT; SUBMIT", ["src/a.ts"], "node check-strict.js"), maxAttempts: 1 }], edges: [] });
     writeFileSync(join(dir, "check-strict.js"), "process.exit(1);\n");
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const failed = await waitDone("g");
     expect(failed.inbox.some((i: any) => i.kind === "failed" && !i.resolved)).toBe(true);
     writeFileSync(join(dir, "check-strict.js"), "console.log('ok');\n");
     expect((await post("/api/graphs/g/nodes/a/retry")).status).toBe(200);
+    await until("the retry to be scheduled", async () => (await view("g"))?.nodes.a?.status === "running" ? true : null, 10_000);
     const done = await waitDone("g");
     expect(done.nodes.a.status).toBe("done");
     expect(done.inbox.some((i: any) => i.kind === "failed" && !i.resolved)).toBe(false);
@@ -254,8 +256,8 @@ describe("MVP run engine", () => {
 
   it("pause during a long check releases the lock only after the check process exits", async () => {
     await setup({ name: "g", goal: "lock abort", version: 1, parallelCap: 2, nodes: [
-      node("a", "A", "WRITE src/a.ts|a; SUBMIT", ["src/a.ts"], "node longcheck.js"),
-      node("b", "B", "WRITE src/b.ts|b; SUBMIT", ["src/b.ts"], "node bcheck.js"),
+      node("a", "A", "WRITE src/a.ts|a; SUBMIT; SUBMIT", ["src/a.ts"], "node longcheck.js"),
+      node("b", "B", "WRITE src/b.ts|b; SUBMIT; SUBMIT", ["src/b.ts"], "node bcheck.js"),
     ], edges: [] });
     writeFileSync(join(dir, "longcheck.js"), `const fs = require('fs');
 const log = process.env.GV_CHECK_LOG;
@@ -286,7 +288,7 @@ fs.appendFileSync(process.env.GV_CHECK_LOG, 'BSTART ' + process.pid + ' ' + n + 
 
   it("runs shell compounds exactly: false && true fails", async () => {
     await setup({ name: "g", goal: "compound failure", version: 1, parallelCap: 2,
-      nodes: [node("a", "A", "WRITE src/a.ts|ok; SUBMIT", ["src/a.ts"], "false && true")], edges: [] });
+      nodes: [{ ...node("a", "A", "WRITE src/a.ts|ok; SUBMIT", ["src/a.ts"], "false && true"), maxAttempts: 1 }], edges: [] });
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const done = await waitDone("g");
     expect(done.nodes.a.status).toBe("failed");
@@ -303,8 +305,8 @@ fs.appendFileSync(process.env.GV_CHECK_LOG, 'BSTART ' + process.pid + ' ' + n + 
 
   it("pause kills a check's background child process group", async () => {
     await setup({ name: "g", goal: "child group", version: 1, parallelCap: 2, nodes: [
-      node("a", "A", "WRITE src/a.ts|a; SUBMIT", ["src/a.ts"], "node childcheck.js"),
-      node("b", "B", "WRITE src/b.ts|b; SUBMIT", ["src/b.ts"], "node bcheck.js"),
+      node("a", "A", "WRITE src/a.ts|a; SUBMIT; SUBMIT", ["src/a.ts"], "node childcheck.js"),
+      node("b", "B", "WRITE src/b.ts|b; SUBMIT; SUBMIT", ["src/b.ts"], "node bcheck.js"),
     ], edges: [] });
     writeFileSync(join(dir, "childcheck.js"), `const fs = require('fs');
 const cp = require('child_process');
@@ -331,8 +333,8 @@ fs.appendFileSync(process.env.GV_CHECK_LOG, 'BGSTART ' + n + '\\n');
 
   it("pause SIGKILLs a check that ignores SIGTERM and releases the lock after its group exits", async () => {
     await setup({ name: "g", goal: "ignore term", version: 1, parallelCap: 2, nodes: [
-      node("a", "A", "WRITE src/a.ts|a; SUBMIT", ["src/a.ts"], "node ignorecheck.js"),
-      node("b", "B", "WRITE src/b.ts|b; SUBMIT", ["src/b.ts"], "node bcheck.js"),
+      node("a", "A", "WRITE src/a.ts|a; SUBMIT; SUBMIT", ["src/a.ts"], "node ignorecheck.js"),
+      node("b", "B", "WRITE src/b.ts|b; SUBMIT; SUBMIT", ["src/b.ts"], "node bcheck.js"),
     ], edges: [] });
     writeFileSync(join(dir, "ignorecheck.js"), `const fs = require('fs');
 const cp = require('child_process');
@@ -366,7 +368,7 @@ fs.appendFileSync(process.env.GV_CHECK_LOG, 'IGNORESTART ' + n + '\\n');
 
   it("releases the lock and fails when a check group cannot be confirmed stopped", async () => {
     await setup({ name: "g", goal: "unkillable check", version: 1, parallelCap: 2, nodes: [
-      node("a", "A", "WRITE src/a.ts|a; SUBMIT", ["src/a.ts"], "node survives.js"),
+      { ...node("a", "A", "WRITE src/a.ts|a; SUBMIT", ["src/a.ts"], "node survives.js"), maxAttempts: 1 },
       node("b", "B", "BASH sleep 1; WRITE src/b.ts|b; SUBMIT", ["src/b.ts"], "node bcheck.js"),
     ], edges: [] });
     writeFileSync(join(dir, "survives.js"), `const fs = require('fs');
@@ -395,7 +397,7 @@ setTimeout(() => process.exit(0), 500);
 
   it("records the real failure when a tool task is aborted concurrently", async () => {
     await setup({ name: "g", goal: "concurrent abort", version: 1, parallelCap: 2,
-      nodes: [node("a", "A", "WRITE src/a.ts|ok; SUBMIT", ["src/a.ts"], "false")], edges: [] });
+      nodes: [{ ...node("a", "A", "WRITE src/a.ts|ok; SUBMIT", ["src/a.ts"], "false"), maxAttempts: 1 }], edges: [] });
     process.env.GV_TEST_ABORT_NODE = "a";
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const done = await waitDone("g");
@@ -406,7 +408,7 @@ setTimeout(() => process.exit(0), 500);
 
   it("keeps the last 64 KiB of check output and shows its tail", async () => {
     await setup({ name: "g", goal: "output tail", version: 1, parallelCap: 2,
-      nodes: [node("a", "A", "WRITE src/a.ts|ok; SUBMIT", ["src/a.ts"], "node huge.js")], edges: [] });
+      nodes: [{ ...node("a", "A", "WRITE src/a.ts|ok; SUBMIT", ["src/a.ts"], "node huge.js"), maxAttempts: 1 }], edges: [] });
     writeFileSync(join(dir, "huge.js"), `process.stdout.write('A'.repeat(70000) + 'TAILMARK'); process.exit(1);\n`);
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const done = await waitDone("g");
@@ -419,7 +421,7 @@ setTimeout(() => process.exit(0), 500);
 
   it("keeps UTF-8 intact when multibyte output crosses the 64 KiB tail boundary", async () => {
     await setup({ name: "g", goal: "utf8 tail", version: 1, parallelCap: 2,
-      nodes: [node("a", "A", "WRITE src/a.ts|ok; SUBMIT", ["src/a.ts"], "node huge-utf8.js")], edges: [] });
+      nodes: [{ ...node("a", "A", "WRITE src/a.ts|ok; SUBMIT", ["src/a.ts"], "node huge-utf8.js"), maxAttempts: 1 }], edges: [] });
     // 65,538 bytes puts the 64 KiB window's first byte inside a three-byte € sequence.
     writeFileSync(join(dir, "huge-utf8.js"), `process.stdout.write('€'.repeat(21846) + 'UTF8TAIL'); process.exit(1);\n`);
     expect((await post("/api/graphs/g/run")).status).toBe(200);
@@ -435,7 +437,7 @@ setTimeout(() => process.exit(0), 500);
 
   it("check fail → Retry passes, keeping the node's edits and telling it to repair", async () => {
     await setup({ name: "g", goal: "check demo", version: 1, parallelCap: 2,
-      nodes: [node("a", "A", "WRITE src/a.ts|ok; SUBMIT", ["src/a.ts"], "node check-strict.js")], edges: [] });
+      nodes: [{ ...node("a", "A", "WRITE src/a.ts|ok; SUBMIT; SUBMIT; SUBMIT; SUBMIT", ["src/a.ts"], "node check-strict.js"), maxAttempts: 1 }], edges: [] });
     writeFileSync(join(dir, "check-strict.js"), "console.error('intentional check failure'); process.exit(1);\n");
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const failed = await waitDone("g");
@@ -445,17 +447,18 @@ setTimeout(() => process.exit(0), 500);
     // Fix the check in the same folder; no git branch to bring up to date.
     writeFileSync(join(dir, "check-strict.js"), "console.log('check ok');\n");
     expect((await post("/api/graphs/g/nodes/a/retry")).status).toBe(200);
+    await until("the retry to be scheduled", async () => (await view("g"))?.nodes.a?.status === "running" ? true : null, 10_000);
     const done = await waitDone("g");
     expect(done.nodes.a.status).toBe("done");
     expect(readFileSync(join(dir, "src/a.ts"), "utf8")).toBe("ok");
     const items = (await engine!.items(done.nodes.a.conversationId!)).items as any[];
-    const firstUser = items.find((i) => i.kind === "user");
-    expect(firstUser.text).toMatch(/Inspect the files you already wrote.*repair/s);
+    const continuation = items.find((i) => i.kind === "user" && /Inspect the files you already wrote/.test(i.text ?? ""));
+    expect(continuation?.text).toMatch(/repair/s);
   }, 120_000);
 
   it("fails a node whose literal output is missing", async () => {
     await setup({ name: "g", goal: "validation demo", version: 1, parallelCap: 2,
-      nodes: [node("a", "A", "SUBMIT", ["src/missing.ts"])], edges: [] });
+      nodes: [{ ...node("a", "A", "SUBMIT", ["src/missing.ts"]), maxAttempts: 1 }], edges: [] });
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const failed = await waitDone("g");
     expect(failed.nodes.a.failure).toMatch(/does not exist/);
@@ -463,7 +466,7 @@ setTimeout(() => process.exit(0), 500);
 
   it("fails a node whose output glob matches no safe file", async () => {
     await setup({ name: "g", goal: "glob demo", version: 1, parallelCap: 2,
-      nodes: [node("a", "A", "SUBMIT", ["src/*.ts"]) ], edges: [] });
+      nodes: [{ ...node("a", "A", "SUBMIT", ["src/*.ts"]), maxAttempts: 1 } ], edges: [] });
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const failed = await waitDone("g");
     expect(failed.nodes.a.failure).toMatch(/did not match any file/);
@@ -471,7 +474,7 @@ setTimeout(() => process.exit(0), 500);
 
   it("fails a node when its check command is blocked by the gate", async () => {
     await setup({ name: "g", goal: "blocked check", version: 1, parallelCap: 2,
-      nodes: [node("a", "A", "WRITE src/a.ts|ok; SUBMIT", ["src/a.ts"], "git commit -m evil")], edges: [] });
+      nodes: [{ ...node("a", "A", "WRITE src/a.ts|ok; SUBMIT", ["src/a.ts"], "git commit -m evil"), maxAttempts: 1 }], edges: [] });
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const done = await waitDone("g");
     expect(done.nodes.a.status).toBe("failed");

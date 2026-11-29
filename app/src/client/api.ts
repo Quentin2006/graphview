@@ -1,5 +1,9 @@
 import type { Graph } from "../shared/types.ts";
 import type { LiveRunState } from "../shared/runstate.ts";
+import type { ProjectSummary } from "../shared/projects.ts";
+import type { BrowseEntry, BrowseResult } from "../shared/browse.ts";
+
+export type { ProjectSummary, BrowseEntry, BrowseResult };
 
 export interface Proposal {
   graph: Graph;
@@ -18,6 +22,15 @@ export interface GraphSummary {
   invalid?: boolean;
   error?: string;
   lastActivity?: string;
+  /** Architect / default model of the graph ("provider/id"), when known. */
+  model?: string;
+}
+
+export interface UploadedImage {
+  id: string;
+  mime: string;
+  bytes: number;
+  url: string;
 }
 
 export interface GraphData {
@@ -26,6 +39,8 @@ export interface GraphData {
   proposal?: Proposal | null;
   draft?: boolean;
   architect?: boolean;
+  /** The Architect's current model ("provider/id"); "" when unknown. */
+  architectModel?: string;
 }
 
 async function json<T>(res: Response): Promise<T> {
@@ -48,25 +63,85 @@ const post = (path: string, body?: unknown) =>
     method: "POST",
     ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
   });
-const graphPath = (name: string) => `/api/graphs/${encodeURIComponent(name)}`;
 
+const projectPath = (id: string) => `/api/projects/${encodeURIComponent(id)}`;
+
+/** Project-level calls (not tied to one project's graphs). */
 export const api = {
-  graphs: () => fetch("/api/graphs").then((r) => json<GraphSummary[]>(r)),
-  graph: (name: string, signal?: AbortSignal) => fetch(graphPath(name), { signal }).then((r) => json<GraphData>(r)),
-  createGraph: (name: string, goal: string) => post("/api/graphs", { name, goal }).then((r) => json<{ name: string }>(r)),
-  architectMessage: (name: string, text: string) =>
-    post(`${graphPath(name)}/architect/messages`, { text }).then((r) => json<{ ok: true }>(r)),
-  architectStream: (name: string) => `${graphPath(name)}/architect/stream`,
-  approve: (name: string) => post(`${graphPath(name)}/proposal/approve`).then((r) => json<{ graph: Graph }>(r)),
-  discard: (name: string) => post(`${graphPath(name)}/proposal/discard`).then((r) => json<{ ok: true }>(r)),
-  run: (name: string) => post(`${graphPath(name)}/run`).then((r) => json<{ ok: true }>(r)),
-  pause: (name: string) => post(`${graphPath(name)}/run/pause`).then((r) => json<{ ok: true }>(r)),
-  answer: (name: string, node: string, taskId: number, text: string) =>
-    post(`${graphPath(name)}/nodes/${encodeURIComponent(node)}/answer`, { taskId, text }).then((r) => json<{ ok: true }>(r)),
-  decideHeld: (name: string, node: string, taskId: number, allow: boolean) =>
-    post(`${graphPath(name)}/nodes/${encodeURIComponent(node)}/held`, { taskId, allow }).then((r) => json<{ ok: true }>(r)),
-  retryNode: (name: string, node: string) =>
-    post(`${graphPath(name)}/nodes/${encodeURIComponent(node)}/retry`).then((r) => json<{ ok: true }>(r)),
-  runStream: (name: string) => `${graphPath(name)}/run/stream`,
-  nodeStream: (name: string, node: string) => `${graphPath(name)}/nodes/${encodeURIComponent(node)}/stream`,
+  projects: () => fetch("/api/projects").then((r) => json<ProjectSummary[]>(r)),
+  addProject: (path: string) => post("/api/projects", { path }).then((r) => json<ProjectSummary>(r)),
+  /** List sub-folders of an absolute path (home directory when omitted). */
+  browse: (path?: string, hidden?: boolean, signal?: AbortSignal) => {
+    const q = new URLSearchParams();
+    if (path) q.set("path", path);
+    if (hidden) q.set("hidden", "1");
+    const qs = q.toString();
+    return fetch("/api/fs/dirs" + (qs ? `?${qs}` : ""), { signal }).then((r) => json<BrowseResult>(r));
+  },
+  removeProject: (id: string) =>
+    fetch(projectPath(id), { method: "DELETE" }).then((r) => json<{ ok: true }>(r)),
 };
+
+function makeProjectApi(projectId: string) {
+  const base = projectPath(projectId);
+  const graphsPath = `${base}/graphs`;
+  const graphPath = (name: string) => `${graphsPath}/${encodeURIComponent(name)}`;
+  const nodePath = (name: string, node: string) => `${graphPath(name)}/nodes/${encodeURIComponent(node)}`;
+  return {
+    graphs: () => fetch(graphsPath).then((r) => json<GraphSummary[]>(r)),
+    graph: (name: string, signal?: AbortSignal) => fetch(graphPath(name), { signal }).then((r) => json<GraphData>(r)),
+    /** Create a graph from a goal. Without `name` the server generates one; without `model` it uses the Architect default. */
+    createGraph: (goal: string, opts?: { name?: string; model?: string; attachments?: string[] }) =>
+      post(graphsPath, {
+        goal,
+        ...(opts?.name ? { name: opts.name } : {}),
+        ...(opts?.model ? { model: opts.model } : {}),
+        ...(opts?.attachments?.length ? { attachments: opts.attachments } : {}),
+      })
+        .then((r) => json<{ name: string; goal: string; model: string }>(r)),
+    /** Switch the Architect's model (same conversation). 409 while it is answering. */
+    setArchitectModel: (name: string, model: string) =>
+      post(`${graphPath(name)}/architect/model`, { model }).then((r) => json<{ ok: true; model: string }>(r)),
+    /** Set (or with null clear) one node's model. 409 for running/done nodes. */
+    setNodeModel: (name: string, node: string, model: string | null) =>
+      post(`${nodePath(name, node)}/model`, { model }).then((r) => json<{ ok: true; graph: Graph }>(r)),
+    deleteGraph: (name: string) => fetch(graphPath(name), { method: "DELETE" }).then((r) => json<{ ok: true }>(r)),
+    /** `attachments` are ids returned by uploadImage. */
+    architectMessage: (name: string, text: string, attachments?: string[]) =>
+      post(`${graphPath(name)}/architect/messages`, { text, ...(attachments?.length ? { attachments } : {}) })
+        .then((r) => json<{ ok: true }>(r)),
+    /** Upload one image (raw bytes, content-type from the file). 415/413/400 come back as ApiError. */
+    uploadImage: (file: Blob) =>
+      fetch(`${base}/uploads`, { method: "POST", headers: { "content-type": file.type || "application/octet-stream" }, body: file })
+        .then((r) => json<UploadedImage>(r)),
+    /** Project-scoped GET url of an uploaded image (for <img src>). */
+    uploadUrl: (id: string) => `${base}/uploads/${encodeURIComponent(id)}`,
+    architectStream: (name: string) => `${graphPath(name)}/architect/stream`,
+    approve: (name: string) => post(`${graphPath(name)}/proposal/approve`).then((r) => json<{ graph: Graph }>(r)),
+    discard: (name: string) => post(`${graphPath(name)}/proposal/discard`).then((r) => json<{ ok: true }>(r)),
+    run: (name: string) => post(`${graphPath(name)}/run`).then((r) => json<{ ok: true }>(r)),
+    pause: (name: string) => post(`${graphPath(name)}/run/pause`).then((r) => json<{ ok: true }>(r)),
+    answer: (name: string, node: string, taskId: number, text: string) =>
+      post(`${nodePath(name, node)}/answer`, { taskId, text }).then((r) => json<{ ok: true }>(r)),
+    decideHeld: (name: string, node: string, taskId: number, allow: boolean) =>
+      post(`${nodePath(name, node)}/held`, { taskId, allow }).then((r) => json<{ ok: true }>(r)),
+    /** Retry a failed node. By default the existing conversation resumes; `fresh` starts a new one. */
+    retryNode: (name: string, node: string, opts?: { fresh?: boolean }) =>
+      post(`${nodePath(name, node)}/retry`, opts?.fresh ? { fresh: true } : undefined).then((r) => json<{ ok: true }>(r)),
+    /** Steer a RUNNING node: queued for its next turn. 409 when the node is not running or has an open question. */
+    nodeMessage: (name: string, node: string, text: string) =>
+      post(`${nodePath(name, node)}/messages`, { text }).then((r) => json<{ ok: true }>(r)),
+    runStream: (name: string) => `${graphPath(name)}/run/stream`,
+    nodeStream: (name: string, node: string) => `${nodePath(name, node)}/stream`,
+  };
+}
+
+export type ProjectApi = ReturnType<typeof makeProjectApi>;
+
+const projectApis = new Map<string, ProjectApi>();
+/** Graph-level client for one project; memoized per id so identity is stable. */
+export function projectApi(projectId: string): ProjectApi {
+  let c = projectApis.get(projectId);
+  if (!c) { c = makeProjectApi(projectId); projectApis.set(projectId, c); }
+  return c;
+}

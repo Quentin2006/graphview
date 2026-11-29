@@ -1,0 +1,451 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createProvider } from "@earendil-works/pi-ai/models";
+import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
+import { createApp } from "./app.ts";
+import { FileCredentialStore } from "./engine/credentials.ts";
+import { createGraphviewModels } from "./engine/models.ts";
+import { endpointModels } from "./engine/providers.ts";
+import type {
+  CustomEndpoint, LoginState, ModelOption, ProbeResult, ProviderStatus, SettingsView, TestResult,
+} from "../shared/settings.ts";
+
+let configDir: string;
+let projectDir: string;
+let built: ReturnType<typeof createGraphviewModels>;
+let app: ReturnType<typeof createApp>;
+let servers: Server[] = [];
+
+const AMBIENT = [
+  "ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY",
+  "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID", "ANTHROPIC_IDENTITY_TOKEN_FILE",
+  "OPENCODE_API_KEY",
+];
+const SECRET = "sk-test-SECRET-0123456789";
+
+const mount = (extra: Record<string, unknown> = {}) => {
+  app = createApp({ projectDir, settings: { models: built.models, store: built.store, settings: built.settings, ...extra } });
+};
+
+beforeEach(() => {
+  configDir = realpathSync(mkdtempSync(join(tmpdir(), "graphview-sapi-")));
+  projectDir = realpathSync(mkdtempSync(join(tmpdir(), "graphview-sapi-proj-")));
+  process.env.GRAPHVIEW_CONFIG_DIR = configDir;
+  for (const name of AMBIENT) vi.stubEnv(name, "");
+  built = createGraphviewModels(new FileCredentialStore());
+  mount();
+});
+afterEach(async () => {
+  await app.close();
+  for (const s of servers) s.close();
+  servers = [];
+  vi.unstubAllEnvs();
+  delete process.env.GRAPHVIEW_CONFIG_DIR;
+  rmSync(configDir, { recursive: true, force: true });
+  rmSync(projectDir, { recursive: true, force: true });
+});
+
+const call = async <T = any>(method: string, path: string, body?: unknown): Promise<{ status: number; body: T; text: string }> => {
+  const res = await app.request(`/api${path}`, {
+    method, ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
+  });
+  const text = await res.text();
+  return { status: res.status, body: (() => { try { return JSON.parse(text) as T; } catch { return null as T; } })(), text };
+};
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function until<T>(fn: () => Promise<T | undefined | false>, what: string): Promise<T> {
+  for (let i = 0; i < 100; i++) { const v = await fn(); if (v) return v; await sleep(10); }
+  throw new Error(`timeout: ${what}`);
+}
+
+/** A local http server standing in for an OpenAI-compatible gateway. */
+async function fakeGateway(handler: (req: IncomingMessage, res: ServerResponse, body: string) => void) {
+  const requests: { url: string; auth?: string; body: string }[] = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (d) => (body += d));
+    req.on("end", () => {
+      requests.push({ url: req.url ?? "", auth: req.headers.authorization, body });
+      handler(req, res, body);
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  servers.push(server);
+  return { baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`, requests, server };
+}
+
+const endpointBody = (over: Record<string, unknown> = {}) => ({
+  name: "My Gateway", baseUrl: "http://127.0.0.1:9/v1", models: [{ id: "free-model", name: "Free Model", reasoning: true }, { id: "other" }], ...over,
+});
+
+describe("settings + models with nothing configured", () => {
+  it("serves GET /settings, /models, /providers so the user can open Settings and log in", async () => {
+    const s = await call<SettingsView>("GET", "/settings");
+    expect(s.status).toBe(200);
+    expect(s.body).toEqual({
+      architectModel: null, defaultNodeModel: null, titleModel: null,
+      effective: { architectModel: null, defaultNodeModel: null, titleModel: null }, ready: false, customEndpoints: [],
+    });
+    expect((await call<ModelOption[]>("GET", "/models")).body).toEqual([]);
+    const providers = (await call<ProviderStatus[]>("GET", "/providers")).body;
+    expect(providers.map((p) => [p.id, p.configured])).toEqual([["anthropic", false], ["openai", false], ["openai-codex", false], ["opencode-go", false], ["opencode", false]]);
+    const by = Object.fromEntries(providers.map((p) => [p.id, p]));
+    expect(by.anthropic).toMatchObject({ supportsOAuth: true, supportsApiKey: true, subscription: true });
+    expect(by.openai).toMatchObject({ supportsApiKey: true });
+    expect(by["openai-codex"]).toMatchObject({ supportsOAuth: true, supportsApiKey: false, subscription: true });
+    expect(by["opencode-go"]).toMatchObject({ configured: false, supportsApiKey: true, supportsOAuth: false });
+    expect(by.opencode).toMatchObject({ configured: false, supportsApiKey: true, supportsOAuth: false });
+  });
+
+  it("creating a graph fails with a clear message, nothing else does", async () => {
+    const fake = { createArchitect: async () => 1, sendMessage: async () => {}, hasConversation: async () => true, run: { runView: async () => null } };
+    app = createApp({ projectDir, engine: fake as never, settings: { models: built.models, store: built.store, settings: built.settings } });
+    const res = await call("POST", "/graphs", { name: "g", goal: "Build it" });
+    expect(res.status).toBe(503);
+    expect(res.body.errors[0]).toContain("no model configured: open Settings");
+    expect((await call("GET", "/graphs")).status).toBe(200);
+  });
+
+  it("a graph can be created once a model resolves (settings win over the static defaultModel)", async () => {
+    const created: unknown[] = [];
+    const fake = {
+      createArchitect: async (o: unknown) => { created.push(o); return 1; }, sendMessage: async () => {}, hasConversation: async () => true,
+      run: { runView: async () => null },
+    };
+    await built.settings.addEndpoint({ name: "Gw", baseUrl: "http://127.0.0.1:9/v1", keyless: true, models: [{ id: "m1" }] });
+    app = createApp({
+      projectDir, engine: fake as never, defaultModel: { provider: "faux", modelId: "m" },
+      settings: { models: built.models, store: built.store, settings: built.settings },
+    });
+    const res = await call("POST", "/graphs", { name: "g", goal: "Build it" });
+    expect(res.status).toBe(201);
+    expect(res.body.model).toBe("gw/m1");
+  });
+
+  it("the routes are not mounted when no settings are given", async () => {
+    app = createApp({ projectDir });
+    expect((await call("GET", "/settings")).status).toBe(404);
+  });
+});
+
+describe("PUT /settings", () => {
+  it("saves roles, null clears, bad input is a 400 with {errors}", async () => {
+    await call("POST", "/endpoints", endpointBody({ keyless: true }));
+    const ok = await call<SettingsView>("PUT", "/settings", { architectModel: "my-gateway/other", titleModel: "my-gateway/free-model" });
+    expect(ok.status).toBe(200);
+    expect(ok.body).toMatchObject({ architectModel: "my-gateway/other", titleModel: "my-gateway/free-model", defaultNodeModel: null });
+    expect(ok.body.effective.defaultNodeModel).toBe("my-gateway/other"); // node falls back to architect
+    expect((await call<SettingsView>("PUT", "/settings", { titleModel: null })).body.titleModel).toBeNull();
+
+    for (const bad of [{ architectModel: "nonsense" }, { architectModel: 7 }, { titleModel: "my-gateway/ghost" }]) {
+      const r = await call("PUT", "/settings", bad);
+      expect(r.status).toBe(400);
+      expect(Array.isArray(r.body.errors) && r.body.errors.length).toBeTruthy();
+    }
+    expect((await call("GET", "/settings")).body.architectModel).toBe("my-gateway/other"); // unchanged by failures
+  });
+});
+
+describe("provider credentials", () => {
+  it("PUT key configures the provider, models appear, and the key never leaks", async () => {
+    const put = await call<ProviderStatus>("PUT", "/providers/openai/key", { key: SECRET });
+    expect(put.status).toBe(200);
+    expect(put.body).toMatchObject({ id: "openai", configured: true, authType: "api_key", source: "stored credential" });
+
+    const models = (await call<ModelOption[]>("GET", "/models")).body;
+    expect(models.length).toBeGreaterThan(0);
+    expect(models.every((m) => m.provider === "openai" && m.ref === `openai/${m.id}`)).toBe(true);
+    expect(models[0]).toMatchObject({ providerName: "OpenAI" });
+
+    const dumps = await Promise.all(["/settings", "/models", "/providers"].map((p) => call("GET", p)));
+    for (const d of [put, ...dumps]) expect(d.text).not.toContain(SECRET);
+    if (existsSync(join(configDir, "settings.json"))) expect(readFileSync(join(configDir, "settings.json"), "utf8")).not.toContain(SECRET);
+    expect(readFileSync(join(configDir, "credentials.json"), "utf8")).toContain(SECRET);
+  });
+
+  it("DELETE credential logs out", async () => {
+    await call("PUT", "/providers/openai/key", { key: SECRET });
+    const out = await call<ProviderStatus>("DELETE", "/providers/openai/credential");
+    expect(out.status).toBe(200);
+    expect(out.body.configured).toBe(false);
+    expect((await call<ModelOption[]>("GET", "/models")).body).toEqual([]);
+    expect(readFileSync(join(configDir, "credentials.json"), "utf8")).not.toContain(SECRET);
+  });
+
+  it("validates provider id and key", async () => {
+    expect((await call("PUT", "/providers/nope/key", { key: "x" })).status).toBe(404);
+    expect((await call("DELETE", "/providers/nope/credential")).status).toBe(404);
+    expect((await call("PUT", "/providers/openai/key", { key: "" })).status).toBe(400);
+    expect((await call("PUT", "/providers/openai/key", { key: "a\nb" })).status).toBe(400);
+    expect((await call("PUT", "/providers/openai/key", { nokey: 1 })).status).toBe(400);
+    expect((await call("PUT", "/providers/openai-codex/key", { key: "abc" })).status).toBe(400); // OAuth only
+  });
+});
+
+describe("custom endpoints", () => {
+  it("add / update / delete show up in /models, /providers and /settings immediately", async () => {
+    const added = await call<CustomEndpoint>("POST", "/endpoints", endpointBody({ apiKey: SECRET }));
+    expect(added.status).toBe(201);
+    expect(added.body).toMatchObject({ id: "my-gateway", name: "My Gateway", api: "openai-completions", hasKey: true });
+    expect(added.text).not.toContain(SECRET);
+
+    let models = (await call<ModelOption[]>("GET", "/models")).body;
+    expect(models).toEqual([
+      { ref: "my-gateway/free-model", provider: "my-gateway", providerName: "My Gateway", id: "free-model", name: "Free Model", contextWindow: 128000, reasoning: true, images: false, custom: true },
+      { ref: "my-gateway/other", provider: "my-gateway", providerName: "My Gateway", id: "other", name: "other", contextWindow: 128000, images: false, custom: true },
+    ]);
+    const providers = (await call<ProviderStatus[]>("GET", "/providers")).body;
+    expect(providers.map((p) => p.id)).toEqual(["anthropic", "openai", "openai-codex", "opencode-go", "opencode", "my-gateway"]);
+    expect(providers[5]).toMatchObject({ configured: true, custom: true, supportsApiKey: true, supportsOAuth: false });
+    const settingsView = await call<SettingsView>("GET", "/settings");
+    expect(settingsView.body.customEndpoints).toHaveLength(1);
+    expect(settingsView.text).not.toContain(SECRET);
+
+    await call("PUT", "/settings", { architectModel: "my-gateway/other" });
+    const upd = await call<CustomEndpoint>("PUT", `/endpoints/my-gateway`, { name: "Renamed", models: [{ id: "free-model" }, { id: "third", contextWindow: 32000 }] });
+    expect(upd.status).toBe(200);
+    expect(upd.body).toMatchObject({ name: "Renamed", hasKey: true }); // key survives an update
+    models = (await call<ModelOption[]>("GET", "/models")).body;
+    expect(models.map((m) => m.id)).toEqual(["free-model", "third"]);
+    expect(models[0]!.providerName).toBe("Renamed");
+    expect(models[1]!.contextWindow).toBe(32000);
+    expect((await call<SettingsView>("GET", "/settings")).body.architectModel).toBeNull(); // pointed at the removed model
+
+    await call("PUT", "/settings", { defaultNodeModel: "my-gateway/third" });
+    const del = await call("DELETE", "/endpoints/my-gateway");
+    expect(del).toMatchObject({ status: 200, body: { ok: true } });
+    expect((await call<ModelOption[]>("GET", "/models")).body).toEqual([]);
+    expect((await call<ProviderStatus[]>("GET", "/providers")).body.map((p) => p.id)).not.toContain("my-gateway");
+    expect((await call<SettingsView>("GET", "/settings")).body.defaultNodeModel).toBeNull();
+    expect(readFileSync(join(configDir, "credentials.json"), "utf8")).not.toContain(SECRET);
+    expect((await call("DELETE", "/endpoints/my-gateway")).status).toBe(404);
+  });
+
+  it("keyless endpoints are configured without a key; keyed ones need one", async () => {
+    await call("POST", "/endpoints", endpointBody({ name: "Local", keyless: true }));
+    await call("POST", "/endpoints", endpointBody({ name: "Cloud" }));
+    const by = Object.fromEntries((await call<ProviderStatus[]>("GET", "/providers")).body.map((p) => [p.id, p]));
+    expect(by.local).toMatchObject({ configured: true, keyless: true });
+    expect(by.cloud!.configured).toBe(false);
+    expect((await call<ModelOption[]>("GET", "/models")).body.every((m) => m.provider === "local")).toBe(true);
+    await call("PUT", "/providers/cloud/key", { key: SECRET });
+    expect((await call<ProviderStatus[]>("GET", "/providers")).body.find((p) => p.id === "cloud")!.configured).toBe(true);
+    expect((await call<SettingsView>("GET", "/settings")).body.customEndpoints.find((e) => e.id === "cloud")!.hasKey).toBe(true);
+  });
+
+  it("validates input like the rest of the API ({errors}, proper status)", async () => {
+    const cases: [Record<string, unknown>, number][] = [
+      [endpointBody({ baseUrl: "ftp://x" }), 400],
+      [endpointBody({ baseUrl: "not a url" }), 400],
+      [endpointBody({ id: "openai" }), 400],
+      [endpointBody({ id: "Has Space" }), 400],
+      [endpointBody({ models: [] }), 400],
+      [endpointBody({ api: "carrier-pigeon" }), 400],
+      [endpointBody({ apiKey: "bad\nkey" }), 400],
+    ];
+    for (const [body, status] of cases) {
+      const r = await call("POST", "/endpoints", body);
+      expect(r.status, JSON.stringify(body)).toBe(status);
+      expect(r.body.errors.length).toBeGreaterThan(0);
+    }
+    expect((await call("POST", "/endpoints", endpointBody({ id: "dup" }))).status).toBe(201);
+    expect((await call("POST", "/endpoints", endpointBody({ id: "dup" }))).status).toBe(409);
+    expect((await call("PUT", "/endpoints/ghost", { name: "x" })).status).toBe(404);
+    expect((await call("PUT", "/endpoints/dup", { baseUrl: "file:///etc/passwd" })).status).toBe(400);
+    expect((await call("POST", "/endpoints", "not-an-object")).status).toBe(400);
+    const raw = await app.request("/api/endpoints", { method: "POST", body: "{", headers: { "content-type": "application/json" } });
+    expect(raw.status).toBe(400);
+  });
+});
+
+describe("POST /endpoints/probe", () => {
+  it("lists the models of an OpenAI-compatible /models endpoint, sending the key but never returning it", async () => {
+    const gw = await fakeGateway((req, res) => {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ object: "list", data: [{ id: "big-pickle" }, { id: "gpt-x" }, { id: "gpt-x" }, { nope: 1 }] }));
+    });
+    const r = await call<ProbeResult>("POST", "/endpoints/probe", { baseUrl: `${gw.baseUrl}/`, apiKey: SECRET });
+    expect(r).toMatchObject({ status: 200, body: { models: ["big-pickle", "gpt-x"] } });
+    expect(gw.requests[0]).toMatchObject({ url: "/v1/models", auth: `Bearer ${SECRET}` });
+    expect(r.text).not.toContain(SECRET);
+  });
+
+  it("reuses the stored key of an existing endpoint", async () => {
+    const gw = await fakeGateway((_req, res) => res.end(JSON.stringify({ data: [{ id: "m" }] })));
+    await call("POST", "/endpoints", endpointBody({ id: "stored", baseUrl: gw.baseUrl, apiKey: SECRET }));
+    await call("POST", "/endpoints/probe", { baseUrl: gw.baseUrl, endpointId: "stored" });
+    expect(gw.requests[0]!.auth).toBe(`Bearer ${SECRET}`);
+  });
+
+  it("maps failures to 502 with a message that has no secret", async () => {
+    const denied = await fakeGateway((_req, res) => { res.statusCode = 401; res.end("nope"); });
+    const r1 = await call("POST", "/endpoints/probe", { baseUrl: denied.baseUrl, apiKey: SECRET });
+    expect(r1.status).toBe(502);
+    expect(r1.body.errors[0]).toContain("401");
+    expect(r1.text).not.toContain(SECRET);
+
+    const html = await fakeGateway((_req, res) => res.end("<html>"));
+    expect((await call("POST", "/endpoints/probe", { baseUrl: html.baseUrl })).status).toBe(502);
+
+    const hang = await fakeGateway(() => {}); // never answers
+    mount({ probeTimeoutMs: 80 });
+    const r2 = await call("POST", "/endpoints/probe", { baseUrl: hang.baseUrl });
+    expect(r2.status).toBe(502);
+    expect(r2.body.errors[0]).toMatch(/no answer/);
+    hang.server.closeAllConnections();
+
+    expect((await call("POST", "/endpoints/probe", { baseUrl: "ftp://x" })).status).toBe(400);
+    expect((await call("POST", "/endpoints/probe", {})).status).toBe(400);
+  });
+});
+
+describe("POST /endpoints/:id/test", () => {
+  it("sends a tiny completion and reports ok", async () => {
+    const gw = await fakeGateway((_req, res) => {
+      res.setHeader("content-type", "text/event-stream");
+      const chunk = (delta: object, finish: string | null) => `data: ${JSON.stringify({
+        id: "c1", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason: finish }],
+      })}\n\n`;
+      res.write(chunk({ role: "assistant", content: "ok" }, null));
+      res.write(chunk({}, "stop"));
+      res.end("data: [DONE]\n\n");
+    });
+    await call("POST", "/endpoints", endpointBody({ id: "gw", baseUrl: gw.baseUrl, apiKey: SECRET, models: [{ id: "m" }] }));
+    const r = await call<TestResult>("POST", "/endpoints/gw/test");
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ ok: true });
+    expect(r.body.message).toContain("ok");
+    const sent = gw.requests.find((q) => q.url.endsWith("/chat/completions"))!;
+    expect(sent.auth).toBe(`Bearer ${SECRET}`);
+    expect(JSON.parse(sent.body).messages.at(-1)).toMatchObject({ role: "user", content: "say ok" });
+    expect(r.text).not.toContain(SECRET);
+  });
+
+  it("reports a failing endpoint as {ok:false, message}", async () => {
+    const gw = await fakeGateway((_req, res) => { res.statusCode = 401; res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ error: { message: `bad key ${SECRET}` } })); });
+    await call("POST", "/endpoints", endpointBody({ id: "gw", baseUrl: gw.baseUrl, apiKey: SECRET, models: [{ id: "m" }] }));
+    const r = await call<TestResult>("POST", "/endpoints/gw/test");
+    expect(r.status).toBe(200);
+    expect(r.body.ok).toBe(false);
+    expect(r.body.message.length).toBeGreaterThan(0);
+    expect(r.text).not.toContain(SECRET);
+    expect((await call("POST", "/endpoints/ghost/test")).status).toBe(404);
+  }, 20_000);
+});
+
+describe("login sessions", () => {
+  /** A provider whose login prompts for a key, like envApiKeyAuth, plus a notify() and optional failure. */
+  function fakeProvider(opts: { fail?: boolean; oauth?: boolean } = {}) {
+    const ep = { id: "fake", name: "Fake", baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions" as const, models: [{ id: "fm" }] };
+    built.models.setProvider(createProvider({
+      id: "fake", name: "Fake", baseUrl: ep.baseUrl,
+      auth: {
+        apiKey: {
+          name: "Fake key",
+          login: async (i) => {
+            i.notify({ type: "info", message: "Welcome to Fake", links: [{ url: "https://example.test/keys", label: "Get a key" }] });
+            i.notify({ type: "auth_url", url: "https://example.test/auth?state=1" });
+            const key = await i.prompt({ type: "secret", message: "Enter Fake key" });
+            if (opts.fail) throw new Error(`rejected ${key}`);
+            return { type: "api_key", key };
+          },
+          resolve: async ({ credential }) => (credential?.key ? { auth: { apiKey: credential.key }, source: "stored credential" } : undefined),
+        },
+      },
+      models: endpointModels(ep) as never,
+      api: openAICompletionsApi(),
+    }));
+  }
+  const start = async (id = "fake", type = "api_key") => {
+    const r = await call<{ sessionId: string }>("POST", `/providers/${id}/login`, { type });
+    expect(r.status).toBe(201);
+    return r.body.sessionId;
+  };
+  const state = async (sid: string) => (await call<LoginState>("GET", `/logins/${sid}`)).body;
+
+  it("drives models.login(): events, a prompt, an answer, done", async () => {
+    fakeProvider();
+    const sid = await start();
+    const waiting = await until(async () => { const s = await state(sid); return s.prompt ? s : undefined; }, "prompt");
+    expect(waiting).toMatchObject({ providerId: "fake", type: "api_key", status: "running" });
+    expect(waiting.events).toEqual([
+      { type: "info", message: "Welcome to Fake", links: [{ url: "https://example.test/keys", label: "Get a key" }] },
+      { type: "auth_url", url: "https://example.test/auth?state=1" },
+    ]);
+    expect(waiting.prompt).toMatchObject({ type: "secret", message: "Enter Fake key" });
+
+    expect((await call("POST", `/logins/${sid}/answer`, { promptId: "wrong", text: SECRET })).status).toBe(409);
+    expect((await call("POST", `/logins/${sid}/answer`, { promptId: waiting.prompt!.id })).status).toBe(400);
+    const ans = await call("POST", `/logins/${sid}/answer`, { promptId: waiting.prompt!.id, text: SECRET });
+    expect(ans).toMatchObject({ status: 200, body: { ok: true } });
+
+    const done = await until(async () => { const s = await state(sid); return s.status === "done" ? s : undefined; }, "done");
+    expect(done.prompt).toBeNull();
+    expect(JSON.stringify(done)).not.toContain(SECRET);
+
+    const status = (await call<ProviderStatus[]>("GET", "/providers")).body.find((p) => p.id === "fake")!;
+    expect(status).toMatchObject({ configured: true, authType: "api_key" });
+    expect((await call<ModelOption[]>("GET", "/models")).body.map((m) => m.ref)).toEqual(["fake/fm"]);
+    expect(readFileSync(join(configDir, "credentials.json"), "utf8")).toContain(SECRET);
+    expect((await call("DELETE", `/logins/${sid}`)).status).toBe(200);
+    expect((await call("GET", `/logins/${sid}`)).status).toBe(404);
+  });
+
+  it("a failing login ends in status error with the secret scrubbed out", async () => {
+    fakeProvider({ fail: true });
+    const sid = await start();
+    const w = await until(async () => { const s = await state(sid); return s.prompt ? s : undefined; }, "prompt");
+    await call("POST", `/logins/${sid}/answer`, { promptId: w.prompt!.id, text: SECRET });
+    const failed = await until(async () => { const s = await state(sid); return s.status === "error" ? s : undefined; }, "error");
+    expect(failed.error).toBe("rejected [hidden]");
+    expect(JSON.stringify(failed)).not.toContain(SECRET);
+    expect((await call<ProviderStatus[]>("GET", "/providers")).body.find((p) => p.id === "fake")!.configured).toBe(false);
+  });
+
+  it("DELETE cancels a pending login via the AbortSignal; a new login for the same provider replaces the old", async () => {
+    fakeProvider();
+    const first = await start();
+    await until(async () => (await state(first)).prompt, "prompt");
+    expect((await call("DELETE", `/logins/${first}`)).status).toBe(200);
+    expect((await call("GET", `/logins/${first}`)).status).toBe(404);
+    expect((await call("POST", `/logins/${first}/answer`, { promptId: "x", text: "y" })).status).toBe(404);
+
+    const second = await start();
+    await until(async () => (await state(second)).prompt, "prompt 2");
+    const third = await start();
+    expect((await call("GET", `/logins/${second}`)).status).toBe(404);
+    await until(async () => (await state(third)).prompt, "prompt 3");
+    expect((await call<ProviderStatus[]>("GET", "/providers")).body.find((p) => p.id === "fake")!.configured).toBe(false);
+  });
+
+  it("sessions expire", async () => {
+    fakeProvider();
+    mount({ loginTtlMs: 60 });
+    const sid = await start();
+    expect((await call("GET", `/logins/${sid}`)).status).toBe(200);
+    await sleep(120);
+    expect((await call("GET", `/logins/${sid}`)).status).toBe(404);
+  });
+
+  it("rejects unsupported login types and unknown providers", async () => {
+    expect((await call("POST", "/providers/nope/login", { type: "oauth" })).status).toBe(404);
+    expect((await call("POST", "/providers/openai-codex/login", { type: "api_key" })).status).toBe(400);
+    fakeProvider();
+    expect((await call("POST", "/providers/fake/login", { type: "oauth" })).status).toBe(400);
+    expect((await call("POST", "/providers/fake/login", { type: "magic" })).status).toBe(400);
+    expect((await call("GET", "/logins/unknown")).status).toBe(404);
+  });
+
+  it("a real built-in oauth login starts with a select prompt and can be cancelled (nothing is answered, no network)", async () => {
+    const sid = await start("anthropic", "oauth");
+    const s = await until(async () => { const x = await state(sid); return x.prompt ? x : undefined; }, "first prompt");
+    expect(s.prompt!.type).toBe("select");
+    expect(s.prompt!.options!.length).toBeGreaterThan(0);
+    expect((await call("POST", `/logins/${sid}/answer`, { promptId: s.prompt!.id, text: "not-an-option" })).status).toBe(400);
+    expect((await call("DELETE", `/logins/${sid}`)).status).toBe(200);
+  });
+});

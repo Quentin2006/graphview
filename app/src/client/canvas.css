@@ -1,0 +1,105 @@
+/* Graph canvas: calm and flat. Dotted grid, flat node cards, ghosted controls. Uses tokens from styles.css. */
+#canvas { position: relative; flex: 1; min-width: 0; height: 100%; background: var(--bg); }
+
+.react-flow {
+  --xy-background-color: var(--bg);
+  --xy-node-border-radius: 10px;
+  background: var(--bg);
+  font-family: var(--font-sans);
+}
+.react-flow__renderer, .react-flow__pane { cursor: default; }
+.react-flow__node { cursor: pointer; }
+.react-flow__handle { opacity: 0; width: 6px; height: 6px; min-width: 0; min-height: 0; border: 0; background: transparent; pointer-events: none; }
+.react-flow__edge-path { fill: none; }
+
+/* --- Nodes: flat cards, full wrapped titles ----------------------------- */
+.node {
+  position: relative; box-sizing: border-box; width: 240px; min-height: 56px; height: auto; padding: 9px 12px;
+  display: flex; flex-direction: column; justify-content: center; gap: 2px;
+  background: var(--surface); color: var(--text);
+  border: 1px solid var(--line); border-radius: 10px;
+  transition: border-color var(--t), background var(--t);
+}
+.node:hover { border-color: var(--muted); }
+.node .t { display: flex; align-items: flex-start; gap: 8px; min-width: 0; font-size: 12.5px; font-weight: 500; line-height: 17px; }
+.node .t .dot { margin-top: 5px; }
+.node .tt { min-width: 0; white-space: normal; overflow-wrap: anywhere; word-break: normal; }
+.node .s { padding-left: 15px; font-size: 11px; color: var(--muted); line-height: 13px; }
+.node.waiting { opacity: 0.8; }
+
+/* failed: red border and a faint red tint */
+.node.failed { border-color: color-mix(in srgb, var(--failed) 60%, var(--line)); background: color-mix(in srgb, var(--failed) 8%, var(--surface)); }
+.node.failed:hover { border-color: var(--failed); }
+.node.failed .s { color: var(--failed); }
+
+/* needs you: amber border, faint tint and a small '!' badge */
+.node.attention { border-color: color-mix(in srgb, var(--attention) 70%, var(--line)); background: color-mix(in srgb, var(--attention) 7%, var(--surface)); }
+.node.attention:hover { border-color: var(--attention); }
+.node.attention .s { color: var(--attention); }
+.node .bang {
+  position: absolute; top: -9px; right: -9px; z-index: 1;
+  width: 18px; height: 18px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  color: var(--accent-fg); background: var(--attention);
+  border: 2px solid var(--bg); box-sizing: content-box;
+}
+.node .bang svg { display: block; }
+
+/* selected: accent ring */
+.node.sel, .node.sel:hover { border-color: var(--accent); outline: 1px solid var(--accent); }
+.node.failed.sel, .node.failed.sel:hover { border-color: var(--failed); outline-color: var(--failed); }
+.node.attention.sel, .node.attention.sel:hover { border-color: var(--attention); outline-color: var(--attention); }
+
+/* status dot */
+.dot { display: inline-block; flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--waiting); vertical-align: middle; }
+.dot.running { animation: node-pulse 1.8s ease-in-out infinite; }
+@keyframes node-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .4; } }
+@media (prefers-reduced-motion: reduce) { .dot.running { animation: none; } }
+
+/* --- Edge labels: only the selected node's edges get one ---------------- */
+.elabel {
+  position: absolute; pointer-events: none;
+  max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  padding: 0 6px; border-radius: var(--radius-xs);
+  font: 10px/16px var(--font-mono); color: var(--muted);
+  background: var(--bg);
+}
+.elabel.hot { color: var(--muted); }
+
+/* --- Empty canvas hint ------------------------------------------------- */
+.empty-hint {
+  position: absolute; inset: 0; z-index: 4; display: flex; align-items: center; justify-content: center;
+  padding: 24px; text-align: center; pointer-events: none;
+  font-size: 12.5px; line-height: 1.5; color: var(--muted);
+}
+
+/* --- Controls: ghosted ------------------------------------------------- */
+.react-flow__controls {
+  margin: 12px; display: flex; flex-direction: column; overflow: hidden;
+  background: var(--surface); border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
+  box-shadow: none;
+}
+.react-flow__controls-button {
+  width: 28px; height: 28px; min-height: 0; padding: 0; display: flex; align-items: center; justify-content: center;
+  background: transparent; color: var(--muted); border: 0; border-radius: 0;
+  border-bottom: 1px solid var(--line-soft);
+}
+.react-flow__controls-button:last-child { border-bottom: 0; }
+.react-flow__controls-button:hover { background: var(--bg-active); color: var(--text); }
+.react-flow__controls-button svg { width: 12px; height: 12px; fill: currentColor; max-width: 12px; max-height: 12px; }
+.react-flow__minimap { background: var(--surface); border: 1px solid var(--line-soft); border-radius: var(--radius-sm); }
+.react-flow__attribution { display: none; }
+
+/* --- Node kinds & branches ---------------------------------------------- */
+.node.tinted { border-left: 2px solid color-mix(in srgb, var(--branch) 55%, var(--line)); }
+.node .kg { flex: none; width: 11px; text-align: center; font: 11px/17px var(--font-mono); color: var(--muted); }
+.node .detail.mono {
+  margin-left: 15px; min-width: 0; font: 10.5px/15px var(--font-mono); color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.node .kindname { color: var(--accent); }
+.node .attempt { color: var(--muted); }
+.node .s > * + *::before { content: " · "; color: var(--line); }
+
+/* fork edges: accent-tinted arrow and marker; dashing still means source not done */
+.elabel.fork { color: color-mix(in srgb, var(--accent) 78%, var(--muted)); }

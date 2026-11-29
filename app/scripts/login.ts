@@ -1,7 +1,9 @@
-// npm run login -- anthropic   (subscription OAuth, saved to Graphview's own credential store)
+// npm run login -- <provider> [oauth|api_key]   e.g. anthropic, openai-codex, openai, or a custom endpoint id.
+// Saved to Graphview's own credential store (never ~/.pi).
 import { createInterface } from "node:readline/promises";
 import { createGraphviewModels } from "../src/server/engine/models.ts";
 import { credentialsPath } from "../src/server/engine/paths.ts";
+import { loginOptions } from "../src/server/engine/providers.ts";
 
 /** Read a secret without echoing it (raw mode on a TTY; piped stdin falls back to a plain line). */
 async function readSecret(message: string): Promise<string> {
@@ -32,15 +34,29 @@ async function readSecret(message: string): Promise<string> {
 }
 
 const provider = process.argv[2] ?? "anthropic";
-if (provider !== "anthropic") {
-  console.error(`Graphview login only wires the anthropic provider (got "${provider}")`);
+const { models, store } = createGraphviewModels();
+const known = models.getProviders();
+const target = models.getProvider(provider);
+if (!target) {
+  console.error(`Unknown provider "${provider}". Available: ${known.map((p) => p.id).join(", ")}`);
   process.exit(2);
 }
-const { models, store } = createGraphviewModels();
+// Default: subscription OAuth when the provider offers it, otherwise an API key.
+const requested = process.argv[3];
+if (requested !== undefined && requested !== "oauth" && requested !== "api_key") {
+  console.error(`Login type must be "oauth" or "api_key" (got "${requested}")`);
+  process.exit(2);
+}
+const type: "oauth" | "api_key" = requested ?? (target.auth.oauth ? "oauth" : "api_key");
+if (type === "oauth" ? !target.auth.oauth : !target.auth.apiKey?.login) {
+  const offers = [target.auth.oauth ? "oauth" : "", target.auth.apiKey?.login ? "api_key" : ""].filter(Boolean).join(", ");
+  console.error(`${target.name} does not support ${type} login (it supports: ${offers || "nothing interactive"})`);
+  process.exit(2);
+}
 await store.ensureDir();
 const rl = createInterface({ input: process.stdin, output: process.stdout });
 try {
-  await models.login(provider, "oauth", {
+  await models.login(provider, type, {
     prompt: async (p) => {
       const opts = p.signal ? { signal: p.signal } : {};
       if (p.type === "select") {
@@ -62,7 +78,7 @@ try {
       } else if (event.type === "device_code") console.log(`Code: ${event.userCode} at ${event.verificationUri}`);
       else if (event.type === "progress") console.log(event.message);
     },
-  });
+  }, loginOptions());
   console.log(`Logged in. Saved to ${credentialsPath()}`);
 } finally {
   rl.close();

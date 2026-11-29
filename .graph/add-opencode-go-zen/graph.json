@@ -1,0 +1,86 @@
+{
+  "name": "add-opencode-go-zen",
+  "goal": "Make OpenCode Go and OpenCode Zen officially supported built-in providers (API-key sign-in on the Accounts tab) that send the required x-opencode-session header, so requests no longer fail with 400 MissingSessionID.",
+  "version": 1,
+  "parallelCap": 2,
+  "nodes": [
+    {
+      "id": "server-providers",
+      "title": "Register OpenCode Go + Zen as built-in providers",
+      "prompt": "You are working in the Graphview repo. app/ is a Node >=22.19 + TypeScript ESM project (Hono server in app/src/server, React client in app/src/client, shared types in app/src/shared). Tests are vitest files *.test.ts under app/src; imports use explicit .ts extensions; erasableSyntaxOnly is on; 2-space indent, double quotes. Run commands from app/ (npm run typecheck, npm test). Do NOT add npm dependencies. Do NOT edit any file under app/src/client, README.md or docs/ (another node owns them).\n\nPROBLEM: users connect OpenCode Go as a *custom endpoint* (generic OpenAI-compatible provider). OpenCode's gateway rejects those requests with: 400 {\"type\":\"MissingSessionID\",\"message\":\"Request is missing x-opencode-session and cannot be routed efficiently...\"}. Custom endpoints never send that header.\n\nWHAT EXISTS: the installed @earendil-works/pi-ai 1.6.1 already ships both providers: `opencodeProvider()` from \"@earendil-works/pi-ai/providers/opencode\" (id \"opencode\", name \"OpenCode Zen\") and `opencodeGoProvider()` from \"@earendil-works/pi-ai/providers/opencode-go\" (id \"opencode-go\", name \"OpenCode Go\"). Both use envApiKeyAuth (stored credential wins, else env OPENCODE_API_KEY; includes a key login prompt) and wrap every API with `withOpenCodeSessionHeader` (app/node_modules/@earendil-works/pi-ai/dist/providers/opencode-headers.js), which adds `x-opencode-session: <options.sessionId>` ONLY when the stream options carry a `sessionId`. The pi-durable Harness already passes `sessionId` for Architect and node generations (see app/node_modules/@earendil-works/pi-durable/dist/harness/generation.js, `ensureProviderSessionId`), so agent sessions will work once the providers are registered. Read those dist files to confirm before you code.\n\nDO:\n1. app/src/server/engine/providers.ts: add opencodeProvider() and opencodeGoProvider() to `builtinProviders()` after the existing three (order: anthropic, openai, openai-codex, opencode-go, opencode). Update the doc comment.\n2. app/src/shared/settings.ts: add \"opencode-go\" and \"opencode\" to BUILTIN_PROVIDER_IDS (same order; they stay reserved). This also drives provider ordering in settings-api.ts providerList(). Check that nothing else treats BUILTIN_PROVIDER_IDS as 'exactly three' (search the server code, e.g. isBuiltinProvider / unregisterEndpoint / removeEndpoint) and keep behaviour correct.\n3. Direct one-shot model calls that bypass the Harness must also send a session id, otherwise OpenCode models fail there too: in app/src/server/engine/titles.ts pass `sessionId: randomUUID()` (node:crypto) in the completeSimple options; in app/src/server/settings-api.ts POST /endpoints/:id/test do the same. Search app/src/server for any other models.completeSimple / streamSimple / complete / stream call and do the same.\n4. Existing users who set OpenCode up as a custom endpoint: in buildEndpointProvider (providers.ts), when the endpoint's baseUrl hostname is opencode.ai or ends with .opencode.ai, wrap its api streams with the same session-header behaviour (import withOpenCodeSessionHeader from \"@earendil-works/pi-ai/providers/opencode-headers\" if the package exports allow it — the exports map has \"./providers/*\"; if typing/import fails, implement an equivalent small wrapper locally that adds the header from options.sessionId without overriding an existing header, case-insensitively).\n5. Zen also declares classifier models (OPENCODE_CLASSIFIER_MODELS, api \"typesafe-system-one\") which are not chat models. Check whether they appear in models.getModels(\"opencode\") / getAvailable(). If they do, make sure they are not offered as chat models: filter them out of GET /models in settings-api.ts and out of listAvailableModels in app/src/server/engine/prompt.ts, and make SettingsService.validateModel reject them for roles (only keep models whose api is one of anthropic-messages, openai-completions, openai-responses, google-generative-ai). If they do not appear, do nothing for this step and say so in your summary.\n6. Tests: update app/src/server/providers.test.ts (the 'registers anthropic, openai and openai-codex' test now expects five ids; add assertions that opencode-go and opencode exist, have apiKey auth and no oauth, and have models; add OPENCODE_API_KEY to the AMBIENT list so the env never makes them configured). Add a test that an opencode-go model stream request carries the x-opencode-session header when a sessionId is passed — e.g. stub globalThis.fetch with vi.fn capturing the request headers and call models.streamSimple/completeSimple on an opencode-go model with a stored API key and sessionId; if the SDK makes that impractical, test the custom-endpoint wrapper from step 4 instead with a fake api stream. Add a test for the opencode.ai custom-endpoint wrapping. Fix any other tests (settings-api.test.ts, graph-models.test.ts, api.test.ts, ...) that assumed exactly three built-in providers, and add OPENCODE_API_KEY to their ambient-env stubs where such lists exist.\n\nDONE when `npm run typecheck` and `npm test` pass in app/. In your summary list: the provider ids/names, exact files changed, whether classifier models needed filtering, and anything the UI node should know (the provider ids are \"opencode-go\" and \"opencode\", both API-key only, statuses come from GET /providers).",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/providers.ts",
+          "app/src/shared/settings.ts",
+          "app/src/server/engine/titles.ts",
+          "app/src/server/engine/prompt.ts",
+          "app/src/server/engine/settings.ts",
+          "app/src/server/engine/models.ts",
+          "app/src/server/settings-api.ts",
+          "app/src/server/providers.test.ts",
+          "app/src/server/settings-api.test.ts",
+          "app/src/server/graph-models.test.ts",
+          "app/src/server/api.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npx vitest run src/server/providers.test.ts src/server/settings-api.test.ts"
+      },
+      "model": "anthropic/claude-haiku-5-5"
+    },
+    {
+      "id": "client-accounts",
+      "title": "Accounts cards + docs for OpenCode Go and Zen",
+      "prompt": "You are working in the Graphview repo: React 19 client in app/src/client (plain CSS, 2-space indent, double quotes, explicit .ts/.tsx import extensions, erasableSyntaxOnly). Do NOT add npm dependencies. Only edit app/src/client/SettingsDialog.tsx, README.md and docs/ui-overhaul-notes.md — another node is changing the server in parallel; do not touch app/src/server or app/src/shared.\n\nCONTEXT: the server is getting two new built-in providers from @earendil-works/pi-ai: id \"opencode-go\" (name \"OpenCode Go\") and id \"opencode\" (name \"OpenCode Zen\"). Both are API-key only (no OAuth). Their status comes from GET /providers like the others, and PUT /providers/:id/key stores the key, exactly as for the existing \"openai\" card. Previously users had to add OpenCode as a custom endpoint, which fails with 400 MissingSessionID because custom endpoints do not send OpenCode's x-opencode-session header; the built-in providers do.\n\nDO:\n1. In SettingsDialog.tsx, add two entries to the ACCOUNTS array after the existing three:\n   - { id: \"opencode-go\", title: \"OpenCode Go\", blurb: \"Open coding models through your OpenCode Go subscription. Paste the API key from opencode.ai.\", oauth: false, key: true }\n   - { id: \"opencode\", title: \"OpenCode Zen\", blurb: \"Pay-as-you-go access to curated coding models through OpenCode Zen. Paste the API key from opencode.ai.\", oauth: false, key: true }\n   AccountCard already handles key-only providers (like \"openai\"); reuse it, no new component. Make sure a card whose status is missing still renders sensibly (it shows \"Unknown\").\n2. In the Endpoints tab help text (around the paragraph that says \"Connect any server that speaks a supported chat API, such as OpenCode, LM Studio, Ollama...\") and the examples line further down that mentions OpenCode: remove OpenCode as a custom-endpoint example and add a short note such as \"For OpenCode Go or Zen, use the Accounts tab instead.\" Keep LM Studio / Ollama examples.\n3. README.md and docs/ui-overhaul-notes.md: wherever providers are listed or OpenCode is described as a custom endpoint (docs/ui-overhaul-notes.md has a table row \"| OpenCode | the OpenAI-compatible URL OpenCode shows you | ...\"), update so OpenCode Go and OpenCode Zen are listed as built-in, API-key providers on the Accounts tab (key also read from the OPENCODE_API_KEY environment variable). Keep edits small and in the existing style.\n\nDONE when the client still typechecks (cd app && npx tsc -p . --noEmit may show errors from the parallel server work in progress; only make sure SettingsDialog.tsx itself has no type errors) and your summary lists exactly what text changed.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/client/SettingsDialog.tsx",
+          "README.md",
+          "docs/ui-overhaul-notes.md"
+        ],
+        "summary": true
+      },
+      "model": "strata/qwen3.8-flash-next-coder-iq1_m"
+    },
+    {
+      "id": "verify",
+      "title": "Typecheck, test and build",
+      "prompt": "You are the final verification node for the Graphview change 'OpenCode Go and OpenCode Zen as built-in providers'. The repo's app/ is a Node >=22.19 + TypeScript ESM project (scripts in app/package.json: npm run typecheck, npm test, npm run build). Upstream nodes changed: server provider registration (app/src/server/engine/providers.ts registers opencodeGoProvider() and opencodeProvider() from @earendil-works/pi-ai; app/src/shared/settings.ts BUILTIN_PROVIDER_IDS gains \"opencode-go\" and \"opencode\"; one-shot completeSimple calls in titles.ts and settings-api.ts now pass a sessionId so the x-opencode-session header is sent; custom endpoints on opencode.ai get the header too), and the client Accounts tab (app/src/client/SettingsDialog.tsx) gained OpenCode Go and OpenCode Zen key cards, plus docs.\n\nDO, from app/:\n1. Run npm run typecheck, npm test and npm run build. Fix any failure with minimal, targeted edits (stay consistent with the upstream design; do not add dependencies).\n2. Review for consistency: the ids in ACCOUNTS (SettingsDialog.tsx) match the server provider ids exactly (\"opencode-go\", \"opencode\"); RESERVED_PROVIDER_IDS still includes them; no remaining test or code assumes exactly three built-in providers; every direct models.completeSimple/streamSimple call in app/src/server passes a sessionId; no secret (API key) can appear in settings.json or any API response.\n3. Do not refactor beyond what's needed.\n\nDONE when all three commands pass. Summarize results and any fixes you made (file + reason).",
+      "input": {
+        "files": [
+          "app/src/server/engine/providers.ts",
+          "app/src/shared/settings.ts",
+          "app/src/client/SettingsDialog.tsx"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/**",
+          "README.md",
+          "docs/ui-overhaul-notes.md"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npm test && npm run build"
+      },
+      "model": "anthropic/claude-haiku-5-5"
+    }
+  ],
+  "edges": [
+    {
+      "from": "server-providers",
+      "to": "verify",
+      "label": "opencode + opencode-go built-in providers, session ids"
+    },
+    {
+      "from": "client-accounts",
+      "to": "verify",
+      "label": "Accounts cards + docs"
+    }
+  ],
+  "defaultModel": "anthropic/claude-sonnet-5-5"
+}

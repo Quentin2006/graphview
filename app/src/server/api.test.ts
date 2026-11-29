@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it } from "vitest";
-import { cpSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "./app.ts";
@@ -7,11 +7,16 @@ import type { Graph } from "../shared/types.ts";
 
 let app: ReturnType<typeof createApp>;
 let dir: string;
+let dataDir: string;
 beforeEach(() => {
+  dataDir = mkdtempSync(join(tmpdir(), "graphview-test-data-"));
+  process.env.GRAPHVIEW_DATA_DIR = dataDir;
   dir = mkdtempSync(join(tmpdir(), "graphview-test-"));
   cpSync(new URL("../../fixtures/recipe-app", import.meta.url), dir, { recursive: true });
   app = createApp({ projectDir: dir });
 });
+
+afterEach(() => { delete process.env.GRAPHVIEW_DATA_DIR; });
 
 const get = async (p: string) => app.request(p);
 const put = (name: string, body: unknown) =>
@@ -125,5 +130,87 @@ describe("API", () => {
     const list = await (await get("/api/graphs")).json();
     expect(list.find((g: any) => g.name === "bad name")).toMatchObject({ invalid: true });
     expect((await get("/api/graphs/add-dark-mode")).status).toBe(200);
+  });
+
+  describe("DELETE /graphs/:name", () => {
+    const del = (name: string) => app.request(`/api/graphs/${name}`, { method: "DELETE" });
+    const names = async () => (await (await get("/api/graphs")).json()).map((g: any) => g.name);
+
+    /** A fake engine with just enough state to prove a deleted name starts clean. */
+    function fakeEngine() {
+      let nextId = 1;
+      const forgotten: Array<[string, number | null]> = [];
+      const status: Record<string, string> = {};
+      const fake = {
+        createArchitect: async () => nextId++,
+        sendMessage: async () => {},
+        hasConversation: async () => true,
+        forgetGraph: async (name: string, id: number | null) => { forgotten.push([name, id]); delete status[name]; },
+        run: { runView: async (name: string) => (status[name] ? { status: status[name], nodes: {}, inbox: [] } : null) },
+      };
+      return { fake, forgotten, status };
+    }
+    const create = (name: string) => app.request("/api/graphs", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name, goal: "Build it" }),
+    });
+
+    it("removes a designed graph from the list and from disk, and nothing else", async () => {
+      const readme = join(dir, "README.md");
+      writeFileSync(readme, "keep me\n");
+      const other = readFileSync(join(dir, ".graph/add-dark-mode/graph.json"), "utf8");
+      const res = await del("recipe-app-v1");
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ ok: true });
+      expect(await names()).toEqual(["add-dark-mode"]);
+      expect(existsSync(join(dir, ".graph/recipe-app-v1"))).toBe(false);
+      expect((await get("/api/graphs/recipe-app-v1")).status).toBe(404);
+      expect(readFileSync(join(dir, ".graph/add-dark-mode/graph.json"), "utf8")).toBe(other);
+      expect(readFileSync(readme, "utf8")).toBe("keep me\n");
+      expect(readdirSync(join(dir, ".graph"))).toEqual(["add-dark-mode"]);
+    });
+
+    it("returns 400 for a bad name and 404 for an unknown graph", async () => {
+      expect((await del("..%2Fetc")).status).toBe(400);
+      expect((await del("a.b")).status).toBe(400);
+      const res = await del("nope");
+      expect(res.status).toBe(404);
+      expect((await res.json()).errors).toHaveLength(1);
+      expect(await names()).toEqual(["add-dark-mode", "recipe-app-v1"]);
+    });
+
+    it("refuses with 409 while the graph is running and deletes nothing", async () => {
+      const { fake, forgotten, status } = fakeEngine();
+      app = createApp({ projectDir: dir, engine: fake as any });
+      status["recipe-app-v1"] = "running";
+      const res = await del("recipe-app-v1");
+      expect(res.status).toBe(409);
+      expect((await res.json()).errors.join()).toMatch(/pause/i);
+      expect(forgotten).toEqual([]);
+      expect(existsSync(join(dir, ".graph/recipe-app-v1/graph.json"))).toBe(true);
+      // paused: allowed
+      status["recipe-app-v1"] = "paused";
+      expect((await del("recipe-app-v1")).status).toBe(200);
+      expect(forgotten).toEqual([["recipe-app-v1", null]]);
+    });
+
+    it("deletes a draft (Architect only) graph, and a new graph of the same name starts clean", async () => {
+      const { fake, forgotten, status } = fakeEngine();
+      app = createApp({ projectDir: dir, engine: fake as any, defaultModel: { provider: "faux", modelId: "m" } });
+      expect((await create("fresh")).status).toBe(201);
+      status.fresh = "done"; // stale run status that must not survive
+      expect(await names()).toContain("fresh");
+
+      expect((await del("fresh")).status).toBe(200);
+      expect(forgotten).toEqual([["fresh", 1]]);
+      expect(await names()).not.toContain("fresh");
+      expect((await get("/api/graphs/fresh")).status).toBe(404);
+      expect((await del("fresh")).status).toBe(404);
+
+      expect((await create("fresh")).status).toBe(201);
+      const again = await (await get("/api/graphs/fresh")).json();
+      expect(again).toMatchObject({ draft: true, live: null });
+      expect((await (await get("/api/graphs")).json()).find((g: any) => g.name === "fresh")).toMatchObject({ status: "draft", draft: true });
+      expect(await (await app.request("/api/graphs/fresh")).json()).toMatchObject({ architect: true });
+    });
   });
 });

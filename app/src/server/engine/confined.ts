@@ -4,6 +4,7 @@ import { open, readdir, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { Worker } from "node:worker_threads";
 import picomatch from "picomatch";
+import { MAX_UPLOAD_BYTES, sniffImage, type ImageMime } from "../uploads.ts";
 
 export class ConfineError extends Error {}
 
@@ -48,6 +49,48 @@ async function looksBinary(path: string): Promise<boolean> {
   } finally {
     await fh.close();
   }
+}
+
+/** An image file read for the model: base64 data in the shape of pi-ai's ImageContent. */
+export interface ImageRead { rel: string; mimeType: ImageMime; data: string; size: number }
+
+/** The image a project path holds (png/jpeg/webp/gif by magic bytes, max 8 MB), or null when it is not one. Confined like every read. */
+export async function readImageTool(projectDir: string, p: string): Promise<ImageRead | null> {
+  const { abs, rel } = await resolveInside(projectDir, p);
+  const st = await stat(abs);
+  if (!st.isFile()) return null;
+  const fh = await open(abs, "r");
+  try {
+    const head = Buffer.alloc(16);
+    const { bytesRead } = await fh.read(head, 0, 16, 0);
+    const mimeType = sniffImage(head.subarray(0, bytesRead));
+    if (!mimeType) return null;
+    if (st.size > MAX_UPLOAD_BYTES) {
+      throw new ConfineError(`"${rel}" is an image of ${(st.size / 1024 / 1024).toFixed(1)} MB, larger than the ${MAX_UPLOAD_BYTES / 1024 / 1024} MB limit`);
+    }
+    const buf = Buffer.alloc(st.size);
+    const { bytesRead: n } = await fh.read(buf, 0, st.size, 0);
+    return { rel, mimeType, data: buf.subarray(0, n).toString("base64"), size: n };
+  } finally {
+    await fh.close();
+  }
+}
+
+export type FileOrImage = { type: "text"; text: string } | { type: "image"; image: ImageRead };
+
+/**
+ * The `read` tool's body: an image file comes back as an image when the model can see images (`vision`), as a plain
+ * explanation when it cannot; anything else is read as text (binary files are refused as before).
+ * `vision.model` names the model in the message when it cannot.
+ */
+export async function readFileOrImage(
+  projectDir: string, p: string, offset: number | undefined, limit: number | undefined,
+  vision: { canSee: true } | { canSee: false; model: string },
+): Promise<FileOrImage> {
+  const image = await readImageTool(projectDir, p);
+  if (!image) return { type: "text", text: await readFileTool(projectDir, p, offset, limit) };
+  if (!vision.canSee) return { type: "text", text: `${image.rel} is an image but the model ${vision.model} cannot read images` };
+  return { type: "image", image };
 }
 
 export async function readFileTool(projectDir: string, p: string, offset?: number, limit?: number): Promise<string> {

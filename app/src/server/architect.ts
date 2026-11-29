@@ -1,20 +1,34 @@
 // The Architect's durable side: its conversation id per graph, the pending proposal, and applying it.
 // Applying writes .graph/<name>/graph.json only. Git history belongs to the user.
 import { createHash } from "node:crypto";
-import { mkdir, readdir, readFile, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, mkdir, readdir, readFile, realpath, rm } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { canonical, readJson, writeAtomic } from "./fsutil.ts";
 import { validateGraph } from "../shared/validate.ts";
 import type { Graph, GraphNode } from "../shared/types.ts";
-import type { Engine, ProposeResult } from "./engine/engine.ts";
+import type { ChatImage, Engine, ProposeResult } from "./engine/engine.ts";
+import { extensionOf, loadAsBase64, readUpload, writeBinaryAtomic } from "./uploads.ts";
 import { projectDataDir } from "./engine/paths.ts";
-import { formatModel, type ModelRef } from "./engine/settings.ts";
+import type { Models } from "@earendil-works/pi-ai";
+import { formatModel, type ModelRef, type SettingsService } from "./engine/settings.ts";
+
+/** A screenshot sent in the Architect conversation: the upload id and its stable name in the graph (`shot-<n>.<ext>`). */
+export interface ArchitectAttachment {
+  id: string;
+  mime: string;
+  name: string;
+}
 
 export interface ArchitectMeta {
   conversationId: number;
   goal: string;
   model: string;
+  /** Every upload sent in this conversation, in order. Apply copies them to .graph/<graph>/refs/<name>. */
+  attachments?: ArchitectAttachment[];
 }
+
+export const MAX_ATTACHMENTS = 5;
+const ATTACHMENT_NAME_RE = /^shot-\d+\.(png|jpg|webp|gif)$/;
 
 /** What the proposal was built on: approving is refused if graph.json no longer matches. */
 export interface ProposalBase {
@@ -94,8 +108,15 @@ export function diffGraphs(oldGraph: Graph | null, next: Graph): string[] {
 // ---- propose_graph --------------------------------------------------------
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
+export interface ProposeDeps {
+  /** The live model list; node.model is checked against it. Omitted: node models are not checked. */
+  models?: Pick<Models, "getAvailable">;
+  /** The default node model becomes graph.defaultModel. Omitted or failing: the Architect's own model. */
+  settings?: Pick<SettingsService, "resolveNodeModel">;
+}
+
 /** Validate and store a proposal; never write graph.json. Errors go back to the Architect. */
-export function createProposeHandler(projectDir: string, log: (msg: string) => void = () => {}) {
+export function createProposeHandler(projectDir: string, log: (msg: string) => void = () => {}, deps: ProposeDeps = {}) {
   return async (conversationId: number, raw: unknown): Promise<ProposeResult> => {
     const found = (await listArchitects(projectDir)).find(([, m]) => m.conversationId === conversationId);
     if (!found) return { ok: false, text: `No graph folder owns conversation ${conversationId}; the proposal was not stored.` };
@@ -111,7 +132,25 @@ export function createProposeHandler(projectDir: string, log: (msg: string) => v
     }
     candidate.name = name;
     candidate.version = (current?.version ?? 0) + 1; // the app owns the version
-    candidate.defaultModel = meta.model;
+    let nodeDefault = meta.model;
+    if (deps.settings) {
+      try { nodeDefault = formatModel(await deps.settings.resolveNodeModel()); } catch { /* keep the Architect's model */ }
+    }
+    candidate.defaultModel = nodeDefault;
+    if (deps.models && Array.isArray(candidate.nodes)) {
+      const available = (await deps.models.getAvailable().catch(() => [])).map((m) => `${m.provider}/${m.id}`);
+      const problems: string[] = [];
+      for (const n of candidate.nodes) {
+        if (!isObj(n) || n.model === undefined || typeof n.model !== "string") continue; // other shapes: validateGraph reports them
+        if (!available.includes(n.model)) problems.push(`node "${String(n.id)}": model "${n.model}" is not one of the available models`);
+      }
+      if (problems.length) {
+        return {
+          ok: false,
+          text: `The graph was rejected. Fix every error and call propose_graph again:\n- ${problems.join("\n- ")}\nAvailable models: ${available.length ? available.join(", ") : "(none)"}. Omit "model" on a node to use the default.`,
+        };
+      }
+    }
     if (candidate.parallelCap === undefined) candidate.parallelCap = 2;
 
     const result = validateGraph(candidate);
@@ -138,7 +177,11 @@ async function proposeBase(projectDir: string, name: string): Promise<ProposalBa
   return { version, sha256: createHash("sha256").update(raw).digest("hex") };
 }
 
-export interface ApplyResult { graph: Graph }
+export interface ApplyResult {
+  graph: Graph;
+  /** Present when the Architect conversation has screenshots: where they went. Failures never fail the apply. */
+  refs?: { saved: string[]; problems: string[] };
+}
 
 export type ApplyOutcome =
   | { ok: false; status: 409; error: string }
@@ -148,7 +191,9 @@ export type ApplyOutcome =
  * Apply the pending proposal: refuse if graph.json changed since the proposal was made, write it
  * atomically, drop the proposal and tell the Architect. Callers serialize per graph.
  */
-export async function applyProposal(projectDir: string, name: string, engine: Engine | null): Promise<ApplyOutcome> {
+export async function applyProposal(
+  projectDir: string, name: string, engine: Engine | null, log: (msg: string) => void = (m) => console.warn(m),
+): Promise<ApplyOutcome> {
   const proposal = await readProposal(projectDir, name);
   if (!proposal) return { ok: false, status: 409, error: "no pending proposal" };
   const base = await proposeBase(projectDir, name);
@@ -160,10 +205,63 @@ export async function applyProposal(projectDir: string, name: string, engine: En
   await writeAtomic(graphJsonPath(projectDir, name), JSON.stringify(graph, null, 2) + "\n");
   await rm(proposalPath(projectDir, name), { force: true });
   const meta = await readArchitect(projectDir, name);
-  if (meta && engine) {
-    await engine.note(meta.conversationId, `Proposal saved as v${graph.version}. Review your git diff and commit when you're ready.`).catch(() => {});
+  let refs: ApplyResult["refs"];
+  if (meta?.attachments?.length) {
+    refs = await saveRefs(projectDir, name, meta.attachments, log);
   }
-  return { ok: true, result: { graph } };
+  if (meta && engine) {
+    let message = `Proposal saved as v${graph.version}. Review your git diff and commit when you're ready.`;
+    if (refs?.saved.length) message += ` Reference screenshots are in the project: ${refs.saved.join(", ")}.`;
+    if (refs?.problems.length) message += ` Some screenshots could not be saved (${refs.problems.join("; ")}); the node prompts must then describe them in words.`;
+    await engine.note(meta.conversationId, message).catch(() => {});
+  }
+  return { ok: true, result: { graph, ...(refs ? { refs } : {}) } };
+}
+
+/**
+ * Copy the conversation's screenshots to <project>/.graph/<graph>/refs/<name>: mkdir -p, atomic writes, never overwriting
+ * a different file. This is the only thing besides graph.json that Apply writes. Failures are collected, not thrown.
+ */
+async function saveRefs(projectDir: string, name: string, attachments: readonly ArchitectAttachment[], log: (msg: string) => void) {
+  const saved: string[] = [];
+  const problems: string[] = [];
+  const refsDir = join(graphDir(projectDir, name), "refs");
+  const rel = (n: string) => `.graph/${name}/refs/${n}`;
+  try {
+    await mkdir(refsDir, { recursive: true });
+    // refs/ must be a real folder inside the graph folder, never a link out of it
+    const realRefs = await realpath(refsDir);
+    const realGraph = await realpath(graphDir(projectDir, name));
+    if (dirname(realRefs) !== realGraph) throw new Error("refs is not a plain folder of the graph");
+  } catch (e) {
+    log(`graph "${name}": cannot prepare the refs folder: ${(e as Error).message}`);
+    return { saved, problems: [`cannot prepare .graph/${name}/refs: ${(e as Error).message}`] };
+  }
+  for (const att of attachments) {
+    try {
+      if (!ATTACHMENT_NAME_RE.test(att.name)) throw new Error("invalid attachment name");
+      const dest = join(refsDir, att.name);
+      const up = await readUpload(projectDir, att.id);
+      if (!up) {
+        log(`graph "${name}": upload ${att.id} (${att.name}) is missing; not saved`);
+        problems.push(`${att.name}: the uploaded file is missing`);
+        continue;
+      }
+      const existing = await lstat(dest).catch(() => null);
+      if (existing) {
+        const same = existing.isFile() && existing.size === up.bytes.length && Buffer.compare(await readFile(dest), Buffer.from(up.bytes)) === 0;
+        if (same) saved.push(rel(att.name));
+        else problems.push(`${att.name}: a different file already exists at ${rel(att.name)}; left untouched`);
+        continue;
+      }
+      await writeBinaryAtomic(dest, up.bytes, 0o644);
+      saved.push(rel(att.name));
+    } catch (e) {
+      log(`graph "${name}": could not save ${att.name}: ${(e as Error).message}`);
+      problems.push(`${att.name}: ${(e as Error).message}`);
+    }
+  }
+  return { saved, problems };
 }
 
 /** Drop the pending proposal and tell the Architect, which may then re-plan. */
@@ -178,11 +276,62 @@ export async function discardProposal(projectDir: string, name: string, engine: 
   return true;
 }
 
-/** A new graph's first Architect, created before any graph.json exists. */
-export async function createArchitectForGraph(projectDir: string, name: string, goal: string, model: ModelRef, engine: Engine): Promise<ArchitectMeta> {
+/**
+ * Forget a graph's runtime side: engine data (Architect turn, run state, node sessions) and the state folder
+ * (architect.json, proposal.json). Only ever removes <dataDir>/graphs/<name>; callers validate `name` first.
+ */
+export async function deleteGraphState(projectDir: string, name: string, engine: Engine | null): Promise<void> {
+  const meta = await readArchitect(projectDir, name).catch(() => null);
+  if (engine) await engine.forgetGraph(name, meta && typeof meta.conversationId === "number" ? meta.conversationId : null);
+  const root = join(projectDataDir(projectDir), "graphs");
+  const dir = stateGraphDir(projectDir, name);
+  if (dirname(dir) !== root || basename(dir) !== name) throw new Error("refusing to delete outside the graph state folder");
+  await rm(dir, { recursive: true, force: true });
+}
+
+/**
+ * Record the uploads of a chat message in architect.json (stable names `shot-<n>.<ext>`, n per graph across messages),
+ * tell the Architect where each will be saved, and load the bytes for the model. Callers serialize per graph.
+ */
+async function attachUploads(projectDir: string, name: string, meta: ArchitectMeta, ids: readonly string[], engine: Engine): Promise<{ meta: ArchitectMeta; images: ChatImage[] }> {
+  const images = await loadAsBase64(projectDir, ids);
+  const known = [...(meta.attachments ?? [])];
+  let n = known.reduce((max, a) => Math.max(max, Number(/^shot-(\d+)\./.exec(a.name)?.[1] ?? 0)), 0);
+  const announced: ArchitectAttachment[] = [];
+  for (const img of images) {
+    let att = known.find((a) => a.id === img.id);
+    if (!att) {
+      att = { id: img.id, mime: img.mime, name: `shot-${++n}.${extensionOf(img.mime)}` };
+      known.push(att);
+    }
+    announced.push(att);
+  }
+  const next: ArchitectMeta = { ...meta, attachments: known };
+  if (known.length !== (meta.attachments?.length ?? 0)) await writeArchitect(projectDir, name, next);
+  for (const att of announced) {
+    const base = att.name.replace(/\.[a-z]+$/, "");
+    await engine.note(
+      meta.conversationId,
+      `Screenshot ${base} is attached below. After the user applies a proposal it is saved at .graph/${name}/refs/${att.name} in the project; node agents can look at image files with their read tool when their model supports images, so cite that path in the prompts of the nodes that build or verify the UI, AND still transcribe the key details in words.`,
+    ).catch(() => {});
+  }
+  return { meta: next, images };
+}
+
+/** One chat message to the Architect, with optional screenshots (upload ids that exist). Callers serialize per graph. */
+export async function sendArchitectMessage(projectDir: string, name: string, meta: ArchitectMeta, text: string, uploadIds: readonly string[], engine: Engine): Promise<void> {
+  if (!uploadIds.length) return engine.sendMessage(meta.conversationId, text);
+  const { images } = await attachUploads(projectDir, name, meta, uploadIds, engine);
+  await engine.sendMessage(meta.conversationId, text, images);
+}
+
+/** A new graph's first Architect, created before any graph.json exists. `attachments` are upload ids sent with the goal. */
+export async function createArchitectForGraph(
+  projectDir: string, name: string, goal: string, model: ModelRef, engine: Engine, attachments: readonly string[] = [],
+): Promise<ArchitectMeta> {
   const conversationId = await engine.createArchitect({ graphName: name, model });
   const meta: ArchitectMeta = { conversationId, goal, model: formatModel(model) };
   await writeArchitect(projectDir, name, meta);
-  await engine.sendMessage(conversationId, goal);
-  return meta;
+  await sendArchitectMessage(projectDir, name, meta, goal, attachments, engine);
+  return (await readArchitect(projectDir, name)) ?? meta;
 }

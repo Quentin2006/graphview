@@ -1,0 +1,170 @@
+// Legacy run docs: versions of Graphview before kind/workspace/join support stored a smaller RunDoc shape.
+// pi-durable does NOT merge initial() into an existing doc, so reads must normalize and startup must migrate.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { createApp } from "../app.ts";
+import { nodeModels } from "../testing/nodemodels.ts";
+import { createEngine, type Engine } from "./engine.ts";
+import { RunDoc } from "./run.ts";
+import type { Graph, GraphNode } from "../../shared/types.ts";
+import type { LiveRunState } from "../../shared/runstate.ts";
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function until<T>(what: string, fn: () => Promise<T | undefined | null | false> | T | undefined | null | false, ms = 30_000): Promise<T> {
+  const end = Date.now() + ms;
+  for (;;) {
+    const v = await fn();
+    if (v) return v as T;
+    if (Date.now() > end) throw new Error(`timeout: ${what}`);
+    await sleep(50);
+  }
+}
+
+let dir: string;
+let dataDir: string;
+let engine: Engine | undefined;
+let app: ReturnType<typeof createApp> | undefined;
+let models: ReturnType<typeof nodeModels>["models"];
+let model: ReturnType<typeof nodeModels>["model"];
+
+beforeEach(() => {
+  dataDir = mkdtempSync(join(tmpdir(), "graphview-legacy-data-"));
+  process.env.GRAPHVIEW_DATA_DIR = dataDir;
+  dir = mkdtempSync(join(tmpdir(), "graphview-legacy-"));
+  mkdirSync(join(dir, ".graph"), { recursive: true });
+  const nm = nodeModels();
+  models = nm.models;
+  model = nm.model;
+});
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await engine?.close().catch(() => {});
+  engine = undefined;
+  app = undefined;
+  for (const k of ["GRAPHVIEW_DATA_DIR"]) delete process.env[k];
+});
+
+const agent = (id: string, directive: string, outputs: string[]): GraphNode => ({
+  id, title: id, prompt: `DIRECTIVE: ${directive}`, input: { files: [] }, output: { files: outputs, summary: true },
+});
+const graph: Graph = {
+  name: "old", goal: "legacy run", version: 1, parallelCap: 2,
+  nodes: [agent("a", "WRITE src/a.ts|legacy; SUBMIT", ["src/a.ts"]), agent("b", "WRITE src/b.ts|legacy; SUBMIT", ["src/b.ts"])],
+  edges: [{ from: "a", to: "b", label: "src/a.ts" }],
+};
+
+const startEngine = async () => {
+  await engine?.close();
+  engine = await createEngine({ projectDir: dir, dataDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
+  app = createApp({ projectDir: dir, engine, defaultModel: model });
+};
+
+const json = async (path: string, init?: RequestInit) => {
+  const res = await app!.request(path, init);
+  return { status: res.status, body: (await res.json()) as any };
+};
+const post = (path: string, body?: unknown) => json(path, {
+  method: "POST", headers: { "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+});
+const view = async (name: string) => (await json(`/api/graphs/${name}`)).body.live as LiveRunState | null;
+
+/** Seed an old-shape RunDoc straight into the storage while no engine owns it. */
+async function seedLegacyDoc(name: string): Promise<void> {
+  const storage = await openNodeSqliteStorage(join(dataDir, "graphview.sqlite"));
+  const harness = await Harness.open(storage, { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+  try {
+    await harness.commit(async (tx) => {
+      // tx.doc() creates the doc with today's initial(); strip it down to the old shape.
+      const doc = await tx.doc(RunDoc, name, name) as any;
+      for (const k of ["forks", "joins", "pendingJoins", "cleanedJoins"]) delete doc[k];
+      doc.runTaskId = null;
+      doc.status = "done";
+      doc.pokeSeq = 3;
+      doc.inbox = [];
+      doc.nodes = {
+        a: {
+          status: "done", conversationId: 41, finishedAt: "2025-01-01T00:00:00.000Z", summary: "old summary",
+          outputFiles: ["src/a.ts"], failure: null, seq: 1, notifyKey: "node.a.1", submitted: true, nextNotes: null,
+        },
+        b: {
+          status: "failed", conversationId: 42, finishedAt: "2025-01-01T00:01:00.000Z", summary: null,
+          outputFiles: null, failure: "old failure", seq: 1, notifyKey: "node.b.1", submitted: true, nextNotes: null,
+        },
+      };
+    }, BACKGROUND_CONTEXT);
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT);
+    await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+  }
+}
+
+async function storedDoc(name: string): Promise<any> {
+  const storage = await openNodeSqliteStorage(join(dataDir, "graphview.sqlite"));
+  const harness = await Harness.open(storage, { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+  try {
+    return await harness.snapshot(RunDoc, name, BACKGROUND_CONTEXT);
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT);
+    await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+  }
+}
+
+describe("legacy run docs", () => {
+  it("runView and GET /api/graphs see an old done run; a never-run graph stays draft", async () => {
+    mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
+    writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify({ ...graph, defaultModel: `${model.provider}/${model.modelId}` }, null, 2));
+    mkdirSync(join(dir, ".graph", "never"), { recursive: true });
+    writeFileSync(join(dir, ".graph", "never", "graph.json"), JSON.stringify({ ...graph, name: "never", nodes: [agent("x", "SUBMIT", [])], edges: [] }, null, 2));
+    await seedLegacyDoc(graph.name);
+
+    // Before the fix, toView throws on doc.joins[id]; liveOf swallows it and the graph lists as draft.
+    await startEngine();
+    expect(await engine!.run.runView(graph.name)).toMatchObject({ status: "done" });
+    const v = await view(graph.name);
+    expect(v?.status).toBe("done");
+    expect(Object.values(v?.nodes ?? {}).map((n: any) => n.status)).toEqual(["done", "failed"]);
+    const list = (await json("/api/graphs")).body;
+    expect(list.find((g: any) => g.name === "old").status).toBe("done");
+    expect(list.find((g: any) => g.name === "never").status).toBe("draft");
+  });
+
+  it("logs a run view failure once per graph instead of silently showing draft", async () => {
+    mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
+    writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify(graph, null, 2));
+    await startEngine();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(engine!.run, "runView").mockRejectedValue(new Error("boom"));
+    await json("/api/graphs");
+    await json("/api/graphs");
+    expect(warn.mock.calls.filter(([msg]) => String(msg).includes("old") && String(msg).includes("boom"))).toHaveLength(1);
+  });
+
+  it("migrates the stored doc at startup and can retry an old node", async () => {
+    mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
+    writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify({ ...graph, defaultModel: `${model.provider}/${model.modelId}` }, null, 2));
+    await seedLegacyDoc(graph.name);
+
+    await startEngine();
+    const migrated = await storedDoc(graph.name);
+    expect(migrated.forks).toEqual({});
+    expect(migrated.joins).toEqual({});
+    expect(migrated.pendingJoins).toEqual([]);
+    expect(migrated.cleanedJoins).toEqual([]);
+    expect(migrated.nodes.a).toMatchObject({ kind: "agent", workspace: "main", workspaceDir: dir, attempt: 1, maxAttempts: 5, exitCode: null, commandTaskId: null, commits: [], pendingCommit: null, commitRecords: [] });
+    expect(migrated.nodes.b).toMatchObject({ kind: "agent", attempt: 1, maxAttempts: 5 });
+
+    expect((await post("/api/graphs/old/nodes/b/retry")).status).toBe(200);
+    const done = await until("old graph to run again", async () => {
+      const v = await view("old");
+      return v?.status === "done" ? v : null;
+    }, 60_000);
+    expect(Object.values(done.nodes).map((n) => n.status)).toEqual(["done", "done"]);
+    expect(done.nodes.b.conversationId).not.toBe(42); // a fresh node session, not the old one
+    expect(done.nodes.b.summary).toMatch(/done:/);
+  });
+});

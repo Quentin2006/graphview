@@ -1,0 +1,98 @@
+{
+  "name": "testgraph",
+  "goal": "Exercise the Graphview UI with a small demo graph that writes a few text files into a scratch folder.",
+  "version": 1,
+  "parallelCap": 2,
+  "nodes": [
+    {
+      "id": "plan",
+      "title": "Write demo plan",
+      "prompt": "Create the file scratch/testgraph/plan.md. It should be a short (under 15 lines) markdown plan for a tiny 'hello world' utility: a title, a one-paragraph description, and two bullet lists named 'Greeting' and 'Farewell' each with 3 example phrases. Do not touch any other files. Done when the file exists.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "scratch/testgraph/plan.md"
+        ],
+        "summary": true,
+        "check": "test -s scratch/testgraph/plan.md"
+      }
+    },
+    {
+      "id": "greetings",
+      "title": "Write greetings",
+      "prompt": "Read scratch/testgraph/plan.md. Create scratch/testgraph/greetings.txt containing the three greeting phrases from the plan, one per line. Do not touch any other files.",
+      "input": {
+        "files": [
+          "scratch/testgraph/plan.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "scratch/testgraph/greetings.txt"
+        ],
+        "summary": true,
+        "check": "test -s scratch/testgraph/greetings.txt"
+      }
+    },
+    {
+      "id": "farewells",
+      "title": "Write farewells",
+      "prompt": "Read scratch/testgraph/plan.md. Create scratch/testgraph/farewells.txt containing the three farewell phrases from the plan, one per line. Do not touch any other files.",
+      "input": {
+        "files": [
+          "scratch/testgraph/plan.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "scratch/testgraph/farewells.txt"
+        ],
+        "summary": true,
+        "check": "test -s scratch/testgraph/farewells.txt"
+      }
+    },
+    {
+      "id": "combine",
+      "title": "Combine into summary",
+      "prompt": "Read scratch/testgraph/greetings.txt and scratch/testgraph/farewells.txt. Create scratch/testgraph/summary.md with a heading, a 'Greetings' section and a 'Farewells' section listing the phrases from each file. Do not touch any other files.",
+      "input": {
+        "files": [
+          "scratch/testgraph/greetings.txt",
+          "scratch/testgraph/farewells.txt"
+        ]
+      },
+      "output": {
+        "files": [
+          "scratch/testgraph/summary.md"
+        ],
+        "summary": true,
+        "check": "grep -q Greetings scratch/testgraph/summary.md && grep -q Farewells scratch/testgraph/summary.md"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "plan",
+      "to": "greetings",
+      "label": "plan.md"
+    },
+    {
+      "from": "plan",
+      "to": "farewells",
+      "label": "plan.md"
+    },
+    {
+      "from": "greetings",
+      "to": "combine",
+      "label": "greetings.txt"
+    },
+    {
+      "from": "farewells",
+      "to": "combine",
+      "label": "farewells.txt"
+    }
+  ],
+  "defaultModel": "anthropic/claude-sonnet-5-5"
+}

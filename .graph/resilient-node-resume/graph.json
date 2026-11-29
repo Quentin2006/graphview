@@ -1,0 +1,175 @@
+{
+  "name": "resilient-node-resume",
+  "goal": "Fix old run states showing as 'draft', raise the default attempts to 5, make LLM nodes resume their existing conversation after transient model errors, Pause/Run and Retry (with UI and a 'Start fresh' escape hatch), make the Architect keep default models and attempts unless the user chose otherwise, and finish with an agent that runs the full suite and fixes what fails.",
+  "version": 7,
+  "parallelCap": 2,
+  "nodes": [
+    {
+      "id": "fix-legacy-run-docs",
+      "title": "Fix: old runs show as draft",
+      "prompt": "You are working in the Graphview repo. The app is in app/ (Node >=22.19, TypeScript ESM, imports use explicit .ts extensions, 2-space indent, double quotes, vitest tests are *.test.ts next to the code). The run engine is app/src/server/engine/run.ts (Pi Durable 1.6.1; sources under app/node_modules/@earendil-works/pi-durable).\n\n# Bug\nIn the sidebar every graph that has already run now shows the status 'draft'. Only a graph that has never run should. The graph list (listGraphs in app/src/server/app.ts) reports `status: live?.status ?? \"draft\"`, and `liveOf` swallows every error from `engine.run.runView(name)` and returns null.\n\nLikely cause, which you must confirm first: run documents (`gv.run`, RunDoc, version 1) written by older Graphview versions lack fields added later: `forks`, `joins`, `pendingJoins`, `cleanedJoins` (and possibly `pokeSeq`, `inbox`), and old node records lack `kind`, `workspace`, `workspaceDir`, `attempt`, `maxAttempts`, `exitCode`, `commandTaskId`, `commits`, `pendingCommit`, `commitRecords`. `toView` does `doc.joins[id]`, which throws on such a doc, so runView rejects, liveOf returns null, and the graph shows as draft. The scheduler and other code paths read the same fields without defaults (`doc.pendingJoins.filter`, `doc.cleanedJoins.includes`, `doc.forks[...]`, `snap.joins[...]`, `afterFails.pendingJoins.map`), so resuming or retrying such an old run would crash too. Check in pi-durable's doc code whether `initial()` is merged into an existing stored doc (it almost certainly is not), and reproduce the bug in a test before fixing it.\n\n# Fix\n1. Add an exported pure helper in run.ts (e.g. `normalizeRunDoc(doc)` and `normalizeNodeRec(rec, nodeId)`) that fills every missing RunDocState and NodeRunRec field with the same default createRunTask/initial use (kind defaults to \"agent\" when unknown; workspace \"main\"; workspaceDir projectDir; attempt 0 or 1 for a node that ever started; maxAttempts 1; arrays []; nullable fields null). Use it in toView, and in every place that reads a RunDoc snapshot (runView, watchRun, the scheduler pass, startJoin, startMilestone, the tools, cleanupDoneJoins, prepareForks, retryNode, pauseRun, reconcile). Prefer one small accessor (e.g. `readRun(name, context)`) over sprinkling `??`.\n2. Migrate durably: in `reconcile()` (which runs at startup before harness.resume()), for every graph folder whose RunDoc exists, write the normalized defaults into the stored doc in one commit, so code that mutates docs inside `harness.commit` (tx.doc) also sees complete shapes. Inside commits that mutate docs, also guard the fields they touch (`d.pendingJoins ?? []` etc.) in case a doc is created by an old process between restarts.\n3. app.ts liveOf: keep returning null on error so one broken graph cannot break the list, but log the error once per graph name (console.warn with the graph name and message), so a silent 'draft' can never hide a crash again.\n\n# Tests\nWrite app/src/server/engine/run-legacy.test.ts using the setup in app/src/server/engine/run.test.ts / engine.test.ts (temp project folder, GRAPHVIEW_DATA_DIR temp dir, faux models from app/src/server/testing/nodemodels.ts). Seed a graph.json plus an old-shape RunDoc (only runTaskId, status \"done\", pokeSeq, nodes with only the original fields status/conversationId/finishedAt/summary/outputFiles/failure/seq/notifyKey/submitted/nextNotes, inbox), via harness.commit with a raw doc write if needed. Assert: runView returns status \"done\" with the node statuses; GET /api/graphs lists the graph with status \"done\" and not \"draft\"; after a restart (new engine on the same data dir) the stored doc has the normalized fields; retryNode on a node of the old doc works and the graph runs again. Also assert a graph that has never run still lists as \"draft\".\n\nDone means: the check passes and nothing else in the engine test suite regresses. Summarize the confirmed cause in your summary, and list the normalize helper names so later nodes can extend them.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/run.ts",
+          "app/src/server/app.ts",
+          "app/src/server/engine/run-legacy.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npx tsc -p . && npx vitest run src/server/engine src/server/api.test.ts"
+      }
+    },
+    {
+      "id": "default-attempts",
+      "title": "Default attempts: 5 for agent and join",
+      "prompt": "You are working in the Graphview repo. The app is in app/ (Node >=22.19, TypeScript ESM, imports use explicit .ts extensions, 2-space indent, double quotes, vitest tests are *.test.ts next to the code). Read docs/node-kinds.md (section `GraphNode.maxAttempts`) first.\n\n# Goal\nThe user wants nodes to retry automatically by default instead of failing on the first problem. Today an omitted `maxAttempts` means 1. Change the default to 5 for AGENT and JOIN nodes (automatic retries with repair notes). COMMAND nodes keep a default of 1: re-running an unchanged deterministic command gives the same result, so plain re-runs only happen when the graph sets maxAttempts explicitly. Milestones still never accept maxAttempts. The validator range stays 1..5.\n\n# Build\n1. In app/src/shared/validate.ts (next to `nodeKind`), export `DEFAULT_MAX_ATTEMPTS = 5`, `DEFAULT_COMMAND_MAX_ATTEMPTS = 1` and `effectiveMaxAttempts(node: GraphNode): number` (node.maxAttempts when set; otherwise 5 for agent/join, 1 for command and milestone). Use it everywhere a default of 1 is assumed today:\n   - app/src/server/engine/run.ts: the scheduler's (re)start commit (`maxAttempts: node.maxAttempts ?? 1`) and createRunTask; and the normalize helpers added by the upstream node (see its summary) for records missing maxAttempts. The scheduler refreshes maxAttempts from the graph on every (re)start, so an edited graph takes effect.\n   - app/src/server/engine/join.ts: the resolver and picker first messages say `This is run ${node.maxAttempts ?? 1}`, which is wrong (it prints the budget, not the run). Pass the real attempt number from run.ts (the node record's `attempt`) and print that instead.\n   - app/src/client/kinds.ts `attemptLabel`: use effectiveMaxAttempts(n) as the fallback so the canvas shows e.g. 'attempt 1 of 5' for a default agent node; keep returning null when the budget is 1.\n2. Tests: the default change will break tests that expect a node to fail on its first failure. Fix them by setting `maxAttempts: 1` explicitly on the nodes in those test graphs, not by weakening assertions. Look in app/src/server/engine/run.test.ts, run-fork.test.ts (e.g. the `expect(v.nodes.left.maxAttempts).toBe(1)` assertion should now expect 5 for a default agent node), run-join.test.ts, run-legacy.test.ts, engine.test.ts, app/src/server/graph-models.test.ts and app/src/server/api.test.ts. Add unit tests for effectiveMaxAttempts in app/src/shared/validate.test.ts and update app/src/client/kinds.test.ts for the new attemptLabel fallback.\n3. Docs: update the `GraphNode.maxAttempts` section of docs/node-kinds.md and the maxAttempts mention in docs/plan.md (default 5 for agent/join, 1 for command, not allowed on milestones).\n\nDo not touch app/src/server/engine/prompt.ts (another node updates the Architect prompt). Done means the check passes (the whole suite, because the default affects every run test).",
+      "input": {
+        "files": [
+          "app/src/server/engine/run.ts",
+          "app/src/server/engine/run-legacy.test.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/shared/validate.ts",
+          "app/src/shared/validate.test.ts",
+          "app/src/server/engine/run.ts",
+          "app/src/server/engine/join.ts",
+          "app/src/client/kinds.ts",
+          "app/src/client/kinds.test.ts",
+          "app/src/server/engine/run.test.ts",
+          "app/src/server/engine/run-fork.test.ts",
+          "app/src/server/engine/run-join.test.ts",
+          "app/src/server/engine/run-legacy.test.ts",
+          "app/src/server/engine/engine.test.ts",
+          "app/src/server/graph-models.test.ts",
+          "app/src/server/api.test.ts",
+          "docs/node-kinds.md",
+          "docs/plan.md"
+        ],
+        "summary": true,
+        "check": "cd app && npx tsc -p . && npm test"
+      }
+    },
+    {
+      "id": "architect-model-rule",
+      "title": "Architect: keep default model and attempts",
+      "prompt": "You are working in the Graphview repo. The app is in app/ (Node >=22.19, TypeScript ESM, imports use explicit .ts extensions, 2-space indent, double quotes, vitest tests are *.test.ts).\n\nThe Architect's system prompt is built in app/src/server/engine/prompt.ts (`architectPrompt` and `modelsSection`). Two of its rules let the Architect change per-node settings on its own, and the user does not want that. An upstream node just changed the default attempts (see its summary and `effectiveMaxAttempts` / `DEFAULT_MAX_ATTEMPTS` in app/src/shared/validate.ts): 5 for agent and join nodes, 1 for command nodes, not allowed on milestones.\n\n# 1. Models (modelsSection, the branch with available models)\nToday it says 'By default OMIT \"model\" on a node ...' and 'Set a node's \"model\" only when a different model clearly fits that node: a cheaper or faster model for trivial scaffolding, boilerplate or mechanical edits; the strongest model for hard design, tricky debugging or subtle refactoring nodes.'\nThe user's rule: a node only leaves the graph's default model when the USER asked for a specific model on that node, or the Architect SUGGESTED one in chat and the user APPROVED it. Rewrite the bullets to say, in plain language:\n- By default OMIT \"model\" on every node: it then runs on the graph's default model, which the app/user chooses.\n- Set a node's \"model\" ONLY when the user asked for that model on that node, or when you suggested it in chat and the user approved it. Never set it on your own initiative.\n- If you think a node would clearly benefit from another model (a cheaper/faster one for mechanical edits, a stronger one for hard design or tricky debugging), say so in chat after proposing: name the node, the exact model ref and a one-line reason, and leave \"model\" out until the user agrees.\n- When you revise a graph, keep the models the user chose or approved; do not add new ones without approval.\n- Keep the existing rule that the value must be exactly one of the listed refs, and that \"defaultModel\" is never set by the Architect.\nKeep the no-models branch ('do not set \"model\" on any node') unchanged.\n\n# 2. Attempts (architectPrompt, the \"maxAttempts\" bullet under '# The model', and the `\"maxAttempts\": 2` line of the propose_graph argument example)\nToday it says '\"maxAttempts\" (integer 1..5, default 1) retries ... Suggest 2 or 3 for an agent node with a real check that may need iteration; leave it out otherwise. It is not allowed on milestones.'\nThe user's rule: attempts use the app default; the Architect does not tune them per node. Rewrite the bullet to say: '\"maxAttempts\" (integer 1..5) is the number of automatic tries; after a failure (failed check, invalid outputs, or no submit_output) an agent or join node retries with repair notes, a command node re-runs. The app default is 5 for agent and join nodes and 1 for command nodes. Leave it OUT on every node so the default applies; set it only when the user explicitly asks for a number on a node. It is not allowed on milestones.' Build the numbers from the constants in validate.ts rather than hard-coding them. In the JSON example, keep the field documented with a comment saying it is optional and only set when the user asks (e.g. `// OPTIONAL, 1..5: ONLY when the user asks; omit for the app default; not on milestone`). Also add one sentence to the '# How to work' or node-rules area: a final verification node is best an AGENT node whose check runs the full test/typecheck/build command, so failures get repaired instead of only reported; a COMMAND node is fine for steps that cannot be fixed by editing code.\n\nDo not change anything else in the prompt.\n\n# Tests\nUpdate the 'architect prompt' test in app/src/server/graph-models.test.ts: keep the existing assertions that still hold (adjust any that matched removed text) and add assertions that the prompt contains the model approval rule (e.g. matches /only when the user asked/i and /approved/i), no longer contains 'clearly fits that node' or 'Suggest 2 or 3', states the default of 5, and tells the Architect to leave maxAttempts out.\n\nDone means the check passes.",
+      "input": {
+        "files": [
+          "app/src/shared/validate.ts",
+          "app/src/server/graph-models.test.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/prompt.ts",
+          "app/src/server/graph-models.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npx tsc -p . && npx vitest run src/server/graph-models.test.ts"
+      }
+    },
+    {
+      "id": "engine-resume",
+      "title": "Engine: resume node conversations",
+      "prompt": "You are working in the Graphview repo. The app is in app/ (Node >=22.19, TypeScript ESM, imports use explicit .ts extensions, 2-space indent, double quotes, vitest tests are *.test.ts next to the code). The run engine is app/src/server/engine/run.ts, built on @earendil-works/pi-durable 1.6.1 (read its sources and .d.ts under app/node_modules/@earendil-works/pi-durable and pi-ai when you need API details: SubmissionSettled value shape, LiveDoc fields such as `runFailure` {taskId, reason, detail}, conversation.submit, durable timers/sleeps, the faux provider in pi-ai/providers/faux). Read docs/node-kinds.md and docs/plan.md first, then read run.ts in full: it was updated recently (see 'Recent changes' below).\n\n# Problem\nToday every interruption throws a node's progress away. When a model call fails (for example `Connect Timeout Error (attempted address: opencode.ai:443, timeout: 10000ms) (UND_ERR_CONNECT_TIMEOUT)`, which shows in the node transcript as `Model error: ...` and `Run stopped: model_error (...)`), the conversation settles without submit_output; the scheduler's settled-check calls recordFailure, which sets `conversationId = null`, so the next attempt starts a brand-new conversation. pauseRun, retryNode and the 'busy workspace' deferrals in startJoin and startMilestone also null `conversationId`. The agent loses all its reasoning and tool history.\n\n# Recent changes in run.ts you must respect\n- Helpers that fill in missing fields of old run docs and node records (normalizeRunDoc / normalizeNodeRec or similar; see the upstream summaries), used on every read, plus a startup migration in reconcile(). Every new field you add to RunDocState or NodeRunRec MUST get its default there too, and old docs without your fields must keep working.\n- Default attempts are now 5 for agent/join and 1 for command (`effectiveMaxAttempts` in app/src/shared/validate.ts). In your tests, set `maxAttempts` explicitly whenever a test needs a node to fail fast or count attempts.\n- Milestone conversations use `nodeExtension` with the durable per-conversation tools filter `tools: milestoneTools` (read, commit, submit_output), passed through `startConversation(..., { tools })`. A fresh milestone conversation must still get that filter; a resumed one keeps the filter it was created with (never widen it).\n- The milestone `commit` tool dedupes by `commitRecords` (message + sorted files fingerprint) and `pendingCommit`, so a resumed milestone conversation that repeats a commit call must not create a second commit. Keep that working and cover it in a test.\n- startMilestone defers (status back to `waiting`, `submitted = false`, `conversationId = null`) while another node runs in the main tree, like startJoin does for its parent workspace. Change both deferrals so they never drop an EXISTING conversation: only reset status/submitted, keep conversationId when one exists.\n- `retryableKinds` is agent/command/join: milestones never auto-retry. Transient-error resumes (below) still apply to milestones, since they are not retries.\n- The scheduler's (re)start commit and createRunTask copy every NodeRunRec field explicitly. Add your new fields in BOTH places.\n\n# What to build (agent, join and milestone conversations; command nodes are unchanged)\n1. Transient model errors auto-resume in the SAME conversation. When a node's submission settles while the node is still `running`, inspect the conversation (LiveDoc `runFailure`, and/or the last assistant entry with `stopReason: \"error\"` and its `errorMessage`). Classify as transient: reason `model_error` (or similar) whose text looks like a network/provider hiccup: timeouts, connect errors, ECONNRESET/ECONNREFUSED/ENOTFOUND/EAI_AGAIN, UND_ERR_*, socket hang up, HTTP 408/409/425/429/5xx, overloaded, rate limit. Put the classifier in an exported pure function (e.g. `classifyModelFailure`) so it is unit-testable. For a transient error: do NOT consume an attempt and do NOT clear conversationId. Schedule a resume with exponential backoff (e.g. 5 resumes per attempt: about 10s, 30s, 60s, 120s, 300s; keep the numbers in one constant, and let tests shrink them, e.g. via an env var only honoured in test mode, following the existing `testMode()` pattern). At resume time submit a short continuation message into the existing conversation, e.g. `[Graphview] The previous model call failed (<error>). Your work so far is intact: continue exactly where you left off and finish with submit_output.` with a fresh requestId/notify key (bump `seq` and `notifyKey` like the scheduler does today so the run task waits on the new SubmissionSettled key). When resumes are exhausted, the failure goes through the normal recordFailure path (auto-retry if attempts remain, otherwise failed + inbox), with a failure text that names the model error.\n   - The backoff must survive a server restart: persist the due time on the node record. Prefer a durable timer if pi-durable offers one for task sleeps; otherwise arm an in-process timer that pokes the run (wakeRun) and re-arm overdue/pending resumes in reconcile() and in the scheduler pass. While waiting for a resume, the node stays `running` (it keeps its slot).\n   - Non-transient failures (auth/401/403, model not found, context window overflow, invalid request) keep today's failure path. A context-overflow failure must make the next attempt start a fresh conversation.\n2. Automatic retries (maxAttempts) and the 'ended without submit_output' case continue the SAME conversation with the repair notes as the continuation message, instead of a fresh conversation.\n3. Pause then Run: keep the node's conversationId; when the scheduler restarts the node, submit a continuation message (`[Graphview] The run was paused and has resumed. Continue where you left off ...`) into the same conversation. Make sure the existing guards that rely on `conversationId === null` to recognise a user-requested abort (see `requestedNodeAborts` and the `fail` helper in submit_output) still work: use an explicit flag or the seq instead.\n4. Manual Retry: `retryNode(name, node, opts?: { fresh?: boolean })`. Default resumes the existing conversation with repair notes; `fresh: true` starts a new conversation exactly like today. Also start fresh automatically when there is no conversation, the conversation no longer exists, or the node's resolved model (node.model / graph.defaultModel / settings default, see resolveModelFor) differs from the model the conversation was created with (store the model ref on the record when you create the conversation; old records without it count as 'unknown model' and resume). In app/src/server/app.ts, the route POST /api/graphs/:name/nodes/:node/retry accepts an optional JSON body `{ \"fresh\": boolean }` (a missing or empty body means resume; a non-boolean `fresh` is a 400).\n5. startConversation: when it reuses an existing conversation, send the short continuation/repair message, never the full first message again (it is already in the transcript). For joins and milestones the same rule applies: on a resume do not redo merges or rebuild the first message; only continue the conversation. Note the scheduler's heal loop calls startByKind for running joins/milestones on every pass; keep that idempotent.\n6. Durable doc shape: RunDoc is version 1 with strict JSON. Add new NodeRunRec fields always present (null/0 defaults, registered in the normalize helpers). Suggested fields: `resumes: number`, `resumeAt: string | null`, `lastModelError: string | null`, `conversationModel: string | null`, `resumeNote: string | null`, `freshNext: boolean`.\n7. Live view contract (app/src/shared/runstate.ts, LiveNode, all optional; the UI node is built against EXACTLY these names): `resumes?: number` (transient resumes used in the current attempt), `maxResumes?: number`, `resumeAt?: string` (ISO time of the next automatic resume, present only while waiting), `lastModelError?: string` (last transient model error text), `resumable?: boolean` (true when Retry would continue the existing conversation). Fill them in toView.\n8. Docs: add a short 'Resuming nodes' section to docs/node-kinds.md describing the behaviour above (transient vs fatal errors, backoff, pause/resume, Retry vs Start fresh, model-change rule, milestones keep their read-only tool filter).\n\n# Tests\nWrite app/src/server/engine/run-resume.test.ts, following the setup used by app/src/server/engine/run.test.ts and app/src/server/testing/nodemodels.ts (faux node models, temp project folder). Cover at least: the classifier (transient vs fatal samples, including the exact connect-timeout text above); a node whose first model call errors transiently and then succeeds finishes done in ONE conversation (same conversationId, attempt still 1); exhausted resumes fail the node with the error in its failure text; Pause then Run continues the same conversation; Retry resumes the same conversation and Retry with fresh:true creates a new one; a milestone that resumes after a transient error keeps its tool filter and does not commit twice (needs a git repo in the temp folder, like the existing milestone tests); the retry route rejects a non-boolean fresh. Update existing tests in run.test.ts, run-fork.test.ts and run-join.test.ts only where they asserted the old 'fresh conversation' behaviour. Do not weaken unrelated assertions; app/src/server/engine/run-legacy.test.ts (old-doc compatibility) must keep passing.\n\nDone means: the check below passes. Keep changes to the files in your output contract.",
+      "input": {
+        "files": [
+          "app/src/server/engine/run.ts",
+          "app/src/shared/validate.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/run.ts",
+          "app/src/shared/runstate.ts",
+          "app/src/server/app.ts",
+          "app/src/server/engine/run-resume.test.ts",
+          "app/src/server/engine/run.test.ts",
+          "app/src/server/engine/run-fork.test.ts",
+          "app/src/server/engine/run-join.test.ts",
+          "docs/node-kinds.md"
+        ],
+        "summary": true,
+        "check": "cd app && npx tsc -p . && npx vitest run src/server/engine"
+      }
+    },
+    {
+      "id": "ui-resume",
+      "title": "UI: show resumes, Resume vs Start fresh",
+      "prompt": "You are working in the Graphview web client (React 19, TypeScript ESM, app/src/client; imports use explicit .ts/.tsx extensions; 2-space indent; double quotes; vitest tests are *.test.ts). Read app/src/client/Panels.tsx (the node panel, around the composer for failed/running nodes), app/src/client/api.ts, app/src/client/status.ts, app/src/client/panel.css and app/src/shared/runstate.ts first.\n\nThe engine now resumes a node's existing conversation instead of starting fresh (see the upstream summary and the 'Resuming nodes' section in docs/node-kinds.md). LiveNode (app/src/shared/runstate.ts) has new optional fields: `resumes?: number`, `maxResumes?: number`, `resumeAt?: string` (ISO time of the next automatic resume, only while waiting), `lastModelError?: string`, `resumable?: boolean`. The retry route POST /api/graphs/:name/nodes/:node/retry now accepts an optional JSON body `{ \"fresh\": boolean }` (omitted = resume the existing conversation).\n\nBuild:\n1. api.ts: `retryNode(name, node, opts?: { fresh?: boolean })` sends `{ fresh: true }` as JSON only when fresh is requested (keep the existing post/json helpers and error handling).\n2. Node panel, running node with `resumeAt` set: above the steering composer, show a small notice card (reuse the existing card/chead styles; an amber 'attention' look) titled 'Reconnecting to the model' with the text `Model call failed: <lastModelError>. Resuming the same conversation in <N>s (try <resumes>/<maxResumes>).` The countdown updates every second and shows 'Resuming now…' at zero; clear the interval on unmount. Steering stays available.\n3. Node panel, failed node: when `live.resumable` is true the primary button reads 'Resume node' (calls retryNode without fresh) and a secondary button 'Start fresh' (calls retryNode with fresh: true; title tooltip: 'Discard this conversation and start the node in a new one; files on disk are kept'). When resumable is false keep the single 'Retry node' button (fresh behaviour is implied by the server). If `lastModelError` is set, show it under the failure text as 'Last model error: …'.\n4. Put any pure formatting logic (countdown text, labels) in a new app/src/client/resume.ts with app/src/client/resume.test.ts covering it.\n\nKeep styling consistent with existing cards; add CSS only to app/src/client/panel.css. Done means the check passes.",
+      "input": {
+        "files": [
+          "app/src/shared/runstate.ts",
+          "docs/node-kinds.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/client/Panels.tsx",
+          "app/src/client/api.ts",
+          "app/src/client/panel.css",
+          "app/src/client/resume.ts",
+          "app/src/client/resume.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npx tsc -p . && npx vitest run src/client"
+      }
+    },
+    {
+      "id": "verify-and-fix",
+      "title": "Run everything, fix what fails",
+      "prompt": "You are the final verification step for this graph in the Graphview repo (app/ is Node >=22.19, TypeScript ESM, vitest; imports use explicit .ts extensions; 2-space indent; double quotes). Earlier nodes changed: run-doc normalization for old runs (app/src/server/engine/run.ts, app/src/server/app.ts), default attempts of 5 (app/src/shared/validate.ts and tests), the Architect prompt rules (app/src/server/engine/prompt.ts), conversation resume after model errors / pause / retry (run.ts, app.ts, app/src/shared/runstate.ts, docs/node-kinds.md) and the node panel UI (app/src/client/**). Read the upstream summaries first.\n\nRun `cd app && npm test && npm run typecheck && npm run build`. If everything passes, you are done: submit with a short summary. If anything fails:\n1. Read the failure carefully and find the real cause. Decide whether the code or the test is wrong, using the intent described in the upstream summaries and docs/node-kinds.md. Do not delete tests, skip them, loosen assertions to make them pass, or weaken the behaviour an earlier node built.\n2. Make the smallest correct fix, re-run the failing part, then re-run the full command.\n3. If a failure cannot be fixed without a design decision, call ask_user with the failing test, the cause and the options.\n\nIn your summary list every fix you made (file and reason), or say that no fix was needed.",
+      "input": {
+        "files": [
+          "app/src/client/Panels.tsx",
+          "app/src/server/engine/prompt.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/**",
+          "docs/**"
+        ],
+        "summary": true,
+        "check": "cd app && npm test && npm run typecheck && npm run build"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "fix-legacy-run-docs",
+      "to": "default-attempts",
+      "label": "run.ts with normalize helpers"
+    },
+    {
+      "from": "default-attempts",
+      "to": "architect-model-rule",
+      "label": "effectiveMaxAttempts + updated tests"
+    },
+    {
+      "from": "default-attempts",
+      "to": "engine-resume",
+      "label": "run.ts + default attempts"
+    },
+    {
+      "from": "engine-resume",
+      "to": "ui-resume",
+      "label": "LiveNode resume fields + retry {fresh} API"
+    },
+    {
+      "from": "ui-resume",
+      "to": "verify-and-fix",
+      "label": "client changes"
+    },
+    {
+      "from": "architect-model-rule",
+      "to": "verify-and-fix",
+      "label": "Architect prompt rules"
+    }
+  ],
+  "defaultModel": "opencode-go/hy4-flash-free"
+}

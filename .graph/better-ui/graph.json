@@ -1,0 +1,239 @@
+{
+  "name": "better-ui",
+  "goal": "Give Graphview a Codex / T3 Code style UI whose left sidebar lists projects, each with many graphs, and lets the user view, create and delete graphs (and add/remove projects) from that sidebar.",
+  "version": 1,
+  "parallelCap": 2,
+  "nodes": [
+    {
+      "id": "registry",
+      "title": "Project registry and engine manager",
+      "prompt": "You are adding multi-project support to the Graphview server (Node 22, TypeScript, Hono, vitest; code in app/src). Today the server serves ONE project dir (see app/src/server/index.ts, app/src/server/app.ts, app/src/server/engine/paths.ts, app/src/server/engine/engine.ts, app/src/server/architect.ts). Read those first. This node writes only NEW files; another node later wires them into app.ts/index.ts.\n\nCreate:\n1. app/src/shared/projects.ts exporting `interface ProjectSummary { id: string; name: string; path: string; isDefault: boolean; missing: boolean }` (id = projectId(path) from engine/paths.ts, name = basename of path, missing = path no longer exists as a directory). Pure types, no imports from server code.\n2. app/src/server/projects.ts exporting `createProjects(opts)` where opts = { defaultProjectDir: string; models: Models (from @earendil-works/pi-ai); makeEngine?: (projectDir: string) => Promise<Engine> } and the engine factory defaults to `createEngine({ projectDir, models, onPropose: createProposeHandler(projectDir, log) })`. It returns an object with: `list(): Promise<ProjectSummary[]>` (default project first, then registered ones in insertion order); `get(id): Promise<{ summary: ProjectSummary; projectDir: string; engine: Engine } | null>` which lazily creates and caches ONE engine per project (concurrent calls for the same id must share one creation promise; a project whose dir is missing returns null); `add(path: string): Promise<{ ok: true; project: ProjectSummary } | { ok: false; status: 400 | 409; error: string }>` (path must be absolute, exist and be a directory; resolve with realpath; duplicates return 409); `remove(id): Promise<{ ok: true } | { ok: false; status: 404 | 409; error: string }>` (409 for the default project; closes that project's engine if one was created; NEVER touches files in the project); `close(): Promise<void>` closing all engines. The default project's engine can be supplied via opts.defaultEngine to avoid creating it twice.\n3. Persistence: the registry of extra projects is stored in `join(configDir(), \"projects.json\")` (configDir from engine/paths.ts; write atomically with writeAtomic/readJson from app/src/server/fsutil.ts, tolerate a missing or corrupt file). The default project is never persisted, it is always present.\n4. app/src/server/projects.test.ts (vitest, use temp dirs, set GRAPHVIEW_CONFIG_DIR to a temp dir, inject a fake makeEngine): list order, add validation (relative path, non-directory, duplicate), remove default refused, engine created once under concurrent get, persistence across two createProjects instances.\n\nDo not edit existing files. Done means `npm test -- projects` and `npm run typecheck` pass in app/.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/shared/projects.ts",
+          "app/src/server/projects.ts",
+          "app/src/server/projects.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npm test -- projects"
+      }
+    },
+    {
+      "id": "delete-graph",
+      "title": "Delete-graph endpoint",
+      "prompt": "You are adding graph deletion to the Graphview server (Node 22, TypeScript, Hono, vitest; app/src/server). Read app/src/server/app.ts, app/src/server/architect.ts, app/src/server/engine/engine.ts, app/src/server/engine/run.ts, app/src/server/api.test.ts and app/src/server/engine/engine.test.ts first.\n\nAdd `DELETE /graphs/:name` to the existing router in app.ts (it is mounted under /api; keep all existing routes unchanged). Behaviour, run inside the existing per-graph `keyed(name, ...)` mutex: 400 for a bad name; 404 `{errors:[...]}` if neither .graph/<name>/graph.json nor architect state exists; 409 if a run for this graph is currently active/running (ask engine.run; tell the user to pause the run first); otherwise delete (a) the design folder `<projectDir>/.graph/<name>/`, (b) the runtime state folder for that graph (architect.json, proposal.json: see stateGraphDir in architect.ts; export a small `deleteGraphState(projectDir, name, engine)` helper from architect.ts) and (c) engine-side data for that graph where the Engine/RunApi can do it (the Architect conversation, run documents and node sessions). If Pi Durable offers no way to delete conversations or run docs, add the smallest clean engine/run.ts / engine.ts method that makes the graph's run state forgotten for that name (for example tombstone/reset), because creating a NEW graph with the same name afterwards must start clean: no stale run status, no stale inbox, no old Architect conversation. Respond `{ ok: true }`. The project's files outside .graph/<name>/ must never be touched; confine the deletion path with the existing NAME_RE check and path join under .graph.\n\nAdd tests in app/src/server/api.test.ts (and engine tests only if you changed the engine) covering: delete removes the graph from GET /graphs, 404 for unknown, 409 while running (use the existing fake-engine style), and re-creating the same name works. Do not touch client code.\n\nDone means `npm run typecheck` and `npm test` pass in app/.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/server/app.ts",
+          "app/src/server/architect.ts",
+          "app/src/server/engine/engine.ts",
+          "app/src/server/engine/run.ts",
+          "app/src/server/api.test.ts",
+          "app/src/server/engine/engine.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npm test"
+      }
+    },
+    {
+      "id": "wire-server",
+      "title": "Project-scoped API routes",
+      "prompt": "Wire multi-project support into the Graphview server (app/src/server, Hono). Inputs from upstream nodes: app/src/server/projects.ts (+ app/src/shared/projects.ts types) which manages a project registry and one lazily created engine per project, and app/src/server/app.ts which now has a `DELETE /graphs/:name` route. Read them plus app/src/server/index.ts and app/src/server/api.test.ts first.\n\nTarget HTTP contract (the client is being built against exactly this):\n- GET /api/projects -> ProjectSummary[] ({id,name,path,isDefault,missing}); default project first.\n- POST /api/projects {path} -> 201 ProjectSummary; 400 `{errors}` for bad/relative/non-directory path; 409 if already registered.\n- DELETE /api/projects/:pid -> {ok:true}; only unregisters (never deletes files); 409 for the default project; 404 unknown.\n- Every existing graph route is ALSO available under /api/projects/:pid/... with the same shapes: GET/POST /graphs, GET/PUT/DELETE /graphs/:name, /graphs/:name/architect/messages|stream, proposal/approve|discard, run, run/pause, run/stream, nodes/:node/answer|held|retry|stream. Unknown project id -> 404 `{errors:[\"no such project\"]}`; a project with a missing directory -> 409.\n- The legacy un-prefixed /api/graphs/... routes must keep working unchanged for the default project (existing tests rely on them).\n\nImplementation guidance: refactor the body of createApp into an internal function that builds the per-project graph router from `{ projectDir, engine, defaultModel }`; mount it at /api for the default project and, for /api/projects/:pid/*, resolve the project via `projects.get(pid)`, cache one built sub-app per project id, and forward the request to it with the path prefix stripped (new Request with the rewritten URL, pass method/headers/body/signal; return its Response unchanged so SSE streaming works). Keep the Host-header and same-origin guards and the body limit applying to the new routes. createApp options gain an optional `projects` (the object from createProjects); when omitted (existing tests) build a single-project instance around the given projectDir/engine so current tests pass unchanged. Update app/src/server/index.ts: create the default engine as today, create the projects manager with defaultProjectDir=projectDir and defaultEngine=engine, pass it to createApp, and call projects.close() on shutdown.\n\nAdd app/src/server/projects-api.test.ts (temp dirs, GRAPHVIEW_CONFIG_DIR temp, fake engines) covering list/add/remove, project-scoped graph create/list/delete, isolation between two projects with the same graph name, and 404 for an unknown project. Done means `npm run typecheck` and `npm test` pass in app/.",
+      "input": {
+        "files": [
+          "app/src/shared/projects.ts",
+          "app/src/server/projects.ts",
+          "app/src/server/app.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/server/app.ts",
+          "app/src/server/index.ts",
+          "app/src/server/projects-api.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npm test"
+      }
+    },
+    {
+      "id": "client-api",
+      "title": "Project-aware client API",
+      "prompt": "Make the Graphview web client (React 19, app/src/client) project-aware at the API layer. Read app/src/client/api.ts, App.tsx and Panels.tsx first, plus app/src/shared/projects.ts (ProjectSummary type from an upstream node).\n\nServer contract (being implemented in parallel): GET /api/projects -> ProjectSummary[]; POST /api/projects {path} -> 201 ProjectSummary (errors as `{errors:string[]}`); DELETE /api/projects/:pid -> {ok:true}; every graph route lives under /api/projects/:pid/... with the SAME paths and shapes as today's /api/graphs/... routes, and a new `DELETE /api/projects/:pid/graphs/:name` -> {ok:true} (409 if a run is active).\n\nDo this in api.ts: keep the helpers (json, ApiError, post, types Proposal/GraphSummary/GraphData; re-export ProjectSummary). Export `api` with only project-level calls: `projects()`, `addProject(path)`, `removeProject(id)`. Export `type ProjectApi` and `projectApi(projectId: string): ProjectApi`, whose methods keep the CURRENT names and signatures (graphs, graph, createGraph, architectMessage, architectStream, approve, discard, run, pause, answer, decideHeld, retryNode, runStream, nodeStream) but hit /api/projects/<id>/graphs..., plus new `deleteGraph(name)`. projectApi should be cheap and may be memoized per id.\n\nThen make the minimum edits so the whole client still typechecks and works: Panels.tsx: both ArchitectPanel and NodePanel get a new required prop `client: ProjectApi` and use it instead of the global `api` (keep all markup and behaviour; another node restyles this file later, so keep edits surgical). App.tsx: keep the current UI but fetch api.projects() on load, hold `projectId` state (default: the first project, i.e. the default project), build `const client = projectApi(projectId)`, use `client.*` everywhere instead of `api.*` and pass `client` to the panels. Reset graph selection when the project changes. Remember the last selected project and graph in localStorage. Another node will redo App.tsx's layout afterwards, so do not restyle anything.\n\nDone means `npm run typecheck` passes in app/ and no code references the removed global graph calls.",
+      "input": {
+        "files": [
+          "app/src/shared/projects.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/client/api.ts",
+          "app/src/client/Panels.tsx",
+          "app/src/client/App.tsx"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck"
+      }
+    },
+    {
+      "id": "shell",
+      "title": "Design tokens, app shell and projects sidebar",
+      "prompt": "You are restyling the Graphview web client (React 19 + Vite, app/src/client) to look and feel like T3 Code / the OpenAI Codex desktop app, and building its main feature: a LEFT SIDEBAR with projects, each project holding many graphs. This node owns the design tokens, global styles, App.tsx and a new Sidebar.tsx. Visual/layout work only on the client; do NOT change server code or shared types.\n\nRead first: app/src/client/App.tsx and api.ts (already project-aware: `api.projects()`, `api.addProject(path)`, `api.removeProject(id)`, `projectApi(projectId)` with graphs/graph/createGraph/deleteGraph/run/pause/... methods; panels take a `client` prop), styles.css, Panels.tsx, Canvas.tsx, status.ts, main.tsx.\n\n1. Rewrite styles.css. Start with a documented `:root` token block that downstream nodes reuse. KEEP these names, change values: --bg, --panel, --line, --text, --muted, --waiting, --ready, --running, --done, --you, --check, --failed, --arch. ADD: --bg-elev, --bg-hover, --bg-active, --line-soft, --accent, --accent-fg, --radius-sm (6px), --radius (10px), --radius-lg (16px), --font-sans, --font-mono, --shadow-pop. Look: near-black neutral background (no blue tint), 1px borders at ~6-10% white, muted grey secondary text, one restrained accent, slightly desaturated status colours, Inter/system-ui 13-14px, thin scrollbars, :focus-visible rings, 120ms hover transitions. In styles.css keep ONLY tokens, resets, body/#root, top bar (header), sidebar styles, buttons (default, .primary, .danger, .sm, new .iconbtn), .pill, code, textarea/input.txt, .errors, .empty, .tag, popover/menu styles, and .newg-style form styles. DELETE the rules for: aside, .ph, .contract, #convo, .msg, .tool, .card, .composer, .editor, .opt, .btns, .diff, .chg, .add, .del, .chg-badge, #canvas, .react-flow*, .node*, .elabel, .legend, .dot, .arch, and the unused .home/.homebody/.addp/.proj/.cards/.gcard/.scope rules (the panel and canvas nodes will own their own stylesheets: panel.css, canvas.css; they define .btns and .dot themselves).\n\n2. Create Sidebar.tsx (the component) and rebuild the App.tsx layout. Sidebar (~280px, slightly different surface than the main area, own scroll): brand wordmark at top; a 'Projects' section with an 'Add project' icon button that opens a small inline form (text input for an absolute folder path, Add/Cancel, shows server errors); each project is a collapsible tree row (chevron, folder icon, name, muted path as tooltip, a hover-revealed menu/button to 'Remove project' with a confirm, not offered for the default project, and a '+ New graph' icon button). Expanding a project lists ITS graphs as compact thread rows: status dot (colour from status), one-line graph name, muted one-line goal or status, a 'needs you' badge with the count, active row highlighted, and a hover-revealed delete (trash) icon that asks for confirmation (inline confirm state or window.confirm) then calls client.deleteGraph and, if the deleted graph was open, selects another graph or shows the empty state; surface 409/errors from the server (e.g. 'pause the run first'). '+ New graph' opens an inline form (name + goal textarea, Create) as the old NewGraph did, then opens the new graph. Load graphs for every expanded project (poll every 5s while the tab is visible, like today), keep per-project expansion and the current selection (projectId + graph name) in App state and localStorage, auto-expand the active project. Show empty states ('No graphs yet') per project. Below, keep the 'Needs you' and 'Recently finished' lists of the OPEN graph as compact rows (they previously lived in the #inbox nav; keep id=\"inbox\" on the sidebar nav element).\n   Main area: a slim top bar (~44px) with the breadcrumb 'project / graph', a muted one-line goal, subdued status pills (run status, running/parallelCap, version, waiting-on-you) and compact Run/Pause and Architect buttons; below it the Canvas and the right-hand panel exactly as today (`{panel}` and <Canvas/>, passing `client`). Keep all state/effect/API behaviour of App.tsx (live run stream, proposal handling, selection reset when node vanishes). Use inline SVG icons instead of emoji/unicode glyphs. No new npm dependencies.\n\nDone means `npm run typecheck` passes in app/, adding/removing projects and creating/viewing/deleting graphs all work from the sidebar, and styles.css provides the token set above.",
+      "input": {
+        "files": [
+          "app/src/client/api.ts",
+          "app/src/client/Panels.tsx",
+          "app/src/client/App.tsx"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/client/styles.css",
+          "app/src/client/App.tsx",
+          "app/src/client/Sidebar.tsx"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck"
+      }
+    },
+    {
+      "id": "panel",
+      "title": "Chat-style right panel",
+      "prompt": "You are restyling the conversation side panel of the Graphview web client (React 19, app/src/client) to look like the chat view of T3 Code / the OpenAI Codex app. Visual/UX change only: do NOT change server code, API calls, the SSE hook (useConversationStream), the `client: ProjectApi` prop or behaviours.\n\nFirst read app/src/client/styles.css (written by an upstream node: use its variables --bg, --panel, --bg-elev, --bg-hover, --bg-active, --line, --line-soft, --text, --muted, --accent, --accent-fg, --radius*, --font-sans, --font-mono, --shadow-pop and status colours; it already defines buttons, .iconbtn, .pill, textarea, .errors, code) and app/src/client/Panels.tsx. Grep the client folder for every class name used in Panels.tsx (aside, .ph, .back, .contract, #convo, .msg user/ai/sys, .tool, .card, .composer, .btns, .editor, .opt, .diff, .chg, .add, .del, .meta, .ts, .bad ...) because the shell node removed their rules from styles.css.\n\nCreate app/src/client/panel.css with ALL styles for the right panel and import it at the top of Panels.tsx (`import \"./panel.css\";`). Do not edit styles.css or App.tsx. Direction:\n- Panel: same surface as the main area, subtle left border, ~48px header with title, muted meta line and a compact status chip; the node header shows input/output contracts in a compact collapsible <details>, the prompt in another <details>.\n- Messages in a centered column (max-width ~720px). User messages: right-aligned soft rounded bubbles (--bg-elev). Assistant messages: plain text, no bubble, comfortable line height, inline `code` styling. System notes small and muted.\n- Tool calls: slim single-line rows with icon, muted monospace summary, CSS-only spinner while running, red error state.\n- Cards (proposal, question, held command, failure): rounded --radius-lg, thin border, tinted by kind, clear primary/secondary buttons.\n- Composer: one rounded card pinned to the bottom (border, --bg-elev, --shadow-pop on focus-within) with a borderless auto-growing textarea and a round send icon button (SVG arrow-up) bottom-right instead of a large Send button; Enter sends, Shift+Enter newline (keep the existing handler). Use the same composer card for the node panel's answer box.\nEdit Panels.tsx for markup only (class names, wrappers, SVG icons, <details>).\n\nDone means `npm run typecheck` passes in app/ and every class used by Panels.tsx has a rule in panel.css or styles.css.",
+      "input": {
+        "files": [
+          "app/src/client/styles.css",
+          "app/src/client/Panels.tsx"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/client/panel.css",
+          "app/src/client/Panels.tsx"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck"
+      }
+    },
+    {
+      "id": "canvas",
+      "title": "Quieter graph canvas",
+      "prompt": "You are restyling the graph canvas of the Graphview web client (React 19 + @xyflow/react, app/src/client) to fit a Codex / T3 Code style UI: calm, minimal, neutral. Visual change only: do NOT change server code, layout.ts, selection logic or behaviours.\n\nFirst read app/src/client/styles.css (written by an upstream node: use its variables --bg, --panel, --bg-elev, --bg-hover, --line, --line-soft, --text, --muted, --accent, --radius*, --font-sans, --font-mono, --shadow-pop and status colours) and Canvas.tsx, status.ts, layout.ts. The shell node removed the canvas rules from styles.css (#canvas, .react-flow*, .node*, .elabel, .legend, .dot, .chg-badge, node.added/changed/removed); grep the client folder for which of these classes are still used (Sidebar.tsx may reuse .dot: keep a .dot rule defined in canvas.css).\n\nCreate app/src/client/canvas.css with all canvas styles and import it at the top of Canvas.tsx (`import \"./canvas.css\";`). Do not edit styles.css or App.tsx. Direction:\n- Background: plain --bg with a very faint dot grid.\n- Nodes: rounded --radius cards on --bg-elev with a subtle 1px border and no thick coloured left border; a small status dot (gentle CSS pulse for running) beside the title, muted status text below. Selected = accent ring, hover = lighter border. Update GNode markup in Canvas.tsx accordingly (keep Handles, data shape, props).\n- Edges: thin neutral strokes (update stroke colours/widths and arrow marker colours in Canvas.tsx: idle muted grey, hot/selected edges accent); edge labels as small subtle mono pills.\n- Legend: smaller, translucent, bottom-left, same meaning.\n- Style any React Flow controls to match.\n\nDone means `npm run typecheck` passes in app/ and every class used in Canvas.tsx has a rule in canvas.css.",
+      "input": {
+        "files": [
+          "app/src/client/styles.css"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/client/canvas.css",
+          "app/src/client/Canvas.tsx"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck"
+      }
+    },
+    {
+      "id": "verify",
+      "title": "Integration check and polish",
+      "prompt": "Final integration pass for Graphview's multi-project sidebar and Codex / T3 Code restyle. Upstream nodes produced: server (app/src/server/projects.ts, app.ts with project-scoped routes + DELETE graph, index.ts), client API (api.ts), shell (styles.css, App.tsx, Sidebar.tsx), panel (panel.css, Panels.tsx), canvas (canvas.css, Canvas.tsx).\n\n1. Read the client files and app/src/server/app.ts. Check that every route api.ts calls exists on the server with the same path, method and response shape (projects list/add/remove, project-scoped graph routes incl. SSE streams, DELETE graph). Fix mismatches with the smallest edit.\n2. Find CSS class names used in App.tsx, Sidebar.tsx, Panels.tsx, Canvas.tsx without a rule in styles.css / panel.css / canvas.css, CSS variables used but undefined, and conflicting duplicate rules; fix them in the CSS files.\n3. Ensure the layout does not overflow: sidebar fixed width with its own scroll, centre flexible with min-width:0, right panel ~440px, page itself never scrolls.\n4. Run `cd app && npm run typecheck && npm test && npm run build` and fix every failure with minimal edits (client code, CSS or server code). Do not modify package.json.\n\nDone means typecheck, tests and build all pass. List what you fixed in your summary.",
+      "input": {
+        "files": [
+          "app/src/server/app.ts",
+          "app/src/server/index.ts",
+          "app/src/server/projects.ts",
+          "app/src/client/api.ts",
+          "app/src/client/styles.css",
+          "app/src/client/App.tsx",
+          "app/src/client/Sidebar.tsx",
+          "app/src/client/panel.css",
+          "app/src/client/Panels.tsx",
+          "app/src/client/canvas.css",
+          "app/src/client/Canvas.tsx"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/client/**",
+          "app/src/server/**"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npm test && npm run build"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "registry",
+      "to": "wire-server",
+      "label": "projects.ts, shared/projects.ts"
+    },
+    {
+      "from": "delete-graph",
+      "to": "wire-server",
+      "label": "app.ts with DELETE graph"
+    },
+    {
+      "from": "registry",
+      "to": "client-api",
+      "label": "shared/projects.ts"
+    },
+    {
+      "from": "client-api",
+      "to": "shell",
+      "label": "api.ts, Panels.tsx, App.tsx"
+    },
+    {
+      "from": "shell",
+      "to": "panel",
+      "label": "styles.css tokens"
+    },
+    {
+      "from": "client-api",
+      "to": "panel",
+      "label": "Panels.tsx"
+    },
+    {
+      "from": "shell",
+      "to": "canvas",
+      "label": "styles.css tokens"
+    },
+    {
+      "from": "wire-server",
+      "to": "verify",
+      "label": "app.ts, index.ts"
+    },
+    {
+      "from": "registry",
+      "to": "verify",
+      "label": "projects.ts"
+    },
+    {
+      "from": "client-api",
+      "to": "verify",
+      "label": "api.ts"
+    },
+    {
+      "from": "shell",
+      "to": "verify",
+      "label": "styles.css, App.tsx, Sidebar.tsx"
+    },
+    {
+      "from": "panel",
+      "to": "verify",
+      "label": "panel.css, Panels.tsx"
+    },
+    {
+      "from": "canvas",
+      "to": "verify",
+      "label": "canvas.css, Canvas.tsx"
+    }
+  ],
+  "defaultModel": "anthropic/claude-sonnet-5-5"
+}

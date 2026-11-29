@@ -1,0 +1,53 @@
+{
+  "name": "better-project-add",
+  "goal": "Replace the absolute-path text box in the Add project UI with a folder browser where the user navigates the filesystem and selects a project folder.",
+  "version": 1,
+  "parallelCap": 2,
+  "nodes": [
+    {
+      "id": "browse-api",
+      "title": "Folder browse endpoint",
+      "prompt": "You work in the Graphview app (TypeScript, Hono server, vitest) under app/. Goal: add a read-only server endpoint the UI can use to browse folders when adding a project.\n\nBuild:\n1. app/src/shared/browse.ts: pure types shared by server and client. `export interface BrowseEntry { name: string; path: string; isProject: boolean }` (a sub-directory; isProject = it contains a `.git` or `.graph` directory) and `export interface BrowseResult { path: string; parent: string | null; home: string; entries: BrowseEntry[] }` (path = absolute real path being listed; parent = its parent directory or null at the filesystem root; home = os.homedir()).\n2. app/src/server/browse.ts: `export async function browseDir(path: string | undefined, opts?: { showHidden?: boolean }): Promise<{ ok: true; result: BrowseResult } | { ok: false; status: 400 | 403 | 404; error: string }>`. Undefined/empty path means the home directory. The path must be absolute (400 otherwise), is resolved with realpath (404 if missing), must be a directory (400), unreadable gives 403. List only sub-directories (follow symlinks to directories, skip broken entries without failing), sorted case-insensitively by name, hiding names starting with '.' unless showHidden. Use node:fs/promises and node:path only; follow the style of app/src/server/projects.ts.\n3. In app/src/server/app.ts register `GET /api/fs/dirs` inside createApp, near the other /api/projects routes (before the `/api/projects/:pid/*` handler is fine). Query: `path` (optional) and `hidden=1`. Respond with the BrowseResult JSON on success, or `{ errors: [error] }` with the status on failure (same error shape as the other routes). Do not change any other behaviour in app.ts.\n4. app/src/server/browse.test.ts (vitest, temp dirs via mkdtempSync + realpathSync like app/src/server/projects-api.test.ts): cover listing sorted dirs only (files excluded), hidden filtering, isProject detection, parent of a root-level dir / null at '/', relative path rejected, missing path 404, file path 400, and the HTTP route through createApp(...).request('/api/fs/dirs?path=...') (see projects-api.test.ts for how createApp is constructed; a plain createApp({ projectDir }) is enough).\n\nDone means: the new tests pass and `npm run typecheck` passes in app/. Do not touch client files.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/shared/browse.ts",
+          "app/src/server/browse.ts",
+          "app/src/server/browse.test.ts",
+          "app/src/server/app.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/server/browse.test.ts src/server/projects-api.test.ts && npm run typecheck"
+      }
+    },
+    {
+      "id": "folder-picker-ui",
+      "title": "Folder picker in Add project",
+      "prompt": "You work in the Graphview app (React 19 client, Vite) under app/. The Add project form in app/src/client/Sidebar.tsx (component AddProject) currently only has a text input for an absolute path. Replace that with a folder browser while keeping the sidebar's look and conventions (plain CSS in app/src/client/styles.css, existing .newg / .trow / .prow / .iconbtn / .txt / .errors classes, inline SVG icons via the Icon object, errText helper).\n\nThe server already provides `GET /api/fs/dirs?path=<abs>&hidden=1` returning `BrowseResult` (types in app/src/shared/browse.ts: path, parent, home, entries[{name,path,isProject}]); no path means the home directory. Errors come as `{ errors: string[] }`.\n\nBuild:\n1. app/src/client/api.ts: add `browse: (path?: string, hidden?: boolean) => fetch(...).then(json<BrowseResult>)` to the `api` object (encode the query properly) and re-export the BrowseResult/BrowseEntry types like ProjectSummary is.\n2. Sidebar.tsx AddProject: show the current folder path in an editable text input (typing a path + Enter navigates there; paste of an absolute path keeps working), an 'Up' button (disabled when parent is null), a 'Home' button, a 'Show hidden' checkbox, and a scrollable list (max-height ~220px) of sub-folders. Clicking a folder navigates into it; folders with isProject get a small marker (e.g. a dot or 'git' tag). Show 'Loading…' and an empty-state note ('No sub-folders'), and show browse errors in .errors without losing the last good listing. The primary button 'Add' adds the CURRENTLY SHOWN folder via the existing api.addProject(path) / onAdded flow (label it clearly, e.g. 'Add this folder'; show the folder name). Escape cancels as before. Ignore out-of-order responses from fast navigation (e.g. a request counter or AbortController).\n3. Add the needed CSS to app/src/client/styles.css (scoped under a new class such as .picker), using existing CSS variables, no new dependencies.\n\nDone means `npm run typecheck` passes in app/ and `npm run build` succeeds. Do not modify server files.",
+      "input": {
+        "files": [
+          "app/src/shared/browse.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/client/api.ts",
+          "app/src/client/Sidebar.tsx",
+          "app/src/client/styles.css"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "browse-api",
+      "to": "folder-picker-ui",
+      "label": "app/src/shared/browse.ts"
+    }
+  ],
+  "defaultModel": "anthropic/claude-sonnet-5-5"
+}

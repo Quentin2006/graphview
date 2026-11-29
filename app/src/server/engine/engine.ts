@@ -1,39 +1,61 @@
 // The ONE module that talks to Pi Durable. Everything else uses the small `Engine` interface below
 // (createArchitect, sendMessage, watch, close), so API churn in the experimental package touches only this file.
+import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
 import { bool, int, obj, opt, str, unknown } from "@earendil-works/pi-schema";
-import { createRegistry, defineExtension, defineTool, Harness, LiveDoc } from "@earendil-works/pi-durable";
+import { createRegistry, defineExtension, defineTool, Harness, InboxDoc, LiveDoc } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
-import { ConfineError, listFilesTool, readFileTool, searchTool } from "./confined.ts";
+import { ConfineError, listFilesTool, readFileOrImage, searchTool } from "./confined.ts";
 import { acquireFileLock, LockHeldError } from "./filelock.ts";
-import { buildItems, diffItems, type ArchItem, type EntryLike, type StreamEvent } from "./items.ts";
-import { architectPrompt } from "./prompt.ts";
+import { buildItems, diffItems, USER_WITH_IMAGES, type ArchItem, type EntryLike, type StreamEvent } from "./items.ts";
+import { architectPrompt, listAvailableModels } from "./prompt.ts";
 import { projectDataDir } from "./paths.ts";
 import { createRunEngine, type RunApi } from "./run.ts";
-import type { ModelRef } from "./settings.ts";
+import { formatNodeDetail, formatRunOverview, formatUnknownNode } from "./inspect.ts";
+import { readJson } from "../fsutil.ts";
+import type { Graph } from "../../shared/types.ts";
+import { formatModel, type ModelRef, type SettingsService } from "./settings.ts";
 
 const ctx = BACKGROUND_CONTEXT;
+
+/** One screenshot of a chat message: its upload id (for the transcript view) and the bytes for the model. */
+export interface ChatImage { id: string; mime: string; data: string }
 
 export interface ProposeResult { ok: boolean; text: string }
 
 export interface EngineOptions {
   projectDir: string;
   models: Models;
+  /** Runtime settings: the default node model and the model list the Architect is told about. Optional (tests). */
+  settings?: Pick<SettingsService, "resolveNodeModel">;
   /** Defaults to ~/.local/share/graphview/<hash of the project path>. */
   dataDir?: string;
   /** Called by the propose_graph tool. The app validates and stores the proposal; the engine never writes graph.json. */
   onPropose(conversationId: number, graph: unknown): Promise<ProposeResult>;
+  /** Graph owned by an Architect conversation, for inspect_run's scope check. Optional (tests without Architects). */
+  graphOfConversation?(conversationId: number): Promise<string | null>;
 }
 
 export interface Engine {
   readonly dataDir: string;
   createArchitect(opts: { graphName: string; model: ModelRef }): Promise<number>;
-  /** Queues the message (a busy Architect takes it as a follow-up). Resolves once it is durably admitted. */
-  sendMessage(conversationId: number, text: string): Promise<void>;
+  /**
+   * Switch an existing Architect conversation to another model (Pi Durable `configure({ model })`): the transcript
+   * stays, the next turn uses the new model. Refused while the Architect is mid-turn.
+   */
+  setArchitectModel(conversationId: number, model: ModelRef): Promise<{ ok: true } | { ok: false; busy: true } | { ok: false; busy: false; error: string }>;
+  /** Whether the registry declares image input for this model. Unknown models count as no. */
+  acceptsImages(model: ModelRef): boolean;
+  /**
+   * Queues the message (a busy Architect takes it as a follow-up). Resolves once it is durably admitted.
+   * `images` (base64, from uploads.ts) go to the model as image parts after the text; the entry remembers only their
+   * upload ids, so the transcript view never carries base64.
+   */
+  sendMessage(conversationId: number, text: string, images?: ChatImage[]): Promise<void>;
   /** Adds a note the Architect sees on its next turn without starting a run. */
   note(conversationId: number, text: string): Promise<void>;
   /** Tells the Architect something as a user turn (starts a run if idle), shown as a system note. */
@@ -44,6 +66,11 @@ export interface Engine {
   /** Number of live SSE watchers — used by tests to prove a disconnect releases its watch. */
   activeWatches(): number;
   hasConversation(conversationId: number): Promise<boolean>;
+  /**
+   * Graph deletion: stop the graph's Architect turn (if any) and forget its run state (run doc, inbox, node sessions)
+   * so a new graph with the same name starts clean. Pi Durable has no conversation delete; old transcripts become unreachable.
+   */
+  forgetGraph(name: string, architectConversationId: number | null): Promise<void>;
   /** Phase 3: running graphs. */
   run: RunApi;
   close(): Promise<void>;
@@ -74,10 +101,23 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
 
   const readTool = defineTool({
     name: "read",
-    description: "Read a text file of the project (path relative to the project root). Returns numbered lines; use offset/limit for big files.",
+    description: "Read text files and images (png, jpeg, webp, gif) of the project (path relative to the project root). Text comes back as numbered lines; use offset/limit for big files. An image is shown to you directly when your model can see images.",
     parameters: obj({ path: str(), offset: opt(int({ minimum: 1 })), limit: opt(int({ minimum: 1 })) }),
     replay: "safe",
-    execute: guarded((a) => readFileTool(opts.projectDir, a.path, a.offset, a.limit)),
+    execute: async (a: any, api: any, context: any) => {
+      try {
+        const ref = (await api.agent(context ?? ctx)).model as ModelRef | undefined;
+        const model = ref ? opts.models.getModel(ref.provider, ref.modelId) : undefined;
+        const canSee = !!model?.input.includes("image");
+        const r = await readFileOrImage(opts.projectDir, a.path, a.offset, a.limit, canSee ? { canSee: true } : { canSee: false, model: ref ? formatModel(ref) : "(unknown)" });
+        if (r.type === "text") return text(r.text);
+        // The same shape pi-durable's own read tool returns for an image.
+        return { output: [{ type: "image" as const, data: r.image.data, mimeType: r.image.mimeType }] };
+      } catch (e) {
+        if (e instanceof ConfineError) return text(e.message, true);
+        return text(`error: ${(e as Error).message}`, true);
+      }
+    },
   });
   const listTool = defineTool({
     name: "list_files",
@@ -93,6 +133,38 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
     replay: "safe",
     execute: guarded((a) => searchTool(opts.projectDir, a.pattern, { regex: a.regex, ignoreCase: a.ignoreCase, glob: a.glob })),
   });
+  /** Same snapshot the UI's `items()` uses, for the Architect's read-only transcript view of a node. */
+  async function conversationItems(id: number) {
+    const c = await conv(id);
+    const live: any = await harness.snapshot(LiveDoc, c.id, ctx);
+    const inbox: any = await harness.snapshot(InboxDoc, c.id, ctx);
+    return buildItems(await allEntries(c), live, inbox);
+  }
+
+  const inspectTool = defineTool({
+    name: "inspect_run",
+    description: "Read-only: inspect what happened in THIS graph's run — run status, every node's status/failure/summary/output files and unresolved inbox items. Pass node id for that node's full details and its last transcript items. Never changes anything.",
+    parameters: obj({ node: opt(str()), items: opt(int({ minimum: 1, maximum: 200 })) }),
+    replay: "safe",
+    execute: async (a: any, api: any) => {
+      try {
+        if (!opts.graphOfConversation) return text("error: this engine has no Architect-to-graph mapping; inspect_run is unavailable", true);
+        const name = await opts.graphOfConversation(Number(api.conversationId));
+        if (!name) return text(`error: no graph is owned by conversation ${api.conversationId}`, true);
+        const graph = await readJson<Graph>(join(opts.projectDir, ".graph", name, "graph.json"));
+        if (!graph) return text(`error: graph "${name}" has no graph.json`, true);
+        const state = await run.api.runView(name);
+        if (!a.node) return text(formatRunOverview(graph, state));
+        if (!graph.nodes.some((n) => n.id === a.node)) return text(formatUnknownNode(graph, a.node), true);
+        const convId = await run.api.nodeConversation(name, a.node);
+        const transcript = convId === null ? [] : await conversationItems(convId);
+        return text(formatNodeDetail(graph, state, a.node, transcript, a.items ?? 40));
+      } catch (e) {
+        return text(`error: ${(e as Error).message}`, true);
+      }
+    },
+  });
+
   const proposeTool = defineTool({
     name: "propose_graph",
     description: "Propose the complete graph to the user. The app validates it; on errors you get them back and must fix and call again. On success the proposal is shown to the user to approve. The user's approval, not you, saves it.",
@@ -110,14 +182,17 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
 
   const registry = createRegistry();
   // Phase 3: the scheduler task (registered under its own extension; it selects nothing) and the node tools.
-  const architectExtension = defineExtension({ name: "graphview-architect", tools: [readTool, listTool, searchT, proposeTool] as any });
+  const architectExtension = defineExtension({ name: "graphview-architect", tools: [readTool, listTool, searchT, inspectTool, proposeTool] as any });
   const run = createRunEngine({
     projectDir: opts.projectDir,
+    worktreeRoot: join(dataDir, "worktrees"),
     context: BACKGROUND_CONTEXT,
+    models: opts.models,
+    ...(opts.settings ? { resolveNodeModel: () => opts.settings!.resolveNodeModel() } : {}),
   });
   // Node conversations select "graphview-node" by name, so it must be in the registry too.
   registry.install(run.nodeExtension);
-  registry.install(defineExtension({ name: "graphview-run", tasks: [run.runTask] as any }));
+  registry.install(defineExtension({ name: "graphview-run", tasks: [run.runTask, run.commandTask] as any }));
   registry.install(architectExtension);
 
   let harness: Harness;
@@ -167,11 +242,13 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
     activeWatches: () => watches.size,
     run: run.api,
     async createArchitect({ graphName, model }) {
+      const available = await listAvailableModels(opts.models);
       const c = await harness.createConversation(
         {
           ownership: { kind: "ownerless" },
           agent: {
-            model, instructions: architectPrompt(graphName), cwd: opts.projectDir, maxTurns: 40,
+            model, instructions: architectPrompt(graphName, available), cwd: opts.projectDir,
+            // pi-durable: an unset maxTurns means unlimited (generation.js checks it before ending a run).
             // only the read-only Architect tools — never the node extension's bash/submit_output
             extensions: [architectExtension] as any,
           },
@@ -180,8 +257,29 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
       );
       return Number(c.id);
     },
-    async sendMessage(id, message) {
-      await (await conv(id)).submit({ type: "input", content: message }, ctx);
+    async setArchitectModel(id, model) {
+      const c = await harness.conversation(id as any, ctx);
+      if (!c) return { ok: false, busy: false, error: `no such conversation ${id}` };
+      const live: any = await harness.snapshot(LiveDoc, c.id, ctx);
+      if (live?.run !== undefined) return { ok: false, busy: true };
+      await c.configure({ model }, ctx);
+      return { ok: true };
+    },
+    acceptsImages(model) {
+      return !!opts.models.getModel(model.provider, model.modelId)?.input.includes("image");
+    },
+    async sendMessage(id, message, images) {
+      const c = await conv(id);
+      // Always an `app.user` entry with a token: a message queued behind a busy run shows as a `queued` item (pi.inbox)
+      // and keeps its id when the agent consumes it. A busy Architect takes it as a follow-up (the default).
+      const data = { q: randomUUID(), ...(images?.length ? { images: images.map((i) => ({ id: i.id, mime: i.mime })) } : {}) };
+      const content = images?.length
+        ? [
+          { type: "text" as const, text: message },
+          ...images.map((i) => ({ type: "image" as const, data: i.data, mimeType: i.mime })),
+        ]
+        : message;
+      await c.submit({ type: "input", content, entry: { kind: USER_WITH_IMAGES, data } }, ctx);
     },
     async note(id, message) {
       await (await conv(id)).submit(
@@ -199,10 +297,19 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
     async hasConversation(id) {
       return (await harness.conversation(id as any, ctx)) !== undefined;
     },
+    async forgetGraph(name, architectConversationId) {
+      await run.api.forgetGraph(name);
+      if (architectConversationId !== null) {
+        const c = await harness.conversation(architectConversationId as any, ctx).catch(() => undefined);
+        await c?.abort(ctx).catch(() => {});
+      }
+    },
     async items(id) {
       const c = await conv(id);
       const live: any = await harness.snapshot(LiveDoc, c.id, ctx);
-      return { items: buildItems(await allEntries(c), live), busy: live?.run !== undefined };
+      // The inbox first: a message placed in between then shows in both, and buildItems drops the duplicate.
+      const inbox: any = await harness.snapshot(InboxDoc, c.id, ctx);
+      return { items: buildItems(await allEntries(c), live, inbox), busy: live?.run !== undefined };
     },
     async watch(id, listener) {
       const c = await conv(id);
@@ -214,7 +321,7 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
       const rebuild = (view: any): StreamEvent[] => {
         for (const e of view.entries as EntryLike[]) known.set(e.id, e);
         const live = view.docs?.["pi.live"];
-        const next = buildItems([...known.values()].sort((a, b) => a.id - b.id), live);
+        const next = buildItems([...known.values()].sort((a, b) => a.id - b.id), live, view.docs?.["pi.inbox"] as any);
         const events = diffItems(prev, next);
         prev = next;
         const nowBusy = live?.run !== undefined;

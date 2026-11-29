@@ -1,6 +1,12 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import type { Models } from "@earendil-works/pi-ai";
-import { configDir, settingsPath } from "./paths.ts";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import type { CredentialStore, Models } from "@earendil-works/pi-ai";
+import type { MutableModels } from "@earendil-works/pi-ai/models";
+import {
+  MODEL_ROLES, slugify, type EndpointConfig, type EndpointInput, type EndpointPatch, type ModelRole, type ModelSettings,
+} from "../../shared/settings.ts";
+import { checkEndpointConfig, checkEndpointId, registerEndpoint, unregisterEndpoint, isBuiltinProvider } from "./providers.ts";
+import { settingsPath } from "./paths.ts";
 
 export interface ModelRef { provider: string; modelId: string }
 
@@ -23,19 +29,296 @@ export function parseModel(s: string): ModelRef {
   return { provider: s.slice(0, i), modelId: s.slice(i + 1) };
 }
 
-/** ~/.config/graphview/settings.json: { "defaultModel": "anthropic/claude-sonnet-5-5" }. Created on first use. */
-export async function loadDefaultModel(models: Models): Promise<ModelRef> {
-  const path = settingsPath();
-  try {
-    const s = JSON.parse(await readFile(path, "utf8")) as { defaultModel?: unknown };
-    if (typeof s.defaultModel === "string" && s.defaultModel) return parseModel(s.defaultModel);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(`cannot read ${path}: ${(e as Error).message}`);
+/** Bad input to the settings service; `errors` go to the client as {errors}. */
+export class SettingsError extends Error {
+  readonly errors: string[];
+  readonly status: 400 | 404 | 409;
+  constructor(errors: string[] | string, status: 400 | 404 | 409 = 400) {
+    const list = Array.isArray(errors) ? errors : [errors];
+    super(list.join("; "));
+    this.errors = list;
+    this.status = status;
   }
-  const id = newestSonnet(models);
-  if (!id) throw new Error("no Claude Sonnet found in the anthropic catalog; set defaultModel in settings.json");
-  const ref = { provider: "anthropic", modelId: id };
-  await mkdir(configDir(), { recursive: true, mode: 0o700 });
-  await writeFile(path, JSON.stringify({ defaultModel: formatModel(ref) }, null, 2) + "\n", { flag: "wx" }).catch(() => {});
-  return ref;
+}
+
+export const NO_MODEL_MESSAGE = "no model configured: open Settings";
+
+/** What settings.json holds (the legacy `defaultModel` is migrated away on load). */
+export interface Settings {
+  architectModel?: string;
+  defaultNodeModel?: string;
+  titleModel?: string;
+  customEndpoints: EndpointConfig[];
+}
+
+/** API keys: one line, no control characters, sane length. */
+export function checkApiKey(value: unknown): string {
+  if (typeof value !== "string") throw new SettingsError("key must be a string");
+  const key = value.trim();
+  if (!key) throw new SettingsError("key must not be empty");
+  if (key.length > 4096) throw new SettingsError("key is too long");
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(key)) throw new SettingsError("key must be a single line");
+  return key;
+}
+
+const WELL_FORMED = (s: unknown): s is string => {
+  if (typeof s !== "string") return false;
+  try { parseModel(s); return true; } catch { return false; }
+};
+
+/** Parse settings.json text, tolerating the legacy {"defaultModel": "provider/id"} shape. Returns whether it migrated. */
+export function parseSettings(text: string): { settings: Settings; migrated: boolean } {
+  const raw = JSON.parse(text) as Record<string, unknown>;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("settings.json must be a JSON object");
+  const settings: Settings = { customEndpoints: [] };
+  for (const role of MODEL_ROLES) if (WELL_FORMED(raw[role])) settings[role] = raw[role] as string;
+  let migrated = false;
+  if ("defaultModel" in raw) {
+    migrated = true;
+    if (WELL_FORMED(raw.defaultModel)) {
+      settings.architectModel ??= raw.defaultModel;
+      settings.defaultNodeModel ??= raw.defaultModel;
+    }
+  }
+  if (Array.isArray(raw.customEndpoints)) {
+    const seen = new Set<string>();
+    for (const e of raw.customEndpoints) {
+      const checked = checkEndpointConfig(e);
+      if (!checked.ok) { console.warn(`[graphview] ignoring a custom endpoint in settings.json: ${checked.errors.join("; ")}`); continue; }
+      if (seen.has(checked.value.id)) continue;
+      seen.add(checked.value.id);
+      settings.customEndpoints.push(checked.value);
+    }
+  }
+  return { settings, migrated };
+}
+
+export interface SettingsServiceOptions {
+  models: MutableModels;
+  store: CredentialStore;
+  /** Defaults to ~/.config/graphview/settings.json (settingsPath()). */
+  path?: string;
+}
+
+/**
+ * Runtime settings: ~/.config/graphview/settings.json (written atomically, no secrets in it) plus the live
+ * custom-endpoint providers in `models`. Mutations are serialized; reads are served from memory.
+ */
+export class SettingsService {
+  readonly path: string;
+  readonly #models: MutableModels;
+  readonly #store: CredentialStore;
+  #data: Settings = { customEndpoints: [] };
+  #chain: Promise<unknown> = Promise.resolve();
+
+  constructor({ models, store, path = settingsPath() }: SettingsServiceOptions) {
+    this.#models = models;
+    this.#store = store;
+    this.path = path;
+    let text: string | undefined;
+    try {
+      text = readFileSync(path, "utf8");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(`cannot read ${path}: ${(e as Error).message}`);
+    }
+    if (text !== undefined) {
+      let parsed: ReturnType<typeof parseSettings>;
+      try { parsed = parseSettings(text); } catch (e) { throw new Error(`cannot read ${path}: ${(e as Error).message}`); }
+      this.#data = parsed.settings;
+      if (parsed.migrated) { try { this.#write(); } catch {} }
+    }
+  }
+
+  /** A copy of the current settings. */
+  get(): Settings {
+    return structuredClone(this.#data);
+  }
+
+  endpoint(id: string): EndpointConfig | undefined {
+    const e = this.#data.customEndpoints.find((x) => x.id === id);
+    return e ? structuredClone(e) : undefined;
+  }
+
+  /** Whether an api key for the endpoint is stored (never the key itself). */
+  async hasKey(id: string): Promise<boolean> {
+    const c = await this.#store.read(id).catch(() => undefined);
+    return c?.type === "api_key" && !!c.key;
+  }
+
+  #write(): void {
+    mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
+    const tmp = `${this.path}.${process.pid}.tmp`;
+    try {
+      writeFileSync(tmp, `${JSON.stringify(this.#data, null, 2)}\n`, { mode: 0o600 });
+      renameSync(tmp, this.path);
+    } catch (e) {
+      rmSync(tmp, { force: true });
+      throw e;
+    }
+  }
+
+  #serial<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.#chain.then(fn);
+    this.#chain = run.catch(() => undefined);
+    return run;
+  }
+
+  /** A well-formed ref; when its provider is known the model must exist. Returns the normalized string. */
+  validateModel(value: unknown): string {
+    if (typeof value !== "string") throw new SettingsError("a model must be a string like provider/modelId");
+    let ref: ModelRef;
+    try { ref = parseModel(value.trim()); } catch (e) { throw new SettingsError((e as Error).message); }
+    if (this.#models.getProvider(ref.provider) && !this.#models.getModel(ref.provider, ref.modelId)) {
+      throw new SettingsError(`provider "${ref.provider}" has no model "${ref.modelId}"`);
+    }
+    return formatModel(ref);
+  }
+
+  /** Change the model roles. null clears one; undefined leaves it. */
+  update(patch: Partial<Record<ModelRole, string | null>>): Promise<Settings> {
+    return this.#serial(async () => {
+      const next: Settings = { ...this.#data };
+      const errors: string[] = [];
+      for (const role of MODEL_ROLES) {
+        const v = patch[role];
+        if (v === undefined) continue;
+        if (v === null || v === "") { delete next[role]; continue; }
+        try { next[role] = this.validateModel(v); } catch (e) { errors.push(`${role}: ${(e as Error).message}`); }
+      }
+      if (errors.length) throw new SettingsError(errors);
+      this.#data = next;
+      this.#write();
+      return this.get();
+    });
+  }
+
+  // ------------------------------------------------------------ custom endpoints
+
+  #idTaken(id: string): boolean {
+    return !!this.#models.getProvider(id) || this.#data.customEndpoints.some((e) => e.id === id);
+  }
+
+  #freeId(name: string): string {
+    const base = slugify(name);
+    let id = base;
+    for (let n = 2; this.#idTaken(id) || !checkEndpointId(id).ok; n++) {
+      id = `${base.slice(0, 36)}-${n}`;
+      if (n > 500) throw new SettingsError("could not derive a free endpoint id; pass one");
+    }
+    return id;
+  }
+
+  /** Drop references to models of `endpointId` that are not in `keep` (all of them when omitted). */
+  #clearRefs(next: Settings, endpointId: string, keep?: Set<string>): void {
+    for (const role of MODEL_ROLES) {
+      const v = next[role];
+      if (!v || !v.startsWith(`${endpointId}/`)) continue;
+      if (!keep || !keep.has(v.slice(endpointId.length + 1))) delete next[role];
+    }
+  }
+
+  async #putKey(id: string, key: string): Promise<void> {
+    await this.#store.modify(id, async () => ({ type: "api_key", key }));
+  }
+
+  addEndpoint(input: EndpointInput & Record<string, unknown>): Promise<EndpointConfig> {
+    return this.#serial(async () => {
+      if (typeof input !== "object" || input === null) throw new SettingsError("body must be an object");
+      const key = input.apiKey === undefined || input.apiKey === null || input.apiKey === "" ? undefined : checkApiKey(input.apiKey);
+      const id = input.id === undefined || input.id === null || input.id === ""
+        ? this.#freeId(typeof input.name === "string" ? input.name : "endpoint")
+        : input.id;
+      const checked = checkEndpointConfig({ ...input, id });
+      if (!checked.ok) throw new SettingsError(checked.errors);
+      const ep = checked.value;
+      if (this.#idTaken(ep.id)) throw new SettingsError(`an endpoint or provider with id "${ep.id}" already exists`, 409);
+      if (key) await this.#putKey(ep.id, key);
+      const prev = this.#data;
+      this.#data = { ...prev, customEndpoints: [...prev.customEndpoints, ep] };
+      try { this.#write(); } catch (e) {
+        this.#data = prev;
+        if (key) await this.#store.delete(ep.id).catch(() => {});
+        throw e;
+      }
+      registerEndpoint(this.#models, ep);
+      return structuredClone(ep);
+    });
+  }
+
+  updateEndpoint(id: string, patch: EndpointPatch & Record<string, unknown>): Promise<EndpointConfig> {
+    return this.#serial(async () => {
+      const old = this.#data.customEndpoints.find((e) => e.id === id);
+      if (!old) throw new SettingsError(`no such endpoint "${id}"`, 404);
+      if (typeof patch !== "object" || patch === null) throw new SettingsError("body must be an object");
+      const key = patch.apiKey === undefined || patch.apiKey === null ? undefined : checkApiKey(patch.apiKey);
+      const merged: Record<string, unknown> = { ...old };
+      for (const f of ["name", "baseUrl", "api", "keyless", "models"] as const) if (patch[f] !== undefined) merged[f] = patch[f];
+      merged.id = id;
+      const checked = checkEndpointConfig(merged);
+      if (!checked.ok) throw new SettingsError(checked.errors);
+      const ep = checked.value;
+      const next: Settings = { ...this.#data, customEndpoints: this.#data.customEndpoints.map((e) => (e.id === id ? ep : e)) };
+      this.#clearRefs(next, id, new Set(ep.models.map((m) => m.id)));
+      if (key) await this.#putKey(id, key);
+      else if (patch.apiKey === null) await this.#store.delete(id);
+      const prev = this.#data;
+      this.#data = next;
+      try { this.#write(); } catch (e) { this.#data = prev; throw e; }
+      registerEndpoint(this.#models, ep);
+      return structuredClone(ep);
+    });
+  }
+
+  removeEndpoint(id: string): Promise<void> {
+    return this.#serial(async () => {
+      if (!this.#data.customEndpoints.some((e) => e.id === id)) throw new SettingsError(`no such endpoint "${id}"`, 404);
+      const next: Settings = { ...this.#data, customEndpoints: this.#data.customEndpoints.filter((e) => e.id !== id) };
+      this.#clearRefs(next, id);
+      const prev = this.#data;
+      this.#data = next;
+      try { this.#write(); } catch (e) { this.#data = prev; throw e; }
+      if (!isBuiltinProvider(id)) unregisterEndpoint(this.#models, id);
+      await this.#store.delete(id).catch(() => {});
+    });
+  }
+
+  // ------------------------------------------------------------ resolution
+
+  /** A saved ref is usable unless its provider is known and no longer has that model. */
+  #usable(ref: ModelRef): boolean {
+    return !this.#models.getProvider(ref.provider) || !!this.#models.getModel(ref.provider, ref.modelId);
+  }
+
+  /**
+   * explicit setting (roles in `order`) -> newest Claude Sonnet if anthropic is configured
+   * -> first available model of any configured provider -> throw.
+   */
+  async #resolve(order: readonly ModelRole[]): Promise<ModelRef> {
+    for (const role of order) {
+      const s = this.#data[role];
+      if (!s) continue;
+      const ref = parseModel(s);
+      if (this.#usable(ref)) return ref;
+    }
+    const sonnet = newestSonnet(this.#models);
+    if (sonnet && (await this.#models.checkAuth("anthropic").catch(() => undefined))) return { provider: "anthropic", modelId: sonnet };
+    const first = (await this.#models.getAvailable().catch(() => []))[0];
+    if (first) return { provider: first.provider, modelId: first.id };
+    throw new Error(NO_MODEL_MESSAGE);
+  }
+
+  resolveArchitectModel(): Promise<ModelRef> { return this.#resolve(["architectModel", "defaultNodeModel"]); }
+  resolveNodeModel(): Promise<ModelRef> { return this.#resolve(["defaultNodeModel", "architectModel"]); }
+  resolveTitleModel(): Promise<ModelRef> { return this.#resolve(["titleModel", "defaultNodeModel", "architectModel"]); }
+
+  /** What each role resolves to right now; null when nothing is configured. */
+  async effective(): Promise<ModelSettings> {
+    const one = async (f: () => Promise<ModelRef>) => { try { return formatModel(await f()); } catch { return null; } };
+    return {
+      architectModel: await one(() => this.resolveArchitectModel()),
+      defaultNodeModel: await one(() => this.resolveNodeModel()),
+      titleModel: await one(() => this.resolveTitleModel()),
+    };
+  }
 }

@@ -501,3 +501,292 @@ describe("nodeKind and analyzeWorkspaces", () => {
     ]);
   });
 });
+
+// ---- spec audit: every node/edge rule (run 1) ----------------------------
+const mkEdge = (from: string, to: string, fork = false) => ({ from, to, label: "x", fork });
+const mkGraph = (nodes: GraphNode[], edges: Array<{ from: string; to: string; label: string; fork?: boolean }>): Graph => ({
+  name: "t", goal: "g", version: 1, parallelCap: 4, nodes, edges,
+});
+const mkJoin = (id: string, input: string[], join: any = { mode: "merge-all" }, output: string[] = []): GraphNode =>
+  ({ ...node(id, input, output), prompt: "", kind: "join", join } as GraphNode);
+const mkCmd = (id: string, command: string, input: string[] = [], output: string[] = []): GraphNode =>
+  ({ ...node(id, input, output), prompt: "", kind: "command", command } as GraphNode);
+const mkMile = (id: string, input: string[] = [], milestone: any = {}): GraphNode =>
+  ({ ...node(id, input, []), prompt: "", kind: "milestone", milestone } as GraphNode);
+/** a forks into b1/b2, both join at j. */
+const mkFork2 = (
+  join: GraphNode = mkJoin("j", ["b1.md", "b2.md"]),
+  extraNodes: GraphNode[] = [],
+  extraEdges: Array<{ from: string; to: string; label: string; fork?: boolean }> = [],
+): Graph => mkGraph(
+  [node("a", [], ["a.md"]), node("b1", ["a.md"], ["b1.md"]), node("b2", ["a.md"], ["b2.md"]), join, ...extraNodes],
+  [mkEdge("a", "b1", true), mkEdge("a", "b2", true), mkEdge("b1", "j"), mkEdge("b2", "j"), ...extraEdges],
+);
+/** Nested fork with inner join before outer join. */
+const mkNested = (extraNodes: GraphNode[] = [], extraEdges: any[] = [], outerInput = ["b1.md", "b2.md"]): Graph => mkGraph([
+  node("a", [], ["a.md"]),
+  node("b1", ["a.md"], ["b1.md"]),
+  node("b2", ["a.md"], ["b2.md"]),
+  node("c1", ["b1.md"], ["c1.md"]),
+  node("c2", ["b1.md"], ["c2.md"]),
+  mkJoin("inner", ["c1.md", "c2.md"]),
+  mkJoin("outer", outerInput),
+  ...extraNodes,
+], [
+  mkEdge("a", "b1", true), mkEdge("a", "b2", true),
+  mkEdge("b1", "c1", true), mkEdge("b1", "c2", true),
+  mkEdge("c1", "inner"), mkEdge("c2", "inner"), mkEdge("inner", "outer"), mkEdge("b2", "outer"),
+  ...extraEdges,
+]);
+
+describe("spec audit — graph shape", () => {
+  it("rejects duplicate node ids by name", () => {
+    expect(errs(mkGraph([node("dup", [], ["a.md"]), node("dup", [], ["b.md"])], [])).join("\n")).toMatch(/duplicate node id "dup"/);
+  });
+  it("rejects edges to/from unknown nodes by name", () => {
+    expect(errs(mkGraph([node("a", [], ["a.md"])], [mkEdge("a", "ghost")])).join("\n")).toMatch(/unknown node "ghost"/);
+    expect(errs(mkGraph([node("a", [], ["a.md"])], [mkEdge("ghost", "a")])).join("\n")).toMatch(/unknown node "ghost"/);
+  });
+  it("rejects a self-loop by node name", () => {
+    expect(errs(mkGraph([node("a", [], ["a.md"])], [mkEdge("a", "a")])).join("\n")).toMatch(/edge a → a: a node cannot depend on itself/);
+  });
+  it("rejects two-node and longer cycles", () => {
+    const two = mkGraph([node("a", ["b.md"], ["a.md"]), node("b", ["a.md"], ["b.md"])], [mkEdge("a", "b"), mkEdge("b", "a")]);
+    expect(errs(two).join("\n")).toMatch(/cycle detected among: a, b/);
+    const three = mkGraph(
+      [node("a", ["c.md"], ["a.md"]), node("b", ["a.md"], ["b.md"]), node("c", ["b.md"], ["c.md"])],
+      [mkEdge("a", "b"), mkEdge("b", "c"), mkEdge("c", "a")],
+    );
+    expect(errs(three).join("\n")).toMatch(/cycle detected among: a, b, c/);
+  });
+  it("rejects a cycle through a fork edge and through a join", () => {
+    const viaFork = mkGraph(
+      [node("a", [], ["a.md"]), node("b1", ["a.md"], ["b1.md"]), node("b2", ["a.md"], ["b2.md"]), mkJoin("j", ["b1.md", "b2.md"])],
+      [mkEdge("a", "b1", true), mkEdge("a", "b2", true), mkEdge("b1", "j"), mkEdge("b2", "j"), mkEdge("j", "a")],
+    );
+    expect(errs(viaFork).join("\n")).toMatch(/cycle detected among: a, b1, b2, j/);
+    const viaJoin = mkFork2(mkJoin("j", ["b1.md", "b2.md"]), [node("x", ["b1.md"], ["x.md"])], [mkEdge("j", "a")]);
+    // j -> a already closes the cycle; the extra x -> j also makes j a join parent chain member
+    expect(errs(viaJoin).join("\n")).toMatch(/cycle detected/);
+  });
+  it("rejects duplicate edges, including a normal and fork edge between the same pair", () => {
+    const dup = mkGraph([node("a", [], ["a.md"]), node("b", ["a.md"], ["b.md"])], [mkEdge("a", "b"), mkEdge("a", "b")]);
+    expect(errs(dup).join("\n")).toMatch(/duplicate edge a → b/);
+    const g = mkFork2();
+    g.edges.push(mkEdge("a", "b1"));
+    const got = errs(g).join("\n");
+    expect(got).toMatch(/duplicate edge a → b1/);
+    const dups = mkFork2();
+    dups.edges.push(mkEdge("a", "b2", true));
+    expect(errs(dups).join("\n")).toMatch(/duplicate edge a → b2/);
+  });
+  it("accepts an empty graph", () => {
+    expect(errs(mkGraph([], []))).toEqual([]);
+  });
+  it("rejects an invalid graph name by naming the field", () => {
+    const g = mkGraph([node("a", [], ["a.md"])], []);
+    g.name = "bad name!";
+    expect(errs(g).join("\n")).toMatch(/name must be a simple identifier/);
+  });
+});
+
+describe("spec audit — forks", () => {
+  it("rejects one fork edge, accepts two and three", () => {
+    const one = mkGraph(
+      [node("a", [], ["a.md"]), node("b1", ["a.md"], ["b1.md"]), mkJoin("j", ["b1.md"])],
+      [mkEdge("a", "b1", true), mkEdge("b1", "j")],
+    );
+    expect(errs(one).join("\n")).toMatch(/needs at least 2 fork edges/);
+    expect(errs(mkFork2())).toEqual([]);
+    const three = mkFork2(mkJoin("j", ["x.md"], { mode: "pick-one", pickBy: "agent", criteria: "shortest" }));
+    three.nodes[1]!.output.files = ["x.md"];
+    three.nodes[2]!.output.files = ["x.md"];
+    expect(errs(three)).toEqual([]);
+  });
+  it("rejects a branch root with a second incoming normal edge", () => {
+    const g = mkFork2();
+    g.edges.push(mkEdge("b2", "b1"));
+    expect(errs(g).join("\n")).toMatch(/node "b1" is a branch root.*exactly one incoming edge/);
+  });
+  it("rejects branch roots that are joins or milestones", () => {
+    const j = mkGraph(
+      [node("a", [], ["a.md"]), mkJoin("j1", ["a.md"]), node("b2", ["a.md"], ["b2.md"]), mkJoin("j", ["b2.md"])],
+      [mkEdge("a", "j1", true), mkEdge("a", "b2", true), mkEdge("j1", "j"), mkEdge("b2", "j")],
+    );
+    expect(errs(j).join("\n")).toMatch(/may not target a join node/);
+    const m = mkFork2(undefined as any, [mkMile("m", ["a.md"])], [mkEdge("a", "m", true)]);
+    expect(errs(m).join("\n")).toMatch(/may not target a milestone node/);
+  });
+  it("accepts a fork whose source is itself a branch root (nested groups)", () => {
+    expect(errs(mkNested())).toEqual([]);
+  });
+  it("rejects a branch node fed by a node from a sibling branch", () => {
+    const g = mkFork2(mkJoin("j", ["b1.md", "b2.md", "b2x.md"]), [node("b2x", ["b1.md"], ["b2x.md"])], [mkEdge("b2", "b2x"), mkEdge("b2x", "j"), mkEdge("b1", "b2x")]);
+    expect(errs(g).join("\n")).toMatch(/node "b2x" takes inputs from different workspaces/);
+  });
+  it("rejects a node outside the group consuming branch files without a join", () => {
+    const g = mkFork2(mkJoin("j", ["b1.md", "b2.md"]), [node("out", ["b1.md"], ["out.md"])], [mkEdge("b1", "out")]);
+    expect(errs(g).join("\n")).toMatch(/node "out" is inside branch.*not an ancestor of join|node "out" takes inputs from different workspaces/);
+  });
+  it("rejects a dangling branch node that does not reach the join", () => {
+    const g = mkFork2(undefined, [node("b3", ["b1.md"], ["b3.md"])], [mkEdge("b1", "b3")]);
+    expect(errs(g).join("\n")).toMatch(/node "b3".*not an ancestor of join "j"/);
+  });
+});
+
+describe("spec audit — joins", () => {
+  it("rejects a join missing one branch", () => {
+    const g = mkGraph(
+      [node("a", [], ["a.md"]), node("b1", ["a.md"], ["b1.md"]), node("b2", ["a.md"], ["b2.md"]), mkJoin("j", ["b1.md"])],
+      [mkEdge("a", "b1", true), mkEdge("a", "b2", true), mkEdge("b1", "j")],
+    );
+    expect(errs(g).join("\n")).toMatch(/branch "b2" does not feed join "j"/);
+  });
+  it("rejects an extra join parent from main", () => {
+    const g = mkFork2(undefined, [node("c", [], ["c.md"])], [mkEdge("c", "j")]);
+    g.nodes[3]!.input.files = ["b1.md", "b2.md", "c.md"];
+    expect(errs(g).join("\n")).toMatch(/node "j": parent "c" is not in a branch of a fork group/);
+  });
+  it("rejects two joins for one group", () => {
+    const g = mkFork2(undefined as any, [mkJoin("j2", ["b1.md", "b2.md"])], [mkEdge("b1", "j2"), mkEdge("b2", "j2")]);
+    expect(errs(g).join("\n")).toMatch(/more than one join/);
+  });
+  it("rejects a join over two different groups", () => {
+    const g = mkGraph([
+      node("a", [], ["a.md"]), node("b1", ["a.md"], ["b1.md"]), node("b2", ["a.md"], ["b2.md"]),
+      node("c", [], ["c.md"]), node("d1", ["c.md"], ["d1.md"]), node("d2", ["c.md"], ["d2.md"]),
+      mkJoin("j", ["b1.md", "b2.md", "d1.md", "d2.md"]),
+    ], [mkEdge("a", "b1", true), mkEdge("a", "b2", true), mkEdge("c", "d1", true), mkEdge("c", "d2", true), mkEdge("b1", "j"), mkEdge("b2", "j"), mkEdge("d1", "j"), mkEdge("d2", "j")]);
+    expect(errs(g).join("\n")).toMatch(/node "j" takes inputs from different fork groups/);
+  });
+  it("rejects an outer join over a nested group whose inner join is missing", () => {
+    const g = mkGraph([
+      node("a", [], ["a.md"]), node("b1", ["a.md"], ["b1.md"]), node("b2", ["a.md"], ["b2.md"]),
+      node("c1", ["b1.md"], ["c1.md"]), node("c2", ["b1.md"], ["c2.md"]),
+      mkJoin("outer", ["b1.md", "c1.md", "c2.md"]),
+    ], [mkEdge("a", "b1", true), mkEdge("a", "b2", true), mkEdge("b1", "c1", true), mkEdge("b1", "c2", true), mkEdge("c1", "outer"), mkEdge("c2", "outer"), mkEdge("b2", "outer")]);
+    expect(errs(g).join("\n")).toMatch(/a join's parents must all be branches of the same fork group|has no join/);
+  });
+  it("rejects a join with no fork group at all", () => {
+    const g = mkGraph([node("a", [], ["a.md"]), mkJoin("j", ["a.md"])], [mkEdge("a", "j")]);
+    expect(errs(g).join("\n")).toMatch(/node "j": parent "a" is not in a branch of a fork group/);
+    const orphan = mkGraph([mkJoin("j", [])], []);
+    expect(errs(orphan).join("\n")).toMatch(/node "j": a join must have parents/);
+  });
+});
+
+describe("spec audit — overlap", () => {
+  it("accepts sibling branches writing the same file", () => {
+    const g = mkFork2(mkJoin("j", ["shared.md"]));
+    g.nodes[1]!.output.files = ["shared.md"];
+    g.nodes[2]!.output.files = ["shared.md"];
+    expect(errs(g)).toEqual([]);
+  });
+  it("accepts cousins in nested groups writing the same file", () => {
+    const g = mkNested(undefined, undefined, ["b1.md", "b2.md"]);
+    g.nodes[5]!.input.files = ["shared.md"];
+    g.nodes[3]!.output.files = ["shared.md"];
+    g.nodes[4]!.output.files = ["shared.md"]; // c2
+    expect(errs(g)).toEqual([]);
+  });
+  it("rejects a branch node and a parallel main-tree node writing the same file", () => {
+    const g = mkFork2(undefined, [node("outside", [], ["b1.md"])]);
+    expect(errs(g).join("\n")).toMatch(/nodes "b1" and "outside" can run in parallel/);
+  });
+  it("checks globs against literal paths in both directions", () => {
+    const g = mkGraph([node("a", [], ["a.md"]), node("b", ["a.md"], ["src/**"]), node("c", ["a.md"], ["src/x.ts"])], [mkEdge("a", "b"), mkEdge("a", "c")]);
+    expect(errs(g).join("\n")).toMatch(/nodes "b" and "c" can run in parallel but may both write/);
+    const h = mkFork2(mkJoin("j", ["src/x.ts"]));
+    h.nodes[1]!.output.files = ["src/x.ts"];
+    h.nodes[2]!.output.files = ["src/**"];
+    expect(errs(h)).toEqual([]);
+  });
+});
+
+describe("spec audit — kinds and fields", () => {
+  const solo = (n: GraphNode) => errs(mkGraph([n], [])).join("\n");
+  it("rejects empty/whitespace commands and accepts a non-empty one", () => {
+    expect(solo({ ...node("c", [], []), kind: "command" } as GraphNode)).toMatch(/command must be a non-empty string/);
+    expect(solo(mkCmd("c", "   "))).toMatch(/command must be a non-empty string/);
+    expect(errs(mkGraph([mkCmd("c", "echo ok")], []))).toEqual([]);
+  });
+  it("rejects model on a command and timeoutSec on a non-command", () => {
+    expect(solo({ ...mkCmd("c", "x"), model: "gpt" } as GraphNode)).toMatch(/model is not allowed on command nodes/);
+    expect(solo({ ...node("a", [], ["a.md"]), timeoutSec: 5 } as GraphNode)).toMatch(/"timeoutSec" is only allowed on command nodes/);
+  });
+  it("accepts timeoutSec 1..3600 (including fractional) and rejects 0/3601", () => {
+    for (const t of [1, 600, 3600, 2.5]) expect(errs(mkGraph([mkCmd("c", "x"), { ...mkCmd("d", "y"), timeoutSec: t } as GraphNode], []))).toEqual([]);
+    for (const t of [0, 3601]) expect(solo({ ...mkCmd("c", "x"), timeoutSec: t } as GraphNode)).toMatch(/timeoutSec must be a number between 1 and 3600/);
+  });
+  it("accepts maxAttempts 1..5 and rejects 0, 6, 2.5, a string, and milestone", () => {
+    for (const m of [1, 5]) expect(errs(mkGraph([{ ...node("a", [], ["a.md"]), maxAttempts: m }], []))).toEqual([]);
+    for (const m of [0, 6, 2.5, "2"]) expect(solo({ ...node("a", [], ["a.md"]), maxAttempts: m as number })).toMatch(/maxAttempts must be an integer between 1 and 5/);
+    expect(solo({ ...mkMile("m"), maxAttempts: 2 } as GraphNode)).toMatch(/maxAttempts is not allowed on milestone/);
+  });
+  it("uses effectiveMaxAttempts defaults 5 (agent/join) and 1 (command/milestone)", () => {
+    expect(effectiveMaxAttempts(node("a", [], ["a.md"]))).toBe(5);
+    expect(effectiveMaxAttempts(mkJoin("j", []))).toBe(5);
+    expect(effectiveMaxAttempts(mkCmd("c", "x"))).toBe(1);
+    expect(effectiveMaxAttempts(mkMile("m"))).toBe(1);
+    expect(effectiveMaxAttempts({ ...node("a", [], ["a.md"]), maxAttempts: 3 })).toBe(3);
+  });
+  it("enforces pick-one pickBy, merge-all forbids pickBy", () => {
+    expect(errs(mkFork2(mkJoin("j", ["b1.md", "b2.md"], { mode: "pick-one" }))).join("\n")).toMatch(/node "j": join.pickBy is required/);
+    expect(errs(mkFork2(mkJoin("j", ["b1.md", "b2.md"], { mode: "merge-all", pickBy: "user" }))).join("\n")).toMatch(/node "j": join.pickBy is forbidden/);
+  });
+  it("agent picker needs non-empty criteria; user picker may not set criteria", () => {
+    for (const c of [undefined, ""]) {
+      const j = mkJoin("j", ["b1.md", "b2.md"], { mode: "pick-one", pickBy: "agent", criteria: c });
+      expect(errs(mkFork2(j)).join("\n")).toMatch(/node "j": join.criteria is required/);
+    }
+    expect(errs(mkFork2(mkJoin("j", ["b1.md", "b2.md"], { mode: "pick-one", pickBy: "agent", criteria: "best" })))).toEqual([]);
+    expect(errs(mkFork2(mkJoin("j", ["b1.md", "b2.md"], { mode: "pick-one", pickBy: "user", criteria: "x" }))).join("\n")).toMatch(/node "j": join.criteria is only allowed when join.pickBy is "agent"/);
+    expect(errs(mkFork2(mkJoin("j", ["b1.md", "b2.md"], { mode: "pick-one", pickBy: "user" })))).toEqual([]);
+  });
+  it("accepts milestone approve true/false/omitted and graph/working-tree scopes", () => {
+    for (const milestone of [undefined, {}, { approve: true }, { approve: false }, { scope: "graph" }, { scope: "working-tree" }]) {
+      expect(errs(mkGraph([mkMile("m", [], milestone)], [])), JSON.stringify(milestone)).toEqual([]);
+    }
+    expect(solo(mkMile("m", [], { scope: "repo" }))).toMatch(/milestone.scope must be "graph" or "working-tree"/);
+  });
+  it("rejects milestone outputs, check, model and a milestone inside a branch", () => {
+    const withOut = mkMile("m");
+    withOut.output.files = ["m.md"];
+    expect(solo(withOut)).toMatch(/milestone output.files must be \[\]/);
+    const withCheck = mkMile("m");
+    withCheck.output.check = "echo x";
+    expect(solo(withCheck)).toMatch(/check is not allowed on milestone nodes/);
+    expect(solo({ ...mkMile("m"), model: "gpt" } as GraphNode)).toMatch(/model is not allowed on milestone nodes/);
+    const inside = mkFork2(undefined as any, [mkMile("m", ["b1.md"])], [mkEdge("b1", "m")]);
+    expect(errs(inside).join("\n")).toMatch(/milestone must be in workspace "main"/);
+  });
+  it("rejects kind-specific fields on the wrong kind and unknown kinds", () => {
+    const patches: Array<[Partial<GraphNode>, RegExp]> = [
+      [{ command: "x" }, /"command" is only allowed on command nodes/],
+      [{ timeoutSec: 1 }, /"timeoutSec" is only allowed on command nodes/],
+      [{ join: { mode: "merge-all" } }, /"join" is only allowed on join nodes/],
+      [{ milestone: {} }, /"milestone" is only allowed on milestone nodes/],
+    ];
+    for (const [patch, re] of patches) {
+      expect(solo({ ...node("n", [], ["n.md"]), ...patch } as GraphNode), JSON.stringify(patch)).toMatch(re);
+    }
+    expect(solo({ ...node("n", [], ["n.md"]), kind: "wizard" } as unknown as GraphNode)).toMatch(/kind must be one of "agent", "command", "join", "milestone"/);
+  });
+});
+
+describe("spec audit — paths", () => {
+  it("rejects absolute paths, '..', '~', and leading '!' on inputs and outputs", () => {
+    for (const p of ["/etc/passwd", "C:\\x", "~/x", "a/../b", "..", "!x"]) {
+      const g = mkGraph([node("a", [p], ["a.md"])], []);
+      expect(errs(g).join("\n"), `input ${p}`).toMatch(/absolute|\.\.|negation/);
+      const h = mkGraph([node("a", [], [p])], []);
+      expect(errs(h).join("\n"), `output ${p}`).toMatch(/absolute|\.\.|negation/);
+    }
+  });
+  it("rejects inputs not produced upstream and glob inputs not covered by a narrower output", () => {
+    const g = mkGraph([node("a", [], ["a.md"]), node("b", ["missing.md"], ["b.md"])], [mkEdge("a", "b")]);
+    expect(errs(g).join("\n")).toMatch(/node "b": input "missing.md" is not produced by any upstream node/);
+    const h = mkGraph([node("a", [], ["src/*.ts"]), node("b", ["src/**"], ["b.md"])], [mkEdge("a", "b")]);
+    expect(errs(h).join("\n")).toMatch(/node "b": input "src\/\*\*" is not produced/);
+  });
+});

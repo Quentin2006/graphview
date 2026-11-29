@@ -244,6 +244,14 @@ export function validateGraph(input: unknown): ValidationResult {
     ids.add(n.id);
   }
 
+  // duplicate edges (a repeated dependency is never meaningful)
+  const seenEdges = new Set<string>();
+  for (const e of g.edges) {
+    const key = JSON.stringify([e.from, e.to]);
+    if (seenEdges.has(key)) errors.push(`duplicate edge ${e.from} → ${e.to}`);
+    seenEdges.add(key);
+  }
+
   // dangling edges
   for (const e of g.edges) {
     if (!ids.has(e.from)) errors.push(`edge ${e.from} → ${e.to}: unknown node "${e.from}"`);

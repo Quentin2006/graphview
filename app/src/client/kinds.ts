@@ -49,6 +49,24 @@ export function joinModeLabel(n: GraphNode): string {
   return j.mode === "pick-one" ? (j.pickBy === "user" ? "pick one · by user" : "pick one · by agent") : "merge all";
 }
 
+/** Who makes a pick-one choice; empty for merges and non-joins. */
+export function pickByLabel(n: GraphNode): string {
+  const k = nodeKind(n);
+  if (k !== "join") return "";
+  const j = n.join;
+  if (!j || j.mode !== "pick-one") return "";
+  return j.pickBy === "user" ? "you pick" : "agent picks";
+}
+
+/** Short summary of a milestone's approval and commit scope, or "" for other kinds. */
+export function milestoneSpecLabel(n: GraphNode): string {
+  if (nodeKind(n) !== "milestone") return "";
+  const m = n.milestone;
+  const approve = m?.approve === true ? "approval" : "no approval";
+  const scope = m?.scope === "working-tree" ? "working tree" : "graph outputs";
+  return `${approve} · ${scope}`;
+}
+
 /** "attempt 2 of 3" only when more than one attempt is configured. */
 export function attemptLabel(n: GraphNode, live: LiveNode | null): string | null {
   const max = live?.maxAttempts ?? effectiveMaxAttempts(n);
@@ -90,11 +108,53 @@ export function safeWorkspaces(graph: Graph): WorkspaceAnalysis | null {
 /** Commit message and file list from a held milestone-commit item's text. */
 export function parseCommitRequest(text: string): { message: string; files: string[] } {
   const lines = text.split("\n").map((l) => l.trim());
-  const message = lines.find((l) => l.length > 0) ?? "Commit";
-  const files = lines.slice(lines.indexOf(message) + 1)
+  const first = lines.findIndex((l) => l.length > 0);
+  if (first < 0) return { message: "Commit", files: [] };
+  // Some formats put a "Commit" / "Files:" heading before the message.
+  const heading = /^(proposed\s+)?commit\s*(message)?\s*:/i.test(lines[first]!);
+  const message = heading ? lines.slice(first + 1).find((l) => l.length > 0 && !/^files?\s*:/i.test(l)) ?? "Commit" : lines[first]!;
+  const afterHeading = heading ? lines.slice(first + 1) : lines.slice(first + 1);
+  const files = afterHeading
     .map((l) => l.replace(/^[-\s*]+/, "").trim())
-    .filter((l) => l.length > 0 && !/^files?\s*:/i.test(l));
+    .filter((l) => l.length > 0 && !/^files?\s*:/i.test(l) && l !== message && l !== "(none)");
   return { message, files };
+}
+
+/**
+ * Options for a pick-one user question. The preferred source is the optional
+ * `options` field on a LiveInboxItem; older run states only carry text, so also
+ * accept a simple "Options:" / numbered / bulleted list in the text.
+ */
+export function questionOptions(text: string, options?: string[]): string[] {
+  if (options?.length) return options;
+  const lines = text.split("\n").map((l) => l.trim());
+  const start = lines.findIndex((l) => /^(options?|choices?)\s*:/i.test(l));
+  if (start < 0) return []; // a free-form question has no options to offer
+  const body = lines.slice(start + 1);
+  const opts = body
+    .map((l) => l.replace(/^(?:[-*•]|\d+[.)]|[A-Za-z][.)])\s*/, "").trim())
+    .filter((l) => l.length > 0);
+  return opts;
+}
+
+/**
+ * Options offered for a pending user pick. Prefers the inbox `options`, then an
+ * explicit options list in the question. Older run states only carry the
+ * question text, so for a pick-one join fall back to its branch root ids.
+ */
+export function pickQuestionOptions(node: GraphNode, graph: Graph, text: string, inboxOptions?: string[]): string[] {
+  const explicit = questionOptions(text, inboxOptions);
+  if (explicit.length) return explicit;
+  if (nodeKind(node) !== "join" || node.join?.mode !== "pick-one") return [];
+  const parents = new Set(graph.edges.filter((e) => e.to === node.id).map((e) => e.from));
+  return graph.edges.filter((e) => e.fork === true && parents.has(e.to)).map((e) => e.to);
+}
+
+/** Short command output tail: keep its last lines, never invent text when empty. */
+export function outputTail(text: string | undefined, maxLines = 20): string {
+  if (!text || !text.trim()) return "";
+  const lines = text.replace(/\s+$/, "").split("\n");
+  return lines.length > maxLines ? lines.slice(-maxLines).join("\n") : lines.join("\n");
 }
 
 /** Short commit hash for display. */

@@ -97,9 +97,12 @@
   margin-left: 15px; min-width: 0; font: 10.5px/15px var(--font-mono); color: var(--muted);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+/* branch workspace id: quiet, tinted like the node's border so nested branches read at a glance */
+.node .detail.mono.ws { color: color-mix(in srgb, var(--branch, var(--accent)) 65%, var(--muted)); }
 .node .kindname { color: var(--accent); }
 .node .attempt { color: var(--muted); }
 .node .s > * + *::before { content: " · "; color: var(--line); }
 
-/* fork edges: accent-tinted arrow and marker; dashing still means source not done */
+/* fork edges: accent-tinted arrow and marker (class hook); dashing is set inline
+   by the source status, so a fork edge is dashed only while its source is not done. */
 .elabel.fork { color: color-mix(in srgb, var(--accent) 78%, var(--muted)); }

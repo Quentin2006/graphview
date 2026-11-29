@@ -3,7 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import type { Graph, GraphNode } from "../shared/types.ts";
 import type { LiveInboxItem, LiveNode, NodeStatus } from "../shared/runstate.ts";
 import { nodeKind } from "../shared/validate.ts";
-import { attemptLabel, joinModeLabel, kindLabel, parseCommitRequest, shortHash } from "./kinds.ts";
+import { attemptLabel, joinModeLabel, kindLabel, milestoneSpecLabel, outputTail, parseCommitRequest, pickByLabel, pickQuestionOptions, shortHash } from "./kinds.ts";
 import type { ArchItem, StreamEvent } from "../shared/arch.ts";
 import { ApiError, type ProjectApi, type Proposal } from "./api.ts";
 import { ST } from "./status.ts";
@@ -437,6 +437,7 @@ function KindDetails({ node, live }: { node: GraphNode; live: LiveNode | null })
       <KindIcon kind={kind} />
       <span className="kindname">{kindLabel(node)}</span>
       {kind === "join" && <span className="kindmode">{joinModeLabel(node)}</span>}
+      {kind === "milestone" && <span className="kindmode">{milestoneSpecLabel(node)}</span>}
       {attempt && <span className="kindattempt">{attempt}</span>}
       {live?.workspace && live.workspace !== "main" && <span className="kindws">{live.workspace}</span>}
     </div>
@@ -472,32 +473,41 @@ function ResumeNotice({ live }: { live: LiveNode }) {
 
 /** The command card replaces an empty conversation for command nodes. */
 function CommandResult({ node, live }: { node: GraphNode; live: LiveNode | null }) {
+  const exit = live?.exitCode;
+  const tail = outputTail(live?.summary);
   return <div className="card cmd-result">
     <div className="chead"><I.Terminal /><h4>Command</h4>
-      {live?.exitCode !== undefined && <span className="cmeta">exit {live.exitCode}</span>}</div>
+      {exit !== undefined && <span className="cmeta" title={exit === 0 ? "exit status" : "command failed"}>exit {exit}</span>}
+      {exit === undefined && live?.status === "failed" && <span className="cmeta">failed</span>}
+    </div>
     <pre className="cmd"><code>{node.command}</code></pre>
+    {tail ? <pre className="cmd output" title="Output tail"><code>{tail}</code></pre>
+      : <div className="cbody output-empty">No output.</div>}
+  </div>;
+}
+
+/** Join outcome: picked branch, merged branches and conflict list (including empty lists). */
+function JoinResult({ node, live }: { node: GraphNode; live: LiveNode | null }) {
+  const picked = node.join?.mode === "pick-one" ? live?.picked || "none" : "";
+  const merged = live?.mergedBranches?.length ? live.mergedBranches.join(", ") : "none";
+  const conflicts = live?.conflicts?.length ? live.conflicts.join(", ") : "none";
+  return <div className="card kind-result">
+    <div className="chead"><I.Merge /><h4>Join</h4><span className="cmeta">{joinModeLabel(node)}</span></div>
+    {picked && <div className="cbody"><b>{pickByLabel(node) === "you pick" ? "You picked:" : "Picked:"}</b> <code>{picked}</code></div>}
+    <div className="cbody"><b>Merged:</b> <code>{merged}</code></div>
+    <div className="cbody"><b>Conflicts:</b> <code>{conflicts}</code></div>
     {live?.summary && <div className="cbody"><Markdown text={live.summary} /></div>}
   </div>;
 }
 
-/** Join outcome: picked branch, merged branches and conflict list. */
-function JoinResult({ node, live }: { node: GraphNode; live: LiveNode | null }) {
+/** Milestone outcome: short hashes (zero, one or several) and messages from the summary. */
+function MilestoneResult({ node, live }: { node: GraphNode; live: LiveNode | null }) {
   return <div className="card kind-result">
-    <div className="chead"><I.Merge /><h4>Join</h4><span className="cmeta">{joinModeLabel(node)}</span></div>
-    {live?.picked && <div className="cbody"><b>Picked:</b> <code>{live.picked}</code></div>}
-    {!!live?.mergedBranches?.length && <div className="cbody"><b>Merged:</b> <code>{live.mergedBranches.join(", ")}</code></div>}
-    {!!live?.conflicts?.length && <div className="cbody"><b>Conflicts:</b> <code>{live.conflicts.join(", ")}</code></div>}
-    {!live?.picked && !live?.mergedBranches?.length && !live?.conflicts?.length && live?.summary &&
-      <div className="cbody"><Markdown text={live.summary} /></div>}
-  </div>;
-}
-
-/** Milestone outcome: short hashes and messages from the summary. */
-function MilestoneResult({ live }: { live: LiveNode | null }) {
-  if (!live?.commits?.length && !live?.summary) return null;
-  return <div className="card kind-result">
-    <div className="chead"><I.Flag /><h4>Commits</h4></div>
-    {!!live?.commits?.length && <ul className="commits">{live.commits!.map((c) => <li key={c}><code>{shortHash(c)}</code></li>)}</ul>}
+    <div className="chead"><I.Flag /><h4>Commits</h4>
+      <span className="cmeta">{milestoneSpecLabel(node)}</span></div>
+    {live?.commits?.length
+      ? <ul className="commits">{live.commits.map((c, i) => <li key={`${c}-${i}`}><code>{shortHash(c)}</code></li>)}</ul>
+      : <div className="cbody">No commits yet.</div>}
     {live?.summary && <div className="cbody"><Markdown text={live.summary} /></div>}
   </div>;
 }
@@ -565,15 +575,21 @@ export function NodePanel({ client, graph, node, status, live, inbox, onAction, 
   };
 
   const commitReq = held && held.reason === "milestone commit" ? parseCommitRequest(held.text) : null;
+  const questionOpts = question ? pickQuestionOptions(node, graph, question.text, question.options) : [];
   let composer: ReactNode;
   if (question) {
-    const sendAnswer = () => { if (answer.trim()) void act(() => client.answer(graph.name, node.id, question.taskId!, answer.trim())); };
+    const sendAnswer = (value: string) => { if (value.trim()) void act(() => client.answer(graph.name, node.id, question.taskId!, value.trim())); };
     composer = <>
       <div className="card attn">
-        <div className="chead"><I.Alert /><h4>Question</h4></div>
+        <div className="chead"><I.Alert /><h4>{questionOpts.length ? "Pick one" : "Question"}</h4>
+          {questionOpts.length > 0 && <span className="cmeta">{questionOpts.length} options</span>}</div>
         <div className="cbody"><Markdown text={question.text} /></div>
+        {questionOpts.length > 0 && <div className="pick-options">
+          {questionOpts.map((o, i) => <button key={`${o}-${i}`} className="sm" disabled={busy}
+            onClick={() => sendAnswer(o)}>{o}</button>)}
+        </div>}
       </div>
-      <Composer value={answer} onChange={setAnswer} onSend={sendAnswer} canSend={!busy && !!answer.trim()} placeholder="Your answer…" />
+      <Composer value={answer} onChange={setAnswer} onSend={() => sendAnswer(answer)} canSend={!busy && !!answer.trim()} placeholder="Your answer…" />
     </>;
   } else if (held && commitReq) {
     composer = <div className="card attn">
@@ -654,7 +670,7 @@ export function NodePanel({ client, graph, node, status, live, inbox, onAction, 
       </div>
       <div id="convo" ref={scroll.ref} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}><div className="col">
         {nodeKind(node) === "join" && <JoinResult node={node} live={live} />}
-        {nodeKind(node) === "milestone" && <MilestoneResult live={live} />}
+        {nodeKind(node) === "milestone" && <MilestoneResult node={node} live={live} />}
         {nodeKind(node) === "command" && !hasSession && <CommandResult node={node} live={live} />}
         {hasSession ? <>
           {stream.items.length === 0 && <div className="msg sys">{stream.connected ? "Starting the session…" : "reconnecting…"}</div>}

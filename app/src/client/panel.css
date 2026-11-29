@@ -135,8 +135,13 @@ aside.panel {
   border-radius: var(--radius-sm); font: 12px/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .panel .card .cmd code { padding: 0; background: none; }
+.panel .card .cmd.output { max-height: 140px; color: var(--muted); }
+.panel .card .output-empty { color: var(--muted); font-style: italic; }
 .panel .cactions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
 .panel .cactions button { min-width: 72px; }
+/* pick-one user question: one quiet button per option, plus the free-form composer below */
+.panel .card .pick-options { display: flex; flex-wrap: wrap; gap: 8px; }
+.panel .card .pick-options button { max-width: 100%; overflow-wrap: anywhere; text-align: left; }
 
 /* --- Dock + composer: one large rounded card ---------------------------- */
 .panel .dock { flex: none; min-width: 0; padding: 8px 16px 16px; background: var(--bg); }

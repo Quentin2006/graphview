@@ -58,6 +58,8 @@ export interface LiveInboxItem {
   taskId: number | null;
   /** The question, the command or the failure text. */
   text: string;
+  /** ask_user options, when supplied; older run states only carry text. */
+  options?: string[];
   reason?: string;
   resolved?: boolean;
 }

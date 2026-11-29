@@ -5,7 +5,7 @@ import {
   type EdgeProps, type NodeProps, type Edge, type Node,
 } from "@xyflow/react";
 import type { Graph, GraphNode } from "../shared/types.ts";
-import type { NodeStatus } from "../shared/runstate.ts";
+import type { LiveNode, NodeStatus } from "../shared/runstate.ts";
 import { NODE_W, estimateNodeHeight, layoutGraph } from "./layout.ts";
 import { ST, displayStatus, type DisplayStatus } from "./status.ts";
 import { attemptLabel, branchTint, edgeStroke, hasExtraCardLine, kindCardDetail, kindGlyph, kindLabel, safeWorkspaces } from "./kinds.ts";
@@ -14,6 +14,8 @@ type Statuses = Record<string, NodeStatus>;
 interface NodeData extends Record<string, unknown> {
   title: string; status: DisplayStatus; selected: boolean; glyph: string; detail: string;
   extra: boolean; kind: string; attempt: string | null; tint: string;
+  /** "main" or the branch workspace id, shown on branch cards. */
+  workspace: string;
 }
 interface EdgeData extends Record<string, unknown> { label: string; dashed: boolean; hot: boolean; selected: boolean; fork: boolean }
 
@@ -37,6 +39,7 @@ function GNode({ data }: NodeProps<Node<NodeData>>) {
         <span className="tt">{data.title}</span>
       </div>
       {data.extra && <div className="detail mono" title={data.detail}>{data.detail}</div>}
+      {data.workspace !== "main" && <div className="detail mono ws" title={`workspace ${data.workspace}`}>{data.workspace}</div>}
       <div className="s">
         {data.kind !== "Agent" && <span className="kindname">{data.kind}</span>}
         {data.attempt && <span className="attempt">{data.attempt}</span>}
@@ -80,28 +83,32 @@ const edgeTypes = { g: GEdge };
 export type Selection = { type: "architect" } | { type: "node"; id: string };
 
 /** Read-only canvas: the graph is the Architect's design; status colors come from the live run. */
-export function Canvas({ graph, statuses, selection, onSelect, attention, emptyHint }: {
+export function Canvas({ graph, statuses, selection, onSelect, live, attention, emptyHint }: {
   graph: Graph; statuses: Statuses; selection: Selection; onSelect: (s: Selection) => void;
+  /** Optional live run state: supplies the current attempt on node cards. */
+  live?: { nodes: Record<string, LiveNode> } | null;
   /** Node ids waiting for the user (open question or held command): shown with a '!' badge. */
   attention?: Record<string, boolean>;
   /** Shown centered over the canvas when the graph has no nodes. */
   emptyHint?: string;
 }) {
   const graphKey = graph.nodes.map((n) => n.id + n.title).join() + graph.edges.map((e) => e.from + e.to + !!e.fork).join();
-  const positions = useMemo(() => layoutGraph(graph), [graphKey]);
   const workspaces = useMemo(() => safeWorkspaces(graph), [graphKey]);
+  const workspacesKey = graph.nodes.map((n) => workspaces?.workspaceOf[n.id] ?? "main").join();
+  const positions = useMemo(() => layoutGraph(graph), [graphKey, workspacesKey]);
   const selId = selection.type === "node" ? selection.id : null;
   const status = (id: string): NodeStatus => statuses[id] ?? "waiting";
 
   const nodes: Node<NodeData>[] = graph.nodes.map((n: GraphNode) => {
-    const extra = hasExtraCardLine(n);
+    const workspace = workspaces?.workspaceOf[n.id] ?? "main";
+    const extra = hasExtraCardLine(n) || workspace !== "main";
     return {
       id: n.id, type: "g", position: positions[n.id]!,
       data: {
         title: n.title, status: displayStatus(status(n.id), attention?.[n.id]), selected: selId === n.id,
         glyph: kindGlyph(n), detail: kindCardDetail(n), extra,
-        kind: kindLabel(n), attempt: attemptLabel(n, null),
-        tint: branchTint(workspaces?.workspaceOf[n.id], workspaces),
+        kind: kindLabel(n), attempt: attemptLabel(n, live?.nodes[n.id] ?? null),
+        tint: branchTint(workspace, workspaces), workspace,
       },
       initialWidth: NODE_W, initialHeight: estimateNodeHeight(n.title, extra),
       draggable: false, connectable: false,

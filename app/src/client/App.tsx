@@ -326,7 +326,8 @@ export function App() {
         failedRows.push(row("failed", why.slice(0, 120)));
       } else if (attention[n.id]) {
         const it = inbox.find((i) => i.node === n.id && i.kind !== "failed");
-        attentionRows.push(row("attention", it ? (it.kind === "held" ? "Held command: " : "") + it.text.slice(0, 120) : ""));
+        const prefix = it && it.kind === "held" ? (it.reason === "milestone commit" ? "Held commit: " : "Held command: ") : "";
+        attentionRows.push(row("attention", it ? prefix + it.text.slice(0, 120) : ""));
       } else if (st === "running") runningRows.push(row("running", ""));
       else if (st === "done") doneRows.push(row("done", ""));
     }
@@ -511,7 +512,7 @@ export function App() {
         {errorBar}
         <Workspace
           canvas={<ReactFlowProvider key={projectId + graph.name}>
-            <Canvas graph={graph} statuses={statuses} selection={sel} onSelect={select} attention={attention} />
+            <Canvas graph={graph} statuses={statuses} selection={sel} onSelect={select} live={live} attention={attention} />
           </ReactFlowProvider>}
           panel={panel} />
       </div>

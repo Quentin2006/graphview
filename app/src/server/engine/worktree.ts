@@ -3,9 +3,9 @@
 // the engine itself (never by agents), so they do not go through the node command gate in run.ts.
 import { execFile } from "node:child_process";
 import type { Dirent } from "node:fs";
-import { mkdtemp, mkdir, readdir, readlink, rm, symlink } from "node:fs/promises";
+import { lstat, mkdtemp, mkdir, readdir, readlink, realpath, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve as resolvePath } from "node:path";
+import { dirname, join, relative, resolve as resolvePath, sep } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -48,6 +48,50 @@ function parseVersion(raw: string): [number, number] | null {
 /** Compare a parsed git version against (major, minor). */
 function atLeast(v: [number, number] | null, major: number, minor: number): boolean {
   return !!v && (v[0] > major || (v[0] === major && v[1] >= minor));
+}
+
+/**
+ * Dependency symlinks created by linkDeps. They are engine-owned, not project files:
+ * a `.gitignore` entry with a trailing slash only matches directories, so `git add -A`
+ * would otherwise record the symlink as a change and a join would write it into the parent.
+ * The set survives in-memory across a run; `outsideLinks` also discovers links after a restart.
+ */
+const linkedDeps = new Map<string, Set<string>>();
+
+function rememberLink(dir: string, rel: string): void {
+  const key = resolvePath(dir);
+  const set = linkedDeps.get(key) ?? new Set<string>();
+  set.add(rel);
+  linkedDeps.set(key, set);
+}
+
+async function outsideLinks(dir: string): Promise<Set<string>> {
+  const found = new Set(linkedDeps.get(resolvePath(dir)) ?? []);
+  const base = resolvePath(dir);
+  const visit = async (folder: string, depth: number): Promise<void> => {
+    if (depth > 4) return;
+    let entries: Dirent[];
+    try { entries = await readdir(folder, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      const full = join(folder, entry.name);
+      const rel = relative(base, full);
+      if (entry.isSymbolicLink()) {
+        try {
+          const target = await realpath(full);
+          if (target !== base && !target.startsWith(base + sep)) found.add(rel);
+        } catch { /* dangling links are not engine dependency links */ }
+      } else if (entry.isDirectory() && entry.name !== ".git") {
+        await visit(full, depth + 1);
+      }
+    }
+  };
+  await visit(base, 0);
+  return found;
+}
+
+/** Exclude engine-linked dependency paths from a path list (changed files, conflicts, diffs). */
+function filterLinked(dir: string, paths: string[], links: Set<string>): string[] {
+  return paths.filter((p) => !links.has(p) && ![...links].some((l) => p === l || p.startsWith(l + "/")));
 }
 
 export type GitInfo = { ok: true; topLevel: string; version: string } | { ok: false; error: string };
@@ -104,7 +148,9 @@ export async function snapshot(dir: string): Promise<string> {
     const parent = await headCommit(dir);
     const args = parent ? ["read-tree", parent] : ["read-tree", "--empty"];
     await git(dir, args, env);
-    await git(dir, ["add", "-A", "--", "."], env);
+    const links = await outsideLinks(dir);
+    const pathspecs = [".", ...[...links].map((p) => `:(exclude)${p}`)];
+    await git(dir, ["add", "-A", "--", ...pathspecs], env);
     const tree = (await git(dir, ["write-tree"], env)).stdout.trim();
     const commitArgs = ["commit-tree", tree, "-m", "graphview snapshot"];
     if (parent) commitArgs.push("-p", parent);
@@ -176,6 +222,7 @@ export async function linkDeps(fromDir: string, toDir: string): Promise<string[]
     try {
       await symlink(source, target, "dir");
       linked.push(rel);
+      rememberLink(toDir, rel);
     } catch (err: any) {
       if (err?.code !== "EEXIST") throw err;
     }
@@ -197,12 +244,26 @@ export async function removeWorktree(repoDir: string, path: string): Promise<voi
 /** Paths that differ between two commits (added, deleted or modified). */
 export async function changedFiles(repoDir: string, base: string, commit: string): Promise<string[]> {
   const out = (await git(repoDir, ["diff", "--name-only", "-z", base, commit])).stdout;
-  return out.split("\0").filter(Boolean);
+  return filterLinked(repoDir, out.split("\0").filter(Boolean), await outsideLinks(repoDir));
 }
 
 /** Human-readable diffstat of the changes between two commits. */
 export async function diffStat(repoDir: string, base: string, commit: string): Promise<string> {
-  return (await git(repoDir, ["diff", "--stat", base, commit])).stdout.trimEnd();
+  const raw = (await git(repoDir, ["diff", "--stat", base, commit])).stdout.trimEnd();
+  const links = await outsideLinks(repoDir);
+  return raw.split("\n").filter((line) => ![...links].some((l) => line.trim().startsWith(l) || line.trim().endsWith(l))).join("\n");
+}
+
+/** Remove file ancestors blocking a path (file→directory replacement), then create its parent directory. */
+async function ensureParentDir(targetDir: string, path: string): Promise<void> {
+  const parts = path.split("/");
+  for (let i = 1; i < parts.length; i++) {
+    const ancestor = join(targetDir, ...parts.slice(0, i));
+    let stat;
+    try { stat = await lstat(ancestor); } catch { continue; }
+    if (!stat.isDirectory()) await rm(ancestor, { recursive: true, force: true });
+  }
+  await mkdir(join(targetDir, ...parts.slice(0, -1)), { recursive: true });
 }
 
 /** Read a blob from a tree as bytes (needed for binary-safe file writes). */
@@ -245,10 +306,11 @@ export async function mergeInto(
   const tree = lines[0]!.trim();
   // With --name-only, conflicted paths are listed one per line after the tree OID,
   // followed by a blank line and human-readable messages.
+  const links = await outsideLinks(targetDir);
   const conflicts: string[] = [];
   for (const line of lines.slice(1)) {
     if (line === "") break;
-    if (line.trim()) conflicts.push(line.trim());
+    if (line.trim() && filterLinked(targetDir, [line.trim()], links).length > 0) conflicts.push(line.trim());
   }
 
   const tmp = await mkdtemp(join(tmpdir(), "graphview-merge-"));
@@ -257,31 +319,47 @@ export async function mergeInto(
   const changed: string[] = [];
   try {
     await git(targetDir, ["read-tree", tree], env);
-    const entries = (await git(targetDir, ["ls-files", "--cached", "-z"], env)).stdout.split("\0").filter(Boolean);
+    const stagedRows = (await git(targetDir, ["ls-files", "--cached", "-s", "-z"], env)).stdout.split("\0").filter(Boolean);
+    const modes = new Map<string, string>();
+    for (const row of stagedRows) {
+      const m = /^(\d+) [0-9a-f]+ \d+\t(.*)$/s.exec(row);
+      // row format: <mode> <object> <stage>\t<path>
+      if (m) modes.set(m[2]!, m[1]!);
+    }
+    const entries = [...modes.keys()];
     const wanted = new Set([...entries, ...conflicts]);
     // Only paths that differ from the target snapshot need touching, so a target's
     // own uncommitted edits in untouched files are preserved.
-    const changedEntries = (await git(targetDir, ["diff", "--cached", "--name-only", "-z", target], env)).stdout
-      .split("\0").filter(Boolean);
+    const changedEntries = filterLinked(targetDir, (await git(targetDir, ["diff", "--cached", "--name-only", "-z", target], env)).stdout
+      .split("\0").filter(Boolean), links);
+    const { writeFile, chmod } = await import("node:fs/promises");
     for (const path of [...wanted].sort()) {
+      if (filterLinked(targetDir, [path], links).length === 0) continue;
       if (!conflicts.includes(path) && !changedEntries.includes(path)) continue;
-      if (entries.includes(path)) {
+      const dest = join(targetDir, path);
+      const mode = modes.get(path);
+      if (mode) {
         let data: Buffer;
         try {
           data = await readBlob(targetDir, tree, path, env);
         } catch {
           continue;
         }
-        const dest = join(targetDir, path);
-        await mkdir(dirname(dest), { recursive: true });
-        const { writeFile } = await import("node:fs/promises");
-        await writeFile(dest, data);
+        // A file may be replacing a directory (or vice versa): clear the old entry first.
+        await rm(dest, { recursive: true, force: true }).catch(() => {});
+        await ensureParentDir(targetDir, path);
+        if (mode === "120000") {
+          await symlink(data.toString("utf8"), dest);
+        } else {
+          await writeFile(dest, data);
+          if (mode === "100755") await chmod(dest, 0o755);
+        }
       } else {
         // A path listed as conflicted but absent from the merge tree was deleted.
-        const dest = join(targetDir, path);
         try {
-          await rm(dest, { force: true });
-        } catch {
+          await rm(dest, { recursive: true, force: true });
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== "ENOTDIR") throw e;
           // already gone
         }
       }
@@ -291,8 +369,9 @@ export async function mergeInto(
     const previous = (await git(targetDir, ["ls-tree", "-r", "--name-only", "-z", target])).stdout.split("\0").filter(Boolean);
     for (const path of previous) {
       if (entries.includes(path)) continue; // still present in the merged tree
+      if (entries.some((p) => p.startsWith(path + "/"))) continue; // replaced by a directory
       if (!changedEntries.includes(path)) continue; // not part of the branch's changes
-      await rm(join(targetDir, path), { force: true });
+      await rm(join(targetDir, path), { recursive: true, force: true });
       if (!changed.includes(path)) changed.push(path);
     }
   } finally {

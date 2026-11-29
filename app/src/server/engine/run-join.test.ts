@@ -226,6 +226,94 @@ describe("join and milestone nodes", () => {
     expect(readFileSync(join(dir, "choice.txt"), "utf8")).toBe("left");
   }, 120_000);
 
+  it("user pick exposes exact branch options and merges only the answered branch", async () => {
+    await setup(forkGraph([
+      agent("left", "WRITE choice.txt|left; SUBMIT", ["choice.txt"]),
+      agent("right", "WRITE choice.txt|right; SUBMIT", ["choice.txt"]),
+    ], joinNode("ASKOPT Which branch?|left,right; PICK right|user chose right; SUBMIT", { mode: "pick-one", pickBy: "user" }, ["choice.txt"])));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const item = await until("pick question", async () => (await view("g"))?.inbox.find((i) => i.node === "join" && i.kind === "question" && !i.resolved));
+    expect(item.kind).toBe("question");
+    expect(item.node).toBe("join");
+    expect((item as any).options).toEqual(["left", "right"]); // exactly the branch root ids
+    expect((await view("g"))!.nodes.join.status).toBe("running");
+    expect(await engine!.run.answerQuestion("g", "join", item.taskId!, "right")).toBe(true);
+    const v = await waitDone("g");
+    expect(v.status).toBe("done");
+    expect(v.nodes.join.picked).toBe("right");
+    expect(v.nodes.join.mergedBranches).toEqual(["right"]);
+    expect(readFileSync(join(dir, "choice.txt"), "utf8")).toBe("right");
+    expect(worktreeCount()).toBe(1);
+    expect(existsSync(worktreeDir("up", "left"))).toBe(false);
+    expect(existsSync(worktreeDir("up", "right"))).toBe(false);
+  }, 120_000);
+
+  it("an answer that is not a branch id is rejected, leaving the question pending", async () => {
+    await setup(forkGraph([
+      agent("left", "WRITE choice.txt|left; SUBMIT", ["choice.txt"]),
+      agent("right", "WRITE choice.txt|right; SUBMIT", ["choice.txt"]),
+    ], joinNode("ASKOPT Choose|left,right; PICK left|left chosen; SUBMIT", { mode: "pick-one", pickBy: "user" }, ["choice.txt"])));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const item = await until("pick question", async () => (await view("g"))?.inbox.find((i) => i.node === "join" && i.kind === "question" && !i.resolved));
+    expect(await engine!.run.answerQuestion("g", "join", item.taskId!, "nonsense")).toBe(false);
+    const still = (await view("g"))!.inbox.find((i) => i.id === item.id);
+    expect(still?.resolved).toBe(false); // re-askable, not a silent wrong merge
+    expect(await engine!.run.answerQuestion("g", "join", item.taskId!, "left")).toBe(true);
+    const v = await waitDone("g");
+    expect(v.nodes.join.picked).toBe("left");
+    expect(v.nodes.join.mergedBranches).toEqual(["left"]);
+    expect(readFileSync(join(dir, "choice.txt"), "utf8")).toBe("left");
+  }, 120_000);
+
+  it("an unknown pick_branch id is rejected and a valid pick still merges once", async () => {
+    await setup(forkGraph([
+      agent("left", "WRITE left.txt|left; SUBMIT", ["left.txt"]),
+      agent("right", "WRITE right.txt|right; SUBMIT", ["right.txt"]),
+    ], joinNode("PICK bogus|bad id; PICK right|valid; SUBMIT", { mode: "pick-one", pickBy: "agent", criteria: "prefer right" }, ["right.txt"])));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const v = await waitDone("g");
+    expect(v.status).toBe("done");
+    expect(v.nodes.join.picked).toBe("right");
+    expect(v.nodes.join.mergedBranches).toEqual(["right"]);
+    expect(existsSync(join(dir, "left.txt"))).toBe(false);
+    expect(readFileSync(join(dir, "right.txt"), "utf8")).toBe("right");
+  }, 120_000);
+
+  it("calling pick_branch twice does not merge twice", async () => {
+    await setup(forkGraph([
+      agent("left", "WRITE choice.txt|left; SUBMIT", ["choice.txt"]),
+      agent("right", "WRITE choice.txt|right; SUBMIT", ["choice.txt"]),
+    ], joinNode("PICK left|first; PICK left|second; SUBMIT", { mode: "pick-one", pickBy: "agent", criteria: "prefer left" }, ["choice.txt"])));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const v = await waitDone("g");
+    expect(v.status).toBe("done");
+    expect(v.nodes.join.picked).toBe("left");
+    expect(v.nodes.join.mergedBranches).toEqual(["left"]);
+    expect(readFileSync(join(dir, "choice.txt"), "utf8")).toBe("left");
+    expect(worktreeCount()).toBe(1);
+  }, 120_000);
+
+  it("a restart while the user question is pending keeps it and merges exactly once", async () => {
+    await setup(forkGraph([
+      agent("left", "WRITE choice.txt|left; SUBMIT", ["choice.txt"]),
+      agent("right", "WRITE choice.txt|right; SUBMIT", ["choice.txt"]),
+    ], joinNode("ASKOPT Pick one|left,right; PICK left|left chosen; SUBMIT", { mode: "pick-one", pickBy: "user" }, ["choice.txt"])));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("pick question", async () => (await view("g"))?.inbox.find((i) => i.node === "join" && i.kind === "question" && !i.resolved));
+    await restart();
+    const parked = await until("question survives restart", async () =>
+      (await view("g"))?.inbox.find((i) => i.node === "join" && i.kind === "question" && !i.resolved));
+    expect((parked as any).options).toEqual(["left", "right"]);
+    expect((await view("g"))!.nodes.join.mergedBranches).toBeUndefined();
+    expect(await engine!.run.answerQuestion("g", "join", parked.taskId!, "left")).toBe(true);
+    const v = await waitDone("g");
+    expect(v.status).toBe("done");
+    expect(v.nodes.join.picked).toBe("left");
+    expect(v.nodes.join.mergedBranches).toEqual(["left"]);
+    expect(readFileSync(join(dir, "choice.txt"), "utf8")).toBe("left");
+    expect(worktreeCount()).toBe(1);
+  }, 120_000);
+
   it("a restart mid-join does not merge a branch twice", async () => {
     await setup(forkGraph([
       agent("left", "WRITE conflict.txt|left; SUBMIT", ["conflict.txt"]),

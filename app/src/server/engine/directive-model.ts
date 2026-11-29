@@ -1,0 +1,53 @@
+// Test-only deterministic faux node model driven by DIRECTIVE: plans in node prompts.
+import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+
+/** DIRECTIVE: WRITE path|content; BASH command; ASKOPT question|a,b; PICK branch|reason; COMMIT msg|a,b; SUBMIT. */
+export function directiveModels() {
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const textOf = (c: unknown): string => typeof c === "string" ? c : Array.isArray(c)
+    ? c.map((p: any) => (p?.type === "text" ? p.text : "")).join("") : "";
+  const outputs = (first: string) => (/^# Your output contract([\s\S]*?)(?=\n\n|$)/m.exec(first)?.[1] ?? "")
+    .split("\n").map((s) => s.trim().replace(/^- /, "")).filter((s) => s && !s.startsWith("Plus a written"));
+  const reply = (ctx: { messages: Message[] }) => {
+    const msgs = ctx.messages;
+    const sys = msgs.find((m) => m.role === "system");
+    const plan = (/DIRECTIVE: (.*)/.exec(sys ? getSystemMessageText(sys as any) : "")?.[1] ?? "");
+    const actions = plan.split(";").map((s) => s.trim()).filter(Boolean);
+    const first = textOf(msgs.find((m) => m.role === "user")?.content);
+    const action = actions[msgs.filter((m) => m.role === "toolResult").length];
+    if (!action) return fauxAssistantMessage("node finished.");
+    const arg = (prefix: string) => action.slice(prefix.length);
+    const pair = (rest: string): [string, string] => {
+      const i = rest.indexOf("|");
+      return [rest.slice(0, i).trim(), rest.slice(i + 1)];
+    };
+    if (action.startsWith("WRITE ")) {
+      const [path, content] = pair(arg("WRITE "));
+      return fauxAssistantMessage(fauxToolCall("write", { path, content }), { stopReason: "toolUse" });
+    }
+    if (action.startsWith("BASH ")) return fauxAssistantMessage(fauxToolCall("bash", { command: arg("BASH ") }), { stopReason: "toolUse" });
+    if (action.startsWith("ASK ")) return fauxAssistantMessage(fauxToolCall("ask_user", { question: arg("ASK ") }), { stopReason: "toolUse" });
+    if (action.startsWith("ASKOPT ")) {
+      const [question, list] = pair(arg("ASKOPT "));
+      return fauxAssistantMessage(fauxToolCall("ask_user", { question, options: list.split(",").map((s) => s.trim()) }), { stopReason: "toolUse" });
+    }
+    if (action.startsWith("PICK ")) {
+      const [branch, reason] = pair(arg("PICK "));
+      return fauxAssistantMessage(fauxToolCall("pick_branch", { branch, reason }), { stopReason: "toolUse" });
+    }
+    if (action.startsWith("COMMIT ")) {
+      const [message, list] = pair(arg("COMMIT "));
+      return fauxAssistantMessage(fauxToolCall("commit", { message, files: list.split(",").map((s) => s.trim()) }), { stopReason: "toolUse" });
+    }
+    if (action === "SUBMIT") return fauxAssistantMessage(fauxToolCall("submit_output", { files: outputs(first), summary: "done" }), { stopReason: "toolUse" });
+    return fauxAssistantMessage("idle.");
+  };
+  faux.appendResponses(Array.from({ length: 3000 }, () => reply as any));
+  const m = faux.getModel();
+  return { models, model: { provider: m.provider, modelId: m.id } };
+}
+

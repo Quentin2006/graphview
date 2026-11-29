@@ -136,6 +136,8 @@ export type InboxRec = {
   taskId: number | null;
   text: string;
   reason?: string;
+  /** ask_user options, when the caller supplied them. Exposed on the inbox item for the picker UI. */
+  options?: string[];
   resolved: boolean;
 };
 
@@ -609,8 +611,17 @@ export function createRunEngine(opts: RunEngineOptions): {
       await createRunTask(name);
       return;
     }
-    const now = await readRun(name);
-    await harness.signal(doc.runTaskId as never, RunPoke, `poke.${now?.pokeSeq ?? 0}`, { ok: true }, ctx).catch(() => {});
+    await harness.signal(doc.runTaskId as never, RunPoke, `poke.${(await readRun(name))?.pokeSeq ?? 0}`, { ok: true }, ctx).catch(() => {});
+    // A poke that lands while a scheduler pass is still committing can be missed: that pass
+    // waits on the NEXT poke number. Repeat once, after the pass has had time to register it.
+    const retry = setTimeout(() => {
+      void (async () => {
+        const latest = await readRun(name);
+        if (latest?.runTaskId && (await taskState(latest.runTaskId)) === "live")
+          await harness.signal(latest.runTaskId as never, RunPoke, `poke.${latest.pokeSeq ?? 0}`, { ok: true }, ctx).catch(() => {});
+      })().catch(() => {});
+    }, 100);
+    retry.unref();
   }
 
   /** Conversation ids aborted by an explicit Pause/Retry/Start fresh, whose in-flight failure is no longer relevant. */
@@ -783,7 +794,9 @@ export function createRunEngine(opts: RunEngineOptions): {
           pushInbox(doc, {
             id: `ask-${api.taskId}`, kind: "question", node: where.node,
             conversationId: Number(api.conversationId), taskId: Number(api.taskId),
-            text: String(args.question), reason: "awaiting answer", resolved: false,
+            text: String(args.question), reason: "awaiting answer",
+            ...(Array.isArray(args.options) ? { options: (args.options as unknown[]).map(String) } : {}),
+            resolved: false,
           });
         }, context);
       }
@@ -880,6 +893,9 @@ export function createRunEngine(opts: RunEngineOptions): {
         await api.commit(async (tx) => {
           markDone(await runDoc(tx, name), where.node, String(args.summary), files);
         }, context);
+        // The conversation can settle before the scheduler finishes registering its wait signal.
+        // An explicit poke makes downstream nodes start even in that race.
+        await wakeRun(name);
         // Test-only: die right after the durable completion commit, before the tool result is returned.
         if (testMode() && process.env.GV_TEST_CRASH_AT === "after-done" && process.env.GV_TEST_CRASH_NODE === where.node) {
           process.kill(process.pid, "SIGKILL");
@@ -2120,6 +2136,9 @@ export function createRunEngine(opts: RunEngineOptions): {
       const doc = await readRun(name);
       const item = doc?.inbox.find((i) => i.id === `ask-${taskId}` && i.node === node && !i.resolved);
       if (!item) return false;
+      // A constrained question must be answered with one of its options: an arbitrary
+      // string must never be silently treated as a valid branch choice.
+      if (item.options && !item.options.includes(answer)) return false;
       await resolveInboxItem(name, item.id);
       await harness.signal(taskId as never, AskAnswer, `ask.${taskId}`, { text: answer }, ctx);
       return true;

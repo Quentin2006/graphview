@@ -296,6 +296,29 @@ describe("fork workspaces, command nodes and retries", () => {
     expect(v.nodes.slow.attempt).toBe(1); // a pause is not a failed attempt
   }, 120_000);
 
+  it("linked node_modules is never reported or merged when gitignore ignores only directories", async () => {
+    await setup(forkGraph(
+      agent("up", "WRITE base.txt|base; SUBMIT", ["base.txt"]),
+      agent("left", "WRITE left.txt|L; SUBMIT", ["left.txt"]),
+      agent("right", "WRITE right.txt|R; SUBMIT", ["right.txt"]),
+    ), true);
+    writeFileSync(join(dir, ".gitignore"), "node_modules/\n");
+    mkdirSync(join(dir, "node_modules", "pkg"), { recursive: true });
+    writeFileSync(join(dir, "node_modules/pkg/index.js"), "module.exports = 1\n");
+    git("add", "-A");
+    git("commit", "-qm", "ignore deps");
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const v = await waitDone("g");
+    expect(v.status).toBe("done");
+    expect(v.nodes.join.status).toBe("done");
+    expect(v.nodes.join.conflicts ?? []).toEqual([]);
+    expect(v.nodes.join.summary).not.toContain("node_modules");
+    expect(v.nodes.join.summary).toContain("left.txt, right.txt");
+    expect(existsSync(join(dir, "node_modules", "pkg", "index.js"))).toBe(true);
+    expect(readFileSync(join(dir, "node_modules/pkg/index.js"), "utf8")).toBe("module.exports = 1\n");
+    expect(worktreeCount()).toBe(1);
+  }, 120_000);
+
   it("a graph with a fork in a non-git folder fails startRun with a readable error", async () => {
     await setup(forkGraph(agent("up", "SUBMIT", []), agent("left", "SUBMIT", []), agent("right", "SUBMIT", [])), false);
     const r = await post("/api/graphs/g/run");

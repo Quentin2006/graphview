@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -195,6 +195,63 @@ describe.skipIf(!info.ok)(`mergeInto${mergeReason ? ` (${mergeReason})` : ""}`, 
     expect(result.conflicts).toEqual([]);
     expect(await read(repo, "mine.txt")).toBe("mine\n");
     expect(await read(repo, "branch.txt")).toBe("from branch\n");
+    await removeWorktree(repo, a);
+  });
+
+  it("ignores linked node_modules symlinks even when gitignore only matches directories", async () => {
+    await write(repo, ".gitignore", "node_modules/\n");
+    await mkdir(join(repo, "node_modules", "pkg"), { recursive: true });
+    await write(repo, "node_modules/pkg/index.js", "module.exports = 1\n");
+    await git(repo, "add", "-A");
+    await git(repo, "commit", "-qm", "ignore deps");
+    const sha = await snapshot(repo);
+    const a = join(root, "deps-branch");
+    await addWorktree(repo, a, sha);
+    const linked = await linkDeps(repo, a);
+    expect(linked).toContain("node_modules");
+    await write(a, "branch.txt", "branch\n");
+    const branch = await snapshot(a);
+    expect(await changedFiles(repo, sha, branch)).not.toContain("node_modules");
+    expect(await diffStat(repo, sha, branch)).not.toContain("node_modules");
+    const result = await mergeInto(repo, sha, branch);
+    expect(result.changed).toContain("branch.txt");
+    expect(result.changed).not.toContain("node_modules");
+    expect(result.conflicts).toEqual([]);
+    expect((await stat(join(repo, "node_modules"))).isDirectory()).toBe(true); // real dir, untouched
+    expect(await read(repo, "branch.txt")).toBe("branch\n");
+    await removeWorktree(repo, a);
+  });
+
+  it("preserves executable bits and symlinks when merging", async () => {
+    const sha = await snapshot(repo);
+    const a = join(root, "mode-branch");
+    await addWorktree(repo, a, sha);
+    await write(a, "script.sh", "#!/bin/sh\necho hi\n");
+    await chmod(join(a, "script.sh"), 0o755);
+    await write(a, "target.txt", "target\n");
+    await symlink("target.txt", join(a, "link"));
+    const branch = await snapshot(a);
+    const result = await mergeInto(repo, sha, branch);
+    expect(result.changed).toEqual(expect.arrayContaining(["script.sh", "link"]));
+    expect((await stat(join(repo, "script.sh"))).mode & 0o111).toBeTruthy();
+    expect(await readlink(join(repo, "link"))).toBe("target.txt");
+    await removeWorktree(repo, a);
+  });
+
+  it("replaces a file with a directory and a directory with a file during merge", async () => {
+    await write(repo, "swap", "file\n");
+    await git(repo, "add", "-A");
+    await git(repo, "commit", "-qm", "add swap");
+    const sha = await snapshot(repo);
+    const a = join(root, "swap-branch");
+    await addWorktree(repo, a, sha);
+    await rm(join(a, "swap"));
+    await mkdir(join(a, "swap"));
+    await write(a, "swap/inside.txt", "inside\n");
+    const branch = await snapshot(a);
+    const result = await mergeInto(repo, sha, branch);
+    expect(result.changed).toContain("swap/inside.txt");
+    expect(await read(repo, "swap/inside.txt")).toBe("inside\n");
     await removeWorktree(repo, a);
   });
 

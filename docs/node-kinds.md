@@ -9,6 +9,13 @@ All rules below are enforced by `app/src/shared/validate.ts` unless explicitly
 marked as engine checks. Errors are written for the Architect model: they name
 the node and say what to change.
 
+Validation notes clarified during the final audit: an empty `nodes` list is a
+valid graph (the UI supports empty graphs and the validator accepts it);
+duplicate edges between the same `from`/`to` are rejected regardless of the
+`fork` flag, with an error naming both nodes; `timeoutSec` is a finite
+**number** in 1..3600 (fractional seconds such as `2.5` are allowed, unlike
+`maxAttempts`, which must be an integer).
+
 ## 1. Schema
 
 ### `GraphNode.kind?: "agent" | "command" | "join" | "milestone"`
@@ -63,6 +70,15 @@ Optional `output.check`.
     completes **without any LLM call**.
   - After the Join, the group's worktrees are removed (including nested
     groups, at any depth).
+  - Linked dependency directories are never treated as project files:
+    `linkDeps` symlinks `node_modules` into branch worktrees. The engine records
+    and re-discovers (after a restart) those symlinks and excludes them from
+    snapshots, `changedFiles`, `diffStat` and merge changed/conflict lists.
+    A `.gitignore` rule such as `node_modules/` therefore cannot cause a linked
+    directory to be committed or merged back into the parent.
+  - Merge application preserves file modes: blob modes from `git ls-files -s`
+    are written as `100755` executable files or `120000` symlinks, regular
+    files otherwise; file↔directory replacements clear the old path first.
   - Implementation note (reasonable different choice): merges are applied in
     stable graph-edge order from each branch's worktree snapshot onto the
     group's fork snapshot, with progress persisted per branch. A check failure
@@ -258,9 +274,14 @@ mergedBranches?: string[];   // join
 conflicts?: string[];        // join
 ```
 
+`LiveInboxItem` also carries optional `options?: string[]` (populated from
+`ask_user`'s options array; old run states omit it). The UI offers those
+options as selectable buttons for a user pick, falling back to options parsed
+from the question text or the join's branch root ids for old runs. An answer
+outside the supplied options is rejected and leaves the question pending.
 `LiveInboxKind` stays `"question" | "held" | "failed"`. A user pick reuses
-`"question"` (`ask_user` with `options`); a milestone approval reuses `"held"`
-with `reason: "milestone commit"` and `text` holding the commit message and
+`"question"`; a milestone approval reuses `"held"` with
+`reason: "milestone commit"` and `text` holding the commit message and
 file list.
 
 ## 4. Example graphs

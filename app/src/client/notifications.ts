@@ -8,6 +8,8 @@ export interface GraphSnapshot {
   status: string;
   needYou: number;
   failed: number;
+  /** Optional status tally; skipped nodes are finished, not failed. */
+  counts?: Record<string, number>;
 }
 
 export interface NotificationEvent {

@@ -1,7 +1,9 @@
 // Read-only project access for the Architect, confined to the project directory.
+// The node-file helpers below apply the same realpath approach to container nodes' clones
+// and mounts; the Architect's tools above are deliberately untouched.
 import { execFile } from "node:child_process";
-import { open, readdir, realpath, stat } from "node:fs/promises";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { mkdir, open, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Worker } from "node:worker_threads";
 import picomatch from "picomatch";
 import { MAX_UPLOAD_BYTES, sniffImage, type ImageMime } from "../uploads.ts";
@@ -74,6 +76,109 @@ export async function readImageTool(projectDir: string, p: string): Promise<Imag
   } finally {
     await fh.close();
   }
+}
+
+/**
+ * Confinement roots for a node's file tools. `readRoots` includes all declared mounts (ro and rw);
+ * `writeRoots` only the lane clone and rw mounts. Every path is realpath-checked before use.
+ */
+export interface NodeFileRoots {
+  readRoots: string[];
+  writeRoots: string[];
+}
+
+/** A per-lane root map: conversation id → roots. Set by the run engine when a node starts. */
+const nodeRoots = new Map<number, NodeFileRoots>();
+export function setNodeFileRoots(conversationId: number, roots: NodeFileRoots | undefined): void {
+  if (roots) nodeRoots.set(conversationId, roots); else nodeRoots.delete(conversationId);
+}
+export function getNodeFileRoots(conversationId: number): NodeFileRoots | undefined { return nodeRoots.get(conversationId); }
+
+/** Resolve a node path against its allowed roots (realpath, no symlink escape). */
+export async function resolveInRoots(roots: readonly string[], p: string, forWrite = false, cwd?: string): Promise<string> {
+  if (typeof p !== "string" || p === "" || p.includes("\0")) throw new ConfineError("path must be a non-empty string");
+  if (p.split(/[\\/]/).includes("..")) throw new ConfineError(`"${p}" contains ".."; paths must stay inside your workspace`);
+  const target = isAbsolute(p) ? p : resolve(cwd ?? roots[0] ?? ".", p);
+  // For writes the final component may not exist yet: resolve its parent instead.
+  let real: string;
+  try {
+    real = await realpath(target);
+  } catch (e) {
+    if (!forWrite || (e as NodeJS.ErrnoException).code !== "ENOENT") throw new ConfineError(`"${p}" does not exist`);
+    // The final path (or several parents) may not exist yet: realpath the nearest existing ancestor.
+    const missing: string[] = [];
+    let ancestor = dirname(target);
+    for (;;) {
+      try { ancestor = await realpath(ancestor); break; }
+      catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw new ConfineError(`"${p}" is outside your workspace`);
+        const up = dirname(ancestor);
+        if (up === ancestor) throw new ConfineError(`"${p}" is outside your workspace`);
+        missing.unshift(ancestor.slice(up.length + 1));
+        ancestor = up;
+      }
+    }
+    real = join(ancestor, ...missing, p.split(/[\\/]/).at(-1)!);
+  }
+  for (const rootRaw of roots) {
+    const root = await realpath(rootRaw).catch(() => undefined);
+    if (root && inside(root, real)) return real;
+  }
+  throw new ConfineError(forWrite
+    ? `"${p}" is outside your workspace and writable mounts`
+    : `"${p}" is outside your workspace and declared mounts`);
+}
+
+export async function nodeReadFile(conversationId: number, p: string, offset?: number, limit?: number, cwd?: string): Promise<string> {
+  const roots = nodeRoots.get(conversationId);
+  if (!roots) throw new ConfineError("this node has no confined file roots");
+  const abs = await resolveInRoots(roots.readRoots, p, false, cwd);
+  const st = await stat(abs);
+  if (st.isDirectory()) throw new ConfineError(`"${p}" is a directory; use bash/ls to list it`);
+  if (!st.isFile()) throw new ConfineError(`"${p}" is not a regular file`);
+  if (await looksBinary(abs)) throw new ConfineError(`"${p}" looks like a binary file`);
+  const fh = await open(abs, "r");
+  let text: string;
+  try {
+    const size = Math.min(st.size, 4_000_000);
+    const buf = Buffer.alloc(size);
+    const { bytesRead } = await fh.read(buf, 0, size, 0);
+    text = buf.subarray(0, bytesRead).toString("utf8");
+  } finally { await fh.close(); }
+  const lines = text.split("\n");
+  const start = Math.max(1, Math.floor(offset ?? 1));
+  const max = Math.min(MAX_READ_LINES, Math.max(1, Math.floor(limit ?? MAX_READ_LINES)));
+  let out = "";
+  let n = 0;
+  for (let i = start - 1; i < lines.length && n < max; i++, n++) {
+    const next = `${i + 1}\t${lines[i]}\n`;
+    if (out.length + next.length > MAX_READ_BYTES) { out += `… output cut at ${MAX_READ_BYTES} bytes; continue with offset=${i + 1}\n`; return out; }
+    out += next;
+  }
+  if (start - 1 + n < lines.length) out += `… ${lines.length - (start - 1 + n)} more lines; continue with offset=${start + n}\n`;
+  return out || "(empty file or offset past the end)\n";
+}
+
+export async function nodeWriteFile(conversationId: number, p: string, content: string, cwd?: string): Promise<string> {
+  const roots = nodeRoots.get(conversationId);
+  if (!roots) throw new ConfineError("this node has no confined file roots");
+  const abs = await resolveInRoots(roots.writeRoots, p, true, cwd);
+  await mkdir(dirname(abs), { recursive: true });
+  await writeFile(abs, content, "utf8");
+  return `Wrote ${p}`;
+}
+
+export async function nodeEditFile(conversationId: number, p: string, oldText: string, newText: string, cwd?: string): Promise<string> {
+  const roots = nodeRoots.get(conversationId);
+  if (!roots) throw new ConfineError("this node has no confined file roots");
+  const abs = await resolveInRoots(roots.writeRoots, p, true, cwd);
+  if (!oldText) throw new ConfineError("oldText must not be empty");
+  const text = await readFile(abs, "utf8");
+  const at = text.indexOf(oldText);
+  if (at < 0) throw new ConfineError(`oldText was not found in "${p}"`);
+  if (text.indexOf(oldText, at + oldText.length) !== -1) throw new ConfineError(`oldText is not unique in "${p}"`);
+  await writeFile(abs, text.slice(0, at) + newText + text.slice(at + oldText.length), "utf8");
+  return `Edited ${p}`;
 }
 
 export type FileOrImage = { type: "text"; text: string } | { type: "image"; image: ImageRead };

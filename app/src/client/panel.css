@@ -12,6 +12,8 @@ aside.panel {
   background: var(--bg); border-left: 1px solid var(--line-soft);
 }
 .panel .col { width: 100%; max-width: 720px; margin: 0 auto; }
+/* The New graph draft has no canvas or resizer: it is the whole main area. */
+aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
 
 /* --- Header: slim, title + quiet status --------------------------------- */
 .panel .ph { flex: none; min-width: 0; padding: 6px 16px 6px; border-bottom: 1px solid var(--line-soft); background: var(--bg); }
@@ -121,7 +123,7 @@ aside.panel {
 .panel .card.fail { --k: var(--failed); }
 .panel .card.fail h4 { color: var(--failed); }
 /* automatic resume notice: amber, same card shape as question/held */
-.panel .card.resume { --k: var(--attention, #f2b84b); font-variant-numeric: tabular-nums; }
+.panel .card.resume { --k: var(--attention); font-variant-numeric: tabular-nums; }
 .panel .card.resume h4 { color: var(--k); }
 .panel .card.resume .cbody { color: var(--text); overflow-wrap: anywhere; }
 .panel .card .chead { display: flex; align-items: center; gap: 8px; min-width: 0; }
@@ -152,7 +154,7 @@ aside.panel {
   background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
   transition: border-color var(--t), background var(--t);
 }
-.panel .composer:focus-within { border-color: color-mix(in srgb, var(--text) 32%, var(--line)); }
+.panel .composer:focus-within { border-color: var(--composer-focus); }
 .panel .composer textarea {
   display: block; width: 100%; min-width: 0; min-height: 24px; max-height: 200px; padding: 0; margin: 0; resize: none;
   background: transparent; border: 0; border-radius: 0; outline: none; box-shadow: none;
@@ -170,7 +172,7 @@ aside.panel {
   background: var(--accent); border-color: var(--accent); color: var(--accent-fg);
 }
 .panel .composer .send svg.ic { width: 15px; height: 15px; stroke-width: 2; }
-.panel .composer .send:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 88%, var(--text)); }
+.panel .composer .send:hover:not(:disabled) { background: var(--accent-hover); }
 .panel .composer .send:disabled { background: var(--bg-active); border-color: transparent; color: var(--muted); opacity: 1; }
 
 /* attachments in the composer */
@@ -183,6 +185,9 @@ aside.panel {
 
 /* --- New graph: empty state --------------------------------------------- */
 .panel .empty-new { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 48px 16px 24px; text-align: center; }
+/* Center the empty state in the tall draft area, just above the composer. */
+.panel.full #convo .col { justify-content: center; min-height: 100%; }
+.panel.full .empty-new { padding: 24px 16px; }
 .panel .empty-new .hico { display: inline-flex; width: 32px; height: 32px; align-items: center; justify-content: center; margin-bottom: 6px; color: var(--muted);
   border-radius: var(--radius-sm); background: var(--surface); border: 1px solid var(--line-soft); }
 .panel .empty-new .hico svg.ic { width: 16px; height: 16px; }
@@ -192,6 +197,13 @@ aside.panel {
 /* --- Narrow / wide safety (panel is resizable 320-900px) ---------------- */
 .panel .msg.ai .md pre, .panel .card .md pre, .panel .msg.ai .md .md-code, .panel .card .md .md-code { max-width: 100%; }
 .panel .errors { overflow-wrap: anywhere; min-width: 0; }
+
+/* --- Isolation badge in the node header ------------------------------- */
+.panel .kindrow .iso-badge {
+  flex: none; padding: 0 5px; font: 10px/16px var(--font-mono); border-radius: var(--radius-xs);
+  color: var(--accent-text); background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.panel .kindrow .iso-badge.host { color: var(--attention); background: color-mix(in srgb, var(--attention) 12%, transparent); }
 
 /* --- Node kind details in the header ------------------------------------ */
 .panel .kindrow { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-height: 20px; font-size: 12px; color: var(--muted); }
@@ -207,3 +219,63 @@ aside.panel {
 .panel .card .cbody b { color: var(--muted); font-weight: 500; }
 .panel .card .commit-files, .panel .card .commits { margin: 0; padding: 0; list-style: none; font: 11.5px/1.6 var(--font-mono); overflow-wrap: anywhere; }
 .panel .card .commit-files li::before { content: "· "; color: var(--muted); }
+
+/* Condition routes: mono names with criteria, chosen route accented. */
+.panel .card.condition-result { --k: var(--accent); }
+.panel .card .routes-label { font: 11.5px/1.5 var(--font-mono); color: var(--muted); }
+.panel .card .routes { margin: 0; padding: 0; list-style: none; font: 11.5px/1.6 var(--font-mono); }
+.panel .card .routes li { padding: 2px 0; border-bottom: 1px solid var(--line-soft); overflow-wrap: anywhere; }
+.panel .card .routes li:last-child { border-bottom: 0; }
+.panel .card .routes li.chosen code { color: var(--accent-text); }
+.panel .card .routes .route-criteria { margin-left: 8px; color: var(--muted); }
+.panel .card .routes .route-desc { font: 12px/1.5 var(--font-sans); color: var(--muted); }
+.panel .card .chosen-why .why { display: block; margin-top: 2px; color: var(--muted); }
+.panel .card.skipped-note { --k: var(--waiting); opacity: 0.75; }
+.panel .ph .routesto { font: 11.5px/1.5 var(--font-mono); color: var(--accent-text); }
+
+/* --- @skill mentions in the composer ------------------------------------ */
+.panel .composer .mention-wrap { position: relative; min-width: 0; }
+.panel .mention-pop {
+  position: absolute; bottom: calc(100% + 6px); left: 0; right: 0; z-index: 5; min-width: 0;
+  display: flex; flex-direction: column; padding: 4px; background: var(--surface); border: 1px solid var(--line);
+  border-radius: var(--radius); box-shadow: var(--shadow-pop); overflow: hidden;
+}
+.panel .mention-head { padding: 2px 8px 4px; font-size: 11px; color: var(--muted); }
+.panel .mention-list { display: flex; flex-direction: column; gap: 1px; max-height: 220px; overflow-y: auto; outline: none; }
+.panel button.mention-item {
+  display: flex; align-items: center; gap: 8px; min-width: 0; width: 100%; justify-content: flex-start;
+  padding: 5px 8px; text-align: left; font-size: 12.5px; background: transparent; border-color: transparent;
+}
+.panel button.mention-item:hover, .panel button.mention-item.active { background: var(--bg-active); }
+.panel .mention-name { flex: none; font-weight: 600; }
+.panel .mention-desc { flex: 1 1 auto; min-width: 0; color: var(--muted); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+/* Known skill names in sent user messages: quiet chip, not a loud badge. */
+.panel .msg.user .bubble .mention-chip {
+  padding: 0 4px; border-radius: var(--radius-xs); color: var(--accent-text);
+  background: color-mix(in srgb, var(--accent) 12%, transparent); font: inherit; white-space: pre-wrap;
+}
+
+/* Skill proposal cards + node skill pills */
+.panel .card.skill-proposal .cbody .pill { margin-right: 4px; }
+.panel .card .skill-diff {
+  margin: 0; padding: 8px 10px; max-height: 220px; overflow: auto; background: var(--bg); border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm); font: 12px/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.panel .card .skill-diff code { padding: 0; background: none; font: inherit; }
+.panel .card .skill-diff .dl-add { color: var(--done); }
+.panel .card .skill-diff .dl-del { color: var(--you); }
+.panel .card .skill-diff .dl-same { color: var(--muted); }
+.panel .ph .nodeskills { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; min-width: 0; margin: 2px 0; }
+.panel .ph .nodeskills-note { font-size: 11.5px; color: var(--muted); }
+
+/* Graph proposal card: counts and a jump to the canvas diff. */
+.panel .card.arch .pdiff-card-note { font-size: 11.5px; color: var(--muted); }
+
+/* Count pill on sidebar proposal activity rows (scoped via the panel sheet). */
+#inbox .activity .act { position: relative; }
+#inbox .activity .abadge {
+  position: absolute; top: 8px; right: 8px; min-width: 16px; padding: 0 4px;
+  text-align: center; font: 10px/16px var(--font-mono); border-radius: 8px;
+  color: var(--accent-fg); background: var(--accent);
+}

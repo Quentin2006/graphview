@@ -1,0 +1,101 @@
+{
+  "name": "node-edge-styles",
+  "goal": "Give each node kind and each edge type its own distinct shape on the graph canvas, with no legend.",
+  "version": 1,
+  "parallelCap": 2,
+  "nodes": [
+    {
+      "id": "node-shapes",
+      "title": "Distinct shapes per node kind",
+      "prompt": "You are working in the Graphview app (TypeScript, React 19, @xyflow/react 13, Vite, vitest; code lives in app/). The graph canvas is app/src/client/Canvas.tsx (GNode renders every node card), styled by app/src/client/canvas.css, with pure helpers in app/src/client/kinds.ts (kindGlyph, kindLabel, kindCardDetail, hasExtraCardLine; nodeKind comes from app/src/shared/validate.ts) and card sizing in app/src/client/layout.ts (NODE_W = 240, estimateNodeHeight). Theme tokens (--surface, --line, --muted, --accent, --failed, --attention, --add, --del, --branch, etc.) are defined in app/src/client/styles.css for dark and light themes.\n\nGOAL: today every node is the same flat rounded card; only a tiny glyph tells kinds apart. Make each node kind clearly different by SHAPE (not by a new color scheme, and do NOT add a legend). Shapes:\n- agent: keep the current rounded rectangle (10px radius). It is the baseline.\n- command: a sharp-cornered rectangle (radius ~2px), terminal-like: the '$' glyph stays, the command line below the title stays monospace.\n- condition: a decision shape, a hexagon with pointed left and right ends (like an elongated diamond), with enough horizontal padding that text never touches the slanted sides.\n- join: a funnel/trapezoid that narrows toward the bottom (branches converge), with a gentle slope so the title still fits; keep text inside the narrower bottom edge.\n- milestone: a flag/banner, a rectangle whose right edge has a swallowtail notch (a V cut into the right side).\n\nIMPLEMENTATION GUIDANCE:\n- Put the shape geometry in a new pure module app/src/client/shapes.ts (e.g. nodeShape(kind) -> 'rounded' | 'square' | 'hexagon' | 'funnel' | 'flag', and a function returning an SVG path for a given width/height), with unit tests in app/src/client/shapes.test.ts.\n- Recommended rendering: for non-rectangular kinds, draw the outline as an absolutely positioned inline SVG behind the card content (path fill = card background, stroke = card border), using CSS variables so every existing state still works on every shape: status (waiting opacity, failed red border + tint, attention amber border + tint + '!' badge, skipped dashed + faded), selection ring (.sel), branch tint (.tinted / --branch), and proposal-diff states (.diff-added/.diff-changed/.diff-removed/.diff-unchanged, the difftag). In practice: move border/background off the .node box onto the SVG for shaped kinds, and translate each state's border color / dash / outline into stroke color / stroke-dasharray / a wider stroke. Use vector-effect: non-scaling-stroke if you scale the path. clip-path alone loses borders, so do not rely on it alone.\n- Add a kind class to the card (e.g. 'node kind-condition') so CSS can target kinds.\n- React Flow handles stay at top-centre (target) and bottom-centre (source); make sure each shape actually touches those points, so edges meet the outline.\n- If a shape needs more height or padding, update estimateNodeHeight / layoutGraph in layout.ts accordingly (e.g. let it take the node kind) so cards never overlap, and keep app/src/client/layout.test.ts passing (update or extend the tests if the signature changes).\n- It must look right in both the dark and light themes. Keep the calm, flat look; no shadows or gradients.\n- Do not change edges in this step (another step handles edge shapes), and do not touch server code.\n\nDONE when: every kind renders with its shape, all existing states remain visible on every shape, shapes.ts has tests, and `cd app && npm run typecheck && npx vitest run src/client` passes.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/client/shapes.ts",
+          "app/src/client/shapes.test.ts",
+          "app/src/client/Canvas.tsx",
+          "app/src/client/canvas.css",
+          "app/src/client/kinds.ts",
+          "app/src/client/kinds.test.ts",
+          "app/src/client/layout.ts",
+          "app/src/client/layout.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npx vitest run src/client"
+      }
+    },
+    {
+      "id": "edge-shapes",
+      "title": "Distinct shapes per edge type",
+      "prompt": "You are working in the Graphview app (TypeScript, React 19, @xyflow/react 13, vitest; code lives in app/). The canvas is app/src/client/Canvas.tsx: GEdge renders every edge with getBezierPath, coloring comes from edgeStroke / routeEdgeStyle / routeEdgeState in app/src/client/kinds.ts, SVG arrow markers are defined in the <defs> block in Canvas, and styles live in app/src/client/canvas.css. A previous step just gave each NODE kind its own shape (see app/src/client/shapes.ts and its summary); read it and follow its conventions.\n\nGOAL: make each EDGE type clearly different by SHAPE (path geometry and end caps), not by a new color scheme. Do NOT add a legend. Edge types, determined from the graph (edge.fork, edge.route, and the kind of the target node via nodeKind from app/src/shared/validate.ts):\n- plain data edge: keep the smooth bezier curve with the closed arrowhead.\n- fork edge (edge.fork === true): a right-angled path with rounded corners (getSmoothStepPath), keeping the existing branch twig mark near the source and the arrowhead.\n- route edge (leaving a condition, edge.route set): a bezier that starts with a small hollow diamond at the source end (echoing the condition's hexagon), ends in an open chevron arrowhead (stroke only, not filled), and keeps showing its route name label.\n- edge into a join (target kind is join, not a fork edge): a bezier that ends in a small filled circle (a merge dot) instead of an arrowhead.\n- edge into a milestone: a bezier ending in a short flat bar perpendicular to the line (a 'commit' tick) instead of an arrowhead.\nPriority when several apply: fork > route > into-join > into-milestone > plain.\n\nKEEP all existing behaviour: dashed stroke still means 'source not done'; selection (hot) accent and width; fork accent tint; chosen/not-chosen route coloring and dimming; proposal-diff colors (added/changed/removed/unchanged) and dashed removed edges; label visibility rules. End markers and source caps must take the same color as the line in every state (hot, fork, chosen, dim, diff), which may mean defining one marker per color/state or drawing the caps as inline SVG in GEdge rather than relying on a single fixed marker.\n\nPut the edge-type decision in a pure, tested helper (e.g. edgeShape(edge, graph) in app/src/client/kinds.ts or app/src/client/shapes.ts) with tests in kinds.test.ts or shapes.test.ts. Must look right in dark and light themes. Do not touch server code.\n\nDONE when: each edge type is visibly distinct in shape, all existing states still render, the helper has tests, and `cd app && npm run typecheck && npx vitest run src/client` passes.",
+      "input": {
+        "files": [
+          "app/src/client/shapes.ts",
+          "app/src/client/Canvas.tsx",
+          "app/src/client/kinds.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/client/Canvas.tsx",
+          "app/src/client/canvas.css",
+          "app/src/client/kinds.ts",
+          "app/src/client/kinds.test.ts",
+          "app/src/client/shapes.ts",
+          "app/src/client/shapes.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npx vitest run src/client"
+      }
+    },
+    {
+      "id": "verify",
+      "title": "Review and full build",
+      "prompt": "You are the final reviewer for a UI change in the Graphview app (code in app/; TypeScript, React 19, @xyflow/react, vitest, Vite). Two earlier steps gave each node kind a distinct shape on the graph canvas (agent = rounded rectangle, command = sharp-cornered rectangle, condition = hexagon pointed left/right, join = funnel narrowing toward the bottom, milestone = flag with a swallowtail notch on the right) and each edge type a distinct shape (plain = bezier + closed arrow, fork = rounded right-angle path + branch twig, route = bezier with a hollow diamond at the source and an open chevron arrow plus route label, into-join = ends in a merge dot, into-milestone = ends in a flat bar). There must be NO legend.\n\nReview app/src/client/Canvas.tsx, canvas.css, kinds.ts, shapes.ts, layout.ts and their tests against that spec, and check carefully that:\n- every node state still shows on every shape: waiting, running (pulsing dot), done, failed (red border + tint), attention (amber + '!' badge), skipped (dashed + faded), selected ring, branch tint, and proposal-diff states (added/changed/removed/unchanged + diff tag);\n- edges still dash while their source is not done, hot/selected and diff colors apply to lines AND their end caps, route chosen/not-chosen styling works;\n- edges meet node outlines at the top/bottom centre handles; cards do not overlap in layout; text never spills outside the slanted/notched outlines;\n- both dark and light themes use the theme tokens from styles.css (no hard-coded colors);\n- no dead code from the old single-style rendering remains, and helpers stay pure and tested.\nFix anything wrong directly. Then update docs/node-kinds.md with a short section describing how each node kind and edge type looks on the canvas.\n\nDONE when the full check `cd app && npm run typecheck && npm test && npm run build` passes.",
+      "input": {
+        "files": [
+          "app/src/client/Canvas.tsx",
+          "app/src/client/canvas.css",
+          "app/src/client/kinds.ts",
+          "app/src/client/shapes.ts",
+          "app/src/client/layout.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/client/Canvas.tsx",
+          "app/src/client/canvas.css",
+          "app/src/client/kinds.ts",
+          "app/src/client/kinds.test.ts",
+          "app/src/client/shapes.ts",
+          "app/src/client/shapes.test.ts",
+          "app/src/client/layout.ts",
+          "app/src/client/layout.test.ts",
+          "docs/node-kinds.md"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npm test && npm run build"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "node-shapes",
+      "to": "edge-shapes",
+      "label": "shapes.ts + node shapes in Canvas"
+    },
+    {
+      "from": "node-shapes",
+      "to": "verify",
+      "label": "layout.ts + node shapes"
+    },
+    {
+      "from": "edge-shapes",
+      "to": "verify",
+      "label": "edge shapes in Canvas/kinds"
+    }
+  ],
+  "defaultModel": "opencode-go/hy4-flash-free"
+}

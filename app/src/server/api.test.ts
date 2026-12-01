@@ -3,6 +3,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "./app.ts";
+import { projectId } from "./engine/paths.ts";
 import type { Graph } from "../shared/types.ts";
 
 let app: ReturnType<typeof createApp>;
@@ -212,5 +213,58 @@ describe("API", () => {
       expect((await (await get("/api/graphs")).json()).find((g: any) => g.name === "fresh")).toMatchObject({ status: "draft", draft: true });
       expect(await (await app.request("/api/graphs/fresh")).json()).toMatchObject({ architect: true });
     });
+  });
+});
+
+
+describe("container and finish routes", () => {
+  const inspection = (lane: string) => ({
+    name: `gv-test-g-${lane}`, status: "running", image: "graphview-test", labels: { "graphview.lane": lane },
+    processes: [{ PID: "1", ARGS: "sleep infinity" }],
+    listening: [{ port: 3000, address: "0.0.0.0", process: "node", reachable: true }],
+    published: [{ containerPort: 3000, hostPort: 49153, hostIp: "127.0.0.1" }],
+  });
+
+  function fakeRun() {
+    const calls: string[] = [];
+    const fake = {
+      createArchitect: async () => 1, sendMessage: async () => {}, hasConversation: async () => true,
+      run: {
+        runView: async () => ({ status: "paused", nodes: {}, inbox: [] }),
+        finishGraph: async (name: string) => { calls.push(`finish ${name}`); return { ok: true, previousStatus: "paused" }; },
+        reopenGraph: async (name: string) => { calls.push(`reopen ${name}`); return { ok: true, status: "paused" }; },
+        containers: async (name: string) => { calls.push(`containers ${name}`); return [inspection("a")]; },
+        container: async (name: string, lane: string) => { calls.push(`container ${name} ${lane}`); return lane === "a" ? inspection(lane) : null; },
+      },
+    };
+    return { fake, calls };
+  }
+
+  it("finishes, reopens and inspects containers on both route prefixes", async () => {
+    const { fake, calls } = fakeRun();
+    app = createApp({ projectDir: dir, engine: fake as any });
+    for (const base of ["/api/graphs/recipe-app-v1", `/api/projects/${projectId(dir)}/graphs/recipe-app-v1`]) {
+      const finish = await app.request(`${base}/finish`, { method: "POST" });
+      expect(finish.status).toBe(200);
+      expect(await finish.json()).toEqual({ ok: true, previousStatus: "paused" });
+      const reopen = await app.request(`${base}/reopen`, { method: "POST" });
+      expect(reopen.status).toBe(200);
+      expect(await reopen.json()).toEqual({ ok: true, status: "paused" });
+      const list = await (await app.request(`${base}/containers`)).json();
+      expect(list.containers[0].published[0].hostPort).toBe(49153);
+      expect((await app.request(`${base}/containers/a`)).status).toBe(200);
+      expect((await app.request(`${base}/containers/nope`)).status).toBe(404);
+    }
+    expect(calls.filter((c) => c.startsWith("finish"))).toHaveLength(2);
+    expect(calls.filter((c) => c.startsWith("reopen"))).toHaveLength(2);
+  });
+
+  it("404s for unknown graphs and 400s for bad names", async () => {
+    const { fake } = fakeRun();
+    app = createApp({ projectDir: dir, engine: fake as any });
+    for (const route of ["finish", "reopen", "containers"]) {
+      expect((await app.request(`/api/graphs/nope/${route}`, { method: route === "containers" ? "GET" : "POST" })).status).toBe(404);
+      expect((await app.request(`/api/graphs/..%2Fetc/${route}`, { method: route === "containers" ? "GET" : "POST" })).status).toBe(400);
+    }
   });
 });

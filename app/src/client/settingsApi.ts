@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
 import type {
   CustomEndpoint, EndpointInput, EndpointPatch, LoginAnswer, LoginStarted, LoginState, LoginType, ModelOption,
-  ProbeInput, ProbeResult, ProviderStatus, SettingsPatch, SettingsView, TestResult,
+  PodmanStatus, PrBackend, ProbeInput, ProbeResult, ProviderStatus, SettingsPatch, SettingsView, TestResult,
 } from "../shared/settings.ts";
 
 export type {
   CustomEndpoint, EndpointInput, EndpointPatch, LoginAnswer, LoginState, LoginType, ModelOption,
-  ProbeInput, ProbeResult, ProviderStatus, SettingsPatch, SettingsView, TestResult,
+  PodmanStatus, PrBackend, ProbeInput, ProbeResult, ProviderStatus, SettingsPatch, SettingsView, TestResult,
 };
 export type {
   EndpointApi, EndpointModel, LoginEvent, LoginPrompt, ModelRole, ModelSettings,
@@ -48,6 +48,9 @@ const enc = encodeURIComponent;
 export const getSettings = (signal?: AbortSignal) => send("GET", "/api/settings", undefined, signal).then((r) => json<SettingsView>(r));
 export const putSettings = (patch: SettingsPatch) => send("PUT", "/api/settings", patch).then((r) => json<SettingsView>(r));
 export const getModels = (signal?: AbortSignal) => send("GET", "/api/models", undefined, signal).then((r) => json<ModelOption[]>(r));
+/** Cached Podman detection; `refresh` forces a recheck (the dialog's Re-check button). */
+export const getPodmanStatus = (refresh = false, signal?: AbortSignal) =>
+  send("GET", `/api/podman/status${refresh ? "?refresh=1" : ""}`, undefined, signal).then((r) => json<PodmanStatus>(r));
 export const getProviders = (signal?: AbortSignal) => send("GET", "/api/providers", undefined, signal).then((r) => json<ProviderStatus[]>(r));
 export const putProviderKey = (id: string, key: string) =>
   send("PUT", `/api/providers/${enc(id)}/key`, { key }).then((r) => json<ProviderStatus>(r));

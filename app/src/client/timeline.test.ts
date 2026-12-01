@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ArchItem } from "../shared/arch.ts";
-import { formatDuration, groupItems, hasFailed, reasoningLabel, splitPath, summaryLabel, type StepsBlock } from "./timeline.ts";
+import { formatDuration, groupItems, hasFailed, isFinished, reasoningLabel, splitPath, statusNote, summaryLabel, type StepsBlock } from "./timeline.ts";
 
 const user = (id: string, text = "hi"): ArchItem => ({ id, kind: "user", text });
 const ai = (id: string, text = "ok"): ArchItem => ({ id, kind: "ai", text });
@@ -93,6 +93,17 @@ describe("groupItems", () => {
   it("keeps a queued user message in place", () => {
     const blocks = groupItems([tool("t1", "bash", "running"), { id: "q", kind: "user", text: "wait", queued: true }]);
     expect(blocks.map((b) => b.kind)).toEqual(["steps", "user"]);
+  });
+});
+
+describe("node status notes", () => {
+  it("describes skipped as neutral and finished, never failed", () => {
+    expect(statusNote("skipped")).toBe("Skipped — its route was not taken.");
+    expect(statusNote("done")).toBe("Done.");
+    expect(statusNote("failed")).toBe("Failed.");
+    expect(isFinished("skipped")).toBe(true);
+    expect(isFinished("done")).toBe(true);
+    expect(isFinished("failed")).toBe(false);
   });
 });
 

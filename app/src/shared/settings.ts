@@ -73,6 +73,23 @@ export interface EndpointPatch {
   apiKey?: string | null;
 }
 
+/** Which backend opens, reviews and merges per-node and graph PRs. */
+export type PrBackend = "auto" | "github" | "local";
+export const PR_BACKENDS: readonly PrBackend[] = ["auto", "github", "local"];
+
+/** How many reviewer rounds a node gets before it fails into the inbox (1..5, default 3). */
+export const DEFAULT_REVIEW_ROUNDS = 3;
+export const MIN_REVIEW_ROUNDS = 1;
+export const MAX_REVIEW_ROUNDS = 5;
+
+/** The container/isolation settings. All additive with defaults; old settings.json stays valid. */
+export interface IsolationSettings {
+  prBackend: PrBackend;
+  reviewRounds: number;
+  /** null = use the node's own model (the default). "provider/modelId" otherwise. */
+  reviewModel: ModelRefString | null;
+}
+
 /** The three model roles a user can pick. null = not set (automatic). */
 export interface ModelSettings {
   architectModel: ModelRefString | null;
@@ -82,19 +99,36 @@ export interface ModelSettings {
 export type ModelRole = keyof ModelSettings;
 export const MODEL_ROLES: readonly ModelRole[] = ["architectModel", "defaultNodeModel", "titleModel"];
 
-/** GET /settings. `effective` is what each role resolves to right now (null when no model is configured). */
-export interface SettingsView extends ModelSettings {
+/**
+ * GET /settings. `effective` is what each role resolves to right now (null when no model is configured).
+ * The isolation fields are optional on the wire so older servers (and test fakes) stay assignable;
+ * the updated settings API always sends them, filled with the defaults from IsolationSettings.
+ */
+export interface SettingsView extends ModelSettings, Partial<IsolationSettings> {
   effective: ModelSettings;
+  /** Whether Podman is installed and usable (see GET /podman/status). */
+  podmanAvailable?: boolean;
   /** True when at least one model of a configured provider exists. */
   ready: boolean;
   customEndpoints: CustomEndpoint[];
 }
 
 /** Body of PUT /settings. null clears a role, undefined leaves it. */
-export interface SettingsPatch {
+export interface SettingsPatch extends Partial<IsolationSettings> {
   architectModel?: ModelRefString | null;
   defaultNodeModel?: ModelRefString | null;
   titleModel?: ModelRefString | null;
+}
+
+/** GET /podman/status: cached availability plus setup instructions when missing. */
+export interface PodmanStatus {
+  available: boolean;
+  version?: string;
+  /** Populated only when !available. */
+  commands?: Record<"arch" | "debian" | "fedora" | "macos", string>;
+  /** Rootless subuid/subgid hint, present when unavailable. */
+  rootlessHint?: string;
+  error?: string;
 }
 
 /** An entry of GET /models (models of configured providers only). */

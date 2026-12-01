@@ -1,6 +1,7 @@
 import dagre from "@dagrejs/dagre";
-import type { Graph } from "../shared/types.ts";
+import type { Graph, GraphNode } from "../shared/types.ts";
 import { hasExtraCardLine } from "./kinds.ts";
+import { nodeShape, shapeTextInset } from "./shapes.ts";
 
 export const NODE_W = 240;
 /** Minimum card height (one-line title). */
@@ -8,22 +9,28 @@ export const NODE_H = 56;
 export const NODE_GAP_X = 40;
 export const ROW_GAP = 44;
 
+const BASE_INSET = 12; // .node horizontal padding
 const CHARS_PER_LINE = 28; // ~12.5px font in the title column of a 240px card
+const CHAR_W = 240 / CHARS_PER_LINE;
 const LINE_H = 17;
 const CHROME_H = 18 + 2 + 2 + 13; // vertical padding + border + gap + status line
 const DETAIL_H = 15; // one truncated mono line for command/kind details
 
-/** Approximate rendered height of a card whose title wraps; command cards carry one extra line. */
-export function estimateNodeHeight(title: string, detail = false): number {
+/** Approximate rendered height of a card whose title wraps; shaped cards have less usable width. */
+export function estimateNodeHeight(title: string, detail = false, node?: GraphNode): number {
+  // Always count the card padding; shaped cards additionally reserve room for
+  // their slanted sides / notch (see shapes.ts shapeTextInset).
+  const inset = BASE_INSET + (node ? shapeTextInset(nodeShape(node)) : 0);
+  const chars = Math.max(12, Math.floor((NODE_W - 2 * inset - 2) / CHAR_W));
   let lines = 0;
   for (const part of title.split("\n")) {
     // word-wrap estimate; overlong words break anywhere
     let cur = 0, n = 1;
     for (const w of part.split(/\s+/).filter(Boolean)) {
       let len = w.length;
-      if (cur > 0 && cur + 1 + len <= CHARS_PER_LINE) { cur += 1 + len; continue; }
+      if (cur > 0 && cur + 1 + len <= chars) { cur += 1 + len; continue; }
       if (cur > 0) { n++; cur = 0; }
-      while (len > CHARS_PER_LINE) { n++; len -= CHARS_PER_LINE; }
+      while (len > chars) { n++; len -= chars; }
       cur = len;
     }
     lines += n;
@@ -32,9 +39,11 @@ export function estimateNodeHeight(title: string, detail = false): number {
 }
 
 /** Top-to-bottom auto layout. Returns top-left positions keyed by node id. */
-export function layoutGraph(graph: Graph): Record<string, { x: number; y: number }> {
+export function layoutGraph(graph: Graph, extraDetailIds?: ReadonlySet<string>): Record<string, { x: number; y: number }> {
   const height: Record<string, number> = {};
-  for (const n of graph.nodes) height[n.id] = estimateNodeHeight(n.title, hasExtraCardLine(n));
+  for (const n of graph.nodes) {
+    height[n.id] = estimateNodeHeight(n.title, hasExtraCardLine(n) || !!extraDetailIds?.has(n.id), n);
+  }
   const g = new dagre.graphlib.Graph();
   g.setGraph({ rankdir: "TB", nodesep: NODE_GAP_X, ranksep: ROW_GAP, marginx: 20, marginy: 20 });
   g.setDefaultEdgeLabel(() => ({}));

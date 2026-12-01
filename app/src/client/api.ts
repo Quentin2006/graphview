@@ -2,6 +2,8 @@ import type { Graph } from "../shared/types.ts";
 import type { LiveRunState } from "../shared/runstate.ts";
 import type { ProjectSummary } from "../shared/projects.ts";
 import type { BrowseEntry, BrowseResult } from "../shared/browse.ts";
+import type { SkillProposal } from "../shared/skills.ts";
+import { projectSkills } from "./skillsApi.ts";
 
 export type { ProjectSummary, BrowseEntry, BrowseResult };
 
@@ -41,6 +43,8 @@ export interface GraphData {
   architect?: boolean;
   /** The Architect's current model ("provider/id"); "" when unknown. */
   architectModel?: string;
+  /** Skill edits proposed by the Architect, awaiting approval. */
+  skillProposals?: SkillProposal[];
 }
 
 async function json<T>(res: Response): Promise<T> {
@@ -84,6 +88,8 @@ export const api = {
 
 function makeProjectApi(projectId: string) {
   const base = projectPath(projectId);
+  /** Effective skills (project overrides global), plus proposal decisions. */
+  const skills = projectSkills(base);
   const graphsPath = `${base}/graphs`;
   const graphPath = (name: string) => `${graphsPath}/${encodeURIComponent(name)}`;
   const nodePath = (name: string, node: string) => `${graphPath(name)}/nodes/${encodeURIComponent(node)}`;
@@ -106,6 +112,12 @@ function makeProjectApi(projectId: string) {
     setNodeModel: (name: string, node: string, model: string | null) =>
       post(`${nodePath(name, node)}/model`, { model }).then((r) => json<{ ok: true; graph: Graph }>(r)),
     deleteGraph: (name: string) => fetch(graphPath(name), { method: "DELETE" }).then((r) => json<{ ok: true }>(r)),
+    /** Stop and remove the graph's containers and lane clones; mark the graph finished. */
+    finishGraph: (name: string) =>
+      post(`${graphPath(name)}/finish`).then((r) => json<{ ok: true; previousStatus: string }>(r)),
+    /** Return a finished graph to the status it had before finishing. */
+    reopenGraph: (name: string) =>
+      post(`${graphPath(name)}/reopen`).then((r) => json<{ ok: true; status: string }>(r)),
     /** `attachments` are ids returned by uploadImage. */
     architectMessage: (name: string, text: string, attachments?: string[]) =>
       post(`${graphPath(name)}/architect/messages`, { text, ...(attachments?.length ? { attachments } : {}) })
@@ -133,6 +145,14 @@ function makeProjectApi(projectId: string) {
       post(`${nodePath(name, node)}/messages`, { text }).then((r) => json<{ ok: true }>(r)),
     runStream: (name: string) => `${graphPath(name)}/run/stream`,
     nodeStream: (name: string, node: string) => `${nodePath(name, node)}/stream`,
+    /** Effective skills for this project (project skills override globals), with markdown content. */
+    skills: skills.list,
+    projectSkills: skills.listProject,
+    saveSkill: skills.save,
+    setSkillDefault: skills.setDefault,
+    removeSkill: skills.remove,
+    approveSkillProposal: skills.approveProposal,
+    rejectSkillProposal: skills.rejectProposal,
   };
 }
 

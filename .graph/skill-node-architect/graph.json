@@ -1,0 +1,201 @@
+{
+  "name": "skill-node-architect",
+  "goal": "Add skills (global and per-project SKILL.md files, default-for-every-node or per-node, loadable on demand, @-mentionable, Architect-proposed with user approval) and a visual diff of Architect graph proposals.",
+  "version": 1,
+  "parallelCap": 2,
+  "nodes": [
+    {
+      "id": "skills-core",
+      "title": "Skills store, graph field and REST API",
+      "prompt": "You are adding the data layer and HTTP API for SKILLS to Graphview (TypeScript, Node >= 22 with native TS, Hono server, React client, vitest). The app lives in app/; run commands from app/ (npm test = vitest run, npm run typecheck = tsc -p .). Read app/src/shared/settings.ts, app/src/server/engine/settings.ts, app/src/server/settings-api.ts, app/src/server/app.ts, app/src/server/architect.ts, app/src/shared/types.ts, app/src/shared/validate.ts and app/src/server/engine/paths.ts first and follow their style (small pure helpers, atomic writes via fsutil writeAtomic, {errors: string[]} error bodies, Hono routers).\n\nWHAT A SKILL IS\n- A folder with a SKILL.md file: YAML-ish frontmatter between '---' lines with `name` (slug, must equal the folder name, regex ^[a-z0-9][a-z0-9-]{0,63}$), `description` (one line, required, <= 300 chars) and optional `default: true|false`, followed by markdown instructions (the body, <= 64 KB). Write a tiny tolerant frontmatter parser/serializer yourself (no new dependency); quote values when needed.\n- Two scopes: GLOBAL skills in `<configDir()>/skills/<name>/SKILL.md` (configDir from engine/paths.ts; add a `skillsDir()` helper there is NOT allowed since paths.ts is not yours — compute join(configDir(), 'skills') inside your module) and PROJECT skills in `<projectDir>/.graph/skills/<name>/SKILL.md` (versioned with the repo). A project skill with the same name OVERRIDES the global one (content and default flag) for that project.\n- `default: true` means the skill is applied to EVERY agent and join node of every graph (not command or milestone nodes). Skills can also be attached to single nodes (below).\n\nBUILD\n1. app/src/shared/skills.ts (browser-safe, pure): types `SkillScope = 'global' | 'project'`, `Skill { name; description; default: boolean; scope; content; overridesGlobal?: boolean }`, `SkillSummary` (same without content), `SkillInput { name; description; default?; content }`, `SkillProposal { id; graph; scope; skill: SkillInput; kind: 'create' | 'update'; previous?: SkillInput; createdAt }`, `SKILL_NAME_RE`, `checkSkillInput(raw)` returning {ok, value} | {ok:false, errors}, `parseSkillMd(text)` / `formatSkillMd(input)`, and `findSkillMentions(text, known: string[]): string[]` that returns the distinct known skill names written as `@name` (word boundary before @, name ends at a non [a-z0-9-] char).\n2. app/src/server/skills.ts: a `SkillStore` (constructor takes optional `globalDir` for tests, default join(configDir(),'skills')) with: `list(projectDir?)` -> merged effective SkillSummary[] (project overrides global, sorted by name) plus a way to list each scope separately; `get(name, projectDir?)` -> effective Skill | undefined; `defaults(projectDir)` -> effective skills with default true; `resolve(names, projectDir)` -> Skill[] (unknown names reported); `save(scope, input, projectDir?)`, `remove(scope, name, projectDir?)`, `setDefault(scope, name, value, projectDir?)`. Writes are atomic; never follow a symlink out of the skills folders; ignore (and console.warn once) malformed SKILL.md files. Also pending SKILL PROPOSALS made by an Architect, stored per graph in the runtime state dir next to proposal.json (join(projectDataDir(projectDir), 'graphs', <graph>, 'skill-proposals.json')): `proposeSkill(projectDir, graph, scope, input)` (validates; kind 'update' with `previous` when the skill already exists in that scope; returns the SkillProposal), `listSkillProposals(projectDir, graph)`, `approveSkillProposal(projectDir, graph, id)` (saves the skill, removes the proposal, returns it) and `rejectSkillProposal(projectDir, graph, id)`.\n3. Graph field: add optional `skills?: string[]` to GraphNode in app/src/shared/types.ts (doc comment: extra skills for this node, on top of the default skills). In app/src/shared/validate.ts accept it only on agent and join nodes: an array of distinct SKILL_NAME_RE strings, at most 20; reject it on command and milestone nodes with a clear error. validateGraph must keep the field in its output graph. Add cases to app/src/shared/validate.test.ts. (Whether the names exist is checked later by the Architect's propose handler, not here.)\n4. app/src/server/skills-api.ts + mounting in app/src/server/app.ts. Global routes next to the existing settings routes: GET /api/skills (global skills, with content), PUT /api/skills/:name (create or replace; body SkillInput), PATCH /api/skills/:name {default:boolean}, DELETE /api/skills/:name. Project routes inside the existing per-project api router (the same Hono `api` that serves /graphs): GET /skills (effective merged list with scope + overridesGlobal, with content), GET /skills/project, PUT/PATCH/DELETE /skills/:name for project scope. Skill proposals: include `skillProposals: SkillProposal[]` in GET /graphs/:name (draft and normal responses) and add them to `needYou` in the graph list; POST /graphs/:name/skill-proposals/:id/approve and /reject. After approve/reject tell the Architect with engine.notify(meta.conversationId, ...) (e.g. 'The user approved your skill \"x\" (project scope); it is saved and usable now.' / 'The user rejected your proposed skill \"x\". Ask what to change.'). The SkillStore instance should be created once and passed in where app.ts builds its dependencies; keep the constructor default so other code can call `new SkillStore()`.\n5. Tests in app/src/server/skills.test.ts: frontmatter round trip, override precedence, defaults, name validation, mentions, proposal create/update/approve/reject, and a few route tests using the existing test helpers (see settings-api.test.ts and api.test.ts for how they build the app; use temp dirs and GRAPHVIEW_CONFIG_DIR / GRAPHVIEW_DATA_DIR, never the real home folder).\n\nDo not touch the engine, prompts or client: other nodes do that. Done = typecheck passes and the new and existing tests pass. Summarize the exact exported API (function signatures, route list, JSON shapes) in your summary: the engine and UI nodes build on it.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/shared/skills.ts",
+          "app/src/shared/types.ts",
+          "app/src/shared/validate.ts",
+          "app/src/shared/validate.test.ts",
+          "app/src/server/skills.ts",
+          "app/src/server/skills-api.ts",
+          "app/src/server/skills.test.ts",
+          "app/src/server/app.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npx tsc -p . && npx vitest run src/server/skills.test.ts src/shared/validate.test.ts src/server/api.test.ts"
+      }
+    },
+    {
+      "id": "graph-diff-core",
+      "title": "Structured graph diff module",
+      "prompt": "Graphview (TypeScript, vitest; app lives in app/, run commands from app/) shows Architect graph proposals that the user applies or discards. Today the server only produces flat text lines (diffGraphs in app/src/server/architect.ts). Build a pure, browser-safe STRUCTURED diff that the UI can use to show what a proposal changes.\n\nCreate app/src/shared/graphdiff.ts (import only types from ./types.ts; no node: imports, no dependencies):\n- `stableStringify(v)`: JSON with sorted object keys.\n- `type FieldChange = { field: string; before: unknown; after: unknown }`.\n- `interface NodeDiff { id: string; status: 'added' | 'removed' | 'changed' | 'unchanged'; before?: GraphNode; after?: GraphNode; changes: FieldChange[] }` — compare EVERY top-level field of the two nodes except `id` (title, prompt, input, output, model, kind, command, timeoutSec, join, milestone, maxAttempts, skills and any future field) with stableStringify; a field missing on one side counts as undefined. Node order: the proposed graph's order, then removed nodes.\n- `interface EdgeDiff { key: string; status: 'added' | 'removed' | 'changed' | 'unchanged'; before?: GraphEdge; after?: GraphEdge }` with key `${from}→${to}`; changed when label or fork differ.\n- `interface GraphDiff { nodes: NodeDiff[]; edges: EdgeDiff[]; graph: FieldChange[] /* goal, parallelCap */; counts: { added: number; removed: number; changed: number; unchanged: number }; isNew: boolean /* no previous graph */ }`.\n- `diffGraph(before: Graph | null, after: Graph): GraphDiff`. A null or empty previous graph means everything is added.\n- `lineDiff(a: string, b: string): Array<{ op: 'same' | 'add' | 'del'; text: string }>`: line-based LCS diff (used to show prompt changes). Must stay fast for prompts of a few hundred lines; fall back to a whole-block del/add when both sides exceed ~2000 lines.\n- `diffSummaryLines(d: GraphDiff): string[]`: human lines in EXACTLY the format the current diffGraphs produces (read it in app/src/server/architect.ts: `+ node \"id\" — title`, `~ node \"id\" (field, field)`, `- node \"id\" — title`, `+ edge from→to: label`, `- edge ...`, and `(no changes)` when empty), so the server can later switch to it without breaking tests. For a changed edge emit the removal and the addition like today.\n\nWrite thorough tests in app/src/shared/graphdiff.test.ts (added/removed/changed/unchanged nodes, field-level changes including nested input/output and a new `skills` field, edges, the new-graph case, lineDiff correctness on small examples, summary-line format). Do not edit any other file. Done = the test file passes.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/shared/graphdiff.ts",
+          "app/src/shared/graphdiff.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/shared/graphdiff.test.ts"
+      }
+    },
+    {
+      "id": "engine-skills",
+      "title": "Skills in node prompts, node and Architect tools, @mentions",
+      "prompt": "Wire SKILLS into Graphview's engine and Architect (TypeScript, Node >= 22 native TS, Pi Durable harness, vitest; app in app/, run commands from app/). The upstream node 'skills-core' built app/src/shared/skills.ts (types, SKILL_NAME_RE, checkSkillInput, findSkillMentions, ...) and app/src/server/skills.ts (SkillStore with list/get/defaults/resolve and the per-graph skill proposals: proposeSkill/listSkillProposals/...), plus an optional `skills?: string[]` field on agent/join nodes in app/src/shared/types.ts. 'graph-diff-core' built app/src/shared/graphdiff.ts (diffGraph, diffSummaryLines). Read their handoff summaries and those files first, then app/src/server/engine/engine.ts, engine/run.ts (nodePrompt, baseNodePrompt, nodeExtension, startConversation), engine/prompt.ts (architectPrompt), engine/items.ts, app/src/server/architect.ts, app/src/server/index.ts and app/src/server/projects.ts.\n\nBUILD\n1. Node prompts (run.ts): when a node conversation is CREATED, append a '# Skills' section to the instructions of agent and join nodes containing, in order, every effective DEFAULT skill of the project and then every skill in node.skills (deduplicated), each as '## Skill: <name>\\n<description>\\n\\n<content>'. Milestone and command nodes get none. Resolve skills at creation time through an injected dependency (add an optional `skills` option to the run engine / EngineOptions, e.g. `Pick<SkillStore, 'defaults' | 'resolve' | 'list' | 'get'>`, created in index.ts / projects.ts from `new SkillStore()`); with no store (tests) behave exactly as today. A node.skills name that no longer exists must not crash: mention it in the prompt as unavailable. Keep nodePrompt's existing output identical when there are no skills so current tests still pass.\n2. Node tool `load_skill` in the node extension (read-only, replay safe): `load_skill({ name? })` — without a name it lists the project's effective skills (name, scope, description, default); with a name it returns the full content, or an error listing the available names. Add one line about it to the fixed node rules (only when a store is configured is fine too). Milestone conversations keep their restricted tool list.\n3. Architect tools in engine.ts (add to the architect extension; all replay safe): `list_skills()` (name, scope, default flag, description), `load_skill({ name })` (full content), and `propose_skill({ name, description, content, scope: 'project' | 'global', default?: boolean })` which validates and stores a pending skill proposal for the Architect's graph via an app callback (like onPropose: e.g. `onProposeSkill(conversationId, raw)` implemented in architect.ts using graphOfConversation-style lookup and SkillStore.proposeSkill) and answers 'skill proposal shown to the user; it is saved only if they approve' or the validation errors. The Architect never writes skills directly. Give the new tools sensible labels in engine/items.ts (e.g. `load_skill x`, `propose_skill x`).\n4. Architect prompt (prompt.ts): add a '# Skills' section listing the project's effective skills at conversation creation (name — description, marked [default] when default, max ~60 listed) and explaining: default skills are applied to every agent and join node automatically, so do not list them in node.skills; add `\"skills\": [\"name\"]` on an agent or join node to give it extra skills (document the field in the propose_graph argument schema too); use load_skill to read a skill before relying on it; nodes can also load skills themselves with load_skill; when the user writes `@skill-name` they are pointing at that skill (its content is attached as a note) and usually want it used; use propose_skill to suggest a new or improved skill when the user asks or a reusable convention emerges, then tell the user it awaits their approval in the chat. If no skills exist, say so in one line. Keep everything else in the prompt byte-identical. architectPrompt must accept the skills list as a new optional parameter so existing callers and tests keep working.\n5. architect.ts: the propose handler rejects a graph whose node.skills name an unknown skill (same error style as the model check, listing available skill names) when a skill store is provided via ProposeDeps; switch diffGraphs to use diffSummaryLines(diffGraph(...)) keeping its exported name and output; include `skills` among changed fields. In sendArchitectMessage, find `@name` mentions of known skills (findSkillMentions) and, before sending the message, add an engine.note per mentioned skill: '[the user referenced skill @name (scope)]' followed by its description and full content.\n6. Tests: a new app/src/server/engine/skills-engine.test.ts using the faux model helpers already used in the repo (see testing/faux.ts, engine/directive-model.ts, inspect.test.ts, graph-models.test.ts): default + node skills appear in a node's instructions and not in a milestone's; load_skill works for nodes; the Architect has list_skills/load_skill/propose_skill and propose_skill stores a pending proposal; the propose handler rejects unknown skill names; @mention adds a note. Use temp dirs and GRAPHVIEW_CONFIG_DIR / GRAPHVIEW_DATA_DIR.\n\nDo not edit client files, app.ts or the skills-core files (if you find a real bug there, work around it and report it in your summary). Done = all server and shared tests pass. In your summary list the new tool names and their argument shapes.",
+      "input": {
+        "files": [
+          "app/src/shared/skills.ts",
+          "app/src/server/skills.ts",
+          "app/src/shared/types.ts",
+          "app/src/shared/graphdiff.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/run.ts",
+          "app/src/server/engine/engine.ts",
+          "app/src/server/engine/prompt.ts",
+          "app/src/server/engine/items.ts",
+          "app/src/server/engine/skills-engine.test.ts",
+          "app/src/server/architect.ts",
+          "app/src/server/index.ts",
+          "app/src/server/projects.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/server src/shared"
+      }
+    },
+    {
+      "id": "skills-ui",
+      "title": "Settings Skills tab, @mention autocomplete, skill approval card",
+      "prompt": "Build the client side of SKILLS in Graphview's React app (React 19, plain CSS files, no UI library; app in app/, client in app/src/client). The upstream node 'skills-core' added app/src/shared/skills.ts and REST routes; read its handoff summary for the exact routes and JSON shapes, and read app/src/shared/skills.ts and app/src/server/skills-api.ts. Study app/src/client/SettingsDialog.tsx, settingsApi.ts, settings.css, api.ts, Panels.tsx (Composer, ArchitectPanel, NodePanel), App.tsx and panel.css and match their look, class names and patterns (set-sec / set-card / set-row / pill / sm buttons, errors divs, 'Saved' status, Escape handling).\n\nBUILD\n1. Client API: app/src/client/skillsApi.ts with typed calls for the global skill routes and the per-project skill routes (per-project calls go through the project's API base like api.ts does), plus approve/reject of skill proposals. Extend GraphData in api.ts with `skillProposals?: SkillProposal[]`.\n2. Settings → new 'Skills' tab (after Models) in SettingsDialog.tsx. SettingsDialog gets an optional `projectId` prop; pass the currently open project from App.tsx (the only App.tsx change you make). The tab shows two sections: 'Global skills' (all projects) and 'Project skills' with a small project selector (default: the current project; use the existing projects list API) — project skills override a global skill of the same name, show a pill 'overrides global' then. Each skill card: name, description, scope pill, a 'Use on every node' toggle (the default flag; saves immediately with Saving…/Saved like ModelsTab), Edit and Delete (with the same inline confirm as endpoints). '+ New skill' and Edit open a form: name (slug, validated live with SKILL_NAME_RE, locked when editing), description, a large monospace textarea for the markdown instructions, scope (global/project) on create, default checkbox. Help text: 'Default skills are added to every agent and join node. The Architect can also give single nodes extra skills, nodes can load any skill on demand, and you can point the Architect at a skill by typing @name in the chat.'\n3. @mentions in the Architect chat Composer (Panels.tsx): when the user types '@' at a word start, show a small popup above the caret area listing the project's effective skills filtered by the typed prefix (name + description, scope badge); ArrowUp/ArrowDown move, Enter/Tab insert `@name ` , Escape closes (and must not close anything else or send the message). Fetch the list once per open panel (and refresh after a skill proposal is approved). Render `@name` tokens of known skills in sent user messages as a subtle chip if that is easy within Markdown/Conversation rendering; skip it if risky.\n4. Skill proposals in ArchitectPanel: for every pending `skillProposals` item show a card (like the graph proposal card, class 'card arch') titled 'Skill proposal: <name>' with kind (new / update), scope, default flag, description, the content in a collapsible monospace block (for an update show the previous content too, or a simple line diff if app/src/shared/graphdiff.ts exists with lineDiff — it is built in parallel, so only use it if it is there), and Approve / Reject buttons calling the routes, then refresh. ArchitectPanel receives the proposals through a new prop from App.tsx (data.skillProposals) — add that prop wiring in App.tsx too.\n5. NodePanel: show the node's `skills` (if any) as pills in the node details, and a muted line 'Default skills also apply' when the node is an agent or join node.\n\nKeep files you do not need untouched. Add small pure helpers (e.g. mention detection / filtering) in a new app/src/client/mentions.ts with tests in app/src/client/mentions.test.ts. Done = client tests pass and the UI compiles (tsc). In the summary describe the new props and components so the next UI node can build on them.",
+      "input": {
+        "files": [
+          "app/src/shared/skills.ts",
+          "app/src/server/skills-api.ts",
+          "app/src/shared/types.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/client/skillsApi.ts",
+          "app/src/client/api.ts",
+          "app/src/client/SettingsDialog.tsx",
+          "app/src/client/settings.css",
+          "app/src/client/Panels.tsx",
+          "app/src/client/panel.css",
+          "app/src/client/App.tsx",
+          "app/src/client/mentions.ts",
+          "app/src/client/mentions.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/client"
+      }
+    },
+    {
+      "id": "proposal-diff-ui",
+      "title": "Visual diff of Architect graph proposals",
+      "prompt": "Graphview's Architect proposes graphs that the user applies or discards in the Architect panel (app/src/client/Panels.tsx, 'card arch' with Apply/Discard). Today the user cannot see WHAT changes. Build a visual diff view in the React client (React 19, @xyflow/react canvas, plain CSS; app in app/, client in app/src/client). The upstream node 'graph-diff-core' built app/src/shared/graphdiff.ts (diffGraph, lineDiff, counts) — read it and its summary. 'skills-ui' already edited Panels.tsx, App.tsx and api.ts for skills (read its summary; keep its work intact). Study App.tsx (selection, panel choice, data.proposal, the 'waiting on you' count), Canvas.tsx, canvas.css, layout.ts, kinds.ts, Panels.tsx and panel.css first.\n\nBUILD\n1. Canvas diff mode: when a proposal is pending, show a small segmented toggle on the canvas area (top-left overlay, matching existing button styles): 'Current' | 'Proposed changes'. Switch to 'Proposed changes' automatically when a NEW proposal version appears (and for a draft graph with no nodes the proposal is simply shown). In that mode the canvas renders the proposed graph plus the removed nodes and edges (layout them together, e.g. by laying out a merged graph): added nodes get a green outline and a '+ new' tag, changed nodes an amber outline and a 'changed' tag with the changed field names as the detail line, removed nodes are faded with a red dashed outline and a 'removed' tag, unchanged nodes look normal but muted. Added edges green, removed edges red dashed, changed edges amber. Run statuses are not shown in diff mode. Add a small legend with the counts ('+2 · ~1 · −1'). Extend Canvas with an optional `diff` prop rather than forking it; keep its current behaviour identical when the prop is absent.\n2. Node diff panel: clicking a node in diff mode opens a new right-hand panel (new component in app/src/client/ProposalDiff.tsx, styles in app/src/client/proposal-diff.css) showing the node's status and, per changed field, before → after: prompt as a line diff (green added / red removed lines, unchanged lines collapsed to '… N unchanged lines' with click to expand), other fields (input/output files, check, model, kind, skills, join, milestone, ...) as compact before/after values with added/removed list items highlighted. For added nodes show all fields as new; removed nodes show what goes away. Also a 'Graph' header with goal/parallelCap changes and the list of edge changes. A 'Back to Architect' button returns to the chat.\n3. Proposal card: in the Architect panel's graph proposal card, show the diff counts ('2 added · 1 changed · 1 removed', or 'new graph · N nodes') and a 'Review changes' button that switches the canvas to diff mode. Apply/Discard keep working; after either, diff mode ends.\n4. Count pending skill proposals (data.skillProposals) in the header's 'waiting on you' count and the sidebar proposal activity row, if skills-ui did not already.\n\nPut pure view-model logic (merged layout input, node decorations, collapsing unchanged lines) in app/src/client/proposalDiff.ts with tests in app/src/client/proposalDiff.test.ts. Done = client tests pass and tsc passes.",
+      "input": {
+        "files": [
+          "app/src/shared/graphdiff.ts",
+          "app/src/client/Panels.tsx",
+          "app/src/client/App.tsx",
+          "app/src/client/api.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/client/ProposalDiff.tsx",
+          "app/src/client/proposal-diff.css",
+          "app/src/client/proposalDiff.ts",
+          "app/src/client/proposalDiff.test.ts",
+          "app/src/client/Canvas.tsx",
+          "app/src/client/canvas.css",
+          "app/src/client/layout.ts",
+          "app/src/client/App.tsx",
+          "app/src/client/Panels.tsx",
+          "app/src/client/panel.css",
+          "app/src/client/Sidebar.tsx"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/client && npx tsc -p ."
+      }
+    },
+    {
+      "id": "verify",
+      "title": "Full verification, fixes and docs",
+      "prompt": "Final integration pass for two new Graphview features (app in app/; run commands from app/): (1) SKILLS — global (~/.config/graphview/skills/<name>/SKILL.md) and per-project (.graph/skills/<name>/SKILL.md, overriding global) skills with a 'default' flag that applies them to every agent and join node, an optional per-node `skills` field set by the Architect, a `load_skill` tool for nodes, `list_skills` / `load_skill` / `propose_skill` tools for the Architect (proposals wait for user approval in the Architect panel), @skill mentions in the Architect chat, and a Skills tab in Settings; (2) a visual DIFF of Architect graph proposals on the canvas plus a per-node diff panel. Read the handoff summaries of all upstream nodes.\n\nDo this:\n1. Run `npm run typecheck`, `npm test` and `npm run build` in app/ and fix every failure at its root (in whichever file is wrong), without weakening or deleting existing tests.\n2. Review the integration seams end to end by reading the code: routes used by the client exist with matching JSON shapes; the SkillStore is created once and reaches the engine, the propose handler and the API; skill proposals approved in the UI notify the Architect; default skills reach agent/join node instructions but not milestone/command nodes; node.skills is validated (shape in validate.ts, existence in the propose handler) and rendered in NodePanel; @mentions autocomplete and add notes; diff mode works for a draft graph (no previous graph) and for an update. Fix what is broken; note anything you deliberately left.\n3. Write docs/skills.md (user-facing, concise, in the style of docs/node-kinds.md): what a skill is, the SKILL.md format with an example, global vs project scope and override, default skills, per-node skills, load_skill, @mentions, Architect-proposed skills and approval, and a short section on reviewing a proposal's diff. Add a one-line pointer to it in README.md if README has a docs/features list.\n\nDone = typecheck, all tests and the build pass.",
+      "input": {
+        "files": [
+          "app/src/server/engine/run.ts",
+          "app/src/server/architect.ts",
+          "app/src/client/ProposalDiff.tsx",
+          "app/src/client/SettingsDialog.tsx",
+          "app/src/server/skills.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "docs/skills.md",
+          "README.md",
+          "app/src/**"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npm test && npm run build"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "skills-core",
+      "to": "engine-skills",
+      "label": "SkillStore, skills.ts types, node.skills field"
+    },
+    {
+      "from": "graph-diff-core",
+      "to": "engine-skills",
+      "label": "graphdiff.ts (summary lines)"
+    },
+    {
+      "from": "skills-core",
+      "to": "skills-ui",
+      "label": "skills REST API + shared types"
+    },
+    {
+      "from": "skills-ui",
+      "to": "proposal-diff-ui",
+      "label": "Panels.tsx / App.tsx / api.ts with skills"
+    },
+    {
+      "from": "graph-diff-core",
+      "to": "proposal-diff-ui",
+      "label": "diffGraph, lineDiff"
+    },
+    {
+      "from": "engine-skills",
+      "to": "verify",
+      "label": "engine + Architect skills"
+    },
+    {
+      "from": "proposal-diff-ui",
+      "to": "verify",
+      "label": "diff UI"
+    },
+    {
+      "from": "skills-core",
+      "to": "verify",
+      "label": "skills store"
+    },
+    {
+      "from": "skills-ui",
+      "to": "verify",
+      "label": "skills UI"
+    }
+  ],
+  "defaultModel": "opencode-go/hy4-flash-free"
+}

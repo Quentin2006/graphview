@@ -1,5 +1,19 @@
 // Pure helpers that turn the flat conversation (ArchItem[]) into render blocks for the chat panel.
 import type { ArchItem } from "../shared/arch.ts";
+import type { NodeStatus } from "../shared/runstate.ts";
+import { isFinishedStatus } from "./status.ts";
+
+/** One-line note for a node's status in the panel; skipped is a neutral, finished outcome. */
+export function statusNote(status: NodeStatus): string {
+  if (status === "skipped") return "Skipped — its route was not taken.";
+  if (status === "done") return "Done.";
+  if (status === "failed") return "Failed.";
+  if (status === "running") return "Running…";
+  return "Waiting for inputs.";
+}
+
+/** Whether a node status counts as finished (done or skipped). */
+export const isFinished = isFinishedStatus;
 
 export type StepItem = Extract<ArchItem, { kind: "reasoning" | "tool" }>;
 export type ToolStep = Extract<ArchItem, { kind: "tool" }>;

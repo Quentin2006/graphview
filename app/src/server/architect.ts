@@ -3,9 +3,12 @@
 import { createHash } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { canonical, readJson, writeAtomic } from "./fsutil.ts";
+import { readJson, writeAtomic } from "./fsutil.ts";
 import { validateGraph } from "../shared/validate.ts";
-import type { Graph, GraphNode } from "../shared/types.ts";
+import { diffGraph, diffSummaryLines } from "../shared/graphdiff.ts";
+import { checkSkillInput, findSkillMentions } from "../shared/skills.ts";
+import type { SkillStore } from "./skills.ts";
+import type { Graph } from "../shared/types.ts";
 import type { ChatImage, Engine, ProposeResult } from "./engine/engine.ts";
 import { extensionOf, loadAsBase64, readUpload, writeBinaryAtomic } from "./uploads.ts";
 import { projectDataDir } from "./engine/paths.ts";
@@ -74,35 +77,9 @@ export async function listArchitects(projectDir: string): Promise<Array<[string,
 }
 
 // ---- diff -----------------------------------------------------------------
-function nodeChanged(a: GraphNode, b: GraphNode): string[] {
-  const out: string[] = [];
-  if (a.title !== b.title) out.push("title");
-  if (a.prompt !== b.prompt) out.push("prompt");
-  if (canonical(a.input) !== canonical(b.input)) out.push("input");
-  if (canonical(a.output) !== canonical(b.output)) out.push("output");
-  if (a.model !== b.model) out.push("model");
-  return out;
-}
-
+/** Human lines for a proposal: node/edge changes, including changed fields such as `skills`. */
 export function diffGraphs(oldGraph: Graph | null, next: Graph): string[] {
-  const lines: string[] = [];
-  const old = new Map((oldGraph?.nodes ?? []).map((n) => [n.id, n]));
-  for (const n of next.nodes) {
-    const prev = old.get(n.id);
-    if (!prev) lines.push(`+ node "${n.id}" — ${n.title}`);
-    else {
-      const changed = nodeChanged(prev, n);
-      if (changed.length) lines.push(`~ node "${n.id}" (${changed.join(", ")})`);
-    }
-  }
-  for (const n of old.values()) if (!next.nodes.some((x) => x.id === n.id)) lines.push(`- node "${n.id}" — ${n.title}`);
-  const edgeKey = (e: { from: string; to: string; label: string }) => `${e.from}→${e.to}: ${e.label}`;
-  const oldEdges = new Set((oldGraph?.edges ?? []).map(edgeKey));
-  const nextEdges = new Set(next.edges.map(edgeKey));
-  for (const e of nextEdges) if (!oldEdges.has(e)) lines.push(`+ edge ${e}`);
-  for (const e of oldEdges) if (!nextEdges.has(e)) lines.push(`- edge ${e}`);
-  if (!lines.length) lines.push("(no changes)");
-  return lines;
+  return diffSummaryLines(diffGraph(oldGraph, next));
 }
 
 // ---- propose_graph --------------------------------------------------------
@@ -113,6 +90,8 @@ export interface ProposeDeps {
   models?: Pick<Models, "getAvailable">;
   /** The default node model becomes graph.defaultModel. Omitted or failing: the Architect's own model. */
   settings?: Pick<SettingsService, "resolveNodeModel">;
+  /** When provided, node.skills names are checked against this store before a proposal is stored. */
+  skills?: Pick<SkillStore, "list" | "listWithContent">;
 }
 
 /** Validate and store a proposal; never write graph.json. Errors go back to the Architect. */
@@ -152,6 +131,25 @@ export function createProposeHandler(projectDir: string, log: (msg: string) => v
       }
     }
     if (candidate.parallelCap === undefined) candidate.parallelCap = 2;
+
+    if (deps.skills && Array.isArray(candidate.nodes)) {
+      const summaries = await deps.skills.list(projectDir).catch(() => []);
+      const names = summaries.map((s) => s.name);
+      const architectNames = new Set(summaries.filter((s) => s.architect).map((s) => s.name));
+      const problems: string[] = [];
+      for (const n of candidate.nodes) {
+        if (!isObj(n) || n.skills === undefined) continue;
+        if (!Array.isArray(n.skills)) continue; // validateGraph reports bad shapes
+        for (const s of n.skills) {
+          if (typeof s !== "string") continue;
+          if (!names.includes(s)) problems.push(`node "${String(n.id)}": unknown skill "${s}"`);
+          else if (architectNames.has(s)) problems.push(`node "${String(n.id)}": skill "${s}" is Architect-only; it cannot be put in node.skills`);
+        }
+      }
+      if (problems.length) {
+        return { ok: false, text: `The graph was rejected. Fix every error and call propose_graph again:\n- ${problems.join("\n- ")}\nAvailable skills: ${names.length ? names.join(", ") : "(none)"}.` };
+      }
+    }
 
     const result = validateGraph(candidate);
     if (!result.ok) {
@@ -318,11 +316,44 @@ async function attachUploads(projectDir: string, name: string, meta: ArchitectMe
   return { meta: next, images };
 }
 
-/** One chat message to the Architect, with optional screenshots (upload ids that exist). Callers serialize per graph. */
-export async function sendArchitectMessage(projectDir: string, name: string, meta: ArchitectMeta, text: string, uploadIds: readonly string[], engine: Engine): Promise<void> {
+/**
+ * One chat message to the Architect, with optional screenshots (upload ids that exist). Callers serialize per graph.
+ * Known @skill mentions are added as notes BEFORE the message so the Architect sees their content on its next turn.
+ */
+export async function sendArchitectMessage(
+  projectDir: string, name: string, meta: ArchitectMeta, text: string, uploadIds: readonly string[], engine: Engine,
+  skills?: Pick<SkillStore, "list" | "get">,
+): Promise<void> {
+  if (skills) {
+    const known = (await skills.list(projectDir).catch(() => [])).map((s) => s.name);
+    for (const skillName of findSkillMentions(text, known)) {
+      const skill = await skills.get(skillName, projectDir).catch(() => undefined);
+      if (!skill) continue;
+      await engine.note(meta.conversationId, `[the user referenced skill @${skill.name} (${skill.scope})]\n${skill.description}\n\n${skill.content}`).catch(() => {});
+    }
+  }
   if (!uploadIds.length) return engine.sendMessage(meta.conversationId, text);
   const { images } = await attachUploads(projectDir, name, meta, uploadIds, engine);
   await engine.sendMessage(meta.conversationId, text, images);
+}
+
+/** Architect callback for propose_skill: validate and queue a pending proposal, never save the skill. */
+export function createProposeSkillHandler(projectDir: string, store: SkillStore) {
+  return async (conversationId: number, raw: unknown): Promise<ProposeResult> => {
+    const found = (await listArchitects(projectDir)).find(([, m]) => m.conversationId === conversationId);
+    if (!found) return { ok: false, text: `No graph folder owns conversation ${conversationId}; the skill proposal was not stored.` };
+    const [graph] = found;
+    const checked = checkSkillInput(raw);
+    if (!checked.ok) return { ok: false, text: `The skill was rejected. Fix every error and call propose_skill again:\n- ${checked.errors.join("\n- ")}` };
+    const scope = (raw as { scope?: unknown }).scope;
+    if (scope !== "project" && scope !== "global") return { ok: false, text: 'scope must be "project" or "global"' };
+    try {
+      await store.proposeSkill(projectDir, graph, scope, checked.value);
+    } catch (e) {
+      return { ok: false, text: `The skill was rejected: ${(e as Error).message}` };
+    }
+    return { ok: true, text: 'skill proposal shown to the user; it is saved only if they approve' };
+  };
 }
 
 /** A new graph's first Architect, created before any graph.json exists. `attachments` are upload ids sent with the goal. */

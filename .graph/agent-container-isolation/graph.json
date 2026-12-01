@@ -1,0 +1,372 @@
+{
+  "name": "agent-container-isolation",
+  "goal": "Run every graph on its own git branch with Podman containers by default: one container and clone per lane, auto-commit plus PR, review and merge per node, a Finish state that stops containers, a node panel that shows container processes and ports in an embedded browser, and a built-in Architect-only skill that guides graph design.",
+  "version": 4,
+  "parallelCap": 3,
+  "nodes": [
+    {
+      "id": "spec",
+      "title": "Write the spec and shared types",
+      "prompt": "You write the specification for a large change to Graphview and make the shared type changes. Graphview: TypeScript, Node >=22 running .ts files directly (explicit .ts import extensions, ES modules, 2-space indent, double quotes), Hono server in app/src/server (routes in app/src/server/app.ts), engine in app/src/server/engine (run.ts is the scheduler/node runner; workspaces.ts + worktree.ts implement today's detached-worktree forks; join.ts, milestone.ts), React client in app/src/client, shared types in app/src/shared (types.ts graph design, runstate.ts live state, settings.ts, validate.ts), vitest tests colocated as *.test.ts, faux model helpers in app/src/server/testing. Read run.ts (classify(), runShell(), bash tool, submit_output, command nodes, join and milestone paths), workspaces.ts, worktree.ts, types.ts, runstate.ts, settings.ts and app/src/server/engine/settings.ts before writing.\n\nWrite docs/container-isolation.md: a precise, implementable spec. Parallel implementers will build from it without talking to each other: schema/validation, a Podman module, a git-flow module, two engine passes, two UI parts. So define every interface exactly: TypeScript signatures of new modules, run-state fields, HTTP routes with request/response JSON, file and branch names. These decisions were agreed with the user; write them down and fill in details, but do not change them:\n\nA. ISOLATION. Every agent, command and join node runs in a Podman container by default (Podman only, rootless; no Docker support). A node may set `isolation: \"host\"` (new optional GraphNode field, agent and command nodes only). The Architect chooses it only when the task needs the real machine (desktop or Hyprland, ~/.config, hardware). Conditions and milestones need no shell. Rootless root inside the container maps to the host user, so agents have root, can apt install anything, and host files stay owned by the user.\n\nB. BRANCH MODEL (requires a git repo; a non-git project blocks the run with a message offering to initialize git). On first run, the graph gets branch `gv/<graph>` created from the current HEAD. Uncommitted changes in the user's checkout are left out, with a warning in the run. The user's own checkout is never touched. The graph is split into LANES: maximal chains of nodes, where a new lane starts at every divergence, meaning a node with several children, or a node with several parents. Plain parallel siblings (not forks) get separate lanes. Each lane has its own directory under the engine data dir (e.g. <graphview data>/lanes/<project hash>/<graph>/<lane>). That directory is a git CLONE of the host repo (origin = host repo path), made by the engine on the host and checked out at the lane's base. It is bind-mounted into the lane's container at the SAME absolute path, so file tools and prompts need no path translation. The container never sees the host repo, so agents can use git freely in their clone and cannot push. All fetch/push between clone and host repo is done by the engine on the host. Sequential nodes in a lane share the lane's container and clone. Each node works on branch `gv/<graph>/n/<node>`, starting from the up-to-date target branch. Target branch = `gv/<graph>`, or for nodes inside a fork `gv/<graph>/f/<branch-root>`. A node with several parents starts from the target branch after all parents have merged.\n\nC. PER-NODE COMMIT + PR + REVIEW + MERGE. After a node's submit_output passes (declared outputs exist, check passes inside the container), the engine:\n- auto-commits all changes in the clone with the user's git identity (message: node title + summary), and fetches the node branch into the host repo;\n- opens a PR from the node branch into its target;\n- runs a REVIEWER: a fresh agent conversation in the same container, given the node's prompt and contract, the diff and the check result. It must call submit_review(verdict: \"approve\" | \"changes\", comments). On \"changes\", the comments are sent to the node's agent conversation as a \"[Graphview review]\" message; the agent fixes, calls submit_output again, and the loop repeats. Max rounds = setting reviewRounds (default 3); if it is still not approved, the node fails into the inbox;\n- merges on approval: fast-forward when possible, else a merge commit. On a conflict, the node agent is asked to merge the target into its branch and resubmit.\nCommand nodes commit and merge without review (skip the commit when nothing changed). New optional GraphNode field `review?: boolean` (agent nodes only, default true) lets the Architect skip review on trivial nodes. PR BACKEND (setting prBackend: \"auto\" | \"github\" | \"local\", default auto). github = when origin is a GitHub remote and `gh auth status` succeeds: push gv branches to origin, open the PR with `gh pr create`, post the review with `gh pr review`, merge with `gh pr merge`, then fetch. local = a PR record kept in run state: title, body, base, head, diff stat, review rounds with comments, state. The run state records the PR for every node (number or local id, url when github, state, rounds) so the UI can show it.\n\nD. FORKS AND JOINS become branches. A fork group creates `gv/<graph>/f/<root>` for each branch from the source's target branch at the fork point; each branch is its own lane and container. Branch nodes commit/PR/review/merge into their fork branch. merge-all joins merge every fork branch into the parent target; pick-one merges only the chosen one. The existing pickBy agent/user semantics stay. Conflicts go to the join's resolver agent, which runs in its own container on a clone. MILESTONES become the graph PR: they open or update the PR from `gv/<graph>` into the base branch the graph started from, run the same review loop, and merge into the base only after the user approves in the inbox (approve defaults to true for milestones in this model). The milestone scope option is dropped or ignored; document how old graphs behave.\n\nE. CONTAINER IMAGE. `.graph/Dockerfile` in the project if present, else the bundled app/docker/Dockerfile, based on debian:stable-slim with git, curl, ca-certificates, build-essential, python3, python3-pip, python3-venv, Node LTS + npm, ripgrep, jq, iproute2 (for ss), procps. Images are tagged by content hash, built lazily with `podman build`, and cached. The image is rebuilt when a merged commit changes .graph/Dockerfile, and a lane's container is recreated at its next node start (the clone persists; running processes are lost). Nothing is automatic about Dockerfile edits: a node that finds a needed tool may add it to .graph/Dockerfile itself, and the Architect may add a dedicated environment node (e.g. the first graph in a project) that writes .graph/Dockerfile. The node prompt tells agents this. Each container installs its own dependencies (npm install etc. in its clone): no host node_modules is linked or shared.\n\nF. CONTAINER RUN. One container per lane. `podman run -d --name gv-<short project hash>-<graph>-<lane>` with labels graphview.project/graph/lane/server, `--userns` default rootless (root inside), the lane dir mounted rw at the same path, the workdir at the clone, declared node mounts (union of mounts of nodes in the lane; mode ro unless the node declares rw; least privilege), `--env-file .graph/container.env` when that file exists (the engine makes sure .graph/container.env is in .gitignore), and otherwise NO host environment variables. Network: the default rootless network, with these container ports published on 127.0.0.1: 3000 3001 4000 4173 5000 5173 8000 8080 8888. Each uses an empty host port (`-p 127.0.0.1::<port>`), so the kernel assigns a host port that is free at that moment, and Podman holds it while the container runs. PORT RULES: (1) Host port numbers are never stored by Graphview. Every consumer (inspection API, UI, tests) reads the current mapping with `podman port <ctr>` each time. (2) If starting or restarting a lane container fails because a host port is already in use (e.g. after a reboot, Podman reuses the remembered number and another program took it), the engine removes and recreates that container from the same image and lane clone. The clone lives outside the container, so no work is lost, and the new container gets fresh free ports. Record a short note in the run (no failure), and retry the recreate at most twice before failing the node with a clear message. The node prompt tells agents to serve web apps on 0.0.0.0 and one of the published ports. `sleep infinity` as PID 1 (or --init). Every agent bash call, check command and command-node command runs via `podman exec`, with timeouts and abort killing the exec. Containers survive Graphview restarts and are reattached by label; containers whose graph no longer exists are reaped at startup. Containers stay up when a graph pauses, fails or finishes running. They are stopped and removed, and lane dirs deleted (all commits already live in the host repo), only when the user FINISHES the graph (G).\n\nG. GRAPH FINISH STATE. Add a \"finished\" graph status (runstate.ts). A Finish action (allowed when not running; it pauses first if needed) stops and removes all the graph's containers, deletes its lane dirs and marks the graph finished. Finished graphs appear at the very bottom of the sidebar list with their title struck through. Reopen returns the graph to its previous non-running status; lanes are recreated from the gv branches on the next run. Define the routes (e.g. POST /api/projects/:pid/graphs/:name/finish and /reopen), matching the existing route style in app.ts.\n\nH. COMMAND GATES. Inside containers there is no command classification at all: no git block, no hold, no outside-write check, no per-graph lock (each lane has its own clone, dependencies and ports). Host-isolation nodes keep today's classify() and lock behavior unchanged. File tools (read/write/edit) run in the server process; for container nodes they are confined to the lane clone plus mounts (read: all, write/edit: clone + rw mounts), for host nodes they are as today.\n\nI. MOUNTS. New optional GraphNode field `mounts?: NodeMount[]`, with `interface NodeMount { path: string; mode: \"ro\" | \"rw\"; why: string }`. Allowed on agent, command and join nodes; at most 10. The path is absolute or starts with \"~/\", has no \"..\" segment and no NUL, and must not be \"/\", \"~\", the home dir itself, /etc /usr /bin /sbin /lib /lib64 /boot /dev /proc /sys /var /home /root or a parent of one. `why` is a non-empty sentence shown at approval. Mounted at the same path in the container. The proposal diff must highlight mounts and isolation changes.\n\nJ. CONTAINER INSPECTION API. For each lane container: status, image, the node currently using it, the process list (`podman top <ctr>`), listening TCP ports (`podman exec <ctr> ss -ltnpH`, with the process name), and the current published-port mapping (`podman port <ctr>`, read on every request). Each listening port is marked reachable or not reachable (not in the published set). Define GET routes (e.g. /api/projects/:pid/graphs/:name/containers and .../containers/:lane) returning JSON. Embedded browser: the UI points an iframe at http://127.0.0.1:<hostPort>/ directly, using the port from the latest inspection response. No proxy.\n\nK. PODMAN MISSING. Detect `podman version` once (cached; re-check on demand). If it is missing, runs that need containers are blocked, and a status route returns setup instructions: Arch `sudo pacman -S podman`, Debian/Ubuntu `sudo apt install podman`, Fedora `sudo dnf install podman`, macOS `brew install podman && podman machine init && podman machine start`, plus the rootless subuid/subgid hint. Host-only graphs still run.\n\nL. SETTINGS (shared/settings.ts + engine/settings.ts): prBackend, reviewRounds (1..5, default 3), reviewModel (model ref or null = default node model). Define the GET/PUT shape in line with the existing settings routes.\n\nM. ARCHITECT PROMPT (app/src/server/engine/prompt.ts) must explain: the container default and when to use isolation host; lanes (parallel nodes no longer share a working tree, so the overlap rule now prevents merge conflicts rather than corruption: keep it); per-node auto PR, review and merge (so no separate review nodes are needed; review:false for trivial nodes); mounts with least privilege; .graph/Dockerfile and the environment-node pattern; published ports; milestones as the graph PR; and that agents must never put secrets in the Dockerfile but use .graph/container.env. (Later in this graph, the detailed guidance moves into a built-in Architect-only skill; the prompt keeps the hard rules.)\n\nN. TESTS. Unit tests use a fake podman CLI runner (injectable) and a fake gh. The git-flow module is tested with real git in temp dirs. The existing run-*.test.ts suites must keep passing: they run with an injected fake container runtime or with a test-only host default. Write down which existing tests change meaning (worktree forks, milestones) and how. Real Podman integration tests run only when GV_PODMAN_TESTS=1 and podman is present. They must show: two lane containers serving port 3000 at once, both reachable via their published host ports; background processes dying on Finish; the clone's files owned by the host user.\n\nAlso specify the exact module interfaces:\n- app/src/server/engine/podman.ts: detectPodman, ensureImage, laneContainerName, buildRunArgs (pure), startLaneContainer/attach returning a handle with exec(cmd, {timeoutMs, signal, onOutput}) -> {ok, code, out, killed}, inspect (top / ss / port), stop/remove, reap, the port-in-use recreate behavior, all through an injectable CLI runner.\n- app/src/server/engine/gitflow.ts: ensureGraphBranch, createLaneClone, startNodeBranch, commitAll, fetchToHost, mergeIntoTarget (ff or merge commit, conflict report), createForkBranch, mergeForkBranches, deleteGraphBranches, plus app/src/server/engine/github.ts: detectGitHub, pushBranch, createPr, postReview, mergePr, with an injectable gh runner.\n- app/src/shared/lanes.ts: analyzeLanes(graph) -> lanes (ids, node order, base/target branch, parent lanes, fork membership), pure.\n\nMake the shared type changes yourself so later nodes code against them: app/src/shared/types.ts (isolation, review, mounts, NodeMount), app/src/shared/runstate.ts (finished status, per-node PR record, lane/container info), app/src/shared/settings.ts (new settings types). All additive and optional, so old graph.json and run states stay readable. Change no other files. Done = the doc is complete and unambiguous, and typecheck passes.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "docs/container-isolation.md",
+          "app/src/shared/types.ts",
+          "app/src/shared/runstate.ts",
+          "app/src/shared/settings.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npx tsc -p ."
+      }
+    },
+    {
+      "id": "schema",
+      "title": "Validation, lanes, proposal diff, Architect prompt",
+      "prompt": "Implement the design-time part of Graphview's container and branch model exactly as docs/container-isolation.md specifies (read it first; the shared types already exist in app/src/shared/types.ts).\n\n1. app/src/shared/validate.ts: validate the new node fields (isolation, review, mounts) with their kind restrictions, following the existing KIND_FIELDS pattern and error style. Mount paths must NOT go through pathProblem() (it rejects absolute and ~ paths for contract files); write mountProblem(). Add cases to app/src/shared/validate.test.ts: valid and invalid of each, wrong kinds, old graphs still valid.\n2. app/src/shared/lanes.ts + app/src/shared/lanes.test.ts: the pure analyzeLanes(graph) from the spec. Cover chains, plain parallel siblings, diamonds (several parents), forks with nested forks, conditions (skipped routes) and joins.\n3. app/src/shared/graphdiff.ts + app/src/shared/graphdiff.test.ts: report added, removed and changed mounts (path, mode, why), isolation and review per node, so the proposal review can highlight new host access.\n4. app/src/server/engine/prompt.ts (the Architect's system prompt): add what section M of the spec lists, concisely, in the prompt's existing tone. Update the propose_graph argument example with the new optional fields. Keep any prompt-text assertions in tests passing. A later node moves the detailed guidance into a built-in Architect skill, so keep this a correct, minimal addition.\n\nDo not touch other files. Done = shared tests pass.",
+      "input": {
+        "files": [
+          "docs/container-isolation.md",
+          "app/src/shared/types.ts",
+          "app/src/shared/runstate.ts",
+          "app/src/shared/settings.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/shared/validate.ts",
+          "app/src/shared/validate.test.ts",
+          "app/src/shared/lanes.ts",
+          "app/src/shared/lanes.test.ts",
+          "app/src/shared/graphdiff.ts",
+          "app/src/shared/graphdiff.test.ts",
+          "app/src/server/engine/prompt.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/shared src/server/graph-models.test.ts"
+      }
+    },
+    {
+      "id": "podman",
+      "title": "Podman module and default image",
+      "prompt": "Implement app/src/server/engine/podman.ts for Graphview exactly as docs/container-isolation.md specifies (sections E, F, J, K and the module interface). Read the spec first. Its interface is the contract the engine codes against, so keep names and types; if something is impossible, implement the closest thing and explain it in your summary.\n\nConventions: Node >=22 runs .ts directly (explicit .ts imports), no new npm dependencies. Call podman through an injectable runner using execFile/spawn with an args array, never a shell string, as app/src/server/engine/worktree.ts does with git. exec must be killable on timeout or abort and keep only a 64 KB output tail, like runShell in run.ts.\n\nPorts, as the spec's PORT RULES say: publish each listed container port with an empty host port (`-p 127.0.0.1::<port>`) so the kernel picks a free one. Never cache host port numbers: inspection always reads `podman port` fresh. When a start or restart fails because an address or port is already in use (match Podman's error text for this case), remove and recreate the container from the same image and lane dir, at most twice, and report that it happened.\n\nWrite app/docker/Dockerfile (debian:stable-slim plus the tools listed in the spec). Write app/src/server/engine/podman.test.ts:\n- unit tests with a fake runner: buildRunArgs (same-path lane mount, ro/rw node mounts with ~ expanded and least privilege across a lane, env-file only when present, no host env, labels, the published port list with empty host ports on 127.0.0.1), image tag by content hash and rebuild on change, exec timeout and abort, parsing of podman top / ss -ltnpH / podman port into the inspection JSON (reachable flag), the port-in-use recreate path (succeeds on the retry; fails clearly after two recreates), no stored port numbers, reap filtering, missing-podman detection with setup instructions;\n- integration tests guarded by GV_PODMAN_TESTS=1 and podman present: two containers both serving port 3000 and both reachable through their published host ports; processes gone after remove; files written in the mounted dir owned by the host user.\nIf podman is installed on this machine, run the integration tests once with GV_PODMAN_TESTS=1 and report the result.\n\nDo not edit existing files. Done = the module, Dockerfile and tests exist and the unit tests pass.",
+      "input": {
+        "files": [
+          "docs/container-isolation.md",
+          "app/src/shared/types.ts",
+          "app/src/shared/runstate.ts",
+          "app/src/shared/settings.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/podman.ts",
+          "app/src/server/engine/podman.test.ts",
+          "app/docker/Dockerfile"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/server/engine/podman.test.ts"
+      }
+    },
+    {
+      "id": "gitflow",
+      "title": "Git branch, clone and PR module",
+      "prompt": "Implement the git side of Graphview's branch model exactly as docs/container-isolation.md specifies (sections B, C, D and the gitflow/github interfaces). Read the spec first, and app/src/server/engine/worktree.ts for the existing git-calling style: execFile with args arrays, explicit cwd, wrapped errors with stderr.\n\nWrite app/src/server/engine/gitflow.ts:\n- ensureGraphBranch from the current HEAD, with a dirty-tree warning and the user's checkout untouched;\n- createLaneClone, a real clone with origin = the host repo path;\n- startNodeBranch from the up-to-date target;\n- commitAll with the user's git identity, failing clearly when the identity is missing;\n- fetchToHost;\n- mergeIntoTarget: ff when possible, else a merge commit, returning conflicted paths without leaving the clone half-merged unless asked; updates the host ref without checking it out;\n- createForkBranch, mergeForkBranches for merge-all and pick-one, deleteGraphBranches.\nWrite app/src/server/engine/github.ts: detectGitHub (origin URL plus `gh auth status`), pushBranch, createPr, postReview, mergePr, all through an injectable gh/git runner.\n\nTests: app/src/server/engine/gitflow.test.ts with real git in temp dirs (a host repo with dirty changes stays untouched; two lanes merging into gv/<graph> in either order; conflicts reported; fork branches with pick-one and merge-all; branches deleted). app/src/server/engine/github.test.ts with a fake gh runner asserting the exact commands.\n\nDo not edit existing files. Done = both modules and their tests exist and pass.",
+      "input": {
+        "files": [
+          "docs/container-isolation.md",
+          "app/src/shared/types.ts",
+          "app/src/shared/runstate.ts",
+          "app/src/shared/settings.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/gitflow.ts",
+          "app/src/server/engine/gitflow.test.ts",
+          "app/src/server/engine/github.ts",
+          "app/src/server/engine/github.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/server/engine/gitflow.test.ts src/server/engine/github.test.ts"
+      }
+    },
+    {
+      "id": "engine-lanes",
+      "title": "Engine: lanes, containers, auto-commit",
+      "prompt": "First engine pass for Graphview's container and branch model. Follow docs/container-isolation.md exactly (read it first). Use the finished modules instead of rewriting them: app/src/server/engine/podman.ts, app/src/server/engine/gitflow.ts and app/src/shared/lanes.ts. Fix a real bug in them only minimally, and report it.\n\nScope of this pass, in app/src/server/engine/run.ts, workspaces.ts (replace detached-worktree workspaces with lane clones), confined.ts and settings.ts:\n- at run start: require git, ensureGraphBranch, and block with the setup instructions when Podman is missing and a node needs a container;\n- create or attach the lane clone and container lazily when a lane's first node starts; nodes in a lane share them; node branches per the spec;\n- route the agent bash tool (currently api.env.exec), check commands and command-node commands through podman exec for container nodes. Host-isolation nodes run on the host in the lane clone with today's classify() and lock unchanged. No classification and no lock for container nodes;\n- confine the read/write/edit tools for container nodes per the spec, reusing the realpath approach of resolveInside in confined.ts without changing the Architect's tools;\n- extend the node rules prompt (baseNodePrompt) for container nodes: own container with root, apt install allowed, add tools the project really needs to .graph/Dockerfile, serve on 0.0.0.0 using one of the published ports, git is yours in the clone but Graphview commits for you, secrets live in .graph/container.env;\n- after submit_output passes: commitAll + fetchToHost + mergeIntoTarget directly (the PR/review loop comes in the next pass, so leave a clear seam such as an afterNodeAccepted hook);\n- rebuild the image and recreate the lane container when .graph/Dockerfile changed, and use podman.ts's port-in-use recreate path when starting or reattaching a lane container;\n- reattach containers by label after restart and reap orphans at startup.\nInject the podman and git runners so tests need no Podman. Add a fake runtime under app/src/server/testing and app/src/server/engine/run-lanes.test.ts covering: lanes for chain, parallel and diamond graphs; bash and checks going through exec; a host node using the host shell; auto-commit landing on gv/<graph>; file-tool confinement; Podman missing blocking the run; a reattach that hits port-in-use and recreates. Keep the existing run*.test.ts and engine.test.ts suites passing, adapting tests whose meaning the spec changes, as the spec's test section says.\n\nDo not edit client files, app.ts or shared validation. Done = this behavior works and the checked server tests pass.",
+      "input": {
+        "files": [
+          "docs/container-isolation.md",
+          "app/src/shared/lanes.ts",
+          "app/src/server/engine/podman.ts",
+          "app/src/server/engine/gitflow.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/run.ts",
+          "app/src/server/engine/workspaces.ts",
+          "app/src/server/engine/worktree.ts",
+          "app/src/server/engine/confined.ts",
+          "app/src/server/engine/settings.ts",
+          "app/src/server/engine/*.test.ts",
+          "app/src/server/testing/**"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/server/engine"
+      }
+    },
+    {
+      "id": "engine-pr",
+      "title": "Engine: PR review loop, joins, milestones, finish, API",
+      "prompt": "Second engine pass for Graphview's container and branch model. Follow docs/container-isolation.md exactly (read it first). The first pass already gives each lane its own clone and container and auto-commits and merges each node after submit_output; read its summary and find the seam it left in app/src/server/engine/run.ts.\n\nImplement:\n1. The per-node PR + review + merge loop (spec C): PR via app/src/server/engine/github.ts when prBackend resolves to github, else a local PR record in run state; a reviewer conversation in the node's container with a submit_review(verdict, comments) tool and the reviewModel setting; changes sent back to the node conversation as a \"[Graphview review]\" message; up to reviewRounds rounds, then failure into the inbox; merge on approval, with conflicts handed back to the node agent; the review:false skip; command nodes merge without review.\n2. Forks and joins as branches (spec D) via gitflow.ts, including the join resolver in its own container, in app/src/server/engine/join.ts and run.ts.\n3. Milestones as the graph PR into the base branch, with the user's approval before merging into the base (spec D), in app/src/server/engine/milestone.ts.\n4. The finished graph status: Finish and Reopen (spec G), stopping and removing containers and deleting lane dirs on Finish.\n5. HTTP routes in app/src/server/app.ts exactly as the spec defines them: finish/reopen, container list and inspection (spec J; port mappings read fresh on every request), Podman status and setup instructions (spec K). The new settings (spec L) go in app/src/server/settings-api.ts.\n6. Tests: extend app/src/server/api.test.ts and app/src/server/settings-api.test.ts; add app/src/server/engine/run-review.test.ts (approve first time; changes then approve; rounds exhausted; github backend via a fake gh; conflict on merge) and update the fork, join and milestone suites to the branch model.\n\nDo not edit client files. Done = all server tests pass.",
+      "input": {
+        "files": [
+          "docs/container-isolation.md",
+          "app/src/server/engine/run.ts",
+          "app/src/server/engine/gitflow.ts",
+          "app/src/server/engine/github.ts",
+          "app/src/server/engine/podman.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/run.ts",
+          "app/src/server/engine/join.ts",
+          "app/src/server/engine/milestone.ts",
+          "app/src/server/engine/*.test.ts",
+          "app/src/server/app.ts",
+          "app/src/server/index.ts",
+          "app/src/server/settings-api.ts",
+          "app/src/server/api.test.ts",
+          "app/src/server/settings-api.test.ts",
+          "app/src/server/testing/**"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/server"
+      }
+    },
+    {
+      "id": "ui-graphs",
+      "title": "UI: finished graphs, settings, proposal diff",
+      "prompt": "Client work for Graphview's container and branch model, following docs/container-isolation.md (read it first; use the exact HTTP shapes it defines, since the server is built in parallel against them). Match the existing React components, CSS and Omarchy theme variables (theme.ts, styles.css).\n\n1. Sidebar (app/src/client/Sidebar.tsx, app/src/client/status.ts, app/src/client/styles.css, app/src/client/api.ts): a Finish action on a graph (with a short confirm noting that its containers will be stopped) and Reopen on finished ones. Finished graphs sort to the very bottom of the list with their title struck through and dimmed. Put the ordering logic in app/src/client/sidebarOrder.ts with tests in app/src/client/sidebarOrder.test.ts.\n2. Settings (app/src/client/SettingsDialog.tsx, app/src/client/settingsApi.ts, app/src/client/settings.css): a \"Containers & review\" section with Podman status (version, or the setup instructions from the status route, with copyable commands and a Re-check button), PR backend (Auto, GitHub, Local), review rounds, and review model (reuse the existing model picker).\n3. Proposal review (app/src/client/ProposalDiff.tsx, app/src/client/proposalDiff.ts, app/src/client/proposalDiff.test.ts, app/src/client/proposal-diff.css): show mounts, isolation and review changes from app/src/shared/graphdiff.ts prominently, with host isolation and rw mounts styled as warnings and ro mounts quieter.\n\nDo not edit server or shared files, or Panels.tsx and Canvas.tsx (another node owns those). Done = client tests pass.",
+      "input": {
+        "files": [
+          "docs/container-isolation.md",
+          "app/src/shared/types.ts",
+          "app/src/shared/runstate.ts",
+          "app/src/shared/settings.ts",
+          "app/src/shared/graphdiff.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/client/Sidebar.tsx",
+          "app/src/client/status.ts",
+          "app/src/client/styles.css",
+          "app/src/client/api.ts",
+          "app/src/client/SettingsDialog.tsx",
+          "app/src/client/settingsApi.ts",
+          "app/src/client/settings.css",
+          "app/src/client/ProposalDiff.tsx",
+          "app/src/client/proposalDiff.ts",
+          "app/src/client/proposalDiff.test.ts",
+          "app/src/client/proposal-diff.css",
+          "app/src/client/sidebarOrder.ts",
+          "app/src/client/sidebarOrder.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/client"
+      }
+    },
+    {
+      "id": "ui-node",
+      "title": "UI: container panel, embedded browser, PR view",
+      "prompt": "Client work for Graphview's container and branch model, following docs/container-isolation.md (read it first; use the exact HTTP shapes and run-state fields it defines, since the server is built in parallel against them). Match the existing React components, CSS and Omarchy theme variables.\n\nIn the node details panel (app/src/client/Panels.tsx, app/src/client/panel.css) add:\n1. A Container section for the node's lane, from a new app/src/client/containerApi.ts and app/src/client/ContainerView.tsx (+ app/src/client/container.css): container name, image, state, which node is using it, a process list (from podman top), and listening ports with process names. Reachable ports are clickable; unreachable ones say to serve on one of the published ports. Refresh while visible with polling, about every 2 s, stopped when hidden.\n2. An embedded browser: clicking a reachable port opens an iframe pointed at http://127.0.0.1:<hostPort>/, with an address bar (path editable), reload, open-in-new-tab, and a way to go back to the port list. It should be usable at a decent size (expand to fill the panel or a large overlay). Host ports can change when a container is recreated, so always take the host port from the latest inspection response, never a remembered value. If the mapping changes while the browser is open, re-point the iframe and show a short notice.\n3. A PR section: base and head branches, a GitHub link when present, state, and the review rounds with verdicts and comments.\n4. Mounts (path, ro/rw badge, why) and an isolation badge (Container or Host).\nOn the canvas (app/src/client/Canvas.tsx, app/src/client/canvas.css), show a small Host badge on host-isolation nodes and a PR state indicator. Put parsing and formatting logic in app/src/client/container.ts with app/src/client/container.test.ts.\n\nDo not edit server or shared files, or Sidebar, Settings and ProposalDiff files (another node owns them). Done = client tests pass.",
+      "input": {
+        "files": [
+          "docs/container-isolation.md",
+          "app/src/shared/types.ts",
+          "app/src/shared/runstate.ts",
+          "app/src/shared/settings.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/client/Panels.tsx",
+          "app/src/client/panel.css",
+          "app/src/client/containerApi.ts",
+          "app/src/client/ContainerView.tsx",
+          "app/src/client/container.css",
+          "app/src/client/container.ts",
+          "app/src/client/container.test.ts",
+          "app/src/client/Canvas.tsx",
+          "app/src/client/canvas.css"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/client/container.test.ts"
+      }
+    },
+    {
+      "id": "verify",
+      "title": "Full typecheck, tests, smoke and docs",
+      "prompt": "Final verification of Graphview's container and branch model. Read docs/container-isolation.md and every upstream summary. Run `cd app && npm run typecheck && npm test` and fix every failure in the code. The pieces were built in parallel against the spec, so look for mismatches between client, routes, run state and the podman/gitflow/github modules, and fix the side that deviates from the spec. If podman is installed, run `cd app && GV_PODMAN_TESTS=1 npx vitest run src/server/engine/podman.test.ts` and report the result; otherwise say so. Then update README.md with a \"Containers, branches and review\" section: what changed and why, installing Podman, .graph/Dockerfile and .graph/container.env, isolation host, mounts, per-node PRs and review, Finish, and the container panel and browser (including that ports are assigned fresh and a container whose port was taken is recreated). Also update docs/container-isolation.md where the implementation differs from the spec. Done = typecheck and the full test suite pass and the docs match the code.",
+      "input": {
+        "files": [
+          "docs/container-isolation.md",
+          "app/src/server/engine/run.ts",
+          "app/src/server/app.ts",
+          "app/src/client/Panels.tsx",
+          "app/src/client/Sidebar.tsx",
+          "app/src/shared/validate.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "README.md",
+          "docs/container-isolation.md",
+          "app/src/**",
+          "app/docker/**"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npm test"
+      }
+    },
+    {
+      "id": "skill-infra",
+      "title": "Built-in, Architect-only skills",
+      "prompt": "Add built-in skills that are loaded automatically for the Architect only, to Graphview's skills system. Read docs/skills.md, app/src/shared/skills.ts, app/src/server/skills.ts (sources, precedence and the read-only .agents handling), app/src/server/skills-api.ts, app/src/server/architect.ts, architectPrompt in app/src/server/engine/prompt.ts, withSkills in app/src/server/engine/run.ts, and the Skills section of app/src/client/SettingsDialog.tsx with app/src/client/skillsApi.ts.\n\n1. ARCHITECT FLAG. Add the frontmatter flag `architect: true|false` (default false) to SkillInput/SkillSummary, checkSkillInput, parseSkillMd and formatSkillMd. Every effective skill with architect: true is included IN FULL in the Architect's system prompt of every graph conversation, under a clear heading, following how architectPrompt is assembled today. It is never applied to nodes: architect and default cannot both be true (a clear validation error), withSkills never adds it, and the Architect's skills list for nodes marks it as Architect-only, so it is not put in node.skills (validate that in architect.ts's proposal check with a clear error). load_skill can still read it.\n2. BUILT-IN SOURCE. A new read-only source \"builtin\" for skills shipped with the app in app/skills/<name>/SKILL.md, resolved from the module location (import.meta.url), not the cwd. GRAPHVIEW_BUILTIN_SKILLS_DIR overrides it for tests, and \"\" disables it. Lowest precedence: any global or project skill of the same name overrides it. Like .agents skills: listed with source \"builtin\", delete refused with a 409, and editing or toggling saves a Graphview-managed global copy that takes precedence. Deleting that copy brings the built-in back.\n3. Create app/skills/graphview-architect/SKILL.md with name graphview-architect, architect: true, default: false, the description \"How to design Graphview graphs: every node kind, edge type and option, and when to use each\", and a short placeholder body (the next node writes the real content).\n4. SETTINGS → SKILLS UI: \"Built-in\" and \"Architect\" pills; a \"Load for the Architect\" toggle next to \"Use on every node\" (they are mutually exclusive); \"Reset to built-in\" on an overridden built-in (deletes the managed copy); updated help text: Architect skills are viewable and editable here and are loaded only into the Architect.\n5. Tests in app/src/server/skills.test.ts (built-in listing, precedence, override and reset, delete refused, architect flag parse/format/validation, default+architect rejected) and app/src/server/engine/skills-engine.test.ts or a new app/src/server/architect-skills.test.ts (the Architect prompt contains architect skill bodies; node instructions never contain them; node.skills naming an architect skill is rejected).\n6. docs/skills.md: document architect skills and built-in skills.\n\nDone = typecheck and the full test suite pass.",
+      "input": {
+        "files": [
+          "app/src/server/engine/prompt.ts",
+          "app/src/server/engine/run.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/shared/skills.ts",
+          "app/src/server/skills.ts",
+          "app/src/server/skills-api.ts",
+          "app/src/server/skills.test.ts",
+          "app/src/server/architect.ts",
+          "app/src/server/architect-skills.test.ts",
+          "app/src/server/engine/prompt.ts",
+          "app/src/server/engine/run.ts",
+          "app/src/server/engine/skills-engine.test.ts",
+          "app/src/client/SettingsDialog.tsx",
+          "app/src/client/skillsApi.ts",
+          "app/src/client/settings.css",
+          "app/skills/**",
+          "docs/skills.md"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npm test"
+      }
+    },
+    {
+      "id": "architect-guide",
+      "title": "Write the graphview-architect skill",
+      "prompt": "Write the content of the built-in Architect skill app/skills/graphview-architect/SKILL.md. Keep its frontmatter: name graphview-architect, architect: true, default: false, and the existing description. It is loaded in full into the Architect's system prompt in every project (see docs/skills.md), and the user can view and edit it in Settings → Skills. Read docs/container-isolation.md, docs/node-kinds.md, app/src/shared/types.ts, app/src/shared/validate.ts (the source of truth: every rule you write must match the validator) and the current Architect prompt in app/src/server/engine/prompt.ts.\n\n1. The skill (plain, concise, imperative; compact bullets; no repetition; well under the 64 KB limit) must cover:\n- NODE KINDS: agent, command, condition, join (merge-all; pick-one with pickBy agent/user and criteria), milestone (the graph PR into the base branch, with user approval). For each: what it is, required and forbidden fields, and WHEN TO USE IT vs. alternatives, e.g.: command for deterministic steps such as codegen, install, formatters and tests that need no judgment; a condition after a command for pass/fail routing or after an agent for approve/rework; a join only to close a fork; a milestone at the end or at real phase boundaries.\n- EDGES: plain contract edges with labels; fork edges (alternatives of the same thing, at least 2, closed by exactly one join); route edges out of conditions; skipping and merging of routes; no cycles.\n- NODE OPTIONS: input/output contracts and the input rule, check (prefer a real cheap deterministic check), maxAttempts (only when asked), model (only when asked or approved), skills, isolation host (only when the task needs the real machine; container is the default), mounts (least privilege, ro unless writing is required, always a why), review:false (trivial or mechanical nodes only).\n- THE RUN MODEL in a few lines: each graph on branch gv/<graph>; lanes, where every divergence gets its own clone and container and sequential nodes share them; per-node auto-commit, PR, review and merge (so do not add separate review nodes just to review a node); the published ports for web servers; .graph/Dockerfile and when to add an environment node (no Dockerfile yet, or the graph needs new system tools); secrets only in .graph/container.env; Finish.\n- BEST PRACTICES AND PATTERNS, each with a one-line rationale: keep graphs at 2 to 7 nodes; split only on a real contract or real parallelism; give shared files (package.json, lockfiles, registries) to exactly one node; a spec/contract node first when several nodes build against one interface; a final verification agent node whose check runs the full typecheck/test/build; best-of-N UI variants via fork + pick-one with screenshots as evidence; tests → condition → fix-or-report; environment node first in a new project; ask clarifying questions only when the answer changes the design.\n- ANTI-PATTERNS: forking for unrelated features, overlapping outputs in parallel nodes, review nodes duplicating the built-in review, host isolation without need, rw mounts where ro would do, commits run from a shell.\n- Two or three small example graphs as ```json blocks that pass validateGraph.\n2. app/src/server/engine/prompt.ts: remove from the Architect prompt the detailed node-kind explanations and best practices that now live in the skill, so nothing is said twice. Keep the role, how to work, the tools, the propose_graph protocol and argument format, the hard rules the validator enforces (as a short list), and the models and skills sections. Add one line saying the graphview-architect skill below is the reference for node kinds, edges and best practices. The prompt must still work if the user edits the skill, since the validator remains the safety net.\n3. docs/node-kinds.md: update it to the new model (forks as branches, milestones as the graph PR, isolation, mounts, review), and point to the skill for best practices.\n4. app/src/server/architect-guide.test.ts: the built-in skill parses, has architect: true and default: false, mentions every node kind and the words fork, route, isolation, mounts and review; every ```json graph block in the skill and in docs/node-kinds.md that has a \"nodes\" key passes validateGraph; and the assembled Architect prompt contains the skill body.\n\nDone = typecheck and the full test suite pass.",
+      "input": {
+        "files": [
+          "app/skills/graphview-architect/SKILL.md",
+          "app/src/server/engine/prompt.ts",
+          "docs/container-isolation.md",
+          "docs/skills.md",
+          "app/src/shared/validate.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/skills/graphview-architect/SKILL.md",
+          "app/src/server/engine/prompt.ts",
+          "docs/node-kinds.md",
+          "app/src/server/architect-guide.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npm test"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "spec",
+      "to": "schema",
+      "label": "spec + shared types"
+    },
+    {
+      "from": "spec",
+      "to": "podman",
+      "label": "podman.ts interface"
+    },
+    {
+      "from": "spec",
+      "to": "gitflow",
+      "label": "gitflow/github interfaces"
+    },
+    {
+      "from": "schema",
+      "to": "engine-lanes",
+      "label": "lanes.ts"
+    },
+    {
+      "from": "podman",
+      "to": "engine-lanes",
+      "label": "podman.ts"
+    },
+    {
+      "from": "gitflow",
+      "to": "engine-lanes",
+      "label": "gitflow.ts"
+    },
+    {
+      "from": "engine-lanes",
+      "to": "engine-pr",
+      "label": "run.ts with lanes"
+    },
+    {
+      "from": "spec",
+      "to": "ui-graphs",
+      "label": "routes + run state"
+    },
+    {
+      "from": "schema",
+      "to": "ui-graphs",
+      "label": "graphdiff.ts"
+    },
+    {
+      "from": "spec",
+      "to": "ui-node",
+      "label": "container API shape"
+    },
+    {
+      "from": "engine-pr",
+      "to": "verify",
+      "label": "server"
+    },
+    {
+      "from": "ui-graphs",
+      "to": "verify",
+      "label": "sidebar/settings UI"
+    },
+    {
+      "from": "ui-node",
+      "to": "verify",
+      "label": "container panel UI"
+    },
+    {
+      "from": "verify",
+      "to": "skill-infra",
+      "label": "verified codebase"
+    },
+    {
+      "from": "skill-infra",
+      "to": "architect-guide",
+      "label": "graphview-architect skill slot"
+    }
+  ],
+  "defaultModel": "opencode-go/hy4-flash-free"
+}

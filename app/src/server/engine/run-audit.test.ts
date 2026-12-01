@@ -280,17 +280,24 @@ describe("joins and milestones", () => {
   }, 60_000);
 
   it("a user edit to the same file conflicts into the resolver and is never silently lost", async () => {
+    // The right branch waits for a marker so the user edit is guaranteed to land
+    // while both branches are still running, before the join can merge anything.
+    const gate = pathJoin(dataDir, "right-branch-marker");
     const g = graph("g", [
       agent("up", "WRITE shared.txt|base; SUBMIT", ["shared.txt"]),
       command("left", "echo left > shared.txt", ["shared.txt"], ["shared.txt"]),
-      command("right", "echo right > other.txt", ["other.txt"], ["shared.txt"]),
+      command("right", `while [ ! -e '${gate}' ]; do sleep 0.05; done; echo right > other.txt`, ["other.txt"], ["shared.txt"]),
       joinNode("join", "WRITE shared.txt|merged; SUBMIT", ["shared.txt"], ["shared.txt", "other.txt"]),
     ], [fork("up", "left"), fork("up", "right"), edge("left", "join"), edge("right", "join")]);
     await setup(g, { git: true });
     expect((await post("/api/graphs/g/run")).status).toBe(200);
-    await until("branch done", async () => (await view("g"))?.nodes.right?.status === "done");
-    // Simulate the user editing the parent workspace while branches are running.
+    await until("both branches done except the gated one", async () => {
+      const live = await view("g");
+      return live?.nodes.left?.status === "done" && live?.nodes.right?.status === "running";
+    });
+    // Simulate the user editing the parent workspace while a branch is still running.
     writeFileSync(pathJoin(dir, "shared.txt"), "USER EDIT\n");
+    writeFileSync(gate, "go\n");
     const v = await waitDone("g");
     expect(v.nodes.join.conflicts).toContain("shared.txt");
     expect(v.nodes.join.conversationId).not.toBeNull();

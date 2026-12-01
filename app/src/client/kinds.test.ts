@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { Graph, GraphNode } from "../shared/types.ts";
 import { nodeKind, analyzeWorkspaces } from "../shared/validate.ts";
-import { attemptLabel, branchTint, edgeStroke, joinModeLabel, kindCardDetail, kindGlyph, kindLabel, milestoneSpecLabel, outputTail, parseCommitRequest, pickByLabel, pickQuestionOptions, questionOptions, shortHash } from "./kinds.ts";
+import { attemptLabel, branchTint, conditionRouteEdges, conditionRoutesLabel, edgeStroke, hasExtraCardLine, joinModeLabel, kindCardDetail, kindGlyph, kindLabel, milestoneSpecLabel, outputTail, parseCommitRequest, pickByLabel, pickQuestionOptions, questionOptions, routeEdgeState, routeEdgeStyle, routesToLabel, shortHash } from "./kinds.ts";
+import { displayStatus, finishedCount, isFinishedStatus, ST } from "./status.ts";
 
 const n = (extra: Partial<GraphNode> = {}): GraphNode => ({
   id: "x", title: "X", prompt: "", input: { files: [] }, output: { files: [], summary: true }, ...extra,
@@ -16,6 +17,83 @@ describe("kind helpers", () => {
     expect(kindGlyph(n({ kind: "command" }))).toBe("$");
     expect(kindGlyph(n({ kind: "join" }))).toBe("⑃");
     expect(kindGlyph(n({ kind: "milestone" }))).toBe("⚑");
+    expect(kindLabel(n({ kind: "condition" }))).toBe("Condition");
+    expect(kindGlyph(n({ kind: "condition" }))).toBe("◇");
+  });
+
+  it("condition card lists route names and reserves a detail line", () => {
+    const cond = n({ kind: "condition", condition: { routes: [{ name: "pass" }, { name: "fail" }], default: "fail" } });
+    expect(conditionRoutesLabel(cond)).toBe("pass · fail");
+    expect(kindCardDetail(cond)).toBe("pass · fail");
+    expect(hasExtraCardLine(cond)).toBe(true);
+    expect(kindCardDetail(n({ kind: "condition" }))).toBe("");
+    expect(hasExtraCardLine(n({ kind: "condition" }))).toBe(false);
+    expect(conditionRoutesLabel(n())).toBe("");
+  });
+
+  it("route edge styles distinguish chosen, untaken and pending routes", () => {
+    const chosen = routeEdgeStyle("chosen", false, false);
+    const notChosen = routeEdgeStyle("not-chosen", false, false);
+    const pending = routeEdgeStyle("pending", false, false);
+    expect(chosen.stroke).toBe("var(--accent)");
+    expect(notChosen.opacity).toBeLessThan(pending.opacity);
+    expect(notChosen.width).toBeLessThan(chosen.width);
+    expect(routeEdgeStyle("chosen", true, false)).toEqual(routeEdgeStyle("not-chosen", true, false)); // selection wins
+    expect(routeEdgeStyle("pending", false, true).stroke).toContain("var(--accent)"); // fork tint retained
+    expect(routeEdgeState("pass", "done", "pass")).toBe("chosen");
+    expect(routeEdgeState("fail", "done", "pass")).toBe("not-chosen");
+    expect(routeEdgeState("pass", "running", "pass")).toBe("pending");
+    expect(routeEdgeState("pass", "done", undefined)).toBe("pending");
+    expect(routeEdgeState(undefined, "done", "pass")).toBe("pending");
+  });
+
+  it("routes-to label comes from the agent's route or the command's result", () => {
+    const spec = { routes: [{ name: "pass", exitCodes: [0] }, { name: "fail" }], default: "fail" };
+    const graph: Graph = {
+      name: "r", goal: "", version: 1, parallelCap: 2,
+      nodes: [
+        n({ id: "test", kind: "command", command: "npm test" }),
+        n({ id: "review", kind: "agent", prompt: "review" }),
+        n({ id: "check", kind: "condition", condition: spec }),
+        n({ id: "verdict", kind: "condition", condition: { routes: [{ name: "approve" }, { name: "rework" }] } }),
+      ],
+      edges: [
+        { from: "test", to: "check", label: "" },
+        { from: "review", to: "verdict", label: "" },
+      ],
+    };
+    const test = graph.nodes[0]!, review = graph.nodes[1]!;
+    expect(routesToLabel(test, graph, null)).toBe("");
+    expect(routesToLabel(test, graph, { status: "done", conversationId: null, exitCode: 0 })).toBe("routes to: pass");
+    expect(routesToLabel(test, graph, { status: "done", conversationId: null, exitCode: 3 })).toBe("routes to: fail");
+    expect(routesToLabel(review, graph, { status: "done", conversationId: 1, route: "approve" })).toBe("routes to: approve");
+    expect(routesToLabel(review, graph, { status: "done", conversationId: 1 })).toBe("");
+    expect(routesToLabel(test, graph, { status: "done", conversationId: null, exitCode: 9 }, null)).toBe("routes to: fail");
+    expect(routesToLabel(test, graph, null, { status: "done", conversationId: null, route: "pass" })).toBe("routes to: pass");
+    expect(routesToLabel(graph.nodes[2]!, graph, null)).toBe("");
+  });
+
+  it("groups condition edges by route name", () => {
+    const graph: Graph = {
+      name: "g", goal: "", version: 1, parallelCap: 2,
+      nodes: [n({ id: "c", kind: "condition", condition: { routes: [{ name: "a" }, { name: "b" }] } }), n({ id: "x" }), n({ id: "y" })],
+      edges: [
+        { from: "c", to: "x", label: "", route: "a" },
+        { from: "c", to: "y", label: "", route: "a" },
+      ],
+    };
+    expect(conditionRouteEdges(graph, "c")).toEqual({ a: ["x", "y"], b: [] });
+  });
+
+  it("skipped is a finished status, never failed or needing attention", () => {
+    expect(ST.skipped).toMatchObject({ label: "skipped — route not taken", short: "skipped" });
+    expect(displayStatus("skipped", true)).toBe("skipped");
+    expect(displayStatus("failed", true)).toBe("failed");
+    expect(isFinishedStatus("skipped")).toBe(true);
+    expect(isFinishedStatus("done")).toBe(true);
+    expect(isFinishedStatus("failed")).toBe(false);
+    expect(finishedCount({ done: 2, skipped: 3, failed: 1 })).toBe(5);
+    expect(finishedCount({})).toBe(0);
   });
 
   it("card details are short and fixed width", () => {

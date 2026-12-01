@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { ReactFlowProvider } from "@xyflow/react";
 import type { LiveRunState, NodeStatus } from "../shared/runstate.ts";
-import type { Graph } from "../shared/types.ts";
+import { openGraphState, startDraftState } from "./draft.ts";
 import { api, ApiError, projectApi, type GraphData, type GraphSummary, type ProjectSummary } from "./api.ts";
-import { Canvas, type Selection } from "./Canvas.tsx";
+import { Canvas, type CanvasMode, type Selection } from "./Canvas.tsx";
+import { diffCountsText } from "./proposalDiff.ts";
+import { diffGraph } from "../shared/graphdiff.ts";
+import { ProposalDiff } from "./ProposalDiff.tsx";
 import {
   disableNotifications, enableNotifications, getNotifyPrefs, notifyPermission, useNotifier,
   type GraphSnapshot, type NotifyPermission,
@@ -29,7 +32,6 @@ function lsJson<T>(key: string, fallback: T): T {
 
 interface Current { projectId: string; name: string | null }
 
-const EMPTY_GRAPH: Graph = { name: "", goal: "", version: 0, parallelCap: 1, nodes: [], edges: [] };
 const NO_STATUSES: Record<string, NodeStatus> = {};
 
 const PANEL_MIN = 320;
@@ -109,7 +111,7 @@ export function App() {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [projectsLoaded, setProjectsLoaded] = useState(false);
   const [current, setCurrent] = useState<Current | null>(null);
-  /** Project id of the "new graph" draft (empty canvas + NewGraphPanel); null when not drafting. */
+  /** Identity of the New graph draft; null when not drafting. */
   const [draft, setDraft] = useState<{ projectId: string; n: number } | null>(null);
   const [expanded, setExpanded] = useState<Record<string, boolean>>(() => lsJson<Record<string, boolean>>(LS_EXPANDED, {}));
   const [graphsByProject, setGraphsByProject] = useState<Record<string, GraphSummary[] | undefined>>({});
@@ -118,6 +120,9 @@ export function App() {
   const [sel, setSel] = useState<Selection>({ type: "architect" });
   const [error, setError] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /** Canvas view when a proposal is pending. */
+  const [canvasMode, setCanvasMode] = useState<CanvasMode>("current");
+  const [seenProposalKey, setSeenProposalKey] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(() => {
     const saved = lsGet(LS_SIDEBAR);
     if (saved === "1" || saved === "0") return saved === "1";
@@ -251,20 +256,22 @@ export function App() {
   }, [data, sel]);
 
   const select = (s: Selection) => setSel(s);
+  const applyReset = (r: ReturnType<typeof startDraftState>["reset"]) => {
+    setData(r.data); setLive(r.live); setSel(r.selection); setError(r.error);
+    setCanvasMode(r.canvasMode); setSeenProposalKey(r.seenProposalKey);
+  };
   const openGraph = (pid: string, graphName: string | null) => {
     setDraft(null);
-    if (pid === projectId && graphName === name) return;
-    setCurrent({ projectId: pid, name: graphName });
-    setData(null); setLive(null); setSel({ type: "architect" }); setError("");
+    const next = openGraphState(current, pid, graphName);
+    setCurrent(next.current);
+    if (next.reset) applyReset(next.reset);
   };
   const startDraft = (pid: string) => {
     setExpanded((e) => (e[pid] ? e : { ...e, [pid]: true }));
-    setDraft((d) => ({ projectId: pid, n: (d?.n ?? 0) + 1 }));
-    if (pid !== projectId || name) {
-      setCurrent({ projectId: pid, name: null });
-      setData(null); setLive(null); setSel({ type: "architect" });
-    }
-    setError("");
+    const next = startDraftState(current, draft, pid);
+    setDraft(next.draft);
+    setCurrent(next.current);
+    applyReset(next.reset);
   };
   const toggle = (id: string) => setExpanded((e) => ({ ...e, [id]: !e[id] }));
   const projectAdded = (p: ProjectSummary) => {
@@ -301,6 +308,21 @@ export function App() {
   // ---- derived view state ----
   const graph = data?.graph;
   const proposal = data?.proposal;
+  // A new proposal version (or a new graph) opens the diff automatically.
+  const proposalKey = proposal ? `${projectId}/${name}/${proposal.graph.version}/${proposal.createdAt}` : null;
+  useEffect(() => {
+    if (proposalKey && proposalKey !== seenProposalKey) {
+      setSeenProposalKey(proposalKey);
+      setCanvasMode("proposed");
+      setSel({ type: "architect" });
+    } else if (!proposalKey && seenProposalKey) {
+      setSeenProposalKey(null);
+      setCanvasMode("current");
+    }
+  }, [proposalKey, seenProposalKey]);
+
+  const graphDiff = useMemo(() => proposal && graph ? diffGraph(graph, proposal.graph) : null, [proposal, graph]);
+
   const statuses: Record<string, NodeStatus> = graph
     ? Object.fromEntries(graph.nodes.map((n) => [n.id, live?.nodes[n.id]?.status ?? "waiting"]))
     : NO_STATUSES;
@@ -332,11 +354,17 @@ export function App() {
       else if (st === "done") doneRows.push(row("done", ""));
     }
   }
+  const skillCount = data?.skillProposals?.length ?? 0;
   const proposalRows: ActivityRow[] = graph && proposal ? [{
     key: "proposal", group: "proposal", title: "Architect proposal",
-    text: `v${proposal.graph.version} · ${proposal.graph.nodes.length} nodes: review it`,
-    selected: sel.type === "architect", onClick: () => select({ type: "architect" }),
+    text: `v${proposal.graph.version} · ${graphDiff ? diffCountsText(graphDiff) : `${proposal.graph.nodes.length} nodes`}: review it`, badge: (proposal ? 1 : 0) + skillCount,
+    selected: sel.type === "architect", onClick: () => { select({ type: "architect" }); if (graphDiff) setCanvasMode("proposed"); },
   }] : [];
+  if (skillCount) proposalRows.push({
+    key: "skill-proposals", group: "proposal", title: "Skill proposals",
+    text: `${skillCount} waiting on you: review in Architect`, badge: skillCount,
+    selected: sel.type === "architect", onClick: () => select({ type: "architect" }),
+  });
   const activityRows = [...failedRows, ...attentionRows, ...proposalRows, ...runningRows];
 
   // Polled summaries with the open graph's live state merged over them (SSE is faster than the poll).
@@ -349,7 +377,7 @@ export function App() {
         for (const n of Object.values(live.nodes)) counts[n.status] = (counts[n.status] ?? 0) + 1;
         return {
           ...g, status: live.status, counts: Object.keys(counts).length ? counts : g.counts,
-          needYou: live.inbox.filter((i) => !i.resolved).length + (data.proposal ? 1 : 0),
+          needYou: live.inbox.filter((i) => !i.resolved).length + (data.proposal ? 1 : 0) + (data.skillProposals?.length ?? 0),
         };
       });
     }
@@ -448,13 +476,10 @@ export function App() {
           </div>
         </header>
         {errorBar}
-        <Workspace
-          canvas={<ReactFlowProvider key={"draft" + draft.projectId + draft.n}>
-            <Canvas graph={EMPTY_GRAPH} statuses={NO_STATUSES} selection={{ type: "architect" }} onSelect={() => {}}
-              emptyHint="Your graph will appear here" />
-          </ReactFlowProvider>}
-          panel={<NewGraphPanel key={draft.projectId + draft.n} client={dClient}
-            onCreated={(created) => graphCreated(draft.projectId, created)} />} />
+        <main>
+          <NewGraphPanel key={draft.projectId + draft.n} full client={dClient}
+            onCreated={(created) => graphCreated(draft.projectId, created)} />
+        </main>
       </div>
     );
   }
@@ -476,20 +501,26 @@ export function App() {
       } catch (e) { setError(e instanceof ApiError ? e.errors.join("; ") : String(e)); }
     };
     const projectName = projects.find((p) => p.id === projectId)?.name ?? projectId;
-    const waiting = inbox.length + (proposal ? 1 : 0);
+    const waiting = inbox.length + (proposal ? 1 : 0) + skillCount;
 
     let panel;
-    if (sel.type === "node" && nodeById(sel.id)) {
+    if (graphDiff && canvasMode === "proposed" && sel.type === "node" && proposal) {
+      panel = <ProposalDiff key={projectId + graph.name + sel.id + proposal.createdAt}
+        current={graph} proposalGraph={proposal.graph} diff={graphDiff} nodeId={sel.id}
+        onBack={() => select({ type: "architect" })} />;
+    } else if (sel.type === "node" && nodeById(sel.id)) {
       const node = nodeById(sel.id)!;
       panel = <NodePanel key={projectId + graph.name + node.id} client={client} graph={graph} node={node} status={statuses[node.id]!}
         live={live?.nodes[node.id] ?? null} inbox={inbox.filter((i) => i.node === node.id)}
         onAction={() => void refresh()} onBack={() => select({ type: "architect" })} />;
     } else {
       panel = <ArchitectPanel key={projectId + graph.name} client={client} graph={graph} proposal={proposal ?? null}
+        skillProposals={data.skillProposals ?? []}
         hasArchitect={data.architect !== false} architectModel={data.architectModel || graph.defaultModel}
         onRefresh={() => void refresh()}
-        onApprove={async () => { await client.approve(graph.name); await refresh(); }}
-        onDiscard={async () => { await client.discard(graph.name); await refresh(); }} />;
+        onReview={graphDiff ? () => setCanvasMode("proposed") : undefined}
+        onApprove={async () => { await client.approve(graph.name); setCanvasMode("current"); setSeenProposalKey(null); await refresh(); }}
+        onDiscard={async () => { await client.discard(graph.name); setCanvasMode("current"); setSeenProposalKey(null); await refresh(); }} />;
     }
 
     content = (
@@ -512,7 +543,9 @@ export function App() {
         {errorBar}
         <Workspace
           canvas={<ReactFlowProvider key={projectId + graph.name}>
-            <Canvas graph={graph} statuses={statuses} selection={sel} onSelect={select} live={live} attention={attention} />
+            <Canvas graph={graph} statuses={statuses} selection={sel} onSelect={select} live={live} attention={attention}
+              diff={proposal && graphDiff ? { current: graph, proposalGraph: proposal.graph, diff: graphDiff } : null}
+              mode={proposal ? canvasMode : "current"} onModeChange={setCanvasMode} />
           </ReactFlowProvider>}
           panel={panel} />
       </div>
@@ -526,7 +559,7 @@ export function App() {
       {notifierReady && (
         <Notifier key={pollKey} snapshots={snapshots} onOpen={(k) => openFromNotificationRef.current(k)} />
       )}
-      {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
+      {settingsOpen && <SettingsDialog projectId={projectId} onClose={() => setSettingsOpen(false)} />}
     </>
   );
 }

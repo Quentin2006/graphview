@@ -1,0 +1,110 @@
+{
+  "name": "graph-theme-modes",
+  "goal": "Add Light, Dark and System color schemes to the Graphview web client, selectable in Settings and remembered per browser.",
+  "version": 1,
+  "parallelCap": 2,
+  "nodes": [
+    {
+      "id": "theme-logic",
+      "title": "Theme preference logic",
+      "prompt": "You are working in the Graphview repo: a React 19 + Vite web client in app/src/client (2-space indent, double quotes, explicit .ts/.tsx import extensions, erasableSyntaxOnly TypeScript; vitest only picks up app/src/**/*.test.ts and runs in a node environment). Do NOT add npm dependencies. Other nodes work in parallel: touch ONLY app/src/client/theme.ts, app/src/client/theme.test.ts, app/src/client/index.html and app/src/client/main.tsx. Do not edit any CSS file.\n\nGoal: the app gets three color scheme options: \"light\", \"dark\" and \"system\" (follows the OS via prefers-color-scheme and updates live when the OS changes). Default when nothing is stored: \"system\".\n\nContract with the CSS node (another node writes the palettes): the RESOLVED theme is put on the html element as the attribute data-theme=\"light\" or data-theme=\"dark\" (never \"system\"), and document.documentElement.style.colorScheme is set to the same value. The dark palette is the existing :root default; the light palette lives under :root[data-theme=\"light\"].\n\nBuild app/src/client/theme.ts, modelled on the preference helpers in app/src/client/notifications.ts (globalThis.localStorage with try/catch, safe when storage or window/matchMedia is missing):\n- export type ThemePref = \"light\" | \"dark\" | \"system\"; export type ResolvedTheme = \"light\" | \"dark\"; export const THEME_PREFS: readonly ThemePref[] = [\"system\", \"light\", \"dark\"].\n- export const THEME_KEY = \"graphview.theme\" (plain string value in localStorage).\n- getThemePref(): ThemePref (invalid/missing -> \"system\"); setThemePref(p): stores it and applies it immediately.\n- resolveTheme(pref, systemPrefersDark: boolean): ResolvedTheme (pure).\n- applyTheme(pref?): resolves using matchMedia(\"(prefers-color-scheme: dark)\") (treat missing matchMedia as dark, the app's historical look), sets data-theme + colorScheme on document.documentElement, and notifies subscribers.\n- initTheme(): applies the stored pref once and installs a single matchMedia change listener that re-applies when the pref is \"system\"; also listen to the window \"storage\" event for THEME_KEY so other tabs stay in sync. Idempotent.\n- A tiny React hook useTheme(): { pref, resolved, setPref } using useSyncExternalStore or useState+subscribe, so the Settings UI can show and change the choice.\n\napp/src/client/main.tsx: call initTheme() before createRoot(...).render.\n\napp/src/client/index.html: add a small inline <script> in <head> (before any stylesheet loads) that reads localStorage \"graphview.theme\", resolves system via matchMedia, and sets data-theme and style.colorScheme on document.documentElement, all inside try/catch, so there is no flash of the wrong theme on load. Keep it consistent with theme.ts. Also add <meta name=\"color-scheme\" content=\"dark light\">.\n\napp/src/client/theme.test.ts: unit-test resolveTheme for all combinations, getThemePref fallback on missing/invalid values, setThemePref round-trip (stub globalThis.localStorage with a Map-backed object, like notifications.test.ts does if it stubs storage), and that applyTheme sets the attribute when a minimal fake document/matchMedia is stubbed (use vi.stubGlobal and restore after).\n\nDone means: the files exist, typecheck is clean for them, and the check passes.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/client/theme.ts",
+          "app/src/client/theme.test.ts",
+          "app/src/client/index.html",
+          "app/src/client/main.tsx"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/client/theme.test.ts && npx tsc -p ."
+      }
+    },
+    {
+      "id": "light-palette",
+      "title": "Light palette in CSS tokens",
+      "prompt": "You are working in the Graphview repo: a React 19 + Vite web client in app/src/client. Do NOT add npm dependencies and do not edit any .ts/.tsx file, index.html or settings.css (other nodes own those and run in parallel).\n\nGoal: Graphview currently has only a dark look. Add a LIGHT palette so the app can switch themes. Contract with the logic node: the resolved theme is put on the html element as data-theme=\"light\" or data-theme=\"dark\". The dark palette stays exactly as today as the :root default (also matching :root[data-theme=\"dark\"]); add a :root[data-theme=\"light\"] block in app/src/client/styles.css that overrides every design token listed in the token comment at the top of styles.css (--bg, --panel, --surface, --bubble, --bg-hover, --bg-active, --line, --line-soft, --text, --muted, --accent, --accent-fg, --add, --del, --file, the status colors --waiting --ready --running --done --you --check --failed --attention --arch, canvas --dot --edge --edge-arrow, --scrim, --shadow-pop) and sets color-scheme: light. Keep the same calm, flat, monochrome design language as the dark theme, translated to light: near-white app background (e.g. #ffffff/#fafafa), a sidebar a hair darker (e.g. #f5f5f5), hairline grey borders, dark grey text (~#1f1f1f), muted text that still meets >= 4.5:1 contrast on --bg and --surface, hover/active fills as rgba(0,0,0,0.04/0.07), a slightly deeper blue accent (e.g. ~#2f6fde) with white --accent-fg, and status/diff colors darkened enough to read on white. Lighter shadows for popovers. Update the token comment to mention both themes.\n\nThen audit the other stylesheets you own for anything that only works on dark: app/src/client/canvas.css, panel.css, timeline.css, markdown.css, attachments.css, proposal-diff.css and the rest of styles.css. Look for color-mix() with fixed white/black, rules that assume text on a colored fill is dark (for example .bang uses color: var(--accent-fg) on var(--attention); in light mode --accent-fg becomes white which is unreadable on amber, so give it its own dark foreground), scrollbars, selection, code blocks, the React Flow controls/minimap overrides in canvas.css, and the user bubble. Fix these by using tokens (add a new token in both palettes if needed; never hard-code a colour outside the token blocks, per the rule in styles.css). The React Flow library stylesheet is @xyflow/react/dist/style.css; make sure its defaults do not show light-on-light or dark-on-dark anywhere (canvas.css already overrides controls; extend if needed).\n\nDone means: both palettes are complete, all listed CSS files work in both themes, and the build passes.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/client/styles.css",
+          "app/src/client/canvas.css",
+          "app/src/client/panel.css",
+          "app/src/client/timeline.css",
+          "app/src/client/markdown.css",
+          "app/src/client/attachments.css",
+          "app/src/client/proposal-diff.css"
+        ],
+        "summary": true,
+        "check": "cd app && npx vite build --outDir ../../.scratch-theme-build --emptyOutDir && rm -rf .scratch-theme-build"
+      }
+    },
+    {
+      "id": "appearance-settings",
+      "title": "Appearance tab in Settings",
+      "prompt": "You are working in the Graphview repo: a React 19 + Vite web client in app/src/client (2-space indent, double quotes, explicit .ts/.tsx import extensions, erasableSyntaxOnly TypeScript). Do NOT add npm dependencies. Touch ONLY app/src/client/SettingsDialog.tsx and app/src/client/settings.css.\n\nRead app/src/client/theme.ts first (written upstream): it exports ThemePref (\"light\" | \"dark\" | \"system\"), THEME_PREFS, and a hook useTheme() returning { pref, resolved, setPref }. Use that API; do not reimplement storage or matchMedia.\n\nAdd an \"Appearance\" tab to the Settings dialog in SettingsDialog.tsx (extend the Tab union and the tabs list; put it last, after Endpoints). Follow the existing section structure (section.set-sec, h3, p.set-help, .set-row with .set-row-label/.set-row-ctl). Content: a \"Color scheme\" row with help text \"System follows your operating system's light or dark setting.\" and a three-option segmented control: System, Light, Dark (role=\"radiogroup\" with role=\"radio\" + aria-checked buttons, or native radio inputs styled as segments; keyboard accessible). When System is chosen, show a small muted note like \"Currently: Dark\" using the resolved theme. Changing the option applies instantly (no save button) — the change is visible immediately because theme.ts sets data-theme on the html element.\n\nStyle the segmented control in settings.css using only the existing design tokens (var(--surface), var(--line), var(--bg-active), var(--text), var(--muted), var(--accent), var(--radius-sm), var(--t)); never hard-code colours. Also check that settings.css has no rule that only works on a dark background (a light palette is being added under :root[data-theme=\"light\"] by another node) and fix any by using tokens.\n\nDone means: the tab works, typecheck is clean.",
+      "input": {
+        "files": [
+          "app/src/client/theme.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/client/SettingsDialog.tsx",
+          "app/src/client/settings.css"
+        ],
+        "summary": true,
+        "check": "cd app && npx tsc -p ."
+      }
+    },
+    {
+      "id": "verify-themes",
+      "title": "Verify themes end to end",
+      "prompt": "You are the final verifier for adding Light / Dark / System color schemes to the Graphview web client (React 19 + Vite, app/src/client). Do NOT add npm dependencies.\n\nWhat was built upstream: app/src/client/theme.ts (preference stored in localStorage key \"graphview.theme\", default \"system\"; resolved theme written as data-theme=\"light\"|\"dark\" on <html> plus style.colorScheme; live update on OS change), an anti-flash inline script in app/src/client/index.html, initTheme() in main.tsx, a light palette under :root[data-theme=\"light\"] in styles.css with fixes in the other stylesheets, and an Appearance tab in SettingsDialog.tsx with System / Light / Dark.\n\nRead the upstream summaries and the changed files, then check:\n1. The inline script in index.html and theme.ts agree on the key, values and resolution rules.\n2. The light palette defines every token the dark :root defines (compare the two blocks token by token), and no stylesheet in app/src/client hard-codes a colour outside the token blocks (fallbacks inside var(..., #hex) are acceptable).\n3. Text tokens meet reasonable contrast in light mode (--text and --muted on --bg/--surface/--panel; --accent-fg on --accent; the amber '!' badge foreground).\n4. Switching in Settings applies immediately, System follows matchMedia changes, and the dark theme looks exactly as before.\nFix any problem you find directly in the files under app/src/client. Keep changes minimal and in the repo's style (2-space indent, double quotes, explicit import extensions).\n\nDone means the full typecheck, test suite and build pass (this is your check).",
+      "input": {
+        "files": [
+          "app/src/client/theme.ts",
+          "app/src/client/index.html",
+          "app/src/client/main.tsx",
+          "app/src/client/styles.css",
+          "app/src/client/SettingsDialog.tsx",
+          "app/src/client/settings.css"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/client/**"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npm test && npm run build"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "theme-logic",
+      "to": "appearance-settings",
+      "label": "theme.ts API (useTheme)"
+    },
+    {
+      "from": "theme-logic",
+      "to": "verify-themes",
+      "label": "theme logic + index.html"
+    },
+    {
+      "from": "light-palette",
+      "to": "verify-themes",
+      "label": "light palette CSS"
+    },
+    {
+      "from": "appearance-settings",
+      "to": "verify-themes",
+      "label": "Appearance tab"
+    }
+  ],
+  "defaultModel": "opencode-go/hy4-flash-free"
+}

@@ -1,0 +1,47 @@
+{
+  "name": "merge-openai-keys",
+  "goal": "Show OpenAI as one Accounts card in Settings (ChatGPT subscription + API key), and make the New graph screen full-width without the previous graph showing.",
+  "version": 2,
+  "parallelCap": 1,
+  "nodes": [
+    {
+      "id": "merge-openai-card",
+      "title": "Merge OpenAI subscription + API key into one card",
+      "prompt": "You are working in the Graphview repo (TypeScript, React 19, Vite; app code lives in app/). Goal: in the Settings dialog's Accounts tab, OpenAI currently shows as TWO cards — \"OpenAI subscription\" (provider id `openai-codex`, OAuth only) and \"OpenAI API key\" (provider id `openai`, key only). Anthropic shows as ONE card offering both \"Sign in\" and \"Set API key\". Merge the two OpenAI cards into a single \"OpenAI\" card that behaves like the Anthropic one.\n\nWhere: app/src/client/SettingsDialog.tsx — the `ACCOUNTS` array, `AccountDef`, `AccountsTab` and `AccountCard`. Read the whole Accounts section first, plus app/src/client/settingsApi.ts and app/src/shared/settings.ts (ProviderStatus). Touch app/src/client/settings.css only if a style is truly needed; reuse existing classes (set-card, set-card-head, pill, set-actions, sm, primary, set-inline, errors).\n\nImportant constraint: this is a UI-only change. In the backend (pi-ai) these really are two separate providers, `openai-codex` (ChatGPT OAuth) and `openai` (API key). Do NOT change server code, provider ids, BUILTIN_PROVIDER_IDS, model refs or the APIs. Both credentials can be set at the same time and both keep working independently; model refs stay `openai-codex/...` and `openai/...`.\n\nDesign:\n- Extend the account definition so one card can map its OAuth action to one provider id and its API-key action to another (e.g. optional `oauthProvider` / `keyProvider` ids, defaulting to `id`). Keep Anthropic, OpenCode Go and OpenCode Zen behaving exactly as today.\n- New card: title \"OpenAI\", blurb along the lines of \"GPT models. Sign in with a ChatGPT Plus/Pro subscription, or use a pay-as-you-go API key from platform.openai.com.\" Place it where the two old cards were (after Anthropic).\n- \"Sign in\" starts the LoginFlow for `openai-codex` (label \"Sign in again\" when the subscription is already signed in). \"Set API key\" / \"Replace API key\" saves via putProviderKey for `openai`.\n- Status pill: \"Not configured\" when neither is set; otherwise \"Configured\" plus what is set, e.g. \"Configured · ChatGPT subscription\", \"Configured · API key\" (or the existing `source` text), or \"Configured · subscription + API key\" when both are. The card gets the `ok` class when either is configured.\n- Removal: when only one credential is removable show the usual \"Sign out\" button for it; when both are, show two buttons, \"Sign out of ChatGPT\" (deleteProviderCredential('openai-codex')) and \"Remove API key\" (deleteProviderCredential('openai')). Keep the existing rules for when sign-out is possible (OAuth, or source === \"stored credential\") per provider.\n- Respect supportsOAuth/supportsApiKey from each underlying provider's status. Primary-button highlighting should follow the current logic (the main action is primary when nothing is configured).\n- Keep the code tidy and in the style of the file (small helpers, no new dependencies). Do not add a DOM test framework.\n\nDone when: the Accounts tab shows one OpenAI card with both actions, the other cards are unchanged, and `cd app && npm run typecheck && npm test` passes.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/client/SettingsDialog.tsx",
+          "app/src/client/settings.css"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npm test"
+      }
+    },
+    {
+      "id": "fullwidth-new-graph",
+      "title": "Full-width New graph screen (no leftover canvas)",
+      "prompt": "You are working in the Graphview repo (TypeScript, React 19, Vite; client in app/src/client; 2-space indent, double quotes, explicit .ts/.tsx import extensions). Do NOT add npm dependencies. Do NOT touch app/src/client/SettingsDialog.tsx or settings.css (another task owns them).\n\nProblem reported by the user: when a graph is open and they start a new graph (\"+\" in the sidebar or the New graph button), the New graph prompt only takes the right-hand panel, and the left-hand side still shows the previously open graph. They want that left side gone.\n\nHow it works today: app/src/client/App.tsx keeps a `draft` state; `startDraft(pid)` sets it, and the draft branch of the `content` rendering builds a `<Workspace canvas={...Canvas with EMPTY_GRAPH...} panel={<NewGraphPanel .../>} />`, i.e. a canvas on the left, a drag handle, and NewGraphPanel (app/src/client/Panels.tsx, an `<aside className=\"panel\">` whose width is `var(--panel-w)`, see panel.css `aside.panel` and styles.css `.maincol > main`) on the right.\n\nWhat to build:\n1. The draft (New graph) view has NO canvas and NO resizer: the New graph composer fills the whole main area (everything right of the sidebar), with its content centered. The existing `.panel .col { max-width: 720px; margin: 0 auto }` already centers the conversation and dock columns; add a modifier (e.g. a `wide`/`full` prop on NewGraphPanel that adds a class such as `panel full`, styled `flex: 1; width: auto; border-left: none` or whatever the base rule needs) rather than changing the shared `aside.panel` rule, so ArchitectPanel/NodePanel are unaffected. Keep the header crumb (\"<project> / New graph\") and the error bar. Vertically, the empty-state (\"What do you want to build?\") plus composer should look intentional on a wide screen (e.g. empty state a bit lower / composer under it); keep it simple.\n2. Make sure nothing of the previous graph leaks into the draft view: the old graph's canvas, its activity list in the sidebar (already hidden via `!draft`), its selection highlight in the sidebar, its proposal diff state, the header run status, etc. Read startDraft/openGraph carefully: verify `data`, `live`, `sel`, `canvasMode`, `seenProposalKey` are reset in every path (including starting a draft in the same project while a graph is open, starting a second draft, and starting a draft from another project). If you find a real path where the old graph still renders, fix it. Cancelling a draft by clicking a graph in the sidebar must still open that graph normally, and creating the graph (NewGraphPanel onCreated -> graphCreated) must still switch to the normal split view (canvas + Architect panel).\n3. Remove code that becomes unused (e.g. EMPTY_GRAPH / the empty canvas for drafts, if nothing else uses them; keep `emptyHint` support in Canvas only if still used elsewhere — check first).\n\nIf there is pure logic worth testing (e.g. you extract the draft/open state transitions into a small helper in a .ts file), add a vitest test next to it (vitest only picks up app/src/**/*.test.ts; no DOM test framework). Not required otherwise.\n\nDone when: the New graph screen is full-width with no canvas and nothing of the previously open graph visible, the normal graph view is unchanged, and `cd app && npm run typecheck && npm test && npm run build` passes.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/client/App.tsx",
+          "app/src/client/Panels.tsx",
+          "app/src/client/panel.css",
+          "app/src/client/styles.css",
+          "app/src/client/Canvas.tsx",
+          "app/src/client/draft.ts",
+          "app/src/client/draft.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npm test && npm run build"
+      }
+    }
+  ],
+  "edges": [],
+  "defaultModel": "opencode-go/hy4-flash-free"
+}

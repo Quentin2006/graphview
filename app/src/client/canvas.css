@@ -4,6 +4,37 @@
 .react-flow {
   --xy-background-color: var(--bg);
   --xy-node-border-radius: 10px;
+  /* Override every library default that has its own light/dark opinion. */
+  --xy-edge-stroke-default: var(--edge);
+  --xy-edge-stroke-selected-default: var(--accent);
+  --xy-connectionline-stroke-default: var(--accent);
+  --xy-node-color-default: var(--text);
+  --xy-node-border-default: 1px solid var(--line);
+  --xy-node-background-color-default: var(--surface);
+  --xy-node-group-background-color-default: var(--bg-hover);
+  --xy-node-boxshadow-hover-default: none;
+  --xy-node-boxshadow-selected-default: none;
+  --xy-handle-background-color-default: var(--edge-arrow);
+  --xy-handle-border-color-default: var(--surface);
+  --xy-selection-background-color-default: color-mix(in srgb, var(--accent) 8%, transparent);
+  --xy-selection-border-default: 1px dotted var(--accent);
+  --xy-controls-button-background-color-default: var(--surface);
+  --xy-controls-button-background-color-hover-default: var(--bg-active);
+  --xy-controls-button-color-default: var(--muted);
+  --xy-controls-button-color-hover-default: var(--text);
+  --xy-controls-button-border-color-default: var(--line-soft);
+  --xy-controls-box-shadow-default: none;
+  --xy-edge-label-background-color-default: var(--bg);
+  --xy-edge-label-color-default: var(--muted);
+  --xy-minimap-background-color-default: var(--surface);
+  --xy-minimap-mask-background-color-default: color-mix(in srgb, var(--bg) 60%, transparent);
+  --xy-minimap-node-background-color-default: var(--dot);
+  --xy-minimap-node-stroke-color-default: var(--edge);
+  --xy-background-pattern-dots-color-default: var(--dot);
+  --xy-background-pattern-lines-color-default: var(--line-soft);
+  --xy-background-pattern-cross-color-default: var(--line);
+  --xy-attribution-background-color-default: var(--surface);
+  --xy-resize-background-color-default: var(--accent);
   background: var(--bg);
   font-family: var(--font-sans);
 }
@@ -11,44 +42,96 @@
 .react-flow__node { cursor: pointer; }
 .react-flow__handle { opacity: 0; width: 6px; height: 6px; min-width: 0; min-height: 0; border: 0; background: transparent; pointer-events: none; }
 .react-flow__edge-path { fill: none; }
+/* Edge end caps (arrow / open chevron / merge dot / tick / route diamond and the
+   fork twig) are inline SVG inside GEdge, so they inherit the line's exact state
+   color and dimming; no fixed-color marker definitions are used. */
 
 /* --- Nodes: flat cards, full wrapped titles ----------------------------- */
+/* One set of state variables drives both the rounded box and the SVG outline
+   of shaped kinds, so status / selection / diff states look identical. */
 .node {
-  position: relative; box-sizing: border-box; width: 240px; min-height: 56px; height: auto; padding: 9px 12px;
+  --card-bg: var(--surface); --card-border: var(--line); --card-dash: none;
+  --card-style: solid; --card-ring: transparent;
+  --card-inset: 12px;
+  position: relative; box-sizing: border-box; width: 240px; min-height: 56px; height: auto;
+  padding: 9px var(--card-inset);
   display: flex; flex-direction: column; justify-content: center; gap: 2px;
-  background: var(--surface); color: var(--text);
-  border: 1px solid var(--line); border-radius: 10px;
+  background: var(--card-bg); color: var(--text);
+  border: 1px solid var(--card-border); border-radius: 10px;
+  border-style: var(--card-style);
+  outline: 1px solid var(--card-ring); outline-offset: 0px;
   transition: border-color var(--t), background var(--t);
 }
-.node:hover { border-color: var(--muted); }
+.node:hover { --card-border: var(--muted); }
+
+/* Shaped kinds draw their outline (fill + stroke) in an SVG behind the content. */
+.node .shape {
+  position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none;
+  z-index: 0;
+}
+.node .shape .outline {
+  fill: var(--card-bg); stroke: var(--card-border); stroke-width: 1;
+  stroke-dasharray: var(--card-dash); vector-effect: non-scaling-stroke;
+}
+/* A concentric ring, shown only when selection / a diff state sets --card-ring. */
+.node .shape .ring {
+  fill: none; stroke: var(--card-ring); stroke-width: 3; opacity: 0;
+  transform: scale(1.03); transform-box: fill-box; transform-origin: center;
+  vector-effect: non-scaling-stroke;
+}
+
+.node:not(.kind-rounded) {
+  background: transparent; border: 0; border-radius: 0; outline: 0;
+}
+/* Only the text content is layered above the SVG outline: absolutely
+   positioned badges (attention '!', diff tag) must keep their corner offsets. */
+.node:not(.kind-rounded) > .t,
+.node:not(.kind-rounded) > .s,
+.node:not(.kind-rounded) > .detail { position: relative; z-index: 1; }
+.node .t, .node .s, .node .detail { position: relative; z-index: 1; }
+/* Insets match shapeTextInset() in shapes.ts, so wrapped text and the bottom
+   status line stay clear of slanted sides and the swallowtail. */
+.node.kind-hexagon { --card-inset: 32px; }
+.node.kind-funnel { --card-inset: 30px; padding-bottom: 12px; }
+.node.kind-flag { --card-inset: 36px; }
+/* Diff rings follow the outline on shaped cards, instead of the box outline. */
+.node:not(.kind-rounded).diff-added .shape .ring,
+.node:not(.kind-rounded).diff-changed .shape .ring,
+.node:not(.kind-rounded).diff-removed .shape .ring { opacity: 1; }
 .node .t { display: flex; align-items: flex-start; gap: 8px; min-width: 0; font-size: 12.5px; font-weight: 500; line-height: 17px; }
 .node .t .dot { margin-top: 5px; }
 .node .tt { min-width: 0; white-space: normal; overflow-wrap: anywhere; word-break: normal; }
-.node .s { padding-left: 15px; font-size: 11px; color: var(--muted); line-height: 13px; }
+.node .s { padding-left: 15px; font-size: 11px; color: var(--muted); line-height: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .node.waiting { opacity: 0.8; }
 
+/* skipped: a route not taken — muted grey and faded, never a failure */
+.node.skipped { opacity: var(--skip-opacity); --card-dash: 4 3; --card-style: dashed; }
+.node.skipped:hover { opacity: 0.75; }
+.node.skipped .s { color: var(--muted); }
+
 /* failed: red border and a faint red tint */
-.node.failed { border-color: color-mix(in srgb, var(--failed) 60%, var(--line)); background: color-mix(in srgb, var(--failed) 8%, var(--surface)); }
-.node.failed:hover { border-color: var(--failed); }
+.node.failed { --card-border: color-mix(in srgb, var(--failed) 60%, var(--line)); --card-bg: color-mix(in srgb, var(--failed) 8%, var(--surface)); }
+.node.failed:hover { --card-border: var(--failed); }
 .node.failed .s { color: var(--failed); }
 
 /* needs you: amber border, faint tint and a small '!' badge */
-.node.attention { border-color: color-mix(in srgb, var(--attention) 70%, var(--line)); background: color-mix(in srgb, var(--attention) 7%, var(--surface)); }
-.node.attention:hover { border-color: var(--attention); }
+.node.attention { --card-border: color-mix(in srgb, var(--attention) 70%, var(--line)); --card-bg: color-mix(in srgb, var(--attention) 7%, var(--surface)); }
+.node.attention:hover { --card-border: var(--attention); }
 .node.attention .s { color: var(--attention); }
 .node .bang {
   position: absolute; top: -9px; right: -9px; z-index: 1;
   width: 18px; height: 18px; border-radius: 50%;
   display: flex; align-items: center; justify-content: center;
-  color: var(--accent-fg); background: var(--attention);
+  color: var(--on-status); background: var(--attention);
   border: 2px solid var(--bg); box-sizing: content-box;
 }
 .node .bang svg { display: block; }
 
-/* selected: accent ring */
-.node.sel, .node.sel:hover { border-color: var(--accent); outline: 1px solid var(--accent); }
-.node.failed.sel, .node.failed.sel:hover { border-color: var(--failed); outline-color: var(--failed); }
-.node.attention.sel, .node.attention.sel:hover { border-color: var(--attention); outline-color: var(--attention); }
+/* selected: accent ring. Shaped outlines use a wider concentric stroke instead. */
+.node.sel, .node.sel:hover { --card-border: var(--accent); --card-ring: var(--accent); }
+.node.failed.sel, .node.failed.sel:hover { --card-border: var(--failed); --card-ring: var(--failed); }
+.node.attention.sel, .node.attention.sel:hover { --card-border: var(--attention); --card-ring: var(--attention); }
+.node:not(.kind-rounded).sel .shape .ring { opacity: 1; }
 
 /* status dot */
 .dot { display: inline-block; flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--waiting); vertical-align: middle; }
@@ -65,13 +148,10 @@
   background: var(--bg);
 }
 .elabel.hot { color: var(--muted); }
-
-/* --- Empty canvas hint ------------------------------------------------- */
-.empty-hint {
-  position: absolute; inset: 0; z-index: 4; display: flex; align-items: center; justify-content: center;
-  padding: 24px; text-align: center; pointer-events: none;
-  font-size: 12.5px; line-height: 1.5; color: var(--muted);
-}
+/* route edges show their route name; chosen routes are accented, untaken routes dimmed */
+.elabel.route { color: color-mix(in srgb, var(--accent-text) 75%, var(--muted)); }
+.elabel.route.chosen { color: var(--accent-text); }
+.elabel.route.dim { opacity: 0.4; }
 
 /* --- Controls: ghosted ------------------------------------------------- */
 .react-flow__controls {
@@ -92,6 +172,11 @@
 
 /* --- Node kinds & branches ---------------------------------------------- */
 .node.tinted { border-left: 2px solid color-mix(in srgb, var(--branch) 55%, var(--line)); }
+.node:not(.kind-rounded).tinted { border-left: 0; }
+/* Branch tint wins only when no status / selection / diff color is active. */
+.node.tinted:not(.failed):not(.attention):not(.sel):not(.diff-added):not(.diff-changed):not(.diff-removed) {
+  --card-border: color-mix(in srgb, var(--branch) 55%, var(--line));
+}
 .node .kg { flex: none; width: 11px; text-align: center; font: 11px/17px var(--font-mono); color: var(--muted); }
 .node .detail.mono {
   margin-left: 15px; min-width: 0; font: 10.5px/15px var(--font-mono); color: var(--muted);
@@ -99,10 +184,63 @@
 }
 /* branch workspace id: quiet, tinted like the node's border so nested branches read at a glance */
 .node .detail.mono.ws { color: color-mix(in srgb, var(--branch, var(--accent)) 65%, var(--muted)); }
-.node .kindname { color: var(--accent); }
+.node .kindname { color: var(--accent-text); }
 .node .attempt { color: var(--muted); }
 .node .s > * + *::before { content: " · "; color: var(--line); }
 
-/* fork edges: accent-tinted arrow and marker (class hook); dashing is set inline
-   by the source status, so a fork edge is dashed only while its source is not done. */
-.elabel.fork { color: color-mix(in srgb, var(--accent) 78%, var(--muted)); }
+/* Isolation and PR state indicators stay small and quiet on the status line. */
+.node .iso-tag {
+  position: absolute; top: -8px; right: 10px;
+  padding: 0 5px; font: 10px/15px var(--font-mono); border-radius: var(--radius-xs);
+  color: var(--attention); background: color-mix(in srgb, var(--attention) 14%, var(--surface));
+}
+.node .pr-tag { flex: none; font: 10px/13px var(--font-mono); color: var(--muted); }
+.node .pr-tag.pr-approved, .node .pr-tag.pr-open { color: var(--accent-text); }
+.node .pr-tag.pr-merged { color: var(--done); }
+.node .pr-tag.pr-closed { color: var(--failed); }
+
+/* fork edges: accent-tinted line (class hook); dashing is set inline by the
+   source status, so a fork edge is dashed only while its source is not done. */
+.elabel.fork { color: color-mix(in srgb, var(--accent-text) 78%, var(--muted)); }
+.node .kg { color: var(--accent-text); }
+.node.skipped .kg { color: var(--muted); }
+
+/* --- Proposal diff mode ------------------------------------------------- */
+.diff-bar {
+  position: absolute; top: 12px; left: 12px; z-index: 5;
+  display: flex; align-items: center; gap: 8px;
+}
+.segmented {
+  display: flex; padding: 2px; background: var(--surface);
+  border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
+}
+.segmented button {
+  padding: 4px 10px; font-size: 11.5px; line-height: 16px; color: var(--muted);
+  background: transparent; border: 0; border-radius: 6px; white-space: nowrap;
+}
+.segmented button:hover { color: var(--text); background: var(--bg-hover); }
+.segmented button.active { color: var(--text); background: var(--bg-active); }
+.diff-legend {
+  padding: 3px 8px; font: 11px/16px var(--font-mono); color: var(--muted);
+  background: var(--surface); border: 1px solid var(--line-soft); border-radius: var(--radius-xs);
+}
+.node.diff-added { --card-border: var(--add); --card-ring: color-mix(in srgb, var(--add) 70%, transparent); }
+.node.diff-changed { --card-border: var(--attention); --card-ring: color-mix(in srgb, var(--attention) 60%, transparent); }
+.node.diff-removed {
+  --card-border: var(--del); --card-ring: color-mix(in srgb, var(--del) 55%, transparent);
+  --card-dash: 4 3; --card-style: dashed; opacity: 0.55;
+  --card-bg: color-mix(in srgb, var(--del) 6%, var(--surface));
+}
+.node.diff-removed:hover { opacity: 0.85; }
+.node.diff-unchanged { opacity: 0.6; }
+.node .difftag {
+  position: absolute; top: -8px; left: 10px; padding: 0 5px;
+  font: 10px/15px var(--font-mono); color: var(--on-status); border-radius: var(--radius-xs);
+}
+.node .difftag.added { background: var(--add); }
+.node .difftag.changed { background: var(--attention); }
+.node .difftag.removed { background: var(--del); }
+.node .detail.diff-fields { color: var(--attention); }
+.elabel.diff-added { color: var(--add); }
+.elabel.diff-changed { color: var(--attention); }
+.elabel.diff-removed { color: var(--del); text-decoration: line-through; }

@@ -88,6 +88,8 @@ describe("settings + models with nothing configured", () => {
     expect(s.status).toBe(200);
     expect(s.body).toEqual({
       architectModel: null, defaultNodeModel: null, titleModel: null,
+      prBackend: "auto", reviewRounds: 3, reviewModel: null,
+      podmanAvailable: expect.any(Boolean),
       effective: { architectModel: null, defaultNodeModel: null, titleModel: null }, ready: false, customEndpoints: [],
     });
     expect((await call<ModelOption[]>("GET", "/models")).body).toEqual([]);
@@ -129,6 +131,31 @@ describe("settings + models with nothing configured", () => {
   it("the routes are not mounted when no settings are given", async () => {
     app = createApp({ projectDir });
     expect((await call("GET", "/settings")).status).toBe(404);
+  });
+});
+
+describe("isolation settings and Podman status", () => {
+  it("round-trips prBackend, reviewRounds and reviewModel and validates them", async () => {
+    const updated = await call<SettingsView>("PUT", "/settings", {
+      prBackend: "local", reviewRounds: 5, reviewModel: null,
+    });
+    expect(updated.status).toBe(200);
+    expect(updated.body).toMatchObject({ prBackend: "local", reviewRounds: 5, reviewModel: null });
+    expect((await call("PUT", "/settings", { prBackend: "nope" })).status).toBe(400);
+    expect((await call("PUT", "/settings", { reviewRounds: 0 })).status).toBe(400);
+    expect((await call("PUT", "/settings", { reviewModel: 17 })).status).toBe(400);
+    expect((await call<SettingsView>("GET", "/settings")).body).toMatchObject({ prBackend: "local", reviewRounds: 5 });
+  });
+
+  it("reports Podman availability and setup instructions", async () => {
+    const r = await call<{ available: boolean; commands?: Record<string, string>; rootlessHint?: string }>("GET", "/podman/status");
+    expect(r.status).toBe(200);
+    expect(typeof r.body.available).toBe("boolean");
+    if (!r.body.available) {
+      expect(r.body.commands?.arch).toContain("pacman -S podman");
+      expect(r.body.commands?.debian).toContain("apt install podman");
+      expect(r.body.rootlessHint).toMatch(/subuid|subgid/);
+    }
   });
 });
 

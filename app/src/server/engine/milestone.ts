@@ -1,5 +1,6 @@
 // Milestone-node helpers: candidate files, prompts and approval text.
-// Candidate files are the union of outputs recorded by done nodes of this graph that currently differ from HEAD.
+// The legacy host-isolation path keeps the commit-tool behavior for old graphs and tests.
+// In the branch model (spec D) the milestone becomes the graph PR: see graphPr*Message below.
 import { execFile } from "node:child_process";
 import { resolve, sep } from "node:path";
 import { promisify } from "node:util";
@@ -27,11 +28,8 @@ async function differingFromHead(projectDir: string, files: string[], all = fals
   };
   return [...new Set([...changed, ...untracked])].filter(inProject).sort();
 }
-/**
- * Candidate files a milestone may commit. Scope "graph" (default) limits candidates to graph-produced outputs
- * that differ from HEAD; "working-tree" takes every path in the project's main tree differing from HEAD
- * (deletions included) plus untracked, non-ignored files.
- */
+
+/** Candidate files a legacy milestone may commit. */
 export async function candidateFiles(
   graph: Graph, nodes: RunNodes, projectDir: string, joinFiles: Record<string, string[]> = {}, scope: MilestoneSpec["scope"] = "graph",
 ): Promise<string[]> {
@@ -39,11 +37,10 @@ export async function candidateFiles(
   const produced = graph.nodes
     .filter((n) => nodes[n.id]?.status === "done")
     .flatMap((n) => [...(nodes[n.id]?.outputFiles ?? []), ...(joinFiles[n.id] ?? [])]);
-  const unique = [...new Set(produced)].sort();
-  return differingFromHead(projectDir, unique);
+  return differingFromHead(projectDir, [...new Set(produced)].sort());
 }
 
-/** Milestone conversations are read-only; the only history-changing tool is `commit`. */
+/** Legacy (host-isolation) milestone conversations: read + commit + submit_output. */
 export function milestoneInstructions(node: GraphNode, base: string): string {
   return `${base}
 # Milestone rules (fixed)
@@ -72,11 +69,8 @@ ${approve ? "\n# Approval\nEach proposed commit is held in the user's inbox as \
 ${node.prompt ? `\n# Commit-message guidance\n${node.prompt}\n` : ""}${candidates.length ? "Write commit message(s) and call commit(message, files). Then call submit_output(files: [], summary)." : "No candidate files: call submit_output(files: [], summary) without committing."} Do the work now.`;
 }
 
-/** Continuation message for a resumed milestone: candidates can change between runs, so they are re-listed. */
-export function milestoneResumeMessage(args: {
-  candidates: string[];
-  approve: boolean;
-}): string {
+/** Continuation message for a resumed legacy milestone. */
+export function milestoneResumeMessage(args: { candidates: string[]; approve: boolean }): string {
   const { candidates, approve } = args;
   return `[Graphview] Continue where you left off and finish with submit_output.
 
@@ -88,4 +82,51 @@ ${approve ? "\n# Approval\nEach proposed commit is held in the user's inbox as \
 /** Text of the held inbox item: the proposed message and its exact file list. */
 export function approvalText(message: string, files: string[]): string {
   return `${message}\n\nFiles:\n${files.map((f) => `- ${f}`).join("\n") || "- (none)"}`;
+}
+
+// --- branch model (spec D): milestones are the graph PR -------------------------------
+
+/** Milestone conversations are read-only: they review the graph PR and submit, with no shell or write tool. */
+export function graphPrInstructions(node: GraphNode, base: string): string {
+  return `${base}
+# Milestone rules (graph PR)
+- The engine opens (or updates) the pull request from the graph branch into the base branch. You have no shell and no write/edit tool.
+- Review the graph diff shown in your first message. Call submit_output(files: [], summary) when done reviewing; the engine runs the reviewer, then asks the user before merging the graph PR.
+- The milestone scope option is ignored: the graph PR always contains every commit produced by this graph. Do not use a commit tool.`;
+}
+
+export function graphPrFirstMessage(args: {
+  graph: Graph; node: GraphNode; candidates: string[]; summaries: string[]; approve: boolean;
+  baseBranch?: string; graphBranch?: string; diffStat?: string;
+}): string {
+  const { graph, node, candidates, summaries, approve, baseBranch, graphBranch, diffStat } = args;
+  return `Node "${node.id}" — ${node.title} — of graph "${graph.name}" — Milestone graph PR. This is run 1.
+
+# Upstream handoffs
+${summaries.length ? summaries.join("\n\n") : "- (none)"}
+
+# Graph pull request
+- head: ${graphBranch ?? `gv/${graph.name}/main`}
+- base: ${baseBranch ?? "(the branch the project was on when the graph started)"}
+- diff stat: ${diffStat || "(not yet available)"}
+- produced files: ${candidates.length ? candidates.join(", ") : "(none)"}
+
+# Approval
+The engine holds the merge in your inbox; it merges only after Allow. Deny leaves the graph PR open. ${approve ? "(approve defaults to true for milestones in this model.)" : "The old approve:false setting does not bypass this gate."}
+${node.prompt ? `\n# Milestone guidance\n${node.prompt}\n` : ""}Review the graph PR and call submit_output(files: [], summary). Do the work now.`;
+}
+
+/** Continuation message for a resumed graph-PR milestone. */
+export function graphPrResumeMessage(args: {
+  candidates: string[]; approve: boolean; baseBranch?: string; diffStat?: string;
+}): string {
+  const { candidates, baseBranch, diffStat } = args;
+  return `[Graphview] Continue where you left off and finish with submit_output(files: [], summary).
+
+# Current graph pull request
+- base: ${baseBranch ?? "(unchanged)"}
+- diff stat: ${diffStat || "(none)"}
+- produced files: ${candidates.length ? candidates.join(", ") : "(none)"}
+# Approval
+The final merge into the base branch is held in your inbox for Allow/Deny.`;
 }

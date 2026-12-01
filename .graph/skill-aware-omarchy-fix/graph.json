@@ -1,0 +1,92 @@
+{
+  "name": "skill-aware-omarchy-fix",
+  "goal": "Load skills from .agents/skills (global ~/.agents/skills and project <project>/.agents/skills) by default, and use the user's Omarchy skill plus their real active theme to fix Graphview's Omarchy color scheme so it matches their desktop.",
+  "version": 1,
+  "parallelCap": 2,
+  "nodes": [
+    {
+      "id": "agents-skills",
+      "title": "Load skills from .agents/skills by default",
+      "prompt": "You are working in the Graphview repo (Node >= 22.19 server with Hono in app/src/server, React 19 + Vite client in app/src/client, shared code in app/src/shared). Conventions: 2-space indent, double quotes, explicit .ts/.tsx import extensions, erasableSyntaxOnly TypeScript (no enums, no parameter properties), vitest picks up app/src/**/*.test.ts. Do NOT add npm dependencies. Touch ONLY: app/src/shared/skills.ts, app/src/server/skills.ts, app/src/server/skills.test.ts, app/src/server/skills-api.ts, app/src/server/engine/skills-engine.test.ts, app/src/client/skillsApi.ts, app/src/client/SettingsDialog.tsx, docs/skills.md. Do NOT edit any .css file (another node owns them) — reuse existing class names / token-based inline styles for any small UI badge.\n\nToday skills come only from <configDir>/skills (global, see app/src/server/engine/paths.ts) and <project>/.graph/skills (project); see app/src/server/skills.ts and docs/skills.md. The user keeps their agent skills in the common cross-tool location `.agents/skills/<name>/SKILL.md` (on their machine ~/.agents/skills is likely a symlink into a dotfiles folder such as ~/Documents/sync/.dotfiles/agents/skills, and individual skill folders may be symlinks too). Make Graphview read these by default:\n\n1. Extra read-only sources:\n   - global scope: ~/.agents/skills (default join(homedir(), \".agents\", \"skills\"); env override GRAPHVIEW_AGENTS_SKILLS_DIR; SkillStore options/constructor gets an `agentsGlobalDir` option so tests can point it at a temp dir).\n   - project scope: <projectDir>/.agents/skills.\n   - Precedence inside a scope: the Graphview-managed folder (config skills dir / .graph/skills) wins over .agents/skills for the same name. Across scopes keep the existing rule: any project skill overrides any global skill.\n   - Keep the existing constructor signature working (`new SkillStore(globalDir?)`) — extend it compatibly.\n2. Tolerance for .agents skills (they are written for other tools like Claude Code / opencode): frontmatter may contain extra keys (allowed-tools, license, metadata…) — ignore them; `default` is usually absent -> false; the description may be longer than 300 chars or a YAML block scalar (`description: >` / `|` followed by indented lines). Teach parseSkillMd to read block scalars (fold to one line) for all sources, and for .agents sources collapse whitespace and truncate an over-long description to 300 chars (ending with \"…\") instead of rejecting the skill. Folder names that do not match SKILL_NAME_RE are skipped with the existing once-only warning. Bodies over 64 KB are still skipped with a warning.\n3. Symlinks: for the read-only .agents roots, FOLLOW symlinked roots, skill folders and SKILL.md files (they are user-owned dotfiles); keep the current strict no-symlink rules for the Graphview-managed folders, which Graphview writes to.\n4. Read-only semantics: Graphview never writes to or deletes from .agents/skills. Add an optional `source?: \"graphview\" | \"agents\"` field to SkillSummary (omit or \"graphview\" for managed ones). remove() on a skill that exists only in .agents -> SkillError 409 \"skill \\\"x\\\" is managed in .agents/skills; edit it there\". setDefault() or save() of a name that only exists in .agents writes a Graphview-managed copy in the same scope (which then wins). get/list/listWithContent/defaults/resolve/resolveWithUnknown/load_skill must all see .agents skills; proposeSkill's `previous` should also find an .agents skill.\n5. Settings → Skills (SettingsDialog.tsx + skillsApi.ts): show an \".agents\" badge on skills whose source is \"agents\", hide/disable Delete for them with a tooltip explaining where to edit them; editing or toggling \"Use on every node\" creates a Graphview copy (say so in a short muted note).\n6. Tests must stay hermetic: no test may read the real ~/.agents/skills (existing tests that build `new SkillStore()` or createApp with the default store must point the agents dir at an empty temp dir, e.g. via GRAPHVIEW_AGENTS_SKILLS_DIR set in the test setup, or the store must default to no agents dir when that is needed — pick a clean approach). Add tests in skills.test.ts: global and project .agents skills are listed with source \"agents\"; precedence (graphview over agents within a scope, project over global); symlinked agents root and symlinked skill folder are followed; long / folded descriptions accepted and truncated; extra frontmatter keys ignored; remove refuses 409; setDefault creates a managed copy; malformed ones skipped. Add one test in skills-engine.test.ts that a node's load_skill can load an .agents skill.\n7. docs/skills.md: document the new locations, precedence, read-only behaviour, symlink rule and GRAPHVIEW_AGENTS_SKILLS_DIR.\n\nDone means: the new behaviour works, the listed tests pass and `tsc` is clean.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/shared/skills.ts",
+          "app/src/server/skills.ts",
+          "app/src/server/skills.test.ts",
+          "app/src/server/skills-api.ts",
+          "app/src/server/engine/skills-engine.test.ts",
+          "app/src/client/skillsApi.ts",
+          "app/src/client/SettingsDialog.tsx",
+          "docs/skills.md"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/server/skills.test.ts src/server/engine/skills-engine.test.ts && npx tsc -p ."
+      }
+    },
+    {
+      "id": "omarchy-fix",
+      "title": "Fix Omarchy scheme using the Omarchy skill",
+      "prompt": "You are working in the Graphview repo (Node >= 22.19 server with Hono in app/src/server, React 19 + Vite client in app/src/client, shared code in app/src/shared). Conventions: 2-space indent, double quotes, explicit .ts/.tsx import extensions, erasableSyntaxOnly TypeScript, vitest picks up app/src/**/*.test.ts. Do NOT add npm dependencies. Touch ONLY: app/src/server/omarchy.ts, app/src/server/omarchy.test.ts, app/src/shared/omarchy.ts, app/src/client/omarchyPalette.ts, app/src/client/omarchyPalette.test.ts, app/src/client/theme.ts, app/src/client/theme.test.ts, app/src/client/index.html, the client stylesheets app/src/client/*.css, and docs/omarchy-theme-fix.md. Do NOT edit SettingsDialog.tsx or any skills file (another node is changing them in parallel).\n\nProblem: Graphview has an \"Omarchy\" colour scheme (Settings → Appearance) that should follow the user's active Omarchy desktop theme (Arch + Hyprland), but on the user's machine it does NOT match their colour scheme. How it works today: app/src/server/omarchy.ts reads ~/.config/omarchy/current/theme (env OMARCHY_THEME_DIR overrides) trying colors.toml, alacritty.toml, ghostty.conf, kitty.conf, a light.mode marker and ../theme.name, and serves it at GET /api/omarchy/theme; app/src/client/omarchyPalette.ts maps those colours to the CSS tokens of app/src/client/styles.css; app/src/client/theme.ts applies them as inline custom properties on <html>, polls, and caches in localStorage \"graphview.omarchy\" for the anti-flash script in index.html.\n\nStep 1 — learn how Omarchy really works from the user's Omarchy skill. It lives in the user's agent skills folder, NOT in this repo: run `ls -la ~/.agents/skills/` and read the Omarchy skill with bash (e.g. `cat ~/.agents/skills/omarchy*/SKILL.md`, following symlinks; also read any files it references in its folder). If it is not there, search `~/.agents ~/.claude/skills ~/.config/opencode` for a SKILL.md mentioning omarchy. Follow its guidance on where themes live, which files define the palette (and their exact key names / format), how the current theme is selected and how light/dark is marked. Do not modify anything outside this repo.\n\nStep 2 — inspect the user's REAL active theme read-only: `ls -la ~/.config/omarchy/current/ ~/.config/omarchy/current/theme/`, cat the palette files (colors.toml, alacritty.toml, ghostty.conf, kitty.conf, hyprland.conf, waybar.css, walker.css, btop.theme, neovim.lua … whatever exists), theme.name, and check for any user overrides the skill mentions. Then run the current reader against it (e.g. a small `node --experimental-strip-types` or vitest-free script importing app/src/server/omarchy.ts, or start nothing and call readOmarchyTheme directly) and feed the result through omarchyTokens. Compare: which colours did Graphview pick (background, foreground, accent, ANSI, mode, name) versus what the theme actually uses for its desktop/terminal/UI? Also grep the client CSS files for hard-coded colours (hex, rgb(), named colours) that bypass the tokens and therefore ignore the Omarchy palette.\n\nStep 3 — fix the root causes you found, e.g.: wrong/missing file formats or key names (newer Omarchy formats, sections, quoting, symlink vs copied theme dir, theme.name location), wrong source priority, wrong accent choice (the theme's real accent vs ansi blue), wrong light/dark detection, a mapping in omarchyPalette.ts that drifts too far from the theme (e.g. panel/surface/bubble/line not derived from the theme's own background shades, over-aggressive contrast nudging that changes hues), hard-coded colours in CSS that should use tokens, or stale cache in theme.ts/index.html (bump/version the cache so the old wrong tokens are not reapplied). Keep the System/Light/Dark schemes unchanged and keep the readable-contrast guarantees (text/muted >= 4.5:1) but prefer the theme's own colours wherever they already satisfy them. Keep the reader read-only, never throwing, never taking a path from the request.\n\nStep 4 — tests: add fixtures that reproduce the user's real theme files (copy the exact format/keys you found, the colours themselves are fine to include) to app/src/server/omarchy.test.ts, and assertions in app/src/client/omarchyPalette.test.ts that the key tokens (--bg, --text, --accent, status colours) now equal or closely follow the theme colours. Keep all existing tests passing (update expectations only where the old behaviour was the bug, and say so).\n\nStep 5 — write docs/omarchy-theme-fix.md: what the Omarchy skill says, the user's active theme name and its key colours, what Graphview produced before vs after (a small table of the main tokens), the root causes and the fixes. If something can only be fixed outside this repo, say exactly what the user should do.\n\nDone means: the reader + mapping produce colours that match the user's active theme, tests pass, `tsc` is clean, and the report exists.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/server/omarchy.ts",
+          "app/src/server/omarchy.test.ts",
+          "app/src/shared/omarchy.ts",
+          "app/src/client/omarchyPalette.ts",
+          "app/src/client/omarchyPalette.test.ts",
+          "app/src/client/theme.ts",
+          "app/src/client/theme.test.ts",
+          "app/src/client/index.html",
+          "app/src/client/*.css",
+          "docs/omarchy-theme-fix.md"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/server/omarchy.test.ts src/client/omarchyPalette.test.ts src/client/theme.test.ts && npx tsc -p . && test -s ../docs/omarchy-theme-fix.md"
+      }
+    },
+    {
+      "id": "verify",
+      "title": "Verify everything end to end",
+      "prompt": "You are the final verifier in the Graphview repo (Node/Hono server in app/src/server, React 19 + Vite client in app/src/client, shared code in app/src/shared; 2-space indent, double quotes, explicit .ts/.tsx import extensions; do NOT add npm dependencies). Two changes were made upstream in parallel; read their summaries, docs/skills.md and docs/omarchy-theme-fix.md, and the changed files.\n\n1. Skills from .agents/skills: Graphview now also loads read-only skills from ~/.agents/skills (global, env GRAPHVIEW_AGENTS_SKILLS_DIR) and <project>/.agents/skills (project), with Graphview-managed folders winning within a scope, symlinks followed only for .agents roots, tolerant frontmatter, and a source \"agents\" badge in Settings → Skills. Check: the Architect's list_skills/load_skill and nodes' load_skill go through the same SkillStore and therefore see .agents skills; remove refuses for .agents-only skills; nothing ever writes into .agents/skills; the whole test suite is hermetic (no test reads the real ~/.agents/skills — run `GRAPHVIEW_AGENTS_SKILLS_DIR= npm test` mentally and verify there is no dependence on the home folder). Sanity-check on this machine read-only: `ls ~/.agents/skills` and confirm with a tiny script (node --experimental-strip-types importing app/src/server/skills.ts) that the store lists the user's real skills, including the Omarchy skill.\n2. Omarchy scheme: re-run the real reader against ~/.config/omarchy/current/theme and omarchyTokens on the result; confirm the main tokens match the theme as docs/omarchy-theme-fix.md claims, System/Light/Dark are unchanged, the cache in index.html and theme.ts agree, and no stylesheet still hard-codes colours that should follow the theme.\nFix problems directly with minimal changes. Add a one-line mention of .agents/skills to README.md if it has a skills section.\n\nDone means the full typecheck, test suite and build pass (this is your check).",
+      "input": {
+        "files": [
+          "app/src/server/skills.ts",
+          "app/src/shared/skills.ts",
+          "docs/skills.md",
+          "app/src/server/omarchy.ts",
+          "app/src/client/omarchyPalette.ts",
+          "docs/omarchy-theme-fix.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/**",
+          "docs/skills.md",
+          "docs/omarchy-theme-fix.md",
+          "README.md"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npm test && npm run build"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "agents-skills",
+      "to": "verify",
+      "label": ".agents skills loading + docs"
+    },
+    {
+      "from": "omarchy-fix",
+      "to": "verify",
+      "label": "Omarchy fix + report"
+    }
+  ],
+  "defaultModel": "opencode-go/hy4-flash-free"
+}

@@ -1,0 +1,95 @@
+{
+  "name": "omarchy-auto-theme",
+  "goal": "Add an \"Omarchy\" color scheme to Graphview that follows the active Omarchy desktop theme (colors and light/dark mode) of the user's PC and updates live when the theme changes.",
+  "version": 1,
+  "parallelCap": 2,
+  "nodes": [
+    {
+      "id": "omarchy-reader",
+      "title": "Server: read the active Omarchy theme",
+      "prompt": "You are working in the Graphview repo: a local web app (Node >= 22.19 server with Hono in app/src/server, React 19 + Vite client in app/src/client, shared types in app/src/shared). Conventions: 2-space indent, double quotes, explicit .ts import extensions, erasableSyntaxOnly TypeScript (no enums, no parameter properties), vitest picks up app/src/**/*.test.ts and runs in a node environment. Do NOT add npm dependencies. Touch ONLY app/src/shared/omarchy.ts, app/src/server/omarchy.ts, app/src/server/omarchy.test.ts and app/src/server/app.ts.\n\nBackground: Omarchy is an Arch Linux + Hyprland desktop setup. The active theme lives at ~/.config/omarchy/current/theme (usually a symlink to ~/.local/share/omarchy/themes/<name> or ~/.config/omarchy/themes/<name>; newer versions may copy it instead and write the theme name to ~/.config/omarchy/current/theme.name). A theme directory contains config files for many apps. The Graphview server runs on the same machine (bound to 127.0.0.1), so it can read these files. We are adding an \"Omarchy\" colour scheme to the client that follows this theme; your job is the server side.\n\n1. app/src/shared/omarchy.ts — the contract with the client (another node builds the client from it, keep it exactly like this):\n```ts\nexport interface OmarchyColors {\n  background: string;            // \"#rrggbb\", lowercase\n  foreground: string;\n  accent: string | null;\n  cursor: string | null;\n  selectionBackground: string | null;\n  selectionForeground: string | null;\n  /** ANSI colours 0..15, always length 16; null where the theme does not define one. */\n  ansi: (string | null)[];\n}\nexport type OmarchyTheme =\n  | { available: true; name: string; mode: \"light\" | \"dark\"; source: string; version: string; colors: OmarchyColors }\n  | { available: false; reason: string };\nexport const OMARCHY_THEME_PATH = \"/api/omarchy/theme\";\n```\n\n2. app/src/server/omarchy.ts — export async function readOmarchyTheme(themeDir: string): Promise<OmarchyTheme> and export function defaultOmarchyThemeDir(): string (env OMARCHY_THEME_DIR if set, else join(homedir(), \".config/omarchy/current/theme\")). It must never throw; any problem becomes { available: false, reason } with a short human-readable reason (e.g. \"No Omarchy theme found at ~/.config/omarchy/current/theme\"). Read-only; never take a path from the request. Parsing, in this order, first file that yields background AND foreground wins (record its file name in `source`):\n   a. colors.toml (newer Omarchy): flat `key = \"#hex\"` lines; keys background, foreground, accent, cursor, selection_background, selection_foreground, color0..color15.\n   b. alacritty.toml: tables [colors.primary] background/foreground, [colors.normal] and [colors.bright] black red green yellow blue magenta cyan white (normal -> ansi 0..7, bright -> 8..15), [colors.cursor] cursor, [colors.selection] background/text. Values may be \"#rrggbb\", '#rrggbb' or \"0xrrggbb\".\n   c. ghostty.conf (`background = #..`, `foreground = ..`, `palette = N=#..`, `selection-background`, `cursor-color`) then kitty.conf (`background #..`, `foreground`, `color0`..`color15`, `selection_background`, `cursor`).\n   Write a tiny tolerant line parser (comments with #, quotes, inline tables are not needed); no TOML library. Normalise every colour to lowercase #rrggbb (accept #rgb, #rrggbb, 0xrrggbb, and drop alpha from #rrggbbaa); invalid values become null. If bright ANSI colours are missing, copy the normal ones.\n   mode: \"light\" if the theme directory contains a file named light.mode (Omarchy's marker for light themes), otherwise infer from the relative luminance of background (< 0.4 -> dark).\n   name: contents of ../theme.name next to the theme dir if present (trimmed), else basename of realpath(themeDir).\n   version: a short sha1 hex of JSON.stringify({ name, mode, colors }) so the client can cheaply detect changes.\n\n3. app/src/server/app.ts — register `app.get(OMARCHY_THEME_PATH, ...)` in createApp next to the other global routes (e.g. right after /api/fs/dirs, and in any case BEFORE `app.route(\"/api\", defaultApi)`), returning c.json(await readOmarchyTheme(dir)) with header Cache-Control: no-store. Add an optional createApp option `omarchyThemeDir?: string` (default defaultOmarchyThemeDir()) so tests can point it at a temp dir. Read the theme on each request (files are tiny); do not cache.\n\n4. app/src/server/omarchy.test.ts — using temp directories (fs.mkdtemp in os.tmpdir(), cleaned up after): colors.toml theme; alacritty.toml theme with 0x values and missing bright colours; ghostty and kitty fallbacks; light.mode -> light; luminance inference; theme.name vs symlink realpath name; missing dir and missing colours -> available:false without throwing; version changes when a colour changes. Also one route test through createApp (look at app/src/server/api.test.ts for how the app is built in tests) that GETs /api/omarchy/theme with omarchyThemeDir pointing at a fixture.\n\nDone means: the files exist, the new tests pass and the typecheck is clean.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/shared/omarchy.ts",
+          "app/src/server/omarchy.ts",
+          "app/src/server/omarchy.test.ts",
+          "app/src/server/app.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/server/omarchy.test.ts && npx tsc -p ."
+      }
+    },
+    {
+      "id": "omarchy-client",
+      "title": "Client: Omarchy color scheme option",
+      "prompt": "You are working in the Graphview repo: a React 19 + Vite web client in app/src/client (2-space indent, double quotes, explicit .ts/.tsx import extensions, erasableSyntaxOnly TypeScript; vitest picks up app/src/**/*.test.ts and runs in a node environment). Do NOT add npm dependencies. Touch ONLY app/src/client/theme.ts, app/src/client/theme.test.ts, app/src/client/omarchyPalette.ts, app/src/client/omarchyPalette.test.ts, app/src/client/index.html, app/src/client/SettingsDialog.tsx and app/src/client/settings.css.\n\nGoal: add a fourth colour scheme, \"Omarchy\", next to System / Light / Dark. It follows the user's active Omarchy desktop theme (Arch + Hyprland): its colours AND its light/dark mode, and updates live when the user switches desktop themes.\n\nRead first: app/src/shared/omarchy.ts (written upstream: OmarchyTheme, OmarchyColors, OMARCHY_THEME_PATH = \"/api/omarchy/theme\"; the server returns { available: true, name, mode, source, version, colors } or { available: false, reason }). Read app/src/client/theme.ts (existing System/Light/Dark logic: localStorage key \"graphview.theme\", data-theme=\"light\"|\"dark\" + style.colorScheme on <html>, matchMedia listener, storage listener, useTheme hook), the anti-flash inline script in app/src/client/index.html, the AppearanceTab in SettingsDialog.tsx, and the token blocks at the top of app/src/client/styles.css (:root = dark default, :root[data-theme=\"dark\"], :root[data-theme=\"light\"]). Do not edit styles.css.\n\n1. app/src/client/omarchyPalette.ts — a PURE mapping, no DOM: export function omarchyTokens(colors: OmarchyColors, mode: \"light\" | \"dark\"): Record<string, string> returning a value for EVERY colour token declared in the styles.css :root block (e.g. --bg --panel --surface --bubble --bg-hover --bg-active --line --line-soft --text --muted --accent --accent-fg --accent-hover --accent-text --add --del --file --waiting --ready --running --done --you --check --failed --attention --arch --on-status --dot --edge --edge-arrow --scrim --shadow-pop; read the file and include any other colour token you find; skip non-colour tokens like radii, fonts, --t, --skip-opacity, and tokens defined as var()/color-mix of other tokens such as --surface-2 and --composer-focus). Keep Graphview's calm, flat, monochrome look: --bg = background; --panel a hair darker than bg (lighter-is-darker rule mirrored for light mode, like the existing palettes); --surface a hair lifted from bg toward foreground; --bubble a bit more; --bg-hover/--bg-active as low-alpha foreground; --line/--line-soft and --dot/--edge/--edge-arrow as foreground mixed into background at small percentages; --text = foreground; --muted a foreground/background mix that is nudged until it reaches >= 4.5:1 contrast on --bg and --surface. Accent = colors.accent ?? ansi[4] ?? the default palette accent; --accent-fg black or white by best contrast; --accent-hover slightly shifted; --accent-text the accent nudged to >= 4.5:1 on --bg. Status/diff from ANSI: green ansi[2] -> --add/--done, red ansi[1] -> --del/--failed/--you, yellow ansi[3] -> --check/--attention, blue ansi[4] -> --file, magenta ansi[5] -> --running/--arch, --waiting/--ready greys from the fg/bg mix; each nudged to >= 3:1 on --bg; when an ANSI colour is null use the matching value of the built-in dark or light palette (per mode). --on-status: dark or light, whichever contrasts better with the status colours. --scrim / --shadow-pop: as in the built-in palette of the same mode. Implement small hex helpers (parse, mix, relative luminance, contrast ratio) in this file and export what the tests need.\n\n2. app/src/client/theme.ts — extend ThemePref with \"omarchy\" (THEME_PREFS = [\"system\", \"light\", \"dark\", \"omarchy\"]; getThemePref must accept it). When the pref is \"omarchy\": fetch OMARCHY_THEME_PATH (cache: \"no-store\"); on success set data-theme and style.colorScheme to theme.mode and set every token from omarchyTokens() as an inline custom property on document.documentElement (style.setProperty); resolved = theme.mode. Poll every 3 seconds while the pref is \"omarchy\" and the page is visible, and re-fetch immediately on window focus and visibilitychange; re-apply only when `version` changed. Stop polling and REMOVE every inline token property when switching to another pref. If the theme is unavailable or the fetch fails, fall back to system resolution (no inline tokens) but keep the pref \"omarchy\" so it recovers when the theme appears. Cache the last good result in localStorage key \"graphview.omarchy\" as JSON { version, name, mode, tokens } and apply it synchronously first so there is no flash. Expose Omarchy state to React: extend useTheme() to also return omarchy: { status: \"off\" | \"loading\" | \"ok\" | \"unavailable\"; name?: string; reason?: string }. Keep everything safe without DOM, fetch, storage or matchMedia (tests), like the existing code. Keep the storage-event sync for both keys.\n\n3. app/src/client/index.html — extend the inline anti-flash script: when the stored pref is \"omarchy\", read \"graphview.omarchy\", and if it parses, set data-theme/colorScheme to its mode and set each token whose key starts with \"--\" and whose value is a string; otherwise fall back to system resolution. All in try/catch. Keep it consistent with theme.ts.\n\n4. SettingsDialog.tsx AppearanceTab — add \"Omarchy\" as the fourth segment (the arrow-key handling already iterates THEME_PREFS). Update the help text to: \"System follows your operating system's light or dark setting. Omarchy follows your active Omarchy desktop theme.\" When Omarchy is chosen show a muted status line: \"Following: <Theme Name> (Dark)\" (title-case the name: \"tokyo-night\" -> \"Tokyo Night\"), \"Looking for your Omarchy theme…\" while loading, or \"Omarchy theme not found: <reason>. Using System for now.\" when unavailable. settings.css: adjust only if the 4-segment control needs it, using tokens only (never hard-code colours).\n\n5. Tests: app/src/client/omarchyPalette.test.ts — every expected token is present and is a valid colour string; contrast guarantees (--text, --muted, --accent-text on --bg; --accent-fg on --accent) for a dark theme (e.g. Tokyo Night: bg #1a1b26 fg #a9b1d6), a light theme (e.g. bg #fafafa fg #383a42) and a low-contrast/ugly theme; null ANSI entries fall back. app/src/client/theme.test.ts — keep the existing tests passing and add: \"omarchy\" is a valid pref; with stubbed fetch/document/localStorage (vi.stubGlobal, restore after), choosing omarchy applies tokens + data-theme from the response, caches to \"graphview.omarchy\", and switching back to \"dark\" removes the inline tokens; an {available:false} response falls back to system. Use fake timers for polling.\n\nDone means: the files exist, the tests pass and the typecheck is clean.",
+      "input": {
+        "files": [
+          "app/src/shared/omarchy.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/client/theme.ts",
+          "app/src/client/theme.test.ts",
+          "app/src/client/omarchyPalette.ts",
+          "app/src/client/omarchyPalette.test.ts",
+          "app/src/client/index.html",
+          "app/src/client/SettingsDialog.tsx",
+          "app/src/client/settings.css"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/client/theme.test.ts src/client/omarchyPalette.test.ts && npx tsc -p ."
+      }
+    },
+    {
+      "id": "verify-omarchy",
+      "title": "Verify Omarchy scheme end to end",
+      "prompt": "You are the final verifier for the new \"Omarchy\" colour scheme in Graphview (Node/Hono server in app/src/server, React 19 + Vite client in app/src/client, shared types in app/src/shared). Do NOT add npm dependencies. Repo style: 2-space indent, double quotes, explicit .ts/.tsx import extensions.\n\nWhat was built upstream: the server reads the active Omarchy desktop theme (~/.config/omarchy/current/theme, overridable with env OMARCHY_THEME_DIR; colors.toml, then alacritty.toml, ghostty.conf, kitty.conf; light.mode marker) and serves it at GET /api/omarchy/theme (app/src/server/omarchy.ts, app/src/shared/omarchy.ts, route in app/src/server/app.ts). The client adds a fourth scheme \"omarchy\" (app/src/client/theme.ts) that maps the theme colours to Graphview's CSS tokens (app/src/client/omarchyPalette.ts), applies them as inline custom properties on <html>, polls for changes, caches the last result in localStorage \"graphview.omarchy\" for the anti-flash script in index.html, and is selectable in Settings > Appearance.\n\nRead the upstream summaries and the changed files, then check and fix directly:\n1. Shared contract: server and client agree on the OmarchyTheme shape and the path; the route is registered before the legacy `/api` router and is reachable through the Vite dev proxy (\"/api/\" is proxied).\n2. omarchyTokens covers every colour token declared in the :root block of app/src/client/styles.css (compare token by token); nothing a stylesheet needs stays on the base palette by accident.\n3. Switching Omarchy -> Light/Dark/System removes all inline tokens and stops polling; the System, Light and Dark schemes behave exactly as before; polling stops when the page is hidden; fetch errors never throw into React.\n4. index.html inline script and theme.ts agree on keys, values and fallback rules.\n5. The server reader never throws, never follows a path from the request, and handles a missing ~/.config/omarchy gracefully (Graphview also runs on machines without Omarchy).\n6. Add a short \"Color schemes\" note to README.md (find the most fitting place) explaining System / Light / Dark / Omarchy, where the Omarchy theme is read from, and the OMARCHY_THEME_DIR override.\nKeep fixes minimal.\n\nDone means the full typecheck, test suite and build pass (this is your check).",
+      "input": {
+        "files": [
+          "app/src/shared/omarchy.ts",
+          "app/src/server/omarchy.ts",
+          "app/src/server/app.ts",
+          "app/src/client/theme.ts",
+          "app/src/client/omarchyPalette.ts",
+          "app/src/client/index.html",
+          "app/src/client/SettingsDialog.tsx"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/client/**",
+          "app/src/server/omarchy.ts",
+          "app/src/server/omarchy.test.ts",
+          "app/src/server/app.ts",
+          "app/src/shared/omarchy.ts",
+          "README.md"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npm test && npm run build"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "omarchy-reader",
+      "to": "omarchy-client",
+      "label": "shared/omarchy.ts contract + /api/omarchy/theme"
+    },
+    {
+      "from": "omarchy-reader",
+      "to": "verify-omarchy",
+      "label": "server reader + route"
+    },
+    {
+      "from": "omarchy-client",
+      "to": "verify-omarchy",
+      "label": "Omarchy scheme in client"
+    }
+  ],
+  "defaultModel": "opencode-go/hy4-flash-free"
+}

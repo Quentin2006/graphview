@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, ApiError, projectApi, type BrowseResult, type GraphSummary, type ProjectSummary } from "./api.ts";
+import { finishedCount } from "./status.ts";
+import { sortGraphs } from "./sidebarOrder.ts";
 
 /* ---- Inline SVG icons (stroke = currentColor; sized by svg.ic in styles.css) ---- */
 const Svg = ({ children }: { children: ReactNode }) => (
@@ -15,6 +17,8 @@ export const Icon = {
   X: () => <Svg><path d="m4 4 8 8M12 4l-8 8" /></Svg>,
   Play: () => <Svg><path d="M5 3.2v9.6L12.5 8 5 3.2Z" /></Svg>,
   Pause: () => <Svg><path d="M5.5 3.5v9M10.5 3.5v9" /></Svg>,
+  Check: () => <Svg><path d="m3 8.5 3.2 3.2L13 5" /></Svg>,
+  Reopen: () => <Svg><path d="M3.5 7.5a4.5 4.5 0 1 1 .8 3.3M3.5 4v3.5H7" /></Svg>,
   Up: () => <Svg><path d="M8 13V3.5M4 7l4-3.5L12 7" /></Svg>,
   Home: () => <Svg><path d="M2.5 7.6 8 3l5.5 4.6M4 6.8v5.7c0 .4.3.7.7.7h6.6c.4 0 .7-.3.7-.7V6.8" /></Svg>,
   Gear: () => <Svg><g transform="scale(.6667)" strokeWidth="2.4"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" /></g></Svg>,
@@ -34,6 +38,8 @@ export interface ActivityRow {
   title: string;
   /** Optional muted detail (question text, failure reason...). */
   text: string;
+  /** Optional count pill (e.g. number of pending proposals). */
+  badge?: number;
   selected: boolean;
   onClick: () => void;
 }
@@ -53,6 +59,8 @@ export interface SidebarProps {
   onGraphDeleted: (projectId: string, graphName: string) => void;
   /** Enter the "new graph" draft state for a project. */
   onNewGraph: (projectId: string) => void;
+  /** Optional notification when Finish or Reopen changes a graph's status. */
+  onGraphStatusChanged?: (projectId: string, name: string, status: string) => void;
   /** Open graph's activity; null when no graph is open. `rows` are by urgency, `done` is collapsed by default. */
   activity: { graph: string; rows: ActivityRow[]; done: ActivityRow[] } | null;
   collapsed: boolean;
@@ -160,74 +168,92 @@ function graphStatusText(g: GraphSummary): string {
   if (failed > 0) return `${failed} failed`;
   if (g.draft || g.status === "draft") return "draft";
   if (g.status === "attention") return "needs you";
+  if (g.status === "done") {
+    const finished = finishedCount(g.counts);
+    return finished > 0 ? `${finished} done` : "done";
+  }
   return g.status;
 }
 
-/** Urgency order: failed, needs you, running, the rest; by name within a bucket. */
-function graphRank(g: GraphSummary): number {
-  if (g.invalid || (g.counts.failed ?? 0) > 0) return 0;
-  if (g.needYou > 0) return 1;
-  if (g.status === "running") return 2;
-  return 3;
-}
-function sortGraphs(list: GraphSummary[]): GraphSummary[] {
-  return list.map((g, i) => ({ g, i }))
-    .sort((a, b) => graphRank(a.g) - graphRank(b.g) || a.g.name.localeCompare(b.g.name) || a.i - b.i)
-    .map((x) => x.g);
-}
-
-function GraphRow({ g, active, onOpen, onDelete }: {
+function GraphRow({ g, active, onOpen, onDelete, onFinish, onReopen }: {
   g: GraphSummary; active: boolean; onOpen: () => void; onDelete: () => Promise<void>;
+  onFinish: () => Promise<string>; onReopen: () => Promise<string>;
 }) {
-  const [confirming, setConfirming] = useState(false);
+  const [confirming, setConfirming] = useState<"" | "delete" | "finish">("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const del = async () => {
+  const finished = g.status === "finished";
+  const run = async (fn: () => Promise<unknown>, clear: boolean) => {
     setBusy(true); setError("");
-    try { await onDelete(); setConfirming(false); }
-    catch (e) { setError(errText(e)); setConfirming(false); }
+    try { await fn(); if (clear) setConfirming(""); }
+    catch (e) { setError(errText(e)); setConfirming(""); }
     finally { setBusy(false); }
   };
+  const del = () => run(onDelete, true);
+  const finish = () => run(onFinish, true);
+  const reopen = () => run(onReopen, false);
   const sub = g.invalid ? (g.error ?? "invalid graph") : graphStatusText(g);
   const tip = [g.goal || g.name, g.needYou > 0 ? `${g.needYou} need you` : "", g.invalid ? sub : ""].filter(Boolean).join("\n");
   if (confirming) {
     return (
       <div className="trow confirm" onClick={(e) => e.stopPropagation()}>
         <div className="confirmbox">
-          <span title={g.name}>Delete “{g.name}”?</span>
-          <button className="danger sm" disabled={busy} onClick={() => void del()}>{busy ? "…" : "Delete"}</button>
-          <button className="sm" disabled={busy} onClick={() => setConfirming(false)}>Keep</button>
+          <span title={g.name}>{confirming === "finish"
+            ? <>Finish “{g.name}”? Its containers will be stopped.</>
+            : <>Delete “{g.name}”?</>}</span>
+          <button className={"sm" + (confirming === "finish" ? " primary" : " danger")} disabled={busy}
+            onClick={() => void (confirming === "finish" ? finish() : del())}>
+            {busy ? "…" : confirming === "finish" ? "Finish" : "Delete"}
+          </button>
+          <button className="sm" disabled={busy} onClick={() => setConfirming("")}>Keep</button>
         </div>
       </div>
     );
   }
   return (
     <>
-      <div className={"trow" + (active ? " active" : "")} onClick={onOpen} title={tip}>
+      <div className={"trow" + (active ? " active" : "") + (finished ? " finished" : "")} onClick={onOpen} title={tip}>
         <span className={"sdot " + g.status} style={{ background: graphDot(g) }} />
         <div className="tbody">
           <div className="tname">{g.name}</div>
           <div className={"tsub" + (g.invalid ? " bad" : "")}>{sub}</div>
         </div>
         {g.needYou > 0 && <span className="bang hide-on-hover" title={`${g.needYou} need you`} aria-label={`${g.needYou} need you`}>!</span>}
-        <button className="iconbtn danger del" title="Delete graph" aria-label={`Delete graph ${g.name}`}
-          onClick={(e) => { e.stopPropagation(); setError(""); setConfirming(true); }}><Icon.Trash /></button>
+        <span className="acts graph-acts" onClick={(e) => e.stopPropagation()}>
+          {finished ? (
+            <button className="iconbtn hov" title="Reopen graph" aria-label={`Reopen graph ${g.name}`} disabled={busy}
+              onClick={() => void reopen()}><Icon.Reopen /></button>
+          ) : (
+            <button className="iconbtn hov" title="Finish graph (stop its containers)" aria-label={`Finish graph ${g.name}`} disabled={busy}
+              onClick={() => { setError(""); setConfirming("finish"); }}><Icon.Check /></button>
+          )}
+          <button className="iconbtn danger del" title="Delete graph" aria-label={`Delete graph ${g.name}`}
+            onClick={(e) => { e.stopPropagation(); setError(""); setConfirming("delete"); }}><Icon.Trash /></button>
+        </span>
       </div>
       {error && <div className="errors">{error}</div>}
     </>
   );
 }
 
-function ProjectNode({ project, graphs, open, current, onToggle, onOpen, onRemoved, onNewGraph, onGraphDeleted }: {
+function ProjectNode({ project, graphs, open, current, onToggle, onOpen, onRemoved, onNewGraph, onGraphDeleted, onStatusChanged }: {
   project: ProjectSummary; graphs: GraphSummary[] | undefined; open: boolean;
   current: SidebarProps["current"]; onToggle: () => void; onOpen: (name: string) => void; onRemoved: () => void;
-  onNewGraph: () => void; onGraphDeleted: (name: string) => void;
+  onNewGraph: () => void; onGraphDeleted: (name: string) => void; onStatusChanged?: (name: string, status: string) => void;
 }) {
   const [removing, setRemoving] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const client = projectApi(project.id);
-  const sorted = useMemo(() => (graphs ? sortGraphs(graphs) : undefined), [graphs]);
+  /** Local status overrides: the parent's summary poll may not include the new status immediately. */
+  const [overrides, setOverrides] = useState<Record<string, string>>({});
+  const sorted = useMemo(() => (graphs
+    ? sortGraphs(graphs.map((g) => (overrides[g.name] ? { ...g, status: overrides[g.name]! } : g)))
+    : undefined), [graphs, overrides]);
+  const applyStatus = (name: string, status: string) => {
+    setOverrides((o) => ({ ...o, [name]: status }));
+    onStatusChanged?.(name, status);
+  };
   const remove = async () => {
     setBusy(true); setError("");
     try { await api.removeProject(project.id); onRemoved(); }
@@ -267,7 +293,9 @@ function ProjectNode({ project, graphs, open, current, onToggle, onOpen, onRemov
           {sorted?.length === 0 && <div className="sb-note">No graphs yet</div>}
           {sorted?.map((g) => (
             <GraphRow key={g.name} g={g} active={current?.projectId === project.id && current.name === g.name}
-              onOpen={() => onOpen(g.name)} onDelete={async () => { await client.deleteGraph(g.name); onGraphDeleted(g.name); }} />
+              onOpen={() => onOpen(g.name)} onDelete={async () => { await client.deleteGraph(g.name); onGraphDeleted(g.name); }}
+              onFinish={async () => { const r = await client.finishGraph(g.name); applyStatus(g.name, "finished"); return r.previousStatus; }}
+              onReopen={async () => { const r = await client.reopenGraph(g.name); applyStatus(g.name, r.status); return r.status; }} />
           ))}
         </div>
       )}
@@ -286,6 +314,7 @@ function ActivityItem({ r }: { r: ActivityRow }) {
       <div className="abody">
         <div className="atitle">{r.title}</div>
         {r.text && <div className="atext">{r.text}</div>}
+        {r.badge ? <span className="abadge">{r.badge}</span> : null}
       </div>
     </div>
   );
@@ -363,7 +392,8 @@ export function Sidebar(p: SidebarProps) {
               open={!!p.expanded[proj.id]} current={p.current}
               onToggle={() => p.onToggle(proj.id)} onOpen={(n) => p.onOpen(proj.id, n)}
               onRemoved={() => p.onProjectRemoved(proj.id)}
-              onNewGraph={() => p.onNewGraph(proj.id)} onGraphDeleted={(n) => p.onGraphDeleted(proj.id, n)} />
+              onNewGraph={() => p.onNewGraph(proj.id)} onGraphDeleted={(n) => p.onGraphDeleted(proj.id, n)}
+              onStatusChanged={(n, status) => p.onGraphStatusChanged?.(proj.id, n, status)} />
           ))}
           {!p.projects.length && <div className="sb-note">No projects</div>}
           {p.activity && <ActivitySection key={p.activity.graph} activity={p.activity} />}

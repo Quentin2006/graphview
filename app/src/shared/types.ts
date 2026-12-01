@@ -16,7 +16,27 @@ export interface OutputContract {
   check?: string;
 }
 
-export type NodeKind = "agent" | "command" | "join" | "milestone";
+export type NodeKind = "agent" | "command" | "join" | "milestone" | "condition";
+
+/** One way out of a condition node. Route names are unique within the node. */
+export interface ConditionRoute {
+  /** ^[a-z0-9][a-z0-9-]{0,31}$ */
+  name: string;
+  /** Shown to an upstream agent so it knows when to pick this route. */
+  description?: string;
+  /** Command parent only: integers 0..255. */
+  exitCodes?: number[];
+  /** Command parent only: JavaScript regex source tested against stdout+stderr. */
+  match?: string;
+}
+
+/** Routing rules for a condition node. The node itself runs no LLM and no shell. */
+export interface ConditionSpec {
+  /** At least two routes. */
+  routes: ConditionRoute[];
+  /** Name of one of the routes, used when no route matches. */
+  default?: string;
+}
 
 export interface JoinSpec {
   mode: "merge-all" | "pick-one";
@@ -25,6 +45,26 @@ export interface JoinSpec {
   /** Required when pickBy is "agent". */
   criteria?: string;
 }
+
+/**
+ * An extra host path bind-mounted into a container node. Paths are absolute or start with "~",
+ * have no ".." segment or NUL, and may not be a protected system directory or its parent.
+ * "why" is a non-empty sentence shown in the approval UI. At most 10 per node.
+ */
+export interface NodeMount {
+  path: string;
+  /** Read-only unless the node needs to write there. */
+  mode: "ro" | "rw";
+  /** Non-empty reason, e.g. "needs ~/.config/hypr to verify the keybindings". */
+  why: string;
+}
+
+/**
+ * Running environment of a node. Omitted means "container" (Podman rootless, root inside maps to the host user).
+ * "host" runs in the server process with today's command gate and lock; it exists only for tasks that need the
+ * real machine (desktop/Hyprland, ~/.config, hardware). Allowed on agent and command nodes.
+ */
+export type Isolation = "container" | "host";
 
 export interface MilestoneSpec {
   /** Default false. When true the proposed commit is held for user Allow/Deny. */
@@ -40,11 +80,11 @@ export interface GraphNode {
   prompt: string;
   input: InputContract;
   output: OutputContract;
-  /** Allowed on agent, command (forbidden) and join; forbidden on milestone. */
+  /** Allowed on agent and join; forbidden on command, milestone and condition. */
   model?: string;
   /** Missing means "agent". */
   kind?: NodeKind;
-  /** 1..5, default 1. Not allowed on milestone. */
+  /** 1..5; default 5 for agent/join and 1 for command/milestone/condition. Not allowed on milestone or condition. */
   maxAttempts?: number;
   /** Required on command nodes, forbidden elsewhere. Run with bash in the node's workspace. */
   command?: string;
@@ -54,6 +94,22 @@ export interface GraphNode {
   join?: JoinSpec;
   /** Milestone nodes only. */
   milestone?: MilestoneSpec;
+  /** Required on condition nodes, forbidden elsewhere. */
+  condition?: ConditionSpec;
+  /** Extra skills for this node, on top of the default skills. Agent and join nodes only; at most 20 distinct names. */
+  skills?: string[];
+  /** Default "container". Agent and command nodes only; join/condition/milestone nodes have no such option. */
+  isolation?: Isolation;
+  /**
+   * Agent and command nodes only. Default true on agent nodes. When false, the node's commit/PR is merged without
+   * the reviewer loop. Ignored on command nodes (commands are never reviewed).
+   */
+  review?: boolean;
+  /**
+   * Extra host paths bind-mounted at the SAME absolute path in the lane container. Agent, command and join nodes
+   * only; at most 10. The container's lane clone is always mounted rw and needs no entry here.
+   */
+  mounts?: NodeMount[];
 }
 
 export interface GraphEdge {
@@ -61,8 +117,10 @@ export interface GraphEdge {
   to: string;
   /** The contract handed over, shown on the edge. */
   label: string;
-  /** A fork edge starts a branch in a detached worktree snapshotted from `from`'s workspace. */
+  /** A fork edge starts a git branch and lane, snapshotted from `from`'s target branch at the fork point. */
   fork?: boolean;
+  /** Route an edge leaving a condition belongs to; forbidden on other edges. */
+  route?: string;
 }
 
 export interface Graph {

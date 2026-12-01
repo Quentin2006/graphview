@@ -9,6 +9,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
+import { approvalText, graphPrFirstMessage, graphPrResumeMessage } from "./milestone.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
 
@@ -253,4 +254,21 @@ describe("milestone conversations and scope", () => {
     expect(first).not.toContain("- extra.txt");
     expect(done.nodes.m.commits ?? []).toHaveLength(0);
   }, 90_000);
+});
+
+describe("milestone as the graph PR", () => {
+  it("describes the graph PR, ignores the old scope and gates the merge on approval", () => {
+    const node: GraphNode = { id: "m", title: "M", kind: "milestone", prompt: "", milestone: { scope: "working-tree", approve: false },
+      input: { files: [] }, output: { files: [], summary: true } };
+    const graph: Graph = { name: "g", goal: "graph PR", version: 1, parallelCap: 2, nodes: [node], edges: [] };
+    const first = graphPrFirstMessage({ graph, node, candidates: ["a.txt"], summaries: [], approve: false,
+      baseBranch: "main", graphBranch: "gv/g/main", diffStat: "a.txt | 1 +" });
+    expect(first).toContain("Milestone graph PR");
+    expect(first).toContain("gv/g/main");
+    expect(first).toContain("a.txt");
+    expect(first).toContain("only after Allow");
+    expect(first).not.toContain("commit(message");
+    expect(graphPrResumeMessage({ candidates: [], approve: true, baseBranch: "main" })).toContain("Allow/Deny");
+    expect(approvalText("Merge graph PR", [])).toContain("- (none)");
+  });
 });

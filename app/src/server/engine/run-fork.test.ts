@@ -7,6 +7,8 @@ import { join } from "node:path";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
 import { nodeModels } from "../testing/nodemodels.ts";
+import { resetTestFakePodman } from "./run.ts";
+import { resetPodmanCache } from "./podman.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
 
@@ -33,7 +35,7 @@ beforeEach(() => {
 afterEach(async () => {
   await engine?.close().catch(() => {});
   engine = undefined;
-  for (const k of ["GRAPHVIEW_DATA_DIR"]) delete process.env[k];
+  for (const k of ["GRAPHVIEW_DATA_DIR", "GV_TEST_HOST_ISOLATION", "GV_TEST_FAKE_PODMAN"]) delete process.env[k];
 });
 
 function agent(id: string, directive: string, outputs: string[], inputs: string[] = []): GraphNode {
@@ -340,3 +342,36 @@ describe("fork workspaces, command nodes and retries", () => {
   }, 180_000);
 });
 
+
+describe("branch-model forks and joins", () => {
+  beforeEach(() => {
+    process.env.GV_TEST_HOST_ISOLATION = "0";
+    process.env.GV_TEST_FAKE_PODMAN = "1";
+    resetTestFakePodman();
+    resetPodmanCache();
+  });
+
+  it("forks become lanes and branches, and the join merges them into the graph branch", async () => {
+    const quick = (id: string, directive: string, outputs: string[]) => ({ ...agent(id, directive, outputs), review: false });
+    await setup(forkGraph(
+      quick("up", "WRITE base.txt|base; SUBMIT", ["base.txt"]),
+      quick("left", "WRITE left.txt|L; SUBMIT", ["left.txt"]),
+      quick("right", "WRITE right.txt|R; SUBMIT", ["right.txt"]),
+      { ...joinNode("join", 1), prompt: "DIRECTIVE: SUBMIT", review: false },
+    ), true);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const v = await waitDone("g");
+    expect(v.nodes.up.status).toBe("done");
+    expect(v.nodes.left.status).toBe("done");
+    expect(v.nodes.right.status).toBe("done");
+    expect(v.nodes.join.status).toBe("done");
+    for (const root of ["left", "right"]) expect(git("rev-parse", "--verify", `gv/g/f/${root}`)).toMatch(/^[0-9a-f]{40}$/);
+    const lanes = Object.values(v.lanes ?? {});
+    expect(lanes.length).toBeGreaterThanOrEqual(4);
+    expect(lanes.every((l: any) => existsSync(join(l.dir, ".git")))).toBe(true);
+    const branchFiles = git("ls-tree", "-r", "--name-only", "gv/g/main").split("\n");
+    expect(branchFiles).toContain("base.txt");
+    expect(branchFiles).toContain("left.txt");
+    expect(branchFiles).toContain("right.txt");
+  }, 120_000);
+});

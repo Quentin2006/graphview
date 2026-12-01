@@ -13,7 +13,7 @@
 .md h4, .md h5, .md h6 { font-size: 13px; }
 .md h5, .md h6 { color: var(--muted); }
 
-.md a { color: var(--accent); text-decoration: none; overflow-wrap: anywhere; }
+.md a { color: var(--accent-text); text-decoration: none; overflow-wrap: anywhere; }
 .md a:hover { text-decoration: underline; }
 .md strong { font-weight: 600; }
 .md del { color: var(--muted); }

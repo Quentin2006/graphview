@@ -1,0 +1,160 @@
+{
+  "name": "condition-route-node",
+  "goal": "Add a Condition node kind to Graphview that routes the graph down one of several labeled edges based on its parent's result: a command's exit code/output, or an agent's chosen route.",
+  "version": 1,
+  "parallelCap": 3,
+  "nodes": [
+    {
+      "id": "contract",
+      "title": "Condition node spec, types and validator rules",
+      "prompt": "You are working in the Graphview repo (TypeScript, Node >= 22.19, ESM, vitest; the app lives in app/). Graphview runs a DAG of nodes of kinds agent, command, join and milestone (spec: docs/node-kinds.md; types: app/src/shared/types.ts; run state: app/src/shared/runstate.ts; validator: app/src/shared/validate.ts with tests in app/src/shared/validate.test.ts). We are adding a fifth kind, CONDITION, which routes the graph. Your job is the CONTRACT later nodes build on: spec, types and validator. Do NOT edit the engine (app/src/server/**) or the client (app/src/client/**).\n\n## The feature (write all of this into docs/node-kinds.md as a new section \"Condition (kind: \\\"condition\\\")\" plus a \"Route edges and skipped nodes\" section, with 2 example graph.json files: (a) command `npm test` -> condition with routes pass (exitCodes [0]) / fail (default) -> pass leads to a docs agent, fail leads to a 'write failure report' agent, both feeding a final agent; (b) an agent reviewer that chooses route \"approve\" or \"rework\". Update the schema/exports sections and keep everything else in the doc accurate.)\n\n### Schema (additive; old graphs stay valid)\n- `NodeKind` gains \"condition\".\n- `GraphNode.condition?: ConditionSpec` (condition nodes only; required on them):\n  ```ts\n  interface ConditionRoute {\n    name: string;            // ^[a-z0-9][a-z0-9-]{0,31}$, unique within the node\n    description?: string;    // shown to the upstream agent so it knows when to pick this route\n    exitCodes?: number[];    // command parent only: integers 0..255\n    match?: string;          // command parent only: JavaScript regex source tested against the command's output (stdout+stderr)\n  }\n  interface ConditionSpec { routes: ConditionRoute[]; default?: string /* name of one of the routes */ }\n  ```\n- `GraphEdge.route?: string`: the route an edge out of a condition belongs to.\n- A condition node runs NO LLM and NO shell. `prompt` may be \"\" (ignored). `model`, `maxAttempts`, `skills`, `command`, `timeoutSec`, `join`, `milestone` and `output.check` are NOT allowed on it. `output.files` MUST be []. `input.files` may be [] (it reads its parent's result, not files).\n\n### Validator rules (clear messages naming the node, in the existing style; the Architect model must be able to fix the graph from the message alone)\n1. A condition has exactly ONE incoming edge; it is not a fork edge; its parent is an agent or command node.\n2. An agent or command node may feed at most one condition (it may also have ordinary children, which always run).\n3. `condition.routes` has at least 2 routes, unique valid names. `default`, when set, names one of them.\n4. Parent is a command: every route except the default needs `exitCodes` (non-empty, integers 0..255) or `match` (must compile with `new RegExp`), or both. Parent is an agent: `exitCodes` and `match` are forbidden (the agent chooses by name; `description` is encouraged).\n5. Every edge leaving a condition must have `route` set to one of its route names; several edges may share a route; a route with no edges is allowed (it simply ends that path). Edges leaving a condition may not be fork edges. `route` on an edge leaving any other kind is an error.\n6. A condition may not be a branch root (already covered: branch roots are agent/command) and may not be the target of a fork edge; a fork edge may not target a condition.\n7. Workspaces: a condition lives in its parent's workspace like any non-join node; its children inherit it. Everything else (fork/join/milestone/input/overlap rules) is unchanged.\n\n### Runtime semantics (spec only; the engine node implements them)\n- Command parent feeding a condition: a non-zero exit does NOT fail the command; it completes as done with `exitCode` recorded and its output kept for matching. (Outputs are validated and output.check runs only when the exit is 0.) Without a condition child, non-zero still fails as today.\n- Agent parent feeding a condition: its `submit_output` takes a `route` argument that is REQUIRED and must be one of the condition's route names; its instructions list the routes with descriptions.\n- Evaluation when the parent is done: command parent -> the FIRST route in order whose given criteria all match (exitCodes contains the exit code AND/OR match matches the output; a route with both needs both) wins; otherwise the default; otherwise the condition fails with a readable message. Agent parent -> the route it submitted. The condition then completes immediately (done, summary like `route: pass (exit 0)` or `route: rework (chosen by reviewer)`), recording `route`.\n- Skipping: an edge is LIVE when its source is done and (it has no route, or its route was chosen); it is DEAD when its source is skipped, or it is a route edge whose route was not chosen. A node becomes `skipped` when all its incoming edges are dead. A node runs when every parent is done or skipped and at least one incoming edge is live (so if/else paths can merge again). Agents told some inputs came from skipped nodes must tolerate missing files. Joins and milestones follow the same rule. A run is complete (status done) when every node is done or skipped.\n- No loops: graphs stay acyclic.\n\n### Run state (app/src/shared/runstate.ts)\n- `NodeStatus` gains \"skipped\".\n- `LiveNode.route?: string` (condition: chosen route; agent feeding a condition: the route it submitted).\n\n### Shared exports (app/src/shared/validate.ts) — add and document\n- `conditionOf(g: Graph, nodeId: string): GraphNode | undefined` — the condition child of an agent/command node, if any.\n- `routeEdges(g: Graph, conditionId: string): Record<string, GraphEdge[]>` — edges grouped by route name (every route present, possibly empty).\n- `matchCommandRoute(spec: ConditionSpec, exitCode: number, output: string): string | null` — the pure evaluation rule above (first match, then default, else null). The engine and UI both use it.\n- `effectiveMaxAttempts` must treat condition like milestone (1). Update `nodeKind` typing as needed.\n\n## Tests (app/src/shared/validate.test.ts)\nValid: example (a) and (b); a route with no edges; old graphs unchanged. Invalid: condition with 0 or 2 parents; parent is a join/milestone/condition; fork edge into a condition; route edge marked fork; edge out of condition without route or with an unknown route; route on an edge from a non-condition; duplicate/invalid route names; fewer than 2 routes; default naming no route; command parent with a non-default route lacking exitCodes/match; bad regex; exitCodes out of range; exitCodes/match with an agent parent; model/check/output files/maxAttempts/skills on a condition; agent feeding two conditions. Unit tests for matchCommandRoute (order, AND of criteria, default, null).\n\nDone when `cd app && npx vitest run src/shared` passes. Keep app/src/shared type changes minimal and additive so other code keeps compiling where possible (the final node runs the full typecheck). In your summary list the exact exported signatures and new type fields.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "docs/node-kinds.md",
+          "app/src/shared/types.ts",
+          "app/src/shared/runstate.ts",
+          "app/src/shared/validate.ts",
+          "app/src/shared/validate.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/shared"
+      }
+    },
+    {
+      "id": "engine",
+      "title": "Engine: evaluate conditions, route agents, skip dead paths",
+      "prompt": "You are working in the Graphview repo (TypeScript, ESM, vitest; app in app/). Read docs/node-kinds.md first, especially the new Condition and \"Route edges and skipped nodes\" sections, and the new helpers in app/src/shared/validate.ts (`conditionOf`, `routeEdges`, `matchCommandRoute`) and fields in app/src/shared/types.ts / runstate.ts (`kind: \"condition\"`, `GraphEdge.route`, `NodeStatus` \"skipped\", `LiveNode.route`). The engine is app/src/server/engine/run.ts: the durable `gv.run` scheduler task (the `schedule` phase decides which waiting nodes start; parents must be \"done\"), `startByKind`, command nodes (`startCommand`, the finish logic near `Command failed (exit ...)`), the node extension with `submit_output`, `nodePrompt`, `createRunTask`, `toView`, retry/pause logic. Read run.ts fully and follow its patterns: durable RunDoc state with null instead of undefined, idempotent replay-safe steps that survive SIGKILL/restart, existing test style (app/src/server/engine/run.test.ts, run-all-kinds.test.ts, the faux model in app/src/server/testing/). Put condition-specific logic in a new app/src/server/engine/condition.ts where reasonable to keep run.ts readable.\n\nImplement exactly the semantics in docs/node-kinds.md:\n1. Command parent of a condition: a non-zero exit completes the command as done (exitCode recorded, summary `exit N` + output tail, outputs validated and check run only on exit 0), and NOT retried/failed. Persist the command's output (cap it, e.g. last 64 KB) durably on the node record so the condition can apply `match` after a restart. Without a condition child, behaviour is unchanged.\n2. Agent parent of a condition: `submit_output` accepts a `route` string. When the node feeds a condition it is required and must be one of the route names (otherwise return a readable tool error listing the valid routes, so the agent retries); for other nodes a supplied route is rejected. Record it durably (`route` on the node record, exposed in LiveNode). `nodePrompt` for such an agent adds a short \"# Route\" section: you must choose one route when you call submit_output, with each route's name and description.\n3. Condition node: when its parent is done, evaluate without any LLM or shell (command parent: `matchCommandRoute`; agent parent: its recorded route), mark it done with summary (e.g. `route: pass (exit 0)` / `route: rework (chosen by <parent>)`) and `route` recorded; if no route matches and there is no default, fail it with a readable message. It must not consume a parallelCap slot for longer than the scheduler pass and must work inside branch workspaces.\n4. Skipping in the scheduler: compute live/dead edges as specified; a waiting node with all incoming edges dead becomes `skipped` (durably, propagating through the graph in the same pass); a node starts when every parent is done or skipped and at least one incoming edge is live. Joins and milestones follow the same rule (a join merges its branches as usual). The run is done when every node is done or skipped; skipped nodes never count as needing attention. An agent whose inputs came partly from skipped parents gets a short note in its first message naming the skipped upstream nodes (their files may be missing). Upstream handoffs list only done parents.\n5. Retry/reset: when a condition's parent is retried manually (retryNode) after it had finished, reset the condition and every node downstream of it that is skipped or waiting back to waiting so routing is re-evaluated; never reset nodes that are done or running. Keep this small and documented in a comment.\n6. toView exposes `status: \"skipped\"` and `route`. Update app/src/server/engine/inspect.ts (the Architect's inspect_run output) to show skipped nodes and the chosen route.\n\nTests: add app/src/server/engine/run-condition.test.ts: command exit 0 -> pass path runs, fail path skipped, run done; command exit 1 -> fail route via default, command not failed and not retried; `match` regex on output; no matching route and no default -> condition fails; agent (faux) chooses route via submit_output, invalid route gets a tool error then a valid one; agent feeding a condition without route is rejected; if/else paths merge into one node that runs once; skip propagates through a chain; restart between parent done and condition evaluation evaluates once; condition inside a fork branch then join. All existing tests must keep passing.\n\nDone when `cd app && npx vitest run src/server` passes. Summarize RunDoc additions, where routing/skip logic lives and any limits.",
+      "input": {
+        "files": [
+          "docs/node-kinds.md",
+          "app/src/shared/types.ts",
+          "app/src/shared/runstate.ts",
+          "app/src/shared/validate.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/run.ts",
+          "app/src/server/engine/condition.ts",
+          "app/src/server/engine/workspaces.ts",
+          "app/src/server/engine/inspect.ts",
+          "app/src/server/engine/inspect.test.ts",
+          "app/src/server/engine/run-condition.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/server"
+      }
+    },
+    {
+      "id": "architect-prompt",
+      "title": "Teach the Architect the Condition node",
+      "prompt": "You are working in the Graphview repo (app in app/). The Architect's system prompt is built in app/src/server/engine/prompt.ts (`architectPrompt`). Read docs/node-kinds.md (especially the new Condition and \"Route edges and skipped nodes\" sections) and app/src/shared/validate.ts. Update ONLY app/src/server/engine/prompt.ts so the Architect can design graphs with condition nodes. Keep the existing tone, structure and every still-true rule; keep additions concise.\n\nAdd or change:\n- \"There are four kinds\" becomes five; add CONDITION: a no-LLM, no-shell routing node with exactly one parent that is a command or agent node. With a command parent it routes on the exit code (`exitCodes`) and/or a regex on the output (`match`), first matching route wins, else `default`; a command feeding a condition does not fail on a non-zero exit. With an agent parent the agent itself picks one route name when it calls submit_output (give each route a `description`). Every edge leaving it carries `\"route\": \"<name>\"`; nodes on routes not taken are skipped, skipping propagates, and a node with several parents runs if at least one incoming edge is live, so if/else paths can merge again. output.files must be [], no model/check/maxAttempts/skills, prompt may be \"\". No loops: graphs stay acyclic. Route edges may not be fork edges; an agent/command feeds at most one condition.\n- When to use it: e.g. run tests, then route to a docs step on pass or a failure-report step on fail; a reviewer agent choosing approve/rework. Mention that the agent that decides needs its prompt to say what each route means.\n- Note that nodes on mutually exclusive routes are still treated as parallel by the overlap rule unless they are ordered, so keep their outputs distinct.\n- The propose_graph argument example: add `\"kind\": \"condition\"`, the `\"condition\": { \"routes\": [...], \"default\": \"...\" }` shape with comments, and an edge example with `\"route\"`.\n- The COMMAND bullet: \"A non-zero exit fails the node\" gets \"unless it feeds a condition\".\n\nDone when the prompt is accurate against docs/node-kinds.md and `cd app && npx vitest run src/server/graph-models.test.ts` passes.",
+      "input": {
+        "files": [
+          "docs/node-kinds.md",
+          "app/src/shared/validate.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/prompt.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/server/graph-models.test.ts"
+      }
+    },
+    {
+      "id": "canvas-ui",
+      "title": "Canvas and panel: condition cards, route edges, skipped status",
+      "prompt": "You are working in the Graphview client (React 19, @xyflow/react, plain CSS; app/src/client/). Read docs/node-kinds.md (the new Condition and \"Route edges and skipped nodes\" sections), app/src/shared/types.ts, app/src/shared/runstate.ts and app/src/shared/validate.ts (`nodeKind`, `conditionOf`, `routeEdges`, `matchCommandRoute`). Edit only the client files in your output contract; keep the existing visual language (CSS variables, the ST status map in status.ts, kind helpers in kinds.ts, the I.* icons in Panels.tsx, small cards, both themes).\n\nCanvas (Canvas.tsx, canvas.css, layout.ts if needed):\n- Condition card: a diamond-like glyph (e.g. \"◇\") via kindGlyph/kindLabel (\"Condition\"), and a detail line listing route names (e.g. \"pass · fail\"). Keep NODE_W; adjust height estimation if the extra line changes height (update layout.test.ts if you change layout.ts).\n- Route edges (edges with `route`): show the route name as/with the edge label. During or after a run, the chosen route's edges are highlighted and the not-chosen ones dimmed; keep existing meanings (dashed = source not done, fork tint).\n- Skipped nodes: new ST entry `skipped` (muted grey, label \"skipped — route not taken\", short \"skipped\"), rendered dimmed/faded on the canvas. Make sure every place that maps NodeStatus (status.ts, Timeline/timeline.ts, notifications.ts, Sidebar counts, etc.) handles \"skipped\" sensibly (never as failed or needing attention; counts as finished).\n\nNode panel (Panels.tsx, panel.css):\n- Condition: its routes (name, description, exitCodes/match or \"default\"), the chosen route and why (from summary), with no conversation stream.\n- An agent or command feeding a condition: show \"routes to: <route>\" once known (LiveNode.route for agents; for commands derive from the condition's result).\n- Skipped node: a short note that it was skipped because its route was not taken.\n\nAdd unit tests for new pure helpers in kinds.test.ts (e.g. condition card detail, route edge style for chosen/not-chosen/pending, skipped status mapping) and in any other *.test.ts next to a changed pure module.\n\nDone when `cd app && npx vitest run src/client` passes. Do not use the full typecheck as your check (engine work runs in parallel); the final node verifies everything.",
+      "input": {
+        "files": [
+          "docs/node-kinds.md",
+          "app/src/shared/types.ts",
+          "app/src/shared/runstate.ts",
+          "app/src/shared/validate.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/client/Canvas.tsx",
+          "app/src/client/canvas.css",
+          "app/src/client/layout.ts",
+          "app/src/client/layout.test.ts",
+          "app/src/client/Panels.tsx",
+          "app/src/client/panel.css",
+          "app/src/client/kinds.ts",
+          "app/src/client/kinds.test.ts",
+          "app/src/client/status.ts",
+          "app/src/client/Timeline.tsx",
+          "app/src/client/timeline.ts",
+          "app/src/client/timeline.test.ts",
+          "app/src/client/notifications.ts",
+          "app/src/client/notifications.test.ts",
+          "app/src/client/Sidebar.tsx"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/client"
+      }
+    },
+    {
+      "id": "verify-docs",
+      "title": "Full verification, integration fixes and README",
+      "prompt": "You are the final node for Graphview's new Condition node kind (routing on a command's exit code/output or an agent's chosen route, route edges, skipped nodes). Read docs/node-kinds.md and the summaries of all upstream nodes.\n\n1. Run `cd app && npm test && npm run typecheck && npm run build`. Fix integration problems with the smallest change in the file that is wrong (type mismatches from the new \"condition\" kind, the \"skipped\" NodeStatus, `GraphEdge.route`, `LiveNode.route`; exhaustive switches/records missing the new values; failing tests). Do not redesign anything and do not weaken or delete tests.\n2. Check for spec drift: validator, engine, Architect prompt (app/src/server/engine/prompt.ts) and UI must agree with docs/node-kinds.md. Fix small drift in code, or update docs/node-kinds.md where the implementation made a reasonable different choice (say so in the doc).\n3. Update README.md: describe the Condition node (one command or agent parent; command routes by exit code / output regex with a default; agent picks a route name in submit_output; route edges; skipped nodes and how paths merge again; no loops) with a short example, alongside the existing node-kind docs.\n\nDone when the full suite, typecheck and build pass. In your summary list anything you fixed outside docs.",
+      "input": {
+        "files": [
+          "docs/node-kinds.md",
+          "app/src/server/engine/run.ts",
+          "app/src/server/engine/condition.ts",
+          "app/src/server/engine/prompt.ts",
+          "app/src/client/Canvas.tsx",
+          "app/src/client/Panels.tsx"
+        ]
+      },
+      "output": {
+        "files": [
+          "README.md",
+          "docs/node-kinds.md"
+        ],
+        "summary": true,
+        "check": "cd app && npm test && npm run typecheck && npm run build"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "contract",
+      "to": "engine",
+      "label": "spec, types, validator helpers"
+    },
+    {
+      "from": "contract",
+      "to": "architect-prompt",
+      "label": "node-kinds.md, validator rules"
+    },
+    {
+      "from": "contract",
+      "to": "canvas-ui",
+      "label": "types, runstate, helpers"
+    },
+    {
+      "from": "engine",
+      "to": "verify-docs",
+      "label": "routing engine"
+    },
+    {
+      "from": "architect-prompt",
+      "to": "verify-docs",
+      "label": "prompt.ts"
+    },
+    {
+      "from": "canvas-ui",
+      "to": "verify-docs",
+      "label": "UI"
+    }
+  ],
+  "defaultModel": "opencode-go/hy4-flash-free"
+}

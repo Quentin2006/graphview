@@ -16,6 +16,8 @@ import { architectPrompt, listAvailableModels } from "./prompt.ts";
 import { projectDataDir } from "./paths.ts";
 import { createRunEngine, type RunApi } from "./run.ts";
 import { formatNodeDetail, formatRunOverview, formatUnknownNode } from "./inspect.ts";
+import { checkSkillInput, findSkillMentions, type SkillScope } from "../../shared/skills.ts";
+import type { SkillStore } from "../skills.ts";
 import { readJson } from "../fsutil.ts";
 import type { Graph } from "../../shared/types.ts";
 import { formatModel, type ModelRef, type SettingsService } from "./settings.ts";
@@ -36,6 +38,10 @@ export interface EngineOptions {
   dataDir?: string;
   /** Called by the propose_graph tool. The app validates and stores the proposal; the engine never writes graph.json. */
   onPropose(conversationId: number, graph: unknown): Promise<ProposeResult>;
+  /** Called by the propose_skill tool. Validates and queues a pending proposal; the engine never writes a skill. */
+  onProposeSkill?(conversationId: number, raw: unknown): Promise<ProposeResult>;
+  /** Skill store for the Architect's read-only tools and the node prompts. Optional (tests). */
+  skills?: Pick<SkillStore, "defaults" | "resolve" | "resolveWithUnknown" | "list" | "listScopeSummaries" | "get" | "listSkillProposals" | "architectSkills">;
   /** Graph owned by an Architect conversation, for inspect_run's scope check. Optional (tests without Architects). */
   graphOfConversation?(conversationId: number): Promise<string | null>;
 }
@@ -165,6 +171,52 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
     },
   });
 
+  const listSkillsTool = defineTool({
+    name: "list_skills",
+    description: "Read-only: list the effective skills of this project (name, scope, default flag, description).",
+    parameters: obj({}),
+    replay: "safe",
+    execute: guarded(async () => {
+      if (!opts.skills) return "No skill store is configured.";
+      const list = await opts.skills.list(opts.projectDir);
+      return list.length ? list.map((s) => `- ${s.name} [${s.scope}${s.default ? ", default" : ""}${s.architect ? ", Architect-only (never use on nodes)" : ""}] — ${s.description}`).join("\n") : "No skills are configured for this project.";
+    }),
+  });
+  const loadSkillTool = defineTool({
+    name: "load_skill",
+    description: "Read-only: load the full instructions of a skill by name. Use it before relying on a skill. Call list_skills to see available names.",
+    parameters: obj({ name: str() }),
+    replay: "safe",
+    execute: guarded(async (a: any) => {
+      if (!opts.skills) return "No skill store is configured.";
+      const skill = await opts.skills.get(String(a.name), opts.projectDir);
+      if (!skill) {
+        const names = (await opts.skills.list(opts.projectDir)).map((s) => s.name);
+        throw new Error(`no skill named "${a.name}". Available skills: ${names.length ? names.join(", ") : "(none)"}`);
+      }
+      return `# ${skill.name} (${skill.scope}${skill.default ? ", default" : ""})\n${skill.description}\n\n${skill.content}`;
+    }),
+  });
+  const proposeSkillTool = defineTool({
+    name: "propose_skill",
+    description: "Suggest a new or improved skill. The app validates it and shows a pending proposal to the user; it is saved only if they approve. The Architect never writes skills directly.",
+    parameters: obj({
+      name: str(), description: str(), content: str(),
+      scope: str({ description: '"project" or "global"' }),
+      default: opt(bool()),
+    }),
+    replay: "safe",
+    execute: async (args: any, api: any) => {
+      if (!opts.onProposeSkill) return text("error: skill proposals are unavailable in this engine", true);
+      const checked = checkSkillInput(args);
+      if (!checked.ok) return text(`The skill was rejected. Fix every error and call propose_skill again:\n- ${checked.errors.join("\n- ")}`, true);
+      if (args.scope !== "global" && args.scope !== "project")
+        return text('scope must be "global" or "project"', true);
+      const r = await opts.onProposeSkill(Number(api.conversationId), { ...checked.value, scope: args.scope as SkillScope });
+      return text(r.text, !r.ok);
+    },
+  });
+
   const proposeTool = defineTool({
     name: "propose_graph",
     description: "Propose the complete graph to the user. The app validates it; on errors you get them back and must fix and call again. On success the proposal is shown to the user to approve. The user's approval, not you, saves it.",
@@ -182,9 +234,10 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
 
   const registry = createRegistry();
   // Phase 3: the scheduler task (registered under its own extension; it selects nothing) and the node tools.
-  const architectExtension = defineExtension({ name: "graphview-architect", tools: [readTool, listTool, searchT, inspectTool, proposeTool] as any });
+  const architectExtension = defineExtension({ name: "graphview-architect", tools: [readTool, listTool, searchT, inspectTool, proposeTool, listSkillsTool, loadSkillTool, proposeSkillTool] as any });
   const run = createRunEngine({
     projectDir: opts.projectDir,
+    ...(opts.skills ? { skills: opts.skills } : {}),
     worktreeRoot: join(dataDir, "worktrees"),
     context: BACKGROUND_CONTEXT,
     models: opts.models,
@@ -219,6 +272,13 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
     throw e;
   }
 
+  const addNote = async (id: number, message: string) => {
+    await (await conv(id)).submit(
+      { type: "write", entry: { kind: "app.note", model: [{ role: "user", content: `[Graphview] ${message}`, timestamp: Date.now() }] } } as any,
+      ctx,
+    );
+  };
+
   const watches = new Set<() => Promise<void>>();
   const conv = async (id: number) => {
     const c = await harness.conversation(id as any, ctx);
@@ -243,11 +303,13 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
     run: run.api,
     async createArchitect({ graphName, model }) {
       const available = await listAvailableModels(opts.models);
+      const skills = opts.skills ? await opts.skills.list(opts.projectDir).catch(() => []) : [];
+      const architectSkills = opts.skills ? await opts.skills.architectSkills(opts.projectDir).catch(() => []) : [];
       const c = await harness.createConversation(
         {
           ownership: { kind: "ownerless" },
           agent: {
-            model, instructions: architectPrompt(graphName, available), cwd: opts.projectDir,
+            model, instructions: architectPrompt(graphName, available, skills, architectSkills), cwd: opts.projectDir,
             // pi-durable: an unset maxTurns means unlimited (generation.js checks it before ending a run).
             // only the read-only Architect tools — never the node extension's bash/submit_output
             extensions: [architectExtension] as any,
@@ -269,6 +331,17 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
       return !!opts.models.getModel(model.provider, model.modelId)?.input.includes("image");
     },
     async sendMessage(id, message, images) {
+      // The app calls sendArchitectMessage; when it cannot pass a store (legacy callers), add @skill notes here.
+      if (opts.skills && opts.graphOfConversation) {
+        const graphName = await opts.graphOfConversation(id).catch(() => null);
+        if (graphName) {
+          const known = (await opts.skills.list(opts.projectDir).catch(() => [])).map((s) => s.name);
+          for (const skillName of findSkillMentions(message, known)) {
+            const skill = await opts.skills.get(skillName, opts.projectDir).catch(() => undefined);
+            if (skill) await addNote(id, `[the user referenced skill @${skill.name} (${skill.scope})]\n${skill.description}\n\n${skill.content}`).catch(() => {});
+          }
+        }
+      }
       const c = await conv(id);
       // Always an `app.user` entry with a token: a message queued behind a busy run shows as a `queued` item (pi.inbox)
       // and keeps its id when the agent consumes it. A busy Architect takes it as a follow-up (the default).
@@ -282,10 +355,7 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
       await c.submit({ type: "input", content, entry: { kind: USER_WITH_IMAGES, data } }, ctx);
     },
     async note(id, message) {
-      await (await conv(id)).submit(
-        { type: "write", entry: { kind: "app.note", model: [{ role: "user", content: `[Graphview] ${message}`, timestamp: Date.now() }] } } as any,
-        ctx,
-      );
+      await addNote(id, message);
     },
     async notify(id, message) {
       // An input with an app.note entry: it starts a run (so a discard gets an answer) and renders as a system line.

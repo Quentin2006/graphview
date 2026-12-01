@@ -1,0 +1,409 @@
+{
+  "name": "test-conditional-node",
+  "goal": "Live smoke test of the Condition node: exit-code routing, output-regex routing with a non-zero exit, agent-chosen routes, skip propagation and if/else paths merging into one report.",
+  "version": 1,
+  "parallelCap": 3,
+  "nodes": [
+    {
+      "id": "probe-exit",
+      "title": "Probe: exit 0",
+      "kind": "command",
+      "prompt": "",
+      "command": "rm -rf smoke/cond-live && mkdir -p smoke/cond-live && echo PROBE-OK > smoke/cond-live/probe.txt && exit 0",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "smoke/cond-live/probe.txt"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "route-exit",
+      "title": "Route on exit code",
+      "kind": "condition",
+      "prompt": "",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [],
+        "summary": true
+      },
+      "condition": {
+        "routes": [
+          {
+            "name": "pass",
+            "description": "probe exited 0",
+            "exitCodes": [
+              0
+            ]
+          },
+          {
+            "name": "fail",
+            "description": "probe exited non-zero"
+          }
+        ],
+        "default": "fail"
+      }
+    },
+    {
+      "id": "on-pass",
+      "title": "Pass path",
+      "kind": "command",
+      "prompt": "",
+      "command": "echo PASS-OK > smoke/cond-live/pass.txt",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "smoke/cond-live/pass.txt"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "on-fail",
+      "title": "Fail path (should be skipped)",
+      "kind": "command",
+      "prompt": "",
+      "command": "echo FAIL-SHOULD-NOT-EXIST > smoke/cond-live/fail.txt",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "smoke/cond-live/fail.txt"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "on-fail-chain",
+      "title": "Fail path step 2 (skip propagates)",
+      "kind": "command",
+      "prompt": "",
+      "command": "echo CHAIN-SHOULD-NOT-EXIST > smoke/cond-live/fail-chain.txt",
+      "input": {
+        "files": [
+          "smoke/cond-live/fail.txt"
+        ]
+      },
+      "output": {
+        "files": [
+          "smoke/cond-live/fail-chain.txt"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "probe-output",
+      "title": "Probe: prints DEGRADED, exits 2",
+      "kind": "command",
+      "prompt": "",
+      "command": "test -f smoke/cond-live/probe.txt && echo STATUS=DEGRADED && exit 2",
+      "input": {
+        "files": [
+          "smoke/cond-live/probe.txt"
+        ]
+      },
+      "output": {
+        "files": [],
+        "summary": true
+      }
+    },
+    {
+      "id": "route-output",
+      "title": "Route on output regex",
+      "kind": "condition",
+      "prompt": "",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [],
+        "summary": true
+      },
+      "condition": {
+        "routes": [
+          {
+            "name": "healthy",
+            "description": "exit 0 and STATUS=HEALTHY",
+            "exitCodes": [
+              0
+            ],
+            "match": "STATUS=HEALTHY"
+          },
+          {
+            "name": "degraded",
+            "description": "output says STATUS=DEGRADED",
+            "match": "STATUS=DEGRADED"
+          },
+          {
+            "name": "unknown",
+            "description": "anything else"
+          }
+        ],
+        "default": "unknown"
+      }
+    },
+    {
+      "id": "on-healthy",
+      "title": "Healthy path (should be skipped)",
+      "kind": "command",
+      "prompt": "",
+      "command": "echo HEALTHY-SHOULD-NOT-EXIST > smoke/cond-live/healthy.txt",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "smoke/cond-live/healthy.txt"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "on-degraded",
+      "title": "Degraded path",
+      "kind": "command",
+      "prompt": "",
+      "command": "echo DEGRADED-OK > smoke/cond-live/degraded.txt",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "smoke/cond-live/degraded.txt"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "on-unknown",
+      "title": "Default path (should be skipped)",
+      "kind": "command",
+      "prompt": "",
+      "command": "echo UNKNOWN-SHOULD-NOT-EXIST > smoke/cond-live/unknown.txt",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "smoke/cond-live/unknown.txt"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "reviewer",
+      "title": "Reviewer picks approve/rework",
+      "prompt": "You are a reviewer in a smoke test of Graphview's Condition node. Read smoke/cond-live/pass.txt.\n\nRule: if its content (trimmed) is exactly PASS-OK, the verdict is \"approve\"; otherwise it is \"rework\".\n\n1. Write smoke/cond-live/review.md with two lines: `pass.txt: <the trimmed content>` and `verdict: <approve|rework>`.\n2. Call submit_output with a `route` argument set to your verdict. Routes:\n   - approve: pass.txt contains exactly PASS-OK.\n   - rework: pass.txt is missing or has any other content.\n\nDo not edit any other file. Done when review.md is written and submit_output was called with the correct route.",
+      "input": {
+        "files": [
+          "smoke/cond-live/pass.txt"
+        ]
+      },
+      "output": {
+        "files": [
+          "smoke/cond-live/review.md"
+        ],
+        "summary": true,
+        "check": "grep -q 'verdict: approve' smoke/cond-live/review.md"
+      }
+    },
+    {
+      "id": "route-review",
+      "title": "Route on reviewer's choice",
+      "kind": "condition",
+      "prompt": "",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [],
+        "summary": true
+      },
+      "condition": {
+        "routes": [
+          {
+            "name": "approve",
+            "description": "pass.txt contains exactly PASS-OK"
+          },
+          {
+            "name": "rework",
+            "description": "pass.txt is missing or has other content"
+          }
+        ]
+      }
+    },
+    {
+      "id": "on-approve",
+      "title": "Approve path",
+      "kind": "command",
+      "prompt": "",
+      "command": "echo APPROVED-OK > smoke/cond-live/approved.txt",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "smoke/cond-live/approved.txt"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "on-rework",
+      "title": "Rework path (should be skipped)",
+      "kind": "command",
+      "prompt": "",
+      "command": "echo REWORK-SHOULD-NOT-EXIST > smoke/cond-live/rework.txt",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "smoke/cond-live/rework.txt"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "report",
+      "title": "Merge point: condition smoke report",
+      "prompt": "You are the final node of a live smoke test of Graphview's Condition node. Several of your parents were on routes that were NOT taken and should have been skipped, so some of your input files are expected to be missing. That is correct behaviour, not an error.\n\nExpected outcome (all files in smoke/cond-live/):\n- route-exit (command exit 0, routes pass [0] / fail default) -> route pass: pass.txt = PASS-OK; fail.txt and fail-chain.txt must NOT exist (on-fail skipped, and skipping propagated to on-fail-chain).\n- route-output (command printed STATUS=DEGRADED and exited 2; routes healthy [exit 0 AND /STATUS=HEALTHY/], degraded [/STATUS=DEGRADED/], unknown default) -> route degraded: degraded.txt = DEGRADED-OK; healthy.txt and unknown.txt must NOT exist. The probe's non-zero exit must not have failed the run.\n- route-review (reviewer agent picks a route via submit_output) -> route approve: review.md says `verdict: approve`, approved.txt = APPROVED-OK; rework.txt must NOT exist.\n- probe-exit fed both a condition and an ordinary child (probe-output); both must have run.\n- This node (report) has parents on both taken and skipped routes; it must run exactly once.\n\nInspect smoke/cond-live/ directly (list it, read each file). Also note what your first message told you about skipped upstream nodes and which upstream summaries you received (quote them briefly).\n\nWrite smoke/cond-live/REPORT.md with one section per check above (PASS/FAIL + the evidence), a short 'Observations' section (the skipped-node note you received, anything surprising), and as the LAST line exactly `CONDITION SMOKE: PASS` if every check passed, otherwise `CONDITION SMOKE: FAIL`. Report honestly; do not create or delete any other file to make checks pass. Edit only REPORT.md.",
+      "input": {
+        "files": [
+          "smoke/cond-live/pass.txt",
+          "smoke/cond-live/fail-chain.txt",
+          "smoke/cond-live/healthy.txt",
+          "smoke/cond-live/degraded.txt",
+          "smoke/cond-live/unknown.txt",
+          "smoke/cond-live/approved.txt",
+          "smoke/cond-live/rework.txt"
+        ]
+      },
+      "output": {
+        "files": [
+          "smoke/cond-live/REPORT.md"
+        ],
+        "summary": true,
+        "check": "cd smoke/cond-live && test \"$(cat pass.txt)\" = PASS-OK && test \"$(cat degraded.txt)\" = DEGRADED-OK && test \"$(cat approved.txt)\" = APPROVED-OK && test ! -e fail.txt && test ! -e fail-chain.txt && test ! -e healthy.txt && test ! -e unknown.txt && test ! -e rework.txt && test \"$(tail -n 1 REPORT.md)\" = 'CONDITION SMOKE: PASS'"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "probe-exit",
+      "to": "route-exit",
+      "label": "exit code"
+    },
+    {
+      "from": "route-exit",
+      "to": "on-pass",
+      "label": "pass",
+      "route": "pass"
+    },
+    {
+      "from": "route-exit",
+      "to": "on-fail",
+      "label": "fail",
+      "route": "fail"
+    },
+    {
+      "from": "on-fail",
+      "to": "on-fail-chain",
+      "label": "fail.txt"
+    },
+    {
+      "from": "probe-exit",
+      "to": "probe-output",
+      "label": "probe.txt"
+    },
+    {
+      "from": "probe-output",
+      "to": "route-output",
+      "label": "exit code + output"
+    },
+    {
+      "from": "route-output",
+      "to": "on-healthy",
+      "label": "healthy",
+      "route": "healthy"
+    },
+    {
+      "from": "route-output",
+      "to": "on-degraded",
+      "label": "degraded",
+      "route": "degraded"
+    },
+    {
+      "from": "route-output",
+      "to": "on-unknown",
+      "label": "unknown",
+      "route": "unknown"
+    },
+    {
+      "from": "on-pass",
+      "to": "reviewer",
+      "label": "pass.txt"
+    },
+    {
+      "from": "reviewer",
+      "to": "route-review",
+      "label": "chosen route"
+    },
+    {
+      "from": "route-review",
+      "to": "on-approve",
+      "label": "approve",
+      "route": "approve"
+    },
+    {
+      "from": "route-review",
+      "to": "on-rework",
+      "label": "rework",
+      "route": "rework"
+    },
+    {
+      "from": "on-pass",
+      "to": "report",
+      "label": "pass.txt"
+    },
+    {
+      "from": "on-fail-chain",
+      "to": "report",
+      "label": "fail-chain.txt"
+    },
+    {
+      "from": "on-healthy",
+      "to": "report",
+      "label": "healthy.txt"
+    },
+    {
+      "from": "on-degraded",
+      "to": "report",
+      "label": "degraded.txt"
+    },
+    {
+      "from": "on-unknown",
+      "to": "report",
+      "label": "unknown.txt"
+    },
+    {
+      "from": "on-approve",
+      "to": "report",
+      "label": "approved.txt"
+    },
+    {
+      "from": "on-rework",
+      "to": "report",
+      "label": "rework.txt"
+    }
+  ],
+  "defaultModel": "opencode-go/hy4-flash-free"
+}

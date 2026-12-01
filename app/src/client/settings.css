@@ -95,6 +95,18 @@ button.set-option { flex-direction: column; align-items: flex-start; gap: 2px; t
 .set-saved.saved { color: var(--done); }
 .set-saved.failed { color: var(--you); }
 
+/* --- Appearance -------------------------------------------------------- */
+.set-segment {
+  display: inline-flex; align-items: center; gap: 2px; padding: 2px; background: var(--surface);
+  border: 1px solid var(--line); border-radius: var(--radius-sm);
+}
+.set-segment button {
+  min-height: 0; padding: 5px 10px; font-size: 12px; background: transparent; border-color: transparent;
+  color: var(--muted); transition: background var(--t), color var(--t), border-color var(--t);
+}
+.set-segment button:hover:not(:disabled) { background: var(--bg-active); color: var(--text); }
+.set-segment button.on { background: var(--bg-active); color: var(--text); border-color: var(--line); }
+
 /* --- Endpoint form ------------------------------------------------------ */
 .set-field { display: flex; flex-direction: column; gap: 4px; }
 .set-field > span:first-child { font-size: 12px; color: var(--muted); }
@@ -138,3 +150,33 @@ input.txt.mp-search { flex: 0 0 auto; width: auto; margin: 6px; }
 .mp-id { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 11px var(--font-mono); color: var(--muted); }
 .mp-note, .mp-empty { padding: 6px 8px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .mp-note { color: var(--attention); }
+
+/* --- Skills -------------------------------------------------------------- */
+.set-skill-project { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; font-size: 12px; color: var(--muted); }
+.set-skill-project select { max-width: 220px; }
+.set-skill-card {
+  display: flex; flex-direction: column; gap: 6px; padding: 10px; background: var(--surface);
+  border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
+}
+.set-skill-card .set-row { padding: 4px 0; border-bottom: 0; }
+.set-skill-card .set-row-ctl input[type="checkbox"] { flex: none; }
+.set-skill-card .set-row-ctl input[type="checkbox"]:disabled { opacity: 0.5; cursor: not-allowed; }
+.set-skill-card .set-actions { margin-top: 2px; }
+textarea.set-skill-body {
+  min-height: 220px; resize: vertical; font: 12px/1.55 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+
+/* --- Containers & review ------------------------------------------------ */
+.podman-card { gap: 6px; }
+.podman-card .set-card-head .pill { margin-right: auto; }
+input.txt.set-rounds { width: 88px; flex: none; font-variant-numeric: tabular-nums; }
+.podman-cmd {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 0;
+  border-bottom: 1px solid var(--line-soft);
+}
+.podman-cmd:last-child { border-bottom: 0; }
+.podman-cmd > span { flex: 0 0 96px; font-size: 12px; color: var(--muted); }
+.podman-cmd > code {
+  flex: 1 1 260px; min-width: 0; font: 11.5px/1.5 var(--font-mono);
+  overflow-wrap: anywhere; user-select: all;
+}

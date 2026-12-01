@@ -54,6 +54,12 @@ describe("diffSnapshots", () => {
     expect(one[0]!.body).toBe("1 item needs you in my-graph");
   });
 
+  it("skipped nodes do not look like failures", () => {
+    const prev = toMap([snap("p/a", { counts: { done: 1 } })]);
+    const next = [snap("p/a", { status: "done", counts: { done: 1, skipped: 2 } })];
+    expect(diffSnapshots(prev, next).map((e) => e.kind)).toEqual(["done"]);
+  });
+
   it("new graphs only notify when they already need the user", () => {
     const prev = toMap([snap("p/a")]);
     const ev = diffSnapshots(prev, [

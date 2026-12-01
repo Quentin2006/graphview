@@ -2,7 +2,71 @@
 <html>
 <head>
 <meta charset="utf-8">
+<meta name="color-scheme" content="dark light">
 <title>Graphview</title>
+<script>
+// Apply the stored theme before stylesheets load, to avoid a flash of the wrong theme.
+// Keep in sync with theme.ts (graphview.theme stores a plain pref string).
+var pref = "system";
+try {
+  var stored = localStorage.getItem("graphview.theme");
+  if (stored === "light" || stored === "dark" || stored === "system" || stored === "omarchy") pref = stored;
+} catch (e) {
+  // storage unavailable: fall back to system, like theme.ts
+}
+try {
+  var dark = pref === "dark";
+  if (pref === "omarchy") {
+    var cached = null;
+    try {
+      var raw = localStorage.getItem("graphview.omarchy");
+      if (raw) cached = JSON.parse(raw);
+    } catch (e) { cached = null; }
+    // schema 2 is the palette that follows colors.toml; v1 cached tokens are
+    // stale and must never flash the old built-in colours on startup.
+    if (cached && cached.schema === 2 && typeof cached.version === "string" && typeof cached.name === "string"
+        && cached.tokens && typeof cached.tokens === "object"
+        && (cached.mode === "dark" || cached.mode === "light")) {
+      dark = cached.mode === "dark";
+    } else {
+      dark = typeof matchMedia === "function"
+        ? matchMedia("(prefers-color-scheme: dark)").matches
+        : true;
+    }
+  } else if (pref === "system") {
+    try {
+      dark = typeof matchMedia === "function"
+        ? matchMedia("(prefers-color-scheme: dark)").matches
+        : true;
+    } catch (e) {
+      dark = true; // theme.ts also treats missing/broken matchMedia as dark
+    }
+  }
+  var resolved = dark ? "dark" : "light";
+  document.documentElement.setAttribute("data-theme", resolved);
+  document.documentElement.style.colorScheme = resolved;
+  if (pref === "omarchy" && cached && (cached.mode === "dark" || cached.mode === "light")
+      && typeof cached.version === "string" && typeof cached.name === "string") {
+    try {
+      var count = 0;
+      for (var key in cached.tokens) {
+        if (key.indexOf("--") === 0 && typeof cached.tokens[key] === "string") {
+          document.documentElement.style.setProperty(key, cached.tokens[key]);
+          count++;
+        }
+      }
+      // theme.ts ignores a cache with no usable tokens; do the same here.
+      if (count === 0) {
+        for (var key2 in cached.tokens) {
+          if (key2.indexOf("--") === 0) document.documentElement.style.removeProperty(key2);
+        }
+      }
+    } catch (e) { /* malformed token map: keep the built-in palette */ }
+  }
+} catch (e) {
+  // no DOM: leave the default stylesheet palette in place
+}
+</script>
 </head>
 <body>
 <div id="root"></div>

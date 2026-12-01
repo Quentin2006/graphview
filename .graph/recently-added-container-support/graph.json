@@ -1,0 +1,141 @@
+{
+  "name": "recently-added-container-support",
+  "goal": "Fix the container-isolation bugs found in the live eval (podman exec, retries, merges, command gate, lanes) and remove the command node kind from Graphview in favor of agent nodes, with tests that would have caught every bug.",
+  "version": 8,
+  "parallelCap": 2,
+  "nodes": [
+    {
+      "id": "fix-podman-git",
+      "title": "Fix podman exec and git-flow bugs",
+      "isolation": "host",
+      "model": "anthropic/claude-opus-5-5",
+      "prompt": "Fix confirmed bugs in Graphview's Podman and git-flow modules (TypeScript, Node >=22 runs .ts directly with explicit .ts imports, ESM, vitest; app in app/). Read docs/container-isolation.md (spec + Implementation notes), app/src/server/engine/podman.ts, gitflow.ts, their tests, and the fake runtime in app/src/server/testing/.\n\nYou run ON THE HOST because the running Graphview cannot execute anything inside containers (bug 1). Graphview's host command gate applies: git commit/checkout/branch/reset are blocked (Graphview commits for you), npm commands wait for a lock, and its outside-write rule misfires on multi-line commands, so run one statement per bash call. Run `cd app && npm ci` first. Never touch gv-* containers that belong to Graphview graphs.\n\nEvery fix needs a test that FAILS before the fix.\n1. CRITICAL: LaneHandle.exec builds `[\"exec\", name, \"-w\", cwd, ...cmd]`. Podman's syntax is `podman exec [options] CONTAINER COMMAND`, so `-w` is run as the program and every container exec with a cwd exits 127. Put all options before the container name. Test the exact arg order. Make the fake podman runtime in app/src/server/testing/ REJECT options after the container name (exit 127, like real Podman) so engine tests catch this class of bug.\n2. exec drops stderr: systemPodmanRunner streams only stdout to onOutput, and exec builds `out` from stdout only. Stream and return stderr too (exact interleaving not required).\n3. exec duplicates stdout: `out` collects streamed chunks and then appends result.stdout again. Output must appear once.\n4. LaneHandle.exec takes the command twice (positional `cmd` and `opts.cmd`; tests pass `cmd: []`). Keep one source of truth and update the callers' types; tell the next node in your summary what changed.\n5. HIGH: mergeIntoTarget moves the target only with `git update-ref`. When the target branch is checked out in the host repo or a linked worktree (`git symbolic-ref -q HEAD`, `git worktree list --porcelain`), the ref moves but the index and files do not, so the user's checkout shows the merge reversed. For a checked-out target: if that worktree is clean, merge for real in it (`git merge --ff-only`, else `git merge --no-edit`, with the user's identity) so files follow; if it is dirty, do not merge and return a clear error (new result variant, e.g. `{ ok: false, dirtyCheckout: true, error }`) telling the user to commit or stash and approve again. Never overwrite their edits. Branches not checked out keep using update-ref. Real-git tests in temp dirs: clean, dirty and not-checked-out.\n6. HIGH: a retried node deadlocks on its own leftovers. createLaneClone and startNodeBranch refuse any dirty lane clone, so when an earlier attempt of the SAME node left uncommitted files, every retry fails before the agent starts. Add an option (e.g. `resumeNode`) so that when the clone is on that node's own branch `gv/<graph>/n/<node>`, a retry keeps the dirty work and continues on that branch, and a fresh retry stashes it (`git stash push -u -m 'graphview: <node> attempt leftovers'`) before resetting. When the dirt is on any other branch, still refuse, with an error naming the branch, the dirty files and the exact recovery command. Never delete work. Tests for retry, fresh retry and foreign dirt.\n7. deleteGraphBranches (used by Finish) must not make unmerged work unreachable: skip or keep a ref for any gv/<graph>/* branch whose tip is not contained in the graph's base branch, and return what it kept. Test it.\n8. Extend the GATED suite `podman integration (GV_PODMAN_TESTS=1)` in podman.test.ts (keep that describe name; keep it skipped without the env var; unique gv-test-* names, always cleaned up): exec WITH a cwd prints that dir from `pwd`; stderr from `ls /nope` comes back exactly once; the host repo is not visible inside a lane container; files created inside a mounted dir are owned by the host user. You are on the host, so run it.\n\nStay inside your output files. Done when the check passes. Summary: each fix (file, one line), the new APIs and option names the engine must call, and the integration test results.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/podman.ts",
+          "app/src/server/engine/podman.test.ts",
+          "app/src/server/engine/gitflow.ts",
+          "app/src/server/engine/gitflow.test.ts",
+          "app/src/server/testing/**"
+        ],
+        "summary": true,
+        "check": "cd app && (test -d node_modules || npm ci) && npx vitest run src/server/engine/podman.test.ts src/server/engine/gitflow.test.ts && GV_PODMAN_TESTS=1 npx vitest run src/server/engine/podman.test.ts"
+      }
+    },
+    {
+      "id": "remove-command-kind",
+      "title": "Remove the command kind: types, validator, legacy conversion, UI, Architect docs",
+      "isolation": "host",
+      "model": "anthropic/claude-opus-5-5",
+      "prompt": "Remove the `command` node kind from Graphview's design side, in favor of agent nodes, and fix the lane-id bug in app/src/shared/lanes.ts (TypeScript, ESM, vitest, React 19; app in app/). The engine is changed by a later node, so keep the code compiling in spirit but do not edit app/src/server/engine/** except prompt.ts.\n\nYou run ON THE HOST because the running Graphview cannot execute in containers yet. The host command gate applies: no git commit/checkout/branch/reset, npm waits for a lock, one statement per bash call (its outside-write rule misfires on multi-line commands). Run `cd app && npm ci` first.\n\nRead docs/node-kinds.md, docs/container-isolation.md, app/src/shared/types.ts, validate.ts, lanes.ts, graphdiff.ts, runstate.ts, the client (kinds.ts, Canvas.tsx, Panels.tsx, layout.ts, ProposalDiff.tsx, proposalDiff.ts), app/src/server/engine/prompt.ts, app/src/server/architect.ts and app/skills/graphview-architect/SKILL.md.\n\n1. Legacy conversion (new pure module app/src/shared/legacy.ts, exported for the engine): `upgradeGraph(graph): { graph, notes: string[] }` turns every `kind: \"command\"` node into an agent node with the same id, title, input, output (files, summary, check), isolation, mounts and maxAttempts; `review: false`; a prompt that says: run exactly this bash command once in the workspace (quoted verbatim), with a timeout of timeoutSec (default 600) seconds, report the exit code and the last lines of output in the summary, fix nothing, and fail by not submitting only if the declared outputs are missing. A condition whose parent was a command keeps its routes; drop `exitCodes`/`match` and fold them into each route's description (e.g. 'exit code 0', 'output matches /x/'), and add to the converted agent's prompt which route to pick for which exit code/output, using the old first-match order and default. Idempotent; graphs without command nodes are returned unchanged. Unit tests in app/src/shared/legacy.test.ts, including every .graph/*/graph.json in this repo that has command nodes (node-inventory-view, test-conditional-node and any others), which must validate after upgrade.\n2. Types and validator: `command` is no longer a NodeKind for new graphs; `command`, `timeoutSec`, route `exitCodes` and `match` become errors with a clear message ('command nodes were removed; use an agent node that runs the command'). A condition's single parent must be an agent. Keep old run states readable: run-state types may still describe old command records as legacy. Update validate.test.ts.\n3. lanes.ts: spec §2.2 rule 3 says a lane starting at a fork edge target is named after that root, but a fork from source `host-setup` to `probe-a` produced lane id `host-setup-probe-a`. Fix it with tests; ids stay stable and collision-free. Existing runs keep the lane ids already recorded in their run state; say so in your summary.\n4. Client: remove the command kind from new-node UI, glyphs and labels, but keep rendering old run states that contain command records (exit code, output tail) read-only. Node panels must cope with attempts above maxAttempts in old run states (seen: 26/5). Update the client tests.\n5. Architect guidance: update app/src/server/engine/prompt.ts (the hard rules and propose_graph argument example: no command kind, no exitCodes/match), app/skills/graphview-architect/SKILL.md (node kinds, the tests → condition pattern now uses an agent that runs the tests and picks a route, examples must validate), architect.ts proposal checks and docs/node-kinds.md. Keep app/src/server/architect-guide.test.ts and architect-skills.test.ts passing and update them.\n\nDone when the check passes. Summary: the exact legacy API for the engine (function names, where to call it), the validator changes, the lane-id change, and anything the engine node must adapt.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/shared/**",
+          "app/src/client/**",
+          "app/skills/**",
+          "docs/node-kinds.md",
+          "app/src/server/engine/prompt.ts",
+          "app/src/server/architect.ts",
+          "app/src/server/architect-guide.test.ts",
+          "app/src/server/architect-skills.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && (test -d node_modules || npm ci) && npx vitest run src/shared src/client src/server/architect-guide.test.ts src/server/architect-skills.test.ts"
+      }
+    },
+    {
+      "id": "engine",
+      "title": "Engine: wire the fixes, drop command tasks, fix retries, gate and merges",
+      "isolation": "host",
+      "model": "anthropic/claude-opus-5-5",
+      "prompt": "Update Graphview's engine and server to the fixed modules and the removal of command nodes (TypeScript, ESM, vitest; app in app/). Read both upstream summaries first: fix-podman-git (new exec signature, mergeIntoTarget dirty-checkout result, createLaneClone/startNodeBranch resume option, deleteGraphBranches result) and remove-command-kind (upgradeGraph in app/src/shared/legacy.ts, validator changes). Then read docs/container-isolation.md, app/src/server/engine/run.ts, join.ts, milestone.ts, condition.ts, workspaces.ts, confined.ts, settings.ts, app/src/server/app.ts, projects.ts and the engine tests.\n\nYou run ON THE HOST because the running Graphview cannot execute in containers yet. The host command gate applies: no git commit/checkout/branch/reset, npm waits for a lock, one statement per bash call. Run `cd app && npm ci` first.\n\nEvery fix needs a test that fails before it:\n1. Command nodes: call upgradeGraph wherever a graph.json is loaded (run start, graph listing, Architect read) and record its notes in the run. New runs never schedule command tasks. For old run states with an unfinished command task, fail it with a clear message so a Retry runs the converted agent; never crash on replay. Conditions route only on the agent's chosen route. Remove the dead command-only paths (classification of command-node commands, timeoutSec process-group kill) only where nothing else uses them.\n2. Retries: in prepareNodeLane pass the new resume option so a retry continues on the node's own branch and a fresh retry stashes its leftovers; foreign dirt fails with the module's clear message. Test: an attempt writes files and fails, then retry and fresh retry both start without manual help.\n3. Attempt limits: failures before the agent starts (lane, clone, branch, image, container start) must count toward maxAttempts and stop at the limit with ONE inbox item; seen live: 26/5 and 13/5.\n4. Exec: adapt every caller (agent bash, checks, join checks) to the new exec signature; a failed exec records the stdout+stderr tail in the failure message; execForNode reattaches the lane container by name when no in-memory handle exists (after a restart) instead of failing with 'lane container is not running'; a restart with an unchanged image reattaches without removing the container.\n5. Milestone: use mergeIntoTarget's dirty-checkout result: a dirty checked-out base fails the milestone into the inbox with the message to commit or stash and approve again; a clean one merges for real. Test in run-milestone.test.ts with real git.\n6. Finish: use deleteGraphBranches' new behavior and report kept unmerged branches in the run notes.\n7. classify() (host gate): OUTSIDE_WRITE is `\\b(rm|mv|cp|mkdir|touch|tee|ln)\\b[^;&|]*\\s(\\/[A-Za-z0-9_]|\\.\\.\\/)`; `[^;&|]*` crosses newlines, so `mkdir -p x` on one line plus ` /run/...` six lines later was blocked. Treat newlines as separators in OUTSIDE_WRITE, GIT_BLOCK, HOLD and LOCK without weakening single-line detection. Tests for multi-line false and true positives.\n8. Mounts: file-tool roots must use the same mounts the container gets (the lane union, ro unless a node in the lane declares rw, as the spec says) with `~` expanded exactly like podman.ts (no `process.env.HOME ?? \"\"`).\n9. Node prompt (baseNodePrompt): no command-node wording; container rules unchanged.\nDo not change app/src/shared/** or app/src/client/** (describe needed changes in your summary). Done when the check passes. Summary: each fix (file, one line), tests added, and anything left for the final node.",
+      "input": {
+        "files": [
+          "app/src/server/engine/podman.ts",
+          "app/src/server/engine/gitflow.ts",
+          "app/src/shared/**"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/server/**"
+        ],
+        "summary": true,
+        "check": "cd app && (test -d node_modules || npm ci) && npm run typecheck && npx vitest run src/server"
+      }
+    },
+    {
+      "id": "verify",
+      "title": "Full verification, real Podman tests, docs and fix report",
+      "isolation": "host",
+      "model": "anthropic/claude-opus-5-5",
+      "prompt": "Final verification of Graphview's container fixes and the removal of command nodes. You run ON THE HOST (real Podman needed). The host command gate applies: no git commit/checkout/branch/reset, npm waits for a lock, one statement per bash call. Never touch gv-* containers of Graphview graphs; integration tests use gv-test-* names.\n\nRead all three upstream summaries.\n1. Apply any requested cross-cutting change and fix mismatches between shared, server and client code.\n2. Run `cd app && npm ci && npm run typecheck && npm test && npm run build` twice and fix every failure in the file that is wrong (do not weaken or delete tests; fix flakiness instead of raising timeouts).\n3. Run `cd app && GV_PODMAN_TESTS=1 npx vitest run src/server/engine/podman.test.ts`; every integration test must run and pass. Leave no gv-test-* container or image behind.\n4. Docs: update the Implementation notes in docs/container-isolation.md (exec args, stderr, retries resume/stash, attempt limits for pre-start failures, milestone merge into a checked-out base, Finish keeping unmerged branches, lane ids, command nodes removed and legacy graphs upgraded on load) and README.md wherever it mentions command nodes.\n5. Write docs/fixes-report.md: each bug (symptom seen live, root cause, file, fix, the test that now catches it), why the original tests missed the exec bug (fake runner accepted any arg order; integration tests never passed a cwd), how legacy command graphs are upgraded, and open issues. Say plainly that the Graphview server running THIS graph still has the old code, so the user must merge this graph's branch into main by hand and restart Graphview before relying on containers.\n\nDone when the check passes.",
+      "input": {
+        "files": [
+          "app/src/server/**",
+          "app/src/shared/**",
+          "app/src/client/**"
+        ]
+      },
+      "output": {
+        "files": [
+          "docs/fixes-report.md",
+          "docs/container-isolation.md",
+          "README.md",
+          "app/src/**",
+          "app/docker/**",
+          "smoke/podman-integration.json"
+        ],
+        "summary": true,
+        "check": "cd app && (test -d node_modules || npm ci) && npm run typecheck && npm test && npm run build && GV_PODMAN_TESTS=1 npx vitest run src/server/engine/podman.test.ts --reporter=json --outputFile=../smoke/podman-integration.json && node -e \"const r=JSON.parse(require('fs').readFileSync('../smoke/podman-integration.json','utf8'));const t=r.testResults.flatMap(f=>f.assertionResults).filter(a=>a.fullName.includes('podman integration'));console.log(t.map(a=>a.status+' '+a.fullName).join('\\n'));process.exit(t.length>=4&&t.every(a=>a.status==='passed')?0:1)\""
+      }
+    },
+    {
+      "id": "release",
+      "title": "Graph PR: container fixes and command-node removal",
+      "kind": "milestone",
+      "milestone": {
+        "approve": true
+      },
+      "prompt": "Review the graph PR: podman exec and git-flow fixes, engine fixes, removal of the command kind with legacy upgrade, docs/fixes-report.md. The Graphview running this graph still has the old merge code: merge gv/recently-added-container-support/main into main by hand in the checkout instead of approving here, then restart Graphview.",
+      "input": {
+        "files": [
+          "docs/fixes-report.md"
+        ]
+      },
+      "output": {
+        "files": [],
+        "summary": true
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "fix-podman-git",
+      "to": "engine",
+      "label": "fixed podman.ts + gitflow.ts APIs"
+    },
+    {
+      "from": "remove-command-kind",
+      "to": "engine",
+      "label": "upgradeGraph + validator"
+    },
+    {
+      "from": "engine",
+      "to": "verify",
+      "label": "engine wired"
+    },
+    {
+      "from": "verify",
+      "to": "release",
+      "label": "verified + fixes report"
+    }
+  ],
+  "defaultModel": "opencode-go/hy4"
+}

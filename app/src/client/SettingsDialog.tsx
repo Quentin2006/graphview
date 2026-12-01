@@ -2,18 +2,24 @@ import "./attachments.css";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import type {
-  CustomEndpoint, EndpointApi, EndpointModel, LoginState, LoginType, ModelOption, ModelRole, ProviderStatus, SettingsView,
+  CustomEndpoint, EndpointApi, EndpointModel, LoginState, LoginType, ModelOption, ModelRole, PodmanStatus, PrBackend, ProviderStatus, SettingsView,
 } from "./settingsApi.ts";
 import {
-  answerLogin, cancelLogin, createEndpoint, deleteEndpoint, deleteProviderCredential, getLogin, getProviders, getSettings,
+  answerLogin, cancelLogin, createEndpoint, deleteEndpoint, deleteProviderCredential, getLogin, getPodmanStatus, getProviders, getSettings,
   probeEndpoint, putProviderKey, putSettings, refreshModels, settingsErrText, startLogin, testEndpoint, updateEndpoint, useModels,
 } from "./settingsApi.ts";
+import { DEFAULT_REVIEW_ROUNDS, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, PR_BACKENDS } from "../shared/settings.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
+import { api, type ProjectSummary } from "./api.ts";
+import { THEME_PREFS, useTheme, type ThemePref } from "./theme.ts";
+import type { Skill, SkillInput, SkillScope } from "../shared/skills.ts";
+import { SKILL_NAME_RE } from "../shared/skills.ts";
+import { globalSkills, projectSkills, skillsErrText, type ProjectSkillsApi } from "./skillsApi.ts";
 import "./settings.css";
 
-type Tab = "accounts" | "models" | "endpoints";
+type Tab = "accounts" | "models" | "containers" | "skills" | "endpoints" | "appearance";
 
-export function SettingsDialog({ onClose }: { onClose: () => void }) {
+export function SettingsDialog({ onClose, projectId }: { onClose: () => void; projectId?: string | null }) {
   const [tab, setTab] = useState<Tab>("accounts");
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [loadError, setLoadError] = useState("");
@@ -43,7 +49,10 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
   const tabs: { id: Tab; label: string }[] = [
     { id: "accounts", label: "Accounts" },
     { id: "models", label: "Models" },
+    { id: "containers", label: "Containers & review" },
+    { id: "skills", label: "Skills" },
     { id: "endpoints", label: "Endpoints" },
+    { id: "appearance", label: "Appearance" },
   ];
   const notReady = settings !== null && !settings.ready;
 
@@ -75,20 +84,82 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
           )}
           {tab === "accounts" && <AccountsTab onChanged={changed} />}
           {tab === "models" && <ModelsTab settings={settings} models={models} onSettings={setSettings} onGoAccounts={() => setTab("accounts")} />}
+          {tab === "containers" && <ContainersTab settings={settings} models={models} onSettings={setSettings} onGoAccounts={() => setTab("accounts")} />}
+          {tab === "skills" && <SkillsTab currentProject={projectId ?? null} />}
           {tab === "endpoints" && <EndpointsTab endpoints={settings?.customEndpoints ?? []} loaded={settings !== null} onChanged={changed} />}
+          {tab === "appearance" && <AppearanceTab />}
         </div>
       </div>
     </div>
   );
 }
 
+/* ===================== Appearance ===================== */
+
+const THEME_LABEL: Record<ThemePref, string> = { system: "System", light: "Light", dark: "Dark", omarchy: "Omarchy" };
+
+function titleCase(name: string): string {
+  return name.replace(/[-_.]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+function AppearanceTab() {
+  const { pref, resolved, omarchy, setPref } = useTheme();
+  const move = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+    const i = THEME_PREFS.indexOf(pref);
+    let next = i;
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") next = (i + 1) % THEME_PREFS.length;
+    else if (e.key === "ArrowLeft" || e.key === "ArrowUp") next = (i - 1 + THEME_PREFS.length) % THEME_PREFS.length;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = THEME_PREFS.length - 1;
+    else return;
+    e.preventDefault();
+    setPref(THEME_PREFS[next]);
+  };
+  return (
+    <section className="set-sec">
+      <h3>Appearance</h3>
+      <div className="set-row">
+        <div className="set-row-label">
+          <div className="set-row-name">Color scheme</div>
+          <div className="set-help">System follows your operating system's light or dark setting. Omarchy follows your active Omarchy desktop theme.</div>
+          {pref === "system" && <div className="set-help">Currently: {resolved === "dark" ? "Dark" : "Light"}</div>}
+          {pref === "omarchy" && <div className="set-help" aria-live="polite">{
+            omarchy.status === "ok" && omarchy.name
+              ? `Following: ${titleCase(omarchy.name)} (${resolved === "dark" ? "Dark" : "Light"})`
+              : omarchy.status === "unavailable"
+                ? `Omarchy theme not found: ${omarchy.reason ?? "unknown reason"}. Using System for now.`
+                : "Looking for your Omarchy theme…"
+          }</div>}
+        </div>
+        <div className="set-row-ctl">
+          <div className="set-segment" role="radiogroup" aria-label="Color scheme">
+            {THEME_PREFS.map((p) => (
+              <button key={p} type="button" role="radio" aria-checked={pref === p}
+                tabIndex={pref === p ? 0 : -1} className={pref === p ? "on" : undefined}
+                onClick={() => setPref(p)} onKeyDown={move}>{THEME_LABEL[p]}</button>
+            ))}
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 /* ===================== Accounts ===================== */
 
-interface AccountDef { id: string; title: string; blurb: string; oauth: boolean; key: boolean }
+interface AccountDef {
+  id: string;
+  title: string;
+  blurb: string;
+  oauth: boolean;
+  key: boolean;
+  /** Provider ids for each action; both default to `id`. OpenAI uses one id per credential. */
+  oauthProvider?: string;
+  keyProvider?: string;
+}
 const ACCOUNTS: AccountDef[] = [
   { id: "anthropic", title: "Anthropic", blurb: "Claude. Sign in with a Claude Pro/Max subscription, or use an API key.", oauth: true, key: true },
-  { id: "openai-codex", title: "OpenAI subscription", blurb: "GPT models through your ChatGPT Plus/Pro plan. Sign in with ChatGPT.", oauth: true, key: false },
-  { id: "openai", title: "OpenAI API key", blurb: "Pay-as-you-go OpenAI API access with a key from platform.openai.com.", oauth: false, key: true },
+  { id: "openai", title: "OpenAI", blurb: "GPT models. Sign in with a ChatGPT Plus/Pro subscription, or use a pay-as-you-go API key from platform.openai.com.", oauth: true, key: true, oauthProvider: "openai-codex" },
   { id: "opencode-go", title: "OpenCode Go", blurb: "Open coding models through your OpenCode Go subscription. Paste the API key from opencode.ai.", oauth: false, key: true },
   { id: "opencode", title: "OpenCode Zen", blurb: "Pay-as-you-go access to curated coding models through OpenCode Zen. Paste the API key from opencode.ai.", oauth: false, key: true },
 ];
@@ -110,35 +181,51 @@ function AccountsTab({ onChanged }: { onChanged: () => void }) {
       {error && <div className="errors">{error}</div>}
       {!providers && !error && <div className="set-note">Loading…</div>}
       {providers && ACCOUNTS.map((def) => (
-        <AccountCard key={def.id} def={def} status={providers.find((p) => p.id === def.id)} onChanged={done} />
+        <AccountCard key={def.id} def={def} providers={providers} onChanged={done} />
       ))}
     </section>
   );
 }
 
-function AccountCard({ def, status, onChanged }: { def: AccountDef; status: ProviderStatus | undefined; onChanged: () => void }) {
+function AccountCard({ def, providers, onChanged }: { def: AccountDef; providers: ProviderStatus[]; onChanged: () => void }) {
   const [login, setLogin] = useState(false);
   const [keyOpen, setKeyOpen] = useState(false);
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  const configured = !!status?.configured;
-  const canSignOut = configured && (status?.authType === "oauth" || status?.source === "stored credential");
-  const canOAuth = def.oauth && (status?.supportsOAuth ?? true);
-  const canKey = def.key && (status?.supportsApiKey ?? true);
+  const oauthId = def.oauthProvider ?? def.id;
+  const keyId = def.keyProvider ?? def.id;
+  const oauthStatus = providers.find((p) => p.id === oauthId);
+  const keyStatus = providers.find((p) => p.id === keyId);
+  const oauthOn = def.oauth && !!oauthStatus?.configured;
+  const keyOn = def.key && !!keyStatus?.configured;
+  const configured = oauthOn || keyOn;
+  const both = oauthOn && keyOn;
+  const canOAuth = def.oauth && (oauthStatus?.supportsOAuth ?? true);
+  const canKey = def.key && (keyStatus?.supportsApiKey ?? true);
+  /** An OAuth credential can be removed when signed in; a key only when stored here (not from the environment). */
+  const removable = (s: ProviderStatus | undefined) => !!s?.configured && (s.authType === "oauth" || s.source === "stored credential");
+  const canSignOutOAuth = def.oauth && removable(oauthStatus);
+  const canSignOutKey = def.key && removable(keyStatus);
+
+  const credentialLabel = (s: ProviderStatus | undefined) => s?.source ?? "API key";
+  const pillText = !configured ? "Not configured"
+    : both ? "Configured · subscription + API key"
+      : oauthOn ? `Configured · ${oauthId !== keyId && oauthStatus?.subscription ? "ChatGPT subscription" : credentialLabel(oauthStatus)}`
+        : `Configured · ${credentialLabel(keyStatus)}`;
 
   const saveKey = async (e: FormEvent) => {
     e.preventDefault();
     if (!key.trim() || busy) return;
     setBusy(true); setError("");
-    try { await putProviderKey(def.id, key.trim()); setKey(""); setKeyOpen(false); onChanged(); }
+    try { await putProviderKey(keyId, key.trim()); setKey(""); setKeyOpen(false); onChanged(); }
     catch (er) { setError(settingsErrText(er)); }
     finally { setBusy(false); }
   };
-  const signOut = async () => {
+  const signOut = async (id: string) => {
     setBusy(true); setError("");
-    try { await deleteProviderCredential(def.id); onChanged(); }
+    try { await deleteProviderCredential(id); onChanged(); }
     catch (er) { setError(settingsErrText(er)); }
     finally { setBusy(false); }
   };
@@ -147,8 +234,8 @@ function AccountCard({ def, status, onChanged }: { def: AccountDef; status: Prov
     <div className={`set-card${configured ? " ok" : ""}`}>
       <div className="set-card-head">
         <div className="set-card-title">{def.title}</div>
-        {status
-          ? <span className={`pill${configured ? " ok" : ""}`}>{configured ? `Configured${status.source ? ` · ${status.source}` : ""}` : "Not configured"}</span>
+        {(oauthStatus || keyStatus)
+          ? <span className={`pill${configured ? " ok" : ""}`}>{pillText}</span>
           : <span className="pill">Unknown</span>}
       </div>
       <div className="set-help">{def.blurb}</div>
@@ -157,16 +244,25 @@ function AccountCard({ def, status, onChanged }: { def: AccountDef; status: Prov
           {canOAuth && (
             <button type="button" className={`sm${!configured ? " primary" : ""}`} disabled={busy}
               onClick={() => { setLogin(true); setKeyOpen(false); setError(""); }}>
-              {configured && status?.authType === "oauth" ? "Sign in again" : "Sign in"}
+              {oauthOn ? "Sign in again" : "Sign in"}
             </button>
           )}
           {canKey && !keyOpen && (
             <button type="button" className={`sm${!configured && !canOAuth ? " primary" : ""}`} disabled={busy}
               onClick={() => { setKeyOpen(true); setError(""); }}>
-              {configured && status?.authType === "api_key" ? "Replace API key" : "Set API key"}
+              {keyOn ? "Replace API key" : "Set API key"}
             </button>
           )}
-          {canSignOut && <button type="button" className="sm" disabled={busy} onClick={() => void signOut()}>Sign out</button>}
+          {canSignOutOAuth && (
+            <button type="button" className="sm" disabled={busy} onClick={() => void signOut(oauthId)}>
+              {canSignOutKey ? "Sign out of ChatGPT" : "Sign out"}
+            </button>
+          )}
+          {canSignOutKey && (
+            <button type="button" className="sm" disabled={busy} onClick={() => void signOut(keyId)}>
+              {canSignOutOAuth ? "Remove API key" : "Sign out"}
+            </button>
+          )}
         </div>
       )}
       {keyOpen && !login && (
@@ -178,7 +274,7 @@ function AccountCard({ def, status, onChanged }: { def: AccountDef; status: Prov
         </form>
       )}
       {login && (
-        <LoginFlow providerId={def.id} type="oauth"
+        <LoginFlow providerId={oauthId} type="oauth"
           onClose={(ok) => { setLogin(false); if (ok) onChanged(); }} />
       )}
       {error && <div className="errors">{error}</div>}
@@ -404,6 +500,149 @@ function ModelsTab({ settings, models, onSettings, onGoAccounts }: {
           </div>
         );
       })}
+    </section>
+  );
+}
+
+/* ===================== Containers & review ===================== */
+
+const PR_LABEL: Record<PrBackend, string> = {
+  auto: "Auto (use GitHub when available)",
+  github: "GitHub (gh CLI)",
+  local: "Local (records in the run)",
+};
+const PLATFORM_LABEL: Record<"arch" | "debian" | "fedora" | "macos", string> = {
+  arch: "Arch", debian: "Debian / Ubuntu", fedora: "Fedora", macos: "macOS",
+};
+
+function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) {
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch { /* clipboard unavailable: the command stays selectable */ }
+  };
+  return <button type="button" className="sm" disabled={!navigator.clipboard} onClick={() => void copy()} title={text}>{copied ? "Copied" : label}</button>;
+}
+
+function PodmanCard() {
+  const [status, setStatus] = useState<PodmanStatus | null>(null);
+  const [error, setError] = useState("");
+  const [checking, setChecking] = useState(false);
+  const check = async (refresh = false) => {
+    if (checking) return;
+    setChecking(true); setError("");
+    try { setStatus(await getPodmanStatus(refresh)); }
+    catch (e) { setError(settingsErrText(e)); }
+    finally { setChecking(false); }
+  };
+  useEffect(() => { void check(); }, []);
+  return (
+    <div className={`set-card podman-card${status?.available ? " ok" : ""}`}>
+      <div className="set-card-head">
+        <div className="set-card-title">Podman</div>
+        <span className={`pill${status?.available ? " ok" : ""}`}>
+          {status === null ? "Checking…" : status.available ? `Available · v${status.version ?? "?"}` : "Not available"}
+        </span>
+        <button type="button" className="sm" disabled={checking} onClick={() => void check(true)}>{checking ? "Checking…" : "Re-check"}</button>
+      </div>
+      <div className="set-help">
+        Agent, command and join nodes run in rootless Podman containers by default. Without Podman, only host-isolation graphs can run.
+      </div>
+      {status?.available && status.version && <div className="set-ok">Podman version {status.version}</div>}
+      {status && !status.available && (
+        <div className="set-warn">
+          {status.error ? <div>{status.error}</div> : null}
+          {status.commands && Object.entries(status.commands).map(([platform, command]) => (
+            <div className="podman-cmd" key={platform}>
+              <span>{PLATFORM_LABEL[platform as keyof typeof PLATFORM_LABEL] ?? platform}</span>
+              <code>{command}</code>
+              <CopyButton text={command} />
+            </div>
+          ))}
+          {status.rootlessHint && <div>{status.rootlessHint}</div>}
+        </div>
+      )}
+      {error && <div className="errors">{error}</div>}
+    </div>
+  );
+}
+
+/** Review model uses the same picker as the model roles; null means the node's own model. */
+function ContainersTab({ settings, models, onSettings, onGoAccounts }: {
+  settings: SettingsView | null; models: ModelOption[]; onSettings: (s: SettingsView) => void; onGoAccounts: () => void;
+}) {
+  const [errors, setErrors] = useState("");
+  const [saving, setSaving] = useState("");
+  const [roundStatus, setRoundStatus] = useState("");
+  const timers = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (timers.current) clearTimeout(timers.current); }, []);
+
+  const save = async (patch: Partial<SettingsView>) => {
+    setSaving(Object.keys(patch).join(",")); setErrors("");
+    try { onSettings(await putSettings(patch)); }
+    catch (e) { setErrors(settingsErrText(e)); }
+    finally { setSaving(""); }
+  };
+  const rounds = settings?.reviewRounds ?? DEFAULT_REVIEW_ROUNDS;
+  const setRounds = (value: number) => {
+    if (!Number.isFinite(value)) return;
+    const next = Math.min(MAX_REVIEW_ROUNDS, Math.max(MIN_REVIEW_ROUNDS, Math.round(value)));
+    setRoundStatus("Saving…");
+    if (timers.current) clearTimeout(timers.current);
+    void putSettings({ reviewRounds: next }).then((s) => {
+      onSettings(s); setRoundStatus("Saved");
+      timers.current = setTimeout(() => setRoundStatus(""), 2500);
+    }).catch((e) => { setRoundStatus(""); setErrors(settingsErrText(e)); });
+  };
+
+  return (
+    <section className="set-sec">
+      <h3>Containers &amp; review</h3>
+      <p className="set-help">Changes are saved immediately. Nodes run in isolated containers unless a graph asks for host execution.</p>
+      <PodmanCard />
+      {!settings && <div className="set-note">Loading settings…</div>}
+      {settings && <>
+        <div className="set-row">
+          <div className="set-row-label">
+            <div className="set-row-name">PR backend</div>
+            <div className="set-help">Auto uses GitHub PRs when the project has a GitHub remote and <code>gh</code> is signed in; otherwise it records PRs locally.</div>
+          </div>
+          <div className="set-row-ctl">
+            <select aria-label="PR backend" value={settings.prBackend ?? "auto"}
+              disabled={!!saving} onChange={(e) => void save({ prBackend: e.target.value as PrBackend })}>
+              {PR_BACKENDS.map((b) => <option key={b} value={b}>{PR_LABEL[b]}</option>)}
+            </select>
+          </div>
+        </div>
+        <div className="set-row">
+          <div className="set-row-label">
+            <div className="set-row-name">Review rounds</div>
+            <div className="set-help">How many reviewer rounds a node gets before it fails into the inbox (1–5).</div>
+          </div>
+          <div className="set-row-ctl">
+            <input type="number" className="txt set-rounds" min={MIN_REVIEW_ROUNDS} max={MAX_REVIEW_ROUNDS} step={1}
+              aria-label="Review rounds" value={rounds} onChange={(e) => setRounds(Number(e.target.value))} />
+            <span className={`set-saved${roundStatus === "Saved" ? " saved" : ""}`} role="status" aria-live="polite">{roundStatus}</span>
+          </div>
+        </div>
+        <div className="set-row">
+          <div className="set-row-label">
+            <div className="set-row-name">Review model</div>
+            <div className="set-help">Model used by the reviewer. Automatic uses each node's own model.</div>
+          </div>
+          <div className="set-row-ctl">
+            <ModelPicker value={settings.reviewModel ?? null} models={models} allowAuto autoLabel="Node's model"
+              label="Review model" onChange={(ref) => void save({ reviewModel: ref })} />
+          </div>
+        </div>
+        {settings.reviewModel && models.length === 0 && (
+          <div className="set-note">No models listed yet. <button type="button" className="set-link" onClick={onGoAccounts}>Sign in on the Accounts tab</button> first.</div>
+        )}
+      </>}
+      {errors && <div className="errors">{errors}</div>}
     </section>
   );
 }
@@ -638,6 +877,301 @@ function EndpointForm({ initial, onChanged, onClose }: { initial: CustomEndpoint
         <span className="spacer" />
         <button type="button" className="sm" onClick={onClose}>Cancel</button>
         <button type="submit" className="sm primary" disabled={!!busy || !canSave}>{busy === "save" ? "Saving…" : "Save"}</button>
+      </div>
+    </form>
+  );
+}
+
+/* ===================== Skills ===================== */
+
+/**
+ * Skills are folders of markdown instructions. Globals apply everywhere; project skills replace a global
+ * skill of the same name. Both lists are loaded here and refreshed after every change.
+ */
+function SkillsTab({ currentProject }: { currentProject: string | null }) {
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [project, setProject] = useState(currentProject ?? "");
+  const [globals, setGlobals] = useState<Skill[] | null>(null);
+  const [locals, setLocals] = useState<Skill[] | null>(null);
+  const [error, setError] = useState("");
+  const [editing, setEditing] = useState<{ scope: SkillScope; skill: Skill | "new" } | null>(null);
+  const [status, setStatus] = useState<Record<string, "saving" | "saved" | "failed" | undefined>>({});
+  const [statusErrors, setStatusErrors] = useState<Record<string, string | undefined>>({});
+  const [confirm, setConfirm] = useState<string | null>(null);
+  const timers = useRef<Record<string, ReturnType<typeof setTimeout> | undefined>>({});
+  useEffect(() => () => { Object.values(timers.current).forEach((t) => t && clearTimeout(t)); }, []);
+
+  useEffect(() => {
+    api.projects().then((list) => {
+      const usable = list.filter((p) => !p.missing);
+      setProjects(usable);
+      setProject((cur) => (cur && usable.some((p) => p.id === cur) ? cur : usable[0]?.id ?? ""));
+    }).catch((e) => setError(skillsErrText(e)));
+  }, []);
+
+  const reload = useCallback(async () => {
+    if (!project) { setGlobals([]); setLocals([]); setError(""); return; }
+    setError("");
+    try {
+      const [g, l] = await Promise.all([globalSkills.list(), projectSkills(`/api/projects/${encodeURIComponent(project)}`).listProject()]);
+      setGlobals(g); setLocals(l);
+    } catch (e) { setError(skillsErrText(e)); }
+  }, [project]);
+  useEffect(() => { void reload(); }, [reload]);
+
+  const client: ProjectSkillsApi = projectSkills(`/api/projects/${encodeURIComponent(project)}`);
+  const globalNames = new Set(globals?.map((s) => s.name) ?? []);
+
+  /** Immediate save of a flag, with Saving…/Saved like ModelsTab. */
+  const setFlag = async (scope: SkillScope, skill: Skill, value: boolean, kind: "default" | "architect") => {
+    const key = `${scope}:${skill.name}:${kind}`;
+    setStatus((s) => ({ ...s, [key]: "saving" }));
+    setStatusErrors((s) => ({ ...s, [key]: undefined }));
+    try {
+      const api = scope === "global" ? globalSkills : client;
+      const saved = kind === "default" ? await api.setDefault(skill.name, value) : await api.setArchitect(skill.name, value);
+      // Toggling either side of the mutually exclusive pair changes both flags.
+      const merge = (list: Skill[] | null): Skill[] | null => list?.map((s) => (s.name === saved.name ? { ...s, ...saved } : s)) ?? list;
+      if (scope === "global") setGlobals(merge); else setLocals(merge);
+      setStatus((s) => ({ ...s, [key]: "saved" }));
+      clearTimeout(timers.current[key]);
+      timers.current[key] = setTimeout(() => setStatus((s) => ({ ...s, [key]: undefined })), 2500);
+    } catch (e) {
+      setStatus((s) => ({ ...s, [key]: "failed" }));
+      setStatusErrors((s) => ({ ...s, [key]: skillsErrText(e) }));
+    }
+  };
+  const setDefault = (scope: SkillScope, skill: Skill, value: boolean) => void setFlag(scope, skill, value, "default");
+  const setArchitect = (scope: SkillScope, skill: Skill, value: boolean) => void setFlag(scope, skill, value, "architect");
+
+  const remove = async (scope: SkillScope, skill: Skill) => {
+    setError("");
+    try {
+      if (scope === "global") await globalSkills.remove(skill.name); else await client.remove(skill.name);
+      setConfirm(null);
+      await reload();
+    } catch (e) { setError(skillsErrText(e)); }
+  };
+
+  const reset = async (scope: SkillScope, skill: Skill) => {
+    setError("");
+    try {
+      if (scope === "global") await globalSkills.reset(skill.name); else await client.reset(skill.name);
+      setConfirm(null);
+      await reload();
+    } catch (e) { setError(skillsErrText(e)); }
+  };
+
+  if (editing) {
+    return (
+      <SkillForm key={`${editing.scope}:${editing.skill === "new" ? "new" : editing.skill.name}`}
+        scope={editing.scope} initial={editing.skill === "new" ? null : editing.skill} client={client}
+        onDone={() => { setEditing(null); void reload(); }} onClose={() => setEditing(null)} />
+    );
+  }
+
+  return (
+    <section className="set-sec">
+      <h3>Skills</h3>
+      <p className="set-help">Default skills are added to every agent and join node. Architect skills are viewable and editable here, but are loaded only into the Architect — never into nodes. The Architect can give single nodes extra skills, nodes can load any skill on demand, and you can point the Architect at a skill by typing @name in the chat. Skills marked <span className="pill">.agents</span> come from <code>.agents/skills</code> and those marked <span className="pill">Built-in</span> ship with Graphview: both are read-only; editing or toggling one saves a Graphview copy that takes precedence.</p>
+      {error && <div className="errors">{error}</div>}
+      {!project && <div className="set-note">Add a project to manage project skills.</div>}
+      {project && (
+        <>
+          <div className="set-card">
+            <div className="set-card-head">
+              <div className="set-card-title">Global skills</div>
+              <span className="pill">all projects</span>
+            </div>
+            <div className="set-help">Stored in your Graphview config, available in every project.</div>
+            {globals === null && <div className="set-note">Loading…</div>}
+            {globals?.length === 0 && <div className="set-note">No global skills yet.</div>}
+            {globals?.map((s) => (
+              <SkillCard key={s.name} skill={s} scope="global" overrides={false}
+                defaultStatus={status[`global:${s.name}:default`]} architectStatus={status[`global:${s.name}:architect`]}
+                defaultError={statusErrors[`global:${s.name}:default`]} architectError={statusErrors[`global:${s.name}:architect`]}
+                error={statusErrors[`global:${s.name}`]} confirm={confirm === `global:${s.name}`}
+                onConfirm={() => setConfirm(`global:${s.name}`)} onCancel={() => setConfirm(null)}
+                onDefault={(v) => setDefault("global", s, v)} onArchitect={(v) => setArchitect("global", s, v)}
+                onReset={() => void reset("global", s)} onRemove={() => void remove("global", s)}
+                onEdit={() => setEditing({ scope: "global", skill: s })} />
+            ))}
+            <div className="set-actions"><button type="button" className="sm primary" onClick={() => setEditing({ scope: "global", skill: "new" })}>+ New skill</button></div>
+          </div>
+          <div className="set-card">
+            <div className="set-card-head">
+              <div className="set-card-title">Project skills</div>
+              <label className="set-skill-project">
+                <span>Project</span>
+                <select value={project} aria-label="Project for skills" onChange={(e) => { setProject(e.target.value); setConfirm(null); }}>
+                  {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                </select>
+              </label>
+            </div>
+            <div className="set-help">Only in this project. A project skill with a global name overrides it here.</div>
+            {locals === null && <div className="set-note">Loading…</div>}
+            {locals?.length === 0 && <div className="set-note">No project skills yet.</div>}
+            {locals?.map((s) => (
+              <SkillCard key={s.name} skill={s} scope="project" overrides={globalNames.has(s.name)}
+                defaultStatus={status[`project:${s.name}:default`]} architectStatus={status[`project:${s.name}:architect`]}
+                defaultError={statusErrors[`project:${s.name}:default`]} architectError={statusErrors[`project:${s.name}:architect`]}
+                error={statusErrors[`project:${s.name}`]} confirm={confirm === `project:${s.name}`}
+                onConfirm={() => setConfirm(`project:${s.name}`)} onCancel={() => setConfirm(null)}
+                onDefault={(v) => setDefault("project", s, v)} onArchitect={(v) => setArchitect("project", s, v)}
+                onReset={() => void reset("project", s)} onRemove={() => void remove("project", s)}
+                onEdit={() => setEditing({ scope: "project", skill: s })} />
+            ))}
+            <div className="set-actions"><button type="button" className="sm primary" onClick={() => setEditing({ scope: "project", skill: "new" })}>+ New skill</button></div>
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
+function SkillCard({ skill, scope, overrides, defaultStatus, architectStatus, defaultError, architectError, error, confirm, onConfirm, onCancel, onDefault, onArchitect, onRemove, onReset, onEdit }: {
+  skill: Skill; scope: SkillScope; overrides: boolean;
+  defaultStatus?: "saving" | "saved" | "failed"; architectStatus?: "saving" | "saved" | "failed";
+  defaultError?: string; architectError?: string; error?: string; confirm: boolean;
+  onConfirm: () => void; onCancel: () => void; onDefault: (value: boolean) => void;
+  onArchitect: (value: boolean) => void; onRemove: () => void; onReset: () => void; onEdit: () => void;
+}) {
+  const label = (s?: "saving" | "saved" | "failed") =>
+    <span className={`set-saved${s ? ` ${s}` : ""}`} role="status" aria-live="polite">
+      {s === "saving" ? "Saving…" : s === "saved" ? "Saved" : s === "failed" ? "Failed" : ""}
+    </span>;
+  const readonly = skill.source === "agents" || skill.source === "builtin";
+  return (
+    <div className="set-skill-card">
+      <div className="set-card-head">
+        <div className="set-card-title"><code>{skill.name}</code></div>
+        <span className="pill">{scope}</span>
+        {overrides && <span className="pill ok">overrides global</span>}
+        {skill.default && <span className="pill">default</span>}
+        {skill.architect && <span className="pill">Architect</span>}
+        {skill.source === "agents" && <span className="pill" title="Read-only: edit this file in .agents/skills">.agents</span>}
+        {skill.source === "builtin" && <span className="pill" title="Built into Graphview; editing saves a managed global copy">Built-in</span>}
+      </div>
+      <div className="set-help">{skill.description}</div>
+      {readonly && <div className="set-help" style={{ opacity: 0.75 }}>
+        {skill.source === "builtin"
+          ? "This skill ships with Graphview and is read-only; editing or toggling it saves a managed copy that takes precedence. Use “Reset to built-in” to remove that copy."
+          : "Editing or toggling this skill saves a Graphview-managed copy that takes precedence; delete is disabled because the original lives in .agents/skills."}
+      </div>}
+      <div className="set-row">
+        <div className="set-row-label">
+          <div className="set-row-name">Use on every node</div>
+          <div className="set-help">Added to every agent and join node in {scope === "global" ? "all projects" : "this project"}.</div>
+        </div>
+        <div className="set-row-ctl">
+          <input type="checkbox" checked={!!skill.default} aria-label={`Use ${skill.name} on every node`}
+            disabled={!!skill.architect} onChange={(e) => onDefault(e.target.checked)} />
+          {label(defaultStatus)}
+        </div>
+        {defaultError && <div className="errors set-row-err">{defaultError}</div>}
+      </div>
+      <div className="set-row">
+        <div className="set-row-label">
+          <div className="set-row-name">Load for the Architect</div>
+          <div className="set-help">Loaded in full into every Architect conversation, never into nodes.</div>
+        </div>
+        <div className="set-row-ctl">
+          <input type="checkbox" checked={!!skill.architect} aria-label={`Load ${skill.name} for the Architect`}
+            disabled={!!skill.default} onChange={(e) => onArchitect(e.target.checked)} />
+          {label(architectStatus)}
+        </div>
+        {architectError && <div className="errors set-row-err">{architectError}</div>}
+      </div>
+      <div className="set-actions">
+        <button type="button" className="sm" onClick={onEdit}>Edit</button>
+        {skill.overridesBuiltin && <button type="button" className="sm" onClick={onReset}>Reset to built-in</button>}
+        {readonly ? (
+          <button type="button" className="sm" disabled title={skill.source === "builtin" ? "Built into Graphview; reset a managed copy to restore it" : "Managed in .agents/skills; edit or delete the file there"}>Delete</button>
+        ) : confirm ? (
+          <>
+            <span className="set-help">Delete this skill?</span>
+            <button type="button" className="sm danger" onClick={onRemove}>Delete</button>
+            <button type="button" className="sm" onClick={onCancel}>Keep</button>
+          </>
+        ) : <button type="button" className="sm" onClick={onConfirm}>Delete</button>}
+      </div>
+    </div>
+  );
+}
+
+/** Create or edit one skill. The name is validated live and locked on edit (the URL carries the name). */
+function SkillForm({ scope, initial, client, onDone, onClose }: {
+  scope: SkillScope; initial: Skill | null; client: ProjectSkillsApi; onDone: () => void; onClose: () => void;
+}) {
+  const [name, setName] = useState(initial?.name ?? "");
+  const [description, setDescription] = useState(initial?.description ?? "");
+  const [content, setContent] = useState(initial?.content ?? "");
+  const [isDefault, setIsDefault] = useState(initial?.default ?? false);
+  const [isArchitect, setIsArchitect] = useState(initial?.architect ?? false);
+  const [formScope, setFormScope] = useState<SkillScope>(initial?.source === "builtin" ? "global" : scope);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const nameError = name && !SKILL_NAME_RE.test(name)
+    ? "Use lowercase letters, digits and hyphens; start with a letter or digit (max 64 characters)."
+    : "";
+  const descError = description.length > 300 ? "Description must be at most 300 characters." : "";
+  const canSave = !!initial || (!!name && !nameError && !!description.trim() && !descError);
+
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!canSave || busy || !name.trim() || !description.trim()) return;
+    setBusy(true); setError("");
+    const input: SkillInput = { name: name.trim(), description: description.trim(), default: isDefault, architect: isArchitect, content };
+    try {
+      if (formScope === "global") await globalSkills.save(input); else await client.save(input);
+      onDone();
+    } catch (er) { setError(skillsErrText(er)); }
+    finally { setBusy(false); }
+  };
+
+  return (
+    <form className="set-sec set-form" onSubmit={(e) => void save(e)} onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onClose(); } }}>
+      <h3>{initial ? `Edit ${initial.name}` : "New skill"}</h3>
+      <p className="set-help">A skill is a short description plus markdown instructions for the agent. The body is stored byte-for-byte.</p>
+      <label className="set-field">
+        <span>Name <em>(lowercase slug)</em></span>
+        <input className="txt" value={name} spellCheck={false} autoFocus={!initial} placeholder="code-review" disabled={!!initial}
+          aria-label="Skill name" onChange={(e) => setName(e.target.value)} />
+        {nameError && <span className="errors">{nameError}</span>}
+      </label>
+      <label className="set-field">
+        <span>Description</span>
+        <input className="txt" value={description} placeholder="What this skill helps with" aria-label="Skill description"
+          onChange={(e) => setDescription(e.target.value)} />
+        {descError && <span className="errors">{descError}</span>}
+      </label>
+      {(!initial || initial.source === "builtin") && (
+        <label className="set-field">
+          <span>Scope</span>
+          <select value={formScope} aria-label="Skill scope" onChange={(e) => setFormScope(e.target.value as SkillScope)}>
+            <option value="global">Global (all projects)</option>
+            <option value="project">Project (this project only)</option>
+          </select>
+        </label>
+      )}
+      <label className="set-field">
+        <span>Instructions (markdown)</span>
+        <textarea className="set-skill-body" value={content} spellCheck={false} placeholder={"# How to use this skill\n\nStep-by-step instructions for the agent…"}
+          aria-label="Skill instructions" onChange={(e) => setContent(e.target.value)} />
+      </label>
+      <label className="chk set-chk">
+        <input type="checkbox" checked={isDefault} disabled={isArchitect} onChange={(e) => setIsDefault(e.target.checked)} />
+        Use on every node (added to agents and join nodes)
+      </label>
+      <label className="chk set-chk">
+        <input type="checkbox" checked={isArchitect} disabled={isDefault} onChange={(e) => setIsArchitect(e.target.checked)} />
+        Load for the Architect (every Architect conversation, never nodes)
+      </label>
+      {error && <div className="errors">{error}</div>}
+      <div className="set-actions set-footer">
+        <span className="spacer" />
+        <button type="button" className="sm" onClick={onClose}>Cancel</button>
+        <button type="submit" className="sm primary" disabled={!canSave || busy}>{busy ? "Saving…" : "Save"}</button>
       </div>
     </form>
   );

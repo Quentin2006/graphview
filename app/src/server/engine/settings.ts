@@ -3,7 +3,8 @@ import { dirname } from "node:path";
 import type { CredentialStore, Models } from "@earendil-works/pi-ai";
 import type { MutableModels } from "@earendil-works/pi-ai/models";
 import {
-  MODEL_ROLES, slugify, type EndpointConfig, type EndpointInput, type EndpointPatch, type ModelRole, type ModelSettings,
+  DEFAULT_REVIEW_ROUNDS, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, MODEL_ROLES, PR_BACKENDS, slugify,
+  type EndpointConfig, type EndpointInput, type EndpointPatch, type ModelRole, type ModelSettings, type PrBackend,
 } from "../../shared/settings.ts";
 import { checkEndpointConfig, checkEndpointId, registerEndpoint, unregisterEndpoint, isBuiltinProvider } from "./providers.ts";
 import { settingsPath } from "./paths.ts";
@@ -49,7 +50,20 @@ export interface Settings {
   defaultNodeModel?: string;
   titleModel?: string;
   customEndpoints: EndpointConfig[];
+  /** Per-node PR backend; old settings.json files default to "auto". */
+  prBackend?: PrBackend;
+  /** Reviewer rounds before a node fails into the inbox (1..5, default 3). */
+  reviewRounds?: number;
+  /** null/unset = the node's own model. */
+  reviewModel?: string;
 }
+
+/** Defaults applied when reading old settings.json or writing the settings API view. */
+export const ISOLATION_DEFAULTS = {
+  prBackend: "auto" as PrBackend,
+  reviewRounds: DEFAULT_REVIEW_ROUNDS,
+  reviewModel: null as string | null,
+};
 
 /** API keys: one line, no control characters, sane length. */
 export function checkApiKey(value: unknown): string {
@@ -81,6 +95,17 @@ export function parseSettings(text: string): { settings: Settings; migrated: boo
       settings.defaultNodeModel ??= raw.defaultModel;
     }
   }
+  // Additive isolation settings: ignore bad values with a warning so old settings stay readable.
+  if (typeof raw.prBackend === "string" && (PR_BACKENDS as readonly string[]).includes(raw.prBackend))
+    settings.prBackend = raw.prBackend as PrBackend;
+  else if (raw.prBackend !== undefined) console.warn(`[graphview] ignoring invalid prBackend in settings.json: ${String(raw.prBackend)}`);
+  if (typeof raw.reviewRounds === "number" && Number.isInteger(raw.reviewRounds) &&
+      raw.reviewRounds >= MIN_REVIEW_ROUNDS && raw.reviewRounds <= MAX_REVIEW_ROUNDS)
+    settings.reviewRounds = raw.reviewRounds;
+  else if (raw.reviewRounds !== undefined) console.warn(`[graphview] ignoring invalid reviewRounds in settings.json: ${String(raw.reviewRounds)}`);
+  if (typeof raw.reviewModel === "string" && WELL_FORMED(raw.reviewModel)) settings.reviewModel = raw.reviewModel;
+  else if (raw.reviewModel !== undefined && raw.reviewModel !== null)
+    console.warn(`[graphview] ignoring invalid reviewModel in settings.json: ${String(raw.reviewModel)}`);
   if (Array.isArray(raw.customEndpoints)) {
     const seen = new Set<string>();
     for (const e of raw.customEndpoints) {
@@ -175,8 +200,10 @@ export class SettingsService {
     return formatModel(ref);
   }
 
-  /** Change the model roles. null clears one; undefined leaves it. */
-  update(patch: Partial<Record<ModelRole, string | null>>): Promise<Settings> {
+  /** Change the model roles and isolation settings. null clears a role or reviewModel; undefined leaves a field untouched. */
+  update(patch: Partial<Record<ModelRole, string | null>> & Partial<{
+    prBackend: PrBackend; reviewRounds: number; reviewModel: string | null;
+  }>): Promise<Settings> {
     return this.#serial(async () => {
       const next: Settings = { ...this.#data };
       const errors: string[] = [];
@@ -186,11 +213,33 @@ export class SettingsService {
         if (v === null || v === "") { delete next[role]; continue; }
         try { next[role] = this.validateModel(v); } catch (e) { errors.push(`${role}: ${(e as Error).message}`); }
       }
+      if (patch.prBackend !== undefined) {
+        if ((PR_BACKENDS as readonly string[]).includes(patch.prBackend)) next.prBackend = patch.prBackend;
+        else errors.push("prBackend must be auto, github or local");
+      }
+      if (patch.reviewRounds !== undefined) {
+        if (Number.isInteger(patch.reviewRounds) && patch.reviewRounds >= MIN_REVIEW_ROUNDS && patch.reviewRounds <= MAX_REVIEW_ROUNDS)
+          next.reviewRounds = patch.reviewRounds;
+        else errors.push(`reviewRounds must be an integer between ${MIN_REVIEW_ROUNDS} and ${MAX_REVIEW_ROUNDS}`);
+      }
+      if (patch.reviewModel !== undefined) {
+        if (patch.reviewModel === null || patch.reviewModel === "") delete next.reviewModel;
+        else { try { next.reviewModel = this.validateModel(patch.reviewModel); } catch (e) { errors.push(`reviewModel: ${(e as Error).message}`); } }
+      }
       if (errors.length) throw new SettingsError(errors);
       this.#data = next;
       this.#write();
       return this.get();
     });
+  }
+
+  /** Isolation settings with defaults filled in, for GET /settings. */
+  isolation(): { prBackend: PrBackend; reviewRounds: number; reviewModel: string | null } {
+    return {
+      prBackend: this.#data.prBackend ?? ISOLATION_DEFAULTS.prBackend,
+      reviewRounds: this.#data.reviewRounds ?? ISOLATION_DEFAULTS.reviewRounds,
+      reviewModel: this.#data.reviewModel ?? ISOLATION_DEFAULTS.reviewModel,
+    };
   }
 
   // ------------------------------------------------------------ custom endpoints

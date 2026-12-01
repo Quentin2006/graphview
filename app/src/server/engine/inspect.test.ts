@@ -80,6 +80,20 @@ describe("formatRunOverview", () => {
     expect(out).toContain("S".repeat(799) + "…");
   });
 
+  it("shows skipped nodes and chosen routes without treating skips as failures", () => {
+    const g = graph([node("test", "command"), node("check", "condition"), node("docs")]);
+    const r = run({ status: "done", nodes: {
+      test: { status: "done", conversationId: null, kind: "command", exitCode: 0, summary: "exit 0" },
+      check: { status: "done", conversationId: null, kind: "condition", route: "pass", summary: "route: pass (exit 0)" },
+      docs: { status: "skipped", conversationId: null },
+    } });
+    const out = formatRunOverview(g, r);
+    expect(out).toContain("status: done exitCode=0");
+    expect(out).toContain("status: done route=pass");
+    expect(out).toContain("status: skipped (dead route; no attention needed)");
+    expect(out).toContain("run: done");
+  });
+
   it("caps the whole report", () => {
     // Many nodes, each already clipped: the combined report still crosses the global cap.
     const nodes = Array.from({ length: 300 }, (_, i) => node(`n${i}`));

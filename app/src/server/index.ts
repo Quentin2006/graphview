@@ -4,6 +4,8 @@ import { fileURLToPath } from "node:url";
 import { createApp } from "./app.ts";
 import { createProposeHandler, listArchitects } from "./architect.ts";
 import { createEngine } from "./engine/engine.ts";
+import { SkillStore } from "./skills.ts";
+import { createProposeSkillHandler } from "./architect.ts";
 import { createGraphviewModels } from "./engine/models.ts";
 import { createProjects } from "./projects.ts";
 
@@ -15,15 +17,18 @@ const projectDir = process.env.PROJECT_DIR ? resolve(process.env.PROJECT_DIR) : 
 const { models, store, settings } = createGraphviewModels();
 const defaultModel = await settings.resolveArchitectModel().catch(() => undefined);
 if (!defaultModel) console.log("[graphview] no model configured yet: open Settings in the browser to sign in");
+const skills = new SkillStore();
 const engine = await createEngine({
   projectDir,
   models,
   settings,
-  onPropose: createProposeHandler(projectDir, (m) => console.log(`[graphview] ${m}`), { models, settings }),
+  skills,
+  onPropose: createProposeHandler(projectDir, (m) => console.log(`[graphview] ${m}`), { models, settings, skills }),
+  onProposeSkill: createProposeSkillHandler(projectDir, skills),
   graphOfConversation: async (id) => (await listArchitects(projectDir)).find(([, m]) => m.conversationId === id)?.[0] ?? null,
 });
 
-const projects = createProjects({ defaultProjectDir: projectDir, models, settings, defaultEngine: engine });
+const projects = createProjects({ defaultProjectDir: projectDir, models, settings, defaultEngine: engine, skills });
 
 const port = Number(process.env.PORT ?? 4317);
 const app = createApp({
@@ -32,6 +37,7 @@ const app = createApp({
   engine,
   ...(defaultModel ? { defaultModel } : {}),
   projects,
+  skills,
   settings: { models, store, settings },
 });
 

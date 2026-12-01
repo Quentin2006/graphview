@@ -1,0 +1,96 @@
+/* Right-hand panel showing a node's before/after in an Architect proposal. */
+.panel.proposal-diff .phrow { justify-content: space-between; }
+.panel.proposal-diff .phrow button { display: inline-flex; align-items: center; gap: 4px; }
+.panel .pdiff-scroll { flex: 1; min-height: 0; overflow-y: auto; }
+.panel .pdiff-col { display: flex; flex-direction: column; gap: 14px; min-width: 0; padding: 14px 16px 24px; }
+.panel .pdiff-status {
+  align-self: flex-start; padding: 2px 8px; border-radius: var(--radius-xs);
+  font: 11px/17px var(--font-mono); color: var(--bg); background: var(--muted);
+}
+.panel .pdiff-status.added { color: var(--on-status); background: var(--add); }
+.panel .pdiff-status.changed { color: var(--on-status); background: var(--attention); }
+.panel .pdiff-status.removed { color: var(--on-status); background: var(--del); }
+.panel .pdiff-none { font-size: 12px; color: var(--muted); }
+.panel .pdiff-field { min-width: 0; }
+.panel .pdiff-field h3, .panel .pdiff-field h4, .panel .pdiff-graph h3, .panel .pdiff-graph h4 {
+  margin: 0 0 6px; font-size: 12px; font-weight: 600; color: var(--text);
+}
+.panel .pdiff-kind { font-size: 12px; color: var(--muted); }
+.panel .pdiff-values { display: flex; flex-direction: column; gap: 6px; }
+.panel .pdiff-value {
+  display: grid; grid-template-columns: 48px minmax(0, 1fr); gap: 8px; align-items: start;
+  padding: 6px 8px; background: var(--surface); border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
+}
+.panel .pdiff-value span { font: 10px/17px var(--font-mono); color: var(--muted); }
+.panel .pdiff-value code, .panel .pdiff-item {
+  font: 11.5px/1.6 var(--font-mono); overflow-wrap: anywhere; white-space: pre-wrap;
+}
+.panel .pdiff-value.after { border-left: 2px solid var(--add); }
+.panel .pdiff-value.before { border-left: 2px solid var(--del); }
+.panel .pdiff-lists { display: flex; flex-direction: column; gap: 3px; }
+.panel .pdiff-item { padding: 2px 6px; border-radius: var(--radius-xs); background: var(--bg); }
+.panel .pdiff-item.added { color: var(--add); background: color-mix(in srgb, var(--add) 10%, transparent); }
+.panel .pdiff-item.removed { color: var(--del); background: color-mix(in srgb, var(--del) 10%, transparent); }
+.panel .pdiff-lines {
+  margin: 0; padding: 6px 8px; background: var(--bg); border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm); overflow-x: auto; font: 11.5px/1.55 var(--font-mono);
+}
+.panel .pdiff-lines code { padding: 0; background: none; font: inherit; white-space: pre; }
+.panel .pdiff-lines .dl-add { color: var(--add); }
+.panel .pdiff-lines .dl-del { color: var(--del); }
+.panel .pdiff-lines .dl-same { color: var(--muted); }
+.panel .pdiff-lines.full { max-height: 280px; overflow: auto; margin-top: 6px; }
+.panel button.pdiff-fold {
+  display: inline-block; padding: 2px 6px; margin: 2px 0;
+  color: var(--muted); background: var(--bg-active); border: 1px solid var(--line-soft);
+  border-radius: var(--radius-xs); font: 11px/16px var(--font-mono);
+}
+.panel button.pdiff-fold:hover { color: var(--text); border-color: var(--line); }
+.panel .pdiff-graph {
+  display: flex; flex-direction: column; gap: 8px; padding-top: 12px; border-top: 1px solid var(--line-soft);
+}
+.panel .pdiff-graph h4 { margin-top: 6px; }
+.panel .pdiff-edges { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 5px; }
+.panel .pdiff-edges li {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; min-width: 0;
+  font: 11px/1.5 var(--font-mono); padding: 4px 6px; background: var(--surface); border-radius: var(--radius-xs);
+  border-left: 2px solid var(--line); overflow-wrap: anywhere;
+}
+.panel .pdiff-edges li.added { border-left-color: var(--add); }
+.panel .pdiff-edges li.removed { border-left-color: var(--del); }
+.panel .pdiff-edges li.changed { border-left-color: var(--attention); }
+.panel .pdiff-estatus { color: var(--muted); }
+.panel .pdiff-edge-label { color: var(--muted); }
+.panel .pdiff-counts { font: 11px/1.5 var(--font-mono); color: var(--muted); }
+
+/* --- Isolation, review and host mounts (approval highlights) -------------- */
+.panel .pdiff-access {
+  display: flex; flex-direction: column; gap: 6px; padding: 10px;
+  border: 1px solid var(--line); border-left: 3px solid var(--attention);
+  border-radius: var(--radius-sm); background: var(--surface);
+}
+.panel .pdiff-access h3 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 12px; font-weight: 600; }
+.panel .pdiff-access-count {
+  padding: 0 6px; border-radius: var(--radius-xs); background: var(--attention); color: var(--on-status);
+  font: 10px/16px var(--font-mono);
+}
+.panel .pdiff-access-list { display: flex; flex-direction: column; gap: 4px; }
+.panel .pdiff-access-item {
+  display: flex; align-items: flex-start; gap: 7px; min-width: 0; padding: 5px 7px;
+  border-radius: var(--radius-xs); background: var(--bg); border-left: 2px solid var(--line);
+}
+.panel .pdiff-access-item.warning {
+  border-left-color: var(--attention); background: color-mix(in srgb, var(--attention) 10%, var(--bg));
+}
+.panel .pdiff-access-item.quiet { border-left-color: var(--line-soft); }
+.panel .pdiff-access-badge {
+  flex: none; width: 15px; height: 15px; display: grid; place-items: center;
+  border-radius: var(--radius-xs); background: var(--bg-active); color: var(--muted);
+  font: 10px/1 var(--font-mono);
+}
+.panel .pdiff-access-item.warning .pdiff-access-badge { background: var(--attention); color: var(--on-status); }
+.panel .pdiff-access-body { min-width: 0; }
+.panel .pdiff-access-body code {
+  display: block; font: 11.5px/1.6 var(--font-mono); overflow-wrap: anywhere; white-space: pre-wrap; color: var(--text);
+}
+.panel .pdiff-access-detail { font-size: 11px; line-height: 1.4; color: var(--muted); overflow-wrap: anywhere; }

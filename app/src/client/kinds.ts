@@ -1,7 +1,7 @@
 /** Pure helpers shared by the canvas and the node panel for node kinds / fork edges. */
 import type { Graph, GraphNode } from "../shared/types.ts";
-import { nodeKind, analyzeWorkspaces, effectiveMaxAttempts, type NodeKind, type WorkspaceAnalysis } from "../shared/validate.ts";
-import type { LiveNode } from "../shared/runstate.ts";
+import { nodeKind, analyzeWorkspaces, effectiveMaxAttempts, conditionOf, matchCommandRoute, routeEdges, type NodeKind, type WorkspaceAnalysis } from "../shared/validate.ts";
+import type { LiveNode, NodeStatus } from "../shared/runstate.ts";
 
 export type { NodeKind };
 
@@ -10,6 +10,7 @@ const KIND_LABELS: Record<NodeKind, string> = {
   command: "Command",
   join: "Join",
   milestone: "Milestone",
+  condition: "Condition",
 };
 
 /** Human label for a node's effective kind. */
@@ -23,6 +24,7 @@ export function kindGlyph(n: GraphNode): string {
     case "command": return "$";
     case "join": return "⑃";
     case "milestone": return "⚑";
+    case "condition": return "◇";
     default: return "";
   }
 }
@@ -33,12 +35,21 @@ export function kindCardDetail(n: GraphNode): string {
   if (kind === "command") return n.command ?? "";
   if (kind === "join") return n.join?.mode === "pick-one" ? "pick one" : "merge all";
   if (kind === "milestone") return "commit";
+  if (kind === "condition") return conditionRoutesLabel(n);
   return "";
+}
+
+/** Route names of a condition, in declaration order, joined by " · ". */
+export function conditionRoutesLabel(n: GraphNode): string {
+  return nodeKind(n) === "condition" ? (n.condition?.routes ?? []).map((r) => r.name).join(" · ") : "";
 }
 
 /** Optional second detail line; command nodes show the command below the title. */
 export function hasExtraCardLine(n: GraphNode): boolean {
-  return nodeKind(n) === "command" && !!n.command;
+  const kind = nodeKind(n);
+  if (kind === "command") return !!n.command;
+  if (kind === "condition") return !!conditionRoutesLabel(n);
+  return false;
 }
 
 /** Label for a join's mode, as shown in the panel. */
@@ -81,6 +92,57 @@ export function edgeStroke(fork: boolean, hot: boolean): { stroke: string; width
     width: hot ? 1.5 : fork ? 1.4 : 1,
     dash: undefined,
   };
+}
+
+/** How a route edge looks for a given condition choice: chosen, not-chosen, or not yet decided. */
+export type RouteEdgeState = "chosen" | "not-chosen" | "pending";
+
+/**
+ * Route edges are accent-tinted while they are live (chosen, or before the
+ * condition has run) and dimmed when their route was not taken. Selection
+ * still wins; fork tint is preserved for non-route edges.
+ */
+export function routeEdgeStyle(state: RouteEdgeState, hot: boolean, fork: boolean): { stroke: string; width: number; opacity: number } {
+  if (hot) return { stroke: "var(--accent)", width: 1.8, opacity: 1 };
+  if (state === "chosen") return { stroke: "var(--accent)", width: 1.6, opacity: 1 };
+  if (state === "not-chosen") return { stroke: "var(--edge)", width: 1, opacity: 0.28 };
+  const base = edgeStroke(fork, false);
+  return { stroke: base.stroke, width: base.width, opacity: 1 };
+}
+
+/**
+ * State of a route edge given the source status and the condition's chosen
+ * route. An undecided condition leaves every route pending; once it is done,
+ * only edges whose route matches are chosen. Dead source edges are dimmed too.
+ */
+export function routeEdgeState(route: string | undefined, sourceStatus: NodeStatus, chosenRoute: string | undefined): RouteEdgeState {
+  if (route === undefined) return "pending";
+  if (sourceStatus !== "done") return "pending";
+  if (chosenRoute === undefined) return "pending";
+  return route === chosenRoute ? "chosen" : "not-chosen";
+}
+
+/**
+ * The route an agent or command node handed to its condition child, if known.
+ * Agents record it as `live.route`; for commands, the condition child's chosen
+ * route is preferred, falling back to the shared pure matching rule on the
+ * command's exit code and captured output.
+ */
+export function routesToLabel(node: GraphNode, graph: Graph, live: LiveNode | null, conditionLive?: LiveNode | null): string {
+  if (nodeKind(node) !== "agent" && nodeKind(node) !== "command") return "";
+  const cond = conditionOf(graph, node.id);
+  if (!cond) return "";
+  let route = live?.route ?? conditionLive?.route;
+  if (!route && nodeKind(node) === "command" && cond.condition && live?.exitCode !== undefined) {
+    route = matchCommandRoute(cond.condition, live.exitCode, live.summary ?? "") ?? undefined;
+  }
+  return route ? `routes to: ${route}` : "";
+}
+
+/** Edges grouped by route (target ids) for a condition in a graph. */
+export function conditionRouteEdges(graph: Graph, conditionId: string): Record<string, string[]> {
+  const grouped = routeEdges(graph, conditionId);
+  return Object.fromEntries(Object.entries(grouped).map(([name, edges]) => [name, edges.map((e) => e.to)]));
 }
 
 /** Merge glyph branch colors: a stable, subtle workspace index (0 = main / no tint). */

@@ -30,10 +30,12 @@ const kindOf = (node: GraphNode): NodeKind => node.kind ?? "agent";
 /** Status line of a node: the run may not have started it yet, in which case graph order still tells us it is waiting. */
 function statusOf(live: LiveNode | undefined): string {
   if (!live) return "waiting (not started)";
-  const bits: string[] = [live.status];
+  // Skipped nodes are a settled outcome, not a failure needing attention.
+  const bits: string[] = [live.status === "skipped" ? "skipped (dead route; no attention needed)" : live.status];
   for (const [key, v] of [
     ["attempt", live.attempt !== undefined ? `${live.attempt}/${live.maxAttempts ?? "?"}` : undefined],
     ["exitCode", val(live.exitCode)],
+    ["route", live.route],
     ["commits", live.commits?.length ? live.commits.join(", ") : undefined],
     ["resumes", live.resumes !== undefined ? `${live.resumes}${live.maxResumes !== undefined ? `/${live.maxResumes}` : ""}` : undefined],
     ["lastModelError", live.lastModelError ? head(live.lastModelError, 300) : undefined],

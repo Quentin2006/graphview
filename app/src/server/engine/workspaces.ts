@@ -1,78 +1,177 @@
-// Per-node workspaces and the engine-owned fork preparation steps.
-//
-// "main" nodes work directly in projectDir. A branch node works in a detached worktree under
-// <worktreeRoot>/<graph>/<source>/<root> (node ids are unique per graph, so nested branches get their own flat
-// folder and never sit inside the outer branch's worktree). Every step is idempotent and recorded durably in the
-// run doc (RunDoc.forks) right after it happens, so a restart reuses the snapshot and worktrees.
+// Lane workspaces. Every node works in a lane clone under the engine data dir; sequential nodes
+// in a lane share the clone and container. No detached worktrees are created in the user's repo.
 import { existsSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { Graph } from "../../shared/types.ts";
-import { analyzeWorkspaces, nodeKind, type WorkspaceAnalysis } from "../../shared/validate.ts";
-import { addWorktree, gitInfo, linkDeps, removeWorktree, snapshot } from "./worktree.ts";
+import { analyzeLanes, type LaneAnalysis } from "../../shared/lanes.ts";
+import { analyzeWorkspaces } from "../../shared/validate.ts";
+import { createForkBranch, ensureGraphBranch, type GitRunner } from "./gitflow.ts";
+import { projectId } from "./paths.ts";
+import { detectPodman, PODMAN_SETUP, type CliRunner } from "./podman.ts";
 
-/** Durable fork record, keyed by the group's source node id. */
-export type ForkRecord = {
-  /** Commit object holding the source workspace's state at the fork point (the Join's merge base). */
-  snapshot: string;
-  /** Workspace folder the snapshot was taken from (the parent workspace the Join merges back into). */
-  parentDir: string;
-  /** Branch root id → absolute worktree folder; an entry exists only once the worktree has been created. */
-  branches: Record<string, string>;
-};
+export type ForkRecord = { snapshot: string; parentDir: string; branches: Record<string, string> };
 export type ForkDoc = Record<string, ForkRecord>;
 
 export type WorkspaceMap = {
+  /** Node id → lane id (replaces the old "main"/branch workspace id). */
   workspaceOf: Record<string, string>;
-  /** Absolute folder for every node. */
+  /** Node id → absolute lane clone directory. */
   dirOf: Record<string, string>;
-  /** Absolute folder for a workspace id ("main" or a branch id). */
+  /** Lane id → absolute lane clone directory. */
   folderOf: (workspace: string) => string;
-  analysis: WorkspaceAnalysis;
+  /** Lanes plus the legacy fork-group view used by join.ts. */
+  analysis: LaneAnalysis & { groups: ReturnType<typeof analyzeWorkspaces>["groups"] };
+  lanesDir: string;
 };
 
-/** Folder of a branch workspace id "<...>/<source>/<root>": <worktreeRoot>/<graph>/<source>/<root>. */
-export function branchFolder(worktreeRoot: string, graph: string, workspace: string): string {
-  const parts = workspace.split("/");
-  return join(worktreeRoot, graph, ...parts.slice(-2));
+/** Permanent record of the graph's lane setup, written once at run start. */
+export type GraphSetup = {
+  ok: true;
+  branch: string;
+  head: string;
+  created: boolean;
+  dirty: boolean;
+  lanes: LaneAnalysis;
+  notes: string[];
+} | { ok: false; error: string };
+
+export const laneRoot = (dataDir: string, projectDir: string): string =>
+  join(dataDir, "lanes", projectId(projectDir));
+
+/** Lane directory: <dataDir>/lanes/<project hash>/<graph>/<lane>. */
+export function laneDir(dataDir: string, projectDir: string, graph: string, lane: string): string {
+  return join(laneRoot(dataDir, projectDir), graph, lane);
 }
 
-/** Compute the workspace of every node and its folder. Use only on a validated graph. */
-export function mapWorkspaces(graph: Graph, name: string, projectDir: string, worktreeRoot: string): WorkspaceMap {
-  const analysis = analyzeWorkspaces(graph);
-  const folderOf = (workspace: string) => workspace === "main" ? projectDir : branchFolder(worktreeRoot, name, workspace);
+/** Compute lanes and their folders for a validated graph. */
+export function mapWorkspaces(graph: Graph, _name: string, projectDir: string, dataDir: string): WorkspaceMap {
+  const analysis = { ...analyzeLanes(graph), groups: analyzeWorkspaces(graph).groups };
+  const folderOf = (lane: string) => laneDir(dataDir, projectDir, graph.name, lane);
+  const dirOf: Record<string, string> = {};
+  for (const id of Object.keys(analysis.laneOf)) dirOf[id] = folderOf(analysis.laneOf[id]!);
+  return { workspaceOf: analysis.laneOf, dirOf, folderOf, analysis, lanesDir: laneRoot(dataDir, projectDir) };
+}
+
+/**
+ * Run-start gate: every graph needs git, the gv branch is created (never touching the user's checkout),
+ * fork branches are created from their source target, and a graph with container nodes needs Podman.
+ * Injection keeps unit tests independent of both CLIs.
+ */
+export async function setupGraph(args: {
+  graph: Graph;
+  projectDir: string;
+  dataDir: string;
+  gitRunner?: GitRunner;
+  podmanRunner?: CliRunner;
+}): Promise<GraphSetup> {
+  const { graph, projectDir, dataDir } = args;
+  const git = await ensureGraphBranch({ hostRepo: projectDir, graph: graph.name, ...(args.gitRunner ? { runner: args.gitRunner } : {}) });
+  if (!git.ok) return git;
+  const notes: string[] = [];
+  if (git.dirty) notes.push(`Uncommitted changes in the user's checkout were left out of ${git.branch}.`);
+  const lanes = analyzeLanes(graph);
+  for (const lane of lanes.lanes) {
+    if (!lane.forkRoot) continue;
+    const from = git.branch;
+    const branch = `gv/${graph.name}/f/${lane.forkRoot}`;
+    const made = await createForkBranch({ hostRepo: projectDir, graph: graph.name, root: lane.forkRoot, from,
+      ...(args.gitRunner ? { runner: args.gitRunner } : {}) });
+    if (!made.ok) return { ok: false, error: made.error };
+    notes.push(`Created fork branch ${branch} from ${from}.`);
+  }
+  // Podman is required only when a node actually needs a container.
+  if (graph.nodes.some((n) => (n.kind === undefined || n.kind === "agent" || n.kind === "command" || n.kind === "join") && n.isolation !== "host")) {
+    const podman = args.podmanRunner
+      ? await detectPodman(args.podmanRunner, true)
+      : await detectPodman();
+    if (!podman.available) {
+      const instructions = [
+        "Podman is not installed. Install it with one of:",
+        `  Arch: ${PODMAN_SETUP.commands.arch}`,
+        `  Debian/Ubuntu: ${PODMAN_SETUP.commands.debian}`,
+        `  Fedora: ${PODMAN_SETUP.commands.fedora}`,
+        `  macOS: ${PODMAN_SETUP.commands.macos}`,
+        PODMAN_SETUP.rootlessHint,
+      ].join("\n");
+      return { ok: false, error: instructions };
+    }
+  }
+  // Create the lane root once; individual clones are created lazily when a lane's first node starts.
+  try { await mkdir(laneRoot(dataDir, projectDir), { recursive: true }); }
+  catch (e) { return { ok: false, error: `cannot create lane directory: ${(e as Error).message}` }; }
+  return { ok: true, branch: git.branch, head: git.head, created: git.created, dirty: git.dirty, lanes, notes };
+}
+
+/** Kept for callers that still ask: git is always needed now (every node gets a clone). */
+export async function requireGit(graph: Graph, projectDir: string, gitRunner?: GitRunner): Promise<{ ok: true } | { ok: false; error: string }> {
+  const info = await ensureGraphBranch({ hostRepo: projectDir, graph: graph.name, ...(gitRunner ? { runner: gitRunner } : {}) });
+  return info.ok ? { ok: true } : info;
+}
+
+/** Historical gate: only fork graphs and milestones needed git, and plain folders were fine otherwise. */
+export async function legacyRequireGit(graph: Graph, projectDir: string): Promise<{ ok: true } | { ok: false; error: string }> {
+  const needsGit = graph.edges.some((e) => e.fork === true) || graph.nodes.some((n) => legacyNodeKind(n) === "milestone");
+  if (!needsGit) return { ok: true };
+  const info = await legacyGitInfo(projectDir);
+  return info.ok ? { ok: true } : { ok: false, error: `Graph "${graph.name}" uses fork edges or milestones, which need the project folder to be a git repository (with git 2.40 or newer): ${info.error}` };
+}
+
+/** Forks are git branches now; there are no snapshots/worktrees to prepare. */
+export async function prepareForkGroups(): Promise<Set<string>> { return new Set(); }
+export function nestedGroups(): Array<{ source: string; join: string; branches: Array<{ root: string; workspace: string }> }> { return []; }
+
+/** Delete all lane clones of a graph. Safe to call twice. */
+export async function removeGraphWorktrees(name: string, _forks: ForkDoc, _projectDir: string, dataDir: string): Promise<void> {
+  const root = join(dataDir, "lanes", name); // legacy callers pass worktreeRoot; graph folders used to live directly here
+  await rm(root, { recursive: true, force: true }).catch(() => {});
+}
+
+/** Delete one graph's lane clones (Finish / forgetGraph). */
+export async function removeGraphLanes(dataDir: string, projectDir: string, name: string): Promise<void> {
+  await rm(join(laneRoot(dataDir, projectDir), name), { recursive: true, force: true }).catch(() => {});
+}
+
+/** True when a lane clone already exists. */
+export function laneExists(dir: string): boolean { return existsSync(join(dir, ".git")); }
+
+// ---- legacy worktree workspace map (test mode only) -----------------------------------
+// Old run suites exercise classify()/locks/fork worktrees on plain folders. Production lanes
+// never use this path; testMode's host default keeps those suites meaningful and green.
+import { analyzeWorkspaces as analyzeLegacyWorkspaces, nodeKind as legacyNodeKind, type WorkspaceAnalysis as LegacyWorkspaceAnalysis } from "../../shared/validate.ts";
+import { addWorktree, gitInfo as legacyGitInfo, linkDeps, removeWorktree, snapshot } from "./worktree.ts";
+import { rm as rmLegacy } from "node:fs/promises";
+import { join as joinLegacy } from "node:path";
+
+export type LegacyMap = {
+  workspaceOf: Record<string, string>;
+  dirOf: Record<string, string>;
+  folderOf: (workspace: string) => string;
+  analysis: LegacyWorkspaceAnalysis;
+};
+
+export function legacyBranchFolder(worktreeRoot: string, graph: string, workspace: string): string {
+  const parts = workspace.split("/");
+  return joinLegacy(worktreeRoot, graph, ...parts.slice(-2));
+}
+
+export function mapLegacyWorkspaces(graph: Graph, name: string, projectDir: string, worktreeRoot: string): LegacyMap {
+  const analysis = analyzeLegacyWorkspaces(graph);
+  const folderOf = (workspace: string) => workspace === "main" ? projectDir : legacyBranchFolder(worktreeRoot, name, workspace);
   const dirOf: Record<string, string> = {};
   for (const node of graph.nodes) dirOf[node.id] = folderOf(analysis.workspaceOf[node.id] ?? "main");
   return { workspaceOf: analysis.workspaceOf, dirOf, folderOf, analysis };
 }
 
-/** Engine check at run start: fork edges and milestones need the project to be a git repository. */
-export async function requireGit(graph: Graph, projectDir: string): Promise<{ ok: true } | { ok: false; error: string }> {
-  const needsGit = graph.edges.some((e) => e.fork === true) || graph.nodes.some((n) => nodeKind(n) === "milestone");
-  if (!needsGit) return { ok: true };
-  const info = await gitInfo(projectDir);
-  if (!info.ok) {
-    return { ok: false, error: `Graph "${graph.name}" uses fork edges or milestones, which need the project folder to be a git repository (with git 2.40 or newer): ${info.error}` };
-  }
-  return { ok: true };
-}
-
-/** True while a done source's group still lacks a worktree for some branch. */
-export function groupPending(group: WorkspaceAnalysis["groups"][number], doc: { nodes: Record<string, { status: string }>; forks: ForkDoc }): boolean {
+export function legacyGroupPending(group: LegacyWorkspaceAnalysis["groups"][number], doc: { nodes: Record<string, { status: string }>; forks: ForkDoc }): boolean {
   if (doc.nodes[group.source]?.status !== "done") return false;
   const rec = doc.forks[group.source];
   return group.branches.some((b) => !rec?.branches[b.root]);
 }
 
-/**
- * Snapshot every done fork source once and create its group's detached worktrees.
- * The quiet rule: a group whose source workspace still has another running node is left pending (the scheduler
- * must not start new nodes in that workspace meanwhile). `persist` durably records each step before the next.
- * Returns the source ids of the groups still pending.
- */
-export async function prepareForkGroups(args: {
+export async function prepareLegacyForkGroups(args: {
   graph: Graph;
-  spaces: WorkspaceMap;
+  spaces: LegacyMap;
   nodes: Record<string, { status: string }>;
   forks: ForkDoc;
   persist: (source: string, rec: ForkRecord) => Promise<void>;
@@ -80,25 +179,22 @@ export async function prepareForkGroups(args: {
   const { graph, spaces, nodes } = args;
   const pending = new Set<string>();
   for (const group of spaces.analysis.groups) {
-    if (!groupPending(group, { nodes, forks: args.forks })) continue;
+    if (!legacyGroupPending(group, { nodes, forks: args.forks })) continue;
     const sourceWs = spaces.workspaceOf[group.source] ?? "main";
     const busy = graph.nodes.some((n) => n.id !== group.source && nodes[n.id]?.status === "running" &&
       (spaces.workspaceOf[n.id] ?? "main") === sourceWs);
     if (busy) { pending.add(group.source); continue; }
     const parentDir = spaces.folderOf(sourceWs);
-    // Step 1: snapshot the source workspace exactly once (a nested fork snapshots the branch's worktree).
     let rec: ForkRecord = args.forks[group.source]
       ? { ...args.forks[group.source]!, branches: { ...args.forks[group.source]!.branches } }
       : { snapshot: await snapshot(parentDir), parentDir, branches: {} };
     await args.persist(group.source, rec);
-    const info = await gitInfo(parentDir);
+    const info = await legacyGitInfo(parentDir);
     if (!info.ok) throw new Error(`cannot fork "${group.source}": ${info.error}`);
-    // Step 2: one detached worktree per branch, each recorded as soon as it exists (addWorktree is idempotent).
     for (const branch of group.branches) {
       if (rec.branches[branch.root]) continue;
       const dir = spaces.folderOf(branch.workspace);
       await addWorktree(info.topLevel, dir, rec.snapshot);
-      if (!existsSync(dir)) throw new Error(`fork worktree was not created at ${dir}`);
       await linkDeps(parentDir, dir);
       rec = { ...rec, branches: { ...rec.branches, [branch.root]: dir } };
       await args.persist(group.source, rec);
@@ -107,19 +203,14 @@ export async function prepareForkGroups(args: {
   return pending;
 }
 
-/**
- * Every group nested (at any depth) inside a group's branch workspaces, innermost first. A join of the outer group
- * must also remove leftover worktrees of nested groups whose branches never reached their own join.
- */
-export function nestedGroups(group: WorkspaceAnalysis["groups"][number], spaces: WorkspaceMap): WorkspaceAnalysis["groups"] {
+export function legacyNestedGroups(group: LegacyWorkspaceAnalysis["groups"][number], spaces: LegacyMap): LegacyWorkspaceAnalysis["groups"] {
   const all = spaces.analysis.groups;
-  const found: WorkspaceAnalysis["groups"] = [];
+  const found: LegacyWorkspaceAnalysis["groups"] = [];
   const seen = new Set<string>();
-  const visit = (parent: WorkspaceAnalysis["groups"][number]) => {
+  const visit = (parent: LegacyWorkspaceAnalysis["groups"][number]) => {
     const branchWorkspaces = new Set(parent.branches.map((b) => b.workspace));
     for (const g of all) {
-      if (seen.has(g.source)) continue;
-      if (!branchWorkspaces.has(spaces.workspaceOf[g.source] ?? "main")) continue;
+      if (seen.has(g.source) || !branchWorkspaces.has(spaces.workspaceOf[g.source] ?? "main")) continue;
       seen.add(g.source);
       found.push(g);
       visit(g);
@@ -129,14 +220,9 @@ export function nestedGroups(group: WorkspaceAnalysis["groups"][number], spaces:
   return found.reverse();
 }
 
-/** Remove the worktrees recorded for a graph and its folder under worktreeRoot; safe to call twice. */
-export async function removeGraphWorktrees(name: string, forks: ForkDoc, projectDir: string, worktreeRoot: string): Promise<void> {
-  const info = await gitInfo(projectDir).catch(() => ({ ok: false as const, error: "" }));
-  // Innermost first: a nested group's worktrees were created after (and from) the outer branch.
+export async function removeLegacyWorktrees(name: string, forks: ForkDoc, projectDir: string, worktreeRoot: string): Promise<void> {
+  const info = await legacyGitInfo(projectDir).catch(() => ({ ok: false as const, error: "" }));
   const dirs = Object.values(forks).flatMap((rec) => Object.values(rec.branches)).reverse();
-  for (const dir of dirs) {
-    if (info.ok) await removeWorktree(info.topLevel, dir).catch(() => {});
-  }
-  await rm(join(worktreeRoot, name), { recursive: true, force: true }).catch(() => {});
-  if (info.ok) await removeWorktree(info.topLevel, join(worktreeRoot, name, "__none__")).catch(() => {}); // prunes metadata
+  if (info.ok) for (const dir of dirs) await removeWorktree(info.topLevel, dir).catch(() => {});
+  await rmLegacy(joinLegacy(worktreeRoot, name), { recursive: true, force: true }).catch(() => {});
 }

@@ -23,6 +23,12 @@ import type { Models } from "@earendil-works/pi-ai";
 import { formatModel, parseModel, type ModelRef, type SettingsService } from "./engine/settings.ts";
 import { generateGraphName } from "./engine/titles.ts";
 import { createSettingsApi, type SettingsApiDeps } from "./settings-api.ts";
+import { SkillStore } from "./skills.ts";
+import { createGlobalSkillsApi, mountProjectSkills } from "./skills-api.ts";
+import { OMARCHY_THEME_PATH } from "../shared/omarchy.ts";
+import { detectPodman, PODMAN_SETUP } from "./engine/podman.ts";
+import { setIsolationSettingsProvider } from "./engine/run.ts";
+import { defaultOmarchyThemeDir, readOmarchyTheme } from "./omarchy.ts";
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
@@ -44,6 +50,8 @@ interface ProjectContext {
   models?: Models;
   /** Runtime settings (title model for generated names). */
   settings?: SettingsService;
+  /** Skills on disk; the same store is shared by every project router. */
+  skills: SkillStore;
 }
 
 export interface AppOptions {
@@ -59,6 +67,10 @@ export interface AppOptions {
   projects?: Projects;
   /** Providers/settings API (/api/settings, /models, /providers, /logins, /endpoints). Omitted: those routes are not mounted. */
   settings?: SettingsApiDeps;
+  /** Skill store; a new SkillStore() (global config dir) is used when omitted. */
+  skills?: SkillStore;
+  /** Active Omarchy theme directory; defaults to the standard active-theme path. */
+  omarchyThemeDir?: string;
 }
 
 /** A steering message to a node is at most this long. */
@@ -71,7 +83,7 @@ const draftGraph = (name: string, goal: string, model?: string): Graph => ({
 });
 
 /** The graph routes of one project, relative to its mount point (/graphs, /graphs/:name/...). */
-function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel, models, settings }: ProjectContext): Hono {
+function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel, models, settings, skills }: ProjectContext): Hono {
     // One write per graph at a time: an approve, PUT or run cannot land between another's checks and write.
     const pendingOps = new Map<string, Promise<unknown>>();
     const keyed = <T>(name: string, fn: () => Promise<T>): Promise<T> => {
@@ -150,10 +162,11 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
           const graph = await readJson<Graph>(join(projectDir, ".graph", name, "graph.json"));
           const meta = await readArchitect(projectDir, name);
           const proposal = await readProposal(projectDir, name).catch(() => null);
+          const skillProposals = await skills.listSkillProposals(projectDir, name).catch(() => []);
           const live = await liveOf(name);
           if (!graph) {
             if (!meta) continue; // not a graph folder
-            list.push({ name, goal: meta.goal, version: 0, status: "draft", counts: { waiting: 0 }, needYou: 1,
+            list.push({ name, goal: meta.goal, version: 0, status: "draft", counts: { waiting: 0 }, needYou: 1 + skillProposals.length,
               model: meta.model, draft: true, lastActivity: await lastActivity(name, proposal?.createdAt) });
             continue;
           }
@@ -162,7 +175,7 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
           list.push({
             name, goal: graph.goal, version: graph.version, status: live?.status ?? "draft",
             counts: Object.keys(counts).length ? counts : { waiting: graph.nodes.length },
-            needYou: (live?.inbox.filter((i) => !i.resolved).length ?? 0) + (proposal ? 1 : 0),
+            needYou: (live?.inbox.filter((i) => !i.resolved).length ?? 0) + (proposal ? 1 : 0) + skillProposals.length,
             model: graph.defaultModel ?? meta?.model, draft: false,
             lastActivity: await lastActivity(name, proposal?.createdAt),
           });
@@ -175,6 +188,7 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
     };
 
     const api = new Hono();
+    mountProjectSkills(api, { projectDir, store: skills, engine });
 
     api.get("/graphs", async (c) => c.json(await listGraphs()));
 
@@ -185,12 +199,13 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
         const graph = await readJson<Graph>(join(projectDir, ".graph", name, "graph.json"));
         const meta = await readArchitect(projectDir, name);
         const proposal = await readProposal(projectDir, name).catch(() => null);
+        const skillProposals = await skills.listSkillProposals(projectDir, name).catch(() => []);
         if (!graph) {
           if (!meta) return c.json({ errors: ["no such graph"] }, 404);
-          return c.json({ graph: draftGraph(name, meta.goal, meta.model), live: null, proposal, draft: true, architect: true, architectModel: meta.model });
+          return c.json({ graph: draftGraph(name, meta.goal, meta.model), live: null, proposal, skillProposals, draft: true, architect: true, architectModel: meta.model });
         }
         return c.json({
-          graph, live: await liveOf(name), proposal, draft: false, architect: meta !== null,
+          graph, live: await liveOf(name), proposal, skillProposals, draft: false, architect: meta !== null,
           architectModel: meta?.model ?? graph.defaultModel ?? "",
         });
       } catch (e) {
@@ -534,6 +549,49 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
       });
     });
 
+    api.post("/graphs/:name/finish", async (c) => {
+      const name = c.req.param("name");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      return keyed(name, async () => {
+        if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+        if (!(await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")))) return c.json({ errors: ["no such graph"] }, 404);
+        const finished = await engine.run.finishGraph(name);
+        if (!finished.ok) return c.json({ errors: [finished.error] }, 409);
+        return c.json({ ok: true, previousStatus: finished.previousStatus });
+      });
+    });
+
+    api.post("/graphs/:name/reopen", async (c) => {
+      const name = c.req.param("name");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      return keyed(name, async () => {
+        if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+        if (!(await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")))) return c.json({ errors: ["no such graph"] }, 404);
+        const reopened = await engine.run.reopenGraph(name);
+        if (!reopened.ok) return c.json({ errors: [reopened.error] }, 409);
+        return c.json({ ok: true, status: reopened.status });
+      });
+    });
+
+    api.get("/graphs/:name/containers", async (c) => {
+      const name = c.req.param("name");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+      if (!(await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")))) return c.json({ errors: ["no such graph"] }, 404);
+      const containers = await engine.run.containers(name);
+      return containers === null ? c.json({ errors: ["no such run"] }, 404) : c.json({ containers });
+    });
+
+    api.get("/graphs/:name/containers/:lane", async (c) => {
+      const name = c.req.param("name");
+      const lane = c.req.param("lane");
+      if (!NAME_RE.test(name) || !NAME_RE.test(lane)) return c.json({ errors: ["bad graph or lane name"] }, 400);
+      if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+      if (!(await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")))) return c.json({ errors: ["no such graph"] }, 404);
+      const container = await engine.run.container(name, lane);
+      return container ? c.json({ container }) : c.json({ errors: ["no such lane container"] }, 404);
+    });
+
     api.post("/graphs/:name/run/pause", async (c) => {
       const name = c.req.param("name");
       if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
@@ -634,7 +692,7 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
   return api;
 }
 
-export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings }: AppOptions): GraphviewApp {
+export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, skills = new SkillStore(), omarchyThemeDir = defaultOmarchyThemeDir() }: AppOptions): GraphviewApp {
   const app = new Hono() as GraphviewApp;
 
   // Local-only app: refuse requests addressed to any other host name (DNS rebinding).
@@ -663,7 +721,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   const resolveArchitectModel = settings ? () => settings.settings.resolveArchitectModel() : undefined;
   const models = settings?.models;
   const runtimeSettings = settings?.settings;
-  const defaultApi = buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings });
+  const defaultApi = buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills });
 
   // Without a registry (tests), the single project is the one given.
   const registry: Pick<Projects, "list" | "add" | "remove"> & { get(id: string): Promise<{ summary: ProjectSummary; projectDir: string; engine: Engine | null } | null> } = projects ?? (() => {
@@ -681,12 +739,33 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
     };
   })();
 
+  // Podman status is global: the cached detection is refreshed on demand.
+  app.get("/api/podman/status", async (c) => {
+    const detection = await detectPodman(undefined, c.req.query("refresh") === "1");
+    return c.json({
+      available: detection.available,
+      ...(detection.version ? { version: detection.version } : {}),
+      ...(detection.available ? {} : {
+        commands: PODMAN_SETUP.commands, rootlessHint: PODMAN_SETUP.rootlessHint,
+        ...(detection.error ? { error: detection.error } : {}),
+      }),
+    });
+  });
+
+  if (settings) setIsolationSettingsProvider(() => settings.settings.isolation());
+
   app.get("/api/projects", async (c) => c.json(await registry.list()));
 
   // Read-only folder browser for the "add project" dialog.
   app.get("/api/fs/dirs", async (c) => {
     const out = await browseDir(c.req.query("path"), { showHidden: c.req.query("hidden") === "1" });
     return out.ok ? c.json(out.result) : c.json({ errors: [out.error] }, out.status);
+  });
+
+  // Active Omarchy theme, read from disk on every request (no caching, no request-controlled paths).
+  app.get(OMARCHY_THEME_PATH, async (c) => {
+    c.header("Cache-Control", "no-store");
+    return c.json(await readOmarchyTheme(omarchyThemeDir));
   });
 
   app.post("/api/projects", async (c) => {
@@ -726,7 +805,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
     } else {
       let entry = subApps.get(pid);
       if (!entry || entry.engine !== handle.engine || entry.dir !== handle.projectDir) {
-        entry = { engine: handle.engine, dir: handle.projectDir, app: buildGraphApi({ projectDir: handle.projectDir, engine: handle.engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings }) };
+        entry = { engine: handle.engine, dir: handle.projectDir, app: buildGraphApi({ projectDir: handle.projectDir, engine: handle.engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills }) };
         subApps.set(pid, entry);
       }
       sub = entry.app;
@@ -743,6 +822,9 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
 
   // Providers, models and settings (only when the server was given a settings service).
   if (settingsApi) app.route("/api", settingsApi);
+
+  // Global skills live in the config dir; project skills are on the graph routers above.
+  app.route("/api", createGlobalSkillsApi(skills));
 
   // Legacy un-prefixed routes: the default project.
   app.route("/api", defaultApi);

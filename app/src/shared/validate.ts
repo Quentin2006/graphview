@@ -1,8 +1,14 @@
 import picomatch from "picomatch";
-import type { Graph, GraphEdge, GraphNode, NodeKind } from "./types.ts";
+import type { ConditionSpec, Graph, GraphEdge, GraphNode, Isolation, NodeKind, NodeMount } from "./types.ts";
+import { SKILL_NAME_RE } from "./skills.ts";
 
-export type { NodeKind } from "./types.ts";
+export type { ConditionRoute, ConditionSpec, NodeKind } from "./types.ts";
 export type ValidationResult = { ok: true; graph: Graph } | { ok: false; errors: string[] };
+
+/** The effective isolation of a node: omitted means container. */
+export function effectiveIsolation(node: GraphNode): Isolation {
+  return node.isolation ?? "container";
+}
 
 /** A fork group's computed workspace information. */
 export interface ForkGroupInfo {
@@ -33,11 +39,46 @@ export const DEFAULT_MAX_ATTEMPTS = 5;
 /** Command nodes re-run only when the graph asks for it (a plain re-run is deterministic). */
 export const DEFAULT_COMMAND_MAX_ATTEMPTS = 1;
 
-/** The effective attempt budget of a node: explicit value wins; milestones never retry. */
+/** The effective attempt budget of a node: explicit value wins; milestones and conditions never retry. */
 export function effectiveMaxAttempts(node: GraphNode): number {
   if (node.maxAttempts !== undefined) return node.maxAttempts;
   const kind = nodeKind(node);
   return kind === "agent" || kind === "join" ? DEFAULT_MAX_ATTEMPTS : DEFAULT_COMMAND_MAX_ATTEMPTS;
+}
+
+/** Route name syntax: lowercase letters/digits/hyphens, 1..32 characters. */
+export const ROUTE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
+/** The condition child of an agent or command node, if any. */
+export function conditionOf(g: Graph, nodeId: string): GraphNode | undefined {
+  return g.nodes.find((n) => nodeKind(n) === "condition" && g.edges.some((e) => e.from === nodeId && e.to === n.id));
+}
+
+/** Edges leaving a condition grouped by route name; every route is present, even when it has no edges. */
+export function routeEdges(g: Graph, conditionId: string): Record<string, GraphEdge[]> {
+  const n = g.nodes.find((x) => x.id === conditionId);
+  const spec = n && nodeKind(n) === "condition" ? n.condition : undefined;
+  const out: Record<string, GraphEdge[]> = {};
+  if (spec) for (const r of spec.routes) out[r.name] = [];
+  for (const e of g.edges) {
+    if (e.from === conditionId && e.route !== undefined && out[e.route]) out[e.route]!.push(e);
+  }
+  return out;
+}
+
+/**
+ * Pure command-route evaluation: the first route (in declaration order) whose
+ * supplied criteria all match wins, then the default, else null.
+ * A route with both criteria needs both to match. Criteria that are absent
+ * impose no constraint.
+ */
+export function matchCommandRoute(spec: ConditionSpec, exitCode: number, output: string): string | null {
+  for (const r of spec.routes) {
+    const codesOk = r.exitCodes === undefined || r.exitCodes.includes(exitCode);
+    const matchOk = r.match === undefined || new RegExp(r.match).test(output);
+    if (codesOk && matchOk) return r.name;
+  }
+  return spec.default ?? null;
 }
 
 // ---- glob helpers --------------------------------------------------------
@@ -111,8 +152,65 @@ export function pathProblem(p: string, kind: "input" | "output" = "input"): stri
   return null;
 }
 
+// ---- mount paths ---------------------------------------------------------
+const PROTECTED_MOUNT_DIRS = [
+  "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys", "/var", "/home", "/root",
+] as const;
+
+/**
+ * Why a host mount path is unsafe, or null. Unlike pathProblem() this accepts absolute and "~" paths:
+ * mounts are host paths deliberately bind-mounted into containers at the same absolute path.
+ */
+export function mountProblem(path: string, home: string = process.env.HOME ?? "/root"): string | null {
+  if (typeof path !== "string" || path.trim() === "") return "is empty";
+  if (path.includes("\0")) return "contains a NUL character";
+  if (!path.startsWith("/") && !path.startsWith("~")) return "must be absolute or start with ~";
+  if (path.split(/[\\/]/).includes("..")) return 'contains a ".." segment';
+  const expanded = path === "~" || path.startsWith("~/") ? home.replace(/\/+$/, "") + path.slice(1) : path;
+  const normalized = expanded.replace(/\/+$/, "") || "/";
+  if (normalized === "/" || normalized === "~" || normalized === home.replace(/\/+$/, "")) return "is the home directory or filesystem root";
+  for (const dir of PROTECTED_MOUNT_DIRS) {
+    if (normalized === dir) return `is the protected system directory "${dir}"`;
+    // A parent of a protected directory would expose it (e.g. mounting "/" or "/us").
+    if (dir.startsWith(normalized + "/")) return `is a parent of the protected system directory "${dir}"`;
+  }
+  return null;
+}
+
+/** Validate the mounts field of a node; returns errors in the same style as checkShape. */
+function checkMounts(value: unknown, w: string, errors: string[]): void {
+  if (!Array.isArray(value)) {
+    errors.push(`${w}: mounts must be an array`);
+    return;
+  }
+  if (value.length > 10) errors.push(`${w}: mounts must have at most 10 entries`);
+  const byPath = new Map<string, NodeMount>();
+  for (const [i, raw] of value.entries()) {
+    const at = `${w}: mounts[${i}]`;
+    if (!isObj(raw)) { errors.push(`${at} must be an object`); continue; }
+    const problem = typeof raw.path === "string" ? mountProblem(raw.path) : "is empty";
+    if (problem) errors.push(`${at}.path ${problem}`);
+    if (raw.mode !== "ro" && raw.mode !== "rw") errors.push(`${at}.mode must be "ro" or "rw"`);
+    if (typeof raw.why !== "string" || raw.why.trim().length < 8 || !raw.why.trim().includes(" "))
+      errors.push(`${at}.why must be a non-empty sentence (at least 8 characters with a space)`);
+    for (const k of Object.keys(raw)) if (k !== "path" && k !== "mode" && k !== "why") errors.push(`${at}: unknown field "${k}" in mount`);
+    if (typeof raw.path === "string" && !problem) {
+      if (byPath.has(raw.path)) errors.push(`${w}: duplicate mount path "${raw.path}"`);
+      else byPath.set(raw.path, raw as unknown as NodeMount);
+    }
+  }
+  // A parent mount may only widen access if every descendant mount is at least as permissive.
+  for (const [path, m] of byPath) {
+    for (const [other, om] of byPath) {
+      if (path === other) continue;
+      if (other.startsWith(path + "/") && m.mode !== om.mode)
+        errors.push(`${w}: mount "${path}" is a parent of "${other}" but they have different modes`);
+    }
+  }
+}
+
 // ---- shape ---------------------------------------------------------------
-const KIND_FIELDS = ["command", "timeoutSec", "join", "milestone"] as const;
+const KIND_FIELDS = ["command", "timeoutSec", "join", "milestone", "condition"] as const;
 
 function checkShape(g: unknown, errors: string[]): g is Graph {
   if (!isObj(g)) {
@@ -137,25 +235,50 @@ function checkShape(g: unknown, errors: string[]): g is Graph {
       if (typeof n.prompt !== "string") errors.push(`${w}: prompt must be a string`);
       if (n.model !== undefined && typeof n.model !== "string") errors.push(`${w}: model must be a string`);
 
+      // isolation, review and mounts (new, additive fields)
+      if (n.isolation !== undefined) {
+        if (n.isolation !== "container" && n.isolation !== "host")
+          errors.push(`${w}: isolation must be "container" or "host"`);
+      }
+      if (n.review !== undefined && typeof n.review !== "boolean")
+        errors.push(`${w}: review must be a boolean`);
+      if (n.mounts !== undefined) checkMounts(n.mounts, w, errors);
+
       // kind and per-kind fields
       let kind: NodeKind = "agent";
       if (n.kind !== undefined) {
-        if (n.kind !== "agent" && n.kind !== "command" && n.kind !== "join" && n.kind !== "milestone")
-          errors.push(`${w}: kind must be one of "agent", "command", "join", "milestone"`);
+        if (n.kind !== "agent" && n.kind !== "command" && n.kind !== "join" && n.kind !== "milestone" && n.kind !== "condition")
+          errors.push(`${w}: kind must be one of "agent", "command", "join", "milestone", "condition"`);
         else kind = n.kind;
       }
       if (n.maxAttempts !== undefined && (!Number.isInteger(n.maxAttempts) || (n.maxAttempts as number) < 1 || (n.maxAttempts as number) > 5))
         errors.push(`${w}: maxAttempts must be an integer between 1 and 5`);
 
       // Fields that belong to exactly one kind are errors on every other kind.
-      const owner: Record<string, NodeKind> = { command: "command", timeoutSec: "command", join: "join", milestone: "milestone" };
+      const owner: Record<string, NodeKind> = { command: "command", timeoutSec: "command", join: "join", milestone: "milestone", condition: "condition" };
       for (const f of KIND_FIELDS) {
         if (n[f] === undefined) continue;
         if (kind !== owner[f]) errors.push(`${w}: "${f}" is only allowed on ${owner[f]} nodes (kind is "${kind}")`);
       }
       if (n.model !== undefined && kind === "command") errors.push(`${w}: model is not allowed on command nodes`);
       if (n.model !== undefined && kind === "milestone") errors.push(`${w}: model is not allowed on milestone nodes`);
+      if (n.model !== undefined && kind === "condition") errors.push(`${w}: model is not allowed on condition nodes`);
       if (n.maxAttempts !== undefined && kind === "milestone") errors.push(`${w}: maxAttempts is not allowed on milestone nodes`);
+      if (n.maxAttempts !== undefined && kind === "condition") errors.push(`${w}: maxAttempts is not allowed on condition nodes`);
+      if (n.isolation !== undefined && kind !== "agent" && kind !== "command")
+        errors.push(`${w}: isolation is only allowed on agent and command nodes (kind is "${kind}")`);
+      if (n.review !== undefined && kind !== "agent")
+        errors.push(`${w}: review is only allowed on agent nodes (kind is "${kind}")`);
+      if (n.mounts !== undefined && kind !== "agent" && kind !== "command" && kind !== "join")
+        errors.push(`${w}: mounts are only allowed on agent, command and join nodes (kind is "${kind}")`);
+      if (n.skills !== undefined) {
+        if (kind !== "agent" && kind !== "join") errors.push(`${w}: skills are only allowed on agent and join nodes (kind is "${kind}")`);
+        if (!Array.isArray(n.skills) || n.skills.length > 20 || n.skills.some((s: unknown) => typeof s !== "string" || !SKILL_NAME_RE.test(s))) {
+          errors.push(`${w}: skills must be an array of at most 20 skill names matching ^[a-z0-9][a-z0-9-]{0,63}$`);
+        } else if (new Set(n.skills).size !== n.skills.length) {
+          errors.push(`${w}: skills must not contain duplicates`);
+        }
+      }
 
       if (kind === "command") {
         if (n.command === undefined || (typeof n.command !== "string" || n.command.trim() === ""))
@@ -208,6 +331,48 @@ function checkShape(g: unknown, errors: string[]): g is Graph {
         if (n.output.summary !== true) errors.push(`${w}: output.summary must be true`);
         if (n.output.check !== undefined && typeof n.output.check !== "string") errors.push(`${w}: output.check must be a string`);
         if (n.output.check !== undefined && kind === "milestone") errors.push(`${w}: output.check is not allowed on milestone nodes`);
+        if (n.output.check !== undefined && kind === "condition") errors.push(`${w}: output.check is not allowed on condition nodes`);
+        if (kind === "condition" && !noOutputs) errors.push(`${w}: condition output.files must be []`);
+      }
+      if (kind === "condition") {
+        const c = n.condition;
+        if (c === undefined) errors.push(`${w}: condition is required on condition nodes`);
+        else if (!isObj(c)) errors.push(`${w}: condition must be an object`);
+        else {
+          if (!Array.isArray(c.routes)) errors.push(`${w}: condition.routes must be an array`);
+          else if (c.routes.length < 2) errors.push(`${w}: condition.routes must have at least 2 routes`);
+          else {
+            const names = new Set<string>();
+            for (const [i, r] of (c.routes as unknown[]).entries()) {
+              const at = `${w}: condition.routes[${i}]`;
+              if (!isObj(r)) { errors.push(`${at} must be an object`); continue; }
+              if (typeof r.name !== "string" || !ROUTE_NAME_RE.test(r.name))
+                errors.push(`${at}.name must match ^[a-z0-9][a-z0-9-]{0,31}$`);
+              else if (names.has(r.name)) errors.push(`${w}: duplicate route name "${r.name}"`);
+              else names.add(r.name);
+              if (r.description !== undefined && typeof r.description !== "string")
+                errors.push(`${at}.description must be a string`);
+              if (r.exitCodes !== undefined) {
+                if (!Array.isArray(r.exitCodes) || r.exitCodes.length === 0 ||
+                    r.exitCodes.some((x: unknown) => !Number.isInteger(x) || (x as number) < 0 || (x as number) > 255))
+                  errors.push(`${at}.exitCodes must be a non-empty array of integers between 0 and 255`);
+              }
+              if (r.match !== undefined) {
+                if (typeof r.match !== "string") errors.push(`${at}.match must be a string`);
+                else { try { new RegExp(r.match); } catch { errors.push(`${at}.match is not a valid regex: ${r.match}`); } }
+              }
+              for (const k of Object.keys(r))
+                if (k !== "name" && k !== "description" && k !== "exitCodes" && k !== "match")
+                  errors.push(`${at}: unknown field "${k}" in route`);
+            }
+          }
+          if (c.default !== undefined) {
+            if (typeof c.default !== "string") errors.push(`${w}: condition.default must be a string`);
+            else if (Array.isArray(c.routes) && !(c.routes as unknown[]).some((r) => isObj(r) && r.name === c.default))
+              errors.push(`${w}: condition.default "${c.default}" does not name one of its routes`);
+          }
+          for (const k of Object.keys(c)) if (k !== "routes" && k !== "default") errors.push(`${w}: unknown field "${k}" in condition`);
+        }
       }
     });
   if (!Array.isArray(g.edges)) errors.push("edges must be an array");
@@ -215,8 +380,12 @@ function checkShape(g: unknown, errors: string[]): g is Graph {
     g.edges.forEach((e: unknown, i: number) => {
       if (!isObj(e) || typeof e.from !== "string" || typeof e.to !== "string" || typeof e.label !== "string")
         errors.push(`edges[${i}] must have string from, to and label`);
-      else if (e.fork !== undefined && typeof e.fork !== "boolean")
-        errors.push(`edges[${i}]: fork must be a boolean`);
+      else {
+        if (e.fork !== undefined && typeof e.fork !== "boolean")
+          errors.push(`edges[${i}]: fork must be a boolean`);
+        if (e.route !== undefined && typeof e.route !== "string")
+          errors.push(`edge ${e.from} → ${e.to}: route must be a string`);
+      }
     });
   return errors.length === n0;
 }
@@ -302,6 +471,63 @@ export function validateGraph(input: unknown): ValidationResult {
   };
   for (const n of g.nodes) anc(n.id);
 
+  // ---- conditions -------------------------------------------------------
+  const conditions = g.nodes.filter((n) => nodeKind(n) === "condition");
+  const edgesFrom = new Map<string, GraphEdge[]>(g.nodes.map((n) => [n.id, []]));
+  for (const e of g.edges) edgesFrom.get(e.from)!.push(e);
+  const routeNamesOf = (n: GraphNode): Set<string> =>
+    new Set((n.condition?.routes ?? []).map((r) => r.name));
+
+  // A condition needs exactly one incoming edge from an agent or command,
+  // and at most one agent/command node may feed a condition.
+  const conditionChildren = new Map<string, GraphNode[]>();
+  for (const c of conditions) {
+    const ps = parents.get(c.id)!;
+    if (ps.length !== 1) {
+      errors.push(`node "${c.id}": a condition must have exactly one incoming edge; it has ${ps.length}`);
+    } else {
+      const p = byId.get(ps[0]!)!;
+      const pk = nodeKind(p);
+      if (pk !== "agent" && pk !== "command")
+        errors.push(`node "${c.id}": a condition's parent must be an agent or command node, not "${pk}" ("${p.id}")`);
+      const list = conditionChildren.get(p.id) ?? [];
+      list.push(c);
+      conditionChildren.set(p.id, list);
+    }
+    const names = routeNamesOf(c);
+    for (const e of edgesFrom.get(c.id)!) {
+      if (e.fork === true) errors.push(`edge ${e.from} → ${e.to}: an edge leaving a condition may not be a fork edge`);
+      if (e.route === undefined) errors.push(`edge ${e.from} → ${e.to}: an edge leaving condition "${c.id}" must have a route`);
+      else if (!names.has(e.route))
+        errors.push(`edge ${e.from} → ${e.to}: route "${e.route}" is not one of condition "${c.id}"'s routes`);
+    }
+  }
+  for (const [p, cs] of conditionChildren) {
+    if (cs.length > 1)
+      errors.push(`node "${p}": an agent or command node may feed at most one condition (it feeds ${cs.map((c) => `"${c.id}"`).join(", ")})`);
+  }
+  // Route criteria are tied to the parent's kind.
+  for (const c of conditions) {
+    const ps = parents.get(c.id)!;
+    if (ps.length !== 1) continue;
+    const pk = nodeKind(byId.get(ps[0]!)!);
+    if (pk !== "command" && pk !== "agent") continue;
+    const def = c.condition?.default;
+    for (const [i, r] of (c.condition?.routes ?? []).entries()) {
+      const at = `node "${c.id}": condition.routes[${i}] ("${r.name}")`;
+      if (pk === "agent") {
+        if (r.exitCodes !== undefined) errors.push(`${at}: exitCodes is only allowed on routes of a condition whose parent is a command node`);
+        if (r.match !== undefined) errors.push(`${at}: match is only allowed on routes of a condition whose parent is a command node`);
+      } else if (r.name !== def && r.exitCodes === undefined && r.match === undefined) {
+        errors.push(`${at}: a non-default route needs exitCodes or match when the parent is a command node`);
+      }
+    }
+  }
+  for (const e of g.edges) {
+    if (e.route !== undefined && nodeKind(byId.get(e.from)!) !== "condition")
+      errors.push(`edge ${e.from} → ${e.to}: route is only allowed on edges leaving a condition node`);
+  }
+
   // ---- fork groups and workspaces ---------------------------------------
   const forkEdges = g.edges.filter((e) => e.fork === true);
   const forkEdgeInto = new Map<string, GraphEdge[]>();
@@ -327,6 +553,8 @@ export function validateGraph(input: unknown): ValidationResult {
     const k = nodeKind(byId.get(e.to)!);
     if (k === "join" || k === "milestone")
       errors.push(`fork edge ${e.from} → ${e.to}: a fork edge may not target a ${k} node`);
+    if (k === "condition")
+      errors.push(`fork edge ${e.from} → ${e.to}: a fork edge may not target a condition node`);
   }
   for (const [source, es] of forkEdgesFrom) {
     if (es.length < 2)
@@ -352,6 +580,7 @@ export function validateGraph(input: unknown): ValidationResult {
       if (pending0.get(t) === 0) ready0.push(t);
     }
   }
+  // A condition lives in its parent's workspace, like any other non-join node.
   const spaces: Record<string, string> = Object.fromEntries(g.nodes.map((n) => [n.id, "main"]));
   const parentWsOf = new Map<string, string>();
   const parentWorkspaceOf = (w: string): string => parentWsOf.get(w) ?? "main";

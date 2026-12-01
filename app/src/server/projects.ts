@@ -5,7 +5,8 @@ import { basename, isAbsolute, join, resolve } from "node:path";
 import type { Models } from "@earendil-works/pi-ai";
 import type { SettingsService } from "./engine/settings.ts";
 import type { ProjectSummary } from "../shared/projects.ts";
-import { createProposeHandler, listArchitects } from "./architect.ts";
+import { createProposeHandler, createProposeSkillHandler, listArchitects } from "./architect.ts";
+import { SkillStore } from "./skills.ts";
 import { createEngine, type Engine } from "./engine/engine.ts";
 import { configDir, projectId } from "./engine/paths.ts";
 import { readJson, writeAtomic } from "./fsutil.ts";
@@ -19,6 +20,8 @@ export interface ProjectsOptions {
   makeEngine?: (projectDir: string) => Promise<Engine>;
   /** An already created engine for the default project, so it is not created twice. */
   defaultEngine?: Engine;
+  /** Skill store shared by every project's engine and API. */
+  skills?: SkillStore;
 }
 
 export interface ProjectHandle { summary: ProjectSummary; projectDir: string; engine: Engine }
@@ -44,12 +47,15 @@ export function createProjects(opts: ProjectsOptions): Projects {
   const log = (m: string) => console.log(`[graphview] ${m}`);
   const defaultDir = resolve(opts.defaultProjectDir);
   const defaultId = projectId(defaultDir);
+  const skills = opts.skills ?? new SkillStore();
   const makeEngine = opts.makeEngine ?? ((projectDir: string) =>
     createEngine({
       projectDir,
       models: opts.models,
       ...(opts.settings ? { settings: opts.settings } : {}),
-      onPropose: createProposeHandler(projectDir, log, { models: opts.models, ...(opts.settings ? { settings: opts.settings } : {}) }),
+      skills,
+      onPropose: createProposeHandler(projectDir, log, { models: opts.models, skills, ...(opts.settings ? { settings: opts.settings } : {}) }),
+      onProposeSkill: createProposeSkillHandler(projectDir, skills),
       graphOfConversation: async (id) => (await listArchitects(projectDir)).find(([, m]) => m.conversationId === id)?.[0] ?? null,
     }));
 

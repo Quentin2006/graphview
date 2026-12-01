@@ -7,6 +7,8 @@ import {
   type CustomEndpoint, type EndpointApi, type LoginEvent, type LoginPrompt, type LoginState, type LoginType, type ModelOption,
   type ProbeResult, type ProviderStatus, type SettingsView, type TestResult,
 } from "../shared/settings.ts";
+import { MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, PR_BACKENDS } from "../shared/settings.ts";
+import { detectPodman } from "./engine/podman.ts";
 import { checkBaseUrl, loginOptions } from "./engine/providers.ts";
 import { SettingsError, checkApiKey, type SettingsService } from "./engine/settings.ts";
 
@@ -130,6 +132,8 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
       architectModel: s.architectModel ?? null,
       defaultNodeModel: s.defaultNodeModel ?? null,
       titleModel: s.titleModel ?? null,
+      ...settings.isolation(),
+      podmanAvailable: (await detectPodman()).available,
       effective: await settings.effective(),
       ready: (await models.getAvailable().catch(() => [])).length > 0,
       customEndpoints,
@@ -145,7 +149,9 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
   api.put("/settings", async (c) => {
     const b = await body(c);
     if (!b) return bad(c, "body must be a JSON object");
-    const patch: Partial<Record<(typeof MODEL_ROLES)[number], string | null>> = {};
+    const patch: Partial<Record<(typeof MODEL_ROLES)[number], string | null>> & {
+      prBackend?: string; reviewRounds?: number; reviewModel?: string | null;
+    } = {};
     const errors: string[] = [];
     for (const role of MODEL_ROLES) {
       const v = b[role];
@@ -153,8 +159,22 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
       if (v !== null && typeof v !== "string") errors.push(`${role} must be a "provider/modelId" string or null`);
       else patch[role] = v;
     }
+    if (b.prBackend !== undefined) {
+      if (typeof b.prBackend !== "string" || !(PR_BACKENDS as readonly string[]).includes(b.prBackend))
+        errors.push("prBackend must be auto, github or local");
+      else patch.prBackend = b.prBackend as import("../shared/settings.ts").PrBackend;
+    }
+    if (b.reviewRounds !== undefined) {
+      if (!Number.isInteger(b.reviewRounds) || (b.reviewRounds as number) < MIN_REVIEW_ROUNDS || (b.reviewRounds as number) > MAX_REVIEW_ROUNDS)
+        errors.push(`reviewRounds must be an integer between ${MIN_REVIEW_ROUNDS} and ${MAX_REVIEW_ROUNDS}`);
+      else patch.reviewRounds = b.reviewRounds as number;
+    }
+    if (b.reviewModel !== undefined) {
+      if (b.reviewModel !== null && typeof b.reviewModel !== "string") errors.push("reviewModel must be a model ref or null");
+      else patch.reviewModel = b.reviewModel as string | null;
+    }
     if (errors.length) return bad(c, errors);
-    await settings.update(patch);
+    await settings.update(patch as any);
     return c.json(await settingsView());
   });
 

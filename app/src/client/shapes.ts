@@ -1,0 +1,125 @@
+/** Pure geometry for the per-kind node outlines and edge shapes. No React and no DOM here. */
+import type { Graph, GraphEdge, GraphNode } from "../shared/types.ts";
+import { nodeKind, type NodeKind } from "../shared/validate.ts";
+
+/** Visual shape of an edge, decided from the graph (never from a color token). */
+export type EdgeShape = "plain" | "fork" | "route" | "join" | "milestone";
+
+/**
+ * Which shape an edge gets. Priority: fork > route > into-join > into-milestone > plain.
+ * A target node that is missing from the graph cannot be classified, so it stays plain.
+ */
+export function edgeShape(edge: GraphEdge, graph: Graph): EdgeShape {
+  if (edge.fork === true) return "fork";
+  if (edge.route !== undefined) return "route";
+  const target = graph.nodes.find((node) => node.id === edge.to);
+  if (!target) return "plain";
+  const kind = nodeKind(target);
+  if (kind === "join") return "join";
+  if (kind === "milestone") return "milestone";
+  return "plain";
+}
+
+/** End cap / source cap vocabulary for an edge shape. */
+export type EdgeCap = "arrow" | "open-chevron" | "merge-dot" | "tick" | "diamond" | "fork" | "none";
+export type EdgePathKind = "bezier" | "smooth-step";
+
+/** Path geometry and caps for each edge shape. */
+export function edgeShapeStyle(shape: EdgeShape): { path: EdgePathKind; startCap: EdgeCap; endCap: EdgeCap } {
+  switch (shape) {
+    case "fork": return { path: "smooth-step", startCap: "fork", endCap: "arrow" };
+    case "route": return { path: "bezier", startCap: "diamond", endCap: "open-chevron" };
+    case "join": return { path: "bezier", startCap: "none", endCap: "merge-dot" };
+    case "milestone": return { path: "bezier", startCap: "none", endCap: "tick" };
+    case "plain":
+    default: return { path: "bezier", startCap: "none", endCap: "arrow" };
+  }
+}
+
+export type NodeShape = "rounded" | "square" | "hexagon" | "funnel" | "flag";
+
+/** Shape of each kind. Agent stays the familiar rounded card; everything else reads by outline. */
+const SHAPES: Record<NodeKind, NodeShape> = {
+  agent: "rounded",
+  command: "square",
+  condition: "hexagon",
+  join: "funnel",
+  milestone: "flag",
+};
+
+export function nodeShape(kind: NodeKind | GraphNode): NodeShape {
+  const k = typeof kind === "string" ? kind : nodeKind(kind);
+  return SHAPES[k];
+}
+
+/**
+ * Horizontal inset (px) from the card edge to the usable text column.
+ * These are the same values the canvas uses for `--card-inset`, so wrapped
+ * titles and the bottom status line always stay inside the outline.
+ */
+export function shapeTextInset(shape: NodeShape): number {
+  switch (shape) {
+    case "hexagon": return 32; // slanted walls reach x=24 at the top and bottom
+    case "funnel": return 30; // bottom edge stops at x=28.8
+    case "flag": return 36; // swallowtail notch cuts 34px into the right edge
+    default: return 0;
+  }
+}
+
+/** Horizontal half-width of the outline at a given y (y in card-local pixels). */
+export function shapeHalfWidth(shape: NodeShape, w: number, h: number, y: number): number {
+  const t = Math.max(0, Math.min(1, y / Math.max(1, h)));
+  switch (shape) {
+    case "hexagon": {
+      // Slanted from the top/bottom inset to the pointed left/right ends at mid-height.
+      const inset = Math.min(w * 0.1, h * 0.24);
+      return (w / 2) - inset * Math.abs(t - 0.5) * 2;
+    }
+    case "funnel": return w / 2 - (w * 0.12) * t;
+    case "flag": {
+      // The swallowtail is deepest at mid-height and heals toward the corners.
+      const notch = Math.min(w * 0.16, h * 0.34);
+      return w / 2 - notch * Math.max(0, 1 - Math.abs(t - 0.5) * 4);
+    }
+    default: return w / 2;
+  }
+}
+
+const n = (v: number) => Number(v.toFixed(2));
+
+/**
+ * SVG path for a node outline, in card-local coordinates (0,0 to w,h).
+ * All shapes include (w/2, 0) and (w/2, h) on their boundary: that is where
+ * React Flow's target/source handles sit, so edges meet the outline exactly.
+ */
+export function shapePath(shape: NodeShape, w: number, h: number): string {
+  const W = Math.max(1, w), H = Math.max(1, h);
+  switch (shape) {
+    case "square":
+      return `M2,0 H${n(W - 2)} Q${n(W)},0 ${n(W)},2 V${n(H - 2)} Q${n(W)},${n(H)} ${n(W - 2)},${n(H)} H2 Q0,${n(H)} 0,${n(H - 2)} V2 Q0,0 2,0 Z`;
+    case "hexagon": {
+      // Short vertical walls at the tips keep the polygon simple and the edge
+      // endpoints stable; a gentle slope leaves the title clear of the sides.
+      const tip = Math.min(W * 0.05, H * 0.16);
+      const slope = Math.min(W * 0.1, H * 0.24);
+      const mid = n(H / 2);
+      return `M${n(slope)},0 H${n(W - slope)} L${n(W)},${n(mid - tip / 2)} V${n(mid + tip / 2)} L${n(W - slope)},${n(H)} H${n(slope)} L0,${n(mid + tip / 2)} V${n(mid - tip / 2)} Z`;
+    }
+    case "funnel": {
+      // Wide top, narrow flat bottom; the halves slope symmetrically so the
+      // top-centre handle and the bottom-centre handle both touch the outline.
+      const cut = W * 0.12;
+      return `M0,0 H${n(W)} L${n(W - cut)},${n(H)} H${n(cut)} Z`;
+    }
+    case "flag": {
+      // Rectangle with a swallowtail cut into the right edge. The whole
+      // outline is one closed subpath so fill and stroke follow the notch.
+      const notch = Math.min(W * 0.16, H * 0.34);
+      const mid = n(H / 2);
+      return `M0,0 H${n(W)} V${n(mid - notch)} L${n(W - notch)},${n(mid)} L${n(W)},${n(mid + notch)} V${n(H)} H0 Z`;
+    }
+    case "rounded":
+    default:
+      return `M10,0 H${n(W - 10)} Q${n(W)},0 ${n(W)},10 V${n(H - 10)} Q${n(W)},${n(H)} ${n(W - 10)},${n(H)} H10 Q0,${n(H)} 0,${n(H - 10)} V10 Q0,0 10,0 Z`;
+  }
+}

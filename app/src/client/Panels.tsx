@@ -1,19 +1,25 @@
 import "./panel.css";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import type { Graph, GraphNode } from "../shared/types.ts";
+import type { SkillProposal, SkillSummary } from "../shared/skills.ts";
+import { diffGraph, lineDiff } from "../shared/graphdiff.ts";
+import { diffCountsText } from "./proposalDiff.ts";
 import type { LiveInboxItem, LiveNode, NodeStatus } from "../shared/runstate.ts";
 import { nodeKind } from "../shared/validate.ts";
-import { attemptLabel, joinModeLabel, kindLabel, milestoneSpecLabel, outputTail, parseCommitRequest, pickByLabel, pickQuestionOptions, shortHash } from "./kinds.ts";
+import { attemptLabel, conditionRoutesLabel, joinModeLabel, kindLabel, milestoneSpecLabel, outputTail, parseCommitRequest, pickByLabel, pickQuestionOptions, routesToLabel, shortHash } from "./kinds.ts";
 import type { ArchItem, StreamEvent } from "../shared/arch.ts";
 import { ApiError, type ProjectApi, type Proposal } from "./api.ts";
 import { ST } from "./status.ts";
 import { Markdown } from "./Markdown.tsx";
 import { AttachButton, AttachmentStrip, ChatImages, pasteImages, useAttachments, useDropZone } from "./Attachments.tsx";
 import { StepsGroup } from "./Timeline.tsx";
-import { groupItems, type Block, type StepsBlock } from "./timeline.ts";
+import { groupItems, statusNote, type Block, type StepsBlock } from "./timeline.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { getSettings, useModels, settingsErrText, type ModelOption } from "./settingsApi.ts";
 import { FRESH_RETRY_TITLE, lastModelErrorLine, resumeNotice, retryLabels } from "./resume.ts";
+import { filterMentions, insertMention, mentionQueryAt, splitMentions, type MentionQuery } from "./mentions.ts";
+import { ContainerView, PrChip } from "./ContainerView.tsx";
+import { effectiveIsolation, isolationLabel } from "./container.ts";
 
 const errText = (e: unknown): string => (e instanceof ApiError ? e.errors.join("; ") : String(e));
 
@@ -96,6 +102,7 @@ const I = {
   Terminal: () => <svg className="ic" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="2" /><path d="m5 6 2 2-2 2M9 10h2" /></svg>,
   Merge: () => <svg className="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 3v6a3 3 0 0 0 3 3h5M4 3a1 1 0 1 1 0 2 1 1 0 0 1 0-2M11 10l2 2-2 2" /></svg>,
   Flag: () => <svg className="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5v11M4 3h8l-2 3 2 3H4" /></svg>,
+  Condition: () => <svg className="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2 13.8 8 8 13.8 2.2 8 8 2.2Z" /></svg>,
   Copy: () => <svg className="ic" viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="1.5" /><path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5" /></svg>,
 };
 
@@ -103,34 +110,40 @@ function KindIcon({ kind }: { kind: string }) {
   if (kind === "command") return <I.Terminal />;
   if (kind === "join") return <I.Merge />;
   if (kind === "milestone") return <I.Flag />;
+  if (kind === "condition") return <I.Condition />;
   return <I.Graph />;
 }
 
 type PlainItem = Exclude<Block, StepsBlock>;
 
 /** user / ai / sys lines. Reasoning and tool items are rendered by the timeline (Timeline.tsx). */
-function ArchLine({ item, uploadUrl }: { item: PlainItem; uploadUrl: (id: string) => string }) {
+function ArchLine({ item, uploadUrl, skillNames = [] }: { item: PlainItem; uploadUrl: (id: string) => string; skillNames?: string[] }) {
   switch (item.kind) {
-    case "user": return <div className={"msg user" + (item.queued ? " queued" : "")}>
+    case "user": {
+      const parts = splitMentions(item.text, skillNames);
+      return <div className={"msg user" + (item.queued ? " queued" : "")}>
       <div className="bubble">
         {item.images?.length ? <ChatImages images={item.images} uploadUrl={uploadUrl} /> : null}
-        {item.text}
+        {parts ? parts.map((p, i) => p.skill
+          ? <span key={i} className="mention-chip" title={`Skill: ${p.skill}`}>{p.text}</span>
+          : <span key={i}>{p.text}</span>) : item.text}
       </div>
       {item.queued && <div className="qlabel"><I.Clock />Queued</div>}
     </div>;
+    }
     case "ai": return <div className="msg ai"><Markdown text={item.text} /></div>;
     case "sys": return <div className="msg sys">{item.text}</div>;
   }
 }
 
 /** The conversation: user bubbles, flat assistant text, and one collapsible timeline per run of tool/reasoning items. */
-function Conversation({ items, locals, uploadUrl }: { items: ArchItem[]; locals: LocalMessage[]; uploadUrl: (id: string) => string }) {
+function Conversation({ items, locals, uploadUrl, skillNames = [] }: { items: ArchItem[]; locals: LocalMessage[]; uploadUrl: (id: string) => string; skillNames?: string[] }) {
   const blocks = useMemo(() => groupItems(items), [items]);
   return <>
     {blocks.map((b) => b.kind === "steps"
       ? <StepsGroup key={b.id} block={b} />
-      : <ArchLine key={b.id} item={b} uploadUrl={uploadUrl} />)}
-    {locals.map((l) => <ArchLine key={l.key} item={{ id: l.key, kind: "user", text: l.text, queued: true }} uploadUrl={uploadUrl} />)}
+      : <ArchLine key={b.id} item={b} uploadUrl={uploadUrl} skillNames={skillNames} />)}
+    {locals.map((l) => <ArchLine key={l.key} item={{ id: l.key, kind: "user", text: l.text, queued: true }} uploadUrl={uploadUrl} skillNames={skillNames} />)}
   </>;
 }
 
@@ -192,7 +205,7 @@ function useLocalQueue(items: ArchItem[], resetKey: string) {
  * With `attachments` it also takes screenshots (attach button, paste, drop); `onSend` then gets the uploaded
  * ids and returns true (or resolves true) when the message went out, which clears the thumbnails.
  */
-function Composer({ value, onChange, onSend, placeholder, canSend, hint, attachments = false, upload, blockedReason, attachTitle, leading }: {
+function Composer({ value, onChange, onSend, placeholder, canSend, hint, attachments = false, upload, blockedReason, attachTitle, leading, mentionSkills }: {
   value: string; onChange: (v: string) => void; onSend: (attachments: string[]) => boolean | void | Promise<boolean | void>;
   placeholder: string; canSend: boolean; hint?: string;
   attachments?: boolean;
@@ -202,8 +215,50 @@ function Composer({ value, onChange, onSend, placeholder, canSend, hint, attachm
   attachTitle?: string;
   /** Toolbar items after the attach button (the model picker). */
   leading?: ReactNode;
+  /** Effective skills offered when the user types @ at a word start. */
+  mentionSkills?: SkillSummary[];
 }) {
   const ta = useRef<HTMLTextAreaElement>(null);
+  const [query, setQuery] = useState<MentionQuery | null>(null);
+  const [active, setActive] = useState(0);
+  const [dismissed, setDismissed] = useState("");
+  const matches = useMemo(() => (query && mentionSkills ? filterMentions(mentionSkills, query.prefix) : []), [query, mentionSkills]);
+  const popupOpen = !!query && matches.length > 0 && dismissed !== `${query.at}:${query.prefix}`;
+
+  const refreshQuery = (text: string, caret: number) => {
+    const q = mentionQueryAt(text, caret);
+    setDismissed((cur) => (cur && q && `${q.at}:${q.prefix}` === cur ? cur : ""));
+    setQuery(q);
+    setActive(0);
+  };
+  const pickMention = (name: string) => {
+    if (!query) return;
+    const next = insertMention(value, query, name);
+    onChange(next.text);
+    setQuery(null); setDismissed("");
+    requestAnimationFrame(() => { ta.current?.focus(); ta.current?.setSelectionRange(next.caret, next.caret); });
+  };
+  const onMentionKey = (e: ReactKeyboardEvent<HTMLTextAreaElement>): boolean => {
+    if (!popupOpen || !query) return false;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      setActive((i) => (i + (e.key === "ArrowDown" ? 1 : matches.length - 1)) % matches.length);
+      return true;
+    }
+    if (e.key === "Enter" || e.key === "Tab") {
+      e.preventDefault();
+      pickMention(matches[active]!.name);
+      return true;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation(); // the mention popup owns Escape: never close the settings dialog or send
+      setDismissed(`${query.at}:${query.prefix}`);
+      setQuery(null);
+      return true;
+    }
+    return false;
+  };
   const att = useAttachments({
     upload: upload ?? (() => Promise.reject(new Error("uploads are not available here"))),
     blockedReason: attachments ? blockedReason : "Attachments are not available here",
@@ -229,10 +284,34 @@ function Composer({ value, onChange, onSend, placeholder, canSend, hint, attachm
     <div className={"composer" + (attachments && drop.over ? " drag-over" : "") + (blockedReason ? " blocked" : "") + (hint ? " has-hint" : "")}
       {...(attachments ? drop.props : {})}>
       {attachments && <AttachmentStrip items={att.items} onRemove={att.remove} onRetry={att.retry} />}
-      <textarea ref={ta} rows={1} value={value} onChange={(e) => onChange(e.target.value)}
-        onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void submit(); } }}
+      <div className="mention-wrap">
+      <textarea ref={ta} rows={1} value={value}
+        onChange={(e) => { onChange(e.target.value); refreshQuery(e.target.value, e.target.selectionStart ?? e.target.value.length); }}
+        onClick={(e) => refreshQuery(value, e.currentTarget.selectionStart ?? value.length)}
+        onKeyUp={(e) => { if (!["ArrowUp", "ArrowDown", "Enter", "Tab", "Escape"].includes(e.key)) refreshQuery(value, e.currentTarget.selectionStart ?? value.length); }}
+        onKeyDown={(e) => {
+          if (onMentionKey(e)) return;
+          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void submit(); }
+        }}
         onPaste={attachments ? (e) => pasteImages(e, att.addFiles) : undefined}
         placeholder={hasShots && !value.trim() ? "Add a sentence about the screenshot" : placeholder} />
+      {popupOpen && (
+        <div className="mention-pop" role="listbox" aria-label="Skills">
+          <div className="mention-head">Skills</div>
+          <div className="mention-list">
+            {matches.map((s, i) => (
+              <button key={s.name} type="button" role="option" aria-selected={i === active}
+                className={`mention-item${i === active ? " active" : ""}`}
+                onMouseDown={(e) => e.preventDefault()} onClick={() => pickMention(s.name)}>
+                <span className="mention-name">@{s.name}</span>
+                <span className="mention-desc">{s.description || "No description"}</span>
+                <span className={`pill${s.scope === "project" ? " ok" : ""}`}>{s.scope}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+      </div>
       {attachments && att.message && <div className="att-msg" role="alert">{att.message}</div>}
       <div className="cbar">
         {attachments && <AttachButton onFiles={att.addFiles} disabled={!!blockedReason} title={blockedReason || attachTitle} />}
@@ -250,16 +329,49 @@ function Chip({ color, label, spin }: { color: string; label: string; spin?: boo
   </span>;
 }
 
+/** A skill edit proposed by the Architect, with a line diff for updates and approve/reject actions. */
+function SkillProposalCard({ proposal, busy, onDecide }: {
+  proposal: SkillProposal; busy: boolean; onDecide: (approve: boolean) => Promise<void>;
+}) {
+  const diff = proposal.previous ? lineDiff(proposal.previous.content, proposal.skill.content) : null;
+  return (
+    <div className="card arch skill-proposal">
+      <div className="chead"><I.Graph /><h4>Skill proposal: {proposal.skill.name}</h4></div>
+      <div className="cbody">
+        <span className="pill">{proposal.kind}</span> <span className="pill">{proposal.scope}</span>{" "}
+        <span className="pill">{proposal.skill.default ? "default on every node" : "on demand"}</span>
+      </div>
+      {proposal.skill.description && <div className="cbody">{proposal.skill.description}</div>}
+      <details className="fold">
+        <summary>{diff ? "Changes" : "Instructions"}<span className="cmeta">{proposal.skill.name}</span></summary>
+        {diff ? (
+          <pre className="skill-diff"><code>{diff.map((l, i) => <span key={i} className={`dl-${l.op}`}>{l.op === "same" ? "  " : l.op === "add" ? "+ " : "- "}{l.text}{"\n"}</span>)}</code></pre>
+        ) : <pre className="cmd"><code>{proposal.skill.content}</code></pre>}
+      </details>
+      {proposal.previous && <details className="fold"><summary>Previous instructions</summary>
+        <pre className="cmd"><code>{proposal.previous.content}</code></pre></details>}
+      <div className="cactions">
+        <button className="primary sm" disabled={busy} onClick={() => void onDecide(true)}>Approve</button>
+        <button className="sm" disabled={busy} onClick={() => void onDecide(false)}>Reject</button>
+      </div>
+    </div>
+  );
+}
+
 /**
  * Architect chat. Props: `architectModel` is GraphData.architectModel (falls back to graph.defaultModel);
  * `onRefresh` is also called after the model was changed.
  */
-export function ArchitectPanel({ client, graph, proposal, hasArchitect, architectModel, onApprove, onDiscard, onRefresh }: {
+export function ArchitectPanel({ client, graph, proposal, skillProposals = [], hasArchitect, architectModel, onReview, onApprove, onDiscard, onRefresh }: {
   client: ProjectApi;
   graph: Graph;
   proposal: Proposal | null;
+  /** Pending skill edits from the Architect (GraphData.skillProposals). */
+  skillProposals?: SkillProposal[];
   hasArchitect: boolean;
   architectModel?: string;
+  /** Show the canvas diff for the pending graph proposal. Absent when there is no proposal. */
+  onReview?: () => void;
   onApprove: () => Promise<void>;
   onDiscard: () => Promise<void>;
   onRefresh: () => void;
@@ -271,6 +383,35 @@ export function ArchitectPanel({ client, graph, proposal, hasArchitect, architec
   const [sending, setSending] = useState(false);
   const [acting, setActing] = useState(false);
   const { models } = useModels();
+  /** Effective skills for @mentions, loaded once per open panel; refreshed after a skill proposal is decided. */
+  const [skillNames, setSkillNames] = useState<string[]>([]);
+  const [mentionSkills, setMentionSkills] = useState<SkillSummary[]>([]);
+  useEffect(() => {
+    let dead = false;
+    client.skills().then((skills) => {
+      if (dead) return;
+      setMentionSkills(skills);
+      setSkillNames(skills.map((s) => s.name));
+    }).catch(() => { /* @mentions simply stay unavailable */ });
+    return () => { dead = true; };
+  }, [client, graph.name]);
+  const refreshSkills = useCallback(() => {
+    client.skills().then((skills) => {
+      setMentionSkills(skills);
+      setSkillNames(skills.map((s) => s.name));
+    }).catch(() => {});
+  }, [client]);
+  const decideSkill = async (proposal: SkillProposal, approve: boolean) => {
+    setActing(true); setNotice(""); setError("");
+    try {
+      if (approve) await client.approveSkillProposal(graph.name, proposal.id);
+      else await client.rejectSkillProposal(graph.name, proposal.id);
+      setNotice(approve ? `Skill "${proposal.skill.name}" saved.` : "Skill proposal discarded.");
+      refreshSkills(); // an approved skill may now be mentionable
+      onRefresh();
+    } catch (e) { setError(errText(e)); }
+    finally { setActing(false); }
+  };
   const [picked, setPicked] = useState<string | null>(null);
   const [modelBusy, setModelBusy] = useState(false);
   const [modelError, setModelError] = useState("");
@@ -327,12 +468,16 @@ export function ArchitectPanel({ client, graph, proposal, hasArchitect, architec
       <div id="convo" ref={scroll.ref} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}>
         <div className="col">
           {items.length === 0 && queue.visible.length === 0 && <div className="msg sys">{busy ? "The Architect is reading the project…" : "Send a message to plan your graph."}</div>}
-          <Conversation items={items} locals={queue.visible} uploadUrl={client.uploadUrl} />
+          <Conversation items={items} locals={queue.visible} uploadUrl={client.uploadUrl} skillNames={skillNames} />
+          {skillProposals.map((p) => <SkillProposalCard key={p.id} proposal={p} busy={acting}
+            onDecide={(approve) => decideSkill(p, approve)} />)}
           {proposal && (
             <div className="card arch">
               <div className="chead"><I.Graph /><h4>Proposal v{proposal.graph.version}</h4>
-                <span className="cmeta">{proposal.graph.nodes.length} nodes · {proposal.graph.edges.length} edges</span></div>
+                <span className="cmeta">{diffCountsText(diffGraph(graph, proposal.graph))}</span></div>
+              <div className="pdiff-card-note">{proposal.graph.nodes.length} nodes · {proposal.graph.edges.length} edges · created {new Date(proposal.createdAt).toLocaleString()}</div>
               <div className="cactions">
+                {onReview && <button className="sm" onClick={onReview}>Review changes</button>}
                 <button className="primary sm" disabled={acting} onClick={() => void act(onApprove, "Applied. Review git diff and commit it yourself.")}>Apply</button>
                 <button className="sm" disabled={acting} onClick={() => void act(onDiscard, "Proposal discarded.")}>Discard</button>
               </div>
@@ -349,6 +494,7 @@ export function ArchitectPanel({ client, graph, proposal, hasArchitect, architec
             disabled={!hasArchitect || busy || sending || modelBusy} label="Architect model" placeholder="No model" />}
           placeholder="Talk to the Architect: ask why, request changes, re-plan…"
           hint={busy ? "Enter to queue - it is sent when the agent is free" : undefined}
+          mentionSkills={mentionSkills}
           attachments upload={client.uploadImage} blockedReason={visionBlock(models, model)}
           attachTitle="Attach screenshots (saved with the graph so the nodes can look at them)" />
       </div></div>
@@ -360,7 +506,11 @@ export function ArchitectPanel({ client, graph, proposal, hasArchitect, architec
  * Right-hand panel for a graph that does not exist yet. Sends the goal (POST /graphs, name generated by the
  * server) and calls `onCreated(name)` on success; the parent then opens the real graph.
  */
-export function NewGraphPanel({ client, onCreated }: { client: ProjectApi; onCreated: (name: string) => void }) {
+export function NewGraphPanel({ client, onCreated, full = false }: {
+  client: ProjectApi; onCreated: (name: string) => void;
+  /** Draft view: fill the main area instead of sitting beside a canvas. */
+  full?: boolean;
+}) {
   const [text, setText] = useState("");
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -395,7 +545,7 @@ export function NewGraphPanel({ client, onCreated }: { client: ProjectApi; onCre
   };
 
   return (
-    <aside className="panel">
+    <aside className={"panel" + (full ? " full" : "")}>
       <div className="ph">
         <div className="phrow">
           <h2><span className="hico"><I.Graph /></span>New graph</h2>
@@ -436,8 +586,10 @@ function KindDetails({ node, live }: { node: GraphNode; live: LiveNode | null })
     <div className="kindrow">
       <KindIcon kind={kind} />
       <span className="kindname">{kindLabel(node)}</span>
+      {(kind === "agent" || kind === "command" || kind === "join") && <span className={"iso-badge " + (effectiveIsolation(node) === "host" ? "host" : "container")}>{isolationLabel(effectiveIsolation(node))}</span>}
       {kind === "join" && <span className="kindmode">{joinModeLabel(node)}</span>}
       {kind === "milestone" && <span className="kindmode">{milestoneSpecLabel(node)}</span>}
+      {kind === "condition" && <span className="kindmode">{conditionRoutesLabel(node)}</span>}
       {attempt && <span className="kindattempt">{attempt}</span>}
       {live?.workspace && live.workspace !== "main" && <span className="kindws">{live.workspace}</span>}
     </div>
@@ -445,7 +597,23 @@ function KindDetails({ node, live }: { node: GraphNode; live: LiveNode | null })
       <span className="wpath" title={dir}>{dir}</span>
       <button className="iconbtn copy" title="Copy worktree path" aria-label="Copy worktree path" onClick={copyDir}><I.Copy /></button>
     </div>}
+    {!!node.skills?.length && <div className="nodeskills">
+      <span className="phlabel">Skills</span>
+      {node.skills.map((s) => <span className="pill" key={s}>{s}</span>)}
+    </div>}
+    {!!node.skills?.length && (kind === "agent" || kind === "join") && <div className="nodeskills-note">Default skills also apply</div>}
   </>;
+}
+
+/** True while the browser tab is visible; stops container polling when hidden. */
+function usePageVisible(): boolean {
+  const [visible, setVisible] = useState(() => typeof document === "undefined" || !document.hidden);
+  useEffect(() => {
+    const update = () => setVisible(!document.hidden);
+    document.addEventListener("visibilitychange", update);
+    return () => document.removeEventListener("visibilitychange", update);
+  }, []);
+  return visible;
 }
 
 /** A clock ticking once per second while a node waits for an automatic resume. */
@@ -500,6 +668,43 @@ function JoinResult({ node, live }: { node: GraphNode; live: LiveNode | null }) 
   </div>;
 }
 
+/** Condition spec and outcome: routes, their criteria, and the chosen route with its reason. */
+function ConditionResult({ node, live }: { node: GraphNode; live: LiveNode | null }) {
+  const routes = node.condition?.routes ?? [];
+  const def = node.condition?.default;
+  return <div className="card kind-result condition-result">
+    <div className="chead"><I.Condition /><h4>Condition</h4>
+      {live?.route && <span className="cmeta">route: {live.route}</span>}
+    </div>
+    <div className="cbody routes-label">{conditionRoutesLabel(node)}</div>
+    <ul className="routes">
+      {routes.map((r) => {
+        const criteria = [
+          ...(r.exitCodes?.length ? [`exit ${r.exitCodes.join(", ")}`] : []),
+          ...(r.match !== undefined ? [`match /${r.match}/`] : []),
+        ];
+        return <li key={r.name} className={r.name === live?.route ? "chosen" : ""}>
+          <code>{r.name}</code>{r.name === def && <span className="pill">default</span>}
+          {!!criteria.length && <span className="route-criteria">{criteria.join(" · ")}</span>}
+          {r.description && <div className="route-desc">{r.description}</div>}
+        </li>;
+      })}
+    </ul>
+    {live?.route
+      ? <div className="cbody chosen-why"><b>Chosen:</b> <code>{live.route}</code>
+          {live.summary && <span className="why">{live.summary}</span>}</div>
+      : <div className="cbody">No route chosen yet.</div>}
+  </div>;
+}
+
+/** Short note on a node whose route was not taken. */
+function SkippedNote() {
+  return <div className="card skipped-note">
+    <div className="chead"><I.Condition /><h4>Skipped</h4></div>
+    <div className="cbody">This node was skipped because its route was not taken. It produced no output.</div>
+  </div>;
+}
+
 /** Milestone outcome: short hashes (zero, one or several) and messages from the summary. */
 function MilestoneResult({ node, live }: { node: GraphNode; live: LiveNode | null }) {
   return <div className="card kind-result">
@@ -527,14 +732,17 @@ export function NodePanel({ client, graph, node, status, live, inbox, onAction, 
   const { models } = useModels();
   const [modelBusy, setModelBusy] = useState(false);
   const [modelError, setModelError] = useState("");
-  const hasSession = (live?.conversationId ?? 0) !== 0;
+  const isCondition = nodeKind(node) === "condition";
+  const hasSession = (live?.conversationId ?? 0) !== 0 && !isCondition;
   const stream = useConversationStream(hasSession ? client.nodeStream(graph.name, node.id) : "", onAction);
   const queue = useLocalQueue(stream.items, node.id);
   const scroll = useStickyScroll(stream.items, queue.visible, node.id);
   const [steer, setSteer] = useState("");
   const [steering, setSteering] = useState(false);
+  const pageVisible = usePageVisible();
   useEffect(() => { setSteer(""); }, [node.id]);
   const retry = retryLabels(live?.resumable);
+  const routesTo = routesToLabel(node, graph, live);
 
   const sendSteer = async (): Promise<boolean> => {
     const t = steer.trim();
@@ -623,6 +831,8 @@ export function NodePanel({ client, graph, node, status, live, inbox, onAction, 
           onClick={() => void act(() => client.retryNode(graph.name, node.id, { fresh: true }))}>{retry.secondary}</button>}
       </div>
     </div>;
+  } else if (status === "skipped") {
+    composer = <SkippedNote />;
   } else if (status === "running" && nodeKind(node) === "command") {
     composer = <CommandResult node={node} live={live} />;
   } else if (status === "running") {
@@ -636,7 +846,7 @@ export function NodePanel({ client, graph, node, status, live, inbox, onAction, 
   } else {
     composer = status === "done" && live?.summary
       ? <div className="msg ai done"><Markdown text={`Done: ${live.summary}`} /></div>
-      : <div className="msg sys status">{status === "done" ? "Done." : status}</div>;
+      : <div className="msg sys status">{statusNote(status)}</div>;
   }
 
   return (
@@ -646,16 +856,18 @@ export function NodePanel({ client, graph, node, status, live, inbox, onAction, 
           <button className="iconbtn back" title="Back to Architect" aria-label="Back to Architect" onClick={onBack}><I.Back /></button>
           <h2 title={node.title}>{node.title}</h2>
           <Chip color={st.color} label={st.label} spin={status === "running"} />
+          <PrChip live={live} />
         </div>
         <KindDetails node={node} live={live} />
-        <div className="phmodel">
+        {!isCondition && <div className="phmodel">
           <span className="phlabel">Model</span>
           {modelEditable
             ? <ModelPicker compact allowAuto autoLabel="Auto (graph default)" value={node.model ?? null} models={models}
                 onChange={(r) => void changeModel(r)} disabled={modelBusy} label="Node model" />
             : <ModelPicker compact value={node.model ?? graph.defaultModel ?? null} models={models}
                 onChange={() => {}} disabled label="Node model (read-only)" placeholder="Default model" />}
-        </div>
+        </div>}
+        {routesTo && <div className="routesto">{routesTo}</div>}
         <div className="meta">{node.id}{!node.model && modelEditable && graph.defaultModel ? ` · default ${modelShort(graph.defaultModel, models)}` : ""}</div>
         {modelError && <div className="phmodel-err" role="alert">{modelError}</div>}
         <details className="fold">
@@ -669,13 +881,22 @@ export function NodePanel({ client, graph, node, status, live, inbox, onAction, 
         <details className="fold"><summary>Prompt</summary><div className="prompt">{node.prompt}</div></details>
       </div>
       <div id="convo" ref={scroll.ref} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}><div className="col">
+        {isCondition && <ConditionResult node={node} live={live} />}
         {nodeKind(node) === "join" && <JoinResult node={node} live={live} />}
         {nodeKind(node) === "milestone" && <MilestoneResult node={node} live={live} />}
         {nodeKind(node) === "command" && !hasSession && <CommandResult node={node} live={live} />}
-        {hasSession ? <>
-          {stream.items.length === 0 && <div className="msg sys">{stream.connected ? "Starting the session…" : "reconnecting…"}</div>}
-          <Conversation items={stream.items} locals={queue.visible} uploadUrl={client.uploadUrl} />
-        </> : <div className="msg sys">The node has not started yet.</div>}
+        {(nodeKind(node) === "agent" || nodeKind(node) === "command" || nodeKind(node) === "join") && (
+          <ContainerView client={client} graph={graph.name} node={node} live={live} visible={pageVisible} />
+        )}
+        {status === "skipped" && <SkippedNote />}
+        {isCondition
+          ? <div className="msg sys">Conditions run no conversation: they read their parent's result.</div>
+          : hasSession
+            ? <>
+              {stream.items.length === 0 && <div className="msg sys">{stream.connected ? "Starting the session…" : "reconnecting…"}</div>}
+              <Conversation items={stream.items} locals={queue.visible} uploadUrl={client.uploadUrl} />
+            </>
+            : <div className="msg sys">The node has not started yet.</div>}
       </div></div>
       <div className="dock"><div className="col">{composer}<Errors errors={errors} /></div></div>
     </aside>

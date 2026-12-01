@@ -136,6 +136,9 @@ function summarize(name: string, args: any): string {
       return `propose_graph (${n} nodes)`;
     }
     case "inspect_run": return a.node ? `inspect_run ${a.node}` : "inspect_run (all nodes)";
+    case "list_skills": return "list_skills";
+    case "load_skill": return `load_skill ${a.name ?? ""}`;
+    case "propose_skill": return `propose_skill ${a.name ?? ""}`;
     default: return name;
   }
 }

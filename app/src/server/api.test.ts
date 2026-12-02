@@ -262,9 +262,69 @@ describe("container and finish routes", () => {
   it("404s for unknown graphs and 400s for bad names", async () => {
     const { fake } = fakeRun();
     app = createApp({ projectDir: dir, engine: fake as any });
-    for (const route of ["finish", "reopen", "containers"]) {
+    for (const route of ["finish", "reopen", "containers", "run/reset"]) {
       expect((await app.request(`/api/graphs/nope/${route}`, { method: route === "containers" ? "GET" : "POST" })).status).toBe(404);
       expect((await app.request(`/api/graphs/..%2Fetc/${route}`, { method: route === "containers" ? "GET" : "POST" })).status).toBe(400);
     }
+  });
+
+  it("reset run returns previous status", async () => {
+    const calls: string[] = [];
+    const fake = {
+      createArchitect: async () => 1, sendMessage: async () => {}, hasConversation: async () => true,
+      run: {
+        runView: async () => ({ status: "paused", nodes: {}, inbox: [] }),
+        finishGraph: async (name: string) => { calls.push(`finish ${name}`); return { ok: true, previousStatus: "paused" }; },
+        resetRun: async (name: string, force?: boolean) => { calls.push(`reset ${name} force=${force}`); return { ok: true, previousStatus: "done" }; },
+        reopenGraph: async (name: string) => { calls.push(`reopen ${name}`); return { ok: true, status: "paused" }; },
+        containers: async (name: string) => { calls.push(`containers ${name}`); return [inspection("a")]; },
+        container: async (name: string, lane: string) => { calls.push(`container ${name} ${lane}`); return lane === "a" ? inspection(lane) : null; },
+      },
+    };
+    app = createApp({ projectDir: dir, engine: fake as any });
+    const reset = await app.request('/api/graphs/recipe-app-v1/run/reset', {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ force: true }),
+    });
+    expect(reset.status).toBe(200);
+    expect(await reset.json()).toEqual({ ok: true, previousStatus: "done" });
+    expect(calls).toContain("reset recipe-app-v1 force=true");
+  });
+
+  it("finish with unsaved work returns 409 with unsaved list", async () => {
+    const fake = {
+      createArchitect: async () => 1, sendMessage: async () => {}, hasConversation: async () => true,
+      run: {
+        runView: async () => ({ status: "paused", nodes: {}, inbox: [] }),
+        finishGraph: async (name: string, force?: boolean) => {
+          if (!force) return { ok: false, error: "cannot finish: there is unsaved work", unsaved: [{ kind: "lane", name: "lane-a", detail: "uncommitted changes" }] };
+          return { ok: true, previousStatus: "paused" };
+        },
+        resetRun: async (name: string, force?: boolean) => { return { ok: true, previousStatus: "paused" }; },
+        reopenGraph: async (name: string) => { return { ok: true, status: "paused" }; },
+        containers: async (name: string) => { return []; },
+        container: async (name: string, lane: string) => { return null; },
+      },
+    };
+    app = createApp({ projectDir: dir, engine: fake as any });
+    // Without force should return 409 with unsaved items
+    const finish = await app.request('/api/graphs/recipe-app-v1/finish', {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(finish.status).toBe(409);
+    const finishBody = await finish.json();
+    expect(finishBody.errors?.[0]).toContain("cannot finish");
+    expect(finishBody.unsaved).toEqual([{ kind: "lane", name: "lane-a", detail: "uncommitted changes" }]);
+    // With force should succeed
+    const forceFinish = await app.request('/api/graphs/recipe-app-v1/finish', {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ force: true }),
+    });
+    expect(forceFinish.status).toBe(200);
+    expect(await forceFinish.json()).toEqual({ ok: true, previousStatus: "paused" });
   });
 });

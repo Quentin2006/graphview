@@ -1436,7 +1436,9 @@ ${pr.body}`;
 
   async function afterNodeAccepted(name: string, nodeId: string, summary: string, checkResult = "", taskId = 0): Promise<SubmissionResult> {
     const rec = (await readRun(name))?.nodes[nodeId];
-    if (!rec || rec.isolation !== "container" || !rec.lane || !rec.branch || !rec.laneTarget) return { ok: true };
+    // Host nodes with a lane branch must also go through the auto-commit → PR → review → merge pipeline;
+    // isolation only decides WHERE commands execute and whether classify/lock gates apply.
+    if (!rec || !rec.lane || !rec.branch || !rec.laneTarget) return { ok: true };
     const pr = rec.pr as PrRecord | undefined;
     if (pr?.state === "merged") return { ok: true, pr };
     if (pr?.reviewKey) return { ok: true, pr, sleep: pr.reviewKey };
@@ -1533,7 +1535,8 @@ ${pr.body}`;
 
       // A parked reviewer: the verdict arrives as a signal to THIS tool task. Handle it before
       // re-running validation or the check, so a replay never re-commits or re-opens the PR.
-      const parked = rec.isolation === "container" ? (rec.pr as PrRecord | undefined) : undefined;
+      // Any node with a lane branch goes through the same per-node PR/review loop, regardless of isolation.
+      const parked = rec.lane && rec.branch && rec.laneTarget ? (rec.pr as PrRecord | undefined) : undefined;
       if (parked?.reviewKey && (await readRun(name))?.nodes[where.node]?.pr?.reviewKey === parked.reviewKey) {
         const verdict = await api.readSignal(ReviewDone, parked.reviewKey, context);
         if (verdict?.kind !== "value")
@@ -2369,7 +2372,9 @@ ${pr.body}`;
               return;
             }
           }
-          if (containerNode && exitCode === 0) {
+          // Host command nodes with a lane also go through the auto-commit/PR pipeline; legacy host nodes (no lane)
+          // are skipped because afterNodeAccepted returns early when there is no lane.
+          if (exitCode === 0 && rec.lane && rec.branch && rec.laneTarget) {
             const accepted = await afterNodeAccepted(name, nodeId, `exit ${exitCode}`);
             if (!accepted.ok) { await finish(accepted.error, exitCode, "", [], conditionParent ? result.out : null); return; }
           }
@@ -2496,7 +2501,8 @@ ${pr.body}`;
       await harness.commit(async (tx) => { (await runDoc(tx, name)).joins[nodeId] = plain(state); }, ctx);
     }
     // The join lane clone must see the freshly merged parent target before its agent starts.
-    if (rec.isolation === "container" && rec.workspaceDir) {
+    // Host joins also have a lane branch in the non-legacy path, so check for a lane rather than container isolation.
+    if (rec.lane && rec.workspaceDir) {
       const refreshed = await startNodeBranch({ hostRepo: projectDir, laneDir: rec.workspaceDir, graph: name, node: nodeId, target: group.parentTarget, runner: gitRunner });
       if (!refreshed.ok) { await failUnimplemented(name, nodeId, refreshed.error); return; }
     }

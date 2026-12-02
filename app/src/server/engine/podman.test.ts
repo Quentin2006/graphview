@@ -326,6 +326,18 @@ describe("exec timeout and abort", () => {
     expect(calls[1]).toEqual(["exec", "ctr", "bash", "-lc", "sleep 100"]);
   });
 
+  it("puts exec options such as -w before the container name", async () => {
+    const calls: string[][] = [];
+    const runner: CliRunner = async (args) => { calls.push(args); return ok(args[0] === "exec" ? "done\n" : ""); };
+    const handle = await attachLaneContainer("ctr", runner);
+    expect(handle).not.toBeNull();
+    const result = await handle!.exec(["bash", "-lc", "pwd"], { cmd: ["bash", "-lc", "pwd"], cwd: "/lane", timeoutMs: 5_000 });
+    expect(result.ok).toBe(true);
+    const exec = calls.find((c) => c[0] === "exec")!;
+    expect(exec).toEqual(["exec", "-w", "/lane", "ctr", "bash", "-lc", "pwd"]);
+    expect(exec.indexOf("-w")).toBeLessThan(exec.indexOf("ctr"));
+  });
+
   it("uses the production runner's execFile/spawn path with a killable timeout and 64 KB tail", async () => {
     // systemPodmanRunner is a spawn-based runner: verify it stays killable and bounded.
     const controller = new AbortController();

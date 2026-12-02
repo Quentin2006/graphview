@@ -53,9 +53,13 @@ export function fakePodman(opts: {
       }
       case "container": return ok(containers.has(args[2] ?? "") ? "true" : "");
       case "exec": {
-        const name = args[1]!;
-        const cmdStart = args.indexOf("-w") >= 0 ? 3 : 2;
-        const cmd = args.slice(cmdStart);
+        // Like real podman: exec options (-w DIR) come before the container name, the command after it.
+        let i = 1;
+        while (args[i] === "-w") i += 2;
+        if (args[i]?.startsWith("-")) return bad(`fake podman: unexpected exec option ${args[i]} (options must precede the container name)`, 125);
+        const name = args[i]!;
+        const cmd = args.slice(i + 1);
+        if (cmd[0]?.startsWith("-")) return bad(`crun: executable file \`${cmd[0]}\` not found in $PATH`, 127);
         execs.push([name, ...cmd]);
         if (!containers.has(name)) return bad(`no container ${name}`);
         if (opts.execFail?.(cmd)) return bad("exec failed", 1);

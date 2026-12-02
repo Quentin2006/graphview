@@ -263,7 +263,8 @@ function makeHandle(name: string, runner: CliRunner): LaneHandle {
   return {
     name,
     async exec(cmd, opts) {
-      const args = ["exec", name, ...(opts.cwd ? ["-w", opts.cwd] : []), ...cmd];
+      // podman stops parsing its own options at the container name: -w must come before it.
+      const args = ["exec", ...(opts.cwd ? ["-w", opts.cwd] : []), name, ...cmd];
       let streamed = "";
       const result = await runner(args, {
         timeoutMs: opts.timeoutMs,

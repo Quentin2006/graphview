@@ -10,15 +10,16 @@ const Svg = ({ children }: { children: ReactNode }) => (
 export const Icon = {
   Logo: () => <Svg><circle cx="3.5" cy="8" r="1.8" /><circle cx="12.5" cy="3.5" r="1.8" /><circle cx="12.5" cy="12.5" r="1.8" /><path d="M5.2 7.2 10.8 4.3M5.2 8.8l5.6 2.9" /></Svg>,
   Chevron: () => <Svg><path d="m6 3.5 4.5 4.5L6 12.5" /></Svg>,
-  Folder: () => <Svg><path d="M1.8 4.6c0-.7.5-1.2 1.2-1.2h3l1.4 1.6H13c.7 0 1.2.5 1.2 1.2v5.8c0 .7-.5 1.2-1.2 1.2H3c-.7 0-1.2-.5-1.2-1.2V4.6Z" /></Svg>,
+  Folder: () => <Svg><path d="M1.8 4.6c0-.7.5-1.2 1.2-1.2h3l1.4 1.6H13c.7 0 1.2.5 1.2 1.2v5.8c0 .7-.5 1.2-1.2-1.2H3c-.7 0-1.2-.5-1.2-1.2V4.6Z" /></Svg>,
   Plus: () => <Svg><path d="M8 3v10M3 8h10" /></Svg>,
-  FolderPlus: () => <Svg><path d="M1.8 4.6c0-.7.5-1.2 1.2-1.2h3l1.4 1.6H13c.7 0 1.2.5 1.2 1.2v5.8c0 .7-.5 1.2-1.2 1.2H3c-.7 0-1.2-.5-1.2-1.2V4.6Z" /><path d="M8 7.4v3.2M6.4 9h3.2" /></Svg>,
+  FolderPlus: () => <Svg><path d="M1.8 4.6c0-.7.5-1.2 1.2-1.2h3l1.4 1.6H13c.7 0 1.2.5 1.2 1.2v5.8c0 .7-.5 1.2-1.2-1.2H3c-.7 0-1.2-.5-1.2-1.2V4.6Z" /><path d="M8 7.4v3.2M6.4 9h3.2" /></Svg>,
   Trash: () => <Svg><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.2c0 .4.4.8.8.8h4.2c.4 0 .8-.4.8-.8l.6-8.2M6.8 7v3.8M9.2 7v3.8" /></Svg>,
   X: () => <Svg><path d="m4 4 8 8M12 4l-8 8" /></Svg>,
   Play: () => <Svg><path d="M5 3.2v9.6L12.5 8 5 3.2Z" /></Svg>,
   Pause: () => <Svg><path d="M5.5 3.5v9M10.5 3.5v9" /></Svg>,
   Check: () => <Svg><path d="m3 8.5 3.2 3.2L13 5" /></Svg>,
   Reopen: () => <Svg><path d="M3.5 7.5a4.5 4.5 0 1 1 .8 3.3M3.5 4v3.5H7" /></Svg>,
+  Reset: () => <Svg><path d="M3 7.5a4.5 4.5 0 0 1 8.6-1.8M13 8.5a4.5 4.5 0 0 1-8.6 1.8M13 4v3.5h-3M3 12V8.5h3" /></Svg>,
   Up: () => <Svg><path d="M8 13V3.5M4 7l4-3.5L12 7" /></Svg>,
   Home: () => <Svg><path d="M2.5 7.6 8 3l5.5 4.6M4 6.8v5.7c0 .4.3.7.7.7h6.6c.4 0 .7-.3.7-.7V6.8" /></Svg>,
   Gear: () => <Svg><g transform="scale(.6667)" strokeWidth="2.4"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" /></g></Svg>,
@@ -29,6 +30,9 @@ export const Icon = {
 };
 
 const errText = (e: unknown) => (e instanceof ApiError ? e.errors.join("; ") : e instanceof Error ? e.message : String(e));
+
+/** Unsaved-work detail returned by Finish / Reset when there is unmerged work. */
+type UnsavedItem = { kind: string; name: string; detail: string };
 
 /** One line of the open graph's Activity section. */
 export interface ActivityRow {
@@ -175,41 +179,90 @@ function graphStatusText(g: GraphSummary): string {
   return g.status;
 }
 
-function GraphRow({ g, active, onOpen, onDelete, onFinish, onReopen }: {
+function GraphRow({ g, active, onOpen, onDelete, onFinish, onReset, onReopen }: {
   g: GraphSummary; active: boolean; onOpen: () => void; onDelete: () => Promise<void>;
-  onFinish: () => Promise<string>; onReopen: () => Promise<string>;
+  /** Returns previous status. May throw ApiError with `unsaved` property. */
+  onFinish: (force?: boolean) => Promise<string>;
+  onReset: (force?: boolean) => Promise<string>;
+  onReopen: () => Promise<string>;
 }) {
-  const [confirming, setConfirming] = useState<"" | "delete" | "finish">("");
+  type ConfirmMode = "" | "delete" | "finish" | "reset";
+  const [confirming, setConfirming] = useState<ConfirmMode>("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [unsaved, setUnsaved] = useState<UnsavedItem[]>([]);
   const finished = g.status === "finished";
-  const run = async (fn: () => Promise<unknown>, clear: boolean) => {
-    setBusy(true); setError("");
-    try { await fn(); if (clear) setConfirming(""); }
-    catch (e) { setError(errText(e)); setConfirming(""); }
-    finally { setBusy(false); }
+  
+  /** Run an action; if it fails with an ApiError that carries unsaved items, show them and let the user decide whether to force. */
+  const run = async <T extends unknown>(fn: (force?: boolean) => Promise<T>, clearOnSuccess: boolean): Promise<T | null> => {
+    setBusy(true); setError(""); setUnsaved([]);
+    try {
+      const r = await fn();
+      if (clearOnSuccess) setConfirming("");
+      return r;
+    } catch (e) {
+      const ae = e instanceof ApiError ? e : null;
+      const items: UnsavedItem[] | undefined = ae ? (ae as unknown as { unsaved?: UnsavedItem[] }).unsaved : undefined;
+      if (items?.length) {
+        setUnsaved(items);
+        // Remember which action was being attempted so we can show the right confirm box
+        const prev = confirming || (finished ? "reset" : "finish");
+        setConfirming(prev as ConfirmMode);
+      } else {
+        setError(errText(e)); setConfirming("");
+      }
+      return null;
+    } finally { setBusy(false); }
   };
-  const del = () => run(onDelete, true);
-  const finish = () => run(onFinish, true);
-  const reopen = () => run(onReopen, false);
+  
+  const del = () => run(onDelete, true).catch(() => {});
+  const finish = (force?: boolean) => run(() => onFinish(force), true);
+  const reset = (force?: boolean) => run(() => onReset(force), true);
+  const reopen = () => run(onReopen, false).catch(() => {});
+  
   const sub = g.invalid ? (g.error ?? "invalid graph") : graphStatusText(g);
   const tip = [g.goal || g.name, g.needYou > 0 ? `${g.needYou} need you` : "", g.invalid ? sub : ""].filter(Boolean).join("\n");
-  if (confirming) {
+  
+  const renderConfirmBox = (mode: ConfirmMode) => {
+    const isFinish = mode === "finish";
+    const isReset = mode === "reset";
+    const title = isFinish
+      ? <>Finish "{g.name}"? Its containers will be stopped.</>
+      : isReset
+        ? <>Reset run for "{g.name}"? All lane clones and gv branches will be deleted (graph.json kept).</>
+        : <>Delete "{g.name}"?</>;
+    const label = isFinish ? "Finish" : isReset ? "Reset" : "Delete";
+    const btnClass = isFinish || isReset ? "primary" : "danger";
+    const action = isFinish ? finish : isReset ? reset : del;
     return (
       <div className="trow confirm" onClick={(e) => e.stopPropagation()}>
         <div className="confirmbox">
-          <span title={g.name}>{confirming === "finish"
-            ? <>Finish “{g.name}”? Its containers will be stopped.</>
-            : <>Delete “{g.name}”?</>}</span>
-          <button className={"sm" + (confirming === "finish" ? " primary" : " danger")} disabled={busy}
-            onClick={() => void (confirming === "finish" ? finish() : del())}>
-            {busy ? "…" : confirming === "finish" ? "Finish" : "Delete"}
+          <span title={g.name}>{title}</span>
+          {unsaved.length > 0 && (
+            <details open className="unsaved" style={{ margin: "4px 0", fontSize: 12 }}>
+              <summary>{unsaved.length} item(s) with unmerged work</summary>
+              <ul style={{ margin: 0, paddingLeft: 16 }}>
+                {unsaved.map((u, i) => <li key={i}>{u.kind}: {u.name} — {u.detail}</li>)}
+              </ul>
+            </details>
+          )}
+          <button className={"sm " + btnClass} disabled={busy}
+            onClick={() => void action()}
+            title={unsaved.length > 0 ? "Proceed anyway (deletes unmerged work)" : undefined}>
+            {busy ? "…" : label}
           </button>
+          {unsaved.length > 0 && (
+            <button className="sm primary" disabled={busy}
+              onClick={() => void action(true)}
+              title="Skip guard and force delete">Force</button>
+          )}
           <button className="sm" disabled={busy} onClick={() => setConfirming("")}>Keep</button>
         </div>
       </div>
     );
-  }
+  };
+  
+  if (confirming) return renderConfirmBox(confirming);
   return (
     <>
       <div className={"trow" + (active ? " active" : "") + (finished ? " finished" : "")} onClick={onOpen} title={tip}>
@@ -221,8 +274,12 @@ function GraphRow({ g, active, onOpen, onDelete, onFinish, onReopen }: {
         {g.needYou > 0 && <span className="bang hide-on-hover" title={`${g.needYou} need you`} aria-label={`${g.needYou} need you`}>!</span>}
         <span className="acts graph-acts" onClick={(e) => e.stopPropagation()}>
           {finished ? (
-            <button className="iconbtn hov" title="Reopen graph" aria-label={`Reopen graph ${g.name}`} disabled={busy}
-              onClick={() => void reopen()}><Icon.Reopen /></button>
+            <>
+              <button className="iconbtn hov" title="Reopen graph" aria-label={`Reopen graph ${g.name}`} disabled={busy}
+                onClick={() => void reopen()}><Icon.Reopen /></button>
+              <button className="iconbtn hov" title="Reset run (delete lanes/branches, keep graph.json)" aria-label={`Reset run for graph ${g.name}`} disabled={busy}
+                onClick={() => { setError(""); setConfirming("reset"); }}><Icon.Reset /></button>
+            </>
           ) : (
             <button className="iconbtn hov" title="Finish graph (stop its containers)" aria-label={`Finish graph ${g.name}`} disabled={busy}
               onClick={() => { setError(""); setConfirming("finish"); }}><Icon.Check /></button>
@@ -278,7 +335,7 @@ function ProjectNode({ project, graphs, open, current, onToggle, onOpen, onRemov
       </div>
       {removing && (
         <div className="pconfirm">
-          <div>Remove “{project.name}” from Graphview? Its folder and graphs stay on disk.</div>
+          <div>Remove "{project.name}" from Graphview? Its folder and graphs stay on disk.</div>
           <div className="row">
             <button className="sm" disabled={busy} onClick={() => setRemoving(false)}>Cancel</button>
             <button className="danger sm" disabled={busy} onClick={() => void remove()}>{busy ? "Removing…" : "Remove"}</button>
@@ -294,7 +351,8 @@ function ProjectNode({ project, graphs, open, current, onToggle, onOpen, onRemov
           {sorted?.map((g) => (
             <GraphRow key={g.name} g={g} active={current?.projectId === project.id && current.name === g.name}
               onOpen={() => onOpen(g.name)} onDelete={async () => { await client.deleteGraph(g.name); onGraphDeleted(g.name); }}
-              onFinish={async () => { const r = await client.finishGraph(g.name); applyStatus(g.name, "finished"); return r.previousStatus; }}
+              onFinish={async (force) => { const r = await client.finishGraph(g.name, { force }); applyStatus(g.name, "finished"); return r.previousStatus; }}
+              onReset={async (force) => { const r = await client.resetRun(g.name, { force }); applyStatus(g.name, r.previousStatus === "finished" ? "paused" : r.previousStatus); return r.previousStatus; }}
               onReopen={async () => { const r = await client.reopenGraph(g.name); applyStatus(g.name, r.status); return r.status; }} />
           ))}
         </div>

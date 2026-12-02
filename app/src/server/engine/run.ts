@@ -37,6 +37,7 @@ import {
   mergeForkBranches, mergeIntoTarget, startNodeBranch, systemGitRunner,
   type GitRunner,
 } from "./gitflow.ts";
+import { detectUnsavedWork, type UnsavedItem } from "./finish-guard.ts";
 import {
   createPr, detectGitHub, mergePr, postReview, pushBranch, systemGhRunner, type GhRunner,
 } from "./github.ts";
@@ -621,10 +622,27 @@ export interface RunApi {
   container(name: string, lane: string): Promise<LaneInspection | null>;
   /** Remove this server's containers whose graph no longer exists. */
   reapContainers(): Promise<string[]>;
-  /** Finish: pause if needed, stop/remove containers, delete lane clones, drop gv branches. */
-  finishGraph(name: string): Promise<{ ok: true; previousStatus: GraphStatus } | { ok: false; error: string }>;
+  /** Finish: pause if needed, stop/remove containers, delete lane clones, drop gv branches.
+   *  With force: true, skips the unsaved-work guard.
+   *  Returns unsaved work when available (for clients to show before forcing).
+   */
+  finishGraph(name: string, force?: boolean): Promise<{
+    ok: true; previousStatus: GraphStatus;
+  } | {
+    ok: false; error: string; unsaved?: UnsavedItem[];
+  }>;
   /** Reopen a finished graph (lanes are recreated on the next run). */
   reopenGraph(name: string): Promise<{ ok: true; status: GraphStatus } | { ok: false; error: string }>;
+  /**
+   * Reset a run: refuse while running, check for unsaved work (with optional force),
+   * stop/remove containers and lane clones, delete gv branches, retire run state,
+   * but keep graph.json and Architect conversation so the next Run starts fresh.
+   */
+  resetRun(name: string, force?: boolean): Promise<{
+    ok: true; previousStatus: GraphStatus;
+  } | {
+    ok: false; error: string; unsaved?: UnsavedItem[];
+  }>;
 }
 
 const text = (t: string, isError = false) => ({ output: [{ type: "text" as const, text: t }], ...(isError ? { isError: true } : {}) });
@@ -3446,10 +3464,19 @@ ${pr.body}`;
       locks.delete(name);
     },
 
-    async finishGraph(name) {
+    async finishGraph(name, force) {
       const doc = await readRun(name);
       if (!doc) return { ok: false, error: `no such run "${name}"` };
       if (doc.status === "finished") return { ok: false, error: "the graph is already finished" };
+      if (!force) {
+        const guard = await detectUnsavedWork({
+          dataDir, projectDir, graph: name,
+          baseBranch: doc.baseBranch ?? "main",
+          graphBranch: `gv/${name}/main`,
+          runner: gitRunner,
+        });
+        if (!guard.ok) return { ok: false, error: "cannot finish: there is unsaved work", unsaved: guard.unsaved };
+      }
       if (doc.status === "running") await this.pauseRun(name);
       const current = await readRun(name);
       const previous: GraphStatus = current?.status ?? doc.status;
@@ -3471,6 +3498,48 @@ ${pr.body}`;
         d.previousStatus = previous;
         d.lanes = {};
       }, ctx);
+      return { ok: true, previousStatus: previous };
+    },
+
+    async resetRun(name, force) {
+      const doc = await readRun(name);
+      if (!doc) return { ok: false, error: `no such run "${name}"` };
+      if (doc.status === "running") return { ok: false, error: "cannot reset while the run is still running; pause it first" };
+      if (!force) {
+        const guard = await detectUnsavedWork({
+          dataDir, projectDir, graph: name,
+          baseBranch: doc.baseBranch ?? "main",
+          graphBranch: `gv/${name}/main`,
+          runner: gitRunner,
+        });
+        if (!guard.ok) return { ok: false, error: "cannot reset: there is unsaved work", unsaved: guard.unsaved };
+      }
+      const previous: GraphStatus = doc.status;
+      // Remove every container labelled with this graph, including ones reattached after a restart.
+      const owned = await listGraphviewContainers(podmanRunner).catch(() => []);
+      for (const c of owned.filter((x) => x.labels["graphview.graph"] === name &&
+        (!opts.serverId || !x.labels["graphview.server"] || x.labels["graphview.server"] === opts.serverId))) {
+        const handle = laneHandles.get(c.labels["graphview.lane"] ?? "") ?? await attachLaneContainer(c.name, podmanRunner).catch(() => null);
+        if (handle) { await handle.stop().catch(() => {}); await handle.remove().catch(() => {}); }
+        else await podmanRunner(["rm", "-f", c.name], { timeoutMs: 60_000 }).catch(() => undefined);
+      }
+      for (const [lane] of [...laneHandles]) laneHandles.delete(lane);
+      await removeGraphLanes(dataDir, projectDir, name);
+      await deleteGraphBranches({ hostRepo: projectDir, graph: name, runner: gitRunner }).catch(() => {});
+      // Retire RunDoc/NodeIndex/LockDoc but KEEP graph.json and Architect conversation.
+      // See forgetGraph ~line 3448 for the pattern.
+      const docForRetire = await readRun(name);
+      if (docForRetire) {
+        for (const rec of Object.values(docForRetire.nodes)) { await abortConversation(rec); await abortCommand(rec); }
+        const hasLock = (await harness.snapshot(LockDoc, name, ctx)) !== undefined;
+        await harness.commit(async (tx) => {
+          for (const rec of Object.values(docForRetire.nodes)) {
+            if (rec.conversationId !== null) await tx.retireDoc(NodeIndex, String(rec.conversationId));
+          }
+          await tx.retireDoc(RunDoc, name);
+          if (hasLock) await tx.retireDoc(LockDoc, name);
+        }, ctx);
+      }
       return { ok: true, previousStatus: previous };
     },
 

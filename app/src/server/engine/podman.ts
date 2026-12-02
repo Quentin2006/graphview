@@ -264,20 +264,21 @@ function makeHandle(name: string, runner: CliRunner): LaneHandle {
     name,
     async exec(cmd, opts) {
       const args = ["exec", name, ...(opts.cwd ? ["-w", opts.cwd] : []), ...cmd];
-      let out = "";
-      let killed = false;
+      let streamed = "";
       const result = await runner(args, {
         timeoutMs: opts.timeoutMs,
         signal: opts.signal,
         onOutput: (chunk) => {
-          out += chunk;
-          if (out.length > OUTPUT_TAIL) out = out.slice(-OUTPUT_TAIL);
+          streamed = (streamed + chunk).slice(-OUTPUT_TAIL);
           opts.onOutput?.(chunk);
         },
       });
-      killed = result.code === 137 || /\b(timed out|aborted)\b/i.test(result.stderr) ||
+      const killed = result.code === 137 || /\b(timed out|aborted)\b/i.test(result.stderr) ||
         (!!opts.signal?.aborted && !result.ok);
-      out = (out + result.stdout).slice(-OUTPUT_TAIL);
+      // The runner's stdout tail already includes the streamed chunks; its stderr is separate.
+      const stdout = result.stdout || streamed;
+      const separator = stdout && result.stderr && !stdout.endsWith("\n") && !result.stderr.startsWith("\n") ? "\n" : "";
+      const out = (stdout + separator + result.stderr).slice(-OUTPUT_TAIL);
       return { ok: result.ok, code: result.code, out, killed };
     },
     async start() { await requireOk(["start", name]); },

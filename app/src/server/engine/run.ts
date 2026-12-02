@@ -34,11 +34,11 @@ import { commitFiles, gitInfo, removeWorktree, snapshot } from "./worktree.ts";
 import { agentRoutes, evaluateCondition, resetRoutingDownstream, routeError, routeInstructions, routingPass, type Statuses } from "./condition.ts";
 import {
   commitAll, createForkBranch, createLaneClone, deleteGraphBranches, ensureGraphBranch, fetchToHost,
-  mergeForkBranches, mergeIntoTarget, startNodeBranch, systemGitRunner,
-  type GitRunner,
+  mergeForkBranches, mergeIntoTarget, mergeWithCheckout, startNodeBranch, syncRemoteBranch, systemGitRunner, verifyBranchTip,
+  type CheckoutRecovery, type GitRunner,
 } from "./gitflow.ts";
 import {
-  createPr, detectGitHub, mergePr, postReview, pushBranch, systemGhRunner, type GhRunner,
+  createPr, detectGitHub, mergePr, pushBranch, systemGhRunner, type GhRunner,
 } from "./github.ts";
 import {
   attachLaneContainer, cachedPodman, detectPodman, ensureImage, laneContainerName, listGraphviewContainers,
@@ -635,6 +635,8 @@ type RunTaskDef = Task<RunTaskInput, RunTaskCheckpoint, { graph: string; done: b
 
 export function createRunEngine(opts: RunEngineOptions): {
   nodeExtension: Extension;
+  runArchitectShell(command: string, timeoutMs: number, signal: AbortSignal | undefined, onOutput: (chunk: string) => void):
+    Promise<{ ok: boolean; out: string; code: number; killed: boolean; timedOut: boolean; groupAlive: boolean; pid?: number }>;
   runTask: RunTaskDef;
   /** The durable task of one command-node attempt; register it next to runTask. */
   commandTask: Task<any, any, any, any>;
@@ -862,13 +864,14 @@ export function createRunEngine(opts: RunEngineOptions): {
     catch (e) { return (e as NodeJS.ErrnoException).code !== "ESRCH"; } // EPERM still means it exists
   };
 
-  /** Run `bash -c <command>` in its own process group; abort/timeout kills the whole group, TERM then KILL. */
-  const runShell = (command: string, timeoutMs: number, signal?: AbortSignal, cwd = projectDir, commandTaskId?: number): Promise<{
-    ok: boolean; out: string; code: number; pid: number | undefined; groupAlive: boolean; killed: boolean;
+  /** Run bash in its own process group; abort/timeout kills the whole group, TERM then KILL. */
+  const runShell = (command: string, timeoutMs: number, signal?: AbortSignal, cwd = projectDir, commandTaskId?: number,
+    loginOutput?: (chunk: string) => void): Promise<{
+    ok: boolean; out: string; code: number; pid: number | undefined; groupAlive: boolean; killed: boolean; timedOut: boolean;
   }> =>
     new Promise((resolve) => {
       // A hard server crash cannot run close(): this detached group may survive until manually stopped.
-      const child = spawn("bash", ["-c", command], {
+      const child = spawn("bash", [loginOutput ? "-lc" : "-c", command], {
         cwd, detached: true, stdio: ["ignore", "pipe", "pipe"],
       });
       const pid = child.pid;
@@ -880,10 +883,13 @@ export function createRunEngine(opts: RunEngineOptions): {
       let childError = "";
       let settled = false;
       let killed = false;
+      let timedOut = false;
       let forceKill: NodeJS.Timeout | undefined;
       let closeWait: NodeJS.Timeout | undefined;
       let exitPoll: NodeJS.Timeout | undefined;
-      const append = (chunk: Buffer) => {
+      const append = (data: Buffer | string) => {
+        if (typeof data === "string") loginOutput?.(data);
+        const chunk = typeof data === "string" ? Buffer.from(data) : data;
         const bytes = chunk.length > tailBytes ? chunk.subarray(-tailBytes) : chunk;
         out = out.length === 0 ? Buffer.from(bytes) : Buffer.concat([out, bytes]).subarray(-tailBytes);
       };
@@ -908,27 +914,30 @@ export function createRunEngine(opts: RunEngineOptions): {
         if (closeWait) clearTimeout(closeWait);
         if (!alive && exitPoll) clearTimeout(exitPoll);
         signal?.removeEventListener("abort", stop);
-        resolve({ ok, out: decodeTail(extra + (childError ? ` ${childError}` : "")), code, pid, groupAlive: alive, killed });
+        resolve({ ok, out: decodeTail(extra + (childError ? `\n${childError}` : "")), code, pid, groupAlive: alive, killed, timedOut });
       };
       const pollExit = () => {
         if (confirmExit()) { if (exitPoll) clearTimeout(exitPoll); exitPoll = undefined; return; }
         exitPoll = setTimeout(pollExit, 100);
         exitPoll.unref();
       };
+      const stopWaiting = () => {
+        finish(false, 1, groupAlive(pid) ? "" : "\nshell output pipes did not close");
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      };
       const stop = () => {
+        if (settled) return;
         killed = true;
-        if (!pid || !groupAlive(pid)) { confirmExit(); return; }
+        // A descendant outside this group can keep the pipes open after bash exits.
+        if (pid && !groupAlive(pid)) { stopWaiting(); return; }
+        closeWait ??= setTimeout(stopWaiting, 6000);
+        if (!pid) return;
         try { process.kill(-pid, "SIGTERM"); } catch {}
         if (!forceKill) forceKill = setTimeout(() => {
           forceKill = undefined;
           try { process.kill(-pid, "SIGKILL"); } catch {}
         }, 3000);
-        // Bound the tool's wait; the caller reports a surviving group and releases its lock anyway.
-        if (!closeWait) closeWait = setTimeout(() => {
-          closeWait = undefined;
-          const alive = groupAlive(pid);
-          finish(false, 0, alive ? "\ncheck process could not be stopped" : "\ncheck did not exit after SIGKILL");
-        }, 6000);
         if (!exitPoll) pollExit();
       };
       group.stop = stop;
@@ -939,18 +948,21 @@ export function createRunEngine(opts: RunEngineOptions): {
         if (!set) activeCommandGroups.set(commandTaskId, set = new Set());
         set.add(group);
       }
-      const timer = setTimeout(stop, timeoutMs);
+      const timer = setTimeout(() => { timedOut = true; stop(); }, timeoutMs);
       signal?.addEventListener("abort", stop, { once: true });
       if (signal?.aborted) stop();
-      child.stdout!.on("data", append);
-      child.stderr!.on("data", append);
+      for (const stream of [child.stdout!, child.stderr!]) {
+        if (loginOutput) stream.setEncoding("utf8");
+        stream.on("data", append);
+      }
       child.on("error", (e: NodeJS.ErrnoException) => {
         childError ||= String(e.message);
-        if (pid) stop(); else finish(false, 0);
+        if (pid) stop(); else finish(false, 127);
       });
       child.on("close", (code, sig) => {
+        if (settled) return;
         if (!confirmExit()) { stop(); return; } // a detached descendant inherited the group
-        finish(code === 0 && !sig, code ?? 0, sig ? ` (${sig})` : "");
+        finish(!killed && code === 0 && !sig, code ?? 1, sig ? ` (${sig})` : "");
       });
     });
 
@@ -1022,10 +1034,34 @@ export function createRunEngine(opts: RunEngineOptions): {
     const containerName = laneContainerName(shortHash, name, lane);
     let handle: LaneHandle | undefined;
 
-    const cloned = await createLaneClone({ hostRepo: projectDir, laneDir: dir, branch: target, runner: gitRunner });
-    if (!cloned.ok) return { ok: false, error: cloned.error };
-    const branchStart = await startNodeBranch({ hostRepo: projectDir, laneDir: dir, graph: name, node: nodeId, target, runner: gitRunner });
-    if (!branchStart.ok) return { ok: false, error: branchStart.error };
+    const pr = (await readRun(name))?.nodes[nodeId]?.pr as PrRecord | undefined;
+    const saved = pr?.base === target && pr.state === "open" && pr.sha && (pr.fetchPending || (pr.backend === "github" && !pr.number))
+      ? { branch: pr.head, sha: pr.sha, fetchPending: pr.fetchPending } : null;
+    let branch: string;
+    if (saved?.fetchPending) {
+      // The lane may still be the only repo with this commit. Do not reset it from the host.
+      const error = await verifyBranchTip(dir, saved.branch, saved.sha, gitRunner);
+      if (error) return { ok: false, error };
+      const current = await gitRunner(["symbolic-ref", "--quiet", "HEAD"], dir);
+      if (!current.ok || current.stdout.trim() !== `refs/heads/${saved.branch}`)
+        return { ok: false, error: `Cannot retry the lane fetch: ${saved.branch} is not checked out in ${dir}.` };
+      branch = saved.branch;
+    } else {
+      if (saved) {
+        const error = await verifyBranchTip(projectDir, saved.branch, saved.sha, gitRunner);
+        if (error) return { ok: false, error };
+      }
+      const cloned = await createLaneClone({
+        hostRepo: projectDir, laneDir: dir, branch: saved?.branch ?? target, expectedSha: saved?.sha, runner: gitRunner,
+      });
+      if (!cloned.ok) return cloned;
+      if (saved) branch = saved.branch;
+      else {
+        const started = await startNodeBranch({ hostRepo: projectDir, laneDir: dir, graph: name, node: nodeId, target, runner: gitRunner });
+        if (!started.ok) return started;
+        branch = started.branch;
+      }
+    }
 
     if (isolation === "container") {
       const image = await ensureImage({ projectDir, bundledDockerfile, dataDir, runner: podmanRunner });
@@ -1070,7 +1106,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       d.lanes = { ...(d.lanes ?? {}), [lane]: laneInfo };
       const r = d.nodes[nodeId];
       if (r) {
-        r.isolation = isolation; r.lane = lane; r.branch = branchStart.branch;
+        r.isolation = isolation; r.lane = lane; r.branch = branch;
         r.laneTarget = target; r.workspaceDir = dir;
       }
     }, ctx);
@@ -1078,7 +1114,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       readRoots: [dir, ...(node.mounts ?? []).map((m) => m.path.startsWith("~") ? join(process.env.HOME ?? "", m.path.slice(2)) : m.path)],
       writeRoots: [dir, ...(node.mounts ?? []).filter((m) => m.mode === "rw").map((m) => m.path.startsWith("~") ? join(process.env.HOME ?? "", m.path.slice(2)) : m.path)],
     });
-    return { ok: true, cwd: dir, isolation, lane, branch: branchStart.branch, target, ...(handle ? { handle } : {}) };
+    return { ok: true, cwd: dir, isolation, lane, branch, target, ...(handle ? { handle } : {}) };
   }
 
   async function ensureImageCachedHash(): Promise<string> {
@@ -1095,9 +1131,16 @@ export function createRunEngine(opts: RunEngineOptions): {
       return { ...r, killed: r.killed };
     }
     const handle = laneHandles.get(rec.lane);
-    if (!handle) return { ok: false, out: "lane container is not running", code: 1, killed: false, groupAlive: false };
+    if (!handle) return { ok: false, out: "lane container is not running", code: 125, killed: false, groupAlive: false };
     const result = await handle.exec(["bash", "-lc", command], { cmd: ["bash", "-lc", command], timeoutMs, signal, onOutput, cwd: rec.workspaceDir ?? undefined });
     return { ok: result.ok, out: result.out, code: result.code, killed: result.killed, groupAlive: false };
+  }
+
+  function checkFailure(command: string, result: Awaited<ReturnType<typeof execForNode>>): string | null {
+    if (result.groupAlive) {
+      return [`check process could not be stopped (pid ${result.pid}); kill it manually`, result.out].filter(Boolean).join("\n");
+    }
+    return result.ok && result.code === 0 ? null : `Check command failed (${command}, exit ${result.code}):\n${result.out}`;
   }
 
   /**
@@ -1107,14 +1150,16 @@ export function createRunEngine(opts: RunEngineOptions): {
   type PrRecord = NodePrRecord & {
     backend: "local" | "github"; pass: number; number?: number; sha?: string;
     reviewKey?: string; approvalKey?: string; reviewer?: number; needsReview?: boolean; conflicted?: string[];
+    checkoutRecovery?: CheckoutRecovery; mergeWarning?: string; fetchPending?: boolean;
   };
-  const savePr = async (name: string, nodeId: string, pr: PrRecord, extra?: (r: NodeRunRec) => void): Promise<void> => {
+  const savePr = async (name: string, nodeId: string, pr: PrRecord, extra?: (r: NodeRunRec, d: RunDocState) => void): Promise<void> => {
     await harness.commit(async (tx) => {
-      const r = (await runDoc(tx, name)).nodes[nodeId];
+      const d = await runDoc(tx, name);
+      const r = d.nodes[nodeId];
       if (!r) return;
       r.pr = plain(pr);
       r.reviewRounds = pr.rounds.length;
-      extra?.(r);
+      extra?.(r, d);
     }, ctx);
   };
 
@@ -1142,18 +1187,13 @@ export function createRunEngine(opts: RunEngineOptions): {
     const previous = rec.pr as PrRecord | undefined;
     if (previous?.state === "merged") return { ok: true, pr: previous };
     const pass = (previous?.pass ?? 0) + 1;
-    const message = `${node.title}: ${summary}`;
-    const committed = await commitAll({ laneDir: rec.workspaceDir!, message, runner: gitRunner });
-    if (!committed.ok) return { ok: false, error: committed.error };
-    let sha = previous?.sha ?? "";
-    if (!committed.nothing) {
-      const fetched = await fetchToHost({ hostRepo: projectDir, laneDir: rec.workspaceDir!, branch: rec.branch, runner: gitRunner });
-      if (!fetched.ok) return { ok: false, error: fetched.error };
-      sha = fetched.sha;
-    }
     let backend: "github" | "local";
     try { backend = await ensurePrBackend(name); }
     catch (e) { return { ok: false, error: (e as Error).message }; }
+    const message = `${node.title}: ${summary}`;
+    const committed = await commitAll({ laneDir: rec.workspaceDir!, message, runner: gitRunner });
+    if (!committed.ok) return committed;
+    const sha = committed.sha || previous?.sha || "";
     const pr: PrRecord = {
       ...(previous ?? {}),
       id: previous?.id ?? `local://${name}/${nodeId}`,
@@ -1161,22 +1201,23 @@ export function createRunEngine(opts: RunEngineOptions): {
       title: node.title,
       body: `${summary}${checkResult ? `\n\nCheck: ${checkResult}` : ""}`,
       base: rec.laneTarget, head: rec.branch,
-      diffStat: await prDiffStat(rec.branch, rec.laneTarget),
+      diffStat: previous?.diffStat ?? "",
       state: "open", rounds: previous?.rounds ?? [],
       pass, sha, needsReview: nodeKind(node) === "agent" && node.review !== false,
       conflicted: [],
     };
-    if (backend === "github") {
-      const pushed = await pushBranch({ hostRepo: projectDir, branch: rec.branch, runner: ghRunner });
-      if (!pushed.ok && !/already up.to.date/i.test(pushed.error)) return { ok: false, error: pushed.error };
-      if (!pr.number) {
-        const created = await createPr({ hostRepo: projectDir, base: pr.base, head: pr.head, title: pr.title, body: pr.body, runner: ghRunner });
-        if (!created.ok) return { ok: false, error: created.error };
-        pr.number = created.number;
-        pr.url = created.url;
-        pr.id = String(created.number);
-      }
+    if (!committed.nothing || previous?.fetchPending) {
+      pr.fetchPending = true;
+      await savePr(name, nodeId, pr, (r) => { r.autoCommitSha = sha; });
+      const error = await verifyBranchTip(rec.workspaceDir!, rec.branch, sha, gitRunner);
+      if (error) return { ok: false, error };
+      const fetched = await fetchToHost({ hostRepo: projectDir, laneDir: rec.workspaceDir!, branch: rec.branch, runner: gitRunner });
+      if (!fetched.ok) return fetched;
+      if (fetched.sha !== sha)
+        return { ok: false, error: `Lane branch ${rec.branch} moved after committing: expected ${sha}, fetched ${fetched.sha}.` };
+      delete pr.fetchPending;
     }
+    pr.diffStat = await prDiffStat(rec.branch, rec.laneTarget);
     if (committed.nothing && !sha) {
       // No work to merge (e.g. a clean join whose branches were already merged on the host).
       pr.state = "merged";
@@ -1184,7 +1225,24 @@ export function createRunEngine(opts: RunEngineOptions): {
       await savePr(name, nodeId, pr, (r) => { r.autoCommitSha = "none"; });
       return { ok: true, pr };
     }
-    await savePr(name, nodeId, pr, (r) => { r.autoCommitSha = committed.nothing ? "none" : committed.sha; });
+    if (backend === "github") {
+      await savePr(name, nodeId, pr, (r) => { r.autoCommitSha = sha; });
+      // Node PRs target Graphview-owned branches, which may only exist locally so far.
+      const base = await pushBranch({ hostRepo: projectDir, branch: pr.base, runner: gitRunner });
+      if (!base.ok) return base;
+      const error = await verifyBranchTip(projectDir, rec.branch, sha, gitRunner);
+      if (error) return { ok: false, error };
+      const pushed = await pushBranch({ hostRepo: projectDir, branch: rec.branch, sha, runner: gitRunner });
+      if (!pushed.ok) return pushed;
+      if (!pr.number) {
+        const created = await createPr({ hostRepo: projectDir, base: pr.base, head: pr.head, title: pr.title, body: pr.body, runner: ghRunner });
+        if (!created.ok) return created;
+        pr.number = created.number;
+        pr.url = created.url;
+        pr.id = String(created.number);
+      }
+    }
+    await savePr(name, nodeId, pr, (r) => { r.autoCommitSha = sha || "none"; });
     if (!pr.needsReview) return { ok: true, pr };
     const key = `review.${nodeId}.${pass}.${pr.rounds.length + 1}`;
     pr.reviewKey = key;
@@ -1275,10 +1333,6 @@ ${pr.body}`;
   async function resolveReview(name: string, nodeId: string, pr: PrRecord, verdict: string, comments: string, taskId: number): Promise<
     { ok: true; done: boolean } | { ok: false; error: string }
   > {
-    if (verdict === "approve" && pr.backend === "github" && pr.number) {
-      const posted = await postReview({ hostRepo: projectDir, number: pr.number, verdict, comments, runner: ghRunner });
-      if (!posted.ok) return { ok: false, error: posted.error };
-    }
     const round = { round: pr.rounds.length + 1, verdict: verdict as "approve" | "changes", comments, createdAt: new Date().toISOString() };
     pr.rounds = [...pr.rounds, round];
     pr.reviewKey = undefined;
@@ -1301,28 +1355,67 @@ ${pr.body}`;
     return { ok: true, done: true };
   }
 
-  /** Fast-forward or merge-commit the node branch into its target; a conflict goes back to the node agent. */
+  async function mergePrTarget(name: string, nodeId: string, pr: PrRecord, syncCheckout: boolean): Promise<
+    { ok: true; sha: string; warning?: string } | { ok: false; error: string; conflicted?: string[] }
+  > {
+    const hostRepo = projectDir, target = pr.base, runner = gitRunner;
+    const merge = async () => {
+      if (pr.backend === "local") return mergeIntoTarget({ hostRepo, target, head: pr.head, runner });
+      if (!pr.number) return { ok: false as const, error: "the GitHub PR has no number" };
+      if (!pr.mergeCommit) {
+        const gh = await mergePr({ hostRepo, number: pr.number, runner: ghRunner });
+        if (!gh.ok) return gh;
+        pr.mergeCommit = gh.sha;
+        await savePr(name, nodeId, pr);
+      }
+      const synced = await syncRemoteBranch({ hostRepo, target, mergeCommit: pr.mergeCommit, runner });
+      return synced.ok ? synced : { ok: false as const, error: `PR #${pr.number} merged on GitHub at ${pr.mergeCommit}, but the local base could not be updated: ${synced.error}` };
+    };
+    const result = syncCheckout ? await mergeWithCheckout({
+      hostRepo, target, runner, merge, recovery: pr.checkoutRecovery,
+      stashLabel: `graphview milestone ${name}/${nodeId} pre-merge ${randomUUID()}`,
+      confirmMerged: async (sha) => {
+        const head = pr.backend === "github" ? pr.mergeCommit : `refs/heads/${pr.head}`;
+        return Boolean(head && (await runner(["merge-base", "--is-ancestor", head, sha], hostRepo)).ok);
+      },
+      saveRecovery: async (recovery) => {
+        pr.checkoutRecovery = recovery;
+        await savePr(name, nodeId, pr);
+      },
+    }) : await merge();
+    if (!result.ok && pr.backend === "github" && pr.mergeCommit) {
+      return { ok: true, sha: pr.mergeCommit, warning: result.error };
+    }
+    return result;
+  }
+
+  async function recordMergedPr(name: string, nodeId: string, pr: PrRecord, result: { sha: string; warning?: string }) {
+    pr.state = "merged";
+    pr.mergedAt = new Date().toISOString();
+    pr.mergeCommit ??= result.sha;
+    pr.conflicted = [];
+    pr.checkoutRecovery = undefined;
+    pr.mergeWarning = result.warning;
+    await savePr(name, nodeId, pr, (_, d) => {
+      if (result.warning) d.notes = [...new Set([...(d.notes ?? []), result.warning])];
+    });
+  }
+
+  /** Merge a node PR; local conflicts go back to the node agent. */
   async function finishMerge(name: string, nodeId: string, pr: PrRecord): Promise<{ ok: true; sha?: string } | { ok: false; error: string }> {
     if (pr.state === "merged") return { ok: true };
-    const merged = await mergeIntoTarget({ hostRepo: projectDir, head: pr.head, target: pr.base, runner: gitRunner });
+    const merged = await mergePrTarget(name, nodeId, pr, pr.backend === "github");
     if (!merged.ok) {
-      pr.conflicted = merged.conflicted;
+      pr.conflicted = merged.conflicted ?? [];
       pr.state = "open";
       await savePr(name, nodeId, pr);
+      if (!merged.conflicted) return merged;
       const paths = merged.conflicted.join(", ") || "(unknown)";
       await sendBackToNode(name, nodeId, `[Graphview] The merge into ${pr.base} conflicted: ${paths}. Merge ${pr.base} into your branch (git fetch origin && git merge origin/${pr.base}), resolve the conflicts and call submit_output again.`);
       return { ok: false, error: `merge into ${pr.base} conflicted: ${paths}` };
     }
-    if (pr.backend === "github" && pr.number) {
-      const gh = await mergePr({ hostRepo: projectDir, number: pr.number, runner: ghRunner });
-      if (!gh.ok) return { ok: false, error: gh.error };
-    }
-    pr.state = "merged";
-    pr.mergedAt = new Date().toISOString();
-    pr.mergeCommit = merged.sha;
-    pr.conflicted = [];
-    await savePr(name, nodeId, pr);
-    return { ok: true, sha: merged.sha };
+    await recordMergedPr(name, nodeId, pr, merged);
+    return { ok: true, sha: pr.mergeCommit };
   }
 
   /** Milestones: open/update the graph PR and park on its reviewer verdict. */
@@ -1352,8 +1445,8 @@ ${pr.body}`;
     };
     (pr as any).graphPr = true;
     if (backend === "github") {
-      const pushed = await pushBranch({ hostRepo: projectDir, branch: head, runner: ghRunner });
-      if (!pushed.ok && !/already up.to.date/i.test(pushed.error)) return { ok: false, error: pushed.error };
+      const pushed = await pushBranch({ hostRepo: projectDir, branch: head, runner: gitRunner });
+      if (!pushed.ok) return pushed;
       if (!pr.number) {
         const created = await createPr({ hostRepo: projectDir, base, head, title: pr.title, body: summary, runner: ghRunner });
         if (!created.ok) return { ok: false, error: created.error };
@@ -1391,10 +1484,6 @@ ${pr.body}`;
   async function resolveMilestoneReview(name: string, nodeId: string, pr: PrRecord, verdict: string, comments: string): Promise<
     { ok: true; done: boolean; approvalKey?: string } | { ok: false; error: string }
   > {
-    if (verdict === "approve" && pr.backend === "github" && pr.number) {
-      const posted = await postReview({ hostRepo: projectDir, number: pr.number, verdict, comments, runner: ghRunner });
-      if (!posted.ok) return { ok: false, error: posted.error };
-    }
     pr.rounds = [...pr.rounds, { round: pr.rounds.length + 1, verdict: verdict as "approve" | "changes", comments, createdAt: new Date().toISOString() }];
     pr.reviewKey = undefined;
     await savePr(name, nodeId, pr);
@@ -1406,29 +1495,24 @@ ${pr.body}`;
   }
 
   /** Complete a graph PR after the user's Allow/Deny decision. */
-  async function decideMilestoneMerge(name: string, nodeId: string, pr: PrRecord, allow: boolean): Promise<{ ok: true } | { ok: false; error: string }> {
-    pr.approvalKey = undefined;
+  async function decideMilestoneMerge(name: string, nodeId: string, pr: PrRecord, allow: boolean): Promise<{ ok: true; warning?: string } | { ok: false; error: string }> {
     if (!allow) {
+      pr.approvalKey = undefined;
       pr.state = "open";
       await savePr(name, nodeId, pr);
       return { ok: true };
     }
-    const merged = await mergeIntoTarget({ hostRepo: projectDir, head: pr.head, target: pr.base, runner: gitRunner });
+    const merged = await mergePrTarget(name, nodeId, pr, true);
+    pr.approvalKey = undefined;
     if (!merged.ok) {
-      pr.conflicted = merged.conflicted;
+      pr.conflicted = merged.conflicted ?? [];
       pr.state = "open";
       await savePr(name, nodeId, pr);
-      return { ok: false, error: `graph PR merge into ${pr.base} conflicted: ${merged.conflicted.join(", ")}` };
+      const paths = merged.conflicted?.join(", ");
+      return { ok: false, error: [merged.error, paths].filter(Boolean).join(": ") };
     }
-    if (pr.backend === "github" && pr.number) {
-      const gh = await mergePr({ hostRepo: projectDir, number: pr.number, runner: ghRunner });
-      if (!gh.ok) return { ok: false, error: gh.error };
-    }
-    pr.state = "merged";
-    pr.mergedAt = new Date().toISOString();
-    pr.mergeCommit = merged.sha;
-    await savePr(name, nodeId, pr);
-    return { ok: true };
+    await recordMergedPr(name, nodeId, pr, merged);
+    return { ok: true, warning: merged.warning };
   }
 
   /** Result of a submission that reached the merge boundary (or is parked on a review signal). */
@@ -1487,29 +1571,31 @@ ${pr.body}`;
       const where = await lookupNode(api.conversationId);
       if (!where) return text("this conversation is not a graph node", true);
       const name = where.graph;
-      const graph = await readGraph(name);
-      const node = graph && nodeOf(graph, where.node);
-      if (!graph || !node) return text("the graph design is unreadable", true);
       const rec = (await readRun(name))?.nodes[where.node];
       if (!rec) return text("this node has no run record", true);
       // Replay after the done commit: return what was recorded, without re-validating or re-checking.
       if (rec.status === "done")
         return text(`Already recorded as done. Summary: ${rec.summary ?? ""} Files: ${(rec.outputFiles ?? []).join(", ")}`);
 
-      const milestonePr = nodeKind(node) === "milestone" && !legacyHostTests()
-        ? (rec.pr as PrRecord | undefined) : undefined;
-      if (nodeKind(node) === "milestone" && !legacyHostTests()) {
+      if (rec.kind === "milestone" && !legacyHostTests()) {
+        // On replay the untracked graph.json itself may still be in the stash.
+        const milestonePr = rec.pr as PrRecord | undefined;
         if (milestonePr?.approvalKey && (await readRun(name))?.nodes[where.node]?.pr?.approvalKey === milestonePr.approvalKey) {
           const decision = await api.readSignal(GateDecision, milestonePr.approvalKey, context);
           if (decision?.kind !== "value") return { kind: "sleep", signals: [GateDecision.key(milestonePr.approvalKey)] } as any;
           const merged = await decideMilestoneMerge(name, where.node, milestonePr, decision.value.allow);
-          if (!merged.ok) return text(merged.error, true);
+          if (!merged.ok) {
+            await failUnimplemented(name, where.node, merged.error);
+            await wakeRun(name);
+            return text(merged.error, true);
+          }
+          const summary = decision.value.allow ? `Graph PR ${milestonePr.base} merged` : "Graph PR merge denied; PR left open";
           await api.commit(async (tx) => {
             const d = await runDoc(tx, name);
-            markDone(d, where.node, decision.value.allow ? `Graph PR ${milestonePr.base} merged` : "Graph PR merge denied; PR left open", []);
+            markDone(d, where.node, [summary, merged.warning].filter(Boolean).join("\n"), []);
           }, context);
           await wakeRun(name);
-          return text(decision.value.allow ? "The user approved the merge; the graph PR is merged." : "The user denied the merge; the graph PR stays open.");
+          return text([decision.value.allow ? "The user approved the merge; the graph PR is merged." : "The user denied the merge; the graph PR stays open.", merged.warning].filter(Boolean).join("\n"));
         }
         if (milestonePr?.reviewKey && (await readRun(name))?.nodes[where.node]?.pr?.reviewKey === milestonePr.reviewKey) {
           const verdict = await api.readSignal(ReviewDone, milestonePr.reviewKey, context);
@@ -1522,7 +1608,8 @@ ${pr.body}`;
           return { kind: "sleep", signals: [GateDecision.key(key)] } as any;
         }
         if (milestonePr?.state === "merged") {
-          await api.commit(async (tx) => { markDone(await runDoc(tx, name), where.node, String(args.summary), []); }, context);
+          const summary = [`Graph PR ${milestonePr.base} merged`, milestonePr.mergeWarning].filter(Boolean).join("\n");
+          await api.commit(async (tx) => { markDone(await runDoc(tx, name), where.node, summary, []); }, context);
           await wakeRun(name);
           return text("The graph PR is already merged.");
         }
@@ -1531,6 +1618,9 @@ ${pr.body}`;
         return { kind: "sleep", signals: [ReviewDone.key(opened.sleep)] } as any;
       }
 
+      const graph = await readGraph(name);
+      const node = graph && nodeOf(graph, where.node);
+      if (!graph || !node) return text("the graph design is unreadable", true);
       // A parked reviewer: the verdict arrives as a signal to THIS tool task. Handle it before
       // re-running validation or the check, so a replay never re-commits or re-opens the PR.
       const parked = rec.isolation === "container" ? (rec.pr as PrRecord | undefined) : undefined;
@@ -1539,13 +1629,17 @@ ${pr.body}`;
         if (verdict?.kind !== "value")
           return { kind: "sleep", signals: [ReviewDone.key(parked.reviewKey)] } as any;
         const resolved = await resolveReview(name, where.node, parked, verdict.value.verdict, verdict.value.comments, Number(api.taskId));
-        if (!resolved.ok) return text(resolved.error, true);
+        if (!resolved.ok) {
+          await failUnimplemented(name, where.node, resolved.error);
+          await wakeRun(name);
+          return text(resolved.error, true);
+        }
         const after = (await readRun(name))?.nodes[where.node];
         if (after?.status === "failed") return text(`Review failed the node: ${verdict.value.comments}`, true);
         if (resolved.done) {
           await api.commit(async (tx) => {
             const d = await runDoc(tx, name);
-            markDone(d, where.node, String(args.summary), after?.outputFiles ?? (args.files as string[]).map(String));
+            markDone(d, where.node, [args.summary, (after?.pr as PrRecord | undefined)?.mergeWarning].filter(Boolean).join("\n"), after?.outputFiles ?? (args.files as string[]).map(String));
           }, context);
           await wakeRun(name);
           return text(`Approved and merged. ${String(args.summary)}`);
@@ -1621,12 +1715,8 @@ ${pr.body}`;
         if (node.output.check) {
           // An aborted conversation kills the check child; the await below keeps the lock until it exits.
           const check = await execForNode(name, where.node, node.output.check, 10 * 60_000, context.abortSignal);
-          if (check.groupAlive) {
-            return fail(`check process could not be stopped (pid ${check.pid}); kill it manually`);
-          }
-          if (!check.ok || check.code !== 0) {
-            return fail(`Check command failed (${node.output.check}, exit ${check.ok ? check.code : "none"}):\n${check.out}`);
-          }
+          const failure = checkFailure(node.output.check, check);
+          if (failure) return fail(failure);
         }
 
         // Test-only: die after the check but before the durable completion commit.
@@ -1642,9 +1732,9 @@ ${pr.body}`;
         }
         await api.commit(async (tx) => {
           const d = await runDoc(tx, name);
-          markDone(d, where.node, String(args.summary), files);
+          markDone(d, where.node, [args.summary, accepted.pr?.mergeWarning].filter(Boolean).join("\n"), files);
           if (route !== undefined) d.nodes[where.node].route = route;
-          if (accepted.pr) d.nodes[where.node].pr = accepted.pr;
+          if (accepted.pr) d.nodes[where.node].pr = plain(accepted.pr);
         }, context);
         // The conversation can settle before the scheduler finishes registering its wait signal.
         // An explicit poke makes downstream nodes start even in that race.
@@ -1703,35 +1793,37 @@ ${pr.body}`;
         }
       }
       const timeoutSec = args.timeout !== undefined && Number(args.timeout) > 0 ? Number(args.timeout) : undefined;
+      const failed = (output: string, reason: string) => text([output, reason].filter(Boolean).join("\n"), true);
+      const exited = (output: string, code: number) => {
+        const message = `Command exited with code ${code}`;
+        return { ...failed(output, message), diagnostics: [{ severity: "error" as const, code: "exit_code", message }] };
+      };
       if (isolation === "container" && where) {
         const result = await execForNode(where.graph, where.node, command,
           (timeoutSec ?? 600) * 1000, context.abortSignal, (chunk) => { void api.output(chunk); });
-        if (result.killed) return text(`command timed out or was aborted after ${timeoutSec ?? 600} seconds`, true);
-        if (!result.ok && result.code === 127) return text(`command failed to run: ${result.out}`, true);
+        if (result.killed) return failed(result.out, `command timed out or was aborted after ${timeoutSec ?? 600} seconds`);
+        if (!result.ok && [125, 126, 127].includes(result.code))
+          return failed(result.out, `command failed to run (exit ${result.code})`);
         if (result.code === 0) return text(result.out || "(no output)");
-        return {
-          output: [{ type: "text" as const, text: result.out || "(no output)" }], isError: true,
-          diagnostics: [{ severity: "error" as const, code: "exit_code", message: `Command exited with code ${result.code}` }],
-        };
+        return exited(result.out, result.code);
       }
       const env = api.env;
       if (!env) return text("no shell environment", true);
       const result = await env.exec(command, {
         cwd: env.cwd, env: {}, inheritEnv: true,
-        ...(timeoutSec === undefined ? {} : { timeout: timeoutSec * 1000 }),
+        ...(timeoutSec === undefined ? {} : { timeout: timeoutSec }),
         onOutput: (chunk: string, _c: Context, _info: { stream: string }) => api.output(chunk),
       }, context);
-      if (!result.ok) {
-        if (result.error.code === "timeout") return text(`command timed out after ${timeoutSec} seconds`, true);
-        return text(`command failed to run: ${result.error.message}`, true);
-      }
       const retained = api.retainedOutput();
+      if (!result.ok) {
+        const error = result.error.code === "timeout"
+          ? `command timed out after ${timeoutSec} seconds: ${result.error.message}`
+          : `command failed to run: ${result.error.message}`;
+        return failed(retained.text, error);
+      }
       const exit = result.value.exitCode;
       if (exit === 0) return text(retained.text || "(no output)");
-      return {
-        output: [{ type: "text" as const, text: retained.text || "(no output)" }], isError: true,
-        diagnostics: [{ severity: "error" as const, code: "exit_code", message: `Command exited with code ${exit}` }],
-      };
+      return exited(retained.text, exit);
     },
   });
 
@@ -2363,9 +2455,10 @@ ${pr.body}`;
           if (check) {
             const c = await trackCheck(-taskId, execForNode(name, nodeId, check, 10 * 60_000, context.abortSignal));
             if (context.abortSignal?.aborted) return;
-            if (c.groupAlive) { await finish(`check process could not be stopped (pid ${c.pid}); kill it manually`, exitCode); return; }
-            if (!c.ok || c.code !== 0) {
-              await finish(`Check command failed (${check}, exit ${c.ok ? c.code : "none"}):\n${c.out}`, exitCode, "", [], conditionParent ? result.out : null);
+            if (c.groupAlive) { await finish(checkFailure(check, c), exitCode); return; }
+            const failure = checkFailure(check, c);
+            if (failure) {
+              await finish(failure, exitCode, "", [], conditionParent ? result.out : null);
               return;
             }
           }
@@ -2422,7 +2515,8 @@ ${pr.body}`;
       if (!lock.granted) return `Check command waited for the graph lock (${node.output.check}); retry after the lock is free`;
       try {
         const result = await execForNode(name, node.id, node.output.check, 10 * 60_000, ctx.abortSignal);
-        if (!result.ok || result.code !== 0) return `Check command failed (${node.output.check}, exit ${result.ok ? result.code : "none"}):\n${result.out}`;
+        const failure = checkFailure(node.output.check, result);
+        if (failure) return failure;
       } finally {
         await activeChecks.get(runTaskId)?.catch(() => {});
         if (!containerJoin) await lockFor(name).release(runTaskId, withoutAbortSignal(ctx)).catch(() => {});
@@ -2496,7 +2590,7 @@ ${pr.body}`;
       await harness.commit(async (tx) => { (await runDoc(tx, name)).joins[nodeId] = plain(state); }, ctx);
     }
     // The join lane clone must see the freshly merged parent target before its agent starts.
-    if (rec.isolation === "container" && rec.workspaceDir) {
+    if (rec.isolation === "container" && rec.workspaceDir && !(rec.pr as PrRecord | undefined)?.fetchPending) {
       const refreshed = await startNodeBranch({ hostRepo: projectDir, laneDir: rec.workspaceDir, graph: name, node: nodeId, target: group.parentTarget, runner: gitRunner });
       if (!refreshed.ok) { await failUnimplemented(name, nodeId, refreshed.error); return; }
     }
@@ -3567,5 +3661,8 @@ ${pr.body}`;
     },
   };
 
-  return { nodeExtension, runTask, commandTask, api };
+  return {
+    nodeExtension, runTask, commandTask, api,
+    runArchitectShell: (command, timeoutMs, signal, onOutput) => runShell(command, timeoutMs, signal, projectDir, undefined, onOutput),
+  };
 }

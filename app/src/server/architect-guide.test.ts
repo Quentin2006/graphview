@@ -34,6 +34,19 @@ describe("built-in graphview-architect skill", () => {
     expect(prompt).toContain(parsed.input.content.trim());
     expect(prompt).toContain("The graphview-architect skill below is the reference");
   });
+
+  it("explains when to use the unrestricted host shell", () => {
+    const prompt = architectPrompt("guide-test");
+    expect(prompt).toContain("run_command (full permissions, streamed stdout and stderr, default timeout 600 seconds)");
+    expect(prompt).toContain("Prefer read-only commands unless the user asks for an action, and never write project code yourself.");
+  });
+
+  it("explains how approved milestones update a checked-out base", () => {
+    const prompt = architectPrompt("guide-test");
+    expect(prompt).toContain("updates the checkout if it is on the base branch");
+    expect(prompt).toContain("keeps the named stash and reports it");
+    expect(prompt).not.toContain("the user's checkout is never touched");
+  });
 });
 
 describe("example graphs", () => {

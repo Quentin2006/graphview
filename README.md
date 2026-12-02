@@ -6,7 +6,7 @@ It is standalone: it never reads `~/.pi`, and keeps its own credentials, setting
 
 ## What it does
 
-- **Architect chat.** Its read-only tools are confined to one project. It proposes the complete graph with `propose_graph`; the app validates it (no cycles, inputs produced upstream, parallel nodes cannot share outputs, safe relative paths). Apply writes `.graph/<name>/graph.json` and, only when you attached screenshots while designing, copies of them to `.graph/<name>/refs/` (see Screenshots). Apply/Discard is your decision. Apply never commits.
+- **Architect chat.** Its inspection tools are confined to one project, but `run_command` runs bash on the host from the project folder with the server's permissions and environment, without a sandbox. It streams stdout and stderr and defaults to a 600-second timeout. The Architect prefers read-only commands unless you ask it to act and never writes project code itself. It proposes the complete graph with `propose_graph`; the app validates it (no cycles, inputs produced upstream, parallel nodes cannot share outputs, safe relative paths). Apply writes `.graph/<name>/graph.json` and, only when you attached screenshots while designing, copies of them to `.graph/<name>/refs/` (see Screenshots). Apply/Discard is your decision. Apply never commits.
 - **Node kinds.** A graph node is an `agent` (default), `command`, `condition`, `join`, or `milestone`:
   - **Agent** does judgment work with tools and writes declared output files.
   - **Command** runs a shell command with `bash` in its workspace, with no LLM; it may declare no outputs, and a non-zero exit fails it (unless it feeds a condition, in which case the condition routes on the result). Optional `timeoutSec` (1..3600, default 600).

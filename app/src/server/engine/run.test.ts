@@ -375,6 +375,7 @@ fs.appendFileSync(process.env.GV_CHECK_LOG, 'IGNORESTART ' + n + '\\n');
 const cp = require('child_process');
 const group = cp.execFileSync('ps', ['-o', 'pgid=', '-p', String(process.pid)]).toString().trim();
 fs.writeFileSync('survives.pid', group);
+console.error('check stderr before stop');
 setTimeout(() => process.exit(0), 500);
 `);
     writeFileSync(join(dir, "bcheck.js"), `require('fs').appendFileSync(process.env.GV_CHECK_LOG, 'SURVIVOR_NEXT\\n');\n`);
@@ -389,7 +390,7 @@ setTimeout(() => process.exit(0), 500);
     group = Number(readFileSync(join(dir, "survives.pid"), "utf8"));
     await until("the next waiter to run", () => readFileSync(process.env.GV_CHECK_LOG!, "utf8").includes("SURVIVOR_NEXT"), 12_000);
     const done = await until("B to finish", async () => (await view("g"))?.nodes.b?.status === "done" ? view("g") : null, 10_000);
-    const message = `check process could not be stopped (pid ${group}); kill it manually`;
+    const message = `check process could not be stopped (pid ${group}); kill it manually\ncheck stderr before stop\n`;
     expect(done!.nodes.a.status).toBe("failed");
     expect(done!.nodes.a.failure).toBe(message);
     expect(done!.inbox.some((i) => i.kind === "failed" && i.node === "a" && !i.resolved && i.text === message)).toBe(true);
@@ -442,7 +443,7 @@ setTimeout(() => process.exit(0), 500);
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const failed = await waitDone("g");
     expect(failed.nodes.a.status).toBe("failed");
-    expect(failed.nodes.a.failure).toMatch(/Check command failed.*intentional check failure/s);
+    expect(failed.nodes.a.failure).toMatch(/Check command failed.*exit 1.*intentional check failure/s);
 
     // Fix the check in the same folder; no git branch to bring up to date.
     writeFileSync(join(dir, "check-strict.js"), "console.log('check ok');\n");

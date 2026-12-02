@@ -25,10 +25,11 @@ function fakeGh(responses: Record<string, GhResult | string>): { runner: GhRunne
   return { runner, calls };
 }
 
-function fakeGit(remote: string | null): { runner: GitRunner; calls: { args: string[]; cwd: string }[] } {
+function fakeGit(remote: string | null, push?: GhResult): { runner: GitRunner; calls: { args: string[]; cwd: string }[] } {
   const calls: { args: string[]; cwd: string }[] = [];
   const runner: GitRunner = async (args, cwd) => {
     calls.push({ args, cwd });
+    if (args[0] === "push" && push) return push;
     if (args[0] === "remote" && args[1] === "get-url") {
       return remote === null
         ? { ok: false, code: 1, stdout: "", stderr: "No such remote 'origin'" }
@@ -111,26 +112,34 @@ describe("detectGitHub", () => {
 
 describe("pushBranch", () => {
   it("pushes the exact gv ref to origin with the host repo as cwd", async () => {
-    const gh = fakeGh({ push: "" });
-    const result = await pushBranch({ hostRepo, branch: "gv/demo/n/a", runner: gh.runner });
+    const git = fakeGit(null, { ok: true, code: 0, stdout: "", stderr: "" });
+    const result = await pushBranch({ hostRepo, branch: "gv/demo/n/a", runner: git.runner });
     expect(result).toEqual({ ok: true });
-    expect(gh.calls).toEqual([{
-      argv: ["push", "-u", "origin", "refs/heads/gv/demo/n/a:refs/heads/gv/demo/n/a"],
-      opts: { cwd: hostRepo },
+    expect(git.calls).toEqual([{
+      args: ["push", "-u", "origin", "refs/heads/gv/demo/n/a:refs/heads/gv/demo/n/a"],
+      cwd: hostRepo,
     }]);
   });
 
-  it("reports gh stderr on failure", async () => {
-    const gh = fakeGh({ push: { ok: false, code: 1, stdout: "", stderr: "permission denied" } });
-    const result = await pushBranch({ hostRepo, branch: "gv/demo", runner: gh.runner });
+  it("pins a verified node push to the SHA, not the local branch name", async () => {
+    const git = fakeGit(null, { ok: true, code: 0, stdout: "", stderr: "" });
+    const sha = "f".repeat(40);
+    const branch = "gv/demo/n/a";
+    expect(await pushBranch({ hostRepo, branch, sha, runner: git.runner })).toEqual({ ok: true });
+    expect(git.calls).toEqual([{ args: ["push", "origin", `${sha}:refs/heads/${branch}`], cwd: hostRepo }]);
+  });
+
+  it("reports git stderr on failure", async () => {
+    const git = fakeGit(null, { ok: false, code: 1, stdout: "", stderr: "permission denied" });
+    const result = await pushBranch({ hostRepo, branch: "gv/demo", runner: git.runner });
     expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.error).toMatch(/permission denied/);
+    if (!result.ok) expect(result.error).toMatch(/^git push.*permission denied/);
   });
 });
 
 describe("createPr", () => {
   it("creates the PR with all fields and parses number/url", async () => {
-    const gh = fakeGh({ "pr create": '{"number":42,"url":"https://github.com/acme/widget/pull/42"}' });
+    const gh = fakeGh({ "pr create": "Creating pull request for node\nhttps://github.com/acme/widget/pull/42\n" });
     const result = await createPr({
       hostRepo, base: "gv/demo", head: "gv/demo/n/a", title: "Node A", body: "Summary",
       runner: gh.runner,
@@ -139,14 +148,14 @@ describe("createPr", () => {
     expect(gh.calls).toEqual([{
       argv: [
         "pr", "create", "--base", "gv/demo", "--head", "gv/demo/n/a",
-        "--title", "Node A", "--body", "Summary", "--json", "number,url",
+        "--title", "Node A", "--body", "Summary",
       ],
       opts: { cwd: hostRepo },
     }]);
   });
 
-  it("reports malformed JSON", async () => {
-    const gh = fakeGh({ "pr create": "not json" });
+  it("reports missing pull request URLs", async () => {
+    const gh = fakeGh({ "pr create": "https://github.com/acme/widget/issues/42" });
     const result = await createPr({ hostRepo, base: "b", head: "h", title: "t", body: "d", runner: gh.runner });
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error).toMatch(/cannot parse/);
@@ -154,12 +163,11 @@ describe("createPr", () => {
 });
 
 describe("postReview", () => {
-  it("posts approvals", async () => {
-    const gh = fakeGh({ "pr review": "" });
+  it("keeps approvals internal without calling gh", async () => {
+    const gh = fakeGh({});
     expect(await postReview({ hostRepo, number: 7, verdict: "approve", comments: "looks good", runner: gh.runner }))
       .toEqual({ ok: true });
-    expect(gh.calls[0]?.argv).toEqual(["pr", "review", "7", "--approve", "--body", "looks good"]);
-    expect(gh.calls[0]?.opts.cwd).toBe(hostRepo);
+    expect(gh.calls).toEqual([]);
   });
 
   it("posts change requests", async () => {
@@ -167,25 +175,32 @@ describe("postReview", () => {
     expect(await postReview({ hostRepo, number: 8, verdict: "changes", comments: "fix this", runner: gh.runner }))
       .toEqual({ ok: true });
     expect(gh.calls[0]?.argv).toEqual(["pr", "review", "8", "--request-changes", "--body", "fix this"]);
+    expect(gh.calls[0]?.opts.cwd).toBe(hostRepo);
   });
 });
 
 describe("mergePr", () => {
-  it("merges with --merge then reads the merged state", async () => {
-    const gh = fakeGh({ "pr merge": "", "pr view": '{"state":"MERGED","mergedAt":"abc123"}' });
+  it("merges with --merge then reads the merge commit, not the timestamp", async () => {
+    const sha = "abc123".padEnd(40, "0");
+    const gh = fakeGh({ "pr merge": "", "pr view": JSON.stringify({ mergeCommit: { oid: sha }, mergedAt: "2026-12-01T12:00:00Z" }) });
     const result = await mergePr({ hostRepo, number: 7, runner: gh.runner });
-    expect(result).toEqual({ ok: true, sha: "abc123" });
+    expect(result).toEqual({ ok: true, sha });
     expect(gh.calls.map((call) => call.argv)).toEqual([
       ["pr", "merge", "7", "--merge"],
-      ["pr", "view", "7", "--json", "state,mergedAt"],
+      ["pr", "view", "7", "--json", "mergeCommit"],
     ]);
     expect(gh.calls.every((call) => call.opts.cwd === hostRepo)).toBe(true);
   });
 
-  it("reports failures from either call", async () => {
-    const gh = fakeGh({ "pr merge": { ok: false, code: 1, stdout: "", stderr: "not mergeable" } });
+  it.each(["pr merge", "pr view"])("reports failure from %s", async (key) => {
+    const gh = fakeGh({ "pr merge": "", "pr view": "", [key]: { ok: false, code: 1, stdout: "", stderr: "gh failed" } });
     const result = await mergePr({ hostRepo, number: 7, runner: gh.runner });
     expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.error).toMatch(/not mergeable/);
+    if (!result.ok) expect(result.error).toContain("gh failed");
+  });
+
+  it.each(['{"mergeCommit":null}', '{"mergeCommit":{"oid":"2026-12-01T12:00:00Z"}}', "not json"])("does not report a merge without a real commit (%s)", async (stdout) => {
+    const gh = fakeGh({ "pr merge": "", "pr view": stdout });
+    expect(await mergePr({ hostRepo, number: 7, runner: gh.runner })).toMatchObject({ ok: false, error: expect.any(String) });
   });
 });

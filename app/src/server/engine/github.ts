@@ -79,12 +79,15 @@ export async function detectGitHub(args: {
 
 /** Push a graph branch to the origin GitHub remote. */
 export async function pushBranch(args: {
-  hostRepo: string; branch: string; runner?: GhRunner;
+  hostRepo: string; branch: string; sha?: string; runner?: GitRunner;
 }): Promise<{ ok: true } | ErrorResult> {
-  const { hostRepo, branch, runner = systemGhRunner } = args;
-  const argv = ["push", "-u", "origin", `refs/heads/${branch}:refs/heads/${branch}`];
-  const result = await runner(argv, { cwd: hostRepo });
-  return result.ok ? { ok: true } : { ok: false, error: ghError(argv, result) };
+  const { hostRepo, branch, sha, runner = systemGitRunner } = args;
+  const ref = `refs/heads/${branch}`;
+  // A literal commit has no upstream; Graphview fetches and pushes node refs explicitly.
+  const argv = ["push", ...(sha ? [] : ["-u"]), "origin", `${sha ?? ref}:${ref}`];
+  const result = await runner(argv, hostRepo);
+  const detail = result.stderr.trim() || result.stdout.trim();
+  return result.ok ? { ok: true } : { ok: false, error: `git ${argv.join(" ")} failed${detail ? `: ${detail}` : ""}` };
 }
 
 /** Open a GitHub pull request and return its number and URL. */
@@ -94,28 +97,23 @@ export async function createPr(args: {
   const { hostRepo, base, head, title, body, runner = systemGhRunner } = args;
   const argv = [
     "pr", "create", "--base", base, "--head", head,
-    "--title", title, "--body", body, "--json", "number,url",
+    "--title", title, "--body", body,
   ];
   const result = await runner(argv, { cwd: hostRepo });
   if (!result.ok) return { ok: false, error: ghError(argv, result) };
-  try {
-    const parsed = JSON.parse(result.stdout) as { number?: number; url?: string };
-    if (typeof parsed.number !== "number" || typeof parsed.url !== "string") {
-      return { ok: false, error: "gh pr create did not return a number and url" };
-    }
-    return { ok: true, number: parsed.number, url: parsed.url };
-  } catch (err) {
-    return { ok: false, error: `cannot parse gh pr create output: ${(err as Error).message}` };
-  }
+  const match = /^\s*(https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/([1-9]\d*))\s*$/m.exec(result.stdout);
+  const number = Number(match?.[2]);
+  if (!match || !Number.isSafeInteger(number)) return { ok: false, error: "cannot parse a pull request URL from gh pr create output" };
+  return { ok: true, number, url: match[1]! };
 }
 
-/** Post a review verdict (approve or request changes) on a PR. */
+/** Approvals are internal: GitHub rejects self-approval by the PR author. */
 export async function postReview(args: {
   hostRepo: string; number: number; verdict: "approve" | "changes"; comments: string; runner?: GhRunner;
 }): Promise<{ ok: true } | ErrorResult> {
   const { hostRepo, number, verdict, comments, runner = systemGhRunner } = args;
-  const flag = verdict === "approve" ? "--approve" : "--request-changes";
-  const argv = ["pr", "review", String(number), flag, "--body", comments];
+  if (verdict === "approve") return { ok: true };
+  const argv = ["pr", "review", String(number), "--request-changes", "--body", comments];
   const result = await runner(argv, { cwd: hostRepo });
   return result.ok ? { ok: true } : { ok: false, error: ghError(argv, result) };
 }
@@ -128,15 +126,15 @@ export async function mergePr(args: {
   const mergeArgs = ["pr", "merge", String(number), "--merge"];
   const merged = await runner(mergeArgs, { cwd: hostRepo });
   if (!merged.ok) return { ok: false, error: ghError(mergeArgs, merged) };
-  const viewArgs = ["pr", "view", String(number), "--json", "state,mergedAt"];
+  const viewArgs = ["pr", "view", String(number), "--json", "mergeCommit"];
   const view = await runner(viewArgs, { cwd: hostRepo });
   if (!view.ok) return { ok: false, error: ghError(viewArgs, view) };
-  let sha = "";
   try {
-    const parsed = JSON.parse(view.stdout) as { mergedAt?: string | null };
-    sha = parsed.mergedAt ?? "";
+    const parsed = JSON.parse(view.stdout) as { mergeCommit?: { oid?: unknown } | null } | null;
+    const sha = parsed?.mergeCommit?.oid;
+    if (typeof sha === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(sha)) return { ok: true, sha };
   } catch {
-    // Some gh versions omit the field; the engine can fetch the branch instead.
+    return { ok: false, error: `cannot parse gh pr view output for PR #${number}` };
   }
-  return { ok: true, sha };
+  return { ok: false, error: `GitHub did not report a merge commit for PR #${number}; the merge may still be pending` };
 }

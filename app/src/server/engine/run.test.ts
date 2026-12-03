@@ -241,17 +241,17 @@ describe("MVP run engine", () => {
 
   it("Retry and completion resolve the node's stale fail item", async () => {
     await setup({ name: "g", goal: "fail item", version: 1, parallelCap: 2,
-      nodes: [{ ...node("a", "A", "WRITE src/a.ts|ok; SUBMIT; SUBMIT; SUBMIT; SUBMIT", ["src/a.ts"], "node check-strict.js"), maxAttempts: 1 }], edges: [] });
+      nodes: [{ ...node("a", "A", "WRITE src/a.ts|ok; SUBMIT; SUBMIT ON RETRY", ["src/a.ts"], "node check-strict.js"), maxAttempts: 1 }], edges: [] });
     writeFileSync(join(dir, "check-strict.js"), "process.exit(1);\n");
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const failed = await waitDone("g");
-    expect(failed.inbox.some((i: any) => i.kind === "failed" && !i.resolved)).toBe(true);
+    expect(failed.inbox.some((i) => i.kind === "failed" && !i.resolved)).toBe(true);
+    await until("the failed conversation to become idle", async () => !(await engine!.items(failed.nodes.a.conversationId!)).busy);
     writeFileSync(join(dir, "check-strict.js"), "console.log('ok');\n");
     expect((await post("/api/graphs/g/nodes/a/retry")).status).toBe(200);
-    await until("the retry to be scheduled", async () => (await view("g"))?.nodes.a?.status === "running" ? true : null, 10_000);
     const done = await waitDone("g");
-    expect(done.nodes.a.status).toBe("done");
-    expect(done.inbox.some((i: any) => i.kind === "failed" && !i.resolved)).toBe(false);
+    expect(done.nodes.a.status, done.nodes.a.failure).toBe("done");
+    expect(done.inbox.some((i) => i.kind === "failed" && !i.resolved)).toBe(false);
   }, 120_000);
 
   it("pause during a long check releases the lock only after the check process exits", async () => {
@@ -438,7 +438,7 @@ setTimeout(() => process.exit(0), 500);
 
   it("check fail → Retry passes, keeping the node's edits and telling it to repair", async () => {
     await setup({ name: "g", goal: "check demo", version: 1, parallelCap: 2,
-      nodes: [{ ...node("a", "A", "WRITE src/a.ts|ok; SUBMIT; SUBMIT; SUBMIT; SUBMIT", ["src/a.ts"], "node check-strict.js"), maxAttempts: 1 }], edges: [] });
+      nodes: [{ ...node("a", "A", "WRITE src/a.ts|ok; SUBMIT; SUBMIT ON RETRY", ["src/a.ts"], "node check-strict.js"), maxAttempts: 1 }], edges: [] });
     writeFileSync(join(dir, "check-strict.js"), "console.error('intentional check failure'); process.exit(1);\n");
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const failed = await waitDone("g");
@@ -446,11 +446,11 @@ setTimeout(() => process.exit(0), 500);
     expect(failed.nodes.a.failure).toMatch(/Check command failed.*exit 1.*intentional check failure/s);
 
     // Fix the check in the same folder; no git branch to bring up to date.
+    await until("the failed conversation to become idle", async () => !(await engine!.items(failed.nodes.a.conversationId!)).busy);
     writeFileSync(join(dir, "check-strict.js"), "console.log('check ok');\n");
     expect((await post("/api/graphs/g/nodes/a/retry")).status).toBe(200);
-    await until("the retry to be scheduled", async () => (await view("g"))?.nodes.a?.status === "running" ? true : null, 10_000);
     const done = await waitDone("g");
-    expect(done.nodes.a.status).toBe("done");
+    expect(done.nodes.a.status, done.nodes.a.failure).toBe("done");
     expect(readFileSync(join(dir, "src/a.ts"), "utf8")).toBe("ok");
     const items = (await engine!.items(done.nodes.a.conversationId!)).items as any[];
     const continuation = items.find((i) => i.kind === "user" && /Inspect the files you already wrote/.test(i.text ?? ""));

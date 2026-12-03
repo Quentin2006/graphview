@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { analyzeWorkspaces, conditionOf, covers, effectiveIsolation, effectiveMaxAttempts, matchCommandRoute, mountProblem, nodeKind, overlaps, routeEdges, validateGraph } from "./validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeMount } from "./types.ts";
@@ -1038,6 +1038,11 @@ describe("condition shared exports", () => {
 
 // ---- isolation, review and mounts ----------------------------------------
 describe("isolation, review and mounts", () => {
+  // Keep the home-directory check distinct from the protected /root check.
+  const home = "/home/graphview-test";
+  beforeEach(() => vi.stubEnv("HOME", home));
+  afterEach(() => vi.unstubAllEnvs());
+
   const withField = (patch: Partial<GraphNode>): Graph => base([withKind(node("a", [], ["a.md"]), patch)], []);
   const mount = (path: string, mode: "ro" | "rw" = "ro", why = "needs the file for verification"): NodeMount => ({ path, mode, why });
 
@@ -1089,24 +1094,24 @@ describe("isolation, review and mounts", () => {
     expect(mountProblem("/var/log/app")).toBeNull();
   });
 
-  it("rejects forbidden mount paths without using pathProblem rules", () => {
-    const bad: Array<[string, RegExp]> = [
-      ["/", /home directory or filesystem root/],
-      ["~", /home directory or filesystem root/],
-      ["/etc", /protected system directory/],
-      ["/usr", /protected system directory/],
-      ["/home", /protected system directory/],
-      ["/root", /protected system directory/],
-      ["/", /home directory or filesystem root/],
-      ["/tmp/../etc", /\.\./],
-      ["relative/path", /must be absolute/],
-      ["C:\\data", /must be absolute/],
-      ["/tmp/\0x", /NUL/],
-    ];
-    for (const [p, re] of bad) {
-      expect(mountProblem(p) ?? "", p).toMatch(re);
-      expect(errs(withField({ mounts: [mount(p)] })).join(), p).toMatch(re);
-    }
+  it.each<[string, RegExp]>([
+    ["/", /home directory or filesystem root/],
+    [home, /home directory or filesystem root/],
+    ["~", /home directory or filesystem root/],
+    ["/etc", /protected system directory/],
+    ["/usr", /protected system directory/],
+    ["/home", /protected system directory/],
+    ["/root", /protected system directory/],
+    ["/tmp/../etc", /\.\./],
+    ["relative/path", /must be absolute/],
+    ["C:\\data", /must be absolute/],
+    ["/tmp/\0x", /NUL/],
+  ])("rejects forbidden mount path %j without using pathProblem rules", (path, reason) => {
+    expect(mountProblem(path)).toMatch(reason);
+    expect(errs(withField({ mounts: [mount(path)] })).join()).toMatch(reason);
+  });
+
+  it("accepts absolute and home-relative mount paths that pathProblem rejects", () => {
     expect(mountProblem("/tmp/ok")).toBeNull();
     expect(mountProblem("~/project-notes")).toBeNull();
   });

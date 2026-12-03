@@ -229,6 +229,10 @@ describe("updateTabAttention", () => {
     expect(doc.title).toBe("(3) Graphview");
     updateTabAttention(0, 2);
     expect(doc.title).toBe("! Graphview");
+    updateTabAttention(1, 0, "Simplify graph nodes");
+    expect(doc.title).toBe("(1) Simplify graph nodes · Graphview");
+    updateTabAttention(0, 0, "Simplify graph nodes");
+    expect(doc.title).toBe("Simplify graph nodes · Graphview");
     updateTabAttention(0, 0);
     expect(doc.title).toBe("Graphview");
   });

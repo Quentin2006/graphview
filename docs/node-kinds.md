@@ -1,193 +1,232 @@
-# Node kinds, branches, lanes and PRs — Graphview graph contract
+# Graph Model Contract — Target Schema
 
-This is the contract for `graph.json` authors, the engine and the UI. It is additive and
-backwards compatible: an old `graph.json` stays valid, and every node without `kind` is an
-agent node. Every rule below is enforced by `app/src/shared/validate.ts` unless marked as an
-engine check. For **how and when to use each kind, edge, option and pattern**, see the built-in
-Architect skill `app/skills/graphview-architect/SKILL.md` (editable in Settings → Skills);
-this document is the schema and runtime reference.
-
-Validation notes: an empty `nodes` list is valid; duplicate edges between the same `from`/`to`
-are rejected; `timeoutSec` is a finite number in 1..3600 (fractions such as `2.5` allowed);
-`maxAttempts` must be an integer.
-
-## How it looks on the canvas
-
-| Node kind | Canvas outline |
-| --- | --- |
-| Agent (or missing `kind`) | Rounded rectangle |
-| Command | Sharp-cornered rectangle (2px radius), `$` glyph and command on a second line |
-| Condition | Hexagon pointed left/right, `◇` glyph and route names on a second line |
-| Join | Funnel narrowing toward the bottom, `⑃` glyph |
-| Milestone | Flag with a swallowtail notch on the right edge, `⚑` glyph |
-
-| Edge type | Canvas path and end cap |
-| --- | --- |
-| Plain | Bezier curve ending in a closed arrow |
-| Fork | Rounded right-angle path with a branch twig at the source and a closed arrow |
-| Route | Bezier curve from a hollow diamond, ending in an open chevron, labelled with the route name |
-| Into a join | Bezier curve ending in a merge dot |
-| Into a milestone | Bezier curve ending in a flat commit bar |
-
-All colors come from theme tokens; node states (waiting, running, failed, attention, skipped,
-selected) and proposal diff colors are drawn on every outline.
+**This is the target model.** All later nodes implement exactly what you write here. The Architect must not set any limit directly on a node or graph; limits live in global Run settings. Validation of every rule lives in `app/src/shared/validate.ts`. This doc is the schema + runtime reference.
 
 ## 1. Schema
 
-### `GraphNode.kind?: "agent" | "command" | "join" | "milestone" | "condition"`
+### Graph root
 
-Missing means `"agent"`. `nodeKind(n)` returns the effective kind.
+```jsonc
+{ "name": string, "goal": string, "version": integer, "defaultModel": string?, "nodes": Node[], "edges": Edge[] }
+```
 
-### `GraphNode.maxAttempts?: number`
+### Nodes (base fields)
 
-Integer 1..5. Defaults to **5** for agent and join nodes (retries with repair notes) and **1**
-for command nodes (a plain re-run); condition and milestone nodes never retry. Explicit values
-override the default. Forbidden on milestone and condition. Transient model failures (timeouts,
-connection errors, 408/409/425/429 and 5xx, overload) wait about 10s/30s/60s/120s/300s and
-continue the same conversation without consuming an attempt; fatal errors use the normal path
-(context overflow starts a fresh conversation).
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `id` | string | yes | `^[a-z0-9][a-z0-9-]{0,62}$`; unique across the graph |
+| `title` | string | yes | Human label shown on canvas |
+| `prompt` | string | no | System-instruction snippet injected at start |
+| `input.files` | `string[]` | no | Read-only file globs at start; glob must match ≥1 file |
+| `output.files` | `string[]` | no | Output contract globs; declared `check` commands see them pre-submission |
+| `output.summary` | boolean | **yes** | Must be `true` |
+| `output.check` | string \| null | no | Shell command run before `submit_output` accepts result |
+| `kind` | `"agent"\|"condition"\|"join"\|"milestone"` | no | Default `"agent"` when omitted |
+| `model` | string | no | Per-node model override; falls back to graph then engine default |
+| `join` | JoinSpec | cond. yes | Required on join nodes |
+| `condition` | ConditionSpec | cond. yes | Required on condition nodes |
+| `skills` | `string[]` | no | Extra skill slugs for this node's conversation |
+| `isolation` | `"host"\|"container"` | no | Default `"container"` |
+| `mounts` | `NodeMount[]` | no | Host-path binds for container mode |
 
-### Agent (`kind: "agent"` or omitted)
+**Removed fields (new proposals rejected):** `command`, `timeoutSec`, `exitCodes`, `match`, `review`, `maxAttempts`, `parallelCap`, `milestone.approve`, `milestone.scope`.
 
-LLM work needing judgment. `output.files` must be non-empty. Optional `model`, `output.check`,
-`skills`, `isolation`, `review` (default true), `mounts`. Its prompt is the whole system prompt
-for its conversation. `review: false` skips the built-in reviewer (trivial/mechanical nodes only).
+#### Agent node
 
-### Command (`kind: "command"`)
+Runs a full LLM conversation (optional `model`, read-write tools in its lane workspace). Reads `prompt`, `input.files` and upstream summaries, finishes with `submit_output(files, summary)`.
 
-- `command: string` is required and non-empty; it runs with bash in the node's workspace, with
-  no LLM. `prompt` may be `""` and is ignored.
-- `model` and `skills` are not allowed; `timeoutSec?: number` in 1..3600 (default 600).
-- `output.files` may be `[]`, or declare files the command writes. `output.check` is optional.
-- A non-zero exit fails the node unless it feeds a condition. Commands are never reviewed.
-- In container isolation there is no command gate/lock: the command runs in the lane container.
-  Host-isolation commands keep the command gate and graph lock.
+#### Condition node (= agent)
 
-### Join (`kind: "join"`)
+An agent that **must** finish with `submit_route(route, reason)`. Receives its `prompt`, `input.files`, upstream summaries, and upstream node outputs (but not their conversations). Uses read-only tools by default.
 
-- `join: { mode: "merge-all" | "pick-one", pickBy?: "agent" | "user", criteria?: string }`.
-  `pickBy` is required for `pick-one` and forbidden for `merge-all`; `criteria` is required and
-  only allowed when `pickBy: "agent"`.
-- `prompt` is resolver/picker guidance (may be `""`); `model`, `check`, `maxAttempts` and
-  `mounts` are optional. `output.files` may be `[]`; declare files if later nodes need the
-  merged result.
-- **merge-all** merges every branch of the group into the parent target; **pick-one** merges
-  only the chosen branch (`ask_user` with branch root ids, or the agent's `criteria`).
-  Clean merges with a passing check complete without an LLM call; conflicts or a failing check
-  go to the resolver agent. Nested groups are joined inside the outer branch before the outer join.
+Condition spec:
+```jsonc
+"condition": {
+  "routes": [{ "name": string,   // ^[a-z0-9][a-z0-9-]{0,31}$; 2+ required; unique
+                "description": string }],
+  "default": string?   // route name; used only if LLM omits a route
+}
+```
+Invariants: `output.files` must be `[]`. Every outgoing edge from a condition carries a `route` field matching one route name. A condition always has at least one incoming edge from an agent or another condition.
 
-### Milestone (`kind: "milestone"`) — the graph PR
+#### Join node
 
-- A milestone opens or updates the graph PR from `gv/<graph>/main` into the base branch the graph
-  started from. The engine reviews it with the same reviewer loop and merges into the base only
-  after user approval (`approve` defaults to true in this model; old `approve: false` milestones
-  still gate on approval). `scope` is accepted for compatibility but ignored: old
-  `scope: "working-tree"` graphs behave as `"graph"`. The user's uncommitted checkout was never
-  part of the graph branch.
-- No shell, no commit tool, no `check`, `model`, `skills`, `isolation` or `maxAttempts`.
-  `output.files` MUST be `[]`. `prompt` is optional guidance (may be `""`). Must be in the main
-  tree, not a fork branch. Commits, PR records, review and merge are engine-owned; never add a
-  node that runs `git commit` or `git push`.
+Merges parallel fork branches. Spec:
+```jsonc
+"join": { "mode": "merge-all" | "pick-one", "pickBy"?: "agent" | "user" }
+```
+- `merge-all`: auto-merges all fork branches via git, then lets the join's lane agent reconcile conflicts.
+- `pick-one`: shows each branch's changed-file stat; the agent picks the best branch.
 
-### Condition (`kind: "condition"`)
+Waits silently until all parents are settled. If conflicts remain after merge, enters a resolver conversation. Runs `output.check` if declared, then `submit_output(files, summary)`. Forked branches get their own lane rooted at the fork source commit; the join lane roots at the merged parent.
 
-Routes the graph from its parent's result; no LLM, no shell. `prompt` may be `""`,
-`input.files` may be `[]`, `output.files` MUST be `[]`, `output.summary: true` required.
-`condition: ConditionSpec` is required; `model`, `maxAttempts`, `skills`, `check`, `command`,
-`timeoutSec`, `join`, `milestone` and `isolation` are forbidden. Exactly one incoming edge from
-an agent or command node; at most one condition per such parent. With a command parent routes
-match `exitCodes` (0..255) and/or `match` (JS regex on stdout+stderr), first match in order then
-`default`; a non-zero exit does not fail the command. With an agent parent only route names and
-descriptions are allowed, and the agent's `submit_output` must pass `route`. Every outgoing edge
-needs `route`; route edges may not be fork edges. Graphs stay acyclic.
+#### Milestone node (= review agent)
 
-### Isolation, mounts and review
+Reviews the completed graph branch against the base, then opens/updates the graph PR. Spec is empty `{}`.
 
-- `isolation?: "container" | "host"` (agent and command only, default `"container"`). Container
-  nodes run in a rootless Podman container (root inside maps to the host user); use `"host"` only
-  when the task needs the real machine (desktop/Hyprland, `~/.config`, hardware). Conditions and
-  milestones run no shell.
-- `mounts?: Array<{ path, mode: "ro"|"rw", why }>` on agent, command and join nodes (max 10).
-  `path` is absolute or starts with `~`, no `..`, never the home dir, `/`, or protected system
-  dirs (`/etc`, `/usr`, `/home`, ...); `why` is a sentence shown to the user. Least privilege:
-  `ro` unless writing is needed; a parent and child mount must use the same mode. The same path
-  is used in the container.
-- `review?: boolean` on agent nodes (default true) skips the built-in reviewer for trivial work;
-  commands are never reviewed. Do not add separate review nodes.
+- Only one milestone per graph; sits on main tree after all other nodes settle.
+- Reviews the full `gv/<graph>/main` diff in a visible conversation.
+- On approve: engine opens/updates the single graph PR. If `mergeNeedsApproval` is on (default), merge holds in user inbox.
+- If base branch moved ahead (unmergeable): engine **raises** instead of opening a broken PR.
+- On changes: raised **once**; never re-reviewed on unchanged diff.
+- Retry/pause/abort must leave it restartable — no persisted verdict state.
 
-### Kind-specific fields on the wrong kind are errors
+### Edges
 
-`command`, `timeoutSec`, `join`, `milestone`, `condition` belong to exactly one kind each.
-`model` is forbidden on command, milestone and condition; `skills` on agent/join only;
-`isolation` on agent/command only; `review` on agent only; `mounts` on agent/command/join only.
+```jsonc
+{ "from": string, "to": string, "label": string?, "fork": boolean?, "route": string? }
+```
+- Plain edges: sequential or converging paths.
+- Fork edges: create diverging lanes; paired with a join.
+- Route edges: leave a condition; `route` must match a name in that condition's spec.
+- Cycles allowed only when a condition's route edge points back to an ancestor inside the same fork scope (§3).
 
-### Resuming nodes
+---
 
-Agent, join and milestone conversations are reused for retries, Pause/Run, manual Retry and
-transient-failure resumes with short `[Graphview]` continuation notes; `retryNode(..., {fresh:true})`
-starts a new one. Command nodes have no conversation. Run state records `resumes`, `resumeAt`,
-`lastModelError`, `resumable`, plus `isolation`, `lane`, `pr`, `reviewRounds` for isolation runs.
+## 2. Node Kinds Summary
 
-## 2. Branches and workspaces (validator)
+| Kind | Conversation | Tool model | Finishes with | Special |
+|---|---|---|---|---|
+| `agent` (default) | Yes | Read-write lane | `submit_output(files, summary)` | Normal lifecycle |
+| `condition` | Yes | Read-only default | `submit_route(route, reason)` | Pure routing; no files |
+| `join` | Yes (if conflict/pick) | Read-write merged | `submit_output(files, summary)` | Git merge; resolver |
+| `milestone` | Yes | Read-only diff | `submit_output([], summary)` | Opens graph PR; raises on drift |
 
-Forks are git branches, not detached worktrees. Every graph needs a git repository (engine
-check at run start); a non-git project blocks the run. The graph runs on `gv/<graph>/main`,
-created from HEAD at first run; the user's checkout is never touched (uncommitted changes are
-left out with a note).
+Canvas: agents = rounded rect, conditions = hexagon, joins = funnel, milestones = flag. Engine paints `route` labels on condition edges and branch twigs on fork edges.
 
-1. A fork edge (`fork: true`) from `S` to `B` starts a branch and lane from `S`'s target branch
-   at the fork point. All fork edges leaving `S` form one group (at least 2). A branch root `B`
-   must have exactly one incoming edge (that fork edge) and be an agent or command node. Fork
-   edges may not target a condition, join or milestone, nor leave a condition.
-2. A branch root's workspace is `<sourceId>/<rootId>` (nested: append `/<rootId>`). Any other
-   non-join node inherits its parents' workspace; a node with parents in different workspaces is
-   an error unless it is a join. Roots are in `"main"`.
-3. A join's parents must be branches of exactly one fork group, every branch must feed it, and
-   each group has exactly one join. The join's workspace is the group's parent workspace; a
-   milestone must be in `"main"`. Every node inside a branch must be an ancestor of its join.
-4. **Output overlap:** parallel nodes must not write overlapping files, except nodes in different
-   branches of the same fork group (whether nested or not) — they have separate clones. Shared
-   files (package.json, lockfiles, tsconfig, registries) belong to exactly one node.
-5. **Input rule:** each input must be an upstream output string, a literal file under one, or a
-   prefix glob under an upstream `dir/**` output. Branch files can be consumed only in the branch
-   or after the join. Join, command and milestone nodes may declare inputs like any node.
+---
 
-Route edges and skipped nodes: an edge is live when its source is done and its route (if any)
-was chosen; dead when the source is skipped, its route was not chosen, or a condition failed. A
-node runs when all parents are done/skipped and at least one incoming edge is live, so if/else
-paths can merge; if all incoming edges are dead the node is skipped. The run completes when every
-node is done or skipped.
+## 3. Edges and Loops
 
-## 3. Lanes, containers, PRs and Finish
+### Routing pass
 
-- A lane is a maximal chain of nodes; every divergence (several children, several parents, fork
-  root) starts new lanes. Each lane gets its own clone at `<data dir>/lanes/...` and its own
-  container; sequential nodes in a lane share them. A node starts on branch
-  `gv/<graph>/n/<node>` from the up-to-date target (`gv/<graph>` or `gv/<graph>/f/<root>`).
-- Node branches are fetched into the host repo by the engine and get a PR into the target. The
-  engine commits declared outputs with the user's identity, runs the reviewer (unless skipped),
-  then merges (fast-forward when possible, else a merge commit). Command nodes commit and merge
-  without review. Nodes cannot push; the container never sees the host repo.
-- `.graph/Dockerfile` (if present, else the bundled one) defines the image, built lazily and
-  cached by content hash; a merged change rebuilds it at the next node. A node needing a tool may
-  add it there, or the first graph in a project can include an environment node that writes it.
-  Secrets belong in `.graph/container.env` (gitignored), never in the Dockerfile.
-- Web apps must serve on `0.0.0.0` and a published container port (3000, 3001, 4000, 4173, 5000,
-  5173, 8000, 8080, 8888); host ports are assigned dynamically and read from inspection.
-- Finish stops/removes containers and lane dirs, deletes the graph's branches and marks the graph
-  finished; Reopen restores it and lanes are recreated on the next run.
+At every scheduler tick: edge is **live** when source is `done` and either has no `route` or chosen route matches edge's `route`. A condition whose chosen route has no matching edge is **failed**; all downstream paths become `skipped`. Nodes whose every incoming path is dead also become `skipped`.
 
-## 4. Shared exports
+### Loop rules
 
-`app/src/shared/types.ts` exports `NodeKind`, `NodeMount`, `Isolation`, `JoinSpec`,
-`MilestoneSpec`, `ConditionRoute`, `ConditionSpec`, `GraphNode`, `GraphEdge`, `Graph`, with the
-optional fields documented above (`prompt: string`, `output.files: string[]` and
-`output.summary: true` stay required in the type).
+Graphs may contain cycles, constrained as follows:
+1. **Only** a condition's route edge may point back to an ancestor (DAG of non-back edges).
+2. Target and condition must sit in the **same fork scope** — no fork/join boundary between them.
+3. **Readiness ignores back edges.** A back-edge target is ready based solely on non-back incoming edges.
 
-`app/src/shared/validate.ts` exports `nodeKind`, `effectiveMaxAttempts`, `conditionOf`,
-`routeEdges`, `matchCommandRoute`, `validateGraph`, `analyzeWorkspaces`, `effectiveIsolation`,
-`DEFAULT_MAX_ATTEMPTS = 5`, `DEFAULT_COMMAND_MAX_ATTEMPTS = 1`, `ForkGroupInfo`,
-`WorkspaceAnalysis`. `analyzeWorkspaces` is only valid on a graph that passed validation.
+### Loop reset semantics
 
-Example graphs (command pass/fail routing, best-of-N fork with `pick-one`, nested forks and
-milestones) live in the Architect skill; copy them as starting points when designing a graph.
+When a back edge is taken:
+- Every node on the path from target to condition (the **loop body**) resets to `waiting`; seq increments.
+- Each body node's conversation is **compacted** (pi-durable), then re-prompted with: last summary/outputs, the condition's `reason` field, fresh upstream handoffs.
+- Each back edge carries a **pass counter** (stored in condition run state); increments each loop fire.
+- Loop counters feed into raising (§4).
+
+---
+
+## 4. Checks and Raising
+
+### Checks
+
+Any agent, join or milestone may declare `output.check` — a shell command evaluated in the node's workspace before `submit_output` is accepted.
+- Non-zero exit → engine **re-prompts the same node** with check output appended. Same attempt; no new attempt counted.
+- Node tracks a **check-failure counter** separate from loop counter.
+- Counter reaching `raiseAfter` (and every multiple) triggers raising.
+
+### Raising
+
+Moves the problem to the Architect via inbox; does **not** fail the whole run. Other nodes keep running.
+
+| Trigger | Counter | Action |
+|---|---|---|
+| Check failures | check-fail counter | `raise(graph, node, "check-failed", details)` |
+| Loop passes | back-edge pass counter | `raise(graph, node, "loop-exhausted", details)` |
+| Max attempts reached | attempt counter | `raise(graph, node, "max-attempts", details)` |
+| Merge conflict outside join | — | `raise(graph, node, "conflict", details)` |
+| Output contract violation | — | `raise(graph, node, "contract", details)` |
+| Milestone requesting changes | — | `raise(graph, node, "changes-requested", details)` |
+
+Raise implementation (single helper):
+```ts
+raise(graphName: string, nodeId: string, kind: RaiseKind, details: string): void
+```
+Sets node status to `"held"` (others continue), creates inbox item of type `"raise"`. A later phase routes raises to the Architect.
+
+### Global limits (never graph fields)
+
+All numeric bounds live in **Run settings** (`settings.json`, global, not per-project). The Architect must not be able to set these on any graph or node.
+
+| Setting | Default |
+|---|---|
+| `maxAttempts` | 10 |
+| `raiseAfter` | 3 |
+| `parallelCap` | 2 |
+| `mergeNeedsApproval` | true |
+| Resume delays | `[10s, 30s, 60s, 120s, 300s]` |
+| Container ports | `[3000,3001,4000,4173,5000,5173,8000,8080,8888]` |
+| File-tool limits (read bytes/lines, list, search, size) | app defaults |
+| Transcript/inspect lengths & upload limits | app defaults |
+
+When `maxAttempts` reached: node stops with `needs-user` status, desktop notification fires, node is raised. Automatic resume after crash/rate-limit stays active.
+
+---
+
+## 5. Git Flow and Milestones
+
+### Lane model
+
+- **Every node commits its work** to its lane branch when finished (`afterNodeAccepted`).
+- **Sequential nodes share a lane branch**: each rebases onto the previous node's latest commit.
+- **Each divergence gets its own branch/lane**: parallel children and each fork branch root at the fork source's latest commit.
+- **Lanes merge automatically** where they converge at a join. Outside a join, a conflict is **raised**.
+- **Retries never reset a lane** or drop committed work. Node-made commits delivered like engine-made ones.
+- **No per-node PRs; no per-node reviewers.**
+
+### Milestone workflow
+
+1. All graph nodes reach `done` or `skipped`.
+2. Milestone starts on main tree, reviews `gv/<graph>/main` vs base branch in visible conversation.
+3. On approve: engine opens/updates single graph PR. If `mergeNeedsApproval` is on, merge waits in inbox.
+4. On changes: milestone raised **once** with feedback; never re-reviewed on unchanged diff.
+5. Before opening PR, engine checks whether remote base has commits the graph branch lacks; if so, **raises** instead of attempting unmergeable PR.
+
+Retry/pause/abort of milestone leaves it **restartable** — no persisted `waiting-for-verdict` state.
+
+---
+
+## 6. Settings
+
+All run-time constants move to **Settings tab → Run** (`settings.json`, global scope):
+
+```jsonc
+{
+  "maxAttempts": 10, "raiseAfter": 3, "parallelCap": 2, "mergeNeedsApproval": true,
+  "resumeDelays": [10000, 30000, 60000, 120000, 300000],
+  "publishedPorts": [3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888],
+  "fileToolLimits": { "readBytes": 65536, "readLines": 2000, "listMaxFiles": 500,
+                      "searchMaxMatches": 200, "maxFileSize": 1048576 },
+  "transcriptLength": 50000, "inspectOutputLength": 10000, "uploadLimitBytes": 10485760
+}
+```
+Removed settings: `reviewRounds`, `reviewModel`.
+
+---
+
+## 7. Legacy Compatibility
+
+Existing `graph.json` files open normally:
+- Fields `parallelCap`, `maxAttempts`, `review`, `milestone.approve`, `milestone.scope` are **silently ignored** on load. In-progress graphs honor stored values from run doc.
+- Graphs containing a `command` node, `timeoutSec`, `exitCodes` or `match` are marked **LEGACY**: displayed read-only with persistent note; **never runnable** under new model.
+- `propose_graph` rejects every removed field above.
+
+Legacy notes appear in canvas metadata panel; run button disabled for legacy graphs.
+
+---
+
+## Quick Reference: When to Use What
+
+| Pattern | Structure |
+|---|---|
+| Linear pipeline | Chain of agent nodes, plain edges |
+| Parallel work | Fork from agent → multiple agents → join |
+| Branch selection | Agent → condition (routes) → branching agents |
+| Iteration / feedback | Condition route back to ancestor inside same fork scope |
+| Final review + PR | Milestone on main tree after all leaf nodes |
+| Gate before PR | Condition with `approved`/`changes` routes feeding milestone or another condition |
+
+Keep loops small (≤ 5 iterations recommended) and give conditions clear criteria in their `prompt` for deterministic routing.

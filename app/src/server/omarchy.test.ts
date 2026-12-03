@@ -192,7 +192,7 @@ describe("readOmarchyTheme", () => {
   });
 
   it("returns unavailable for missing dirs and missing colours without throwing", async () => {
-    const missing = await readOmarchyTheme(join(tmpdir(), "omarchy-definitely-not-here"));
+    const missing = await readOmarchyTheme(join(tempRoot("missing"), "theme"));
     expect(missing).toMatchObject({ available: false });
     expect(missing.available === false && missing.reason).toMatch(/No Omarchy theme found/);
 
@@ -228,10 +228,12 @@ describe("readOmarchyTheme", () => {
     const state = join(stateHome ?? join(home, ".local", "state"), "omarchy/current/theme");
     const legacy = join(home, ".config/omarchy/current/theme");
     const palette = `background = "${bgDark}"\nforeground = "${fgLight}"\n`;
+    expect(omarchyThemeDirs()).toEqual([state, legacy]);
+    expect(defaultOmarchyThemeDir()).toBe(legacy); // no state theme on a fresh HOME
+
     mkdirSync(legacy, { recursive: true });
     write(legacy, "colors.toml", palette);
     write(join(legacy, ".."), "theme.name", "legacy");
-    expect(omarchyThemeDirs()).toEqual([state, legacy]);
     expect(defaultOmarchyThemeDir()).toBe(legacy);
     expect(await readOmarchyTheme(defaultOmarchyThemeDir())).toMatchObject({ available: true, name: "legacy" });
 

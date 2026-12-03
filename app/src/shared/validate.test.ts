@@ -1038,6 +1038,7 @@ describe("condition shared exports", () => {
 
 // ---- isolation, review and mounts ----------------------------------------
 describe("isolation, review and mounts", () => {
+  // Keep the home-directory check distinct from the protected /root check.
   const home = "/home/graphview-test";
   beforeEach(() => vi.stubEnv("HOME", home));
   afterEach(() => vi.unstubAllEnvs());
@@ -1093,25 +1094,24 @@ describe("isolation, review and mounts", () => {
     expect(mountProblem("/var/log/app")).toBeNull();
   });
 
-  it("rejects forbidden mount paths without using pathProblem rules", () => {
-    const bad: Array<[string, RegExp]> = [
-      // These are distinct paths: rejecting the configured home must not replace rejecting `/`.
-      ["/", /home directory or filesystem root/],
-      [home, /home directory or filesystem root/],
-      ["~", /home directory or filesystem root/],
-      ["/etc", /protected system directory/],
-      ["/usr", /protected system directory/],
-      ["/home", /protected system directory/],
-      ["/root", /protected system directory/],
-      ["/tmp/../etc", /\.\./],
-      ["relative/path", /must be absolute/],
-      ["C:\\data", /must be absolute/],
-      ["/tmp/\0x", /NUL/],
-    ];
-    for (const [p, re] of bad) {
-      expect(mountProblem(p) ?? "", p).toMatch(re);
-      expect(errs(withField({ mounts: [mount(p)] })).join(), p).toMatch(re);
-    }
+  it.each<[string, RegExp]>([
+    ["/", /home directory or filesystem root/],
+    [home, /home directory or filesystem root/],
+    ["~", /home directory or filesystem root/],
+    ["/etc", /protected system directory/],
+    ["/usr", /protected system directory/],
+    ["/home", /protected system directory/],
+    ["/root", /protected system directory/],
+    ["/tmp/../etc", /\.\./],
+    ["relative/path", /must be absolute/],
+    ["C:\\data", /must be absolute/],
+    ["/tmp/\0x", /NUL/],
+  ])("rejects forbidden mount path %j without using pathProblem rules", (path, reason) => {
+    expect(mountProblem(path)).toMatch(reason);
+    expect(errs(withField({ mounts: [mount(path)] })).join()).toMatch(reason);
+  });
+
+  it("accepts absolute and home-relative mount paths that pathProblem rejects", () => {
     expect(mountProblem("/tmp/ok")).toBeNull();
     expect(mountProblem("~/project-notes")).toBeNull();
   });

@@ -204,12 +204,13 @@ export function showNotification(ev: NotificationEvent, onClick: (key: string) =
 // ---------- tab title ----------
 
 /** Prefix document.title when something needs the user; restore otherwise. */
-export function updateTabAttention(totalNeedYou: number, failedTotal: number): void {
+export function updateTabAttention(totalNeedYou: number, failedTotal: number, graphTitle?: string): void {
   try {
     if (typeof document === "undefined") return;
-    if (totalNeedYou > 0) document.title = `(${totalNeedYou}) ${BASE_TITLE}`;
-    else if (failedTotal > 0) document.title = `! ${BASE_TITLE}`;
-    else document.title = BASE_TITLE;
+    const title = graphTitle ? `${graphTitle} · ${BASE_TITLE}` : BASE_TITLE;
+    if (totalNeedYou > 0) document.title = `(${totalNeedYou}) ${title}`;
+    else if (failedTotal > 0) document.title = `! ${title}`;
+    else document.title = title;
   } catch {
     // ignore
   }
@@ -229,8 +230,7 @@ function claimEvent(id: string, now: number): boolean {
 }
 
 /**
- * Watches the snapshots, fires notifications for new events and keeps the tab
- * title in sync. The first call establishes the baseline (no notifications), so
+ * Watches the snapshots and fires notifications for new events. The first call establishes the baseline (no notifications), so
  * only start passing real data once the first load has finished.
  */
 export function useNotifier(snapshots: GraphSnapshot[], onOpen: (key: string) => void): void {
@@ -245,12 +245,5 @@ export function useNotifier(snapshots: GraphSnapshot[], onOpen: (key: string) =>
     for (const ev of events) {
       if (claimEvent(ev.id, now)) showNotification(ev, (k) => open.current(k));
     }
-    let need = 0;
-    let failed = 0;
-    for (const g of snapshots) {
-      need += g.needYou;
-      failed += g.failed;
-    }
-    updateTabAttention(need, failed);
   }, [snapshots]);
 }

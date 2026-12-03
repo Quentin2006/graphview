@@ -10,7 +10,7 @@ import { FileCredentialStore } from "./engine/credentials.ts";
 import { createEngine, type Engine } from "./engine/engine.ts";
 import { createGraphviewModels } from "./engine/models.ts";
 import { architectPrompt, listAvailableModels, modelsSection } from "./engine/prompt.ts";
-import { generateGraphName, sanitizeName, slugFromGoal, uniqueName } from "./engine/titles.ts";
+import { generateGraphTitle, sanitizeName, slugFromGoal, uniqueName } from "./engine/titles.ts";
 import { validGraph } from "./testing/faux.ts";
 import { nodeModels } from "./testing/nodemodels.ts";
 import type { Graph } from "../shared/types.ts";
@@ -30,60 +30,60 @@ const JSON_HEADERS = { "content-type": "application/json" };
 
 // ---------------------------------------------------------------------------- titles.ts (unit)
 
-describe("generateGraphName", () => {
+describe("generateGraphTitle", () => {
   const fakeModels = (completeSimple: (...a: any[]) => Promise<any>, known = true) =>
     ({ getModel: () => (known ? { id: "t", provider: "p" } : undefined), completeSimple }) as any;
   const reply = (text: string, stopReason = "stop") => ({ role: "assistant", content: [{ type: "text", text }], stopReason });
   const title = { provider: "p", modelId: "t" };
 
-  it("uses the title model's suggestion, sanitised", async () => {
-    const models = fakeModels(async () => reply("  `Dark Mode Toggle!`\nextra line"));
-    expect(await generateGraphName("add dark mode", { models, titleModel: title, existingNames: [] })).toBe("dark-mode-toggle");
-  });
-
-  it("asks for a tiny completion", async () => {
+  it("asks for a tiny human title and preserves meaningful case and accents", async () => {
     let seen: any;
-    const models = fakeModels(async (_m, ctx, opts) => { seen = { ctx, opts }; return reply("x-y"); });
-    await generateGraphName("a goal", { models, titleModel: title, existingNames: [] });
+    const models = fakeModels(async (_m, ctx, opts) => {
+      seen = { ctx, opts };
+      return reply("  `améliorer    le cache HTTP!`\nextra line");
+    });
+    const human = await generateGraphTitle("improve caching", { models, titleModel: title });
+    expect(human).toBe("Améliorer le cache HTTP");
+    expect(sanitizeName(human)).toBe("ameliorer-le-cache-http");
     expect(seen.opts.maxTokens).toBeLessThanOrEqual(30);
-    expect(seen.ctx.messages[0].content).toContain("a goal");
+    expect(seen.ctx.systemPrompt).toMatch(/human title of 2 to 5 words.*spaces and normal capitalisation/);
+    expect(seen.ctx.messages[0].content).toBe("Goal: improve caching\nTitle:");
   });
 
-  it("falls back to a slug of the goal when there is no model, no title model, an error or a bad reply", async () => {
+  it("caps model suggestions at five words", async () => {
+    const models = fakeModels(async () => reply("Fix the new search panel today"));
+    expect(await generateGraphTitle("a goal", { models, titleModel: title })).toBe("Fix the new search panel");
+  });
+
+  it("falls back to a humanised goal slug without a usable model or reply", async () => {
     const goal = "Add a dark mode toggle to the settings page, please";
-    const expected = "add-dark-mode-toggle";
-    expect(await generateGraphName(goal, { existingNames: [] })).toBe(expected);
-    expect(await generateGraphName(goal, { models: fakeModels(async () => reply("never")), existingNames: [] })).toBe(expected);
-    expect(await generateGraphName(goal, { models: fakeModels(async () => reply("never"), false), titleModel: title, existingNames: [] })).toBe(expected);
-    expect(await generateGraphName(goal, { models: fakeModels(async () => { throw new Error("boom"); }), titleModel: title, existingNames: [] })).toBe(expected);
-    expect(await generateGraphName(goal, { models: fakeModels(async () => reply("", "error")), titleModel: title, existingNames: [] })).toBe(expected);
-    expect(await generateGraphName(goal, { models: fakeModels(async () => reply("!!! ???")), titleModel: title, existingNames: [] })).toBe(expected);
+    const expected = "Add dark mode toggle";
+    expect(await generateGraphTitle(goal, {})).toBe(expected);
+    expect(await generateGraphTitle(goal, { models: fakeModels(async () => reply("never")) })).toBe(expected);
+    expect(await generateGraphTitle(goal, { models: fakeModels(async () => reply("never"), false), titleModel: title })).toBe(expected);
+    expect(await generateGraphTitle(goal, { models: fakeModels(async () => { throw new Error("boom"); }), titleModel: title })).toBe(expected);
+    expect(await generateGraphTitle(goal, { models: fakeModels(async () => reply("", "error")), titleModel: title })).toBe(expected);
+    expect(await generateGraphTitle(goal, { models: fakeModels(async () => reply("!!! ???")), titleModel: title })).toBe(expected);
   });
 
-  it("falls back when the model hangs (timeout) and never throws", async () => {
+  it("falls back when completion hangs or model resolution throws", async () => {
     const models = fakeModels(() => new Promise(() => {}));
-    const t0 = Date.now();
-    expect(await generateGraphName("Fix login bug", { models, titleModel: title, existingNames: [], timeoutMs: 30 })).toBe("fix-login-bug");
-    expect(Date.now() - t0).toBeLessThan(2000);
-    const bad = { [Symbol.iterator]() { throw new Error("nope"); } } as any;
-    expect(await generateGraphName("Fix login bug", { existingNames: bad })).toBe("fix-login-bug");
+    expect(await generateGraphTitle("Fix login bug", { models, titleModel: title, timeoutMs: 30 })).toBe("Fix login bug");
+    expect(await generateGraphTitle("Fix login bug", { models: { ...models, getModel() { throw new Error("nope"); } }, titleModel: title })).toBe("Fix login bug");
   });
 
-  it("an already-aborted signal skips the model", async () => {
+  it("an already-aborted signal skips completion", async () => {
     let called = false;
-    const models = fakeModels(async () => { called = true; return reply("x"); });
+    const models = fakeModels(async () => { called = true; return reply("Fix things"); });
     const ctl = new AbortController();
     ctl.abort();
-    expect(await generateGraphName("Fix login bug", { models, titleModel: title, existingNames: [], signal: ctl.signal })).toBe("fix-login-bug");
+    expect(await generateGraphTitle("Fix login bug", { models, titleModel: title, signal: ctl.signal })).toBe("Fix login bug");
     expect(called).toBe(false);
   });
 
-  it("makes names unique with -2, -3 ... (case-insensitively)", async () => {
-    const models = fakeModels(async () => reply("dark-mode"));
-    const opts = { models, titleModel: title };
-    expect(await generateGraphName("g", { ...opts, existingNames: ["dark-mode"] })).toBe("dark-mode-2");
-    expect(await generateGraphName("g", { ...opts, existingNames: ["Dark-Mode", "dark-mode-2"] })).toBe("dark-mode-3");
-    expect(await generateGraphName("add thing", { existingNames: ["add-thing", "add-thing-2", "add-thing-3"] })).toBe("add-thing-4");
+  it("makes ids unique with -2, -3 ... (case-insensitively)", () => {
+    expect(uniqueName("dark-mode", ["dark-mode"])).toBe("dark-mode-2");
+    expect(uniqueName("dark-mode", ["Dark-Mode", "dark-mode-2"])).toBe("dark-mode-3");
   });
 
   it("always produces a valid name of at most 40 characters", async () => {
@@ -251,24 +251,28 @@ describe("graph creation, Architect model switch and node models over HTTP", () 
       titles.setResponses(Array.from({ length: 5 }, () => fauxAssistantMessage("Dark Mode Toggle")));
       const a = await createGraph({ goal: "Add a dark mode toggle" });
       expect(a.status).toBe(201);
-      expect(a.body).toEqual({ name: "dark-mode-toggle", goal: "Add a dark mode toggle", model: "fx/big" });
+      expect(a.body).toEqual({ name: "dark-mode-toggle", title: "Dark Mode Toggle", goal: "Add a dark mode toggle", model: "fx/big" });
       const b = await createGraph({ goal: "Add a dark mode toggle", name: "  " });
       expect(b.status).toBe(201);
       expect(b.body.name).toBe("dark-mode-toggle-2");
       expect(existsSync(join(dataDir))).toBe(true);
-      const list = (await call("GET", "/api/graphs")).body.map((g: any) => g.name);
-      expect(list).toEqual(["dark-mode-toggle", "dark-mode-toggle-2"]);
+      const graphDir = join(dir, ".graph", a.body.name);
+      expect(JSON.parse(readFileSync(join(graphDir, "meta.json"), "utf8"))).toEqual({ title: "Dark Mode Toggle" });
+      expect(existsSync(join(graphDir, "graph.json"))).toBe(false);
+      expect((await call("GET", "/api/graphs/dark-mode-toggle")).body.title).toBe("Dark Mode Toggle");
+      const list = (await call("GET", "/api/graphs")).body.map((g: any) => [g.name, g.title]);
+      expect(list).toEqual([["dark-mode-toggle", "Dark Mode Toggle"], ["dark-mode-toggle-2", "Dark Mode Toggle"]]);
     });
 
     it("falls back to a slug of the goal when the title model fails", async () => {
       titles.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "boom" })]);
       const r = await createGraph({ goal: "Fix the flaky login test" });
       expect(r.status).toBe(201);
-      expect(r.body.name).toBe("fix-flaky-login-test");
+      expect(r.body).toMatchObject({ name: "fix-flaky-login-test", title: "Fix flaky login test" });
     });
 
     it("two concurrent creates with the same generated name get different names", async () => {
-      titles.setResponses(Array.from({ length: 5 }, () => fauxAssistantMessage("same-name")));
+      titles.setResponses(Array.from({ length: 5 }, () => fauxAssistantMessage("Same name")));
       const [a, b] = await Promise.all([createGraph({ goal: "one" }), createGraph({ goal: "two" })]);
       expect([a.status, b.status]).toEqual([201, 201]);
       expect([a.body.name, b.body.name].sort()).toEqual(["same-name", "same-name-2"]);
@@ -306,7 +310,7 @@ describe("graph creation, Architect model switch and node models over HTTP", () 
 
     it("works the same under /projects/:pid", async () => {
       const pid = (await call("GET", "/api/projects")).body[0].id;
-      titles.setResponses([fauxAssistantMessage("scoped-name")]);
+      titles.setResponses([fauxAssistantMessage("Scoped name")]);
       const r = await createGraph({ goal: "x" }).then(() => call("POST", `/api/projects/${pid}/graphs`, { goal: "y" }));
       expect(r.status).toBe(201);
       expect(r.body.name).toMatch(/^(scoped-name|y)/);

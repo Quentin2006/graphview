@@ -1,19 +1,19 @@
-// Auto-generated graph names: a tiny title-model call, a strict sanitiser and a slug fallback. Never throws.
+// Human graph titles and the slugs used as graph ids.
 import { randomUUID } from "node:crypto";
 import type { Models } from "@earendil-works/pi-ai";
+import { humanizeGraphId } from "../../shared/graphTitle.ts";
 import type { ModelRef } from "./settings.ts";
 
 /** The graph name rule of the HTTP API (letters, digits, - and _, starting alphanumeric). */
 export const GRAPH_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 export const MAX_NAME_LENGTH = 40;
 export const TITLE_TIMEOUT_MS = 10_000;
-const MAX_WORDS = 4;
+const MAX_FALLBACK_WORDS = 4;
 
-export interface GenerateNameOptions {
+export interface GenerateTitleOptions {
   models?: Pick<Models, "getModel" | "completeSimple">;
-  /** Undefined: no title model is configured, so the slug fallback is used. */
+  /** Undefined: no title model is configured, so a title is derived from the goal. */
   titleModel?: ModelRef;
-  existingNames: Iterable<string>;
   signal?: AbortSignal;
   /** Test seam; defaults to TITLE_TIMEOUT_MS. */
   timeoutMs?: number;
@@ -38,7 +38,7 @@ export function sanitizeName(raw: string, maxLength = MAX_NAME_LENGTH): string {
 export function slugFromGoal(goal: string): string {
   const all = words(goal);
   const meaningful = all.filter((w) => !STOP_WORDS.has(w));
-  const picked = (meaningful.length ? meaningful : all).slice(0, MAX_WORDS);
+  const picked = (meaningful.length ? meaningful : all).slice(0, MAX_FALLBACK_WORDS);
   return sanitizeName(picked.join("-")) || "graph";
 }
 
@@ -54,10 +54,21 @@ export function uniqueName(base: string, existing: Iterable<string>): string {
   }
 }
 
-const SYSTEM = "You name software projects. Reply with ONLY a 2 to 4 word kebab-case name for the goal (lowercase letters, digits and hyphens), nothing else.";
+const SYSTEM = 'You name software projects. Reply with ONLY a short human title of 2 to 5 words, using spaces and normal capitalisation, e.g. "Simplify graph nodes". No quotes, Markdown or slug.';
 
-/** Ask the title model for a name. Returns "" on any failure. */
-async function askModel(goal: string, opts: GenerateNameOptions): Promise<string> {
+function sanitizeTitle(raw: string): string {
+  const line = raw.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? "";
+  const cleaned = line.replace(/^title:\s*/i, "").replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}+]+$/gu, "");
+  // Tolerate models that still reply with a slug; preserve hyphenated words in prose.
+  const spaced = /^[\w-]+$/.test(cleaned) ? cleaned.replace(/[-_]+/g, " ") : cleaned;
+  const parts = spaced.split(/\s+/).slice(0, 5);
+  const text = parts.join(" ");
+  if (parts.length < 2 || text.length > 100 || !sanitizeName(text)) return "";
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+/** Ask the title model for a title. Returns "" on failure. */
+async function askModel(goal: string, opts: GenerateTitleOptions): Promise<string> {
   const { models, titleModel } = opts;
   if (!models || !titleModel) return "";
   const model = models.getModel(titleModel.provider, titleModel.modelId);
@@ -73,16 +84,14 @@ async function askModel(goal: string, opts: GenerateNameOptions): Promise<string
     });
     const call = models.completeSimple(
       model,
-      { systemPrompt: SYSTEM, messages: [{ role: "user", content: `Goal: ${goal.trim().slice(0, 600)}\nName:`, timestamp: Date.now() }] },
+      { systemPrompt: SYSTEM, messages: [{ role: "user", content: `Goal: ${goal.trim().slice(0, 600)}\nTitle:`, timestamp: Date.now() }] },
       { maxTokens: 24, signal: controller.signal, sessionId: randomUUID() },
     );
     call.catch(() => {}); // a late rejection after the timeout must not go unhandled
     const reply = await Promise.race([call, timedOut]);
     if (reply === "timeout" || reply.stopReason === "error" || reply.stopReason === "aborted") return "";
     const text = reply.content.map((p) => (p.type === "text" ? p.text : "")).join("");
-    const firstLine = text.split("\n").map((l) => l.trim()).find(Boolean) ?? "";
-    const words4 = words(firstLine).slice(0, MAX_WORDS);
-    return sanitizeName(words4.join("-"));
+    return sanitizeTitle(text);
   } catch {
     return "";
   } finally {
@@ -91,17 +100,11 @@ async function askModel(goal: string, opts: GenerateNameOptions): Promise<string
   }
 }
 
-/**
- * A unique, valid graph name for a goal: the title model's 2-4 word kebab-case suggestion, or a slug of the goal's
- * first words when there is no model, it errors or it takes more than 10 s. Never throws.
- */
-export async function generateGraphName(goal: string, opts: GenerateNameOptions): Promise<string> {
-  let existing: string[] = [];
-  try { existing = [...opts.existingNames]; } catch {}
+/** Model title, or a display title from the goal's first meaningful words. */
+export async function generateGraphTitle(goal: string, opts: GenerateTitleOptions): Promise<string> {
   try {
-    const suggested = await askModel(String(goal ?? ""), opts);
-    return uniqueName(suggested || slugFromGoal(String(goal ?? "")), existing);
-  } catch {
-    return uniqueName("graph", existing);
-  }
+    const title = await askModel(goal, opts);
+    if (title) return title;
+  } catch { /* fall back if model resolution throws */ }
+  return humanizeGraphId(slugFromGoal(goal));
 }

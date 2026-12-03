@@ -1,5 +1,6 @@
 /** Pure ordering helpers for the project sidebar's graph list. */
-import type { GraphSummary } from "./api.ts";
+import { graphTitle } from "../shared/graphTitle.ts";
+import type { GraphSummary, ProjectSummary } from "./api.ts";
 
 /** A finished graph always sorts after every non-finished graph. */
 export function isFinishedGraph(g: Pick<GraphSummary, "status">): boolean {
@@ -23,4 +24,22 @@ export function sortGraphs(list: GraphSummary[]): GraphSummary[] {
   return list.map((g, i) => ({ g, i }))
     .sort((a, b) => graphRank(a.g) - graphRank(b.g) || a.g.name.localeCompare(b.g.name) || a.i - b.i)
     .map((x) => x.g);
+}
+
+export function splitGraphs(list: GraphSummary[]) {
+  const unfinished: GraphSummary[] = [];
+  const finished: GraphSummary[] = [];
+  for (const g of sortGraphs(list)) (isFinishedGraph(g) ? finished : unfinished).push(g);
+  return { unfinished, finished };
+}
+
+export function searchGraphs(projects: ProjectSummary[], lists: Record<string, GraphSummary[] | undefined>, query: string) {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return [];
+  return projects.flatMap((project) => {
+    if (project.missing) return [];
+    const matches = (lists[project.id] ?? []).filter((g) =>
+      g.name.toLowerCase().includes(needle) || graphTitle(g.name, g.title).toLowerCase().includes(needle));
+    return sortGraphs(matches).map((graph) => ({ project, graph }));
+  });
 }

@@ -108,7 +108,7 @@ describe("Architect proposals", () => {
     expect(saved.version).toBe(1);
     expect(saved.nodes).toHaveLength(2);
     expect(existsSync(stateFile(dataDir, "g", "proposal.json"))).toBe(false);
-    expect(readdirSync(join(dir, ".graph/g"))).toEqual(["graph.json"]);
+    expect(readdirSync(join(dir, ".graph/g")).sort()).toEqual(["graph.json", "meta.json"]);
     // The project's git history is untouched: no app commit.
     expect(execFileSync("git", ["log", "-1", "--format=%s"], { cwd: dir, encoding: "utf8" }).trim()).toBe("initial");
   });

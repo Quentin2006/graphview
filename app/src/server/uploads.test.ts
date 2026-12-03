@@ -512,8 +512,8 @@ describe("Apply saves the reference screenshots", () => {
     expect(readFileSync(join(refs("g"), "shot-1.png")).equals(PNG)).toBe(true);
     expect(readFileSync(join(refs("g"), "shot-2.jpg")).equals(JPEG)).toBe(true);
     expect(readdirSync(refs("g")).sort()).toEqual(["shot-1.png", "shot-2.jpg"]);
-    // graph.json plus refs/ is all Apply wrote in the project
-    expect(readdirSync(join(dir, ".graph", "g")).sort()).toEqual(["graph.json", "refs"]);
+    // Apply adds only graph.json and refs/ alongside the title metadata saved at creation.
+    expect(readdirSync(join(dir, ".graph", "g")).sort()).toEqual(["graph.json", "meta.json", "refs"]);
     const items = (await eng.items(meta.conversationId)).items;
     expect(items.some((i) => i.kind === "sys" && /Proposal saved as v1/.test(i.text) && /shot-1\.png/.test(i.text))).toBe(true);
     // the validated graph needs no declaration of the screenshot files

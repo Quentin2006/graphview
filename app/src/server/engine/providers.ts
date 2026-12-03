@@ -32,7 +32,7 @@ export function builtinProviders(): Provider[] {
   return [anthropicProvider(), openaiProvider(), openaiCodexProvider(), opencodeGoProvider(), opencodeProvider(), githubCopilotProvider()] as Provider[];
 }
 
-export const isBuiltinProvider = (id: string): boolean => BUILTIN_PROVIDER_IDS.includes(id) || id === "github-copilot";
+export const isBuiltinProvider = (id: string): boolean => BUILTIN_PROVIDER_IDS.includes(id);
 
 // ---------------------------------------------------------------- validation
 

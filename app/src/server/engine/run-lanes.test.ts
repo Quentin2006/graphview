@@ -214,6 +214,53 @@ describe("lane engine", () => {
     await waitDone("g");
     expect(readFileSync(join(dir, ".graph", ".gitignore"), "utf8")).toContain("container.env");
   }, 90_000);
+
+  it("resetting or finishing one graph keeps another graph's lane handles", async () => {
+    // Both graphs use the same node id, so their lane ids can collide.
+    const fake = await setup({ name: "g", goal: "first", version: 1, parallelCap: 1, edges: [],
+      nodes: [node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"])] });
+    mkdirSync(join(dir, ".graph", "other"), { recursive: true });
+    writeFileSync(join(dir, ".graph", "other", "graph.json"), JSON.stringify({
+      name: "other", goal: "second", version: 1, parallelCap: 1, edges: [], defaultModel: "faux/faux-1",
+      nodes: [node("a", "WRITE src/o.ts|O; SUBMIT", ["src/o.ts"])],
+    }, null, 2));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await waitDone("g");
+    expect((await post("/api/graphs/other/run")).status).toBe(200);
+    await waitDone("other");
+    const otherContainers = [...fake.containers].filter(([, c]) => c.labels["graphview.graph"] === "other").map(([n]) => n);
+    const gContainers = [...fake.containers].filter(([, c]) => c.labels["graphview.graph"] === "g").map(([n]) => n);
+    expect(otherContainers).toHaveLength(1);
+    expect(gContainers).toHaveLength(1);
+
+    /** The other graph's handle is still cached: listing its containers needs no reattach (`container exists`). */
+    const expectOtherHandleKept = async () => {
+      const mark = fake.calls.length;
+      const listed = await json("/api/graphs/other/containers");
+      expect(listed.status).toBe(200);
+      expect(listed.body.containers).toHaveLength(1);
+      expect(fake.calls.slice(mark).filter((c) => c[0] === "container" && c[1] === "exists")).toEqual([]);
+    };
+    await expectOtherHandleKept();
+
+    let mark = fake.calls.length;
+    const reset = await post("/api/graphs/g/run/reset", { force: true });
+    expect(reset.status).toBe(200);
+    const resetCalls = fake.calls.slice(mark);
+    expect(resetCalls.some((c) => c[0] === "rm" && c.includes(gContainers[0]!))).toBe(true);
+    expect(resetCalls.some((c) => c.includes(otherContainers[0]!))).toBe(false);
+    await expectOtherHandleKept();
+
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await waitDone("g");
+    mark = fake.calls.length;
+    const finished = await post("/api/graphs/g/finish", { force: true });
+    expect(finished.status).toBe(200);
+    const finishCalls = fake.calls.slice(mark);
+    expect(finishCalls.some((c) => c[0] === "rm" && c.includes(gContainers[0]!))).toBe(true);
+    expect(finishCalls.some((c) => c.includes(otherContainers[0]!))).toBe(false);
+    await expectOtherHandleKept();
+  }, 120_000);
 });
 
 /** Helper for the confinement test: start the run and wait for it to finish. */

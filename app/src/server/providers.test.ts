@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { FileCredentialStore } from "./engine/credentials.ts";
 import { createGraphviewModels } from "./engine/models.ts";
 import { NO_MODEL_MESSAGE, SettingsError, SettingsService, newestSonnet, parseSettings } from "./engine/settings.ts";
-import { KEYLESS_PLACEHOLDER, buildEndpointProvider, checkBaseUrl, checkEndpointId, endpointModels, isBuiltinProvider } from "./engine/providers.ts";
+import { KEYLESS_PLACEHOLDER, buildEndpointProvider, builtinProviders, checkBaseUrl, checkEndpointId, endpointModels, isBuiltinProvider } from "./engine/providers.ts";
+import { BUILTIN_PROVIDER_IDS, RESERVED_PROVIDER_IDS } from "../shared/settings.ts";
 
 let configDir: string;
 const settingsFile = () => join(configDir, "settings.json");
@@ -54,6 +55,14 @@ describe("built-in providers", () => {
     expect(checkEndpointId("github-copilot").ok).toBe(false);
     expect(models.getProvider("github-copilot")?.auth.oauth?.isSubscription).toBe(true);
     expect(models.getModels("github-copilot").length).toBeGreaterThan(0);
+  });
+
+  it("lists every built-in provider id in display order, GitHub Copilot last", () => {
+    expect(BUILTIN_PROVIDER_IDS).toEqual(builtinProviders().map((p) => p.id));
+    expect(BUILTIN_PROVIDER_IDS.at(-1)).toBe("github-copilot");
+    expect(RESERVED_PROVIDER_IDS.filter((id) => id === "github-copilot")).toHaveLength(1);
+    for (const id of BUILTIN_PROVIDER_IDS) expect(isBuiltinProvider(id)).toBe(true);
+    expect(isBuiltinProvider("my-gateway")).toBe(false);
   });
 
   it("sends the OpenCode session header on an opencode-go request with a stored key and a sessionId", async () => {

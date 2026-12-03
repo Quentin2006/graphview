@@ -242,7 +242,9 @@ function GraphRow({ g, project, showProject, current, onOpen, onGraphDeleted, on
         : <>Delete “{title}”?</>;
     const label = isFinish ? "Finish" : isReset ? "Reset" : "Delete";
     const btnClass = isFinish || isReset ? "primary" : "danger";
-    const action = isFinish ? finish : isReset ? reset : () => del();
+    // Delete has no unsaved-work guard on the server, so only finish and reset can be forced.
+    const action = isFinish ? finish : isReset ? reset : null;
+    const forceVerb = isFinish ? "finish the graph" : "reset the run";
     return (
       <div className="trow confirm" onClick={(e) => e.stopPropagation()}>
         <div className="confirmbox">
@@ -256,14 +258,14 @@ function GraphRow({ g, project, showProject, current, onOpen, onGraphDeleted, on
             </details>
           )}
           <button className={"sm " + btnClass} disabled={busy}
-            onClick={() => void action()}
-            title={unsaved.length > 0 ? "Proceed anyway (deletes unmerged work)" : undefined}>
+            onClick={() => void (action ? action() : del())}
+            title={action && unsaved.length > 0 ? "Check again; stops if unmerged work remains" : undefined}>
             {busy ? "…" : label}
           </button>
-          {unsaved.length > 0 && (
+          {action && unsaved.length > 0 && (
             <button className="sm primary" disabled={busy}
               onClick={() => void action(true)}
-              title="Skip guard and force delete">Force</button>
+              title={`Skip the unsaved-work check and ${forceVerb} anyway (unmerged work is lost)`}>Force</button>
           )}
           <button className="sm" disabled={busy} onClick={() => setConfirming("")}>Keep</button>
         </div>
@@ -314,8 +316,11 @@ function ProjectNode({ project, graphs, open, onToggle, onRemoved, onNewGraph, .
     try { return localStorage.getItem(storageKey) === "1"; } catch { return false; }
   });
   const toggleFinished = () => {
-    setShowFinished(!showFinished);
-    try { localStorage.setItem(storageKey, showFinished ? "0" : "1"); } catch { /* storage unavailable */ }
+    setShowFinished((shown) => {
+      const next = !shown;
+      try { localStorage.setItem(storageKey, next ? "1" : "0"); } catch { /* storage unavailable */ }
+      return next;
+    });
   };
   const groups = useMemo(() => graphs ? splitGraphs(graphs) : undefined, [graphs]);
   const graphRow = (g: GraphSummary) => <GraphRow key={g.name} g={g} project={project} {...graphActions} />;

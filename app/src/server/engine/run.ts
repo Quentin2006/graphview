@@ -678,8 +678,11 @@ export function createRunEngine(opts: RunEngineOptions): {
   const podmanRunner = opts.podmanRunner ?? fakePodmanRunner ?? systemPodmanRunner;
   const shortHash = projectId(projectDir).slice(0, 8);
   const bundledDockerfile = opts.bundledDockerfile ?? new URL("../../../docker/Dockerfile", import.meta.url).pathname;
-  /** Lane id → live container handle. Survives node boundaries; reattached by label after a restart. */
+  /** (graph, lane id) → live container handle. Survives node boundaries; reattached by label after a restart.
+   *  Keyed by graph too: lane ids (often node ids) repeat across graphs of one project. */
   const laneHandles = new Map<string, LaneHandle>();
+  const laneKey = (graph: string, lane: string) => `${graph}\u0000${lane}`;
+  const laneKeyGraph = (key: string) => key.slice(0, key.indexOf("\u0000"));
   /** Legacy worktrees only in the historical test default; production always uses lane clones. */
   const spacesFor = (graph: Graph, name: string): any => legacyHostTests()
     ? mapLegacyWorkspaces(graph, name, projectDir, worktreeRoot) as any
@@ -1085,7 +1088,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       const image = await ensureImage({ projectDir, bundledDockerfile, dataDir, runner: podmanRunner });
       if (!image.ok) return { ok: false, error: image.error };
       const prior = (await readRun(name))?.lanes[lane];
-      handle = laneHandles.get(lane);
+      handle = laneHandles.get(laneKey(name, lane));
       if (!handle || prior?.imageHash !== image.hash) {
         // Reattach by name/label first: containers survive a Graphview restart.
         handle = await attachLaneContainer(containerName, podmanRunner).catch(() => null) ?? undefined;
@@ -1110,7 +1113,7 @@ export function createRunEngine(opts: RunEngineOptions): {
             d.notes = [...(d.notes ?? []), started.note!];
           }, ctx).catch(() => {});
         }
-        laneHandles.set(lane, handle);
+        laneHandles.set(laneKey(name, lane), handle);
       }
     }
 
@@ -1135,6 +1138,26 @@ export function createRunEngine(opts: RunEngineOptions): {
     return { ok: true, cwd: dir, isolation, lane, branch, target, ...(handle ? { handle } : {}) };
   }
 
+  /** Stop and remove every container labelled with this graph (including ones reattached after a restart),
+   *  then forget only those lanes' handles. Other graphs' lane handles stay untouched. */
+  async function removeGraphContainers(name: string): Promise<void> {
+    const owned = await listGraphviewContainers(podmanRunner).catch(() => []);
+    const removed = new Set<string>();
+    for (const c of owned.filter((x) => x.labels["graphview.graph"] === name &&
+      (!opts.serverId || !x.labels["graphview.server"] || x.labels["graphview.server"] === opts.serverId))) {
+      const lane = c.labels["graphview.lane"];
+      const cached = lane ? laneHandles.get(laneKey(name, lane)) : undefined;
+      const handle = (cached?.name === c.name ? cached : undefined) ?? await attachLaneContainer(c.name, podmanRunner).catch(() => null);
+      if (handle) { await handle.stop().catch(() => {}); await handle.remove().catch(() => {}); }
+      else await podmanRunner(["rm", "-f", c.name], { timeoutMs: 60_000 }).catch(() => undefined);
+      removed.add(c.name);
+      if (lane) laneHandles.delete(laneKey(name, lane));
+    }
+    for (const [key, handle] of [...laneHandles]) {
+      if (laneKeyGraph(key) === name && removed.has(handle.name)) laneHandles.delete(key);
+    }
+  }
+
   async function ensureImageCachedHash(): Promise<string> {
     const result = await ensureImage({ projectDir, bundledDockerfile, dataDir, runner: podmanRunner });
     return result.ok ? result.hash : "";
@@ -1148,7 +1171,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       const r = await runShell(command, timeoutMs, signal, rec?.workspaceDir ?? projectDir);
       return { ...r, killed: r.killed };
     }
-    const handle = laneHandles.get(rec.lane);
+    const handle = laneHandles.get(laneKey(name, rec.lane));
     if (!handle) return { ok: false, out: "lane container is not running", code: 125, killed: false, groupAlive: false };
     const result = await handle.exec(["bash", "-lc", command], { cmd: ["bash", "-lc", command], timeoutMs, signal, onOutput, cwd: rec.workspaceDir ?? undefined });
     return { ok: result.ok, out: result.out, code: result.code, killed: result.killed, groupAlive: false };
@@ -3343,9 +3366,9 @@ ${pr.body}`;
           for (const c of await listGraphviewContainers(podmanRunner).catch(() => [])) {
             if (c.labels["graphview.graph"] !== name || c.labels["graphview.server"] !== (opts.serverId ?? "graphview")) continue;
             const lane = c.labels["graphview.lane"];
-            if (lane && !laneHandles.has(lane)) {
+            if (lane && !laneHandles.has(laneKey(name, lane))) {
               const handle = await attachLaneContainer(c.name, podmanRunner).catch(() => null);
-              if (handle) laneHandles.set(lane, handle);
+              if (handle) laneHandles.set(laneKey(name, lane), handle);
             }
           }
         }
@@ -3552,9 +3575,8 @@ ${pr.body}`;
       if (legacyHostTests()) await removeLegacyWorktrees(name, doc?.forks ?? {}, projectDir, worktreeRoot);
       else await removeGraphLanes(dataDir, projectDir, name);
       await removeGraphWorktrees(name, doc?.forks ?? {}, projectDir, worktreeRoot);
-      for (const [lane, handle] of [...laneHandles]) {
-        const label = await handle.inspect().then((i) => i.labels["graphview.graph"]).catch(() => undefined);
-        if (label === name) { await handle.remove().catch(() => {}); laneHandles.delete(lane); }
+      for (const [key, handle] of [...laneHandles]) {
+        if (laneKeyGraph(key) === name) { await handle.remove().catch(() => {}); laneHandles.delete(key); }
       }
       locks.delete(name);
     },
@@ -3575,15 +3597,7 @@ ${pr.body}`;
       if (doc.status === "running") await this.pauseRun(name);
       const current = await readRun(name);
       const previous: GraphStatus = current?.status ?? doc.status;
-      // Remove every container labelled with this graph, including ones reattached after a restart.
-      const owned = await listGraphviewContainers(podmanRunner).catch(() => []);
-      for (const c of owned.filter((x) => x.labels["graphview.graph"] === name &&
-        (!opts.serverId || !x.labels["graphview.server"] || x.labels["graphview.server"] === opts.serverId))) {
-        const handle = laneHandles.get(c.labels["graphview.lane"] ?? "") ?? await attachLaneContainer(c.name, podmanRunner).catch(() => null);
-        if (handle) { await handle.stop().catch(() => {}); await handle.remove().catch(() => {}); }
-        else await podmanRunner(["rm", "-f", c.name], { timeoutMs: 60_000 }).catch(() => undefined);
-      }
-      for (const [lane] of [...laneHandles]) laneHandles.delete(lane);
+      await removeGraphContainers(name);
       await removeGraphLanes(dataDir, projectDir, name);
       await deleteGraphBranches({ hostRepo: projectDir, graph: name, runner: gitRunner }).catch(() => {});
       await harness.commit(async (tx) => {
@@ -3610,19 +3624,10 @@ ${pr.body}`;
         if (!guard.ok) return { ok: false, error: "cannot reset: there is unsaved work", unsaved: guard.unsaved };
       }
       const previous: GraphStatus = doc.status;
-      // Remove every container labelled with this graph, including ones reattached after a restart.
-      const owned = await listGraphviewContainers(podmanRunner).catch(() => []);
-      for (const c of owned.filter((x) => x.labels["graphview.graph"] === name &&
-        (!opts.serverId || !x.labels["graphview.server"] || x.labels["graphview.server"] === opts.serverId))) {
-        const handle = laneHandles.get(c.labels["graphview.lane"] ?? "") ?? await attachLaneContainer(c.name, podmanRunner).catch(() => null);
-        if (handle) { await handle.stop().catch(() => {}); await handle.remove().catch(() => {}); }
-        else await podmanRunner(["rm", "-f", c.name], { timeoutMs: 60_000 }).catch(() => undefined);
-      }
-      for (const [lane] of [...laneHandles]) laneHandles.delete(lane);
+      await removeGraphContainers(name);
       await removeGraphLanes(dataDir, projectDir, name);
       await deleteGraphBranches({ hostRepo: projectDir, graph: name, runner: gitRunner }).catch(() => {});
-      // Retire RunDoc/NodeIndex/LockDoc but KEEP graph.json and Architect conversation.
-      // See forgetGraph ~line 3448 for the pattern.
+      // Retire RunDoc/NodeIndex/LockDoc but KEEP graph.json and Architect conversation (like forgetGraph).
       const docForRetire = await readRun(name);
       if (docForRetire) {
         for (const rec of Object.values(docForRetire.nodes)) { await abortConversation(rec); await abortCommand(rec); }
@@ -3657,7 +3662,7 @@ ${pr.body}`;
       const out: LaneInspection[] = [];
       for (const [lane, info] of Object.entries(doc.lanes ?? {})) {
         if (!info?.container) continue;
-        const handle = laneHandles.get(lane) ?? await attachLaneContainer(info.container, podmanRunner).catch(() => null);
+        const handle = laneHandles.get(laneKey(name, lane)) ?? await attachLaneContainer(info.container, podmanRunner).catch(() => null);
         if (!handle) continue;
         const inspection = await handle.inspect().catch(() => null);
         if (inspection) out.push({ ...inspection, node: info.node ?? undefined });
@@ -3676,7 +3681,7 @@ ${pr.body}`;
           if (d.isDirectory()) graphs.push(d.name);
       } catch { /* no graphs yet */ }
       const removed = await reapStaleContainers({ liveGraphs: graphs, serverId: opts.serverId ?? "graphview", runner: podmanRunner });
-      for (const [lane, handle] of [...laneHandles]) if (removed.includes(handle.name)) laneHandles.delete(lane);
+      for (const [key, handle] of [...laneHandles]) if (removed.includes(handle.name)) laneHandles.delete(key);
       return removed;
     },
 
@@ -3702,9 +3707,10 @@ ${pr.body}`;
         for (const c of await listGraphviewContainers(podmanRunner).catch(() => [])) {
           if (c.labels["graphview.server"] !== (opts.serverId ?? "graphview")) continue;
           const lane = c.labels["graphview.lane"];
-          if (lane && !laneHandles.has(lane)) {
+          const graphLabel = c.labels["graphview.graph"];
+          if (lane && graphLabel && !laneHandles.has(laneKey(graphLabel, lane))) {
             const handle = await attachLaneContainer(c.name, podmanRunner).catch(() => null);
-            if (handle) laneHandles.set(lane, handle);
+            if (handle) laneHandles.set(laneKey(graphLabel, lane), handle);
           }
         }
       }

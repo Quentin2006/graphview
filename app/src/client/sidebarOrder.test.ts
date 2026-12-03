@@ -36,6 +36,17 @@ describe("sidebar graph order", () => {
     expect(sortGraphs([a, b, c]).map((x) => x.goal)).toEqual(["", "duplicate", ""]);
   });
 
+  it("breaks ties by the displayed title, not the id", () => {
+    const zebra = g("a-first-id", "draft", { title: "Zebra work" });
+    const apple = g("z-last-id", "draft", { title: "Apple work" });
+    const legacy = g("middle_graph");
+    expect(sortGraphs([zebra, legacy, apple]).map((x) => graphTitle(x.name, x.title)))
+      .toEqual(["Apple work", "Middle graph", "Zebra work"]);
+    const doneZ = g("a-done", "finished", { title: "Zulu" });
+    const doneA = g("z-done", "finished", { title: "Alpha" });
+    expect(splitGraphs([doneZ, doneA]).finished.map((x) => x.name)).toEqual(["z-done", "a-done"]);
+  });
+
   it("does not mutate its input", () => {
     const list = [g("b", "finished"), g("a")];
     const copy = [...list];

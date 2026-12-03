@@ -81,7 +81,7 @@ export async function setupGraph(args: {
     notes.push(`Created fork branch ${branch} from ${from}.`);
   }
   // Podman is required only when a node actually needs a container.
-  if (graph.nodes.some((n) => (n.kind === undefined || n.kind === "agent" || n.kind === "command" || n.kind === "join") && n.isolation !== "host")) {
+  if (graph.nodes.some((n) => (n.kind === undefined || n.kind === "agent" || n.kind === "join") && n.isolation !== "host")) {
     const podman = args.podmanRunner
       ? await detectPodman(args.podmanRunner, true)
       : await detectPodman();

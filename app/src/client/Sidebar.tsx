@@ -20,6 +20,7 @@ export const Icon = {
   Pause: () => <Svg><path d="M5.5 3.5v9M10.5 3.5v9" /></Svg>,
   Check: () => <Svg><path d="m3 8.5 3.2 3.2L13 5" /></Svg>,
   Reopen: () => <Svg><path d="M3.5 7.5a4.5 4.5 0 1 1 .8 3.3M3.5 4v3.5H7" /></Svg>,
+  Reset: () => <Svg><path d="M3 7.5a4.5 4.5 0 0 1 8.6-1.8M13 8.5a4.5 4.5 0 0 1-8.6 1.8M13 4v3.5h-3M3 12V8.5h3" /></Svg>,
   Up: () => <Svg><path d="M8 13V3.5M4 7l4-3.5L12 7" /></Svg>,
   Home: () => <Svg><path d="M2.5 7.6 8 3l5.5 4.6M4 6.8v5.7c0 .4.3.7.7.7h6.6c.4 0 .7-.3.7-.7V6.8" /></Svg>,
   Gear: () => <Svg><g transform="scale(.6667)" strokeWidth="2.4"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" /></g></Svg>,
@@ -30,6 +31,9 @@ export const Icon = {
 };
 
 const errText = (e: unknown) => (e instanceof ApiError ? e.errors.join("; ") : e instanceof Error ? e.message : String(e));
+
+/** Unsaved-work detail returned by Finish / Reset when there is unmerged work. */
+type UnsavedItem = { kind: string; name: string; detail: string };
 
 /** One line of the open graph's Activity section. */
 export interface ActivityRow {
@@ -182,26 +186,44 @@ type GraphActions = Pick<SidebarProps, "current" | "onOpen" | "onGraphDeleted" |
 function GraphRow({ g, project, showProject, current, onOpen, onGraphDeleted, onGraphStatusChanged }: GraphActions & {
   g: GraphSummary; project: ProjectSummary; showProject?: boolean;
 }) {
-  const [confirming, setConfirming] = useState<"" | "delete" | "finish">("");
+  type ConfirmMode = "" | "delete" | "finish" | "reset";
+  const [confirming, setConfirming] = useState<ConfirmMode>("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [unsaved, setUnsaved] = useState<UnsavedItem[]>([]);
   const client = projectApi(project.id);
   const active = current?.projectId === project.id && current.name === g.name;
   const finished = isFinishedGraph(g);
   const title = graphTitle(g.name, g.title);
-  const run = async (fn: () => Promise<unknown>, clear: boolean) => {
-    setBusy(true); setError("");
-    try { await fn(); if (clear) setConfirming(""); }
-    catch (e) { setError(errText(e)); setConfirming(""); }
-    finally { setBusy(false); }
+
+  /** Run an action; if it fails with an ApiError that carries unsaved items, show them and let the user decide whether to force. */
+  const run = async (fn: () => Promise<unknown>, clearOnSuccess: boolean) => {
+    setBusy(true); setError(""); setUnsaved([]);
+    try {
+      await fn();
+      if (clearOnSuccess) setConfirming("");
+    } catch (e) {
+      const items = e instanceof ApiError ? e.unsaved : undefined;
+      if (items?.length) {
+        setUnsaved(items);
+        // Keep the confirm box of the action that was refused so the user can Force it.
+        setConfirming(confirming || (finished ? "reset" : "finish"));
+      } else {
+        setError(errText(e)); setConfirming("");
+      }
+    } finally { setBusy(false); }
   };
   const del = () => run(async () => {
     await client.deleteGraph(g.name);
     onGraphDeleted(project.id, g.name);
   }, true);
-  const finish = () => run(async () => {
-    await client.finishGraph(g.name);
+  const finish = (force?: boolean) => run(async () => {
+    await client.finishGraph(g.name, { force });
     onGraphStatusChanged(project.id, g.name, "finished");
+  }, true);
+  const reset = (force?: boolean) => run(async () => {
+    const r = await client.resetRun(g.name, { force });
+    onGraphStatusChanged(project.id, g.name, r.previousStatus === "finished" ? "paused" : r.previousStatus);
   }, true);
   const reopen = () => run(async () => {
     const { status } = await client.reopenGraph(g.name);
@@ -209,22 +231,47 @@ function GraphRow({ g, project, showProject, current, onOpen, onGraphDeleted, on
   }, false);
   const sub = g.invalid ? (g.error ?? "invalid graph") : graphStatusText(g);
   const tip = [g.name, showProject ? project.path : "", g.goal, g.needYou > 0 ? `${g.needYou} need you` : "", g.invalid ? sub : ""].filter(Boolean).join("\n");
-  if (confirming) {
+
+  const renderConfirmBox = (mode: ConfirmMode) => {
+    const isFinish = mode === "finish";
+    const isReset = mode === "reset";
+    const question = isFinish
+      ? <>Finish “{title}”? Its containers will be stopped.</>
+      : isReset
+        ? <>Reset run for “{title}”? All lane clones and gv branches will be deleted (graph.json kept).</>
+        : <>Delete “{title}”?</>;
+    const label = isFinish ? "Finish" : isReset ? "Reset" : "Delete";
+    const btnClass = isFinish || isReset ? "primary" : "danger";
+    const action = isFinish ? finish : isReset ? reset : () => del();
     return (
       <div className="trow confirm" onClick={(e) => e.stopPropagation()}>
         <div className="confirmbox">
-          <span title={g.name}>{confirming === "finish"
-            ? <>Finish “{title}”? Its containers will be stopped.</>
-            : <>Delete “{title}”?</>}</span>
-          <button className={"sm" + (confirming === "finish" ? " primary" : " danger")} disabled={busy}
-            onClick={() => void (confirming === "finish" ? finish() : del())}>
-            {busy ? "…" : confirming === "finish" ? "Finish" : "Delete"}
+          <span title={g.name}>{question}</span>
+          {unsaved.length > 0 && (
+            <details open className="unsaved" style={{ margin: "4px 0", fontSize: 12 }}>
+              <summary>{unsaved.length} item(s) with unmerged work</summary>
+              <ul style={{ margin: 0, paddingLeft: 16 }}>
+                {unsaved.map((u, i) => <li key={i}>{u.kind}: {u.name} — {u.detail}</li>)}
+              </ul>
+            </details>
+          )}
+          <button className={"sm " + btnClass} disabled={busy}
+            onClick={() => void action()}
+            title={unsaved.length > 0 ? "Proceed anyway (deletes unmerged work)" : undefined}>
+            {busy ? "…" : label}
           </button>
+          {unsaved.length > 0 && (
+            <button className="sm primary" disabled={busy}
+              onClick={() => void action(true)}
+              title="Skip guard and force delete">Force</button>
+          )}
           <button className="sm" disabled={busy} onClick={() => setConfirming("")}>Keep</button>
         </div>
       </div>
     );
-  }
+  };
+  
+  if (confirming) return renderConfirmBox(confirming);
   return (
     <>
       <div className={"trow" + (active ? " active" : "") + (finished ? " finished" : "")} onClick={() => onOpen(project.id, g.name)} title={tip}>
@@ -236,8 +283,12 @@ function GraphRow({ g, project, showProject, current, onOpen, onGraphDeleted, on
         {g.needYou > 0 && <span className="bang hide-on-hover" title={`${g.needYou} need you`} aria-label={`${g.needYou} need you`}>!</span>}
         <span className="acts graph-acts" onClick={(e) => e.stopPropagation()}>
           {finished ? (
-            <button className="iconbtn hov" title="Reopen graph" aria-label={`Reopen graph ${title}`} disabled={busy}
-              onClick={() => void reopen()}><Icon.Reopen /></button>
+            <>
+              <button className="iconbtn hov" title="Reopen graph" aria-label={`Reopen graph ${title}`} disabled={busy}
+                onClick={() => void reopen()}><Icon.Reopen /></button>
+              <button className="iconbtn hov" title="Reset run (delete lanes/branches, keep graph.json)" aria-label={`Reset run for graph ${title}`} disabled={busy}
+                onClick={() => { setError(""); setConfirming("reset"); }}><Icon.Reset /></button>
+            </>
           ) : (
             <button className="iconbtn hov" title="Finish graph (stop its containers)" aria-label={`Finish graph ${title}`} disabled={busy}
               onClick={() => { setError(""); setConfirming("finish"); }}><Icon.Check /></button>

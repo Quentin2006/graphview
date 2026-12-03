@@ -51,16 +51,23 @@ export interface GraphData {
 
 async function json<T>(res: Response): Promise<T> {
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new ApiError(res.status, (body as { errors?: string[] }).errors ?? [res.statusText]);
+  if (!res.ok) {
+    const errors = (body as { errors?: string[] }).errors ?? [res.statusText];
+    const unsaved = (body as { unsaved?: Array<{ kind: string; name: string; detail: string }> }).unsaved;
+    throw new ApiError(res.status, errors, unsaved);
+  }
   return body as T;
 }
 export class ApiError extends Error {
   status: number;
   errors: string[];
-  constructor(status: number, errors: string[]) {
+  /** Present when the server returns unsaved-work details (Finish / Reset guard). */
+  unsaved?: Array<{ kind: string; name: string; detail: string }>;
+  constructor(status: number, errors: string[], unsaved?: Array<{ kind: string; name: string; detail: string }>) {
     super(errors.join("; "));
     this.status = status;
     this.errors = errors;
+    this.unsaved = unsaved;
   }
 }
 
@@ -114,12 +121,18 @@ function makeProjectApi(projectId: string) {
     setNodeModel: (name: string, node: string, model: string | null) =>
       post(`${nodePath(name, node)}/model`, { model }).then((r) => json<{ ok: true; graph: Graph }>(r)),
     deleteGraph: (name: string) => fetch(graphPath(name), { method: "DELETE" }).then((r) => json<{ ok: true }>(r)),
-    /** Stop and remove the graph's containers and lane clones; mark the graph finished. */
-    finishGraph: (name: string) =>
-      post(`${graphPath(name)}/finish`).then((r) => json<{ ok: true; previousStatus: string }>(r)),
+    /** Stop and remove the graph's containers and lane clones; mark the graph finished.
+     *  With force:true skips the unsaved-work guard.
+     *  Throws ApiError with unsaved items when refused.
+     */
+    finishGraph: (name: string, opts?: { force?: boolean }) =>
+      post(`${graphPath(name)}/finish`, opts).then((r) => json<{ ok: true; previousStatus: string; unsaved?: Array<{ kind: string; name: string; detail: string }> }>(r)),
     /** Return a finished graph to the status it had before finishing. */
     reopenGraph: (name: string) =>
       post(`${graphPath(name)}/reopen`).then((r) => json<{ ok: true; status: string }>(r)),
+    /** Reset run: refuse while running, check for unsaved work (force skips), delete lanes/branches, retire state but keep graph.json/Architect. */
+    resetRun: (name: string, opts?: { force?: boolean }) =>
+      post(`${graphPath(name)}/run/reset`, opts).then((r) => json<{ ok: true; previousStatus: string; unsaved?: Array<{ kind: string; name: string; detail: string }> }>(r)),
     /** `attachments` are ids returned by uploadImage. */
     architectMessage: (name: string, text: string, attachments?: string[]) =>
       post(`${graphPath(name)}/architect/messages`, { text, ...(attachments?.length ? { attachments } : {}) })

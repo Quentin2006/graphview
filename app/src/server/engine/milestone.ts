@@ -5,7 +5,7 @@ import { execFile } from "node:child_process";
 import { resolve, sep } from "node:path";
 import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
-import type { Graph, GraphNode, MilestoneSpec } from "../../shared/types.ts";
+import type { Graph, GraphNode } from "../../shared/types.ts";
 
 type RunNodes = Record<string, { status: string; outputFiles: string[] | null }>;
 
@@ -31,7 +31,7 @@ async function differingFromHead(projectDir: string, files: string[], all = fals
 
 /** Candidate files a legacy milestone may commit. */
 export async function candidateFiles(
-  graph: Graph, nodes: RunNodes, projectDir: string, joinFiles: Record<string, string[]> = {}, scope: MilestoneSpec["scope"] = "graph",
+  graph: Graph, nodes: RunNodes, projectDir: string, joinFiles: Record<string, string[]> = {}, scope: "working-tree" | "graph" = "graph",
 ): Promise<string[]> {
   if (scope === "working-tree") return differingFromHead(projectDir, [], true);
   const produced = graph.nodes

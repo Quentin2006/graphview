@@ -63,7 +63,7 @@ const head = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…`
 const tail = (s: string, n: number) => (s.length > n ? `…${s.slice(s.length - n + 1)}` : s);
 
 const KINDS: Record<string, ToolKind> = {
-  bash: "shell", powershell: "shell",
+  bash: "shell", powershell: "shell", run_command: "shell",
   edit: "edit", write: "write", read: "read",
   search: "search", grep: "search", find: "search",
   list_files: "list", ls: "list",
@@ -128,6 +128,7 @@ function summarize(name: string, args: any): string {
     case "read": return `read ${a.path ?? ""}${a.offset ? `:${a.offset}` : ""}`;
     case "edit": case "write": return `${name} ${a.path ?? ""}`;
     case "bash": return `bash ${head(String(a.command ?? "").split("\n")[0]!, 100)}`;
+    case "run_command": return `run_command ${head(String(a.command ?? "").split(/\r?\n/)[0]!, 100)}${a.timeout != null && a.timeout !== 600 ? ` (timeout ${a.timeout}s)` : ""}`;
     case "list_files": return `list_files ${a.glob ?? "(all)"}`;
     case "search": return `search ${JSON.stringify(a.pattern ?? "")}${a.glob ? ` in ${a.glob}` : ""}`;
     case "propose_graph": {

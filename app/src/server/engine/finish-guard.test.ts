@@ -108,23 +108,21 @@ describe("detectUnsavedWork", () => {
 
   it("detects unmerged graph branch content", async () => {
     await ensureGraphBranch({ hostRepo: host, graph: "demo" });
-    // Make a new commit on the graph branch that's ahead of main
+    // Commit on the graph branch so it is ahead of main.
+    await git(host, "checkout", "-q", "gv/demo/main");
     await write(host, "branch.txt", "branch work\n");
     await git(host, "add", "-A");
     await git(host, "commit", "-qm", "branch work");
-    
+    await git(host, "checkout", "-q", "main");
+    expect(await head(host, "gv/demo/main")).not.toBe(await head(host, "main"));
+
     const result = await detectUnsavedWork({
       dataDir, projectDir: host, graph: "demo",
       baseBranch: "main", graphBranch: "gv/demo/main", runner: systemGitRunner,
     });
-    // The guard should detect that gv/demo/main is ahead of main
-    if (!result.ok) {
-      expect(result.unsaved).toBeDefined();
-      expect(result.unsaved!.some(u => u.kind === "branch")).toBe(true);
-    } else {
-      // If somehow clean (e.g., same commit), that's also valid
-      expect(result.ok).toBe(true);
-    }
+    expect(result.ok).toBe(false);
+    const unsaved: UnsavedItem[] = result.ok ? [] : result.unsaved;
+    expect(unsaved.some((u) => u.kind === "branch" && u.name === "gv/demo/main")).toBe(true);
   });
 
   it("returns ok when lane work IS merged into graph branch", async () => {

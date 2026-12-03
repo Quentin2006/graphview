@@ -56,6 +56,23 @@ describe("API", () => {
     expect(creates).toBe(1);
   });
 
+  it("removes the new graph folder and meta.json when the Architect cannot start", async () => {
+    const fake = {
+      createArchitect: async () => { throw new Error("model offline"); },
+      sendMessage: async () => {},
+      hasConversation: async () => true,
+    };
+    app = createApp({ projectDir: dir, engine: fake as any, defaultModel: { provider: "faux", modelId: "m" } });
+    const res = await app.request("/api/graphs", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "broken", goal: "Build it" }),
+    });
+    expect(res.status).toBe(500);
+    expect((await res.json()).errors[0]).toMatch(/could not start the Architect: model offline/);
+    expect(existsSync(join(dir, ".graph", "broken"))).toBe(false);
+    expect((await (await get("/api/graphs")).json()).map((g: any) => g.name)).toEqual(["add-dark-mode", "recipe-app-v1"]);
+  });
+
   it("PUT reads the live run view, not a cache", async () => {
     let reads = 0;
     const fake = { run: { runView: async () => { reads++; return { status: "running", nodes: {}, inbox: [] }; } } };

@@ -171,6 +171,49 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
     },
   });
 
+  const runCommandTool = defineTool({
+    name: "run_command",
+    description: "Run bash on the host from the project folder with full permissions and inherited environment. Streams stdout and stderr. Prefer read-only commands unless the user requests an action.",
+    parameters: obj({ command: str(), timeout: opt(int({ minimum: 1, maximum: 2_147_483, description: "Timeout in seconds (default 600)" })) }),
+    replay: "unsafe",
+    outputLimits: { retain: "tail" },
+    execute: async ({ command, timeout = 600 }, api, context) => {
+      const onOutput = (chunk: string) => { void api.output(chunk); };
+      const failed = (message: string, output: string) => text([output, message].filter(Boolean).join("\n"), true);
+      let output: string;
+      let exitCode: number;
+      try {
+        if (api.env?.exec) {
+          const result = await api.env.exec(["bash", "-lc", command], {
+            cwd: opts.projectDir, inheritEnv: true, timeout, onOutput,
+          }, context);
+          output = api.retainedOutput().text;
+          if (!result.ok) {
+            const error = result.error.code === "timeout" ? `command timed out after ${timeout} seconds`
+              : `command failed to run: ${result.error.message}`;
+            return failed(error, output);
+          }
+          exitCode = result.value.exitCode;
+        } else {
+          const result = await run.runArchitectShell(command, timeout * 1000, context.abortSignal, onOutput);
+          output = result.out;
+          const problem = result.timedOut ? `command timed out after ${timeout} seconds`
+            : context.abortSignal?.aborted ? "command was aborted" : "";
+          if (result.groupAlive) {
+            return failed([problem, `command process could not be stopped (pid ${result.pid}); kill it manually`].filter(Boolean).join("; "), output);
+          }
+          if (problem) return failed(problem, output);
+          exitCode = result.code;
+        }
+      } catch (e) {
+        return failed(`command failed to run: ${(e as Error).message}`, api.retainedOutput().text);
+      }
+      if (exitCode === 0) return text(output || "(no output)");
+      const message = `Command exited with code ${exitCode}`;
+      return { ...failed(message, output), diagnostics: [{ severity: "error" as const, code: "exit_code", message }] };
+    },
+  });
+
   const listSkillsTool = defineTool({
     name: "list_skills",
     description: "Read-only: list the effective skills of this project (name, scope, default flag, description).",
@@ -234,7 +277,7 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
 
   const registry = createRegistry();
   // Phase 3: the scheduler task (registered under its own extension; it selects nothing) and the node tools.
-  const architectExtension = defineExtension({ name: "graphview-architect", tools: [readTool, listTool, searchT, inspectTool, proposeTool, listSkillsTool, loadSkillTool, proposeSkillTool] as any });
+  const architectExtension = defineExtension({ name: "graphview-architect", tools: [readTool, listTool, searchT, inspectTool, runCommandTool, proposeTool, listSkillsTool, loadSkillTool, proposeSkillTool] as any });
   const run = createRunEngine({
     projectDir: opts.projectDir,
     ...(opts.skills ? { skills: opts.skills } : {}),
@@ -254,7 +297,7 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
     harness = await Harness.open(storage, {
       models: opts.models,
       registry,
-      // The node sessions' coding tools (read/write/edit/bash) run against the conversation's cwd.
+      // Shell and file tools run against the conversation's cwd.
       env: (target) => new NodeExecutionEnv({ cwd: target.cwd ?? opts.projectDir }),
     }, ctx);
   } catch (e) {
@@ -311,7 +354,7 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
           agent: {
             model, instructions: architectPrompt(graphName, available, skills, architectSkills), cwd: opts.projectDir,
             // pi-durable: an unset maxTurns means unlimited (generation.js checks it before ending a run).
-            // only the read-only Architect tools — never the node extension's bash/submit_output
+            // Architect tools only — never the node extension's bash/submit_output.
             extensions: [architectExtension] as any,
           },
         },

@@ -9,10 +9,10 @@ export const ENDPOINT_APIS: readonly EndpointApi[] = ["openai-completions", "ant
  * Provider ids Graphview registers itself or the pi-ai catalog reserves: a custom endpoint id may never be one of them.
  * Order is also the display order of GET /providers.
  */
-export const BUILTIN_PROVIDER_IDS: readonly string[] = ["anthropic", "openai", "openai-codex", "opencode-go", "opencode"];
+export const BUILTIN_PROVIDER_IDS: readonly string[] = ["anthropic", "openai", "openai-codex", "opencode-go", "opencode", "github-copilot"];
 export const RESERVED_PROVIDER_IDS: readonly string[] = [
   ...BUILTIN_PROVIDER_IDS,
-  "azure", "bedrock", "amazon-bedrock", "google", "google-vertex", "github-copilot", "groq", "mistral", "xai", "openrouter",
+  "azure", "bedrock", "amazon-bedrock", "google", "google-vertex", "groq", "mistral", "xai", "openrouter",
   "deepseek", "cerebras", "together", "fireworks", "faux", "ollama", "lmstudio",
 ];
 

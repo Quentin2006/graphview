@@ -15,6 +15,7 @@ export interface Proposal {
 
 export interface GraphSummary {
   name: string;
+  title?: string;
   goal: string;
   version: number;
   status: string;
@@ -37,6 +38,7 @@ export interface UploadedImage {
 
 export interface GraphData {
   graph: Graph;
+  title?: string;
   live?: LiveRunState | null;
   proposal?: Proposal | null;
   draft?: boolean;
@@ -111,7 +113,7 @@ function makeProjectApi(projectId: string) {
         ...(opts?.model ? { model: opts.model } : {}),
         ...(opts?.attachments?.length ? { attachments: opts.attachments } : {}),
       })
-        .then((r) => json<{ name: string; goal: string; model: string }>(r)),
+        .then((r) => json<{ name: string; title: string; goal: string; model: string }>(r)),
     /** Switch the Architect's model (same conversation). 409 while it is answering. */
     setArchitectModel: (name: string, model: string) =>
       post(`${graphPath(name)}/architect/model`, { model }).then((r) => json<{ ok: true; model: string }>(r)),

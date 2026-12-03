@@ -84,7 +84,11 @@ describe("Architect proposals", () => {
     const proposal = await pendingProposal("g");
 
     // Invalid first, valid retry: two propose_graph calls, the first with errors.
-    const calls = (await conversationItems("g")).filter((i: any) => i.kind === "tool" && i.name === "propose_graph") as any[];
+    // The proposal is saved while the second call is still running, so wait for that call to settle.
+    const calls = await until("both propose_graph calls to settle", async () => {
+      const items = (await conversationItems("g")).filter((i: any) => i.kind === "tool" && i.name === "propose_graph") as any[];
+      return items.length === 2 && items.every((c) => c.status !== "running") ? items : null;
+    });
     expect(calls.map((c) => c.status)).toEqual(["error", "done"]);
     expect(calls[0].result).toMatch(/not produced by any upstream node/);
     expect(calls[0].result).toMatch(/may both write/);
@@ -108,7 +112,7 @@ describe("Architect proposals", () => {
     expect(saved.version).toBe(1);
     expect(saved.nodes).toHaveLength(2);
     expect(existsSync(stateFile(dataDir, "g", "proposal.json"))).toBe(false);
-    expect(readdirSync(join(dir, ".graph/g"))).toEqual(["graph.json"]);
+    expect(readdirSync(join(dir, ".graph/g")).sort()).toEqual(["graph.json", "meta.json"]);
     // The project's git history is untouched: no app commit.
     expect(execFileSync("git", ["log", "-1", "--format=%s"], { cwd: dir, encoding: "utf8" }).trim()).toBe("initial");
   });

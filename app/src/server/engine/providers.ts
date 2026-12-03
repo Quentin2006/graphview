@@ -8,6 +8,7 @@ import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messag
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
+import { githubCopilotProvider } from "@earendil-works/pi-ai/providers/github-copilot";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import { opencodeGoProvider } from "@earendil-works/pi-ai/providers/opencode-go";
@@ -25,10 +26,10 @@ export const KEYLESS_PLACEHOLDER = "not-needed";
 /**
  * The built-in providers Graphview wires:
  * Anthropic (OAuth + key), OpenAI (key), OpenAI Codex (ChatGPT subscription OAuth),
- * OpenCode Go (API key), OpenCode Zen (API key).
+ * OpenCode Go (API key), OpenCode Zen (API key), GitHub Copilot (subscription device-code OAuth or token).
  */
 export function builtinProviders(): Provider[] {
-  return [anthropicProvider(), openaiProvider(), openaiCodexProvider(), opencodeGoProvider(), opencodeProvider()] as Provider[];
+  return [anthropicProvider(), openaiProvider(), openaiCodexProvider(), opencodeGoProvider(), opencodeProvider(), githubCopilotProvider()] as Provider[];
 }
 
 export const isBuiltinProvider = (id: string): boolean => BUILTIN_PROVIDER_IDS.includes(id);

@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, ApiError, projectApi, type BrowseResult, type GraphSummary, type ProjectSummary } from "./api.ts";
 import { finishedCount } from "./status.ts";
-import { sortGraphs } from "./sidebarOrder.ts";
+import { graphTitle } from "../shared/graphTitle.ts";
+import { isFinishedGraph, searchGraphs, splitGraphs } from "./sidebarOrder.ts";
 
 /* ---- Inline SVG icons (stroke = currentColor; sized by svg.ic in styles.css) ---- */
 const Svg = ({ children }: { children: ReactNode }) => (
@@ -10,9 +11,9 @@ const Svg = ({ children }: { children: ReactNode }) => (
 export const Icon = {
   Logo: () => <Svg><circle cx="3.5" cy="8" r="1.8" /><circle cx="12.5" cy="3.5" r="1.8" /><circle cx="12.5" cy="12.5" r="1.8" /><path d="M5.2 7.2 10.8 4.3M5.2 8.8l5.6 2.9" /></Svg>,
   Chevron: () => <Svg><path d="m6 3.5 4.5 4.5L6 12.5" /></Svg>,
-  Folder: () => <Svg><path d="M1.8 4.6c0-.7.5-1.2 1.2-1.2h3l1.4 1.6H13c.7 0 1.2.5 1.2 1.2v5.8c0 .7-.5 1.2-1.2-1.2H3c-.7 0-1.2-.5-1.2-1.2V4.6Z" /></Svg>,
+  Folder: () => <Svg><path d="M1.8 4.6c0-.7.5-1.2 1.2-1.2h3l1.4 1.6H13c.7 0 1.2.5 1.2 1.2v5.8c0 .7-.5 1.2-1.2 1.2H3c-.7 0-1.2-.5-1.2-1.2V4.6Z" /></Svg>,
   Plus: () => <Svg><path d="M8 3v10M3 8h10" /></Svg>,
-  FolderPlus: () => <Svg><path d="M1.8 4.6c0-.7.5-1.2 1.2-1.2h3l1.4 1.6H13c.7 0 1.2.5 1.2 1.2v5.8c0 .7-.5 1.2-1.2-1.2H3c-.7 0-1.2-.5-1.2-1.2V4.6Z" /><path d="M8 7.4v3.2M6.4 9h3.2" /></Svg>,
+  FolderPlus: () => <Svg><path d="M1.8 4.6c0-.7.5-1.2 1.2-1.2h3l1.4 1.6H13c.7 0 1.2.5 1.2 1.2v5.8c0 .7-.5 1.2-1.2 1.2H3c-.7 0-1.2-.5-1.2-1.2V4.6Z" /><path d="M8 7.4v3.2M6.4 9h3.2" /></Svg>,
   Trash: () => <Svg><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.2c0 .4.4.8.8.8h4.2c.4 0 .8-.4.8-.8l.6-8.2M6.8 7v3.8M9.2 7v3.8" /></Svg>,
   X: () => <Svg><path d="m4 4 8 8M12 4l-8 8" /></Svg>,
   Play: () => <Svg><path d="M5 3.2v9.6L12.5 8 5 3.2Z" /></Svg>,
@@ -55,6 +56,8 @@ export interface SidebarProps {
   /** Graph lists per project id; undefined = not loaded yet. */
   graphsByProject: Record<string, GraphSummary[] | undefined>;
   expanded: Record<string, boolean>;
+  query: string;
+  onQueryChange: (query: string) => void;
   current: { projectId: string; name: string | null } | null;
   onToggle: (projectId: string) => void;
   onOpen: (projectId: string, graphName: string) => void;
@@ -63,10 +66,9 @@ export interface SidebarProps {
   onGraphDeleted: (projectId: string, graphName: string) => void;
   /** Enter the "new graph" draft state for a project. */
   onNewGraph: (projectId: string) => void;
-  /** Optional notification when Finish or Reopen changes a graph's status. */
-  onGraphStatusChanged?: (projectId: string, name: string, status: string) => void;
+  onGraphStatusChanged: (projectId: string, name: string, status: string) => void;
   /** Open graph's activity; null when no graph is open. `rows` are by urgency, `done` is collapsed by default. */
-  activity: { graph: string; rows: ActivityRow[]; done: ActivityRow[] } | null;
+  activity: { graph: string; title: string; rows: ActivityRow[]; done: ActivityRow[] } | null;
   collapsed: boolean;
   onToggleCollapsed: () => void;
   /** Rail indicator: something failed / needs the user in any graph. */
@@ -179,65 +181,74 @@ function graphStatusText(g: GraphSummary): string {
   return g.status;
 }
 
-function GraphRow({ g, active, onOpen, onDelete, onFinish, onReset, onReopen }: {
-  g: GraphSummary; active: boolean; onOpen: () => void; onDelete: () => Promise<void>;
-  /** Returns previous status. May throw ApiError with `unsaved` property. */
-  onFinish: (force?: boolean) => Promise<string>;
-  onReset: (force?: boolean) => Promise<string>;
-  onReopen: () => Promise<string>;
+type GraphActions = Pick<SidebarProps, "current" | "onOpen" | "onGraphDeleted" | "onGraphStatusChanged">;
+
+function GraphRow({ g, project, showProject, current, onOpen, onGraphDeleted, onGraphStatusChanged }: GraphActions & {
+  g: GraphSummary; project: ProjectSummary; showProject?: boolean;
 }) {
   type ConfirmMode = "" | "delete" | "finish" | "reset";
   const [confirming, setConfirming] = useState<ConfirmMode>("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [unsaved, setUnsaved] = useState<UnsavedItem[]>([]);
-  const finished = g.status === "finished";
-  
+  const client = projectApi(project.id);
+  const active = current?.projectId === project.id && current.name === g.name;
+  const finished = isFinishedGraph(g);
+  const title = graphTitle(g.name, g.title);
+
   /** Run an action; if it fails with an ApiError that carries unsaved items, show them and let the user decide whether to force. */
-  const run = async <T extends unknown>(fn: (force?: boolean) => Promise<T>, clearOnSuccess: boolean): Promise<T | null> => {
+  const run = async (fn: () => Promise<unknown>, clearOnSuccess: boolean) => {
     setBusy(true); setError(""); setUnsaved([]);
     try {
-      const r = await fn();
+      await fn();
       if (clearOnSuccess) setConfirming("");
-      return r;
     } catch (e) {
-      const ae = e instanceof ApiError ? e : null;
-      const items: UnsavedItem[] | undefined = ae ? (ae as unknown as { unsaved?: UnsavedItem[] }).unsaved : undefined;
+      const items = e instanceof ApiError ? e.unsaved : undefined;
       if (items?.length) {
         setUnsaved(items);
-        // Remember which action was being attempted so we can show the right confirm box
-        const prev = confirming || (finished ? "reset" : "finish");
-        setConfirming(prev as ConfirmMode);
+        // Keep the confirm box of the action that was refused so the user can Force it.
+        setConfirming(confirming || (finished ? "reset" : "finish"));
       } else {
         setError(errText(e)); setConfirming("");
       }
-      return null;
     } finally { setBusy(false); }
   };
-  
-  const del = () => run(onDelete, true).catch(() => {});
-  const finish = (force?: boolean) => run(() => onFinish(force), true);
-  const reset = (force?: boolean) => run(() => onReset(force), true);
-  const reopen = () => run(onReopen, false).catch(() => {});
-  
+  const del = () => run(async () => {
+    await client.deleteGraph(g.name);
+    onGraphDeleted(project.id, g.name);
+  }, true);
+  const finish = (force?: boolean) => run(async () => {
+    await client.finishGraph(g.name, { force });
+    onGraphStatusChanged(project.id, g.name, "finished");
+  }, true);
+  const reset = (force?: boolean) => run(async () => {
+    const r = await client.resetRun(g.name, { force });
+    onGraphStatusChanged(project.id, g.name, r.previousStatus === "finished" ? "paused" : r.previousStatus);
+  }, true);
+  const reopen = () => run(async () => {
+    const { status } = await client.reopenGraph(g.name);
+    onGraphStatusChanged(project.id, g.name, status);
+  }, false);
   const sub = g.invalid ? (g.error ?? "invalid graph") : graphStatusText(g);
-  const tip = [g.goal || g.name, g.needYou > 0 ? `${g.needYou} need you` : "", g.invalid ? sub : ""].filter(Boolean).join("\n");
-  
+  const tip = [g.name, showProject ? project.path : "", g.goal, g.needYou > 0 ? `${g.needYou} need you` : "", g.invalid ? sub : ""].filter(Boolean).join("\n");
+
   const renderConfirmBox = (mode: ConfirmMode) => {
     const isFinish = mode === "finish";
     const isReset = mode === "reset";
-    const title = isFinish
-      ? <>Finish "{g.name}"? Its containers will be stopped.</>
+    const question = isFinish
+      ? <>Finish “{title}”? Its containers will be stopped.</>
       : isReset
-        ? <>Reset run for "{g.name}"? All lane clones and gv branches will be deleted (graph.json kept).</>
-        : <>Delete "{g.name}"?</>;
+        ? <>Reset run for “{title}”? All lane clones and gv branches will be deleted (graph.json kept).</>
+        : <>Delete “{title}”?</>;
     const label = isFinish ? "Finish" : isReset ? "Reset" : "Delete";
     const btnClass = isFinish || isReset ? "primary" : "danger";
-    const action = isFinish ? finish : isReset ? reset : del;
+    // Delete has no unsaved-work guard on the server, so only finish and reset can be forced.
+    const action = isFinish ? finish : isReset ? reset : null;
+    const forceVerb = isFinish ? "finish the graph" : "reset the run";
     return (
       <div className="trow confirm" onClick={(e) => e.stopPropagation()}>
         <div className="confirmbox">
-          <span title={g.name}>{title}</span>
+          <span title={g.name}>{question}</span>
           {unsaved.length > 0 && (
             <details open className="unsaved" style={{ margin: "4px 0", fontSize: 12 }}>
               <summary>{unsaved.length} item(s) with unmerged work</summary>
@@ -247,14 +258,14 @@ function GraphRow({ g, active, onOpen, onDelete, onFinish, onReset, onReopen }: 
             </details>
           )}
           <button className={"sm " + btnClass} disabled={busy}
-            onClick={() => void action()}
-            title={unsaved.length > 0 ? "Proceed anyway (deletes unmerged work)" : undefined}>
+            onClick={() => void (action ? action() : del())}
+            title={action && unsaved.length > 0 ? "Check again; stops if unmerged work remains" : undefined}>
             {busy ? "…" : label}
           </button>
-          {unsaved.length > 0 && (
+          {action && unsaved.length > 0 && (
             <button className="sm primary" disabled={busy}
               onClick={() => void action(true)}
-              title="Skip guard and force delete">Force</button>
+              title={`Skip the unsaved-work check and ${forceVerb} anyway (unmerged work is lost)`}>Force</button>
           )}
           <button className="sm" disabled={busy} onClick={() => setConfirming("")}>Keep</button>
         </div>
@@ -265,26 +276,26 @@ function GraphRow({ g, active, onOpen, onDelete, onFinish, onReset, onReopen }: 
   if (confirming) return renderConfirmBox(confirming);
   return (
     <>
-      <div className={"trow" + (active ? " active" : "") + (finished ? " finished" : "")} onClick={onOpen} title={tip}>
+      <div className={"trow" + (active ? " active" : "") + (finished ? " finished" : "")} onClick={() => onOpen(project.id, g.name)} title={tip}>
         <span className={"sdot " + g.status} style={{ background: graphDot(g) }} />
         <div className="tbody">
-          <div className="tname">{g.name}</div>
-          <div className={"tsub" + (g.invalid ? " bad" : "")}>{sub}</div>
+          <div className="tname">{title}</div>
+          <div className={"tsub" + (g.invalid ? " bad" : "")}>{showProject ? `${project.name} · ` : ""}{sub}</div>
         </div>
         {g.needYou > 0 && <span className="bang hide-on-hover" title={`${g.needYou} need you`} aria-label={`${g.needYou} need you`}>!</span>}
         <span className="acts graph-acts" onClick={(e) => e.stopPropagation()}>
           {finished ? (
             <>
-              <button className="iconbtn hov" title="Reopen graph" aria-label={`Reopen graph ${g.name}`} disabled={busy}
+              <button className="iconbtn hov" title="Reopen graph" aria-label={`Reopen graph ${title}`} disabled={busy}
                 onClick={() => void reopen()}><Icon.Reopen /></button>
-              <button className="iconbtn hov" title="Reset run (delete lanes/branches, keep graph.json)" aria-label={`Reset run for graph ${g.name}`} disabled={busy}
+              <button className="iconbtn hov" title="Reset run (delete lanes/branches, keep graph.json)" aria-label={`Reset run for graph ${title}`} disabled={busy}
                 onClick={() => { setError(""); setConfirming("reset"); }}><Icon.Reset /></button>
             </>
           ) : (
-            <button className="iconbtn hov" title="Finish graph (stop its containers)" aria-label={`Finish graph ${g.name}`} disabled={busy}
+            <button className="iconbtn hov" title="Finish graph (stop its containers)" aria-label={`Finish graph ${title}`} disabled={busy}
               onClick={() => { setError(""); setConfirming("finish"); }}><Icon.Check /></button>
           )}
-          <button className="iconbtn danger del" title="Delete graph" aria-label={`Delete graph ${g.name}`}
+          <button className="iconbtn danger del" title="Delete graph" aria-label={`Delete graph ${title}`}
             onClick={(e) => { e.stopPropagation(); setError(""); setConfirming("delete"); }}><Icon.Trash /></button>
         </span>
       </div>
@@ -293,24 +304,26 @@ function GraphRow({ g, active, onOpen, onDelete, onFinish, onReset, onReopen }: 
   );
 }
 
-function ProjectNode({ project, graphs, open, current, onToggle, onOpen, onRemoved, onNewGraph, onGraphDeleted, onStatusChanged }: {
+function ProjectNode({ project, graphs, open, onToggle, onRemoved, onNewGraph, ...graphActions }: GraphActions & {
   project: ProjectSummary; graphs: GraphSummary[] | undefined; open: boolean;
-  current: SidebarProps["current"]; onToggle: () => void; onOpen: (name: string) => void; onRemoved: () => void;
-  onNewGraph: () => void; onGraphDeleted: (name: string) => void; onStatusChanged?: (name: string, status: string) => void;
+  onToggle: () => void; onRemoved: () => void; onNewGraph: () => void;
 }) {
   const [removing, setRemoving] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const client = projectApi(project.id);
-  /** Local status overrides: the parent's summary poll may not include the new status immediately. */
-  const [overrides, setOverrides] = useState<Record<string, string>>({});
-  const sorted = useMemo(() => (graphs
-    ? sortGraphs(graphs.map((g) => (overrides[g.name] ? { ...g, status: overrides[g.name]! } : g)))
-    : undefined), [graphs, overrides]);
-  const applyStatus = (name: string, status: string) => {
-    setOverrides((o) => ({ ...o, [name]: status }));
-    onStatusChanged?.(name, status);
+  const storageKey = `graphview:finished:${project.id}`;
+  const [showFinished, setShowFinished] = useState(() => {
+    try { return localStorage.getItem(storageKey) === "1"; } catch { return false; }
+  });
+  const toggleFinished = () => {
+    setShowFinished((shown) => {
+      const next = !shown;
+      try { localStorage.setItem(storageKey, next ? "1" : "0"); } catch { /* storage unavailable */ }
+      return next;
+    });
   };
+  const groups = useMemo(() => graphs ? splitGraphs(graphs) : undefined, [graphs]);
+  const graphRow = (g: GraphSummary) => <GraphRow key={g.name} g={g} project={project} {...graphActions} />;
   const remove = async () => {
     setBusy(true); setError("");
     try { await api.removeProject(project.id); onRemoved(); }
@@ -335,7 +348,7 @@ function ProjectNode({ project, graphs, open, current, onToggle, onOpen, onRemov
       </div>
       {removing && (
         <div className="pconfirm">
-          <div>Remove "{project.name}" from Graphview? Its folder and graphs stay on disk.</div>
+          <div>Remove “{project.name}” from Graphview? Its folder and graphs stay on disk.</div>
           <div className="row">
             <button className="sm" disabled={busy} onClick={() => setRemoving(false)}>Cancel</button>
             <button className="danger sm" disabled={busy} onClick={() => void remove()}>{busy ? "Removing…" : "Remove"}</button>
@@ -346,15 +359,18 @@ function ProjectNode({ project, graphs, open, current, onToggle, onOpen, onRemov
       {open && (
         <div className="pchildren">
           {project.missing && <div className="sb-note">Folder not found: {project.path}</div>}
-          {sorted === undefined && !project.missing && <div className="sb-note">Loading…</div>}
-          {sorted?.length === 0 && <div className="sb-note">No graphs yet</div>}
-          {sorted?.map((g) => (
-            <GraphRow key={g.name} g={g} active={current?.projectId === project.id && current.name === g.name}
-              onOpen={() => onOpen(g.name)} onDelete={async () => { await client.deleteGraph(g.name); onGraphDeleted(g.name); }}
-              onFinish={async (force) => { const r = await client.finishGraph(g.name, { force }); applyStatus(g.name, "finished"); return r.previousStatus; }}
-              onReset={async (force) => { const r = await client.resetRun(g.name, { force }); applyStatus(g.name, r.previousStatus === "finished" ? "paused" : r.previousStatus); return r.previousStatus; }}
-              onReopen={async () => { const r = await client.reopenGraph(g.name); applyStatus(g.name, r.status); return r.status; }} />
-          ))}
+          {!groups && !project.missing && <div className="sb-note">Loading…</div>}
+          {graphs?.length === 0 && <div className="sb-note">No graphs yet</div>}
+          {groups?.unfinished.map(graphRow)}
+          {!!groups?.finished.length && (
+            <>
+              <button type="button" className="donetoggle" aria-expanded={showFinished} onClick={toggleFinished}>
+                <span className={"chev" + (showFinished ? " open" : "")}><Icon.Chevron /></span>
+                Finished ({groups.finished.length})
+              </button>
+              {showFinished && groups.finished.map(graphRow)}
+            </>
+          )}
         </div>
       )}
     </div>
@@ -385,7 +401,7 @@ function ActivitySection({ activity }: { activity: NonNullable<SidebarProps["act
   if (!rows.length && !done.length) return null;
   return (
     <section className="activity" aria-label="Activity">
-      <div className="sb-head" title={activity.graph}><span>Activity</span></div>
+      <div className="sb-head" title={activity.title}><span>Activity</span></div>
       {rows.map((r) => <ActivityItem key={r.key} r={r} />)}
       {done.length > 0 && (
         <>
@@ -414,7 +430,15 @@ function NotifyButton({ notify, iconOnly }: { notify: SidebarProps["notify"]; ic
 
 export function Sidebar(p: SidebarProps) {
   const [adding, setAdding] = useState(false);
-  const { collapsed } = p;
+  const { collapsed, query } = p;
+  const searching = !!query.trim();
+  const searchInput = useRef<HTMLInputElement>(null);
+  const clearSearch = () => { p.onQueryChange(""); searchInput.current?.focus(); };
+  const results = useMemo(() => searchGraphs(p.projects, p.graphsByProject, query), [p.projects, p.graphsByProject, query]);
+  const searchLoading = searching && p.projects.some((proj) => !proj.missing && !p.graphsByProject[proj.id]);
+  const graphActions: GraphActions = {
+    current: p.current, onOpen: p.onOpen, onGraphDeleted: p.onGraphDeleted, onGraphStatusChanged: p.onGraphStatusChanged,
+  };
   const draftProject = p.current?.projectId ?? p.projects.find((x) => !x.missing)?.id ?? null;
   const alertTip = p.railAlert === "failed" ? "Something failed in one of your graphs"
     : p.railAlert === "attention" ? "Something needs you" : "";
@@ -438,22 +462,38 @@ export function Sidebar(p: SidebarProps) {
           <button type="button" className="iconbtn rail-btn" title="Settings" aria-label="Settings" onClick={p.onOpenSettings}><Icon.Gear /></button>
         </div>
       )}
-      <div className="sb-body" hidden={collapsed}>
+      <div className="sb-body" hidden={collapsed} onKeyDown={(e) => {
+        if (e.key === "Escape" && query) { e.preventDefault(); clearSearch(); }
+      }}>
+        <div className="sb-search">
+          <input ref={searchInput} type="search" className="txt" aria-label="Search graphs across all projects" placeholder="Search graphs…"
+            value={query} onChange={(e) => p.onQueryChange(e.target.value)} />
+          {query && <button type="button" className="iconbtn" aria-label="Clear graph search" onClick={clearSearch}><Icon.X /></button>}
+        </div>
         <div className="sb-scroll">
           <div className="sb-head">
             <span>Projects</span>
             <button className="iconbtn" title="Add project" aria-label="Add project" onClick={() => setAdding((a) => !a)}><Icon.FolderPlus /></button>
           </div>
           {adding && <AddProject onCancel={() => setAdding(false)} onAdded={(proj) => { setAdding(false); p.onProjectAdded(proj); }} />}
-          {p.projects.map((proj) => (
-            <ProjectNode key={proj.id} project={proj} graphs={p.graphsByProject[proj.id]}
-              open={!!p.expanded[proj.id]} current={p.current}
-              onToggle={() => p.onToggle(proj.id)} onOpen={(n) => p.onOpen(proj.id, n)}
-              onRemoved={() => p.onProjectRemoved(proj.id)}
-              onNewGraph={() => p.onNewGraph(proj.id)} onGraphDeleted={(n) => p.onGraphDeleted(proj.id, n)}
-              onStatusChanged={(n, status) => p.onGraphStatusChanged?.(proj.id, n, status)} />
-          ))}
-          {!p.projects.length && <div className="sb-note">No projects</div>}
+          {searching ? (
+            <section aria-label="Graph search results" aria-busy={searchLoading}>
+              {results.map(({ project, graph: g }) => (
+                <GraphRow key={`${project.id}/${g.name}`} g={g} project={project} showProject {...graphActions} />
+              ))}
+              {searchLoading ? <div className="sb-note" role="status">Loading graphs…</div>
+                : !results.length && <div className="sb-note" role="status">No matching graphs</div>}
+            </section>
+          ) : (
+            <>
+              {p.projects.map((proj) => (
+                <ProjectNode key={proj.id} project={proj} graphs={p.graphsByProject[proj.id]}
+                  open={!!p.expanded[proj.id]} onToggle={() => p.onToggle(proj.id)}
+                  onRemoved={() => p.onProjectRemoved(proj.id)} onNewGraph={() => p.onNewGraph(proj.id)} {...graphActions} />
+              ))}
+              {!p.projects.length && <div className="sb-note">No projects</div>}
+            </>
+          )}
           {p.activity && <ActivitySection key={p.activity.graph} activity={p.activity} />}
         </div>
         <div className="sb-foot">

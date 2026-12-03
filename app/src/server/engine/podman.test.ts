@@ -286,6 +286,20 @@ describe("inspection parsing", () => {
 });
 
 describe("exec timeout and abort", () => {
+  it.each([125, 126, 127])("keeps stderr on exit %i without repeating streamed stdout", async (code) => {
+    const chunks: string[] = [];
+    const runner: CliRunner = async (args, opts) => {
+      if (args[0] === "container") return ok("");
+      opts.onOutput?.("partial stdout\n");
+      return { ok: false, code, stdout: "partial stdout\n", stderr: code === 125 ? "Error: no such container\n" : "bash failed to run\n" };
+    };
+    const handle = await attachLaneContainer("ctr", runner);
+    const cmd = ["bash", "-lc", "test"];
+    const result = await handle!.exec(cmd, { cmd, timeoutMs: 5_000, onOutput: (chunk) => chunks.push(chunk) });
+    expect(chunks).toEqual(["partial stdout\n"]);
+    expect(result).toEqual({ ok: false, code, killed: false, out: `partial stdout\n${code === 125 ? "Error: no such container\n" : "bash failed to run\n"}` });
+  });
+
   it("kills on timeout and returns only a 64 KiB tail", async () => {
     const calls: string[][] = [];
     const runner: CliRunner = async (args, opts) => {
@@ -310,6 +324,18 @@ describe("exec timeout and abort", () => {
     expect(result.killed).toBe(true);
     expect(result.ok).toBe(false);
     expect(calls[1]).toEqual(["exec", "ctr", "bash", "-lc", "sleep 100"]);
+  });
+
+  it("puts exec options such as -w before the container name", async () => {
+    const calls: string[][] = [];
+    const runner: CliRunner = async (args) => { calls.push(args); return ok(args[0] === "exec" ? "done\n" : ""); };
+    const handle = await attachLaneContainer("ctr", runner);
+    expect(handle).not.toBeNull();
+    const result = await handle!.exec(["bash", "-lc", "pwd"], { cmd: ["bash", "-lc", "pwd"], cwd: "/lane", timeoutMs: 5_000 });
+    expect(result.ok).toBe(true);
+    const exec = calls.find((c) => c[0] === "exec")!;
+    expect(exec).toEqual(["exec", "-w", "/lane", "ctr", "bash", "-lc", "pwd"]);
+    expect(exec.indexOf("-w")).toBeLessThan(exec.indexOf("ctr"));
   });
 
   it("uses the production runner's execFile/spawn path with a killable timeout and 64 KB tail", async () => {

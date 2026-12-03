@@ -13,8 +13,10 @@ import {
   fetchToHost,
   mergeForkBranches,
   mergeIntoTarget,
+  mergeWithCheckout,
   startNodeBranch,
   systemGitRunner,
+  type CheckoutRecovery,
 } from "./gitflow.ts";
 
 const run = promisify(execFile);
@@ -159,15 +161,275 @@ describe("lane clones and node branches", () => {
     expect((await git(lane, "remote", "get-url", "origin")).stdout.trim()).toBe(host);
   });
 
-  it("refuses to reset a lane with uncommitted work", async () => {
+  it("stashes tracked and untracked lane leftovers before resetting to the updated target", async () => {
     await ensureGraphBranch({ hostRepo: host, graph: "demo" });
     const lane = join(root, "lane-a");
-    await createLaneClone({ hostRepo: host, laneDir: lane, branch: "gv/demo/main" });
+    const options = { hostRepo: host, laneDir: lane, branch: "gv/demo/main" };
+    expect(await createLaneClone(options)).toMatchObject({ ok: true });
+    await git(lane, "config", "--unset", "user.name");
+    await git(lane, "config", "--unset", "user.email");
+    await write(lane, "base.txt", "local edit\n");
     await write(lane, "wip.txt", "do not lose me\n");
-    const result = await createLaneClone({ hostRepo: host, laneDir: lane, branch: "gv/demo/main" });
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.error).toMatch(/uncommitted/);
+    expect(await startNodeBranch({ hostRepo: host, laneDir: lane, graph: "demo", node: "a", target: options.branch }))
+      .toMatchObject({ ok: false, error: expect.stringContaining("uncommitted changes") });
+    await git(host, "switch", "-q", options.branch);
+    await write(host, "updated.txt", "from target\n");
+    await git(host, "add", "updated.txt");
+    await git(host, "commit", "-qm", "update target");
+    await git(host, "switch", "-q", "main");
+
+    expect(await createLaneClone(options)).toMatchObject({ ok: true });
+    expect(await head(lane)).toBe(await head(host, options.branch));
+    expect(await read(lane, "updated.txt")).toBe("from target\n");
+    expect(await read(lane, "base.txt")).toBe("base\n");
+    expect((await git(lane, "status", "--porcelain")).stdout).toBe("");
+    expect((await git(lane, "stash", "list")).stdout).toContain("graphview leftovers");
+    expect((await git(lane, "show", "-s", "--format=%an <%ae>", "stash@{0}")).stdout.trim()).toBe("Graph Test <graph@example.invalid>");
+    await git(lane, "stash", "pop");
+    expect(await read(lane, "base.txt")).toBe("local edit\n");
     expect(await read(lane, "wip.txt")).toBe("do not lose me\n");
+  });
+
+  it("keeps a dirty lane intact when the stash fails and includes the git error", async () => {
+    await ensureGraphBranch({ hostRepo: host, graph: "demo" });
+    const laneDir = join(root, "lane-a");
+    const opts = { hostRepo: host, laneDir, branch: "gv/demo/main" };
+    expect(await createLaneClone(opts)).toMatchObject({ ok: true });
+    await write(laneDir, "base.txt", "local edit\n");
+    const result = await createLaneClone({
+      ...opts, runner: (args, cwd, env) => args[0] === "stash"
+        ? Promise.resolve({ ok: false, code: 1, stdout: "", stderr: "cannot lock stash" })
+        : systemGitRunner(args, cwd, env),
+    });
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining("cannot lock stash") });
+    expect(await read(laneDir, "base.txt")).toBe("local edit\n");
+  });
+
+  it("stashes untracked-only leftovers even when the lane hides untracked files", async () => {
+    await ensureGraphBranch({ hostRepo: host, graph: "demo" });
+    const laneDir = join(root, "lane-a");
+    const opts = { hostRepo: host, laneDir, branch: "gv/demo/main" };
+    expect(await createLaneClone(opts)).toMatchObject({ ok: true });
+    await git(laneDir, "config", "status.showUntrackedFiles", "no");
+    await write(laneDir, "mine.txt", "untracked lane work\n");
+    expect((await git(laneDir, "status", "--porcelain")).stdout).toBe("");
+    expect(await createLaneClone(opts)).toMatchObject({ ok: true });
+    await expect(read(laneDir, "mine.txt")).rejects.toMatchObject({ code: "ENOENT" });
+    await git(laneDir, "stash", "pop");
+    expect(await read(laneDir, "mine.txt")).toBe("untracked lane work\n");
+  });
+});
+
+describe("milestone checkout update", () => {
+  async function incoming(path = "graph.txt") {
+    await git(host, "switch", "-qc", "incoming");
+    await write(host, path, "graph change\n");
+    await git(host, "add", path);
+    await git(host, "commit", "-qm", "graph change");
+    await git(host, "switch", "-q", "main");
+    return head(host, "incoming");
+  }
+  const merge = () => mergeIntoTarget({ hostRepo: host, head: "incoming", target: "main" });
+  const apply = () => mergeWithCheckout({ hostRepo: host, target: "main", merge });
+  const status = async () => (await git(host, "status", "--porcelain")).stdout;
+  const stashes = async () => (await git(host, "stash", "list")).stdout;
+
+  it.each([
+    { dirty: false, subdir: false },
+    { dirty: true, subdir: false },
+    { dirty: true, subdir: true },
+  ])("leaves untracked graph state in place while merging ($dirty, nested project: $subdir)", async ({ dirty, subdir }) => {
+    const sha = await incoming();
+    const project = subdir ? join(host, "project") : host;
+    const graph = ".graph/demo/graph.json";
+    await write(project, graph, '{"name":"demo"}\n');
+    if (dirty) await write(host, "base.txt", "user edit\n");
+    const result = await mergeWithCheckout({
+      hostRepo: project, target: "main", merge: async () => {
+        expect(await read(project, graph)).toBe('{"name":"demo"}\n');
+        expect(await read(host, "base.txt")).toBe("base\n");
+        if (dirty) {
+          expect(await stashes()).toContain("graphview milestone");
+          expect((await git(host, "stash", "show", "--include-untracked", "--name-only")).stdout.trim()).toBe("base.txt");
+        } else {
+          expect(await stashes()).toBe("");
+        }
+        const merged = await merge();
+        expect(await read(project, graph)).toBe('{"name":"demo"}\n');
+        return merged;
+      },
+    });
+    expect(result).toMatchObject({ ok: true, sha });
+    expect(await read(project, graph)).toBe('{"name":"demo"}\n');
+    expect(await read(host, "base.txt")).toBe(dirty ? "user edit\n" : "base\n");
+    expect(await stashes()).toBe("");
+  });
+
+  it("refreshes a clean checked-out base in place", async () => {
+    const sha = await incoming("base.txt");
+    expect(await apply()).toMatchObject({ ok: true, sha });
+    expect(await read(host, "base.txt")).toBe("graph change\n");
+    expect(await status()).toBe("");
+    expect(await stashes()).toBe("");
+  });
+
+  it.each([false, true])("refreshes the base without touching a modified tracked graph (staged and changed upstream: %s)", async (staged) => {
+    const graph = ".graph/demo/graph.json";
+    await write(host, graph, '{"name":"demo"}\n');
+    await git(host, "add", graph);
+    await git(host, "commit", "-qm", "track a graph");
+    let sha = await incoming();
+    if (staged) {
+      await git(host, "switch", "-q", "incoming");
+      await write(host, graph, '{"name":"incoming"}\n');
+      await git(host, "commit", "-qam", "change tracked graph upstream");
+      sha = await head(host);
+      await git(host, "switch", "-q", "main");
+      await write(host, graph, '{"name":"staged"}\n');
+      await write(host, "base.txt", "staged user edit\n");
+      await git(host, "add", graph, "base.txt");
+    }
+    await write(host, graph, '{"name":"demo","edited":true}\n');
+    await write(host, "base.txt", "user edit\n");
+    expect(await apply()).toMatchObject({ ok: true, sha, warning: undefined });
+    expect(await read(host, "graph.txt")).toBe("graph change\n");
+    expect(await read(host, "base.txt")).toBe("user edit\n");
+    expect(await read(host, graph)).toBe('{"name":"demo","edited":true}\n');
+    expect(await status()).toContain(`${staged ? "MM" : " M"} ${graph}`);
+    expect((await git(host, "show", `:${graph}`)).stdout).toBe(staged ? '{"name":"staged"}\n' : '{"name":"demo"}\n');
+    expect((await git(host, "show", ":base.txt")).stdout).toBe(staged ? "staged user edit\n" : "base\n");
+    expect(await stashes()).toBe("");
+  });
+
+  it("restores staged, unstaged and untracked changes without touching older stashes", async () => {
+    const sha = await incoming();
+    await write(host, "old.txt", "older stash\n");
+    await git(host, "stash", "push", "-u", "-m", "older stash");
+    const beforeStashes = await stashes();
+    await write(host, "base.txt", "staged\n");
+    await git(host, "add", "base.txt");
+    await write(host, "base.txt", "unstaged\n");
+    await write(host, "mine.txt", "untracked\n");
+    const beforeStatus = await status();
+    expect(await apply()).toMatchObject({ ok: true, sha });
+    expect(await read(host, "graph.txt")).toBe("graph change\n");
+    expect(await read(host, "base.txt")).toBe("unstaged\n");
+    expect((await git(host, "show", ":base.txt")).stdout).toBe("staged\n");
+    expect(await read(host, "mine.txt")).toBe("untracked\n");
+    expect(await status()).toBe(beforeStatus);
+    expect(await stashes()).toBe(beforeStashes);
+  });
+
+  it("keeps and names the stash if the user edit conflicts with the merged base", async () => {
+    const sha = await incoming("base.txt");
+    await write(host, "base.txt", "user edit\n");
+    const result = await apply();
+    expect(result).toMatchObject({ ok: true, sha, warning: expect.stringContaining('stash@{0} ("graphview milestone main"') });
+    expect(await head(host)).toBe(sha);
+    expect(await status()).toContain("UU base.txt");
+    expect((await git(host, "show", "stash@{0}:base.txt")).stdout).toBe("user edit\n");
+  });
+
+  it("pops the stash back if the merge fails", async () => {
+    await incoming("base.txt");
+    await write(host, "base.txt", "different committed change\n");
+    await git(host, "commit", "-qam", "base change");
+    const sha = await head(host);
+    await write(host, "base.txt", "wip\n");
+    await write(host, "mine.txt", "untracked\n");
+    const before = await status();
+    expect(await apply()).toMatchObject({ ok: false, conflicted: expect.arrayContaining(["base.txt"]) });
+    expect(await head(host)).toBe(sha);
+    expect(await read(host, "base.txt")).toBe("wip\n");
+    expect(await read(host, "mine.txt")).toBe("untracked\n");
+    expect(await status()).toBe(before);
+    expect(await stashes()).toBe("");
+  });
+
+  it("does not hard-reset over an ignored file that is newly tracked by the merge", async () => {
+    const sha = await incoming("graph.txt");
+    await write(host, ".git/info/exclude", "graph.txt\n");
+    await write(host, "graph.txt", "ignored local file\n");
+    expect(await status()).toBe("");
+    expect(await apply()).toMatchObject({ ok: true, sha, warning: expect.stringContaining("ignored files would be overwritten at graph.txt") });
+    expect(await read(host, "graph.txt")).toBe("ignored local file\n");
+  });
+
+  it("reports the exact stash on replay after the merge already moved the ref", async () => {
+    const sha = await incoming("base.txt");
+    const before = await head(host);
+    await write(host, "mine.txt", "user work before interruption\n");
+    const label = "graphview milestone demo/m pre-merge fixture";
+    const checkpoint = await new Promise<CheckoutRecovery>((ready, reject) => {
+      let saved: CheckoutRecovery;
+      // Stop the first execution at the merge boundary, as if its process died.
+      void mergeWithCheckout({
+        hostRepo: host, target: "main", stashLabel: label,
+        saveRecovery: async (recovery) => { saved = JSON.parse(JSON.stringify(recovery)); },
+        merge: () => { ready(saved); return new Promise(() => {}); },
+      }).then(reject, reject);
+    });
+    expect(checkpoint).toEqual({ before, label });
+    expect(await stashes()).toContain(label);
+    expect(await merge()).toMatchObject({ ok: true, sha });
+    const result = await mergeWithCheckout({ hostRepo: host, target: "main", merge, recovery: checkpoint });
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining(`stash@{0} ("${label}"`) });
+    expect(await head(host)).toBe(sha);
+    expect(await read(host, "base.txt")).toBe("base\n");
+    expect((await git(host, "show", "stash@{0}^3:mine.txt")).stdout).toBe("user work before interruption\n");
+    const recovered = await mergeWithCheckout({
+      hostRepo: host, target: "main", recovery: checkpoint,
+      confirmMerged: async (current) => current === sha,
+      merge: async () => { throw new Error("recovery must not repeat the merge"); },
+    });
+    expect(recovered).toMatchObject({ ok: true, sha, warning: undefined });
+    expect(await read(host, "base.txt")).toBe("graph change\n");
+    expect(await read(host, "mine.txt")).toBe("user work before interruption\n");
+    expect(await stashes()).toBe("");
+  });
+
+  it("refuses to overwrite a tracked edit made just as the worktree refresh runs", async () => {
+    const sha = await incoming("base.txt");
+    await write(host, "mine.txt", "saved in stash\n");
+    const result = await mergeWithCheckout({
+      hostRepo: host, target: "main", merge,
+      runner: async (args, cwd, env) => {
+        if (args[0] === "read-tree" || args[0] === "reset") await write(host, "base.txt", "late user edit\n");
+        return systemGitRunner(args, cwd, env);
+      },
+    });
+    expect(result).toMatchObject({ ok: true, sha, warning: expect.stringMatching(/base\.txt.*not uptodate[\s\S]*graphview milestone/) });
+    expect(await head(host)).toBe(sha);
+    expect(await read(host, "base.txt")).toBe("late user edit\n");
+    expect((await git(host, "show", "stash@{0}^3:mine.txt")).stdout).toBe("saved in stash\n");
+  });
+
+  it.each(["MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD"])("does nothing while %s is in progress", async (marker) => {
+    const sha = await incoming("base.txt");
+    const before = await head(host);
+    await write(host, "base.txt", "user edit\n");
+    if (marker.startsWith("rebase-")) await mkdir(join(host, ".git", marker));
+    else await write(host, `.git/${marker}`, `${sha}\n`);
+    expect(await apply()).toMatchObject({ ok: false, error: expect.stringContaining(`in progress (${marker})`) });
+    expect(await head(host)).toBe(before);
+    expect(await read(host, "base.txt")).toBe("user edit\n");
+    expect(await stashes()).toBe("");
+  });
+
+  it.each([["-c", "other"], ["--detach"]])("leaves a different checkout untouched (%j)", async (...checkout) => {
+    const sha = await incoming("base.txt");
+    await git(host, "switch", ...checkout);
+    const beforeHead = await head(host);
+    await write(host, "base.txt", "user edit\n");
+    await write(host, "mine.txt", "untracked\n");
+    const beforeStatus = await status();
+    expect(await apply()).toMatchObject({ ok: true, sha });
+    expect(await head(host, "main")).toBe(sha);
+    expect(await head(host)).toBe(beforeHead);
+    expect(await read(host, "base.txt")).toBe("user edit\n");
+    expect(await read(host, "mine.txt")).toBe("untracked\n");
+    expect(await status()).toBe(beforeStatus);
+    expect(await stashes()).toBe("");
   });
 });
 
@@ -213,6 +475,29 @@ async function commitIntoLane(lane: string, graph: string, node: string, file: s
   if (!fetched.ok) throw new Error(fetched.error);
   return { sha: committed.sha, fetched: fetched.sha };
 }
+
+it("fails a lane fetch atomically when the local node branch is stale and cannot fast-forward", async () => {
+  await ensureGraphBranch({ hostRepo: host, graph: "demo" });
+  const laneDir = join(root, "lane-a");
+  const branch = "gv/demo/n/a";
+  expect(await createLaneClone({ hostRepo: host, laneDir, branch: "gv/demo/main" })).toMatchObject({ ok: true });
+  expect(await startNodeBranch({ hostRepo: host, laneDir, graph: "demo", node: "a", target: "gv/demo/main" })).toMatchObject({ ok: true });
+  const initial = await head(host);
+  await git(host, "update-ref", `refs/graphview/${branch}`, initial);
+  await git(host, "switch", "-qc", branch);
+  await write(host, "local.txt", "local branch edit\n");
+  await git(host, "add", "local.txt");
+  await git(host, "commit", "-qm", "local commit");
+  const local = await head(host);
+  await git(host, "switch", "-q", "main");
+  await write(laneDir, "lane.txt", "lane edit\n");
+  expect(await commitAll({ laneDir, message: "lane commit" })).toMatchObject({ ok: true });
+  expect(await fetchToHost({ hostRepo: host, laneDir, branch })).toMatchObject({
+    ok: false, error: expect.stringContaining("non-fast-forward"),
+  });
+  expect(await head(host, `refs/heads/${branch}`)).toBe(local);
+  expect(await head(host, `refs/graphview/${branch}`)).toBe(initial);
+});
 
 describe("mergeIntoTarget", () => {
   it("fast-forwards when the target is an ancestor", async () => {

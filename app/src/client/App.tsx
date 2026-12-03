@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { ReactFlowProvider } from "@xyflow/react";
 import type { LiveRunState, NodeStatus } from "../shared/runstate.ts";
+import { graphTitle } from "../shared/graphTitle.ts";
 import { openGraphState, startDraftState } from "./draft.ts";
 import { api, ApiError, projectApi, type GraphData, type GraphSummary, type ProjectSummary } from "./api.ts";
 import { Canvas, type CanvasMode, type Selection } from "./Canvas.tsx";
@@ -8,7 +9,7 @@ import { diffCountsText } from "./proposalDiff.ts";
 import { diffGraph } from "../shared/graphdiff.ts";
 import { ProposalDiff } from "./ProposalDiff.tsx";
 import {
-  disableNotifications, enableNotifications, getNotifyPrefs, notifyPermission, useNotifier,
+  disableNotifications, enableNotifications, getNotifyPrefs, notifyPermission, updateTabAttention, useNotifier,
   type GraphSnapshot, type NotifyPermission,
 } from "./notifications.ts";
 import { ArchitectPanel, NewGraphPanel, NodePanel } from "./Panels.tsx";
@@ -114,6 +115,7 @@ export function App() {
   /** Identity of the New graph draft; null when not drafting. */
   const [draft, setDraft] = useState<{ projectId: string; n: number } | null>(null);
   const [expanded, setExpanded] = useState<Record<string, boolean>>(() => lsJson<Record<string, boolean>>(LS_EXPANDED, {}));
+  const [query, setQuery] = useState("");
   const [graphsByProject, setGraphsByProject] = useState<Record<string, GraphSummary[] | undefined>>({});
   const [data, setData] = useState<GraphData | null>(null);
   const [live, setLive] = useState<LiveRunState | null>(null);
@@ -184,16 +186,20 @@ export function App() {
     return () => window.removeEventListener("focus", sync);
   }, []);
 
+  const graphRequests = useRef(new Map<string, symbol>());
   const refreshProjectGraphs = useCallback(async (id: string) => {
+    const request = Symbol();
+    graphRequests.current.set(id, request);
     try {
       const list = await projectApi(id).graphs();
-      setGraphsByProject((m) => ({ ...m, [id]: list }));
+      if (graphRequests.current.get(id) === request) setGraphsByProject((m) => ({ ...m, [id]: list }));
     } catch { /* keep the previous list; the next poll retries */ }
   }, []);
 
-  // Poll the graph lists of every expanded project (all of them when notifications are on) and the open one.
-  const pollKey = projects
-    .filter((p) => !p.missing && (notifyActive || expanded[p.id] || p.id === projectId)).map((p) => p.id).join("|");
+  // Search also loads graph lists in collapsed projects, through the existing project API.
+  const available = projects.filter((p) => !p.missing);
+  const watchKey = available.filter((p) => notifyActive || expanded[p.id] || p.id === projectId).map((p) => p.id).join("|");
+  const pollKey = !collapsed && query.trim() ? available.map((p) => p.id).join("|") : watchKey;
   useEffect(() => {
     if (!pollKey) return;
     const ids = pollKey.split("|");
@@ -281,6 +287,7 @@ export function App() {
   const projectRemoved = (id: string) => {
     const rest = projects.filter((p) => p.id !== id);
     setProjects(rest);
+    graphRequests.current.delete(id);
     setGraphsByProject((m) => { const { [id]: _gone, ...others } = m; return others; });
     setExpanded((e) => { const { [id]: _gone, ...others } = e; return others; });
     if (draft?.projectId === id) setDraft(null);
@@ -305,8 +312,14 @@ export function App() {
     void refreshProjectGraphs(pid);
   };
 
+  const graphStatusChanged = (pid: string, graphName: string, status: string) => {
+    setGraphsByProject((m) => ({ ...m, [pid]: m[pid]?.map((g) => g.name === graphName ? { ...g, status } : g) }));
+    void refreshProjectGraphs(pid);
+  };
+
   // ---- derived view state ----
   const graph = data?.graph;
+  const title = name ? graphTitle(name, data?.title ?? activeGraphs?.find((g) => g.name === name)?.title) : "";
   const proposal = data?.proposal;
   // A new proposal version (or a new graph) opens the diff automatically.
   const proposalKey = proposal ? `${projectId}/${name}/${proposal.graph.version}/${proposal.createdAt}` : null;
@@ -376,7 +389,9 @@ export function App() {
         const counts: Record<string, number> = {};
         for (const n of Object.values(live.nodes)) counts[n.status] = (counts[n.status] ?? 0) + 1;
         return {
-          ...g, status: live.status, counts: Object.keys(counts).length ? counts : g.counts,
+          // Finish/Reopen updates the list immediately; SSE may still show the opposite status.
+          ...g, status: g.status === "finished" || live.status === "finished" ? g.status : live.status,
+          counts: Object.keys(counts).length ? counts : g.counts,
           needYou: live.inbox.filter((i) => !i.resolved).length + (data.proposal ? 1 : 0) + (data.skillProposals?.length ?? 0),
         };
       });
@@ -397,9 +412,14 @@ export function App() {
 
   const snapshots = useMemo<GraphSnapshot[]>(() => Object.entries(mergedGraphs).flatMap(([pid, list]) =>
     (list ?? []).filter((g) => !g.invalid).map((g) => ({
-      key: `${pid}/${g.name}`, name: g.name, status: g.status, needYou: g.needYou, failed: g.counts.failed ?? 0,
+      key: `${pid}/${g.name}`, name: graphTitle(g.name, g.title), status: g.status, needYou: g.needYou, failed: g.counts.failed ?? 0,
     }))), [mergedGraphs]);
-  const polledIds = pollKey ? pollKey.split("|") : [];
+  useEffect(() => {
+    const need = snapshots.reduce((sum, g) => sum + g.needYou, 0);
+    const failed = snapshots.reduce((sum, g) => sum + g.failed, 0);
+    updateTabAttention(need, failed, title);
+  }, [snapshots, title]);
+  const polledIds = watchKey ? watchKey.split("|") : [];
   const notifierReady = projectsLoaded && polledIds.length > 0 && polledIds.every((id) => graphsByProject[id] !== undefined);
 
   // Open a graph from a notification, then select what needs attention once it has loaded.
@@ -439,10 +459,10 @@ export function App() {
     ? "Notifications are blocked in the browser." : "");
 
   const sidebar = (
-    <Sidebar projects={projects} graphsByProject={mergedGraphs} expanded={expanded} current={current}
+    <Sidebar projects={projects} graphsByProject={mergedGraphs} expanded={expanded} current={current} query={query} onQueryChange={setQuery}
       onToggle={toggle} onOpen={openGraph} onProjectAdded={projectAdded} onProjectRemoved={projectRemoved}
-      onGraphDeleted={graphDeleted} onNewGraph={startDraft}
-      activity={graph && !draft ? { graph: graph.name, rows: activityRows, done: doneRows } : null}
+      onGraphDeleted={graphDeleted} onNewGraph={startDraft} onGraphStatusChanged={graphStatusChanged}
+      activity={graph && !draft ? { graph: curKey ?? graph.name, title, rows: activityRows, done: doneRows } : null}
       collapsed={collapsed} onToggleCollapsed={() => setCollapsed((c) => !c)} railAlert={railAlert}
       onOpenSettings={() => setSettingsOpen(true)}
       notify={{ state: notifyState, hint: notifyHintShown, onToggle: () => void toggleNotify() }} />
@@ -489,7 +509,7 @@ export function App() {
       ? empty("Loading graphs…", "")
       : empty("No graph open", activeGraphs?.length ? "Pick a graph from the sidebar, or start a new one." : "Start your first graph.",
         newGraphButton);
-  } else if (!data || !graph) content = empty(error ? "Could not load" : "Loading…", name,
+  } else if (!data || !graph) content = empty(error ? "Could not load" : "Loading…", title,
     error ? newGraphButton : undefined);
   else {
     const running = Object.values(statuses).filter((s) => s === "running").length;
@@ -529,7 +549,7 @@ export function App() {
           <div className="crumb">
             <span className="proj" title="project">{projectName}</span>
             <span className="sep">/</span>
-            <b title={graph.goal || graph.name}>{graph.name}</b>
+            <b title={graph.goal || title}>{title}</b>
           </div>
           <span className="spacer" />
           <span className={"runstat " + (live?.status ?? "idle")} title="nodes run in the project folder; review with git diff">
@@ -557,7 +577,7 @@ export function App() {
       {sidebar}
       {content}
       {notifierReady && (
-        <Notifier key={pollKey} snapshots={snapshots} onOpen={(k) => openFromNotificationRef.current(k)} />
+        <Notifier key={watchKey} snapshots={snapshots} onOpen={(k) => openFromNotificationRef.current(k)} />
       )}
       {settingsOpen && <SettingsDialog projectId={projectId} onClose={() => setSettingsOpen(false)} />}
     </>

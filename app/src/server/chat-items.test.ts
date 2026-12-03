@@ -108,6 +108,17 @@ describe("buildItems: reasoning and tool items", () => {
     names.forEach(([, kind], i) => expect(tool(items, `k${i}`).tool).toBe(kind));
   });
 
+  it("summarizes Architect commands and shows only non-default timeouts", () => {
+    const items = buildItems([assistant([
+      call("cmd1", "run_command", { command: "pwd\r\nls" }),
+      call("cmd2", "run_command", { command: "pwd", timeout: 600 }),
+      call("cmd3", "run_command", { command: `${"x".repeat(110)}\nignored`, timeout: 42 }),
+    ])], undefined);
+    expect(tool(items, "cmd1")).toMatchObject({ tool: "shell", summary: "run_command pwd", command: "pwd\r\nls" });
+    expect(tool(items, "cmd2").summary).toBe("run_command pwd");
+    expect(tool(items, "cmd3").summary).toBe(`run_command ${"x".repeat(99)}… (timeout 42s)`);
+  });
+
   it("caps reasoning, shell output (keeps the TAIL), command and diff size", () => {
     const long = "x".repeat(5000);
     const out = "head-marker\n" + "y".repeat(20_000) + "\ntail-marker";

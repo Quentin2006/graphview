@@ -21,7 +21,8 @@ import { browseDir } from "./browse.ts";
 import type { ProjectSummary } from "../shared/projects.ts";
 import type { Models } from "@earendil-works/pi-ai";
 import { formatModel, parseModel, type ModelRef, type SettingsService } from "./engine/settings.ts";
-import { generateGraphName } from "./engine/titles.ts";
+import { humanizeGraphId } from "../shared/graphTitle.ts";
+import { generateGraphTitle, sanitizeName, uniqueName } from "./engine/titles.ts";
 import { createSettingsApi, type SettingsApiDeps } from "./settings-api.ts";
 import { SkillStore } from "./skills.ts";
 import { createGlobalSkillsApi, mountProjectSkills } from "./skills-api.ts";
@@ -154,11 +155,19 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
       try { return (await stat(join(projectDir, ".graph", name, "graph.json"))).mtime.toISOString(); } catch { return ""; }
     };
 
+    const metaPath = (name: string) => join(projectDir, ".graph", name, "meta.json");
+    const readTitle = async (name: string) => {
+      const meta = await readJson<{ title?: unknown }>(metaPath(name)).catch(() => null);
+      return typeof meta?.title === "string" ? meta.title.trim() || undefined : undefined;
+    };
+
     const listGraphs = async () => {
       const list = [];
       for (const name of await graphNames()) {
+        let title: string | undefined;
         try {
           if (!NAME_RE.test(name)) throw new Error("directory name is not a valid graph name");
+          title = await readTitle(name);
           const graph = await readJson<Graph>(join(projectDir, ".graph", name, "graph.json"));
           const meta = await readArchitect(projectDir, name);
           const proposal = await readProposal(projectDir, name).catch(() => null);
@@ -166,21 +175,21 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
           const live = await liveOf(name);
           if (!graph) {
             if (!meta) continue; // not a graph folder
-            list.push({ name, goal: meta.goal, version: 0, status: "draft", counts: { waiting: 0 }, needYou: 1 + skillProposals.length,
+            list.push({ name, title, goal: meta.goal, version: 0, status: "draft", counts: { waiting: 0 }, needYou: 1 + skillProposals.length,
               model: meta.model, draft: true, lastActivity: await lastActivity(name, proposal?.createdAt) });
             continue;
           }
           const counts: Record<string, number> = {};
           for (const n of Object.values(live?.nodes ?? {})) counts[n.status] = (counts[n.status] ?? 0) + 1;
           list.push({
-            name, goal: graph.goal, version: graph.version, status: live?.status ?? "draft",
+            name, title, goal: graph.goal, version: graph.version, status: live?.status ?? "draft",
             counts: Object.keys(counts).length ? counts : { waiting: graph.nodes.length },
             needYou: (live?.inbox.filter((i) => !i.resolved).length ?? 0) + (proposal ? 1 : 0) + skillProposals.length,
             model: graph.defaultModel ?? meta?.model, draft: false,
             lastActivity: await lastActivity(name, proposal?.createdAt),
           });
         } catch (e) {
-          list.push({ name, goal: "", version: 0, status: "draft", counts: {}, needYou: 0, invalid: true,
+          list.push({ name, title, goal: "", version: 0, status: "draft", counts: {}, needYou: 0, invalid: true,
             error: String((e as Error).message ?? e), lastActivity: "" });
         }
       }
@@ -196,16 +205,17 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
       const name = c.req.param("name");
       if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
       try {
+        const title = await readTitle(name);
         const graph = await readJson<Graph>(join(projectDir, ".graph", name, "graph.json"));
         const meta = await readArchitect(projectDir, name);
         const proposal = await readProposal(projectDir, name).catch(() => null);
         const skillProposals = await skills.listSkillProposals(projectDir, name).catch(() => []);
         if (!graph) {
           if (!meta) return c.json({ errors: ["no such graph"] }, 404);
-          return c.json({ graph: draftGraph(name, meta.goal, meta.model), live: null, proposal, skillProposals, draft: true, architect: true, architectModel: meta.model });
+          return c.json({ graph: draftGraph(name, meta.goal, meta.model), title, live: null, proposal, skillProposals, draft: true, architect: true, architectModel: meta.model });
         }
         return c.json({
-          graph, live: await liveOf(name), proposal, skillProposals, draft: false, architect: meta !== null,
+          graph, title, live: await liveOf(name), proposal, skillProposals, draft: false, architect: meta !== null,
           architectModel: meta?.model ?? graph.defaultModel ?? "",
         });
       } catch (e) {
@@ -246,23 +256,40 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
         if (refused) return c.json({ errors: [refused] }, 422);
       }
 
-      // A generated name is chosen first (slow, unlocked), then locked and re-checked: another create may have taken it.
-      let titleModel: ModelRef | undefined;
-      if (generate && settings) titleModel = await settings.resolveTitleModel().catch(() => undefined);
+      // Choose the title once; collisions change only the folder id.
+      const titleModel = generate ? await settings?.resolveTitleModel().catch(() => undefined) : undefined;
+      const explicitName = generate ? undefined : rawName as string;
+      const title = explicitName ? humanizeGraphId(explicitName)
+        : await generateGraphTitle(goalText, { models, titleModel, signal: c.req.raw.signal });
+      const slug = sanitizeName(title);
       for (let attempt = 0; attempt < 5; attempt++) {
-        const name = generate
-          ? await generateGraphName(goalText, { models, titleModel, existingNames: await graphNames(), signal: c.req.raw.signal })
-          : (rawName as string);
+        const name = explicitName ?? uniqueName(slug, await graphNames());
         const outcome = await keyed(name, async () => {
           if (await readArchitect(projectDir, name) || await readJson<Graph>(join(projectDir, ".graph", name, "graph.json"))) {
             return generate ? ("taken" as const) : c.json({ errors: [`graph "${name}" already exists`] }, 409);
           }
+          const graphDir = join(projectDir, ".graph", name);
+          const dirExisted = existsSync(graphDir);
+          const metaExisted = existsSync(metaPath(name));
+          /** Undo what this request wrote, so a failed creation leaves no half-made graph behind. */
+          const undo = async () => {
+            if (!dirExisted) await rm(graphDir, { recursive: true, force: true }).catch(() => {});
+            else if (!metaExisted) await rm(metaPath(name), { force: true }).catch(() => {});
+          };
+          try {
+            await mkdir(graphDir, { recursive: true });
+            await writeAtomic(metaPath(name), JSON.stringify({ title }, null, 2) + "\n");
+          } catch (e) {
+            await undo();
+            return c.json({ errors: [`could not save the graph title: ${(e as Error).message}`] }, 500);
+          }
           try {
             await createArchitectForGraph(projectDir, name, goalText, architectModel, engine, attached.ids);
           } catch (e) {
+            await undo();
             return c.json({ errors: [`could not start the Architect: ${(e as Error).message}`] }, 500);
           }
-          return c.json({ name, goal: goalText, model: formatModel(architectModel) }, 201);
+          return c.json({ name, title, goal: goalText, model: formatModel(architectModel) }, 201);
         });
         if (outcome !== "taken") return outcome;
       }

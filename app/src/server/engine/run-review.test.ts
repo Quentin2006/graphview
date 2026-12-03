@@ -13,7 +13,7 @@ import { createEngine, type Engine } from "./engine.ts";
 import { resetTestFakeGh, setIsolationSettingsProvider, testFakeGh } from "./run.ts";
 import * as gitflow from "./gitflow.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
-import type { LiveRunState } from "../../shared/runstate.ts";
+import type { LiveRunState, NodePrRecord } from "../../shared/runstate.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until<T>(what: string, fn: () => Promise<T | undefined | null | false> | T | undefined | null | false, ms = 30_000): Promise<T> {
@@ -61,6 +61,7 @@ function models(verdicts: string[]) {
       const rest = action.slice(6); const i = rest.indexOf("|");
       return fauxAssistantMessage(fauxToolCall("write", { path: rest.slice(0, i).trim(), content: rest.slice(i + 1) }), { stopReason: "toolUse" });
     }
+    if (action.startsWith("ASK ")) return fauxAssistantMessage(fauxToolCall("ask_user", { question: action.slice(4) }), { stopReason: "toolUse" });
     if (action === "SUBMIT") return fauxAssistantMessage(fauxToolCall("submit_output", { files: outputs, summary: "done" }), { stopReason: "toolUse" });
     return fauxAssistantMessage("idle.");
   };
@@ -75,7 +76,7 @@ let engine: Engine | undefined;
 let app: ReturnType<typeof createApp> | undefined;
 
 function git(args: string[], cwd = dir): string {
-  return execFileSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1" } }).trim();
+  return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 }
 
 const node = (id: string, directive: string, outputs: string[], review = true): GraphNode => ({
@@ -88,9 +89,14 @@ async function setup(graph: Graph, verdicts: string[], opts: {
   afterBasePush?: () => void; beforeNodePush?: (refspec: string) => void;
 } = {}) {
   dataDir = mkdtempSync(join(tmpdir(), "gv-review-data-"));
-  process.env.GRAPHVIEW_DATA_DIR = dataDir;
-  process.env.GV_TEST_HOST_ISOLATION = "0";
-  process.env.GV_TEST_FAKE_PODMAN = "1";
+  vi.stubEnv("GRAPHVIEW_DATA_DIR", dataDir);
+  vi.stubEnv("GV_TEST_HOST_ISOLATION", "0");
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "1");
+  // The fixture and engine use real git against local repos, not the user's git config.
+  vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
+  vi.stubEnv("GIT_CONFIG_GLOBAL", join(dataDir, "gitconfig"));
+  vi.stubEnv("GIT_CONFIG_COUNT", "0");
+  vi.stubEnv("GIT_CONFIG_PARAMETERS", undefined);
   dir = mkdtempSync(join(tmpdir(), "gv-review-"));
   git(["init", "-b", "main", "-q"]);
   git(["config", "user.name", "Review Test"]);
@@ -134,7 +140,7 @@ async function setup(graph: Graph, verdicts: string[], opts: {
       if (result.ok && args[0] === "push" && args[3] === "refs/heads/gv/rev/main:refs/heads/gv/rev/main") opts.afterBasePush?.();
       return result;
     });
-    process.env.GV_TEST_FAKE_GH = "1";
+    vi.stubEnv("GV_TEST_FAKE_GH", "1");
     resetTestFakeGh();
     const fake = testFakeGh();
     const remotePrs = new Map<string, { base: string; head: string }>();
@@ -182,7 +188,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
   engine = undefined; app = undefined;
   setIsolationSettingsProvider(() => ({ prBackend: "auto", reviewRounds: 3, reviewModel: null }));
-  for (const k of ["GRAPHVIEW_DATA_DIR", "GV_TEST_HOST_ISOLATION", "GV_TEST_FAKE_PODMAN", "GV_TEST_FAKE_GH"]) delete process.env[k];
+  vi.unstubAllEnvs();
   resetTestFakeGh();
 });
 
@@ -420,20 +426,42 @@ describe("per-node PR review loop", () => {
     await setup({ name: "rev", goal: "conflict", version: 1, parallelCap: 2,
       edges: [{ from: "a", to: "j", label: "a" }, { from: "b", to: "j", label: "b" }],
       nodes: [
-        node("a", "WRITE shared.txt|from-a; SUBMIT", ["shared.txt"], false),
-        node("b", "WRITE shared.txt|from-b; SUBMIT", ["shared.txt"], false),
+        node("a", "WRITE shared.txt|from-a; ASK Ready to submit a?; SUBMIT", ["shared.txt"], false),
+        node("b", "WRITE shared.txt|from-b; ASK Ready to submit b?; SUBMIT", ["shared.txt"], false),
         node("j", "WRITE result.txt|J; SUBMIT", ["result.txt"], false),
       ],
     }, []);
     expect((await post("/api/graphs/rev/run")).status).toBe(200);
-    const done = await until("a conflicted PR", async () => {
-      const v = await view("rev");
-      return v && Object.values(v.nodes).some((n) => (n.pr as any)?.conflicted?.length) ? v : null;
+    // Wait for both lanes to branch and write before merging either one. Otherwise b
+    // can fetch a's already-merged commit and submit a clean fast-forward instead.
+    const ready = await until("both lanes ready to submit", async () => {
+      const run = await view("rev");
+      const questions = run?.inbox.filter((entry) => entry.kind === "question" && !entry.resolved);
+      return questions?.length === 2 ? run : null;
     });
-    const conflicted = Object.values(done.nodes).find((n) => (n.pr as any)?.conflicted?.length);
-    expect(conflicted).toBeTruthy();
-    expect((conflicted!.pr as any).conflicted).toContain("shared.txt");
-    expect(done.nodes.a.pr?.state).toBe("merged");
+    expect(git(["rev-parse", "HEAD"], ready.nodes.a.workspaceDir)).toBe(
+      git(["rev-parse", "HEAD"], ready.nodes.b.workspaceDir),
+    );
+    const answer = async (id: string) => {
+      const question = ready.inbox.find((entry) => entry.kind === "question" && entry.node === id)!;
+      expect(await engine!.run.answerQuestion("rev", id, question.taskId!, "Submit now")).toBe(true);
+    };
+    await answer("a");
+    await until("a merged", async () => (await view("rev"))?.nodes.a.pr?.state === "merged");
+    await answer("b");
+    const conflicted = await until("b's PR conflict", async () => {
+      const v = await view("rev");
+      const pr = v?.nodes.b.pr as (NodePrRecord & { conflicted?: string[] }) | undefined;
+      if (pr?.conflicted?.length) return pr;
+      if (pr?.state === "merged" || v?.status === "attention") throw new Error(`Expected b's PR to conflict: ${JSON.stringify(v?.nodes.b)}`);
+      return null;
+    });
+    expect(conflicted).toMatchObject({ state: "open", head: "gv/rev/n/b", conflicted: expect.arrayContaining(["shared.txt"]) });
+    await until("conflict instructions in b's conversation", async () => {
+      const { items } = await engine!.items(ready.nodes.b.conversationId!);
+      return items.some((item) => item.kind === "user" && /merge into gv\/rev\/main conflicted:.*shared\.txt/s.test(item.text));
+    });
+    expect(git(["show", "gv/rev/main:shared.txt"])).toBe("from-a");
     expect(readFileSync(join(dir, "seed.txt"), "utf8")).toBe("seed\n"); // the user's checkout was untouched
   }, 30_000);
 });

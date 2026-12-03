@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,19 +7,27 @@ import { defaultOmarchyThemeDir, normalizeColor, omarchyThemeDirs, readOmarchyTh
 import { createApp } from "./app.ts";
 
 const dirs: string[] = [];
-const theme = (name: string): string => {
+const tempRoot = (name: string): string => {
   const root = mkdtempSync(join(tmpdir(), `omarchy-${name}-`));
   dirs.push(root);
-  const dir = join(root, "theme");
+  return root;
+};
+const theme = (name: string): string => {
+  const dir = join(tempRoot(name), "theme");
   mkdirSync(dir);
   return dir;
 };
 const write = (dir: string, file: string, text: string): void => writeFileSync(join(dir, file), text);
 
-beforeEach(() => { dirs.length = 0; process.env.OMARCHY_THEME_DIR = "/nonexistent-omarchy-test"; });
+beforeEach(() => {
+  const home = tempRoot("home");
+  vi.stubEnv("HOME", home);
+  vi.stubEnv("XDG_STATE_HOME", undefined);
+  vi.stubEnv("OMARCHY_THEME_DIR", join(home, "missing-theme"));
+});
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
-  delete process.env.OMARCHY_THEME_DIR;
 });
 
 const bgDark = "#101010";
@@ -206,26 +214,38 @@ describe("readOmarchyTheme", () => {
   });
 
   it("honours OMARCHY_THEME_DIR in the default", () => {
-    process.env.OMARCHY_THEME_DIR = "/tmp/custom-theme";
-    expect(defaultOmarchyThemeDir()).toBe("/tmp/custom-theme");
-    delete process.env.OMARCHY_THEME_DIR;
-    expect(defaultOmarchyThemeDir()).toMatch(/omarchy\/current\/theme$/);
+    const custom = theme("custom");
+    vi.stubEnv("OMARCHY_THEME_DIR", custom);
+    expect(defaultOmarchyThemeDir()).toBe(custom);
+    expect(omarchyThemeDirs()).toEqual([custom]);
   });
 
-  it("defaults to the XDG state theme dir, with the legacy config path as fallback", () => {
-    delete process.env.OMARCHY_THEME_DIR;
-    expect(defaultOmarchyThemeDir()).toMatch(/\.local\/state\/omarchy\/current\/theme$|omarchy\/current\/theme$/);
-    expect(omarchyThemeDirs()[0]).toBe(defaultOmarchyThemeDir());
-    expect(omarchyThemeDirs().at(-1)).toMatch(/\.config\/omarchy\/current\/theme$/);
+  it.each([undefined, "custom-state"])("prefers the XDG state theme (override: %s), with legacy config as fallback", async (stateOverride) => {
+    vi.stubEnv("OMARCHY_THEME_DIR", undefined);
+    const home = process.env.HOME!;
+    const stateHome = stateOverride ? join(home, stateOverride) : undefined;
+    vi.stubEnv("XDG_STATE_HOME", stateHome);
+    const state = join(stateHome ?? join(home, ".local", "state"), "omarchy/current/theme");
+    const legacy = join(home, ".config/omarchy/current/theme");
+    const palette = `background = "${bgDark}"\nforeground = "${fgLight}"\n`;
+    mkdirSync(legacy, { recursive: true });
+    write(legacy, "colors.toml", palette);
+    write(join(legacy, ".."), "theme.name", "legacy");
+    expect(omarchyThemeDirs()).toEqual([state, legacy]);
+    expect(defaultOmarchyThemeDir()).toBe(legacy);
+    expect(await readOmarchyTheme(defaultOmarchyThemeDir())).toMatchObject({ available: true, name: "legacy" });
+
+    mkdirSync(state, { recursive: true });
+    write(state, "colors.toml", palette);
+    write(join(state, ".."), "theme.name", "state");
+    expect(defaultOmarchyThemeDir()).toBe(state);
+    expect(await readOmarchyTheme(defaultOmarchyThemeDir())).toMatchObject({ available: true, name: "state" });
   });
 
   it("reads the user's real gruvbox theme (Omarchy native colors.toml)", async () => {
     // Fixture reproduces ~/.local/state/omarchy/current/theme from the user's
     // machine: named palette keys, mode marker, no color0..color15 entries.
-    const root = mkdtempSync(join(tmpdir(), "omarchy-gruvbox-"));
-    dirs.push(root);
-    const dir = join(root, "theme");
-    mkdirSync(dir);
+    const dir = theme("gruvbox");
     write(dir, "colors.toml", [
       'mode = "dark"',
       '',
@@ -264,7 +284,7 @@ describe("readOmarchyTheme", () => {
       "[colors.cursor]", 'cursor = "#d4be98"',
       "[colors.selection]", 'background = "#504945"', 'text = "#d4be98"',
     ].join("\n"));
-    writeFileSync(join(root, "theme.name"), "gruvbox\n");
+    write(join(dir, ".."), "theme.name", "gruvbox\n");
 
     const result = await readOmarchyTheme(dir);
     expect(result.available).toBe(true);

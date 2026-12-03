@@ -17,12 +17,12 @@ export function graphRank(g: GraphSummary): number {
 }
 
 /**
- * Sort a project's graphs by urgency, name, and original position.
- * Finished graphs form a separate group at the very bottom, ordered by name.
+ * Sort a project's graphs by urgency, displayed title, and original position.
+ * Finished graphs form a separate group at the very bottom, ordered by title.
  */
 export function sortGraphs(list: GraphSummary[]): GraphSummary[] {
-  return list.map((g, i) => ({ g, i }))
-    .sort((a, b) => graphRank(a.g) - graphRank(b.g) || a.g.name.localeCompare(b.g.name) || a.i - b.i)
+  return list.map((g, i) => ({ g, i, title: graphTitle(g.name, g.title) }))
+    .sort((a, b) => graphRank(a.g) - graphRank(b.g) || a.title.localeCompare(b.title) || a.i - b.i)
     .map((x) => x.g);
 }
 

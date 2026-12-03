@@ -124,8 +124,9 @@ describe("resetRun", () => {
       const v = await view("g");
       return v && v.status !== "paused" ? v : null;
     });
+    // The fresh run may already have finished the single node by now.
     const restarted = await view("g");
-    expect(restarted?.nodes.a?.status).toBe("running");
+    expect(["running", "done"]).toContain(restarted?.nodes.a?.status);
   });
 
   it("respects force flag when there is unsaved work", async () => {

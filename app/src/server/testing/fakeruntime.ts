@@ -71,7 +71,11 @@ export function fakePodman(opts: {
       case "top": return ok("USER PID PPID ARGS\nroot 1 0 sleep infinity\n");
       case "port": return ok("3000/tcp -> 127.0.0.1:49153\n");
       case "start": case "stop": case "rm": return ok("");
-      case "ps": return ok([...containers.keys()].map((n) => `${n}\tUp\tgraphview.server=test,graphview.graph=g`).join("\n"));
+      case "ps": return ok([...containers].map(([n, c]) => {
+        // Report the graph/lane labels the container was started with (graph "g" when unknown).
+        const lane = c.labels["graphview.lane"] ? `,graphview.lane=${c.labels["graphview.lane"]}` : "";
+        return `${n}\tUp\tgraphview.server=test,graphview.graph=${c.labels["graphview.graph"] ?? "g"}${lane}`;
+      }).join("\n"));
       default: return ok("");
     }
   };

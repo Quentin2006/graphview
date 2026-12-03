@@ -268,15 +268,25 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
           if (await readArchitect(projectDir, name) || await readJson<Graph>(join(projectDir, ".graph", name, "graph.json"))) {
             return generate ? ("taken" as const) : c.json({ errors: [`graph "${name}" already exists`] }, 409);
           }
+          const graphDir = join(projectDir, ".graph", name);
+          const dirExisted = existsSync(graphDir);
+          const metaExisted = existsSync(metaPath(name));
+          /** Undo what this request wrote, so a failed creation leaves no half-made graph behind. */
+          const undo = async () => {
+            if (!dirExisted) await rm(graphDir, { recursive: true, force: true }).catch(() => {});
+            else if (!metaExisted) await rm(metaPath(name), { force: true }).catch(() => {});
+          };
           try {
-            await mkdir(join(projectDir, ".graph", name), { recursive: true });
+            await mkdir(graphDir, { recursive: true });
             await writeAtomic(metaPath(name), JSON.stringify({ title }, null, 2) + "\n");
           } catch (e) {
+            await undo();
             return c.json({ errors: [`could not save the graph title: ${(e as Error).message}`] }, 500);
           }
           try {
             await createArchitectForGraph(projectDir, name, goalText, architectModel, engine, attached.ids);
           } catch (e) {
+            await undo();
             return c.json({ errors: [`could not start the Architect: ${(e as Error).message}`] }, 500);
           }
           return c.json({ name, title, goal: goalText, model: formatModel(architectModel) }, 201);

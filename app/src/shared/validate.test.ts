@@ -1095,6 +1095,7 @@ describe("isolation, review and mounts", () => {
 
   it("rejects forbidden mount paths without using pathProblem rules", () => {
     const bad: Array<[string, RegExp]> = [
+      // These are distinct paths: rejecting the configured home must not replace rejecting `/`.
       ["/", /home directory or filesystem root/],
       [home, /home directory or filesystem root/],
       ["~", /home directory or filesystem root/],

@@ -23,7 +23,7 @@ let servers: Server[] = [];
 const AMBIENT = [
   "ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY",
   "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID", "ANTHROPIC_IDENTITY_TOKEN_FILE",
-  "OPENCODE_API_KEY",
+  "OPENCODE_API_KEY", "COPILOT_GITHUB_TOKEN",
 ];
 const SECRET = "sk-test-SECRET-0123456789";
 
@@ -94,13 +94,14 @@ describe("settings + models with nothing configured", () => {
     });
     expect((await call<ModelOption[]>("GET", "/models")).body).toEqual([]);
     const providers = (await call<ProviderStatus[]>("GET", "/providers")).body;
-    expect(providers.map((p) => [p.id, p.configured])).toEqual([["anthropic", false], ["openai", false], ["openai-codex", false], ["opencode-go", false], ["opencode", false]]);
+    expect(providers.map((p) => [p.id, p.configured])).toEqual([["anthropic", false], ["openai", false], ["openai-codex", false], ["opencode-go", false], ["opencode", false], ["github-copilot", false]]);
     const by = Object.fromEntries(providers.map((p) => [p.id, p]));
     expect(by.anthropic).toMatchObject({ supportsOAuth: true, supportsApiKey: true, subscription: true });
     expect(by.openai).toMatchObject({ supportsApiKey: true });
     expect(by["openai-codex"]).toMatchObject({ supportsOAuth: true, supportsApiKey: false, subscription: true });
     expect(by["opencode-go"]).toMatchObject({ configured: false, supportsApiKey: true, supportsOAuth: false });
     expect(by.opencode).toMatchObject({ configured: false, supportsApiKey: true, supportsOAuth: false });
+    expect(by["github-copilot"]).toMatchObject({ name: "GitHub Copilot", configured: false, supportsOAuth: true, subscription: true });
   });
 
   it("creating a graph fails with a clear message, nothing else does", async () => {
@@ -226,8 +227,8 @@ describe("custom endpoints", () => {
       { ref: "my-gateway/other", provider: "my-gateway", providerName: "My Gateway", id: "other", name: "other", contextWindow: 128000, images: false, custom: true },
     ]);
     const providers = (await call<ProviderStatus[]>("GET", "/providers")).body;
-    expect(providers.map((p) => p.id)).toEqual(["anthropic", "openai", "openai-codex", "opencode-go", "opencode", "my-gateway"]);
-    expect(providers[5]).toMatchObject({ configured: true, custom: true, supportsApiKey: true, supportsOAuth: false });
+    expect(providers.map((p) => p.id)).toEqual(["anthropic", "openai", "openai-codex", "opencode-go", "opencode", "github-copilot", "my-gateway"]);
+    expect(providers.find((p) => p.id === "my-gateway")).toMatchObject({ configured: true, custom: true, supportsApiKey: true, supportsOAuth: false });
     const settingsView = await call<SettingsView>("GET", "/settings");
     expect(settingsView.body.customEndpoints).toHaveLength(1);
     expect(settingsView.text).not.toContain(SECRET);
@@ -465,6 +466,43 @@ describe("login sessions", () => {
     expect((await call("POST", "/providers/fake/login", { type: "oauth" })).status).toBe(400);
     expect((await call("POST", "/providers/fake/login", { type: "magic" })).status).toBe(400);
     expect((await call("GET", "/logins/unknown")).status).toBe(404);
+  });
+
+  it("shows the Copilot device code and lists the account's models after sign-in", async () => {
+    const id = "github-copilot";
+    const modelId = built.models.getModels(id)[0]!.id;
+    const verificationUri = "https://github.com/login/device";
+    const userCode = "TEST-1234";
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+      switch (input) {
+        case "https://github.com/login/device/code": return Response.json({ device_code: SECRET, user_code: userCode, verification_uri: verificationUri, interval: 1, expires_in: 60 });
+        case "https://github.com/login/oauth/access_token": return Response.json({ access_token: SECRET });
+        case "https://api.github.com/copilot_internal/v2/token": return Response.json({ token: SECRET, expires_at: Date.now() / 1000 + 3600 });
+        case "https://api.individual.githubcopilot.com/models": return Response.json({ data: [{ id: modelId, model_picker_enabled: true }] });
+        default: throw new Error(`Unexpected URL: ${input}`);
+      }
+    }));
+    try {
+      const sid = await start(id, "oauth");
+      const prompt = await until(async () => (await state(sid)).prompt ?? undefined, "enterprise domain prompt");
+      expect(prompt.type).toBe("text");
+      expect((await call("POST", `/logins/${sid}/answer`, { promptId: prompt.id, text: "" })).status).toBe(200);
+      const approval = await until(async () => {
+        const login = await state(sid);
+        return login.events.some((ev) => ev.type === "device_code") && login;
+      }, "device code");
+      expect(approval.events).toContainEqual({ type: "device_code", userCode, verificationUri, intervalSeconds: 1, expiresInSeconds: 60 });
+      expect(JSON.stringify(approval)).not.toContain(SECRET);
+
+      await vi.waitFor(async () => expect((await state(sid)).status).toBe("done"), { timeout: 3000 });
+      const models = await call<ModelOption[]>("GET", "/models");
+      expect(models.body).toMatchObject([{ ref: `${id}/${modelId}`, providerName: "GitHub Copilot" }]);
+      expect(models.text).not.toContain(SECRET);
+      expect((await call("DELETE", `/providers/${id}/credential`)).status).toBe(200);
+      expect((await call<ModelOption[]>("GET", "/models")).body).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("a real built-in oauth login starts with a select prompt and can be cancelled (nothing is answered, no network)", async () => {

@@ -49,7 +49,7 @@ export function SettingsDialog({ onClose, projectId }: { onClose: () => void; pr
   const tabs: { id: Tab; label: string }[] = [
     { id: "accounts", label: "Accounts" },
     { id: "models", label: "Models" },
-    { id: "containers", label: "Containers & review" },
+    { id: "containers", label: "Containers" },
     { id: "skills", label: "Skills" },
     { id: "endpoints", label: "Endpoints" },
     { id: "appearance", label: "Appearance" },
@@ -68,7 +68,7 @@ export function SettingsDialog({ onClose, projectId }: { onClose: () => void; pr
               onClick={() => setTab(t.id)}>{t.label}</button>
           ))}
         </nav>
-        <div className="set-body">
+        <div className="set-body" style={tab === "containers" ? { textAlign: "left" } : undefined}>
           <button type="button" className="iconbtn set-x" aria-label="Close settings" title="Close" onClick={onClose}>
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" /></svg>
           </button>
@@ -162,6 +162,7 @@ const ACCOUNTS: AccountDef[] = [
   { id: "openai", title: "OpenAI", blurb: "GPT models. Sign in with a ChatGPT Plus/Pro subscription, or use a pay-as-you-go API key from platform.openai.com.", oauth: true, key: true, oauthProvider: "openai-codex" },
   { id: "opencode-go", title: "OpenCode Go", blurb: "Open coding models through your OpenCode Go subscription. Paste the API key from opencode.ai.", oauth: false, key: true },
   { id: "opencode", title: "OpenCode Zen", blurb: "Pay-as-you-go access to curated coding models through OpenCode Zen. Paste the API key from opencode.ai.", oauth: false, key: true },
+  { id: "github-copilot", title: "GitHub Copilot", blurb: "Sign in with your GitHub Copilot subscription using a device code.", oauth: true, key: false },
 ];
 
 function AccountsTab({ onChanged }: { onChanged: () => void }) {
@@ -356,6 +357,7 @@ function LoginFlow({ providerId, type, onClose }: { providerId: string; type: Lo
               <div className="set-help">Enter this code on the sign-in page:</div>
               <code className="set-code">{ev.userCode}</code>
               <a className="set-open" href={ev.verificationUri} target="_blank" rel="noreferrer noopener">Open sign-in page ↗</a>
+              <div className="set-url" title={ev.verificationUri}>{ev.verificationUri}</div>
             </div>
           );
         }
@@ -504,7 +506,7 @@ function ModelsTab({ settings, models, onSettings, onGoAccounts }: {
   );
 }
 
-/* ===================== Containers & review ===================== */
+/* ===================== Containers ===================== */
 
 const PR_LABEL: Record<PrBackend, string> = {
   auto: "Auto (use GitHub when available)",
@@ -542,7 +544,7 @@ function PodmanCard() {
   return (
     <div className={`set-card podman-card${status?.available ? " ok" : ""}`}>
       <div className="set-card-head">
-        <div className="set-card-title">Podman</div>
+        <div className="set-card-title" style={{ marginRight: 0 }}>Podman</div>
         <span className={`pill${status?.available ? " ok" : ""}`}>
           {status === null ? "Checking…" : status.available ? `Available · v${status.version ?? "?"}` : "Not available"}
         </span>
@@ -600,7 +602,7 @@ function ContainersTab({ settings, models, onSettings, onGoAccounts }: {
 
   return (
     <section className="set-sec">
-      <h3>Containers &amp; review</h3>
+      <h3>Containers</h3>
       <p className="set-help">Changes are saved immediately. Nodes run in isolated containers unless a graph asks for host execution.</p>
       <PodmanCard />
       {!settings && <div className="set-note">Loading settings…</div>}

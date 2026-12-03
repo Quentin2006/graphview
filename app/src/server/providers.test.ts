@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { FileCredentialStore } from "./engine/credentials.ts";
 import { createGraphviewModels } from "./engine/models.ts";
 import { NO_MODEL_MESSAGE, SettingsError, SettingsService, newestSonnet, parseSettings } from "./engine/settings.ts";
-import { KEYLESS_PLACEHOLDER, buildEndpointProvider, checkBaseUrl, checkEndpointId, endpointModels } from "./engine/providers.ts";
+import { KEYLESS_PLACEHOLDER, buildEndpointProvider, checkBaseUrl, checkEndpointId, endpointModels, isBuiltinProvider } from "./engine/providers.ts";
 
 let configDir: string;
 const settingsFile = () => join(configDir, "settings.json");
@@ -15,7 +15,7 @@ const credsFile = () => join(configDir, "credentials.json");
 const AMBIENT = [
   "ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY",
   "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID", "ANTHROPIC_IDENTITY_TOKEN_FILE",
-  "OPENCODE_API_KEY",
+  "OPENCODE_API_KEY", "COPILOT_GITHUB_TOKEN",
 ];
 
 beforeEach(() => {
@@ -35,9 +35,9 @@ const ep = (over: Record<string, unknown> = {}) => ({
 });
 
 describe("built-in providers", () => {
-  it("registers anthropic, openai, openai-codex, opencode-go and opencode with the right login methods", () => {
+  it("registers the built-in providers with the right login methods", () => {
     const { models } = make();
-    expect(models.getProviders().map((p) => p.id)).toEqual(["anthropic", "openai", "openai-codex", "opencode-go", "opencode"]);
+    expect(models.getProviders().map((p) => p.id)).toEqual(["anthropic", "openai", "openai-codex", "opencode-go", "opencode", "github-copilot"]);
     const [anthropic, openai, codex, opencodeGo, opencode] = [
       "anthropic", "openai", "openai-codex", "opencode-go", "opencode"
     ].map((id) => models.getProvider(id)!);
@@ -50,6 +50,10 @@ describe("built-in providers", () => {
     expect(models.getModels("openai-codex").length).toBeGreaterThan(0);
     expect(models.getModels("opencode-go").length).toBeGreaterThan(0);
     expect(models.getModels("opencode").length).toBeGreaterThan(0);
+    expect(isBuiltinProvider("github-copilot")).toBe(true);
+    expect(checkEndpointId("github-copilot").ok).toBe(false);
+    expect(models.getProvider("github-copilot")?.auth.oauth?.isSubscription).toBe(true);
+    expect(models.getModels("github-copilot").length).toBeGreaterThan(0);
   });
 
   it("sends the OpenCode session header on an opencode-go request with a stored key and a sessionId", async () => {

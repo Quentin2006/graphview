@@ -1,6 +1,6 @@
 /** Pure helpers for the container / lane / PR UI. No DOM or network access. */
 import type { NodeMount } from "../shared/types.ts";
-import type { NodeIsolation, NodePrRecord, PrState } from "../shared/runstate.ts";
+import type { GraphPrInfo, NodeIsolation } from "../shared/runstate.ts";
 
 /** Shape returned by GET .../containers and .../containers/:lane (see engine/podman.ts). */
 export interface ListeningPort {
@@ -91,7 +91,6 @@ export function listenAddress(port: ListeningPort): string {
   return port.address || "*";
 }
 
-/** Which published ports a node should be told to serve on. */
 /** Message for a listening port that has no current host publication. */
 export function unreachableHint(port: ListeningPort): string {
   return `Not reachable from the browser: serve on one of the published ports configured in Settings → Run.`;
@@ -113,20 +112,17 @@ export function mountLabel(m: NodeMount): string {
 }
 
 /** Labels for PR states, with a calm description for each. */
-export const PR_STATE_LABEL: Record<PrState, string> = {
+export const PR_STATE_LABEL: Record<GraphPrInfo["state"], string> = {
   open: "Open",
-  approved: "Approved",
   merged: "Merged",
-  closed: "Closed",
 };
 
 /** Short PR identity: "#12" for GitHub, a compact local id otherwise. */
-export function prId(pr: NodePrRecord): string {
-  if (pr.backend === "github" && /^\d+$/.test(pr.id)) return `#${pr.id}`;
-  return pr.id.replace(/^local:\/\//, "");
+export function prId(pr: GraphPrInfo): string {
+  return pr.number ? `#${pr.number}` : "Local graph PR";
 }
 
 /** True when the PR has a GitHub link worth rendering. */
-export function prHref(pr: NodePrRecord): string | null {
+export function prHref(pr: GraphPrInfo): string | null {
   return pr.backend === "github" && pr.url ? pr.url : null;
 }

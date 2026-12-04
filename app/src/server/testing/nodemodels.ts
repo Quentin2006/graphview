@@ -39,6 +39,9 @@ export function nodeModels() {
     const plan = /DIRECTIVE: (.*)/.exec(sys)?.[1] ?? "";
     const actions = plan.split(";").map((s) => s.trim()).filter(Boolean);
 
+    const lastUser = msgs.findLastIndex((m) => m.role === "user");
+    if (msgs.slice(lastUser + 1).some((m) => m.role === "toolResult" && textOf(m.content).includes("Graphview restarts the node automatically")))
+      return fauxAssistantMessage("Waiting for the next attempt.");
     const toolResults = msgs.filter((m) => m.role === "toolResult");
     const firstMessage = textOf(msgs.find((m) => m.role === "user")?.content);
     const outputs = declaredOutputs(firstMessage);

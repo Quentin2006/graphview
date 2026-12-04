@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { NodeMount } from "../shared/types.ts";
-import type { NodePrRecord } from "../shared/runstate.ts";
+import type { GraphPrInfo } from "../shared/runstate.ts";
 import {
   browserHostPort, browserUrl, containerShortName, effectiveIsolation, isolationLabel,
   listenAddress, mountLabel, portProcess, prHref, prId, PR_STATE_LABEL,
@@ -13,9 +13,8 @@ const inspection = (over: Partial<LaneInspection> = {}): LaneInspection => ({
   labels: {}, processes: [], listening: [], published: [], ...over,
 });
 
-const pr = (over: Partial<NodePrRecord> = {}): NodePrRecord => ({
-  id: "local://graph/node", backend: "local", title: "Node", body: "", base: "gv/graph",
-  head: "gv/graph/n/node", diffStat: "", state: "open", rounds: [], ...over,
+const pr = (over: Partial<GraphPrInfo> = {}): GraphPrInfo => ({
+  backend: "local", base: "main", head: "gv/graph/main", headSha: "abc123", state: "open", ...over,
 });
 
 describe("container helpers", () => {
@@ -81,8 +80,8 @@ describe("container helpers", () => {
   });
 
   it("formats PR records", () => {
-    expect(prId(pr())).toBe("graph/node");
-    expect(prId(pr({ backend: "github", id: "42" }))).toBe("#42");
+    expect(prId(pr())).toBe("Local graph PR");
+    expect(prId(pr({ backend: "github", number: 42 }))).toBe("#42");
     expect(prHref(pr())).toBeNull();
     expect(prHref(pr({ backend: "github", url: "https://github.com/o/r/pull/42" }))).toBe("https://github.com/o/r/pull/42");
     expect(PR_STATE_LABEL.merged).toBe("Merged");

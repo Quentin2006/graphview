@@ -1,7 +1,6 @@
 // Running a graph: one durable Pi Durable task per graph ("gv.run"). Node statuses, the command-lock queue and
 // the inbox are session document families of the same SQLite file, so a restart resumes the schedule.
-// Agent nodes edit their workspace directly (projectDir for "main", a detached worktree for a branch);
-// command nodes run in their own durable task in that same workspace. The app never commits user files.
+// Agents share durable lane clones along sequential paths. Only milestones deliver the graph to its base.
 import { spawn } from "node:child_process";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
@@ -17,7 +16,7 @@ import picomatch from "picomatch";
 import { runSettings } from "./settings.ts";
 import { backEdges, conditionOf, effectiveIsolation, loadGraph, nodeKind, normalizePath, pathProblem } from "../../shared/validate.ts";
 import type { Graph, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
-import type { GraphStatus, LaneInfo, LiveRunState, NodePrRecord, NodeStatus } from "../../shared/runstate.ts";
+import type { GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, NodeStatus } from "../../shared/runstate.ts";
 import type { Models } from "@earendil-works/pi-ai";
 import { randomUUID } from "node:crypto";
 import { STEER_PREFIX, USER_WITH_IMAGES } from "./items.ts";
@@ -29,27 +28,27 @@ import {
   removeGraphLanes, removeGraphWorktrees, removeLegacyWorktrees, setupGraph,
   type ForkDoc, type GraphSetup, type WorkspaceMap,
 } from "./workspaces.ts";
-import { branchGroupForJoin, branchRoots, branchChanges, emptyJoinState, groupForJoin, joinInstructions, joinSummary, mergeBranch, pickerFirstMessage, resolverFirstMessage, type JoinState } from "./join.ts";
-import { approvalText, candidateFiles, graphPrFirstMessage, graphPrInstructions, graphPrResumeMessage, milestoneFirstMessage, milestoneInstructions, milestoneResumeMessage } from "./milestone.ts";
-import { commitFiles, gitInfo, removeWorktree, snapshot } from "./worktree.ts";
+import { branchRoots, branchChanges, emptyJoinState, groupForJoin, joinInstructions, joinSummary, mergeBranch, pickerFirstMessage, resolverFirstMessage, type JoinState } from "./join.ts";
+import { graphPrInstructions, graphPrMessage, reviewSnapshot, type ReviewSnapshot } from "./milestone.ts";
+import { gitInfo, removeWorktree, snapshot } from "./worktree.ts";
 import { agentRoutes, evaluateCondition, resetRoutingDownstream, routeError, routeInstructions, routingPass, type Statuses } from "./condition.ts";
 import {
-  commitAll, createForkBranch, createLaneClone, deleteGraphBranches, ensureGraphBranch, fetchToHost,
-  mergeForkBranches, mergeIntoTarget, mergeWithCheckout, startNodeBranch, syncRemoteBranch, systemGitRunner, verifyBranchTip,
-  type CheckoutRecovery, type GitRunner,
+  attachLaneClone, commitAll, deleteGraphBranches, fetchToHost,
+  mergeInLane, mergeIntoTarget, stashLane, syncRemoteBranch, systemGitRunner, type GitRunner,
 } from "./gitflow.ts";
 import { detectUnsavedWork, type UnsavedItem } from "./finish-guard.ts";
 import {
-  createPr, detectGitHub, mergePr, pushBranch, systemGhRunner, type GhRunner,
+  createPr, detectGitHub, findGraphPr, mergePr, pushBranch, systemGhRunner, waitForMergeability, type GraphPullRequest, type GhRunner,
 } from "./github.ts";
 import {
-  attachLaneContainer, cachedPodman, detectPodman, ensureImage, laneContainerName, listGraphviewContainers,
+  attachLaneContainer, cachedPodman, detectPodman, ensureImage, laneContainerName, laneContainerStatus, listGraphviewContainers,
   reapStaleContainers, startLaneContainer, systemPodmanRunner, type CliRunner, type LaneHandle, type LaneInspection,
 } from "./podman.ts";
 import {
   getNodeFileRoots, nodeEditFile, nodeReadFile, nodeWriteFile, setNodeFileRoots,
 } from "./confined.ts";
 import { projectId } from "./paths.ts";
+import { raise, type RaiseKind } from "./raise.ts";
 import { analyzeLanes } from "../../shared/lanes.ts";
 import { fakeGh as fakeGhFactory, fakePodman as fakePodmanFactory } from "../testing/fakeruntime.ts";
 
@@ -115,23 +114,18 @@ export const GateDecision = defineSignal({ name: "gv.gate", version: 1, schema: 
 export const Grant = defineSignal({ name: "gv.grant", version: 1, schema: obj({ ok: bool() }) });
 export const RunPoke = defineSignal({ name: "gv.poke", version: 1, schema: obj({ ok: bool() }) });
 export const PickDone = defineSignal({ name: "gv.pick-done", version: 1, schema: obj({ branch: str(), changed: arr(str()), conflicts: arr(str()) }) });
-export const CommitDone = defineSignal({ name: "gv.commit-done", version: 1, schema: obj({ sha: str() }) });
-export const ReviewDone = defineSignal({ name: "gv.review", version: 1, schema: obj({ verdict: str(), comments: str() }) });
-export const MergeDone = defineSignal({ name: "gv.merge", version: 1, schema: obj({ sha: str() }) });
-
 /** Runtime isolation settings. Tests set a provider directly; the server sets it from SettingsService. */
 export interface IsolationRuntimeSettings { prBackend: "auto" | "github" | "local" }
 let settingsProvider: () => IsolationRuntimeSettings = () => ({ prBackend: "auto" });
 export function setIsolationSettingsProvider(fn: () => IsolationRuntimeSettings): void { settingsProvider = fn; }
 const isolationSettings = (): IsolationRuntimeSettings => ({ prBackend: settingsProvider().prBackend });
 
-/** The (now dead) per-node reviewer loop keeps its old fixed round limit until the engine flow is rebuilt. */
-const MAX_REVIEW_ROUNDS = 3;
-
 /** Doc values use null, not undefined: Pi Durable stores strict JSON. */
 export type NodeRunRec = {
   status: NodeStatus;
   conversationId: number | null;
+  /** First input admitted for this conversation; independent of the current attempt. */
+  conversationStarted: boolean;
   finishedAt: string | null;
   summary: string | null;
   outputFiles: string[] | null;
@@ -155,12 +149,6 @@ export type NodeRunRec = {
   exitCode: number | null;
   /** Durable command task for a command node; null for other kinds. */
   commandTaskId: number | null;
-  /** Milestone: commit hashes, replay-safely recorded. */
-  commits: string[];
-  /** Milestone: a commit call crashed between git and its durable record. */
-  pendingCommit: { key: string; message: string; files: string[] } | null;
-  /** Milestone: stable identity of each recorded commit, so a replay never makes a second one. */
-  commitRecords: { sha: string; message: string; files: string[] }[];
   /** Transient model-error resumes used by the current attempt; reset by recordFailure/retry. */
   resumes: number;
   /** ISO due time of a pending automatic resume; null while none is pending. */
@@ -182,23 +170,20 @@ export type NodeRunRec = {
   isolation: "container" | "host";
   /** Lane id from analyzeLanes; null for old test-mode host nodes. */
   lane: string | null;
-  /** Per-node git branch in the lane clone. */
+  /** Checked-out lane branch (old runs may still use the old node branch name). */
   branch: string | null;
-  /** Target branch the node branch is based on. */
-  laneTarget: string | null;
-  /** Local/GitHub PR record (set by the auto-commit hook). */
-  /** Durable PR record (loosely typed so the doc family's JSON constraint stays shallow). */
-  pr: any;
-  /** Review rounds used so far. */
-  reviewRounds: number;
-  /** Durable sha of the engine's auto-commit, for replay safety. */
-  autoCommitSha: string | null;
+  /** Whether incoming tips were integrated before work began. Old active lanes already passed this step. */
+  inputsMerged: boolean;
+  /** The exact patch shown to the visible milestone conversation. */
+  reviewSnapshot: ReviewSnapshot | null;
+  /** Feedback from a raise, keyed by patch; not a pending verdict or signal. */
+  rejectedReview: { diffKey: string; details: string } | null;
 };
 
 
 export type InboxRec = {
   id: string;
-  kind: "question" | "held" | "failed";
+  kind: "question" | "held" | "failed" | "raise";
   node: string;
   conversationId: number;
   taskId: number | null;
@@ -232,7 +217,8 @@ export type RunDocState = {
   graphBranch: string | null;
   baseBranch: string | null;
   baseCommit: string | null;
-  prBackend: "auto" | "github" | "local";
+  graphStart: string | null;
+  graphPr: GraphPrInfo | null;
   /** Finish/Reopen bookkeeping. */
   finishedAt: string | null;
   previousStatus: GraphStatus | null;
@@ -240,7 +226,7 @@ export type RunDocState = {
 
 export const RunDoc = defineDocFamily<RunDocState, string>({
   kind: "gv.run", version: 1, scope: "session", family: true,
-  initial: () => ({ runTaskId: null, status: "paused" as const, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, prBackend: "auto" as const, finishedAt: null, previousStatus: null }),
+  initial: () => ({ runTaskId: null, status: "paused" as const, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null }),
   checkpointWhen: () => false,
 });
 
@@ -259,6 +245,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
   return {
     status,
     conversationId: r.conversationId ?? null,
+    conversationStarted: r.conversationStarted ?? (r.conversationId != null),
     finishedAt: r.finishedAt ?? null,
     summary: r.summary ?? null,
     outputFiles: r.outputFiles ?? null,
@@ -275,9 +262,6 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     maxAttempts: r.maxAttempts ?? runSettings().maxAttempts,
     exitCode: r.exitCode ?? null,
     commandTaskId: r.commandTaskId ?? null,
-    commits: r.commits ?? [],
-    pendingCommit: r.pendingCommit ?? null,
-    commitRecords: r.commitRecords ?? [],
     resumes: r.resumes ?? 0,
     resumeAt: r.resumeAt ?? null,
     lastModelError: r.lastModelError ?? null,
@@ -288,10 +272,9 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     isolation: r.isolation ?? "host",
     lane: r.lane ?? null,
     branch: r.branch ?? null,
-    laneTarget: r.laneTarget ?? null,
-    pr: r.pr ?? null,
-    reviewRounds: r.reviewRounds ?? 0,
-    autoCommitSha: r.autoCommitSha ?? null,
+    inputsMerged: r.inputsMerged ?? Boolean(r.branch),
+    reviewSnapshot: r.reviewSnapshot ?? null,
+    rejectedReview: r.rejectedReview ?? null,
     route: r.route ?? null,
   };
 }
@@ -313,7 +296,8 @@ export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, pr
     graphBranch: doc.graphBranch ?? null,
     baseBranch: doc.baseBranch ?? null,
     baseCommit: doc.baseCommit ?? null,
-    prBackend: doc.prBackend ?? "auto",
+    graphStart: doc.graphStart ?? null,
+    graphPr: doc.graphPr ?? null,
     finishedAt: doc.finishedAt ?? null,
     previousStatus: doc.previousStatus ?? null,
   };
@@ -441,7 +425,7 @@ export function nodePrompt(node: GraphNode, workspaceDir?: string, graph?: Graph
   const container = nodeIsolation(node) === "container";
   const base = baseNodePrompt(node, workspaceDir, container);
   if (kind === "join") return joinInstructions(node, base);
-  if (kind === "milestone") return milestoneInstructions(node, base);
+  if (kind === "milestone") return graphPrInstructions(base);
   // An agent feeding a condition must name a route in its submit_output call.
   const condition = graph ? agentRoutes(graph, node.id) : undefined;
   return condition ? `${base}\n\n${routeInstructions(condition)}` : base;
@@ -621,7 +605,7 @@ export interface RunApi {
    *  Returns unsaved work when available (for clients to show before forcing).
    */
   finishGraph(name: string, force?: boolean): Promise<{
-    ok: true; previousStatus: GraphStatus;
+    ok: true; previousStatus: GraphStatus; warning?: string;
   } | {
     ok: false; error: string; unsaved?: UnsavedItem[];
   }>;
@@ -633,7 +617,7 @@ export interface RunApi {
    * but keep graph.json and Architect conversation so the next Run starts fresh.
    */
   resetRun(name: string, force?: boolean): Promise<{
-    ok: true; previousStatus: GraphStatus;
+    ok: true; previousStatus: GraphStatus; warning?: string;
   } | {
     ok: false; error: string; unsaved?: UnsavedItem[];
   }>;
@@ -657,11 +641,6 @@ export function createRunEngine(opts: RunEngineOptions): {
   const dataDir = opts.dataDir ?? worktreeRoot.replace(/[\\/]worktrees$/, "");
   const gitRunner = opts.gitRunner ?? systemGitRunner;
   const ghRunner = opts.ghRunner ?? (testMode() && process.env.GV_TEST_FAKE_GH === "1" ? testFakeGh().runner : systemGhRunner);
-  /** Diff stat of the node branch against the target, computed on the host with the engine's git runner. */
-  async function prDiffStat(head: string, base: string): Promise<string> {
-    const stat = await gitRunner(["diff", "--stat", `${base}..${head}`], projectDir);
-    return stat.ok ? stat.stdout.trim() : "";
-  }
   // A test-only fake runner can be selected without changing createEngine's public options.
   const fakePodmanRunner = testMode() && process.env.GV_TEST_FAKE_PODMAN === "1"
     ? testFakePodman().runner
@@ -718,6 +697,8 @@ export function createRunEngine(opts: RunEngineOptions): {
       if ((doc as any)[key] === undefined) (doc as any)[key] = value;
     for (const [id, rec] of Object.entries(full.nodes)) {
       if (!doc.nodes[id]) { doc.nodes[id] = rec; continue; }
+      for (const key of ["pr", "reviewRounds", "autoCommitSha", "laneTarget", "pendingCommit", "commitRecords", "commits"])
+        if (key in doc.nodes[id]) delete (doc.nodes[id] as any)[key];
       for (const [key, value] of Object.entries(rec))
         if ((doc.nodes[id] as any)[key] === undefined) (doc.nodes[id] as any)[key] = value;
     }
@@ -794,7 +775,7 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   /** A finished or re-run node must not leave its old failure card in the user's inbox. */
   const resolveFailItems = (doc: RunDocState, nodeId: string): void => {
-    for (const i of doc.inbox) if (i.node === nodeId && i.kind === "failed" && !i.resolved) i.resolved = true;
+    for (const i of doc.inbox) if (i.node === nodeId && (i.kind === "failed" || i.kind === "raise") && !i.resolved) i.resolved = true;
   };
 
   /** The completion boundary: status, summary and recorded files land in ONE commit. */
@@ -1015,116 +996,136 @@ export function createRunEngine(opts: RunEngineOptions): {
     }
   }
 
-  /** Graph branch name used by gitflow (gv/<graph>/main), from the lanes module's gv/<graph>. */
   const graphBranchOf = (name: string) => `gv/${name}/main`;
-  const normalizeTarget = (name: string, base: string) =>
-    base === `gv/${name}` ? graphBranchOf(name) : base;
+  const headRef = (branch: string) => `refs/heads/${branch}`;
+  const tip = async (ref: string, cwd = projectDir) => {
+    const out = await gitRunner(["rev-parse", "--verify", `${ref}^{commit}`], cwd);
+    return out.ok ? out.stdout.trim() : null;
+  };
+  const contains = async (ancestor: string, head: string, cwd = projectDir) =>
+    (await gitRunner(["merge-base", "--is-ancestor", ancestor, head], cwd)).ok;
 
-  /**
-   * Create or attach the lane clone and container lazily at the first node of a lane.
-   * Sequential nodes in the lane share both; a changed image hash recreates only the container.
-   * Returns the absolute cwd, the effective isolation and the git branch info for this node.
-   */
-  async function prepareNodeLane(name: string, nodeId: string, graph: Graph, node: GraphNode): Promise<{
-    ok: true; cwd: string; isolation: "container" | "host"; lane: string | null;
-    branch: string | null; target: string | null; handle?: LaneHandle;
-  } | { ok: false; error: string }> {
-    const isolation = nodeIsolation(node);
-    if (legacyHostTests()) {
-      const rec = (await readRun(name))?.nodes[nodeId];
-      return { ok: true, cwd: rec?.workspaceDir ?? projectDir, isolation: "host", lane: null, branch: null, target: null };
-    }
-    const analysis = analyzeLanesCache(graph);
-    const lane = analysis.laneOf[nodeId] ?? "lane";
-    const info = analysis.lanes.find((l) => l.id === lane);
-    const dir = laneDir(dataDir, projectDir, name, lane);
-    // A join merges fork branches into the fork source's target, never into one of the fork branches.
-    const joinGroup = nodeKind(node) === "join" ? branchGroupForJoin(graph, nodeId, analysis, (base) => normalizeTarget(name, base)) : null;
-    const target = normalizeTarget(name, joinGroup?.parentTarget ?? info?.target ?? graphBranchOf(name));
-    const containerName = laneContainerName(shortHash, name, lane);
-    let handle: LaneHandle | undefined;
-
-    const pr = (await readRun(name))?.nodes[nodeId]?.pr as PrRecord | undefined;
-    const saved = pr?.base === target && pr.state === "open" && pr.sha && (pr.fetchPending || (pr.backend === "github" && !pr.number))
-      ? { branch: pr.head, sha: pr.sha, fetchPending: pr.fetchPending } : null;
-    let branch: string;
-    if (saved?.fetchPending) {
-      // The lane may still be the only repo with this commit. Do not reset it from the host.
-      const error = await verifyBranchTip(dir, saved.branch, saved.sha, gitRunner);
-      if (error) return { ok: false, error };
-      const current = await gitRunner(["symbolic-ref", "--quiet", "HEAD"], dir);
-      if (!current.ok || current.stdout.trim() !== `refs/heads/${saved.branch}`)
-        return { ok: false, error: `Cannot retry the lane fetch: ${saved.branch} is not checked out in ${dir}.` };
-      branch = saved.branch;
-    } else {
-      if (saved) {
-        const error = await verifyBranchTip(projectDir, saved.branch, saved.sha, gitRunner);
-        if (error) return { ok: false, error };
-      }
-      const cloned = await createLaneClone({
-        hostRepo: projectDir, laneDir: dir, branch: saved?.branch ?? target, expectedSha: saved?.sha, runner: gitRunner,
-      });
-      if (!cloned.ok) return cloned;
-      if (saved) branch = saved.branch;
-      else {
-        const started = await startNodeBranch({ hostRepo: projectDir, laneDir: dir, graph: name, node: nodeId, target, runner: gitRunner });
-        if (!started.ok) return started;
-        branch = started.branch;
-      }
-    }
-
-    if (isolation === "container") {
-      const image = await ensureImage({ projectDir, bundledDockerfile, dataDir, runner: podmanRunner });
-      if (!image.ok) return { ok: false, error: image.error };
-      const prior = (await readRun(name))?.lanes[lane];
-      handle = laneHandles.get(laneKey(name, lane));
-      if (!handle || prior?.imageHash !== image.hash) {
-        // Reattach by name/label first: containers survive a Graphview restart.
-        handle = await attachLaneContainer(containerName, podmanRunner).catch(() => null) ?? undefined;
-        if (handle && prior?.imageHash !== image.hash) {
-          await handle.remove().catch(() => {});
-          handle = undefined;
-        }
-        if (!handle) {
-          const envFile = join(projectDir, ".graph", "container.env");
-          await ensureEnvFileIgnored();
-          const started = await startLaneContainer({
-            name: containerName, image: image.tag, laneDir: dir, workdir: dir,
-            mounts: laneMounts(graph, lane),
-            ...(existsSync(envFile) ? { envFile } : {}),
-            labels: { "graphview.project": shortHash, "graphview.graph": name, "graphview.lane": lane, "graphview.server": opts.serverId ?? "graphview" },
-            runner: podmanRunner,
-          });
-          if (!started.ok) return { ok: false, error: started.error };
-          handle = started.handle;
-          if (started.note) await harness.commit(async (tx) => {
-            const d = await runDoc(tx, name);
-            d.notes = [...(d.notes ?? []), started.note!];
-          }, ctx).catch(() => {});
-        }
-        laneHandles.set(laneKey(name, lane), handle);
-      }
-    }
-
-    const lanes = (await readRun(name))?.lanes ?? {};
-    const laneInfo: LaneInfo = {
-      id: lane, dir, isolation, ...(handle ? { container: containerName } : {}),
-      node: nodeId, ...(handle ? { imageHash: (await ensureImageCachedHash()) } : {}),
-    };
+  async function raiseNode(name: string, nodeId: string, kind: RaiseKind, details: string, seq: number, rejectedReview?: NodeRunRec["rejectedReview"]) {
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
-      d.lanes = { ...(d.lanes ?? {}), [lane]: laneInfo };
-      const r = d.nodes[nodeId];
-      if (r) {
-        r.isolation = isolation; r.lane = lane; r.branch = branch;
-        r.laneTarget = target; r.workspaceDir = dir;
-      }
+      const rec = d.nodes[nodeId];
+      if (rec?.status !== "running" || rec.seq !== seq || isSuperseded(name, nodeId, seq)) return;
+      if (rejectedReview) rec.rejectedReview = rejectedReview;
+      raise(d, nodeId, kind, details);
     }, ctx);
-    setNodeFileRoots(Number((await readRun(name))?.nodes[nodeId]?.conversationId ?? -1), {
-      readRoots: [dir, ...(node.mounts ?? []).map((m) => m.path.startsWith("~") ? join(process.env.HOME ?? "", m.path.slice(2)) : m.path)],
-      writeRoots: [dir, ...(node.mounts ?? []).filter((m) => m.mode === "rw").map((m) => m.path.startsWith("~") ? join(process.env.HOME ?? "", m.path.slice(2)) : m.path)],
+    await wakeRun(name);
+  }
+
+  /** Serialize mutations to a shared host ref, without serializing the nodes' work or checks. */
+  const gitUpdates = new Map<string, Promise<unknown>>();
+  async function serialize<T>(key: string, work: () => Promise<T>): Promise<T> {
+    const next = (gitUpdates.get(key) ?? Promise.resolve()).catch(() => {}).then(work);
+    gitUpdates.set(key, next);
+    try { return await next; }
+    finally { if (gitUpdates.get(key) === next) gitUpdates.delete(key); }
+  }
+
+  function incomingHeads(graph: Graph, id: string, doc: RunDocState): string[] {
+    return [...new Set(graph.edges.filter((e) => e.to === id).flatMap((e) => {
+      const parent = doc.nodes[e.from];
+      return parent?.status === "done" && (e.route === undefined || e.route === parent.route) && parent.branch
+        ? [headRef(parent.branch)] : [];
+    }))];
+  }
+
+  /** Container recovery is independent of Git; never prepare/reset a clone to recover a container. */
+  async function ensureLaneRunning(name: string, graph: Graph, lane: string, dir: string): Promise<LaneHandle> {
+    return serialize(`container:${laneKey(name, lane)}`, async () => {
+      const containerName = laneContainerName(shortHash, name, lane);
+      const status = await laneContainerStatus(containerName, podmanRunner);
+      let restartError: string | undefined;
+      let handle = status === null ? null : laneHandles.get(laneKey(name, lane)) ?? await attachLaneContainer(containerName, podmanRunner);
+      if (handle && status !== "running") {
+        try { await handle.start(); }
+        catch (err) { restartError = (err as Error).message; await handle.remove(); handle = null; }
+      }
+      if (!handle) {
+        const image = await ensureImage({ projectDir, bundledDockerfile, dataDir, runner: podmanRunner });
+        if (!image.ok) throw new Error(image.error);
+        const envFile = join(projectDir, ".graph", "container.env");
+        await ensureEnvFileIgnored();
+        const started = await startLaneContainer({
+          name: containerName, image: image.tag, laneDir: dir, workdir: dir, mounts: laneMounts(graph, lane),
+          ...(existsSync(envFile) ? { envFile } : {}),
+          labels: { "graphview.project": shortHash, "graphview.graph": name, "graphview.lane": lane, "graphview.server": opts.serverId ?? "graphview" },
+          runner: podmanRunner,
+        });
+        if (!started.ok) throw new Error(started.error);
+        handle = started.handle;
+        await harness.commit(async (tx) => {
+          const d = await runDoc(tx, name);
+          if (started.note) d.notes = [...d.notes, started.note];
+          if (restartError) d.notes = [...d.notes, `Recreated ${containerName} after restart failed: ${restartError}`];
+          if (d.lanes[lane]) d.lanes[lane].imageHash = image.hash;
+        }, ctx);
+      }
+      laneHandles.set(laneKey(name, lane), handle);
+      return handle;
     });
-    return { ok: true, cwd: dir, isolation, lane, branch, target, ...(handle ? { handle } : {}) };
+  }
+
+  const priorLaneOwner = (doc: RunDocState, lane: string): NodeRunRec | undefined => doc.nodes[doc.lanes[lane]?.node ?? ""];
+
+  async function prepareNodeLane(name: string, nodeId: string, graph: Graph, node: GraphNode): Promise<{ ok: true } | { ok: false; error: string; conflict?: boolean }> {
+    if (legacyHostTests()) return { ok: true };
+    const doc = (await readRun(name))!;
+    const rec = doc.nodes[nodeId]!;
+    const isolation = nodeIsolation(node);
+    // Saved lane identity takes precedence even if the graph layout has changed since the old engine.
+    const lane = rec.lane ?? analyzeLanesCache(graph).laneOf[nodeId] ?? nodeId;
+    const dir = doc.lanes[lane]?.dir ?? laneDir(dataDir, projectDir, name, lane);
+    const group = nodeKind(node) === "join" ? groupForJoin(spacesFor(graph, name), nodeId) : undefined;
+    const parentHeads = group ? (doc.nodes[group.source]?.branch ? [headRef(doc.nodes[group.source]!.branch!)] : []) : incomingHeads(graph, nodeId, doc);
+    const base = (parentHeads[0] ? await tip(parentHeads[0]) : null) ?? doc.graphStart ?? headRef(graphBranchOf(name));
+    const previousOwner = priorLaneOwner(doc, lane);
+    const branch = rec.branch ?? previousOwner?.branch ?? (graph.edges.some((e) => e.fork && e.to === nodeId) ? `gv/${name}/f/${nodeId}` : `gv/${name}/l/${lane}`);
+    const attached = await attachLaneClone({ hostRepo: projectDir, laneDir: dir, branch, from: base, runner: gitRunner, reattach: Boolean(rec.branch || previousOwner?.branch) });
+    if (!attached.ok) return attached;
+
+    const prior = doc.lanes[lane];
+    let imageHash: string | undefined;
+    try {
+      if (isolation === "container") {
+        const image = await ensureImage({ projectDir, bundledDockerfile, dataDir, runner: podmanRunner });
+        if (!image.ok) return { ok: false, error: image.error };
+        imageHash = prior?.imageHash ?? image.hash;
+        if (prior?.node !== nodeId && prior?.imageHash && prior.imageHash !== image.hash) {
+          const handle = await attachLaneContainer(laneContainerName(shortHash, name, lane), podmanRunner);
+          await handle?.remove();
+          laneHandles.delete(laneKey(name, lane));
+          imageHash = image.hash;
+        }
+      }
+      const info: LaneInfo = { id: lane, dir, isolation, node: nodeId,
+        ...(isolation === "container" ? { container: laneContainerName(shortHash, name, lane), imageHash } : {}) };
+      await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        d.lanes = { ...d.lanes, [lane]: plain(info) };
+        const r = d.nodes[nodeId]!;
+        r.isolation = isolation; r.lane = lane; r.branch = branch; r.workspaceDir = dir;
+      }, ctx);
+      if (isolation === "container") await ensureLaneRunning(name, graph, lane, dir);
+    } catch (err) { return { ok: false, error: (err as Error).message }; }
+
+    if (!group && !rec.inputsMerged) {
+      // Check ancestry before merging: an ordinary retry or resume must not touch its workspace.
+      for (const ref of parentHeads) {
+        const sha = await tip(ref);
+        if (!sha || await contains(sha, "HEAD", dir)) continue;
+        const merged = await mergeInLane(dir, ref, gitRunner);
+        if (!merged.ok) return { ...merged, conflict: merged.conflicted.length > 0,
+          error: [merged.error, ...merged.conflicted, "Resolve and commit the merge in this lane before retrying."].join("\n") };
+      }
+    }
+    if (!rec.inputsMerged) await harness.commit(async (tx) => {
+      (await runDoc(tx, name)).nodes[nodeId]!.inputsMerged = true;
+    }, ctx);
+    return { ok: true };
   }
 
   /** Stop and remove every container labelled with this graph (including ones reattached after a restart),
@@ -1147,11 +1148,6 @@ export function createRunEngine(opts: RunEngineOptions): {
     }
   }
 
-  async function ensureImageCachedHash(): Promise<string> {
-    const result = await ensureImage({ projectDir, bundledDockerfile, dataDir, runner: podmanRunner });
-    return result.ok ? result.hash : "";
-  }
-
   /** Every shell execution for a container node goes through `podman exec`; host nodes keep runShell. */
   async function execForNode(name: string, nodeId: string, command: string, timeoutMs: number, signal?: AbortSignal,
     onOutput?: (chunk: string) => void): Promise<{ ok: boolean; out: string; code: number; killed: boolean; groupAlive: boolean; pid?: number }> {
@@ -1160,9 +1156,27 @@ export function createRunEngine(opts: RunEngineOptions): {
       const r = await runShell(command, timeoutMs, signal, rec?.workspaceDir ?? projectDir);
       return { ...r, killed: r.killed };
     }
-    const handle = laneHandles.get(laneKey(name, rec.lane));
-    if (!handle) return { ok: false, out: "lane container is not running", code: 125, killed: false, groupAlive: false };
-    const result = await handle.exec(["bash", "-lc", command], { cmd: ["bash", "-lc", command], timeoutMs, signal, onOutput, cwd: rec.workspaceDir ?? undefined });
+    let handle: LaneHandle;
+    try {
+      const graph = await readGraph(name);
+      if (!graph) throw new Error("The graph is unreadable.");
+      handle = await ensureLaneRunning(name, graph, rec.lane, rec.workspaceDir);
+    } catch (err) {
+      return { ok: false, out: (err as Error).message, code: 125, killed: false, groupAlive: false };
+    }
+    signal?.throwIfAborted();
+    const argv = ["bash", "-lc", command];
+    const execute = (container: LaneHandle) => container.exec(argv, { cmd: argv, timeoutMs, signal, onOutput, cwd: rec.workspaceDir });
+    let result = await execute(handle);
+    if (result.code === 125 && !result.killed && /container state improper|no (?:such )?container|container .*not running/i.test(result.out)) {
+      // Podman never started this command: the container stopped between the probe and exec.
+      // Do not retry command failures or aborts, which may already have changed the working tree.
+      const graph = await readGraph(name);
+      if (graph && !signal?.aborted) {
+        try { result = await execute(await ensureLaneRunning(name, graph, rec.lane, rec.workspaceDir)); }
+        catch { /* return the original exec failure */ }
+      }
+    }
     return { ok: result.ok, out: result.out, code: result.code, killed: result.killed, groupAlive: false };
   }
 
@@ -1173,394 +1187,91 @@ export function createRunEngine(opts: RunEngineOptions): {
     return result.ok && result.code === 0 ? null : `Check command failed (${command}, exit ${result.code}):\n${result.out}`;
   }
 
-  /**
-   * Per-node PR/review/merge loop (spec C). All side effects are recorded in `rec.pr` BEFORE the
-   * next one, so a replay after a sleep/restart never commits, opens or merges twice.
-   */
-  type PrRecord = NodePrRecord & {
-    backend: "local" | "github"; pass: number; number?: number; sha?: string;
-    reviewKey?: string; approvalKey?: string; reviewer?: number; needsReview?: boolean; conflicted?: string[];
-    checkoutRecovery?: CheckoutRecovery; mergeWarning?: string; fetchPending?: boolean;
-  };
-  const savePr = async (name: string, nodeId: string, pr: PrRecord, extra?: (r: NodeRunRec, d: RunDocState) => void): Promise<void> => {
-    await harness.commit(async (tx) => {
-      const d = await runDoc(tx, name);
-      const r = d.nodes[nodeId];
-      if (!r) return;
-      r.pr = plain(pr);
-      r.reviewRounds = pr.rounds.length;
-      extra?.(r, d);
-    }, ctx);
-  };
-
-  /** Decide the PR backend once per run and remember it in the run state. */
-  async function ensurePrBackend(name: string): Promise<"github" | "local"> {
-    const doc = await readRun(name);
-    if (doc?.prBackend === "github" || doc?.prBackend === "local") return doc.prBackend;
-    const setting = isolationSettings().prBackend;
-    const detected = await detectGitHub({ hostRepo: projectDir, prBackend: setting, runner: ghRunner, gitRunner });
-    if (!detected.ok) throw new Error(detected.reason ?? "GitHub PR backend is not available");
-    const backend: "github" | "local" = detected.use ? "github" : "local";
-    await harness.commit(async (tx) => { (await runDoc(tx, name)).prBackend = backend; }, ctx).catch(() => {});
-    return backend;
-  }
-
-  /** Commit one submission, fetch it into the host repo and open/update its PR. */
-  async function startSubmission(name: string, nodeId: string, summary: string, checkResult: string, taskId: number): Promise<
-    { ok: true; pr: PrRecord; sleep?: string } | { ok: false; error: string }
-  > {
-    const doc = await readRun(name);
-    const rec = doc?.nodes[nodeId];
-    const graph = await readGraph(name);
-    const node = graph && nodeOf(graph, nodeId);
-    if (!rec || !node || !rec.lane || !rec.branch || !rec.laneTarget) return { ok: false, error: "the node has no lane branch" };
-    const previous = rec.pr as PrRecord | undefined;
-    if (previous?.state === "merged") return { ok: true, pr: previous };
-    const pass = (previous?.pass ?? 0) + 1;
-    let backend: "github" | "local";
-    try { backend = await ensurePrBackend(name); }
-    catch (e) { return { ok: false, error: (e as Error).message }; }
-    const message = `${node.title}: ${summary}`;
-    const committed = await commitAll({ laneDir: rec.workspaceDir!, message, runner: gitRunner });
-    if (!committed.ok) return committed;
-    const sha = committed.sha || previous?.sha || "";
-    const pr: PrRecord = {
-      ...(previous ?? {}),
-      id: previous?.id ?? `local://${name}/${nodeId}`,
-      backend,
-      title: node.title,
-      body: `${summary}${checkResult ? `\n\nCheck: ${checkResult}` : ""}`,
-      base: rec.laneTarget, head: rec.branch,
-      diffStat: previous?.diffStat ?? "",
-      state: "open", rounds: previous?.rounds ?? [],
-      pass, sha, needsReview: false, // the per-node reviewer was removed
-      conflicted: [],
-    };
-    if (!committed.nothing || previous?.fetchPending) {
-      pr.fetchPending = true;
-      await savePr(name, nodeId, pr, (r) => { r.autoCommitSha = sha; });
-      const error = await verifyBranchTip(rec.workspaceDir!, rec.branch, sha, gitRunner);
-      if (error) return { ok: false, error };
-      const fetched = await fetchToHost({ hostRepo: projectDir, laneDir: rec.workspaceDir!, branch: rec.branch, runner: gitRunner });
-      if (!fetched.ok) return fetched;
-      if (fetched.sha !== sha)
-        return { ok: false, error: `Lane branch ${rec.branch} moved after committing: expected ${sha}, fetched ${fetched.sha}.` };
-      delete pr.fetchPending;
-    }
-    pr.diffStat = await prDiffStat(rec.branch, rec.laneTarget);
-    if (committed.nothing && !sha) {
-      // No work to merge (e.g. a clean join whose branches were already merged on the host).
-      pr.state = "merged";
-      pr.mergedAt = new Date().toISOString();
-      await savePr(name, nodeId, pr, (r) => { r.autoCommitSha = "none"; });
-      return { ok: true, pr };
-    }
-    if (backend === "github") {
-      await savePr(name, nodeId, pr, (r) => { r.autoCommitSha = sha; });
-      // Node PRs target Graphview-owned branches, which may only exist locally so far.
-      const base = await pushBranch({ hostRepo: projectDir, branch: pr.base, runner: gitRunner });
-      if (!base.ok) return base;
-      const error = await verifyBranchTip(projectDir, rec.branch, sha, gitRunner);
-      if (error) return { ok: false, error };
-      const pushed = await pushBranch({ hostRepo: projectDir, branch: rec.branch, sha, runner: gitRunner });
-      if (!pushed.ok) return pushed;
-      if (!pr.number) {
-        const created = await createPr({ hostRepo: projectDir, base: pr.base, head: pr.head, title: pr.title, body: pr.body, runner: ghRunner });
-        if (!created.ok) return created;
-        pr.number = created.number;
-        pr.url = created.url;
-        pr.id = String(created.number);
-      }
-    }
-    await savePr(name, nodeId, pr, (r) => { r.autoCommitSha = sha || "none"; });
-    if (!pr.needsReview) return { ok: true, pr };
-    const key = `review.${nodeId}.${pass}.${pr.rounds.length + 1}`;
-    pr.reviewKey = key;
-    const started = await startReviewer(name, nodeId, node, pr, taskId);
-    if (!started.ok) return { ok: false, error: started.error };
-    pr.reviewer = started.conversation;
-    await savePr(name, nodeId, pr);
-    return { ok: true, pr, sleep: key };
-  }
-
-  /** The reviewer gets a fresh conversation in the same lane container, with a submit_review tool only. */
-  const pendingReviews = new Map<number, { taskId: number; key: string }>();
-  const submitReviewTool = defineTool({
-    name: "submit_review",
-    description: "Finish the review: pass verdict approve or changes, with comments explaining your decision.",
-    parameters: obj({ verdict: str(), comments: str() }),
-    replay: "safe",
-    execute: async (args, api, context) => {
-      const verdict = String(args.verdict ?? "");
-      const comments = String(args.comments ?? "");
-      if (verdict !== "approve" && verdict !== "changes") return text('verdict must be "approve" or "changes"', true);
-      if (verdict === "changes" && !comments.trim()) return text("changes needs comments", true);
-      const pending = pendingReviews.get(Number(api.conversationId));
-      if (!pending) return text("this conversation is not an active review", true);
-      await harness.signal(pending.taskId as never, ReviewDone, pending.key, { verdict, comments }, context);
-      pendingReviews.delete(Number(api.conversationId));
-      return text(`Review submitted: ${verdict}.`);
-    },
-  });
-
-  async function startReviewer(name: string, nodeId: string, node: GraphNode, pr: PrRecord, taskId: number): Promise<{ ok: true; conversation: number } | { ok: false; error: string }> {
+  async function afterNodeAccepted(name: string, nodeId: string, summary: string) {
     const rec = (await readRun(name))?.nodes[nodeId];
-    if (!rec) return { ok: false, error: "no run record" };
-    let modelRef: ModelRef;
-    {
-      const graph = await readGraph(name);
-      const resolved = graph ? await resolveModelFor(node, graph) : null;
-      if (!resolved || typeof resolved === "string") return { ok: false, error: resolved ?? "no reviewer model" };
-      modelRef = resolved;
-    }
-    if (opts.models && !opts.models.getModel(modelRef.provider, modelRef.modelId))
-      return { ok: false, error: `review model ${formatModel(modelRef)} is not available` };
-    const diff = await gitRunner(["diff", "--stat", `${pr.base}..${pr.head}`], projectDir);
-    const patch = await gitRunner(["diff", `${pr.base}..${pr.head}`], projectDir);
-    const instructions = `You are the Graphview reviewer for node "${nodeId}" of graph "${name}".
-Read the node's contract and the diff below. You may read files in the lane clone, but DO NOT edit files and DO NOT run git history commands.
-Judge whether the work satisfies the contract and passes the stated check. Call submit_review(verdict, comments) with verdict "approve" or "changes" and concrete comments. Always call the tool; never finish with plain text.
-
-# Node contract
-${node.prompt || "(no prompt)"}
-# Declared outputs
-${node.output.files.join(", ") || "(none)"}
-# Check
-${pr.body}`;
-    const conv = await harness.createConversation({
-      ownership: { kind: "ownerless" },
-      agent: { model: modelRef, instructions, cwd: rec.workspaceDir ?? projectDir, extensions: [nodeExtension] as any, tools: [submitReviewTool] as any },
-    }, ctx);
-    const id = Number(conv.id);
-    pendingReviews.set(id, { taskId, key: pr.reviewKey! });
-    await conv.submit({
-      type: "input",
-      content: `# Review round ${pr.rounds.length + 1} of ${MAX_REVIEW_ROUNDS}\n\n# Diff stat\n${diff.stdout.trim() || "(no changes)"}\n\n# Diff\n${patch.stdout.slice(0, 200_000) || "(no changes)"}\n\nReview now and call submit_review.`,
-    }, ctx);
-    return { ok: true, conversation: id };
-  }
-
-  /** Put the review/conflict text in the node's conversation: the tool result carries it to the agent. */
-  async function sendBackToNode(name: string, nodeId: string, textMessage: string): Promise<void> {
-    await harness.commit(async (tx) => {
-      const r = (await runDoc(tx, name)).nodes[nodeId];
-      if (!r || r.status !== "running") return;
-      r.resumeNote = textMessage;
-      r.freshNext = false;
-      r.seq += 1;
-      r.notifyKey = `node.${nodeId}.${r.seq}`;
-      r.status = "waiting";
-      r.submitted = false;
-    }, ctx);
-    const timer = setTimeout(() => { void wakeRun(name).catch(() => {}); }, 500);
-    timer.unref();
-  }
-
-  /** Resolve a review verdict: approve merges, changes go back to the node, exhaustion fails the node. */
-  async function resolveReview(name: string, nodeId: string, pr: PrRecord, verdict: string, comments: string, taskId: number): Promise<
-    { ok: true; done: boolean } | { ok: false; error: string }
-  > {
-    const round = { round: pr.rounds.length + 1, verdict: verdict as "approve" | "changes", comments, createdAt: new Date().toISOString() };
-    pr.rounds = [...pr.rounds, round];
-    pr.reviewKey = undefined;
-    pr.state = verdict === "approve" ? "approved" : "open";
-    await savePr(name, nodeId, pr);
-    if (verdict === "changes") {
-      const max = MAX_REVIEW_ROUNDS;
-      if (pr.rounds.length >= max) {
-        await harness.commit(async (tx) => {
-          const d = await runDoc(tx, name);
-          failNode(d, nodeId, d.nodes[nodeId]?.seq ?? 0, `Review did not approve after ${max} rounds: ${comments}`);
-        }, ctx);
-        return { ok: true, done: true };
-      }
-      await sendBackToNode(name, nodeId, `[Graphview review] ${comments}\nFix the requested changes and call submit_output again.`);
-      return { ok: true, done: false };
-    }
-    const merged = await finishMerge(name, nodeId, pr);
-    if (!merged.ok) return merged;
-    return { ok: true, done: true };
-  }
-
-  async function mergePrTarget(name: string, nodeId: string, pr: PrRecord, syncCheckout: boolean): Promise<
-    { ok: true; sha: string; warning?: string } | { ok: false; error: string; conflicted?: string[] }
-  > {
-    const hostRepo = projectDir, target = pr.base, runner = gitRunner;
-    const merge = async () => {
-      if (pr.backend === "local") return mergeIntoTarget({ hostRepo, target, head: pr.head, runner });
-      if (!pr.number) return { ok: false as const, error: "the GitHub PR has no number" };
-      if (!pr.mergeCommit) {
-        const gh = await mergePr({ hostRepo, number: pr.number, runner: ghRunner });
-        if (!gh.ok) return gh;
-        pr.mergeCommit = gh.sha;
-        await savePr(name, nodeId, pr);
-      }
-      const synced = await syncRemoteBranch({ hostRepo, target, mergeCommit: pr.mergeCommit, runner });
-      return synced.ok ? synced : { ok: false as const, error: `PR #${pr.number} merged on GitHub at ${pr.mergeCommit}, but the local base could not be updated: ${synced.error}` };
-    };
-    const result = syncCheckout ? await mergeWithCheckout({
-      hostRepo, target, runner, merge, recovery: pr.checkoutRecovery,
-      stashLabel: `graphview milestone ${name}/${nodeId} pre-merge ${randomUUID()}`,
-      confirmMerged: async (sha) => {
-        const head = pr.backend === "github" ? pr.mergeCommit : `refs/heads/${pr.head}`;
-        return Boolean(head && (await runner(["merge-base", "--is-ancestor", head, sha], hostRepo)).ok);
-      },
-      saveRecovery: async (recovery) => {
-        pr.checkoutRecovery = recovery;
-        await savePr(name, nodeId, pr);
-      },
-    }) : await merge();
-    if (!result.ok && pr.backend === "github" && pr.mergeCommit) {
-      return { ok: true, sha: pr.mergeCommit, warning: result.error };
-    }
-    return result;
-  }
-
-  async function recordMergedPr(name: string, nodeId: string, pr: PrRecord, result: { sha: string; warning?: string }) {
-    pr.state = "merged";
-    pr.mergedAt = new Date().toISOString();
-    pr.mergeCommit ??= result.sha;
-    pr.conflicted = [];
-    pr.checkoutRecovery = undefined;
-    pr.mergeWarning = result.warning;
-    await savePr(name, nodeId, pr, (_, d) => {
-      if (result.warning) d.notes = [...new Set([...(d.notes ?? []), result.warning])];
-    });
-  }
-
-  /** Merge a node PR; local conflicts go back to the node agent. */
-  async function finishMerge(name: string, nodeId: string, pr: PrRecord): Promise<{ ok: true; sha?: string } | { ok: false; error: string }> {
-    if (pr.state === "merged") return { ok: true };
-    const merged = await mergePrTarget(name, nodeId, pr, pr.backend === "github");
-    if (!merged.ok) {
-      pr.conflicted = merged.conflicted ?? [];
-      pr.state = "open";
-      await savePr(name, nodeId, pr);
-      if (!merged.conflicted) return merged;
-      const paths = merged.conflicted.join(", ") || "(unknown)";
-      await sendBackToNode(name, nodeId, `[Graphview] The merge into ${pr.base} conflicted: ${paths}. Merge ${pr.base} into your branch (git fetch origin && git merge origin/${pr.base}), resolve the conflicts and call submit_output again.`);
-      return { ok: false, error: `merge into ${pr.base} conflicted: ${paths}` };
-    }
-    await recordMergedPr(name, nodeId, pr, merged);
-    return { ok: true, sha: pr.mergeCommit };
-  }
-
-  /** Milestones: open/update the graph PR and park on its reviewer verdict. */
-  async function startMilestoneSubmission(name: string, nodeId: string, summary: string, taskId: number): Promise<
-    { ok: true; pr: PrRecord; sleep: string } | { ok: false; error: string }
-  > {
-    const doc = await readRun(name);
+    if (!rec?.lane || !rec.branch) return { ok: true as const };
+    const current = await gitRunner(["symbolic-ref", "--quiet", "HEAD"], rec.workspaceDir);
+    if (!current.ok || current.stdout.trim() !== headRef(rec.branch))
+      return { ok: false as const, error: `Return to your lane branch ${rec.branch} before submitting.` };
+    const committed = await commitAll({ laneDir: rec.workspaceDir, message: `Graphview: ${name}/${nodeId}\n\n${summary}`, runner: gitRunner });
+    if (!committed.ok) return committed;
+    // Always publish HEAD, including commits the agent made before submitting a clean tree.
+    const fetched = await fetchToHost({ hostRepo: projectDir, laneDir: rec.workspaceDir, branch: rec.branch, runner: gitRunner });
+    if (!fetched.ok) return fetched;
     const graph = await readGraph(name);
-    const node = graph && nodeOf(graph, nodeId);
-    if (!doc || !graph || !node) return { ok: false, error: "the graph is unreadable" };
-    const previous = doc.nodes[nodeId]?.pr as PrRecord | undefined;
-    if (previous?.state === "merged") return { ok: true, pr: previous, sleep: "" };
+    if (graph && !graph.edges.some((e) => e.from === nodeId)) {
+      const merged = await mergeGraphHead(name, fetched.sha);
+      if (!merged.ok) return { ...merged, error: [merged.error, ...merged.conflicted].join("\n"), conflict: true };
+    }
+    return { ok: true as const };
+  }
+
+  const mergeGraphHead = (name: string, head: string) => serialize(`graph:${name}`, () =>
+    mergeIntoTarget({ hostRepo: projectDir, target: graphBranchOf(name), head, runner: gitRunner }));
+
+  async function fetchRemoteBase(base: string) {
+    const remoteRef = `refs/remotes/origin/${base}`;
+    const fetched = await gitRunner(["fetch", "origin", `+${headRef(base)}:${remoteRef}`], projectDir);
+    if (!fetched.ok) return { ok: false as const, error: `Cannot fetch remote base origin/${base}: ${fetched.stderr}` };
+    return { ok: true as const, sha: await tip(remoteRef) };
+  }
+
+  async function milestoneRefs(name: string, doc: RunDocState, signal?: AbortSignal) {
     const base = doc.baseBranch ?? "HEAD";
     const head = graphBranchOf(name);
-    let backend: "github" | "local";
-    try { backend = await ensurePrBackend(name); } catch (e) { return { ok: false, error: (e as Error).message }; }
-    const pr: PrRecord = {
-      ...(previous ?? {}),
-      id: previous?.id ?? `local://${name}/graph`,
-      backend,
-      title: `${graph.goal || name}: graph PR`,
-      body: summary,
-      base, head,
-      diffStat: await prDiffStat(head, base),
-      state: "open", rounds: previous?.rounds ?? [], pass: (previous?.pass ?? 0) + 1,
-      needsReview: true, conflicted: [],
-    };
-    (pr as any).graphPr = true;
-    if (backend === "github") {
-      const pushed = await pushBranch({ hostRepo: projectDir, branch: head, runner: gitRunner });
-      if (!pushed.ok) return pushed;
-      if (!pr.number) {
-        const created = await createPr({ hostRepo: projectDir, base, head, title: pr.title, body: summary, runner: ghRunner });
-        if (!created.ok) return { ok: false, error: created.error };
-        pr.number = created.number; pr.url = created.url; pr.id = String(created.number);
-      }
-    }
-    const key = `review.${nodeId}.graph.${pr.pass}.${pr.rounds.length + 1}`;
-    pr.reviewKey = key;
-    await savePr(name, nodeId, pr);
-    const reviewer = await startReviewer(name, nodeId, node, pr, taskId);
-    if (!reviewer.ok) return { ok: false, error: reviewer.error };
-    pr.reviewer = reviewer.conversation;
-    await savePr(name, nodeId, pr);
-    return { ok: true, pr, sleep: key };
+    const sha = await tip(headRef(head));
+    if (!sha || base === "HEAD") return { ok: false as const, error: "The graph needs a named base branch and a graph branch." };
+    const backend = await detectGitHub({ hostRepo: projectDir, prBackend: isolationSettings().prBackend, runner: ghRunner, gitRunner });
+    if (!backend.ok) return { ok: false as const, error: backend.reason ?? "PR backend is unavailable" };
+    let baseSha: string | null;
+    let pr: GraphPullRequest | undefined;
+    if (backend.use) {
+      signal?.throwIfAborted();
+      const found = await findGraphPr({ hostRepo: projectDir, base, head, sha, runner: ghRunner });
+      if (!found.ok) return found;
+      pr = found.pr;
+      const fetched = await fetchRemoteBase(base);
+      if (!fetched.ok) return fetched;
+      baseSha = fetched.sha;
+    } else baseSha = await tip(headRef(base));
+    if (!baseSha) return { ok: false as const, error: `Cannot resolve base branch ${base}.` };
+    return { ok: true as const, base, head, sha, baseSha, github: backend.use, pr };
   }
 
-  /** Hold the graph-PR merge in the user's inbox until Allow; Deny leaves the PR open. */
-  async function holdMilestoneMerge(name: string, nodeId: string, pr: PrRecord, taskId: number): Promise<string> {
-    const key = `held.${taskId}`;
-    pr.approvalKey = key;
-    pr.state = "approved";
-    await savePr(name, nodeId, pr);
+  type MilestoneRefs = Extract<Awaited<ReturnType<typeof milestoneRefs>>, { ok: true }>;
+  function movedBase(refs: MilestoneRefs) {
+    return `Base ${refs.github ? "origin/" : ""}${refs.base} moved ahead of ${refs.head}. Integrate the base into the graph branch before retrying.`;
+  }
+
+  function graphPrInfo(refs: MilestoneRefs, state: GraphPrInfo["state"], pr = refs.pr): GraphPrInfo {
+    return { backend: refs.github ? "github" : "local", base: refs.base, head: refs.head, headSha: refs.sha, state,
+      ...(pr ? { number: pr.number, url: pr.url } : {}) };
+  }
+
+  async function completeMilestone(name: string, nodeId: string, rec: NodeRunRec, refs: MilestoneRefs, summary: string, mergedSha?: string) {
+    const warnings: string[] = [];
+    if (mergedSha && refs.github) {
+      const synced = await syncRemoteBranch({ hostRepo: projectDir, target: refs.base, mergeCommit: mergedSha, runner: gitRunner });
+      if (!synced.ok) warnings.push(`PR merged, but the local base could not be updated: ${synced.error}`);
+      else if (synced.warning) warnings.push(synced.warning);
+    }
+    if (mergedSha) {
+      // GitHub creates a merge commit (or the user may squash externally). Keep it in the graph history for the next milestone.
+      const integrated = await mergeGraphHead(name, mergedSha);
+      if (!integrated.ok) warnings.push(`PR merged, but the graph branch could not be advanced: ${integrated.error}`);
+    }
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
-      pushHeld(d, {
-        id: `held-${taskId}`, node: nodeId, conversationId: 0, taskId,
-        text: approvalText(`Merge graph PR ${pr.url ?? pr.id} from ${pr.head} into ${pr.base}`, []),
-        reason: "graph PR merge",
-      });
+      if (d.nodes[nodeId]?.seq !== rec.seq || d.nodes[nodeId]?.status !== "running") return;
+      if (refs.pr?.state === "MERGED") d.graphPr = graphPrInfo(refs, "merged");
+      else if (d.graphPr?.headSha === refs.sha) d.graphPr.state = "merged";
+      d.nodes[nodeId].branch = refs.head;
+      d.notes = [...new Set([...d.notes, ...warnings])];
+      markDone(d, nodeId, [summary, ...warnings].join("\n"), []);
     }, ctx);
-    return key;
+    await wakeRun(name);
+    return text([summary, ...warnings].join("\n"));
   }
-
-  /** Resolve a graph-PR review; approval asks the user, changes go back to the milestone agent. */
-  async function resolveMilestoneReview(name: string, nodeId: string, pr: PrRecord, verdict: string, comments: string): Promise<
-    { ok: true; done: boolean; approvalKey?: string } | { ok: false; error: string }
-  > {
-    pr.rounds = [...pr.rounds, { round: pr.rounds.length + 1, verdict: verdict as "approve" | "changes", comments, createdAt: new Date().toISOString() }];
-    pr.reviewKey = undefined;
-    await savePr(name, nodeId, pr);
-    if (verdict !== "approve") {
-      await sendBackToNode(name, nodeId, `[Graphview review] ${comments}\nRe-review the graph PR and call submit_output again.`);
-      return { ok: true, done: false };
-    }
-    return { ok: true, done: false, approvalKey: "pending" };
-  }
-
-  /** Complete a graph PR after the user's Allow/Deny decision. */
-  async function decideMilestoneMerge(name: string, nodeId: string, pr: PrRecord, allow: boolean): Promise<{ ok: true; warning?: string } | { ok: false; error: string }> {
-    if (!allow) {
-      pr.approvalKey = undefined;
-      pr.state = "open";
-      await savePr(name, nodeId, pr);
-      return { ok: true };
-    }
-    const merged = await mergePrTarget(name, nodeId, pr, true);
-    pr.approvalKey = undefined;
-    if (!merged.ok) {
-      pr.conflicted = merged.conflicted ?? [];
-      pr.state = "open";
-      await savePr(name, nodeId, pr);
-      const paths = merged.conflicted?.join(", ");
-      return { ok: false, error: [merged.error, paths].filter(Boolean).join(": ") };
-    }
-    await recordMergedPr(name, nodeId, pr, merged);
-    return { ok: true, warning: merged.warning };
-  }
-
-  /** Result of a submission that reached the merge boundary (or is parked on a review signal). */
-  type SubmissionResult = { ok: true; pr?: PrRecord; sleep?: string; done?: boolean; reviewText?: string } | { ok: false; error: string };
-
-  async function afterNodeAccepted(name: string, nodeId: string, summary: string, checkResult = "", taskId = 0): Promise<SubmissionResult> {
-    const rec = (await readRun(name))?.nodes[nodeId];
-    // Host nodes with a lane branch must also go through the auto-commit → PR → review → merge pipeline;
-    // isolation only decides WHERE commands execute and whether classify/lock gates apply.
-    if (!rec || !rec.lane || !rec.branch || !rec.laneTarget) return { ok: true };
-    const pr = rec.pr as PrRecord | undefined;
-    if (pr?.state === "merged") return { ok: true, pr };
-    if (pr?.reviewKey) return { ok: true, pr, sleep: pr.reviewKey };
-    const started = await startSubmission(name, nodeId, summary, checkResult, taskId);
-    if (!started.ok) return started;
-    if (started.pr.needsReview && started.pr.reviewKey) return { ok: true, pr: started.pr, sleep: started.pr.reviewKey };
-    if (started.pr.state === "merged") return { ok: true, pr: started.pr };
-    const merged = await finishMerge(name, nodeId, started.pr);
-    return merged.ok ? { ok: true, pr: started.pr } : merged;
-  }
-
 
   // ---- the app tools a node conversation gets ----------------------------------------
 
@@ -1593,8 +1304,8 @@ ${pr.body}`;
 
   const submitOutput = defineTool({
     name: "submit_output",
-    description: "Finish your node: the files you wrote and a short summary. The app checks your declared outputs and check command, then records the result atomically. Nodes feeding a condition must also pass a route string.",
-    parameters: obj({ files: arr(str()), summary: str(), route: opt(str()) }),
+    description: "Finish your node with files and a summary. The engine validates outputs and runs the check before accepting. A milestone must pass files: [] and verdict: approve or changes. A node feeding a condition must pass route.",
+    parameters: obj({ files: arr(str()), summary: str(), route: opt(str()), verdict: opt(str()) }),
     replay: "safe",
     execute: async (args, api, context) => {
       const where = await lookupNode(api.conversationId);
@@ -1606,76 +1317,95 @@ ${pr.body}`;
       if (rec.status === "done")
         return text(`Already recorded as done. Summary: ${rec.summary ?? ""} Files: ${(rec.outputFiles ?? []).join(", ")}`);
 
-      if (rec.kind === "milestone" && !legacyHostTests()) {
-        // On replay the untracked graph.json itself may still be in the stash.
-        const milestonePr = rec.pr as PrRecord | undefined;
-        if (milestonePr?.approvalKey && (await readRun(name))?.nodes[where.node]?.pr?.approvalKey === milestonePr.approvalKey) {
-          const decision = await api.readSignal(GateDecision, milestonePr.approvalKey, context);
-          if (decision?.kind !== "value") return { kind: "sleep", signals: [GateDecision.key(milestonePr.approvalKey)] } as any;
-          const merged = await decideMilestoneMerge(name, where.node, milestonePr, decision.value.allow);
-          if (!merged.ok) {
-            await failUnimplemented(name, where.node, merged.error);
-            await wakeRun(name);
-            return text(merged.error, true);
-          }
-          const summary = decision.value.allow ? `Graph PR ${milestonePr.base} merged` : "Graph PR merge denied; PR left open";
-          await api.commit(async (tx) => {
-            const d = await runDoc(tx, name);
-            markDone(d, where.node, [summary, merged.warning].filter(Boolean).join("\n"), []);
-          }, context);
-          await wakeRun(name);
-          return text([decision.value.allow ? "The user approved the merge; the graph PR is merged." : "The user denied the merge; the graph PR stays open.", merged.warning].filter(Boolean).join("\n"));
+      if (rec.conversationId !== Number(api.conversationId) || rec.status !== "running" || isSuperseded(name, where.node, rec.seq))
+        return text("This submission is no longer active.", true);
+
+      if (rec.kind === "milestone") {
+        const verdict = args.verdict;
+        const reviewed = rec.reviewSnapshot;
+        if (args.files.length || (verdict !== "approve" && verdict !== "changes") || !reviewed)
+          return text("Submit files: [], a summary and a verdict of approve or changes.", true);
+        const summary = String(args.summary);
+        const hold = async (kind: RaiseKind, error: string) => {
+          await raiseNode(name, where.node, kind, error, rec.seq,
+            kind === "changes-requested" ? { diffKey: reviewed.diffKey, details: error } : undefined);
+          return text(error);
+        };
+        const doc = (await readRun(name))!;
+        const refs = await milestoneRefs(name, doc, context.abortSignal);
+        if (!refs.ok) return hold("base-moved", refs.error);
+        if (refs.pr?.state === "MERGED" && refs.pr.mergeCommit?.oid)
+          return completeMilestone(name, where.node, rec, refs, `Graph PR #${refs.pr.number} was already merged.`, refs.pr.mergeCommit.oid);
+        if (await contains(refs.sha, refs.baseSha))
+          return completeMilestone(name, where.node, rec, refs, "The base already contains the graph branch.");
+        if (!await contains(refs.baseSha, refs.sha)) return hold("base-moved", movedBase(refs));
+        if (reviewed.head !== refs.sha || reviewed.base !== refs.baseSha)
+          return hold("base-moved", "The graph or base changed during review. Retry the milestone to review the new diff.");
+        if (verdict === "changes") return hold("changes-requested", summary || "The milestone requested changes.");
+
+        // The approval wait belongs to THIS durable tool task. A paused or aborted conversation
+        // cannot leave a stored key that a later submission accidentally waits on.
+        const taskId = Number(api.taskId);
+        const key = `held.${taskId}`;
+        const decision = await api.readSignal(GateDecision, key, context);
+        let prNumber = refs.pr?.number;
+        let prUrl = refs.pr?.url;
+        if (refs.github && (!prNumber || refs.pr?.headRefOid !== refs.sha)) {
+          const pushed = await pushBranch({ hostRepo: projectDir, branch: refs.head, sha: refs.sha, runner: gitRunner });
+          if (!pushed.ok) return hold("base-moved", pushed.error);
         }
-        if (milestonePr?.reviewKey && (await readRun(name))?.nodes[where.node]?.pr?.reviewKey === milestonePr.reviewKey) {
-          const verdict = await api.readSignal(ReviewDone, milestonePr.reviewKey, context);
-          if (verdict?.kind !== "value") return { kind: "sleep", signals: [ReviewDone.key(milestonePr.reviewKey)] } as any;
-          const reviewed = await resolveMilestoneReview(name, where.node, milestonePr, verdict.value.verdict, verdict.value.comments);
-          if (!reviewed.ok) return text(reviewed.error, true);
-          if (!reviewed.done && !reviewed.approvalKey)
-            return text(`[Graphview review] ${verdict.value.comments}\nRe-review and call submit_output again.`);
-          const key = await holdMilestoneMerge(name, where.node, milestonePr, Number(api.taskId));
+        if (refs.github && !prNumber) {
+          const pr = await createPr({ hostRepo: projectDir, base: refs.base, head: refs.head,
+            title: `${name}: graph PR`, body: summary, runner: ghRunner });
+          if (!pr.ok) return hold("base-moved", pr.error);
+          prNumber = pr.number;
+          prUrl = pr.url;
+        }
+        await api.commit(async (tx) => {
+          const state = await runDoc(tx, name);
+          state.graphPr = { ...graphPrInfo(refs, "open"), ...(prNumber && prUrl ? { number: prNumber, url: prUrl } : {}) };
+        }, context);
+        if (prNumber) {
+          const state = await waitForMergeability({ hostRepo: projectDir, sha: refs.sha, number: prNumber,
+            runner: ghRunner, signal: context.abortSignal, ...(testMode() ? { pollMs: 5 } : {}) });
+          if (!state.ok) return hold("base-moved", state.error);
+          if (state.merged) return completeMilestone(name, where.node, rec, refs, "The graph PR was already merged.", state.merged);
+        }
+        if (runSettings().mergeNeedsApproval && decision === undefined) {
+          await api.commit(async (tx) => {
+            const doc = await runDoc(tx, name);
+            pushHeld(doc, { id: `held-${taskId}`, node: where.node, conversationId: Number(api.conversationId), taskId,
+              text: `Merge graph PR ${prUrl ?? ""} from ${refs.head} into ${refs.base}?`, reason: "graph PR merge" });
+          }, context);
           return { kind: "sleep", signals: [GateDecision.key(key)] } as any;
         }
-        if (milestonePr?.state === "merged") {
-          const summary = [`Graph PR ${milestonePr.base} merged`, milestonePr.mergeWarning].filter(Boolean).join("\n");
-          await api.commit(async (tx) => { markDone(await runDoc(tx, name), where.node, summary, []); }, context);
-          await wakeRun(name);
-          return text("The graph PR is already merged.");
+        if (decision !== undefined && (decision.kind !== "value" || !decision.value.allow))
+          return hold("merge-denied", "The user denied the merge. The graph branch was not merged.");
+        context.abortSignal?.throwIfAborted();
+        if (prNumber) {
+          const base = await fetchRemoteBase(refs.base);
+          if (!base.ok) return hold("base-moved", base.error);
+          if (base.sha !== refs.baseSha) {
+            const current = await findGraphPr({ hostRepo: projectDir, ...refs, runner: ghRunner });
+            if (current.ok && current.pr?.state === "MERGED" && current.pr.mergeCommit?.oid)
+              return completeMilestone(name, where.node, rec, refs, "The graph PR was already merged.", current.pr.mergeCommit.oid);
+            return hold("base-moved", movedBase(refs));
+          }
+          const merged = await mergePr({ hostRepo: projectDir, number: prNumber, expectedHead: refs.sha, signal: context.abortSignal, runner: ghRunner });
+          if (!merged.ok) return hold("base-moved", merged.error);
+          return completeMilestone(name, where.node, rec, refs, `Graph PR #${prNumber} merged. ${summary}`, merged.sha);
         }
-        const opened = await startMilestoneSubmission(name, where.node, String(args.summary), Number(api.taskId));
-        if (!opened.ok) return text(opened.error, true);
-        return { kind: "sleep", signals: [ReviewDone.key(opened.sleep)] } as any;
+        const merged = await serialize(`base:${refs.base}`, async () => {
+          if (await tip(headRef(refs.base)) !== refs.baseSha) return { ok: false as const, error: movedBase(refs) };
+          return mergeIntoTarget({ hostRepo: projectDir, head: refs.sha, target: refs.base, runner: gitRunner });
+        });
+        if (!merged.ok) return hold("base-moved", merged.error);
+        return completeMilestone(name, where.node, rec, refs, `Graph branch merged into ${refs.base}. ${summary}`);
       }
 
       const graph = await readGraph(name);
       const node = graph && nodeOf(graph, where.node);
       if (!graph || !node) return text("the graph design is unreadable", true);
-      // A parked reviewer: the verdict arrives as a signal to THIS tool task. Handle it before
-      // re-running validation or the check, so a replay never re-commits or re-opens the PR.
-      // Any node with a lane branch goes through the same per-node PR/review loop, regardless of isolation.
-      const parked = rec.lane && rec.branch && rec.laneTarget ? (rec.pr as PrRecord | undefined) : undefined;
-      if (parked?.reviewKey && (await readRun(name))?.nodes[where.node]?.pr?.reviewKey === parked.reviewKey) {
-        const verdict = await api.readSignal(ReviewDone, parked.reviewKey, context);
-        if (verdict?.kind !== "value")
-          return { kind: "sleep", signals: [ReviewDone.key(parked.reviewKey)] } as any;
-        const resolved = await resolveReview(name, where.node, parked, verdict.value.verdict, verdict.value.comments, Number(api.taskId));
-        if (!resolved.ok) {
-          await failUnimplemented(name, where.node, resolved.error);
-          await wakeRun(name);
-          return text(resolved.error, true);
-        }
-        const after = (await readRun(name))?.nodes[where.node];
-        if (after?.status === "failed") return text(`Review failed the node: ${verdict.value.comments}`, true);
-        if (resolved.done) {
-          await api.commit(async (tx) => {
-            const d = await runDoc(tx, name);
-            markDone(d, where.node, [args.summary, (after?.pr as PrRecord | undefined)?.mergeWarning].filter(Boolean).join("\n"), after?.outputFiles ?? (args.files as string[]).map(String));
-          }, context);
-          await wakeRun(name);
-          return text(`Approved and merged. ${String(args.summary)}`);
-        }
-        return text(`[Graphview review] ${verdict.value.comments}\nFix the requested changes and call submit_output again.`);
-      }
 
       // A node feeding a condition must route; nodes without a condition child may not supply a route.
       const condition = agentRoutes(graph, where.node);
@@ -1738,6 +1468,38 @@ ${pr.body}`;
       if (!held.granted) return { kind: "sleep", signals: [Grant.key(held.key)] } as any;
 
       try {
+        let recordResolvedJoin: (() => Promise<unknown>) | undefined;
+        if (!legacyHostTests() && rec.kind === "join") {
+          const doc = (await readRun(name))!;
+          const state = doc.joins[where.node];
+          const group = groupForJoin(spacesFor(graph, name), where.node);
+          if (!state || !group || (node.join?.mode === "pick-one" && !state.picked))
+            return text("Select a branch with pick_branch before submitting.", true);
+          const heads = joinHeads(graph, where.node, doc, group);
+          const roots = state.picked ? [state.picked] : branchRoots(group);
+          const apply = () => applyJoinBranches(name, where.node, rec, state, heads, roots);
+          const pending = await tip("MERGE_HEAD", rec.workspaceDir);
+          if (pending) {
+            const remaining = roots.filter((root) => !state.merged.includes(root)).flatMap((root) => heads[root] ?? []);
+            const needsAnotherMerge = (await Promise.all(remaining.map(async (ref) => {
+              const sha = await tip(ref);
+              return sha && !await contains(sha, pending, rec.workspaceDir) && !await contains(sha, "HEAD", rec.workspaceDir);
+            }))).some(Boolean);
+            if (needsAnotherMerge) {
+              // Git needs this merge commit before it can apply the next fork branch. The final
+              // submission is still checked only after all branches have been integrated.
+              const result = await commitAll({ laneDir: rec.workspaceDir, message: `Resolve fork merge for ${name}/${where.node}`, runner: gitRunner });
+              if (!result.ok) return text(result.error, true);
+            } else {
+              // This is the final resolved merge: do not commit it before the output/check boundary.
+              recordResolvedJoin = apply;
+            }
+          }
+          if (!recordResolvedJoin) {
+            const applied = await apply();
+            if (applied.error) return text(`${applied.error}\nResolve the merge and submit again.`, true);
+          }
+        }
         const validated = await validateOutputs(rec.workspaceDir ?? projectDir, node);
         if (!validated.ok) return fail(validated.why);
         const files = validated.files;
@@ -1753,18 +1515,22 @@ ${pr.body}`;
         if (testMode() && process.env.GV_TEST_CRASH_AT === "before-done" && process.env.GV_TEST_CRASH_NODE === where.node) {
           process.kill(process.pid, "SIGKILL");
         }
-        const accepted = await afterNodeAccepted(name, where.node, String(args.summary), "", Number(api.taskId));
-        if ("sleep" in accepted && accepted.sleep) return { kind: "sleep", signals: [ReviewDone.key(accepted.sleep)] } as any;
+        context.abortSignal?.throwIfAborted();
+        if (isSuperseded(name, where.node, rec.seq)) return text("This submission is no longer active.", true);
+        const accepted = await afterNodeAccepted(name, where.node, String(args.summary));
         if (!accepted.ok) {
-          const current = (await readRun(name))?.nodes[where.node];
-          if (current?.status === "waiting" && current.resumeNote?.startsWith("[Graphview")) return text(accepted.error);
+          if ("conflict" in accepted && accepted.conflict) {
+            await raiseNode(name, where.node, "conflict", accepted.error, rec.seq);
+            return text(accepted.error);
+          }
           return fail(accepted.error);
         }
+        await recordResolvedJoin?.();
         await api.commit(async (tx) => {
           const d = await runDoc(tx, name);
-          markDone(d, where.node, [args.summary, accepted.pr?.mergeWarning].filter(Boolean).join("\n"), files);
+          if (d.nodes[where.node]?.status !== "running" || d.nodes[where.node]?.seq !== rec.seq) return;
+          markDone(d, where.node, args.summary, files);
           if (route !== undefined) d.nodes[where.node].route = route;
-          if (accepted.pr) d.nodes[where.node].pr = plain(accepted.pr);
         }, context);
         // The conversation can settle before the scheduler finishes registering its wait signal.
         // An explicit poke makes downstream nodes start even in that race.
@@ -1873,36 +1639,21 @@ ${pr.body}`;
         return text("pick_branch is only available on pick-one join nodes", true);
       const spaces = spacesFor(graph, name);
       const legacy = legacyHostTests();
-      const analysis = analyzeLanesCache(graph);
-      const branchGroup = legacy ? null : branchGroupForJoin(graph, node.id, analysis, (base) => normalizeTarget(name, base));
-      const group = legacy ? groupForJoin(spaces, node.id) : null;
-      const rec = (await readRun(name))?.nodes[node.id];
-      const state = (await readRun(name))?.joins[node.id];
-      if ((!group && !branchGroup) || !rec || !state) return text("this join has no fork group state", true);
+      const group = groupForJoin(spaces, node.id);
+      const doc = await readRun(name);
+      const rec = doc?.nodes[node.id];
+      const state = doc?.joins[node.id];
+      if (!group || !doc || !rec || !state) return text("this join has no fork group state", true);
       const branch = String(args.branch);
-      const roots = branchGroup?.branches ?? (group ? branchRoots(group) : []);
+      const roots = branchRoots(group);
       if (!roots.includes(branch)) return text(`unknown branch "${branch}"; choose ${roots.join(", ")}`, true);
-      if (!legacy && branchGroup) {
-        const prior = await api.readSignal(PickDone, `pick.${api.taskId}`, context);
-        if (prior?.kind === "value") return text(`Already picked ${prior.value.branch}.`);
-        if (state.picked !== null) return text(`already picked ${state.picked}; the pick cannot be changed`, true);
-        const before = await gitRunner(["rev-parse", branchGroup.parentTarget], projectDir);
-        const merged = await mergeIntoTarget({ hostRepo: projectDir, head: branchGroup.branchNames[branch]!, target: branchGroup.parentTarget, runner: gitRunner });
-        const after = await gitRunner(["rev-parse", branchGroup.parentTarget], projectDir);
-        const files = await gitRunner(["diff", "--name-only", `${before.stdout.trim()}..${after.stdout.trim()}`], projectDir);
-        const changed = merged.ok && files.ok ? files.stdout.split("\n").filter(Boolean) : [];
-        const conflicts = merged.ok ? [] : merged.conflicted;
-        await api.commit(async (tx) => {
-          const d = await runDoc(tx, name);
-          const j = d.joins[node.id] ?? state;
-          j.picked = branch; j.merged = [branch]; j.branchFiles = { [branch]: plain(changed) };
-          j.conflicts = plain(conflicts); j.resolverStarted = true;
-          d.joins[node.id] = plain(j);
-          await tx.signal(api.taskId as never, PickDone, `pick.${api.taskId}`, { branch, changed: plain(changed), conflicts: plain(conflicts) });
-        }, context);
-        return text(`Picked ${branch} (${String(args.reason || "")}). Changed files: ${changed.join(", ") || "(none)"}. Conflicts: ${conflicts.join(", ") || "(none)"}${conflicts.length ? ". Repair them, then call submit_output." : ". Call submit_output when ready."}`);
+      if (!legacy) {
+        if (state.picked && state.picked !== branch) return text(`already picked ${state.picked}; the pick cannot be changed`, true);
+        const heads = joinHeads(graph, node.id, doc, group);
+        await harness.commit(async (tx) => { (await runDoc(tx, name)).joins[node.id]!.picked = branch; }, context);
+        const result = await applyJoinBranches(name, node.id, rec, { ...state, picked: branch }, heads, [branch]);
+        return text(result.error ?? `Picked ${branch}. Call submit_output when ready.`, Boolean(result.error && !result.state.conflicts.length));
       }
-      if (!group) return text("this join has no fork group state", true);
       const key = `pick.${api.taskId}`;
       const prior = await api.readSignal(PickDone, key, context);
       if (prior?.kind === "value") {
@@ -1929,127 +1680,6 @@ ${pr.body}`;
         await tx.signal(api.taskId as never, PickDone, key, { branch, changed: plain(result.changed), conflicts: plain(result.conflicts) });
       }, context);
       return text(`Picked ${branch} (${String(args.reason || "")}). Changed files: ${result.changed.join(", ") || "(none)"}. Conflicts: ${result.conflicts.join(", ") || "(none)"}${result.conflicts.length ? ". Repair the conflicted files, then call submit_output." : ". Call submit_output when ready."}`);
-    },
-  });
-
-  /** Milestone only: stage and pathspec-commit graph-produced files, with optional user approval. */
-  const commitTool = defineTool({
-    name: "commit",
-    description: "Milestone only: commit graph-produced candidate files with the user's git identity. Approval may hold the proposal for Allow/Deny.",
-    parameters: obj({ message: str(), files: arr(str()) }),
-    replay: "safe",
-    execute: async (args, api, context) => {
-      const where = await lookupNode(api.conversationId);
-      if (!where) return text("this conversation is not a graph node", true);
-      const name = where.graph;
-      const graph = await readGraph(name);
-      const node = graph && nodeOf(graph, where.node);
-      if (!graph || !node || nodeKind(node) !== "milestone") return text("commit is only available on milestone nodes", true);
-      const message = String(args.message ?? "").trim();
-      if (!message) return text("commit needs a non-empty message", true);
-      const requested = (args.files as string[]).map((f) => String(f));
-      if (!requested.length) return text("commit needs at least one file", true);
-      const snap0 = await readRun(name);
-      const candidates = await candidateFiles(graph, snap0?.nodes ?? {}, projectDir, joinedFiles(snap0), "graph");
-      const outside = requested.filter((f) => !candidates.includes(f));
-      if (outside.length) return text(`commit rejected: files outside the graph's candidates: ${outside.join(", ")}`, true);
-
-      const before = (await readRun(name))?.nodes[node.id];
-      const key = `commit.${api.taskId}.${before?.commits?.length ?? 0}`;
-      const fingerprint = JSON.stringify([message, [...new Set(requested)].sort()]);
-      const existing = before?.commitRecords?.find((r) => JSON.stringify([r.message, [...r.files].sort()]) === fingerprint);
-      if (existing) {
-        await harness.commit(async (tx) => {
-          const r = (await runDoc(tx, name)).nodes[node.id];
-          if (!r.commits.includes(existing.sha)) {
-            r.commits = [...r.commits, existing.sha];
-            r.commitRecords = [...(r.commitRecords ?? []), { sha: existing.sha, message: existing.message, files: plain(existing.files) }];
-          }
-          r.pendingCommit = null;
-        }, context);
-        return text(`Already committed as ${existing.sha.slice(0, 8)}.`);
-      }
-      const prior = await api.readSignal(CommitDone, key, context);
-      if (prior?.kind === "value") {
-        await harness.commit(async (tx) => {
-          const d = await runDoc(tx, name);
-          const r = d.nodes[node.id];
-          if (r && !r.commits.includes(prior.value.sha)) { r.commits = [...r.commits, prior.value.sha]; r.pendingCommit = null; }
-        }, context);
-        return text(`Already committed as ${prior.value.sha.slice(0, 8)}.`);
-      }
-
-      if (before?.pendingCommit && before.pendingCommit.message === message) {
-        // A crash between git and the durable record: accept HEAD only when it is the commit we proposed.
-        const info = await gitInfo(projectDir);
-        if (info.ok) {
-          const head = (await import("node:child_process")).execFileSync("git", ["log", "-1", "--format=%H%n%s"], { cwd: projectDir, encoding: "utf8" }).trim().split("\n");
-          const files = (await import("node:child_process")).execFileSync("git", ["show", "--name-only", "--format=", "HEAD"], { cwd: projectDir, encoding: "utf8" }).split("\n").filter(Boolean).sort();
-          const wanted = [...new Set(before.pendingCommit.files)].sort();
-          if (head[1] === message && JSON.stringify(files) === JSON.stringify(wanted)) {
-            await harness.commit(async (tx) => {
-              const d = await runDoc(tx, name);
-              const r = d.nodes[node.id];
-              if (r && !r.commits.includes(head[0]!)) {
-                r.commits = [...r.commits, head[0]!];
-                r.commitRecords = [...(r.commitRecords ?? []), { sha: head[0]!, message, files: plain(wanted) }];
-              }
-              r.pendingCommit = null;
-              await tx.signal(api.taskId as never, CommitDone, key, { sha: head[0]! });
-            }, context);
-            return text(`Committed as ${head[0]!.slice(0, 8)} (recovered after restart).`);
-          }
-        }
-      }
-
-      if (false as boolean) {
-        const heldKey = `held.${api.taskId}`;
-        const decision = await api.readSignal(GateDecision, heldKey, context);
-        if (decision === undefined) {
-          await api.commit(async (tx) => {
-            const d = await runDoc(tx, name);
-            pushHeld(d, {
-              id: `held-${api.taskId}`, node: node.id, conversationId: Number(api.conversationId),
-              taskId: Number(api.taskId), text: approvalText(message, requested), reason: "milestone commit",
-            });
-          }, context);
-          return { kind: "sleep", signals: [GateDecision.key(heldKey)] } as any;
-        }
-        if (decision.kind !== "value" || !decision.value.allow)
-          return text("The user denied this commit proposal. Choose another message or file set, or finish without committing.", true);
-      }
-
-      await harness.commit(async (tx) => {
-        const d = await runDoc(tx, name);
-        const r = d.nodes[node.id];
-        r.pendingCommit = { key, message, files: plain(requested) };
-      }, context);
-      let sha: string;
-      try { sha = await commitFiles(projectDir, requested, message); }
-      catch (e) {
-        await harness.commit(async (tx) => {
-          const d = await runDoc(tx, name);
-          d.nodes[node.id].pendingCommit = null;
-        }, context);
-        const err = (e as Error).message;
-        return text(/git identity/.test(err)
-          ? `commit failed: ${err}. Set user.name and user.email in git config, then try again.`
-          : `commit failed: ${err}`, true);
-      }
-      // Test-only: fail the tool after git created the commit but before the durable record; a restart recovers it.
-      if (testMode() && process.env.GV_TEST_CRASH_AT === "after-commit" && process.env.GV_TEST_CRASH_NODE === node.id)
-        throw new Error("test crash after commit");
-      await harness.commit(async (tx) => {
-        const d = await runDoc(tx, name);
-        const r = d.nodes[node.id];
-        if (!r.commits.includes(sha)) {
-          r.commits = [...r.commits, sha];
-          r.commitRecords = [...(r.commitRecords ?? []), { sha, message, files: plain([...new Set(requested)].sort()) }];
-        }
-        r.pendingCommit = null;
-        await tx.signal(api.taskId as never, CommitDone, key, { sha });
-      }, context);
-      return text(`Committed ${requested.join(", ")} as ${sha.slice(0, 8)}. You may commit more files or call submit_output.`);
     },
   });
 
@@ -2139,9 +1769,23 @@ ${pr.body}`;
       }
     },
   });
+  const milestoneRead = defineTool({
+    name: "read_graph_file",
+    description: "Read a file from the immutable graph commit under review.",
+    parameters: obj({ path: str() }),
+    replay: "safe",
+    execute: async (args, api) => {
+      const where = await lookupNode(api.conversationId);
+      const rec = where && (await readRun(where.graph))?.nodes[where.node];
+      if (!rec?.reviewSnapshot || rec.conversationId !== Number(api.conversationId) || pathProblem(args.path))
+        return text("No milestone snapshot or invalid path.", true);
+      const git = await gitRunner(["show", `${rec.reviewSnapshot.head}:${args.path}`], projectDir);
+      return git.ok ? text(git.stdout.slice(0, runSettings().readMaxBytes)) : text(git.stderr, true);
+    },
+  });
   const nodeExtension = defineExtension({
     name: "graphview-node",
-    tools: [confinedReadTool, confinedWriteTool, confinedEditTool, bashTool, askUser, pickBranchTool, commitTool, submitOutput, submitReviewTool, ...(opts.skills ? [nodeLoadSkill] : [])] as any,
+    tools: [confinedReadTool, confinedWriteTool, confinedEditTool, bashTool, askUser, pickBranchTool, submitOutput, milestoneRead, ...(opts.skills ? [nodeLoadSkill] : [])] as any,
     hooks: [
       hook(ToolTask, {
         beforeTool: async (call, _api, _context) => {
@@ -2166,11 +1810,7 @@ ${pr.body}`;
     ],
   });
 
-  /**
-   * Milestone conversations select the node extension but enable only read, commit and submit_output. The agent's
-   * tools filter is durable per conversation, so a replay after a restart has exactly the same read-only surface.
-   */
-  const milestoneTools = (legacyHostTests() ? [nodeReadTool, commitTool, submitOutput] : [nodeReadTool, submitOutput]) as any;
+  const milestoneTools = [milestoneRead, submitOutput] as any;
 
   async function lookupNode(conversationId: number): Promise<{ graph: string; node: string } | null> {
     const idx = await harness.snapshot(NodeIndex, String(conversationId), ctx);
@@ -2250,7 +1890,7 @@ ${pr.body}`;
     const rec = doc.nodes[nodeId];
     const graph = await readGraph(name);
     const node = graph && nodeOf(graph, nodeId);
-    if (!rec || !graph || !node || rec.submitted) return;
+    if (!rec || !graph || !node || rec.status !== "running" || rec.submitted || isSuperseded(name, nodeId, rec.seq)) return;
 
     let convId = rec.conversationId;
     let created = false;
@@ -2264,11 +1904,8 @@ ${pr.body}`;
       }, ctx);
     }
     if (convId !== null && rec.freshNext) {
-      const idx = await harness.snapshot(NodeIndex, String(convId), ctx);
-      if (!idx || idx.graph !== name || idx.node !== nodeId || (await harness.conversation(convId as never, ctx).catch(() => undefined)) === undefined) {
-        convId = null;
-        await harness.commit(async (tx) => { (await runDoc(tx, name)).nodes[nodeId].conversationId = null; }, ctx);
-      }
+      convId = null;
+      await harness.commit(async (tx) => { (await runDoc(tx, name)).nodes[nodeId].conversationId = null; }, ctx);
     }
     if (convId !== null && typeof model !== "string" && rec.conversationModel !== null && rec.conversationModel !== formatModel(model)) {
       // The node's resolved model changed: a new conversation is required (old records say "unknown model" -> resume).
@@ -2301,6 +1938,7 @@ ${pr.body}`;
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         d.nodes[nodeId].conversationId = convId;
+        d.nodes[nodeId].conversationStarted = false;
         d.nodes[nodeId].conversationModel = typeof model === "string" ? null : formatModel(model);
         d.nodes[nodeId].freshNext = false;
         const idx = await tx.doc(NodeIndex, String(convId), String(convId));
@@ -2328,7 +1966,7 @@ ${pr.body}`;
     const resumedMessage = opts.resumeMessage && continuation !== opts.resumeMessage
       ? `${continuation}\n\n${opts.resumeMessage}` : continuation;
     const handoffs = await upstreamHandoffs(graph, nodeId);
-    const firstMessage = !created && convId !== null && !rec.freshNext
+    const firstMessage = !created && rec.conversationStarted && convId !== null && !rec.freshNext
       ? resumedMessage
       : (opts.firstMessage ?? nodeFirstMessage(graph, node, handoffs.handoffs, rec.seq, rec.nextNotes ?? undefined, handoffs.skipped));
     const conv = await harness.conversation(convId as never, ctx);
@@ -2342,6 +1980,7 @@ ${pr.body}`;
     await harness.commit(async (tx) => {
       const r = (await runDoc(tx, name)).nodes[nodeId];
       r.submitted = true;
+      r.conversationStarted = true;
       r.nextNotes = null;
       r.resumeNote = null;
       r.freshNext = false;
@@ -2380,6 +2019,14 @@ ${pr.body}`;
         if (!containerJoin) await lockFor(name).release(runTaskId, withoutAbortSignal(ctx)).catch(() => {});
       }
     }
+    const delivered = await afterNodeAccepted(name, node.id, joinSummary(state));
+    if (!delivered.ok) {
+      if ("conflict" in delivered && delivered.conflict) {
+        await raiseNode(name, node.id, "conflict", delivered.error, rec.seq);
+        return null;
+      }
+      return delivered.error;
+    }
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
       d.joins[node.id] = plain(state);
@@ -2389,75 +2036,79 @@ ${pr.body}`;
     return null;
   }
 
-  /** Branch-model joins: merge fork branches on the host, then let the join's own lane agent finish the PR. */
+  function joinHeads(graph: Graph, id: string, doc: RunDocState, group: NonNullable<ReturnType<typeof groupForJoin>>) {
+    return Object.fromEntries(group.branches.map((b) => [b.root,
+      graph.edges.filter((e) => e.to === id && b.nodes.includes(e.from)).flatMap((e) => {
+        const parent = doc.nodes[e.from];
+        return parent?.status === "done" && parent.branch && (e.route === undefined || parent.route === e.route)
+          ? [headRef(parent.branch)] : [];
+      })]));
+  }
+
+  async function applyJoinBranches(name: string, nodeId: string, rec: NodeRunRec, original: JoinState, heads: Record<string, string[]>, roots: string[]) {
+    let state = { ...original };
+    for (const root of roots) {
+      if (state.merged.includes(root)) continue;
+      const before = await tip("HEAD", rec.workspaceDir);
+      for (const head of heads[root] ?? []) {
+        const sha = await tip(head);
+        if (sha && await contains(sha, "HEAD", rec.workspaceDir)) continue;
+        const result = await mergeInLane(rec.workspaceDir, head, gitRunner);
+        if (!result.ok) {
+          state = { ...state, conflicts: [...new Set([...state.conflicts, ...result.conflicted])] };
+          await harness.commit(async (tx) => { (await runDoc(tx, name)).joins[nodeId] = plain(state); }, ctx);
+          return { state, error: [result.error, ...result.conflicted].join("\n") };
+        }
+      }
+      const files = await gitRunner(["diff", "--name-only", before ?? "HEAD", "HEAD"], rec.workspaceDir);
+      state = { ...state, merged: [...state.merged, root], branchFiles: { ...state.branchFiles, [root]: files.stdout.split("\n").filter(Boolean) } };
+      await harness.commit(async (tx) => { (await runDoc(tx, name)).joins[nodeId] = plain(state); }, ctx);
+    }
+    return { state };
+  }
+
+  /** Fork joins merge in their own lane, never in the user's checkout or a sibling's lane. */
   async function startBranchJoin(name: string, nodeId: string, runTaskId: number): Promise<void> {
     const graph = await readGraph(name);
     const node = graph && nodeOf(graph, nodeId);
-    const snap = await readRun(name);
-    const rec = snap?.nodes[nodeId];
-    if (!graph || !node || !snap || !rec) return;
-    const analysis = analyzeLanesCache(graph);
-    const group = branchGroupForJoin(graph, nodeId, analysis, (base) => normalizeTarget(name, base));
+    const doc = await readRun(name);
+    const rec = doc?.nodes[nodeId];
+    if (!graph || !node || !doc || !rec || rec.submitted) return;
+    const group = groupForJoin(spacesFor(graph, name), nodeId);
     if (!group) { await failUnimplemented(name, nodeId, `join "${nodeId}" has no fork group`); return; }
-    let state = snap.joins[nodeId] ?? emptyJoinState(group.source);
-    state = { ...plain(state), source: group.source };
-    if (!snap.pendingJoins.includes(nodeId)) {
-      await harness.commit(async (tx) => {
-        const d = await runDoc(tx, name);
-        if (!d.pendingJoins.includes(nodeId)) d.pendingJoins = [...d.pendingJoins, nodeId];
-        d.joins[nodeId] = plain(state);
-      }, ctx);
-    }
-    const handoffs = await upstreamHandoffs(graph, nodeId);
-    const workspaceDir = rec.workspaceDir && rec.workspaceDir !== projectDir ? rec.workspaceDir : undefined;
-    const baseInstr = joinInstructions(node, baseNodePrompt(node, workspaceDir));
-    const asGroup = { ...group, parentWorkspace: group.parentTarget, branches: group.branches.map((root) => ({ root })), join: nodeId } as any;
-    const branchDirs = group.branchNames;
-    if (node.join?.mode === "pick-one") {
+    let state = doc.joins[nodeId] ?? emptyJoinState(group.source);
+    if (!doc.joins[nodeId]) await harness.commit(async (tx) => { (await runDoc(tx, name)).joins[nodeId] = plain(state); }, ctx);
+    const handoffs = (await upstreamHandoffs(graph, nodeId)).handoffs;
+    const instructions = joinInstructions(node, baseNodePrompt(node, rec.workspaceDir));
+    const heads = joinHeads(graph, nodeId, doc, group);
+    const branchDirs = Object.fromEntries(group.branches.map((b) => [b.root,
+      graph.edges.filter((e) => e.to === nodeId && b.nodes.includes(e.from)).map((e) => doc.nodes[e.from]?.workspaceDir).filter(Boolean).join(", ")]));
+    if (node.join?.mode === "pick-one" && !state.picked) {
+      const base = doc.nodes[group.source]?.branch;
       const changes: Record<string, { changed: string[]; stat: string }> = {};
       const summaries: Record<string, string> = {};
-      for (const root of group.branches) {
-        const diff = await gitRunner(["diff", "--stat", `${group.parentTarget}..${branchDirs[root]}`], projectDir);
-        const files = await gitRunner(["diff", "--name-only", `${group.parentTarget}..${branchDirs[root]}`], projectDir);
-        changes[root] = { changed: files.ok ? files.stdout.split("\n").filter(Boolean) : [], stat: diff.ok ? diff.stdout.trim() : "" };
-        const upstream = graph.edges.find((e) => e.to === nodeId && analysis.laneOf[e.from] === analysis.lanes.find((l) => l.forkRoot === root)?.id);
-        summaries[root] = upstream ? (snap.nodes[upstream.from]?.summary ?? "(none)") : "(none)";
+      for (const { root, nodes } of group.branches) {
+        const diffs = await Promise.all((heads[root] ?? []).map(async (head) => ({
+          stat: (await gitRunner(["diff", "--stat", base ? headRef(base) : "HEAD", head], projectDir)).stdout,
+          names: (await gitRunner(["diff", "--name-only", base ? headRef(base) : "HEAD", head], projectDir)).stdout,
+        })));
+        changes[root] = { changed: diffs.flatMap((d) => d.names.split("\n").filter(Boolean)), stat: diffs.map((d) => d.stat).join("\n") };
+        summaries[root] = graph.edges.filter((e) => e.to === nodeId && nodes.includes(e.from)).map((e) => doc.nodes[e.from]?.summary).filter(Boolean).join("\n");
       }
-      await startConversation(name, nodeId, runTaskId, {
-        instructions: baseInstr,
-        firstMessage: pickerFirstMessage({ graph, node, state, group: asGroup, branchDirs, changes, summaries, upstreamSummaries: handoffs.handoffs, attempt: rec.attempt }),
-      });
+      await startConversation(name, nodeId, runTaskId, { instructions,
+        firstMessage: pickerFirstMessage({ graph, node, state, group, branchDirs, changes, summaries, upstreamSummaries: handoffs, attempt: rec.attempt }) });
       return;
     }
-    for (const root of group.branches) {
-      if (state.merged.includes(root)) continue;
-      const before = await gitRunner(["rev-parse", group.parentTarget], projectDir);
-      const merged = await mergeIntoTarget({ hostRepo: projectDir, head: branchDirs[root]!, target: group.parentTarget, runner: gitRunner });
-      if (!merged.ok) {
-        state = { ...state, conflicts: [...new Set([...state.conflicts, ...merged.conflicted])] };
-        await harness.commit(async (tx) => { (await runDoc(tx, name)).joins[nodeId] = plain(state); }, ctx);
-        break;
-      }
-      const after = await gitRunner(["rev-parse", group.parentTarget], projectDir);
-      const files = await gitRunner(["diff", "--name-only", `${before.stdout.trim()}..${after.stdout.trim()}`], projectDir);
-      state = {
-        ...state,
-        merged: [...state.merged, root],
-        branchFiles: { ...state.branchFiles, [root]: files.ok ? files.stdout.split("\n").filter(Boolean) : [] },
-      };
-      await harness.commit(async (tx) => { (await runDoc(tx, name)).joins[nodeId] = plain(state); }, ctx);
+    const applied = state.conflicts.length ? { state, error: `Resolve: ${state.conflicts.join(", ")}` }
+      : await applyJoinBranches(name, nodeId, rec, state, heads, state.picked ? [state.picked] : branchRoots(group));
+    state = applied.state;
+    let error = applied.error ?? null;
+    if (!error && !rec.conversationId && !state.picked && !state.conflicts.length) {
+      error = await cleanJoinFinish(name, node, rec, state, runTaskId);
+      if (error === null) return;
     }
-    // The join lane clone must see the freshly merged parent target before its agent starts.
-    // Host joins also have a lane branch in the non-legacy path, so check for a lane rather than container isolation.
-    // A PR whose lane fetch is still pending lives only in the lane clone: do not reset it from the host.
-    if (rec.lane && rec.workspaceDir && !(rec.pr as PrRecord | undefined)?.fetchPending) {
-      const refreshed = await startNodeBranch({ hostRepo: projectDir, laneDir: rec.workspaceDir, graph: name, node: nodeId, target: group.parentTarget, runner: gitRunner });
-      if (!refreshed.ok) { await failUnimplemented(name, nodeId, refreshed.error); return; }
-    }
-    const firstMessage = state.conflicts.length
-      ? resolverFirstMessage({ graph, node, state, group: asGroup, branchDirs, upstreamSummaries: handoffs.handoffs, checkFailure: null, attempt: rec.attempt })
-      : `Node "${node.id}" — ${node.title} — of graph "${graph.name}" — Join. This is run ${rec.attempt}.\n\nBranches ${state.merged.join(", ") || "(none)"} were merged into ${group.parentTarget}. Changed files: ${[...new Set(Object.values(state.branchFiles).flat())].join(", ") || "(none)"}.\n\n# Upstream handoffs\n${handoffs.handoffs.join("\n\n") || "- (none)"}\n\n# Your output contract\n${node.output.files.map((f) => `- ${f}`).join("\n")}\nPlus a written summary (pass it to submit_output).\n\n${node.prompt ? `\n# Join instructions\n${node.prompt}\n` : ""}Call submit_output(files, summary) to finish. Do the work now.`;
-    await startConversation(name, nodeId, runTaskId, { instructions: baseInstr, firstMessage });
+    await startConversation(name, nodeId, runTaskId, { instructions,
+      firstMessage: resolverFirstMessage({ graph, node, state, group, branchDirs, upstreamSummaries: handoffs, checkFailure: error, attempt: rec.attempt }) });
   }
 
   /** The Join's group lives in RunDoc.forks[group.source]: snapshot (merge base), parentDir and branches[root] dirs. */
@@ -2558,64 +2209,43 @@ ${pr.body}`;
     });
   }
 
-  /** Changed files of finished joins, even when the join declared no outputs itself. */
-  function joinedFiles(doc: RunDocState | undefined): Record<string, string[]> {
-    const out: Record<string, string[]> = {};
-    for (const [id, j] of Object.entries(doc?.joins ?? {}))
-      out[id] = [...new Set(Object.values(j.branchFiles ?? {}).flat())];
-    return out;
-  }
-
   async function startMilestone(name: string, nodeId: string, runTaskId: number): Promise<void> {
     const graph = await readGraph(name);
     const node = graph && nodeOf(graph, nodeId);
     const doc = await readRun(name);
-    const rec = doc && node && doc.nodes[nodeId];
-    if (!graph || !node || !rec || rec.status !== "running") return;
-    // A milestone inspects and commits the main tree: wait until no other node is running there.
-    const spaces = spacesFor(graph, name);
-    const busy = graph.nodes.some((n) => n.id !== nodeId && doc!.nodes[n.id]?.status === "running" &&
-      (spaces.workspaceOf[n.id] ?? "main") === "main");
-    if (busy) {
-      await harness.commit(async (tx) => {
-        const d = await runDoc(tx, name);
-        if (d.nodes[nodeId]?.status === "running") {
-          d.nodes[nodeId].status = "waiting";
-          d.nodes[nodeId].submitted = false;
-          d.nodes[nodeId].resumeAt = null;
-          // A deferred milestone keeps an existing conversation and its read-only tool filter.
-        }
-      }, ctx);
-      await wakeRun(name);
+    const rec = doc?.nodes[nodeId];
+    if (!graph || !node || !doc || rec?.status !== "running" || rec.submitted) return;
+    for (const head of incomingHeads(graph, nodeId, doc)) {
+      const merged = await mergeGraphHead(name, head);
+      if (!merged.ok) { await raiseNode(name, nodeId, "conflict", merged.error, rec.seq); return; }
+    }
+    const refs = await milestoneRefs(name, doc);
+    if (!refs.ok) { await raiseNode(name, nodeId, "base-moved", refs.error, rec.seq); return; }
+    if (refs.pr?.state === "MERGED" && refs.pr.mergeCommit?.oid) {
+      await completeMilestone(name, nodeId, rec, refs, `Graph PR #${refs.pr.number} was already merged.`, refs.pr.mergeCommit.oid);
       return;
     }
-    const approve = false /* the per-milestone commit approval was removed */;
-    if (!legacyHostTests()) {
-      const base = doc!.baseBranch ?? "HEAD";
-      const head = `gv/${name}/main`;
-      const diff = await gitRunner(["diff", "--stat", `${base}..${head}`], projectDir);
-      const produced = graph.nodes.filter((n) => doc!.nodes[n.id]?.status === "done").flatMap((n) => doc!.nodes[n.id]?.outputFiles ?? []);
-      await startConversation(name, nodeId, runTaskId, {
-        instructions: graphPrInstructions(node, baseNodePrompt(node, undefined)),
-        tools: milestoneTools,
-        firstMessage: graphPrFirstMessage({
-          graph, node, candidates: [...new Set(produced)], approve, baseBranch: base, graphBranch: head,
-          diffStat: diff.ok ? diff.stdout.trim() : "",
-          summaries: (await upstreamHandoffs(graph, nodeId)).handoffs,
-        }),
-        resumeMessage: graphPrResumeMessage({ candidates: [...new Set(produced)], approve, baseBranch: base, diffStat: diff.ok ? diff.stdout.trim() : "" }),
-      });
+    if (await contains(refs.sha, refs.baseSha)) {
+      await completeMilestone(name, nodeId, rec, refs, "The base already contains the graph branch.");
       return;
     }
-    const candidates = await candidateFiles(graph, doc!.nodes, projectDir, joinedFiles(doc), "graph");
+    if (!await contains(refs.baseSha, refs.sha)) { await raiseNode(name, nodeId, "base-moved", movedBase(refs), rec.seq); return; }
+    const review = await reviewSnapshot(projectDir, refs.baseSha, refs.sha, gitRunner);
+    if (!review.ok) { await raiseNode(name, nodeId, "base-moved", review.error, rec.seq); return; }
+    if (rec.rejectedReview?.diffKey === review.snapshot.diffKey) {
+      await raiseNode(name, nodeId, "changes-requested", rec.rejectedReview.details, rec.seq);
+      return;
+    }
+    await harness.commit(async (tx) => {
+      const d = await runDoc(tx, name);
+      d.nodes[nodeId]!.reviewSnapshot = review.snapshot;
+      resolveFailItems(d, nodeId);
+    }, ctx);
+    const message = graphPrMessage({ graph, node, patch: review.patch, base: refs.base, head: refs.head,
+      approval: runSettings().mergeNeedsApproval, summaries: (await upstreamHandoffs(graph, nodeId)).handoffs });
     await startConversation(name, nodeId, runTaskId, {
-      instructions: milestoneInstructions(node, baseNodePrompt(node, undefined)),
-      tools: milestoneTools,
-      firstMessage: milestoneFirstMessage({
-        graph, node, candidates, approve,
-        summaries: (await upstreamHandoffs(graph, nodeId)).handoffs,
-      }),
-      resumeMessage: milestoneResumeMessage({ candidates, approve }),
+      instructions: graphPrInstructions(baseNodePrompt(node, undefined)), tools: milestoneTools,
+      firstMessage: message, resumeMessage: message,
     });
   }
 
@@ -2628,20 +2258,7 @@ ${pr.body}`;
 
   // ---- fork preparation ----------------------------------------------------------------
 
-  /** Branch-model forks: create `gv/<graph>/f/<root>` from each fork source's target at run start. */
-  async function prepareBranchForks(name: string, graph: Graph): Promise<void> {
-    if (legacyHostTests()) return;
-    const analysis = analyzeLanesCache(graph);
-    for (const edge of graph.edges.filter((e) => e.fork)) {
-      const sourceLane = analysis.lanes.find((l) => l.nodes.includes(edge.from) && l.forkRoot === undefined);
-      const sourceLaneAny = sourceLane ?? analysis.lanes.find((l) => l.nodes.includes(edge.from));
-      const from = normalizeTarget(name, sourceLaneAny?.target ?? graphBranchOf(name));
-      const created = await createForkBranch({ hostRepo: projectDir, graph: name, root: edge.to, from, runner: gitRunner });
-      if (!created.ok) throw new Error(created.error);
-    }
-  }
-
-  /** Fork branches are created at run start; only the legacy test path still uses worktrees. */
+  /** Only the legacy test path creates detached worktrees. */
   async function prepareForks(name: string, graph: Graph, spaces: any, doc: RunDocState, context: Context): Promise<Set<string>> {
     if (!legacyHostTests() || !graph.edges.some((e) => e.fork)) return new Set();
     return prepareLegacyForkGroups({
@@ -2678,6 +2295,7 @@ ${pr.body}`;
       if (!r || r.status !== "running") return;
       if ("error" in result) failNode(d, nodeId, r.seq, result.error);
       else {
+        r.branch = parent?.branch ?? null;
         r.route = result.route;
         markDone(d, nodeId, result.summary, []);
       }
@@ -2685,7 +2303,7 @@ ${pr.body}`;
     await wakeRun(name);
   }
 
-  /** The one dispatch point for every node kind. Agent/command/join nodes get their lane lazily here. */
+  /** Agents and joins get their lane lazily at dispatch. */
   const startByKind = async (name: string, nodeId: string, kind: NodeKind, runTaskId: number): Promise<void> => {
     if (kind !== "condition" && kind !== "milestone") {
       const graph = await readGraph(name);
@@ -2693,7 +2311,8 @@ ${pr.body}`;
       if (graph && node) {
         const prepared = await prepareNodeLane(name, nodeId, graph, node);
         if (!prepared.ok) {
-          await failUnimplemented(name, nodeId, prepared.error);
+          if (prepared.conflict) await raiseNode(name, nodeId, "conflict", prepared.error, (await readRun(name))!.nodes[nodeId]!.seq);
+          else await failUnimplemented(name, nodeId, prepared.error);
           await wakeRun(name);
           return;
         }
@@ -2790,12 +2409,6 @@ ${pr.body}`;
       if (!current || current.status !== "running" || current.resumeAt !== r.resumeAt) continue;
       const seq = current.seq + 1;
       const notifyKey = `node.${id}.${seq}`;
-      const extraResume = nodeKind(node) === "milestone"
-        ? milestoneResumeMessage({
-            candidates: await candidateFiles(graph, doc.nodes, projectDir, joinedFiles(doc), "graph"),
-            approve: false /* the per-milestone commit approval was removed */,
-          })
-        : null;
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         const rec = d.nodes[id];
@@ -2806,7 +2419,7 @@ ${pr.body}`;
       }, ctx);
       await conv.submit({
         type: "input",
-        content: [current.resumeNote ?? `[Graphview] The previous model call failed (${current.lastModelError ?? "model error"}). Continue exactly where you left off and finish with submit_output.`, extraResume].filter(Boolean).join("\n\n"),
+        content: current.resumeNote ?? `[Graphview] The previous model call failed (${current.lastModelError ?? "model error"}). Continue exactly where you left off and finish with submit_output.`,
         requestId: notifyKey,
         notify: { taskId: runTaskId as never, key: notifyKey },
       }, ctx);
@@ -2861,6 +2474,21 @@ ${pr.body}`;
     }
   }
 
+  function milestoneReady(graph: Graph, id: string, doc: RunDocState): boolean {
+    const settled = (id: string) => ["done", "skipped"].includes(doc.nodes[id]?.status ?? "waiting");
+    const barriers = graph.nodes.filter((n) => nodeKind(n) === "milestone" && !settled(n.id));
+    if (barriers.some((n) => n.id !== id && ["running", "held"].includes(doc.nodes[n.id]?.status ?? "waiting"))) return false;
+    const later = new Set(barriers.map((n) => n.id));
+    const queue = [...later];
+    for (const from of queue) {
+      for (const edge of graph.edges) if (edge.from === from && !later.has(edge.to)) {
+        later.add(edge.to);
+        queue.push(edge.to);
+      }
+    }
+    return graph.nodes.every((n) => settled(n.id) || later.has(n.id));
+  }
+
   const runTask: RunTaskDef = defineTask({
     name: "gv.run",
     version: 1,
@@ -2883,7 +2511,7 @@ ${pr.body}`;
         // An agent conversation that settled while its status stayed "running" ended without a valid submit_output:
         // that is a failure, retried automatically while attempts remain.
         for (const [id, rec] of Object.entries(doc.nodes)) {
-          if (rec.status !== "running" || !rec.notifyKey || !LLM_KINDS.has(rec.kind) || rec.resumeAt) continue;
+          if (rec.status !== "running" || !rec.notifyKey || !LLM_KINDS.has(rec.kind) || rec.resumeAt || isSuperseded(name, id, rec.seq)) continue;
           const settled = await runtime.readSignal(SubmissionSettled, rec.notifyKey, context);
           if (settled?.kind !== "value") continue;
           if (await handleSettledSubmission(name, id, rec, Number(task.id))) continue;
@@ -2900,9 +2528,9 @@ ${pr.body}`;
 
         // Heal a crash between "running" and the kind's start step (agents are healed by reconcile()).
         for (const [id, rec] of Object.entries((await readRun(name, context))?.nodes ?? {})) {
-          if (rec.status !== "running" || rec.resumeAt) continue;
+          if (rec.status !== "running" || rec.resumeAt || rec.submitted || isSuperseded(name, id, rec.seq)) continue;
           if (rec.kind === "condition") await startCondition(name, id);
-          else if (rec.kind === "join" || rec.kind === "milestone") await startByKind(name, id, rec.kind, Number(task.id));
+          else await startByKind(name, id, rec.kind, Number(task.id));
         }
 
         await cleanupDoneJoins(name, graph, context);
@@ -2950,6 +2578,12 @@ ${pr.body}`;
           // one incoming edge is live. Roots (no incoming edges) start unconditionally.
           const liveDoc = (await readRun(name, context)) ?? doc;
           const liveStatus = (id: string): NodeStatus => liveDoc.nodes[id]?.status ?? "waiting";
+          if (nodeKind(node) === "milestone" && !milestoneReady(graph, node.id, liveDoc)) continue;
+          const previous = liveDoc.nodes[node.id];
+          if (previous?.failure && previous.notifyKey && previous.conversationId !== null && !previous.resumeNote) {
+            const settled = await runtime.readSignal(SubmissionSettled, previous.notifyKey, context);
+            if (settled?.kind !== "value") continue;
+          }
           const incoming = graph.edges.filter((x) => x.to === node.id);
           if (incoming.length) {
             const allSettled = incoming.every((e) => ["done", "skipped"].includes(liveStatus(e.from)) || deadSources.has(e.from));
@@ -2957,7 +2591,7 @@ ${pr.body}`;
               liveStatus(e.from) === "done" && (e.route === undefined || (liveDoc.nodes[e.from]?.route ?? null) === e.route));
             if (!allSettled || !anyLive) continue;
           }
-          // Legacy worktrees are prepared lazily by the scheduler; branch-model forks are created at run start.
+          // Legacy test worktrees are prepared lazily by the scheduler.
           if (legacyHostTests()) {
             const forkEdge = graph.edges.find((e) => e.to === node.id && e.fork);
             if (forkEdge && !afterFails.forks[forkEdge.from]?.branches[node.id]) continue;
@@ -2965,13 +2599,14 @@ ${pr.body}`;
           // Pause/Retry/transient resumes already advanced the seq and notify key for their continuation.
           const seq = afterFails.nodes[node.id]?.resumeNote ? (afterFails.nodes[node.id]?.seq ?? 1) : (afterFails.nodes[node.id]?.seq ?? 0) + 1;
           const kind = nodeKind(node);
-          const workspaceDir = spaces.dirOf[node.id] ?? projectDir;
+          const workspaceDir = liveDoc.nodes[node.id]?.lane ? liveDoc.nodes[node.id]!.workspaceDir
+            : kind === "milestone" ? projectDir : spaces.dirOf[node.id] ?? projectDir;
           await runtime.commit(async (tx) => {
             const d = await runDoc(tx, name);
             const prev = d.nodes[node.id];
             d.nodes[node.id] = {
               ...(prev ?? {}),
-              conversationId: prev?.conversationId ?? null,
+              conversationId: prev?.conversationId ?? null, conversationStarted: prev?.conversationStarted ?? false,
               finishedAt: prev?.finishedAt ?? null, summary: prev?.summary ?? null, outputFiles: prev?.outputFiles ?? null,
               // Do not carry a previous attempt's failure into a new submission: a settled conversation would
               // otherwise be misread as "ended without submit_output" and overwrite the real failure text.
@@ -2983,14 +2618,12 @@ ${pr.body}`;
               attempt: Math.max(1, prev?.attempt ?? 0),
               maxAttempts: runSettings().maxAttempts,
               exitCode: null, commandTaskId: null, commandOutput: prev?.commandOutput ?? null, route: prev?.route ?? null,
-              commits: prev?.commits ?? [], pendingCommit: prev?.pendingCommit ?? null,
-              commitRecords: prev?.commitRecords ?? [],
               resumes: prev?.resumes ?? 0, resumeAt: prev?.resumeAt ?? null,
               lastModelError: prev?.lastModelError ?? null, conversationModel: prev?.conversationModel ?? null,
               resumeNote: prev?.resumeNote ?? null, freshNext: prev?.freshNext ?? false,
               isolation: prev?.isolation ?? "host", lane: prev?.lane ?? null, branch: prev?.branch ?? null,
-              laneTarget: prev?.laneTarget ?? null, pr: prev?.pr ?? null,
-              reviewRounds: prev?.reviewRounds ?? 0, autoCommitSha: prev?.autoCommitSha ?? null,
+              inputsMerged: prev?.inputsMerged ?? false,
+              reviewSnapshot: prev?.reviewSnapshot ?? null, rejectedReview: prev?.rejectedReview ?? null,
             };
           }, context);
           await startByKind(name, node.id, kind, Number(task.id));
@@ -3014,7 +2647,9 @@ ${pr.body}`;
           }, context);
           return;
         }
-        if (running.length === 0 && waiting.length === 0) {
+        const hasRunnable = waiting.some((n) => (nodeKind(n) !== "milestone" || !now || milestoneReady(graph, n.id, now)) &&
+          graph.edges.filter((e) => e.to === n.id).every((e) => ["done", "skipped"].includes(now?.nodes[e.from]?.status ?? "waiting") || deadSources.has(e.from)));
+        if (allRunning.length === 0 && !hasRunnable) {
           const allDone = graph.nodes.every((n) => ["done", "skipped"].includes(now?.nodes[n.id]?.status ?? "waiting"));
           await runtime.commit(async (tx) => {
             const d = await runDoc(tx, name);
@@ -3024,7 +2659,12 @@ ${pr.body}`;
           return;
         }
         const signals: any[] = [
-          ...running.map(([id, r]) => SubmissionSettled.key(r.notifyKey!)),
+          ...running.map(([, r]) => SubmissionSettled.key(r.notifyKey!)),
+          ...waiting.flatMap(({ id }) => {
+            const rec = now?.nodes[id];
+            return rec?.failure && rec.notifyKey && rec.conversationId !== null && !rec.resumeNote
+              ? [SubmissionSettled.key(rec.notifyKey)] : [];
+          }),
           RunPoke.key(`poke.${(now?.pokeSeq ?? 0) + 1}`),
         ];
         await runtime.commit(async (tx) => {
@@ -3056,16 +2696,16 @@ ${pr.body}`;
       for (const node of graph?.nodes ?? []) {
         if (!doc.nodes[node.id]) {
           doc.nodes[node.id] = {
-            status: "waiting", conversationId: null, submitted: false, seq: 0,
+            status: "waiting", conversationId: null, conversationStarted: false, submitted: false, seq: 0,
             finishedAt: null, summary: null, outputFiles: null, failure: null,
             notifyKey: null, nextNotes: null,
             kind: nodeKind(node), workspace: "main", workspaceDir: projectDir,
             attempt: 0, maxAttempts: runSettings().maxAttempts, exitCode: null, commandTaskId: null,
             commandOutput: null, route: null,
-            commits: [], pendingCommit: null, commitRecords: [],
+
             resumes: 0, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
             isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
-            lane: null, branch: null, laneTarget: null, pr: null, reviewRounds: 0, autoCommitSha: null,
+            lane: null, branch: null, inputsMerged: false, reviewSnapshot: null, rejectedReview: null,
           };
         }
       }
@@ -3095,7 +2735,6 @@ ${pr.body}`;
           ...(r.workspaceDir ? { workspaceDir: r.workspaceDir } : {}),
           ...(r.exitCode !== null && r.exitCode !== undefined ? { exitCode: r.exitCode } : {}),
           ...(r.route ? { route: r.route } : {}),
-          ...(r.commits?.length ? { commits: r.commits } : {}),
           ...(j?.picked ? { picked: j.picked } : {}),
           ...(j?.merged.length ? { mergedBranches: j.merged } : {}),
           ...(j?.conflicts.length ? { conflicts: j.conflicts } : {}),
@@ -3106,28 +2745,15 @@ ${pr.body}`;
           ...(r.status !== "running" && r.conversationId !== null ? { resumable: true } : {}),
           ...(r.isolation ? { isolation: r.isolation } : {}),
           ...(r.lane ? { lane: r.lane } : {}),
-          ...(r.pr ? { pr: r.pr } : {}),
-          ...(r.reviewRounds ? { reviewRounds: r.reviewRounds } : {}),
-          ...(r.pr?.rounds?.length && r.pr.rounds.at(-1)?.verdict === "changes" ? { reviewRequested: true } : {}),
         }];
       })),
       inbox: doc.inbox,
+      ...(doc.graphPr ? { graphPr: doc.graphPr } : {}),
       ...(Object.keys(doc.lanes ?? {}).length ? { lanes: doc.lanes } : {}),
       ...(doc.notes?.length ? { notes: doc.notes } : {}),
       ...(doc.finishedAt ? { finishedAt: doc.finishedAt } : {}),
       ...(doc.previousStatus ? { previousStatus: doc.previousStatus } : {}),
     };
-  };
-
-  const resolveInboxItem = async (name: string, id: string): Promise<boolean> => {
-    const doc = await readRun(name);
-    if (!doc?.inbox.some((i) => i.id === id && !i.resolved)) return false;
-    await harness.commit(async (tx) => {
-      const d = await runDoc(tx, name);
-      const it = d.inbox.find((i) => i.id === id);
-      if (it) it.resolved = true;
-    }, ctx);
-    return true;
   };
 
   const api: RunApi = {
@@ -3153,17 +2779,12 @@ ${pr.body}`;
           await harness.commit(async (tx) => {
             const d = await runDoc(tx, name);
             d.graphBranch = setup.branch;
-            d.baseCommit = baseHead.ok ? baseHead.stdout.trim() : setup.head;
+            d.baseCommit ??= baseHead.ok ? baseHead.stdout.trim() : setup.head;
+            if (setup.created || !d.graphStart) d.graphStart = setup.head;
             d.baseBranch = d.baseBranch ?? (baseRef.ok ? baseRef.stdout.trim() || "HEAD" : "HEAD");
             d.notes = [...new Set([...(d.notes ?? []), ...setup.notes])];
           }, ctx);
-          await prepareBranchForks(name, graphForGit).catch((e) => {
-            harness.commit(async (tx) => {
-              const d = await runDoc(tx, name);
-              d.notes = [...new Set([...(d.notes ?? []), (e as Error).message])];
-            }, ctx).catch(() => {});
-          });
-          // Reattach surviving containers by label at every run start.
+          // Cache handles for other lanes; the active lane is probed and started by dispatch.
           for (const c of await listGraphviewContainers(podmanRunner).catch(() => [])) {
             if (c.labels["graphview.graph"] !== name || c.labels["graphview.server"] !== (opts.serverId ?? "graphview")) continue;
             const lane = c.labels["graphview.lane"];
@@ -3194,7 +2815,12 @@ ${pr.body}`;
         const d = await runDoc(tx, name);
         d.status = "paused";
         for (const [id, r] of running) {
-          d.nodes[id].status = "waiting"; // resume re-runs them in the same conversation
+          d.nodes[id].status = "waiting";
+          if (r.kind === "milestone") {
+            // The parked approval belonged to the aborted submit tool. Review again in a fresh conversation.
+            d.nodes[id].conversationId = null;
+            d.nodes[id].freshNext = true;
+          }
           d.nodes[id].submitted = false;
           d.nodes[id].resumeAt = null;
           markSuperseded(name, id, r.seq);
@@ -3203,7 +2829,7 @@ ${pr.body}`;
           d.nodes[id].notifyKey = `node.${id}.${r.seq + 1}`;
           d.nodes[id].resumeNote = "[Graphview] The run was paused and has resumed. Continue where you left off, keep your existing work intact and finish with submit_output.";
         }
-        d.inbox = d.inbox.map((i) => (running.some(([id]) => id === i.node) && !i.resolved ? { ...i, resolved: true } : i));
+        d.inbox = d.inbox.map((i) => (running.some(([id]) => id === i.node) && !i.resolved && i.kind !== "raise" ? { ...i, resolved: true } : i));
       }, ctx);
       for (const [, r] of running) await abortConversation(r);
       if (doc.runTaskId) await harness.abortTask(doc.runTaskId as never, ctx).catch(() => {});
@@ -3231,8 +2857,13 @@ ${pr.body}`;
       // A constrained question must be answered with one of its options: an arbitrary
       // string must never be silently treated as a valid branch choice.
       if (item.options && !item.options.includes(answer)) return false;
-      await resolveInboxItem(name, item.id);
-      await harness.signal(taskId as never, AskAnswer, `ask.${taskId}`, { text: answer }, ctx);
+      await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const pending = d.inbox.find((i) => i.id === item.id && !i.resolved);
+        if (!pending) return;
+        pending.resolved = true;
+        await tx.signal(taskId as never, AskAnswer, `ask.${taskId}`, { text: answer });
+      }, ctx);
       return true;
     },
 
@@ -3240,8 +2871,13 @@ ${pr.body}`;
       const doc = await readRun(name);
       const item = doc?.inbox.find((i) => i.id === `held-${taskId}` && i.node === node && !i.resolved);
       if (!item) return false;
-      await resolveInboxItem(name, item.id);
-      await harness.signal(taskId as never, GateDecision, `held.${taskId}`, { allow }, ctx);
+      await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const pending = d.inbox.find((i) => i.id === item.id && !i.resolved);
+        if (!pending) return;
+        pending.resolved = true;
+        await tx.signal(taskId as never, GateDecision, `held.${taskId}`, { allow });
+      }, ctx);
       return true;
     },
 
@@ -3250,12 +2886,31 @@ ${pr.body}`;
       if (unrunnable) return { ok: false, error: unrunnable };
       const doc = await readRun(name);
       const rec = doc?.nodes[node];
-      if (!doc || !rec || rec.status === "running") return { ok: false, error: `node "${node}" cannot be retried now` };
-      // Stop the old attempt (including its parked tools) before the scheduler can start a new one.
-      await abortConversation(rec);
-      markSuperseded(name, node, rec.seq);
-      const notes = repairNotes(rec.failure ?? "");
+      if (!doc || !rec || (rec.status === "running" && !opts?.fresh) || doc.status === "finished")
+        return { ok: false, error: `node "${node}" cannot be retried now` };
+      if (rec.lane && Object.entries(doc.nodes).some(([id, r]) => id !== node && r.lane === rec.lane && r.status === "running"))
+        return { ok: false, error: "Another running node is using this lane." };
       const graph = await readGraph(name);
+      if (rec.rejectedReview) {
+        const refs = await milestoneRefs(name, doc);
+        const tips = graph ? incomingHeads(graph, node, doc) : [];
+        const unchangedInput = refs.ok && (await Promise.all(tips.map((ref) => contains(ref, refs.sha)))).every(Boolean);
+        if (refs.ok && unchangedInput && !refs.pr?.mergeCommit) {
+          const diff = await reviewSnapshot(projectDir, refs.baseSha, refs.sha, gitRunner);
+          if (diff.ok && diff.snapshot.diffKey === rec.rejectedReview.diffKey)
+            return { ok: false, error: "The milestone already requested changes on this diff. Change the graph branch before retrying." };
+        }
+      }
+      // Stop the old attempt (including parked tools) before changing the workspace.
+      markSuperseded(name, node, rec.seq);
+      await abortConversation(rec);
+      let freshNote: string | null = null;
+      if (opts?.fresh && rec.lane && rec.branch && existsSync(join(rec.workspaceDir, ".git"))) {
+        const saved = await stashLane(rec.workspaceDir, `graphview Start fresh ${name}/${node} ${randomUUID()}`, gitRunner);
+        if (!saved.ok) freshNote = saved.error;
+        else if (saved.sha) freshNote = `Start fresh saved uncommitted work in a recoverable stash ${saved.sha} in ${rec.workspaceDir}.`;
+      }
+      const notes = repairNotes(rec.failure ?? "");
       // Re-evaluate routing when a condition's parent is retried after finishing: reset the condition and
       // undecided downstream work (skipped/waiting only); never touch done or running nodes.
       if (graph && (rec.status === "done" || rec.status === "failed") && conditionOf(graph, node)) {
@@ -3287,7 +2942,7 @@ ${pr.body}`;
       }
       if (typeof model === "string") conv = null;
       else if (conv !== null && model && rec.conversationModel !== null && rec.conversationModel !== formatModel(model)) conv = null;
-      const fresh = opts?.fresh === true || !LLM_KINDS.has(rec.kind);
+      const fresh = opts?.fresh === true || !LLM_KINDS.has(rec.kind) || rec.kind === "milestone";
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         const r = d.nodes[node];
@@ -3296,7 +2951,7 @@ ${pr.body}`;
         // A retry is a new submission even in the same conversation.
         r.seq = rec.seq + 1;
         r.notifyKey = `node.${node}.${rec.seq + 1}`;
-        r.conversationId = fresh ? null : conv;
+        r.conversationId = fresh && r.kind !== "milestone" ? null : conv;
         r.freshNext = fresh;
         r.resumeAt = null;
         r.resumes = 0;
@@ -3306,12 +2961,14 @@ ${pr.body}`;
         r.commandTaskId = null;
         r.failure = null;
         r.finishedAt = null;
-        r.nextNotes = notes;
+        r.nextNotes = [notes, freshNote].filter(Boolean).join("\n");
         r.resumeNote = fresh ? null : notes;
-        resolveFailItems(d, node);
+        if (freshNote) d.notes = [...d.notes, freshNote];
+        for (const item of d.inbox) if (item.node === node && !item.resolved &&
+          !(rec.rejectedReview && item.kind === "raise" && item.reason === "changes-requested")) item.resolved = true;
         if (d.status === "attention" || d.status === "done") d.status = "running";
       }, ctx);
-      await wakeRun(name);
+      if (doc.status !== "paused") await wakeRun(name);
       return { ok: true };
     },
 
@@ -3398,15 +3055,16 @@ ${pr.body}`;
       const previous: GraphStatus = current?.status ?? doc.status;
       await removeGraphContainers(name);
       await removeGraphLanes(dataDir, projectDir, name);
-      await deleteGraphBranches({ hostRepo: projectDir, graph: name, runner: gitRunner }).catch(() => {});
+      const cleanup = await deleteGraphBranches({ hostRepo: projectDir, graph: name, runner: gitRunner });
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         d.status = "finished";
         d.finishedAt = new Date().toISOString();
         d.previousStatus = previous;
         d.lanes = {};
+        if (!cleanup.ok) d.notes = [...d.notes, cleanup.error];
       }, ctx);
-      return { ok: true, previousStatus: previous };
+      return { ok: true, previousStatus: previous, ...(!cleanup.ok ? { warning: cleanup.error } : {}) };
     },
 
     async resetRun(name, force) {
@@ -3425,7 +3083,7 @@ ${pr.body}`;
       const previous: GraphStatus = doc.status;
       await removeGraphContainers(name);
       await removeGraphLanes(dataDir, projectDir, name);
-      await deleteGraphBranches({ hostRepo: projectDir, graph: name, runner: gitRunner }).catch(() => {});
+      const cleanup = await deleteGraphBranches({ hostRepo: projectDir, graph: name, runner: gitRunner });
       // Retire RunDoc/NodeIndex/LockDoc but KEEP graph.json and Architect conversation (like forgetGraph).
       const docForRetire = await readRun(name);
       if (docForRetire) {
@@ -3439,7 +3097,7 @@ ${pr.body}`;
           if (hasLock) await tx.retireDoc(LockDoc, name);
         }, ctx);
       }
-      return { ok: true, previousStatus: previous };
+      return { ok: true, previousStatus: previous, ...(!cleanup.ok ? { warning: cleanup.error } : {}) };
     },
 
     async reopenGraph(name) {
@@ -3520,9 +3178,30 @@ ${pr.body}`;
         const doc = await readRun(name);
         const graph = await readGraph(name);
         if (doc) {
-          // Durable migration (startup, before resume): write the normalized defaults into every stored run doc,
-          // including docs whose nodes are all done. Commits that mutate docs also guard the fields they touch.
-          await harness.commit(async (tx) => { await runDoc(tx, name); }, ctx);
+          const raw = await harness.snapshot(RunDoc, name, ctx);
+          const obsolete = Object.entries(doc.nodes).filter(([id, rec]) => {
+            const old = (raw?.nodes[id] as { pr?: { reviewKey?: string; approvalKey?: string } } | undefined)?.pr;
+            return rec.conversationId !== null && ["running", "waiting"].includes(rec.status) &&
+              ((rec.kind === "milestone" && !rec.reviewSnapshot) || old?.reviewKey || old?.approvalKey);
+          });
+          await harness.commit(async (tx) => {
+            const d = await runDoc(tx, name);
+            for (const [id, rec] of obsolete) {
+              const r = d.nodes[id]!;
+              r.conversationId = null; r.freshNext = true; r.submitted = false; r.resumeAt = null;
+              r.seq = rec.seq + 1; r.notifyKey = `node.${id}.${r.seq}`;
+              r.resumeNote = "Graphview upgraded the review flow. Your lane work is intact.";
+              for (const item of d.inbox) if (item.node === id && !item.resolved) item.resolved = true;
+            }
+          }, ctx);
+          for (const [id, rec] of obsolete) {
+            // Abort both sides of the obsolete reviewer handshake before replay starts.
+            const hidden = (raw?.nodes[id] as { pr?: { reviewer?: number } } | undefined)?.pr?.reviewer;
+            for (const cid of [rec.conversationId, hidden]) if (typeof cid === "number") {
+              const conv = await harness.conversation(cid as never, ctx).catch(() => undefined);
+              await conv?.abort(ctx).catch(() => {});
+            }
+          }
         }
         if (doc && graph) {
           const stale = Object.keys(doc.nodes).filter((id) => !graph.nodes.some((n) => n.id === id));
@@ -3531,15 +3210,39 @@ ${pr.body}`;
             for (const id of stale) delete x.nodes[id];
           }, ctx);
         }
-        if (!doc || doc.status !== "running") {
+        if (!doc || doc.status !== "running" || !graph || await unrunnableReason(name)) {
+          if (doc?.status === "paused") {
+            for (const rec of Object.values(doc.nodes)) if (rec.status === "waiting" && !rec.submitted && rec.conversationId !== null) {
+              const conv = await harness.conversation(rec.conversationId as never, ctx).catch(() => undefined);
+              await conv?.abort(ctx).catch(() => {});
+            }
+          }
           if (doc) await lockFor(name).reconcile(ctx);
           continue;
         }
         await armResumes(name);
-        for (const [id, rec] of Object.entries(doc.nodes)) {
-          if (rec.status === "running" && !rec.submitted && !rec.resumeAt) await startNodeSubmission(name, id, doc.runTaskId ?? 0);
+        let recovered = false;
+        for (const [id, rec] of Object.entries((await readRun(name))?.nodes ?? {})) {
+          if (rec.status !== "running") continue;
+          if (graph && rec.isolation === "container" && rec.lane) {
+            // Don't touch the clone even if starting the container fails; the next exec retries recovery.
+            await ensureLaneRunning(name, graph, rec.lane, rec.workspaceDir).catch(() => {});
+            if (rec.conversationId !== null) {
+              const mounts = nodeOf(graph, id)?.mounts ?? [];
+              const expand = (path: string) => path.startsWith("~") ? join(process.env.HOME ?? "", path.slice(2)) : path;
+              setNodeFileRoots(rec.conversationId, {
+                readRoots: [rec.workspaceDir, ...mounts.map((m) => expand(m.path))],
+                writeRoots: [rec.workspaceDir, ...mounts.filter((m) => m.mode === "rw").map((m) => expand(m.path))],
+              });
+            }
+          }
+          if (!rec.submitted && !rec.resumeAt) {
+            await startByKind(name, id, rec.kind, doc.runTaskId ?? 0);
+            recovered = true;
+          }
         }
         await lockFor(name).reconcile(ctx);
+        if (recovered) await wakeRun(name);
       }
     },
   };

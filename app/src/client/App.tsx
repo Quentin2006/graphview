@@ -371,7 +371,7 @@ export function App() {
         failedRows.push(row("failed", why.slice(0, 120)));
       } else if (attention[n.id] || isHeldStatus(st)) {
         const it = inbox.find((i) => i.node === n.id && i.kind !== "failed");
-        const prefix = it && it.kind === "held" ? (it.reason === "milestone commit" ? "Held commit: " : "Held command: ") : "";
+        const prefix = it && it.kind === "held" ? (it.reason === "graph PR merge" ? "Held merge: " : "Held command: ") : "";
         attentionRows.push(row("attention", it ? prefix + it.text.slice(0, 120) : ST[st]?.label ?? ""));
       } else if (st === "running") runningRows.push(row("running", ""));
       else if (st === "done") doneRows.push(row("done", ""));
@@ -542,7 +542,7 @@ export function App() {
     } else if (sel.type === "node" && nodeById(sel.id)) {
       const node = nodeById(sel.id)!;
       panel = <NodePanel key={projectId + graph.name + node.id} client={client} graph={graph} node={node} readOnly={!!legacy} status={statuses[node.id]!}
-        live={live?.nodes[node.id] ?? null} inbox={inbox.filter((i) => i.node === node.id)}
+        live={live?.nodes[node.id] ?? null} graphPr={live?.graphPr} inbox={inbox.filter((i) => i.node === node.id)}
         onAction={() => void refresh()} onBack={() => select({ type: "architect" })} />;
     } else {
       panel = <ArchitectPanel key={projectId + graph.name} client={client} graph={graph} readOnly={!!legacy} proposal={proposal ?? null}

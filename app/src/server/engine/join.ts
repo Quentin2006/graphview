@@ -1,7 +1,6 @@
 // Join-node helpers: group lookup, branch change summaries, merge planning and the fixed prompts.
 // All git calls happen here through worktree.ts (engine-owned); agents never run git history commands.
 import type { Graph, GraphNode } from "../../shared/types.ts";
-import type { LaneAnalysis } from "../../shared/lanes.ts";
 import type { WorkspaceMap } from "./workspaces.ts";
 import { changedFiles, diffStat, mergeInto, snapshot } from "./worktree.ts";
 
@@ -28,47 +27,6 @@ export const emptyJoinState = (source: string): JoinState => ({
 /** Find the fork group a join node belongs to. Validated graphs always have exactly one. */
 export function groupForJoin(spaces: WorkspaceMap, nodeId: string) {
   return spaces.analysis.groups.find((g) => g.join === nodeId);
-}
-
-/** A fork group in the branch model: the fork branches feeding a join and their parent target. */
-export interface BranchJoinGroup {
-  /** The fork source node id. */
-  source: string;
-  /** Fork root ids, in graph order. */
-  branches: string[];
-  /** Target branch the join merges into (the fork source's target). */
-  parentTarget: string;
-  /** Branch names of the fork roots, keyed by root id. */
-  branchNames: Record<string, string>;
-}
-
-/** Resolve the branch group feeding a join: walk each parent back to its nearest fork edge. */
-export function branchGroupForJoin(graph: Graph, nodeId: string, analysis: LaneAnalysis, normalize: (base: string) => string): BranchJoinGroup | null {
-  const forks = graph.edges.filter((e) => e.fork);
-  const roots: string[] = [];
-  const parents = graph.edges.filter((e) => e.to === nodeId).map((e) => e.from);
-  for (const parent of parents) {
-    const seen = new Set<string>();
-    const stack = [parent];
-    let found: string | undefined;
-    while (stack.length) {
-      const id = stack.pop()!;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      const fork = forks.find((e) => e.to === id);
-      if (fork) { found = fork.to; break; }
-      stack.push(...graph.edges.filter((e) => e.to === id).map((e) => e.from));
-    }
-    if (found && !roots.includes(found)) roots.push(found);
-  }
-  if (!roots.length) return null;
-  const first = forks.find((e) => e.to === roots[0])!;
-  const sourceLane = analysis.lanes.find((l) => l.nodes.includes(first.from));
-  const parentTarget = normalize(sourceLane?.target ?? `gv/${graph.name}`);
-  return {
-    source: first.from, branches: roots, parentTarget,
-    branchNames: Object.fromEntries(roots.map((root) => [root, `gv/${graph.name}/f/${root}`])),
-  };
 }
 
 /** Branch roots in a stable order: the group's declared (graph edge) order. */

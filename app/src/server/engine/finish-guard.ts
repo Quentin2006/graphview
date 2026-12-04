@@ -1,7 +1,7 @@
 // Finish / Reset guards: detect unsaved work before deleting lane clones and branches.
 // Uses the injectable GitRunner so tests can run without a real git repo.
 
-import type { GitRunner, GitResult } from "./gitflow.ts";
+import type { GitRunner } from "./gitflow.ts";
 import { join } from "node:path";
 import { readdir } from "node:fs/promises";
 import { projectId } from "./paths.ts";
@@ -15,9 +15,13 @@ export interface UnsavedItem {
 /** Check a lane clone for uncommitted/untracked changes or commits not reachable from the host graph branch. */
 async function checkLaneClone(
   laneDir: string,
+  host: string,
   graphBranch: string,
   runner: GitRunner
 ): Promise<UnsavedItem | null> {
+  const stash = await runner(["rev-parse", "--verify", "refs/stash"], laneDir);
+  if (stash.ok) return { kind: "lane", name: laneDir, detail: `recoverable stash ${stash.stdout.trim()} would be removed` };
+
   // Check for uncommitted or untracked changes
   const status = await runner(["status", "--porcelain"], laneDir);
   if (!status.ok) {
@@ -27,40 +31,13 @@ async function checkLaneClone(
     return { kind: "lane", name: laneDir, detail: "uncommitted or untracked changes" };
   }
 
-  // Check for commits on the lane clone's HEAD not reachable from the host graph branch
-  // First, find the current branch in the lane clone
-  const branchResult = await runner(["branch", "--show-current"], laneDir);
-  if (!branchResult.ok) {
-    return { kind: "lane", name: laneDir, detail: `git branch --show-current failed: ${branchResult.stderr}` };
-  }
-  const currentBranch = branchResult.stdout.trim();
-  if (!currentBranch) {
-    // Detached HEAD - check if it has commits not in graphBranch
-    const headResult = await runner(["rev-parse", "HEAD"], laneDir);
-    if (!headResult.ok) return null;
-    const headSha = headResult.stdout.trim();
-    const mergeBase = await runner(["merge-base", headSha, graphBranch], laneDir);
-    if (!mergeBase.ok) return null;
-    const baseSha = mergeBase.stdout.trim();
-    if (baseSha !== headSha) {
-      return { kind: "lane", name: laneDir, detail: `commits on detached HEAD not in ${graphBranch}` };
-    }
-    return null;
-  }
-
-  // Check if current branch has commits not reachable from graphBranch
-  const mergeBase = await runner(["merge-base", currentBranch, graphBranch], laneDir);
-  if (!mergeBase.ok) return null;
-  const baseSha = mergeBase.stdout.trim();
-  const headResult = await runner(["rev-parse", currentBranch], laneDir);
-  if (!headResult.ok) return null;
-  const headSha = headResult.stdout.trim();
-
-  if (baseSha !== headSha) {
-    return { kind: "lane", name: laneDir, detail: `branch "${currentBranch}" has commits not in ${graphBranch}` };
-  }
-
-  return null;
+  const current = await runner(["branch", "--show-current"], laneDir);
+  const published = current.ok && current.stdout.trim();
+  if (!published) return { kind: "lane", name: laneDir, detail: "lane HEAD is detached or unreadable" };
+  const head = await runner(["rev-parse", "HEAD"], laneDir);
+  const included = head.ok && ((await runner(["merge-base", "--is-ancestor", head.stdout.trim(), `refs/heads/${published}`], host)).ok
+    || (await runner(["merge-base", "--is-ancestor", head.stdout.trim(), graphBranch], host)).ok);
+  return included ? null : { kind: "lane", name: laneDir, detail: `lane has commits not published to ${published}` };
 }
 
 /** Check if a graph branch (or its node/fork branches) has commits not merged into baseBranch. */
@@ -72,71 +49,13 @@ async function checkGraphBranches(
 ): Promise<UnsavedItem[]> {
   const unsaved: UnsavedItem[] = [];
 
-  // Check gv/<graph>/main
-  const graphBranch = `gv/${graph}/main`;
-  const exists = await runner(["show-ref", "--verify", "--quiet", `refs/heads/${graphBranch}`], hostRepo);
-  if (exists.ok) {
-    const mergeBase = await runner(["merge-base", graphBranch, baseBranch], hostRepo);
-    if (mergeBase.ok) {
-      const baseSha = mergeBase.stdout.trim();
-      const headResult = await runner(["rev-parse", graphBranch], hostRepo);
-      if (headResult.ok) {
-        const headSha = headResult.stdout.trim();
-        if (baseSha !== headSha) {
-          unsaved.push({
-            kind: "branch",
-            name: graphBranch,
-            detail: `has commits not merged into ${baseBranch}`
-          });
-        }
-      }
+  const refs = await runner(["for-each-ref", "--format=%(refname:short)", `refs/heads/gv/${graph}/`], hostRepo);
+  if (refs.ok) {
+    for (const branch of refs.stdout.split("\n").map((s) => s.trim()).filter(Boolean)) {
+      const included = await runner(["merge-base", "--is-ancestor", branch, baseBranch], hostRepo);
+      if (!included.ok) unsaved.push({ kind: "branch", name: branch, detail: `has commits not merged into ${baseBranch}` });
     }
   }
-
-  // Check node branches: gv/<graph>/n/*
-  const nodeRefs = await runner(["for-each-ref", "--format=%(refname:short)", `refs/heads/gv/${graph}/n/`], hostRepo);
-  if (nodeRefs.ok) {
-    for (const branch of nodeRefs.stdout.split("\n").map((s) => s.trim()).filter(Boolean)) {
-      const mergeBase = await runner(["merge-base", branch, baseBranch], hostRepo);
-      if (mergeBase.ok) {
-        const baseSha = mergeBase.stdout.trim();
-        const headResult = await runner(["rev-parse", branch], hostRepo);
-        if (headResult.ok) {
-          const headSha = headResult.stdout.trim();
-          if (baseSha !== headSha) {
-            unsaved.push({
-              kind: "branch",
-              name: branch,
-              detail: `has commits not merged into ${baseBranch}`
-            });
-          }
-        }
-      }
-    }
-  }
-
-  // Check fork branches: gv/<graph>/f/*
-  const forkRefs = await runner(["for-each-ref", "--format=%(refname:short)", `refs/heads/gv/${graph}/f/`], hostRepo);
-  if (forkRefs.ok) {
-    for (const branch of forkRefs.stdout.split("\n").map((s) => s.trim()).filter(Boolean)) {
-      const mergeBase = await runner(["merge-base", branch, baseBranch], hostRepo);
-      if (mergeBase.ok) {
-        const baseSha = mergeBase.stdout.trim();
-        const headResult = await runner(["rev-parse", branch], hostRepo);
-        if (headResult.ok) {
-          const headSha = headResult.stdout.trim();
-          if (baseSha !== headSha) {
-            unsaved.push({
-              kind: "branch",
-              name: branch,
-              detail: `has commits not merged into ${baseBranch}`
-            });
-          }
-        }
-      }
-    }
-  }
-
   return unsaved;
 }
 
@@ -172,7 +91,7 @@ export async function detectUnsavedWork(args: {
   }
 
   for (const laneDir of lanes) {
-    const item = await checkLaneClone(laneDir, graphBranch, runner);
+    const item = await checkLaneClone(laneDir, projectDir, graphBranch, runner);
     if (item) unsaved.push(item);
   }
 

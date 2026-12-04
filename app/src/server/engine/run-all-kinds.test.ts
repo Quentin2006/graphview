@@ -6,7 +6,9 @@ import { tmpdir } from "node:os";
 import { join as pathJoin } from "node:path";
 import { directiveModels } from "./directive-model.ts";
 import { createApp } from "../app.ts";
+import { shellNode } from "../testing/shellnode.ts";
 import { createEngine, type Engine } from "./engine.ts";
+import { setRunSettings } from "./settings.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
 
@@ -29,25 +31,27 @@ let app: ReturnType<typeof createApp> | undefined;
 beforeEach(() => {
   dataDir = mkdtempSync(pathJoin(tmpdir(), "graphview-allkinds-data-"));
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
+  process.env.GV_TEST_HOST_ISOLATION = "0";
+  process.env.GV_TEST_FAKE_PODMAN = "1";
 });
 afterEach(async () => {
   await engine?.close().catch(() => {});
   engine = undefined;
   delete process.env.GRAPHVIEW_DATA_DIR;
+  delete process.env.GV_TEST_HOST_ISOLATION;
+  delete process.env.GV_TEST_FAKE_PODMAN;
 });
 
 const agent = (id: string, directive: string, files: string[] = [], inputs: string[] = [], extra: Partial<GraphNode> = {}): GraphNode => ({
   id, title: id, prompt: `DIRECTIVE: ${directive}`, input: { files: inputs }, output: { files, summary: true }, ...extra,
 });
-const command = (id: string, cmd: string, files: string[] = [], inputs: string[] = []): GraphNode => ({
-  id, title: id, kind: "command", command: cmd, prompt: "", input: { files: inputs }, output: { files, summary: true },
-});
+const command = shellNode;
 const join = (id: string, directive: string, spec: GraphNode["join"], files: string[] = [], inputs: string[] = [], check?: string): GraphNode => ({
   id, title: id, kind: "join", join: spec, prompt: `DIRECTIVE: ${directive}`, input: { files: inputs },
   output: { files, summary: true, ...(check ? { check } : {}) },
 });
-const milestone = (id: string, directive: string, approve = false): GraphNode => ({
-  id, title: id, kind: "milestone", milestone: { approve }, prompt: `DIRECTIVE: ${directive}`, input: { files: [] }, output: { files: [], summary: true },
+const milestone = (id: string, directive: string): GraphNode => ({
+  id, title: id, kind: "milestone", prompt: `DIRECTIVE: ${directive}`, input: { files: [] }, output: { files: [], summary: true },
 });
 const fork = (from: string, to: string, label = from) => ({ from, to, label, fork: true });
 const edge = (from: string, to: string, label: string) => ({ from, to, label });
@@ -56,13 +60,14 @@ const read = (p: string) => readFileSync(pathJoin(dir, p), "utf8");
 const view = async () => (await (await app!.request("/api/graphs/all-kinds")).json() as any).live as LiveRunState;
 const waitDone = () => until("all-kinds run to finish", async () => {
   const v = await view();
+  if (v?.inbox.some((i) => i.kind === "failed" && !i.resolved)) throw new Error(JSON.stringify(v));
   return v && (v.status === "done" || v.status === "attention") ? v : null;
 });
 
 function graph(): Graph {
   const merged = ["left.md", "right.txt", "shared.md", "n1.txt", "n2.txt"];
   return {
-    name: "all-kinds", goal: "one graph with every node kind and edge type", version: 1, parallelCap: 6,
+    name: "all-kinds", goal: "one graph with every node kind and edge type", version: 1, 
     nodes: [
       agent("seed", "WRITE seed.md|seed; SUBMIT", ["seed.md"]),
       command("cmd", "printf 'CMD' > cmd.txt", ["cmd.txt"], ["seed.md"]),
@@ -81,13 +86,13 @@ function graph(): Graph {
       agent("userA", "WRITE user.md|A; SUBMIT", ["user.md"], ["choice.md"]),
       agent("userB", "WRITE user.md|B; SUBMIT", ["user.md"], ["choice.md"]),
       join("userPick", "ASKOPT Which branch?|userA,userB; PICK userB|user chose B; SUBMIT", { mode: "pick-one", pickBy: "user" }, ["user.md"], ["user.md"]),
-      // A check that fails once, then passes on attempt 2.
+      // A check that fails once, then passes in the same attempt.
       agent("flaky", "WRITE flaky.md|flaky; SUBMIT; SUBMIT; SUBMIT", ["flaky.md"], ["choice.md", "user.md"], {
         output: { files: ["flaky.md"], summary: true, check: "test -f flaky-marker || { touch flaky-marker; exit 1; }" },
       }),
-      milestone("commitAll", `COMMIT feat: graph work|seed.md,cmd.txt,${merged.join(",")},choice.md,user.md,flaky.md; SUBMIT`),
+      milestone("commitAll", "VERDICT approve|Graph work verified"),
       agent("final", "WRITE final.txt|final; SUBMIT", ["final.txt"], ["flaky.md"]),
-      milestone("commitApproved", "COMMIT feat: final|final.txt; SUBMIT", true),
+      milestone("commitApproved", "VERDICT approve|Final work verified"),
     ],
     edges: [
       edge("seed", "cmd", "seed.md"),
@@ -110,19 +115,20 @@ describe("one graph with every node kind and edge type", () => {
     const { models, model } = directiveModels();
     dir = mkdtempSync(pathJoin(tmpdir(), "graphview-allkinds-"));
     mkdirSync(pathJoin(dir, ".graph", "all-kinds"), { recursive: true });
-    writeFileSync(pathJoin(dir, ".graph/all-kinds/graph.json"), JSON.stringify({ ...graph(), defaultModel: `${model.provider}/${model.modelId}` }, null, 2));
+    writeFileSync(pathJoin(dir, ".graph/all-kinds/graph.json"), JSON.stringify({ ...graph(), nodes: graph().nodes.map((n) => ({ ...n, isolation: "host" })), defaultModel: `${model.provider}/${model.modelId}` }, null, 2));
     const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "Example", GIT_AUTHOR_EMAIL: "example@example.invalid", GIT_COMMITTER_NAME: "Example", GIT_COMMITTER_EMAIL: "example@example.invalid" };
     const gitInit = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", env: gitEnv });
-    gitInit("init", "-q");
+    gitInit("init", "-qb", "main");
     gitInit("config", "user.name", "Example");
     gitInit("config", "user.email", "example@example.invalid");
     writeFileSync(pathJoin(dir, "seed-original.txt"), "untouched\n");
-    gitInit("add", "-A");
-    gitInit("commit", "-qm", "initial");
     writeFileSync(pathJoin(dir, ".gitignore"), "node_modules/\n");
+    gitInit("add", "seed-original.txt", ".gitignore");
+    gitInit("commit", "-qm", "initial");
     mkdirSync(pathJoin(dir, "node_modules", "pkg"), { recursive: true });
     writeFileSync(pathJoin(dir, "node_modules/pkg/index.js"), "dependency\n");
     writeFileSync(pathJoin(dir, "unrelated.txt"), "user edit, never committed\n");
+    setRunSettings({ maxAttempts: 5, parallelCap: 6, mergeNeedsApproval: false });
     engine = await createEngine({ projectDir: dir, dataDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
     app = createApp({ projectDir: dir, engine, defaultModel: model });
 
@@ -134,22 +140,10 @@ describe("one graph with every node kind and edge type", () => {
     expect(question.text).toContain("Which branch?");
     expect((question as any).options).toEqual(["userA", "userB"]);
     expect(await engine.run.answerQuestion("all-kinds", "userPick", question.taskId!, "userB")).toBe(true);
-    const held = await until("approval for second milestone", async () => {
-      const v = await view();
-      return v?.inbox.find((i) => i.node === "commitApproved" && i.kind === "held" && !i.resolved);
-    });
-    expect(held.reason).toBe("milestone commit");
-    expect(held.text).toContain("final.txt");
-    expect(await engine.run.decideHeld("all-kinds", "commitApproved", held.taskId!, true)).toBe(true);
-
     const v = await waitDone();
     expect(v.status).toBe("done");
     for (const id of ["seed", "cmd", "left", "right", "n1", "n2", "nestedJoin", "mergeJoin", "pickA", "pickB", "agentPick", "userA", "userB", "userPick", "flaky", "commitAll", "final", "commitApproved"])
       expect(v.nodes[id]?.status, `${id} status`).toBe("done");
-    expect(v.nodes.cmd.kind).toBe("command");
-    expect(v.nodes.cmd.exitCode).toBe(0);
-    expect(v.nodes.cmd.conversationId).toBeNull();
-    expect(v.nodes.n2.exitCode).toBe(0);
     expect(v.nodes.nestedJoin.conversationId).toBeNull(); // clean nested merge: no LLM
     expect(v.nodes.mergeJoin.conversationId).not.toBeNull(); // conflict went to the resolver
     expect(v.nodes.mergeJoin.conflicts).toEqual(["shared.md"]);
@@ -158,10 +152,9 @@ describe("one graph with every node kind and edge type", () => {
     expect(v.nodes.agentPick.mergedBranches).toEqual(["pickB"]);
     expect(v.nodes.userPick.picked).toBe("userB");
     expect(v.nodes.userPick.mergedBranches).toEqual(["userB"]);
-    expect(v.nodes.flaky.attempt).toBe(2);
-    expect(existsSync(pathJoin(dir, "flaky-marker"))).toBe(true);
-    expect(v.nodes.commitAll.commits).toHaveLength(1);
-    expect(v.nodes.commitApproved.commits).toHaveLength(1);
+    expect(v.nodes.flaky.attempt).toBe(1);
+    expect(v.nodes.flaky.checkFailures).toBe(1);
+    expect(existsSync(pathJoin(v.nodes.flaky.workspaceDir!, "flaky-marker"))).toBe(true);
     expect(v.inbox.filter((i) => i.kind === "failed" && !i.resolved)).toEqual([]);
 
     // File contents from branches, nested join, resolver, both picks and the retrying agent.
@@ -180,13 +173,10 @@ describe("one graph with every node kind and edge type", () => {
     expect(read("node_modules/pkg/index.js")).toBe("dependency\n");
     expect(git("status", "--porcelain")).toContain("?? unrelated.txt");
 
-    // The milestone commits only graph-produced files, never the user's edit.
-    expect(git("log", "--format=%s").split("\n")).toEqual(["feat: final", "feat: graph work", "initial"]);
-    const firstCommit = git("show", "--name-only", "--format=", "HEAD~1").split("\n").filter(Boolean).sort();
-    expect(firstCommit).toEqual([
-      "choice.md", "cmd.txt", "flaky.md", "left.md", "n1.txt", "n2.txt", "right.txt", "seed.md", "shared.md", "user.md",
-    ].sort());
-    expect(git("show", "--name-only", "--format=", "HEAD").trim()).toBe("final.txt");
+    // Each agent commit is present; milestones never commit the user's local files.
+    expect(git("log", "--format=%s")).toContain("all-kinds/final");
+    expect(git("log", "--format=%s")).toContain("all-kinds/flaky");
+    expect(git("ls-tree", "--name-only", "main")).not.toContain("unrelated.txt");
     expect(git("worktree", "list", "--porcelain").split("\n").filter((l) => l.startsWith("worktree "))).toHaveLength(1);
   }, 180_000);
 });

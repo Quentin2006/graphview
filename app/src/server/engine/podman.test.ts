@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { runSettings } from "./settings.ts";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +9,6 @@ import {
   attachLaneContainer,
   buildRunArgs,
   cachedPodman,
-  DEFAULT_PUBLISHED_PORTS,
   detectPodman,
   dockerfileHash,
   ensureImage,
@@ -77,7 +77,7 @@ describe("buildRunArgs", () => {
       "-v", "/home/u/config:/home/u/config:ro",
       "-v", "/home/u/private:/home/u/private:rw",
       "-w", "/tmp/lane",
-      ...DEFAULT_PUBLISHED_PORTS.flatMap((p) => ["-p", `127.0.0.1::${p}`]),
+      ...runSettings().publishedPorts.flatMap((p) => ["-p", `127.0.0.1::${p}`]),
       "--init", "graphview-abc", "sleep", "infinity",
     ]);
     expect(args.filter((a) => a === "--env")).toEqual([]);

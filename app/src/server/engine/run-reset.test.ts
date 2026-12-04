@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
 import { nodeModels } from "../testing/nodemodels.ts";
-import { classify } from "./run.ts";
+import { agent, deliveryFixture, graphOf } from "../testing/delivery.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
 
@@ -70,8 +70,8 @@ const view = async (name: string) => (await json(`/api/graphs/${name}`)).body.li
 describe("resetRun", () => {
   it("refuses to reset while a run is still running", async () => {
     await setup({
-      name: "g", goal: "simple", version: 1, parallelCap: 1,
-      nodes: [node("a", "A", "WRITE src/a.ts|a; SUBMIT", ["src/a.ts"])], edges: [],
+      name: "g", goal: "simple", version: 1, 
+      nodes: [node("a", "A", "ASK stay running?; WRITE src/a.ts|a; SUBMIT", ["src/a.ts"])], edges: [],
     });
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     // Wait until the node is running
@@ -90,7 +90,7 @@ describe("resetRun", () => {
 
   it("retires run state but keeps graph.json and Architect conversation", async () => {
     await setup({
-      name: "g", goal: "reset test", version: 1, parallelCap: 1,
+      name: "g", goal: "reset test", version: 1, 
       nodes: [node("a", "A", "WRITE src/a.ts|a; SUBMIT", ["src/a.ts"])], edges: [],
     });
     // Run to completion
@@ -130,27 +130,24 @@ describe("resetRun", () => {
   });
 
   it("respects force flag when there is unsaved work", async () => {
-    // This test requires a real git repo with unmerged work, which is tested in finish-guard.test.ts
-    // Here we just verify that the force path works by creating a simple scenario
-    await setup({
-      name: "g", goal: "force test", version: 1, parallelCap: 1,
-      nodes: [node("a", "A", "WRITE src/a.ts|a; SUBMIT", ["src/a.ts"])], edges: [],
-    });
-    expect((await post("/api/graphs/g/run")).status).toBe(200);
-    await until("run to finish", async () => {
-      const v = await view("g");
-      return v && (v.status === "done" || v.status === "attention") ? v : null;
-    });
-    
-    // Reset with force should succeed even without unsaved work
-    const reset = await post("/api/graphs/g/run/reset", { force: true });
-    expect(reset.status).toBe(200);
-    expect(reset.body.ok).toBe(true);
+    const lane = deliveryFixture(graphOf([agent("a", "WRITE output.txt|A; SUBMIT", ["output.txt"])]));
+    try {
+      await lane.open();
+      await lane.start();
+      const finished = await lane.done();
+      expect(finished.status).toBe("done");
+      const blocked = await lane.post("/run/reset");
+      expect(blocked.status).toBe(409);
+      expect(await blocked.json()).toMatchObject({ unsaved: expect.arrayContaining([{ kind: "branch", name: "gv/delivery/l/a", detail: expect.any(String) }]) });
+      expect((await lane.post("/run/reset", { force: true })).status).toBe(200);
+      expect(lane.git(["branch", "--list", "gv/delivery/*"])).toBe("");
+      expect(existsSync(finished.nodes.a.workspaceDir!)).toBe(false);
+    } finally { await lane.dispose(); vi.unstubAllEnvs(); }
   });
 
   it("returns 404 for unknown graph", async () => {
     await setup({
-      name: "g", goal: "unknown", version: 1, parallelCap: 1,
+      name: "g", goal: "unknown", version: 1, 
       nodes: [node("a", "A", "WRITE src/a.ts|a; SUBMIT", ["src/a.ts"])], edges: [],
     });
     const reset = await post("/api/graphs/unknown/run/reset");

@@ -8,17 +8,17 @@ import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { SkillStore } from "./skills.ts";
-import { createProposeHandler, writeArchitect } from "./architect.ts";
+import { createProposeHandler, readProposal, writeArchitect } from "./architect.ts";
 import { createEngine } from "./engine/engine.ts";
 import { architectPrompt } from "./engine/prompt.ts";
 import type { Graph } from "../shared/types.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-async function until<T>(what: string, fn: () => T | undefined | null | false, ms = 30_000): Promise<T> {
+async function until<T>(what: string, fn: () => T | Promise<T>, ms = 30_000): Promise<NonNullable<T>> {
   const end = Date.now() + ms;
   for (;;) {
-    const v = fn();
-    if (v) return v as T;
+    const v = await fn();
+    if (v) return v;
     if (Date.now() > end) throw new Error(`timeout: ${what}`);
     await sleep(50);
   }
@@ -53,7 +53,7 @@ afterEach(async () => {
   for (const d of [projectDir, configDir, dataDir]) rmSync(d, { recursive: true, force: true });
 });
 
-function modelsFor() {
+function modelsFor(proposals: unknown[] = []) {
   const faux = fauxProvider();
   const models = createModels();
   models.setProvider(faux.provider);
@@ -62,7 +62,12 @@ function modelsFor() {
     const sys = system ? getSystemMessageText(system as any) : "";
     capturedSystems.push(sys);
     const results = ctx.messages.filter((m) => m.role === "toolResult").length;
-    if (sys.includes("You are the Architect")) return fauxAssistantMessage("Done designing.");
+    if (sys.includes("You are the Architect")) {
+      const proposal = proposals[results];
+      return proposal
+        ? fauxAssistantMessage(fauxToolCall("propose_graph", { graph: proposal as any }), { stopReason: "toolUse" })
+        : fauxAssistantMessage("Done designing.");
+    }
     if (results === 0) return fauxAssistantMessage(fauxToolCall("submit_output", { files: ["out.txt"], summary: "done" }), { stopReason: "toolUse" });
     return fauxAssistantMessage("node finished.");
   };
@@ -72,7 +77,7 @@ function modelsFor() {
 }
 
 const graph = (model: string): Graph => ({
-  name: "arch-skills", goal: "test", version: 1, parallelCap: 2, defaultModel: model,
+  name: "arch-skills", goal: "test", version: 1,  defaultModel: model,
   nodes: [{
     id: "agent", title: "Agent", prompt: "do the work", input: { files: [] },
     output: { files: ["out.txt"], summary: true }, skills: ["design-guide"],
@@ -119,6 +124,40 @@ describe("Architect-only skills in prompts", () => {
     void nodeId;
   }, 60_000);
 
+  it("rejects old proposal fields and accepts a condition loop through the tool", async () => {
+    const graphName = "condition-loop";
+    const proposal: Graph = {
+      name: graphName, goal: "Iterate until the draft is ready", version: 1,
+      nodes: [
+        { id: "draft", title: "Draft", prompt: "Write or revise draft.md", input: { files: [] },
+          output: { files: ["draft.md"], summary: true } },
+        { id: "decision", title: "Decide", prompt: "Read the draft for missing sections", kind: "condition",
+          input: { files: ["draft.md"] }, output: { files: [], summary: true },
+          condition: { routes: [{ name: "ready", description: "All sections are present" }, { name: "revise", description: "Sections are missing" }] } },
+        { id: "release", title: "Release", prompt: "Review the graph diff", kind: "milestone",
+          input: { files: ["draft.md"] }, output: { files: [], summary: true, check: "test -s draft.md" } },
+      ],
+      edges: [
+        { from: "draft", to: "decision", label: "draft.md" },
+        { from: "decision", to: "draft", label: "revise the draft", route: "revise" },
+        { from: "decision", to: "release", label: "ready for review", route: "ready" },
+      ],
+    };
+    const { models, model } = modelsFor([{ ...proposal, parallelCap: 2 }, proposal]);
+    const handler = createProposeHandler(projectDir);
+    const received: unknown[] = [];
+    engine = await createEngine({ projectDir, models, onPropose: async (id, raw) => {
+      received.push(raw);
+      return handler(id, raw);
+    } });
+    const id = await engine.createArchitect({ graphName, model });
+    await writeArchitect(projectDir, graphName, { conversationId: id, goal: proposal.goal, model: `${model.provider}/${model.modelId}` });
+    await engine.sendMessage(id, "Plan the draft iteration");
+    const saved = await until("loop proposal stored", () => readProposal(projectDir, graphName).catch(() => null));
+    expect(received).toEqual([proposal]);
+    expect(saved.graph).toMatchObject(proposal);
+  }, 60_000);
+
   it("rejects a proposed graph whose node.skills names an Architect-only skill", async () => {
     await store.save("global", skillInput("design-guide", { architect: true }));
     await store.save("global", skillInput("normal", { default: true }));
@@ -129,7 +168,7 @@ describe("Architect-only skills in prompts", () => {
     const id = await engine.createArchitect({ graphName, model });
     await writeArchitect(projectDir, graphName, { conversationId: id, goal: "g", model: `${model.provider}/${model.modelId}` });
     const base = {
-      name: graphName, goal: "g", version: 1, parallelCap: 2,
+      name: graphName, goal: "g", version: 1, 
       nodes: [{ id: "a", title: "A", prompt: "p", input: { files: [] }, output: { files: ["a.txt"], summary: true }, skills: ["design-guide"] }],
       edges: [],
     };

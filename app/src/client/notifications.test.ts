@@ -30,6 +30,13 @@ describe("diffSnapshots", () => {
     expect(ev.every((e) => e.key === "p/a")).toBe(true);
   });
 
+  it("notifies on a new max-attempts raise even when the total attention count is unchanged", () => {
+    const first = snap("p/a", { needYou: 1 });
+    const next = snap("p/a", { needYou: 1, maxAttemptRaises: ["raise-build.2.max-attempts"] });
+    expect(diffSnapshots(toMap([first]), [next])).toMatchObject([{ kind: "needs-you", id: expect.stringContaining("raise-build.2.max-attempts") }]);
+    expect(diffSnapshots(toMap([next]), [next])).toEqual([]);
+  });
+
   it("ignores decreases and unchanged state (no repeats)", () => {
     const state = [snap("p/a", { needYou: 2, failed: 1 })];
     expect(diffSnapshots(toMap(state), state)).toEqual([]);

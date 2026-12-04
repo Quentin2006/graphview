@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Graph, GraphNode } from "../shared/types.ts";
-import { edgeShape, edgeShapeStyle, nodeShape, shapeHalfWidth, shapePath, shapeTextInset, type EdgeShape, type NodeShape } from "./shapes.ts";
+import { edgeShape, edgeShapeStyle, loopEdgePath, nodeShape, shapeHalfWidth, shapePath, shapeTextInset, type EdgeShape, type NodeShape } from "./shapes.ts";
 
 const n = (extra: Partial<GraphNode> = {}): GraphNode => ({
   id: "x", title: "X", prompt: "", input: { files: [] }, output: { files: [], summary: true }, ...extra,
@@ -12,12 +12,12 @@ describe("node shapes", () => {
   it("assigns a distinct shape to each kind (agent is the rounded baseline)", () => {
     expect(nodeShape(n())).toBe("rounded");
     expect(nodeShape(n({ kind: "agent" }))).toBe("rounded");
-    expect(nodeShape(n({ kind: "command" }))).toBe("square");
+    expect(nodeShape({ ...n(), kind: "command" } as unknown as GraphNode)).toBe("square"); // a legacy graph keeps drawing
     expect(nodeShape(n({ kind: "condition" }))).toBe("hexagon");
     expect(nodeShape(n({ kind: "join" }))).toBe("funnel");
     expect(nodeShape(n({ kind: "milestone" }))).toBe("flag");
     expect(nodeShape("condition")).toBe("hexagon");
-    expect(new Set(["agent", "command", "condition", "join", "milestone"].map((k) => nodeShape(k as NonNullable<GraphNode["kind"]>))).size).toBe(5);
+    expect(new Set(["agent", "condition", "join", "milestone"].map((k) => nodeShape(k as NonNullable<GraphNode["kind"]>))).size).toBe(4);
   });
 
   it("every path is a closed outline with a top and bottom handle edge", () => {
@@ -41,7 +41,7 @@ describe("node shapes", () => {
     }
   });
 
-  it("command is a sharp, terminal-like rectangle (radius 2, not 10)", () => {
+  it("legacy kinds keep a sharp rectangle", () => {
     const d = shapePath("square", W, H);
     expect(d).toMatch(/^M2,0 H238 Q240,0 240,2 /);
     expect(d).not.toContain("M10,0");
@@ -99,10 +99,10 @@ describe("node shapes", () => {
 });
 
 const graph: Graph = {
-  name: "edges", goal: "", version: 1, parallelCap: 2,
+  name: "edges", goal: "", version: 1, 
   nodes: [
     n({ id: "a" }), n({ id: "j", kind: "join", join: { mode: "merge-all" } }),
-    n({ id: "m", kind: "milestone", milestone: {} }), n({ id: "c", kind: "condition", condition: { routes: [{ name: "ok" }] } }),
+    n({ id: "m", kind: "milestone" }), n({ id: "c", kind: "condition", condition: { routes: [{ name: "ok", description: "fine" }] } }),
   ],
   edges: [],
 };
@@ -117,6 +117,17 @@ describe("edge shapes", () => {
     expect(edgeShape({ from: "a", to: "j", label: "", fork: true }, graph)).toBe("fork");
     expect(edgeShape({ from: "a", to: "missing", label: "" }, graph)).toBe("plain");
     expect(edgeShape({ from: "a", to: "m", label: "", fork: false }, graph)).toBe("milestone");
+  });
+
+  it("curves a loop below the source row and points into the earlier target", () => {
+    const edge = { from: "c", to: "a", label: "", route: "retry" };
+    expect(edgeShape(edge, graph)).toBe("route");
+    expect(edgeShape(edge, graph, true)).toBe("loop");
+    expect(edgeShapeStyle("loop").endCap).toBe("arrow");
+    const [path, x, y] = loopEdgePath(120, 300, 100, 100, 320, 330);
+    expect(path).toMatch(/^M 120,300 Q 120,348/);
+    expect(path).toMatch(/Q 100,82 100,100$/);
+    expect([x, y]).toEqual([320, 215]);
   });
 
   it("assigns distinct path geometry and caps to every shape", () => {

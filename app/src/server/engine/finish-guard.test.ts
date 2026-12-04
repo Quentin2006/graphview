@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { execFile } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { detectUnsavedWork, type UnsavedItem } from "./finish-guard.ts";
-import { commitAll, createLaneClone, ensureGraphBranch, startNodeBranch, systemGitRunner } from "./gitflow.ts";
+import { commitAll, attachLaneClone, ensureGraphBranch, systemGitRunner } from "./gitflow.ts";
 import { projectId } from "./paths.ts";
 
 const run = promisify(execFile);
@@ -64,8 +64,7 @@ describe("detectUnsavedWork", () => {
     const laneRoot = join(dataDir, "lanes", pid, "demo");
     await mkdir(laneRoot, { recursive: true });
     const lane = join(laneRoot, "lane-a");
-    await createLaneClone({ hostRepo: host, laneDir: lane, branch: "gv/demo/main", runner: systemGitRunner });
-    await startNodeBranch({ hostRepo: host, laneDir: lane, graph: "demo", node: "a", target: "gv/demo/main", runner: systemGitRunner });
+    await attachLaneClone({ hostRepo: host, laneDir: lane, branch: "gv/demo/l/a", from: "main", runner: systemGitRunner });
     // Uncommitted change in the lane
     await write(lane, "new.txt", "dirty\n");
     
@@ -87,8 +86,7 @@ describe("detectUnsavedWork", () => {
     const laneRoot = join(dataDir, "lanes", pid, "demo");
     await mkdir(laneRoot, { recursive: true });
     const lane = join(laneRoot, "lane-b");
-    await createLaneClone({ hostRepo: host, laneDir: lane, branch: "gv/demo/main", runner: systemGitRunner });
-    await startNodeBranch({ hostRepo: host, laneDir: lane, graph: "demo", node: "b", target: "gv/demo/main", runner: systemGitRunner });
+    await attachLaneClone({ hostRepo: host, laneDir: lane, branch: "gv/demo/l/b", from: "main", runner: systemGitRunner });
     // Commit in the lane
     await write(lane, "done.txt", "work done\n");
     await commitAll({ laneDir: lane, message: "work done", runner: systemGitRunner });
@@ -130,7 +128,7 @@ describe("detectUnsavedWork", () => {
     const laneRoot = join(dataDir, "lanes", pid, "demo");
     await mkdir(laneRoot, { recursive: true });
     const lane = join(laneRoot, "lane-c");
-    await createLaneClone({ hostRepo: host, laneDir: lane, branch: "gv/demo/main", runner: systemGitRunner });
+    await attachLaneClone({ hostRepo: host, laneDir: lane, branch: "gv/demo/l/c", from: "main", runner: systemGitRunner });
     // Leave the lane clean (no commits, same as graph branch)
     
     const result = await detectUnsavedWork({

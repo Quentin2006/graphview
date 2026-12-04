@@ -10,7 +10,7 @@ const node = (id: string, title: string, extra: Partial<GraphNode> = {}): GraphN
 });
 const edge = (from: string, to: string, label = "x", fork?: boolean): GraphEdge => ({ from, to, label, ...(fork === undefined ? {} : { fork }) });
 const graph = (nodes: GraphNode[], edges: GraphEdge[], extra: Partial<Graph> = {}): Graph => ({
-  name: "t", goal: "goal", version: 1, parallelCap: 3, nodes, edges, ...extra,
+  name: "t", goal: "goal", version: 1,  nodes, edges, ...extra,
 });
 
 describe("stableStringify", () => {
@@ -51,17 +51,17 @@ describe("diffGraph nodes", () => {
   });
 
   it("compares all top-level fields, including nested input/output and the new skills field", () => {
-    const before = graph([node("a", "A", { input: { files: ["x.md"] }, output: { files: ["y.md"], summary: true }, model: "old", kind: "agent", timeoutSec: 3, maxAttempts: 1 })], []);
+    const before = graph([node("a", "A", { input: { files: ["x.md"] }, output: { files: ["y.md"], summary: true }, model: "old", kind: "agent" })], []);
     const after = graph([node("a", "A", {
       input: { files: ["z.md"] },
       output: { files: ["y.md"], summary: true, check: "echo ok" },
-      model: "new", kind: "command", command: "echo hi", timeoutSec: 4, maxAttempts: 2,
-      skills: ["one"], // a future field not in GraphNode yet
-    } as GraphNode)], []);
+      model: "new", kind: "condition",
+      skills: ["one"],
+    })], []);
     const diff = diffGraph(before, after);
     const changed = diff.nodes[0];
     expect(changed.status).toBe("changed");
-    expect(changed.changes.map((c) => c.field)).toEqual(["command", "input", "kind", "maxAttempts", "model", "output", "skills", "timeoutSec"]);
+    expect(changed.changes.map((c) => c.field)).toEqual(["input", "kind", "model", "output", "skills"]);
     expect(changed.changes.find((c) => c.field === "input")?.before).toEqual({ files: ["x.md"] });
     expect(changed.changes.find((c) => c.field === "output")?.after).toEqual({ files: ["y.md"], summary: true, check: "echo ok" });
     expect(changed.changes.find((c) => c.field === "skills")?.after).toEqual(["one"]);
@@ -87,9 +87,9 @@ describe("diffGraph nodes", () => {
     const before = graph([node("j", "J", { join: { mode: "merge-all" } })], []);
     const after = graph([node("j", "J", { join: { mode: "pick-one", pickBy: "agent", criteria: "best" } })], []);
     expect(diffGraph(before, after).nodes[0].changes.map((c) => c.field)).toEqual(["join"]);
-    const m1 = graph([node("m", "M", { milestone: { approve: false } })], []);
-    const m2 = graph([node("m", "M", { milestone: { approve: true } })], []);
-    expect(diffGraph(m1, m2).nodes[0].changes).toEqual([{ field: "milestone", before: { approve: false }, after: { approve: true } }]);
+    const c1 = graph([node("c", "C", { kind: "condition", condition: { routes: [{ name: "a", description: "x" }, { name: "b", description: "y" }] } })], []);
+    const c2 = graph([node("c", "C", { kind: "condition", condition: { routes: [{ name: "a", description: "x" }, { name: "b", description: "y" }], default: "b" } })], []);
+    expect(diffGraph(c1, c2).nodes[0].changes.map((c) => c.field)).toEqual(["condition"]);
   });
 });
 
@@ -120,12 +120,12 @@ describe("diffGraph new graph / graph-level changes", () => {
     }
   });
 
-  it("reports goal and parallelCap changes only", () => {
-    const before = graph([node("a", "A")], [], { goal: "old goal", parallelCap: 3, defaultModel: "m", version: 1 });
-    const after = graph([node("a", "A")], [], { goal: "new goal", parallelCap: 4, defaultModel: "m", version: 2 });
+  it("reports goal and version changes only", () => {
+    const before = graph([node("a", "A")], [], { goal: "old goal", defaultModel: "m", version: 1 });
+    const after = graph([node("a", "A")], [], { goal: "new goal",  defaultModel: "m", version: 2 });
     const diff = diffGraph(before, after);
-    expect(diff.graph.map((c) => c.field)).toEqual(["goal", "parallelCap"]);
-    expect(diff.graph).toEqual([{ field: "goal", before: "old goal", after: "new goal" }, { field: "parallelCap", before: 3, after: 4 }]);
+    expect(diff.graph.map((c) => c.field)).toEqual(["goal"]);
+    expect(diff.graph).toEqual([{ field: "goal", before: "old goal", after: "new goal" }]);
     expect(diff.counts).toEqual({ added: 0, removed: 0, changed: 0, unchanged: 1 });
   });
 });
@@ -224,13 +224,15 @@ describe("isolation, review and mount diff", () => {
     }]);
   });
 
-  it("reports isolation and review changes per node", () => {
-    const before = graph([node("a", "A", { review: true }), node("b", "B", { isolation: "container" })], []);
-    const after = graph([node("a", "A", { review: false, isolation: "host" }), node("b", "B", { isolation: undefined, review: true })], []);
+  it("reports isolation changes per node and ignores the removed review/maxAttempts fields", () => {
+    const old = (n: GraphNode, extra: object): GraphNode => ({ ...n, ...extra } as GraphNode);
+    const before = graph([old(node("a", "A"), { review: true, maxAttempts: 2 }), node("b", "B", { isolation: "container" })], []);
+    const after = graph([node("a", "A", { isolation: "host" }), node("b", "B", { isolation: undefined })], []);
     expect(diffGraphAccess(diffGraph(before, after))).toEqual([
-      { id: "a", isolation: { after: "host" }, review: { before: true, after: false }, mounts: [] },
-      { id: "b", isolation: { before: "container" }, review: { after: true }, mounts: [] },
+      { id: "a", isolation: { after: "host" }, mounts: [] },
+      { id: "b", isolation: { before: "container" }, mounts: [] },
     ]);
+    expect(diffGraph(before, after).nodes[0]!.changes.map((c) => c.field)).toEqual(["isolation"]);
   });
 
   it("marks new host isolation and mounts prominently on added nodes; ignores unchanged nodes", () => {

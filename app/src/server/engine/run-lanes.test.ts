@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
+import { setRunSettings } from "./settings.ts";
 import { nodeModels } from "../testing/nodemodels.ts";
 import { resetTestFakePodman, testFakePodman } from "./run.ts";
 import { resetPodmanCache } from "./podman.ts";
@@ -50,7 +51,7 @@ function initRepo(graph: Graph): void {
 
 const node = (id: string, directive: string, outputs: string[], extra: Partial<GraphNode> = {}): GraphNode => ({
   id, title: `Node ${id}`, prompt: `DIRECTIVE: ${directive}`, input: { files: [] },
-  output: { files: outputs, summary: true }, review: false, ...extra,
+  output: { files: outputs, summary: true }, ...extra,
 });
 
 async function setup(graph: Graph) {
@@ -88,32 +89,32 @@ const waitDone = (name: string) => until(`run ${name} done`, async () => {
 }, 60_000);
 
 describe("lane engine", () => {
-  it("a chain gets lane clones, node branches and an auto-commit on gv/<graph>/main", async () => {
-    const fake = await setup({ name: "g", goal: "chain", version: 1, parallelCap: 2, edges: [{ from: "a", to: "b", label: "b" }],
+  it("a chain gets lane clones, a shared lane branch and an auto-commit on gv/<graph>/main", async () => {
+    const fake = await setup({ name: "g", goal: "chain", version: 1,  edges: [{ from: "a", to: "b", label: "b" }],
       nodes: [node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"]), node("b", "WRITE src/b.ts|B; SUBMIT", ["src/b.ts"])] });
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const done = await waitDone("g");
     expect(Object.values(done.nodes).map((n) => n.status)).toEqual(["done", "done"]);
-    // One lane, one container, two distinct per-node branches in the same clone.
+    // One lane, one container, two distinct per-a shared lane branch in the same clone.
     const lane = done.lanes![Object.keys(done.lanes!)[0]!]!;
     expect(done.lanes && Object.keys(done.lanes)).toHaveLength(1);
     expect(done.nodes.a.isolation).toBe("container");
     expect(done.nodes.a.lane).toBe(done.nodes.b.lane);
-    expect(done.nodes.a.pr?.head).toBe("gv/g/n/a");
-    expect(done.nodes.b.pr?.head).toBe("gv/g/n/b");
     expect(lane.dir).toContain(join("lanes"));
     expect(existsSync(join(lane.dir, ".git"))).toBe(true);
     expect(fake.containers.size).toBe(1);
+    expect(git(["branch", "--show-current"], lane.dir)).toBe("gv/g/l/a");
+    expect(git(["branch", "--list", "gv/g/l/*"])).toBe("gv/g/l/a");
     // Engine-owned commits land on the graph branch in the host repo.
     const branches = git(["branch", "--list"]);
     expect(branches).toContain("gv/g/main");
-    expect(git(["log", "--oneline", "gv/g/main"])).toMatch(/Node b/);
-    expect(git(["log", "--oneline", "gv/g/main"])).toMatch(/Node a/);
-    expect(done.nodes.b.pr?.state).toBe("merged");
+    expect(git(["log", "--oneline", "gv/g/main"])).toMatch(/g\/b/);
+    expect(git(["log", "--oneline", "gv/g/main"])).toMatch(/g\/a/);
   }, 90_000);
 
   it("parallel nodes each get their own lane and container; diamonds share the converging lane", async () => {
-    await setup({ name: "g", goal: "parallel", version: 1, parallelCap: 3,
+    setRunSettings({ maxAttempts: 5, parallelCap: 3 });
+    await setup({ name: "g", goal: "parallel", version: 1, 
       edges: [{ from: "root", to: "left", label: "left" }, { from: "root", to: "right", label: "right" }, { from: "left", to: "join", label: "join" }, { from: "right", to: "join", label: "join2" }],
       nodes: [
         node("root", "WRITE root.txt|root; SUBMIT", ["root.txt"]),
@@ -125,12 +126,16 @@ describe("lane engine", () => {
     const done = await waitDone("g");
     expect(Object.values(done.nodes).map((n) => n.status)).toEqual(["done", "done", "done", "done"]);
     expect(Object.keys(done.lanes ?? {}).length).toBeGreaterThanOrEqual(3);
-    expect(new Set(Object.values(done.nodes).map((n) => n.lane)).size).toBeGreaterThanOrEqual(3);
+    expect(new Set(Object.values(done.nodes).map((n) => n.lane)).size).toBe(4);
+    const parent = git(["rev-parse", "gv/g/l/root"]);
+    expect(git(["rev-parse", "gv/g/l/left^", "gv/g/l/right^"])).toBe(`${parent}\n${parent}`);
+    for (const file of ["root.txt", "left.txt", "right.txt", "joined.txt"])
+      expect(git(["ls-tree", "--name-only", "gv/g/main"])).toContain(file);
     expect(testFakePodman().containers.size).toBe(Object.keys(done.lanes ?? {}).length);
   }, 90_000);
 
   it("agent bash and the declared check run through podman exec; a host node uses the host shell", async () => {
-    const fake = await setup({ name: "g", goal: "exec routing", version: 1, parallelCap: 2,
+    const fake = await setup({ name: "g", goal: "exec routing", version: 1, 
       edges: [{ from: "a", to: "h", label: "h" }],
       nodes: [
         node("a", "BASH git status; BASH echo hello; WRITE src/a.ts|A; SUBMIT", ["src/a.ts"], { output: { files: ["src/a.ts"], summary: true, check: "echo checked" } }),
@@ -153,7 +158,7 @@ describe("lane engine", () => {
   }, 90_000);
 
   it("file tools are confined to the clone plus mounts (realpath-checked)", async () => {
-    await setup({ name: "g", goal: "confinement", version: 1, parallelCap: 1, edges: [], nodes: [
+    await setup({ name: "g", goal: "confinement", version: 1,  edges: [], nodes: [
       node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"]),
     ] });
     const done = await waitDoneForAfterSetup("g");
@@ -170,7 +175,7 @@ describe("lane engine", () => {
     process.env.GV_TEST_HOST_ISOLATION = "0";
     process.env.GV_TEST_FAKE_PODMAN = "missing";
     resetPodmanCache();
-    initRepo({ name: "g", goal: "no podman", version: 1, parallelCap: 1, defaultModel: "faux/faux-1", edges: [],
+    initRepo({ name: "g", goal: "no podman", version: 1,  defaultModel: "faux/faux-1", edges: [],
       nodes: [node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"])] });
     dataDir = mkdtempSync(join(tmpdir(), "gv-lanes-data-"));
     process.env.GRAPHVIEW_DATA_DIR = dataDir;
@@ -183,7 +188,7 @@ describe("lane engine", () => {
     expect(blocked.body.errors[0]).toMatch(/sudo apt install podman/);
 
     // A host-only graph never checks Podman.
-    initRepo({ name: "h", goal: "host only", version: 1, parallelCap: 1, defaultModel: "faux/faux-1", edges: [],
+    initRepo({ name: "h", goal: "host only", version: 1,  defaultModel: "faux/faux-1", edges: [],
       nodes: [node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"], { isolation: "host" })] });
     await engine!.close();
     engine = undefined;
@@ -195,7 +200,7 @@ describe("lane engine", () => {
   }, 90_000);
 
   it("reattaching a lane container that hits port-in-use recreates it and records a note", async () => {
-    const fake = await setup({ name: "g", goal: "reattach", version: 1, parallelCap: 1, edges: [],
+    const fake = await setup({ name: "g", goal: "reattach", version: 1,  edges: [],
       nodes: [node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"])] });
     // Simulate a container that survived a restart but cannot reclaim its published port.
     fake.failNextRuns.push("port is already allocated");
@@ -207,7 +212,7 @@ describe("lane engine", () => {
   }, 90_000);
 
   it("gitignores .graph/container.env when the file exists", async () => {
-    await setup({ name: "g", goal: "env", version: 1, parallelCap: 1, edges: [],
+    await setup({ name: "g", goal: "env", version: 1,  edges: [],
       nodes: [node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"])] });
     writeFileSync(join(dir, ".graph", "container.env"), "SECRET=1\n");
     expect((await post("/api/graphs/g/run")).status).toBe(200);
@@ -217,11 +222,11 @@ describe("lane engine", () => {
 
   it("resetting or finishing one graph keeps another graph's lane handles", async () => {
     // Both graphs use the same node id, so their lane ids can collide.
-    const fake = await setup({ name: "g", goal: "first", version: 1, parallelCap: 1, edges: [],
+    const fake = await setup({ name: "g", goal: "first", version: 1,  edges: [],
       nodes: [node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"])] });
     mkdirSync(join(dir, ".graph", "other"), { recursive: true });
     writeFileSync(join(dir, ".graph", "other", "graph.json"), JSON.stringify({
-      name: "other", goal: "second", version: 1, parallelCap: 1, edges: [], defaultModel: "faux/faux-1",
+      name: "other", goal: "second", version: 1,  edges: [], defaultModel: "faux/faux-1",
       nodes: [node("a", "WRITE src/o.ts|O; SUBMIT", ["src/o.ts"])],
     }, null, 2));
     expect((await post("/api/graphs/g/run")).status).toBe(200);
@@ -268,3 +273,35 @@ async function waitDoneForAfterSetup(name: string): Promise<LiveRunState> {
   expect((await post("/api/graphs/g/run")).status).toBe(200);
   return waitDone(name);
 }
+
+it("delivers a node's own commit even with a clean workspace at submit", async () => {
+  await setup({ name: "g", goal: "node-made commit", version: 1, edges: [],
+    nodes: [node("a", "ASK commit ready?; SUBMIT", ["a.txt"])] });
+  expect((await post("/api/graphs/g/run")).status).toBe(200);
+  const ask = await until("question", async () => (await view("g"))?.inbox.find((i) => i.kind === "question"));
+  const cwd = (await view("g"))!.nodes.a.workspaceDir!;
+  writeFileSync(join(cwd, "a.txt"), "from a node commit");
+  git(["add", "a.txt"], cwd);
+  git(["commit", "-qm", "own commit"], cwd);
+  const sha = git(["rev-parse", "HEAD"], cwd);
+  expect(git(["status", "--porcelain"], cwd)).toBe("");
+  await engine!.run.answerQuestion("g", "a", ask.taskId!, "ready");
+  expect((await waitDone("g")).nodes.a.status).toBe("done");
+  expect(git(["rev-parse", "gv/g/main", "gv/g/l/a"])).toBe(`${sha}\n${sha}`);
+  expect(git(["show", "gv/g/main:a.txt"])).toBe("from a node commit");
+});
+
+it("holds a plain convergence conflict, keeps both lane commits and lets unrelated work finish", async () => {
+  const nodes = [node("a", "WRITE same.txt|A; SUBMIT", ["same.txt"]), node("b", "WRITE same.txt|B; SUBMIT", ["same.txt"]),
+    node("next", "SUBMIT", []), node("other", "WRITE other.txt|OK; SUBMIT", ["other.txt"])];
+  await setup({ name: "g", goal: "non-join conflict", version: 1, nodes,
+    edges: [{ from: "a", to: "next", label: "A" }, { from: "b", to: "next", label: "B" }] });
+  expect((await post("/api/graphs/g/run")).status).toBe(200);
+  const run = await waitDone("g");
+  expect(run.nodes.next.status).toBe("held");
+  expect(run.nodes.other.status).toBe("done");
+  expect(run.inbox.find((i) => i.node === "next")).toMatchObject({ kind: "raise", reason: "conflict", text: expect.stringContaining("same.txt") });
+  expect(git(["show", "gv/g/l/a:same.txt"])).toBe("A");
+  expect(git(["show", "gv/g/l/b:same.txt"])).toBe("B");
+  expect(git(["show", "gv/g/main:other.txt"])).toBe("OK");
+});

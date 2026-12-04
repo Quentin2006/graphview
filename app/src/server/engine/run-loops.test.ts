@@ -1,0 +1,217 @@
+import { afterEach, expect, it, vi } from "vitest";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
+import { createApp } from "../app.ts";
+import { diffSnapshots, type GraphSnapshot } from "../../client/notifications.ts";
+import type { Graph, GraphNode } from "../../shared/types.ts";
+import { createEngine, type Engine } from "./engine.ts";
+import { setRunSettings } from "./settings.ts";
+
+let engine: Engine | undefined;
+const tempDirs: string[] = [];
+afterEach(async () => {
+  await engine?.close();
+  engine = undefined;
+  vi.unstubAllEnvs();
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { force: true, recursive: true });
+});
+
+const agent = (id: string, check?: string): GraphNode => ({
+  id, title: id, prompt: `Role: ${id}`, isolation: "host", input: { files: [] },
+  output: { files: [`${id}.txt`], summary: true, ...(check ? { check } : {}) },
+});
+
+const loop: Graph = {
+  name: "iteration", goal: "build and review", version: 1,
+  nodes: [agent("build"), agent("review"), {
+    id: "gate", title: "Gate", prompt: "Role: gate", kind: "condition", input: { files: ["review.txt"] },
+    output: { files: [], summary: true }, condition: { routes: [
+      { name: "again", description: "revise the build" }, { name: "pass", description: "finish" },
+    ] },
+  }, agent("publish")],
+  edges: [{ label: "", from: "build", to: "review" }, { label: "", from: "review", to: "gate" },
+    { label: "", from: "gate", to: "build", route: "again" }, { label: "", from: "gate", to: "publish", route: "pass" }],
+};
+
+const content = (m: Message | undefined) => typeof m?.content === "string" ? m.content :
+  (m?.content ?? []).map((part) => part.type === "text" ? part.text : "").join("");
+const call = (name: string, args: Parameters<typeof fauxToolCall>[1]) => fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" });
+
+async function setup(graph: Graph, respond: FauxResponseFactory, git = false) {
+  const projectDir = mkdtempSync(join(tmpdir(), "gv-loop-project-"));
+  const dataDir = mkdtempSync(join(tmpdir(), "gv-loop-data-"));
+  tempDirs.push(projectDir, dataDir);
+  vi.stubEnv("GRAPHVIEW_DATA_DIR", dataDir);
+  if (git) vi.stubEnv("GV_TEST_HOST_ISOLATION", "0");
+  const models = createModels();
+  const faux = fauxProvider({ provider: "loop-test", models: [{ id: "default" }, { id: "router" }] });
+  models.setProvider(faux.provider);
+  faux.appendResponses(Array.from({ length: 200 }, () => respond));
+  const m = faux.getModel();
+  const model = { provider: m.provider, modelId: m.id };
+  const dir = join(projectDir, ".graph", graph.name);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "graph.json"), JSON.stringify({ ...graph, defaultModel: `${m.provider}/${m.id}` }));
+  if (git) {
+    const run = (...args: string[]) => execFileSync("git", args, { cwd: projectDir });
+    run("init", "-q"); run("config", "user.name", "Loops test"); run("config", "user.email", "test@example.invalid");
+    run("add", "-A"); run("commit", "-qm", "initial");
+  }
+  const open = () => createEngine({ projectDir, dataDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
+  engine = await open();
+  const app = createApp({ projectDir, engine, defaultModel: model });
+  return { projectDir, app, get run() { return engine!.run; }, view: () => engine!.run.runView(graph.name),
+    restart: async () => { await engine!.close(); engine = await open(); },
+  };
+}
+
+function runModel(events: string[], forceLoop = false) {
+  return ({ messages }: { messages: Message[] }) => {
+    const system = messages.find((m) => m.role === "system");
+    const sys = system ? getSystemMessageText(system) : "";
+    if (sys.includes("context summarization assistant")) {
+      events.push("compact");
+      return fauxAssistantMessage("Previous work summarized.");
+    }
+    const id = /Role: (\w+)/.exec(sys)?.[1] ?? "";
+    const user = messages.findLastIndex((m) => m.role === "user");
+    const prompt = content(messages[user]);
+    const second = prompt.includes("# Loop feedback");
+    const tail = messages.slice(user + 1).filter((m) => m.role === "toolResult");
+    if (!tail.length) events.push(`${id}:${second ? "loop" : "first"}`);
+    if (id === "gate") {
+      if (!tail.length) {
+        expect(prompt).toContain(`summary: review ${second ? "updated" : "initial"}`);
+        return call("read", { path: "review.txt" });
+      }
+      if (tail.length === 1) {
+        expect(content(tail[0])).toContain(second ? "updated" : "initial");
+        return call("submit_route", { route: second && !forceLoop ? "pass" : "again", reason: second && !forceLoop ? "Ready" : "Please revise the build" });
+      }
+    } else if (!tail.length) {
+      const version = second ? "updated" : "initial";
+      if (second) {
+        expect(prompt).toContain("Please revise the build");
+        expect(prompt).toContain(`Your previous outputs: ${id}.txt`);
+        if (id === "review") expect(prompt).toContain("summary: build updated");
+      }
+      return call("write", { path: `${id}.txt`, content: version });
+    } else if (tail.length === 1) {
+      // A large first summary guarantees that pi-durable elects to compact the build transcript.
+      const summary = id === "build" && !second ? "build initial " + "word ".repeat(22_000) : `${id} ${second ? "updated" : "initial"}`;
+      return call("submit_output", { files: [`${id}.txt`], summary });
+    }
+    return fauxAssistantMessage("Done.");
+  };
+}
+
+it("loops in a real lane, compacts before re-prompting, and takes the forward route on pass two", async () => {
+  const events: string[] = [];
+  const { run, view } = await setup(loop, runModel(events), true);
+  expect((await run.startRun(loop.name)).ok).toBe(true);
+  await vi.waitFor(async () => expect(await view()).toMatchObject({ status: "done" }), { timeout: 3_000 });
+  const v = (await view())!;
+  expect(v.nodes.gate).toMatchObject({ status: "done", route: "pass", routeReason: "Ready", loopPasses: { build: 1 } });
+  expect(v.nodes.build.lane).toBe(v.nodes.gate.lane);
+  expect(readFileSync(join(v.nodes.build.workspaceDir!, "build.txt"), "utf8")).toBe("updated");
+  expect(v.nodes.publish.status).toBe("done");
+  expect(events.indexOf("compact")).toBeGreaterThan(events.indexOf("gate:first"));
+  expect(events.indexOf("build:loop")).toBeGreaterThan(events.indexOf("compact"));
+});
+
+it("holds just the condition at each raiseAfter multiple and Retry continues the counted pass", async () => {
+  const events: string[] = [];
+  setRunSettings({ raiseAfter: 1, parallelCap: 1 });
+  const graph = { ...loop, nodes: [...loop.nodes, agent("independent")] };
+  const fixture = await setup(graph, runModel(events, true));
+  const { view } = fixture;
+  expect((await fixture.run.startRun(graph.name)).ok).toBe(true);
+  for (const pass of [1, 2]) {
+    await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
+      gate: { status: "held", loopPasses: { build: pass } }, build: { status: "done" },
+      review: { status: "done" }, independent: { status: "done" }, publish: { status: "waiting" },
+    } }), { timeout: 3_000 });
+    expect((await view())!.inbox.filter((i) => !i.resolved)).toMatchObject([{ kind: "raise", reason: "loop-exhausted", node: "gate" }]);
+    if (pass === 1) {
+      expect(events.indexOf("independent:first")).toBeGreaterThan(events.indexOf("gate:first"));
+      await fixture.restart();
+      expect((await view())?.nodes.gate.loopPasses).toEqual({ build: 1 });
+      expect((await fixture.run.retryNode(graph.name, "gate")).ok).toBe(true);
+    }
+  }
+});
+
+it("uses the condition model override and rejects write and submit_output", async () => {
+  const graph = { ...loop,
+    nodes: loop.nodes.map((n) => n.kind === "condition" ? { ...n, model: "loop-test/router" } : n),
+    edges: loop.edges.filter((e) => e.route !== "again"),
+  };
+  const normal = runModel([]);
+  const { run, view, projectDir } = await setup(graph, ({ messages }, _options, _state, model) => {
+    const sys = getSystemMessageText(messages.find((m) => m.role === "system")! as any);
+    if (!sys.includes("Role: gate")) return normal({ messages });
+    expect(model.id).toBe("router");
+    const n = messages.filter((m) => m.role === "toolResult").length;
+    if (n === 0) return call("write", { path: "should-not-exist.txt", content: "test" });
+    if (n === 1) return call("submit_output", { files: [], summary: "wrong tool" });
+    if (n === 2) return call("submit_route", { route: "pass", reason: "read-only decision" });
+    return fauxAssistantMessage("Done.");
+  });
+  expect((await run.startRun(graph.name)).ok).toBe(true);
+  await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: { gate: { status: "done", route: "pass" } } }), { timeout: 3_000 });
+  expect(existsSync(join(projectDir, "should-not-exist.txt"))).toBe(false);
+  const items = (await engine!.items((await view())!.nodes.gate.conversationId!)).items;
+  for (const name of ["write", "submit_output"]) expect(items).toContainEqual(expect.objectContaining({ kind: "tool", name, status: "error" }));
+});
+
+it("re-prompts a failing check within the same attempt and uses live settings to hold it", async () => {
+  setRunSettings({ raiseAfter: 5, maxAttempts: 1 });
+  const graph = { ...loop, nodes: [agent("build", "echo repair-needed; false"), agent("independent")], edges: [] };
+  let continuations = 0;
+  const { run, view } = await setup(graph, ({ messages }) => {
+    const sys = getSystemMessageText(messages.find((m) => m.role === "system")! as any);
+    const id = sys.includes("Role: build") ? "build" : "independent";
+    const user = messages.findLastIndex((m) => m.role === "user");
+    const tail = messages.slice(user + 1).filter((m) => m.role === "toolResult");
+    if (!tail.length && content(messages[user]).includes("The output check failed")) {
+      expect(content(messages[user])).toContain("repair-needed");
+      continuations++;
+      setRunSettings({ raiseAfter: 2, maxAttempts: 1 });
+      return call("submit_output", { files: ["build.txt"], summary: "retry check" });
+    }
+    if (!tail.length) return call("write", { path: `${id}.txt`, content: "ok" });
+    if (tail.length === 1 && !content(tail[0]).includes("Stop here")) return call("submit_output", { files: [`${id}.txt`], summary: "first check" });
+    return fauxAssistantMessage("Done.");
+  });
+  expect((await run.startRun(graph.name)).ok).toBe(true);
+  await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
+    build: { status: "held", attempt: 1, checkFailures: 2 }, independent: { status: "done" },
+  } }), { timeout: 3_000 });
+  expect(continuations).toBe(1);
+  expect((await view())!.inbox).toMatchObject([{ kind: "raise", node: "build", reason: "check-failed" }]);
+});
+
+it("stops at the live maxAttempts and feeds the desktop notification snapshot", async () => {
+  setRunSettings({ maxAttempts: 5 });
+  const graph = { ...loop, nodes: [agent("build")], edges: [] };
+  let calls = 0;
+  const { run, view, app } = await setup(graph, () => {
+    if (++calls === 2) setRunSettings({ maxAttempts: 2 });
+    return fauxAssistantMessage("I did not submit.");
+  });
+  expect((await run.startRun(graph.name)).ok).toBe(true);
+  await vi.waitFor(async () => expect(await view()).toMatchObject({ status: "attention", nodes: {
+    build: { status: "needs-user", attempt: 2, maxAttempts: 2 },
+  } }), { timeout: 3_000 });
+  expect(calls).toBe(2);
+  expect((await view())!.inbox).toMatchObject([{ kind: "raise", node: "build", reason: "max-attempts", resolved: false }]);
+  const [listing] = await (await app.request("/api/graphs")).json() as Omit<GraphSnapshot, "key" | "failed">[];
+  const snapshot: GraphSnapshot = { ...listing, key: `p/${graph.name}`, failed: 0 };
+  expect(diffSnapshots(new Map([[snapshot.key, { ...snapshot, status: "running", needYou: 1, maxAttemptRaises: [] }]]), [snapshot]))
+    .toMatchObject([{ kind: "needs-you" }]);
+});

@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
-import { analyzeWorkspaces, conditionOf, covers, effectiveIsolation, effectiveMaxAttempts, matchCommandRoute, mountProblem, nodeKind, overlaps, routeEdges, validateGraph } from "./validate.ts";
+import { analyzeWorkspaces, backEdges, conditionOf, covers, effectiveIsolation, loadGraph, loopBody, mountProblem, nodeKind, overlaps, routeEdges, validateGraph } from "./validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeMount } from "./types.ts";
 
 const node = (id: string, input: string[], output: string[]): GraphNode => ({
   id, title: id, prompt: "p", input: { files: input }, output: { files: output, summary: true },
 });
 const base = (nodes: GraphNode[], edges: [string, string][]): Graph => ({
-  name: "t", goal: "g", version: 1, parallelCap: 3, nodes,
+  name: "t", goal: "g", version: 1,  nodes,
   edges: edges.map(([from, to]) => ({ from, to, label: "x" })),
 });
 const errs = (g: unknown) => {
@@ -192,15 +192,12 @@ const ed = (from: string, to: string) => ({ from, to, label: "x" });
 const joinN = (id: string, input: string[], join: { mode: "merge-all" | "pick-one"; pickBy?: "agent" | "user"; criteria?: string }, output: string[] = []): GraphNode => ({
   id, title: id, prompt: "", input: { files: input }, output: { files: output, summary: true }, kind: "join", join,
 });
-const cmdN = (id: string, command: string, input: string[] = [], output: string[] = []): GraphNode => ({
-  id, title: id, prompt: "", input: { files: input }, output: { files: output, summary: true }, kind: "command", command,
-});
-const mileN = (id: string, input: string[], milestone?: any, outputs: string[] = []): GraphNode => ({
-  id, title: id, prompt: "", input: { files: input }, output: { files: outputs, summary: true }, kind: "milestone", milestone,
+const mileN = (id: string, input: string[], outputs: string[] = []): GraphNode => ({
+  id, title: id, prompt: "", input: { files: input }, output: { files: outputs, summary: true }, kind: "milestone",
 });
 /** Two-branch fork: a -> b1, a -> b2 -> join j. */
 const fork2 = (extraNodes: GraphNode[] = [], extraEdges: { from: string; to: string; label: string; fork?: boolean }[] = [], j: GraphNode = joinN("j", ["b1.md", "b2.md"], { mode: "merge-all" })): Graph => ({
-  name: "t", goal: "g", version: 1, parallelCap: 3,
+  name: "t", goal: "g", version: 1, 
   nodes: [node("a", [], ["a.md"]), node("b1", ["a.md"], ["b1.md"]), node("b2", ["a.md"], ["b2.md"]), j, ...extraNodes],
   edges: [fork("a", "b1"), fork("a", "b2"), ed("b1", "j"), ed("b2", "j"), ...extraEdges],
 });
@@ -216,7 +213,7 @@ describe("node kinds and fork edges", () => {
 
   it("accepts a 3-branch best-of-N with pick-one", () => {
     const g: Graph = {
-      name: "t", goal: "g", version: 1, parallelCap: 3,
+      name: "t", goal: "g", version: 1, 
       nodes: [
         node("a", [], ["a.md"]), node("b1", ["a.md"], ["x.md"]), node("b2", ["a.md"], ["x.md"]), node("b3", ["a.md"], ["x.md"]),
         joinN("j", ["x.md"], { mode: "pick-one", pickBy: "agent", criteria: "prefer the shortest" }),
@@ -232,7 +229,7 @@ describe("node kinds and fork edges", () => {
 
   it("accepts a nested fork, joined inside the outer branch before the outer join", () => {
     const g: Graph = {
-      name: "t", goal: "g", version: 1, parallelCap: 4,
+      name: "t", goal: "g", version: 1, 
       nodes: [
         node("a", [], ["a.md"]), node("b1", ["a.md"], ["b1.md"]), node("b2", ["a.md"], ["b2.md"]),
         node("c1", ["b1.md"], ["c1.md"]), node("c2", ["b1.md"], ["c2.md"]),
@@ -257,13 +254,6 @@ describe("node kinds and fork edges", () => {
     g.nodes[1]!.output.files = ["shared/**"];
     g.nodes[2]!.output.files = ["shared/x.ts"];
     g.nodes[3]!.input.files = ["shared/x.ts"];
-    expect(errs(g)).toEqual([]);
-  });
-
-  it("accepts a command branch root and command nodes with no outputs", () => {
-    const g = fork2();
-    g.nodes[1] = cmdN("b1", "npm test", ["a.md"]);
-    g.nodes[3]!.input.files = ["b2.md"];
     expect(errs(g)).toEqual([]);
   });
 
@@ -297,7 +287,7 @@ describe("node kinds and fork edges", () => {
 
   it("rejects a join over two different fork groups", () => {
     const g: Graph = {
-      name: "t", goal: "g", version: 1, parallelCap: 4,
+      name: "t", goal: "g", version: 1, 
       nodes: [
         node("a", [], ["a.md"]), node("b1", ["a.md"], ["b1.md"]), node("b2", ["a.md"], ["b2.md"]),
         node("c", [], ["c.md"]), node("d1", ["c.md"], ["d1.md"]), node("d2", ["c.md"], ["d2.md"]),
@@ -342,32 +332,24 @@ describe("node kinds and fork edges", () => {
     expect(got).toMatch(/not an ancestor of join|milestone must be in workspace "main"|can run in parallel/);
   });
 
-  it("accepts both milestone scopes and rejects other values and unknown milestone fields", () => {
-    for (const scope of ["graph", "working-tree"]) {
-      const g = base([withKind(node("m", [], []), { kind: "milestone", milestone: { scope } } as any)], []);
-      expect(errs(g)).toEqual([]);
-    }
-    const bad = base([withKind(node("m", [], []), { kind: "milestone", milestone: { scope: "repo" } } as any)], []);
-    expect(errs(bad).join("\n")).toMatch(/milestone.scope must be "graph" or "working-tree"/);
-    const unknown = base([withKind(node("m", [], []), { kind: "milestone", milestone: { scope: "graph", extra: 1 } } as any)], []);
-    expect(errs(unknown).join("\n")).toMatch(/unknown field "extra" in milestone/);
-  });
-
-  it("rejects a milestone with outputs or check", () => {
-    const g = base([withKind(node("m", [], []), { kind: "milestone", milestone: {} })], []);
+  it("permits a milestone check but rejects its outputs", () => {
+    const g = base([withKind(node("m", [], []), { kind: "milestone" })], []);
     g.nodes[0]!.output.check = "echo x";
-    expect(errs(g).join("\n")).toMatch(/check is not allowed on milestone/);
-    const h = base([withKind(node("m", [], ["m.md"]), { kind: "milestone", milestone: {} })], []);
+    expect(errs(g)).toEqual([]);
+    const h = base([withKind(node("m", [], ["m.md"]), { kind: "milestone" })], []);
     expect(errs(h).join("\n")).toMatch(/milestone output.files must be \[\]/);
   });
 
-  it("rejects a command without a command or with a model", () => {
-    const g = base([withKind(node("c", [], []), { kind: "command" })], []);
-    expect(errs(g).join("\n")).toMatch(/command must be a non-empty string/);
-    const h = base([withKind(node("c", [], []), { kind: "command", command: "echo x", model: "gpt" })], []);
-    expect(errs(h).join("\n")).toMatch(/model is not allowed on command/);
-    const i = base([withKind(node("c", [], []), { kind: "command", command: "echo x", timeoutSec: 3601 })], []);
-    expect(errs(i).join("\n")).toMatch(/timeoutSec must be a number between 1 and 3600/);
+  it("rejects the removed command kind and every removed node field in new proposals", () => {
+    const g = base([withKind(node("c", [], []), { kind: "command" } as any)], []);
+    expect(errs(g).join("\n")).toMatch(/kind must be one of "agent", "condition", "join", "milestone" \(command nodes were removed\)/);
+    for (const [field, value] of [["command", "echo x"], ["timeoutSec", 5], ["maxAttempts", 2], ["review", false], ["milestone", {}], ["milestone", { approve: true }]] as const) {
+      const n = withKind(node("n", [], ["n.md"]), { [field]: value } as any);
+      expect(errs(base([n], [])).join("\n"), field).toMatch(new RegExp(`"${field}" was removed`));
+    }
+    const m = withKind(node("m", [], []), { kind: "milestone", milestone: { scope: "graph" } } as any);
+    expect(errs(base([m], [])).join("\n")).toMatch(/"milestone" was removed/);
+    expect(errs({ ...base([node("a", [], ["a.md"])], []), parallelCap: 2 }).join("\n")).toMatch(/parallelCap was removed/);
   });
 
   it("enforces pick-one pickBy and agent criteria", () => {
@@ -381,32 +363,16 @@ describe("node kinds and fork edges", () => {
 
   it("rejects kind-specific fields on the wrong kinds", () => {
     const cases: Array<[string, Partial<GraphNode>, RegExp]> = [
-      ["agent", { command: "echo x" }, /"command" is only allowed on command nodes/],
       ["agent", { join: { mode: "merge-all" } }, /"join" is only allowed on join nodes/],
-      ["agent", { milestone: {} }, /"milestone" is only allowed on milestone nodes/],
-      ["agent", { timeoutSec: 5 }, /"timeoutSec" is only allowed on command nodes/],
-      ["milestone", { maxAttempts: 2, milestone: {} }, /maxAttempts is not allowed on milestone/],
-      ["milestone", { model: "m", milestone: {} }, /model is not allowed on milestone/],
-      ["join", { command: "x", join: { mode: "merge-all" } }, /"command" is only allowed on command nodes/],
+      ["agent", { condition: { routes: [] } } as any, /"condition" is only allowed on condition nodes/],
+      ["milestone", { model: "m" }, /model is not allowed on milestone/],
+      ["join", { condition: { routes: [] }, join: { mode: "merge-all" } } as any, /"condition" is only allowed on condition nodes/],
     ];
     for (const [kind, patch, re] of cases) {
       const n = withKind(node("n", [], ["n.md"]), { kind: kind as GraphNode["kind"], ...patch });
       if (kind === "milestone") n.output.files = [];
       const got = errs(base([n], [])).join("\n");
       expect(got, JSON.stringify([kind, patch])).toMatch(re);
-    }
-    const cmdTimeout = errs(base([withKind(node("c", [], []), { kind: "command", command: "echo x", timeoutSec: 5 })], []));
-    expect(cmdTimeout).toEqual([]);
-  });
-
-  it("rejects timeoutSec and maxAttempts out of range", () => {
-    for (const m of [0, 6, 1.5, "2"]) {
-      const n = withKind(node("n", [], ["n.md"]), { maxAttempts: m as number });
-      expect(errs(base([n], [])).join("\n"), `maxAttempts ${m}`).toMatch(/maxAttempts must be an integer between 1 and 5/);
-    }
-    for (const t of [0, 3601]) {
-      const n = withKind(node("n", [], []), { kind: "command", command: "x", timeoutSec: t });
-      expect(errs(base([n], [])).join("\n"), `timeoutSec ${t}`).toMatch(/timeoutSec must be a number between 1 and 3600/);
     }
   });
 
@@ -418,7 +384,7 @@ describe("node kinds and fork edges", () => {
 
   it("allows overlap between nested branches of one group at any depth", () => {
     const g: Graph = {
-      name: "t", goal: "g", version: 1, parallelCap: 4,
+      name: "t", goal: "g", version: 1, 
       nodes: [
         node("a", [], ["a.md"]), node("b1", ["a.md"], ["b1.md"]), node("b2", ["a.md"], ["b2.md"]),
         node("c1", ["b1.md"], ["deep/x.ts"]), node("c2", ["b1.md"], ["deep/x.ts"]),
@@ -432,7 +398,7 @@ describe("node kinds and fork edges", () => {
 
   it("rejects overlap between a nested branch node and an outside parallel node", () => {
     const g: Graph = {
-      name: "t", goal: "g", version: 1, parallelCap: 4,
+      name: "t", goal: "g", version: 1, 
       nodes: [
         node("a", [], ["a.md"]), node("b1", ["a.md"], ["b1.md"]), node("b2", ["a.md"], ["b2.md"]),
         node("c1", ["b1.md"], ["deep/**"]), node("c2", ["b1.md"], ["c2.md"]),
@@ -445,8 +411,8 @@ describe("node kinds and fork edges", () => {
     expect(errs(g).join("\n")).toMatch(/"c1" and "outside" can run in parallel/);
   });
 
-  it("allows a join with outputs consumed after it, and validates command outputs", () => {
-    const g = fork2([node("after", ["j.md"], ["after.md"]), cmdN("cmd", "npm test", ["j.md"], ["report.txt"])]);
+  it("allows a join with outputs consumed after it", () => {
+    const g = fork2([node("after", ["j.md"], ["after.md"]), node("cmd", ["j.md"], ["report.txt"])]);
     g.nodes[3]!.output.files = ["j.md"];
     g.edges.push(ed("j", "after"), ed("j", "cmd"));
     expect(errs(g)).toEqual([]);
@@ -456,21 +422,12 @@ describe("node kinds and fork edges", () => {
 describe("nodeKind and analyzeWorkspaces", () => {
   it("nodeKind defaults to agent", () => {
     expect(nodeKind(node("a", [], ["a.md"]))).toBe("agent");
-    expect(nodeKind(cmdN("c", "x"))).toBe("command");
-  });
-
-  it("effectiveMaxAttempts defaults to 5 for agent/join and 1 for command/milestone", () => {
-    expect(effectiveMaxAttempts(node("a", [], ["a.md"]))).toBe(5);
-    expect(effectiveMaxAttempts(joinN("j", [], { mode: "merge-all" }))).toBe(5);
-    expect(effectiveMaxAttempts(cmdN("c", "x"))).toBe(1);
-    expect(effectiveMaxAttempts(mileN("m", []))).toBe(1);
-    expect(effectiveMaxAttempts({ ...node("a", [], ["a.md"]), maxAttempts: 2 })).toBe(2);
-    expect(effectiveMaxAttempts({ ...cmdN("c", "x"), maxAttempts: 4 })).toBe(4);
+    expect(nodeKind(mileN("m", []))).toBe("milestone");
   });
 
   it("analyzeWorkspaces reports main, branch workspaces, groups and members", () => {
     const g: Graph = {
-      name: "t", goal: "g", version: 1, parallelCap: 4,
+      name: "t", goal: "g", version: 1, 
       nodes: [
         node("a", [], ["a.md"]), node("b1", ["a.md"], ["b1.md"]), node("b2", ["a.md"], ["b2.md"]),
         node("c1", ["b1.md"], ["c1.md"]), node("c2", ["b1.md"], ["c2.md"]),
@@ -505,14 +462,12 @@ describe("nodeKind and analyzeWorkspaces", () => {
 // ---- spec audit: every node/edge rule (run 1) ----------------------------
 const mkEdge = (from: string, to: string, fork = false) => ({ from, to, label: "x", fork });
 const mkGraph = (nodes: GraphNode[], edges: Array<{ from: string; to: string; label: string; fork?: boolean }>): Graph => ({
-  name: "t", goal: "g", version: 1, parallelCap: 4, nodes, edges,
+  name: "t", goal: "g", version: 1,  nodes, edges,
 });
 const mkJoin = (id: string, input: string[], join: any = { mode: "merge-all" }, output: string[] = []): GraphNode =>
   ({ ...node(id, input, output), prompt: "", kind: "join", join } as GraphNode);
-const mkCmd = (id: string, command: string, input: string[] = [], output: string[] = []): GraphNode =>
-  ({ ...node(id, input, output), prompt: "", kind: "command", command } as GraphNode);
-const mkMile = (id: string, input: string[] = [], milestone: any = {}): GraphNode =>
-  ({ ...node(id, input, []), prompt: "", kind: "milestone", milestone } as GraphNode);
+const mkMile = (id: string, input: string[] = []): GraphNode =>
+  ({ ...node(id, input, []), prompt: "", kind: "milestone" } as GraphNode);
 /** a forks into b1/b2, both join at j. */
 const mkFork2 = (
   join: GraphNode = mkJoin("j", ["b1.md", "b2.md"]),
@@ -705,30 +660,8 @@ describe("spec audit — overlap", () => {
 
 describe("spec audit — kinds and fields", () => {
   const solo = (n: GraphNode) => errs(mkGraph([n], [])).join("\n");
-  it("rejects empty/whitespace commands and accepts a non-empty one", () => {
-    expect(solo({ ...node("c", [], []), kind: "command" } as GraphNode)).toMatch(/command must be a non-empty string/);
-    expect(solo(mkCmd("c", "   "))).toMatch(/command must be a non-empty string/);
-    expect(errs(mkGraph([mkCmd("c", "echo ok")], []))).toEqual([]);
-  });
-  it("rejects model on a command and timeoutSec on a non-command", () => {
-    expect(solo({ ...mkCmd("c", "x"), model: "gpt" } as GraphNode)).toMatch(/model is not allowed on command nodes/);
-    expect(solo({ ...node("a", [], ["a.md"]), timeoutSec: 5 } as GraphNode)).toMatch(/"timeoutSec" is only allowed on command nodes/);
-  });
-  it("accepts timeoutSec 1..3600 (including fractional) and rejects 0/3601", () => {
-    for (const t of [1, 600, 3600, 2.5]) expect(errs(mkGraph([mkCmd("c", "x"), { ...mkCmd("d", "y"), timeoutSec: t } as GraphNode], []))).toEqual([]);
-    for (const t of [0, 3601]) expect(solo({ ...mkCmd("c", "x"), timeoutSec: t } as GraphNode)).toMatch(/timeoutSec must be a number between 1 and 3600/);
-  });
-  it("accepts maxAttempts 1..5 and rejects 0, 6, 2.5, a string, and milestone", () => {
-    for (const m of [1, 5]) expect(errs(mkGraph([{ ...node("a", [], ["a.md"]), maxAttempts: m }], []))).toEqual([]);
-    for (const m of [0, 6, 2.5, "2"]) expect(solo({ ...node("a", [], ["a.md"]), maxAttempts: m as number })).toMatch(/maxAttempts must be an integer between 1 and 5/);
-    expect(solo({ ...mkMile("m"), maxAttempts: 2 } as GraphNode)).toMatch(/maxAttempts is not allowed on milestone/);
-  });
-  it("uses effectiveMaxAttempts defaults 5 (agent/join) and 1 (command/milestone)", () => {
-    expect(effectiveMaxAttempts(node("a", [], ["a.md"]))).toBe(5);
-    expect(effectiveMaxAttempts(mkJoin("j", []))).toBe(5);
-    expect(effectiveMaxAttempts(mkCmd("c", "x"))).toBe(1);
-    expect(effectiveMaxAttempts(mkMile("m"))).toBe(1);
-    expect(effectiveMaxAttempts({ ...node("a", [], ["a.md"]), maxAttempts: 3 })).toBe(3);
+  it("rejects model on a milestone and a condition", () => {
+    expect(solo({ ...mkMile("m"), model: "gpt" } as GraphNode)).toMatch(/model is not allowed on milestone nodes/);
   });
   it("enforces pick-one pickBy, merge-all forbids pickBy", () => {
     expect(errs(mkFork2(mkJoin("j", ["b1.md", "b2.md"], { mode: "pick-one" }))).join("\n")).toMatch(/node "j": join.pickBy is required/);
@@ -743,34 +676,22 @@ describe("spec audit — kinds and fields", () => {
     expect(errs(mkFork2(mkJoin("j", ["b1.md", "b2.md"], { mode: "pick-one", pickBy: "user", criteria: "x" }))).join("\n")).toMatch(/node "j": join.criteria is only allowed when join.pickBy is "agent"/);
     expect(errs(mkFork2(mkJoin("j", ["b1.md", "b2.md"], { mode: "pick-one", pickBy: "user" })))).toEqual([]);
   });
-  it("accepts milestone approve true/false/omitted and graph/working-tree scopes", () => {
-    for (const milestone of [undefined, {}, { approve: true }, { approve: false }, { scope: "graph" }, { scope: "working-tree" }]) {
-      expect(errs(mkGraph([mkMile("m", [], milestone)], [])), JSON.stringify(milestone)).toEqual([]);
-    }
-    expect(solo(mkMile("m", [], { scope: "repo" }))).toMatch(/milestone.scope must be "graph" or "working-tree"/);
-  });
-  it("rejects milestone outputs, check, model and a milestone inside a branch", () => {
+  it("rejects milestone outputs and model and a milestone inside a branch", () => {
     const withOut = mkMile("m");
     withOut.output.files = ["m.md"];
     expect(solo(withOut)).toMatch(/milestone output.files must be \[\]/);
-    const withCheck = mkMile("m");
-    withCheck.output.check = "echo x";
-    expect(solo(withCheck)).toMatch(/check is not allowed on milestone nodes/);
     expect(solo({ ...mkMile("m"), model: "gpt" } as GraphNode)).toMatch(/model is not allowed on milestone nodes/);
     const inside = mkFork2(undefined as any, [mkMile("m", ["b1.md"])], [mkEdge("b1", "m")]);
     expect(errs(inside).join("\n")).toMatch(/milestone must be in workspace "main"/);
   });
   it("rejects kind-specific fields on the wrong kind and unknown kinds", () => {
     const patches: Array<[Partial<GraphNode>, RegExp]> = [
-      [{ command: "x" }, /"command" is only allowed on command nodes/],
-      [{ timeoutSec: 1 }, /"timeoutSec" is only allowed on command nodes/],
       [{ join: { mode: "merge-all" } }, /"join" is only allowed on join nodes/],
-      [{ milestone: {} }, /"milestone" is only allowed on milestone nodes/],
     ];
     for (const [patch, re] of patches) {
       expect(solo({ ...node("n", [], ["n.md"]), ...patch } as GraphNode), JSON.stringify(patch)).toMatch(re);
     }
-    expect(solo({ ...node("n", [], ["n.md"]), kind: "wizard" } as unknown as GraphNode)).toMatch(/kind must be one of "agent", "command", "join", "milestone"/);
+    expect(solo({ ...node("n", [], ["n.md"]), kind: "wizard" } as unknown as GraphNode)).toMatch(/kind must be one of "agent", "condition", "join", "milestone"/);
   });
 });
 
@@ -803,8 +724,7 @@ describe("node skills field", () => {
     expect(j.ok).toBe(true);
     expect(j.ok && j.graph.nodes[3]!.skills).toEqual(["review"]);
   });
-  it("rejects skills on command and milestone nodes", () => {
-    expect(errs(skillNode({ kind: "command", command: "echo hi", skills: ["review"] })).join()).toMatch(/only allowed on agent and join nodes/);
+  it("rejects skills on milestone nodes", () => {
     expect(errs(skillNode({ kind: "milestone", skills: ["review"] })).join()).toMatch(/only allowed on agent and join nodes/);
   });
   it("rejects duplicates, bad slugs and more than 20 skills", () => {
@@ -822,9 +742,9 @@ const condN = (id: string, spec: any, input: string[] = []): GraphNode => ({
 } as GraphNode);
 const route = (from: string, to: string, r: string): GraphEdge => ({ from, to, label: r, route: r });
 const exampleA = (): Graph => mkGraph([
-  mkCmd("test", "npm test", [], ["report.txt"]),
+  node("test", [], ["report.txt"]),
   condN("check", { routes: [
-    { name: "pass", description: "tests passed", exitCodes: [0] },
+    { name: "pass", description: "tests passed" },
     { name: "fail", description: "tests failed" },
   ], default: "fail" }),
   node("docs", [], ["docs.md"]),
@@ -851,7 +771,7 @@ const exampleB = (): Graph => mkGraph([
 ]);
 
 describe("condition nodes", () => {
-  it("accepts example (a): command -> condition -> two paths -> final agent", () => {
+  it("accepts example (a): agent -> condition -> two paths -> final agent", () => {
     expect(errs(exampleA())).toEqual([]);
   });
   it("accepts example (b): agent reviewer choosing approve/rework", () => {
@@ -879,28 +799,26 @@ describe("condition nodes", () => {
     expect(errs(h)).toEqual([]);
     expect(h.nodes[1]!.input.files).toEqual([]);
   });
-  it("requires exactly one incoming edge", () => {
+  it("requires an incoming agent or condition edge and accepts multiple inputs", () => {
     const none = exampleA();
     none.edges = none.edges.filter((e) => e.to !== "check");
-    expect(errs(none).join("\n")).toMatch(/node "check": a condition must have exactly one incoming edge/);
+    expect(errs(none).join("\n")).toMatch(/node "check": a condition needs an incoming edge from an agent or another condition/);
     const two = exampleA();
     two.edges.push(mkEdge("reviewer2", "check"));
     two.nodes.push(node("reviewer2", [], ["r.md"]));
-    expect(errs(two).join("\n")).toMatch(/node "check": a condition must have exactly one incoming edge; it has 2/);
+    expect(errs(two)).toEqual([]);
   });
-  it("rejects join, milestone and condition parents", () => {
+  it("accepts a condition parent but not a sole join or milestone parent", () => {
     const g = exampleB();
     g.nodes[0] = mkJoin("reviewer", [], { mode: "merge-all" });
-    expect(errs(g).join("\n")).toMatch(/condition's parent must be an agent or command node, not "join"/);
+    expect(errs(g).join("\n")).toMatch(/a condition needs an incoming edge from an agent or another condition/);
     const h = exampleB();
     h.nodes[0] = mkMile("reviewer");
-    expect(errs(h).join("\n")).toMatch(/condition's parent must be an agent or command node, not "milestone"/);
+    expect(errs(h).join("\n")).toMatch(/a condition needs an incoming edge from an agent or another condition/);
     const i = exampleB();
-    i.nodes.unshift(condN("upstream", { routes: [{ name: "a" }, { name: "b" }] }));
-    i.edges.unshift(mkEdge("upstream", "reviewer"));
-    const j = exampleB();
-    j.nodes[0] = condN("reviewer", { routes: [{ name: "a" }, { name: "b" }] });
-    expect(errs(j).join("\n")).toMatch(/condition's parent must be an agent or command node, not "condition"/);
+    i.nodes.splice(1, 0, { ...condN("upstream", { routes: [{ name: "a", description: "d" }, { name: "b", description: "d" }] }), model: "provider/model" });
+    i.edges.splice(0, 1, mkEdge("reviewer", "upstream"), route("upstream", "verdict", "a"));
+    expect(errs(i)).toEqual([]);
   });
   it("rejects a fork edge into a condition and a route edge marked fork", () => {
     const g = exampleB();
@@ -925,10 +843,10 @@ describe("condition nodes", () => {
   });
   it("rejects duplicate and invalid route names, too few routes and a bad default", () => {
     const cases: Array<[any, RegExp]> = [
-      [{ routes: [{ name: "a" }, { name: "a" }] }, /duplicate route name "a"/],
-      [{ routes: [{ name: "a" }, { name: "Bad Name" }] }, /condition.routes\[1\].name must match/],
-      [{ routes: [{ name: "a" }] }, /at least 2 routes/],
-      [{ routes: [{ name: "a" }, { name: "b" }], default: "c" }, /condition.default "c" does not name one of its routes/],
+      [{ routes: [{ name: "a", description: "d" }, { name: "a", description: "d" }] }, /duplicate route name "a"/],
+      [{ routes: [{ name: "a", description: "d" }, { name: "Bad Name", description: "d" }] }, /condition.routes\[1\].name must match/],
+      [{ routes: [{ name: "a", description: "d" }] }, /at least 2 routes/],
+      [{ routes: [{ name: "a", description: "d" }, { name: "b", description: "d" }], default: "c" }, /condition.default "c" does not name one of its routes/],
     ];
     for (const [spec, re] of cases) {
       const g = exampleB();
@@ -938,39 +856,28 @@ describe("condition nodes", () => {
       expect(errs(g).join("\n"), JSON.stringify(spec)).toMatch(re);
     }
   });
-  it("rejects a command parent route lacking criteria, a bad regex and out-of-range exit codes", () => {
-    const g = exampleA();
-    g.nodes[1]!.condition!.routes[1] = { name: "fail", description: "tests failed" }; // default, so allowed
-    expect(errs(g)).toEqual([]);
-    g.nodes[1]!.condition!.default = "pass";
-    expect(errs(g).join("\n")).toMatch(/non-default route needs exitCodes or match/);
-    const h = exampleA();
-    h.nodes[1]!.condition!.routes[1] = { name: "fail", match: "(" };
-    expect(errs(h).join("\n")).toMatch(/not a valid regex/);
-    const i = exampleA();
-    i.nodes[1]!.condition!.routes[0] = { name: "pass", exitCodes: [256] };
-    expect(errs(i).join("\n")).toMatch(/integers between 0 and 255/);
-    const j = exampleA();
-    j.nodes[1]!.condition!.routes[0] = { name: "pass", exitCodes: [] };
-    expect(errs(j).join("\n")).toMatch(/non-empty array of integers/);
-  });
-  it("rejects exitCodes and match with an agent parent", () => {
+  it("rejects the removed exitCodes and match on a route and a route without a description", () => {
     const g = exampleB();
-    g.nodes[1]!.condition!.routes[0]!.exitCodes = [0];
-    g.nodes[1]!.condition!.routes[1]!.match = "x";
+    (g.nodes[1]!.condition!.routes[0] as any).exitCodes = [0];
+    (g.nodes[1]!.condition!.routes[1] as any).match = "x";
     const got = errs(g).join("\n");
-    expect(got).toMatch(/exitCodes is only allowed on routes of a condition whose parent is a command node/);
-    expect(got).toMatch(/match is only allowed on routes of a condition whose parent is a command node/);
+    expect(got).toMatch(/condition.routes\[0\] \("?approve"?\)?: "exitCodes" was removed|routes\[0\]: "exitCodes" was removed/);
+    expect(got).toMatch(/"match" was removed/);
+    const h = exampleB();
+    delete (h.nodes[1]!.condition!.routes[0] as any).description;
+    expect(errs(h).join("\n")).toMatch(/condition.routes\[0\].description must be a string/);
+    const i = exampleB();
+    (i.nodes[1]!.condition!.routes[0] as any).extra = 1;
+    expect(errs(i).join("\n")).toMatch(/unknown field "extra" in route/);
   });
   it("rejects forbidden node fields on a condition", () => {
     const patches: Array<[Partial<GraphNode>, RegExp]> = [
-      [{ model: "gpt" }, /model is not allowed on condition nodes/],
-      [{ maxAttempts: 2 }, /maxAttempts is not allowed on condition nodes/],
+      [{ maxAttempts: 2 } as any, /"maxAttempts" was removed/],
       [{ skills: ["review"] }, /only allowed on agent and join nodes/],
-      [{ command: "echo x" }, /"command" is only allowed on command nodes/],
-      [{ timeoutSec: 3 }, /"timeoutSec" is only allowed on command nodes/],
+      [{ command: "echo x" } as any, /"command" was removed/],
+      [{ timeoutSec: 3 } as any, /"timeoutSec" was removed/],
       [{ join: { mode: "merge-all" } }, /"join" is only allowed on join nodes/],
-      [{ milestone: {} }, /"milestone" is only allowed on milestone nodes/],
+      [{ milestone: {} } as any, /"milestone" was removed/],
       [{ output: { files: ["x.md"], summary: true } }, /condition output.files must be \[\]/],
       [{ output: { files: [], summary: true, check: "x" } }, /output.check is not allowed on condition nodes/],
     ];
@@ -980,15 +887,15 @@ describe("condition nodes", () => {
       expect(errs(g).join("\n"), JSON.stringify(patch)).toMatch(re);
     }
   });
-  it("rejects an agent or command feeding two conditions", () => {
+  it("accepts an agent feeding two independent conditions", () => {
     const g = exampleB();
-    g.nodes.push(condN("second", { routes: [{ name: "yes" }, { name: "no" }] }));
+    g.nodes.push(condN("second", { routes: [{ name: "yes", description: "d" }, { name: "no", description: "d" }] }));
     g.edges.push(mkEdge("reviewer", "second"));
-    expect(errs(g).join("\n")).toMatch(/node "reviewer": an agent or command node may feed at most one condition/);
+    expect(errs(g)).toEqual([]);
   });
   it("keeps a condition in its parent's workspace and inherits it to children", () => {
     const g = mkFork2(undefined as any, [
-      condN("branch-check", { routes: [{ name: "yes" }, { name: "no" }] }, ["b1.md"]),
+      condN("branch-check", { routes: [{ name: "yes", description: "d" }, { name: "no", description: "d" }] }, ["b1.md"]),
       node("branch-after", ["b1.md"], ["after.md"]),
     ], [mkEdge("b1", "branch-check"), route("branch-check", "branch-after", "yes"), mkEdge("branch-after", "j")]);
     g.nodes[3]!.input.files = ["b1.md", "after.md"];
@@ -996,13 +903,10 @@ describe("condition nodes", () => {
     expect(validateGraph(g).ok && analyzeWorkspaces(g).workspaceOf["branch-check"]).toBe("a/b1");
     expect(validateGraph(g).ok && analyzeWorkspaces(g).workspaceOf["branch-after"]).toBe("a/b1");
   });
-  it("treats a condition like a milestone for effectiveMaxAttempts", () => {
-    expect(effectiveMaxAttempts(condN("c", { routes: [{ name: "a" }, { name: "b" }] }))).toBe(1);
-  });
 });
 
 describe("condition shared exports", () => {
-  it("conditionOf finds the condition child of an agent/command", () => {
+  it("conditionOf finds the condition child of an agent", () => {
     const g = exampleA();
     expect(conditionOf(g, "test")?.id).toBe("check");
     expect(conditionOf(g, "docs")).toBeUndefined();
@@ -1019,25 +923,10 @@ describe("condition shared exports", () => {
     h.edges = h.edges.filter((e) => e.from !== "check" && !["docs", "report", "final"].includes(e.to));
     expect(routeEdges(h, "check")).toEqual({ pass: [], fail: [] });
   });
-  it("matchCommandRoute picks the first matching route, ANDs criteria, falls back to default", () => {
-    const spec: any = { routes: [
-      { name: "exact", exitCodes: [0], match: "^ok" },
-      { name: "bad", exitCodes: [1, 2] },
-      { name: "anything", match: "warn" },
-    ], default: "fallback" };
-    expect(matchCommandRoute(spec, 0, "ok\nnope")).toBe("exact");
-    expect(matchCommandRoute(spec, 0, "nope")).toBe("fallback"); // both criteria required
-    expect(matchCommandRoute(spec, 2, "quiet")).toBe("bad");
-    expect(matchCommandRoute(spec, 3, "a warning")).toBe("anything");
-    expect(matchCommandRoute(spec, 3, "nothing")).toBe("fallback");
-    expect(matchCommandRoute({ routes: spec.routes }, 9, "nothing")).toBeNull();
-    const firstWins: any = { routes: [{ name: "one", exitCodes: [0, 1] }, { name: "two", exitCodes: [1] }], default: "d" };
-    expect(matchCommandRoute(firstWins, 1, "")).toBe("one");
-  });
 });
 
 // ---- isolation, review and mounts ----------------------------------------
-describe("isolation, review and mounts", () => {
+describe("isolation and mounts", () => {
   // Keep the home-directory check distinct from the protected /root check.
   const home = "/home/graphview-test";
   beforeEach(() => vi.stubEnv("HOME", home));
@@ -1047,15 +936,14 @@ describe("isolation, review and mounts", () => {
   const mount = (path: string, mode: "ro" | "rw" = "ro", why = "needs the file for verification"): NodeMount => ({ path, mode, why });
 
   it("accepts old graphs without any of the new fields", () => {
-    const g = base([node("a", [], ["a.md"]), cmdN("cmd", "echo x", ["a.md"])], [["a", "cmd"]]);
+    const g = base([node("a", [], ["a.md"]), node("b", ["a.md"], ["b.md"])], [["a", "b"]]);
     expect(errs(g)).toEqual([]);
     expect(validateGraph(g).ok && validateGraph(g).ok && (validateGraph(g) as any).graph.nodes[0].isolation).toBeUndefined();
   });
 
-  it("accepts valid isolation on agent and command nodes", () => {
+  it("accepts valid isolation on agent nodes", () => {
     for (const iso of ["container", "host"] as const) {
       expect(errs(withField({ isolation: iso }))).toEqual([]);
-      expect(errs(base([withKind(cmdN("c", "x"), { isolation: iso })], []))).toEqual([]);
     }
     expect(effectiveIsolation(node("a", [], ["a.md"]))).toBe("container");
     expect(effectiveIsolation({ ...node("a", [], ["a.md"]), isolation: "host" })).toBe("host");
@@ -1066,26 +954,21 @@ describe("isolation, review and mounts", () => {
     for (const kind of ["join", "milestone", "condition"] as const) {
       const patch: Partial<GraphNode> = { kind, isolation: "host" };
       if (kind === "join") (patch as any).join = { mode: "merge-all" };
-      if (kind === "milestone") (patch as any).milestone = {};
-      if (kind === "condition") (patch as any).condition = { routes: [{ name: "a" }, { name: "b" }] };
+      if (kind === "condition") (patch as any).condition = { routes: [{ name: "a", description: "d" }, { name: "b", description: "d" }] };
       const n = withKind(node("n", [], []), patch);
-      expect(errs(base([n], [])).join(), kind).toMatch(/isolation is only allowed on agent and command nodes/);
+      expect(errs(base([n], [])).join(), kind).toMatch(/isolation is only allowed on agent nodes/);
     }
   });
 
-  it("accepts review on agent nodes and rejects non-booleans and wrong kinds", () => {
-    expect(errs(withField({ review: false }))).toEqual([]);
-    expect(errs(withField({ review: 1 } as any)).join()).toMatch(/review must be a boolean/);
-    expect(errs(base([withKind(cmdN("c", "x"), { review: false })], [])).join()).toMatch(/review is only allowed on agent nodes/);
-    expect(errs(fork2([], [], joinN("j", ["b1.md", "b2.md"], { mode: "merge-all" }, []))).length).toBe(0);
+  it("rejects the removed review field on every node", () => {
+    expect(errs(withField({ review: false } as any)).join()).toMatch(/"review" was removed/);
     const j = fork2();
     (j.nodes[3] as any).review = false;
-    expect(errs(j).join()).toMatch(/review is only allowed on agent nodes/);
+    expect(errs(j).join()).toMatch(/"review" was removed/);
   });
 
-  it("accepts valid mounts on agent, command and join nodes", () => {
+  it("accepts valid mounts on agent and join nodes", () => {
     expect(errs(withField({ mounts: [mount("/tmp/data"), mount("~/notes", "rw")] }))).toEqual([]);
-    expect(errs(base([withKind(cmdN("c", "x"), { mounts: [mount("/tmp/x")] })], []))).toEqual([]);
     const j = fork2();
     (j.nodes[3] as any).mounts = [mount("/tmp/x")];
     expect(errs(j)).toEqual([]);
@@ -1129,11 +1012,165 @@ describe("isolation, review and mounts", () => {
 
   it("rejects mounts on the wrong kinds", () => {
     for (const [patch, re] of [
-      [{ kind: "milestone", milestone: {}, mounts: [mount("/tmp/x")] }, /mounts are only allowed on agent, command and join nodes/],
-      [{ kind: "condition", condition: { routes: [{ name: "a" }, { name: "b" }] }, mounts: [mount("/tmp/x")] }, /mounts are only allowed on agent, command and join nodes/],
+      [{ kind: "milestone", mounts: [mount("/tmp/x")] }, /mounts are only allowed on agent and join nodes/],
+      [{ kind: "condition", condition: { routes: [{ name: "a", description: "d" }, { name: "b", description: "d" }] }, mounts: [mount("/tmp/x")] }, /mounts are only allowed on agent and join nodes/],
     ] as Array<[Partial<GraphNode>, RegExp]>) {
       const n = withKind(node("n", [], []), patch);
       expect(errs(base([n], [])).join()).toMatch(re);
     }
+  });
+});
+
+// ---- loops: condition route edges back to an ancestor ----------------------
+/** write → review (agent) → verdict (condition): "approve" goes on to ship, "rework" loops back to write. */
+const loopGraph = (): Graph => mkGraph([
+  node("write", [], ["draft.md"]),
+  node("review", ["draft.md"], ["review.md"]),
+  condN("verdict", { routes: [{ name: "approve", description: "good" }, { name: "rework", description: "needs work" }], default: "approve" }),
+  node("ship", ["review.md"], ["ship.md"]),
+], [
+  mkEdge("write", "review"), mkEdge("review", "verdict"),
+  route("verdict", "ship", "approve"), route("verdict", "write", "rework"),
+]);
+
+describe("loops", () => {
+  it("accepts a condition route edge that points back to an ancestor and lists it in backEdges", () => {
+    const g = loopGraph();
+    expect(errs(g)).toEqual([]);
+    expect(backEdges(g).map((e) => `${e.from}→${e.to}:${e.route}`)).toEqual(["verdict→write:rework"]);
+    expect(backEdges(base([node("a", [], ["a.md"]), node("b", ["a.md"], ["b.md"])], [["a", "b"]]))).toEqual([]);
+    expect(backEdges(exampleB())).toEqual([]); // forward routes are not back edges
+  });
+
+  it("accepts a loop back to the condition's own parent and to a far ancestor", () => {
+    const g = loopGraph();
+    g.edges[3] = route("verdict", "review", "rework");
+    expect(errs(g)).toEqual([]);
+    expect(backEdges(g).map((e) => e.to)).toEqual(["review"]);
+    expect([...loopBody(g, backEdges(g)[0]!)].sort()).toEqual(["review", "verdict"]);
+    const h = loopGraph();
+    expect([...loopBody(h, backEdges(h)[0]!)].sort()).toEqual(["review", "verdict", "write"]);
+  });
+
+  it("keeps readiness and workspaces on the DAG without the back edge", () => {
+    const g = loopGraph();
+    const ws = analyzeWorkspaces(g);
+    expect(ws.workspaceOf.write).toBe("main");
+    expect(ws.workspaceOf.verdict).toBe("main");
+    expect(ws.groups).toEqual([]);
+  });
+
+  it("rejects every cycle that is not a condition route edge back to an ancestor", () => {
+    const plain = base([node("a", ["c.md"], ["a.md"]), node("b", ["a.md"], ["b.md"]), node("c", ["b.md"], ["c.md"])], [["a", "b"], ["b", "c"], ["c", "a"]]);
+    expect(errs(plain).join("\n")).toMatch(/cycle detected/);
+    // Two route edges of one condition may both loop back (to different ancestors).
+    const g = loopGraph();
+    g.edges.push(route("verdict", "review", "rework"));
+    expect(errs(g)).toEqual([]);
+    expect(backEdges(g).map((e) => e.to).sort()).toEqual(["review", "write"]);
+    // A cycle among agents only, next to a valid condition: still rejected.
+    const h = loopGraph();
+    h.nodes.push(node("x", ["y.md"], ["x.md"]), node("y", ["x.md"], ["y.md"]));
+    h.edges.push(mkEdge("x", "y"), mkEdge("y", "x"));
+    expect(errs(h).join("\n")).toMatch(/cycle detected among: x, y|cycle detected among: y, x/);
+    // A route edge from a condition into a node that only it feeds is a cycle with no entry.
+    const i = mkGraph([node("a", [], ["a.md"]), condN("c", { routes: [{ name: "p", description: "d" }, { name: "q", description: "d" }] }), node("b", [], ["b.md"])],
+      [mkEdge("a", "c"), route("c", "b", "p"), route("c", "b", "q")]);
+    expect(errs(i).join("\n")).toMatch(/duplicate edge/);
+  });
+
+  it("rejects a loop that crosses a fork/join boundary", () => {
+    // The loop body contains a whole fork group: write → fork(b1,b2) → join → review → verdict → back to write.
+    const g = mkGraph([
+      node("write", [], ["w.md"]), node("b1", ["w.md"], ["b1.md"]), node("b2", ["w.md"], ["b2.md"]),
+      mkJoin("j", ["b1.md", "b2.md"]), node("review", ["b1.md"], ["review.md"]),
+      condN("verdict", { routes: [{ name: "ok", description: "d" }, { name: "again", description: "d" }] }),
+      node("ship", ["review.md"], ["ship.md"]),
+    ], [
+      mkEdge("write", "b1", true), mkEdge("write", "b2", true), mkEdge("b1", "j"), mkEdge("b2", "j"),
+      mkEdge("j", "review"), mkEdge("review", "verdict"), route("verdict", "ship", "ok"), route("verdict", "write", "again"),
+    ]);
+    expect(errs(g).join("\n")).toMatch(/a loop may not cross a fork\/join boundary/);
+    // A loop entirely inside one branch is fine.
+    const h = mkGraph([
+      node("write", [], ["w.md"]), node("b1", ["w.md"], ["b1.md"]), node("b2", ["w.md"], ["b2.md"]),
+      condN("verdict", { routes: [{ name: "ok", description: "d" }, { name: "again", description: "d" }] }, ["b1.md"]),
+      node("fix", ["b1.md"], ["fix.md"]), mkJoin("j", ["fix.md", "b2.md"]),
+    ], [
+      mkEdge("write", "b1", true), mkEdge("write", "b2", true), mkEdge("b1", "verdict"),
+      route("verdict", "fix", "ok"), route("verdict", "b1", "again"), mkEdge("fix", "j"), mkEdge("b2", "j"),
+    ]);
+    expect(errs(h)).toEqual([]);
+    expect(backEdges(h).map((e) => e.to)).toEqual(["b1"]);
+    // A back edge from inside a branch to the fork source (outside the branch) crosses the boundary.
+    const i = mkGraph([
+      node("write", [], ["w.md"]), node("b1", ["w.md"], ["b1.md"]), node("b2", ["w.md"], ["b2.md"]),
+      condN("verdict", { routes: [{ name: "ok", description: "d" }, { name: "again", description: "d" }] }, ["b1.md"]),
+      node("fix", ["b1.md"], ["fix.md"]), mkJoin("j", ["fix.md", "b2.md"]),
+    ], [
+      mkEdge("write", "b1", true), mkEdge("write", "b2", true), mkEdge("b1", "verdict"),
+      route("verdict", "fix", "ok"), route("verdict", "write", "again"), mkEdge("fix", "j"), mkEdge("b2", "j"),
+    ]);
+    expect(errs(i).join("\n")).toMatch(/a loop may not cross a fork\/join boundary|cycle/);
+  });
+
+  it("does not turn a fork edge or an ordinary route edge into a back edge", () => {
+    const g = loopGraph();
+    g.edges[3] = { ...route("verdict", "write", "rework"), fork: true };
+    expect(errs(g).join("\n")).toMatch(/an edge leaving a condition may not be a fork edge|may not be a fork edge/);
+  });
+});
+
+// ---- loading existing graph.json files ---------------------------------------
+describe("loadGraph", () => {
+  it("silently drops parallelCap, maxAttempts, review and milestone.approve/scope and is not legacy", () => {
+    const raw = {
+      ...base([
+        { ...node("a", [], ["a.md"]), maxAttempts: 3, review: false } as GraphNode,
+        { ...mkMile("m", ["a.md"]), milestone: { approve: true, scope: "working-tree" } } as GraphNode,
+        { ...mkMile("n", ["a.md"]), milestone: {} } as GraphNode,
+      ], [["a", "m"], ["a", "n"]]),
+      parallelCap: 4,
+    };
+    const before = JSON.stringify(raw);
+    const loaded = loadGraph(raw);
+    expect(loaded.legacy).toBeUndefined();
+    expect(JSON.stringify(raw)).toBe(before); // the input is not modified
+    const g = loaded.graph as any;
+    expect(g.parallelCap).toBeUndefined();
+    expect(g.nodes[0].maxAttempts).toBeUndefined();
+    expect(g.nodes[0].review).toBeUndefined();
+    expect(g.nodes[1].milestone).toBeUndefined();
+    expect(g.nodes[2].milestone).toBeUndefined();
+    expect(errs(loaded.graph)).toEqual([]); // and what is left is a valid graph
+  });
+
+  it("keeps a graph that has the removed fields invalid as a NEW proposal but loadable", () => {
+    const raw = { ...base([{ ...node("a", [], ["a.md"]), maxAttempts: 3 } as GraphNode], []), parallelCap: 2 };
+    expect(errs(raw).join("\n")).toMatch(/parallelCap was removed[\s\S]*"maxAttempts" was removed/);
+    expect(errs(loadGraph(raw).graph)).toEqual([]);
+  });
+
+  it("flags command nodes, timeoutSec, exitCodes and match as legacy with a reason, keeping them for display", () => {
+    const command = { ...node("t", [], ["t.md"]), kind: "command", command: "npm test", timeoutSec: 30 };
+    const cond = condN("c", { routes: [{ name: "pass", description: "d", exitCodes: [0] }, { name: "fail", description: "d", match: "x" }] });
+    const raw = base([command as unknown as GraphNode, cond], [["t", "c"]]);
+    const loaded = loadGraph(raw);
+    expect(loaded.legacy).toMatch(/no longer exist/);
+    expect(loaded.legacy).toContain('command node "t"');
+    expect(loaded.legacy).toContain('timeoutSec on "t"');
+    expect(loaded.legacy).toContain('exitCodes on route "pass" of "c"');
+    expect(loaded.legacy).toContain('match on route "fail" of "c"');
+    expect((loaded.graph.nodes[0] as any).command).toBe("npm test"); // still there for display
+    expect(errs(loaded.graph).length).toBeGreaterThan(0); // never valid under the new model
+    for (const one of [{ ...node("a", [], ["a.md"]), timeoutSec: 5 }, { ...node("a", [], ["a.md"]), command: "x" }]) {
+      expect(loadGraph(base([one as GraphNode], [])).legacy).toBeTruthy();
+    }
+  });
+
+  it("copes with junk input without throwing", () => {
+    expect(loadGraph(null).legacy).toBeUndefined();
+    expect(loadGraph({ nodes: "nope" }).legacy).toBeUndefined();
+    expect(loadGraph({ nodes: [null, 3, { id: "x", condition: { routes: "nope" } }] }).legacy).toBeUndefined();
   });
 });

@@ -4,7 +4,6 @@ import {
   detectGitHub,
   mergePr,
   parseGitHubOrigin,
-  postReview,
   pushBranch,
   type GhRunner,
   type GhResult,
@@ -159,23 +158,6 @@ describe("createPr", () => {
     const result = await createPr({ hostRepo, base: "b", head: "h", title: "t", body: "d", runner: gh.runner });
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error).toMatch(/cannot parse/);
-  });
-});
-
-describe("postReview", () => {
-  it("keeps approvals internal without calling gh", async () => {
-    const gh = fakeGh({});
-    expect(await postReview({ hostRepo, number: 7, verdict: "approve", comments: "looks good", runner: gh.runner }))
-      .toEqual({ ok: true });
-    expect(gh.calls).toEqual([]);
-  });
-
-  it("posts change requests", async () => {
-    const gh = fakeGh({ "pr review": "" });
-    expect(await postReview({ hostRepo, number: 8, verdict: "changes", comments: "fix this", runner: gh.runner }))
-      .toEqual({ ok: true });
-    expect(gh.calls[0]?.argv).toEqual(["pr", "review", "8", "--request-changes", "--body", "fix this"]);
-    expect(gh.calls[0]?.opts.cwd).toBe(hostRepo);
   });
 });
 

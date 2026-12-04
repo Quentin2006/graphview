@@ -3,8 +3,8 @@ import { dirname } from "node:path";
 import type { CredentialStore, Models } from "@earendil-works/pi-ai";
 import type { MutableModels } from "@earendil-works/pi-ai/models";
 import {
-  DEFAULT_REVIEW_ROUNDS, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, MODEL_ROLES, PR_BACKENDS, slugify,
-  type EndpointConfig, type EndpointInput, type EndpointPatch, type ModelRole, type ModelSettings, type PrBackend,
+  MODEL_ROLES, PR_BACKENDS, RUN_SETTINGS_KEYS, checkRunPatch, defaultRunSettings, runSettingProblem, slugify,
+  type EndpointConfig, type EndpointInput, type EndpointPatch, type ModelRole, type ModelSettings, type PrBackend, type RunSettings,
 } from "../../shared/settings.ts";
 import { checkEndpointConfig, checkEndpointId, registerEndpoint, unregisterEndpoint, isBuiltinProvider } from "./providers.ts";
 import { settingsPath } from "./paths.ts";
@@ -52,18 +52,45 @@ export interface Settings {
   customEndpoints: EndpointConfig[];
   /** Per-node PR backend; old settings.json files default to "auto". */
   prBackend?: PrBackend;
-  /** Reviewer rounds before a node fails into the inbox (1..5, default 3). */
-  reviewRounds?: number;
-  /** null/unset = the node's own model. */
-  reviewModel?: string;
+  /** Overrides of the global run settings; a missing key means the default. */
+  run?: Partial<RunSettings>;
 }
 
 /** Defaults applied when reading old settings.json or writing the settings API view. */
 export const ISOLATION_DEFAULTS = {
   prBackend: "auto" as PrBackend,
-  reviewRounds: DEFAULT_REVIEW_ROUNDS,
-  reviewModel: null as string | null,
 };
+
+// ---- run settings: one global, live copy ---------------------------------------------------------------------
+let currentRun: RunSettings | undefined;
+
+/** Defaults overlaid with the stored overrides. */
+export function mergeRunSettings(overrides: Partial<RunSettings> | undefined): RunSettings {
+  const out = defaultRunSettings();
+  if (overrides) Object.assign(out, structuredClone(overrides));
+  return out;
+}
+
+/** Publish the settings every run-time limit reads. Called by SettingsService when it loads or changes them. */
+export function setRunSettings(overrides: Partial<RunSettings> | undefined): void {
+  currentRun = mergeRunSettings(overrides);
+}
+
+/**
+ * The current run settings (a fresh copy, safe to mutate). Read this at USE time, not at import time: the user can change
+ * the values while the server runs. Before a SettingsService exists it reads settings.json once, falling back to defaults.
+ */
+export function runSettings(): RunSettings {
+  if (!currentRun) {
+    let overrides: Partial<RunSettings> | undefined;
+    try { overrides = parseSettings(readFileSync(settingsPath(), "utf8")).settings.run; } catch { /* no file or unreadable: defaults */ }
+    currentRun = mergeRunSettings(overrides);
+  }
+  return structuredClone(currentRun);
+}
+
+/** Forget the cached run settings so the next runSettings() rereads settings.json (tests). */
+export function resetRunSettings(): void { currentRun = undefined; }
 
 /** API keys: one line, no control characters, sane length. */
 export function checkApiKey(value: unknown): string {
@@ -82,7 +109,7 @@ const WELL_FORMED = (s: unknown): s is string => {
 };
 
 /** Parse settings.json text, tolerating the legacy {"defaultModel": "provider/id"} shape. Returns whether it migrated. */
-export function parseSettings(text: string): { settings: Settings; migrated: boolean } {
+export function parseSettings(text: string): { settings: Settings; migrated: boolean; raw: Record<string, unknown> } {
   const raw = JSON.parse(text) as Record<string, unknown>;
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("settings.json must be a JSON object");
   const settings: Settings = { customEndpoints: [] };
@@ -99,13 +126,18 @@ export function parseSettings(text: string): { settings: Settings; migrated: boo
   if (typeof raw.prBackend === "string" && (PR_BACKENDS as readonly string[]).includes(raw.prBackend))
     settings.prBackend = raw.prBackend as PrBackend;
   else if (raw.prBackend !== undefined) console.warn(`[graphview] ignoring invalid prBackend in settings.json: ${String(raw.prBackend)}`);
-  if (typeof raw.reviewRounds === "number" && Number.isInteger(raw.reviewRounds) &&
-      raw.reviewRounds >= MIN_REVIEW_ROUNDS && raw.reviewRounds <= MAX_REVIEW_ROUNDS)
-    settings.reviewRounds = raw.reviewRounds;
-  else if (raw.reviewRounds !== undefined) console.warn(`[graphview] ignoring invalid reviewRounds in settings.json: ${String(raw.reviewRounds)}`);
-  if (typeof raw.reviewModel === "string" && WELL_FORMED(raw.reviewModel)) settings.reviewModel = raw.reviewModel;
-  else if (raw.reviewModel !== undefined && raw.reviewModel !== null)
-    console.warn(`[graphview] ignoring invalid reviewModel in settings.json: ${String(raw.reviewModel)}`);
+  // reviewRounds and reviewModel were removed: silently ignored (and not written back).
+  if (typeof raw.run === "object" && raw.run !== null && !Array.isArray(raw.run)) {
+    const run: Record<string, unknown> = {};
+    for (const key of RUN_SETTINGS_KEYS) {
+      const v = (raw.run as Record<string, unknown>)[key];
+      if (v === undefined) continue;
+      const problem = runSettingProblem(key, v);
+      if (problem) console.warn(`[graphview] ignoring run setting in settings.json: ${problem}`);
+      else run[key] = v;
+    }
+    if (Object.keys(run).length) settings.run = run as Partial<RunSettings>;
+  }
   if (Array.isArray(raw.customEndpoints)) {
     const seen = new Set<string>();
     for (const e of raw.customEndpoints) {
@@ -116,7 +148,7 @@ export function parseSettings(text: string): { settings: Settings; migrated: boo
       settings.customEndpoints.push(checked.value);
     }
   }
-  return { settings, migrated };
+  return { settings, migrated, raw };
 }
 
 export interface SettingsServiceOptions {
@@ -151,8 +183,9 @@ export class SettingsService {
       let parsed: ReturnType<typeof parseSettings>;
       try { parsed = parseSettings(text); } catch (e) { throw new Error(`cannot read ${path}: ${(e as Error).message}`); }
       this.#data = parsed.settings;
-      if (parsed.migrated) { try { this.#write(); } catch {} }
+      if (parsed.migrated || "reviewRounds" in parsed.raw || "reviewModel" in parsed.raw) { try { this.#write(); } catch {} }
     }
+    setRunSettings(this.#data.run);
   }
 
   /** A copy of the current settings. */
@@ -200,9 +233,12 @@ export class SettingsService {
     return formatModel(ref);
   }
 
-  /** Change the model roles and isolation settings. null clears a role or reviewModel; undefined leaves a field untouched. */
+  /**
+   * Change the model roles, isolation and run settings. null clears a role (or resets a run setting to its default);
+   * undefined leaves a field untouched.
+   */
   update(patch: Partial<Record<ModelRole, string | null>> & Partial<{
-    prBackend: PrBackend; reviewRounds: number; reviewModel: string | null;
+    prBackend: PrBackend; run: { [K in keyof RunSettings]?: RunSettings[K] | null };
   }>): Promise<Settings> {
     return this.#serial(async () => {
       const next: Settings = { ...this.#data };
@@ -217,30 +253,35 @@ export class SettingsService {
         if ((PR_BACKENDS as readonly string[]).includes(patch.prBackend)) next.prBackend = patch.prBackend;
         else errors.push("prBackend must be auto, github or local");
       }
-      if (patch.reviewRounds !== undefined) {
-        if (Number.isInteger(patch.reviewRounds) && patch.reviewRounds >= MIN_REVIEW_ROUNDS && patch.reviewRounds <= MAX_REVIEW_ROUNDS)
-          next.reviewRounds = patch.reviewRounds;
-        else errors.push(`reviewRounds must be an integer between ${MIN_REVIEW_ROUNDS} and ${MAX_REVIEW_ROUNDS}`);
-      }
-      if (patch.reviewModel !== undefined) {
-        if (patch.reviewModel === null || patch.reviewModel === "") delete next.reviewModel;
-        else { try { next.reviewModel = this.validateModel(patch.reviewModel); } catch (e) { errors.push(`reviewModel: ${(e as Error).message}`); } }
+      if (patch.run !== undefined) {
+        const checked = checkRunPatch(patch.run);
+        if (!checked.ok) errors.push(...checked.errors);
+        else {
+          const defaults = defaultRunSettings() as unknown as Record<string, unknown>;
+          const run: Record<string, unknown> = { ...next.run };
+          for (const [k, v] of Object.entries(checked.value)) {
+            // A value equal to the default is not stored: the default may change in a later version.
+            if (JSON.stringify(v) === JSON.stringify(defaults[k])) delete run[k]; else run[k] = v;
+          }
+          if (Object.keys(run).length) next.run = run as Partial<RunSettings>; else delete next.run;
+        }
       }
       if (errors.length) throw new SettingsError(errors);
+      const prev = this.#data;
       this.#data = next;
-      this.#write();
+      try { this.#write(); } catch (e) { this.#data = prev; throw e; }
+      setRunSettings(next.run);
       return this.get();
     });
   }
 
   /** Isolation settings with defaults filled in, for GET /settings. */
-  isolation(): { prBackend: PrBackend; reviewRounds: number; reviewModel: string | null } {
-    return {
-      prBackend: this.#data.prBackend ?? ISOLATION_DEFAULTS.prBackend,
-      reviewRounds: this.#data.reviewRounds ?? ISOLATION_DEFAULTS.reviewRounds,
-      reviewModel: this.#data.reviewModel ?? ISOLATION_DEFAULTS.reviewModel,
-    };
+  isolation(): { prBackend: PrBackend } {
+    return { prBackend: this.#data.prBackend ?? ISOLATION_DEFAULTS.prBackend };
   }
+
+  /** The run settings with defaults filled in, for GET /settings. */
+  run(): RunSettings { return mergeRunSettings(this.#data.run); }
 
   // ------------------------------------------------------------ custom endpoints
 

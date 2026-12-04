@@ -2,44 +2,11 @@
 
 import type { NodeKind } from "./types.ts";
 
-export type NodeStatus = "waiting" | "running" | "done" | "failed" | "skipped";
+export type NodeStatus = "waiting" | "running" | "done" | "failed" | "skipped" | "held" | "needs-user";
 export type GraphStatus = "draft" | "running" | "paused" | "done" | "attention" | "finished";
 
-/** Where a node ran. Container nodes get a lane clone, a container and a per-node PR. */
+/** Where a node ran. Container nodes get a lane clone and a container. */
 export type NodeIsolation = "container" | "host";
-
-/** State of a per-node pull request (local record or GitHub PR). */
-export type PrState = "open" | "approved" | "merged" | "closed";
-
-/** One round of the reviewer conversation for a node. */
-export interface ReviewRound {
-  round: number;
-  verdict: "approve" | "changes";
-  comments: string;
-  createdAt?: string;
-}
-
-/** The PR record of one node. Present for every container node after its first submission. */
-export interface NodePrRecord {
-  /** Local PR id (e.g. "local://<graph>/<node>") or the GitHub PR number as a string. */
-  id: string;
-  /** Backend used for this PR. */
-  backend: "local" | "github";
-  title: string;
-  body: string;
-  /** Target branch (gv/<graph> or gv/<graph>/f/<root>). */
-  base: string;
-  /** Node branch (gv/<graph>/n/<node>). */
-  head: string;
-  /** `git diff --stat` of head vs base at creation, optionally updated on later rounds. */
-  diffStat: string;
-  state: PrState;
-  /** GitHub PR url when backend is "github". */
-  url?: string;
-  rounds: ReviewRound[];
-  mergedAt?: string;
-  mergeCommit?: string;
-}
 
 /** One lane's directory and container, recorded on the run. */
 export interface LaneInfo {
@@ -79,8 +46,6 @@ export interface LiveNode {
   workspaceDir?: string;
   /** Exit status of a command node. */
   exitCode?: number;
-  /** Commit hashes produced by a milestone node. */
-  commits?: string[];
   /** Pick-one join: the chosen branch root id. */
   picked?: string;
   /** Join: branches merged into the parent workspace. */
@@ -97,21 +62,20 @@ export interface LiveNode {
   lastModelError?: string;
   /** True when Retry would continue the node's existing conversation. */
   resumable?: boolean;
-  /** Condition: the chosen route; agent feeding a condition: the route it submitted. */
+  /** Condition: the chosen route. */
   route?: string;
+  routeReason?: string;
+  /** Back-edge pass counts keyed by target node ID on the source condition. */
+  loopPasses?: Record<string, number>;
+  checkFailures?: number;
   /** Effective isolation of this node's execution ("container" by default). */
   isolation?: NodeIsolation;
   /** Lane id and container used by this node (container nodes). */
   lane?: string;
-  /** The node's pull request (container nodes only; command nodes PR without review). */
-  pr?: NodePrRecord;
-  /** Review rounds used out of settings.reviewRounds. */
-  reviewRounds?: number;
-  /** True when a reviewer asked for changes and this node is reworking them. */
-  reviewRequested?: boolean;
+
 }
 
-export type LiveInboxKind = "question" | "held" | "failed";
+export type LiveInboxKind = "question" | "held" | "failed" | "raise";
 
 export interface LiveInboxItem {
   id: string;
@@ -128,10 +92,22 @@ export interface LiveInboxItem {
   resolved?: boolean;
 }
 
+/** The current graph PR, not a record of individual node submissions. */
+export type GraphPrInfo = {
+  backend: "local" | "github";
+  base: string;
+  head: string;
+  headSha: string;
+  state: "open" | "merged";
+  number?: number;
+  url?: string;
+}
+
 export interface LiveRunState {
   status: GraphStatus;
   nodes: Record<string, LiveNode>;
   inbox: LiveInboxItem[];
+  graphPr?: GraphPrInfo;
   /** Lanes created for this run, keyed by lane id. Optional on old runs. */
   lanes?: Record<string, LaneInfo>;
   /** Notes added by the engine (uncommitted changes left out, container port recreate, image rebuild, ...). */
@@ -139,4 +115,10 @@ export interface LiveRunState {
   /** When the graph was finished, and the status it had before finishing. */
   finishedAt?: string;
   previousStatus?: GraphStatus;
+}
+
+/** Identify newly stopped nodes even if another inbox item was resolved between client polls. */
+export function maxAttemptRaiseIds(run: LiveRunState | null | undefined): string[] {
+  return run?.inbox.filter((i) => !i.resolved && i.kind === "raise" && i.reason === "max-attempts" &&
+    run.nodes[i.node]?.status === "needs-user").map((i) => i.id) ?? [];
 }

@@ -5,15 +5,15 @@ import { serveStatic } from "@hono/node-server/serve-static";
 import { basename, join, resolve } from "node:path";
 import { existsSync } from "node:fs";
 import { mkdir, readdir, rm, stat } from "node:fs/promises";
-import { validateGraph } from "../shared/validate.ts";
+import { loadGraph, validateGraph } from "../shared/validate.ts";
 import type { Graph } from "../shared/types.ts";
-import type { LiveRunState } from "../shared/runstate.ts";
+import { maxAttemptRaiseIds, type LiveRunState } from "../shared/runstate.ts";
 import { readJson, writeAtomic } from "./fsutil.ts";
 import {
-  applyProposal, createArchitectForGraph, deleteGraphState, discardProposal, listArchitects, MAX_ATTACHMENTS, readArchitect, readProposal,
+  applyProposal, createArchitectForGraph, deleteGraphState, discardProposal, listArchitects, maxAttachments, readArchitect, readProposal,
   sendArchitectMessage, writeArchitect,
 } from "./architect.ts";
-import { MAX_UPLOAD_BYTES, missingUpload, readUpload, saveUpload, UPLOAD_ID_RE, UploadError } from "./uploads.ts";
+import { maxUploadBytes, missingUpload, readUpload, saveUpload, UPLOAD_ID_RE, UploadError } from "./uploads.ts";
 import type { Engine } from "./engine/engine.ts";
 import type { Projects } from "./projects.ts";
 import { projectId } from "./engine/paths.ts";
@@ -35,7 +35,8 @@ const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
 /** Request-body cap of every /api route except uploads (1 MB), and of the uploads POST (the image limit plus slack). */
 const DEFAULT_BODY_LIMIT = 1024 * 1024;
-const UPLOAD_BODY_LIMIT = 10 * 1024 * 1024;
+/** Headroom on top of the image limit for the multipart request itself. */
+const UPLOAD_BODY_SLACK = 2 * 1024 * 1024;
 const UPLOAD_POST_PATH = /^\/api(?:\/projects\/[^/]+)?\/uploads\/?$/;
 /** Set by the project-scoped forwarder so a sub-app can build absolute upload URLs. */
 const API_BASE_HEADER = "x-graphview-api-base";
@@ -80,7 +81,7 @@ const MAX_STEER_CHARS = 20_000;
 export type GraphviewApp = Hono & { close(): Promise<void> };
 
 const draftGraph = (name: string, goal: string, model?: string): Graph => ({
-  name, goal, version: 0, ...(model ? { defaultModel: model } : {}), parallelCap: 2, nodes: [], edges: [],
+  name, goal, version: 0, ...(model ? { defaultModel: model } : {}), nodes: [], edges: [],
 });
 
 /** The graph routes of one project, relative to its mount point (/graphs, /graphs/:name/...). */
@@ -131,12 +132,12 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
       return { ok: true, ref };
     };
 
-    /** `attachments` of a request body: upload ids, at most MAX_ATTACHMENTS, each one existing. Duplicates are merged. */
+    /** `attachments` of a request body: upload ids, at most maxAttachments(), each one existing. Duplicates are merged. */
     const checkAttachments = async (raw: unknown): Promise<{ ok: true; ids: string[] } | { ok: false; error: string }> => {
       if (raw === undefined || raw === null) return { ok: true, ids: [] };
       if (!Array.isArray(raw) || raw.some((v) => typeof v !== "string")) return { ok: false, error: "attachments must be an array of upload ids" };
       const ids = [...new Set(raw as string[])];
-      if (ids.length > MAX_ATTACHMENTS) return { ok: false, error: `at most ${MAX_ATTACHMENTS} screenshots per message` };
+      if (ids.length > maxAttachments()) return { ok: false, error: `at most ${maxAttachments()} screenshots per message` };
       const bad = ids.find((id) => !UPLOAD_ID_RE.test(id));
       if (bad !== undefined) return { ok: false, error: `unknown attachment "${bad.slice(0, 60)}"` };
       const missing = await missingUpload(projectDir, ids);
@@ -161,6 +162,18 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
       return typeof meta?.title === "string" ? meta.title.trim() || undefined : undefined;
     };
 
+    /** graph.json loaded for display: removed fields dropped, `legacy` set for graphs that use removed features. */
+    const readLoaded = async (name: string) => {
+      const raw = await readJson<unknown>(join(projectDir, ".graph", name, "graph.json"));
+      return raw ? loadGraph(raw) : null;
+    };
+
+    /** 409 with the reason when the graph is legacy (the engine refuses these too, so this only matters without one). */
+    const legacyRefusal = async (c: Context, name: string) => {
+      const legacy = (await readLoaded(name))?.legacy;
+      return legacy ? c.json({ errors: [legacy], legacy }, 409) : null;
+    };
+
     const listGraphs = async () => {
       const list = [];
       for (const name of await graphNames()) {
@@ -168,7 +181,8 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
         try {
           if (!NAME_RE.test(name)) throw new Error("directory name is not a valid graph name");
           title = await readTitle(name);
-          const graph = await readJson<Graph>(join(projectDir, ".graph", name, "graph.json"));
+          const loaded = await readLoaded(name);
+          const graph = loaded?.graph ?? null;
           const meta = await readArchitect(projectDir, name);
           const proposal = await readProposal(projectDir, name).catch(() => null);
           const skillProposals = await skills.listSkillProposals(projectDir, name).catch(() => []);
@@ -181,11 +195,14 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
           }
           const counts: Record<string, number> = {};
           for (const n of Object.values(live?.nodes ?? {})) counts[n.status] = (counts[n.status] ?? 0) + 1;
+          const maxAttemptRaises = loaded?.legacy ? [] : maxAttemptRaiseIds(live);
           list.push({
             name, title, goal: graph.goal, version: graph.version, status: live?.status ?? "draft",
             counts: Object.keys(counts).length ? counts : { waiting: graph.nodes.length },
             needYou: (live?.inbox.filter((i) => !i.resolved).length ?? 0) + (proposal ? 1 : 0) + skillProposals.length,
+            ...(maxAttemptRaises.length ? { maxAttemptRaises } : {}),
             model: graph.defaultModel ?? meta?.model, draft: false,
+            ...(loaded?.legacy ? { legacy: loaded.legacy } : {}),
             lastActivity: await lastActivity(name, proposal?.createdAt),
           });
         } catch (e) {
@@ -206,7 +223,8 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
       if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
       try {
         const title = await readTitle(name);
-        const graph = await readJson<Graph>(join(projectDir, ".graph", name, "graph.json"));
+        const loaded = await readLoaded(name);
+        const graph = loaded?.graph ?? null;
         const meta = await readArchitect(projectDir, name);
         const proposal = await readProposal(projectDir, name).catch(() => null);
         const skillProposals = await skills.listSkillProposals(projectDir, name).catch(() => []);
@@ -217,6 +235,8 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
         return c.json({
           graph, title, live: await liveOf(name), proposal, skillProposals, draft: false, architect: meta !== null,
           architectModel: meta?.model ?? graph.defaultModel ?? "",
+          // Set when the graph uses removed features: shown read-only, never started or resumed.
+          ...(loaded?.legacy ? { legacy: loaded.legacy } : {}),
         });
       } catch (e) {
         return c.json({ errors: [`graph files are unreadable: ${(e as Error).message}`] }, 422);
@@ -567,7 +587,7 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
       const name = c.req.param("name");
       if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
       return keyed(name, async () => {
-        if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+        if (!engine) return (await legacyRefusal(c, name)) ?? c.json({ errors: ["the engine is not running"] }, 503);
         if (!(await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")))) return c.json({ errors: ["no such graph"] }, 404);
         if (await readProposal(projectDir, name)) return c.json({ errors: ["there is a pending proposal — apply or discard it first"] }, 409);
         const started = await engine.run.startRun(name);
@@ -588,7 +608,7 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
           if (finished.unsaved) return c.json({ errors: [finished.error], unsaved: finished.unsaved }, 409);
           return c.json({ errors: [finished.error] }, 409);
         }
-        return c.json({ ok: true, previousStatus: finished.previousStatus });
+        return c.json(finished);
       });
     });
 
@@ -604,7 +624,7 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
           if (result.unsaved) return c.json({ errors: [result.error], unsaved: result.unsaved }, 409);
           return c.json({ errors: [result.error] }, 409);
         }
-        return c.json({ ok: true, previousStatus: result.previousStatus });
+        return c.json(result);
       });
     });
 
@@ -612,7 +632,7 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
       const name = c.req.param("name");
       if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
       return keyed(name, async () => {
-        if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+        if (!engine) return (await legacyRefusal(c, name)) ?? c.json({ errors: ["the engine is not running"] }, 503);
         if (!(await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")))) return c.json({ errors: ["no such graph"] }, 404);
         const reopened = await engine.run.reopenGraph(name);
         if (!reopened.ok) return c.json({ errors: [reopened.error] }, 409);
@@ -696,14 +716,14 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
       if (typeof taskId !== "number" || typeof allow !== "boolean") return c.json({ errors: ["taskId (number) and allow (boolean) are required"] }, 400);
       return (await engine.run.decideHeld(name, node, taskId, allow))
         ? c.json({ ok: true })
-        : c.json({ errors: ["no held command for that node and taskId"] }, 404);
+        : c.json({ errors: ["no held action for that node and taskId"] }, 404);
     });
 
     api.post("/graphs/:name/nodes/:node/retry", async (c) => {
       const name = c.req.param("name");
       const node = c.req.param("node");
       if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
-      if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+      if (!engine) return (await legacyRefusal(c, name)) ?? c.json({ errors: ["the engine is not running"] }, 503);
       let fresh = false;
       try {
         const body = await c.req.json().catch(() => undefined);
@@ -761,8 +781,9 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   });
   // 1 MB everywhere, except the uploads POST (images up to 8 MB; the extra headroom is for the request itself).
   const jsonLimit = bodyLimit({ maxSize: DEFAULT_BODY_LIMIT, onError: (c) => c.json({ errors: ["request body too large (max 1 MB)"] }, 413) });
-  const uploadLimit = bodyLimit({ maxSize: UPLOAD_BODY_LIMIT, onError: (c) => c.json({ errors: [`the image is too large (max ${MAX_UPLOAD_BYTES / 1024 / 1024} MB)`] }, 413) });
-  app.use("/api/*", (c, next) => (c.req.method === "POST" && UPLOAD_POST_PATH.test(c.req.path) ? uploadLimit(c, next) : jsonLimit(c, next)));
+  // The upload limit is a run setting the user can change at any time, so the limiter is built per request.
+  const uploadLimit = () => bodyLimit({ maxSize: maxUploadBytes() + UPLOAD_BODY_SLACK, onError: (c) => c.json({ errors: [`the image is too large (max ${maxUploadBytes() / 1024 / 1024} MB)`] }, 413) });
+  app.use("/api/*", (c, next) => (c.req.method === "POST" && UPLOAD_POST_PATH.test(c.req.path) ? uploadLimit()(c, next) : jsonLimit(c, next)));
 
   const settingsApi = settings ? createSettingsApi(settings) : undefined;
   const resolveArchitectModel = settings ? () => settings.settings.resolveArchitectModel() : undefined;

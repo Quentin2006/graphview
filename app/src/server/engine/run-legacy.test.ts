@@ -53,7 +53,7 @@ const agent = (id: string, directive: string, outputs: string[]): GraphNode => (
   id, title: id, prompt: `DIRECTIVE: ${directive}`, input: { files: [] }, output: { files: outputs, summary: true },
 });
 const graph: Graph = {
-  name: "old", goal: "legacy run", version: 1, parallelCap: 2,
+  name: "old", goal: "legacy run", version: 1, 
   nodes: [agent("a", "WRITE src/a.ts|legacy; SUBMIT", ["src/a.ts"]), agent("b", "WRITE src/b.ts|legacy; SUBMIT", ["src/b.ts"])],
   edges: [{ from: "a", to: "b", label: "src/a.ts" }],
 };
@@ -89,7 +89,7 @@ async function seedLegacyDoc(name: string): Promise<void> {
       doc.nodes = {
         a: {
           status: "done", conversationId: 41, finishedAt: "2025-01-01T00:00:00.000Z", summary: "old summary",
-          outputFiles: ["src/a.ts"], failure: null, seq: 1, notifyKey: "node.a.1", submitted: true, nextNotes: null,
+          outputFiles: ["src/a.ts"], pr: { state: "open", reviewKey: "orphan" }, reviewRounds: 2, failure: null, seq: 1, notifyKey: "node.a.1", submitted: true, nextNotes: null,
         },
         b: {
           status: "failed", conversationId: 42, finishedAt: "2025-01-01T00:01:00.000Z", summary: null,
@@ -155,7 +155,9 @@ describe("legacy run docs", () => {
     expect(migrated.joins).toEqual({});
     expect(migrated.pendingJoins).toEqual([]);
     expect(migrated.cleanedJoins).toEqual([]);
-    expect(migrated.nodes.a).toMatchObject({ kind: "agent", workspace: "main", workspaceDir: dir, attempt: 1, maxAttempts: 5, exitCode: null, commandTaskId: null, commits: [], pendingCommit: null, commitRecords: [] });
+    expect(migrated.nodes.a).toMatchObject({ kind: "agent", workspace: "main", workspaceDir: dir, attempt: 1, maxAttempts: 5, exitCode: null, commandTaskId: null, reviewSnapshot: null });
+    expect(migrated.nodes.a).not.toHaveProperty("pr");
+    expect(migrated.nodes.a).not.toHaveProperty("reviewRounds");
     expect(migrated.nodes.b).toMatchObject({ kind: "agent", attempt: 1, maxAttempts: 5 });
 
     expect((await post("/api/graphs/old/nodes/b/retry")).status).toBe(200);

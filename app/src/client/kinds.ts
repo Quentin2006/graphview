@@ -1,13 +1,13 @@
 /** Pure helpers shared by the canvas and the node panel for node kinds / fork edges. */
-import type { Graph, GraphNode } from "../shared/types.ts";
-import { nodeKind, analyzeWorkspaces, effectiveMaxAttempts, conditionOf, matchCommandRoute, routeEdges, type NodeKind, type WorkspaceAnalysis } from "../shared/validate.ts";
-import type { LiveNode, NodeStatus } from "../shared/runstate.ts";
+import type { Graph, GraphEdge, GraphNode } from "../shared/types.ts";
+import { nodeKind, analyzeWorkspaces, routeEdges, type NodeKind, type WorkspaceAnalysis } from "../shared/validate.ts";
+import type { LiveNode } from "../shared/runstate.ts";
+import type { RunNodeStatus } from "./status.ts";
 
 export type { NodeKind };
 
 const KIND_LABELS: Record<NodeKind, string> = {
   agent: "Agent",
-  command: "Command",
   join: "Join",
   milestone: "Milestone",
   condition: "Condition",
@@ -15,13 +15,13 @@ const KIND_LABELS: Record<NodeKind, string> = {
 
 /** Human label for a node's effective kind. */
 export function kindLabel(n: GraphNode): string {
-  return KIND_LABELS[nodeKind(n)];
+  // A legacy graph can still hold a removed kind (e.g. "command"): show it as-is.
+  return KIND_LABELS[nodeKind(n)] ?? String(nodeKind(n));
 }
 
 /** Small glyph for the node card; an agent has none (the status dot is enough). */
 export function kindGlyph(n: GraphNode): string {
   switch (nodeKind(n)) {
-    case "command": return "$";
     case "join": return "⑃";
     case "milestone": return "⚑";
     case "condition": return "◇";
@@ -32,9 +32,8 @@ export function kindGlyph(n: GraphNode): string {
 /** Short secondary line under the card title. */
 export function kindCardDetail(n: GraphNode): string {
   const kind = nodeKind(n);
-  if (kind === "command") return n.command ?? "";
   if (kind === "join") return n.join?.mode === "pick-one" ? "pick one" : "merge all";
-  if (kind === "milestone") return "commit";
+  if (kind === "milestone") return "graph PR";
   if (kind === "condition") return conditionRoutesLabel(n);
   return "";
 }
@@ -44,10 +43,9 @@ export function conditionRoutesLabel(n: GraphNode): string {
   return nodeKind(n) === "condition" ? (n.condition?.routes ?? []).map((r) => r.name).join(" · ") : "";
 }
 
-/** Optional second detail line; command nodes show the command below the title. */
+/** Optional second detail line (a condition shows its route names). */
 export function hasExtraCardLine(n: GraphNode): boolean {
   const kind = nodeKind(n);
-  if (kind === "command") return !!n.command;
   if (kind === "condition") return !!conditionRoutesLabel(n);
   return false;
 }
@@ -69,20 +67,26 @@ export function pickByLabel(n: GraphNode): string {
   return j.pickBy === "user" ? "you pick" : "agent picks";
 }
 
-/** Short summary of a milestone's approval and commit scope, or "" for other kinds. */
+/** Short summary of a milestone (it reviews the whole graph branch and opens the graph PR), or "" for other kinds. */
 export function milestoneSpecLabel(n: GraphNode): string {
-  if (nodeKind(n) !== "milestone") return "";
-  const m = n.milestone;
-  const approve = m?.approve === true ? "approval" : "no approval";
-  const scope = m?.scope === "working-tree" ? "working tree" : "graph outputs";
-  return `${approve} · ${scope}`;
+  return nodeKind(n) === "milestone" ? "graph PR" : "";
 }
 
-/** "attempt 2 of 3" only when more than one attempt is configured. */
-export function attemptLabel(n: GraphNode, live: LiveNode | null): string | null {
-  const max = live?.maxAttempts ?? effectiveMaxAttempts(n);
-  if (max <= 1) return null;
-  return `attempt ${live?.attempt ?? 1} of ${max}`;
+/** Show only the attempt that actually ran, not a graph or node limit. */
+export function attemptLabel(live: LiveNode | null): string | null {
+  return live?.attempt ? `attempt ${live.attempt}` : null;
+}
+
+/** The condition's per-edge counters are keyed by target ID. Older runs used summary for the reason. */
+export type LiveConditionFields = { routeReason?: string; loopPasses?: Record<string, number> };
+
+export function conditionChoice(live?: (LiveNode & LiveConditionFields) | null): { route: string; reason: string } | null {
+  return live?.route ? { route: live.route, reason: live.routeReason ?? live.summary ?? "" } : null;
+}
+
+export function loopPassLabel(edge: GraphEdge, live?: LiveConditionFields | null): string {
+  const passes = live?.loopPasses?.[edge.to] ?? 0;
+  return `↶ ${edge.route} · ${passes} ${passes === 1 ? "pass" : "passes"}`;
 }
 
 /** Style of an edge: fork edges are tinted with the accent; dashed still means "source not done". */
@@ -115,28 +119,11 @@ export function routeEdgeStyle(state: RouteEdgeState, hot: boolean, fork: boolea
  * route. An undecided condition leaves every route pending; once it is done,
  * only edges whose route matches are chosen. Dead source edges are dimmed too.
  */
-export function routeEdgeState(route: string | undefined, sourceStatus: NodeStatus, chosenRoute: string | undefined): RouteEdgeState {
+export function routeEdgeState(route: string | undefined, sourceStatus: RunNodeStatus, chosenRoute: string | undefined): RouteEdgeState {
   if (route === undefined) return "pending";
   if (sourceStatus !== "done") return "pending";
   if (chosenRoute === undefined) return "pending";
   return route === chosenRoute ? "chosen" : "not-chosen";
-}
-
-/**
- * The route an agent or command node handed to its condition child, if known.
- * Agents record it as `live.route`; for commands, the condition child's chosen
- * route is preferred, falling back to the shared pure matching rule on the
- * command's exit code and captured output.
- */
-export function routesToLabel(node: GraphNode, graph: Graph, live: LiveNode | null, conditionLive?: LiveNode | null): string {
-  if (nodeKind(node) !== "agent" && nodeKind(node) !== "command") return "";
-  const cond = conditionOf(graph, node.id);
-  if (!cond) return "";
-  let route = live?.route ?? conditionLive?.route;
-  if (!route && nodeKind(node) === "command" && cond.condition && live?.exitCode !== undefined) {
-    route = matchCommandRoute(cond.condition, live.exitCode, live.summary ?? "") ?? undefined;
-  }
-  return route ? `routes to: ${route}` : "";
 }
 
 /** Edges grouped by route (target ids) for a condition in a graph. */

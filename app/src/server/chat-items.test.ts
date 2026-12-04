@@ -7,7 +7,8 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { createApp } from "./app.ts";
 import { createEngine, type Engine } from "./engine/engine.ts";
-import { buildItems, diffItems, MAX_OUTPUT_CHARS, MAX_REASONING_CHARS, STEER_PREFIX, type ArchItem, type EntryLike } from "./engine/items.ts";
+import { runSettings } from "./engine/settings.ts";
+import { buildItems, diffItems, STEER_PREFIX, type ArchItem, type EntryLike } from "./engine/items.ts";
 import { nodeModels } from "./testing/nodemodels.ts";
 import type { Graph, GraphNode } from "../shared/types.ts";
 import type { LiveRunState } from "../shared/runstate.ts";
@@ -133,9 +134,9 @@ describe("buildItems: reasoning and tool items", () => {
       result("b2", "write", "ok"),
     ], undefined);
     const r = items.find((i) => i.kind === "reasoning");
-    expect(r?.kind === "reasoning" && r.text.length).toBeLessThanOrEqual(MAX_REASONING_CHARS);
+    expect(r?.kind === "reasoning" && r.text.length).toBeLessThanOrEqual(runSettings().reasoningChars);
     const sh = tool(items, "b1");
-    expect(sh.output!.length).toBeLessThanOrEqual(MAX_OUTPUT_CHARS);
+    expect(sh.output!.length).toBeLessThanOrEqual(runSettings().toolOutputChars);
     expect(sh.output).toContain("tail-marker");
     expect(sh.output).not.toContain("head-marker");
     expect(sh.command!.length).toBeLessThanOrEqual(2000);
@@ -303,7 +304,7 @@ const nodeItems = async (name: string, id: string) => {
 describe("POST /graphs/:name/nodes/:node/messages", () => {
   it("accepts a message for a running node (queued, then normal, prefix stripped); 409 for every other state", async () => {
     await setupNodes({
-      name: "g", goal: "steer", version: 1, parallelCap: 5, nodes: [
+      name: "g", goal: "steer", version: 1,  nodes: [
         node("run", "BASH sleep 5; WRITE src/run.ts|x; SUBMIT", ["src/run.ts"]),
         node("done", "WRITE src/done.ts|x; SUBMIT", ["src/done.ts"]),
         node("fail", "BASH exit 3", ["src/fail.ts"]),
@@ -318,7 +319,7 @@ describe("POST /graphs/:name/nodes/:node/messages", () => {
     const live = await until("run/done/fail/ask settled", async () => {
       const v = await view("g");
       const s = (n: string) => v?.nodes[n]?.status;
-      return v && s("run") === "running" && s("done") === "done" && s("ask") === "running" && s("fail") === "failed" && v.inbox.some((i) => i.kind === "question" && !i.resolved) ? v : null;
+      return v && s("run") === "running" && s("done") === "done" && s("ask") === "running" && s("fail") === "needs-user" && v.inbox.some((i) => i.kind === "question" && !i.resolved) ? v : null;
     }, 60_000);
     expect(live.nodes.wait?.status).not.toBe("running");
 

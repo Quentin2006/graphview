@@ -1,13 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { Graph } from "../shared/types.ts";
 import { diffGraph, lineDiff, type EdgeDiff } from "../shared/graphdiff.ts";
-import { accessFlags, collapseUnchanged, compactValue, diffCountsText, diffLegend, edgeDiffStatus, fieldLabel, graphAccessFlags, isPromptField, listItems, mergeForDiff, mountSeverity, mountText, nodeDecoration } from "./proposalDiff.ts";
+import { accessFlags, collapseUnchanged, compactValue, diffBackEdges, diffCountsText, diffLegend, edgeDiffStatus, fieldLabel, graphAccessFlags, isPromptField, listItems, mergeForDiff, mountSeverity, mountText, nodeDecoration } from "./proposalDiff.ts";
 
 const node = (id: string, title = id, extra: Record<string, unknown> = {}) => ({
   id, title, prompt: `prompt for ${id}`, input: { files: [] }, output: { files: [], summary: true as const }, ...extra,
 });
 const graph = (nodes: Graph["nodes"], edges: Graph["edges"] = []): Graph => ({
-  name: "g", goal: "goal", version: 1, parallelCap: 2, nodes, edges,
+  name: "g", goal: "goal", version: 1,  nodes, edges,
 });
 
 describe("mergeForDiff", () => {
@@ -25,6 +25,14 @@ describe("mergeForDiff", () => {
   it("keeps removed node details from the current graph", () => {
     const d = diffGraph(current, proposed);
     expect(mergeForDiff(current, proposed, d).nodes.find((n) => n.id === "c")?.title).toBe("c");
+  });
+
+  it("preserves the loop classification for a removed route from a former condition", () => {
+    const back = { from: "c", to: "a", label: "", route: "again" };
+    const forward = { from: "a", to: "c", label: "" };
+    const before = graph([node("a"), node("c", "Gate", { kind: "condition" })], [forward, back]);
+    const after = graph([node("a"), node("c")], [forward]);
+    expect(diffBackEdges(before, after, mergeForDiff(before, after, diffGraph(before, after)))).toEqual([back]);
   });
 
   it("works with an empty current graph", () => {
@@ -106,7 +114,8 @@ describe("value helpers", () => {
 
   it("detects prompt fields", () => {
     expect(isPromptField({ field: "prompt", before: "a", after: "b" })).toBe(true);
-    expect(isPromptField({ field: "command", before: "a", after: "b" })).toBe(true);
+    expect(isPromptField({ field: "route", before: "accept", after: "retry" })).toBe(false);
+    expect(fieldLabel("condition")).toBe("Condition routes");
     expect(isPromptField({ field: "skills", before: [], after: ["s"] })).toBe(false);
     expect(fieldLabel("mounts")).toBe("Host mounts");
     expect(fieldLabel("isolation")).toBe("Isolation");
@@ -139,16 +148,15 @@ describe("proposal access changes", () => {
     expect(flags[1]!.text).toContain(rw.why);
   });
 
-  it("marks review opt-outs quietly and summarises removed/changed mounts", () => {
+  it("summarises removed/changed mounts", () => {
     const d = diffGraph(
-      graph([node("a", "a", { review: true, mounts: [{ path: "/x", mode: "ro", why: "old reason text" }] })]),
-      graph([node("a", "a", { review: false, mounts: [{ path: "/x", mode: "rw", why: "new reason text" }] })]),
+      graph([node("a", "a", { mounts: [{ path: "/x", mode: "ro", why: "old reason text" }] })]),
+      graph([node("a", "a", { mounts: [{ path: "/x", mode: "rw", why: "new reason text" }] })]),
     );
     const flags = graphAccessFlags(d);
-    expect(flags.map((f) => f.id)).toEqual(["a:review", "a:mount:0"]);
-    expect(flags[0]!.severity).toBe("quiet");
-    expect(flags[1]!.severity).toBe("warning");
-    expect(flags[1]!.text).toContain("new reason text");
+    expect(flags.map((f) => f.id)).toEqual(["a:mount:0"]);
+    expect(flags[0]!.severity).toBe("warning");
+    expect(flags[0]!.text).toContain("new reason text");
     const removed = diffGraph(graph([node("a", "a", { mounts: [{ path: "/gone", mode: "rw", why: "old thing" }] })]), graph([node("a")]));
     expect(graphAccessFlags(removed)[0]!.severity).toBe("warning");
     expect(accessFlags({ id: "x", mounts: [] })).toEqual([]);

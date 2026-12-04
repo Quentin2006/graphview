@@ -1,6 +1,7 @@
 /** Pure view-model helpers for showing a graph proposal as a visual diff. */
-import type { Graph, GraphNode } from "../shared/types.ts";
+import type { Graph, GraphEdge, GraphNode } from "../shared/types.ts";
 import type { EdgeDiff, FieldChange, GraphDiff, NodeDiff } from "../shared/graphdiff.ts";
+import { backEdges } from "../shared/validate.ts";
 import { diffGraphAccess, type AccessChange, type MountChange } from "../shared/graphdiff.ts";
 
 export type DiffStatus = "added" | "removed" | "changed" | "unchanged";
@@ -49,6 +50,17 @@ export function mergeForDiff(current: Graph, proposed: Graph, diff: GraphDiff): 
     nodes,
     edges: edges.filter((e) => ids.has(e.from) && ids.has(e.to)),
   };
+}
+
+/** Classify loops in their original snapshot, not the possibly cyclic union on screen. */
+export function diffBackEdges(current: Graph, proposed: Graph, shown: Graph): GraphEdge[] {
+  const key = (e: GraphEdge) => `${e.from}→${e.to}`;
+  const proposedKeys = new Set(proposed.edges.map(key));
+  const keys = new Set([
+    ...backEdges(proposed).map(key),
+    ...backEdges(current).map(key).filter((k) => !proposedKeys.has(k)),
+  ]);
+  return shown.edges.filter((e) => keys.has(key(e)));
 }
 
 /** Status decoration for a node on the diff canvas. */
@@ -138,17 +150,17 @@ export function listItems(v: unknown): string[] {
 export function fieldLabel(field: string): string {
   const labels: Record<string, string> = {
     prompt: "Prompt", title: "Title", input: "Input files", output: "Output files", check: "Check",
-    model: "Model", kind: "Kind", skills: "Skills", join: "Join", milestone: "Milestone",
-    command: "Command", maxAttempts: "Max attempts", timeoutSec: "Timeout (s)", summary: "Summary",
-    goal: "Goal", parallelCap: "Parallel cap", fork: "Fork", label: "Label",
-    isolation: "Isolation", review: "Review", mounts: "Host mounts",
+    model: "Model", kind: "Kind", skills: "Skills", join: "Join", condition: "Condition routes",
+    summary: "Summary",
+    goal: "Goal", fork: "Fork", label: "Label", route: "Route",
+    isolation: "Isolation", mounts: "Host mounts",
   };
   return labels[field] ?? field;
 }
 
 /** Whether a field should render as a line diff rather than compact before/after values. */
 export function isPromptField(c: FieldChange): boolean {
-  return c.field === "prompt" || c.field === "command" || (typeof c.before === "string" && typeof c.after === "string" && (c.before.includes("\n") || c.after.includes("\n")));
+  return c.field === "prompt" || (typeof c.before === "string" && typeof c.after === "string" && (c.before.includes("\n") || c.after.includes("\n")));
 }
 
 /** Human text for one mount change, including its reason when present. */
@@ -181,14 +193,6 @@ export function accessFlags(c: AccessChange): AccessFlag[] {
       detail: after === "host"
         ? "Runs on the real machine with the host command gate instead of a container."
         : "Runs in a rootless container by default.",
-    });
-  }
-  if (c.review) {
-    const after = c.review.after;
-    out.push({
-      id: `${c.id}:review`, kind: "isolation", severity: "quiet",
-      text: `Review: ${c.review.before ?? true} → ${after ?? true}`,
-      detail: after === false ? "This node's commit is merged without a reviewer." : "This node is reviewed before merging.",
     });
   }
   for (const [i, m] of c.mounts.entries()) {

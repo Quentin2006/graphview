@@ -116,14 +116,12 @@ describe("architect prompt", () => {
     expect(prompt).toMatch(/exactly one of the refs/);
     expect(prompt).not.toContain("clearly fits that node");
     expect(prompt).not.toContain("Suggest 2 or 3");
-    expect(prompt).toMatch(/only when the user asked/i);
+    expect(prompt).toMatch(/On an agent, condition, or join, set "model": "provider\/modelId" only when the user asked/i);
     expect(prompt).toMatch(/approved/i);
     expect(prompt).toMatch(/Never set it on your own initiative/i);
     expect(prompt).toMatch(/until the user agrees/i);
     expect(prompt).toMatch(/Do not set "defaultModel" on the graph/i);
-    expect(prompt).toContain("The app default is 5 for agent and join nodes and 1 for command nodes");
-    expect(prompt).toMatch(/Leave it OUT on every node/i);
-    expect(prompt).toContain("ONLY when the user asks; omit for the app default; not on milestone");
+    expect(prompt).toContain("Global Run settings are managed outside the graph");
     expect(architectPrompt("g")).toContain("do not set \"model\"");
     expect(modelsSection([])).toContain("do not set");
   });
@@ -463,7 +461,7 @@ describe("running nodes picks the right model", () => {
     const settings = { resolveNodeModel: async () => { asked++; return model; } };
     engine = await createEngine({ projectDir: dir, models, settings, onPropose: async () => ({ ok: true, text: "stub" }) });
     const graph: Graph = {
-      name: "g", goal: "x", version: 1, parallelCap: 2, edges: [],
+      name: "g", goal: "x", version: 1,  edges: [],
       nodes: [node("a", "WRITE src/a.ts|a; SUBMIT", "src/a.ts"), node("b", "WRITE src/b.ts|b; SUBMIT", "src/b.ts", "nope/none")],
     };
     mkdirSync(join(dir, ".graph", "g"), { recursive: true });
@@ -496,7 +494,7 @@ describe("running nodes picks the right model", () => {
     const { models } = nodeModels();
     const settings = { resolveNodeModel: async () => { throw new Error("no model configured: open Settings"); } };
     engine = await createEngine({ projectDir: dir, models, settings, onPropose: async () => ({ ok: true, text: "stub" }) });
-    const graph: Graph = { name: "g", goal: "x", version: 1, parallelCap: 2, edges: [], nodes: [node("a", "SUBMIT", "src/a.ts")] };
+    const graph: Graph = { name: "g", goal: "x", version: 1,  edges: [], nodes: [node("a", "SUBMIT", "src/a.ts")] };
     mkdirSync(join(dir, ".graph", "g"), { recursive: true });
     writeFileSync(join(dir, ".graph", "g", "graph.json"), JSON.stringify(graph));
     const app = createApp({ projectDir: dir, engine });

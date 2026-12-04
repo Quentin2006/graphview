@@ -3,23 +3,19 @@
 import type { Graph, GraphNode, NodeKind } from "../../shared/types.ts";
 import type { LiveInboxItem, LiveNode, LiveRunState } from "../../shared/runstate.ts";
 import type { ArchItem } from "./items.ts";
+import { runSettings } from "./settings.ts";
 
 const head = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
 /** One whole-result cap for the tool: models have finite context, and transcripts can be enormous. */
-export const MAX_REPORT_CHARS = 40_000;
-const FAILURE_CHARS = 1_500;
-const SUMMARY_CHARS = 800;
-const DETAIL_CHARS = 8_000;
-const TRANSCRIPT_TEXT_CHARS = 1_500;
-const MAX_OVERVIEW_FILES = 20;
-const MAX_DETAIL_FILES = 200;
+// All lengths below are global run settings (see RunSettings), read each time a report is built.
 
 /** Clip a whole report exactly once, at the end, so the reader knows what it did not see. */
 export function capReport(report: string): string {
-  if (report.length <= MAX_REPORT_CHARS) return report;
+  const max = runSettings().reportMaxChars;
+  if (report.length <= max) return report;
   const marker = "\n… [report truncated]";
-  return `${report.slice(0, MAX_REPORT_CHARS - marker.length)}${marker}`;
+  return `${report.slice(0, max - marker.length)}${marker}`;
 }
 
 const val = (v: unknown): string | undefined =>
@@ -36,7 +32,6 @@ function statusOf(live: LiveNode | undefined): string {
     ["attempt", live.attempt !== undefined ? `${live.attempt}/${live.maxAttempts ?? "?"}` : undefined],
     ["exitCode", val(live.exitCode)],
     ["route", live.route],
-    ["commits", live.commits?.length ? live.commits.join(", ") : undefined],
     ["resumes", live.resumes !== undefined ? `${live.resumes}${live.maxResumes !== undefined ? `/${live.maxResumes}` : ""}` : undefined],
     ["lastModelError", live.lastModelError ? head(live.lastModelError, 300) : undefined],
     ["resumeAt", live.resumeAt],
@@ -56,13 +51,14 @@ function filesLine(files: string[] | undefined, max: number): string {
 
 /** One block per node, identical in the overview and the detail view apart from the clipping limits. */
 function formatNode(node: GraphNode, live: LiveNode | undefined, detail: boolean): string {
-  const limit = detail ? DETAIL_CHARS : SUMMARY_CHARS;
+  const rs = runSettings();
+  const limit = detail ? rs.detailChars : rs.summaryChars;
   const lines = [
     `## ${node.id} — ${node.title} [${kindOf(node)}]`,
     `status: ${statusOf(live)}`,
-    filesLine(live?.outputFiles, detail ? MAX_DETAIL_FILES : MAX_OVERVIEW_FILES),
+    filesLine(live?.outputFiles, detail ? rs.detailMaxFiles : rs.overviewMaxFiles),
   ];
-  if (live?.failure) lines.push(`failure:\n${head(live.failure, detail ? DETAIL_CHARS : FAILURE_CHARS)}`);
+  if (live?.failure) lines.push(`failure:\n${head(live.failure, detail ? rs.detailChars : rs.failureChars)}`);
   if (live?.summary) lines.push(`summary:\n${head(live.summary, limit)}`);
   return lines.join("\n");
 }
@@ -90,14 +86,14 @@ export function formatUnknownNode(graph: Graph, nodeId: string): string {
 function formatToolItem(item: Extract<ArchItem, { kind: "tool" }>): string {
   const tail = item.output || item.result || "";
   const status = `status: ${item.status}${item.exitCode !== undefined ? ` (exit ${item.exitCode})` : ""}`;
-  return `[tool ${item.name}] ${item.summary} -> ${status}${tail ? `\n${head(tail, TRANSCRIPT_TEXT_CHARS)}` : ""}`;
+  return `[tool ${item.name}] ${item.summary} -> ${status}${tail ? `\n${head(tail, runSettings().transcriptTextChars)}` : ""}`;
 }
 
 function formatTranscriptItem(item: ArchItem): string | undefined {
   switch (item.kind) {
-    case "user": return `user: ${head(item.text, TRANSCRIPT_TEXT_CHARS)}`;
-    case "ai": return `ai: ${head(item.text, TRANSCRIPT_TEXT_CHARS)}`;
-    case "sys": return `sys: ${head(item.text, TRANSCRIPT_TEXT_CHARS)}`;
+    case "user": return `user: ${head(item.text, runSettings().transcriptTextChars)}`;
+    case "ai": return `ai: ${head(item.text, runSettings().transcriptTextChars)}`;
+    case "sys": return `sys: ${head(item.text, runSettings().transcriptTextChars)}`;
     case "tool": return formatToolItem(item);
     // Reasoning is not useful when debugging a run and can be huge; one line is enough.
     case "reasoning": return item.text.trim() ? `reasoning: ${head(item.text.split("\n")[0]!, 200)}` : undefined;
@@ -120,7 +116,7 @@ export function formatNodeDetail(
   const kind = kindOf(node);
   const conversation = live?.conversationId ?? null;
   let transcript: string;
-  if (kind === "command" || conversation === null) {
+  if (conversation === null) {
     transcript = "transcript: no conversation for this node (its output tail is in summary/failure above)";
   } else {
     const rendered = items.map((i) => ({ id: i.id, text: formatTranscriptItem(i) })).filter((i): i is { id: string; text: string } => !!i.text);

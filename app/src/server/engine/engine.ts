@@ -5,7 +5,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
-import { bool, int, obj, opt, str, unknown } from "@earendil-works/pi-schema";
+import { arr, bool, int, lit, nullable, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { createRegistry, defineExtension, defineTool, Harness, InboxDoc, LiveDoc } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
@@ -20,6 +20,7 @@ import { checkSkillInput, findSkillMentions, type SkillScope } from "../../share
 import type { SkillStore } from "../skills.ts";
 import { readJson } from "../fsutil.ts";
 import type { Graph } from "../../shared/types.ts";
+import { loadGraph, NODE_ID_RE, ROUTE_NAME_RE } from "../../shared/validate.ts";
 import { formatModel, type ModelRef, type SettingsService } from "./settings.ts";
 
 const ctx = BACKGROUND_CONTEXT;
@@ -157,7 +158,8 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
         if (!opts.graphOfConversation) return text("error: this engine has no Architect-to-graph mapping; inspect_run is unavailable", true);
         const name = await opts.graphOfConversation(Number(api.conversationId));
         if (!name) return text(`error: no graph is owned by conversation ${api.conversationId}`, true);
-        const graph = await readJson<Graph>(join(opts.projectDir, ".graph", name, "graph.json"));
+        const rawGraph = await readJson<unknown>(join(opts.projectDir, ".graph", name, "graph.json"));
+        const graph = rawGraph ? loadGraph(rawGraph).graph : null;
         if (!graph) return text(`error: graph "${name}" has no graph.json`, true);
         const state = await run.api.runView(name);
         if (!a.node) return text(formatRunOverview(graph, state));
@@ -262,15 +264,52 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
 
   const proposeTool = defineTool({
     name: "propose_graph",
-    description: "Propose the complete graph to the user. The app validates it; on errors you get them back and must fix and call again. On success the proposal is shown to the user to approve. The user's approval, not you, saves it.",
-    parameters: obj({ graph: unknown({ description: "The complete graph object, as described in your instructions" }) }),
+    description: "Propose a complete graph of agents, read-only routing conditions, fork joins, and review milestones. A loop is a condition route to an ancestor in the same fork scope, never across a fork/join boundary. Fix validation errors and submit the complete graph again. On success the user decides whether to apply it.",
+    // Describe the argument shape here; validateGraph checks kind-specific rules and topology.
+    parameters: obj({
+      graph: obj({
+        name: str({ description: "The current graph's exact name." }),
+        goal: str(),
+        version: int({ description: "Start at 1; the app assigns the stored version." }),
+        nodes: arr(obj({
+          id: str({ pattern: NODE_ID_RE.source }),
+          title: str(),
+          prompt: str(),
+          kind: opt(oneOf(["agent", "condition", "join", "milestone"], { description: "Defaults to agent." })),
+          input: obj({ files: arr(str(), { description: "Project-relative files or globs produced upstream." }) }),
+          output: obj({
+            files: arr(str(), { description: "Project-relative output paths or globs; empty for conditions and milestones." }),
+            summary: lit(true),
+            check: opt(nullable(str({ description: "Shell check for agents, joins, or milestones. Failure re-prompts the same node." }))),
+          }),
+          condition: opt(obj({
+            routes: arr(obj({ name: str({ pattern: ROUTE_NAME_RE.source }), description: str() }), { minItems: 2 }),
+            default: opt(str({ description: "A declared route to use if the condition omits one." })),
+          }, { description: "Required on conditions only. The condition agent calls submit_route(route, reason)." })),
+          join: opt(obj({
+            mode: oneOf(["merge-all", "pick-one"]),
+            pickBy: opt(oneOf(["agent", "user"], { description: "Required for pick-one; omit for merge-all." })),
+            criteria: opt(str({ description: "Required only for pickBy: agent." })),
+          }, { description: "Required on joins only." })),
+          model: opt(str({ description: "User-selected provider/modelId for an agent, condition, or join." })),
+          skills: opt(arr(str(), { description: "Extra non-default, non-Architect skills for agents and joins." })),
+          isolation: opt(oneOf(["container", "host"], { description: "Agent only; defaults to container." })),
+          mounts: opt(arr(obj({ path: str(), mode: oneOf(["ro", "rw"]), why: str() }), {
+            description: "Least-privilege host binds for container agents and joins.",
+          })),
+        })),
+        edges: arr(obj({
+          from: str(),
+          to: str(),
+          label: str(),
+          fork: opt(bool({ description: "True on edges that start separate branches of a fork group." })),
+          route: opt(str({ description: "A declared route name; required on every edge leaving a condition, forbidden elsewhere." })),
+        })),
+      }),
+    }),
     replay: "safe", // storing the same proposal twice is harmless
-    execute: async (args: any, api: any) => {
-      let graph = args.graph;
-      if (typeof graph === "string") {
-        try { graph = JSON.parse(graph); } catch { return text("graph must be a JSON object, not a string that fails to parse", true); }
-      }
-      const r = await opts.onPropose(Number(api.conversationId), graph);
+    execute: async (args, api) => {
+      const r = await opts.onPropose(Number(api.conversationId), args.graph);
       return text(r.text, !r.ok);
     },
   });
@@ -288,7 +327,7 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
   });
   // Node conversations select "graphview-node" by name, so it must be in the registry too.
   registry.install(run.nodeExtension);
-  registry.install(defineExtension({ name: "graphview-run", tasks: [run.runTask, run.commandTask] as any }));
+  registry.install(defineExtension({ name: "graphview-run", tasks: [run.runTask] as any }));
   registry.install(architectExtension);
 
   let harness: Harness;

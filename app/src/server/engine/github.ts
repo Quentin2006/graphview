@@ -1,6 +1,7 @@
 // GitHub PR backend for Graphview (docs/container-isolation.md §5). All gh/git calls
 // go through injectable runners so tests can assert the exact argument vectors.
 import { execFile } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { GitRunner } from "./gitflow.ts";
 import { systemGitRunner } from "./gitflow.ts";
@@ -107,27 +108,16 @@ export async function createPr(args: {
   return { ok: true, number, url: match[1]! };
 }
 
-/** Approvals are internal: GitHub rejects self-approval by the PR author. */
-export async function postReview(args: {
-  hostRepo: string; number: number; verdict: "approve" | "changes"; comments: string; runner?: GhRunner;
-}): Promise<{ ok: true } | ErrorResult> {
-  const { hostRepo, number, verdict, comments, runner = systemGhRunner } = args;
-  if (verdict === "approve") return { ok: true };
-  const argv = ["pr", "review", String(number), "--request-changes", "--body", comments];
-  const result = await runner(argv, { cwd: hostRepo });
-  return result.ok ? { ok: true } : { ok: false, error: ghError(argv, result) };
-}
-
 /** Merge a PR with a merge commit and return the resulting commit sha. */
 export async function mergePr(args: {
-  hostRepo: string; number: number; runner?: GhRunner;
+  hostRepo: string; number: number; expectedHead?: string; signal?: AbortSignal; runner?: GhRunner;
 }): Promise<{ ok: true; sha: string } | ErrorResult> {
-  const { hostRepo, number, runner = systemGhRunner } = args;
-  const mergeArgs = ["pr", "merge", String(number), "--merge"];
-  const merged = await runner(mergeArgs, { cwd: hostRepo });
+  const { hostRepo, number, expectedHead, signal, runner = systemGhRunner } = args;
+  const mergeArgs = ["pr", "merge", String(number), "--merge", ...(expectedHead ? ["--match-head-commit", expectedHead] : [])];
+  const merged = await runner(mergeArgs, { cwd: hostRepo, signal });
   if (!merged.ok) return { ok: false, error: ghError(mergeArgs, merged) };
   const viewArgs = ["pr", "view", String(number), "--json", "mergeCommit"];
-  const view = await runner(viewArgs, { cwd: hostRepo });
+  const view = await runner(viewArgs, { cwd: hostRepo, signal });
   if (!view.ok) return { ok: false, error: ghError(viewArgs, view) };
   try {
     const parsed = JSON.parse(view.stdout) as { mergeCommit?: { oid?: unknown } | null } | null;
@@ -137,4 +127,46 @@ export async function mergePr(args: {
     return { ok: false, error: `cannot parse gh pr view output for PR #${number}` };
   }
   return { ok: false, error: `GitHub did not report a merge commit for PR #${number}; the merge may still be pending` };
+}
+
+export type GraphPullRequest = {
+  number: number; url: string; state: "OPEN" | "MERGED" | "CLOSED";
+  headRefOid: string; mergeCommit?: { oid: string } | null;
+};
+
+/** Find an open graph PR, or a PR that already delivered this exact graph tip. */
+export async function findGraphPr(args: {
+  hostRepo: string; base: string; head: string; sha: string; runner: GhRunner;
+}): Promise<{ ok: true; pr?: GraphPullRequest } | ErrorResult> {
+  const argv = ["pr", "list", "--state", "all", "--base", args.base, "--head", args.head,
+    "--json", "number,url,state,headRefOid,mergeCommit,isCrossRepository"];
+  const result = await args.runner(argv, { cwd: args.hostRepo });
+  if (!result.ok) return { ok: false, error: ghError(argv, result) };
+  try {
+    const prs = (JSON.parse(result.stdout) as (GraphPullRequest & { isCrossRepository: boolean })[]).filter((pr) => !pr.isCrossRepository);
+    return { ok: true, pr: prs.find((p) => p.state === "MERGED" && p.headRefOid === args.sha) ?? prs.find((p) => p.state === "OPEN") };
+  } catch { return { ok: false, error: "Cannot read GitHub graph pull requests." }; }
+}
+
+/** GitHub reports UNKNOWN while it computes mergeability after a push. */
+export async function waitForMergeability(args: {
+  hostRepo: string; number: number; sha: string; runner: GhRunner; signal?: AbortSignal; pollMs?: number;
+}): Promise<{ ok: true; merged?: string } | ErrorResult> {
+  const argv = ["pr", "view", String(args.number), "--json", "state,headRefOid,mergeable,mergeCommit"];
+  for (let attempt = 0; attempt < 30; attempt++) {
+    args.signal?.throwIfAborted();
+    const result = await args.runner(argv, { cwd: args.hostRepo, signal: args.signal });
+    if (!result.ok) return { ok: false, error: ghError(argv, result) };
+    let pr: GraphPullRequest & { mergeable: string };
+    try { pr = JSON.parse(result.stdout); }
+    catch { return { ok: false, error: `Cannot read mergeability of PR #${args.number}.` }; }
+    if (pr.state === "CLOSED") return { ok: false, error: `Graph PR #${args.number} was closed.` };
+    if (pr.headRefOid === args.sha) {
+      if (pr.state === "MERGED" && pr.mergeCommit?.oid) return { ok: true, merged: pr.mergeCommit.oid };
+      if (pr.state === "OPEN" && pr.mergeable === "MERGEABLE") return { ok: true };
+      if (pr.mergeable === "CONFLICTING") return { ok: false, error: `Graph PR #${args.number} is not mergeable. Reconcile it with the base branch before retrying.` };
+    }
+    await delay(args.pollMs ?? 1000, undefined, { signal: args.signal });
+  }
+  return { ok: false, error: `GitHub did not report a definite mergeable state for PR #${args.number} at ${args.sha}.` };
 }

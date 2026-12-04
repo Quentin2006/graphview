@@ -4,8 +4,10 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { chmod, mkdir, open, readFile, rename, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { projectDataDir } from "./engine/paths.ts";
+import { runSettings } from "./engine/settings.ts";
 
-export const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
+/** Upload limit in bytes: the global run setting `uploadMaxBytes` (default 8 MB), read when used. */
+export const maxUploadBytes = (): number => runSettings().uploadMaxBytes;
 
 export type ImageMime = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
 
@@ -63,7 +65,8 @@ export async function writeBinaryAtomic(path: string, data: Uint8Array, mode = 0
 /** Validate by magic bytes and store. `declaredMime` is only a hint: the sniffed type always wins. Throws UploadError. */
 export async function saveUpload(projectDir: string, bytes: Uint8Array, _declaredMime?: string): Promise<SavedUpload> {
   if (bytes.length === 0) throw new UploadError(400, "the upload is empty");
-  if (bytes.length > MAX_UPLOAD_BYTES) throw new UploadError(413, `the image is too large (max ${MAX_UPLOAD_BYTES / 1024 / 1024} MB)`);
+  const max = maxUploadBytes();
+  if (bytes.length > max) throw new UploadError(413, `the image is too large (max ${max / 1024 / 1024} MB)`);
   const mime = sniffImage(bytes);
   if (!mime) throw new UploadError(415, "only png, jpeg, webp and gif images are accepted");
   const dir = uploadsDir(projectDir);
@@ -82,7 +85,7 @@ export async function readUpload(projectDir: string, id: string): Promise<Stored
     const path = join(dir, `${id}.${ext}`);
     try {
       const st = await stat(path);
-      if (!st.isFile() || st.size > MAX_UPLOAD_BYTES) continue;
+      if (!st.isFile() || st.size > maxUploadBytes()) continue;
       const bytes = new Uint8Array(await readFile(path));
       const mime = sniffImage(bytes);
       if (!mime || MIME_OF_EXT[ext] !== mime) continue;

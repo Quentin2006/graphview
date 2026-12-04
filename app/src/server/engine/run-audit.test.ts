@@ -8,6 +8,8 @@ import { join as pathJoin } from "node:path";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
 import { directiveModels } from "./directive-model.ts";
+import { setRunSettings } from "./settings.ts";
+import { shellNode } from "../testing/shellnode.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
 
@@ -40,15 +42,10 @@ afterEach(async () => {
 const agent = (id: string, directive: string, files: string[] = [], inputs: string[] = [], extra: Partial<GraphNode> = {}): GraphNode => ({
   id, title: id, prompt: `DIRECTIVE: ${directive}`, input: { files: inputs }, output: { files, summary: true }, ...extra,
 });
-const command = (id: string, cmd: string, files: string[] = [], inputs: string[] = [], extra: Partial<GraphNode> = {}): GraphNode => ({
-  id, title: id, kind: "command", prompt: "", command: cmd, input: { files: inputs }, output: { files, summary: true }, ...extra,
-});
+const command = shellNode;
 const joinNode = (id = "join", directive = "", files: string[] = [], inputs: string[] = [], check?: string, spec = { mode: "merge-all" as const }): GraphNode => ({
   id, title: id, kind: "join", join: spec, prompt: `DIRECTIVE: ${directive}`, input: { files: inputs },
   output: { files, summary: true, ...(check ? { check } : {}) },
-});
-const milestone = (id: string, directive: string, spec: GraphNode["milestone"] = {}): GraphNode => ({
-  id, title: id, kind: "milestone", milestone: spec, prompt: `DIRECTIVE: ${directive}`, input: { files: [] }, output: { files: [], summary: true },
 });
 const fork = (from: string, to: string) => ({ from, to, label: from, fork: true });
 const edge = (from: string, to: string, label = from) => ({ from, to, label });
@@ -88,30 +85,9 @@ const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encodin
 const read = (p: string) => readFileSync(pathJoin(dir, p), "utf8");
 const worktreeCount = () => git("worktree", "list", "--porcelain").split("\n").filter((l) => l.startsWith("worktree ")).length;
 const worktreeDir = (name: string, source: string, root: string) => pathJoin(dataDir, "worktrees", name, source, root);
-const graph = (name: string, nodes: GraphNode[], edges: Graph["edges"], cap = 4): Graph => ({ name, goal: "audit", version: 1, parallelCap: cap, nodes, edges });
+const graph = (name: string, nodes: GraphNode[], edges: Graph["edges"], cap = 4): Graph => { setRunSettings({ maxAttempts: 5, parallelCap: cap }); return { name, goal: "audit", version: 1, nodes, edges }; };
 
-describe("commands, retries and the gate", () => {
-  it("Deny fails a held command without running it", async () => {
-    await setup(graph("g", [command("risky", "rm -rf scratch; echo ran > ran.txt", ["ran.txt"])], []));
-    expect((await post("/api/graphs/g/run")).status).toBe(200);
-    const item = await until("held command", async () => (await view("g"))?.inbox.find((i) => i.node === "risky" && i.kind === "held" && !i.resolved));
-    expect(await engine!.run.decideHeld("g", "risky", item.taskId!, false)).toBe(true);
-    const v = await waitDone("g");
-    expect(v.nodes.risky.status).toBe("failed");
-    expect(v.nodes.risky.failure).toMatch(/denied/i);
-    expect(existsSync(pathJoin(dir, "ran.txt"))).toBe(false);
-  }, 60_000);
-
-  it("timeoutSec kills the whole command process group", async () => {
-    await setup(graph("g", [command("slow", "sleep 120 & child=$!; echo $child > child.pid; wait $child", [], [], { timeoutSec: 1 })], []));
-    expect((await post("/api/graphs/g/run")).status).toBe(200);
-    const pid = await until("child started", () => existsSync(pathJoin(dir, "child.pid")) && Number(read("child.pid").trim()));
-    const v = await waitDone("g");
-    expect(v.nodes.slow.status).toBe("failed");
-    expect(v.nodes.slow.failure).toMatch(/timed out/i);
-    expect(Number.isInteger(pid)).toBe(true); // the command spawned its child before the timeout
-  }, 60_000);
-
+describe("retries and the gate", () => {
   it("a held check waits in the inbox; Allow finishes the node", async () => {
     await setup(graph("g", [agent("a", "SUBMIT", ["a.txt"], [], {
       output: { files: ["a.txt"], summary: true, check: "rm -rf scratch" },
@@ -126,14 +102,14 @@ describe("commands, retries and the gate", () => {
     expect(v.nodes.a.status).toBe("done");
   }, 60_000);
 
-  it("agent retries default to 5 attempts and then fail into the inbox", async () => {
-    await setup(graph("g", [agent("a", "SUBMIT", ["missing.txt"])], []));
+  it("agent attempts that end without a submission stop at the configured limit", async () => {
+    await setup(graph("g", [agent("a", "", ["missing.txt"])], []));
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const v = await waitDone("g");
-    expect(v.nodes.a.status).toBe("failed");
+    expect(v.nodes.a.status).toBe("needs-user");
     expect(v.nodes.a.attempt).toBe(5);
     expect(v.nodes.a.maxAttempts).toBe(5);
-    expect(v.inbox.filter((i) => i.kind === "failed" && i.node === "a" && !i.resolved)).toHaveLength(1);
+    expect(v.inbox.filter((i) => !i.resolved)).toMatchObject([{ kind: "raise", node: "a", reason: "max-attempts" }]);
   }, 60_000);
 });
 
@@ -197,51 +173,22 @@ describe("fork edge cases", () => {
   it("a failing branch leaves its sibling untouched and never starts the join", async () => {
     const g = graph("g", [
       agent("up", "SUBMIT", []),
-      command("left", "echo boom; exit 4"),
+      agent("left", "SUBMIT", ["never-written.txt"]),
       command("right", "echo ok > ok.txt", ["ok.txt"]),
       joinNode("join", "", ["ok.txt"], ["ok.txt"]),
     ], [fork("up", "left"), fork("up", "right"), edge("left", "join"), edge("right", "join")]);
     await setup(g, { git: true });
     expect((await post("/api/graphs/g/run")).status).toBe(200);
-    const v = await until("left failed", async () => {
+    const v = await until("left raised", async () => {
       const x = await view("g");
-      return x?.nodes.left?.status === "failed" && x.nodes.right?.status === "done" ? x : null;
+      return x?.nodes.left?.status === "held" && x.nodes.right?.status === "done" ? x : null;
     });
-    expect(v.nodes.left.exitCode).toBe(4);
     expect(v.nodes.right.status).toBe("done");
     expect(v.nodes.join.status).toBe("waiting");
+    expect(v.inbox.filter((i) => !i.resolved)).toMatchObject([{ kind: "raise", node: "left", reason: "contract" }]);
     expect(readFileSync(pathJoin(worktreeDir("g", "up", "right"), "ok.txt"), "utf8")).toBe("ok\n");
     expect(existsSync(pathJoin(dir, "ok.txt"))).toBe(false); // the join never merged anything
     expect(existsSync(worktreeDir("g", "up", "left"))).toBe(true);
-  }, 60_000);
-
-  it("Pause during branch work keeps the worktrees; Run again reuses them", async () => {
-    const g = graph("g", [
-      agent("up", "SUBMIT", []),
-      command("left", "sleep 5; echo L > left.txt", ["left.txt"]),
-      command("right", "sleep 5; echo R > right.txt", ["right.txt"]),
-      joinNode("join", "", ["left.txt", "right.txt"], ["left.txt", "right.txt"]),
-    ], [fork("up", "left"), fork("up", "right"), edge("left", "join"), edge("right", "join")]);
-    await setup(g, { git: true });
-    expect((await post("/api/graphs/g/run")).status).toBe(200);
-    await until("branches running", async () => {
-      const v = await view("g");
-      return v?.nodes.left?.status === "running" && v.nodes.right?.status === "running" ? v : null;
-    });
-    const leftDir = worktreeDir("g", "up", "left");
-    expect((await view("g"))!.nodes.left.workspaceDir).toBe(leftDir);
-    // A marker proves the same worktree folder is reused after Pause/Run.
-    writeFileSync(pathJoin(leftDir, "marker.txt"), "kept");
-    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
-    await until("paused", async () => (await view("g"))?.status === "paused");
-    expect((await post("/api/graphs/g/run")).status).toBe(200);
-    await until("branch re-run in the same worktree", () => existsSync(pathJoin(leftDir, "left.txt")));
-    expect(existsSync(pathJoin(leftDir, "marker.txt"))).toBe(true);
-    const v = await waitDone("g");
-    expect(v.status).toBe("done");
-    expect(v.nodes.left.workspaceDir).toBe(leftDir);
-    expect(read("left.txt")).toBe("L\n");
-    expect(worktreeCount()).toBe(1);
   }, 60_000);
 
   it("an unborn HEAD forks and joins cleanly", async () => {
@@ -261,7 +208,7 @@ describe("fork edge cases", () => {
   }, 60_000);
 });
 
-describe("joins and milestones", () => {
+describe("join safeguards", () => {
   it("a failing join check starts the resolver conversation and repairs the file", async () => {
     const g = graph("g", [
       agent("up", "WRITE base.txt|base; SUBMIT", ["base.txt"]),
@@ -275,6 +222,7 @@ describe("joins and milestones", () => {
     expect(v.status).toBe("done");
     expect(v.nodes.join.status).toBe("done");
     expect(v.nodes.join.conversationId).not.toBeNull();
+    expect(v.nodes.join).toMatchObject({ checkFailures: 1, attempt: 1 });
     expect(read("base.txt")).toBe("fixed");
     expect(worktreeCount()).toBe(1);
   }, 60_000);
@@ -302,57 +250,5 @@ describe("joins and milestones", () => {
     expect(v.nodes.join.conflicts).toContain("shared.txt");
     expect(v.nodes.join.conversationId).not.toBeNull();
     expect(read("shared.txt")).toBe("merged"); // resolved explicitly; not silently overwritten
-  }, 60_000);
-
-  it("a denied milestone approval commits nothing", async () => {
-    const g = graph("g", [agent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]), milestone("m", "COMMIT feat: a|a.txt; SUBMIT", { approve: true })], [edge("a", "m", "a.txt")]);
-    await setup(g, { git: true, initial: { "seed.txt": "seed\n" } });
-    expect((await post("/api/graphs/g/run")).status).toBe(200);
-    const held = await until("held commit", async () => (await view("g"))?.inbox.find((i) => i.node === "m" && i.kind === "held" && !i.resolved));
-    expect(await engine!.run.decideHeld("g", "m", held.taskId!, false)).toBe(true);
-    const v = await waitDone("g");
-    expect(v.nodes.m.status).toBe("done");
-    expect(v.nodes.m.commits ?? []).toHaveLength(0);
-    expect(git("log", "-1", "--format=%s")).toBe("initial");
-    expect(git("status", "--porcelain")).toContain("?? a.txt");
-  }, 60_000);
-
-  it("an empty candidate set gives a readable nothing-to-commit failure", async () => {
-    const g = graph("g", [milestone("m", "COMMIT feat: empty|a.txt; SUBMIT")], []);
-    await setup(g, { git: true, initial: { "seed.txt": "seed\n" } });
-    expect((await post("/api/graphs/g/run")).status).toBe(200);
-    const v = await waitDone("g");
-    expect(v.nodes.m.commits ?? []).toHaveLength(0);
-    expect(git("log", "-1", "--format=%s")).toBe("initial");
-  }, 60_000);
-
-  it("a gitignored file is not a working-tree milestone candidate", async () => {
-    const g = graph("g", [milestone("m", "COMMIT feat: ignored|ignored.txt; SUBMIT", { scope: "working-tree" })], []);
-    await setup(g, { git: true, initial: { "seed.txt": "seed\n" } });
-    writeFileSync(pathJoin(dir, ".gitignore"), "ignored.txt\n");
-    writeFileSync(pathJoin(dir, "ignored.txt"), "secret\n");
-    expect((await post("/api/graphs/g/run")).status).toBe(200);
-    const v = await waitDone("g");
-    expect(v.nodes.m.commits ?? []).toHaveLength(0);
-    expect(git("log", "-1", "--format=%s")).toBe("initial");
-  }, 60_000);
-
-  it("missing git identity gives a readable commit failure", async () => {
-    const g = graph("g", [agent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]), milestone("m", "COMMIT feat: a|a.txt; SUBMIT")], [edge("a", "m", "a.txt")]);
-    const previousGlobal = process.env.GIT_CONFIG_GLOBAL;
-    process.env.GIT_CONFIG_GLOBAL = "/dev/null";
-    try {
-      await setup(g, { git: true, initial: { "seed.txt": "seed\n" }, identity: false });
-      expect((await post("/api/graphs/g/run")).status).toBe(200);
-      const v = await waitDone("g");
-      expect(v.nodes.m.commits ?? []).toHaveLength(0);
-      expect(git("log", "-1", "--format=%s")).toBe("initial");
-      // The readable identity error comes back to the milestone conversation as a tool result.
-      const items = await engine!.items(v.nodes.m.conversationId!);
-      expect(JSON.stringify(items.items)).toMatch(/git identity is not configured/i);
-    } finally {
-      if (previousGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
-      else process.env.GIT_CONFIG_GLOBAL = previousGlobal;
-    }
   }, 60_000);
 });

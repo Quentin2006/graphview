@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import type {
   CustomEndpoint, EndpointInput, EndpointPatch, LoginAnswer, LoginStarted, LoginState, LoginType, ModelOption,
-  PodmanStatus, PrBackend, ProbeInput, ProbeResult, ProviderStatus, SettingsPatch, SettingsView, TestResult,
+  PodmanStatus, PrBackend, ProbeInput, ProbeResult, ProviderStatus, SettingsPatch, SettingsView, TestResult, RunSettings,
 } from "../shared/settings.ts";
 
 export type {
@@ -47,6 +47,8 @@ const enc = encodeURIComponent;
 
 export const getSettings = (signal?: AbortSignal) => send("GET", "/api/settings", undefined, signal).then((r) => json<SettingsView>(r));
 export const putSettings = (patch: SettingsPatch) => send("PUT", "/api/settings", patch).then((r) => json<SettingsView>(r));
+export const putRunSettings = (patch: NonNullable<SettingsPatch["run"]>) =>
+  send("PUT", "/api/settings/run", patch).then((r) => json<RunSettings>(r));
 export const getModels = (signal?: AbortSignal) => send("GET", "/api/models", undefined, signal).then((r) => json<ModelOption[]>(r));
 /** Cached Podman detection; `refresh` forces a recheck (the dialog's Re-check button). */
 export const getPodmanStatus = (refresh = false, signal?: AbortSignal) =>

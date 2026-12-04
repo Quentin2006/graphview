@@ -4,12 +4,12 @@ import type { Graph, GraphNode } from "../shared/types.ts";
 import type { SkillProposal, SkillSummary } from "../shared/skills.ts";
 import { diffGraph, lineDiff } from "../shared/graphdiff.ts";
 import { diffCountsText } from "./proposalDiff.ts";
-import type { LiveInboxItem, LiveNode, NodeStatus } from "../shared/runstate.ts";
+import type { GraphPrInfo, LiveInboxItem, LiveNode } from "../shared/runstate.ts";
 import { nodeKind } from "../shared/validate.ts";
-import { attemptLabel, conditionRoutesLabel, joinModeLabel, kindLabel, milestoneSpecLabel, outputTail, parseCommitRequest, pickByLabel, pickQuestionOptions, routesToLabel, shortHash } from "./kinds.ts";
+import { attemptLabel, conditionChoice, conditionRoutesLabel, joinModeLabel, kindLabel, milestoneSpecLabel, outputTail, pickByLabel, pickQuestionOptions, type LiveConditionFields } from "./kinds.ts";
 import type { ArchItem, StreamEvent } from "../shared/arch.ts";
 import { ApiError, type ProjectApi, type Proposal } from "./api.ts";
-import { ST } from "./status.ts";
+import { displayStatus, isHeldStatus, ST, type RunNodeStatus } from "./status.ts";
 import { Markdown } from "./Markdown.tsx";
 import { AttachButton, AttachmentStrip, ChatImages, pasteImages, useAttachments, useDropZone } from "./Attachments.tsx";
 import { StepsGroup } from "./Timeline.tsx";
@@ -41,7 +41,7 @@ function Errors({ errors }: { errors: string[] }) {
 }
 
 /** Live transcript over SSE: snapshot first, then item/delta/remove/busy. */
-export function useConversationStream(url: string, onSettled: () => void) {
+export function useConversationStream(url: string, onSettled: () => void, conversationId?: number | null) {
   const [items, setItems] = useState<ArchItem[]>([]);
   const [busy, setBusy] = useState(false);
   const [connected, setConnected] = useState(true);
@@ -86,7 +86,7 @@ export function useConversationStream(url: string, onSettled: () => void) {
     es.onopen = () => setConnected(true);
     es.onerror = () => setConnected(false);
     return () => es.close();
-  }, [url]);
+  }, [url, conversationId]);
 
   return { items, busy, connected };
 }
@@ -107,7 +107,6 @@ const I = {
 };
 
 function KindIcon({ kind }: { kind: string }) {
-  if (kind === "command") return <I.Terminal />;
   if (kind === "join") return <I.Merge />;
   if (kind === "milestone") return <I.Flag />;
   if (kind === "condition") return <I.Condition />;
@@ -362,13 +361,14 @@ function SkillProposalCard({ proposal, busy, onDecide }: {
  * Architect chat. Props: `architectModel` is GraphData.architectModel (falls back to graph.defaultModel);
  * `onRefresh` is also called after the model was changed.
  */
-export function ArchitectPanel({ client, graph, proposal, skillProposals = [], hasArchitect, architectModel, onReview, onApprove, onDiscard, onRefresh }: {
+export function ArchitectPanel({ client, graph, proposal, skillProposals = [], hasArchitect, architectModel, onReview, onApprove, onDiscard, onRefresh, readOnly = false }: {
   client: ProjectApi;
   graph: Graph;
   proposal: Proposal | null;
   /** Pending skill edits from the Architect (GraphData.skillProposals). */
   skillProposals?: SkillProposal[];
   hasArchitect: boolean;
+  readOnly?: boolean;
   architectModel?: string;
   /** Show the canvas diff for the pending graph proposal. Absent when there is no proposal. */
   onReview?: () => void;
@@ -402,6 +402,7 @@ export function ArchitectPanel({ client, graph, proposal, skillProposals = [], h
     }).catch(() => {});
   }, [client]);
   const decideSkill = async (proposal: SkillProposal, approve: boolean) => {
+    if (readOnly) return;
     setActing(true); setNotice(""); setError("");
     try {
       if (approve) await client.approveSkillProposal(graph.name, proposal.id);
@@ -421,7 +422,7 @@ export function ArchitectPanel({ client, graph, proposal, skillProposals = [], h
   const model = picked ?? (architectModel || graph.defaultModel || null);
 
   const changeModel = async (ref: string | null) => {
-    if (!ref || ref === model || modelBusy) return;
+    if (readOnly || !ref || ref === model || modelBusy) return;
     setModelBusy(true); setModelError("");
     try { await client.setArchitectModel(graph.name, ref); setPicked(ref); onRefresh(); }
     catch (e) { setModelError(errText(e)); }
@@ -429,6 +430,7 @@ export function ArchitectPanel({ client, graph, proposal, skillProposals = [], h
   };
 
   const act = async (fn: () => Promise<void>, ok: string) => {
+    if (readOnly) return;
     setActing(true); setNotice(""); setError("");
     try { await fn(); setNotice(ok); }
     catch (e) { setError(errText(e)); }
@@ -436,7 +438,7 @@ export function ArchitectPanel({ client, graph, proposal, skillProposals = [], h
   };
   const send = async (ids: string[]): Promise<boolean> => {
     const t = text.trim();
-    if (!t || sending) return false;
+    if (readOnly || !t || sending) return false;
     setSending(true); setError("");
     // Busy: the server queues it for the next turn; show it right away as a dimmed "Queued" bubble.
     const key = busy ? queue.add(t) : null;
@@ -467,9 +469,9 @@ export function ArchitectPanel({ client, graph, proposal, skillProposals = [], h
       </div>
       <div id="convo" ref={scroll.ref} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}>
         <div className="col">
-          {items.length === 0 && queue.visible.length === 0 && <div className="msg sys">{busy ? "The Architect is reading the project…" : "Send a message to plan your graph."}</div>}
+          {items.length === 0 && queue.visible.length === 0 && <div className="msg sys">{readOnly ? "No Architect history." : busy ? "The Architect is reading the project…" : "Send a message to plan your graph."}</div>}
           <Conversation items={items} locals={queue.visible} uploadUrl={client.uploadUrl} skillNames={skillNames} />
-          {skillProposals.map((p) => <SkillProposalCard key={p.id} proposal={p} busy={acting}
+          {skillProposals.map((p) => <SkillProposalCard key={p.id} proposal={p} busy={acting || readOnly}
             onDecide={(approve) => decideSkill(p, approve)} />)}
           {proposal && (
             <div className="card arch">
@@ -478,8 +480,8 @@ export function ArchitectPanel({ client, graph, proposal, skillProposals = [], h
               <div className="pdiff-card-note">{proposal.graph.nodes.length} nodes · {proposal.graph.edges.length} edges · created {new Date(proposal.createdAt).toLocaleString()}</div>
               <div className="cactions">
                 {onReview && <button className="sm" onClick={onReview}>Review changes</button>}
-                <button className="primary sm" disabled={acting} onClick={() => void act(onApprove, "Applied. Review git diff and commit it yourself.")}>Apply</button>
-                <button className="sm" disabled={acting} onClick={() => void act(onDiscard, "Proposal discarded.")}>Discard</button>
+                <button className="primary sm" disabled={acting || readOnly} onClick={() => void act(onApprove, "Applied. Review git diff and commit it yourself.")}>Apply</button>
+                <button className="sm" disabled={acting || readOnly} onClick={() => void act(onDiscard, "Proposal discarded.")}>Discard</button>
               </div>
             </div>
           )}
@@ -487,7 +489,7 @@ export function ArchitectPanel({ client, graph, proposal, skillProposals = [], h
           <Errors errors={error ? [error] : []} />
         </div>
       </div>
-      <div className="dock"><div className="col">
+      {!readOnly && <div className="dock"><div className="col">
         {modelError && <div className="phmodel-err" role="alert">{modelError}</div>}
         <Composer value={text} onChange={setText} onSend={send} canSend={hasArchitect && !sending && !!text.trim()}
           leading={<ModelPicker compact value={model} models={models} onChange={(r) => void changeModel(r)}
@@ -497,7 +499,7 @@ export function ArchitectPanel({ client, graph, proposal, skillProposals = [], h
           mentionSkills={mentionSkills}
           attachments upload={client.uploadImage} blockedReason={visionBlock(models, model)}
           attachTitle="Attach screenshots (saved with the graph so the nodes can look at them)" />
-      </div></div>
+      </div></div>}
     </aside>
   );
 }
@@ -579,14 +581,14 @@ export function NewGraphPanel({ client, onCreated, full = false }: {
 /** Kind-specific fields and live results, shown in the panel header. */
 function KindDetails({ node, live }: { node: GraphNode; live: LiveNode | null }) {
   const kind = nodeKind(node);
-  const attempt = attemptLabel(node, live);
+  const attempt = attemptLabel(live);
   const dir = live?.workspaceDir;
   const copyDir = () => { if (dir) void navigator.clipboard?.writeText(dir); };
   return <>
     <div className="kindrow">
       <KindIcon kind={kind} />
       <span className="kindname">{kindLabel(node)}</span>
-      {(kind === "agent" || kind === "command" || kind === "join") && <span className={"iso-badge " + (effectiveIsolation(node) === "host" ? "host" : "container")}>{isolationLabel(effectiveIsolation(node))}</span>}
+      {(kind === "agent" || kind === "join") && <span className={"iso-badge " + (effectiveIsolation(node) === "host" ? "host" : "container")}>{isolationLabel(effectiveIsolation(node))}</span>}
       {kind === "join" && <span className="kindmode">{joinModeLabel(node)}</span>}
       {kind === "milestone" && <span className="kindmode">{milestoneSpecLabel(node)}</span>}
       {kind === "condition" && <span className="kindmode">{conditionRoutesLabel(node)}</span>}
@@ -639,8 +641,10 @@ function ResumeNotice({ live }: { live: LiveNode }) {
   </div>;
 }
 
-/** The command card replaces an empty conversation for command nodes. */
-function CommandResult({ node, live }: { node: GraphNode; live: LiveNode | null }) {
+const isLegacyCommand = (n: GraphNode): boolean => (nodeKind(n) as string) === "command";
+
+/** Legacy graphs only: the card of a removed command node, shown read-only. */
+function LegacyTaskDetails({ node, live }: { node: GraphNode; live: LiveNode | null }) {
   const exit = live?.exitCode;
   const tail = outputTail(live?.summary);
   return <div className="card cmd-result">
@@ -648,7 +652,7 @@ function CommandResult({ node, live }: { node: GraphNode; live: LiveNode | null 
       {exit !== undefined && <span className="cmeta" title={exit === 0 ? "exit status" : "command failed"}>exit {exit}</span>}
       {exit === undefined && live?.status === "failed" && <span className="cmeta">failed</span>}
     </div>
-    <pre className="cmd"><code>{node.command}</code></pre>
+    <pre className="cmd"><code>{(node as { command?: string }).command}</code></pre>
     {tail ? <pre className="cmd output" title="Output tail"><code>{tail}</code></pre>
       : <div className="cbody output-empty">No output.</div>}
   </div>;
@@ -669,19 +673,22 @@ function JoinResult({ node, live }: { node: GraphNode; live: LiveNode | null }) 
 }
 
 /** Condition spec and outcome: routes, their criteria, and the chosen route with its reason. */
-function ConditionResult({ node, live }: { node: GraphNode; live: LiveNode | null }) {
+function ConditionResult({ node, live }: { node: GraphNode; live: (LiveNode & LiveConditionFields) | null }) {
   const routes = node.condition?.routes ?? [];
   const def = node.condition?.default;
+  const choice = conditionChoice(live);
   return <div className="card kind-result condition-result">
-    <div className="chead"><I.Condition /><h4>Condition</h4>
+    <div className="chead"><I.Condition /><h4>Condition agent</h4>
       {live?.route && <span className="cmeta">route: {live.route}</span>}
     </div>
     <div className="cbody routes-label">{conditionRoutesLabel(node)}</div>
     <ul className="routes">
       {routes.map((r) => {
+        // Legacy graphs may still carry exitCodes / match: show them read-only.
+        const old = r as { exitCodes?: number[]; match?: string };
         const criteria = [
-          ...(r.exitCodes?.length ? [`exit ${r.exitCodes.join(", ")}`] : []),
-          ...(r.match !== undefined ? [`match /${r.match}/`] : []),
+          ...(old.exitCodes?.length ? [`exit ${old.exitCodes.join(", ")}`] : []),
+          ...(old.match !== undefined ? [`match /${old.match}/`] : []),
         ];
         return <li key={r.name} className={r.name === live?.route ? "chosen" : ""}>
           <code>{r.name}</code>{r.name === def && <span className="pill">default</span>}
@@ -690,9 +697,9 @@ function ConditionResult({ node, live }: { node: GraphNode; live: LiveNode | nul
         </li>;
       })}
     </ul>
-    {live?.route
-      ? <div className="cbody chosen-why"><b>Chosen:</b> <code>{live.route}</code>
-          {live.summary && <span className="why">{live.summary}</span>}</div>
+    {choice
+      ? <div className="cbody chosen-why"><b>Chosen:</b> <code>{choice.route}</code>
+          {choice.reason && <div className="why"><Markdown text={choice.reason} /></div>}</div>
       : <div className="cbody">No route chosen yet.</div>}
   </div>;
 }
@@ -705,14 +712,10 @@ function SkippedNote() {
   </div>;
 }
 
-/** Milestone outcome: short hashes (zero, one or several) and messages from the summary. */
-function MilestoneResult({ node, live }: { node: GraphNode; live: LiveNode | null }) {
+/** Milestone outcome and review summary. */
+function MilestoneResult({ live }: { live: LiveNode | null }) {
   return <div className="card kind-result">
-    <div className="chead"><I.Flag /><h4>Commits</h4>
-      <span className="cmeta">{milestoneSpecLabel(node)}</span></div>
-    {live?.commits?.length
-      ? <ul className="commits">{live.commits.map((c, i) => <li key={`${c}-${i}`}><code>{shortHash(c)}</code></li>)}</ul>
-      : <div className="cbody">No commits yet.</div>}
+    <div className="chead"><I.Flag /><h4>Graph review</h4></div>
     {live?.summary && <div className="cbody"><Markdown text={live.summary} /></div>}
   </div>;
 }
@@ -721,9 +724,11 @@ function MilestoneResult({ node, live }: { node: GraphNode; live: LiveNode | nul
  * Node chat. The header shows the node's model: editable (auto = graph default) for waiting/failed nodes,
  * read-only (node.model ?? graph.defaultModel) otherwise. A change calls client.setNodeModel, then `onAction`.
  */
-export function NodePanel({ client, graph, node, status, live, inbox, onAction, onBack }: {
+export function NodePanel({ client, graph, node, status, live, graphPr, inbox, onAction, onBack, readOnly = false }: {
   client: ProjectApi;
-  graph: Graph; node: GraphNode; status: NodeStatus; live: LiveNode | null;
+  graph: Graph; node: GraphNode; status: RunNodeStatus; live: (LiveNode & LiveConditionFields) | null;
+  readOnly?: boolean;
+  graphPr?: GraphPrInfo;
   inbox: LiveInboxItem[]; onAction: () => void; onBack: () => void;
 }) {
   const [answer, setAnswer] = useState("");
@@ -733,20 +738,22 @@ export function NodePanel({ client, graph, node, status, live, inbox, onAction, 
   const [modelBusy, setModelBusy] = useState(false);
   const [modelError, setModelError] = useState("");
   const isCondition = nodeKind(node) === "condition";
-  const hasSession = (live?.conversationId ?? 0) !== 0 && !isCondition;
-  const stream = useConversationStream(hasSession ? client.nodeStream(graph.name, node.id) : "", onAction);
-  const queue = useLocalQueue(stream.items, node.id);
-  const scroll = useStickyScroll(stream.items, queue.visible, node.id);
+  const legacyCommand = readOnly && isLegacyCommand(node);
+  const legacyTimeout = readOnly ? (node as { timeoutSec?: number }).timeoutSec : undefined;
+  const hasSession = !!live?.conversationId;
+  const stream = useConversationStream(hasSession ? client.nodeStream(graph.name, node.id) : "", onAction, live?.conversationId);
+  const sessionKey = `${node.id}:${live?.conversationId ?? ""}`;
+  const queue = useLocalQueue(stream.items, sessionKey);
+  const scroll = useStickyScroll(stream.items, queue.visible, sessionKey);
   const [steer, setSteer] = useState("");
   const [steering, setSteering] = useState(false);
   const pageVisible = usePageVisible();
-  useEffect(() => { setSteer(""); }, [node.id]);
+  useEffect(() => { setSteer(""); }, [node.id, live?.conversationId]);
   const retry = retryLabels(live?.resumable);
-  const routesTo = routesToLabel(node, graph, live);
 
   const sendSteer = async (): Promise<boolean> => {
     const t = steer.trim();
-    if (!t || steering) return false;
+    if (readOnly || !t || steering) return false;
     setSteering(true); setErrors([]);
     const key = queue.add(t);
     setSteer("");
@@ -762,7 +769,7 @@ export function NodePanel({ client, graph, node, status, live, inbox, onAction, 
   };
 
   const act = async (fn: () => Promise<unknown>) => {
-    if (busy) return;
+    if (readOnly || busy) return;
     setBusy(true); setErrors([]);
     try { await fn(); setAnswer(""); onAction(); }
     catch (e) { setErrors(e instanceof ApiError ? e.errors : [String(e)]); }
@@ -772,8 +779,10 @@ export function NodePanel({ client, graph, node, status, live, inbox, onAction, 
   const question = open("question");
   const held = open("held");
   const failed = open("failed");
-  const st = ST[(question || held) && status !== "failed" ? "attention" : status];
-  const modelEditable = status === "waiting" || status === "failed";
+  const raised = inbox.find((i) => !i.resolved && String(i.kind) === "raise");
+  const st = ST[displayStatus(status, !!(question || held || raised))];
+  const modelEditable = !readOnly && (nodeKind(node) === "agent" || nodeKind(node) === "join")
+    && (status === "waiting" || status === "failed");
   const changeModel = async (ref: string | null) => {
     if (!modelEditable || modelBusy || ref === (node.model ?? null)) return;
     setModelBusy(true); setModelError("");
@@ -782,10 +791,21 @@ export function NodePanel({ client, graph, node, status, live, inbox, onAction, 
     finally { setModelBusy(false); }
   };
 
-  const commitReq = held && held.reason === "milestone commit" ? parseCommitRequest(held.text) : null;
   const questionOpts = question ? pickQuestionOptions(node, graph, question.text, question.options) : [];
   let composer: ReactNode;
-  if (question) {
+  if (readOnly) {
+    const pending = question ?? raised ?? held ?? failed;
+    composer = pending ? <div className="card"><div className="cbody"><Markdown text={pending.text} /></div></div>
+      : nodeKind(node) === "agent" && live?.summary ? <div className="msg ai done"><Markdown text={live.summary} /></div> : null;
+  } else if (raised || isHeldStatus(status)) {
+    const details = raised?.text ?? live?.failure;
+    composer = <div className="card attn">
+      <div className="chead"><I.Alert /><h4>{status === "needs-user" ? "Needs your help" : "Held"}</h4></div>
+      <div className="cbody">{details ? <Markdown text={details} /> : statusNote(status)}</div>
+      {raised && <div className="cactions"><button className="sm" disabled={busy}
+        onClick={() => void act(() => client.retryNode(graph.name, node.id))}>Retry</button></div>}
+    </div>;
+  } else if (question) {
     const sendAnswer = (value: string) => { if (value.trim()) void act(() => client.answer(graph.name, node.id, question.taskId!, value.trim())); };
     composer = <>
       <div className="card attn">
@@ -799,26 +819,16 @@ export function NodePanel({ client, graph, node, status, live, inbox, onAction, 
       </div>
       <Composer value={answer} onChange={setAnswer} onSend={() => sendAnswer(answer)} canSend={!busy && !!answer.trim()} placeholder="Your answer…" />
     </>;
-  } else if (held && commitReq) {
-    composer = <div className="card attn">
-      <div className="chead"><I.Flag /><h4>Wants to commit</h4></div>
-      <div className="cbody"><b>Message:</b> {commitReq.message}</div>
-      {commitReq.files.length > 0 && <ul className="commit-files">{commitReq.files.map((f) => <li key={f}><code>{f}</code></li>)}</ul>}
-      <div className="cactions">
-        <button className="primary sm" disabled={busy} onClick={() => void act(() => client.decideHeld(graph.name, node.id, held.taskId!, true))}>Allow once</button>
-        <button className="danger sm" disabled={busy} onClick={() => void act(() => client.decideHeld(graph.name, node.id, held.taskId!, false))}>Deny</button>
-      </div>
-    </div>;
   } else if (held) {
     composer = <div className="card attn">
-      <div className="chead"><I.Shield /><h4>Wants to run a command</h4></div>
+      <div className="chead"><I.Shield /><h4>{held.reason === "graph PR merge" ? "Wants to merge the graph PR" : "Wants to run a command"}</h4></div>
       <pre className="cmd"><code>{held.text}</code></pre>
       <div className="cactions">
         <button className="primary sm" disabled={busy} onClick={() => void act(() => client.decideHeld(graph.name, node.id, held.taskId!, true))}>Allow once</button>
         <button className="danger sm" disabled={busy} onClick={() => void act(() => client.decideHeld(graph.name, node.id, held.taskId!, false))}>Deny</button>
       </div>
     </div>;
-  } else if (status === "failed" || failed) {
+  } else if (status === "failed" || (failed && status !== "running")) {
     const errorLine = lastModelErrorLine(live?.lastModelError);
     composer = <div className="card fail">
       <div className="chead"><I.Fail /><h4>Failed</h4></div>
@@ -833,16 +843,12 @@ export function NodePanel({ client, graph, node, status, live, inbox, onAction, 
     </div>;
   } else if (status === "skipped") {
     composer = <SkippedNote />;
-  } else if (status === "running" && nodeKind(node) === "command") {
-    composer = <CommandResult node={node} live={live} />;
   } else if (status === "running") {
     composer = <>
       {live?.resumeAt && <ResumeNotice live={live} />}
       <Composer value={steer} onChange={setSteer} onSend={sendSteer} canSend={!steering && !!steer.trim()}
         placeholder="Steer this node - queued for its next turn" hint="Enter to queue - it is sent at the node's next turn" />
     </>;
-  } else if (nodeKind(node) === "command") {
-    composer = <CommandResult node={node} live={live} />;
   } else {
     composer = status === "done" && live?.summary
       ? <div className="msg ai done"><Markdown text={`Done: ${live.summary}`} /></div>
@@ -856,10 +862,10 @@ export function NodePanel({ client, graph, node, status, live, inbox, onAction, 
           <button className="iconbtn back" title="Back to Architect" aria-label="Back to Architect" onClick={onBack}><I.Back /></button>
           <h2 title={node.title}>{node.title}</h2>
           <Chip color={st.color} label={st.label} spin={status === "running"} />
-          <PrChip live={live} />
+          {nodeKind(node) === "milestone" && <PrChip pr={graphPr} />}
         </div>
         <KindDetails node={node} live={live} />
-        {!isCondition && <div className="phmodel">
+        {!legacyCommand && <div className="phmodel">
           <span className="phlabel">Model</span>
           {modelEditable
             ? <ModelPicker compact allowAuto autoLabel="Auto (graph default)" value={node.model ?? null} models={models}
@@ -867,8 +873,7 @@ export function NodePanel({ client, graph, node, status, live, inbox, onAction, 
             : <ModelPicker compact value={node.model ?? graph.defaultModel ?? null} models={models}
                 onChange={() => {}} disabled label="Node model (read-only)" placeholder="Default model" />}
         </div>}
-        {routesTo && <div className="routesto">{routesTo}</div>}
-        <div className="meta">{node.id}{!node.model && modelEditable && graph.defaultModel ? ` · default ${modelShort(graph.defaultModel, models)}` : ""}</div>
+        <div className="meta">{node.id}{legacyTimeout !== undefined && ` · timeout ${legacyTimeout}s`}{!node.model && modelEditable && graph.defaultModel ? ` · default ${modelShort(graph.defaultModel, models)}` : ""}</div>
         {modelError && <div className="phmodel-err" role="alert">{modelError}</div>}
         <details className="fold">
           <summary>Contracts<span className="cmeta">{node.input.files.length || "goal"} in · {node.output.files.length + 1} out</span></summary>
@@ -883,22 +888,26 @@ export function NodePanel({ client, graph, node, status, live, inbox, onAction, 
       <div id="convo" ref={scroll.ref} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}><div className="col">
         {isCondition && <ConditionResult node={node} live={live} />}
         {nodeKind(node) === "join" && <JoinResult node={node} live={live} />}
-        {nodeKind(node) === "milestone" && <MilestoneResult node={node} live={live} />}
-        {nodeKind(node) === "command" && !hasSession && <CommandResult node={node} live={live} />}
-        {(nodeKind(node) === "agent" || nodeKind(node) === "command" || nodeKind(node) === "join") && (
-          <ContainerView client={client} graph={graph.name} node={node} live={live} visible={pageVisible} />
+        {nodeKind(node) === "milestone" && <MilestoneResult live={live} />}
+        {legacyCommand && <LegacyTaskDetails node={node} live={live} />}
+        {!readOnly && !legacyCommand && (
+          <ContainerView client={client} graph={graph.name} node={node} live={live} visible={pageVisible} graphPr={nodeKind(node) === "milestone" ? graphPr : undefined} />
         )}
         {status === "skipped" && <SkippedNote />}
-        {isCondition
-          ? <div className="msg sys">Conditions run no conversation: they read their parent's result.</div>
-          : hasSession
-            ? <>
-              {stream.items.length === 0 && <div className="msg sys">{stream.connected ? "Starting the session…" : "reconnecting…"}</div>}
-              <Conversation items={stream.items} locals={queue.visible} uploadUrl={client.uploadUrl} />
-            </>
-            : <div className="msg sys">The node has not started yet.</div>}
+        {hasSession ? <>
+          {stream.items.length === 0 && <div className="msg sys">{stream.connected ? "No conversation items yet." : "reconnecting…"}</div>}
+          <Conversation items={stream.items} locals={queue.visible} uploadUrl={client.uploadUrl} />
+        </> : !legacyCommand && !isHeldStatus(status) && status !== "skipped" && status !== "done"
+          && <div className="msg sys">The node has not started yet.</div>}
       </div></div>
-      <div className="dock"><div className="col">{composer}<Errors errors={errors} /></div></div>
+      {(composer || (!readOnly && status === "running") || errors.length > 0) && <div className="dock"><div className="col">
+        {composer}
+        {!readOnly && status === "running" && <div className="cactions">
+          <button className="sm" disabled={busy} title="Restart in a new conversation. Uncommitted lane changes are saved in a recoverable stash."
+            onClick={() => void act(() => client.retryNode(graph.name, node.id, { fresh: true }))}>Start fresh</button>
+        </div>}
+        <Errors errors={errors} />
+      </div></div>}
     </aside>
   );
 }

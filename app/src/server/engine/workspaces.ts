@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { Graph } from "../../shared/types.ts";
 import { analyzeLanes, type LaneAnalysis } from "../../shared/lanes.ts";
 import { analyzeWorkspaces } from "../../shared/validate.ts";
-import { createForkBranch, ensureGraphBranch, type GitRunner } from "./gitflow.ts";
+import { ensureGraphBranch, type GitRunner } from "./gitflow.ts";
 import { projectId } from "./paths.ts";
 import { detectPodman, PODMAN_SETUP, type CliRunner } from "./podman.ts";
 
@@ -55,7 +55,7 @@ export function mapWorkspaces(graph: Graph, _name: string, projectDir: string, d
 
 /**
  * Run-start gate: every graph needs git, the gv branch is created (never touching the user's checkout),
- * fork branches are created from their source target, and a graph with container nodes needs Podman.
+ * and a graph with container nodes needs Podman. Lane branches are created lazily at dispatch.
  * Injection keeps unit tests independent of both CLIs.
  */
 export async function setupGraph(args: {
@@ -71,17 +71,8 @@ export async function setupGraph(args: {
   const notes: string[] = [];
   if (git.dirty) notes.push(`Uncommitted changes in the user's checkout were left out of ${git.branch}.`);
   const lanes = analyzeLanes(graph);
-  for (const lane of lanes.lanes) {
-    if (!lane.forkRoot) continue;
-    const from = git.branch;
-    const branch = `gv/${graph.name}/f/${lane.forkRoot}`;
-    const made = await createForkBranch({ hostRepo: projectDir, graph: graph.name, root: lane.forkRoot, from,
-      ...(args.gitRunner ? { runner: args.gitRunner } : {}) });
-    if (!made.ok) return { ok: false, error: made.error };
-    notes.push(`Created fork branch ${branch} from ${from}.`);
-  }
   // Podman is required only when a node actually needs a container.
-  if (graph.nodes.some((n) => (n.kind === undefined || n.kind === "agent" || n.kind === "command" || n.kind === "join") && n.isolation !== "host")) {
+  if (graph.nodes.some((n) => (n.kind === undefined || n.kind === "agent" || n.kind === "join") && n.isolation !== "host")) {
     const podman = args.podmanRunner
       ? await detectPodman(args.podmanRunner, true)
       : await detectPodman();

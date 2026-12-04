@@ -277,7 +277,7 @@ describe("deleting a graph", () => {
     await engine.close();
     const { models, model } = nodeModels();
     const graph = {
-      name: "r", goal: "one node", version: 1, parallelCap: 1, defaultModel: `${model.provider}/${model.modelId}`,
+      name: "r", goal: "one node", version: 1,  defaultModel: `${model.provider}/${model.modelId}`,
       nodes: [{ id: "a", title: "A", prompt: "DIRECTIVE: WRITE out.txt|hi; SUBMIT", input: { files: [] }, output: { files: ["out.txt"], summary: true } }],
       edges: [],
     };

@@ -1,6 +1,6 @@
 // Design (graph.json) types. Run state lives separately (see runstate.ts).
-// All node-kind fields are additive: a graph.json written before node kinds existed
-// stays valid, with every node implicitly an "agent" node.
+// A node without `kind` is an "agent". Limits (attempts, parallelism, timeouts...) are never graph
+// fields: they live in the global run settings (see settings.ts, RunSettings).
 
 export interface InputContract {
   /** File paths / globs this node reads. Each must be produced by an upstream node. */
@@ -8,33 +8,29 @@ export interface InputContract {
 }
 
 export interface OutputContract {
-  /** File paths / globs this node writes. May be [] for command, join and milestone nodes. */
+  /** File paths / globs this node writes. May be [] for join, condition and milestone nodes. */
   files: string[];
   /** Every node also hands over a written summary. */
   summary: true;
-  /** Optional check command; not allowed on milestones. */
-  check?: string;
+  /** Optional check command run in the node's workspace before its output is accepted. */
+  check?: string | null;
 }
 
-export type NodeKind = "agent" | "command" | "join" | "milestone" | "condition";
+export type NodeKind = "agent" | "condition" | "join" | "milestone";
 
 /** One way out of a condition node. Route names are unique within the node. */
 export interface ConditionRoute {
   /** ^[a-z0-9][a-z0-9-]{0,31}$ */
   name: string;
   /** Shown to an upstream agent so it knows when to pick this route. */
-  description?: string;
-  /** Command parent only: integers 0..255. */
-  exitCodes?: number[];
-  /** Command parent only: JavaScript regex source tested against stdout+stderr. */
-  match?: string;
+  description: string;
 }
 
-/** Routing rules for a condition node. The node itself runs no LLM and no shell. */
+/** Routing rules for a condition node. The route is chosen by the agent that ends the conversation with submit_route. */
 export interface ConditionSpec {
   /** At least two routes. */
   routes: ConditionRoute[];
-  /** Name of one of the routes, used when no route matches. */
+  /** Name of one of the routes, used when no route is chosen. */
   default?: string;
 }
 
@@ -62,51 +58,31 @@ export interface NodeMount {
 /**
  * Running environment of a node. Omitted means "container" (Podman rootless, root inside maps to the host user).
  * "host" runs in the server process with today's command gate and lock; it exists only for tasks that need the
- * real machine (desktop/Hyprland, ~/.config, hardware). Allowed on agent and command nodes.
+ * real machine (desktop/Hyprland, ~/.config, hardware). Allowed on agent nodes.
  */
 export type Isolation = "container" | "host";
-
-export interface MilestoneSpec {
-  /** Default false. When true the proposed commit is held for user Allow/Deny. */
-  approve?: boolean;
-  /** Default "graph": commit graph-produced outputs. "working-tree": commit everything in the main tree that differs from HEAD. */
-  scope?: "graph" | "working-tree";
-}
 
 export interface GraphNode {
   id: string;
   title: string;
-  /** Required by the type; use "" for command/join/milestone nodes that need no prompt (Join may use it as resolver/picker guidance, milestone as commit-message guidance). */
+  /** Required by the type; use "" for join/milestone nodes that need no prompt (join: resolver/picker guidance; milestone: review guidance). */
   prompt: string;
   input: InputContract;
   output: OutputContract;
-  /** Allowed on agent and join; forbidden on command, milestone and condition. */
+  /** Allowed on agent, join and condition nodes; forbidden on milestone. */
   model?: string;
   /** Missing means "agent". */
   kind?: NodeKind;
-  /** 1..5; default 5 for agent/join and 1 for command/milestone/condition. Not allowed on milestone or condition. */
-  maxAttempts?: number;
-  /** Required on command nodes, forbidden elsewhere. Run with bash in the node's workspace. */
-  command?: string;
-  /** 1..3600, default 600. Command nodes only. */
-  timeoutSec?: number;
   /** Required on join nodes, forbidden elsewhere. */
   join?: JoinSpec;
-  /** Milestone nodes only. */
-  milestone?: MilestoneSpec;
   /** Required on condition nodes, forbidden elsewhere. */
   condition?: ConditionSpec;
-  /** Extra skills for this node, on top of the default skills. Agent and join nodes only; at most 20 distinct names. */
+  /** Extra skills for this node, on top of the default skills. Agent, condition and join nodes; at most 20 distinct names. */
   skills?: string[];
-  /** Default "container". Agent and command nodes only; join/condition/milestone nodes have no such option. */
+  /** Default "container". Agent nodes only. */
   isolation?: Isolation;
   /**
-   * Agent and command nodes only. Default true on agent nodes. When false, the node's commit/PR is merged without
-   * the reviewer loop. Ignored on command nodes (commands are never reviewed).
-   */
-  review?: boolean;
-  /**
-   * Extra host paths bind-mounted at the SAME absolute path in the lane container. Agent, command and join nodes
+   * Extra host paths bind-mounted at the SAME absolute path in the lane container. Agent and join nodes
    * only; at most 10. The container's lane clone is always mounted rw and needs no entry here.
    */
   mounts?: NodeMount[];
@@ -128,7 +104,6 @@ export interface Graph {
   goal: string;
   version: number;
   defaultModel?: string;
-  parallelCap: number;
   nodes: GraphNode[];
   edges: GraphEdge[];
 }

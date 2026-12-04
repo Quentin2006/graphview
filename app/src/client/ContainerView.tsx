@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import "./container.css";
 import type { GraphNode } from "../shared/types.ts";
-import type { LiveNode } from "../shared/runstate.ts";
+import type { GraphPrInfo, LiveNode } from "../shared/runstate.ts";
 import type { LaneInspection } from "./container.ts";
 import {
-  browserHostPort, browserUrl, containerShortName, effectiveIsolation, isolationLabel, lastRound,
+  browserHostPort, browserUrl, containerShortName, effectiveIsolation, isolationLabel,
   listenAddress, mountLabel, portProcess, prHref, prId, PR_STATE_LABEL, processCell, processColumns,
-  PUBLISHED_PORTS_HELP, reviewRoundLabel, shortImage, unreachableHint,
+  shortImage, unreachableHint,
 } from "./container.ts";
 import { inspectContainer, projectIdOf } from "./containerApi.ts";
 import { ApiError } from "./api.ts";
@@ -17,13 +17,12 @@ const errText = (e: unknown): string => e instanceof ApiError ? e.errors.join(";
 export const CONTAINER_POLL_MS = 2000;
 
 /** Container, mounts, isolation and PR details for a node in the right-hand panel. */
-export function ContainerView({ client, graph, node, live, visible }: {
+export function ContainerView({ client, graph, node, live, visible, graphPr: pr }: {
   client: Pick<import("./api.ts").ProjectApi, "uploadUrl">;
-  graph: string; node: GraphNode; live: LiveNode | null; visible: boolean;
+  graph: string; node: GraphNode; live: LiveNode | null; visible: boolean; graphPr?: GraphPrInfo;
 }) {
   const lane = live?.lane;
   const isolation = effectiveIsolation(node);
-  const pr = live?.pr;
   const [inspection, setInspection] = useState<LaneInspection | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -140,7 +139,7 @@ export function ContainerView({ client, graph, node, live, visible }: {
                 : <span className="ct-no" title={unreachableHint(p)}>not reachable</span>}
             </li>)}
           </ul>
-          <div className="ct-hint">Serve on one of the published ports ({PUBLISHED_PORTS_HELP}) to make a port reachable.</div>
+          <div className="ct-hint">Serve on a published port to make it reachable. Configure ports in Settings → Run.</div>
         </div>
 
         <details className="ct-sub ct-fold" open={expanded} onToggle={(e) => setExpanded(e.currentTarget.open)}>
@@ -184,38 +183,24 @@ export function ContainerView({ client, graph, node, live, visible }: {
       </ul>
     </div>
 
-    <div className="ct-sub">
+    {pr && <div className="ct-sub">
       <div className="ct-subhead">Pull request
-        {pr && <span className={"ct-prstate " + pr.state}>{PR_STATE_LABEL[pr.state]}</span>}
+        <span className={"ct-prstate " + pr.state}>{PR_STATE_LABEL[pr.state]}</span>
       </div>
-      {!pr ? <div className="ct-empty">No pull request yet; it is created after the first submission.</div> : <>
-        <dl className="ct-facts">
-          <dt>ID</dt><dd className="mono">{prId(pr)}</dd>
-          <dt>Base</dt><dd className="mono" title={pr.base}>{pr.base}</dd>
-          <dt>Head</dt><dd className="mono" title={pr.head}>{pr.head}</dd>
-          <dt>State</dt><dd>{PR_STATE_LABEL[pr.state]}{pr.mergedAt ? ` · ${pr.mergedAt}` : ""}</dd>
-        </dl>
-        {prHref(pr) && <a className="ct-gh" href={prHref(pr)!} target="_blank" rel="noopener noreferrer">Open on GitHub ↗</a>}
-        <div className="ct-subhead">Review rounds <span className="ct-count">{pr.rounds.length}</span></div>
-        {pr.rounds.length === 0 && <div className="ct-empty">No reviews yet.</div>}
-        <ul className="ct-rounds">
-          {pr.rounds.map((r, i) => <li key={i}>
-            <div className={"ct-verdict " + r.verdict}>{reviewRoundLabel(r)}</div>
-            {r.comments && <div className="ct-comments">{r.comments}</div>}
-          </li>)}
-        </ul>
-        {live?.reviewRequested && <div className="ct-notice">Reviewer requested changes; the node is reworking them.</div>}
-        {lastRound(pr)?.verdict === "approve" && pr.state === "merged" && pr.mergeCommit && (
-          <div className="ct-hint mono">merge {pr.mergeCommit.slice(0, 12)}</div>
-        )}
-      </>}
-    </div>
+      <dl className="ct-facts">
+        <dt>ID</dt><dd className="mono">{prId(pr)}</dd>
+        <dt>Base</dt><dd className="mono" title={pr.base}>{pr.base}</dd>
+        <dt>Head</dt><dd className="mono" title={pr.head}>{pr.head}</dd>
+        <dt>State</dt><dd>{PR_STATE_LABEL[pr.state]}</dd>
+      </dl>
+      {prHref(pr) && <a className="ct-gh" href={prHref(pr)!} target="_blank" rel="noopener noreferrer">Open on GitHub ↗</a>}
+      <div className="ct-hint mono">head {pr.headSha.slice(0, 12)}</div>
+    </div>}
   </div>;
 }
 
 /** Small PR state indicator used in the node panel header. */
-export function PrChip({ live }: { live: LiveNode | null }) {
-  const pr = live?.pr;
+export function PrChip({ pr }: { pr?: GraphPrInfo }) {
   if (!pr) return null;
   return <span className={"ct-prstate panel-pr " + pr.state} title={`PR ${prId(pr)} · ${PR_STATE_LABEL[pr.state]}`}>
     PR {PR_STATE_LABEL[pr.state]}

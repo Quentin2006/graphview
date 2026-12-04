@@ -1,14 +1,15 @@
 import "./attachments.css";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import type {
   CustomEndpoint, EndpointApi, EndpointModel, LoginState, LoginType, ModelOption, ModelRole, PodmanStatus, PrBackend, ProviderStatus, SettingsView,
 } from "./settingsApi.ts";
 import {
   answerLogin, cancelLogin, createEndpoint, deleteEndpoint, deleteProviderCredential, getLogin, getPodmanStatus, getProviders, getSettings,
-  probeEndpoint, putProviderKey, putSettings, refreshModels, settingsErrText, startLogin, testEndpoint, updateEndpoint, useModels,
+  probeEndpoint, putProviderKey, putRunSettings, putSettings, refreshModels, settingsErrText, startLogin, testEndpoint, updateEndpoint, useModels,
 } from "./settingsApi.ts";
-import { DEFAULT_REVIEW_ROUNDS, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, PR_BACKENDS } from "../shared/settings.ts";
+import { PR_BACKENDS, RUN_NUMBER_SPECS, runSettingProblem, type RunSettings } from "../shared/settings.ts";
+import { RUN_GROUPS, parseRunInput, runFieldInfo } from "./runSettings.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { api, type ProjectSummary } from "./api.ts";
 import { THEME_PREFS, useTheme, type ThemePref } from "./theme.ts";
@@ -17,7 +18,7 @@ import { SKILL_NAME_RE } from "../shared/skills.ts";
 import { globalSkills, projectSkills, skillsErrText, type ProjectSkillsApi } from "./skillsApi.ts";
 import "./settings.css";
 
-type Tab = "accounts" | "models" | "containers" | "skills" | "endpoints" | "appearance";
+type Tab = "accounts" | "models" | "run" | "containers" | "skills" | "endpoints" | "appearance";
 
 export function SettingsDialog({ onClose, projectId }: { onClose: () => void; projectId?: string | null }) {
   const [tab, setTab] = useState<Tab>("accounts");
@@ -49,6 +50,7 @@ export function SettingsDialog({ onClose, projectId }: { onClose: () => void; pr
   const tabs: { id: Tab; label: string }[] = [
     { id: "accounts", label: "Accounts" },
     { id: "models", label: "Models" },
+    { id: "run", label: "Run" },
     { id: "containers", label: "Containers" },
     { id: "skills", label: "Skills" },
     { id: "endpoints", label: "Endpoints" },
@@ -84,7 +86,11 @@ export function SettingsDialog({ onClose, projectId }: { onClose: () => void; pr
           )}
           {tab === "accounts" && <AccountsTab onChanged={changed} />}
           {tab === "models" && <ModelsTab settings={settings} models={models} onSettings={setSettings} onGoAccounts={() => setTab("accounts")} />}
-          {tab === "containers" && <ContainersTab settings={settings} models={models} onSettings={setSettings} onGoAccounts={() => setTab("accounts")} />}
+          {settings?.run ? <div hidden={tab !== "run"}>
+            <RunTab run={settings.run} onSaved={(key, next) => setSettings((prev) => prev?.run
+              ? { ...prev, run: { ...prev.run, [key]: next[key] } } : prev)} />
+          </div> : tab === "run" && <div className="set-note">{settings ? "Run settings are unavailable." : "Loading settings…"}</div>}
+          {tab === "containers" && <ContainersTab settings={settings} onSettings={setSettings} />}
           {tab === "skills" && <SkillsTab currentProject={projectId ?? null} />}
           {tab === "endpoints" && <EndpointsTab endpoints={settings?.customEndpoints ?? []} loaded={settings !== null} onChanged={changed} />}
           {tab === "appearance" && <AppearanceTab />}
@@ -506,6 +512,63 @@ function ModelsTab({ settings, models, onSettings, onGoAccounts }: {
   );
 }
 
+/* ===================== Run ===================== */
+
+type RunKey = keyof RunSettings;
+type OnRunSaved = (key: RunKey, next: RunSettings) => void;
+
+function RunTab({ run, onSaved }: { run: RunSettings; onSaved: OnRunSaved }) {
+  return <section className="set-sec">
+    <h3>Run</h3>
+    <p className="set-help">These settings apply to all graphs. Edits save when you press Enter or leave a field; the checkbox saves when toggled.</p>
+    {RUN_GROUPS.map(({ title, help, keys }) => <section key={title} className="set-run-group">
+      <h4>{title}</h4>
+      <p className="set-help">{help}</p>
+      {keys.map((key) => <RunField key={key} setting={key} value={run[key]} onSaved={onSaved} />)}
+    </section>)}
+  </section>;
+}
+
+function RunField({ setting, value, onSaved }: { setting: RunKey; value: RunSettings[RunKey]; onSaved: OnRunSaved }) {
+  const id = useId();
+  const shown = Array.isArray(value) ? value.join(", ") : String(value);
+  const [draft, setDraft] = useState<string | null>(null);
+  const [error, setError] = useState("");
+  const [status, setStatus] = useState<"" | "saving" | "saved">("");
+  const { label, help } = runFieldInfo(setting);
+  const save = async (next: RunSettings[RunKey]) => {
+    if (status === "saving") return;
+    const problem = runSettingProblem(setting, next);
+    if (problem) { setError(problem); return; }
+    setError("");
+    if (JSON.stringify(next) === JSON.stringify(value)) { setDraft(null); return; }
+    setStatus("saving");
+    try {
+      onSaved(setting, await putRunSettings({ [setting]: next }));
+      setDraft(null); setStatus("saved");
+    } catch (e) { setError(settingsErrText(e)); setStatus(""); }
+  };
+  const describedBy = `${id}-help${error ? ` ${id}-error` : ""}`;
+  return <div className="set-row">
+    <div className="set-row-label">
+      <label className="set-row-name" htmlFor={id}>{label}</label>
+      <div className="set-help" id={`${id}-help`}>{help}</div>
+    </div>
+    <div className="set-row-ctl set-run-ctl">
+      {typeof value === "boolean" ? <input id={id} type="checkbox" checked={value} aria-describedby={describedBy} aria-invalid={!!error}
+        disabled={status === "saving"} onChange={(e) => void save(e.currentTarget.checked)} />
+        : <input id={id} className="txt" inputMode={setting in RUN_NUMBER_SPECS ? "numeric" : "text"}
+          value={draft ?? shown} spellCheck={false} aria-describedby={describedBy} aria-invalid={!!error}
+          readOnly={status === "saving"}
+          onChange={(e) => { setDraft(e.currentTarget.value); setError(""); setStatus(""); }}
+          onBlur={() => { if (draft !== null) void save(parseRunInput(setting, draft)); }}
+          onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }} />}
+      <span className={`set-saved ${status}`} role="status">{status === "saving" ? "Saving…" : status === "saved" ? "Saved" : ""}</span>
+    </div>
+    {error && <div id={`${id}-error`} className="errors set-row-err" role="alert">{error}</div>}
+  </div>;
+}
+
 /* ===================== Containers ===================== */
 
 const PR_LABEL: Record<PrBackend, string> = {
@@ -551,7 +614,7 @@ function PodmanCard() {
         <button type="button" className="sm" disabled={checking} onClick={() => void check(true)}>{checking ? "Checking…" : "Re-check"}</button>
       </div>
       <div className="set-help">
-        Agent, command and join nodes run in rootless Podman containers by default. Without Podman, only host-isolation graphs can run.
+        Nodes run in rootless Podman containers by default. Without Podman, only host-isolation graphs can run.
       </div>
       {status?.available && status.version && <div className="set-ok">Podman version {status.version}</div>}
       {status && !status.available && (
@@ -572,15 +635,11 @@ function PodmanCard() {
   );
 }
 
-/** Review model uses the same picker as the model roles; null means the node's own model. */
-function ContainersTab({ settings, models, onSettings, onGoAccounts }: {
-  settings: SettingsView | null; models: ModelOption[]; onSettings: (s: SettingsView) => void; onGoAccounts: () => void;
+function ContainersTab({ settings, onSettings }: {
+  settings: SettingsView | null; onSettings: (s: SettingsView) => void;
 }) {
   const [errors, setErrors] = useState("");
   const [saving, setSaving] = useState("");
-  const [roundStatus, setRoundStatus] = useState("");
-  const timers = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => () => { if (timers.current) clearTimeout(timers.current); }, []);
 
   const save = async (patch: Partial<SettingsView>) => {
     setSaving(Object.keys(patch).join(",")); setErrors("");
@@ -588,18 +647,6 @@ function ContainersTab({ settings, models, onSettings, onGoAccounts }: {
     catch (e) { setErrors(settingsErrText(e)); }
     finally { setSaving(""); }
   };
-  const rounds = settings?.reviewRounds ?? DEFAULT_REVIEW_ROUNDS;
-  const setRounds = (value: number) => {
-    if (!Number.isFinite(value)) return;
-    const next = Math.min(MAX_REVIEW_ROUNDS, Math.max(MIN_REVIEW_ROUNDS, Math.round(value)));
-    setRoundStatus("Saving…");
-    if (timers.current) clearTimeout(timers.current);
-    void putSettings({ reviewRounds: next }).then((s) => {
-      onSettings(s); setRoundStatus("Saved");
-      timers.current = setTimeout(() => setRoundStatus(""), 2500);
-    }).catch((e) => { setRoundStatus(""); setErrors(settingsErrText(e)); });
-  };
-
   return (
     <section className="set-sec">
       <h3>Containers</h3>
@@ -619,30 +666,6 @@ function ContainersTab({ settings, models, onSettings, onGoAccounts }: {
             </select>
           </div>
         </div>
-        <div className="set-row">
-          <div className="set-row-label">
-            <div className="set-row-name">Review rounds</div>
-            <div className="set-help">How many reviewer rounds a node gets before it fails into the inbox (1–5).</div>
-          </div>
-          <div className="set-row-ctl">
-            <input type="number" className="txt set-rounds" min={MIN_REVIEW_ROUNDS} max={MAX_REVIEW_ROUNDS} step={1}
-              aria-label="Review rounds" value={rounds} onChange={(e) => setRounds(Number(e.target.value))} />
-            <span className={`set-saved${roundStatus === "Saved" ? " saved" : ""}`} role="status" aria-live="polite">{roundStatus}</span>
-          </div>
-        </div>
-        <div className="set-row">
-          <div className="set-row-label">
-            <div className="set-row-name">Review model</div>
-            <div className="set-help">Model used by the reviewer. Automatic uses each node's own model.</div>
-          </div>
-          <div className="set-row-ctl">
-            <ModelPicker value={settings.reviewModel ?? null} models={models} allowAuto autoLabel="Node's model"
-              label="Review model" onChange={(ref) => void save({ reviewModel: ref })} />
-          </div>
-        </div>
-        {settings.reviewModel && models.length === 0 && (
-          <div className="set-note">No models listed yet. <button type="button" className="set-link" onClick={onGoAccounts}>Sign in on the Accounts tab</button> first.</div>
-        )}
       </>}
       {errors && <div className="errors">{errors}</div>}
     </section>

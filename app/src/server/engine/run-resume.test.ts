@@ -10,6 +10,7 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
 import { classifyModelFailure } from "./run.ts";
+import { setRunSettings } from "./settings.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
 
@@ -32,25 +33,30 @@ async function until<T>(what: string, fn: () => Promise<T | undefined | null | f
  * fail with a transient model error; the rest replay actions from the durable transcript, so a continuation after a
  * resume picks up exactly where the previous call stopped.
  */
-function flakyModels(failFirst = 0, errorText = CONNECT_TIMEOUT) {
+function flakyModels(failFirst = 0, errorText = CONNECT_TIMEOUT, onlyWhenPrompt?: RegExp) {
   const faux = fauxProvider();
   const models = createModels();
   models.setProvider(faux.provider);
   let calls = 0;
+  let failed = 0;
   const textOf = (c: unknown): string => typeof c === "string" ? c : Array.isArray(c)
     ? c.map((p: any) => (p?.type === "text" ? p.text : "")).join("") : "";
   const outputs = (first: string): string[] => (/^# Your output contract([\s\S]*?)(?=\n\n|$)/m.exec(first)?.[1] ?? "")
     .split("\n").map((s) => s.trim().replace(/^- /, "")).filter((s) => s && !s.startsWith("Plus a written"));
   const reply = (ctx: { messages: Message[] }) => {
-    const n = calls++;
-    if (n < failFirst) return fauxAssistantMessage("", { stopReason: "error", errorMessage: errorText });
+    calls++;
     const msgs = ctx.messages;
     const system = msgs.find((m) => m.role === "system");
     const sys = system ? getSystemMessageText(system as any) : "";
+    // `onlyWhenPrompt` limits the injected failures to the node whose instructions match it.
+    if (failed < failFirst && (!onlyWhenPrompt || onlyWhenPrompt.test(sys))) { failed++; return fauxAssistantMessage("", { stopReason: "error", errorMessage: errorText }); }
     const actions = (/DIRECTIVE: (.*)/.exec(sys)?.[1] ?? "").split(";").map((s) => s.trim()).filter(Boolean);
     const first = textOf(msgs.find((m) => m.role === "user")?.content);
     const files = outputs(first);
     const action = actions[msgs.filter((m) => m.role === "toolResult").length];
+    const userIndex = msgs.findLastIndex((m) => m.role === "user");
+    if (msgs.slice(userIndex + 1).some((m) => m.role === "toolResult" && textOf(m.content).includes("This node is held.")))
+      return fauxAssistantMessage("Held.");
     if (action === "SUBMIT") return fauxAssistantMessage(fauxToolCall("submit_output", { files, summary: "done" }), { stopReason: "toolUse" });
     if (action?.startsWith("WRITE ")) {
       const rest = action.slice(6), i = rest.indexOf("|");
@@ -58,10 +64,7 @@ function flakyModels(failFirst = 0, errorText = CONNECT_TIMEOUT) {
     }
     if (action?.startsWith("ASK ")) return fauxAssistantMessage(fauxToolCall("ask_user", { question: action.slice(4) }), { stopReason: "toolUse" });
     if (action?.startsWith("BASH ")) return fauxAssistantMessage(fauxToolCall("bash", { command: action.slice(5) }), { stopReason: "toolUse" });
-    if (action?.startsWith("COMMIT ")) {
-      const rest = action.slice(7), i = rest.indexOf("|");
-      return fauxAssistantMessage(fauxToolCall("commit", { message: rest.slice(0, i).trim(), files: rest.slice(i + 1).split(",").map((s) => s.trim()) }), { stopReason: "toolUse" });
-    }
+    if (action === "APPROVE") return fauxAssistantMessage(fauxToolCall("submit_output", { files: [], summary: "Looks good", verdict: "approve" }), { stopReason: "toolUse" });
     return fauxAssistantMessage("idle.");
   };
   faux.appendResponses(Array.from({ length: 2000 }, () => reply as any));
@@ -84,26 +87,27 @@ afterEach(async () => {
   await engine?.close().catch(() => {});
   engine = undefined;
   app = undefined;
-  for (const k of ["GRAPHVIEW_DATA_DIR", "GV_RESUME_DELAYS_MS"]) delete process.env[k];
+  for (const k of ["GRAPHVIEW_DATA_DIR", "GV_RESUME_DELAYS_MS", "GV_TEST_HOST_ISOLATION"]) delete process.env[k];
 });
 
 const agent = (id: string, directive: string, outputs: string[], check?: string): GraphNode => ({
   id, title: id, prompt: `DIRECTIVE: ${directive}`, input: { files: [] },
   output: { files: outputs, summary: true, ...(check ? { check } : {}) },
 });
-const graphOf = (nodes: GraphNode[], cap = 2): Graph => ({ name: "g", goal: "resume", version: 1, parallelCap: cap, nodes, edges: [] });
+const graphOf = (nodes: GraphNode[], cap = 2): Graph => { setRunSettings({ maxAttempts: 5, parallelCap: cap }); return { name: "g", goal: "resume", version: 1, nodes, edges: [] }; };
 
-async function setup(graph: Graph, failFirst = 0, git = false, errorText = MODEL_ERROR) {
-  flaky = flakyModels(failFirst, errorText);
+async function setup(graph: Graph, failFirst = 0, git = false, errorText = MODEL_ERROR, onlyWhenPrompt?: RegExp) {
+  flaky = flakyModels(failFirst, errorText, onlyWhenPrompt);
   dir = mkdtempSync(join(tmpdir(), "graphview-resume-"));
   mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
   writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify({ ...graph, defaultModel: `${flaky.model.provider}/${flaky.model.modelId}` }, null, 2));
   if (git) {
+    process.env.GV_TEST_HOST_ISOLATION = "0";
     const gitCmd = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", env: {
       ...process.env, GIT_AUTHOR_NAME: "Example", GIT_AUTHOR_EMAIL: "example@example.invalid",
       GIT_COMMITTER_NAME: "Example", GIT_COMMITTER_EMAIL: "example@example.invalid",
     } });
-    gitCmd("init", "-q");
+    gitCmd("init", "-qb", "main");
     gitCmd("config", "user.name", "Example");
     gitCmd("config", "user.email", "example@example.invalid");
     writeFileSync(join(dir, "seed.txt"), "seed\n");
@@ -171,8 +175,9 @@ describe("node conversation resume", () => {
     await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])], 1), 100);
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const failed = await waitDone("g");
-    expect(failed.nodes.a.status).toBe("failed");
+    expect(failed.nodes.a.status).toBe("needs-user");
     expect(failed.nodes.a.failure).toMatch(/Model error:.*UND_ERR_SOCKET/s);
+    expect(failed.inbox).toMatchObject([{ kind: "raise", reason: "max-attempts" }]);
   }, 60_000);
 
   it("pause then Run continues the same conversation", async () => {
@@ -192,18 +197,19 @@ describe("node conversation resume", () => {
   }, 60_000);
 
   it("Retry resumes the conversation, Retry with fresh:true creates a new one", async () => {
-    await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"], "node bad-check.js")]), 0);
+    await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT; SUBMIT", ["result.txt"], "node bad-check.js")]), 0);
+    setRunSettings({ raiseAfter: 1 });
     writeFileSync(join(dir, "bad-check.js"), "process.exit(1);\n");
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const failed = await waitDone("g");
-    expect(failed.nodes.a.status).toBe("failed");
+    expect(failed.nodes.a.status).toBe("held");
     const id = failed.nodes.a.conversationId!;
     expect((await post("/api/graphs/g/nodes/a/retry")).status).toBe(200);
-    await until("retry submitted", async () => (await view("g"))?.nodes.a?.status === "failed" ? true : null);
+    await until("retry submitted", async () => (await view("g"))?.nodes.a?.checkFailures === 2 ? true : null);
     const failedAgain = (await view("g"))!;
     expect(failedAgain.nodes.a.conversationId).toBe(id);
     const items = (await engine!.items(id)).items as any[];
-    expect(items.some((i) => i.kind === "user" && /Inspect the files you already wrote/.test(i.text ?? ""))).toBe(true);
+    expect(items.some((i) => i.kind === "user" && /The output check failed/.test(i.text ?? ""))).toBe(true);
     expect(items.filter((i) => i.kind === "user" && /Node "a" — A — of graph/.test(i.text ?? "")).length).toBeLessThanOrEqual(1); // no full first message replay
 
     expect((await post("/api/graphs/g/nodes/a/retry", { fresh: true })).status).toBe(200);
@@ -224,34 +230,20 @@ describe("node conversation resume", () => {
     expect((await post("/api/graphs/g/nodes/a/retry")).status).toBe(200);
     expect((await post("/api/graphs/g/nodes/a/retry", { fresh: true })).status).toBe(200);
   });
-
-  it("a milestone that resumes after a transient error keeps its tool filter and does not commit twice", async () => {
-    // A command node needs no model call: the first faux call is the milestone's, so failFirst=1 targets it.
-    const upstream: GraphNode = { id: "up", title: "up", kind: "command", command: "printf A > a.txt", prompt: "", input: { files: [] }, output: { files: ["a.txt"], summary: true } };
-    const milestone: GraphNode = {
-      id: "m", title: "M", kind: "milestone", prompt: "DIRECTIVE: COMMIT feat: add|a.txt; SUBMIT",
-      input: { files: [] }, output: { files: [], summary: true },
-    };
-    const g = graphOf([upstream, milestone]);
-    g.edges = [{ from: "up", to: "m", label: "a" }];
-    await setup(g, 1, true);
+  it("a transient milestone review error resumes in the visible conversation and delivers only once", async () => {
+    const up = { ...agent("up", "WRITE a.txt|A; SUBMIT", ["a.txt"]), isolation: "host" as const };
+    const m: GraphNode = { ...agent("m", "APPROVE", []), kind: "milestone" };
+    const graph = graphOf([up, m]);
+    graph.edges = [{ from: "up", to: "m", label: "a.txt" }];
+    setRunSettings({ mergeNeedsApproval: false });
+    await setup(graph, 1, true, MODEL_ERROR, /DIRECTIVE: APPROVE/);
     expect((await post("/api/graphs/g/run")).status).toBe(200);
-    // The first model call is the milestone's; the error is transient and must resume in the SAME conversation.
-    await until("milestone resume", async () => {
-      const v = await view("g");
-      return v?.nodes.m?.resumes === 1 ? v : null;
-    });
-    const id = (await view("g"))!.nodes.m.conversationId!;
     const done = await waitDone("g");
-    expect(done.nodes.m.status).toBe("done");
-    expect(done.nodes.m.conversationId).toBe(id);
-    expect(done.nodes.m.commits).toHaveLength(1);
-    expect(flaky.state()).toBeGreaterThanOrEqual(2);
-    // The tool filter is durable per conversation: only the short continuation was submitted, with commit still available.
-    const items = (await engine!.items(id)).items as any[];
+    expect(done.nodes.m).toMatchObject({ status: "done", resumes: 1, attempt: 1 });
+    const items = (await engine!.items(done.nodes.m.conversationId!)).items;
     const continuation = items.findLast((i) => i.kind === "user");
-    expect(continuation?.text).toMatch(/previous model call failed/);
-    expect(continuation?.text).not.toMatch(/# Your input contract/);
-    expect(execFileSync("git", ["log", "--format=%s"], { cwd: dir, encoding: "utf8" }).split("\n").filter((s) => s === "feat: add")).toHaveLength(1);
-  }, 60_000);
+    expect(continuation && "text" in continuation && continuation.text).toMatch(/previous model call failed/);
+    expect(execFileSync("git", ["rev-list", "--count", "main"], { cwd: dir, encoding: "utf8" }).trim()).toBe("2");
+  });
+
 });

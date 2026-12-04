@@ -7,7 +7,7 @@ const node = (id: string): GraphNode => ({
 });
 const edge = (from: string, to: string, fork = false): GraphEdge => ({ from, to, label: "x", ...(fork ? { fork: true } : {}) });
 const graph = (ids: string[], edges: GraphEdge[], name = "g"): Graph => ({
-  name, goal: "goal", version: 1, parallelCap: 3, nodes: ids.map(node), edges,
+  name, goal: "goal", version: 1,  nodes: ids.map(node), edges,
 });
 const chains = (g: Graph) => analyzeLanes(g).lanes.map((l) => l.nodes);
 
@@ -21,10 +21,10 @@ describe("analyzeLanes", () => {
     expect(a.laneOf).toEqual({ a: "a", b: "a", c: "a" });
   });
 
-  it("splits a divergence (a -> b -> c, b -> d) into three overlapping lanes", () => {
+  it("splits a divergence (a -> b -> c, b -> d) into three lanes", () => {
     const g = graph(["a", "b", "c", "d"], [edge("a", "b"), edge("b", "c"), edge("b", "d")]);
     const a = analyzeLanes(g);
-    expect(chains(g)).toEqual([["a", "b"], ["b", "c"], ["b", "d"]]);
+    expect(chains(g)).toEqual([["a", "b"], ["c"], ["d"]]);
     expect(a.lanes.map((l) => l.id)).toEqual(["a", "c", "d"]);
     expect(a.lanes[1]!.parentLanes).toEqual(["a"]);
     expect(a.lanes[2]!.parentLanes).toEqual(["a"]);
@@ -32,25 +32,25 @@ describe("analyzeLanes", () => {
 
   it("gives plain parallel siblings separate lanes with no shared nodes", () => {
     const g = graph(["a", "b", "c"], [edge("a", "b"), edge("a", "c")]);
-    expect(chains(g)).toEqual([["a", "b"], ["a", "c"]]);
+    expect(chains(g)).toEqual([["a"], ["b"], ["c"]]);
     const a = analyzeLanes(g);
-    expect(a.lanes.map((l) => l.id)).toEqual(["b", "c"]);
+    expect(a.lanes.map((l) => l.id)).toEqual(["a", "b", "c"]);
   });
 
   it("handles a diamond join: the join node starts its own lane with both parents", () => {
     const g = graph(["a", "b", "c", "j", "z"], [
       edge("a", "b"), edge("a", "c"), edge("b", "j"), edge("c", "j"), edge("j", "z"),
     ]);
-    expect(chains(g)).toEqual([["a", "b"], ["a", "c"], ["j", "z"]]);
+    expect(chains(g)).toEqual([["a"], ["b"], ["c"], ["j", "z"]]);
     const a = analyzeLanes(g);
-    expect(a.lanes[2]!.parentLanes).toEqual(["b", "c"]);
+    expect(a.lanes[3]!.parentLanes).toEqual(["b", "c"]);
   });
 
   it("handles several parents from three independent sources", () => {
     const g = graph(["a", "b", "c", "j"], [edge("a", "j"), edge("b", "j"), edge("c", "j")]);
-    expect(chains(g)).toEqual([["a", "j"], ["b", "j"], ["c", "j"]]);
+    expect(chains(g)).toEqual([["a"], ["b"], ["c"], ["j"]]);
     const a = analyzeLanes(g);
-    for (const l of a.lanes) expect(l.parentLanes).toEqual(["a", "b", "c"].filter((x) => x !== l.id));
+    expect(a.lanes[3]!.parentLanes).toEqual(["a", "b", "c"]);
   });
 
   it("gives fork targets their own lanes without duplicating the source node", () => {
@@ -59,7 +59,7 @@ describe("analyzeLanes", () => {
     ]);
     g.nodes[3] = { ...g.nodes[3]!, kind: "join", join: { mode: "merge-all" } };
     const a = analyzeLanes(g);
-    expect(a.lanes.map((l) => l.nodes)).toEqual([["a"], ["b"], ["c"], ["b", "j"], ["c", "j"]]);
+    expect(a.lanes.map((l) => l.nodes)).toEqual([["a"], ["b"], ["c"], ["j"]]);
     const b = a.lanes.find((l) => l.forkRoot === "b")!;
     const c = a.lanes.find((l) => l.forkRoot === "c")!;
     expect(b.base).toBe("gv/g/f/b");
@@ -105,9 +105,9 @@ describe("analyzeLanes", () => {
       { from: "cond", to: "fail", label: "no", route: "fail" },
       edge("pass", "final"), edge("fail", "final"),
     ]);
-    g.nodes[1] = { ...g.nodes[1]!, kind: "condition", condition: { routes: [{ name: "pass" }, { name: "fail" }] } };
+    g.nodes[1] = { ...g.nodes[1]!, kind: "condition", condition: { routes: [{ name: "pass", description: "p" }, { name: "fail", description: "f" }] } };
     const a = analyzeLanes(g);
-    expect(chains(g)).toEqual([["test", "cond"], ["cond", "pass"], ["cond", "fail"], ["final"]]);
+    expect(chains(g)).toEqual([["test", "cond"], ["pass"], ["fail"], ["final"]]);
     expect(a.laneOf.pass).not.toBe(a.laneOf.fail);
   });
 

@@ -71,9 +71,16 @@ function modelsFor(architectCalls: Array<{ name: string; args: Record<string, un
         ? fauxAssistantMessage(fauxToolCall(call.name, call.args as any), { stopReason: "toolUse" })
         : fauxAssistantMessage("Done — the skill awaits your approval.");
     }
+    if (sys.includes("ROUTE_WITHOUT_SKILLS")) return results === 0
+      ? fauxAssistantMessage(fauxToolCall("submit_route", { route: "done", reason: "Evidence inspected" }), { stopReason: "toolUse" })
+      : fauxAssistantMessage("route finished.");
     const prompt = /NODE_LOAD: (\S+)/.exec(sys)?.[1];
     if (results === 0 && prompt) return fauxAssistantMessage(fauxToolCall("load_skill", { name: prompt }), { stopReason: "toolUse" });
-    if (results === (prompt ? 1 : 0)) return fauxAssistantMessage(fauxToolCall("submit_output", { files: ["out.txt"], summary: "done" }), { stopReason: "toolUse" });
+    const file = sys.includes("FINISH_AFTER_ROUTE") ? "final.txt" : "out.txt";
+    const writeOutput = prompt === "beta" || file === "final.txt";
+    const afterLoad = prompt ? 1 : 0;
+    if (writeOutput && results === afterLoad) return fauxAssistantMessage(fauxToolCall("write", { path: file, content: "evidence" }), { stopReason: "toolUse" });
+    if (results === afterLoad + Number(writeOutput)) return fauxAssistantMessage(fauxToolCall("submit_output", { files: [file], summary: "done" }), { stopReason: "toolUse" });
     return fauxAssistantMessage("node finished.");
   };
   faux.appendResponses(Array.from({ length: 500 }, () => reply as any));
@@ -82,7 +89,7 @@ function modelsFor(architectCalls: Array<{ name: string; args: Record<string, un
 }
 
 const graph = (model: string, nodes: Graph["nodes"]): Graph => ({
-  name: "skills-graph", goal: "skills", version: 1, parallelCap: 2, defaultModel: model,
+  name: "skills-graph", goal: "skills", version: 1,  defaultModel: model,
   nodes, edges: [],
 });
 const node = (id: string, prompt: string, extra: Record<string, unknown> = {}): Graph["nodes"][number] => ({
@@ -90,7 +97,7 @@ const node = (id: string, prompt: string, extra: Record<string, unknown> = {}): 
 });
 
 describe("skills in node conversations", () => {
-  it("puts default then node skills in an agent's instructions, and none in a milestone's", async () => {
+  it("puts default then node skills in an agent's instructions, and none in a condition's", async () => {
     await store.save("global", skillInput("alpha", { default: true }));
     await store.save("global", skillInput("default-only", { default: true }));
     const { models, model } = modelsFor([]);
@@ -98,9 +105,17 @@ describe("skills in node conversations", () => {
     await store.save("project", skillInput("beta"), projectDir);
     const g = graph(ref, [
       node("agent", "NODE_LOAD: beta", { skills: ["beta", "alpha", "ghost-skill"] }),
-      node("milestone", "", { kind: "milestone", milestone: {}, output: { files: [], summary: true } }),
-      node("command", "", { kind: "command", command: "true", output: { files: [], summary: true } }),
+      node("route", "ROUTE_WITHOUT_SKILLS", {
+        kind: "condition", output: { files: [], summary: true },
+        condition: { routes: [{ name: "done", description: "work is complete" }, { name: "repeat", description: "work is incomplete" }] },
+      }),
+      node("finish", "FINISH_AFTER_ROUTE", { output: { files: ["final.txt"], summary: true } }),
     ]);
+    g.edges = [
+      { from: "agent", to: "route", label: "evidence" },
+      { from: "route", to: "agent", label: "try again", route: "repeat" },
+      { from: "route", to: "finish", label: "continue", route: "done" },
+    ];
     execFileSync("git", ["init", "-q"], { cwd: projectDir });
     mkdirSync(join(projectDir, ".graph", g.name), { recursive: true });
     writeFileSync(join(projectDir, ".graph", g.name, "graph.json"), JSON.stringify(g));
@@ -130,13 +145,15 @@ describe("skills in node conversations", () => {
     const load = items.find((i: any) => i.kind === "tool" && i.name === "load_skill") as any;
     expect(load?.summary).toBe("load_skill beta");
     expect(load?.result).toContain("Full beta instructions.");
-    const milestoneSystem = capturedSystems.find((x) => x.includes("milestone") && x.includes("# Graphview node rules"));
-    if (milestoneSystem) expect(milestoneSystem).not.toContain("# Skills");
+    expect((await engine.run.runView(g.name))?.status).toBe("done");
+    const conditionSystem = capturedSystems.find((x) => x.includes("ROUTE_WITHOUT_SKILLS"));
+    expect(conditionSystem).toBeDefined();
+    expect(conditionSystem).not.toContain("# Skills");
     const { architectPrompt } = await import("./prompt.ts");
     const archSystem = architectPrompt(g.name, [], await store.list(projectDir));
     expect(archSystem).toContain("# Skills");
     expect(archSystem).toContain("- alpha — Use alpha carefully [default]");
-    expect(archSystem).toContain('"skills": ["review", "testing"]');
+    expect(archSystem).toContain('Add "skills": ["name"] on an agent or join node');
     // A direct prompt check: defaults first, then node skills, deduplicated; unknown names do not crash.
     const { nodeSkillsSection } = await import("./run.ts");
     const section = nodeSkillsSection([
@@ -148,12 +165,9 @@ describe("skills in node conversations", () => {
     expect(section.indexOf("## Skill: default-only")).toBeLessThan(section.indexOf("## Skill: beta"));
     expect(section).toContain("## Skill: ghost-skill\n(unavailable:");
 
-    // Milestone conversations keep their restricted tool list.
-    const milestoneId = await engine.run.nodeConversation(g.name, "milestone");
-    if (milestoneId !== null) {
-      const names = (await engine.items(milestoneId)).items.filter((i: any) => i.kind === "tool").map((i: any) => i.name);
-      expect(names).not.toContain("load_skill");
-    }
+    const conditionId = (await engine.run.nodeConversation(g.name, "route"))!;
+    const names = (await engine.items(conditionId)).items.filter((i: any) => i.kind === "tool").map((i: any) => i.name);
+    expect(names).toEqual(["submit_route"]);
   }, 60_000);
 });
 
@@ -241,7 +255,7 @@ describe("Architect skill tools", () => {
     const id = await e.createArchitect({ graphName, model });
     await writeArchitect(projectDir, graphName, { conversationId: id, goal: "skills", model: `${model.provider}/${model.modelId}` });
     const base = {
-      name: graphName, goal: "g", version: 1, parallelCap: 2,
+      name: graphName, goal: "g", version: 1, 
       nodes: [{ id: "a", title: "A", prompt: "p", input: { files: [] }, output: { files: ["a.txt"], summary: true }, skills: ["nosuch"] }],
       edges: [],
     };

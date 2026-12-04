@@ -16,7 +16,7 @@ import picomatch from "picomatch";
 import { runSettings } from "./settings.ts";
 import { backEdges, effectiveIsolation, loadGraph, loopBody, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
-import type { GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, NodeStatus } from "../../shared/runstate.ts";
+import type { ArchitectAction, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, NodeStatus } from "../../shared/runstate.ts";
 import type { Models } from "@earendil-works/pi-ai";
 import { randomUUID } from "node:crypto";
 import { STEER_PREFIX, USER_WITH_IMAGES } from "./items.ts";
@@ -198,6 +198,8 @@ export type InboxRec = {
   /** ask_user options, when the caller supplied them. Exposed on the inbox item for the picker UI. */
   options?: string[];
   resolved: boolean;
+  /** Raise items: "architect" while its background turn handles it, "user" once the user must act. Absent: not routed. */
+  to?: "architect" | "user";
 };
 
 export type RunDocState = {
@@ -228,11 +230,13 @@ export type RunDocState = {
   /** Finish/Reopen bookkeeping. */
   finishedAt: string | null;
   previousStatus: GraphStatus | null;
+  /** Action log of the Architect's run-control tools, oldest first (capped). */
+  actions: ArchitectAction[];
 };
 
 export const RunDoc = defineDocFamily<RunDocState, string>({
   kind: "gv.run", version: 1, scope: "session", family: true,
-  initial: () => ({ runTaskId: null, status: "paused" as const, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null }),
+  initial: () => ({ runTaskId: null, status: "paused" as const, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [] }),
   checkpointWhen: () => false,
 });
 
@@ -311,6 +315,7 @@ export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, pr
     graphPr: doc.graphPr ?? null,
     finishedAt: doc.finishedAt ?? null,
     previousStatus: doc.previousStatus ?? null,
+    actions: doc.actions ?? [],
   };
 }
 
@@ -577,7 +582,26 @@ export interface RunEngineOptions {
   ghRunner?: GhRunner;
   /** Stable id of this server, used to reap only its own containers. */
   serverId?: string;
+  /**
+   * A node was raised (held). The owner of the graph's Architect queues a hidden system turn to it and returns a handle
+   * whose `done` resolves when that turn has ended; `false` when the graph has no Architect (the user handles the raise).
+   */
+  onRaise?: (event: RaiseEvent) => Promise<false | { done: Promise<unknown> }>;
 }
+
+/** What the Architect is told about a raise. */
+export interface RaiseEvent {
+  graph: string;
+  node: string;
+  nodeTitle: string;
+  kind: RaiseKind;
+  details: string;
+  /** The inbox item of the raise. */
+  itemId: string;
+}
+
+/** An action of the Architect to record and announce. */
+export type ActionInput = Omit<ArchitectAction, "id" | "time">;
 
 export interface RunApi {
   startRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
@@ -595,6 +619,18 @@ export interface RunApi {
    * a node that is not running or has no session yet, and for a node with an open question (answerQuestion applies).
    */
   sendNodeMessage(name: string, node: string, text: string): Promise<{ ok: true } | { ok: false; reason: "unknown" | "not_running" | "question"; error: string }>;
+  /** Architect: a complete graph.json was just written by edit_graph. Cancels running nodes that were deleted and schedules new ones. */
+  syncGraph(name: string): Promise<{ removed: string[]; added: string[] }>;
+  /** Architect: let a held (or needs-user) node continue in its own conversation. Refused for any other status. */
+  releaseNode(name: string, node: string): Promise<{ ok: true } | { ok: false; error: string }>;
+  /** Architect: tell the user. Hands the node's raise items to the user and adds a needs-you notice. */
+  notifyUser(name: string, node: string | null, message: string): Promise<{ ok: true; node: string } | { ok: false; error: string }>;
+  /** Append an entry to the action log and emit it to action listeners. */
+  recordAction(name: string, action: ActionInput): Promise<ArchitectAction>;
+  /** Live action events of one graph (in-memory; the log itself is durable in the run state). */
+  watchActions(name: string, listener: (action: ArchitectAction) => void): () => void;
+  /** Queue hidden Architect turns for raises that have not been routed yet. Normally automatic. */
+  dispatchRaises(name: string): Promise<void>;
   /**
    * Forget a graph's run state (graph deletion): stop its scheduler and node sessions, then retire its run, lock and
    * node-index documents so a NEW graph of the same name starts clean (no stale status, inbox or node sessions).
@@ -797,6 +833,7 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   /** Wake (or recreate) the durable scheduler after an outside change to node statuses. */
   async function wakeRun(name: string): Promise<void> {
+    await dispatchRaises(name).catch(() => {}); // a raise goes to the Architect before anything else happens
     const doc = await readRun(name);
     if (!doc) return;
     if (!doc.runTaskId || (await taskState(doc.runTaskId)) !== "live") {
@@ -1008,6 +1045,68 @@ export function createRunEngine(opts: RunEngineOptions): {
   };
   const contains = async (ancestor: string, head: string, cwd = projectDir) =>
     (await gitRunner(["merge-base", "--is-ancestor", ancestor, head], cwd)).ok;
+
+  // ---- Architect hand-off: raises, action log ---------------------------------------------
+
+  const actionListeners = new Map<string, Set<(a: ArchitectAction) => void>>();
+  const MAX_ACTIONS = 200;
+
+  async function recordAction(name: string, input: ActionInput): Promise<ArchitectAction> {
+    const action: ArchitectAction = { id: randomUUID(), time: new Date().toISOString(), ...input };
+    await harness.commit(async (tx) => {
+      const d = await runDoc(tx, name);
+      d.actions = [...d.actions, action].slice(-MAX_ACTIONS);
+    }, ctx);
+    for (const listener of [...(actionListeners.get(name) ?? [])]) {
+      try { listener(action); } catch { /* a broken listener must not stop the action */ }
+    }
+    return action;
+  }
+
+  /** The Architect's turn ended (or it was lost): a raise it did not resolve goes to the user. */
+  async function handBack(name: string, itemId: string, why: string): Promise<void> {
+    const handed = await harness.commit(async (tx) => {
+      const d = await runDoc(tx, name);
+      const item = d.inbox.find((i) => i.id === itemId);
+      if (!item || item.resolved || item.to !== "architect") return null;
+      item.to = "user";
+      return { node: item.node, reason: item.reason ?? "raise", text: item.text };
+    }, ctx);
+    if (handed) await recordAction(name, {
+      tool: "notify_user", title: `Needs you: ${handed.node} (${handed.reason})`, reasoning: why, details: handed.text,
+    });
+  }
+
+  /** Route every raise that nobody handles yet to the Architect's background turn (once per inbox item). */
+  async function dispatchRaises(name: string): Promise<void> {
+    if (!opts.onRaise) return;
+    const doc = await readRun(name);
+    if (!doc || doc.status === "finished") return;
+    const pending = doc.inbox.filter((i) => i.kind === "raise" && !i.resolved && i.to === undefined && i.reason !== "architect-notice");
+    for (const item of pending) {
+      const claimed = await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const live = d.inbox.find((i) => i.id === item.id);
+        if (!live || live.resolved || live.to !== undefined) return false;
+        live.to = "architect";
+        return true;
+      }, ctx);
+      if (!claimed) continue;
+      const graph = await readGraph(name);
+      const handle = await opts.onRaise({
+        graph: name, node: item.node, nodeTitle: (graph && nodeOf(graph, item.node)?.title) || item.node,
+        kind: (item.reason ?? "node-failed") as RaiseKind, details: item.text, itemId: item.id,
+      }).catch(() => false as const);
+      if (handle === false) {
+        await harness.commit(async (tx) => {
+          const live = (await runDoc(tx, name)).inbox.find((i) => i.id === item.id);
+          if (live && live.to === "architect") live.to = "user";
+        }, ctx);
+        continue;
+      }
+      void handle.done.catch(() => {}).then(() => handBack(name, item.id, "The Architect's turn ended without resolving this.")).catch(() => {});
+    }
+  }
 
   async function raiseNode(name: string, nodeId: string, kind: RaiseKind, details: string, seq: number, rejectedReview?: NodeRunRec["rejectedReview"]) {
     await harness.commit(async (tx) => {
@@ -2792,6 +2891,7 @@ export function createRunEngine(opts: RunEngineOptions): {
 
         // A node may have finished inside this same scheduler invocation: clean up before it terminates.
         await cleanupDoneJoins(name, graph, context);
+        await dispatchRaises(name).catch(() => {});
         const now = await readRun(name, context);
         if (process.env.GV_DEBUG_SCHEDULE) console.error("SCHED-END", JSON.stringify({ statuses: Object.fromEntries(Object.entries(now?.nodes ?? {}).map(([k, v]) => [k, v.status])), pendingJoins: now?.pendingJoins }));
         const allRunning = Object.entries(now?.nodes ?? {}).filter(([, r]) => r.status === "running" && r.notifyKey);
@@ -2847,26 +2947,29 @@ export function createRunEngine(opts: RunEngineOptions): {
     return rec.state.status === "terminal" || rec.state.status === "completing" ? "terminal" : "live";
   };
 
+  /** The initial run record of a node that has never started. */
+  function newNodeRec(node: GraphNode): NodeRunRec {
+    return {
+      status: "waiting", conversationId: null, conversationStarted: false, submitted: false, seq: 0,
+      finishedAt: null, summary: null, outputFiles: null, failure: null,
+      notifyKey: null, nextNotes: null,
+      kind: nodeKind(node), workspace: "main", workspaceDir: projectDir,
+      attempt: 0, maxAttempts: runSettings().maxAttempts, exitCode: null, commandTaskId: null,
+      route: null, routeReason: null, loopPasses: {}, loopPending: false, loopNote: null, loopCompactionId: null, checkFailures: 0,
+
+      resumes: 0, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
+      isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
+      lane: null, branch: null, inputsMerged: false, reviewSnapshot: null, rejectedReview: null,
+    };
+  }
+
   async function createRunTask(name: string): Promise<void> {
     await harness.commit(async (tx) => {
       const doc = await runDoc(tx, name);
       const graph = await readGraph(name);
       doc.status = "running";
       for (const node of graph?.nodes ?? []) {
-        if (!doc.nodes[node.id]) {
-          doc.nodes[node.id] = {
-            status: "waiting", conversationId: null, conversationStarted: false, submitted: false, seq: 0,
-            finishedAt: null, summary: null, outputFiles: null, failure: null,
-            notifyKey: null, nextNotes: null,
-            kind: nodeKind(node), workspace: "main", workspaceDir: projectDir,
-            attempt: 0, maxAttempts: runSettings().maxAttempts, exitCode: null, commandTaskId: null,
-            route: null, routeReason: null, loopPasses: {}, loopPending: false, loopNote: null, loopCompactionId: null, checkFailures: 0,
-
-            resumes: 0, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
-            isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
-            lane: null, branch: null, inputsMerged: false, reviewSnapshot: null, rejectedReview: null,
-          };
-        }
+        if (!doc.nodes[node.id]) doc.nodes[node.id] = newNodeRec(node);
       }
       doc.runTaskId = Number(await tx.createTask(runTask, { name }, { ownership: { kind: "conversation" }, conversationId: ROOT_CONVERSATION_ID }));
     }, ctx);
@@ -2915,6 +3018,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       ...(doc.notes?.length ? { notes: doc.notes } : {}),
       ...(doc.finishedAt ? { finishedAt: doc.finishedAt } : {}),
       ...(doc.previousStatus ? { previousStatus: doc.previousStatus } : {}),
+      ...(doc.actions.length ? { actions: doc.actions } : {}),
     };
   };
 
@@ -3190,6 +3294,79 @@ export function createRunEngine(opts: RunEngineOptions): {
       return { ok: true };
     },
 
+    async syncGraph(name) {
+      const graph = await readGraph(name);
+      const doc = await readRun(name);
+      if (!graph || !doc) return { removed: [], added: [] };
+      const inGraph = new Set(graph.nodes.map((n) => n.id));
+      const removed = Object.keys(doc.nodes).filter((id) => !inGraph.has(id));
+      const added = graph.nodes.filter((n) => !doc.nodes[n.id]).map((n) => n.id);
+      // Stop deleted nodes first so none finishes into a node that no longer exists.
+      for (const id of removed) {
+        markSuperseded(name, id, doc.nodes[id]!.seq);
+        await abortConversation(doc.nodes[id]!);
+      }
+      await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        for (const id of removed) {
+          const rec = d.nodes[id];
+          if (rec?.conversationId != null) await tx.retireDoc(NodeIndex, String(rec.conversationId));
+          delete d.nodes[id];
+          delete d.joins[id];
+          delete d.forks[id];
+          d.pendingJoins = d.pendingJoins.filter((j) => j !== id);
+          for (const item of d.inbox) if (item.node === id) item.resolved = true;
+        }
+        for (const node of graph.nodes) {
+          const rec = d.nodes[node.id];
+          if (!rec) { d.nodes[node.id] = newNodeRec(node); continue; }
+          if (rec.status === "waiting" && rec.conversationId === null) rec.kind = nodeKind(node); // an edit may change the kind of a node that has not started
+        }
+        if ((removed.length || added.length) && (d.status === "done" || d.status === "attention")) d.status = "running";
+      }, ctx);
+      if (removed.length) await lockFor(name).reconcile(ctx);
+      const after = await readRun(name);
+      if ((removed.length || added.length) && after && ["running"].includes(after.status)) await wakeRun(name);
+      return { removed, added };
+    },
+
+    async releaseNode(name, node) {
+      const rec = (await readRun(name))?.nodes[node];
+      if (!rec) return { ok: false, error: `no such node "${node}" in the run` };
+      if (rec.status !== "held" && rec.status !== "needs-user") {
+        return { ok: false, error: `node "${node}" is ${rec.status}, not held: only a held node can be released` };
+      }
+      return api.retryNode(name, node);
+    },
+
+    async notifyUser(name, node, message) {
+      const doc = await readRun(name);
+      if (!doc) return { ok: false, error: "this graph has no run state yet" };
+      const target = node ?? doc.inbox.find((i) => i.kind === "raise" && !i.resolved && i.to === "architect")?.node
+        ?? Object.entries(doc.nodes).find(([, r]) => ["held", "needs-user", "failed"].includes(r.status))?.[0]
+        ?? Object.keys(doc.nodes)[0];
+      if (!target || !doc.nodes[target]) return { ok: false, error: `no such node "${target ?? node}" in the run` };
+      await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        for (const item of d.inbox) if (item.kind === "raise" && !item.resolved && item.node === target && item.to === "architect") item.to = "user";
+        d.inbox = [...d.inbox, {
+          id: `notice-${randomUUID()}`, kind: "raise", node: target, conversationId: d.nodes[target]?.conversationId ?? 0,
+          taskId: null, reason: "architect-notice", text: message, resolved: false, to: "user",
+        }];
+      }, ctx);
+      return { ok: true, node: target };
+    },
+
+    recordAction,
+    dispatchRaises,
+
+    watchActions(name, listener) {
+      let set = actionListeners.get(name);
+      if (!set) actionListeners.set(name, (set = new Set()));
+      set.add(listener);
+      return () => { set!.delete(listener); if (set!.size === 0 && actionListeners.get(name) === set) actionListeners.delete(name); };
+    },
+
     async forgetGraph(name) {
       const doc = await readRun(name);
       if (doc) {
@@ -3354,6 +3531,10 @@ export function createRunEngine(opts: RunEngineOptions): {
         const name = d.name;
         const doc = await readRun(name);
         const graph = await readGraph(name);
+        // The Architect's background turn did not survive the restart: those raises are the user's now.
+        for (const item of doc?.inbox ?? []) if (item.kind === "raise" && !item.resolved && item.to === "architect") {
+          await handBack(name, item.id, "The server restarted before the Architect resolved this.").catch(() => {});
+        }
         if (doc) {
           const raw = await harness.snapshot(RunDoc, name, ctx);
           const obsolete = Object.entries(doc.nodes).filter(([id, rec]) => {

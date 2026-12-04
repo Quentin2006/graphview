@@ -5,7 +5,7 @@ import { basename, isAbsolute, join, resolve } from "node:path";
 import type { Models } from "@earendil-works/pi-ai";
 import type { SettingsService } from "./engine/settings.ts";
 import type { ProjectSummary } from "../shared/projects.ts";
-import { createProposeHandler, createProposeSkillHandler, listArchitects } from "./architect.ts";
+import { createEditGraphHandler, createProposeHandler, createProposeSkillHandler, listArchitects, readArchitect } from "./architect.ts";
 import { SkillStore } from "./skills.ts";
 import { createEngine, type Engine } from "./engine/engine.ts";
 import { configDir, projectId } from "./engine/paths.ts";
@@ -57,6 +57,8 @@ export function createProjects(opts: ProjectsOptions): Projects {
       onPropose: createProposeHandler(projectDir, log, { models: opts.models, skills, ...(opts.settings ? { settings: opts.settings } : {}) }),
       onProposeSkill: createProposeSkillHandler(projectDir, skills),
       graphOfConversation: async (id) => (await listArchitects(projectDir)).find(([, m]) => m.conversationId === id)?.[0] ?? null,
+      conversationOfGraph: async (name) => (await readArchitect(projectDir, name))?.conversationId ?? null,
+      onEditGraph: createEditGraphHandler(projectDir, log, { models: opts.models, skills, ...(opts.settings ? { settings: opts.settings } : {}) }),
     }));
 
   // Extra (registered) projects: id -> real path, in insertion order.

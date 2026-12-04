@@ -16,6 +16,12 @@ const textOf = (content: unknown): string =>
 /** Kind of the user entry that carries upload ids in `data.images` (the message content holds the base64). */
 export const USER_WITH_IMAGES = "app.user";
 
+/**
+ * Kind of the entry of a hidden background turn (a raise the Architect must handle). The model sees the text as a user
+ * message, but it is NOT a user message: the chat never shows it, and the queued-message view skips it.
+ */
+export const SYSTEM_TURN = "app.system";
+
 /** A short text for the image parts of a message, so a tool result that is only an image still shows something. */
 const imageNote = (content: unknown): string => {
   if (!Array.isArray(content)) return "";
@@ -71,6 +77,8 @@ const KINDS: Record<string, ToolKind> = {
   list_files: "list", ls: "list",
   propose_graph: "propose", ask_user: "ask", submit_output: "submit",
   inspect_run: "other",
+  pause_run: "other", resume_run: "other", edit_graph: "other", restart_node: "other", message_node: "other",
+  release_node: "other", notify_user: "other",
 };
 const kindOf = (name: string): ToolKind => KINDS[name] ?? "other";
 
@@ -138,6 +146,11 @@ function summarize(name: string, args: any): string {
       const n = Array.isArray(g?.nodes) ? g.nodes.length : "?";
       return `propose_graph (${n} nodes)`;
     }
+    case "pause_run": case "resume_run": return name;
+    case "edit_graph": return `edit_graph (${Array.isArray(a.graph?.nodes) ? a.graph.nodes.length : "?"} nodes)`;
+    case "restart_node": return `restart_node ${a.node ?? ""}${a.fresh ? " (fresh)" : ""}`;
+    case "message_node": case "release_node": return `${name} ${a.node ?? ""}`;
+    case "notify_user": return `notify_user${a.node ? ` ${a.node}` : ""}`;
     case "inspect_run": return a.node ? `inspect_run ${a.node}` : "inspect_run (all nodes)";
     case "list_skills": return "list_skills";
     case "load_skill": return `load_skill ${a.name ?? ""}`;
@@ -192,6 +205,7 @@ export function buildItems(entries: readonly EntryLike[], live: any, inbox?: Inb
   const toolAt = new Map<string, { at: number; startedAt?: number }>();
   for (const e of entries) {
     const m = e.model?.[0];
+    if (e.kind === SYSTEM_TURN) continue;
     if (e.kind === "app.note") {
       items.push({ id: `e${e.id}`, kind: "sys", text: textOf(m?.content).replace(/^\[Graphview\]\s*/, "") });
     } else if (m?.role === "user") {

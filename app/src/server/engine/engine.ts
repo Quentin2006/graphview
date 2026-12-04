@@ -11,13 +11,14 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { ConfineError, listFilesTool, readFileOrImage, searchTool } from "./confined.ts";
 import { acquireFileLock, LockHeldError } from "./filelock.ts";
-import { buildItems, diffItems, USER_WITH_IMAGES, type ArchItem, type EntryLike, type StreamEvent } from "./items.ts";
+import { buildItems, diffItems, SYSTEM_TURN, USER_WITH_IMAGES, type ArchItem, type EntryLike, type StreamEvent } from "./items.ts";
 import { architectPrompt, listAvailableModels } from "./prompt.ts";
 import { projectDataDir } from "./paths.ts";
-import { createRunEngine, type RunApi } from "./run.ts";
+import { createRunEngine, type RaiseEvent, type RunApi } from "./run.ts";
 import { formatNodeDetail, formatRunOverview, formatUnknownNode } from "./inspect.ts";
 import { checkSkillInput, findSkillMentions, type SkillScope } from "../../shared/skills.ts";
 import type { SkillStore } from "../skills.ts";
+import type { EditGraphResult } from "../architect.ts";
 import { readJson } from "../fsutil.ts";
 import type { Graph } from "../../shared/types.ts";
 import { loadGraph, NODE_ID_RE, ROUTE_NAME_RE } from "../../shared/validate.ts";
@@ -45,6 +46,10 @@ export interface EngineOptions {
   skills?: Pick<SkillStore, "defaults" | "resolve" | "resolveWithUnknown" | "list" | "listScopeSummaries" | "get" | "listSkillProposals" | "architectSkills">;
   /** Graph owned by an Architect conversation, for inspect_run's scope check. Optional (tests without Architects). */
   graphOfConversation?(conversationId: number): Promise<string | null>;
+  /** The Architect conversation of a graph: where raises are queued. Without it nothing is routed to an Architect. */
+  conversationOfGraph?(graphName: string): Promise<number | null>;
+  /** Called by the edit_graph tool: validate (like propose_graph, goal unchanged) and write graph.json. Without it edit_graph is unavailable. */
+  onEditGraph?(graphName: string, graph: unknown): Promise<EditGraphResult>;
 }
 
 export interface Engine {
@@ -67,6 +72,16 @@ export interface Engine {
   note(conversationId: number, text: string): Promise<void>;
   /** Tells the Architect something as a user turn (starts a run if idle), shown as a system note. */
   notify(conversationId: number, text: string): Promise<void>;
+  /**
+   * Queue a HIDDEN system turn: the Architect reads `text` and acts, but the chat shows no user message. `done` resolves
+   * when the turn has been answered. Used for raises; exposed for tests and the app.
+   */
+  systemTurn(conversationId: number, text: string): Promise<{ done: Promise<unknown> }>;
+  /**
+   * Compact the Architect conversation (pi-durable compaction) into a summary of the goal, the plan and what the user
+   * wants. Called when a run starts. Resolves with the task outcome; never throws.
+   */
+  compactArchitect(conversationId: number): Promise<{ ok: boolean; error?: string }>;
   items(conversationId: number): Promise<{ items: ArchItem[]; busy: boolean }>;
   /** Streams a snapshot, then item/delta/remove/busy events. Returns a stop function. */
   watch(conversationId: number, listener: (e: StreamEvent) => void): Promise<() => Promise<void>>;
@@ -82,6 +97,47 @@ export interface Engine {
   run: RunApi;
   close(): Promise<void>;
 }
+
+/** The graph argument of propose_graph and edit_graph; validateGraph checks the kind-specific rules and topology. */
+const graphSchema = obj({
+  name: str({ description: "The current graph's exact name." }),
+  goal: str(),
+  version: int({ description: "Start at 1; the app assigns the stored version." }),
+  nodes: arr(obj({
+    id: str({ pattern: NODE_ID_RE.source }),
+    title: str(),
+    prompt: str(),
+    kind: opt(oneOf(["agent", "condition", "join", "milestone"], { description: "Defaults to agent." })),
+    input: obj({ files: arr(str(), { description: "Project-relative files or globs produced upstream." }) }),
+    output: obj({
+      files: arr(str(), { description: "Project-relative output paths or globs; empty for conditions and milestones." }),
+      summary: lit(true),
+      check: opt(nullable(str({ description: "Shell check for agents, joins, or milestones. Failure re-prompts the same node." }))),
+    }),
+    condition: opt(obj({
+      routes: arr(obj({ name: str({ pattern: ROUTE_NAME_RE.source }), description: str() }), { minItems: 2 }),
+      default: opt(str({ description: "A declared route to use if the condition omits one." })),
+    }, { description: "Required on conditions only. The condition agent calls submit_route(route, reason)." })),
+    join: opt(obj({
+      mode: oneOf(["merge-all", "pick-one"]),
+      pickBy: opt(oneOf(["agent", "user"], { description: "Required for pick-one; omit for merge-all." })),
+      criteria: opt(str({ description: "Required only for pickBy: agent." })),
+    }, { description: "Required on joins only." })),
+    model: opt(str({ description: "User-selected provider/modelId for an agent, condition, or join." })),
+    skills: opt(arr(str(), { description: "Extra non-default, non-Architect skills for agents and joins." })),
+    isolation: opt(oneOf(["container", "host"], { description: "Agent only; defaults to container." })),
+    mounts: opt(arr(obj({ path: str(), mode: oneOf(["ro", "rw"]), why: str() }), {
+      description: "Least-privilege host binds for container agents and joins.",
+    })),
+  })),
+  edges: arr(obj({
+    from: str(),
+    to: str(),
+    label: str(),
+    fork: opt(bool({ description: "True on edges that start separate branches of a fork group." })),
+    route: opt(str({ description: "A declared route name; required on every edge leaving a condition, forbidden elsewhere." })),
+  })),
+});
 
 const text = (t: string, isError = false) => ({ output: [{ type: "text" as const, text: t }], ...(isError ? { isError: true } : {}) });
 
@@ -266,47 +322,7 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
     name: "propose_graph",
     description: "Propose a complete graph of agents, read-only routing conditions, fork joins, and review milestones. A loop is a condition route to an ancestor in the same fork scope, never across a fork/join boundary. Fix validation errors and submit the complete graph again. On success the user decides whether to apply it.",
     // Describe the argument shape here; validateGraph checks kind-specific rules and topology.
-    parameters: obj({
-      graph: obj({
-        name: str({ description: "The current graph's exact name." }),
-        goal: str(),
-        version: int({ description: "Start at 1; the app assigns the stored version." }),
-        nodes: arr(obj({
-          id: str({ pattern: NODE_ID_RE.source }),
-          title: str(),
-          prompt: str(),
-          kind: opt(oneOf(["agent", "condition", "join", "milestone"], { description: "Defaults to agent." })),
-          input: obj({ files: arr(str(), { description: "Project-relative files or globs produced upstream." }) }),
-          output: obj({
-            files: arr(str(), { description: "Project-relative output paths or globs; empty for conditions and milestones." }),
-            summary: lit(true),
-            check: opt(nullable(str({ description: "Shell check for agents, joins, or milestones. Failure re-prompts the same node." }))),
-          }),
-          condition: opt(obj({
-            routes: arr(obj({ name: str({ pattern: ROUTE_NAME_RE.source }), description: str() }), { minItems: 2 }),
-            default: opt(str({ description: "A declared route to use if the condition omits one." })),
-          }, { description: "Required on conditions only. The condition agent calls submit_route(route, reason)." })),
-          join: opt(obj({
-            mode: oneOf(["merge-all", "pick-one"]),
-            pickBy: opt(oneOf(["agent", "user"], { description: "Required for pick-one; omit for merge-all." })),
-            criteria: opt(str({ description: "Required only for pickBy: agent." })),
-          }, { description: "Required on joins only." })),
-          model: opt(str({ description: "User-selected provider/modelId for an agent, condition, or join." })),
-          skills: opt(arr(str(), { description: "Extra non-default, non-Architect skills for agents and joins." })),
-          isolation: opt(oneOf(["container", "host"], { description: "Agent only; defaults to container." })),
-          mounts: opt(arr(obj({ path: str(), mode: oneOf(["ro", "rw"]), why: str() }), {
-            description: "Least-privilege host binds for container agents and joins.",
-          })),
-        })),
-        edges: arr(obj({
-          from: str(),
-          to: str(),
-          label: str(),
-          fork: opt(bool({ description: "True on edges that start separate branches of a fork group." })),
-          route: opt(str({ description: "A declared route name; required on every edge leaving a condition, forbidden elsewhere." })),
-        })),
-      }),
-    }),
+    parameters: obj({ graph: graphSchema }),
     replay: "safe", // storing the same proposal twice is harmless
     execute: async (args, api) => {
       const r = await opts.onPropose(Number(api.conversationId), args.graph);
@@ -314,9 +330,111 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
     },
   });
 
+
+  // ---- run control (Architect actions on the running graph) -----------------------------
+  const KIND_MEANING: Record<string, string> = {
+    "check-failed": "the node's output check failed repeatedly (it ran the raiseAfter limit)",
+    "loop-exhausted": "a condition looped back the raiseAfter limit number of times",
+    "max-attempts": "the node used all its attempts",
+    "node-failed": "the node failed for good",
+    conflict: "a merge conflict outside a join",
+    contract: "the node's output contract was violated (missing or invalid output files)",
+    "changes-requested": "the milestone review asked for changes",
+    "base-moved": "the base branch moved ahead of the graph branch, so no clean pull request can be opened",
+    "merge-denied": "the user denied the merge",
+  };
+  function raiseTurnText(e: RaiseEvent): string {
+    return `[Graphview background event — this is NOT a message from the user]
+Graph "${e.graph}": node "${e.node}" (${e.nodeTitle}) was raised: ${e.kind} — ${KIND_MEANING[e.kind] ?? "needs attention"}.
+
+Details:
+${e.details}
+
+The node is held until you resolve it; the other nodes keep running. Look at it with inspect_run (pass the node id), then resolve it with ONE action: restart_node (continue its conversation, or fresh: true for a new one), release_node (let the held node continue), message_node (steer a running node), edit_graph (change the graph; the goal cannot change), pause_run / resume_run. Give a short "reasoning" with each action.
+If you cannot fix it, call notify_user with a clear explanation: that puts it in the user's inbox and sends a desktop notification. If this turn ends without resolving it, it is handed to the user automatically.
+Do not write a chat reply for the user unless you need to say something that notify_user cannot.`;
+  }
+
+  /** The graph this Architect conversation owns, or an error text. */
+  async function graphOfArchitect(api: any): Promise<{ name: string } | { error: string }> {
+    if (!opts.graphOfConversation) return { error: "this engine has no Architect-to-graph mapping; run control is unavailable" };
+    const name = await opts.graphOfConversation(Number(api.conversationId));
+    return name ? { name } : { error: `no graph is owned by conversation ${api.conversationId}` };
+  }
+  /** One run-control tool: resolves the graph, runs `act`, and logs the action it returns (or an error text). */
+  const controlTool = (name: string, description: string, parameters: any, act: (g: string, a: any) => Promise<{ title: string; details: string; reply: string } | { error: string }>) =>
+    defineTool({
+      name, description, parameters,
+      replay: "unsafe",
+      execute: async (a: any, api: any) => {
+        try {
+          const g = await graphOfArchitect(api);
+          if ("error" in g) return text(`error: ${g.error}`, true);
+          const done = await act(g.name, a);
+          if ("error" in done) return text(`error: ${done.error}`, true);
+          await run.api.recordAction(g.name, { tool: name, title: done.title, reasoning: String(a.reasoning ?? "").trim(), details: done.details });
+          return text(done.reply);
+        } catch (e) {
+          return text(`error: ${(e as Error).message}`, true);
+        }
+      },
+    });
+  const reasoningArg = opt(str({ description: "Short reason for this action; it is shown to the user in the action log." }));
+  const nodeArg = str({ description: "Node id" });
+
+  const pauseRunTool = controlTool("pause_run", "Pause the running graph: running nodes are stopped and resume where they left off when you or the user resume it.", obj({ reasoning: reasoningArg }), async (g) => {
+    const r = await run.api.pauseRun(g);
+    return r.ok ? { title: "Paused the run", details: "", reply: "the run is paused" } : { error: r.error };
+  });
+  const resumeRunTool = controlTool("resume_run", "Resume a paused (or stopped) graph run.", obj({ reasoning: reasoningArg }), async (g) => {
+    const view = await run.api.runView(g);
+    if (!view) return { error: "this graph has no run yet; the user starts it with Run" };
+    if (view.status === "running") return { error: "the run is already running" };
+    const r = await run.api.startRun(g);
+    return r.ok ? { title: "Resumed the run", details: "", reply: "the run is resumed" } : { error: r.error };
+  });
+  const editGraphTool = controlTool("edit_graph",
+    "Apply a complete updated graph to the graph NOW, without the user's Apply: validated exactly like propose_graph, but the goal must stay unchanged (changing the goal goes through propose_graph). Running nodes you delete are cancelled; new nodes are scheduled. Send the complete graph.",
+    obj({ graph: graphSchema, reasoning: reasoningArg }), async (g, a) => {
+      if (!opts.onEditGraph) return { error: "edit_graph is unavailable in this engine" };
+      const r = await opts.onEditGraph(g, a.graph);
+      if (!r.ok) return { error: r.text };
+      const synced = await run.api.syncGraph(g);
+      const parts = [...synced.removed.map((id) => `Removed node ${id}`), ...synced.added.map((id) => `Added node ${id}`)];
+      const title = parts.length ? parts.join("; ") : `Edited the graph${r.diff?.[0] ? `: ${r.diff[0]}` : ""}`;
+      const note = [synced.removed.length ? `cancelled/removed: ${synced.removed.join(", ")}` : "", synced.added.length ? `scheduled: ${synced.added.join(", ")}` : ""].filter(Boolean).join("; ");
+      return { title, details: (r.diff ?? []).join("\n"), reply: `${r.text}${note ? `; ${note}` : ""}` };
+    });
+  const restartNodeTool = controlTool("restart_node",
+    "Re-run a node. By default it continues its own conversation with the repair notes; fresh: true starts a new conversation (uncommitted work is stashed). A running node can only be restarted with fresh: true; steer it with message_node otherwise.",
+    obj({ node: nodeArg, fresh: opt(bool()), reasoning: reasoningArg }), async (g, a) => {
+      const r = await run.api.retryNode(g, String(a.node), { fresh: a.fresh === true });
+      return r.ok ? { title: `Restarted node ${a.node}${a.fresh ? " (fresh conversation)" : ""}`, details: "", reply: `node ${a.node} restarts` } : { error: r.error };
+    });
+  const messageNodeTool = controlTool("message_node",
+    "Steer a RUNNING node: your text reaches its agent at the next turn boundary as a steering message.",
+    obj({ node: nodeArg, text: str(), reasoning: reasoningArg }), async (g, a) => {
+      const r = await run.api.sendNodeMessage(g, String(a.node), String(a.text));
+      return r.ok ? { title: `Messaged node ${a.node}`, details: String(a.text), reply: `message queued for node ${a.node}` } : { error: r.error };
+    });
+  const releaseNodeTool = controlTool("release_node",
+    "Let a HELD node (raised, waiting for you) continue in its own conversation. Refused for nodes that are not held.",
+    obj({ node: nodeArg, reasoning: reasoningArg }), async (g, a) => {
+      const r = await run.api.releaseNode(g, String(a.node));
+      return r.ok ? { title: `Released node ${a.node}`, details: "", reply: `node ${a.node} continues` } : { error: r.error };
+    });
+  const notifyUserTool = controlTool("notify_user",
+    "Tell the user something they must act on (a problem you cannot fix): adds a needs-you item to the graph's inbox and sends a desktop notification. Use it for raises you cannot resolve.",
+    obj({ message: str({ description: "What happened, what you tried, what you need." }), node: opt(str({ description: "The node it is about; default: the node in question." })), reasoning: reasoningArg }), async (g, a) => {
+      const message = String(a.message ?? "").trim();
+      if (!message) return { error: "message must not be empty" };
+      const r = await run.api.notifyUser(g, a.node ? String(a.node) : null, message);
+      return r.ok ? { title: `Notified you: ${message.split(/\r?\n/)[0]!.slice(0, 100)}`, details: message, reply: `the user was notified about ${r.node}` } : { error: r.error };
+    });
+
   const registry = createRegistry();
   // Phase 3: the scheduler task (registered under its own extension; it selects nothing) and the node tools.
-  const architectExtension = defineExtension({ name: "graphview-architect", tools: [readTool, listTool, searchT, inspectTool, runCommandTool, proposeTool, listSkillsTool, loadSkillTool, proposeSkillTool] as any });
+  const architectExtension = defineExtension({ name: "graphview-architect", tools: [readTool, listTool, searchT, inspectTool, runCommandTool, proposeTool, pauseRunTool, resumeRunTool, editGraphTool, restartNodeTool, messageNodeTool, releaseNodeTool, notifyUserTool, listSkillsTool, loadSkillTool, proposeSkillTool] as any });
   const run = createRunEngine({
     projectDir: opts.projectDir,
     ...(opts.skills ? { skills: opts.skills } : {}),
@@ -324,6 +442,14 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
     context: BACKGROUND_CONTEXT,
     models: opts.models,
     ...(opts.settings ? { resolveNodeModel: () => opts.settings!.resolveNodeModel() } : {}),
+    // A raise becomes a hidden background turn of the graph's Architect (no Architect: the user handles it).
+    ...(opts.conversationOfGraph ? {
+      onRaise: async (e: RaiseEvent) => {
+        const id = await opts.conversationOfGraph!(e.graph).catch(() => null);
+        if (id == null || !(await harness.conversation(id as any, ctx).catch(() => undefined))) return false as const;
+        return submitSystemTurn(id, raiseTurnText(e));
+      },
+    } : {}),
   });
   // Node conversations select "graphview-node" by name, so it must be in the registry too.
   registry.install(run.nodeExtension);
@@ -359,6 +485,11 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
       { type: "write", entry: { kind: "app.note", model: [{ role: "user", content: `[Graphview] ${message}`, timestamp: Date.now() }] } } as any,
       ctx,
     );
+  };
+
+  const submitSystemTurn = async (id: number, message: string): Promise<{ done: Promise<unknown> }> => {
+    const submission = await (await conv(id)).submit({ type: "input", content: message, entry: { kind: SYSTEM_TURN } }, ctx);
+    return { done: submission.wait(ctx) };
   };
 
   const watches = new Set<() => Promise<void>>();
@@ -445,6 +576,21 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
         { type: "input", content: `[Graphview] ${message}`, entry: { kind: "app.note" } },
         ctx,
       );
+    },
+    systemTurn: submitSystemTurn,
+    async compactArchitect(id) {
+      try {
+        const c = await conv(id);
+        const taskId = await c.compact(
+          "This conversation continues as the supervisor of a running graph. Keep a compact summary of: the graph's goal, the plan (each node and why it exists, how they connect), what the user wants and the preferences, constraints and decisions they stated, and any open questions. Drop exploration details (file listings, command output, rejected drafts).",
+          ctx,
+        );
+        const task = await harness.waitForTask(taskId as never, ctx);
+        const outcome = task.state.outcome;
+        return outcome.status === "completed" ? { ok: true } : { ok: false, error: outcome.status === "failed" ? outcome.error.message : outcome.status };
+      } catch (e) {
+        return { ok: false, error: (e as Error).message };
+      }
     },
     async hasConversation(id) {
       return (await harness.conversation(id as any, ctx)) !== undefined;

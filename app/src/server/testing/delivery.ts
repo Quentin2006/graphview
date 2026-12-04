@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
 import { createApp } from "../app.ts";
-import { createEngine, type Engine } from "../engine/engine.ts";
+import { createEngine, type Engine, type EngineOptions } from "../engine/engine.ts";
 import { resetTestFakePodman, testFakePodman } from "../engine/run.ts";
 import { resetPodmanCache } from "../engine/podman.ts";
 import { directiveModels } from "../engine/directive-model.ts";
@@ -60,8 +60,8 @@ export function deliveryFixture(graph: Graph, built = directiveModels()) {
   return {
     root, repo, dataDir, graph, git, podman, close, view, post, branch: `gv/${graph.name}/main`,
     get engine() { return active!; },
-    async open() {
-      active = await createEngine({ projectDir: repo, dataDir, models: built.models, onPropose: async () => ({ ok: true, text: "stub" }) });
+    async open(extra: Partial<EngineOptions> = {}) {
+      active = await createEngine({ projectDir: repo, dataDir, models: built.models, onPropose: async () => ({ ok: true, text: "stub" }), ...extra });
       app = createApp({ projectDir: repo, engine: active, defaultModel: built.model });
     },
     async start() { expect((await post("/run")).status).toBe(200); },

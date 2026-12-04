@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { ReactFlowProvider } from "@xyflow/react";
-import { maxAttemptRaiseIds, type LiveRunState } from "../shared/runstate.ts";
+import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runstate.ts";
 import { isHeldStatus, ST, type RunNodeStatus } from "./status.ts";
 import { graphTitle } from "../shared/graphTitle.ts";
 import { openGraphState, startDraftState } from "./draft.ts";
@@ -38,8 +38,9 @@ interface Current { projectId: string; name: string | null }
 function countRunAttention(run: LiveRunState | null): number {
   if (!run) return 0;
   const open = run.inbox.filter((i) => !i.resolved);
+  // A raise the Architect is still handling does not need the user yet.
   const represented = new Set(open.map((i) => i.node));
-  return open.length + Object.entries(run.nodes).filter(([id, n]) => isHeldStatus(n.status) && !represented.has(id)).length;
+  return open.filter(needsUser).length + Object.entries(run.nodes).filter(([id, n]) => isHeldStatus(n.status) && !represented.has(id)).length;
 }
 
 const NO_STATUSES: Record<string, RunNodeStatus> = {};

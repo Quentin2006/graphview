@@ -1,0 +1,233 @@
+// The Architect's control of the running graph: raises become hidden background turns, edit_graph changes the live
+// graph, and every run-control action lands in the action log.
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Message } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { afterEach, expect, it, vi } from "vitest";
+import type { ArchitectAction } from "../../shared/runstate.ts";
+import type { Graph } from "../../shared/types.ts";
+import { createApp } from "../app.ts";
+import { createEditGraphHandler, writeArchitect } from "../architect.ts";
+import { agent, deliveryFixture, edge, graphOf, until } from "../testing/delivery.ts";
+import { directiveModels } from "./directive-model.ts";
+import { SYSTEM_TURN } from "./items.ts";
+
+let fixture: ReturnType<typeof deliveryFixture> | undefined;
+let dataDir: string | undefined;
+afterEach(async () => {
+  await fixture?.dispose();
+  fixture = undefined;
+  if (dataDir) rmSync(dataDir, { recursive: true, force: true });
+  dataDir = undefined;
+  delete process.env.GRAPHVIEW_DATA_DIR;
+});
+
+const textOf = (c: unknown): string => typeof c === "string" ? c : Array.isArray(c) ? c.map((p: any) => (p?.type === "text" ? p.text : "")).join("") : "";
+
+/** A fixture with a scripted Architect: `seen` collects what it was told, `plan` sets the tool call it makes on its next turn. */
+async function setup(graph: Graph) {
+  dataDir = mkdtempSync(join(tmpdir(), "gv-architect-control-"));
+  process.env.GRAPHVIEW_DATA_DIR = dataDir;
+  const seen: string[] = [];
+  let next: { name: string; args: unknown } | null = null;
+  const architect = (ctx: { messages: Message[] }) => {
+    const last = ctx.messages.at(-1)!;
+    if (last.role === "toolResult") return fauxAssistantMessage("Handled.");
+    seen.push(textOf(last.content));
+    if (next) {
+      const call = next;
+      next = null;
+      return fauxAssistantMessage(fauxToolCall(call.name, call.args as any), { stopReason: "toolUse" });
+    }
+    return fauxAssistantMessage("Noted.");
+  };
+  const built = directiveModels(architect);
+  const f = deliveryFixture(graph, built);
+  fixture = f;
+  let architectId = -1;
+  await f.open({
+    graphOfConversation: async (id) => id === architectId ? graph.name : null,
+    conversationOfGraph: async (name) => name === graph.name ? architectId : null,
+    onEditGraph: createEditGraphHandler(f.repo),
+  });
+  architectId = await f.engine.createArchitect({ graphName: graph.name, model: built.model });
+  return {
+    fixture: f, seen, architectId,
+    plan: (name: string, args: unknown) => { next = { name, args }; },
+    graphJson: () => JSON.parse(readFileSync(join(f.repo, ".graph", graph.name, "graph.json"), "utf8")) as Graph,
+    /** The Architect's latest finished call of a tool. */
+    tool: (name: string) => until(`${name} tool result`, async () => {
+      const item = (await f.engine.items(architectId)).items.filter((i) => i.kind === "tool" && i.name === name && i.status !== "running").at(-1);
+      return item?.kind === "tool" ? item : undefined;
+    }),
+  };
+}
+
+const broken = () => agent("bad", "SUBMIT", ["missing.txt"]); // declares an output it never writes: a contract violation
+const fine = () => agent("ok", "WRITE ok.txt|fine; SUBMIT", ["ok.txt"]);
+
+it("a raise queues a hidden background turn to the Architect and holds only that node", async () => {
+  const t = await setup(graphOf([broken(), fine()]));
+  await t.fixture.start();
+  await t.fixture.inbox("bad", "raise");
+  const told = await until("the Architect to be told", () => t.seen.find((s) => s.includes("background event")));
+  expect(told).toContain('node "bad"');
+  expect(told).toContain("contract");
+  expect(told).toContain("NOT a message from the user");
+  const run = await t.fixture.done();
+  expect(run.nodes.bad.status).toBe("held");
+  expect(run.nodes.ok.status).toBe("done"); // the other node kept running
+  // not a user message: the chat shows no user item for it
+  const items = (await t.fixture.engine.items(t.architectId)).items;
+  expect(items.filter((i) => i.kind === "user")).toEqual([]);
+  expect(SYSTEM_TURN).toBe("app.system");
+  // the Architect's turn ended without resolving it: the raise goes to the user and the escalation is logged
+  const handed = await until("the raise handed to the user", async () => (await t.fixture.view()).inbox.find((i) => i.reason === "contract" && i.to === "user"));
+  expect(handed.resolved).toBe(false);
+  const after = await t.fixture.view();
+  expect(after.nodes.bad.status).toBe("held");
+  expect(after.actions?.find((a) => a.tool === "notify_user")).toMatchObject({ title: expect.stringContaining("bad") });
+});
+
+it("a raise belongs to the user alone when the graph has no Architect", async () => {
+  const f = deliveryFixture(graphOf([broken()]));
+  fixture = f;
+  await f.open({ conversationOfGraph: async () => null });
+  await f.start();
+  const item = await f.inbox("bad", "raise");
+  expect((await f.done()).nodes.bad.status).toBe("held");
+  await until("routed to the user", async () => (await f.view()).inbox.find((i) => i.id === item.id && i.to === "user"));
+});
+
+it("the Architect resolves a raise with release_node and the action is logged with its reasoning", async () => {
+  const t = await setup(graphOf([broken()]));
+  t.plan("release_node", { node: "bad", reasoning: "Try the node once more" });
+  await t.fixture.start();
+  const result = await t.tool("release_node");
+  expect(result.status).toBe("done");
+  const run = await until("the action in the run state", async () => { const v = await t.fixture.view(); return v.actions?.length ? v : undefined; });
+  expect(run.actions![0]).toMatchObject({
+    tool: "release_node", title: "Released node bad", reasoning: "Try the node once more", details: "",
+    id: expect.any(String), time: expect.any(String),
+  });
+});
+
+it("edit_graph rejects a changed goal and leaves graph.json and the log alone", async () => {
+  const graph = graphOf([agent("a", "ASK keep going"), fine()]);
+  const t = await setup(graph);
+  await t.fixture.start();
+  await t.fixture.inbox("a", "question");
+  t.plan("edit_graph", { graph: { ...graph, goal: "A different goal", nodes: [fine()] }, reasoning: "Drop a" });
+  await t.fixture.engine.sendMessage(t.architectId, "please edit");
+  const result = await t.tool("edit_graph");
+  expect(result.status).toBe("error");
+  expect(result.result).toContain("may not change the graph's goal");
+  expect(t.graphJson()).toMatchObject({ goal: "Delivery tests", version: 1 });
+  expect(t.graphJson().nodes.map((n) => n.id)).toEqual(["a", "ok"]);
+  const run = await t.fixture.view();
+  expect(run.nodes.a.status).toBe("running");
+  expect(run.actions ?? []).toEqual([]);
+});
+
+it("edit_graph applies a valid edit live: cancels a deleted running node, schedules the new one and logs it", async () => {
+  const graph = graphOf([agent("a", "ASK keep going"), fine()]);
+  const t = await setup(graph);
+  const live: ArchitectAction[] = [];
+  const stop = t.fixture.engine.run.watchActions(graph.name, (a) => live.push(a));
+  await t.fixture.start();
+  await t.fixture.inbox("a", "question");
+  const next = { ...graph, nodes: [fine(), agent("d", "WRITE d.txt|new; SUBMIT", ["d.txt"])], edges: [] };
+  t.plan("edit_graph", { graph: next, reasoning: "a is stuck asking; replace it with d" });
+  await t.fixture.engine.sendMessage(t.architectId, "please edit");
+  const result = await t.tool("edit_graph");
+  expect(result.status).toBe("done");
+  const run = await until("d done and a gone", async () => {
+    const v = await t.fixture.view();
+    return v.nodes.d?.status === "done" && !v.nodes.a ? v : undefined;
+  });
+  expect(Object.keys(run.nodes).sort()).toEqual(["d", "ok"]);
+  expect(run.inbox.filter((i) => i.node === "a" && !i.resolved)).toEqual([]); // the cancelled node's question is gone
+  expect(t.graphJson().nodes.map((n) => n.id)).toEqual(["ok", "d"]);
+  expect(t.graphJson()).toMatchObject({ goal: "Delivery tests", version: 2 });
+  expect((await t.fixture.done()).status).toBe("done");
+  // the action log: durable in the run state, over the API, and live
+  expect(run.actions).toHaveLength(1);
+  expect(run.actions![0]).toMatchObject({
+    tool: "edit_graph", title: "Removed node a; Added node d", reasoning: "a is stuck asking; replace it with d",
+  });
+  expect(run.actions![0]!.details).toContain("d");
+  const app = createApp({ projectDir: t.fixture.repo, engine: t.fixture.engine });
+  const response = await app.request(`/api/graphs/${graph.name}/run/actions`);
+  expect(response.status).toBe(200);
+  expect((await response.json() as { actions: ArchitectAction[] }).actions.map((a) => a.id)).toEqual([run.actions![0]!.id]);
+  expect(live.map((a) => a.id)).toEqual([run.actions![0]!.id]);
+  stop();
+});
+
+it("edit_graph validates like propose_graph and refuses a graph with no applied graph.json", async () => {
+  const graph = graphOf([fine()]);
+  const t = await setup(graph);
+  const edit = createEditGraphHandler(t.fixture.repo);
+  const bad = await edit(graph.name, { ...graph, nodes: [{ ...fine(), id: "Bad Id" }] });
+  expect(bad.ok).toBe(false);
+  expect(bad.text).toContain("call edit_graph again");
+  expect(t.graphJson().nodes.map((n) => n.id)).toEqual(["ok"]);
+  expect(await edit("nope", graph)).toMatchObject({ ok: false, text: expect.stringContaining("propose_graph") });
+  expect((await edit(graph.name, { ...graph, goal: undefined })).ok).toBe(false);
+  const good = await edit(graph.name, { ...graph, nodes: [fine(), agent("z", "SUBMIT", ["z.txt"], { input: { files: ["ok.txt"] } })], edges: [edge("ok", "z")] });
+  expect(good).toMatchObject({ ok: true });
+});
+
+it("records pause, resume and notify_user in the action log; a refused action is not logged", async () => {
+  const t = await setup(graphOf([agent("a", "ASK keep going")]));
+  await t.fixture.start();
+  await t.fixture.inbox("a", "question");
+  let calls = 0;
+  const call = async (name: string, args: unknown) => {
+    t.plan(name, args);
+    calls++;
+    await t.fixture.engine.sendMessage(t.architectId, `do ${name}`);
+    await until(`turn ${calls} answered`, async () => (await t.fixture.engine.items(t.architectId)).items.filter((i) => i.kind === "ai" && i.text === "Handled.").length >= calls);
+    return t.tool(name);
+  };
+  // a question is open: steering is refused, nothing is logged
+  expect((await call("message_node", { node: "a", text: "hello" })).status).toBe("error");
+  expect((await t.fixture.view()).actions ?? []).toEqual([]);
+  expect((await call("notify_user", { message: "Please decide about a.\nIt keeps asking.", node: "a", reasoning: "needs a human" })).status).toBe("done");
+  // the notice is a needs-you inbox item on the node (it resolves when the node runs again)
+  expect((await t.fixture.view()).inbox.find((i) => i.reason === "architect-notice")).toMatchObject({
+    kind: "raise", node: "a", to: "user", resolved: false, text: "Please decide about a.\nIt keeps asking.",
+  });
+  expect((await call("pause_run", { reasoning: "look at it" })).status).toBe("done");
+  expect((await call("resume_run", {})).status).toBe("done");
+  const run = await t.fixture.view();
+  expect(run.actions!.map((a) => [a.tool, a.title])).toEqual([
+    ["notify_user", "Notified you: Please decide about a."], ["pause_run", "Paused the run"], ["resume_run", "Resumed the run"],
+  ]);
+  expect(run.actions![0]).toMatchObject({ reasoning: "needs a human", details: "Please decide about a.\nIt keeps asking." });
+  expect(run.actions![1]).toMatchObject({ reasoning: "look at it" });
+});
+
+it("compacts the Architect conversation and never throws", async () => {
+  const t = await setup(graphOf([fine()]));
+  await t.fixture.engine.sendMessage(t.architectId, "Build the thing, keep it small");
+  await until("the Architect answered", async () => (await t.fixture.engine.items(t.architectId)).items.some((i) => i.kind === "ai"));
+  expect(typeof (await t.fixture.engine.compactArchitect(t.architectId)).ok).toBe("boolean");
+  expect(await t.fixture.engine.compactArchitect(99_999)).toMatchObject({ ok: false });
+});
+
+it("starting a run compacts the Architect conversation once, not a resume", async () => {
+  const t = await setup(graphOf([agent("a", "ASK keep going")]));
+  await writeArchitect(t.fixture.repo, "delivery", { conversationId: t.architectId, goal: "Delivery tests", model: "faux/faux" });
+  const compact = vi.spyOn(t.fixture.engine, "compactArchitect");
+  await t.fixture.start();
+  await until("compaction requested", () => compact.mock.calls.length > 0);
+  expect(compact).toHaveBeenCalledWith(t.architectId);
+  await t.fixture.inbox("a", "question");
+  expect(await t.fixture.engine.run.pauseRun("delivery")).toEqual({ ok: true });
+  await t.fixture.start(); // resume: the nodes already have conversations
+  await new Promise((r) => setTimeout(r, 100));
+  expect(compact).toHaveBeenCalledTimes(1);
+});

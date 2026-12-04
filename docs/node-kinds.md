@@ -147,6 +147,10 @@ raise(graphName: string, nodeId: string, kind: RaiseKind, details: string): void
 ```
 Sets node status to `"held"` (others continue), creates inbox item of type `"raise"`. A later phase routes raises to the Architect.
 
+### Who handles a raise
+
+If the graph has an Architect, every raise (also `node-failed`, `base-moved`, `merge-denied`) queues a **hidden system turn** to its conversation (not a user message; the chat never shows it). The raise inbox item carries `to: "architect"`; the node stays held and the other nodes keep running. The Architect resolves it with a run-control action (`restart_node`, `release_node`, `message_node`, `edit_graph`, `pause_run`/`resume_run`) or calls `notify_user`. A raise still unresolved when the Architect's turn ends (or after a server restart) is handed to the user (`to: "user"`, needs-you item + notification). Without an Architect the user handles it. Every run-control action is logged in the run state (`actions`: id, time, tool, title, reasoning, details), served with the run view and `GET /graphs/:name/run/actions`, and streamed as an `action` event on the run stream. When a run starts, the Architect conversation is compacted.
+
 ### Global limits (never graph fields)
 
 All numeric bounds live in **Run settings** (`settings.json`, global, not per-project). The Architect must not be able to set these on any graph or node.

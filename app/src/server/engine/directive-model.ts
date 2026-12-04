@@ -4,7 +4,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 
 /** DIRECTIVE: WRITE path|content; BASH command; ASKOPT question|a,b; PICK branch|reason; VERDICT approve|summary; SUBMIT. */
-export function directiveModels() {
+export function directiveModels(architect?: (ctx: { messages: Message[] }) => ReturnType<typeof fauxAssistantMessage>) {
   const faux = fauxProvider();
   const models = createModels();
   models.setProvider(faux.provider);
@@ -15,7 +15,10 @@ export function directiveModels() {
   const reply = (ctx: { messages: Message[] }) => {
     const msgs = ctx.messages;
     const sys = msgs.find((m) => m.role === "system");
-    const plan = (/DIRECTIVE: (.*)/.exec(sys ? getSystemMessageText(sys as any) : "")?.[1] ?? "");
+    const sysText = sys ? getSystemMessageText(sys as any) : "";
+    // The Architect's conversation shares the model: a scripted responder plays it.
+    if (architect && sysText.includes("You are the Architect in Graphview")) return architect(ctx);
+    const plan = (/DIRECTIVE: (.*)/.exec(sysText)?.[1] ?? "");
     const actions = plan.split(";").map((s) => s.trim()).filter(Boolean);
     const first = textOf(msgs.find((m) => m.role === "user")?.content);
     const lastUser = msgs.findLastIndex((m) => m.role === "user");

@@ -90,7 +90,27 @@ export interface LiveInboxItem {
   options?: string[];
   reason?: string;
   resolved?: boolean;
+  /**
+   * Who is handling a raise: "architect" while its background turn is queued or running (the user need not act yet),
+   * "user" once the Architect could not fix it (notify_user, or its turn ended) or no Architect exists. Absent on old runs.
+   */
+  to?: "architect" | "user";
 }
+
+/** One run-control action the Architect took on the running graph (action log). */
+export type ArchitectAction = {
+  id: string;
+  /** ISO time. */
+  time: string;
+  /** Tool name: pause_run, resume_run, edit_graph, restart_node, message_node, release_node, notify_user. */
+  tool: string;
+  /** One line, e.g. "Removed node lint". */
+  title: string;
+  /** Short reason the Architect gave. */
+  reasoning: string;
+  /** The graph diff, the message sent, ... */
+  details: string;
+};
 
 /** The current graph PR, not a record of individual node submissions. */
 export type GraphPrInfo = {
@@ -115,10 +135,15 @@ export interface LiveRunState {
   /** When the graph was finished, and the status it had before finishing. */
   finishedAt?: string;
   previousStatus?: GraphStatus;
+  /** What the Architect did to this run, oldest first. */
+  actions?: ArchitectAction[];
 }
+
+/** Raise items still waiting for the user (not for the Architect). */
+export const needsUser = (item: LiveInboxItem): boolean => !item.resolved && !(item.kind === "raise" && item.to === "architect");
 
 /** Identify newly stopped nodes even if another inbox item was resolved between client polls. */
 export function maxAttemptRaiseIds(run: LiveRunState | null | undefined): string[] {
-  return run?.inbox.filter((i) => !i.resolved && i.kind === "raise" && i.reason === "max-attempts" &&
+  return run?.inbox.filter((i) => !i.resolved && i.kind === "raise" && i.reason === "max-attempts" && i.to !== "architect" &&
     run.nodes[i.node]?.status === "needs-user").map((i) => i.id) ?? [];
 }

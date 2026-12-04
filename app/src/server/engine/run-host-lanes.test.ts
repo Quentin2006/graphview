@@ -82,12 +82,6 @@ function milestoneModels() {
       return fauxAssistantMessage(fauxToolCall("write", { path: rest.slice(0, i).trim(), content: rest.slice(i + 1) }), { stopReason: "toolUse" });
     }
     if (action.startsWith("BASH ")) return fauxAssistantMessage(fauxToolCall("bash", { command: action.slice(5) }), { stopReason: "toolUse" });
-    if (action.startsWith("COMMIT ")) {
-      const rest = action.slice(7), i = rest.indexOf("|");
-      return fauxAssistantMessage(fauxToolCall("commit", {
-        message: rest.slice(0, i).trim(), files: rest.slice(i + 1).split(",").map((s) => s.trim()),
-      }), { stopReason: "toolUse" });
-    }
     if (action === "SUBMIT") return fauxAssistantMessage(fauxToolCall("submit_output", { files: [], summary: "done" }), { stopReason: "toolUse" });
     return fauxAssistantMessage("idle.");
   };
@@ -106,7 +100,7 @@ async function setup(graph: Graph, opts: { github?: boolean; milestone?: boolean
   initRepo({ ...graph, defaultModel: "faux/faux-1" });
   const { models } = opts.milestone ? milestoneModels() : nodeModels();
   setIsolationSettingsProvider(() => ({
-    prBackend: opts.github ? "github" : "local", reviewRounds: 3, reviewModel: null,
+    prBackend: opts.github ? "github" : "local",
   }));
   if (opts.github) { process.env.GV_TEST_FAKE_GH = "1"; resetTestFakeGh(); }
   engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
@@ -145,16 +139,12 @@ describe("host-lane engine", () => {
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const done = await waitDone("g");
     expect(Object.values(done.nodes).map((n) => n.status)).toEqual(["done", "done"]);
-    // One lane, one clone, two per-node branches in the same clone.
+    // One lane, one clone, one lane branch in the same clone.
     expect(done.lanes && Object.keys(done.lanes)).toHaveLength(1);
     expect(done.nodes.a.isolation).toBe("host");
     expect(done.nodes.b.isolation).toBe("host");
     expect(done.nodes.a.lane).toBe(done.nodes.b.lane);
     // Each node gets its own PR and they are merged.
-    expect(done.nodes.a.pr?.head).toBe("gv/g/n/a");
-    expect(done.nodes.b.pr?.head).toBe("gv/g/n/b");
-    expect(done.nodes.a.pr?.state).toBe("merged");
-    expect(done.nodes.b.pr?.state).toBe("merged");
     const lane = done.lanes![Object.keys(done.lanes!)[0]!]!;
     expect(lane.dir).toContain(join("lanes"));
     expect(lane.isolation).toBe("host");
@@ -162,8 +152,8 @@ describe("host-lane engine", () => {
     const branches = git(["branch", "--list"]);
     expect(branches).toContain("gv/g/main");
     const log = git(["log", "--oneline", "gv/g/main"]);
-    expect(log).toMatch(/Node b/);
-    expect(log).toMatch(/Node a/);
+    expect(log).toMatch(/g\/b/);
+    expect(log).toMatch(/g\/a/);
     // The second node sees the first node's work in the lane clone.
     expect(readFileSync(join(lane.dir, "src/a.ts"), "utf8")).toBe("A");
     expect(readFileSync(join(lane.dir, "src/b.ts"), "utf8")).toBe("B");
@@ -183,8 +173,6 @@ describe("host-lane engine", () => {
     expect(Object.values(done.nodes).map((n) => n.status)).toEqual(["done", "done"]);
     expect(done.nodes.a.isolation).toBe("host");
     expect(done.nodes.b.isolation).toBe("host");
-    expect(done.nodes.a.pr?.state).toBe("merged");
-    expect(done.nodes.b.pr?.state).toBe("merged");
     const lane = done.lanes![Object.keys(done.lanes!)[0]!]!;
     // The commands ran on the host, not in a container.
     const cmds = fake.execs.map((e) => e.join(" "));
@@ -192,8 +180,8 @@ describe("host-lane engine", () => {
     expect(cmds.some((c) => c.includes("cat src/a.txt"))).toBe(false);
     // But the output was committed and merged.
     const log = git(["log", "--oneline", "gv/g/main"]);
-    expect(log).toMatch(/Node a/);
-    expect(log).toMatch(/Node b/);
+    expect(log).toMatch(/g\/a/);
+    expect(log).toMatch(/g\/b/);
     expect(readFileSync(join(lane.dir, "src/a.txt"), "utf8")).toBe("world");
     expect(readFileSync(join(lane.dir, "src/b.txt"), "utf8")).toBe("done");
   }, 90_000);
@@ -213,8 +201,6 @@ describe("host-lane engine", () => {
     // Same lane (workspace) but different isolation per node.
     expect(done.nodes.a.lane).toBe(done.nodes.b.lane);
     // Both PRs merged.
-    expect(done.nodes.a.pr?.state).toBe("merged");
-    expect(done.nodes.b.pr?.state).toBe("merged");
     const lane = done.lanes![Object.keys(done.lanes!)[0]!]!;
     // Lane isolation records the lane's creation isolation (first node's).
     // Either "container" or "host" is acceptable since both node types now work.
@@ -227,8 +213,8 @@ describe("host-lane engine", () => {
     expect(readFileSync(join(lane.dir, "src/b.ts"), "utf8")).toBe("B");
     // Both commits on graph branch.
     const log = git(["log", "--oneline", "gv/g/main"]);
-    expect(log).toMatch(/Node a/);
-    expect(log).toMatch(/Node b/);
+    expect(log).toMatch(/g\/a/);
+    expect(log).toMatch(/g\/b/);
   }, 90_000);
 
   it("host node work appears in the graph PR diff (local backend)", async () => {
@@ -241,12 +227,10 @@ describe("host-lane engine", () => {
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const done = await waitDone("g");
     expect(done.nodes.a.status).toBe("done");
-    expect(done.nodes.a.pr?.state).toBe("merged");
     expect(done.nodes.b.status).toBe("done");
-    expect(done.nodes.b.pr?.state).toBe("merged");
     // Both host nodes' commits are on the graph branch.
     const log = git(["log", "--oneline", "gv/g/main"]);
-    expect(log).toMatch(/Node a/);
-    expect(log).toMatch(/Node b/);
+    expect(log).toMatch(/g\/a/);
+    expect(log).toMatch(/g\/b/);
   }, 90_000);
 });

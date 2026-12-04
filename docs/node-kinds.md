@@ -64,7 +64,7 @@ Waits silently until all parents are settled. If conflicts remain after merge, e
 
 Reviews the completed graph branch against the base, then opens/updates the graph PR. Spec is empty `{}`.
 
-- Only one milestone per graph; sits on main tree after all other nodes settle.
+- Milestones sit on the main tree. Each reviews the work completed so far after upstream and ungated work settles; later stages can be gated by earlier milestones.
 - Reviews the full `gv/<graph>/main` diff in a visible conversation.
 - On approve: engine opens/updates the single graph PR. If `mergeNeedsApproval` is on (default), merge holds in user inbox.
 - If base branch moved ahead (unmergeable): engine **raises** instead of opening a broken PR.
@@ -90,7 +90,7 @@ Reviews the completed graph branch against the base, then opens/updates the grap
 | `agent` (default) | Yes | Read-write lane | `submit_output(files, summary)` | Normal lifecycle |
 | `condition` | Yes | Read-only default | `submit_route(route, reason)` | Pure routing; no files |
 | `join` | Yes (if conflict/pick) | Read-write merged | `submit_output(files, summary)` | Git merge; resolver |
-| `milestone` | Yes | Read-only diff | `submit_output([], summary)` | Opens graph PR; raises on drift |
+| `milestone` | Yes | Read-only diff | `submit_output([], summary, verdict)` | Opens graph PR; raises on drift |
 
 Canvas: agents = rounded rect, conditions = hexagon, joins = funnel, milestones = flag. Engine paints `route` labels on condition edges and branch twigs on fork edges.
 
@@ -174,14 +174,15 @@ When `maxAttempts` reached: node stops with `needs-user` status, desktop notific
 - **Sequential nodes share a lane branch**: each rebases onto the previous node's latest commit.
 - **Each divergence gets its own branch/lane**: parallel children and each fork branch root at the fork source's latest commit.
 - **Lanes merge automatically** where they converge at a join. Outside a join, a conflict is **raised**.
-- **Retries never reset a lane** or drop committed work. Node-made commits delivered like engine-made ones.
+- **Retries and reattachment after restart never reset a lane** or drop its committed or uncommitted work. Node-made commits are delivered like engine-made ones. An explicit Start fresh creates a new conversation and saves uncommitted changes in a recoverable stash.
+- **Stopped or missing lane containers recover on resume and before shell/check execution.** The clone is not recreated with the container.
 - **No per-node PRs; no per-node reviewers.**
 
 ### Milestone workflow
 
-1. All graph nodes reach `done` or `skipped`.
-2. Milestone starts on main tree, reviews `gv/<graph>/main` vs base branch in visible conversation.
-3. On approve: engine opens/updates single graph PR. If `mergeNeedsApproval` is on, merge waits in inbox.
+1. Upstream and ungated work reaches `done` or `skipped`. Nodes gated by milestones can still be waiting.
+2. The milestone starts a visible conversation with the full `gv/<graph>/main` diff against the base. It submits an `approve` or `changes` verdict with its summary.
+3. On approve: the engine opens or updates the single graph PR. If `mergeNeedsApproval` is on, merge waits in the inbox. A later milestone opens a new PR once the previous one has merged.
 4. On changes: milestone raised **once** with feedback; never re-reviewed on unchanged diff.
 5. Before opening PR, engine checks whether remote base has commits the graph branch lacks; if so, **raises** instead of attempting unmergeable PR.
 

@@ -1,6 +1,6 @@
 /** Pure helpers for the container / lane / PR UI. No DOM or network access. */
 import type { NodeMount } from "../shared/types.ts";
-import type { NodeIsolation, NodePrRecord, PrState, ReviewRound } from "../shared/runstate.ts";
+import type { NodeIsolation } from "../shared/runstate.ts";
 
 /** Shape returned by GET .../containers and .../containers/:lane (see engine/podman.ts). */
 export interface ListeningPort {
@@ -112,33 +112,4 @@ export function isolationLabel(isolation: NodeIsolation | undefined): "Container
 /** Normalize a mount for display: mode badge and the human reason. */
 export function mountLabel(m: NodeMount): string {
   return `${m.path} (${m.mode}) — ${m.why}`;
-}
-
-/** Labels for PR states, with a calm description for each. */
-export const PR_STATE_LABEL: Record<PrState, string> = {
-  open: "Open",
-  approved: "Approved",
-  merged: "Merged",
-  closed: "Closed",
-};
-
-/** One-line verdict for a review round, including its round number. */
-export function reviewRoundLabel(round: ReviewRound): string {
-  return `Round ${round.round}: ${round.verdict === "approve" ? "Approved" : "Changes requested"}`;
-}
-
-/** Short PR identity: "#12" for GitHub, a compact local id otherwise. */
-export function prId(pr: NodePrRecord): string {
-  if (pr.backend === "github" && /^\d+$/.test(pr.id)) return `#${pr.id}`;
-  return pr.id.replace(/^local:\/\//, "");
-}
-
-/** True when the PR has a GitHub link worth rendering. */
-export function prHref(pr: NodePrRecord): string | null {
-  return pr.backend === "github" && pr.url ? pr.url : null;
-}
-
-/** Last round of a PR, if any. */
-export function lastRound(pr: NodePrRecord | undefined): ReviewRound | undefined {
-  return pr?.rounds?.length ? pr.rounds[pr.rounds.length - 1] : undefined;
 }

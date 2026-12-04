@@ -377,24 +377,25 @@ export function parsePortMap(raw: string): Array<{ containerPort: number; hostPo
 /** Inspection reads the port map fresh, on every request; nothing is cached. */
 export async function inspectLane(name: string, runner: CliRunner = systemPodmanRunner): Promise<LaneInspection> {
   const format = '{{json .State.Status}}\n{{json .Config.Image}}\n{{json .Config.Labels}}';
-  const [meta, top, ss, portMap] = await Promise.all([
-    runner(["inspect", "--format", format, name], { timeoutMs: 30_000 }),
-    runner(["top", name, "-o", "user,pid,ppid,args"], { timeoutMs: 30_000 }),
-    runner(["exec", name, "ss", "-ltnpH"], { timeoutMs: 30_000 }),
+  const meta = await runner(["inspect", "--format", format, name], { timeoutMs: 30_000 });
+  const lines = meta.stdout.trim().split(/\r?\n/);
+  const unquote = (s: string): string => { try { return String(JSON.parse(s)); } catch { return s; } };
+  const status = unquote(lines[0] ?? "");
+  const [top, ss, portMap] = await Promise.all([
+    status === "running" ? runner(["top", name, "-o", "user,pid,ppid,args"], { timeoutMs: 30_000 }) : undefined,
+    status === "running" ? runner(["exec", name, "ss", "-ltnpH"], { timeoutMs: 30_000 }) : undefined,
     // Fresh on every inspection, including after restarts and host-port collisions.
     runner(["port", name], { timeoutMs: 30_000 }),
   ]);
-  const lines = meta.stdout.trim().split(/\r?\n/);
-  const unquote = (s: string): string => { try { return String(JSON.parse(s)); } catch { return s; } };
   const published = parsePortMap(portMap.stdout);
   const publishedPorts = new Set(published.filter((p) => p.hostPort !== null).map((p) => p.containerPort));
   return {
     name,
-    status: unquote(lines[0] ?? ""),
+    status,
     image: unquote(lines[1] ?? ""),
     labels: parseLabels((() => { try { return JSON.parse(lines[2] ?? "{}"); } catch { return {}; } })()),
-    processes: parseTop(top.ok ? top.stdout : ""),
-    listening: parseListening(ss.ok ? ss.stdout : "").map((p) => ({ ...p, reachable: publishedPorts.has(p.port) })),
+    processes: parseTop(top?.ok ? top.stdout : ""),
+    listening: parseListening(ss?.ok ? ss.stdout : "").map((p) => ({ ...p, reachable: publishedPorts.has(p.port) })),
     published,
   };
 }
@@ -435,3 +436,11 @@ export async function reapStaleContainers(args: { liveGraphs: string[]; serverId
 // execFileAsync is exported for tests/modules that need a one-shot Podman call without a runner.
 export const podmanExecFile = (args: string[], cwd?: string): Promise<{ stdout: string; stderr: string }> =>
   execFileAsync("podman", args, { cwd, maxBuffer: OUTPUT_TAIL });
+
+/** Probe without exec (inspection for the UI also runs `ss`). */
+export async function laneContainerStatus(name: string, runner: CliRunner): Promise<string | null> {
+  const result = await runner(["inspect", "--format", "{{.State.Status}}", name], { timeoutMs: 15_000 });
+  if (result.ok) return result.stdout.trim();
+  if (!await attachLaneContainer(name, runner)) return null;
+  throw new Error(`Cannot inspect lane container ${name}: ${result.stderr.trim()}`);
+}

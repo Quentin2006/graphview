@@ -25,7 +25,6 @@ interface NodeData extends Record<string, unknown> {
   /** Isolation badge shown on host-isolation nodes. */
   isolation?: "container" | "host";
   /** Short PR state indicator, from the node's live PR record. */
-  prState?: string;
 }
 interface EdgeData extends Record<string, unknown> {
   label: string; dashed: boolean; hot: boolean; fork: boolean; shape: EdgeShape; diffStatus?: DiffStatus;
@@ -74,7 +73,6 @@ function GNode({ data }: NodeProps<Node<NodeData>>) {
         {data.kind !== "Agent" && <span className="kindname">{data.kind}</span>}
         {data.attempt && <span className="attempt">{data.attempt}</span>}
         <span>{diff ? (diff === "unchanged" ? "unchanged" : diff) : st.short}</span>
-        {data.prState && <span className={"pr-tag pr-" + data.prState} title={`Pull request: ${data.prState}`}>PR {data.prState}</span>}
       </div>
       <Handle type="source" position={Position.Bottom} />
     </div>
@@ -215,7 +213,6 @@ export function Canvas({ graph, statuses, selection, onSelect, live, attention, 
         tint: inDiff ? "" : branchTint(workspace, workspaces), workspace,
         diffStatus: deco?.status, diffTag: deco?.tag, diffDetail: deco?.detail,
         isolation: inDiff ? undefined : effectiveIsolation(n) === "host" ? "host" : undefined,
-        prState: inDiff ? undefined : live?.nodes[n.id]?.pr?.state,
       },
       initialWidth: NODE_W, initialHeight: estimateNodeHeight(n.title, extra || !!deco?.detail, n),
       draggable: false, connectable: false,

@@ -1,21 +1,15 @@
 import { describe, expect, it } from "vitest";
 import type { NodeMount } from "../shared/types.ts";
-import type { NodePrRecord } from "../shared/runstate.ts";
 import {
   browserHostPort, browserUrl, containerShortName, effectiveIsolation, isolationLabel,
-  lastRound, listenAddress, mountLabel, portProcess, prHref, prId, PR_STATE_LABEL,
-  processCell, processColumns, reviewRoundLabel, shortImage, unreachableHint,
+  listenAddress, mountLabel, portProcess,
+  processCell, processColumns, shortImage, unreachableHint,
   type LaneInspection,
 } from "./container.ts";
 
 const inspection = (over: Partial<LaneInspection> = {}): LaneInspection => ({
   name: "gv-abc12345-graph-lane", status: "running", image: "graphview-0123456789abcdef",
   labels: {}, processes: [], listening: [], published: [], ...over,
-});
-
-const pr = (over: Partial<NodePrRecord> = {}): NodePrRecord => ({
-  id: "local://graph/node", backend: "local", title: "Node", body: "", base: "gv/graph",
-  head: "gv/graph/n/node", diffStat: "", state: "open", rounds: [], ...over,
 });
 
 describe("container helpers", () => {
@@ -80,15 +74,4 @@ describe("container helpers", () => {
     expect(mountLabel(m)).toBe("~/data (ro) — Read the fixture data");
   });
 
-  it("formats PR records", () => {
-    expect(prId(pr())).toBe("graph/node");
-    expect(prId(pr({ backend: "github", id: "42" }))).toBe("#42");
-    expect(prHref(pr())).toBeNull();
-    expect(prHref(pr({ backend: "github", url: "https://github.com/o/r/pull/42" }))).toBe("https://github.com/o/r/pull/42");
-    expect(PR_STATE_LABEL.merged).toBe("Merged");
-    const round = { round: 2, verdict: "changes" as const, comments: "Add tests" };
-    expect(reviewRoundLabel(round)).toBe("Round 2: Changes requested");
-    expect(lastRound(pr({ rounds: [round] }))).toEqual(round);
-    expect(lastRound(pr())).toBeUndefined();
-  });
 });

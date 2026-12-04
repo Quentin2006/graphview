@@ -47,9 +47,6 @@ const joinNode = (id = "join", directive = "", files: string[] = [], inputs: str
   id, title: id, kind: "join", join: spec, prompt: `DIRECTIVE: ${directive}`, input: { files: inputs },
   output: { files, summary: true, ...(check ? { check } : {}) },
 });
-const milestone = (id: string, directive: string): GraphNode => ({
-  id, title: id, kind: "milestone", prompt: `DIRECTIVE: ${directive}`, input: { files: [] }, output: { files: [], summary: true },
-});
 const fork = (from: string, to: string) => ({ from, to, label: from, fork: true });
 const edge = (from: string, to: string, label = from) => ({ from, to, label });
 
@@ -210,7 +207,7 @@ describe("fork edge cases", () => {
   }, 60_000);
 });
 
-describe("joins and milestones", () => {
+describe("join safeguards", () => {
   it("a failing join check starts the resolver conversation and repairs the file", async () => {
     const g = graph("g", [
       agent("up", "WRITE base.txt|base; SUBMIT", ["base.txt"]),
@@ -251,44 +248,5 @@ describe("joins and milestones", () => {
     expect(v.nodes.join.conflicts).toContain("shared.txt");
     expect(v.nodes.join.conversationId).not.toBeNull();
     expect(read("shared.txt")).toBe("merged"); // resolved explicitly; not silently overwritten
-  }, 60_000);
-
-  it("an empty candidate set gives a readable nothing-to-commit failure", async () => {
-    const g = graph("g", [milestone("m", "COMMIT feat: empty|a.txt; SUBMIT")], []);
-    await setup(g, { git: true, initial: { "seed.txt": "seed\n" } });
-    expect((await post("/api/graphs/g/run")).status).toBe(200);
-    const v = await waitDone("g");
-    expect(v.nodes.m.commits ?? []).toHaveLength(0);
-    expect(git("log", "-1", "--format=%s")).toBe("initial");
-  }, 60_000);
-
-  it("a gitignored file is not a milestone candidate", async () => {
-    const g = graph("g", [milestone("m", "COMMIT feat: ignored|ignored.txt; SUBMIT")], []);
-    await setup(g, { git: true, initial: { "seed.txt": "seed\n" } });
-    writeFileSync(pathJoin(dir, ".gitignore"), "ignored.txt\n");
-    writeFileSync(pathJoin(dir, "ignored.txt"), "secret\n");
-    expect((await post("/api/graphs/g/run")).status).toBe(200);
-    const v = await waitDone("g");
-    expect(v.nodes.m.commits ?? []).toHaveLength(0);
-    expect(git("log", "-1", "--format=%s")).toBe("initial");
-  }, 60_000);
-
-  it("missing git identity gives a readable commit failure", async () => {
-    const g = graph("g", [agent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]), milestone("m", "COMMIT feat: a|a.txt; SUBMIT")], [edge("a", "m", "a.txt")]);
-    const previousGlobal = process.env.GIT_CONFIG_GLOBAL;
-    process.env.GIT_CONFIG_GLOBAL = "/dev/null";
-    try {
-      await setup(g, { git: true, initial: { "seed.txt": "seed\n" }, identity: false });
-      expect((await post("/api/graphs/g/run")).status).toBe(200);
-      const v = await waitDone("g");
-      expect(v.nodes.m.commits ?? []).toHaveLength(0);
-      expect(git("log", "-1", "--format=%s")).toBe("initial");
-      // The readable identity error comes back to the milestone conversation as a tool result.
-      const items = await engine!.items(v.nodes.m.conversationId!);
-      expect(JSON.stringify(items.items)).toMatch(/git identity is not configured/i);
-    } finally {
-      if (previousGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
-      else process.env.GIT_CONFIG_GLOBAL = previousGlobal;
-    }
   }, 60_000);
 });

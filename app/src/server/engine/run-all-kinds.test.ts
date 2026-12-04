@@ -31,11 +31,15 @@ let app: ReturnType<typeof createApp> | undefined;
 beforeEach(() => {
   dataDir = mkdtempSync(pathJoin(tmpdir(), "graphview-allkinds-data-"));
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
+  process.env.GV_TEST_HOST_ISOLATION = "0";
+  process.env.GV_TEST_FAKE_PODMAN = "1";
 });
 afterEach(async () => {
   await engine?.close().catch(() => {});
   engine = undefined;
   delete process.env.GRAPHVIEW_DATA_DIR;
+  delete process.env.GV_TEST_HOST_ISOLATION;
+  delete process.env.GV_TEST_FAKE_PODMAN;
 });
 
 const agent = (id: string, directive: string, files: string[] = [], inputs: string[] = [], extra: Partial<GraphNode> = {}): GraphNode => ({
@@ -56,6 +60,7 @@ const read = (p: string) => readFileSync(pathJoin(dir, p), "utf8");
 const view = async () => (await (await app!.request("/api/graphs/all-kinds")).json() as any).live as LiveRunState;
 const waitDone = () => until("all-kinds run to finish", async () => {
   const v = await view();
+  if (v?.inbox.some((i) => i.kind === "failed" && !i.resolved)) throw new Error(JSON.stringify(v));
   return v && (v.status === "done" || v.status === "attention") ? v : null;
 });
 
@@ -85,9 +90,9 @@ function graph(): Graph {
       agent("flaky", "WRITE flaky.md|flaky; SUBMIT; SUBMIT; SUBMIT", ["flaky.md"], ["choice.md", "user.md"], {
         output: { files: ["flaky.md"], summary: true, check: "test -f flaky-marker || { touch flaky-marker; exit 1; }" },
       }),
-      milestone("commitAll", `COMMIT feat: graph work|seed.md,cmd.txt,${merged.join(",")},choice.md,user.md,flaky.md; SUBMIT`),
+      milestone("commitAll", "VERDICT approve|Graph work verified"),
       agent("final", "WRITE final.txt|final; SUBMIT", ["final.txt"], ["flaky.md"]),
-      milestone("commitApproved", "COMMIT feat: final|final.txt; SUBMIT"),
+      milestone("commitApproved", "VERDICT approve|Final work verified"),
     ],
     edges: [
       edge("seed", "cmd", "seed.md"),
@@ -110,20 +115,20 @@ describe("one graph with every node kind and edge type", () => {
     const { models, model } = directiveModels();
     dir = mkdtempSync(pathJoin(tmpdir(), "graphview-allkinds-"));
     mkdirSync(pathJoin(dir, ".graph", "all-kinds"), { recursive: true });
-    writeFileSync(pathJoin(dir, ".graph/all-kinds/graph.json"), JSON.stringify({ ...graph(), defaultModel: `${model.provider}/${model.modelId}` }, null, 2));
+    writeFileSync(pathJoin(dir, ".graph/all-kinds/graph.json"), JSON.stringify({ ...graph(), nodes: graph().nodes.map((n) => ({ ...n, isolation: "host" })), defaultModel: `${model.provider}/${model.modelId}` }, null, 2));
     const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "Example", GIT_AUTHOR_EMAIL: "example@example.invalid", GIT_COMMITTER_NAME: "Example", GIT_COMMITTER_EMAIL: "example@example.invalid" };
     const gitInit = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", env: gitEnv });
-    gitInit("init", "-q");
+    gitInit("init", "-qb", "main");
     gitInit("config", "user.name", "Example");
     gitInit("config", "user.email", "example@example.invalid");
     writeFileSync(pathJoin(dir, "seed-original.txt"), "untouched\n");
-    gitInit("add", "-A");
-    gitInit("commit", "-qm", "initial");
     writeFileSync(pathJoin(dir, ".gitignore"), "node_modules/\n");
+    gitInit("add", "seed-original.txt", ".gitignore");
+    gitInit("commit", "-qm", "initial");
     mkdirSync(pathJoin(dir, "node_modules", "pkg"), { recursive: true });
     writeFileSync(pathJoin(dir, "node_modules/pkg/index.js"), "dependency\n");
     writeFileSync(pathJoin(dir, "unrelated.txt"), "user edit, never committed\n");
-    setRunSettings({ maxAttempts: 5, parallelCap: 6 });
+    setRunSettings({ maxAttempts: 5, parallelCap: 6, mergeNeedsApproval: false });
     engine = await createEngine({ projectDir: dir, dataDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
     app = createApp({ projectDir: dir, engine, defaultModel: model });
 
@@ -148,9 +153,7 @@ describe("one graph with every node kind and edge type", () => {
     expect(v.nodes.userPick.picked).toBe("userB");
     expect(v.nodes.userPick.mergedBranches).toEqual(["userB"]);
     expect(v.nodes.flaky.attempt).toBe(2);
-    expect(existsSync(pathJoin(dir, "flaky-marker"))).toBe(true);
-    expect(v.nodes.commitAll.commits).toHaveLength(1);
-    expect(v.nodes.commitApproved.commits).toHaveLength(1);
+    expect(existsSync(pathJoin(v.nodes.flaky.workspaceDir!, "flaky-marker"))).toBe(true);
     expect(v.inbox.filter((i) => i.kind === "failed" && !i.resolved)).toEqual([]);
 
     // File contents from branches, nested join, resolver, both picks and the retrying agent.
@@ -169,13 +172,10 @@ describe("one graph with every node kind and edge type", () => {
     expect(read("node_modules/pkg/index.js")).toBe("dependency\n");
     expect(git("status", "--porcelain")).toContain("?? unrelated.txt");
 
-    // The milestone commits only graph-produced files, never the user's edit.
-    expect(git("log", "--format=%s").split("\n")).toEqual(["feat: final", "feat: graph work", "initial"]);
-    const firstCommit = git("show", "--name-only", "--format=", "HEAD~1").split("\n").filter(Boolean).sort();
-    expect(firstCommit).toEqual([
-      "choice.md", "cmd.txt", "flaky.md", "left.md", "n1.txt", "n2.txt", "right.txt", "seed.md", "shared.md", "user.md",
-    ].sort());
-    expect(git("show", "--name-only", "--format=", "HEAD").trim()).toBe("final.txt");
+    // Each agent commit is present; milestones never commit the user's local files.
+    expect(git("log", "--format=%s")).toContain("all-kinds/final");
+    expect(git("log", "--format=%s")).toContain("all-kinds/flaky");
+    expect(git("ls-tree", "--name-only", "main")).not.toContain("unrelated.txt");
     expect(git("worktree", "list", "--porcelain").split("\n").filter((l) => l.startsWith("worktree "))).toHaveLength(1);
   }, 180_000);
 });

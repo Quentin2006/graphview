@@ -13,7 +13,7 @@ export interface FakePodman {
   execs: string[][];
   /** Extra stderr returned by the next `podman run` (port collision simulation). */
   failNextRuns: string[];
-  containers: Map<string, { image: string; labels: Record<string, string> }>;
+  containers: Map<string, { image: string; labels: Record<string, string>; stopped?: boolean }>;
 }
 
 /** Fake CLI runner: deterministic, scriptable, and fully observable. */
@@ -29,7 +29,7 @@ export function fakePodman(opts: {
 } = {}): FakePodman {
   const calls: string[][] = [];
   const execs: string[][] = [];
-  const containers = new Map<string, { image: string; labels: Record<string, string> }>();
+  const containers = new Map<string, { image: string; labels: Record<string, string>; stopped?: boolean }>();
   let runsLeft = opts.portInUseRuns ?? 0;
   const runner: CliRunner = async (args) => {
     calls.push([...args]);
@@ -51,7 +51,7 @@ export function fakePodman(opts: {
         });
         return ok(name);
       }
-      case "container": return ok(containers.has(args[2] ?? "") ? "true" : "");
+      case "container": return containers.has(args[2] ?? "") ? ok() : bad("no such container", 1);
       case "exec": {
         // Like real podman: exec options (-w DIR) come before the container name, the command after it.
         let i = 1;
@@ -62,19 +62,31 @@ export function fakePodman(opts: {
         if (cmd[0]?.startsWith("-")) return bad(`crun: executable file \`${cmd[0]}\` not found in $PATH`, 127);
         execs.push([name, ...cmd]);
         if (!containers.has(name)) return bad(`no container ${name}`);
+        if (containers.get(name)?.stopped) return bad("can only create exec sessions on running containers: container state improper");
         if (opts.execFail?.(cmd)) return bad("exec failed", 1);
         // A test command can produce output via a special marker; otherwise nothing.
         const echoed = cmd.at(-1) ?? "";
         return ok(echoed.startsWith("echo ") ? `${echoed.slice(5)}\n` : "");
       }
-      case "inspect": return ok('"running"\n"graphview-test"\n{"graphview.server":"test"}\n');
+      case "inspect": {
+        const container = containers.get(args.at(-1)!);
+        if (!container) return bad("no such container");
+        const status = container.stopped ? "exited" : "running";
+        return ok(args[2] === "{{.State.Status}}" ? status : `${JSON.stringify(status)}\n${JSON.stringify(container.image)}\n${JSON.stringify(container.labels)}\n`);
+      }
       case "top": return ok("USER PID PPID ARGS\nroot 1 0 sleep infinity\n");
       case "port": return ok("3000/tcp -> 127.0.0.1:49153\n");
-      case "start": case "stop": case "rm": return ok("");
+      case "start": case "stop": {
+        const container = containers.get(args.at(-1)!);
+        if (!container) return bad("no such container");
+        container.stopped = args[0] === "stop";
+        return ok();
+      }
+      case "rm": containers.delete(args.at(-1)!); return ok();
       case "ps": return ok([...containers].map(([n, c]) => {
         // Report the graph/lane labels the container was started with (graph "g" when unknown).
         const lane = c.labels["graphview.lane"] ? `,graphview.lane=${c.labels["graphview.lane"]}` : "";
-        return `${n}\tUp\tgraphview.server=test,graphview.graph=${c.labels["graphview.graph"] ?? "g"}${lane}`;
+        return `${n}\t${c.stopped ? "Exited (143)" : "Up"}\tgraphview.server=${c.labels["graphview.server"] ?? "test"},graphview.graph=${c.labels["graphview.graph"] ?? "g"}${lane}`;
       }).join("\n"));
       default: return ok("");
     }

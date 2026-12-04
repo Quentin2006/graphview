@@ -6,6 +6,7 @@ export const ST: Record<string, { color: string; label: string; short: string }>
   done: { color: "var(--done)", label: "done", short: "done" },
   failed: { color: "var(--failed)", label: "failed", short: "failed" },
   skipped: { color: "var(--waiting)", label: "skipped — route not taken", short: "skipped" },
+  held: { color: "var(--attention, #f2b84b)", label: "raised for attention", short: "held" },
   attention: { color: "var(--attention, #f2b84b)", label: "needs you", short: "needs you" },
   finished: { color: "var(--muted)", label: "finished — containers stopped", short: "finished" },
 };

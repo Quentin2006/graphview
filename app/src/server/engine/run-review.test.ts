@@ -11,6 +11,7 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
 import { resetTestFakeGh, setIsolationSettingsProvider, testFakeGh } from "./run.ts";
+import { setRunSettings } from "./settings.ts";
 import * as gitflow from "./gitflow.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState, NodePrRecord } from "../../shared/runstate.ts";
@@ -79,9 +80,9 @@ function git(args: string[], cwd = dir): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 }
 
-const node = (id: string, directive: string, outputs: string[], review = true): GraphNode => ({
+const node = (id: string, directive: string, outputs: string[]): GraphNode => ({
   id, title: `Node ${id}`, prompt: `DIRECTIVE: ${directive}`, input: { files: [] },
-  output: { files: outputs, summary: true }, review,
+  output: { files: outputs, summary: true },
 });
 
 async function setup(graph: Graph, verdicts: string[], opts: {
@@ -107,7 +108,7 @@ async function setup(graph: Graph, verdicts: string[], opts: {
   writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify({ ...graph, defaultModel: "faux/faux-1" }, null, 2));
   const built = models(verdicts);
   setIsolationSettingsProvider(() => ({
-    prBackend: opts.github ? "github" : "local", reviewRounds: opts.rounds ?? 3, reviewModel: null,
+    prBackend: opts.github ? "github" : "local",
   }));
   const remoteMerges = new Map<string, { sha: string; previous: string; localBeforeMerge: string; tip: string }>();
   if (opts.github) {
@@ -187,7 +188,7 @@ afterEach(async () => {
   await engine?.close().catch(() => {});
   vi.restoreAllMocks();
   engine = undefined; app = undefined;
-  setIsolationSettingsProvider(() => ({ prBackend: "auto", reviewRounds: 3, reviewModel: null }));
+  setIsolationSettingsProvider(() => ({ prBackend: "auto" }));
   vi.unstubAllEnvs();
   resetTestFakeGh();
 });
@@ -198,9 +199,11 @@ const waitDone = (name: string) => until(`run ${name} done`, async () => {
   const v = await view(name);
   return v && (v.status === "done" || v.status === "attention") ? v : null;
 });
-const graphOf = (nodes: GraphNode[]): Graph => ({ name: "rev", goal: "review", version: 1, parallelCap: 2, nodes, edges: [] });
+/** A node of a test that must fail on its first attempt: the attempt limit is a global run setting now. */
+const one = (n: GraphNode): GraphNode => { setRunSettings({ maxAttempts: 1 }); return n; };
+const graphOf = (nodes: GraphNode[]): Graph => ({ name: "rev", goal: "review", version: 1,  nodes, edges: [] });
 const withMilestone = (first: GraphNode): Graph => ({
-  ...graphOf([first, { ...node("m", "SUBMIT", []), kind: "milestone", review: undefined }]),
+  ...graphOf([first, { ...node("m", "SUBMIT", []), kind: "milestone" }]),
   edges: [{ from: first.id, to: "m", label: "work" }],
 });
 const milestoneApproval = () => until("milestone merge approval", async () => {
@@ -209,28 +212,7 @@ const milestoneApproval = () => until("milestone merge approval", async () => {
   return run?.inbox.find((entry) => entry.node === "m" && entry.kind === "held" && !entry.resolved);
 }, 15_000);
 
-describe("per-node PR review loop", () => {
-  it("approves on the first round and records the PR", async () => {
-    await setup(graphOf([node("a", "WRITE a.txt|A; SUBMIT", ["a.txt"])]), ["approve: looks good"]);
-    expect((await post("/api/graphs/rev/run")).status).toBe(200);
-    const done = await waitDone("rev");
-    expect(done.nodes.a.status).toBe("done");
-    expect(done.nodes.a.reviewRounds).toBe(1);
-    expect(done.nodes.a.pr?.rounds).toEqual([expect.objectContaining({ verdict: "approve", comments: "looks good" })]);
-    expect(done.nodes.a.pr?.state).toBe("merged");
-    expect(git(["log", "--oneline", "gv/rev/main"])).toMatch(/Node a/);
-  }, 30_000);
-
-  it("records requested changes and fails into the inbox when the last round is not approved", async () => {
-    await setup(graphOf([node("a", "WRITE a.txt|A; SUBMIT", ["a.txt"])]), ["changes: please write good"], { rounds: 1 });
-    expect((await post("/api/graphs/rev/run")).status).toBe(200);
-    const done = await waitDone("rev");
-    expect(done.nodes.a.status).toBe("failed");
-    expect(done.nodes.a.pr?.rounds).toEqual([expect.objectContaining({ verdict: "changes", comments: "please write good" })]);
-    expect(done.nodes.a.pr?.state).toBe("open");
-    expect(done.inbox.some((i) => i.kind === "failed" && i.node === "a")).toBe(true);
-  }, 30_000);
-
+describe("node and milestone PRs", () => {
   it("merges node and milestone PRs only on GitHub and syncs their respective local bases", async () => {
     const merges = await setup(withMilestone(node("a", "WRITE a.txt|A; SUBMIT", ["a.txt"])), ["approve: ok"], { github: true });
     writeFileSync(join(dir, "seed.txt"), "user edit\n");
@@ -278,7 +260,7 @@ describe("per-node PR review loop", () => {
   }, 30_000);
 
   it("retries a failed first push from the saved lane commit, then creates and merges the PR", async () => {
-    const a = { ...node("a", "WRITE a.txt|A; SUBMIT; SUBMIT", ["a.txt"], false), maxAttempts: 1 };
+    const a = one(node("a", "WRITE a.txt|A; SUBMIT; SUBMIT", ["a.txt"]));
     await setup(graphOf([a]), [], { github: true, failPushOnce: true });
     expect((await post("/api/graphs/rev/run")).status).toBe(200);
     const first = await waitDone("rev");
@@ -295,7 +277,7 @@ describe("per-node PR review loop", () => {
   }, 30_000);
 
   it("retries a failed atomic fetch using the saved lane commit even though the host ref is missing", async () => {
-    const a = { ...node("a", "WRITE a.txt|A; SUBMIT; SUBMIT", ["a.txt"], false), maxAttempts: 1 };
+    const a = one(node("a", "WRITE a.txt|A; SUBMIT; SUBMIT", ["a.txt"]));
     const branch = "refs/heads/gv/rev/n/a";
     await setup(graphOf([a]), [], { github: true, failFetchOnce: true });
     expect((await post("/api/graphs/rev/run")).status).toBe(200);
@@ -317,7 +299,7 @@ describe("per-node PR review loop", () => {
     const branch = "refs/heads/gv/rev/n/a";
     let sent: string | undefined;
     let verified: string | undefined;
-    await setup(graphOf([node("a", "WRITE a.txt|A; SUBMIT", ["a.txt"], false)]), [], {
+    await setup(graphOf([node("a", "WRITE a.txt|A; SUBMIT", ["a.txt"])]), [], {
       github: true, beforeNodePush: (refspec) => {
         sent = refspec;
         verified = git(["rev-parse", branch]);
@@ -334,7 +316,7 @@ describe("per-node PR review loop", () => {
   }, 30_000);
 
   it.each([false, true])("refuses a stale node ref on push retry (moved after lane checkout: %s)", async (late) => {
-    const a = { ...node("a", "WRITE a.txt|A; SUBMIT; SUBMIT", ["a.txt"], false), maxAttempts: 1 };
+    const a = one(node("a", "WRITE a.txt|A; SUBMIT; SUBMIT", ["a.txt"]));
     const branch = "refs/heads/gv/rev/n/a";
     let stale: string | undefined;
     await setup(graphOf([a]), [], {
@@ -405,7 +387,7 @@ describe("per-node PR review loop", () => {
   }, 30_000);
 
   it.each(["42", "43"])("surfaces a GitHub merge refusal and leaves PR #%s open", async (number) => {
-    const first = node("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]);
+    const first = one(node("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]));
     await setup(number === "42" ? graphOf([first]) : withMilestone(first), ["approve: ok"], { github: true, refuseMerge: number });
     const sha = git(["rev-parse", "main"]);
     expect((await post("/api/graphs/rev/run")).status).toBe(200);
@@ -423,12 +405,12 @@ describe("per-node PR review loop", () => {
   }, 30_000);
 
   it("reports a merge conflict on the node's PR and hands it back", async () => {
-    await setup({ name: "rev", goal: "conflict", version: 1, parallelCap: 2,
+    await setup({ name: "rev", goal: "conflict", version: 1, 
       edges: [{ from: "a", to: "j", label: "a" }, { from: "b", to: "j", label: "b" }],
       nodes: [
-        node("a", "WRITE shared.txt|from-a; ASK Ready to submit a?; SUBMIT", ["shared.txt"], false),
-        node("b", "WRITE shared.txt|from-b; ASK Ready to submit b?; SUBMIT", ["shared.txt"], false),
-        node("j", "WRITE result.txt|J; SUBMIT", ["result.txt"], false),
+        node("a", "WRITE shared.txt|from-a; ASK Ready to submit a?; SUBMIT", ["shared.txt"]),
+        node("b", "WRITE shared.txt|from-b; ASK Ready to submit b?; SUBMIT", ["shared.txt"]),
+        node("j", "WRITE result.txt|J; SUBMIT", ["result.txt"]),
       ],
     }, []);
     expect((await post("/api/graphs/rev/run")).status).toBe(200);

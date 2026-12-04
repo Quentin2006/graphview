@@ -6,17 +6,20 @@ import { mkdir, open, readdir, readFile, realpath, stat, writeFile } from "node:
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Worker } from "node:worker_threads";
 import picomatch from "picomatch";
-import { MAX_UPLOAD_BYTES, sniffImage, type ImageMime } from "../uploads.ts";
+import { runSettings } from "./settings.ts";
+import { sniffImage, type ImageMime } from "../uploads.ts";
 
 export class ConfineError extends Error {}
 
-const MAX_READ_BYTES = 50_000;
-const MAX_READ_LINES = 2000;
-const MAX_LIST = 500;
-const MAX_WALK = 20_000;
-const MAX_MATCHES = 100;
-const MAX_FILE_BYTES = 1_000_000;
-const MAX_SEARCH_FILES = 5000;
+// File-tool limits come from the global run settings, read when a tool runs.
+function limits() {
+  const r = runSettings();
+  return {
+    MAX_READ_BYTES: r.readMaxBytes, MAX_READ_LINES: r.readMaxLines, MAX_LIST: r.listMaxFiles, MAX_WALK: r.walkMaxFiles,
+    MAX_MATCHES: r.searchMaxMatches, MAX_FILE_BYTES: r.searchMaxFileBytes, MAX_SEARCH_FILES: r.searchMaxFiles,
+  };
+}
+export type SearchLimits = ReturnType<typeof limits>;
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", "build", ".next", ".venv", "__pycache__", "target", "coverage"]);
 
 const inside = (root: string, p: string) => p === root || p.startsWith(root + sep);
@@ -65,6 +68,7 @@ export async function readImageTool(projectDir: string, p: string): Promise<Imag
   try {
     const head = Buffer.alloc(16);
     const { bytesRead } = await fh.read(head, 0, 16, 0);
+    const MAX_UPLOAD_BYTES = runSettings().uploadMaxBytes;
     const mimeType = sniffImage(head.subarray(0, bytesRead));
     if (!mimeType) return null;
     if (st.size > MAX_UPLOAD_BYTES) {
@@ -145,6 +149,7 @@ export async function nodeReadFile(conversationId: number, p: string, offset?: n
     const { bytesRead } = await fh.read(buf, 0, size, 0);
     text = buf.subarray(0, bytesRead).toString("utf8");
   } finally { await fh.close(); }
+  const { MAX_READ_BYTES, MAX_READ_LINES } = limits();
   const lines = text.split("\n");
   const start = Math.max(1, Math.floor(offset ?? 1));
   const max = Math.min(MAX_READ_LINES, Math.max(1, Math.floor(limit ?? MAX_READ_LINES)));
@@ -214,6 +219,7 @@ export async function readFileTool(projectDir: string, p: string, offset?: numbe
   } finally {
     await fh.close();
   }
+  const { MAX_READ_BYTES, MAX_READ_LINES } = limits();
   const lines = text.split("\n");
   const start = Math.max(1, Math.floor(offset ?? 1));
   const max = Math.min(MAX_READ_LINES, Math.max(1, Math.floor(limit ?? MAX_READ_LINES)));
@@ -235,7 +241,8 @@ function git(cwd: string, args: string[]): Promise<string | null> {
 }
 
 /** Project files (relative, forward slashes), gitignore-aware: `git ls-files` in a repo, else a bounded walk. */
-export async function listProjectFiles(projectDir: string): Promise<{ files: string[]; truncated: boolean }> {
+export async function listProjectFiles(projectDir: string, walkMax: number = runSettings().walkMaxFiles): Promise<{ files: string[]; truncated: boolean }> {
+  const MAX_WALK = walkMax;
   const root = await realpath(projectDir);
   const out = await git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
   let files: string[];
@@ -279,6 +286,7 @@ export async function listFilesTool(projectDir: string, glob?: string): Promise<
   const { files, truncated } = await listProjectFiles(projectDir);
   const match = glob ? picomatch(glob, { dot: true }) : () => true;
   const hit = files.filter((f) => match(f));
+  const { MAX_LIST } = limits();
   const shown = (await confineList(projectDir, hit.slice(0, MAX_LIST)));
   let out = shown.join("\n");
   if (!out) out = "(no files match)";
@@ -301,7 +309,7 @@ export async function searchTool(projectDir: string, pattern: string, opts: { re
     w.on("exit", (code) => { if (code !== 0) reject(new ConfineError("search worker failed")); });
   });
   result.catch(() => {}); // the timeout may reject first; don't leave this dangling
-  w.postMessage({ projectDir, pattern, opts });
+  w.postMessage({ projectDir, pattern, opts, limits: limits() });
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([
@@ -317,7 +325,8 @@ export async function searchTool(projectDir: string, pattern: string, opts: { re
 }
 
 /** The search body, run inside the worker thread (see searchTool). */
-export async function searchFiles(projectDir: string, pattern: string, opts: { regex?: boolean; glob?: string; ignoreCase?: boolean } = {}): Promise<string> {
+export async function searchFiles(projectDir: string, pattern: string, opts: { regex?: boolean; glob?: string; ignoreCase?: boolean } = {}, lim: SearchLimits = limits()): Promise<string> {
+  const { MAX_WALK, MAX_MATCHES, MAX_FILE_BYTES, MAX_SEARCH_FILES } = lim;
   if (!pattern) throw new ConfineError("pattern must not be empty");
   if (pattern.length > 500) throw new ConfineError("pattern too long");
   if (opts.glob !== undefined && (isAbsolute(opts.glob) || opts.glob.split(/[\\/]/).includes(".."))) throw new ConfineError("glob must be relative and contain no \"..\"");
@@ -329,7 +338,7 @@ export async function searchFiles(projectDir: string, pattern: string, opts: { r
     throw new ConfineError(`invalid regular expression: ${(e as Error).message}`);
   }
   const root = await realpath(projectDir);
-  const { files } = await listProjectFiles(root);
+  const { files } = await listProjectFiles(root, MAX_WALK);
   const match = opts.glob ? picomatch(opts.glob, { dot: true }) : () => true;
   const matches: string[] = [];
   let scanned = 0;

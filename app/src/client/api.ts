@@ -23,6 +23,8 @@ export interface GraphSummary {
   needYou: number;
   draft?: boolean;
   invalid?: boolean;
+  /** Set when the graph uses removed features: read-only, cannot be started. */
+  legacy?: string;
   error?: string;
   lastActivity?: string;
   /** Architect / default model of the graph ("provider/id"), when known. */
@@ -45,6 +47,8 @@ export interface GraphData {
   architect?: boolean;
   /** The Architect's current model ("provider/id"); "" when unknown. */
   architectModel?: string;
+  /** Why the graph is legacy (it uses command nodes, timeouts or exit-code routes): shown read-only, never runnable. */
+  legacy?: string;
   /** Skill edits proposed by the Architect, awaiting approval. */
   skillProposals?: SkillProposal[];
 }

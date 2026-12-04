@@ -10,6 +10,7 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
 import { classifyModelFailure } from "./run.ts";
+import { setRunSettings } from "./settings.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
 
@@ -32,21 +33,23 @@ async function until<T>(what: string, fn: () => Promise<T | undefined | null | f
  * fail with a transient model error; the rest replay actions from the durable transcript, so a continuation after a
  * resume picks up exactly where the previous call stopped.
  */
-function flakyModels(failFirst = 0, errorText = CONNECT_TIMEOUT) {
+function flakyModels(failFirst = 0, errorText = CONNECT_TIMEOUT, onlyWhenPrompt?: RegExp) {
   const faux = fauxProvider();
   const models = createModels();
   models.setProvider(faux.provider);
   let calls = 0;
+  let failed = 0;
   const textOf = (c: unknown): string => typeof c === "string" ? c : Array.isArray(c)
     ? c.map((p: any) => (p?.type === "text" ? p.text : "")).join("") : "";
   const outputs = (first: string): string[] => (/^# Your output contract([\s\S]*?)(?=\n\n|$)/m.exec(first)?.[1] ?? "")
     .split("\n").map((s) => s.trim().replace(/^- /, "")).filter((s) => s && !s.startsWith("Plus a written"));
   const reply = (ctx: { messages: Message[] }) => {
-    const n = calls++;
-    if (n < failFirst) return fauxAssistantMessage("", { stopReason: "error", errorMessage: errorText });
+    calls++;
     const msgs = ctx.messages;
     const system = msgs.find((m) => m.role === "system");
     const sys = system ? getSystemMessageText(system as any) : "";
+    // `onlyWhenPrompt` limits the injected failures to the node whose instructions match it.
+    if (failed < failFirst && (!onlyWhenPrompt || onlyWhenPrompt.test(sys))) { failed++; return fauxAssistantMessage("", { stopReason: "error", errorMessage: errorText }); }
     const actions = (/DIRECTIVE: (.*)/.exec(sys)?.[1] ?? "").split(";").map((s) => s.trim()).filter(Boolean);
     const first = textOf(msgs.find((m) => m.role === "user")?.content);
     const files = outputs(first);
@@ -91,10 +94,10 @@ const agent = (id: string, directive: string, outputs: string[], check?: string)
   id, title: id, prompt: `DIRECTIVE: ${directive}`, input: { files: [] },
   output: { files: outputs, summary: true, ...(check ? { check } : {}) },
 });
-const graphOf = (nodes: GraphNode[], cap = 2): Graph => ({ name: "g", goal: "resume", version: 1, parallelCap: cap, nodes, edges: [] });
+const graphOf = (nodes: GraphNode[], cap = 2): Graph => { setRunSettings({ maxAttempts: 5, parallelCap: cap }); return { name: "g", goal: "resume", version: 1, nodes, edges: [] }; };
 
-async function setup(graph: Graph, failFirst = 0, git = false, errorText = MODEL_ERROR) {
-  flaky = flakyModels(failFirst, errorText);
+async function setup(graph: Graph, failFirst = 0, git = false, errorText = MODEL_ERROR, onlyWhenPrompt?: RegExp) {
+  flaky = flakyModels(failFirst, errorText, onlyWhenPrompt);
   dir = mkdtempSync(join(tmpdir(), "graphview-resume-"));
   mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
   writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify({ ...graph, defaultModel: `${flaky.model.provider}/${flaky.model.modelId}` }, null, 2));
@@ -226,17 +229,16 @@ describe("node conversation resume", () => {
   });
 
   it("a milestone that resumes after a transient error keeps its tool filter and does not commit twice", async () => {
-    // A command node needs no model call: the first faux call is the milestone's, so failFirst=1 targets it.
-    const upstream: GraphNode = { id: "up", title: "up", kind: "command", command: "printf A > a.txt", prompt: "", input: { files: [] }, output: { files: ["a.txt"], summary: true } };
+    const upstream: GraphNode = { id: "up", title: "up", prompt: "DIRECTIVE: WRITE a.txt|A; SUBMIT", input: { files: [] }, output: { files: ["a.txt"], summary: true } };
     const milestone: GraphNode = {
       id: "m", title: "M", kind: "milestone", prompt: "DIRECTIVE: COMMIT feat: add|a.txt; SUBMIT",
       input: { files: [] }, output: { files: [], summary: true },
     };
     const g = graphOf([upstream, milestone]);
     g.edges = [{ from: "up", to: "m", label: "a" }];
-    await setup(g, 1, true);
+    await setup(g, 1, true, MODEL_ERROR, /DIRECTIVE: COMMIT/);
     expect((await post("/api/graphs/g/run")).status).toBe(200);
-    // The first model call is the milestone's; the error is transient and must resume in the SAME conversation.
+    // The first milestone model call is the failing one; the first model call is the milestone's; the error is transient and must resume in the SAME conversation.
     await until("milestone resume", async () => {
       const v = await view("g");
       return v?.nodes.m?.resumes === 1 ? v : null;

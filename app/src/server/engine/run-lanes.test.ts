@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
+import { setRunSettings } from "./settings.ts";
 import { nodeModels } from "../testing/nodemodels.ts";
 import { resetTestFakePodman, testFakePodman } from "./run.ts";
 import { resetPodmanCache } from "./podman.ts";
@@ -50,7 +51,7 @@ function initRepo(graph: Graph): void {
 
 const node = (id: string, directive: string, outputs: string[], extra: Partial<GraphNode> = {}): GraphNode => ({
   id, title: `Node ${id}`, prompt: `DIRECTIVE: ${directive}`, input: { files: [] },
-  output: { files: outputs, summary: true }, review: false, ...extra,
+  output: { files: outputs, summary: true }, ...extra,
 });
 
 async function setup(graph: Graph) {
@@ -89,7 +90,7 @@ const waitDone = (name: string) => until(`run ${name} done`, async () => {
 
 describe("lane engine", () => {
   it("a chain gets lane clones, node branches and an auto-commit on gv/<graph>/main", async () => {
-    const fake = await setup({ name: "g", goal: "chain", version: 1, parallelCap: 2, edges: [{ from: "a", to: "b", label: "b" }],
+    const fake = await setup({ name: "g", goal: "chain", version: 1,  edges: [{ from: "a", to: "b", label: "b" }],
       nodes: [node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"]), node("b", "WRITE src/b.ts|B; SUBMIT", ["src/b.ts"])] });
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const done = await waitDone("g");
@@ -113,7 +114,8 @@ describe("lane engine", () => {
   }, 90_000);
 
   it("parallel nodes each get their own lane and container; diamonds share the converging lane", async () => {
-    await setup({ name: "g", goal: "parallel", version: 1, parallelCap: 3,
+    setRunSettings({ maxAttempts: 5, parallelCap: 3 });
+    await setup({ name: "g", goal: "parallel", version: 1, 
       edges: [{ from: "root", to: "left", label: "left" }, { from: "root", to: "right", label: "right" }, { from: "left", to: "join", label: "join" }, { from: "right", to: "join", label: "join2" }],
       nodes: [
         node("root", "WRITE root.txt|root; SUBMIT", ["root.txt"]),
@@ -130,7 +132,7 @@ describe("lane engine", () => {
   }, 90_000);
 
   it("agent bash and the declared check run through podman exec; a host node uses the host shell", async () => {
-    const fake = await setup({ name: "g", goal: "exec routing", version: 1, parallelCap: 2,
+    const fake = await setup({ name: "g", goal: "exec routing", version: 1, 
       edges: [{ from: "a", to: "h", label: "h" }],
       nodes: [
         node("a", "BASH git status; BASH echo hello; WRITE src/a.ts|A; SUBMIT", ["src/a.ts"], { output: { files: ["src/a.ts"], summary: true, check: "echo checked" } }),
@@ -153,7 +155,7 @@ describe("lane engine", () => {
   }, 90_000);
 
   it("file tools are confined to the clone plus mounts (realpath-checked)", async () => {
-    await setup({ name: "g", goal: "confinement", version: 1, parallelCap: 1, edges: [], nodes: [
+    await setup({ name: "g", goal: "confinement", version: 1,  edges: [], nodes: [
       node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"]),
     ] });
     const done = await waitDoneForAfterSetup("g");
@@ -170,7 +172,7 @@ describe("lane engine", () => {
     process.env.GV_TEST_HOST_ISOLATION = "0";
     process.env.GV_TEST_FAKE_PODMAN = "missing";
     resetPodmanCache();
-    initRepo({ name: "g", goal: "no podman", version: 1, parallelCap: 1, defaultModel: "faux/faux-1", edges: [],
+    initRepo({ name: "g", goal: "no podman", version: 1,  defaultModel: "faux/faux-1", edges: [],
       nodes: [node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"])] });
     dataDir = mkdtempSync(join(tmpdir(), "gv-lanes-data-"));
     process.env.GRAPHVIEW_DATA_DIR = dataDir;
@@ -183,7 +185,7 @@ describe("lane engine", () => {
     expect(blocked.body.errors[0]).toMatch(/sudo apt install podman/);
 
     // A host-only graph never checks Podman.
-    initRepo({ name: "h", goal: "host only", version: 1, parallelCap: 1, defaultModel: "faux/faux-1", edges: [],
+    initRepo({ name: "h", goal: "host only", version: 1,  defaultModel: "faux/faux-1", edges: [],
       nodes: [node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"], { isolation: "host" })] });
     await engine!.close();
     engine = undefined;
@@ -195,7 +197,7 @@ describe("lane engine", () => {
   }, 90_000);
 
   it("reattaching a lane container that hits port-in-use recreates it and records a note", async () => {
-    const fake = await setup({ name: "g", goal: "reattach", version: 1, parallelCap: 1, edges: [],
+    const fake = await setup({ name: "g", goal: "reattach", version: 1,  edges: [],
       nodes: [node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"])] });
     // Simulate a container that survived a restart but cannot reclaim its published port.
     fake.failNextRuns.push("port is already allocated");
@@ -207,7 +209,7 @@ describe("lane engine", () => {
   }, 90_000);
 
   it("gitignores .graph/container.env when the file exists", async () => {
-    await setup({ name: "g", goal: "env", version: 1, parallelCap: 1, edges: [],
+    await setup({ name: "g", goal: "env", version: 1,  edges: [],
       nodes: [node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"])] });
     writeFileSync(join(dir, ".graph", "container.env"), "SECRET=1\n");
     expect((await post("/api/graphs/g/run")).status).toBe(200);
@@ -217,11 +219,11 @@ describe("lane engine", () => {
 
   it("resetting or finishing one graph keeps another graph's lane handles", async () => {
     // Both graphs use the same node id, so their lane ids can collide.
-    const fake = await setup({ name: "g", goal: "first", version: 1, parallelCap: 1, edges: [],
+    const fake = await setup({ name: "g", goal: "first", version: 1,  edges: [],
       nodes: [node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"])] });
     mkdirSync(join(dir, ".graph", "other"), { recursive: true });
     writeFileSync(join(dir, ".graph", "other", "graph.json"), JSON.stringify({
-      name: "other", goal: "second", version: 1, parallelCap: 1, edges: [], defaultModel: "faux/faux-1",
+      name: "other", goal: "second", version: 1,  edges: [], defaultModel: "faux/faux-1",
       nodes: [node("a", "WRITE src/o.ts|O; SUBMIT", ["src/o.ts"])],
     }, null, 2));
     expect((await post("/api/graphs/g/run")).status).toBe(200);

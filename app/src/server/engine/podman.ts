@@ -1,6 +1,7 @@
 // Podman-backed lane containers. Every CLI call goes through an injectable runner with an
 // args array (no shell string); production uses execFile/spawn as worktree.ts does with git.
 // Host ports are NEVER stored: `podman port` is read afresh on every inspection.
+import { runSettings } from "./settings.ts";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
@@ -167,8 +168,6 @@ export function laneContainerName(shortProjectHash: string, graph: string, lane:
   return `gv-${clean(shortProjectHash)}-${clean(graph)}-${clean(lane)}`;
 }
 
-export const DEFAULT_PUBLISHED_PORTS = [3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888] as const;
-
 export interface BuildRunArgsInput {
   name: string;
   image: string;
@@ -177,6 +176,7 @@ export interface BuildRunArgsInput {
   mounts: NodeMount[];
   envFile?: string;
   labels: Record<string, string>;
+  /** Defaults to the global run setting `publishedPorts`, read when the container is started. */
   publishedPorts?: readonly number[];
 }
 
@@ -207,7 +207,7 @@ export function buildRunArgs(input: BuildRunArgsInput): string[] {
   }
   args.push("-w", input.workdir);
   // An empty host port makes the kernel choose a free one; Graphview never stores the choice.
-  for (const port of input.publishedPorts ?? DEFAULT_PUBLISHED_PORTS) args.push("-p", `127.0.0.1::${port}`);
+  for (const port of input.publishedPorts ?? runSettings().publishedPorts) args.push("-p", `127.0.0.1::${port}`);
   args.push("--init", input.image, "sleep", "infinity");
   return args;
 }

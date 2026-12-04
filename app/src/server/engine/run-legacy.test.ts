@@ -53,7 +53,7 @@ const agent = (id: string, directive: string, outputs: string[]): GraphNode => (
   id, title: id, prompt: `DIRECTIVE: ${directive}`, input: { files: [] }, output: { files: outputs, summary: true },
 });
 const graph: Graph = {
-  name: "old", goal: "legacy run", version: 1, parallelCap: 2,
+  name: "old", goal: "legacy run", version: 1, 
   nodes: [agent("a", "WRITE src/a.ts|legacy; SUBMIT", ["src/a.ts"]), agent("b", "WRITE src/b.ts|legacy; SUBMIT", ["src/b.ts"])],
   edges: [{ from: "a", to: "b", label: "src/a.ts" }],
 };

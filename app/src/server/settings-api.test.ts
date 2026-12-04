@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -10,6 +10,8 @@ import { createApp } from "./app.ts";
 import { FileCredentialStore } from "./engine/credentials.ts";
 import { createGraphviewModels } from "./engine/models.ts";
 import { endpointModels } from "./engine/providers.ts";
+import { parseSettings, runSettings } from "./engine/settings.ts";
+import { defaultRunSettings, type RunSettings } from "../shared/settings.ts";
 import type {
   CustomEndpoint, LoginState, ModelOption, ProbeResult, ProviderStatus, SettingsView, TestResult,
 } from "../shared/settings.ts";
@@ -88,7 +90,7 @@ describe("settings + models with nothing configured", () => {
     expect(s.status).toBe(200);
     expect(s.body).toEqual({
       architectModel: null, defaultNodeModel: null, titleModel: null,
-      prBackend: "auto", reviewRounds: 3, reviewModel: null,
+      prBackend: "auto", run: defaultRunSettings(),
       podmanAvailable: expect.any(Boolean),
       effective: { architectModel: null, defaultNodeModel: null, titleModel: null }, ready: false, customEndpoints: [],
     });
@@ -136,16 +138,44 @@ describe("settings + models with nothing configured", () => {
 });
 
 describe("isolation settings and Podman status", () => {
-  it("round-trips prBackend, reviewRounds and reviewModel and validates them", async () => {
-    const updated = await call<SettingsView>("PUT", "/settings", {
-      prBackend: "local", reviewRounds: 5, reviewModel: null,
-    });
+  it("round-trips prBackend and validates it; the removed review settings are ignored", async () => {
+    const updated = await call<SettingsView>("PUT", "/settings", { prBackend: "local", reviewRounds: 5, reviewModel: "x/y" });
     expect(updated.status).toBe(200);
-    expect(updated.body).toMatchObject({ prBackend: "local", reviewRounds: 5, reviewModel: null });
+    expect(updated.body).toMatchObject({ prBackend: "local" });
+    expect(updated.body).not.toHaveProperty("reviewRounds");
+    expect(updated.body).not.toHaveProperty("reviewModel");
     expect((await call("PUT", "/settings", { prBackend: "nope" })).status).toBe(400);
-    expect((await call("PUT", "/settings", { reviewRounds: 0 })).status).toBe(400);
-    expect((await call("PUT", "/settings", { reviewModel: 17 })).status).toBe(400);
-    expect((await call<SettingsView>("GET", "/settings")).body).toMatchObject({ prBackend: "local", reviewRounds: 5 });
+    expect((await call<SettingsView>("GET", "/settings")).body).toMatchObject({ prBackend: "local" });
+  });
+
+  it("serves, updates, resets and validates the global run settings", async () => {
+    expect((await call<RunSettings>("GET", "/settings/run")).body).toEqual(defaultRunSettings());
+    const put = await call<RunSettings>("PUT", "/settings/run", { maxAttempts: 4, parallelCap: 3, mergeNeedsApproval: false, publishedPorts: [3000, 5173] });
+    expect(put.status).toBe(200);
+    expect(put.body).toMatchObject({ maxAttempts: 4, parallelCap: 3, mergeNeedsApproval: false, publishedPorts: [3000, 5173], raiseAfter: 3 });
+    // The accessor every engine limit reads sees the change at once.
+    expect(runSettings()).toMatchObject({ maxAttempts: 4, parallelCap: 3, publishedPorts: [3000, 5173] });
+    expect((await call<SettingsView>("GET", "/settings")).body.run).toMatchObject({ maxAttempts: 4 });
+    // PUT /settings takes the same patch under `run`; null resets one key.
+    const viaSettings = await call<SettingsView>("PUT", "/settings", { run: { maxAttempts: null, raiseAfter: 5 } });
+    expect(viaSettings.body.run).toMatchObject({ maxAttempts: 10, raiseAfter: 5, parallelCap: 3 });
+    for (const bad of [{ maxAttempts: 0 }, { maxAttempts: 1.5 }, { parallelCap: 1000 }, { raiseAfter: "3" }, { mergeNeedsApproval: "yes" },
+      { publishedPorts: [80] }, { publishedPorts: [3000, 3000] }, { resumeDelaysMs: [] }, { resumeDelaysMs: [-1] }, { nope: 1 }]) {
+      const res = await call("PUT", "/settings/run", bad);
+      expect(res.status, JSON.stringify(bad)).toBe(400);
+      expect(res.body.errors.length).toBeGreaterThan(0);
+    }
+    expect(runSettings().maxAttempts).toBe(10); // bad patches changed nothing
+    expect((await call("PUT", "/settings", { run: { maxAttempts: 0 } })).status).toBe(400);
+  });
+
+  it("persists only non-default run settings and ignores reviewRounds/reviewModel and bad values in an old settings.json", async () => {
+    await call("PUT", "/settings/run", { maxAttempts: 7, readMaxLines: 100 });
+    const stored = JSON.parse(readFileSync(built.settings.path, "utf8"));
+    expect(stored.run).toEqual({ maxAttempts: 7, readMaxLines: 100 });
+    writeFileSync(built.settings.path, JSON.stringify({ reviewRounds: 4, reviewModel: "a/b", run: { maxAttempts: 2, raiseAfter: 0, bogus: 1 } }));
+    const parsed = parseSettings(readFileSync(built.settings.path, "utf8"));
+    expect(parsed.settings).toEqual({ customEndpoints: [], run: { maxAttempts: 2 } });
   });
 
   it("reports Podman availability and setup instructions", async () => {

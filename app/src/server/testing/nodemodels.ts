@@ -4,6 +4,7 @@
 //   BASH <command>          -> tool bash(command)
 //   ASK <question>          -> tool ask_user(question)
 //   SUBMIT                  -> tool submit_output(files=the node's declared outputs, summary)
+//   SUBMIT_ROUTE <name>     -> tool submit_output(..., route=name) for a node that feeds a condition
 //   SUBMIT ON RETRY         -> end the turn until a repair message arrives, then submit
 // When the plan is exhausted the model ends its turn with a plain text reply.
 import type { Message } from "@earendil-works/pi-ai";
@@ -64,6 +65,9 @@ export function nodeModels() {
       if (!textOf(lastUser?.content).startsWith("Your previous attempt failed")) {
         return fauxAssistantMessage("Waiting for a retry.");
       }
+    }
+    if (action.startsWith("SUBMIT_ROUTE ")) {
+      return fauxAssistantMessage(fauxToolCall("submit_output", { files: outputs, summary: "done: SUBMIT", route: action.slice("SUBMIT_ROUTE ".length).trim() }), { stopReason: "toolUse" });
     }
     if (action === "SUBMIT" || action === "SUBMIT ON RETRY") {
       return fauxAssistantMessage(fauxToolCall("submit_output", { files: outputs, summary: "done: SUBMIT" }), { stopReason: "toolUse" });

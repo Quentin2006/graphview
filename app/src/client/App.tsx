@@ -553,7 +553,7 @@ export function App() {
           </div>
           <span className="spacer" />
           <span className={"runstat " + (live?.status ?? "idle")} title="nodes run in the project folder; review with git diff">
-            {live ? `${live.status} · ${running}/${graph.parallelCap}` : "not run yet"}
+            {live ? `${live.status} · ${running} running` : "not run yet"}
           </span>
           {waiting > 0 && <span className="waiting-note"><span className="bang">!</span>{waiting} waiting on you</span>}
           <button className={"sm" + (isRunning ? "" : " primary")} onClick={() => void toggleRun()} disabled={!graph.nodes.length}>

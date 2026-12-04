@@ -586,7 +586,7 @@ function KindDetails({ node, live }: { node: GraphNode; live: LiveNode | null })
     <div className="kindrow">
       <KindIcon kind={kind} />
       <span className="kindname">{kindLabel(node)}</span>
-      {(kind === "agent" || kind === "command" || kind === "join") && <span className={"iso-badge " + (effectiveIsolation(node) === "host" ? "host" : "container")}>{isolationLabel(effectiveIsolation(node))}</span>}
+      {(kind === "agent" || kind === "join") && <span className={"iso-badge " + (effectiveIsolation(node) === "host" ? "host" : "container")}>{isolationLabel(effectiveIsolation(node))}</span>}
       {kind === "join" && <span className="kindmode">{joinModeLabel(node)}</span>}
       {kind === "milestone" && <span className="kindmode">{milestoneSpecLabel(node)}</span>}
       {kind === "condition" && <span className="kindmode">{conditionRoutesLabel(node)}</span>}
@@ -639,7 +639,9 @@ function ResumeNotice({ live }: { live: LiveNode }) {
   </div>;
 }
 
-/** The command card replaces an empty conversation for command nodes. */
+const isLegacyCommand = (n: GraphNode): boolean => (nodeKind(n) as string) === "command";
+
+/** Legacy graphs only: the card of a removed command node, shown read-only. */
 function CommandResult({ node, live }: { node: GraphNode; live: LiveNode | null }) {
   const exit = live?.exitCode;
   const tail = outputTail(live?.summary);
@@ -648,7 +650,7 @@ function CommandResult({ node, live }: { node: GraphNode; live: LiveNode | null 
       {exit !== undefined && <span className="cmeta" title={exit === 0 ? "exit status" : "command failed"}>exit {exit}</span>}
       {exit === undefined && live?.status === "failed" && <span className="cmeta">failed</span>}
     </div>
-    <pre className="cmd"><code>{node.command}</code></pre>
+    <pre className="cmd"><code>{(node as { command?: string }).command}</code></pre>
     {tail ? <pre className="cmd output" title="Output tail"><code>{tail}</code></pre>
       : <div className="cbody output-empty">No output.</div>}
   </div>;
@@ -679,9 +681,11 @@ function ConditionResult({ node, live }: { node: GraphNode; live: LiveNode | nul
     <div className="cbody routes-label">{conditionRoutesLabel(node)}</div>
     <ul className="routes">
       {routes.map((r) => {
+        // Legacy graphs may still carry exitCodes / match: show them read-only.
+        const old = r as { exitCodes?: number[]; match?: string };
         const criteria = [
-          ...(r.exitCodes?.length ? [`exit ${r.exitCodes.join(", ")}`] : []),
-          ...(r.match !== undefined ? [`match /${r.match}/`] : []),
+          ...(old.exitCodes?.length ? [`exit ${old.exitCodes.join(", ")}`] : []),
+          ...(old.match !== undefined ? [`match /${old.match}/`] : []),
         ];
         return <li key={r.name} className={r.name === live?.route ? "chosen" : ""}>
           <code>{r.name}</code>{r.name === def && <span className="pill">default</span>}
@@ -833,7 +837,7 @@ export function NodePanel({ client, graph, node, status, live, inbox, onAction, 
     </div>;
   } else if (status === "skipped") {
     composer = <SkippedNote />;
-  } else if (status === "running" && nodeKind(node) === "command") {
+  } else if (status === "running" && isLegacyCommand(node)) {
     composer = <CommandResult node={node} live={live} />;
   } else if (status === "running") {
     composer = <>
@@ -841,7 +845,7 @@ export function NodePanel({ client, graph, node, status, live, inbox, onAction, 
       <Composer value={steer} onChange={setSteer} onSend={sendSteer} canSend={!steering && !!steer.trim()}
         placeholder="Steer this node - queued for its next turn" hint="Enter to queue - it is sent at the node's next turn" />
     </>;
-  } else if (nodeKind(node) === "command") {
+  } else if (isLegacyCommand(node)) {
     composer = <CommandResult node={node} live={live} />;
   } else {
     composer = status === "done" && live?.summary
@@ -884,8 +888,8 @@ export function NodePanel({ client, graph, node, status, live, inbox, onAction, 
         {isCondition && <ConditionResult node={node} live={live} />}
         {nodeKind(node) === "join" && <JoinResult node={node} live={live} />}
         {nodeKind(node) === "milestone" && <MilestoneResult node={node} live={live} />}
-        {nodeKind(node) === "command" && !hasSession && <CommandResult node={node} live={live} />}
-        {(nodeKind(node) === "agent" || nodeKind(node) === "command" || nodeKind(node) === "join") && (
+        {isLegacyCommand(node) && !hasSession && <CommandResult node={node} live={live} />}
+        {(nodeKind(node) === "agent" || nodeKind(node) === "join") && (
           <ContainerView client={client} graph={graph.name} node={node} live={live} visible={pageVisible} />
         )}
         {status === "skipped" && <SkippedNote />}

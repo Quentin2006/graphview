@@ -20,6 +20,7 @@ import { checkSkillInput, findSkillMentions, type SkillScope } from "../../share
 import type { SkillStore } from "../skills.ts";
 import { readJson } from "../fsutil.ts";
 import type { Graph } from "../../shared/types.ts";
+import { loadGraph } from "../../shared/validate.ts";
 import { formatModel, type ModelRef, type SettingsService } from "./settings.ts";
 
 const ctx = BACKGROUND_CONTEXT;
@@ -157,7 +158,8 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
         if (!opts.graphOfConversation) return text("error: this engine has no Architect-to-graph mapping; inspect_run is unavailable", true);
         const name = await opts.graphOfConversation(Number(api.conversationId));
         if (!name) return text(`error: no graph is owned by conversation ${api.conversationId}`, true);
-        const graph = await readJson<Graph>(join(opts.projectDir, ".graph", name, "graph.json"));
+        const rawGraph = await readJson<unknown>(join(opts.projectDir, ".graph", name, "graph.json"));
+        const graph = rawGraph ? loadGraph(rawGraph).graph : null;
         if (!graph) return text(`error: graph "${name}" has no graph.json`, true);
         const state = await run.api.runView(name);
         if (!a.node) return text(formatRunOverview(graph, state));
@@ -288,7 +290,7 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
   });
   // Node conversations select "graphview-node" by name, so it must be in the registry too.
   registry.install(run.nodeExtension);
-  registry.install(defineExtension({ name: "graphview-run", tasks: [run.runTask, run.commandTask] as any }));
+  registry.install(defineExtension({ name: "graphview-run", tasks: [run.runTask] as any }));
   registry.install(architectExtension);
 
   let harness: Harness;

@@ -7,7 +7,7 @@ const node = (id: string): GraphNode => ({
 });
 const edge = (from: string, to: string, fork = false): GraphEdge => ({ from, to, label: "x", ...(fork ? { fork: true } : {}) });
 const graph = (ids: string[], edges: GraphEdge[], name = "g"): Graph => ({
-  name, goal: "goal", version: 1, parallelCap: 3, nodes: ids.map(node), edges,
+  name, goal: "goal", version: 1,  nodes: ids.map(node), edges,
 });
 const chains = (g: Graph) => analyzeLanes(g).lanes.map((l) => l.nodes);
 
@@ -105,7 +105,7 @@ describe("analyzeLanes", () => {
       { from: "cond", to: "fail", label: "no", route: "fail" },
       edge("pass", "final"), edge("fail", "final"),
     ]);
-    g.nodes[1] = { ...g.nodes[1]!, kind: "condition", condition: { routes: [{ name: "pass" }, { name: "fail" }] } };
+    g.nodes[1] = { ...g.nodes[1]!, kind: "condition", condition: { routes: [{ name: "pass", description: "p" }, { name: "fail", description: "f" }] } };
     const a = analyzeLanes(g);
     expect(chains(g)).toEqual([["test", "cond"], ["cond", "pass"], ["cond", "fail"], ["final"]]);
     expect(a.laneOf.pass).not.toBe(a.laneOf.fail);

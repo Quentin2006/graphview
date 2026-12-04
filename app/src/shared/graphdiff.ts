@@ -39,7 +39,7 @@ export interface EdgeDiff {
 export interface GraphDiff {
   nodes: NodeDiff[];
   edges: EdgeDiff[];
-  graph: FieldChange[]; // goal, parallelCap
+  graph: FieldChange[]; // name, version, defaultModel, nodes, edges
   counts: { added: number; removed: number; changed: number; unchanged: number };
   isNew: boolean; // no previous graph
 }
@@ -58,7 +58,6 @@ export interface MountChange {
 export interface AccessChange {
   id: string;
   isolation?: { before?: GraphNode["isolation"]; after?: GraphNode["isolation"] };
-  review?: { before?: boolean; after?: boolean };
   mounts: MountChange[];
 }
 
@@ -73,9 +72,6 @@ export function diffAccess(before: GraphNode | undefined, after: GraphNode | und
   const b = before?.isolation;
   const a = after?.isolation;
   if (b !== a) out.isolation = { ...(b !== undefined ? { before: b } : {}), ...(a !== undefined ? { after: a } : {}) };
-  const br = before?.review;
-  const ar = after?.review;
-  if (br !== ar) out.review = { ...(br !== undefined ? { before: br } : {}), ...(ar !== undefined ? { after: ar } : {}) };
   const bm = new Map((before?.mounts ?? []).map((m) => [m.path, m]));
   const am = new Map((after?.mounts ?? []).map((m) => [m.path, m]));
   for (const [path, m] of am) {
@@ -93,7 +89,7 @@ export function diffGraphAccess(diff: GraphDiff): AccessChange[] {
   return diff.nodes
     .filter((n) => n.status !== "unchanged")
     .map((n) => diffAccess(n.before, n.after))
-    .filter((c) => c.isolation !== undefined || c.review !== undefined || c.mounts.length > 0);
+    .filter((c) => c.isolation !== undefined || c.mounts.length > 0);
 }
 
 /** Compare one field of two objects by canonical JSON; a missing field counts as undefined. */
@@ -113,7 +109,8 @@ const asRecord = (n: GraphNode): Record<string, unknown> => n as unknown as Reco
 
 /** Compare two nodes on every top-level field except id. */
 export function diffNodes(before: GraphNode, after: GraphNode): FieldChange[] {
-  return fieldChanges(asRecord(before), asRecord(after), ["id"]);
+  // maxAttempts and review are removed fields an old graph.json may still carry: never shown as a change.
+  return fieldChanges(asRecord(before), asRecord(after), ["id", "maxAttempts", "review"]);
 }
 
 /**
@@ -173,10 +170,10 @@ export function diffGraph(before: Graph | null, after: Graph): GraphDiff {
 
   const graph: FieldChange[] = [];
   if (hasBefore) {
-    graph.push(...fieldChanges(asGraphRecord(before!), asGraphRecord(after), ["name", "version", "defaultModel", "nodes", "edges"]));
+    graph.push(...fieldChanges(asGraphRecord(before!), asGraphRecord(after), ["name", "version", "defaultModel", "nodes", "edges", "parallelCap"]));
   } else {
-    // With no previous graph, goal and parallelCap are new values.
-    graph.push(...fieldChanges({}, asGraphRecord(after), ["name", "version", "defaultModel", "nodes", "edges"]));
+    // With no previous graph every field is a new value.
+    graph.push(...fieldChanges({}, asGraphRecord(after), ["name", "version", "defaultModel", "nodes", "edges", "parallelCap"]));
   }
 
   return { nodes, edges, graph, counts, isNew: !hasBefore };

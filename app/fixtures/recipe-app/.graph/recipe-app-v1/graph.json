@@ -3,7 +3,6 @@
   "goal": "A small recipe-sharing web app with accounts, a REST API and tests",
   "version": 3,
   "defaultModel": "Pi · sonnet-5.5",
-  "parallelCap": 3,
   "nodes": [
     {
       "id": "schema",

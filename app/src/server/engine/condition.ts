@@ -2,7 +2,7 @@
 // (run.ts) supplies durable statuses and commits the decisions these helpers make.
 import type { Graph, GraphEdge, GraphNode } from "../../shared/types.ts";
 import type { NodeStatus } from "../../shared/runstate.ts";
-import { conditionOf, matchCommandRoute, nodeKind } from "../../shared/validate.ts";
+import { conditionOf, nodeKind } from "../../shared/validate.ts";
 
 /** Statuses the run doc may hold. Mirrors NodeStatus so helpers here stay pure. */
 export type Statuses = Record<string, NodeStatus>;
@@ -67,28 +67,19 @@ export function routeNames(condition: GraphNode): string[] {
   return (nodeKind(condition) === "condition" ? condition.condition?.routes ?? [] : []).map((r) => r.name);
 }
 
-/** Evaluate a condition from its parent's durable result. No LLM, no shell. */
+/** Evaluate a condition from the route its parent agent submitted. */
 export function evaluateCondition(args: {
   graph: Graph;
   condition: GraphNode;
   status: NodeStatus | undefined;
-  exitCode: number | null;
-  commandOutput: string | null;
   parentRoute: string | undefined;
 }): { route: string; summary: string } | { error: string } {
-  const { graph, condition, status, exitCode, commandOutput, parentRoute } = args;
+  const { graph, condition, status, parentRoute } = args;
   const spec = condition.condition;
   if (!spec) return { error: `condition "${condition.id}" has no condition spec` };
   if (status !== "done") return { error: `condition "${condition.id}" cannot evaluate: its parent is not done` };
   const parent = graph.nodes.find((n) => graph.edges.some((e) => e.from === n.id && e.to === condition.id));
-  if (!parent || nodeKind(parent) === "command") {
-    const code = exitCode ?? 0;
-    const out = commandOutput ?? "";
-    const route = matchCommandRoute(spec, code, out);
-    if (route === null)
-      return { error: `No route matched command "${parent?.id ?? "?"}" (exit ${code}). Tested: ${spec.routes.map((r) => r.name).join(", ")}. Add a default route to condition "${condition.id}" or adjust its criteria.` };
-    return { route, summary: `route: ${route} (exit ${code})` };
-  }
+  if (!parent) return { error: `condition "${condition.id}" has no parent node` };
   if (!parentRoute)
     return { error: `Agent "${parent.id}" did not submit a route. Choose one of: ${routeNames(condition).join(", ")}.` };
   if (!routeNames(condition).includes(parentRoute))

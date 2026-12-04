@@ -7,7 +7,7 @@ import {
   type CustomEndpoint, type EndpointApi, type LoginEvent, type LoginPrompt, type LoginState, type LoginType, type ModelOption,
   type ProbeResult, type ProviderStatus, type SettingsView, type TestResult,
 } from "../shared/settings.ts";
-import { MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, PR_BACKENDS } from "../shared/settings.ts";
+import { PR_BACKENDS, checkRunPatch } from "../shared/settings.ts";
 import { detectPodman } from "./engine/podman.ts";
 import { checkBaseUrl, loginOptions } from "./engine/providers.ts";
 import { SettingsError, checkApiKey, type SettingsService } from "./engine/settings.ts";
@@ -133,6 +133,7 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
       defaultNodeModel: s.defaultNodeModel ?? null,
       titleModel: s.titleModel ?? null,
       ...settings.isolation(),
+      run: settings.run(),
       podmanAvailable: (await detectPodman()).available,
       effective: await settings.effective(),
       ready: (await models.getAvailable().catch(() => [])).length > 0,
@@ -150,7 +151,7 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
     const b = await body(c);
     if (!b) return bad(c, "body must be a JSON object");
     const patch: Partial<Record<(typeof MODEL_ROLES)[number], string | null>> & {
-      prBackend?: string; reviewRounds?: number; reviewModel?: string | null;
+      prBackend?: string; run?: Record<string, unknown>;
     } = {};
     const errors: string[] = [];
     for (const role of MODEL_ROLES) {
@@ -164,18 +165,26 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
         errors.push("prBackend must be auto, github or local");
       else patch.prBackend = b.prBackend as import("../shared/settings.ts").PrBackend;
     }
-    if (b.reviewRounds !== undefined) {
-      if (!Number.isInteger(b.reviewRounds) || (b.reviewRounds as number) < MIN_REVIEW_ROUNDS || (b.reviewRounds as number) > MAX_REVIEW_ROUNDS)
-        errors.push(`reviewRounds must be an integer between ${MIN_REVIEW_ROUNDS} and ${MAX_REVIEW_ROUNDS}`);
-      else patch.reviewRounds = b.reviewRounds as number;
-    }
-    if (b.reviewModel !== undefined) {
-      if (b.reviewModel !== null && typeof b.reviewModel !== "string") errors.push("reviewModel must be a model ref or null");
-      else patch.reviewModel = b.reviewModel as string | null;
+    if (b.run !== undefined) {
+      const checked = checkRunPatch(b.run);
+      if (!checked.ok) errors.push(...checked.errors);
+      else patch.run = b.run as Record<string, unknown>;
     }
     if (errors.length) return bad(c, errors);
     await settings.update(patch as any);
     return c.json(await settingsView());
+  });
+
+  // The global run settings (limits that shape a run). PUT takes a partial object; null resets a key to its default.
+  api.get("/settings/run", (c) => c.json(settings.run()));
+
+  api.put("/settings/run", async (c) => {
+    const b = await body(c);
+    if (!b) return bad(c, "body must be a JSON object");
+    const checked = checkRunPatch(b);
+    if (!checked.ok) return bad(c, checked.errors);
+    await settings.update({ run: b as never });
+    return c.json(settings.run());
   });
 
   api.get("/models", async (c) => {

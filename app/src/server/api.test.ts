@@ -344,4 +344,75 @@ describe("container and finish routes", () => {
     expect(forceFinish.status).toBe(200);
     expect(await forceFinish.json()).toEqual({ ok: true, previousStatus: "paused" });
   });
+
+  describe("legacy graphs", () => {
+    const writeGraph = (name: string, patch: (g: any) => void) => {
+      const g = JSON.parse(readFileSync(join(dir, ".graph", "recipe-app-v1", "graph.json"), "utf8"));
+      g.name = name;
+      patch(g);
+      mkdirSync(join(dir, ".graph", name), { recursive: true });
+      writeFileSync(join(dir, ".graph", name, "graph.json"), JSON.stringify(g));
+    };
+    const post = (path: string) => app.request(path, { method: "POST" });
+
+    it("drops parallelCap, maxAttempts, review and milestone options on load without calling the graph legacy", async () => {
+      writeGraph("old-but-fine", (g) => {
+        g.parallelCap = 4;
+        g.nodes[0].maxAttempts = 3;
+        g.nodes[0].review = false;
+        g.nodes.push({ id: "ms", title: "ms", prompt: "", kind: "milestone", milestone: { approve: true, scope: "graph" }, input: { files: [] }, output: { files: [], summary: true } });
+      });
+      const body = await (await get("/api/graphs/old-but-fine")).json();
+      expect(body.legacy).toBeUndefined();
+      expect(body.graph.parallelCap).toBeUndefined();
+      expect(body.graph.nodes[0].maxAttempts).toBeUndefined();
+      expect(body.graph.nodes[0].review).toBeUndefined();
+      expect(body.graph.nodes.find((n: any) => n.id === "ms").milestone).toBeUndefined();
+      const entry = (await (await get("/api/graphs")).json()).find((g: any) => g.name === "old-but-fine");
+      expect(entry.legacy).toBeUndefined();
+    });
+
+    it("reports legacy with a reason for command nodes and refuses to start, retry or reopen them", async () => {
+      writeGraph("old-command", (g) => {
+        g.nodes[0] = { ...g.nodes[0], kind: "command", command: "npm test", timeoutSec: 30 };
+      });
+      const body = await (await get("/api/graphs/old-command")).json();
+      expect(body.legacy).toMatch(/command node "/);
+      expect(body.legacy).toMatch(/timeoutSec/);
+      expect(body.graph.nodes[0].command).toBe("npm test"); // still shown, read-only
+      const entry = (await (await get("/api/graphs")).json()).find((g: any) => g.name === "old-command");
+      expect(entry.legacy).toBe(body.legacy);
+      for (const path of ["/api/graphs/old-command/run", "/api/graphs/old-command/reopen", `/api/graphs/old-command/nodes/${body.graph.nodes[0].id}/retry`]) {
+        const res = await post(path);
+        expect(res.status, path).toBe(409);
+        const refused = await res.json();
+        expect(refused.legacy).toBe(body.legacy);
+        expect(refused.errors[0]).toMatch(/no longer exist/);
+      }
+    });
+
+    it("flags exitCodes and match on a condition's routes", async () => {
+      writeGraph("old-routes", (g) => {
+        g.nodes.push({ id: "cond", title: "c", prompt: "", kind: "condition", input: { files: [] }, output: { files: [], summary: true },
+          condition: { routes: [{ name: "a", exitCodes: [0] }, { name: "b", match: "x" }] } });
+      });
+      const body = await (await get("/api/graphs/old-routes")).json();
+      expect(body.legacy).toContain('exitCodes on route "a"');
+      expect(body.legacy).toContain('match on route "b"');
+    });
+
+    it("does not let the engine start a legacy graph either", async () => {
+      writeGraph("old-engine", (g) => { g.nodes[0].timeoutSec = 9; });
+      const { createEngine } = await import("./engine/engine.ts");
+      const { nodeModels } = await import("./testing/nodemodels.ts");
+      const { models } = nodeModels();
+      const engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
+      try {
+        const started = await engine.run.startRun("old-engine");
+        expect(started).toMatchObject({ ok: false });
+        expect((started as { error: string }).error).toMatch(/no longer exist/);
+        expect(await engine.run.retryNode("old-engine", "apitest")).toMatchObject({ ok: false });
+      } finally { await engine.close(); }
+    });
+  });
 });

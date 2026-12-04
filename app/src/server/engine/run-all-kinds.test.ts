@@ -6,7 +6,9 @@ import { tmpdir } from "node:os";
 import { join as pathJoin } from "node:path";
 import { directiveModels } from "./directive-model.ts";
 import { createApp } from "../app.ts";
+import { shellNode } from "../testing/shellnode.ts";
 import { createEngine, type Engine } from "./engine.ts";
+import { setRunSettings } from "./settings.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
 
@@ -39,15 +41,13 @@ afterEach(async () => {
 const agent = (id: string, directive: string, files: string[] = [], inputs: string[] = [], extra: Partial<GraphNode> = {}): GraphNode => ({
   id, title: id, prompt: `DIRECTIVE: ${directive}`, input: { files: inputs }, output: { files, summary: true }, ...extra,
 });
-const command = (id: string, cmd: string, files: string[] = [], inputs: string[] = []): GraphNode => ({
-  id, title: id, kind: "command", command: cmd, prompt: "", input: { files: inputs }, output: { files, summary: true },
-});
+const command = shellNode;
 const join = (id: string, directive: string, spec: GraphNode["join"], files: string[] = [], inputs: string[] = [], check?: string): GraphNode => ({
   id, title: id, kind: "join", join: spec, prompt: `DIRECTIVE: ${directive}`, input: { files: inputs },
   output: { files, summary: true, ...(check ? { check } : {}) },
 });
-const milestone = (id: string, directive: string, approve = false): GraphNode => ({
-  id, title: id, kind: "milestone", milestone: { approve }, prompt: `DIRECTIVE: ${directive}`, input: { files: [] }, output: { files: [], summary: true },
+const milestone = (id: string, directive: string): GraphNode => ({
+  id, title: id, kind: "milestone", prompt: `DIRECTIVE: ${directive}`, input: { files: [] }, output: { files: [], summary: true },
 });
 const fork = (from: string, to: string, label = from) => ({ from, to, label, fork: true });
 const edge = (from: string, to: string, label: string) => ({ from, to, label });
@@ -62,7 +62,7 @@ const waitDone = () => until("all-kinds run to finish", async () => {
 function graph(): Graph {
   const merged = ["left.md", "right.txt", "shared.md", "n1.txt", "n2.txt"];
   return {
-    name: "all-kinds", goal: "one graph with every node kind and edge type", version: 1, parallelCap: 6,
+    name: "all-kinds", goal: "one graph with every node kind and edge type", version: 1, 
     nodes: [
       agent("seed", "WRITE seed.md|seed; SUBMIT", ["seed.md"]),
       command("cmd", "printf 'CMD' > cmd.txt", ["cmd.txt"], ["seed.md"]),
@@ -87,7 +87,7 @@ function graph(): Graph {
       }),
       milestone("commitAll", `COMMIT feat: graph work|seed.md,cmd.txt,${merged.join(",")},choice.md,user.md,flaky.md; SUBMIT`),
       agent("final", "WRITE final.txt|final; SUBMIT", ["final.txt"], ["flaky.md"]),
-      milestone("commitApproved", "COMMIT feat: final|final.txt; SUBMIT", true),
+      milestone("commitApproved", "COMMIT feat: final|final.txt; SUBMIT"),
     ],
     edges: [
       edge("seed", "cmd", "seed.md"),
@@ -123,6 +123,7 @@ describe("one graph with every node kind and edge type", () => {
     mkdirSync(pathJoin(dir, "node_modules", "pkg"), { recursive: true });
     writeFileSync(pathJoin(dir, "node_modules/pkg/index.js"), "dependency\n");
     writeFileSync(pathJoin(dir, "unrelated.txt"), "user edit, never committed\n");
+    setRunSettings({ maxAttempts: 5, parallelCap: 6 });
     engine = await createEngine({ projectDir: dir, dataDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
     app = createApp({ projectDir: dir, engine, defaultModel: model });
 
@@ -134,22 +135,10 @@ describe("one graph with every node kind and edge type", () => {
     expect(question.text).toContain("Which branch?");
     expect((question as any).options).toEqual(["userA", "userB"]);
     expect(await engine.run.answerQuestion("all-kinds", "userPick", question.taskId!, "userB")).toBe(true);
-    const held = await until("approval for second milestone", async () => {
-      const v = await view();
-      return v?.inbox.find((i) => i.node === "commitApproved" && i.kind === "held" && !i.resolved);
-    });
-    expect(held.reason).toBe("milestone commit");
-    expect(held.text).toContain("final.txt");
-    expect(await engine.run.decideHeld("all-kinds", "commitApproved", held.taskId!, true)).toBe(true);
-
     const v = await waitDone();
     expect(v.status).toBe("done");
     for (const id of ["seed", "cmd", "left", "right", "n1", "n2", "nestedJoin", "mergeJoin", "pickA", "pickB", "agentPick", "userA", "userB", "userPick", "flaky", "commitAll", "final", "commitApproved"])
       expect(v.nodes[id]?.status, `${id} status`).toBe("done");
-    expect(v.nodes.cmd.kind).toBe("command");
-    expect(v.nodes.cmd.exitCode).toBe(0);
-    expect(v.nodes.cmd.conversationId).toBeNull();
-    expect(v.nodes.n2.exitCode).toBe(0);
     expect(v.nodes.nestedJoin.conversationId).toBeNull(); // clean nested merge: no LLM
     expect(v.nodes.mergeJoin.conversationId).not.toBeNull(); // conflict went to the resolver
     expect(v.nodes.mergeJoin.conflicts).toEqual(["shared.md"]);

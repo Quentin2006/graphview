@@ -63,7 +63,7 @@ export function milestoneFirstMessage(args: {
 # Upstream handoffs
 ${summaries.length ? summaries.join("\n\n") : "- (none)"}
 
-# Candidate files (${node.milestone?.scope === "working-tree" ? "working-tree paths that differ from HEAD, including deletions and untracked files" : "graph-produced outputs that differ from HEAD"}; scope: ${node.milestone?.scope ?? "graph"}; the only files commit accepts)
+# Candidate files (graph-produced outputs that differ from HEAD; the only files commit accepts)
 ${candidates.length ? candidates.map((f) => `- ${f}`).join("\n") : "- (none: nothing to commit)"}
 ${approve ? "\n# Approval\nEach proposed commit is held in the user's inbox as \"milestone commit\"; it runs only after Allow. Deny returns an error you can react to.\n" : ""}
 ${node.prompt ? `\n# Commit-message guidance\n${node.prompt}\n` : ""}${candidates.length ? "Write commit message(s) and call commit(message, files). Then call submit_output(files: [], summary)." : "No candidate files: call submit_output(files: [], summary) without committing."} Do the work now.`;

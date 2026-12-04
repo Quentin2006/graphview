@@ -53,7 +53,7 @@ function initRepo(graph: Graph): void {
 
 const node = (id: string, directive: string, outputs: string[], extra: Partial<GraphNode> = {}): GraphNode => ({
   id, title: `Node ${id}`, prompt: `DIRECTIVE: ${directive}`, input: { files: [] },
-  output: { files: outputs, summary: true }, review: false, ...extra,
+  output: { files: outputs, summary: true }, ...extra,
 });
 
 const hostNode = (id: string, directive: string, outputs: string[], extra: Partial<GraphNode> = {}): GraphNode =>
@@ -136,7 +136,7 @@ const waitDone = (name: string) => until(`run ${name} done`, async () => {
 
 describe("host-lane engine", () => {
   it("a host agent node's change is committed, merged into gv/<graph>/main and visible to the next node in the same lane", async () => {
-    const fake = await setup({ name: "g", goal: "host agent chain", version: 1, parallelCap: 2,
+    const fake = await setup({ name: "g", goal: "host agent chain", version: 1, 
       edges: [{ from: "a", to: "b", label: "b" }],
       nodes: [
         hostNode("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"]),
@@ -172,7 +172,7 @@ describe("host-lane engine", () => {
   }, 90_000);
 
   it("a host agent node using bash and write tools commits and merges", async () => {
-    const fake = await setup({ name: "g", goal: "host agent bash", version: 1, parallelCap: 2,
+    const fake = await setup({ name: "g", goal: "host agent bash", version: 1, 
       edges: [{ from: "a", to: "b", label: "b" }],
       nodes: [
         hostNode("a", "BASH echo hello; WRITE src/a.txt|world; SUBMIT", ["src/a.txt"]),
@@ -199,7 +199,7 @@ describe("host-lane engine", () => {
   }, 90_000);
 
   it("mixed container and host nodes in same lane; both merge into graph branch", async () => {
-    const fake = await setup({ name: "g", goal: "mixed lane", version: 1, parallelCap: 2,
+    const fake = await setup({ name: "g", goal: "mixed lane", version: 1, 
       edges: [{ from: "a", to: "b", label: "b" }],
       nodes: [
         node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"]),       // container
@@ -232,7 +232,7 @@ describe("host-lane engine", () => {
   }, 90_000);
 
   it("host node work appears in the graph PR diff (local backend)", async () => {
-    const fake = await setup({ name: "g", goal: "host graph PR", version: 1, parallelCap: 2,
+    const fake = await setup({ name: "g", goal: "host graph PR", version: 1, 
       edges: [{ from: "a", to: "b", label: "b" }],
       nodes: [
         hostNode("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"]),

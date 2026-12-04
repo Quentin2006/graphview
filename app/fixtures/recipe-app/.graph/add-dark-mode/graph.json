@@ -2,7 +2,6 @@
   "name": "add-dark-mode",
   "goal": "Add a dark mode with a toggle that remembers the user's choice",
   "version": 1,
-  "parallelCap": 3,
   "nodes": [
     {
       "id": "tokens",

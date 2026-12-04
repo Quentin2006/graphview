@@ -1,5 +1,6 @@
 // Image support: uploads, sending screenshots to the Architect, the Architect's read tool on images, reference
 // screenshots that travel with the graph (.graph/<graph>/refs/), and the ModelOption/endpoint `images` flag.
+import { runSettings } from "./engine/settings.ts";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,7 +16,7 @@ import { projectId } from "./engine/paths.ts";
 import { architectPrompt } from "./engine/prompt.ts";
 import { checkEndpointModels, endpointModels } from "./engine/providers.ts";
 import { nodePrompt } from "./engine/run.ts";
-import { loadAsBase64, MAX_UPLOAD_BYTES, readUpload, saveUpload, sniffImage, uploadsDir } from "./uploads.ts";
+import { loadAsBase64, readUpload, saveUpload, sniffImage, uploadsDir } from "./uploads.ts";
 import { validGraph } from "./testing/faux.ts";
 
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
@@ -93,12 +94,12 @@ describe("saveUpload / readUpload", () => {
   });
 
   it("enforces the 8 MB limit", async () => {
-    const big = Buffer.alloc(MAX_UPLOAD_BYTES + 1);
+    const big = Buffer.alloc(runSettings().uploadMaxBytes + 1);
     PNG.copy(big);
     await expect(saveUpload(dir, big)).rejects.toMatchObject({ status: 413 });
-    const exact = Buffer.alloc(MAX_UPLOAD_BYTES);
+    const exact = Buffer.alloc(runSettings().uploadMaxBytes);
     PNG.copy(exact);
-    expect((await saveUpload(dir, exact)).bytes).toBe(MAX_UPLOAD_BYTES);
+    expect((await saveUpload(dir, exact)).bytes).toBe(runSettings().uploadMaxBytes);
   });
 
   it("only accepts uuid ids: traversal and unknown ids give null", async () => {
@@ -412,7 +413,7 @@ describe("confined image reading", () => {
   });
 
   it("refuses an image over 8 MB", async () => {
-    const big = Buffer.alloc(MAX_UPLOAD_BYTES + 1);
+    const big = Buffer.alloc(runSettings().uploadMaxBytes + 1);
     PNG.copy(big);
     writeFileSync(join(dir, "huge.png"), big);
     await expect(readFileOrImage(dir, "huge.png", undefined, undefined, { canSee: true })).rejects.toThrow(/8 MB/);

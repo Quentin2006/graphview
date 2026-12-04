@@ -12,7 +12,7 @@ describe("node shapes", () => {
   it("assigns a distinct shape to each kind (agent is the rounded baseline)", () => {
     expect(nodeShape(n())).toBe("rounded");
     expect(nodeShape(n({ kind: "agent" }))).toBe("rounded");
-    expect(nodeShape(n({ kind: "command" }))).toBe("square");
+    expect(nodeShape({ ...n(), kind: "command" } as unknown as GraphNode)).toBe("square"); // a legacy graph keeps drawing
     expect(nodeShape(n({ kind: "condition" }))).toBe("hexagon");
     expect(nodeShape(n({ kind: "join" }))).toBe("funnel");
     expect(nodeShape(n({ kind: "milestone" }))).toBe("flag");
@@ -99,10 +99,10 @@ describe("node shapes", () => {
 });
 
 const graph: Graph = {
-  name: "edges", goal: "", version: 1, parallelCap: 2,
+  name: "edges", goal: "", version: 1, 
   nodes: [
     n({ id: "a" }), n({ id: "j", kind: "join", join: { mode: "merge-all" } }),
-    n({ id: "m", kind: "milestone", milestone: {} }), n({ id: "c", kind: "condition", condition: { routes: [{ name: "ok" }] } }),
+    n({ id: "m", kind: "milestone" }), n({ id: "c", kind: "condition", condition: { routes: [{ name: "ok", description: "fine" }] } }),
   ],
   edges: [],
 };

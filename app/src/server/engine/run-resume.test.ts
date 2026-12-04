@@ -54,6 +54,9 @@ function flakyModels(failFirst = 0, errorText = CONNECT_TIMEOUT, onlyWhenPrompt?
     const first = textOf(msgs.find((m) => m.role === "user")?.content);
     const files = outputs(first);
     const action = actions[msgs.filter((m) => m.role === "toolResult").length];
+    const userIndex = msgs.findLastIndex((m) => m.role === "user");
+    if (msgs.slice(userIndex + 1).some((m) => m.role === "toolResult" && textOf(m.content).includes("This node is held.")))
+      return fauxAssistantMessage("Held.");
     if (action === "SUBMIT") return fauxAssistantMessage(fauxToolCall("submit_output", { files, summary: "done" }), { stopReason: "toolUse" });
     if (action?.startsWith("WRITE ")) {
       const rest = action.slice(6), i = rest.indexOf("|");
@@ -172,8 +175,9 @@ describe("node conversation resume", () => {
     await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])], 1), 100);
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const failed = await waitDone("g");
-    expect(failed.nodes.a.status).toBe("failed");
+    expect(failed.nodes.a.status).toBe("needs-user");
     expect(failed.nodes.a.failure).toMatch(/Model error:.*UND_ERR_SOCKET/s);
+    expect(failed.inbox).toMatchObject([{ kind: "raise", reason: "max-attempts" }]);
   }, 60_000);
 
   it("pause then Run continues the same conversation", async () => {
@@ -193,18 +197,19 @@ describe("node conversation resume", () => {
   }, 60_000);
 
   it("Retry resumes the conversation, Retry with fresh:true creates a new one", async () => {
-    await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"], "node bad-check.js")]), 0);
+    await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT; SUBMIT", ["result.txt"], "node bad-check.js")]), 0);
+    setRunSettings({ raiseAfter: 1 });
     writeFileSync(join(dir, "bad-check.js"), "process.exit(1);\n");
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const failed = await waitDone("g");
-    expect(failed.nodes.a.status).toBe("failed");
+    expect(failed.nodes.a.status).toBe("held");
     const id = failed.nodes.a.conversationId!;
     expect((await post("/api/graphs/g/nodes/a/retry")).status).toBe(200);
-    await until("retry submitted", async () => (await view("g"))?.nodes.a?.status === "failed" ? true : null);
+    await until("retry submitted", async () => (await view("g"))?.nodes.a?.checkFailures === 2 ? true : null);
     const failedAgain = (await view("g"))!;
     expect(failedAgain.nodes.a.conversationId).toBe(id);
     const items = (await engine!.items(id)).items as any[];
-    expect(items.some((i) => i.kind === "user" && /Inspect the files you already wrote/.test(i.text ?? ""))).toBe(true);
+    expect(items.some((i) => i.kind === "user" && /The output check failed/.test(i.text ?? ""))).toBe(true);
     expect(items.filter((i) => i.kind === "user" && /Node "a" — A — of graph/.test(i.text ?? "")).length).toBeLessThanOrEqual(1); // no full first message replay
 
     expect((await post("/api/graphs/g/nodes/a/retry", { fresh: true })).status).toBe(200);

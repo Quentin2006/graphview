@@ -28,6 +28,22 @@ it("shows the full graph diff in its visible review conversation, then waits for
   expect(existsSync(join(fixture.repo, "a.txt"))).toBe(true);
 });
 
+it("checks the reviewed tree and re-prompts the milestone before raising at the check limit", async () => {
+  setRunSettings({ raiseAfter: 2, mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.prompt = "DIRECTIVE: VERDICT approve|First review; VERDICT approve|Second review";
+  m.output.check = `grep -qx 'visible diff' a.txt && { echo 'checked the candidate'; false; }`;
+  fixture = deliveryFixture(withReview(m));
+  await fixture.open();
+  await fixture.start();
+  const v = await fixture.done();
+  expect(v.nodes.m).toMatchObject({ status: "held", attempt: 1, checkFailures: 2 });
+  expect(v.inbox).toMatchObject([{ kind: "raise", reason: "check-failed", text: expect.stringContaining("checked the candidate") }]);
+  expect(existsSync(join(fixture.repo, "a.txt"))).toBe(false);
+  const items = (await fixture.engine.items(v.nodes.m.conversationId!)).items;
+  expect(items.some((i) => i.kind === "user" && i.text.includes("The output check failed") && i.text.includes("checked the candidate"))).toBe(true);
+});
+
 it("raises a changes verdict once and rejects retry or Start fresh against an unchanged diff", async () => {
   fixture = deliveryFixture(withReview(milestone("m", "changes", "Add the missing tests")));
   await fixture.open();

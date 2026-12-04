@@ -313,7 +313,6 @@ function checkShape(g: unknown, errors: string[]): g is Graph {
         if (kind !== owner[f]) errors.push(`${w}: "${f}" is only allowed on ${owner[f]} nodes (kind is "${kind}")`);
       }
       if (n.model !== undefined && kind === "milestone") errors.push(`${w}: model is not allowed on milestone nodes`);
-      if (n.model !== undefined && kind === "condition") errors.push(`${w}: model is not allowed on condition nodes`);
       if (n.isolation !== undefined && kind !== "agent")
         errors.push(`${w}: isolation is only allowed on agent nodes (kind is "${kind}")`);
       if (n.mounts !== undefined && kind !== "agent" && kind !== "join")
@@ -359,9 +358,8 @@ function checkShape(g: unknown, errors: string[]): g is Graph {
           errors.push(`${w}: milestone output.files must be []`);
         for (const f of n.output.files as string[]) { const pr = pathProblem(f, "output"); if (pr) errors.push(`${w}: output path "${f}" ${pr}`); }
         if (n.output.summary !== true) errors.push(`${w}: output.summary must be true`);
-        if (n.output.check !== undefined && typeof n.output.check !== "string") errors.push(`${w}: output.check must be a string`);
-        if (n.output.check !== undefined && kind === "milestone") errors.push(`${w}: output.check is not allowed on milestone nodes`);
-        if (n.output.check !== undefined && kind === "condition") errors.push(`${w}: output.check is not allowed on condition nodes`);
+        if (n.output.check != null && typeof n.output.check !== "string") errors.push(`${w}: output.check must be a string or null`);
+        if (n.output.check != null && kind === "condition") errors.push(`${w}: output.check is not allowed on condition nodes`);
         if (kind === "condition" && !noOutputs) errors.push(`${w}: condition output.files must be []`);
       }
       if (kind === "condition") {
@@ -506,22 +504,10 @@ export function validateGraph(input: unknown): ValidationResult {
   const routeNamesOf = (n: GraphNode): Set<string> =>
     new Set((n.condition?.routes ?? []).map((r) => r.name));
 
-  // A condition needs exactly one incoming (non-back) edge from an agent,
-  // and at most one agent node may feed a condition.
-  const conditionChildren = new Map<string, GraphNode[]>();
   for (const c of conditions) {
     const ps = parents.get(c.id)!;
-    if (ps.length !== 1) {
-      errors.push(`node "${c.id}": a condition must have exactly one incoming edge; it has ${ps.length}`);
-    } else {
-      const p = byId.get(ps[0]!)!;
-      const pk = nodeKind(p);
-      if (pk !== "agent")
-        errors.push(`node "${c.id}": a condition's parent must be an agent node, not "${pk}" ("${p.id}")`);
-      const list = conditionChildren.get(p.id) ?? [];
-      list.push(c);
-      conditionChildren.set(p.id, list);
-    }
+    if (!ps.some((id) => ["agent", "condition"].includes(nodeKind(byId.get(id)!))))
+      errors.push(`node "${c.id}": a condition needs an incoming edge from an agent or another condition`);
     const names = routeNamesOf(c);
     for (const e of edgesFrom.get(c.id)!) {
       if (e.fork === true) errors.push(`edge ${e.from} → ${e.to}: an edge leaving a condition may not be a fork edge`);
@@ -529,10 +515,6 @@ export function validateGraph(input: unknown): ValidationResult {
       else if (!names.has(e.route))
         errors.push(`edge ${e.from} → ${e.to}: route "${e.route}" is not one of condition "${c.id}"'s routes`);
     }
-  }
-  for (const [p, cs] of conditionChildren) {
-    if (cs.length > 1)
-      errors.push(`node "${p}": an agent node may feed at most one condition (it feeds ${cs.map((c) => `"${c.id}"`).join(", ")})`);
   }
   for (const e of g.edges) {
     if (e.route !== undefined && nodeKind(byId.get(e.from)!) !== "condition")

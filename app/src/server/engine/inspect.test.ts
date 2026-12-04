@@ -270,7 +270,8 @@ describe("inspect_run wiring", () => {
         if (call) {
           expect(call.result).toContain(`run: ${state!.status}`);
           expect(call.result).toContain("## a — A");
-          expect(call.result).toContain("failed");
+          expect(call.result).toContain("status: held");
+          expect(call.result).toContain("Declared output");
           expect(call.result).toContain("inbox (1):");
           break;
         }

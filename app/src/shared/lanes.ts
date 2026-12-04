@@ -1,6 +1,7 @@
 // Pure graph-to-lanes analysis. No I/O, no git: lanes are maximal chains of nodes
 // between divergences, and each lane maps to one clone/container and one target branch.
 
+import { withoutBackEdges } from "./validate.ts";
 import type { Graph } from "./types.ts";
 
 export interface Lane {
@@ -70,6 +71,7 @@ function forkMembership(graph: Graph, parents: Map<string, string[]>, forkInto: 
 
 /** Split at every divergence, convergence and milestone boundary. */
 export function analyzeLanes(graph: Graph): LaneAnalysis {
+  graph = withoutBackEdges(graph);
   const parents = new Map(graph.nodes.map((n) => [n.id, [] as string[]]));
   const children = new Map(graph.nodes.map((n) => [n.id, [] as string[]]));
   const forkInto = new Map<string, string>();

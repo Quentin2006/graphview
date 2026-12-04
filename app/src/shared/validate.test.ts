@@ -332,10 +332,10 @@ describe("node kinds and fork edges", () => {
     expect(got).toMatch(/not an ancestor of join|milestone must be in workspace "main"|can run in parallel/);
   });
 
-  it("rejects a milestone with outputs or check", () => {
+  it("permits a milestone check but rejects its outputs", () => {
     const g = base([withKind(node("m", [], []), { kind: "milestone" })], []);
     g.nodes[0]!.output.check = "echo x";
-    expect(errs(g).join("\n")).toMatch(/check is not allowed on milestone/);
+    expect(errs(g)).toEqual([]);
     const h = base([withKind(node("m", [], ["m.md"]), { kind: "milestone" })], []);
     expect(errs(h).join("\n")).toMatch(/milestone output.files must be \[\]/);
   });
@@ -676,13 +676,10 @@ describe("spec audit — kinds and fields", () => {
     expect(errs(mkFork2(mkJoin("j", ["b1.md", "b2.md"], { mode: "pick-one", pickBy: "user", criteria: "x" }))).join("\n")).toMatch(/node "j": join.criteria is only allowed when join.pickBy is "agent"/);
     expect(errs(mkFork2(mkJoin("j", ["b1.md", "b2.md"], { mode: "pick-one", pickBy: "user" })))).toEqual([]);
   });
-  it("rejects milestone outputs, check, model and a milestone inside a branch", () => {
+  it("rejects milestone outputs and model and a milestone inside a branch", () => {
     const withOut = mkMile("m");
     withOut.output.files = ["m.md"];
     expect(solo(withOut)).toMatch(/milestone output.files must be \[\]/);
-    const withCheck = mkMile("m");
-    withCheck.output.check = "echo x";
-    expect(solo(withCheck)).toMatch(/check is not allowed on milestone nodes/);
     expect(solo({ ...mkMile("m"), model: "gpt" } as GraphNode)).toMatch(/model is not allowed on milestone nodes/);
     const inside = mkFork2(undefined as any, [mkMile("m", ["b1.md"])], [mkEdge("b1", "m")]);
     expect(errs(inside).join("\n")).toMatch(/milestone must be in workspace "main"/);
@@ -802,28 +799,26 @@ describe("condition nodes", () => {
     expect(errs(h)).toEqual([]);
     expect(h.nodes[1]!.input.files).toEqual([]);
   });
-  it("requires exactly one incoming edge", () => {
+  it("requires an incoming agent or condition edge and accepts multiple inputs", () => {
     const none = exampleA();
     none.edges = none.edges.filter((e) => e.to !== "check");
-    expect(errs(none).join("\n")).toMatch(/node "check": a condition must have exactly one incoming edge/);
+    expect(errs(none).join("\n")).toMatch(/node "check": a condition needs an incoming edge from an agent or another condition/);
     const two = exampleA();
     two.edges.push(mkEdge("reviewer2", "check"));
     two.nodes.push(node("reviewer2", [], ["r.md"]));
-    expect(errs(two).join("\n")).toMatch(/node "check": a condition must have exactly one incoming edge; it has 2/);
+    expect(errs(two)).toEqual([]);
   });
-  it("rejects join, milestone and condition parents", () => {
+  it("accepts a condition parent but not a sole join or milestone parent", () => {
     const g = exampleB();
     g.nodes[0] = mkJoin("reviewer", [], { mode: "merge-all" });
-    expect(errs(g).join("\n")).toMatch(/condition's parent must be an agent node, not "join"/);
+    expect(errs(g).join("\n")).toMatch(/a condition needs an incoming edge from an agent or another condition/);
     const h = exampleB();
     h.nodes[0] = mkMile("reviewer");
-    expect(errs(h).join("\n")).toMatch(/condition's parent must be an agent node, not "milestone"/);
+    expect(errs(h).join("\n")).toMatch(/a condition needs an incoming edge from an agent or another condition/);
     const i = exampleB();
-    i.nodes.unshift(condN("upstream", { routes: [{ name: "a", description: "d" }, { name: "b", description: "d" }] }));
-    i.edges.unshift(mkEdge("upstream", "reviewer"));
-    const j = exampleB();
-    j.nodes[0] = condN("reviewer", { routes: [{ name: "a", description: "d" }, { name: "b", description: "d" }] });
-    expect(errs(j).join("\n")).toMatch(/condition's parent must be an agent node, not "condition"/);
+    i.nodes.splice(1, 0, { ...condN("upstream", { routes: [{ name: "a", description: "d" }, { name: "b", description: "d" }] }), model: "provider/model" });
+    i.edges.splice(0, 1, mkEdge("reviewer", "upstream"), route("upstream", "verdict", "a"));
+    expect(errs(i)).toEqual([]);
   });
   it("rejects a fork edge into a condition and a route edge marked fork", () => {
     const g = exampleB();
@@ -877,7 +872,6 @@ describe("condition nodes", () => {
   });
   it("rejects forbidden node fields on a condition", () => {
     const patches: Array<[Partial<GraphNode>, RegExp]> = [
-      [{ model: "gpt" }, /model is not allowed on condition nodes/],
       [{ maxAttempts: 2 } as any, /"maxAttempts" was removed/],
       [{ skills: ["review"] }, /only allowed on agent and join nodes/],
       [{ command: "echo x" } as any, /"command" was removed/],
@@ -893,11 +887,11 @@ describe("condition nodes", () => {
       expect(errs(g).join("\n"), JSON.stringify(patch)).toMatch(re);
     }
   });
-  it("rejects an agent feeding two conditions", () => {
+  it("accepts an agent feeding two independent conditions", () => {
     const g = exampleB();
     g.nodes.push(condN("second", { routes: [{ name: "yes", description: "d" }, { name: "no", description: "d" }] }));
     g.edges.push(mkEdge("reviewer", "second"));
-    expect(errs(g).join("\n")).toMatch(/node "reviewer": an agent node may feed at most one condition/);
+    expect(errs(g)).toEqual([]);
   });
   it("keeps a condition in its parent's workspace and inherits it to children", () => {
     const g = mkFork2(undefined as any, [

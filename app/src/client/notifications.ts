@@ -7,6 +7,7 @@ export interface GraphSnapshot {
   /** run status: draft|running|paused|done|attention */
   status: string;
   needYou: number;
+  maxAttemptRaises?: string[];
   failed: number;
   /** Optional status tally; skipped nodes are finished, not failed. */
   counts?: Record<string, number>;
@@ -36,10 +37,10 @@ function plural(n: number, one: string, many: string): string {
   return n === 1 ? one : many;
 }
 
-function needsYouEvent(g: GraphSnapshot): NotificationEvent {
+function needsYouEvent(g: GraphSnapshot, newStops: string[] = []): NotificationEvent {
   const n = g.needYou;
   return {
-    id: `needs-you:${g.key}:${n}`,
+    id: `needs-you:${g.key}:${newStops.length ? newStops.slice().sort().join(",") : n}`,
     kind: "needs-you",
     key: g.key,
     title: `${g.name} needs you`,
@@ -86,11 +87,12 @@ export function diffSnapshots(
     const old = prev.get(g.key);
     if (!old) {
       // New graph after the baseline: only notify if it already needs the user.
-      if (g.needYou > 0) events.push(needsYouEvent(g));
+      if (g.needYou > 0) events.push(needsYouEvent(g, g.maxAttemptRaises));
       if (g.failed > 0) events.push(failedEvent(g));
       continue;
     }
-    if (g.needYou > old.needYou) events.push(needsYouEvent(g));
+    const newStops = (g.maxAttemptRaises ?? []).filter((id) => !old.maxAttemptRaises?.includes(id));
+    if (g.needYou > old.needYou || newStops.length) events.push(needsYouEvent(g, newStops));
     if (g.failed > old.failed) events.push(failedEvent(g));
     if (g.status === "done" && old.status !== "done") events.push(doneEvent(g));
   }

@@ -13,7 +13,7 @@ export const ST: Record<string, { color: string; label: string; short: string }>
 };
 
 /** What a node looks like: its run status, or "attention" when it waits on the user (a failed node stays failed). */
-export type RunNodeStatus = NodeStatus | "held" | "needs-user";
+export type RunNodeStatus = NodeStatus;
 export type DisplayStatus = RunNodeStatus | "attention";
 
 export function isHeldStatus(status: RunNodeStatus): boolean {

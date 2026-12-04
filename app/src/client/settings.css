@@ -180,3 +180,10 @@ input.txt.set-rounds { width: 88px; flex: none; font-variant-numeric: tabular-nu
   flex: 1 1 260px; min-width: 0; font: 11.5px/1.5 var(--font-mono);
   overflow-wrap: anywhere; user-select: all;
 }
+
+.set-run-group { padding: 10px 0; }
+.set-run-group h4 { margin: 0 0 4px; font-size: 13px; }
+.set-run-group p { margin: 0; }
+.set-run-ctl .txt { flex: 1; min-width: 0; }
+.set-run-ctl .txt[aria-invalid="true"] { border-color: var(--failed); }
+@media (max-width: 620px) { .set-tabs { flex-wrap: wrap; } }

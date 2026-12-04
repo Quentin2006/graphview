@@ -1,8 +1,8 @@
 /** Pure helpers shared by the canvas and the node panel for node kinds / fork edges. */
-import type { Graph, GraphNode } from "../shared/types.ts";
-import { nodeKind, analyzeWorkspaces, conditionOf, routeEdges, type NodeKind, type WorkspaceAnalysis } from "../shared/validate.ts";
-import type { LiveNode, NodeStatus } from "../shared/runstate.ts";
-import { RUN_NUMBER_SPECS } from "../shared/settings.ts";
+import type { Graph, GraphEdge, GraphNode } from "../shared/types.ts";
+import { nodeKind, analyzeWorkspaces, routeEdges, type NodeKind, type WorkspaceAnalysis } from "../shared/validate.ts";
+import type { LiveNode } from "../shared/runstate.ts";
+import type { RunNodeStatus } from "./status.ts";
 
 export type { NodeKind };
 
@@ -72,13 +72,21 @@ export function milestoneSpecLabel(n: GraphNode): string {
   return nodeKind(n) === "milestone" ? "graph PR" : "";
 }
 
-/** "attempt 2 of 10" only when more than one attempt is allowed (the run records the limit it started with). */
-export function attemptLabel(n: GraphNode, live: LiveNode | null): string | null {
-  const kind = nodeKind(n);
-  // Milestones and conditions do not retry; an old run state without a recorded limit gets the default.
-  const max = live?.maxAttempts ?? (kind === "milestone" || kind === "condition" ? 1 : RUN_NUMBER_SPECS.maxAttempts.default);
-  if (max <= 1) return null;
-  return `attempt ${live?.attempt ?? 1} of ${max}`;
+/** Show only the attempt that actually ran, not a graph or node limit. */
+export function attemptLabel(live: LiveNode | null): string | null {
+  return live?.attempt ? `attempt ${live.attempt}` : null;
+}
+
+/** The condition's per-edge counters are keyed by target ID. Older runs used summary for the reason. */
+export type LiveConditionFields = { routeReason?: string; loopPasses?: Record<string, number> };
+
+export function conditionChoice(live?: (LiveNode & LiveConditionFields) | null): { route: string; reason: string } | null {
+  return live?.route ? { route: live.route, reason: live.routeReason ?? live.summary ?? "" } : null;
+}
+
+export function loopPassLabel(edge: GraphEdge, live?: LiveConditionFields | null): string {
+  const passes = live?.loopPasses?.[edge.to] ?? 0;
+  return `↶ ${edge.route} · ${passes} ${passes === 1 ? "pass" : "passes"}`;
 }
 
 /** Style of an edge: fork edges are tinted with the accent; dashed still means "source not done". */
@@ -111,20 +119,11 @@ export function routeEdgeStyle(state: RouteEdgeState, hot: boolean, fork: boolea
  * route. An undecided condition leaves every route pending; once it is done,
  * only edges whose route matches are chosen. Dead source edges are dimmed too.
  */
-export function routeEdgeState(route: string | undefined, sourceStatus: NodeStatus, chosenRoute: string | undefined): RouteEdgeState {
+export function routeEdgeState(route: string | undefined, sourceStatus: RunNodeStatus, chosenRoute: string | undefined): RouteEdgeState {
   if (route === undefined) return "pending";
   if (sourceStatus !== "done") return "pending";
   if (chosenRoute === undefined) return "pending";
   return route === chosenRoute ? "chosen" : "not-chosen";
-}
-
-/** The route an agent node handed to its condition child, if known (`live.route`, else the condition's chosen route). */
-export function routesToLabel(node: GraphNode, graph: Graph, live: LiveNode | null, conditionLive?: LiveNode | null): string {
-  if (nodeKind(node) !== "agent") return "";
-  const cond = conditionOf(graph, node.id);
-  if (!cond) return "";
-  const route = live?.route ?? conditionLive?.route;
-  return route ? `routes to: ${route}` : "";
 }
 
 /** Edges grouped by route (target ids) for a condition in a graph. */

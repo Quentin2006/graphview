@@ -229,7 +229,7 @@ function GraphRow({ g, project, showProject, current, onOpen, onGraphDeleted, on
     const { status } = await client.reopenGraph(g.name);
     onGraphStatusChanged(project.id, g.name, status);
   }, false);
-  const sub = g.invalid ? (g.error ?? "invalid graph") : graphStatusText(g);
+  const sub = g.legacy ? "Legacy graph: display only" : g.invalid ? (g.error ?? "invalid graph") : graphStatusText(g);
   const tip = [g.name, showProject ? project.path : "", g.goal, g.needYou > 0 ? `${g.needYou} need you` : "", g.invalid ? sub : ""].filter(Boolean).join("\n");
 
   const renderConfirmBox = (mode: ConfirmMode) => {
@@ -273,7 +273,7 @@ function GraphRow({ g, project, showProject, current, onOpen, onGraphDeleted, on
     );
   };
   
-  if (confirming) return renderConfirmBox(confirming);
+  if (confirming && !g.legacy) return renderConfirmBox(confirming);
   return (
     <>
       <div className={"trow" + (active ? " active" : "") + (finished ? " finished" : "")} onClick={() => onOpen(project.id, g.name)} title={tip}>
@@ -282,8 +282,8 @@ function GraphRow({ g, project, showProject, current, onOpen, onGraphDeleted, on
           <div className="tname">{title}</div>
           <div className={"tsub" + (g.invalid ? " bad" : "")}>{showProject ? `${project.name} · ` : ""}{sub}</div>
         </div>
-        {g.needYou > 0 && <span className="bang hide-on-hover" title={`${g.needYou} need you`} aria-label={`${g.needYou} need you`}>!</span>}
-        <span className="acts graph-acts" onClick={(e) => e.stopPropagation()}>
+        {!g.legacy && g.needYou > 0 && <span className="bang hide-on-hover" title={`${g.needYou} need you`} aria-label={`${g.needYou} need you`}>!</span>}
+        {!g.legacy && <span className="acts graph-acts" onClick={(e) => e.stopPropagation()}>
           {finished ? (
             <>
               <button className="iconbtn hov" title="Reopen graph" aria-label={`Reopen graph ${title}`} disabled={busy}
@@ -297,7 +297,7 @@ function GraphRow({ g, project, showProject, current, onOpen, onGraphDeleted, on
           )}
           <button className="iconbtn danger del" title="Delete graph" aria-label={`Delete graph ${title}`}
             onClick={(e) => { e.stopPropagation(); setError(""); setConfirming("delete"); }}><Icon.Trash /></button>
-        </span>
+        </span>}
       </div>
       {error && <div className="errors">{error}</div>}
     </>

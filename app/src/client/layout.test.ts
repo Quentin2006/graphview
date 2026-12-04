@@ -16,7 +16,7 @@ describe("layout", () => {
   it("cards with a detail line reserve room for it", () => {
     expect(estimateNodeHeight("Test", true)).toBe(estimateNodeHeight("Test") + 15);
     const graph: Graph = {
-      name: "cmd", goal: "", version: 1, 
+      name: "single", goal: "", version: 1,
       nodes: [node("a", "Test")],
       edges: [],
     };
@@ -52,9 +52,30 @@ describe("layout", () => {
       edges: [{ from: "a", to: "b", label: "x" }],
     };
     const plain = layoutGraph(graph);
-    const withDetail = layoutGraph(graph, new Set(["a"]));
+    const withDetail = layoutGraph(graph, new Map([["a", 2]]));
     expect(withDetail.b!.y).toBeGreaterThanOrEqual(
-      plain.a!.y + estimateNodeHeight(title, true));
+      plain.a!.y + estimateNodeHeight(title, 2));
+  });
+
+  it("ignores a route back-edge for row depth and horizontal ordering", () => {
+    const graph: Graph = {
+      name: "loop", goal: "", version: 1,
+      nodes: [node("draft", "Draft"), { ...node("gate", "Route"), kind: "condition",
+        condition: { routes: [{ name: "retry", description: "Iterate" }, { name: "ok", description: "Exit" }] } }, node("done", "Finish")],
+      edges: [{ from: "draft", to: "gate", label: "" }, { from: "gate", to: "done", label: "", route: "ok" }],
+    };
+    const withBackEdge = { ...graph, edges: [...graph.edges, { from: "gate", to: "draft", label: "", route: "retry" }] };
+    const pos = layoutGraph(withBackEdge);
+    expect(pos).toEqual(layoutGraph(graph));
+    expect(pos.draft!.y).toBeLessThan(pos.gate!.y);
+    expect(pos.gate!.y).toBeLessThan(pos.done!.y);
+  });
+
+  it("prefers proposed edges when a removed edge would make an overlay cyclic", () => {
+    const union: Graph = { name: "overlay", goal: "", version: 1, nodes: [node("a", "A"), node("b", "B")],
+      edges: [{ from: "b", to: "a", label: "" }, { from: "a", to: "b", label: "" }] };
+    const pos = layoutGraph(union);
+    expect(pos.b!.y).toBeLessThan(pos.a!.y);
   });
 
   it("rows do not overlap vertically", () => {

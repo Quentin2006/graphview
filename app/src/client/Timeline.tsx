@@ -1,7 +1,9 @@
 import "./timeline.css";
+import "./proposal-diff.css";
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import type { ArchDiff } from "../shared/arch.ts";
-import { hasFailed, reasoningLabel, formatDuration, splitPath, summaryLabel, type StepItem, type StepsBlock, type ToolStep } from "./timeline.ts";
+import type { ArchitectAction } from "../shared/runstate.ts";
+import { actionDiffLines, actionIcon, actionTime, hasFailed, reasoningLabel, formatDuration, splitPath, summaryLabel, type ActionIcon, type RaisedBlock, type StepItem, type StepsBlock, type ToolStep } from "./timeline.ts";
 
 const Chevron = () => <svg className="tl-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="m6 3.5 4.5 4.5L6 12.5" /></svg>;
 const FileIcon = () => <svg className="tl-ic tl-file" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 1.8h5L12.5 5.3V13a1.2 1.2 0 0 1-1.2 1.2H4.7A1.2 1.2 0 0 1 3.5 13V3A1.2 1.2 0 0 1 4 1.8Z" /><path d="M9 1.8v3.6h3.5" /></svg>;
@@ -144,4 +146,65 @@ export function StepsGroup({ block }: { block: StepsBlock }) {
       )}
     </div>
   );
+}
+
+const ACTION_PATHS: Record<ActionIcon, string> = {
+  pause: "M5.5 3.5v9M10.5 3.5v9",
+  play: "M5 3.5v9l7-4.5-7-4.5Z",
+  graph: "M4 4.5h3M4 11.5h3M9 8h3M7 4.5 9 8l-2 3.5",
+  restart: "M12.5 8a4.5 4.5 0 1 1-1.4-3.3M12.5 2.8v2.6h-2.6",
+  message: "M2.8 3.5h10.4v7H8l-3 2.4v-2.4H2.8v-7Z",
+  release: "M4 8.5 7 11.5 12.5 5",
+  bell: "M4.5 11V7.5a3.5 3.5 0 0 1 7 0V11l1 1h-9l1-1ZM6.8 13.5h2.4",
+  dot: "M8 6.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Z",
+};
+const ActionGlyph = ({ icon }: { icon: ActionIcon }) =>
+  <svg className="tl-ic tl-aic" viewBox="0 0 16 16" aria-hidden="true"><path d={ACTION_PATHS[icon]} /></svg>;
+
+/** What an action did: the graph diff (same +/-/~ lines and colours as the proposal diff) or the text that was sent. */
+function ActionDetails({ action }: { action: ArchitectAction }) {
+  const details = action.details.trim();
+  if (!details) return null;
+  if (action.tool === "edit_graph") {
+    return <div className="pdiff-lists tl-adiff">{actionDiffLines(details).map((l, i) =>
+      <div key={i} className={"pdiff-item" + (l.op === "add" ? " added" : l.op === "del" ? " removed" : "")}>
+        {l.op === "add" ? "+ " : l.op === "del" ? "− " : l.op === "mod" ? "~ " : ""}{l.text}
+      </div>)}</div>;
+  }
+  if (action.tool === "message_node" || action.tool === "notify_user") return <blockquote className="tl-amsg">{details}</blockquote>;
+  return <pre className="tl-out boxed" tabIndex={0}>{details}</pre>;
+}
+
+/**
+ * One Architect run-control action, inline in the chat like a tool call: icon, one-line title, time. Clicking it opens
+ * the reasoning and the details. Never styled as a message of the user.
+ */
+export function ActionCard({ action }: { action: ArchitectAction }) {
+  const [open, setOpen] = useState(false);
+  const bodyId = useId();
+  const reasoning = action.reasoning.trim();
+  const expandable = !!reasoning || !!action.details.trim();
+  const time = actionTime(action.time);
+  return (
+    <div className={"tl tl-action " + action.tool}>
+      <button type="button" className="tl-sumrow tl-arow" aria-expanded={expandable ? open : undefined} aria-controls={expandable ? bodyId : undefined}
+        disabled={!expandable} onClick={() => setOpen(!open)} title={action.title}>
+        <ActionGlyph icon={actionIcon(action.tool)} />
+        <span className="tl-atitle">{action.title}</span>
+        {time && <time className="tl-atime" dateTime={action.time}>{time}</time>}
+        {expandable && <Chevron />}
+      </button>
+      {open && expandable && (
+        <div className="tl-abody" id={bodyId}>
+          {reasoning && <div className="tl-reasoning">{reasoning}</div>}
+          <ActionDetails action={action} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** "Raised: build - max-attempts": a muted line, never a chat bubble. */
+export function RaisedMarker({ block }: { block: RaisedBlock }) {
+  return <div className="tl tl-raised">{block.text}</div>;
 }

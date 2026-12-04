@@ -11,14 +11,23 @@ export interface GraphSnapshot {
   failed: number;
   /** Optional status tally; skipped nodes are finished, not failed. */
   counts?: Record<string, number>;
+  /** Open items that wait for the user (not those the Architect is still handling). Used to notify on each new one. */
+  userItems?: SnapshotItem[];
+  /** The most recent Architect run-control actions, oldest first. */
+  actions?: SnapshotAction[];
 }
+
+export interface SnapshotItem { id: string; node: string; reason?: string; text: string }
+export interface SnapshotAction { id: string; tool: string; title: string; reasoning?: string }
 
 export interface NotificationEvent {
   id: string;
-  kind: "needs-you" | "failed" | "done";
+  kind: "needs-you" | "failed" | "done" | "architect";
   key: string;
   title: string;
   body: string;
+  /** Carries the id of a concrete item or action: never fired twice, even when a stale list briefly drops it. */
+  sticky?: boolean;
 }
 
 export interface NotifyPrefs {
@@ -37,14 +46,34 @@ function plural(n: number, one: string, many: string): string {
   return n === 1 ? one : many;
 }
 
-function needsYouEvent(g: GraphSnapshot, newStops: string[] = []): NotificationEvent {
+const oneLine = (t: string, max = 140): string => {
+  const line = t.trim().split(/\r?\n/)[0] ?? "";
+  return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+};
+
+/** `fresh`: the items (or max-attempts raise ids) that are new since the last snapshot. */
+function needsYouEvent(g: GraphSnapshot, newStops: string[] = [], fresh: SnapshotItem[] = []): NotificationEvent {
   const n = g.needYou;
+  const ids = [...new Set([...newStops, ...fresh.map((i) => i.id)])];
+  const one = fresh.length === 1 && newStops.length <= 1 ? fresh[0]! : null;
   return {
-    id: `needs-you:${g.key}:${newStops.length ? newStops.slice().sort().join(",") : n}`,
+    id: `needs-you:${g.key}:${ids.length ? ids.sort().join(",") : n}`,
     kind: "needs-you",
     key: g.key,
     title: `${g.name} needs you`,
-    body: `${n} ${plural(n, "item needs", "items need")} you in ${g.name}`,
+    body: one && one.text.trim() ? `${one.node}: ${oneLine(one.text)}` : `${n} ${plural(n, "item needs", "items need")} you in ${g.name}`,
+    ...(ids.length ? { sticky: true } : {}),
+  };
+}
+
+function actionEvent(g: GraphSnapshot, a: SnapshotAction): NotificationEvent {
+  return {
+    id: `architect:${g.key}:${a.id}`,
+    kind: "architect",
+    key: g.key,
+    title: `${g.name}: ${a.title}`,
+    body: a.reasoning?.trim() ? `Architect: ${oneLine(a.reasoning)}` : "The Architect changed the run",
+    sticky: true,
   };
 }
 
@@ -87,12 +116,17 @@ export function diffSnapshots(
     const old = prev.get(g.key);
     if (!old) {
       // New graph after the baseline: only notify if it already needs the user.
-      if (g.needYou > 0) events.push(needsYouEvent(g, g.maxAttemptRaises));
+      if (g.needYou > 0) events.push(needsYouEvent(g, g.maxAttemptRaises, g.userItems));
       if (g.failed > 0) events.push(failedEvent(g));
       continue;
     }
     const newStops = (g.maxAttemptRaises ?? []).filter((id) => !old.maxAttemptRaises?.includes(id));
-    if (g.needYou > old.needYou || newStops.length) events.push(needsYouEvent(g, newStops));
+    const oldItems = new Set((old.userItems ?? []).map((i) => i.id));
+    // An item that is the same as a max-attempts stop is announced once, as a stop.
+    const fresh = (g.userItems ?? []).filter((i) => !oldItems.has(i.id) && !newStops.includes(i.id));
+    if (g.needYou > old.needYou || newStops.length || fresh.length) events.push(needsYouEvent(g, newStops, fresh));
+    const oldActions = new Set((old.actions ?? []).map((a) => a.id));
+    for (const a of g.actions ?? []) if (!oldActions.has(a.id)) events.push(actionEvent(g, a));
     if (g.failed > old.failed) events.push(failedEvent(g));
     if (g.status === "done" && old.status !== "done") events.push(doneEvent(g));
   }
@@ -223,10 +257,13 @@ export function updateTabAttention(totalNeedYou: number, failedTotal: number, gr
 const DEDUPE_MS = 5000;
 const recent = new Map<string, number>();
 
-/** True when this event id was not already fired within the time window. */
-function claimEvent(id: string, now: number): boolean {
-  for (const [k, t] of recent) if (now - t > DEDUPE_MS) recent.delete(k);
-  if (recent.has(id)) return false;
+const STICKY_MS = 30 * 60 * 1000;
+
+/** True when this event id was not already fired within the time window (a long one for events about a concrete item or action). */
+export function claimEvent(id: string, now: number, sticky = false): boolean {
+  for (const [k, t] of recent) if (now - t > STICKY_MS) recent.delete(k);
+  const last = recent.get(id);
+  if (last !== undefined && now - last <= (sticky ? STICKY_MS : DEDUPE_MS)) return false;
   recent.set(id, now);
   return true;
 }
@@ -245,7 +282,7 @@ export function useNotifier(snapshots: GraphSnapshot[], onOpen: (key: string) =>
     prev.current = new Map(snapshots.map((g) => [g.key, g]));
     const now = Date.now();
     for (const ev of events) {
-      if (claimEvent(ev.id, now)) showNotification(ev, (k) => open.current(k));
+      if (claimEvent(ev.id, now, ev.sticky)) showNotification(ev, (k) => open.current(k));
     }
   }, [snapshots]);
 }

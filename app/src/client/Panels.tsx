@@ -4,7 +4,7 @@ import type { Graph, GraphNode } from "../shared/types.ts";
 import type { SkillProposal, SkillSummary } from "../shared/skills.ts";
 import { diffGraph, lineDiff } from "../shared/graphdiff.ts";
 import { diffCountsText } from "./proposalDiff.ts";
-import type { GraphPrInfo, LiveInboxItem, LiveNode } from "../shared/runstate.ts";
+import type { ArchitectAction, GraphPrInfo, LiveInboxItem, LiveNode } from "../shared/runstate.ts";
 import { nodeKind } from "../shared/validate.ts";
 import { attemptLabel, conditionChoice, conditionRoutesLabel, joinModeLabel, kindLabel, milestoneSpecLabel, outputTail, pickByLabel, pickQuestionOptions, type LiveConditionFields } from "./kinds.ts";
 import type { ArchItem, StreamEvent } from "../shared/arch.ts";
@@ -12,8 +12,8 @@ import { ApiError, type ProjectApi, type Proposal } from "./api.ts";
 import { displayStatus, isHeldStatus, ST, type RunNodeStatus } from "./status.ts";
 import { Markdown } from "./Markdown.tsx";
 import { AttachButton, AttachmentStrip, ChatImages, pasteImages, useAttachments, useDropZone } from "./Attachments.tsx";
-import { StepsGroup } from "./Timeline.tsx";
-import { groupItems, statusNote, type Block, type StepsBlock } from "./timeline.ts";
+import { ActionCard, RaisedMarker, StepsGroup } from "./Timeline.tsx";
+import { raisedMarkers, statusNote, weaveActions, type Block, type StepsBlock } from "./timeline.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { getSettings, useModels, settingsErrText, type ModelOption } from "./settingsApi.ts";
 import { FRESH_RETRY_TITLE, lastModelErrorLine, resumeNotice, retryLabels } from "./resume.ts";
@@ -113,7 +113,7 @@ function KindIcon({ kind }: { kind: string }) {
   return <I.Graph />;
 }
 
-type PlainItem = Exclude<Block, StepsBlock>;
+type PlainItem = Exclude<Block, StepsBlock | { kind: "action" | "raised" }>;
 
 /** user / ai / sys lines. Reasoning and tool items are rendered by the timeline (Timeline.tsx). */
 function ArchLine({ item, uploadUrl, skillNames = [] }: { item: PlainItem; uploadUrl: (id: string) => string; skillNames?: string[] }) {
@@ -136,12 +136,17 @@ function ArchLine({ item, uploadUrl, skillNames = [] }: { item: PlainItem; uploa
 }
 
 /** The conversation: user bubbles, flat assistant text, and one collapsible timeline per run of tool/reasoning items. */
-function Conversation({ items, locals, uploadUrl, skillNames = [] }: { items: ArchItem[]; locals: LocalMessage[]; uploadUrl: (id: string) => string; skillNames?: string[] }) {
-  const blocks = useMemo(() => groupItems(items), [items]);
+function Conversation({ items, actions, raises, locals, uploadUrl, skillNames = [] }: {
+  items: ArchItem[]; actions?: ArchitectAction[]; raises?: LiveInboxItem[]; locals: LocalMessage[]; uploadUrl: (id: string) => string; skillNames?: string[];
+}) {
+  const blocks = useMemo(() => weaveActions(items, actions), [items, actions]);
+  const markers = useMemo(() => raisedMarkers(raises), [raises]);
   return <>
-    {blocks.map((b) => b.kind === "steps"
-      ? <StepsGroup key={b.id} block={b} />
+    {blocks.map((b) => b.kind === "steps" ? <StepsGroup key={b.id} block={b} />
+      : b.kind === "action" ? <ActionCard key={b.id} action={b.action} />
+      : b.kind === "raised" ? <RaisedMarker key={b.id} block={b} />
       : <ArchLine key={b.id} item={b} uploadUrl={uploadUrl} skillNames={skillNames} />)}
+    {markers.map((m) => <RaisedMarker key={m.id} block={m} />)}
     {locals.map((l) => <ArchLine key={l.key} item={{ id: l.key, kind: "user", text: l.text, queued: true }} uploadUrl={uploadUrl} skillNames={skillNames} />)}
   </>;
 }
@@ -150,7 +155,7 @@ function Conversation({ items, locals, uploadUrl, skillNames = [] }: { items: Ar
  * Autoscroll: follow new content only while the reader is near the bottom. Clicking inside a timeline
  * (expanding a step) stops following until the reader scrolls back down, so the page never jumps.
  */
-function useStickyScroll(content: unknown, extra: unknown, resetKey: string) {
+function useStickyScroll(content: unknown, extra: unknown, resetKey: string, more?: unknown) {
   const ref = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const onScroll = useCallback(() => {
@@ -164,7 +169,7 @@ function useStickyScroll(content: unknown, extra: unknown, resetKey: string) {
   useLayoutEffect(() => {
     const c = ref.current;
     if (c && stick.current) c.scrollTop = c.scrollHeight;
-  }, [content, extra]);
+  }, [content, extra, more]);
   const follow = useCallback(() => { stick.current = true; }, []);
   return { ref, onScroll, onClickCapture, follow };
 }
@@ -361,10 +366,14 @@ function SkillProposalCard({ proposal, busy, onDecide }: {
  * Architect chat. Props: `architectModel` is GraphData.architectModel (falls back to graph.defaultModel);
  * `onRefresh` is also called after the model was changed.
  */
-export function ArchitectPanel({ client, graph, proposal, skillProposals = [], hasArchitect, architectModel, onReview, onApprove, onDiscard, onRefresh, readOnly = false }: {
+export function ArchitectPanel({ client, graph, proposal, actions, raises, skillProposals = [], hasArchitect, architectModel, onReview, onApprove, onDiscard, onRefresh, readOnly = false }: {
   client: ProjectApi;
   graph: Graph;
   proposal: Proposal | null;
+  /** What the Architect did to the running graph (LiveRunState.actions), shown as cards in the timeline. */
+  actions?: ArchitectAction[];
+  /** Open raises the Architect is handling (inbox items with to: "architect"), shown as muted one-line markers. */
+  raises?: LiveInboxItem[];
   /** Pending skill edits from the Architect (GraphData.skillProposals). */
   skillProposals?: SkillProposal[];
   hasArchitect: boolean;
@@ -417,7 +426,7 @@ export function ArchitectPanel({ client, graph, proposal, skillProposals = [], h
   const [modelBusy, setModelBusy] = useState(false);
   const [modelError, setModelError] = useState("");
   const queue = useLocalQueue(items, graph.name);
-  const scroll = useStickyScroll(items, proposal ?? queue.visible, graph.name);
+  const scroll = useStickyScroll(items, proposal ?? queue.visible, graph.name, actions?.length);
   useEffect(() => { setPicked(null); setModelError(""); }, [graph.name, architectModel]);
   const model = picked ?? (architectModel || graph.defaultModel || null);
 
@@ -469,8 +478,8 @@ export function ArchitectPanel({ client, graph, proposal, skillProposals = [], h
       </div>
       <div id="convo" ref={scroll.ref} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}>
         <div className="col">
-          {items.length === 0 && queue.visible.length === 0 && <div className="msg sys">{readOnly ? "No Architect history." : busy ? "The Architect is reading the project…" : "Send a message to plan your graph."}</div>}
-          <Conversation items={items} locals={queue.visible} uploadUrl={client.uploadUrl} skillNames={skillNames} />
+          {items.length === 0 && !actions?.length && queue.visible.length === 0 && <div className="msg sys">{readOnly ? "No Architect history." : busy ? "The Architect is reading the project…" : "Send a message to plan your graph."}</div>}
+          <Conversation items={items} actions={actions} raises={raises} locals={queue.visible} uploadUrl={client.uploadUrl} skillNames={skillNames} />
           {skillProposals.map((p) => <SkillProposalCard key={p.id} proposal={p} busy={acting || readOnly}
             onDecide={(approve) => decideSkill(p, approve)} />)}
           {proposal && (

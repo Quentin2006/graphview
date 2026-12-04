@@ -1,13 +1,13 @@
 /** Pure helpers shared by the canvas and the node panel for node kinds / fork edges. */
 import type { Graph, GraphNode } from "../shared/types.ts";
-import { nodeKind, analyzeWorkspaces, effectiveMaxAttempts, conditionOf, matchCommandRoute, routeEdges, type NodeKind, type WorkspaceAnalysis } from "../shared/validate.ts";
+import { nodeKind, analyzeWorkspaces, conditionOf, routeEdges, type NodeKind, type WorkspaceAnalysis } from "../shared/validate.ts";
 import type { LiveNode, NodeStatus } from "../shared/runstate.ts";
+import { RUN_NUMBER_SPECS } from "../shared/settings.ts";
 
 export type { NodeKind };
 
 const KIND_LABELS: Record<NodeKind, string> = {
   agent: "Agent",
-  command: "Command",
   join: "Join",
   milestone: "Milestone",
   condition: "Condition",
@@ -15,13 +15,13 @@ const KIND_LABELS: Record<NodeKind, string> = {
 
 /** Human label for a node's effective kind. */
 export function kindLabel(n: GraphNode): string {
-  return KIND_LABELS[nodeKind(n)];
+  // A legacy graph can still hold a removed kind (e.g. "command"): show it as-is.
+  return KIND_LABELS[nodeKind(n)] ?? String(nodeKind(n));
 }
 
 /** Small glyph for the node card; an agent has none (the status dot is enough). */
 export function kindGlyph(n: GraphNode): string {
   switch (nodeKind(n)) {
-    case "command": return "$";
     case "join": return "⑃";
     case "milestone": return "⚑";
     case "condition": return "◇";
@@ -32,9 +32,8 @@ export function kindGlyph(n: GraphNode): string {
 /** Short secondary line under the card title. */
 export function kindCardDetail(n: GraphNode): string {
   const kind = nodeKind(n);
-  if (kind === "command") return n.command ?? "";
   if (kind === "join") return n.join?.mode === "pick-one" ? "pick one" : "merge all";
-  if (kind === "milestone") return "commit";
+  if (kind === "milestone") return "graph PR";
   if (kind === "condition") return conditionRoutesLabel(n);
   return "";
 }
@@ -44,10 +43,9 @@ export function conditionRoutesLabel(n: GraphNode): string {
   return nodeKind(n) === "condition" ? (n.condition?.routes ?? []).map((r) => r.name).join(" · ") : "";
 }
 
-/** Optional second detail line; command nodes show the command below the title. */
+/** Optional second detail line (a condition shows its route names). */
 export function hasExtraCardLine(n: GraphNode): boolean {
   const kind = nodeKind(n);
-  if (kind === "command") return !!n.command;
   if (kind === "condition") return !!conditionRoutesLabel(n);
   return false;
 }
@@ -69,18 +67,16 @@ export function pickByLabel(n: GraphNode): string {
   return j.pickBy === "user" ? "you pick" : "agent picks";
 }
 
-/** Short summary of a milestone's approval and commit scope, or "" for other kinds. */
+/** Short summary of a milestone (it reviews the whole graph branch and opens the graph PR), or "" for other kinds. */
 export function milestoneSpecLabel(n: GraphNode): string {
-  if (nodeKind(n) !== "milestone") return "";
-  const m = n.milestone;
-  const approve = m?.approve === true ? "approval" : "no approval";
-  const scope = m?.scope === "working-tree" ? "working tree" : "graph outputs";
-  return `${approve} · ${scope}`;
+  return nodeKind(n) === "milestone" ? "graph PR" : "";
 }
 
-/** "attempt 2 of 3" only when more than one attempt is configured. */
+/** "attempt 2 of 10" only when more than one attempt is allowed (the run records the limit it started with). */
 export function attemptLabel(n: GraphNode, live: LiveNode | null): string | null {
-  const max = live?.maxAttempts ?? effectiveMaxAttempts(n);
+  const kind = nodeKind(n);
+  // Milestones and conditions do not retry; an old run state without a recorded limit gets the default.
+  const max = live?.maxAttempts ?? (kind === "milestone" || kind === "condition" ? 1 : RUN_NUMBER_SPECS.maxAttempts.default);
   if (max <= 1) return null;
   return `attempt ${live?.attempt ?? 1} of ${max}`;
 }
@@ -122,20 +118,12 @@ export function routeEdgeState(route: string | undefined, sourceStatus: NodeStat
   return route === chosenRoute ? "chosen" : "not-chosen";
 }
 
-/**
- * The route an agent or command node handed to its condition child, if known.
- * Agents record it as `live.route`; for commands, the condition child's chosen
- * route is preferred, falling back to the shared pure matching rule on the
- * command's exit code and captured output.
- */
+/** The route an agent node handed to its condition child, if known (`live.route`, else the condition's chosen route). */
 export function routesToLabel(node: GraphNode, graph: Graph, live: LiveNode | null, conditionLive?: LiveNode | null): string {
-  if (nodeKind(node) !== "agent" && nodeKind(node) !== "command") return "";
+  if (nodeKind(node) !== "agent") return "";
   const cond = conditionOf(graph, node.id);
   if (!cond) return "";
-  let route = live?.route ?? conditionLive?.route;
-  if (!route && nodeKind(node) === "command" && cond.condition && live?.exitCode !== undefined) {
-    route = matchCommandRoute(cond.condition, live.exitCode, live.summary ?? "") ?? undefined;
-  }
+  const route = live?.route ?? conditionLive?.route;
   return route ? `routes to: ${route}` : "";
 }
 

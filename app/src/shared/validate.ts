@@ -1,5 +1,5 @@
 import picomatch from "picomatch";
-import type { ConditionSpec, Graph, GraphEdge, GraphNode, Isolation, NodeKind, NodeMount } from "./types.ts";
+import type { Graph, GraphEdge, GraphNode, Isolation, NodeKind, NodeMount } from "./types.ts";
 import { SKILL_NAME_RE } from "./skills.ts";
 
 export type { ConditionRoute, ConditionSpec, NodeKind } from "./types.ts";
@@ -34,22 +34,10 @@ export function nodeKind(n: GraphNode): NodeKind {
   return n.kind ?? "agent";
 }
 
-/** Default automatic-retry budget for agent and join nodes. */
-export const DEFAULT_MAX_ATTEMPTS = 5;
-/** Command nodes re-run only when the graph asks for it (a plain re-run is deterministic). */
-export const DEFAULT_COMMAND_MAX_ATTEMPTS = 1;
-
-/** The effective attempt budget of a node: explicit value wins; milestones and conditions never retry. */
-export function effectiveMaxAttempts(node: GraphNode): number {
-  if (node.maxAttempts !== undefined) return node.maxAttempts;
-  const kind = nodeKind(node);
-  return kind === "agent" || kind === "join" ? DEFAULT_MAX_ATTEMPTS : DEFAULT_COMMAND_MAX_ATTEMPTS;
-}
-
 /** Route name syntax: lowercase letters/digits/hyphens, 1..32 characters. */
 export const ROUTE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
-/** The condition child of an agent or command node, if any. */
+/** The condition child of an agent node, if any. */
 export function conditionOf(g: Graph, nodeId: string): GraphNode | undefined {
   return g.nodes.find((n) => nodeKind(n) === "condition" && g.edges.some((e) => e.from === nodeId && e.to === n.id));
 }
@@ -66,19 +54,78 @@ export function routeEdges(g: Graph, conditionId: string): Record<string, GraphE
   return out;
 }
 
+// ---- loops ---------------------------------------------------------------
 /**
- * Pure command-route evaluation: the first route (in declaration order) whose
- * supplied criteria all match wins, then the default, else null.
- * A route with both criteria needs both to match. Criteria that are absent
- * impose no constraint.
+ * The loop (back) edges of a graph: route edges leaving a condition whose target is an ancestor of
+ * that condition. Found by a depth-first walk from the entry nodes (non-route edges first, so a
+ * condition's forward routes are explored before its loop routes); an edge reaching a node still on
+ * the walk's path is a back edge only when it is a route edge. Any other cycle is left in place for
+ * validateGraph to report. Order follows graph.edges. Safe to call on invalid graphs.
  */
-export function matchCommandRoute(spec: ConditionSpec, exitCode: number, output: string): string | null {
-  for (const r of spec.routes) {
-    const codesOk = r.exitCodes === undefined || r.exitCodes.includes(exitCode);
-    const matchOk = r.match === undefined || new RegExp(r.match).test(output);
-    if (codesOk && matchOk) return r.name;
+export function backEdges(g: Graph): GraphEdge[] {
+  const nodeIds = new Set(g.nodes.map((n) => n.id));
+  const kindOf = new Map(g.nodes.map((n) => [n.id, nodeKind(n)]));
+  const edges = (Array.isArray(g.edges) ? g.edges : []).filter((e) => nodeIds.has(e.from) && nodeIds.has(e.to) && e.from !== e.to);
+  const isRoute = (e: GraphEdge) => e.route !== undefined && kindOf.get(e.from) === "condition";
+  const outOf = new Map<string, GraphEdge[]>(g.nodes.map((n) => [n.id, []]));
+  const inAll = new Map<string, number>(g.nodes.map((n) => [n.id, 0]));
+  const inPlain = new Map<string, number>(g.nodes.map((n) => [n.id, 0]));
+  for (const e of edges) {
+    outOf.get(e.from)!.push(e);
+    inAll.set(e.to, inAll.get(e.to)! + 1);
+    if (!isRoute(e)) inPlain.set(e.to, inPlain.get(e.to)! + 1);
   }
-  return spec.default ?? null;
+  for (const list of outOf.values()) list.sort((a, b) => Number(isRoute(a)) - Number(isRoute(b)));
+  const roots = [
+    ...g.nodes.filter((n) => inAll.get(n.id) === 0),
+    ...g.nodes.filter((n) => inAll.get(n.id)! > 0 && inPlain.get(n.id) === 0),
+    ...g.nodes,
+  ].map((n) => n.id);
+  const state = new Map<string, 1 | 2>();
+  const found = new Set<GraphEdge>();
+  for (const root of roots) {
+    if (state.has(root)) continue;
+    state.set(root, 1);
+    const stack: Array<{ id: string; i: number }> = [{ id: root, i: 0 }];
+    while (stack.length) {
+      const top = stack[stack.length - 1]!;
+      const list = outOf.get(top.id)!;
+      if (top.i >= list.length) { state.set(top.id, 2); stack.pop(); continue; }
+      const e = list[top.i++]!;
+      const st = state.get(e.to);
+      if (st === undefined) { state.set(e.to, 1); stack.push({ id: e.to, i: 0 }); }
+      else if (st === 1 && isRoute(e)) found.add(e);
+    }
+  }
+  return edges.filter((e) => found.has(e));
+}
+
+/** The same graph without its loop edges: the DAG the scheduler's readiness and the workspace analysis see. */
+export function withoutBackEdges(g: Graph): Graph {
+  const back = new Set(backEdges(g));
+  return back.size ? { ...g, edges: g.edges.filter((e) => !back.has(e)) } : g;
+}
+
+/**
+ * The nodes of a loop's body: the back edge's target, its condition, and every node on a path between them
+ * (descendants of the target that are ancestors of the condition, back edges ignored).
+ */
+export function loopBody(g: Graph, back: GraphEdge): Set<string> {
+  const isBack = new Set(backEdges(g));
+  const out = new Map<string, string[]>(), inn = new Map<string, string[]>();
+  for (const e of g.edges) {
+    if (isBack.has(e)) continue;
+    (out.get(e.from) ?? out.set(e.from, []).get(e.from)!).push(e.to);
+    (inn.get(e.to) ?? inn.set(e.to, []).get(e.to)!).push(e.from);
+  }
+  const walk = (start: string, next: Map<string, string[]>): Set<string> => {
+    const seen = new Set<string>([start]);
+    const todo = [start];
+    while (todo.length) for (const t of next.get(todo.pop()!) ?? []) if (!seen.has(t)) { seen.add(t); todo.push(t); }
+    return seen;
+  };
+  const down = walk(back.to, out), up = walk(back.from, inn);
+  return new Set([...down].filter((id) => up.has(id)));
 }
 
 // ---- glob helpers --------------------------------------------------------
@@ -210,7 +257,11 @@ function checkMounts(value: unknown, w: string, errors: string[]): void {
 }
 
 // ---- shape ---------------------------------------------------------------
-const KIND_FIELDS = ["command", "timeoutSec", "join", "milestone", "condition"] as const;
+const KIND_FIELDS = ["join", "condition"] as const;
+
+/** Node fields that no longer exist. New proposals using them are rejected; old graph.json files are cleaned by loadGraph. */
+export const REMOVED_NODE_FIELDS = ["command", "timeoutSec", "maxAttempts", "review", "milestone"] as const;
+const REMOVED_HINT = "limits and command execution are not part of the graph (limits live in the global Run settings)";
 
 function checkShape(g: unknown, errors: string[]): g is Graph {
   if (!isObj(g)) {
@@ -222,7 +273,7 @@ function checkShape(g: unknown, errors: string[]): g is Graph {
   if (typeof g.goal !== "string") errors.push("goal must be a string");
   if (!Number.isInteger(g.version) || (g.version as number) < 1) errors.push("version must be a positive integer");
   if (g.defaultModel !== undefined && typeof g.defaultModel !== "string") errors.push("defaultModel must be a string");
-  if (!Number.isInteger(g.parallelCap) || (g.parallelCap as number) < 1) errors.push("parallelCap must be a positive integer");
+  if (g.parallelCap !== undefined) errors.push(`parallelCap was removed: ${REMOVED_HINT}`);
   if (!Array.isArray(g.nodes)) errors.push("nodes must be an array");
   else
     g.nodes.forEach((n: unknown, i: number) => {
@@ -235,42 +286,38 @@ function checkShape(g: unknown, errors: string[]): g is Graph {
       if (typeof n.prompt !== "string") errors.push(`${w}: prompt must be a string`);
       if (n.model !== undefined && typeof n.model !== "string") errors.push(`${w}: model must be a string`);
 
-      // isolation, review and mounts (new, additive fields)
+      for (const f of REMOVED_NODE_FIELDS)
+        if (n[f] !== undefined)
+          errors.push(f === "milestone"
+            ? `${w}: "milestone" was removed: a milestone has no options (it reviews the whole graph branch and opens the graph PR)`
+            : `${w}: "${f}" was removed: ${REMOVED_HINT}`);
+
+      // isolation and mounts
       if (n.isolation !== undefined) {
         if (n.isolation !== "container" && n.isolation !== "host")
           errors.push(`${w}: isolation must be "container" or "host"`);
       }
-      if (n.review !== undefined && typeof n.review !== "boolean")
-        errors.push(`${w}: review must be a boolean`);
       if (n.mounts !== undefined) checkMounts(n.mounts, w, errors);
 
       // kind and per-kind fields
       let kind: NodeKind = "agent";
       if (n.kind !== undefined) {
-        if (n.kind !== "agent" && n.kind !== "command" && n.kind !== "join" && n.kind !== "milestone" && n.kind !== "condition")
-          errors.push(`${w}: kind must be one of "agent", "command", "join", "milestone", "condition"`);
+        if (n.kind !== "agent" && n.kind !== "join" && n.kind !== "milestone" && n.kind !== "condition")
+          errors.push(`${w}: kind must be one of "agent", "condition", "join", "milestone"${n.kind === "command" ? " (command nodes were removed)" : ""}`);
         else kind = n.kind;
       }
-      if (n.maxAttempts !== undefined && (!Number.isInteger(n.maxAttempts) || (n.maxAttempts as number) < 1 || (n.maxAttempts as number) > 5))
-        errors.push(`${w}: maxAttempts must be an integer between 1 and 5`);
-
       // Fields that belong to exactly one kind are errors on every other kind.
-      const owner: Record<string, NodeKind> = { command: "command", timeoutSec: "command", join: "join", milestone: "milestone", condition: "condition" };
+      const owner: Record<string, NodeKind> = { join: "join", condition: "condition" };
       for (const f of KIND_FIELDS) {
         if (n[f] === undefined) continue;
         if (kind !== owner[f]) errors.push(`${w}: "${f}" is only allowed on ${owner[f]} nodes (kind is "${kind}")`);
       }
-      if (n.model !== undefined && kind === "command") errors.push(`${w}: model is not allowed on command nodes`);
       if (n.model !== undefined && kind === "milestone") errors.push(`${w}: model is not allowed on milestone nodes`);
       if (n.model !== undefined && kind === "condition") errors.push(`${w}: model is not allowed on condition nodes`);
-      if (n.maxAttempts !== undefined && kind === "milestone") errors.push(`${w}: maxAttempts is not allowed on milestone nodes`);
-      if (n.maxAttempts !== undefined && kind === "condition") errors.push(`${w}: maxAttempts is not allowed on condition nodes`);
-      if (n.isolation !== undefined && kind !== "agent" && kind !== "command")
-        errors.push(`${w}: isolation is only allowed on agent and command nodes (kind is "${kind}")`);
-      if (n.review !== undefined && kind !== "agent")
-        errors.push(`${w}: review is only allowed on agent nodes (kind is "${kind}")`);
-      if (n.mounts !== undefined && kind !== "agent" && kind !== "command" && kind !== "join")
-        errors.push(`${w}: mounts are only allowed on agent, command and join nodes (kind is "${kind}")`);
+      if (n.isolation !== undefined && kind !== "agent")
+        errors.push(`${w}: isolation is only allowed on agent nodes (kind is "${kind}")`);
+      if (n.mounts !== undefined && kind !== "agent" && kind !== "join")
+        errors.push(`${w}: mounts are only allowed on agent and join nodes (kind is "${kind}")`);
       if (n.skills !== undefined) {
         if (kind !== "agent" && kind !== "join") errors.push(`${w}: skills are only allowed on agent and join nodes (kind is "${kind}")`);
         if (!Array.isArray(n.skills) || n.skills.length > 20 || n.skills.some((s: unknown) => typeof s !== "string" || !SKILL_NAME_RE.test(s))) {
@@ -280,12 +327,6 @@ function checkShape(g: unknown, errors: string[]): g is Graph {
         }
       }
 
-      if (kind === "command") {
-        if (n.command === undefined || (typeof n.command !== "string" || n.command.trim() === ""))
-          errors.push(`${w}: command must be a non-empty string`);
-        if (n.timeoutSec !== undefined && (typeof n.timeoutSec !== "number" || !Number.isFinite(n.timeoutSec) || n.timeoutSec < 1 || n.timeoutSec > 3600))
-          errors.push(`${w}: timeoutSec must be a number between 1 and 3600`);
-      }
       if (kind === "join") {
         const j = n.join;
         if (j !== undefined && !isObj(j)) errors.push(`${w}: join must be an object`);
@@ -305,17 +346,6 @@ function checkShape(g: unknown, errors: string[]): g is Graph {
             errors.push(`${w}: join.criteria is only allowed when join.pickBy is "agent"`);
         }
       }
-      if (kind === "milestone") {
-        const m = n.milestone;
-        if (m !== undefined && !isObj(m)) errors.push(`${w}: milestone must be an object`);
-        else if (m !== undefined) {
-          if (m.approve !== undefined && typeof m.approve !== "boolean") errors.push(`${w}: milestone.approve must be a boolean`);
-          if (m.scope !== undefined && m.scope !== "graph" && m.scope !== "working-tree")
-            errors.push(`${w}: milestone.scope must be "graph" or "working-tree"`);
-          for (const k of Object.keys(m)) if (k !== "approve" && k !== "scope") errors.push(`${w}: unknown field "${k}" in milestone`);
-        }
-      }
-
       if (!isObj(n.input) || !Array.isArray(n.input.files) || !n.input.files.every((f) => typeof f === "string"))
         errors.push(`${w}: input.files must be an array of strings`);
       else for (const f of n.input.files as string[]) { const pr = pathProblem(f); if (pr) errors.push(`${w}: input path "${f}" ${pr}`); }
@@ -350,20 +380,11 @@ function checkShape(g: unknown, errors: string[]): g is Graph {
                 errors.push(`${at}.name must match ^[a-z0-9][a-z0-9-]{0,31}$`);
               else if (names.has(r.name)) errors.push(`${w}: duplicate route name "${r.name}"`);
               else names.add(r.name);
-              if (r.description !== undefined && typeof r.description !== "string")
-                errors.push(`${at}.description must be a string`);
-              if (r.exitCodes !== undefined) {
-                if (!Array.isArray(r.exitCodes) || r.exitCodes.length === 0 ||
-                    r.exitCodes.some((x: unknown) => !Number.isInteger(x) || (x as number) < 0 || (x as number) > 255))
-                  errors.push(`${at}.exitCodes must be a non-empty array of integers between 0 and 255`);
+              if (typeof r.description !== "string") errors.push(`${at}.description must be a string`);
+              for (const k of Object.keys(r)) {
+                if (k === "exitCodes" || k === "match") errors.push(`${at}: "${k}" was removed: a condition's route is chosen by the agent, not by a command`);
+                else if (k !== "name" && k !== "description") errors.push(`${at}: unknown field "${k}" in route`);
               }
-              if (r.match !== undefined) {
-                if (typeof r.match !== "string") errors.push(`${at}.match must be a string`);
-                else { try { new RegExp(r.match); } catch { errors.push(`${at}.match is not a valid regex: ${r.match}`); } }
-              }
-              for (const k of Object.keys(r))
-                if (k !== "name" && k !== "description" && k !== "exitCodes" && k !== "match")
-                  errors.push(`${at}: unknown field "${k}" in route`);
             }
           }
           if (c.default !== undefined) {
@@ -429,10 +450,13 @@ export function validateGraph(input: unknown): ValidationResult {
   }
   if (errors.length) return { ok: false, errors };
 
-  // cycles (Kahn)
+  // cycles: only a condition's route edge may close one (a back edge); everything else must be a DAG
+  const back = backEdges(g);
+  const isBack = new Set<GraphEdge>(back);
+  const fwd = g.edges.filter((e) => !isBack.has(e));
   const out = new Map<string, string[]>(g.nodes.map((n) => [n.id, []]));
   const indeg = new Map<string, number>(g.nodes.map((n) => [n.id, 0]));
-  for (const e of g.edges) {
+  for (const e of fwd) {
     out.get(e.from)!.push(e.to);
     indeg.set(e.to, indeg.get(e.to)! + 1);
   }
@@ -449,13 +473,17 @@ export function validateGraph(input: unknown): ValidationResult {
   }
   if (seen < g.nodes.length) {
     const stuck = [...deg].filter(([, d]) => d > 0).map(([id]) => id);
-    errors.push(`cycle detected among: ${stuck.join(", ")}`);
+    errors.push(`cycle detected among: ${stuck.join(", ")}; a loop is only allowed as a condition route edge that points back to an ancestor`);
     return { ok: false, errors };
   }
+  for (const e of back) {
+    if (e.fork === true) errors.push(`edge ${e.from} → ${e.to}: a back edge may not be a fork edge`);
+  }
+  if (errors.length) return { ok: false, errors };
 
   // reachability: ancestors per node
   const parents = new Map<string, string[]>(g.nodes.map((n) => [n.id, []]));
-  for (const e of g.edges) parents.get(e.to)!.push(e.from);
+  for (const e of fwd) parents.get(e.to)!.push(e.from);
   const byId = new Map<string, GraphNode>(g.nodes.map((n) => [n.id, n]));
   const ancestors = new Map<string, Set<string>>();
   const anc = (id: string): Set<string> => {
@@ -478,8 +506,8 @@ export function validateGraph(input: unknown): ValidationResult {
   const routeNamesOf = (n: GraphNode): Set<string> =>
     new Set((n.condition?.routes ?? []).map((r) => r.name));
 
-  // A condition needs exactly one incoming edge from an agent or command,
-  // and at most one agent/command node may feed a condition.
+  // A condition needs exactly one incoming (non-back) edge from an agent,
+  // and at most one agent node may feed a condition.
   const conditionChildren = new Map<string, GraphNode[]>();
   for (const c of conditions) {
     const ps = parents.get(c.id)!;
@@ -488,8 +516,8 @@ export function validateGraph(input: unknown): ValidationResult {
     } else {
       const p = byId.get(ps[0]!)!;
       const pk = nodeKind(p);
-      if (pk !== "agent" && pk !== "command")
-        errors.push(`node "${c.id}": a condition's parent must be an agent or command node, not "${pk}" ("${p.id}")`);
+      if (pk !== "agent")
+        errors.push(`node "${c.id}": a condition's parent must be an agent node, not "${pk}" ("${p.id}")`);
       const list = conditionChildren.get(p.id) ?? [];
       list.push(c);
       conditionChildren.set(p.id, list);
@@ -504,24 +532,7 @@ export function validateGraph(input: unknown): ValidationResult {
   }
   for (const [p, cs] of conditionChildren) {
     if (cs.length > 1)
-      errors.push(`node "${p}": an agent or command node may feed at most one condition (it feeds ${cs.map((c) => `"${c.id}"`).join(", ")})`);
-  }
-  // Route criteria are tied to the parent's kind.
-  for (const c of conditions) {
-    const ps = parents.get(c.id)!;
-    if (ps.length !== 1) continue;
-    const pk = nodeKind(byId.get(ps[0]!)!);
-    if (pk !== "command" && pk !== "agent") continue;
-    const def = c.condition?.default;
-    for (const [i, r] of (c.condition?.routes ?? []).entries()) {
-      const at = `node "${c.id}": condition.routes[${i}] ("${r.name}")`;
-      if (pk === "agent") {
-        if (r.exitCodes !== undefined) errors.push(`${at}: exitCodes is only allowed on routes of a condition whose parent is a command node`);
-        if (r.match !== undefined) errors.push(`${at}: match is only allowed on routes of a condition whose parent is a command node`);
-      } else if (r.name !== def && r.exitCodes === undefined && r.match === undefined) {
-        errors.push(`${at}: a non-default route needs exitCodes or match when the parent is a command node`);
-      }
-    }
+      errors.push(`node "${p}": an agent node may feed at most one condition (it feeds ${cs.map((c) => `"${c.id}"`).join(", ")})`);
   }
   for (const e of g.edges) {
     if (e.route !== undefined && nodeKind(byId.get(e.from)!) !== "condition")
@@ -529,7 +540,7 @@ export function validateGraph(input: unknown): ValidationResult {
   }
 
   // ---- fork groups and workspaces ---------------------------------------
-  const forkEdges = g.edges.filter((e) => e.fork === true);
+  const forkEdges = fwd.filter((e) => e.fork === true);
   const forkEdgeInto = new Map<string, GraphEdge[]>();
   const forkEdgesFrom = new Map<string, GraphEdge[]>();
   for (const e of forkEdges) {
@@ -545,8 +556,8 @@ export function validateGraph(input: unknown): ValidationResult {
     if (parents.get(root)!.length !== 1 || es.length !== 1)
       errors.push(`node "${root}" is a branch root (target of a fork edge) and must have exactly one incoming edge (that fork edge); it has ${parents.get(root)!.length}`);
     const k = nodeKind(n);
-    if (k !== "agent" && k !== "command")
-      errors.push(`node "${root}" is a branch root and must be an agent or command node, not "${k}"`);
+    if (k !== "agent")
+      errors.push(`node "${root}" is a branch root and must be an agent node, not "${k}"`);
     // A branch root cannot itself be a fork edge source of the same group's join etc. (nested forks are fine).
   }
   for (const e of forkEdges) {
@@ -670,6 +681,17 @@ export function validateGraph(input: unknown): ValidationResult {
         errors.push(`node "${n.id}": a milestone must be in workspace "main" (it is in "${spaces[n.id]}")`);
   }
 
+  // A loop must stay inside one fork scope: every node of its body shares the target's workspace.
+  if (!errors.length) {
+    for (const e of back) {
+      const body = loopBody(g, e);
+      const ws = spaces[e.to];
+      const outside = [...new Set([...body, e.from])].filter((id) => spaces[id] !== ws);
+      if (outside.length)
+        errors.push(`edge ${e.from} → ${e.to}: a loop may not cross a fork/join boundary; ${outside.map((id) => `"${id}"`).join(", ")} sit outside the workspace of "${e.to}"`);
+    }
+  }
+
   // every input produced upstream (unchanged)
   for (const n of g.nodes) {
     const upstream = [...anc(n.id)].map((id) => byId.get(id)!);
@@ -731,7 +753,8 @@ export function validateGraph(input: unknown): ValidationResult {
  * THAT PASSED validateGraph: on an invalid graph the results are partial and wrong.
  * Workspace ids are "main" or "<sourceId>/<rootId>" (nested: a/b/c).
  */
-export function analyzeWorkspaces(g: Graph): WorkspaceAnalysis {
+export function analyzeWorkspaces(full: Graph): WorkspaceAnalysis {
+  const g = withoutBackEdges(full);
   const parents = new Map<string, string[]>(g.nodes.map((n) => [n.id, []]));
   const out = new Map<string, string[]>(g.nodes.map((n) => [n.id, []]));
   const indeg = new Map<string, number>(g.nodes.map((n) => [n.id, 0]));
@@ -799,4 +822,51 @@ export function analyzeWorkspaces(g: Graph): WorkspaceAnalysis {
     groups.push({ source, parentWorkspace: workspaceOf[source], join: join.id, branches });
   }
   return { workspaceOf, groups };
+}
+
+// ---- loading existing graph.json files -------------------------------------
+export interface LoadedGraph {
+  /** The graph with removed fields dropped. For a legacy graph it is for display only and may not pass validateGraph. */
+  graph: Graph;
+  /** Set when the graph uses features that no longer exist (command nodes, timeouts, exit-code routes, regex routes). */
+  legacy?: string;
+}
+
+/**
+ * Turn a parsed graph.json into a Graph without validating it. Fields that were silently dropped from the
+ * model (parallelCap, maxAttempts, review, milestone.approve/scope) are removed. Graphs that use command
+ * nodes, timeoutSec, exitCodes or match are flagged `legacy` with a reason: they are shown read-only and
+ * must never be started or resumed. The input is not modified.
+ */
+export function loadGraph(raw: unknown): LoadedGraph {
+  const graph = structuredClone(raw) as Graph;
+  if (!isObj(graph)) return { graph };
+  const g = graph as unknown as Record<string, unknown>;
+  delete g.parallelCap;
+  const found: string[] = [];
+  for (const n of Array.isArray(g.nodes) ? g.nodes : []) {
+    if (!isObj(n)) continue;
+    const id = typeof n.id === "string" ? n.id : "?";
+    delete n.maxAttempts;
+    delete n.review;
+    if (isObj(n.milestone)) {
+      delete n.milestone.approve;
+      delete n.milestone.scope;
+      if (Object.keys(n.milestone).length === 0) delete n.milestone;
+    }
+    if (n.kind === "command" || n.command !== undefined) found.push(`command node "${id}"`);
+    if (n.timeoutSec !== undefined) found.push(`timeoutSec on "${id}"`);
+    const routes = isObj(n.condition) && Array.isArray(n.condition.routes) ? n.condition.routes : [];
+    for (const r of routes) {
+      if (!isObj(r)) continue;
+      if (r.exitCodes !== undefined) found.push(`exitCodes on route "${String(r.name)}" of "${id}"`);
+      if (r.match !== undefined) found.push(`match on route "${String(r.name)}" of "${id}"`);
+    }
+  }
+  if (!found.length) return { graph };
+  const shown = found.slice(0, 4).join(", ") + (found.length > 4 ? `, and ${found.length - 4} more` : "");
+  return {
+    graph,
+    legacy: `This graph uses features that no longer exist (${shown}). It is shown read-only and cannot be run; ask the Architect to rebuild it.`,
+  };
 }

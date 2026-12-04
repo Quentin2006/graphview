@@ -72,7 +72,7 @@ function modelsFor() {
 }
 
 const graph = (model: string): Graph => ({
-  name: "arch-skills", goal: "test", version: 1, parallelCap: 2, defaultModel: model,
+  name: "arch-skills", goal: "test", version: 1,  defaultModel: model,
   nodes: [{
     id: "agent", title: "Agent", prompt: "do the work", input: { files: [] },
     output: { files: ["out.txt"], summary: true }, skills: ["design-guide"],
@@ -129,7 +129,7 @@ describe("Architect-only skills in prompts", () => {
     const id = await engine.createArchitect({ graphName, model });
     await writeArchitect(projectDir, graphName, { conversationId: id, goal: "g", model: `${model.provider}/${model.modelId}` });
     const base = {
-      name: graphName, goal: "g", version: 1, parallelCap: 2,
+      name: graphName, goal: "g", version: 1, 
       nodes: [{ id: "a", title: "A", prompt: "p", input: { files: [] }, output: { files: ["a.txt"], summary: true }, skills: ["design-guide"] }],
       edges: [],
     };

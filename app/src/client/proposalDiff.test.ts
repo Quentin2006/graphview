@@ -7,7 +7,7 @@ const node = (id: string, title = id, extra: Record<string, unknown> = {}) => ({
   id, title, prompt: `prompt for ${id}`, input: { files: [] }, output: { files: [], summary: true as const }, ...extra,
 });
 const graph = (nodes: Graph["nodes"], edges: Graph["edges"] = []): Graph => ({
-  name: "g", goal: "goal", version: 1, parallelCap: 2, nodes, edges,
+  name: "g", goal: "goal", version: 1,  nodes, edges,
 });
 
 describe("mergeForDiff", () => {
@@ -139,16 +139,15 @@ describe("proposal access changes", () => {
     expect(flags[1]!.text).toContain(rw.why);
   });
 
-  it("marks review opt-outs quietly and summarises removed/changed mounts", () => {
+  it("summarises removed/changed mounts", () => {
     const d = diffGraph(
-      graph([node("a", "a", { review: true, mounts: [{ path: "/x", mode: "ro", why: "old reason text" }] })]),
-      graph([node("a", "a", { review: false, mounts: [{ path: "/x", mode: "rw", why: "new reason text" }] })]),
+      graph([node("a", "a", { mounts: [{ path: "/x", mode: "ro", why: "old reason text" }] })]),
+      graph([node("a", "a", { mounts: [{ path: "/x", mode: "rw", why: "new reason text" }] })]),
     );
     const flags = graphAccessFlags(d);
-    expect(flags.map((f) => f.id)).toEqual(["a:review", "a:mount:0"]);
-    expect(flags[0]!.severity).toBe("quiet");
-    expect(flags[1]!.severity).toBe("warning");
-    expect(flags[1]!.text).toContain("new reason text");
+    expect(flags.map((f) => f.id)).toEqual(["a:mount:0"]);
+    expect(flags[0]!.severity).toBe("warning");
+    expect(flags[0]!.text).toContain("new reason text");
     const removed = diffGraph(graph([node("a", "a", { mounts: [{ path: "/gone", mode: "rw", why: "old thing" }] })]), graph([node("a")]));
     expect(graphAccessFlags(removed)[0]!.severity).toBe("warning");
     expect(accessFlags({ id: "x", mounts: [] })).toEqual([]);

@@ -140,7 +140,7 @@ export function fieldLabel(field: string): string {
     prompt: "Prompt", title: "Title", input: "Input files", output: "Output files", check: "Check",
     model: "Model", kind: "Kind", skills: "Skills", join: "Join", milestone: "Milestone",
     command: "Command", maxAttempts: "Max attempts", timeoutSec: "Timeout (s)", summary: "Summary",
-    goal: "Goal", parallelCap: "Parallel cap", fork: "Fork", label: "Label",
+    goal: "Goal", fork: "Fork", label: "Label",
     isolation: "Isolation", review: "Review", mounts: "Host mounts",
   };
   return labels[field] ?? field;
@@ -181,14 +181,6 @@ export function accessFlags(c: AccessChange): AccessFlag[] {
       detail: after === "host"
         ? "Runs on the real machine with the host command gate instead of a container."
         : "Runs in a rootless container by default.",
-    });
-  }
-  if (c.review) {
-    const after = c.review.after;
-    out.push({
-      id: `${c.id}:review`, kind: "isolation", severity: "quiet",
-      text: `Review: ${c.review.before ?? true} → ${after ?? true}`,
-      detail: after === false ? "This node's commit is merged without a reviewer." : "This node is reviewed before merging.",
     });
   }
   for (const [i, m] of c.mounts.entries()) {

@@ -9,6 +9,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
+import { runSettings, setRunSettings } from "./settings.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
 
@@ -100,14 +101,15 @@ function joinNode(directive: string, opts: GraphNode["join"], outputs: string[] 
     input: { files: [] }, output: { files: outputs, summary: true, ...(check ? { check } : {}) },
   };
 }
-function milestone(id: string, directive: string, approve = false): GraphNode {
+function milestone(id: string, directive: string): GraphNode {
   return {
-    id, title: id, kind: "milestone", milestone: { approve }, prompt: `DIRECTIVE: ${directive}`,
+    id, title: id, kind: "milestone", prompt: `DIRECTIVE: ${directive}`,
     input: { files: [] }, output: { files: [], summary: true },
   };
 }
 
 async function setup(graph: Graph) {
+  setRunSettings({ ...runSettings(), parallelCap: 6 }); // wide forks run all their branches at once
   const { models, model } = joinModels();
   dir = mkdtempSync(join(tmpdir(), "graphview-join-"));
   mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
@@ -149,7 +151,7 @@ const restart = async () => {
 
 function forkGraph(roots: GraphNode[], join: GraphNode, source = "up"): Graph {
   return {
-    name: "g", goal: "join test", version: 1, parallelCap: 6,
+    name: "g", goal: "join test", version: 1, 
     nodes: [agent(source, "WRITE base.txt|base; SUBMIT", ["base.txt"]), ...roots, join],
     edges: [
       ...roots.map((n) => ({ from: source, to: n.id, label: "base", fork: true })),
@@ -335,24 +337,18 @@ describe("join and milestone nodes", () => {
     expect(readFileSync(join(dir, "conflict.txt"), "utf8")).toBe("resolved");
   }, 120_000);
 
-  it("a milestone commits only graph-produced files, rejects others, and waits for approval", async () => {
+  it("a milestone commits only graph-produced files and rejects others", async () => {
     await setup(forkGraph([
       agent("left", "WRITE a.txt|A; SUBMIT", ["a.txt"]),
       agent("right", "WRITE b.txt|B; SUBMIT", ["b.txt"]),
     ], joinNode("", { mode: "merge-all" }, ["a.txt", "b.txt"])));
     // Add the milestone after its parents are known (validation was already done by the graph helper).
     const g = JSON.parse(readFileSync(join(dir, ".graph/g/graph.json"), "utf8")) as Graph;
-    g.nodes.push(milestone("commit", "COMMIT bad message|unrelated.txt; COMMIT feat: add files|a.txt,b.txt; SUBMIT", true));
+    g.nodes.push(milestone("commit", "COMMIT bad message|unrelated.txt; COMMIT feat: add files|a.txt,b.txt; SUBMIT"));
     g.edges.push({ from: "join", to: "commit", label: "merged" });
     writeFileSync(join(dir, ".graph/g/graph.json"), JSON.stringify(g, null, 2));
     writeFileSync(join(dir, "unrelated.txt"), "do not commit\n");
     expect((await post("/api/graphs/g/run")).status).toBe(200);
-    const held = await until("held milestone commit", async () => (await view("g"))?.inbox.find((i) => i.node === "commit" && i.kind === "held" && !i.resolved));
-    expect(held.reason).toBe("milestone commit");
-    expect(held.text).toContain("feat: add files");
-    expect(held.text).toContain("a.txt");
-    expect(git("log", "-1", "--format=%s")).toBe("initial");
-    expect(await engine!.run.decideHeld("g", "commit", held.taskId!, true)).toBe(true);
     const v = await waitDone("g");
     expect(v.status).toBe("done");
     expect(v.nodes.commit.status).toBe("done");

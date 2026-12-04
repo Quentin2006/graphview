@@ -82,7 +82,7 @@ function modelsFor(architectCalls: Array<{ name: string; args: Record<string, un
 }
 
 const graph = (model: string, nodes: Graph["nodes"]): Graph => ({
-  name: "skills-graph", goal: "skills", version: 1, parallelCap: 2, defaultModel: model,
+  name: "skills-graph", goal: "skills", version: 1,  defaultModel: model,
   nodes, edges: [],
 });
 const node = (id: string, prompt: string, extra: Record<string, unknown> = {}): Graph["nodes"][number] => ({
@@ -99,7 +99,6 @@ describe("skills in node conversations", () => {
     const g = graph(ref, [
       node("agent", "NODE_LOAD: beta", { skills: ["beta", "alpha", "ghost-skill"] }),
       node("milestone", "", { kind: "milestone", milestone: {}, output: { files: [], summary: true } }),
-      node("command", "", { kind: "command", command: "true", output: { files: [], summary: true } }),
     ]);
     execFileSync("git", ["init", "-q"], { cwd: projectDir });
     mkdirSync(join(projectDir, ".graph", g.name), { recursive: true });
@@ -241,7 +240,7 @@ describe("Architect skill tools", () => {
     const id = await e.createArchitect({ graphName, model });
     await writeArchitect(projectDir, graphName, { conversationId: id, goal: "skills", model: `${model.provider}/${model.modelId}` });
     const base = {
-      name: graphName, goal: "g", version: 1, parallelCap: 2,
+      name: graphName, goal: "g", version: 1, 
       nodes: [{ id: "a", title: "A", prompt: "p", input: { files: [] }, output: { files: ["a.txt"], summary: true }, skills: ["nosuch"] }],
       edges: [],
     };

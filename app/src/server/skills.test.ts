@@ -441,7 +441,7 @@ describe("skills API", () => {
   it("includes skill proposals in graph views and list, and notifies the Architect", async () => {
     mkdirSync(join(projectDir, ".graph", "g"), { recursive: true });
     writeFileSync(join(projectDir, ".graph", "g", "graph.json"), JSON.stringify({
-      name: "g", goal: "g", version: 1, parallelCap: 2, nodes: [], edges: [],
+      name: "g", goal: "g", version: 1,  nodes: [], edges: [],
     }));
     const notified: string[] = [];
     const engine = { notify: async (_id: number, text: string) => { notified.push(text); }, run: { runView: async () => null } };

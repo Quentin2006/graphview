@@ -11,15 +11,16 @@ import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { ArchItem } from "./items.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
 import {
-  capReport, formatNodeDetail, formatRunOverview, formatUnknownNode, MAX_REPORT_CHARS,
+  capReport, formatNodeDetail, formatRunOverview, formatUnknownNode,
 } from "./inspect.ts";
+import { runSettings } from "./settings.ts";
 
 const node = (id: string, kind?: GraphNode["kind"]): GraphNode => ({
   id, title: `Title of ${id}`, prompt: "", input: { files: [] }, output: { files: [], summary: true },
   ...(kind ? { kind } : {}),
 });
 const graph = (nodes: GraphNode[]): Graph => ({
-  name: "g", goal: "test", version: 1, parallelCap: 2, nodes, edges: [],
+  name: "g", goal: "test", version: 1,  nodes, edges: [],
 });
 const run = (partial: Partial<LiveRunState>): LiveRunState => ({
   status: "attention", nodes: {}, inbox: [], ...partial,
@@ -35,13 +36,13 @@ describe("formatRunOverview", () => {
     expect(out).toContain("inbox: (none)");
   });
 
-  it("shows done/failed/waiting, command and milestone details, and only unresolved inbox items", () => {
-    const g = graph([node("build"), node("test", "command"), node("ship", "milestone"), node("wait")]);
+  it("shows done/failed/waiting, exit status and milestone details, and only unresolved inbox items", () => {
+    const g = graph([node("build"), node("test"), node("ship", "milestone"), node("wait")]);
     const r = run({
       status: "attention",
       nodes: {
         build: { status: "done", conversationId: 1, attempt: 2, maxAttempts: 3, summary: "wrote a.ts", outputFiles: ["src/a.ts", "src/b.ts"] },
-        test: { status: "failed", conversationId: null, kind: "command", exitCode: 2, failure: "npm test failed", outputFiles: [] },
+        test: { status: "failed", conversationId: null, exitCode: 2, failure: "npm test failed", outputFiles: [] },
         ship: { status: "running", conversationId: 3, kind: "milestone", commits: ["abc123"], outputFiles: [] },
       },
       inbox: [
@@ -81,9 +82,9 @@ describe("formatRunOverview", () => {
   });
 
   it("shows skipped nodes and chosen routes without treating skips as failures", () => {
-    const g = graph([node("test", "command"), node("check", "condition"), node("docs")]);
+    const g = graph([node("test"), node("check", "condition"), node("docs")]);
     const r = run({ status: "done", nodes: {
-      test: { status: "done", conversationId: null, kind: "command", exitCode: 0, summary: "exit 0" },
+      test: { status: "done", conversationId: null, exitCode: 0, summary: "exit 0" },
       check: { status: "done", conversationId: null, kind: "condition", route: "pass", summary: "route: pass (exit 0)" },
       docs: { status: "skipped", conversationId: null },
     } });
@@ -99,7 +100,7 @@ describe("formatRunOverview", () => {
     const nodes = Array.from({ length: 300 }, (_, i) => node(`n${i}`));
     const live = Object.fromEntries(nodes.map((n) => [n.id, { status: "done" as const, conversationId: 1, summary: "x".repeat(500) }]));
     const out = formatRunOverview(graph(nodes), run({ status: "done", nodes: live }));
-    expect(out.length).toBeLessThanOrEqual(MAX_REPORT_CHARS);
+    expect(out.length).toBeLessThanOrEqual(runSettings().reportMaxChars);
     expect(out).toContain("report truncated");
   });
 });
@@ -162,9 +163,9 @@ describe("formatNodeDetail", () => {
     expect(out).toContain("S".repeat(7999) + "…");
   });
 
-  it("says when a command node has no conversation", () => {
-    const out = formatNodeDetail(graph([node("cmd", "command")]), run({
-      status: "done", nodes: { cmd: { status: "done", conversationId: null, kind: "command", exitCode: 0, summary: "all tests passed" } },
+  it("says when a node has no conversation yet", () => {
+    const out = formatNodeDetail(graph([node("cmd")]), run({
+      status: "done", nodes: { cmd: { status: "done", conversationId: null, exitCode: 0, summary: "all tests passed" } },
     }), "cmd", items, 40);
     expect(out).toContain("no conversation for this node");
     expect(out).toContain("all tests passed");
@@ -192,8 +193,8 @@ describe("formatNodeDetail", () => {
     const out = formatNodeDetail(graph([node("a")]), run({
       status: "done", nodes: { a: { status: "done", conversationId: 1, summary: "z".repeat(100_000) } },
     }), "a", [], 40);
-    expect(out.length).toBeLessThan(MAX_REPORT_CHARS);
-    expect(capReport("x".repeat(MAX_REPORT_CHARS))).toHaveLength(MAX_REPORT_CHARS);
+    expect(out.length).toBeLessThan(runSettings().reportMaxChars);
+    expect(capReport("x".repeat(runSettings().reportMaxChars))).toHaveLength(runSettings().reportMaxChars);
   });
 });
 
@@ -208,7 +209,7 @@ describe("inspect_run wiring", () => {
     const projectDir = mkdtempSync(join(tmpdir(), "graphview-inspect-"));
     process.env.GRAPHVIEW_DATA_DIR = mkdtempSync(join(tmpdir(), "graphview-inspect-data-"));
     const g: Graph = {
-      name: "g", goal: "test", version: 1, parallelCap: 1,
+      name: "g", goal: "test", version: 1, 
       nodes: [{ id: "a", title: "A", prompt: "DIRECTIVE: SUBMIT", input: { files: [] }, output: { files: ["out.txt"], summary: true } }],
       edges: [],
     };

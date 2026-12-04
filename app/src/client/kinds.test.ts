@@ -12,9 +12,8 @@ describe("kind helpers", () => {
   it("defaults to agent and labels effective kinds", () => {
     expect(nodeKind(n())).toBe("agent");
     expect(kindLabel(n())).toBe("Agent");
-    expect(kindLabel(n({ kind: "command" }))).toBe("Command");
+    expect(kindLabel({ ...n(), kind: "command" } as unknown as GraphNode)).toBe("command"); // a legacy graph's removed kind is shown as-is
     expect(kindGlyph(n())).toBe("");
-    expect(kindGlyph(n({ kind: "command" }))).toBe("$");
     expect(kindGlyph(n({ kind: "join" }))).toBe("⑃");
     expect(kindGlyph(n({ kind: "milestone" }))).toBe("⚑");
     expect(kindLabel(n({ kind: "condition" }))).toBe("Condition");
@@ -22,7 +21,7 @@ describe("kind helpers", () => {
   });
 
   it("condition card lists route names and reserves a detail line", () => {
-    const cond = n({ kind: "condition", condition: { routes: [{ name: "pass" }, { name: "fail" }], default: "fail" } });
+    const cond = n({ kind: "condition", condition: { routes: [{ name: "pass", description: "p" }, { name: "fail", description: "f" }], default: "fail" } });
     expect(conditionRoutesLabel(cond)).toBe("pass · fail");
     expect(kindCardDetail(cond)).toBe("pass · fail");
     expect(hasExtraCardLine(cond)).toBe(true);
@@ -47,36 +46,30 @@ describe("kind helpers", () => {
     expect(routeEdgeState(undefined, "done", "pass")).toBe("pending");
   });
 
-  it("routes-to label comes from the agent's route or the command's result", () => {
-    const spec = { routes: [{ name: "pass", exitCodes: [0] }, { name: "fail" }], default: "fail" };
+  it("routes-to label comes from the agent's route or its condition's chosen route", () => {
+    const spec = { routes: [{ name: "pass", description: "ok" }, { name: "fail", description: "not ok" }], default: "fail" };
     const graph: Graph = {
-      name: "r", goal: "", version: 1, parallelCap: 2,
+      name: "r", goal: "", version: 1,
       nodes: [
-        n({ id: "test", kind: "command", command: "npm test" }),
         n({ id: "review", kind: "agent", prompt: "review" }),
         n({ id: "check", kind: "condition", condition: spec }),
-        n({ id: "verdict", kind: "condition", condition: { routes: [{ name: "approve" }, { name: "rework" }] } }),
+        n({ id: "plain" }),
       ],
-      edges: [
-        { from: "test", to: "check", label: "" },
-        { from: "review", to: "verdict", label: "" },
-      ],
+      edges: [{ from: "review", to: "check", label: "" }],
     };
-    const test = graph.nodes[0]!, review = graph.nodes[1]!;
-    expect(routesToLabel(test, graph, null)).toBe("");
-    expect(routesToLabel(test, graph, { status: "done", conversationId: null, exitCode: 0 })).toBe("routes to: pass");
-    expect(routesToLabel(test, graph, { status: "done", conversationId: null, exitCode: 3 })).toBe("routes to: fail");
-    expect(routesToLabel(review, graph, { status: "done", conversationId: 1, route: "approve" })).toBe("routes to: approve");
+    const review = graph.nodes[0]!, plain = graph.nodes[2]!;
+    expect(routesToLabel(review, graph, null)).toBe("");
+    expect(routesToLabel(review, graph, { status: "done", conversationId: 1, route: "pass" })).toBe("routes to: pass");
     expect(routesToLabel(review, graph, { status: "done", conversationId: 1 })).toBe("");
-    expect(routesToLabel(test, graph, { status: "done", conversationId: null, exitCode: 9 }, null)).toBe("routes to: fail");
-    expect(routesToLabel(test, graph, null, { status: "done", conversationId: null, route: "pass" })).toBe("routes to: pass");
-    expect(routesToLabel(graph.nodes[2]!, graph, null)).toBe("");
+    expect(routesToLabel(review, graph, null, { status: "done", conversationId: null, route: "fail" })).toBe("routes to: fail");
+    expect(routesToLabel(plain, graph, { status: "done", conversationId: 1, route: "pass" })).toBe("");
+    expect(routesToLabel(graph.nodes[1]!, graph, null)).toBe("");
   });
 
   it("groups condition edges by route name", () => {
     const graph: Graph = {
-      name: "g", goal: "", version: 1, parallelCap: 2,
-      nodes: [n({ id: "c", kind: "condition", condition: { routes: [{ name: "a" }, { name: "b" }] } }), n({ id: "x" }), n({ id: "y" })],
+      name: "g", goal: "", version: 1, 
+      nodes: [n({ id: "c", kind: "condition", condition: { routes: [{ name: "a", description: "a" }, { name: "b", description: "b" }] } }), n({ id: "x" }), n({ id: "y" })],
       edges: [
         { from: "c", to: "x", label: "", route: "a" },
         { from: "c", to: "y", label: "", route: "a" },
@@ -98,10 +91,9 @@ describe("kind helpers", () => {
 
   it("card details are short and fixed width", () => {
     expect(kindCardDetail(n())).toBe("");
-    expect(kindCardDetail(n({ kind: "command", command: "npm test" }))).toBe("npm test");
     expect(kindCardDetail(n({ kind: "join", join: { mode: "merge-all" } }))).toBe("merge all");
     expect(kindCardDetail(n({ kind: "join", join: { mode: "pick-one", pickBy: "user" } }))).toBe("pick one");
-    expect(kindCardDetail(n({ kind: "milestone", milestone: { approve: true, scope: "working-tree" } }))).toBe("commit");
+    expect(kindCardDetail(n({ kind: "milestone" }))).toBe("graph PR");
   });
 
   it("explains who picks in a pick-one join", () => {
@@ -120,27 +112,20 @@ describe("kind helpers", () => {
     expect(joinModeLabel(n({ kind: "join" }))).toBe("merge all");
   });
 
-  it("labels milestone approval and scope, including defaults", () => {
+  it("labels a milestone as the graph PR", () => {
     expect(milestoneSpecLabel(n())).toBe("");
-    expect(milestoneSpecLabel(n({ kind: "milestone" }))).toBe("no approval · graph outputs");
-    expect(milestoneSpecLabel(n({ kind: "milestone", milestone: {} }))).toBe("no approval · graph outputs");
-    expect(milestoneSpecLabel(n({ kind: "milestone", milestone: { approve: true } }))).toBe("approval · graph outputs");
-    expect(milestoneSpecLabel(n({ kind: "milestone", milestone: { approve: true, scope: "working-tree" } }))).toBe("approval · working tree");
-    expect(milestoneSpecLabel(n({ kind: "milestone", milestone: { scope: "working-tree" } }))).toBe("no approval · working tree");
+    expect(milestoneSpecLabel(n({ kind: "milestone" }))).toBe("graph PR");
   });
 
-  it("attempt label only for retries, including old run states", () => {
-    expect(attemptLabel(n(), null)).toBe("attempt 1 of 5");
-    expect(attemptLabel(n({ kind: "join", join: { mode: "merge-all" } }), null)).toBe("attempt 1 of 5");
-    expect(attemptLabel(n({ kind: "command", command: "true" }), null)).toBeNull();
-    expect(attemptLabel(n({ kind: "milestone", milestone: {} }), null)).toBeNull();
-    expect(attemptLabel(n({ maxAttempts: 3 }), null)).toBe("attempt 1 of 3");
-    expect(attemptLabel(n({ maxAttempts: 1 }), null)).toBeNull();
-    expect(attemptLabel(n({ maxAttempts: 3 }), { status: "running", conversationId: null, attempt: 2, maxAttempts: 3 })).toBe("attempt 2 of 3");
-    // Old run states have no attempt/maxAttempts: fall back to the graph defaults.
-    expect(attemptLabel(n({ maxAttempts: 3 }), { status: "done", conversationId: 1 })).toBe("attempt 1 of 3");
-    expect(attemptLabel(n({ kind: "command", command: "true", maxAttempts: 3 }), { status: "done", conversationId: null, attempt: 2 })).toBe("attempt 2 of 3");
-    expect(attemptLabel(n({ kind: "command", command: "true" }), { status: "done", conversationId: null, exitCode: 0 })).toBeNull();
+  it("attempt label uses the limit the run recorded, else the default; milestones and conditions never retry", () => {
+    expect(attemptLabel(n(), null)).toBe("attempt 1 of 10");
+    expect(attemptLabel(n({ kind: "join", join: { mode: "merge-all" } }), null)).toBe("attempt 1 of 10");
+    expect(attemptLabel(n({ kind: "milestone" }), null)).toBeNull();
+    expect(attemptLabel(n({ kind: "condition" }), null)).toBeNull();
+    expect(attemptLabel(n(), { status: "running", conversationId: null, attempt: 2, maxAttempts: 3 })).toBe("attempt 2 of 3");
+    expect(attemptLabel(n(), { status: "running", conversationId: null, attempt: 1, maxAttempts: 1 })).toBeNull();
+    // Old run states have no attempt/maxAttempts: fall back to the default.
+    expect(attemptLabel(n(), { status: "done", conversationId: 1 })).toBe("attempt 1 of 10");
   });
 
   it("fork edges use accent stroke; dashed is independent", () => {
@@ -154,7 +139,7 @@ describe("kind helpers", () => {
 
   it("branch tint is stable per branch and empty for main", () => {
     const graph: Graph = {
-      name: "t", goal: "", version: 1, parallelCap: 2,
+      name: "t", goal: "", version: 1, 
       nodes: [n({ id: "a" }), n({ id: "b" }), n({ id: "c" }), n({ id: "j", kind: "join", join: { mode: "merge-all" } })],
       edges: [
         { from: "a", to: "b", label: "", fork: true }, { from: "a", to: "c", label: "", fork: true },
@@ -173,7 +158,7 @@ describe("kind helpers", () => {
 
     // Nested branches get their own tints, distinct from the outer branch.
     const nested: Graph = {
-      name: "nest", goal: "", version: 1, parallelCap: 4,
+      name: "nest", goal: "", version: 1, 
       nodes: [n({ id: "root" }), n({ id: "b1" }), n({ id: "b2" }),
         n({ id: "c1" }), n({ id: "c2" }),
         n({ id: "inner", kind: "join", join: { mode: "merge-all" } }),
@@ -214,7 +199,7 @@ describe("kind helpers", () => {
   it("offers branch roots for an old pick-one question without an options field", () => {
     const join = n({ id: "pick", kind: "join", join: { mode: "pick-one", pickBy: "user" } });
     const graph: Graph = {
-      name: "p", goal: "", version: 1, parallelCap: 2,
+      name: "p", goal: "", version: 1, 
       nodes: [n({ id: "brief" }), n({ id: "try1" }), n({ id: "try2" }), join],
       edges: [
         { from: "brief", to: "try1", label: "", fork: true }, { from: "brief", to: "try2", label: "", fork: true },

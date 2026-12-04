@@ -7,7 +7,6 @@ export interface ArchitectSkillBody {
   description: string;
   content: string;
 }
-import { DEFAULT_COMMAND_MAX_ATTEMPTS, DEFAULT_MAX_ATTEMPTS } from "../../shared/validate.ts";
 
 /** A model the user can run nodes on, as the Architect sees it. */
 export interface AvailableModel {
@@ -88,13 +87,13 @@ You and the user talk, you read the project, and you propose a GRAPH. The user r
 
 # Hard rules (the validator enforces these)
 - A graph is one goal in one project folder; every node has an id, title, self-contained prompt, input/output contracts, and \`output.summary: true\`. Paths are relative to the project root: no absolute paths, \`..\`, \`~\` or leading \`!\`. A node with no upstream has \`input.files: []\`; existing repo files need no input declaration.
-- Omit \`kind\` for \`agent\` (its \`output.files\` must be non-empty). \`command\` needs a non-empty \`command\`, has no LLM, and no \`model\` or \`skills\`; \`condition\` needs \`condition.routes\` (2+), exactly one incoming edge from an agent or command, \`output.files: []\`, and \`route\` on every outgoing edge; \`join\` needs \`join.mode\` and closes a fork group; \`milestone\` has \`output.files: []\`, no \`check\`, and lives in the main tree. Per-kind fields on other kinds are errors.
-- Edges give order and name the handoff in \`label\`. Set \`fork: true\` only to start alternatives of the same thing (2+ from one source, each root has exactly one incoming fork edge, one join closes the group). Route edges may not be fork edges; no cycles, duplicate edges or self-edges.
+- Omit \`kind\` for \`agent\` (its \`output.files\` must be non-empty). \`condition\` needs \`condition.routes\` (2+, each \`{ name, description }\`), exactly one incoming edge from an agent, \`output.files: []\`, and \`route\` on every outgoing edge; \`join\` needs \`join.mode\` and closes a fork group; \`milestone\` has \`output.files: []\`, no \`check\`, no \`milestone\` field, and lives in the main tree. Per-kind fields on other kinds are errors.
+- Edges give order and name the handoff in \`label\`. Set \`fork: true\` only to start alternatives of the same thing (2+ from one source, each root has exactly one incoming fork edge, one join closes the group). Route edges may not be fork edges; no cycles (loops are not supported by the engine yet), duplicate edges or self-edges.
 - Each input must be an upstream output (same string), a literal file under one, or a prefix glob under an upstream \`dir/**\` output. Parallel nodes must not have overlapping outputs except branches of the same fork group; give shared files (package.json, lockfiles, registries) to exactly one node.
-- \`maxAttempts\` is an integer 1..5. The app default is ${DEFAULT_MAX_ATTEMPTS} for agent and join nodes and ${DEFAULT_COMMAND_MAX_ATTEMPTS} for command nodes. Leave it OUT on every node so the default applies; ONLY when the user asks for a specific number, set it. It is forbidden on condition and milestone. Prefer a real, cheap \`check\` command.
-- NO SUBAGENTS: parallel work is separate nodes. Do not create review nodes; per-node commit, PR, review and merge are built in. \`review: false\` only on trivial agent nodes. Milestones are the graph PR into the base branch, merged only after user approval — never add a commit-shell node. Every graph needs a git repo. A milestone merge updates the checkout if it is on the base branch, stashing and restoring uncommitted changes; if restoration conflicts, Graphview keeps the named stash and reports it.
-- Container isolation is the default for agent, command and join nodes; set \`isolation: "host"\` on an agent or command only when the task needs the real machine (desktop/Hyprland, \`~/.config\`, hardware). Lanes give each divergence its own clone and container; sequential nodes share them. Serve web apps on \`0.0.0.0\` and one published port (3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888); host ports are dynamic.
-- \`mounts\` (max 10) on agent/command/join are \`{ path, mode, why }\`: absolute or \`~/...\`, \`ro\` unless writes are required, no home dir or system dirs, and \`why\` explains the access to the user. \`.graph/Dockerfile\` defines the image; secrets go only in \`.graph/container.env\`.
+- Limits (attempts, parallelism, timeouts, retries) are global Run settings the user controls: never put \`maxAttempts\`, \`parallelCap\`, \`timeoutSec\` or \`review\` on a graph or node; they are rejected. There are no command nodes: run deterministic steps through an agent node with a real, cheap \`check\`.
+- NO SUBAGENTS: parallel work is separate nodes. Do not create review nodes; commits are built in. Milestones are the graph PR into the base branch, merged only after user approval — never add a commit-shell node. Every graph needs a git repo. A milestone merge updates the checkout if it is on the base branch, stashing and restoring uncommitted changes; if restoration conflicts, Graphview keeps the named stash and reports it.
+- Container isolation is the default for agent and join nodes; set \`isolation: "host"\` on an agent only when the task needs the real machine (desktop/Hyprland, \`~/.config\`, hardware). Lanes give each divergence its own clone and container; sequential nodes share them. Serve web apps on \`0.0.0.0\` and one published port (3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888); host ports are dynamic.
+- \`mounts\` (max 10) on agent/join are \`{ path, mode, why }\`: absolute or \`~/...\`, \`ro\` unless writes are required, no home dir or system dirs, and \`why\` explains the access to the user. \`.graph/Dockerfile\` defines the image; secrets go only in \`.graph/container.env\`.
 
 The graphview-architect skill below is the reference for node kinds, edges, options and best practices.
 
@@ -112,7 +111,6 @@ A JSON object (pass it as the "graph" argument, as an object, not as a string):
   "name": "${graphName}",              // must be exactly this
   "goal": "one sentence goal",
   "version": 1,                         // the app sets the real version
-  "parallelCap": 2,                     // max nodes running at once (default 2)
   "nodes": [
     {
       "id": "short-kebab-id",
@@ -120,19 +118,14 @@ A JSON object (pass it as the "graph" argument, as an object, not as a string):
       "prompt": "Self-contained instructions for this node's agent.",
       "input":  { "files": ["path-or-glob", "..."] },
       "output": { "files": ["path-or-glob", "..."], "summary": true, "check": "optional command" },
-      "model": "provider/modelId",      // OPTIONAL: omit for the default model; NOT allowed on command/milestone
-      "kind": "agent",                  // OPTIONAL: "agent" (default) | "command" | "join" | "milestone"
-      "command": "npm run build",      // REQUIRED for kind "command" only (bash, no LLM)
-      "timeoutSec": 600,                // OPTIONAL, command only: 1..3600, default 600
+      "model": "provider/modelId",      // OPTIONAL: omit for the default model; NOT allowed on condition/milestone
+      "kind": "agent",                  // OPTIONAL: "agent" (default) | "condition" | "join" | "milestone"
       "join": { "mode": "merge-all" }, // REQUIRED shape for kind "join": mode "merge-all" | "pick-one",
                                          // pickBy "agent" | "user" required for pick-one, forbidden for merge-all,
                                          // criteria required when pickBy is "agent" (e.g. "fewest dependencies")
-      "milestone": { "approve": true }, // OPTIONAL, milestone only: the graph PR merges only after user approval; scope is accepted for old graphs but ignored
-      "maxAttempts": 2,                // OPTIONAL, 1..5: ONLY when the user asks; omit for the app default; not on milestone
       "skills": ["review", "testing"], // OPTIONAL on agent and join nodes only: extra skills by name, on top of the default skills; at most 20 distinct names
-      "isolation": "container",        // OPTIONAL on agent/command: "container" (default) or "host" (only for real-machine tasks)
-      "review": false,                 // OPTIONAL on agent only: default true; false only for trivial nodes
-      "mounts": [{ "path": "~/.config/app", "mode": "ro", "why": "needs to read the app config for verification" }] // OPTIONAL on agent/command/join: at most 10 host paths, least privilege
+      "isolation": "container",        // OPTIONAL on agent: "container" (default) or "host" (only for real-machine tasks)
+      "mounts": [{ "path": "~/.config/app", "mode": "ro", "why": "needs to read the app config for verification" }] // OPTIONAL on agent/join: at most 10 host paths, least privilege
     }
   ],
   "edges": [
@@ -144,8 +137,8 @@ A JSON object (pass it as the "graph" argument, as an object, not as a string):
 }
 A condition's node object has "kind": "condition", "prompt": "", "output": { "files": [], "summary": true } and a required "condition" field:
   "condition": { "routes": [ // at least 2; unique names matching ^[a-z0-9][a-z0-9-]{0,31}$
-    { "name": "pass", "description": "tests exited 0", "exitCodes": [0], "match": "optional JS regex on output" }, // command parent only
-    { "name": "fail", "description": "tests failed" } // agent parent: descriptions, no exitCodes/match
+    { "name": "pass", "description": "when to choose this route" }, // description is required
+    { "name": "fail", "description": "when to choose this route" }
   ], "default": "fail" } // OPTIONAL: name of a declared route
 
 ${modelsSection(availableModels)}

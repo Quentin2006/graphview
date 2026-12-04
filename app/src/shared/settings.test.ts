@@ -1,0 +1,60 @@
+import { describe, expect, it } from "vitest";
+import {
+  RUN_NUMBER_KEYS, RUN_NUMBER_SPECS, RUN_SETTINGS_KEYS, checkRunPatch, defaultRunSettings, runSettingProblem,
+} from "./settings.ts";
+
+describe("run settings defaults and bounds", () => {
+  it("has the contract's defaults", () => {
+    const d = defaultRunSettings();
+    expect(d).toMatchObject({ maxAttempts: 10, raiseAfter: 3, parallelCap: 2, mergeNeedsApproval: true });
+    expect(d.resumeDelaysMs).toEqual([10000, 30000, 60000, 120000, 300000]);
+    expect(d.publishedPorts).toEqual([3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888]);
+    // every limit constant that shaped a run is a setting
+    for (const key of ["readMaxBytes", "readMaxLines", "listMaxFiles", "walkMaxFiles", "searchMaxMatches", "searchMaxFileBytes", "searchMaxFiles",
+      "reportMaxChars", "failureChars", "summaryChars", "detailChars", "transcriptTextChars", "overviewMaxFiles", "detailMaxFiles",
+      "reasoningChars", "toolOutputChars", "toolResultChars", "commandChars", "diffSourceChars", "uploadMaxBytes", "maxAttachments"]) {
+      expect(RUN_SETTINGS_KEYS, key).toContain(key);
+    }
+    expect(d.uploadMaxBytes).toBe(8 * 1024 * 1024);
+  });
+
+  it("returns a fresh object each time and every default is within its own bounds", () => {
+    const a = defaultRunSettings();
+    a.publishedPorts.push(1);
+    expect(defaultRunSettings().publishedPorts).toHaveLength(9);
+    for (const key of RUN_NUMBER_KEYS) {
+      const spec = RUN_NUMBER_SPECS[key];
+      expect(runSettingProblem(key, spec.default), key).toBeNull();
+      expect(runSettingProblem(key, spec.min), key).toBeNull();
+      expect(runSettingProblem(key, spec.max), key).toBeNull();
+      expect(runSettingProblem(key, spec.min - 1), key).not.toBeNull();
+      expect(runSettingProblem(key, spec.max + 1), key).not.toBeNull();
+      expect(runSettingProblem(key, spec.default + 0.5), key).not.toBeNull();
+      expect(runSettingProblem(key, String(spec.default)), key).not.toBeNull();
+    }
+  });
+
+  it("checks the boolean and list settings", () => {
+    expect(runSettingProblem("mergeNeedsApproval", false)).toBeNull();
+    expect(runSettingProblem("mergeNeedsApproval", 0)).not.toBeNull();
+    expect(runSettingProblem("resumeDelaysMs", [0, 5])).toBeNull();
+    expect(runSettingProblem("resumeDelaysMs", [])).not.toBeNull();
+    expect(runSettingProblem("resumeDelaysMs", [1.5])).not.toBeNull();
+    expect(runSettingProblem("resumeDelaysMs", Array(21).fill(1))).not.toBeNull();
+    expect(runSettingProblem("publishedPorts", [])).toBeNull();
+    expect(runSettingProblem("publishedPorts", [3000, 70000])).not.toBeNull();
+    expect(runSettingProblem("publishedPorts", [3000, 3000])).not.toBeNull();
+  });
+
+  it("checkRunPatch resets null to the default and rejects unknown keys", () => {
+    expect(checkRunPatch({ maxAttempts: null, raiseAfter: 4 })).toEqual({ ok: true, value: { maxAttempts: 10, raiseAfter: 4 } });
+    expect(checkRunPatch({ nope: 1 })).toEqual({ ok: false, errors: ['unknown run setting "nope"'] });
+    expect(checkRunPatch([])).toMatchObject({ ok: false });
+    expect(checkRunPatch({ maxAttempts: 0, parallelCap: 99 })).toMatchObject({ ok: false });
+  });
+
+  it("does not know reviewRounds or reviewModel any more", () => {
+    expect(RUN_SETTINGS_KEYS).not.toContain("reviewRounds" as never);
+    expect(RUN_SETTINGS_KEYS).not.toContain("reviewModel" as never);
+  });
+});

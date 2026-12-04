@@ -8,7 +8,9 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { afterEach, expect, it, vi } from "vitest";
 import { createEngine, type Engine } from "./engine/engine.ts";
-import { MAX_OUTPUT_CHARS } from "./engine/items.ts";
+import { runSettings } from "./engine/settings.ts";
+
+const MAX_OUTPUT_CHARS = runSettings().toolOutputChars;
 import type { Graph } from "../shared/types.ts";
 
 let engine: Engine | undefined;
@@ -149,7 +151,7 @@ it("keeps the Architect spawn error visible after a long retained output", async
 it("keeps run_command off nodes and passes the node bash timeout in seconds, retaining spawn failure output", async () => {
   const { engine, faux, model, projectDir } = await setup();
   const graph: Graph = {
-    name: "g", version: 1, goal: "test", parallelCap: 1, defaultModel: `${model.provider}/${model.modelId}`,
+    name: "g", version: 1, goal: "test",  defaultModel: `${model.provider}/${model.modelId}`,
     nodes: [{ id: "a", title: "A", prompt: "Try a shell command", isolation: "host", input: { files: [] }, output: { files: ["out.txt"], summary: true } }],
     edges: [],
   };

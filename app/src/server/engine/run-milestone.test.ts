@@ -91,12 +91,12 @@ const agent = (id: string, directive: string, outputs: string[], inputs: string[
   id, title: id, prompt: `DIRECTIVE: ${directive}`, input: { files: inputs },
   output: { files: outputs, summary: true },
 });
-const milestone = (directive: string, scope?: "graph" | "working-tree", approve = false): GraphNode => ({
+const milestone = (directive: string): GraphNode => ({
   id: "m", title: "M", kind: "milestone", prompt: `DIRECTIVE: ${directive}`,
-  milestone: { ...(scope ? { scope } : {}), approve }, input: { files: [] }, output: { files: [], summary: true },
+  input: { files: [] }, output: { files: [], summary: true },
 });
 const graphOf = (nodes: GraphNode[]): Graph => ({
-  name: "g", goal: "milestone tests", version: 1, parallelCap: 2, nodes, edges: [],
+  name: "g", goal: "milestone tests", version: 1,  nodes, edges: [],
 });
 
 async function setup(graph: Graph, failFirst = 0): Promise<void> {
@@ -135,7 +135,7 @@ const waitDone = (name: string, ms = 90_000) => until(`run ${name} to finish`, a
 const heldList = async (node: string) => ((await view("g"))?.inbox ?? []).filter((i: any) =>
   i.node === node && i.kind === "held" && !i.resolved) as any[];
 
-describe("milestone conversations and scope", () => {
+describe("milestone conversations", () => {
   it("a new agent's first message contains its upstream handoffs, not the continue note", async () => {
     const g = graphOf([
       agent("up", "WRITE a.txt|A; SUBMIT", ["a.txt"]),
@@ -153,7 +153,7 @@ describe("milestone conversations and scope", () => {
     expect(first).not.toMatch(/Continue where you left off/);
   }, 90_000);
 
-  it("a new milestone's first message lists its candidates and graph scope", async () => {
+  it("a new milestone's first message lists its candidates", async () => {
     const g = graphOf([agent("up", "WRITE a.txt|A; SUBMIT", ["a.txt"]), milestone("SUBMIT")]);
     g.edges = [{ from: "up", to: "m", label: "a.txt" }];
     await setup(g);
@@ -163,7 +163,6 @@ describe("milestone conversations and scope", () => {
     const first = faux.userMessages.find((m) => m.includes('Node "m"'))!;
     expect(first).toMatch(/# Candidate files/);
     expect(first).toContain("- a.txt");
-    expect(first).toContain("scope: graph");
     expect(first).not.toMatch(/Continue where you left off/);
   }, 90_000);
 
@@ -184,61 +183,7 @@ describe("milestone conversations and scope", () => {
     expect(continuation).toContain("- a.txt");
   }, 90_000);
 
-  it("two approved commits create separate held items; denying one does not decide the other", async () => {
-    const g = graphOf([
-      agent("up", "WRITE a.txt|A; WRITE b.txt|B; SUBMIT", ["a.txt", "b.txt"]),
-      milestone("COMMIT first|a.txt; COMMIT second|b.txt; SUBMIT", "graph", true),
-    ]);
-    g.edges = [{ from: "up", to: "m", label: "a.txt" }];
-    await setup(g);
-    expect((await post("/api/graphs/g/run")).status).toBe(200);
-    const h1 = await until("first held commit", async () => (await heldList("m"))[0]);
-    expect(h1.text).toContain("first");
-    expect(h1.reason).toBe("milestone commit");
-    expect((await post("/api/graphs/g/nodes/m/held", { taskId: h1.taskId, allow: true })).status).toBe(200);
-    const h2 = await until("second held commit", async () => {
-      const held = await heldList("m");
-      return held.find((i) => i.taskId !== h1.taskId);
-    });
-    expect(h2.text).toContain("second");
-    // Each tool call is its own durable task, so api.taskId is unique per call and so is its held-inbox decision key.
-    expect(h2.taskId).not.toBe(h1.taskId);
-    expect((await post("/api/graphs/g/nodes/m/held", { taskId: h2.taskId, allow: false })).status).toBe(200);
-    const done = await waitDone("g");
-    expect(done.nodes.m.status).toBe("done");
-    expect(done.nodes.m.commits).toHaveLength(1);
-    expect(gitCmd("log", "-1", "--format=%s").trim()).toBe("first");
-  }, 90_000);
-
-  it("working-tree scope commits a user edit, a deletion and an untracked file no node produced", async () => {
-    const g = graphOf([
-      agent("up", "WRITE a.txt|A; SUBMIT", ["a.txt"]),
-      milestone("COMMIT user changes|edited.txt,deleted.txt,extra.txt; SUBMIT", "working-tree"),
-    ]);
-    g.edges = [{ from: "up", to: "m", label: "a.txt" }];
-    await setup(g);
-    writeFileSync(join(dir, "edited.txt"), "initial\n");
-    writeFileSync(join(dir, "deleted.txt"), "initial\n");
-    gitCmd("add", "edited.txt", "deleted.txt");
-    gitCmd("commit", "-q", "-m", "user files");
-    writeFileSync(join(dir, "edited.txt"), "edited by user\n");
-    unlinkSync(join(dir, "deleted.txt"));
-    writeFileSync(join(dir, "extra.txt"), "untracked\n");
-    expect((await post("/api/graphs/g/run")).status).toBe(200);
-    const done = await waitDone("g");
-    expect(done.nodes.m.status).toBe("done");
-    expect(done.nodes.m.commits).toHaveLength(1);
-    expect(gitCmd("show", "--name-only", "--format=", "HEAD").split("\n").filter(Boolean).sort())
-      .toEqual(["deleted.txt", "edited.txt", "extra.txt"]);
-    const first = faux.userMessages.find((m) => m.includes('Node "m"'))!;
-    expect(first).toContain("scope: working-tree");
-    expect(first).toContain("- extra.txt");
-    expect(first).toContain("- deleted.txt");
-    expect(first).toContain("- edited.txt");
-    expect(first).not.toContain("- seed.txt"); // committed and unchanged
-  }, 90_000);
-
-  it("graph scope does not offer user edits or untracked files", async () => {
+  it("the candidates never include user edits or untracked files", async () => {
     const g = graphOf([
       agent("up", "WRITE a.txt|A; SUBMIT", ["a.txt"]),
       milestone("SUBMIT"),
@@ -257,10 +202,10 @@ describe("milestone conversations and scope", () => {
 });
 
 describe("milestone as the graph PR", () => {
-  it("describes the graph PR, ignores the old scope and gates the merge on approval", () => {
-    const node: GraphNode = { id: "m", title: "M", kind: "milestone", prompt: "", milestone: { scope: "working-tree", approve: false },
+  it("describes the graph PR and gates the merge on approval", () => {
+    const node: GraphNode = { id: "m", title: "M", kind: "milestone", prompt: "",
       input: { files: [] }, output: { files: [], summary: true } };
-    const graph: Graph = { name: "g", goal: "graph PR", version: 1, parallelCap: 2, nodes: [node], edges: [] };
+    const graph: Graph = { name: "g", goal: "graph PR", version: 1,  nodes: [node], edges: [] };
     const first = graphPrFirstMessage({ graph, node, candidates: ["a.txt"], summaries: [], approve: false,
       baseBranch: "main", graphBranch: "gv/g/main", diffStat: "a.txt | 1 +" });
     expect(first).toContain("Milestone graph PR");

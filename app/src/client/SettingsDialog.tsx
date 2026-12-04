@@ -8,7 +8,7 @@ import {
   answerLogin, cancelLogin, createEndpoint, deleteEndpoint, deleteProviderCredential, getLogin, getPodmanStatus, getProviders, getSettings,
   probeEndpoint, putProviderKey, putSettings, refreshModels, settingsErrText, startLogin, testEndpoint, updateEndpoint, useModels,
 } from "./settingsApi.ts";
-import { DEFAULT_REVIEW_ROUNDS, MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, PR_BACKENDS } from "../shared/settings.ts";
+import { PR_BACKENDS } from "../shared/settings.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { api, type ProjectSummary } from "./api.ts";
 import { THEME_PREFS, useTheme, type ThemePref } from "./theme.ts";
@@ -578,9 +578,6 @@ function ContainersTab({ settings, models, onSettings, onGoAccounts }: {
 }) {
   const [errors, setErrors] = useState("");
   const [saving, setSaving] = useState("");
-  const [roundStatus, setRoundStatus] = useState("");
-  const timers = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => () => { if (timers.current) clearTimeout(timers.current); }, []);
 
   const save = async (patch: Partial<SettingsView>) => {
     setSaving(Object.keys(patch).join(",")); setErrors("");
@@ -588,18 +585,6 @@ function ContainersTab({ settings, models, onSettings, onGoAccounts }: {
     catch (e) { setErrors(settingsErrText(e)); }
     finally { setSaving(""); }
   };
-  const rounds = settings?.reviewRounds ?? DEFAULT_REVIEW_ROUNDS;
-  const setRounds = (value: number) => {
-    if (!Number.isFinite(value)) return;
-    const next = Math.min(MAX_REVIEW_ROUNDS, Math.max(MIN_REVIEW_ROUNDS, Math.round(value)));
-    setRoundStatus("Saving…");
-    if (timers.current) clearTimeout(timers.current);
-    void putSettings({ reviewRounds: next }).then((s) => {
-      onSettings(s); setRoundStatus("Saved");
-      timers.current = setTimeout(() => setRoundStatus(""), 2500);
-    }).catch((e) => { setRoundStatus(""); setErrors(settingsErrText(e)); });
-  };
-
   return (
     <section className="set-sec">
       <h3>Containers</h3>
@@ -619,30 +604,6 @@ function ContainersTab({ settings, models, onSettings, onGoAccounts }: {
             </select>
           </div>
         </div>
-        <div className="set-row">
-          <div className="set-row-label">
-            <div className="set-row-name">Review rounds</div>
-            <div className="set-help">How many reviewer rounds a node gets before it fails into the inbox (1–5).</div>
-          </div>
-          <div className="set-row-ctl">
-            <input type="number" className="txt set-rounds" min={MIN_REVIEW_ROUNDS} max={MAX_REVIEW_ROUNDS} step={1}
-              aria-label="Review rounds" value={rounds} onChange={(e) => setRounds(Number(e.target.value))} />
-            <span className={`set-saved${roundStatus === "Saved" ? " saved" : ""}`} role="status" aria-live="polite">{roundStatus}</span>
-          </div>
-        </div>
-        <div className="set-row">
-          <div className="set-row-label">
-            <div className="set-row-name">Review model</div>
-            <div className="set-help">Model used by the reviewer. Automatic uses each node's own model.</div>
-          </div>
-          <div className="set-row-ctl">
-            <ModelPicker value={settings.reviewModel ?? null} models={models} allowAuto autoLabel="Node's model"
-              label="Review model" onChange={(ref) => void save({ reviewModel: ref })} />
-          </div>
-        </div>
-        {settings.reviewModel && models.length === 0 && (
-          <div className="set-note">No models listed yet. <button type="button" className="set-link" onClick={onGoAccounts}>Sign in on the Accounts tab</button> first.</div>
-        )}
       </>}
       {errors && <div className="errors">{errors}</div>}
     </section>

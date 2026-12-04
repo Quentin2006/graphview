@@ -13,11 +13,11 @@ describe("layout", () => {
       .toBeGreaterThan(NODE_H + 30);
   });
 
-  it("command cards reserve a line for the command", () => {
+  it("cards with a detail line reserve room for it", () => {
     expect(estimateNodeHeight("Test", true)).toBe(estimateNodeHeight("Test") + 15);
     const graph: Graph = {
-      name: "cmd", goal: "", version: 1, parallelCap: 2,
-      nodes: [node("a", "Test")].map((n) => ({ ...n, kind: "command" as const, command: "npm test" })),
+      name: "cmd", goal: "", version: 1, 
+      nodes: [node("a", "Test")],
       edges: [],
     };
     const pos = layoutGraph(graph);
@@ -33,9 +33,9 @@ describe("layout", () => {
 
   it("condition cards reserve a line for route names without changing width", () => {
     const graph: Graph = {
-      name: "cond", goal: "", version: 1, parallelCap: 2,
+      name: "cond", goal: "", version: 1, 
       nodes: [node("check", "Check")].map((n) => ({ ...n, kind: "condition" as const,
-        condition: { routes: [{ name: "pass" }, { name: "fail" }] } })),
+        condition: { routes: [{ name: "pass", description: "p" }, { name: "fail", description: "f" }] } })),
       edges: [],
     };
     expect(estimateNodeHeight("Check", true)).toBe(estimateNodeHeight("Check") + 15);
@@ -47,7 +47,7 @@ describe("layout", () => {
   it("reserves detail rows that the canvas adds for branches and diff fields", () => {
     const title = "A card title long enough that the extra detail row pushes it into the next row";
     const graph: Graph = {
-      name: "details", goal: "", version: 1, parallelCap: 2,
+      name: "details", goal: "", version: 1, 
       nodes: [node("a", title), node("b", "B")],
       edges: [{ from: "a", to: "b", label: "x" }],
     };
@@ -60,7 +60,7 @@ describe("layout", () => {
   it("rows do not overlap vertically", () => {
     const long = "Implement the whole authentication flow including sessions, refresh tokens and logout";
     const graph: Graph = {
-      name: "t", goal: "", version: 1, parallelCap: 2,
+      name: "t", goal: "", version: 1, 
       nodes: [node("a", long), node("b", "B"), node("c", long), node("d", "D")],
       edges: [
         { from: "a", to: "c", label: "x" }, { from: "b", to: "c", label: "y" }, { from: "c", to: "d", label: "z" },

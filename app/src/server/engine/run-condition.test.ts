@@ -1,7 +1,7 @@
-// Condition / route-end-to-end tests: deterministic faux agents and real bash commands in a temp folder.
+// Condition / route-end-to-end tests: deterministic faux agents that submit a route, in a temp folder.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";
@@ -9,6 +9,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
+import { runSettings, setRunSettings } from "./settings.ts";
 import { startWorker, stopWorker } from "../testing/worker.ts";
 import { nodeModels } from "../testing/nodemodels.ts";
 import type { Graph, GraphNode, ConditionSpec } from "../../shared/types.ts";
@@ -44,8 +45,9 @@ afterEach(async () => {
 const agent = (id: string, directive: string, files: string[] = [], inputs: string[] = [], extra: Partial<GraphNode> = {}): GraphNode => ({
   id, title: id, prompt: `DIRECTIVE: ${directive}`, input: { files: inputs }, output: { files, summary: true }, ...extra,
 });
-const command = (id: string, cmd: string, files: string[] = [], inputs: string[] = []): GraphNode => ({
-  id, title: id, kind: "command", command: cmd, prompt: "", input: { files: inputs }, output: { files, summary: true },
+/** An agent that writes its output and hands `route` to the condition it feeds. */
+const router = (id: string, route: string, files: string[] = [], inputs: string[] = []): GraphNode => ({
+  id, title: id, prompt: `DIRECTIVE: WRITE ${files[0] ?? "out.txt"}|${route}; SUBMIT_ROUTE ${route}`, input: { files: inputs }, output: { files, summary: true },
 });
 const condition = (id: string, spec: ConditionSpec): GraphNode => ({
   id, title: id, kind: "condition", condition: spec, prompt: "", input: { files: [] }, output: { files: [], summary: true },
@@ -55,6 +57,7 @@ const fork = (from: string, to: string) => ({ from, to, label: from, fork: true 
 
 /** Write a graph and start an engine with the faux model. */
 async function setup(g: Graph, withDirectiveModel = false, gitRepo = false): Promise<void> {
+  setRunSettings({ ...runSettings(), parallelCap: 5 });
   dir = mkdtempSync(join(tmpdir(), "graphview-cond-"));
   mkdirSync(join(dir, ".graph", g.name), { recursive: true });
   const { models, model } = withDirectiveModel ? routeModels() : nodeModels();
@@ -112,16 +115,16 @@ function routeModels() {
 }
 
 const PASS_FAIL: ConditionSpec = { routes: [
-  { name: "pass", description: "tests pass", exitCodes: [0] },
+  { name: "pass", description: "tests pass" },
   { name: "fail", description: "tests fail" },
 ], default: "fail" };
 
-/** test → condition → pass/fail → final join node. */
-function testGraph(spec = PASS_FAIL, cmd = "printf 'GREEN\\n' | tee report.txt"): Graph {
+/** test → condition → pass/fail → final join node. The test agent submits `route`. */
+function testGraph(route = "pass", spec = PASS_FAIL): Graph {
   return {
-    name: "cond", goal: "route on command result", version: 1, parallelCap: 2,
+    name: "cond", goal: "route on the agent's choice", version: 1,
     nodes: [
-      command("test", cmd, ["report.txt"]),
+      router("test", route, ["report.txt"]),
       condition("check", spec),
       agent("pass", "WRITE pass.md|pass; SUBMIT", ["pass.md"], ["report.txt"]),
       agent("fail", "WRITE fail.md|fail; SUBMIT", ["fail.md"], ["report.txt"]),
@@ -135,68 +138,37 @@ function testGraph(spec = PASS_FAIL, cmd = "printf 'GREEN\\n' | tee report.txt")
 }
 
 describe("condition routing", { timeout: 90_000 }, () => {
-  it("command exit 0 takes the pass path, skips the fail path, and the run completes", async () => {
-    await setup(testGraph());
+  it("route pass takes the pass path, skips the fail path, and the run completes", async () => {
+    await setup(testGraph("pass"));
     expect(await start("cond")).toBe(200);
     const v = await waitDone("cond");
     expect(v.status).toBe("done");
     expect(v.nodes.test.status).toBe("done");
-    expect(v.nodes.test.exitCode).toBe(0);
+    expect(v.nodes.test.route).toBe("pass");
     expect(v.nodes.check.status).toBe("done");
     expect(v.nodes.check.route).toBe("pass");
-    expect(v.nodes.check.summary).toContain("route: pass (exit 0)");
+    expect(v.nodes.check.summary).toContain("route: pass (chosen by test)");
     expect(v.nodes.pass.status).toBe("done");
     expect(v.nodes.fail.status).toBe("skipped");
     expect(v.nodes.final.status).toBe("done");
     expect(v.inbox.filter((i) => i.kind === "failed")).toEqual([]);
   });
 
-  it("command exit 1 completes the command (no failure/retry) and routes through the default", async () => {
-    await setup(testGraph(PASS_FAIL, "printf 'RED\\n' > report.txt; exit 1"));
+  it("route fail takes the fail path and skips the pass path", async () => {
+    await setup(testGraph("fail"));
     expect(await start("cond")).toBe(200);
     const v = await waitDone("cond");
     expect(v.status).toBe("done");
-    expect(v.nodes.test.status).toBe("done");
-    expect(v.nodes.test.exitCode).toBe(1);
     expect(v.nodes.test.attempt).toBe(1);
-    expect(v.nodes.test.summary).toContain("exit 1");
     expect(v.inbox.filter((i) => i.kind === "failed")).toEqual([]);
     expect(v.nodes.check.route).toBe("fail");
     expect(v.nodes.pass.status).toBe("skipped");
     expect(v.nodes.fail.status).toBe("done");
   });
 
-  it("matches a regex against the command's captured output", async () => {
-    const spec: ConditionSpec = { routes: [
-      { name: "pass", match: "GREEN" },
-      { name: "fail", description: "anything else" },
-    ], default: "fail" };
-    await setup(testGraph(spec, "printf 'GREEN\\n' | tee report.txt"));
-    expect(await start("cond")).toBe(200);
-    const v = await waitDone("cond");
-    expect(v.nodes.check.route).toBe("pass");
-    expect(v.nodes.fail.status).toBe("skipped");
-  });
-
-  it("fails the condition with a readable message when no route matches and there is no default", async () => {
-    const spec: ConditionSpec = { routes: [
-      { name: "pass", exitCodes: [0] },
-      { name: "other", exitCodes: [7] },
-    ] };
-    await setup(testGraph(spec, "printf 'oops\\n' > report.txt; exit 1"));
-    expect(await start("cond")).toBe(200);
-    const v = await waitDone("cond");
-    expect(v.status).toBe("attention");
-    expect(v.nodes.test.status).toBe("done");
-    expect(v.nodes.check.status).toBe("failed");
-    expect(v.nodes.check.failure).toContain("No route matched");
-    expect(v.nodes.check.failure).toContain("exit 1");
-    expect(v.inbox.find((i) => i.kind === "failed" && i.node === "check")?.text).toContain("Add a default route");
-  });
-
   it("faux agent routes via submit_output; an invalid route is rejected with the valid names", async () => {
     const g: Graph = {
-      name: "review", goal: "route a review", version: 1, parallelCap: 2,
+      name: "review", goal: "route a review", version: 1, 
       nodes: [
         agent("reviewer", "WRITE; BAD_ROUTE; SUBMIT_ROUTE approve", ["review.md"]),
         condition("verdict", { routes: [
@@ -230,10 +202,10 @@ describe("condition routing", { timeout: 90_000 }, () => {
 
   it("requires a route for an agent feeding a condition and rejects a route on other nodes", async () => {
     const g: Graph = {
-      name: "noproute", goal: "route required", version: 1, parallelCap: 2,
+      name: "noproute", goal: "route required", version: 1, 
       nodes: [
         agent("reviewer", "WRITE; NO_ROUTE; SUBMIT_ROUTE rework", ["review.md"]),
-        condition("verdict", { routes: [{ name: "approve" }, { name: "rework" }], default: "approve" }),
+        condition("verdict", { routes: [{ name: "approve", description: "ship it" }, { name: "rework", description: "needs work" }], default: "approve" }),
         agent("ship", "WRITE ship.md|ship; SUBMIT", ["ship.md"]),
         agent("fix", "WRITE fix.md|fix; SUBMIT", ["fix.md"], ["review.md"]),
       ],
@@ -252,7 +224,7 @@ describe("condition routing", { timeout: 90_000 }, () => {
   });
 
   it("merges if/else paths into one node that runs once", async () => {
-    await setup(testGraph());
+    await setup(testGraph("pass"));
     expect(await start("cond")).toBe(200);
     const v = await waitDone("cond");
     expect(v.nodes.final.status).toBe("done");
@@ -262,16 +234,16 @@ describe("condition routing", { timeout: 90_000 }, () => {
   });
 
   it("propagates a skip through a whole chain", async () => {
-    await setup(testGraph());
+    await setup(testGraph("pass"));
     expect(await start("cond")).toBe(200);
     await until("fail path skipped", async () => (await view("cond"))?.nodes.fail.status === "skipped" ? true : null);
     // The final node has two parents: one live, one skipped. It still runs, once.
     const v = await waitDone("cond");
     expect(v.nodes.final.status).toBe("done");
     const chain: Graph = {
-      name: "chain", goal: "skip chain", version: 1, parallelCap: 2,
+      name: "chain", goal: "skip chain", version: 1, 
       nodes: [
-        command("test", "exit 1"), condition("check", PASS_FAIL),
+        router("test", "fail", ["report.txt"]), condition("check", PASS_FAIL),
         agent("pass", "WRITE pass.md|pass; SUBMIT", ["pass.md"]),
         agent("p2", "WRITE p2.md|p2; SUBMIT", ["p2.md"], ["pass.md"]),
         agent("p3", "WRITE p3.md|p3; SUBMIT", ["p3.md"], ["p2.md"]),
@@ -290,7 +262,7 @@ describe("condition routing", { timeout: 90_000 }, () => {
   });
 
   it("evaluates the condition once when the server restarts between parent done and evaluation", async () => {
-    await setup(testGraph());
+    await setup(testGraph("pass"));
     const first = await startWorker("run-restart-worker.ts", {
       PROJECT_DIR: dir, GRAPHVIEW_DATA_DIR: dataDir, GV_TEST_CRASH_AT: "after-done", GV_TEST_CRASH_NODE: "test",
     });
@@ -308,26 +280,27 @@ describe("condition routing", { timeout: 90_000 }, () => {
         return r?.live?.status === "done" || r?.live?.status === "attention" ? r.live as LiveRunState : null;
       }, 90_000);
       expect(v.status).toBe("done");
-      expect(v.nodes.test.exitCode).toBe(0);
+      expect(v.nodes.test.route).toBe("pass");
       expect(v.nodes.check.status).toBe("done");
       expect(v.nodes.check.route).toBe("pass");
-      expect(v.nodes.check.summary).toBe("route: pass (exit 0)");
+      expect(v.nodes.check.summary).toBe("route: pass (chosen by test)");
       expect(v.nodes.fail.status).toBe("skipped");
     } finally { await stopWorker(second.proc); }
   }, 180_000);
 
   it("manual retry of a condition's parent re-evaluates routing without resetting done nodes", async () => {
-    await setup(testGraph(PASS_FAIL, "bash run.sh"));
-    // The command reads a marker file so its second attempt can take a different path.
-    writeFileSync(join(dir, "run.sh"), "printf 'GREEN\\n' | tee report.txt\n");
+    // The first attempt passes; the retry reads the (edited) graph and takes the other path.
+    await setup(testGraph("pass"));
     expect(await start("cond")).toBe(200);
     const first = await waitDone("cond");
     expect(first.status).toBe("done");
     expect(first.nodes.check.route).toBe("pass");
     expect(first.nodes.fail.status).toBe("skipped");
     const donePass = first.nodes.pass.conversationId;
-    writeFileSync(join(dir, "run.sh"), "printf 'RED\\n' > report.txt; exit 1\n");
-    expect((await engine!.run.retryNode("cond", "test")).ok).toBe(true);
+    const edited = JSON.parse(readFileSync(join(dir, ".graph", "cond", "graph.json"), "utf8"));
+    edited.nodes[0] = testGraph("fail").nodes[0];
+    writeFileSync(join(dir, ".graph", "cond", "graph.json"), JSON.stringify(edited, null, 2));
+    expect((await engine!.run.retryNode("cond", "test", { fresh: true })).ok).toBe(true);
     const second = await until("fail path to run after retry", async () => {
       const v = await view("cond");
       return v?.nodes.fail.status === "done" && v.nodes.check.route === "fail" ? v : null;
@@ -336,17 +309,17 @@ describe("condition routing", { timeout: 90_000 }, () => {
     expect(second.nodes.pass.conversationId).toBe(donePass);
     expect(second.nodes.test.attempt).toBe(2);
     expect(second.nodes.check.status).toBe("done");
-    expect(second.nodes.check.summary).toContain("route: fail (exit 1)");
+    expect(second.nodes.check.summary).toContain("route: fail");
   });
 
   it("routes inside a fork branch and joins the surviving branch", async () => {
     const g: Graph = {
-      name: "forked", goal: "condition in a branch", version: 1, parallelCap: 5,
+      name: "forked", goal: "condition in a branch", version: 1, 
       nodes: [
         agent("root", "WRITE seed.md|seed; SUBMIT", ["seed.md"]),
         agent("left", "WRITE left.md|left; SUBMIT", ["left.md"], ["seed.md"]),
         agent("right", "WRITE right.md|right; SUBMIT", ["right.md"], ["seed.md"]),
-        command("branchtest", "printf 'OK\\n' | tee cmd.txt", ["cmd.txt"], ["left.md"]),
+        router("branchtest", "pass", ["cmd.txt"], ["left.md"]),
         condition("branchcheck", PASS_FAIL),
         agent("pass", "WRITE pass.md|pass; SUBMIT", ["pass.md"], ["cmd.txt"]),
         agent("fail", "WRITE fail.md|fail; SUBMIT", ["fail.md"], ["cmd.txt"]),

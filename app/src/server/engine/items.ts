@@ -2,6 +2,7 @@
 import type { ArchDiff, ArchItem, StreamEvent, ToolKind } from "../../shared/arch.ts";
 import { editDiff, splitLines, writeDiff } from "./diff.ts";
 import { UPLOAD_ID_RE } from "../uploads.ts";
+import { runSettings } from "./settings.ts";
 
 export type { ArchDiff, ArchItem, StreamEvent, ToolKind } from "../../shared/arch.ts";
 
@@ -53,11 +54,12 @@ const userToken = (data: unknown): string | undefined => {
 
 // ---- caps -----------------------------------------------------------------------------
 
-export const MAX_REASONING_CHARS = 2000;
-export const MAX_OUTPUT_CHARS = 6000;
-const MAX_RESULT_CHARS = 4000;
-const MAX_COMMAND_CHARS = 2000;
-const MAX_DIFF_SOURCE_CHARS = 300_000;
+// Lengths are global run settings, read when an item is built (see RunSettings).
+const MAX_REASONING_CHARS = () => runSettings().reasoningChars;
+const MAX_OUTPUT_CHARS = () => runSettings().toolOutputChars;
+const MAX_RESULT_CHARS = () => runSettings().toolResultChars;
+const MAX_COMMAND_CHARS = () => runSettings().commandChars;
+const MAX_DIFF_SOURCE_CHARS = () => runSettings().diffSourceChars;
 
 const head = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 const tail = (s: string, n: number) => (s.length > n ? `…${s.slice(s.length - n + 1)}` : s);
@@ -106,7 +108,7 @@ function diffOf(kind: ToolKind, callId: string, a: Record<string, any>): ArchDif
     const edits = editsOf(a);
     if (!path || edits.length === 0) return undefined;
     const size = edits.reduce((n, e) => n + e.oldText.length + e.newText.length, 0);
-    if (size > MAX_DIFF_SOURCE_CHARS) {
+    if (size > MAX_DIFF_SOURCE_CHARS()) {
       const removed = edits.reduce((n, e) => n + splitLines(e.oldText).length, 0);
       const added = edits.reduce((n, e) => n + splitLines(e.newText).length, 0);
       return { path, added, removed, lines: [], truncated: true };
@@ -116,7 +118,7 @@ function diffOf(kind: ToolKind, callId: string, a: Record<string, any>): ArchDif
   if (kind === "write") {
     if (!path || typeof a.content !== "string") return undefined;
     const content = a.content;
-    if (content.length > MAX_DIFF_SOURCE_CHARS) return { path, added: splitLines(content).length, removed: 0, lines: [], truncated: true };
+    if (content.length > MAX_DIFF_SOURCE_CHARS()) return { path, added: splitLines(content).length, removed: 0, lines: [], truncated: true };
     return cachedDiff(`w${callId}:${content.length}:${fnv(path + "\0" + content)}`, () => writeDiff(path, content));
   }
   return undefined;
@@ -153,7 +155,7 @@ function toolItem(p: any): ToolItem {
   const diff = diffOf(tool, String(p.id), a);
   return {
     id: `t${p.id}`, kind: "tool", name, summary: summarize(name, a), status: "running", tool,
-    ...(tool === "shell" && typeof a.command === "string" ? { command: head(a.command, MAX_COMMAND_CHARS) } : {}),
+    ...(tool === "shell" && typeof a.command === "string" ? { command: head(a.command, MAX_COMMAND_CHARS()) } : {}),
     ...((tool === "read" || tool === "edit" || tool === "write") && typeof a.path === "string" ? { path: a.path } : {}),
     ...(diff ? { diff } : {}),
   };
@@ -212,7 +214,7 @@ export function buildItems(entries: readonly EntryLike[], live: any, inbox?: Inb
           flush();
           // The time of the response is the only duration on record: attribute it when thinking is all there was.
           const dur = thinking === 1 && !hasText && typeof m.durationMs === "number" ? { durationMs: Math.round(m.durationMs) } : {};
-          items.push({ id: `r${e.id}.${i}`, kind: "reasoning", text: p.redacted ? "" : head(String(p.thinking ?? ""), MAX_REASONING_CHARS), status: "done", ...dur });
+          items.push({ id: `r${e.id}.${i}`, kind: "reasoning", text: p.redacted ? "" : head(String(p.thinking ?? ""), MAX_REASONING_CHARS()), status: "done", ...dur });
         } else if (p?.type === "toolCall") {
           flush();
           toolAt.set(p.id, {
@@ -230,9 +232,9 @@ export function buildItems(entries: readonly EntryLike[], live: any, inbox?: Inb
       if (found && it && it.kind === "tool") {
         it.status = m.isError ? "error" : "done";
         const text = [textOf(m.content), imageNote(m.content)].filter(Boolean).join("\n");
-        it.result = text.slice(0, MAX_RESULT_CHARS);
+        it.result = text.slice(0, MAX_RESULT_CHARS());
         const out = text.replace(HARNESS_BLOCK, "");
-        if (out) it.output = it.tool === "shell" ? tail(out, MAX_OUTPUT_CHARS) : head(out, MAX_OUTPUT_CHARS);
+        if (out) it.output = it.tool === "shell" ? tail(out, MAX_OUTPUT_CHARS()) : head(out, MAX_OUTPUT_CHARS());
         if (it.tool === "shell") {
           const code = exitCodeOf(e.data);
           if (code !== undefined) it.exitCode = code;
@@ -249,7 +251,7 @@ export function buildItems(entries: readonly EntryLike[], live: any, inbox?: Inb
     const found = toolAt.get(slot?.callId);
     const it = found === undefined ? undefined : items[found.at];
     if (it && it.kind === "tool" && it.status === "running" && typeof slot.output === "string" && slot.output) {
-      it.output = it.tool === "shell" ? tail(slot.output, MAX_OUTPUT_CHARS) : head(slot.output, MAX_OUTPUT_CHARS);
+      it.output = it.tool === "shell" ? tail(slot.output, MAX_OUTPUT_CHARS()) : head(slot.output, MAX_OUTPUT_CHARS());
     }
   }
   const msg = live?.generation?.message;
@@ -264,7 +266,7 @@ export function buildItems(entries: readonly EntryLike[], live: any, inbox?: Inb
         liveText += String(p.text ?? "");
       } else if (p?.type === "thinking") {
         items.push({
-          id: `lr${i}`, kind: "reasoning", text: p.redacted ? "" : head(String(p.thinking ?? ""), MAX_REASONING_CHARS),
+          id: `lr${i}`, kind: "reasoning", text: p.redacted ? "" : head(String(p.thinking ?? ""), MAX_REASONING_CHARS()),
           status: i === parts.length - 1 ? "running" : "done",
         });
       }

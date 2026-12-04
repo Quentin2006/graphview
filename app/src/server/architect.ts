@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { readJson, writeAtomic } from "./fsutil.ts";
+import { runSettings } from "./engine/settings.ts";
 import { validateGraph } from "../shared/validate.ts";
 import { diffGraph, diffSummaryLines } from "../shared/graphdiff.ts";
 import { checkSkillInput, findSkillMentions } from "../shared/skills.ts";
@@ -30,7 +31,8 @@ export interface ArchitectMeta {
   attachments?: ArchitectAttachment[];
 }
 
-export const MAX_ATTACHMENTS = 5;
+/** Screenshots per Architect message: the global run setting `maxAttachments`, read when used. */
+export const maxAttachments = (): number => runSettings().maxAttachments;
 const ATTACHMENT_NAME_RE = /^shot-\d+\.(png|jpg|webp|gif)$/;
 
 /** What the proposal was built on: approving is refused if graph.json no longer matches. */
@@ -130,7 +132,6 @@ export function createProposeHandler(projectDir: string, log: (msg: string) => v
         };
       }
     }
-    if (candidate.parallelCap === undefined) candidate.parallelCap = 2;
 
     if (deps.skills && Array.isArray(candidate.nodes)) {
       const summaries = await deps.skills.list(projectDir).catch(() => []);

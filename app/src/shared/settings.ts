@@ -77,17 +77,118 @@ export interface EndpointPatch {
 export type PrBackend = "auto" | "github" | "local";
 export const PR_BACKENDS: readonly PrBackend[] = ["auto", "github", "local"];
 
-/** How many reviewer rounds a node gets before it fails into the inbox (1..5, default 3). */
-export const DEFAULT_REVIEW_ROUNDS = 3;
-export const MIN_REVIEW_ROUNDS = 1;
-export const MAX_REVIEW_ROUNDS = 5;
-
 /** The container/isolation settings. All additive with defaults; old settings.json stays valid. */
 export interface IsolationSettings {
   prBackend: PrBackend;
-  reviewRounds: number;
-  /** null = use the node's own model (the default). "provider/modelId" otherwise. */
-  reviewModel: ModelRefString | null;
+}
+
+// ---- run settings ------------------------------------------------------------------------------------------
+// Every limit that shapes how a run behaves lives here, globally, never on a graph or node.
+
+/** Limits of one numeric run setting. */
+export interface NumberSpec { default: number; min: number; max: number; unit?: string; label: string }
+
+/** Every numeric run setting with its default and bounds (all integers). */
+export const RUN_NUMBER_SPECS = {
+  maxAttempts: { default: 10, min: 1, max: 100, label: "Max attempts per node" },
+  raiseAfter: { default: 3, min: 1, max: 50, label: "Raise to the Architect after N failures" },
+  parallelCap: { default: 2, min: 1, max: 16, label: "Nodes running at once" },
+  // file tools (confined read/list/search)
+  readMaxBytes: { default: 50_000, min: 1_000, max: 5_000_000, unit: "bytes", label: "Read tool: max bytes per call" },
+  readMaxLines: { default: 2000, min: 10, max: 100_000, label: "Read tool: max lines per call" },
+  listMaxFiles: { default: 500, min: 10, max: 50_000, label: "List/glob: max files shown" },
+  walkMaxFiles: { default: 20_000, min: 100, max: 1_000_000, label: "List/glob: max files walked" },
+  searchMaxMatches: { default: 100, min: 5, max: 10_000, label: "Search: max matches" },
+  searchMaxFileBytes: { default: 1_000_000, min: 1_000, max: 100_000_000, unit: "bytes", label: "Search: max file size" },
+  searchMaxFiles: { default: 5000, min: 10, max: 500_000, label: "Search: max files scanned" },
+  // inspect (the Architect's view of a run)
+  reportMaxChars: { default: 40_000, min: 1_000, max: 1_000_000, unit: "chars", label: "Inspect: max report length" },
+  failureChars: { default: 1_500, min: 100, max: 100_000, unit: "chars", label: "Inspect: failure text length" },
+  summaryChars: { default: 800, min: 100, max: 100_000, unit: "chars", label: "Inspect: node summary length" },
+  detailChars: { default: 8_000, min: 500, max: 500_000, unit: "chars", label: "Inspect: node detail length" },
+  transcriptTextChars: { default: 1_500, min: 100, max: 100_000, unit: "chars", label: "Inspect: transcript entry length" },
+  overviewMaxFiles: { default: 20, min: 1, max: 1000, label: "Inspect: files listed in the overview" },
+  detailMaxFiles: { default: 200, min: 1, max: 10_000, label: "Inspect: files listed in a node detail" },
+  // transcript items (what the timeline shows)
+  reasoningChars: { default: 2000, min: 100, max: 100_000, unit: "chars", label: "Timeline: reasoning length" },
+  toolOutputChars: { default: 6000, min: 100, max: 500_000, unit: "chars", label: "Timeline: tool output length" },
+  toolResultChars: { default: 4000, min: 100, max: 500_000, unit: "chars", label: "Timeline: tool result length" },
+  commandChars: { default: 2000, min: 100, max: 100_000, unit: "chars", label: "Timeline: shell command length" },
+  diffSourceChars: { default: 300_000, min: 1_000, max: 10_000_000, unit: "chars", label: "Timeline: largest file diffed" },
+  // uploads (screenshots)
+  uploadMaxBytes: { default: 8 * 1024 * 1024, min: 1024, max: 100 * 1024 * 1024, unit: "bytes", label: "Screenshot upload: max size" },
+  maxAttachments: { default: 5, min: 1, max: 20, label: "Screenshots per Architect message" },
+} as const satisfies Record<string, NumberSpec>;
+
+export type RunNumberKey = keyof typeof RUN_NUMBER_SPECS;
+export const RUN_NUMBER_KEYS = Object.keys(RUN_NUMBER_SPECS) as RunNumberKey[];
+
+export const DEFAULT_RESUME_DELAYS_MS: readonly number[] = [10_000, 30_000, 60_000, 120_000, 300_000];
+export const DEFAULT_PUBLISHED_PORTS: readonly number[] = [3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888];
+/** Bounds of the list settings. */
+export const RESUME_DELAYS_BOUNDS = { minCount: 1, maxCount: 20, min: 0, max: 3_600_000 } as const;
+export const PUBLISHED_PORTS_BOUNDS = { maxCount: 50, min: 1024, max: 65535 } as const;
+
+/** The global run settings. One object, one accessor (runSettings() on the server). */
+export type RunSettings = { [K in RunNumberKey]: number } & {
+  /** A merge into the base branch waits for the user in the inbox. */
+  mergeNeedsApproval: boolean;
+  /** Delay before each automatic resume after a crash or rate limit; its length is the number of resumes. */
+  resumeDelaysMs: number[];
+  /** Container ports published to the host (127.0.0.1, random host port). */
+  publishedPorts: number[];
+};
+
+export const RUN_SETTINGS_KEYS: readonly (keyof RunSettings)[] = [...RUN_NUMBER_KEYS, "mergeNeedsApproval", "resumeDelaysMs", "publishedPorts"];
+
+export function defaultRunSettings(): RunSettings {
+  const out: Record<string, unknown> = {};
+  for (const k of RUN_NUMBER_KEYS) out[k] = RUN_NUMBER_SPECS[k].default;
+  out.mergeNeedsApproval = true;
+  out.resumeDelaysMs = [...DEFAULT_RESUME_DELAYS_MS];
+  out.publishedPorts = [...DEFAULT_PUBLISHED_PORTS];
+  return out as unknown as RunSettings;
+}
+
+/** Why `value` is not a valid value of run setting `key`, or null. */
+export function runSettingProblem(key: keyof RunSettings, value: unknown): string | null {
+  if (key === "mergeNeedsApproval") return typeof value === "boolean" ? null : `${key} must be true or false`;
+  if (key === "resumeDelaysMs") {
+    const b = RESUME_DELAYS_BOUNDS;
+    if (!Array.isArray(value) || value.length < b.minCount || value.length > b.maxCount || value.some((n) => !Number.isInteger(n) || n < b.min || n > b.max))
+      return `${key} must be a list of ${b.minCount}..${b.maxCount} integers between ${b.min} and ${b.max} (milliseconds)`;
+    return null;
+  }
+  if (key === "publishedPorts") {
+    const b = PUBLISHED_PORTS_BOUNDS;
+    if (!Array.isArray(value) || value.length > b.maxCount || value.some((n) => !Number.isInteger(n) || n < b.min || n > b.max) || new Set(value).size !== value.length)
+      return `${key} must be a list of at most ${b.maxCount} distinct ports between ${b.min} and ${b.max}`;
+    return null;
+  }
+  const spec = (RUN_NUMBER_SPECS as Record<string, NumberSpec>)[key];
+  if (!spec) return `unknown run setting "${key}"`;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < spec.min || value > spec.max)
+    return `${key} must be an integer between ${spec.min} and ${spec.max}`;
+  return null;
+}
+
+/**
+ * Check a patch of run settings: unknown keys and out-of-bounds values are errors, `null` resets a key to its
+ * default. Returns the cleaned patch (null values replaced by the default) or the errors.
+ */
+export function checkRunPatch(patch: unknown): { ok: true; value: Partial<RunSettings> } | { ok: false; errors: string[] } {
+  if (typeof patch !== "object" || patch === null || Array.isArray(patch)) return { ok: false, errors: ["run must be an object"] };
+  const defaults = defaultRunSettings() as unknown as Record<string, unknown>;
+  const errors: string[] = [];
+  const value: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(patch)) {
+    if (!(RUN_SETTINGS_KEYS as readonly string[]).includes(k)) { errors.push(`unknown run setting "${k}"`); continue; }
+    if (v === undefined) continue;
+    if (v === null) { value[k] = defaults[k]; continue; }
+    const problem = runSettingProblem(k as keyof RunSettings, v);
+    if (problem) errors.push(problem); else value[k] = v;
+  }
+  return errors.length ? { ok: false, errors } : { ok: true, value: value as Partial<RunSettings> };
 }
 
 /** The three model roles a user can pick. null = not set (automatic). */
@@ -111,10 +212,14 @@ export interface SettingsView extends ModelSettings, Partial<IsolationSettings> 
   /** True when at least one model of a configured provider exists. */
   ready: boolean;
   customEndpoints: CustomEndpoint[];
+  /** The global run settings with defaults filled in. */
+  run?: RunSettings;
 }
 
 /** Body of PUT /settings. null clears a role, undefined leaves it. */
 export interface SettingsPatch extends Partial<IsolationSettings> {
+  /** Partial run settings; null on a key resets it to its default. */
+  run?: { [K in keyof RunSettings]?: RunSettings[K] | null };
   architectModel?: ModelRefString | null;
   defaultNodeModel?: ModelRefString | null;
   titleModel?: ModelRefString | null;

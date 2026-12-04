@@ -41,7 +41,6 @@ export type NodeShape = "rounded" | "square" | "hexagon" | "funnel" | "flag";
 /** Shape of each kind. Agent stays the familiar rounded card; everything else reads by outline. */
 const SHAPES: Record<NodeKind, NodeShape> = {
   agent: "rounded",
-  command: "square",
   condition: "hexagon",
   join: "funnel",
   milestone: "flag",
@@ -49,7 +48,7 @@ const SHAPES: Record<NodeKind, NodeShape> = {
 
 export function nodeShape(kind: NodeKind | GraphNode): NodeShape {
   const k = typeof kind === "string" ? kind : nodeKind(kind);
-  return SHAPES[k];
+  return SHAPES[k] ?? "square"; // a removed legacy kind (e.g. "command") is drawn square
 }
 
 /**

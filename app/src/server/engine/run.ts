@@ -14,7 +14,8 @@ import {
 } from "@earendil-works/pi-durable";
 import { createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-durable/tools";
 import picomatch from "picomatch";
-import { conditionOf, effectiveIsolation, effectiveMaxAttempts, nodeKind, normalizePath, pathProblem } from "../../shared/validate.ts";
+import { runSettings } from "./settings.ts";
+import { backEdges, conditionOf, effectiveIsolation, loadGraph, nodeKind, normalizePath, pathProblem } from "../../shared/validate.ts";
 import type { Graph, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
 import type { GraphStatus, LaneInfo, LiveRunState, NodePrRecord, NodeStatus } from "../../shared/runstate.ts";
 import type { Models } from "@earendil-works/pi-ai";
@@ -54,9 +55,7 @@ import { fakeGh as fakeGhFactory, fakePodman as fakePodmanFactory } from "../tes
 
 const LLM_KINDS = new Set<NodeKind>(["agent", "join", "milestone"]);
 
-/** Backoff for transient model errors, in ms: five resumes per attempt. Tests shrink these via GV_RESUME_DELAYS_MS. */
-export const RESUME_DELAYS_MS = [10_000, 30_000, 60_000, 120_000, 300_000] as const;
-export const MAX_RESUMES = RESUME_DELAYS_MS.length;
+/** Backoff for transient model errors, in ms (global run setting `resumeDelaysMs`, read when used); its length is the number of resumes. Tests shrink these via GV_RESUME_DELAYS_MS. */
 const resumeDelays = (): readonly number[] => {
   if (testMode() && process.env.GV_RESUME_DELAYS_MS) {
     try {
@@ -64,7 +63,7 @@ const resumeDelays = (): readonly number[] => {
       if (Array.isArray(v) && v.length && v.every((n) => typeof n === "number" && Number.isFinite(n) && n >= 0)) return v;
     } catch { /* fall back to production delays */ }
   }
-  return RESUME_DELAYS_MS;
+  return runSettings().resumeDelaysMs;
 };
 const maxResumes = () => resumeDelays().length;
 const resumeDelay = (n: number): number => resumeDelays()[Math.min(Math.max(0, n), resumeDelays().length - 1)]!;
@@ -115,24 +114,19 @@ export const AskAnswer = defineSignal({ name: "gv.answer", version: 1, schema: o
 export const GateDecision = defineSignal({ name: "gv.gate", version: 1, schema: obj({ allow: bool() }) });
 export const Grant = defineSignal({ name: "gv.grant", version: 1, schema: obj({ ok: bool() }) });
 export const RunPoke = defineSignal({ name: "gv.poke", version: 1, schema: obj({ ok: bool() }) });
-export const CommandDone = defineSignal({ name: "gv.command-done", version: 1, schema: obj({ ok: bool() }) });
 export const PickDone = defineSignal({ name: "gv.pick-done", version: 1, schema: obj({ branch: str(), changed: arr(str()), conflicts: arr(str()) }) });
 export const CommitDone = defineSignal({ name: "gv.commit-done", version: 1, schema: obj({ sha: str() }) });
 export const ReviewDone = defineSignal({ name: "gv.review", version: 1, schema: obj({ verdict: str(), comments: str() }) });
 export const MergeDone = defineSignal({ name: "gv.merge", version: 1, schema: obj({ sha: str() }) });
 
 /** Runtime isolation settings. Tests set a provider directly; the server sets it from SettingsService. */
-export interface ReviewSettings { prBackend: "auto" | "github" | "local"; reviewRounds: number; reviewModel: string | null }
-let settingsProvider: () => ReviewSettings = () => ({ prBackend: "auto", reviewRounds: 3, reviewModel: null });
-export function setIsolationSettingsProvider(fn: () => ReviewSettings): void { settingsProvider = fn; }
-const isolationSettings = (): ReviewSettings => {
-  const s = settingsProvider();
-  return {
-    prBackend: s.prBackend,
-    reviewRounds: Math.min(5, Math.max(1, Math.floor(s.reviewRounds) || 3)),
-    reviewModel: s.reviewModel,
-  };
-};
+export interface IsolationRuntimeSettings { prBackend: "auto" | "github" | "local" }
+let settingsProvider: () => IsolationRuntimeSettings = () => ({ prBackend: "auto" });
+export function setIsolationSettingsProvider(fn: () => IsolationRuntimeSettings): void { settingsProvider = fn; }
+const isolationSettings = (): IsolationRuntimeSettings => ({ prBackend: settingsProvider().prBackend });
+
+/** The (now dead) per-node reviewer loop keeps its old fixed round limit until the engine flow is rebuilt. */
+const MAX_REVIEW_ROUNDS = 3;
 
 /** Doc values use null, not undefined: Pi Durable stores strict JSON. */
 export type NodeRunRec = {
@@ -250,7 +244,7 @@ export const RunDoc = defineDocFamily<RunDocState, string>({
   checkpointWhen: () => false,
 });
 
-const NODE_KINDS = new Set<NodeKind>(["agent", "command", "join", "milestone", "condition"]);
+const NODE_KINDS = new Set<NodeKind>(["agent", "join", "milestone", "condition"]);
 
 /**
  * Fill in fields a stored run doc may lack. pi-durable only calls `initial()` when a doc is CREATED: an older
@@ -278,7 +272,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     workspaceDir: r.workspaceDir ?? projectDir,
     // A node that ever started has at least one attempt; a never-started node has zero.
     attempt: r.attempt ?? (status === "running" || status === "done" || status === "failed" ? 1 : 0),
-    maxAttempts: r.maxAttempts ?? effectiveMaxAttempts({ kind } as GraphNode),
+    maxAttempts: r.maxAttempts ?? runSettings().maxAttempts,
     exitCode: r.exitCode ?? null,
     commandTaskId: r.commandTaskId ?? null,
     commits: r.commits ?? [],
@@ -656,8 +650,6 @@ export function createRunEngine(opts: RunEngineOptions): {
   runArchitectShell(command: string, timeoutMs: number, signal: AbortSignal | undefined, onOutput: (chunk: string) => void):
     Promise<{ ok: boolean; out: string; code: number; killed: boolean; timedOut: boolean; groupAlive: boolean; pid?: number }>;
   runTask: RunTaskDef;
-  /** The durable task of one command-node attempt; register it next to runTask. */
-  commandTask: Task<any, any, any, any>;
   api: RunApi;
 } {
   const { projectDir } = opts;
@@ -697,7 +689,20 @@ export function createRunEngine(opts: RunEngineOptions): {
     return l;
   };
   const graphJsonPath = (name: string) => join(projectDir, ".graph", name, "graph.json");
-  const readGraph = (name: string): Promise<Graph | null> => readJson<Graph>(graphJsonPath(name));
+  /** graph.json with the removed fields (parallelCap, maxAttempts, review, milestone.approve/scope) silently dropped. */
+  const readGraph = async (name: string): Promise<Graph | null> => {
+    const raw = await readJson<unknown>(graphJsonPath(name));
+    return raw ? loadGraph(raw).graph : null;
+  };
+  /** Why a graph must not be started or resumed (legacy features, loops the engine cannot run yet), or undefined. */
+  const unrunnableReason = async (name: string): Promise<string | undefined> => {
+    const raw = await readJson<unknown>(graphJsonPath(name));
+    if (!raw) return undefined;
+    const loaded = loadGraph(raw);
+    if (loaded.legacy) return loaded.legacy;
+    if (Array.isArray(loaded.graph.edges) && backEdges(loaded.graph).length) return "This graph has loops (a condition route that points back to an ancestor); the engine cannot run loops yet.";
+    return undefined;
+  };
   const nodeOf = (g: Graph, id: string) => g.nodes.find((n) => n.id === id);
 
   type RunTx = Parameters<Parameters<Harness["commit"]>[0]>[0];
@@ -742,7 +747,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     return why;
   };
 
-  const retryableKinds = new Set<NodeKind>(["agent", "command", "join"]);
+  const retryableKinds = new Set<NodeKind>(["agent", "join"]);
   const repairNotes = (why: string): string =>
     `Your previous attempt failed${why ? `: ${why}` : ""}. Inspect the files you already wrote in the project folder, repair them, then call submit_output again.`;
 
@@ -757,10 +762,10 @@ export function createRunEngine(opts: RunEngineOptions): {
       r.attempt = r.attempt + 1;
       r.status = "waiting";
       r.failure = why;
-      r.nextNotes = r.kind === "command" ? null : repairNotes(why);
+      r.nextNotes = repairNotes(why);
       r.submitted = false;
       // An agent/join conversation is reused across attempts; a context overflow or a vanished conversation starts fresh.
-      if (r.kind === "command" || r.conversationId === null) r.conversationId = null;
+      if (r.conversationId === null) r.conversationId = null;
       else if (/context (?:window|length)|maximum context length|prompt is too long/i.test(why)) r.conversationId = null;
       r.exitCode = null;
       // A command must start a NEW durable task on its next attempt; the old one is terminal.
@@ -860,19 +865,9 @@ export function createRunEngine(opts: RunEngineOptions): {
     }
   }
 
-  /** Abort a command node's durable task (if any) and wait for its process group to exit. */
-  async function abortCommand(rec: NodeRunRec): Promise<void> {
-    if (rec.commandTaskId === null || rec.commandTaskId === undefined) return;
-    const id = rec.commandTaskId;
-    if ((await taskState(id)) === "live") await harness.abortTask(id as never, ctx).catch(() => {});
-    await stopCommandGroups(id);
-  }
-
   /** A check child can outlive an aborted tool call: track it so abort/lock release wait for its exit. */
   const activeChecks = new Map<number, Promise<void>>();
   const activeCheckGroups = new Map<number, { stop: () => void; exited: Promise<void> }>();
-  /** Command task id → process groups it started (checked by abort/close). */
-  const activeCommandGroups = new Map<number, Set<{ stop: () => void; exited: Promise<void> }>>();
   const trackCheck = <T,>(conversationId: number, check: Promise<T>): Promise<T> => {
     const exited = check.then(() => {}, () => {});
     activeChecks.set(conversationId, exited);
@@ -886,7 +881,7 @@ export function createRunEngine(opts: RunEngineOptions): {
   };
 
   /** Run bash in its own process group; abort/timeout kills the whole group, TERM then KILL. */
-  const runShell = (command: string, timeoutMs: number, signal?: AbortSignal, cwd = projectDir, commandTaskId?: number,
+  const runShell = (command: string, timeoutMs: number, signal?: AbortSignal, cwd = projectDir,
     loginOutput?: (chunk: string) => void): Promise<{
     ok: boolean; out: string; code: number; pid: number | undefined; groupAlive: boolean; killed: boolean; timedOut: boolean;
   }> =>
@@ -963,12 +958,6 @@ export function createRunEngine(opts: RunEngineOptions): {
       };
       group.stop = stop;
       if (pid) activeCheckGroups.set(pid, group);
-      if (commandTaskId !== undefined) {
-        // A command task's groups are stopped by its abort (Pause) even while this promise is pending.
-        let set = activeCommandGroups.get(commandTaskId);
-        if (!set) activeCommandGroups.set(commandTaskId, set = new Set());
-        set.add(group);
-      }
       const timer = setTimeout(() => { timedOut = true; stop(); }, timeoutMs);
       signal?.addEventListener("abort", stop, { once: true });
       if (signal?.aborted) stop();
@@ -1244,7 +1233,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       base: rec.laneTarget, head: rec.branch,
       diffStat: previous?.diffStat ?? "",
       state: "open", rounds: previous?.rounds ?? [],
-      pass, sha, needsReview: nodeKind(node) === "agent" && node.review !== false,
+      pass, sha, needsReview: false, // the per-node reviewer was removed
       conflicted: [],
     };
     if (!committed.nothing || previous?.fetchPending) {
@@ -1318,10 +1307,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     const rec = (await readRun(name))?.nodes[nodeId];
     if (!rec) return { ok: false, error: "no run record" };
     let modelRef: ModelRef;
-    const setting = isolationSettings().reviewModel;
-    if (setting) {
-      try { modelRef = parseModel(setting); } catch (e) { return { ok: false, error: `invalid reviewModel: ${(e as Error).message}` }; }
-    } else {
+    {
       const graph = await readGraph(name);
       const resolved = graph ? await resolveModelFor(node, graph) : null;
       if (!resolved || typeof resolved === "string") return { ok: false, error: resolved ?? "no reviewer model" };
@@ -1349,7 +1335,7 @@ ${pr.body}`;
     pendingReviews.set(id, { taskId, key: pr.reviewKey! });
     await conv.submit({
       type: "input",
-      content: `# Review round ${pr.rounds.length + 1} of ${isolationSettings().reviewRounds}\n\n# Diff stat\n${diff.stdout.trim() || "(no changes)"}\n\n# Diff\n${patch.stdout.slice(0, 200_000) || "(no changes)"}\n\nReview now and call submit_review.`,
+      content: `# Review round ${pr.rounds.length + 1} of ${MAX_REVIEW_ROUNDS}\n\n# Diff stat\n${diff.stdout.trim() || "(no changes)"}\n\n# Diff\n${patch.stdout.slice(0, 200_000) || "(no changes)"}\n\nReview now and call submit_review.`,
     }, ctx);
     return { ok: true, conversation: id };
   }
@@ -1380,7 +1366,7 @@ ${pr.body}`;
     pr.state = verdict === "approve" ? "approved" : "open";
     await savePr(name, nodeId, pr);
     if (verdict === "changes") {
-      const max = isolationSettings().reviewRounds;
+      const max = MAX_REVIEW_ROUNDS;
       if (pr.rounds.length >= max) {
         await harness.commit(async (tx) => {
           const d = await runDoc(tx, name);
@@ -1964,7 +1950,7 @@ ${pr.body}`;
       const requested = (args.files as string[]).map((f) => String(f));
       if (!requested.length) return text("commit needs at least one file", true);
       const snap0 = await readRun(name);
-      const candidates = await candidateFiles(graph, snap0?.nodes ?? {}, projectDir, joinedFiles(snap0), node.milestone?.scope ?? "graph");
+      const candidates = await candidateFiles(graph, snap0?.nodes ?? {}, projectDir, joinedFiles(snap0), "graph");
       const outside = requested.filter((f) => !candidates.includes(f));
       if (outside.length) return text(`commit rejected: files outside the graph's candidates: ${outside.join(", ")}`, true);
 
@@ -2016,7 +2002,7 @@ ${pr.body}`;
         }
       }
 
-      if (node.milestone?.approve) {
+      if (false as boolean) {
         const heldKey = `held.${api.taskId}`;
         const decision = await api.readSignal(GateDecision, heldKey, context);
         if (decision === undefined) {
@@ -2239,7 +2225,7 @@ ${pr.body}`;
   /** Skills are resolved once, when a node conversation is created, so a restart does not change its prompt. */
   async function withSkills(node: GraphNode, instructions: string): Promise<string> {
     const store = opts.skills;
-    if (!store || nodeKind(node) === "milestone" || nodeKind(node) === "command") return instructions;
+    if (!store || nodeKind(node) === "milestone") return instructions;
     const defaults = await store.defaults(projectDir);
     const { skills, unknown } = node.skills?.length
       ? await store.resolveWithUnknown(node.skills, projectDir)
@@ -2365,180 +2351,6 @@ ${pr.body}`;
   async function startNodeSubmission(name: string, nodeId: string, runTaskId: number): Promise<void> {
     await startConversation(name, nodeId, runTaskId, {});
   }
-
-  // ---- command nodes: one durable task each, no LLM and no conversation --------------
-
-  interface CommandTaskInput { name: string; node: string; seq: number }
-  type CommandCheckpoint = { phase: "run"; name: string; node: string; seq: number };
-  type CommandTaskDef = Task<CommandTaskInput, CommandCheckpoint, { node: string; ok: boolean }, object>;
-
-  /** The gate's held-item text for a command node: the command and/or its check, whichever needs Allow. */
-  const heldText = (node: GraphNode): { text: string; reason: string } | null => {
-    const cmdHeld = Boolean(node.command && classify(node.command).hold);
-    const checkHeld = Boolean(node.output.check && classify(node.output.check).hold);
-    if (cmdHeld && checkHeld) return { text: `${node.command}\ncheck: ${node.output.check}`, reason: "risky command" };
-    if (cmdHeld) return { text: node.command!, reason: "risky command" };
-    if (checkHeld) return { text: node.output.check!, reason: "risky check command" };
-    return null;
-  };
-
-  /** Stop the process groups a command task started (Pause, forgetGraph, close). */
-  const stopCommandGroups = async (taskId: number): Promise<void> => {
-    const groups = [...(activeCommandGroups.get(taskId) ?? [])];
-    for (const group of groups) group.stop();
-    await Promise.race([Promise.all(groups.map((g) => g.exited)), nap(6000)]);
-  };
-
-  const tailOf = (out: string, lines = 30, chars = 4000): string => {
-    const t = out.trimEnd().split("\n").slice(-lines).join("\n");
-    return t.length > chars ? t.slice(-chars) : t;
-  };
-
-  /**
-   * One durable task per command-node attempt. It is replay-safe by construction: everything before the final commit
-   * (gate, lock, the process) is re-done on resume, and the outcome, the run-task notification (CommandDone) and the
-   * terminal state land in ONE commit. A SIGKILL mid-command re-runs the command after restart.
-   */
-  const commandTask: CommandTaskDef = defineTask({
-    name: "gv.command",
-    version: 1,
-    initial: (input): CommandCheckpoint => ({ phase: "run", ...input }),
-    phases: {
-      run: async (task, runtime, context) => {
-        const { name, node: nodeId, seq } = task.input;
-        const taskId = Number(task.id);
-        const graph = await readGraph(name);
-        const node = graph && nodeOf(graph, nodeId);
-        const rec = (await readRun(name, context))?.nodes[nodeId];
-        const current = (r: NodeRunRec | undefined): r is NodeRunRec =>
-          Boolean(r && r.status === "running" && r.seq === seq && r.commandTaskId === taskId);
-        const end = (ok: boolean) => ({ status: "terminal" as const, outcome: { status: "completed" as const, result: { node: nodeId, ok } } });
-        const sleep = (signals: any[]) =>
-          runtime.commit(() => ({ status: "sleeping" as const, checkpoint: { phase: "run" as const, name, node: nodeId, seq }, signals }), context);
-        const finish = (why: string | null, exitCode: number | null, summary = "", files: string[] = [], output: string | null = null) =>
-          runtime.commit(async (tx) => {
-            const d = await runDoc(tx, name);
-            const r = d.nodes[nodeId];
-            if (current(r)) {
-              r.exitCode = exitCode;
-              // Keep the command output durably when it feeds a condition: route matching happens later, possibly
-              // after a restart, and the condition itself never runs a shell. runShell already caps the tail.
-              if (output !== null) r.commandOutput = output.slice(-64 * 1024);
-              if (why) recordFailure(d, nodeId, why);
-              else markDone(d, nodeId, summary, files);
-              if (d.runTaskId !== null) await tx.signal(d.runTaskId as never, CommandDone, `cmd.${nodeId}.${seq}`, { ok: !why });
-            }
-            // Test-only: die right after the durable completion commit, before the outcome reaches the scheduler.
-            if (!why && testMode() && process.env.GV_TEST_CRASH_AT === "after-done" && process.env.GV_TEST_CRASH_NODE === nodeId)
-              process.kill(process.pid, "SIGKILL");
-            return end(!why);
-          }, context);
-
-        if (!graph || !node || !node.command || !current(rec)) {
-          await runtime.commit(() => end(false), context);
-          return;
-        }
-        const command = node.command;
-        const check = node.output.check ?? null;
-        // A non-zero exit does not fail a command that feeds a condition: the condition routes on its result.
-        const conditionParent = conditionOf(graph, nodeId);
-
-        const containerNode = rec?.isolation === "container";
-        // Container nodes skip the gate entirely; host nodes keep today's classify/lock behavior.
-        const blocked = containerNode ? undefined : classify(command).block;
-        if (blocked) { await finish(`Command blocked: ${blocked} (${command})`, null); return; }
-        const checkBlocked = check && !containerNode ? classify(check).block : undefined;
-        if (checkBlocked) { await finish(`Check command blocked: ${checkBlocked} (${check})`, null); return; }
-        const held = containerNode ? null : heldText(node);
-        if (held) {
-          const key = `held.${taskId}`;
-          const state = await runtime.readSignal(GateDecision, key, context);
-          if (state === undefined) {
-            await runtime.commit(async (tx) => {
-              pushHeld(await runDoc(tx, name), {
-                id: `held-${taskId}`, node: nodeId, conversationId: 0, taskId, text: held.text, reason: held.reason,
-              });
-              return { status: "sleeping" as const, checkpoint: { phase: "run" as const, name, node: nodeId, seq }, signals: [GateDecision.key(key)] };
-            }, context);
-            return;
-          }
-          if (state.kind !== "value" || !state.value.allow) { await finish(`The user denied the command: ${held.text}`, null); return; }
-        }
-
-        // Command nodes always take the graph's command lock (and keep it through validation and the check).
-        const lock = containerNode ? { granted: true as const }
-          : await lockFor(name).acquire(taskId, `lock.command.${nodeId}.${seq}`, context);
-        if (!lock.granted) { await sleep([Grant.key(lock.key)]); return; }
-        try {
-          const timeoutSec = node.timeoutSec && node.timeoutSec > 0 ? node.timeoutSec : 600;
-          const started = Date.now();
-          // activeChecks keys are conversation ids; command tasks use the negated task id so they cannot collide.
-          const result = await trackCheck(-taskId, execForNode(name, nodeId, command, timeoutSec * 1000, context.abortSignal));
-          if (context.abortSignal?.aborted) return; // Pause: the abort handler records the interruption
-          if (result.groupAlive) { await finish(`command process could not be stopped (pid ${result.pid}); kill it manually`, null); return; }
-          const tail = tailOf(result.out);
-          // A normal non-zero exit is a command failure with its real exit code; only a signal/timeout is "killed".
-          const exitCode = result.code;
-          if (result.killed || result.groupAlive) {
-            const why = Date.now() - started >= timeoutSec * 1000
-              ? `Command timed out after ${timeoutSec} seconds (${command})`
-              : `Command was killed (${command})`;
-            await finish(`${why}${tail ? `:\n${tail}` : ""}`, result.killed ? null : exitCode);
-            return;
-          }
-          if (exitCode !== 0 && !conditionParent) { await finish(`Command failed (exit ${exitCode}): ${command}${tail ? `\n${tail}` : ""}`, exitCode, "", [], result.out); return; }
-
-          if (exitCode !== 0 && conditionParent) {
-            // Done, not failed: no output validation and no check on a non-zero exit.
-            await finish(null, exitCode, `exit ${exitCode}${tail ? `\n${tail}` : ""}`, [], result.out);
-            return;
-          }
-
-          const validated = await validateOutputs(rec.workspaceDir ?? projectDir, node);
-          if (!validated.ok) { await finish(validated.why, exitCode, "", [], conditionParent ? result.out : null); return; }
-          if (check) {
-            const c = await trackCheck(-taskId, execForNode(name, nodeId, check, 10 * 60_000, context.abortSignal));
-            if (context.abortSignal?.aborted) return;
-            if (c.groupAlive) { await finish(checkFailure(check, c), exitCode); return; }
-            const failure = checkFailure(check, c);
-            if (failure) {
-              await finish(failure, exitCode, "", [], conditionParent ? result.out : null);
-              return;
-            }
-          }
-          // Host command nodes with a lane also go through the auto-commit/PR pipeline; legacy host nodes (no lane)
-          // are skipped because afterNodeAccepted returns early when there is no lane.
-          if (exitCode === 0 && rec.lane && rec.branch && rec.laneTarget) {
-            const accepted = await afterNodeAccepted(name, nodeId, `exit ${exitCode}`);
-            if (!accepted.ok) { await finish(accepted.error, exitCode, "", [], conditionParent ? result.out : null); return; }
-          }
-          await finish(null, exitCode, `exit ${exitCode}${tail ? `\n${tail}` : ""}`, validated.files, conditionParent ? result.out : null);
-        } finally {
-          activeCommandGroups.delete(taskId);
-          await activeChecks.get(-taskId)?.catch(() => {});
-          if (!containerNode) await lockFor(name).release(taskId, withoutAbortSignal(context)).catch(() => {});
-        }
-      },
-    },
-    abort: async (task, runtime, context) => {
-      const { name, node: nodeId, seq } = task.input;
-      const taskId = Number(task.id);
-      // Pause/forget/close abort this task (directly and through its owner, the run task): kill the process group.
-      await stopCommandGroups(taskId);
-      await runtime.commit(async (tx) => {
-        const d = await runDoc(tx, name);
-        const r = d.nodes[nodeId];
-        // Pause already set the node back to waiting; any other abort is an interruption the run must hear about.
-        if (r && r.status === "running" && r.seq === seq && r.commandTaskId === taskId) {
-          r.exitCode = null;
-          recordFailure(d, nodeId, "The command was interrupted.");
-          if (d.runTaskId !== null) await tx.signal(d.runTaskId as never, CommandDone, `cmd.${nodeId}.${seq}`, { ok: false });
-        }
-        return { status: "terminal" as const, outcome: { status: "aborted" as const, reason: "paused" } };
-      }, context).catch(() => {});
-      await lockFor(name).release(taskId, withoutAbortSignal(context)).catch(() => {});
-    },
-  });
 
   // ---- join and milestone: dispatch hooks ----------------------------------------------
 
@@ -2777,7 +2589,7 @@ ${pr.body}`;
       await wakeRun(name);
       return;
     }
-    const approve = node.milestone?.approve === true;
+    const approve = false /* the per-milestone commit approval was removed */;
     if (!legacyHostTests()) {
       const base = doc!.baseBranch ?? "HEAD";
       const head = `gv/${name}/main`;
@@ -2795,7 +2607,7 @@ ${pr.body}`;
       });
       return;
     }
-    const candidates = await candidateFiles(graph, doc!.nodes, projectDir, joinedFiles(doc), node.milestone?.scope ?? "graph");
+    const candidates = await candidateFiles(graph, doc!.nodes, projectDir, joinedFiles(doc), "graph");
     await startConversation(name, nodeId, runTaskId, {
       instructions: milestoneInstructions(node, baseNodePrompt(node, undefined)),
       tools: milestoneTools,
@@ -2843,20 +2655,6 @@ ${pr.body}`;
 
   // ---- the durable run task (the scheduler) ------------------------------------------
 
-  /** Create the durable task of a running command node (idempotent: a node with a task keeps it). */
-  async function startCommand(name: string, nodeId: string, runTaskId: number): Promise<void> {
-    await harness.commit(async (tx) => {
-      const d = await runDoc(tx, name);
-      const r = d.nodes[nodeId];
-      if (!r || r.status !== "running" || r.commandTaskId !== null) return;
-      r.commandTaskId = Number(await tx.createTask(commandTask, { name, node: nodeId, seq: r.seq }, {
-        ownership: { kind: "task", taskId: runTaskId as never },
-        conversationId: ROOT_CONVERSATION_ID,
-      }));
-    }, ctx);
-    harness.resume();
-  }
-
   /**
    * A condition is pure: it reads its parent's durable result and commits a route (or a readable failure) in one
    * step. There is no conversation, task or shell, so it occupies a parallelCap slot for at most this pass.
@@ -2871,8 +2669,8 @@ ${pr.body}`;
     const edge = graph.edges.find((e) => e.to === nodeId);
     const parent = edge && doc?.nodes[edge.from];
     const result = evaluateCondition({
-      graph, condition: node, status: parent?.status, exitCode: parent?.exitCode ?? null,
-      commandOutput: parent?.commandOutput ?? null, parentRoute: parent?.route ?? undefined,
+      graph, condition: node, status: parent?.status,
+      parentRoute: parent?.route ?? undefined,
     });
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
@@ -2901,14 +2699,11 @@ ${pr.body}`;
         }
       }
     }
-    if (kind === "command") await startCommand(name, nodeId, runTaskId);
-    else if (kind === "condition") await startCondition(name, nodeId);
+    if (kind === "condition") await startCondition(name, nodeId);
     else if (kind === "join") await startJoin(name, nodeId, runTaskId);
     else if (kind === "milestone") await startMilestone(name, nodeId, runTaskId);
     else await startNodeSubmission(name, nodeId, runTaskId);
   };
-
-  const commandKey = (id: string, r: NodeRunRec) => `cmd.${id}.${r.seq}`;
 
   /**
    * Inspect a settled conversation for a fatal/transient model error. Pi Durable records `LiveDoc.runFailure`;
@@ -2997,8 +2792,8 @@ ${pr.body}`;
       const notifyKey = `node.${id}.${seq}`;
       const extraResume = nodeKind(node) === "milestone"
         ? milestoneResumeMessage({
-            candidates: await candidateFiles(graph, doc.nodes, projectDir, joinedFiles(doc), node.milestone?.scope ?? "graph"),
-            approve: node.milestone?.approve === true,
+            candidates: await candidateFiles(graph, doc.nodes, projectDir, joinedFiles(doc), "graph"),
+            approve: false /* the per-milestone commit approval was removed */,
           })
         : null;
       await harness.commit(async (tx) => {
@@ -3075,6 +2870,11 @@ ${pr.body}`;
         const name = task.input.name;
         const graph = await readGraph(name);
         const doc = await readRun(name, context);
+        const unrunnable = graph && doc ? await unrunnableReason(name) : undefined;
+        if (unrunnable) {
+          await runtime.commit(() => ({ status: "terminal" as const, outcome: { status: "failed" as const, error: { message: unrunnable } } }), context);
+          return;
+        }
         if (!graph || !doc) {
           await runtime.commit(() => ({ status: "terminal" as const, outcome: { status: "failed" as const, error: { message: "graph.json or the run state is gone" } } }), context);
           return;
@@ -3101,8 +2901,7 @@ ${pr.body}`;
         // Heal a crash between "running" and the kind's start step (agents are healed by reconcile()).
         for (const [id, rec] of Object.entries((await readRun(name, context))?.nodes ?? {})) {
           if (rec.status !== "running" || rec.resumeAt) continue;
-          if (rec.kind === "command" && rec.commandTaskId === null) await startCommand(name, id, Number(task.id));
-          else if (rec.kind === "condition") await startCondition(name, id);
+          if (rec.kind === "condition") await startCondition(name, id);
           else if (rec.kind === "join" || rec.kind === "milestone") await startByKind(name, id, rec.kind, Number(task.id));
         }
 
@@ -3136,7 +2935,7 @@ ${pr.body}`;
           ...afterFails.pendingJoins.map((id) => spaces.workspaceOf[id] ?? "main"),
         ]);
         if (process.env.GV_DEBUG_SCHEDULE) console.error("SCHED", JSON.stringify({ statuses: Object.fromEntries(Object.entries(afterFails.nodes).map(([k, v]) => [k, v.status])), pendingJoins: afterFails.pendingJoins, frozen: [...frozen] }));
-        const cap = graph.parallelCap > 0 ? graph.parallelCap : 2;
+        const cap = runSettings().parallelCap;
         let slots = cap - graph.nodes.filter((n) => statusOf(n.id) === "running").length;
         for (const node of graph.nodes) {
           if (slots <= 0) break;
@@ -3182,7 +2981,7 @@ ${pr.body}`;
               kind, workspace, workspaceDir,
               // attempt is advanced by recordFailure (auto-retry) and retryNode (manual); 0 means never started.
               attempt: Math.max(1, prev?.attempt ?? 0),
-              maxAttempts: effectiveMaxAttempts(node),
+              maxAttempts: runSettings().maxAttempts,
               exitCode: null, commandTaskId: null, commandOutput: prev?.commandOutput ?? null, route: prev?.route ?? null,
               commits: prev?.commits ?? [], pendingCommit: prev?.pendingCommit ?? null,
               commitRecords: prev?.commitRecords ?? [],
@@ -3225,7 +3024,7 @@ ${pr.body}`;
           return;
         }
         const signals: any[] = [
-          ...running.map(([id, r]) => r.kind === "command" ? CommandDone.key(commandKey(id, r)) : SubmissionSettled.key(r.notifyKey!)),
+          ...running.map(([id, r]) => SubmissionSettled.key(r.notifyKey!)),
           RunPoke.key(`poke.${(now?.pokeSeq ?? 0) + 1}`),
         ];
         await runtime.commit(async (tx) => {
@@ -3261,7 +3060,7 @@ ${pr.body}`;
             finishedAt: null, summary: null, outputFiles: null, failure: null,
             notifyKey: null, nextNotes: null,
             kind: nodeKind(node), workspace: "main", workspaceDir: projectDir,
-            attempt: 0, maxAttempts: effectiveMaxAttempts(node), exitCode: null, commandTaskId: null,
+            attempt: 0, maxAttempts: runSettings().maxAttempts, exitCode: null, commandTaskId: null,
             commandOutput: null, route: null,
             commits: [], pendingCommit: null, commitRecords: [],
             resumes: 0, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
@@ -3338,6 +3137,8 @@ ${pr.body}`;
     },
 
     async startRun(name) {
+      const unrunnable = await unrunnableReason(name);
+      if (unrunnable) return { ok: false, error: unrunnable };
       const graphForGit = await readGraph(name);
       if (graphForGit) {
         if (legacyHostTests()) {
@@ -3400,15 +3201,12 @@ ${pr.body}`;
           // A fresh requestId/notify key: pi-durable keys a submission once, and the old key already settled on abort.
           d.nodes[id].seq = r.seq + 1;
           d.nodes[id].notifyKey = `node.${id}.${r.seq + 1}`;
-          if (r.kind === "command") d.nodes[id].conversationId = null;
-          else d.nodes[id].resumeNote = "[Graphview] The run was paused and has resumed. Continue where you left off, keep your existing work intact and finish with submit_output.";
+          d.nodes[id].resumeNote = "[Graphview] The run was paused and has resumed. Continue where you left off, keep your existing work intact and finish with submit_output.";
         }
         d.inbox = d.inbox.map((i) => (running.some(([id]) => id === i.node) && !i.resolved ? { ...i, resolved: true } : i));
       }, ctx);
       for (const [, r] of running) await abortConversation(r);
       if (doc.runTaskId) await harness.abortTask(doc.runTaskId as never, ctx).catch(() => {});
-      // Command tasks are owned by the run task; abort them explicitly too and wait for their process groups.
-      for (const [, r] of running) await abortCommand(r);
       // Aborted tool tasks may have died holding the graph's command lock; hand it to the live tasks.
       await lockFor(name).reconcile(ctx);
       return { ok: true };
@@ -3448,14 +3246,15 @@ ${pr.body}`;
     },
 
     async retryNode(name, node, opts) {
+      const unrunnable = await unrunnableReason(name);
+      if (unrunnable) return { ok: false, error: unrunnable };
       const doc = await readRun(name);
       const rec = doc?.nodes[node];
       if (!doc || !rec || rec.status === "running") return { ok: false, error: `node "${node}" cannot be retried now` };
       // Stop the old attempt (including its parked tools) before the scheduler can start a new one.
       await abortConversation(rec);
-      await abortCommand(rec);
       markSuperseded(name, node, rec.seq);
-      const notes = rec.kind === "command" ? null : repairNotes(rec.failure ?? "");
+      const notes = repairNotes(rec.failure ?? "");
       const graph = await readGraph(name);
       // Re-evaluate routing when a condition's parent is retried after finishing: reset the condition and
       // undecided downstream work (skipped/waiting only); never touch done or running nodes.
@@ -3508,7 +3307,7 @@ ${pr.body}`;
         r.failure = null;
         r.finishedAt = null;
         r.nextNotes = notes;
-        r.resumeNote = fresh || r.kind === "command" ? null : notes;
+        r.resumeNote = fresh ? null : notes;
         resolveFailItems(d, node);
         if (d.status === "attention" || d.status === "done") d.status = "running";
       }, ctx);
@@ -3562,7 +3361,7 @@ ${pr.body}`;
       if (doc) {
         // Scheduler first, so it cannot start another node while the sessions are stopped.
         if (doc.runTaskId) await harness.abortTask(doc.runTaskId as never, ctx).catch(() => {});
-        for (const rec of Object.values(doc.nodes)) { await abortConversation(rec); await abortCommand(rec); }
+        for (const rec of Object.values(doc.nodes)) { await abortConversation(rec); }
         const hasLock = (await harness.snapshot(LockDoc, name, ctx)) !== undefined;
         await harness.commit(async (tx) => {
           for (const rec of Object.values(doc.nodes)) {
@@ -3630,7 +3429,7 @@ ${pr.body}`;
       // Retire RunDoc/NodeIndex/LockDoc but KEEP graph.json and Architect conversation (like forgetGraph).
       const docForRetire = await readRun(name);
       if (docForRetire) {
-        for (const rec of Object.values(docForRetire.nodes)) { await abortConversation(rec); await abortCommand(rec); }
+        for (const rec of Object.values(docForRetire.nodes)) { await abortConversation(rec); }
         const hasLock = (await harness.snapshot(LockDoc, name, ctx)) !== undefined;
         await harness.commit(async (tx) => {
           for (const rec of Object.values(docForRetire.nodes)) {
@@ -3644,6 +3443,8 @@ ${pr.body}`;
     },
 
     async reopenGraph(name) {
+      const unrunnable = await unrunnableReason(name);
+      if (unrunnable) return { ok: false, error: unrunnable };
       const doc = await readRun(name);
       if (!doc || doc.status !== "finished") return { ok: false, error: doc ? "the graph is not finished" : `no such run "${name}"` };
       const status: GraphStatus = doc.previousStatus ?? "paused";
@@ -3736,7 +3537,7 @@ ${pr.body}`;
         }
         await armResumes(name);
         for (const [id, rec] of Object.entries(doc.nodes)) {
-          if (rec.status === "running" && !rec.submitted && !rec.resumeAt && rec.kind !== "command") await startNodeSubmission(name, id, doc.runTaskId ?? 0);
+          if (rec.status === "running" && !rec.submitted && !rec.resumeAt) await startNodeSubmission(name, id, doc.runTaskId ?? 0);
         }
         await lockFor(name).reconcile(ctx);
       }
@@ -3744,7 +3545,7 @@ ${pr.body}`;
   };
 
   return {
-    nodeExtension, runTask, commandTask, api,
-    runArchitectShell: (command, timeoutMs, signal, onOutput) => runShell(command, timeoutMs, signal, projectDir, undefined, onOutput),
+    nodeExtension, runTask, api,
+    runArchitectShell: (command, timeoutMs, signal, onOutput) => runShell(command, timeoutMs, signal, projectDir, onOutput),
   };
 }

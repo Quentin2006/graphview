@@ -9,6 +9,7 @@ import { createEngine, type Engine } from "./engine.ts";
 import { nodeModels } from "../testing/nodemodels.ts";
 import { resetTestFakePodman } from "./run.ts";
 import { resetPodmanCache } from "./podman.ts";
+import { runSettings, setRunSettings } from "./settings.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
 
@@ -41,11 +42,9 @@ afterEach(async () => {
 function agent(id: string, directive: string, outputs: string[], inputs: string[] = []): GraphNode {
   return { id, title: id, prompt: `DIRECTIVE: ${directive}`, input: { files: inputs }, output: { files: outputs, summary: true } };
 }
-function commandNode(id: string, command: string, outputs: string[] = [], inputs: string[] = []): GraphNode {
-  return { id, title: id, kind: "command", prompt: "", command, input: { files: inputs }, output: { files: outputs, summary: true } };
-}
 
 async function setup(graph: Graph, git: boolean) {
+  setRunSettings({ ...runSettings(), parallelCap: 4 });
   const { models, model } = nodeModels();
   dir = mkdtempSync(join(tmpdir(), "graphview-fork-"));
   mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
@@ -85,13 +84,13 @@ const restart = async () => {
   app = createApp({ projectDir: dir, engine, defaultModel: model });
 };
 
-const joinNode = (id = "join", maxAttempts?: number): GraphNode => ({
-  id, title: id, kind: "join", join: { mode: "merge-all" }, prompt: "", input: { files: [] }, output: { files: [], summary: true }, ...(maxAttempts ? { maxAttempts } : {}),
+const joinNode = (id = "join"): GraphNode => ({
+  id, title: id, kind: "join", join: { mode: "merge-all" }, prompt: "", input: { files: [] }, output: { files: [], summary: true },
 });
 /** source → (fork) left/right → join: a valid two-branch group. */
 function forkGraph(source: GraphNode, left: GraphNode, right: GraphNode, join = joinNode()): Graph {
   return {
-    name: "g", goal: "fork test", version: 1, parallelCap: 4,
+    name: "g", goal: "fork test", version: 1, 
     nodes: [source, left, right, join],
     edges: [
       { from: source.id, to: left.id, label: "base", fork: true },
@@ -104,13 +103,14 @@ function forkGraph(source: GraphNode, left: GraphNode, right: GraphNode, join = 
 const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
 const worktreeCount = () => git("worktree", "list", "--porcelain").split("\n").filter((l) => l.startsWith("worktree ")).length;
 
-describe("fork workspaces, command nodes and retries", () => {
+describe("fork workspaces and retries", () => {
   it("an uncommitted upstream output is visible in both branches; branches are isolated from each other and main", async () => {
+    setRunSettings({ maxAttempts: 1 }); // the conflicting join cannot finish: fail it on the first attempt
     await setup(forkGraph(
       agent("up", "WRITE base.txt|base; SUBMIT", ["base.txt"]),
       agent("left", "WRITE shared.txt|left; SUBMIT", ["shared.txt"]),
       agent("right", "WRITE shared.txt|right; SUBMIT", ["shared.txt"]),
-      joinNode("join", 1),
+      joinNode("join"),
     ), true);
     const headBefore = git("rev-parse", "HEAD");
     const branchBefore = git("rev-parse", "--abbrev-ref", "HEAD");
@@ -136,7 +136,7 @@ describe("fork workspaces, command nodes and retries", () => {
     expect(v.nodes.left.workspaceDir).toBe(worktreeDir("up", "left"));
     expect(v.nodes.left.kind).toBe("agent");
     expect(v.nodes.left.attempt).toBe(1);
-    expect(v.nodes.left.maxAttempts).toBe(5);
+    expect(v.nodes.left.maxAttempts).toBe(1);
     expect(v.nodes.join.workspace).toBe("main");
     expect(worktreeDir("up", "left").startsWith(dir)).toBe(false); // never inside the project
 
@@ -183,119 +183,21 @@ describe("fork workspaces, command nodes and retries", () => {
     expect(worktreeCount()).toBe(1);
   }, 120_000);
 
-  it("a command node runs bash in its workspace without a conversation, records exitCode and validates outputs", async () => {
-    await setup(forkGraph(
-      agent("up", "WRITE base.txt|base; SUBMIT", ["base.txt"]),
-      commandNode("left", "cat base.txt > report.txt; pwd > where.txt; echo hello-from-left", ["report.txt", "where.txt"]),
-      commandNode("right", "printf '%s' 'other' > report.txt", ["report.txt"]),
-      joinNode("join", 1),
-    ), true);
-    expect((await post("/api/graphs/g/run")).status).toBe(200);
-    const v = await waitDone("g");
-    expect(v.nodes.left.status).toBe("done");
-    expect(v.nodes.left.kind).toBe("command");
-    expect(v.nodes.left.exitCode).toBe(0);
-    expect(v.nodes.left.summary).toMatch(/^exit 0\n[\s\S]*hello-from-left/);
-    expect(v.nodes.left.outputFiles).toEqual(["report.txt", "where.txt"]);
-    expect(readFileSync(join(worktreeDir("up", "left"), "report.txt"), "utf8")).toBe("base");
-    expect(realpathSync(readFileSync(join(worktreeDir("up", "left"), "where.txt"), "utf8").trim())).toBe(realpathSync(worktreeDir("up", "left")));
-    expect(readFileSync(join(worktreeDir("up", "right"), "report.txt"), "utf8")).toBe("other");
-    // Both branches changed report.txt, so the join leaves a conflict for its resolver in main.
-    expect(v.nodes.join.conflicts).toEqual(["report.txt"]);
-    expect(readFileSync(join(dir, "report.txt"), "utf8")).toContain("<<<<<<<");
-    expect(readFileSync(join(dir, "where.txt"), "utf8").trim()).toBe(worktreeDir("up", "left"));
-    expect(v.nodes.left.conversationId).toBeNull(); // no LLM, no conversation
-  }, 120_000);
-
-  it("a non-zero command exit fails the node; a blocked command fails without running", async () => {
-    await setup(forkGraph(
-      agent("up", "WRITE base.txt|base; SUBMIT", ["base.txt"]),
-      commandNode("left", "echo boom; exit 7"),
-      commandNode("right", "echo ran > ran.txt; git commit -m evil"),
-    ), true);
-    expect((await post("/api/graphs/g/run")).status).toBe(200);
-    // The join still waits for its inputs (a Retry could fix them), so the run itself stays open.
-    const v = await until("both branches failed", async () => {
-      const x = await view("g");
-      return x?.nodes.left?.status === "failed" && x.nodes.right?.status === "failed" ? x : null;
-    });
-    expect(v.nodes.left.status).toBe("failed");
-    expect(v.nodes.left.exitCode).toBe(7);
-    expect(v.nodes.left.failure).toMatch(/exit 7[\s\S]*boom/);
-    expect(v.nodes.right.status).toBe("failed");
-    expect(v.nodes.right.failure).toMatch(/Command blocked.*git history/s);
-    expect(existsSync(join(worktreeDir("up", "right"), "ran.txt"))).toBe(false);
-    expect(v.nodes.join.status).toBe("waiting"); // its inputs never finished
-    expect(v.inbox.filter((i) => i.kind === "failed" && !i.resolved).map((i) => i.node).sort()).toEqual(["left", "right"]);
-  }, 120_000);
-
-  it("a held command waits in the inbox for decideHeld; Allow runs it", async () => {
-    await setup({
-      name: "g", goal: "held", version: 1, parallelCap: 2, edges: [],
-      nodes: [commandNode("risky", "mkdir -p scratch; rm -rf scratch; echo cleaned > done.txt", ["done.txt"])],
-    }, false);
-    expect((await post("/api/graphs/g/run")).status).toBe(200);
-    const item = await until("held command", async () =>
-      (await view("g"))?.inbox.find((i) => i.node === "risky" && i.kind === "held" && !i.resolved));
-    expect(item.text).toContain("rm -rf scratch");
-    expect(existsSync(join(dir, "done.txt"))).toBe(false); // nothing ran before Allow
-    expect(await engine!.run.decideHeld("g", "risky", item.taskId!, true)).toBe(true);
-    const v = await waitDone("g");
-    expect(v.nodes.risky.status).toBe("done");
-    expect(readFileSync(join(dir, "done.txt"), "utf8").trim()).toBe("cleaned");
-  }, 120_000);
-
   it("maxAttempts=2 auto-retries a failing check once, then succeeds without an inbox failure", async () => {
+    setRunSettings({ maxAttempts: 2 });
     const flaky: GraphNode = {
-      ...agent("up", "WRITE base.txt|base; SUBMIT; SUBMIT; SUBMIT", ["base.txt"]), maxAttempts: 2,
+      ...agent("up", "WRITE base.txt|base; SUBMIT; SUBMIT; SUBMIT", ["base.txt"]),
       // Fails the first time (and leaves a marker), passes the second time.
       output: { files: ["base.txt"], summary: true, check: "test -f retry-marker || { echo first > retry-marker; exit 1; }" },
     };
-    const cmd: GraphNode = { ...commandNode("cmd", "test -f cmd-marker || { echo x > cmd-marker; exit 3; }"), maxAttempts: 2 };
-    await setup({ name: "g", goal: "retry", version: 1, parallelCap: 2, nodes: [flaky, cmd], edges: [] }, false);
+    await setup({ name: "g", goal: "retry", version: 1, nodes: [flaky], edges: [] }, false);
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const v = await waitDone("g");
     expect(v.status).toBe("done");
     expect(v.nodes.up.status).toBe("done");
     expect(v.nodes.up.attempt).toBe(2);
     expect(v.nodes.up.maxAttempts).toBe(2);
-    expect(v.nodes.cmd.status).toBe("done");
-    expect(v.nodes.cmd.attempt).toBe(2);
     expect(v.inbox.filter((i) => i.kind === "failed")).toEqual([]);
-  }, 120_000);
-
-  it("after the last attempt the failure goes to the inbox, and manual Retry gives one more attempt", async () => {
-    const cmd: GraphNode = { ...commandNode("cmd", "n=$(cat count 2>/dev/null || echo 0); n=$((n+1)); echo $n > count; test $n -ge 3"), maxAttempts: 2 };
-    await setup({ name: "g", goal: "retry", version: 1, parallelCap: 2, nodes: [cmd], edges: [] }, false);
-    expect((await post("/api/graphs/g/run")).status).toBe(200);
-    const v = await waitDone("g");
-    expect(v.nodes.cmd.status).toBe("failed");
-    expect(v.nodes.cmd.attempt).toBe(2);
-    expect(v.inbox.filter((i) => i.kind === "failed" && !i.resolved)).toHaveLength(1);
-    expect((await engine!.run.retryNode("g", "cmd")).ok).toBe(true);
-    const after = await until("retried", async () => {
-      const x = await view("g");
-      return x?.nodes.cmd.status === "done" ? x : null;
-    });
-    expect(after.nodes.cmd.attempt).toBe(3);
-    expect(readFileSync(join(dir, "count"), "utf8").trim()).toBe("3");
-  }, 120_000);
-
-  it("Pause kills a running command's process group and resume re-runs it", async () => {
-    await setup({
-      name: "g", goal: "pause", version: 1, parallelCap: 2, edges: [],
-      nodes: [commandNode("slow", "echo $$ > pid.txt; if test -f again; then echo ok > out.txt; else touch again; sleep 60; fi", ["out.txt"])],
-    }, false);
-    expect((await post("/api/graphs/g/run")).status).toBe(200);
-    const pid = await until("command started", () => existsSync(join(dir, "pid.txt")) && Number(readFileSync(join(dir, "pid.txt"), "utf8").trim()));
-    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
-    const alive = () => { try { process.kill(-pid, 0); return true; } catch { return false; } };
-    await until("process group gone", () => !alive(), 15_000);
-    expect((await view("g"))?.nodes.slow.status).toBe("waiting");
-    expect((await post("/api/graphs/g/run")).status).toBe(200);
-    const v = await waitDone("g");
-    expect(v.nodes.slow.status).toBe("done");
-    expect(v.nodes.slow.attempt).toBe(1); // a pause is not a failed attempt
   }, 120_000);
 
   it("linked node_modules is never reported or merged when gitignore ignores only directories", async () => {
@@ -332,7 +234,7 @@ describe("fork workspaces, command nodes and retries", () => {
   it("a node conversation has no turn limit: more than 40 tool rounds complete", async () => {
     const actions = Array.from({ length: 45 }, (_, i) => `WRITE many/f${i}.txt|v${i}`);
     await setup({
-      name: "g", goal: "no turn limit", version: 1, parallelCap: 2,
+      name: "g", goal: "no turn limit", version: 1, 
       nodes: [agent("long", [...actions, "SUBMIT"].join("; "), ["many/*.txt"])], edges: [],
     }, false);
     expect((await post("/api/graphs/g/run")).status).toBe(200);
@@ -352,12 +254,12 @@ describe("branch-model forks and joins", () => {
   });
 
   it("forks become lanes and branches, and the join merges them into the graph branch", async () => {
-    const quick = (id: string, directive: string, outputs: string[]) => ({ ...agent(id, directive, outputs), review: false });
+    const quick = (id: string, directive: string, outputs: string[]) => agent(id, directive, outputs);
     await setup(forkGraph(
       quick("up", "WRITE base.txt|base; SUBMIT", ["base.txt"]),
       quick("left", "WRITE left.txt|L; SUBMIT", ["left.txt"]),
       quick("right", "WRITE right.txt|R; SUBMIT", ["right.txt"]),
-      { ...joinNode("join", 1), prompt: "DIRECTIVE: SUBMIT", review: false },
+      { ...joinNode("join"), prompt: "DIRECTIVE: SUBMIT" },
     ), true);
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const v = await waitDone("g");

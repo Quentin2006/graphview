@@ -3,13 +3,14 @@ import type { Graph, GraphEdge, GraphNode } from "../shared/types.ts";
 import { nodeKind, type NodeKind } from "../shared/validate.ts";
 
 /** Visual shape of an edge, decided from the graph (never from a color token). */
-export type EdgeShape = "plain" | "fork" | "route" | "join" | "milestone";
+export type EdgeShape = "plain" | "fork" | "route" | "loop" | "join" | "milestone";
 
 /**
- * Which shape an edge gets. Priority: fork > route > into-join > into-milestone > plain.
+ * Which shape an edge gets. Priority: loop > fork > route > into-join > into-milestone > plain.
  * A target node that is missing from the graph cannot be classified, so it stays plain.
  */
-export function edgeShape(edge: GraphEdge, graph: Graph): EdgeShape {
+export function edgeShape(edge: GraphEdge, graph: Graph, isBack = false): EdgeShape {
+  if (isBack) return "loop";
   if (edge.fork === true) return "fork";
   if (edge.route !== undefined) return "route";
   const target = graph.nodes.find((node) => node.id === edge.to);
@@ -22,18 +23,32 @@ export function edgeShape(edge: GraphEdge, graph: Graph): EdgeShape {
 
 /** End cap / source cap vocabulary for an edge shape. */
 export type EdgeCap = "arrow" | "open-chevron" | "merge-dot" | "tick" | "diamond" | "fork" | "none";
-export type EdgePathKind = "bezier" | "smooth-step";
+export type EdgePathKind = "bezier" | "smooth-step" | "loop";
 
 /** Path geometry and caps for each edge shape. */
 export function edgeShapeStyle(shape: EdgeShape): { path: EdgePathKind; startCap: EdgeCap; endCap: EdgeCap } {
   switch (shape) {
     case "fork": return { path: "smooth-step", startCap: "fork", endCap: "arrow" };
+    case "loop": return { path: "loop", startCap: "none", endCap: "arrow" };
     case "route": return { path: "bezier", startCap: "diamond", endCap: "open-chevron" };
     case "join": return { path: "bezier", startCap: "none", endCap: "merge-dot" };
     case "milestone": return { path: "bezier", startCap: "none", endCap: "tick" };
     case "plain":
     default: return { path: "bezier", startCap: "none", endCap: "arrow" };
   }
+}
+
+/** Curve outside the rows, then enter the top of the earlier node. */
+export function loopEdgePath(sourceX: number, sourceY: number, targetX: number, targetY: number,
+  outerX: number, rowBottom = sourceY): [path: string, labelX: number, labelY: number] {
+  const x = Math.max(outerX, sourceX + 36, targetX + 36);
+  const bottom = Math.max(sourceY, rowBottom) + 18, top = targetY - 18;
+  const r = 12;
+  const path = `M ${sourceX},${sourceY} Q ${sourceX},${bottom} ${sourceX + r},${bottom}`
+    + ` H ${x - r} Q ${x},${bottom} ${x},${bottom - r}`
+    + ` V ${top + r} Q ${x},${top} ${x - r},${top}`
+    + ` H ${targetX + r} Q ${targetX},${top} ${targetX},${targetY}`;
+  return [path, x, (top + bottom) / 2];
 }
 
 export type NodeShape = "rounded" | "square" | "hexagon" | "funnel" | "flag";

@@ -1,6 +1,6 @@
 /** Pure helpers for the container / lane / PR UI. No DOM or network access. */
 import type { NodeMount } from "../shared/types.ts";
-import type { NodeIsolation, NodePrRecord, PrState, ReviewRound } from "../shared/runstate.ts";
+import type { NodeIsolation, NodePrRecord, PrState } from "../shared/runstate.ts";
 
 /** Shape returned by GET .../containers and .../containers/:lane (see engine/podman.ts). */
 export interface ListeningPort {
@@ -92,11 +92,9 @@ export function listenAddress(port: ListeningPort): string {
 }
 
 /** Which published ports a node should be told to serve on. */
-export const PUBLISHED_PORTS_HELP = "3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888";
-
 /** Message for a listening port that has no current host publication. */
 export function unreachableHint(port: ListeningPort): string {
-  return `Not reachable from the browser: serve on one of the published ports (${PUBLISHED_PORTS_HELP}) to open it here.`;
+  return `Not reachable from the browser: serve on one of the published ports configured in Settings → Run.`;
 }
 
 /** Effective isolation of a node: "container" unless explicitly opted out. */
@@ -122,11 +120,6 @@ export const PR_STATE_LABEL: Record<PrState, string> = {
   closed: "Closed",
 };
 
-/** One-line verdict for a review round, including its round number. */
-export function reviewRoundLabel(round: ReviewRound): string {
-  return `Round ${round.round}: ${round.verdict === "approve" ? "Approved" : "Changes requested"}`;
-}
-
 /** Short PR identity: "#12" for GitHub, a compact local id otherwise. */
 export function prId(pr: NodePrRecord): string {
   if (pr.backend === "github" && /^\d+$/.test(pr.id)) return `#${pr.id}`;
@@ -136,9 +129,4 @@ export function prId(pr: NodePrRecord): string {
 /** True when the PR has a GitHub link worth rendering. */
 export function prHref(pr: NodePrRecord): string | null {
   return pr.backend === "github" && pr.url ? pr.url : null;
-}
-
-/** Last round of a PR, if any. */
-export function lastRound(pr: NodePrRecord | undefined): ReviewRound | undefined {
-  return pr?.rounds?.length ? pr.rounds[pr.rounds.length - 1] : undefined;
 }

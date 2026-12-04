@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Graph, GraphNode } from "../shared/types.ts";
 import { nodeKind, analyzeWorkspaces } from "../shared/validate.ts";
-import { attemptLabel, branchTint, conditionRouteEdges, conditionRoutesLabel, edgeStroke, hasExtraCardLine, joinModeLabel, kindCardDetail, kindGlyph, kindLabel, milestoneSpecLabel, outputTail, parseCommitRequest, pickByLabel, pickQuestionOptions, questionOptions, routeEdgeState, routeEdgeStyle, routesToLabel, shortHash } from "./kinds.ts";
+import { attemptLabel, branchTint, conditionChoice, conditionRouteEdges, conditionRoutesLabel, edgeStroke, hasExtraCardLine, joinModeLabel, kindCardDetail, kindGlyph, kindLabel, loopPassLabel, milestoneSpecLabel, outputTail, parseCommitRequest, pickByLabel, pickQuestionOptions, questionOptions, routeEdgeState, routeEdgeStyle, shortHash } from "./kinds.ts";
 import { displayStatus, finishedCount, isFinishedStatus, ST } from "./status.ts";
 
 const n = (extra: Partial<GraphNode> = {}): GraphNode => ({
@@ -46,24 +46,19 @@ describe("kind helpers", () => {
     expect(routeEdgeState(undefined, "done", "pass")).toBe("pending");
   });
 
-  it("routes-to label comes from the agent's route or its condition's chosen route", () => {
-    const spec = { routes: [{ name: "pass", description: "ok" }, { name: "fail", description: "not ok" }], default: "fail" };
-    const graph: Graph = {
-      name: "r", goal: "", version: 1,
-      nodes: [
-        n({ id: "review", kind: "agent", prompt: "review" }),
-        n({ id: "check", kind: "condition", condition: spec }),
-        n({ id: "plain" }),
-      ],
-      edges: [{ from: "review", to: "check", label: "" }],
-    };
-    const review = graph.nodes[0]!, plain = graph.nodes[2]!;
-    expect(routesToLabel(review, graph, null)).toBe("");
-    expect(routesToLabel(review, graph, { status: "done", conversationId: 1, route: "pass" })).toBe("routes to: pass");
-    expect(routesToLabel(review, graph, { status: "done", conversationId: 1 })).toBe("");
-    expect(routesToLabel(review, graph, null, { status: "done", conversationId: null, route: "fail" })).toBe("routes to: fail");
-    expect(routesToLabel(plain, graph, { status: "done", conversationId: 1, route: "pass" })).toBe("");
-    expect(routesToLabel(graph.nodes[1]!, graph, null)).toBe("");
+  it("shows the condition's own chosen route and reason, with a fallback for old runs", () => {
+    const live = { status: "done" as const, conversationId: 1, route: "pass", summary: "Old reason" };
+    expect(conditionChoice({ ...live, route: undefined })).toBeNull();
+    expect(conditionChoice(live)).toEqual({ route: "pass", reason: "Old reason" });
+    expect(conditionChoice({ ...live, routeReason: "Checks passed" })).toEqual({ route: "pass", reason: "Checks passed" });
+  });
+
+  it("labels each back edge with its own current pass count", () => {
+    const edge = { from: "check", to: "draft", label: "", route: "revise" };
+    expect(loopPassLabel(edge)).toBe("↶ revise · 0 passes");
+    const live = { loopPasses: { draft: 2, prep: 1 } };
+    expect(loopPassLabel(edge, live)).toBe("↶ revise · 2 passes");
+    expect(loopPassLabel({ ...edge, to: "prep" }, live)).toBe("↶ revise · 1 pass");
   });
 
   it("groups condition edges by route name", () => {
@@ -117,15 +112,17 @@ describe("kind helpers", () => {
     expect(milestoneSpecLabel(n({ kind: "milestone" }))).toBe("graph PR");
   });
 
-  it("attempt label uses the limit the run recorded, else the default; milestones and conditions never retry", () => {
-    expect(attemptLabel(n(), null)).toBe("attempt 1 of 10");
-    expect(attemptLabel(n({ kind: "join", join: { mode: "merge-all" } }), null)).toBe("attempt 1 of 10");
-    expect(attemptLabel(n({ kind: "milestone" }), null)).toBeNull();
-    expect(attemptLabel(n({ kind: "condition" }), null)).toBeNull();
-    expect(attemptLabel(n(), { status: "running", conversationId: null, attempt: 2, maxAttempts: 3 })).toBe("attempt 2 of 3");
-    expect(attemptLabel(n(), { status: "running", conversationId: null, attempt: 1, maxAttempts: 1 })).toBeNull();
-    // Old run states have no attempt/maxAttempts: fall back to the default.
-    expect(attemptLabel(n(), { status: "done", conversationId: 1 })).toBe("attempt 1 of 10");
+  it("shows the current attempt without displaying a limit", () => {
+    expect(attemptLabel(null)).toBeNull();
+    expect(attemptLabel({ status: "done", conversationId: 1 })).toBeNull();
+    expect(attemptLabel({ status: "running", conversationId: 1, attempt: 2 })).toBe("attempt 2");
+  });
+
+  it("keeps raised statuses distinct from a generic question or approval", () => {
+    expect(displayStatus("held", true)).toBe("held");
+    expect(displayStatus("needs-user", true)).toBe("needs-user");
+    expect(displayStatus("running", true)).toBe("attention");
+    expect(isFinishedStatus("held")).toBe(false);
   });
 
   it("fork edges use accent stroke; dashed is independent", () => {

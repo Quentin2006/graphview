@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { ReactFlowProvider } from "@xyflow/react";
-import type { LiveRunState, NodeStatus } from "../shared/runstate.ts";
+import type { LiveRunState } from "../shared/runstate.ts";
+import { isHeldStatus, ST, type RunNodeStatus } from "./status.ts";
 import { graphTitle } from "../shared/graphTitle.ts";
 import { openGraphState, startDraftState } from "./draft.ts";
 import { api, ApiError, projectApi, type GraphData, type GraphSummary, type ProjectSummary } from "./api.ts";
@@ -33,7 +34,15 @@ function lsJson<T>(key: string, fallback: T): T {
 
 interface Current { projectId: string; name: string | null }
 
-const NO_STATUSES: Record<string, NodeStatus> = {};
+/** Count raised nodes even if there is no corresponding inbox item in the snapshot. */
+function countRunAttention(run: LiveRunState | null): number {
+  if (!run) return 0;
+  const open = run.inbox.filter((i) => !i.resolved);
+  const represented = new Set(open.map((i) => i.node));
+  return open.length + Object.entries(run.nodes).filter(([id, n]) => isHeldStatus(n.status) && !represented.has(id)).length;
+}
+
+const NO_STATUSES: Record<string, RunNodeStatus> = {};
 
 const PANEL_MIN = 320;
 const PANEL_DEFAULT = 440;
@@ -319,6 +328,7 @@ export function App() {
 
   // ---- derived view state ----
   const graph = data?.graph;
+  const legacy = data?.legacy ?? activeGraphs?.find((g) => g.name === name)?.legacy;
   const title = name ? graphTitle(name, data?.title ?? activeGraphs?.find((g) => g.name === name)?.title) : "";
   const proposal = data?.proposal;
   // A new proposal version (or a new graph) opens the diff automatically.
@@ -336,7 +346,7 @@ export function App() {
 
   const graphDiff = useMemo(() => proposal && graph ? diffGraph(graph, proposal.graph) : null, [proposal, graph]);
 
-  const statuses: Record<string, NodeStatus> = graph
+  const statuses: Record<string, RunNodeStatus> = graph
     ? Object.fromEntries(graph.nodes.map((n) => [n.id, live?.nodes[n.id]?.status ?? "waiting"]))
     : NO_STATUSES;
   const inbox = live?.inbox.filter((i) => !i.resolved) ?? [];
@@ -359,10 +369,10 @@ export function App() {
       if (st === "failed") {
         const why = live?.nodes[n.id]?.failure ?? inbox.find((i) => i.node === n.id && i.kind === "failed")?.text ?? "";
         failedRows.push(row("failed", why.slice(0, 120)));
-      } else if (attention[n.id]) {
+      } else if (attention[n.id] || isHeldStatus(st)) {
         const it = inbox.find((i) => i.node === n.id && i.kind !== "failed");
         const prefix = it && it.kind === "held" ? (it.reason === "milestone commit" ? "Held commit: " : "Held command: ") : "";
-        attentionRows.push(row("attention", it ? prefix + it.text.slice(0, 120) : ""));
+        attentionRows.push(row("attention", it ? prefix + it.text.slice(0, 120) : ST[st]?.label ?? ""));
       } else if (st === "running") runningRows.push(row("running", ""));
       else if (st === "done") doneRows.push(row("done", ""));
     }
@@ -392,7 +402,7 @@ export function App() {
           // Finish/Reopen updates the list immediately; SSE may still show the opposite status.
           ...g, status: g.status === "finished" || live.status === "finished" ? g.status : live.status,
           counts: Object.keys(counts).length ? counts : g.counts,
-          needYou: live.inbox.filter((i) => !i.resolved).length + (data.proposal ? 1 : 0) + (data.skillProposals?.length ?? 0),
+          needYou: g.legacy || data.legacy ? 0 : countRunAttention(live) + (data.proposal ? 1 : 0) + (data.skillProposals?.length ?? 0),
         };
       });
     }
@@ -515,13 +525,14 @@ export function App() {
     const running = Object.values(statuses).filter((s) => s === "running").length;
     const isRunning = live?.status === "running";
     const toggleRun = async () => {
+      if (legacy) return;
       try {
         if (isRunning) await client.pause(name); else await client.run(name);
         await refresh();
       } catch (e) { setError(e instanceof ApiError ? e.errors.join("; ") : String(e)); }
     };
     const projectName = projects.find((p) => p.id === projectId)?.name ?? projectId;
-    const waiting = inbox.length + (proposal ? 1 : 0) + skillCount;
+    const waiting = legacy ? 0 : countRunAttention(live) + (proposal ? 1 : 0) + skillCount;
 
     let panel;
     if (graphDiff && canvasMode === "proposed" && sel.type === "node" && proposal) {
@@ -530,11 +541,11 @@ export function App() {
         onBack={() => select({ type: "architect" })} />;
     } else if (sel.type === "node" && nodeById(sel.id)) {
       const node = nodeById(sel.id)!;
-      panel = <NodePanel key={projectId + graph.name + node.id} client={client} graph={graph} node={node} status={statuses[node.id]!}
+      panel = <NodePanel key={projectId + graph.name + node.id} client={client} graph={graph} node={node} readOnly={!!legacy} status={statuses[node.id]!}
         live={live?.nodes[node.id] ?? null} inbox={inbox.filter((i) => i.node === node.id)}
         onAction={() => void refresh()} onBack={() => select({ type: "architect" })} />;
     } else {
-      panel = <ArchitectPanel key={projectId + graph.name} client={client} graph={graph} proposal={proposal ?? null}
+      panel = <ArchitectPanel key={projectId + graph.name} client={client} graph={graph} readOnly={!!legacy} proposal={proposal ?? null}
         skillProposals={data.skillProposals ?? []}
         hasArchitect={data.architect !== false} architectModel={data.architectModel || graph.defaultModel}
         onRefresh={() => void refresh()}
@@ -556,14 +567,14 @@ export function App() {
             {live ? `${live.status} · ${running} running` : "not run yet"}
           </span>
           {waiting > 0 && <span className="waiting-note"><span className="bang">!</span>{waiting} waiting on you</span>}
-          <button className={"sm" + (isRunning ? "" : " primary")} onClick={() => void toggleRun()} disabled={!graph.nodes.length}>
+          <button className={"sm" + (isRunning ? "" : " primary")} onClick={() => void toggleRun()} disabled={!!legacy || !graph.nodes.length}>
             {isRunning ? <><Icon.Pause /> Pause</> : <><Icon.Play /> {live ? "Resume run" : "Run graph"}</>}
           </button>
         </header>
         {errorBar}
         <Workspace
           canvas={<ReactFlowProvider key={projectId + graph.name}>
-            <Canvas graph={graph} statuses={statuses} selection={sel} onSelect={select} live={live} attention={attention}
+            <Canvas graph={graph} statuses={statuses} selection={sel} onSelect={select} live={live} attention={attention} legacy={legacy}
               diff={proposal && graphDiff ? { current: graph, proposalGraph: proposal.graph, diff: graphDiff } : null}
               mode={proposal ? canvasMode : "current"} onModeChange={setCanvasMode} />
           </ReactFlowProvider>}

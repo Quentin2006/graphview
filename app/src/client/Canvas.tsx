@@ -5,12 +5,12 @@ import {
   type EdgeProps, type NodeProps, type Edge, type Node,
 } from "@xyflow/react";
 import type { Graph, GraphNode } from "../shared/types.ts";
-import type { GraphPrInfo, LiveNode } from "../shared/runstate.ts";
+import type { GraphPrInfo, LiveInboxItem, LiveNode } from "../shared/runstate.ts";
 import { backEdges } from "../shared/validate.ts";
 import type { GraphDiff } from "../shared/graphdiff.ts";
 import { NODE_W, estimateNodeHeight, layoutGraph } from "./layout.ts";
 import { edgeShape, edgeShapeStyle, loopEdgePath, nodeShape, shapePath, type EdgeShape, type NodeShape } from "./shapes.ts";
-import { ST, displayStatus, isHeldStatus, type DisplayStatus, type RunNodeStatus } from "./status.ts";
+import { ST, displayStatus, heldByArchitect, isHeldStatus, statusShort, type DisplayStatus, type RunNodeStatus } from "./status.ts";
 import { attemptLabel, branchTint, conditionChoice, edgeStroke, loopPassLabel, kindCardDetail, kindGlyph, kindLabel, routeEdgeState, routeEdgeStyle, safeWorkspaces, type LiveConditionFields } from "./kinds.ts";
 import { diffBackEdges, diffLegend, edgeDiffStatus, mergeForDiff, nodeDecoration, type DiffStatus } from "./proposalDiff.ts";
 import { effectiveIsolation } from "./container.ts";
@@ -27,6 +27,8 @@ interface NodeData extends Record<string, unknown> {
   isolation?: "container" | "host";
   /** Short PR state indicator, from the node's live PR record. */
   prState?: string;
+  /** The Architect is handling this node's raise: the card reads "held · Architect". */
+  byArchitect?: boolean;
 }
 interface EdgeData extends Record<string, unknown> {
   label: string; dashed: boolean; hot: boolean; fork: boolean; shape: EdgeShape; diffStatus?: DiffStatus;
@@ -78,7 +80,7 @@ function GNode({ data }: NodeProps<Node<NodeData>>) {
       <div className="s">
         {data.kind !== "Agent" && <span className="kindname">{data.kind}</span>}
         {data.attempt && <span className="attempt">{data.attempt}</span>}
-        <span>{diff ? (diff === "unchanged" ? "unchanged" : diff) : st.short}</span>
+        <span title={data.byArchitect ? "Held while the Architect handles it" : undefined}>{diff ? (diff === "unchanged" ? "unchanged" : diff) : statusShort(data.status, !!data.byArchitect)}</span>
         {data.prState && <span className={"pr-tag pr-" + data.prState} title={`Pull request: ${data.prState}`}>PR {data.prState}</span>}
       </div>
       <Handle type="source" position={Position.Bottom} />
@@ -180,7 +182,7 @@ export type CanvasMode = "current" | "proposed";
 export function Canvas({ graph, statuses, selection, onSelect, live, attention, legacy, diff, mode = "current", onModeChange }: {
   graph: Graph; statuses: Statuses; selection: Selection; onSelect: (s: Selection) => void;
   /** Optional live run state: supplies the current attempt on node cards. */
-  live?: { nodes: Record<string, LiveNode & LiveConditionFields>; graphPr?: GraphPrInfo } | null;
+  live?: { nodes: Record<string, LiveNode & LiveConditionFields>; graphPr?: GraphPrInfo; inbox?: LiveInboxItem[] } | null;
   /** Node ids waiting for the user (open question or held command): shown with a '!' badge. */
   attention?: Record<string, boolean>;
   legacy?: string;
@@ -210,6 +212,7 @@ export function Canvas({ graph, statuses, selection, onSelect, live, attention, 
   const selId = selection.type === "node" ? selection.id : null;
   const status = (id: string): RunNodeStatus => statuses[id] ?? "waiting";
 
+  const architectHeld = heldByArchitect(live?.inbox);
   const nodes: Node<NodeData>[] = shown.nodes.map((n: GraphNode) => {
     const workspace = workspaces?.workspaceOf[n.id] ?? "main";
     const choice = !inDiff && n.kind === "condition" ? conditionChoice(live?.nodes[n.id]) : null;
@@ -226,6 +229,7 @@ export function Canvas({ graph, statuses, selection, onSelect, live, attention, 
         diffStatus: deco?.status, diffTag: deco?.tag, diffDetail: deco?.detail,
         isolation: inDiff ? undefined : effectiveIsolation(n) === "host" ? "host" : undefined,
         prState: !inDiff && n.kind === "milestone" ? live?.graphPr?.state : undefined,
+        byArchitect: !inDiff && architectHeld.has(n.id),
       },
       initialWidth: NODE_W, initialHeight: estimateNodeHeight(n.title, detailRows.get(n.id), n),
       draggable: false, connectable: false,

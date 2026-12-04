@@ -22,6 +22,10 @@ export interface GraphSummary {
   counts: Record<string, number>;
   needYou: number;
   maxAttemptRaises?: string[];
+  /** Open items waiting for the user (not raises the Architect is handling). */
+  userItems?: Array<{ id: string; node: string; reason?: string; text: string }>;
+  /** The Architect's latest run-control actions (up to 10, oldest first). */
+  actions?: Array<{ id: string; tool: string; title: string; reasoning?: string }>;
   draft?: boolean;
   invalid?: boolean;
   /** Set when the graph uses removed features: read-only, cannot be started. */

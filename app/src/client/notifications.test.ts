@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type GraphSnapshot,
+  claimEvent,
   type NotificationEvent,
   diffSnapshots,
   disableNotifications,
@@ -77,6 +78,66 @@ describe("diffSnapshots", () => {
     ]);
     expect(ev).toHaveLength(1);
     expect(ev[0]).toMatchObject({ kind: "needs-you", key: "p/needy" });
+  });
+});
+
+describe("Architect actions and needs-you items", () => {
+  const act = (id: string, title = "Paused run", reasoning = "") => ({ id, tool: "pause_run", title, reasoning });
+  const item = (id: string, text = "stuck", node = "build", reason?: string) => ({ id, node, text, ...(reason ? { reason } : {}) });
+
+  it("notifies once per new Architect action, with its title and reasoning", () => {
+    const prev = toMap([snap("p/a", { actions: [act("a1")] })]);
+    const next = snap("p/a", { actions: [act("a1"), act("a2", "Removed node lint", "it is redundant"), act("a3", "Restarted build")] });
+    const ev = diffSnapshots(prev, [next]);
+    expect(ev.map((e) => [e.kind, e.title])).toEqual([["architect", "a: Removed node lint"], ["architect", "a: Restarted build"]]);
+    expect(ev[0]!.body).toBe("Architect: it is redundant");
+    expect(ev[1]!.body).toBe("The Architect changed the run");
+    expect(new Set(ev.map((e) => e.id)).size).toBe(2);
+    expect(diffSnapshots(toMap([next]), [next])).toEqual([]);
+  });
+
+  it("does not announce actions that already existed on first load or on a newly listed graph", () => {
+    expect(diffSnapshots(null, [snap("p/a", { actions: [act("a1")] })])).toEqual([]);
+    expect(diffSnapshots(toMap([snap("p/x")]), [snap("p/a", { actions: [act("a1")] })])).toEqual([]);
+  });
+
+  it("notifies when the Architect hands an item to the user, once, naming the node and the problem", () => {
+    const prev = toMap([snap("p/a", { needYou: 0 })]);
+    const next = snap("p/a", { needYou: 1, userItems: [item("n1", "I cannot fix the lint config\nsecond line", "lint", "architect-notice")] });
+    const ev = diffSnapshots(prev, [next]);
+    expect(ev).toMatchObject([{ kind: "needs-you", body: "lint: I cannot fix the lint config", id: expect.stringContaining("n1") }]);
+    expect(diffSnapshots(toMap([next]), [next])).toEqual([]);
+  });
+
+  it("notifies for a new item even when the needs-you count stays the same", () => {
+    const prev = toMap([snap("p/a", { needYou: 1, userItems: [item("q1")] })]);
+    const next = snap("p/a", { needYou: 1, userItems: [item("q2")] });
+    expect(diffSnapshots(prev, [next])).toMatchObject([{ kind: "needs-you", id: expect.stringContaining("q2") }]);
+  });
+
+  it("announces a max-attempts raise once even when it is also a user item", () => {
+    const prev = toMap([snap("p/a")]);
+    const next = snap("p/a", { needYou: 1, maxAttemptRaises: ["r1"], userItems: [item("r1", "gave up", "build", "max-attempts")] });
+    expect(diffSnapshots(prev, [next])).toHaveLength(1);
+  });
+
+  it("claimEvent never repeats a sticky event inside its long window, but only blocks a plain one briefly", () => {
+    expect(claimEvent("t:1", 1000, true)).toBe(true);
+    expect(claimEvent("t:1", 1000 + 60_000, true)).toBe(false);
+    expect(claimEvent("t:2", 1000)).toBe(true);
+    expect(claimEvent("t:2", 1000 + 1000)).toBe(false);
+    expect(claimEvent("t:2", 1000 + 6000)).toBe(true);
+  });
+
+  it("honours the notification preference when showing an action", () => {
+    stubStorage();
+    const { created } = stubNotification("granted");
+    const ev = diffSnapshots(toMap([snap("p/a")]), [snap("p/a", { actions: [act("a1")] })])[0]!;
+    expect(showNotification(ev, () => {})).toBe(false);
+    setNotifyPrefs({ enabled: true, onlyWhenHidden: false });
+    expect(showNotification(ev, () => {})).toBe(true);
+    expect(created[0]!.title).toBe("a: Paused run");
+    vi.unstubAllGlobals();
   });
 });
 

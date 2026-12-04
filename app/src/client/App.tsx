@@ -404,6 +404,8 @@ export function App() {
           ...g, status: g.status === "finished" || live.status === "finished" ? g.status : live.status,
           counts: Object.keys(counts).length ? counts : g.counts,
           maxAttemptRaises: g.legacy || data.legacy ? [] : maxAttemptRaiseIds(live),
+          userItems: g.legacy || data.legacy ? [] : live.inbox.filter(needsUser).map((i) => ({ id: i.id, node: i.node, reason: i.reason, text: i.text })),
+          actions: (live.actions ?? []).slice(-10).map((a) => ({ id: a.id, tool: a.tool, title: a.title, reasoning: a.reasoning })),
           needYou: g.legacy || data.legacy ? 0 : countRunAttention(live) + (data.proposal ? 1 : 0) + (data.skillProposals?.length ?? 0),
         };
       });
@@ -425,7 +427,7 @@ export function App() {
   const snapshots = useMemo<GraphSnapshot[]>(() => Object.entries(mergedGraphs).flatMap(([pid, list]) =>
     (list ?? []).filter((g) => !g.invalid).map((g) => ({
       key: `${pid}/${g.name}`, name: graphTitle(g.name, g.title), status: g.status, needYou: g.needYou, failed: g.counts.failed ?? 0,
-      maxAttemptRaises: g.maxAttemptRaises,
+      maxAttemptRaises: g.maxAttemptRaises, userItems: g.userItems, actions: g.actions,
     }))), [mergedGraphs]);
   useEffect(() => {
     const need = snapshots.reduce((sum, g) => sum + g.needYou, 0);
@@ -549,6 +551,7 @@ export function App() {
         onAction={() => void refresh()} onBack={() => select({ type: "architect" })} />;
     } else {
       panel = <ArchitectPanel key={projectId + graph.name} client={client} graph={graph} readOnly={!!legacy} proposal={proposal ?? null}
+        actions={live?.actions ?? []} raises={inbox.filter((i) => i.kind === "raise" && i.to === "architect")}
         skillProposals={data.skillProposals ?? []}
         hasArchitect={data.architect !== false} architectModel={data.architectModel || graph.defaultModel}
         onRefresh={() => void refresh()}

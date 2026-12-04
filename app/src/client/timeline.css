@@ -122,3 +122,18 @@
   .tl-spin { animation-duration: 2.5s; }
   .tl-chev { transition: none; }
 }
+
+/* Architect run-control actions: a compact tool-call-like card (icon, title, time); expanded, reasoning and details. */
+.tl-action { border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-2); padding: 0 8px; }
+.tl button.tl-sumrow.tl-arow { width: 100%; margin-left: 0; padding: 0; height: 28px; gap: 8px; }
+.tl button.tl-sumrow.tl-arow:hover:not(:disabled) { color: var(--text); }
+.tl-aic { flex: none; width: 13px; height: 13px; fill: none; stroke: var(--accent); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.tl-action.notify_user .tl-aic { stroke: var(--attention); }
+.tl-atitle { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.tl-atime { flex: none; font: 11px var(--font-mono); color: var(--muted); font-variant-numeric: tabular-nums; }
+.tl button.tl-sumrow.tl-arow > .tl-chev { order: 0; }
+.tl-abody { display: flex; flex-direction: column; gap: 6px; padding: 2px 0 8px; min-width: 0; }
+.tl-abody .tl-reasoning { max-height: 160px; }
+.tl-amsg { margin: 0; padding: 4px 10px; border-left: 2px solid var(--line); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12.5px; max-height: 200px; overflow: auto; }
+.tl-adiff .pdiff-item { background: color-mix(in srgb, var(--muted) 8%, transparent); }
+.tl-raised { font-size: 12px; text-align: center; padding: 0 8px; opacity: .85; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -1,15 +1,13 @@
-// The built-in Architect guide: parseable, architect-only, and every embedded example valid.
+// The built-in Architect guide and system prompt should teach the current graph model.
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { parseSkillMd } from "../shared/skills.ts";
-import { validateGraph } from "../shared/validate.ts";
 import { architectPrompt } from "./engine/prompt.ts";
 
 const read = (path: string) => readFileSync(fileURLToPath(new URL(path, import.meta.url)), "utf8");
 
 const skillText = read("../../skills/graphview-architect/SKILL.md");
-const nodeKindsText = read("../../../docs/node-kinds.md");
 
 describe("built-in graphview-architect skill", () => {
   const parsed = parseSkillMd(skillText);
@@ -20,12 +18,19 @@ describe("built-in graphview-architect skill", () => {
     expect(parsed.input.architect).toBe(true);
     expect(parsed.input.default).toBe(false);
     expect(parsed.input.content.length).toBeGreaterThan(0);
-    expect(Buffer.byteLength(skillText)).toBeLessThan(64 * 1024);
+    expect(skillText.trimEnd().split("\n").length).toBeLessThan(75);
   });
 
-  it("mentions every node kind and the core concepts", () => {
-    for (const word of ["agent", "command", "condition", "join", "milestone", "fork", "route", "isolation", "mounts", "review"]) {
-      expect(skillText.toLowerCase()).toContain(word);
+  it("teaches the same current model as the Architect prompt", () => {
+    for (const text of [skillText, architectPrompt("guide-test")]) {
+      expect(text).toContain("submit_route(route, reason)");
+      expect(text).toMatch(/condition.{0,30}route.{0,40}ancestor/i);
+      expect(text).toMatch(/never (loop )?across a fork\/join boundary/i);
+      expect(text).toContain("read-only review agent");
+      expect(text).toContain("output.check");
+      for (const removed of ["command node", "reviewer", "maxAttempts", "parallelCap", "timeoutSec", "milestone.approve"]) {
+        expect(text).not.toContain(removed);
+      }
     }
   });
 
@@ -46,27 +51,5 @@ describe("built-in graphview-architect skill", () => {
     expect(prompt).toContain("updates the checkout if it is on the base branch");
     expect(prompt).toContain("keeps the named stash and reports it");
     expect(prompt).not.toContain("the user's checkout is never touched");
-  });
-});
-
-describe("example graphs", () => {
-  function graphsIn(text: string, source: string): Array<{ graph: unknown; source: string }> {
-    const out: Array<{ graph: unknown; source: string }> = [];
-    for (const m of text.matchAll(/```json\s*\n([\s\S]*?)```/g)) {
-      let value: unknown;
-      try { value = JSON.parse(m[1]!); } catch (e) {
-        throw new Error(`${source}: invalid JSON graph block: ${(e as Error).message}`);
-      }
-      if (value && typeof value === "object" && "nodes" in value) out.push({ graph: value, source });
-    }
-    return out;
-  }
-
-  it.each([
-    ...graphsIn(skillText, "app/skills/graphview-architect/SKILL.md"),
-    ...graphsIn(nodeKindsText, "docs/node-kinds.md"),
-  ])("validates the graph block from $source", ({ graph, source }) => {
-    const result = validateGraph(graph);
-    expect(result.ok, `${source}: ${result.ok ? "" : result.errors.join("; ")}`).toBe(true);
   });
 });

@@ -116,13 +116,12 @@ describe("architect prompt", () => {
     expect(prompt).toMatch(/exactly one of the refs/);
     expect(prompt).not.toContain("clearly fits that node");
     expect(prompt).not.toContain("Suggest 2 or 3");
-    expect(prompt).toMatch(/only when the user asked/i);
+    expect(prompt).toMatch(/On an agent, condition, or join, set "model": "provider\/modelId" only when the user asked/i);
     expect(prompt).toMatch(/approved/i);
     expect(prompt).toMatch(/Never set it on your own initiative/i);
     expect(prompt).toMatch(/until the user agrees/i);
     expect(prompt).toMatch(/Do not set "defaultModel" on the graph/i);
-    expect(prompt).toContain("never put \`maxAttempts\`, \`parallelCap\`, \`timeoutSec\` or \`review\` on a graph or node");
-    expect(prompt).toContain("global Run settings");
+    expect(prompt).toContain("Global Run settings are managed outside the graph");
     expect(architectPrompt("g")).toContain("do not set \"model\"");
     expect(modelsSection([])).toContain("do not set");
   });

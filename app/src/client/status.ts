@@ -36,3 +36,14 @@ export function isFinishedStatus(status: RunNodeStatus): boolean {
 export function finishedCount(counts: Record<string, number | undefined>): number {
   return (counts.done ?? 0) + (counts.skipped ?? 0);
 }
+
+/** Nodes held while the Architect handles their raise (inbox items with `to: "architect"`). */
+export function heldByArchitect(inbox: ReadonlyArray<{ node: string; kind: string; to?: string; resolved?: boolean }> | undefined): Set<string> {
+  return new Set((inbox ?? []).filter((i) => !i.resolved && i.kind === "raise" && i.to === "architect").map((i) => i.node));
+}
+
+/** Short status text on a canvas card: "held · Architect" for a node the Architect is fixing, else the usual word. */
+export function statusShort(status: string, byArchitect: boolean): string {
+  if (byArchitect && (status === "held" || status === "needs-user" || status === "attention")) return "held · Architect";
+  return ST[status]?.short ?? status;
+}

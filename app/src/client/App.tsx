@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { ReactFlowProvider } from "@xyflow/react";
-import { maxAttemptRaiseIds, type LiveRunState } from "../shared/runstate.ts";
+import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runstate.ts";
 import { isHeldStatus, ST, type RunNodeStatus } from "./status.ts";
 import { graphTitle } from "../shared/graphTitle.ts";
 import { openGraphState, startDraftState } from "./draft.ts";
@@ -38,8 +38,9 @@ interface Current { projectId: string; name: string | null }
 function countRunAttention(run: LiveRunState | null): number {
   if (!run) return 0;
   const open = run.inbox.filter((i) => !i.resolved);
+  // A raise the Architect is still handling does not need the user yet.
   const represented = new Set(open.map((i) => i.node));
-  return open.length + Object.entries(run.nodes).filter(([id, n]) => isHeldStatus(n.status) && !represented.has(id)).length;
+  return open.filter(needsUser).length + Object.entries(run.nodes).filter(([id, n]) => isHeldStatus(n.status) && !represented.has(id)).length;
 }
 
 const NO_STATUSES: Record<string, RunNodeStatus> = {};
@@ -403,6 +404,8 @@ export function App() {
           ...g, status: g.status === "finished" || live.status === "finished" ? g.status : live.status,
           counts: Object.keys(counts).length ? counts : g.counts,
           maxAttemptRaises: g.legacy || data.legacy ? [] : maxAttemptRaiseIds(live),
+          userItems: g.legacy || data.legacy ? [] : live.inbox.filter(needsUser).map((i) => ({ id: i.id, node: i.node, reason: i.reason, text: i.text })),
+          actions: (live.actions ?? []).slice(-10).map((a) => ({ id: a.id, tool: a.tool, title: a.title, reasoning: a.reasoning })),
           needYou: g.legacy || data.legacy ? 0 : countRunAttention(live) + (data.proposal ? 1 : 0) + (data.skillProposals?.length ?? 0),
         };
       });
@@ -424,7 +427,7 @@ export function App() {
   const snapshots = useMemo<GraphSnapshot[]>(() => Object.entries(mergedGraphs).flatMap(([pid, list]) =>
     (list ?? []).filter((g) => !g.invalid).map((g) => ({
       key: `${pid}/${g.name}`, name: graphTitle(g.name, g.title), status: g.status, needYou: g.needYou, failed: g.counts.failed ?? 0,
-      maxAttemptRaises: g.maxAttemptRaises,
+      maxAttemptRaises: g.maxAttemptRaises, userItems: g.userItems, actions: g.actions,
     }))), [mergedGraphs]);
   useEffect(() => {
     const need = snapshots.reduce((sum, g) => sum + g.needYou, 0);
@@ -548,6 +551,7 @@ export function App() {
         onAction={() => void refresh()} onBack={() => select({ type: "architect" })} />;
     } else {
       panel = <ArchitectPanel key={projectId + graph.name} client={client} graph={graph} readOnly={!!legacy} proposal={proposal ?? null}
+        actions={live?.actions ?? []} raises={inbox.filter((i) => i.kind === "raise" && i.to === "architect")}
         skillProposals={data.skillProposals ?? []}
         hasArchitect={data.architect !== false} architectModel={data.architectModel || graph.defaultModel}
         onRefresh={() => void refresh()}

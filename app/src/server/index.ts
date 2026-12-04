@@ -2,7 +2,7 @@ import { serve } from "@hono/node-server";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createApp } from "./app.ts";
-import { createProposeHandler, listArchitects } from "./architect.ts";
+import { createEditGraphHandler, createProposeHandler, listArchitects, readArchitect } from "./architect.ts";
 import { createEngine } from "./engine/engine.ts";
 import { SkillStore } from "./skills.ts";
 import { createProposeSkillHandler } from "./architect.ts";
@@ -26,6 +26,8 @@ const engine = await createEngine({
   onPropose: createProposeHandler(projectDir, (m) => console.log(`[graphview] ${m}`), { models, settings, skills }),
   onProposeSkill: createProposeSkillHandler(projectDir, skills),
   graphOfConversation: async (id) => (await listArchitects(projectDir)).find(([, m]) => m.conversationId === id)?.[0] ?? null,
+  conversationOfGraph: async (name) => (await readArchitect(projectDir, name))?.conversationId ?? null,
+  onEditGraph: createEditGraphHandler(projectDir, (m) => console.log(`[graphview] ${m}`), { models, skills, ...(settings ? { settings } : {}) }),
 });
 
 const projects = createProjects({ defaultProjectDir: projectDir, models, settings, defaultEngine: engine, skills });

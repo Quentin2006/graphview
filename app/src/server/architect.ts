@@ -96,6 +96,62 @@ export interface ProposeDeps {
   skills?: Pick<SkillStore, "list" | "listWithContent">;
 }
 
+/**
+ * Check a candidate graph the way propose_graph does: name, app-owned version/defaultModel, node models and skills,
+ * then validateGraph. `tool` names the tool the error text tells the Architect to call again.
+ */
+async function checkCandidate(
+  projectDir: string, name: string, raw: Record<string, unknown>, current: Graph | null, nodeDefault: string, deps: ProposeDeps, tool: string,
+): Promise<{ ok: true; graph: Graph } | { ok: false; text: string }> {
+  const candidate: Record<string, unknown> = { ...raw };
+  if (typeof candidate.name === "string" && candidate.name !== name) {
+    return { ok: false, text: `The graph name must be exactly "${name}", not "${candidate.name}".` };
+  }
+  candidate.name = name;
+  candidate.version = (current?.version ?? 0) + 1; // the app owns the version
+  if (nodeDefault) candidate.defaultModel = nodeDefault;
+  else delete candidate.defaultModel;
+  if (deps.models && Array.isArray(candidate.nodes)) {
+    const available = (await deps.models.getAvailable().catch(() => [])).map((m) => `${m.provider}/${m.id}`);
+    const problems: string[] = [];
+    for (const n of candidate.nodes) {
+      if (!isObj(n) || n.model === undefined || typeof n.model !== "string") continue; // other shapes: validateGraph reports them
+      if (!available.includes(n.model)) problems.push(`node "${String(n.id)}": model "${n.model}" is not one of the available models`);
+    }
+    if (problems.length) {
+      return {
+        ok: false,
+        text: `The graph was rejected. Fix every error and call ${tool} again:\n- ${problems.join("\n- ")}\nAvailable models: ${available.length ? available.join(", ") : "(none)"}. Omit "model" on a node to use the default.`,
+      };
+    }
+  }
+
+  if (deps.skills && Array.isArray(candidate.nodes)) {
+    const summaries = await deps.skills.list(projectDir).catch(() => []);
+    const names = summaries.map((s) => s.name);
+    const architectNames = new Set(summaries.filter((s) => s.architect).map((s) => s.name));
+    const problems: string[] = [];
+    for (const n of candidate.nodes) {
+      if (!isObj(n) || n.skills === undefined) continue;
+      if (!Array.isArray(n.skills)) continue; // validateGraph reports bad shapes
+      for (const s of n.skills) {
+        if (typeof s !== "string") continue;
+        if (!names.includes(s)) problems.push(`node "${String(n.id)}": unknown skill "${s}"`);
+        else if (architectNames.has(s)) problems.push(`node "${String(n.id)}": skill "${s}" is Architect-only; it cannot be put in node.skills`);
+      }
+    }
+    if (problems.length) {
+      return { ok: false, text: `The graph was rejected. Fix every error and call ${tool} again:\n- ${problems.join("\n- ")}\nAvailable skills: ${names.length ? names.join(", ") : "(none)"}.` };
+    }
+  }
+
+  const result = validateGraph(candidate);
+  if (!result.ok) {
+    return { ok: false, text: `The graph was rejected. Fix every error and call ${tool} again:\n- ${result.errors.join("\n- ")}` };
+  }
+  return { ok: true, graph: result.graph };
+}
+
 /** Validate and store a proposal; never write graph.json. Errors go back to the Architect. */
 export function createProposeHandler(projectDir: string, log: (msg: string) => void = () => {}, deps: ProposeDeps = {}) {
   return async (conversationId: number, raw: unknown): Promise<ProposeResult> => {
@@ -107,61 +163,47 @@ export function createProposeHandler(projectDir: string, log: (msg: string) => v
     const base = await proposeBase(projectDir, name);
     let current: Graph | null = null;
     if (base.sha256 !== null) current = await readJson<Graph>(graphJsonPath(projectDir, name)).catch(() => null);
-    const candidate: Record<string, unknown> = { ...raw };
-    if (typeof candidate.name === "string" && candidate.name !== name) {
-      return { ok: false, text: `The graph name must be exactly "${name}", not "${candidate.name}".` };
-    }
-    candidate.name = name;
-    candidate.version = (current?.version ?? 0) + 1; // the app owns the version
     let nodeDefault = meta.model;
     if (deps.settings) {
       try { nodeDefault = formatModel(await deps.settings.resolveNodeModel()); } catch { /* keep the Architect's model */ }
     }
-    candidate.defaultModel = nodeDefault;
-    if (deps.models && Array.isArray(candidate.nodes)) {
-      const available = (await deps.models.getAvailable().catch(() => [])).map((m) => `${m.provider}/${m.id}`);
-      const problems: string[] = [];
-      for (const n of candidate.nodes) {
-        if (!isObj(n) || n.model === undefined || typeof n.model !== "string") continue; // other shapes: validateGraph reports them
-        if (!available.includes(n.model)) problems.push(`node "${String(n.id)}": model "${n.model}" is not one of the available models`);
-      }
-      if (problems.length) {
-        return {
-          ok: false,
-          text: `The graph was rejected. Fix every error and call propose_graph again:\n- ${problems.join("\n- ")}\nAvailable models: ${available.length ? available.join(", ") : "(none)"}. Omit "model" on a node to use the default.`,
-        };
-      }
-    }
-
-    if (deps.skills && Array.isArray(candidate.nodes)) {
-      const summaries = await deps.skills.list(projectDir).catch(() => []);
-      const names = summaries.map((s) => s.name);
-      const architectNames = new Set(summaries.filter((s) => s.architect).map((s) => s.name));
-      const problems: string[] = [];
-      for (const n of candidate.nodes) {
-        if (!isObj(n) || n.skills === undefined) continue;
-        if (!Array.isArray(n.skills)) continue; // validateGraph reports bad shapes
-        for (const s of n.skills) {
-          if (typeof s !== "string") continue;
-          if (!names.includes(s)) problems.push(`node "${String(n.id)}": unknown skill "${s}"`);
-          else if (architectNames.has(s)) problems.push(`node "${String(n.id)}": skill "${s}" is Architect-only; it cannot be put in node.skills`);
-        }
-      }
-      if (problems.length) {
-        return { ok: false, text: `The graph was rejected. Fix every error and call propose_graph again:\n- ${problems.join("\n- ")}\nAvailable skills: ${names.length ? names.join(", ") : "(none)"}.` };
-      }
-    }
-
-    const result = validateGraph(candidate);
-    if (!result.ok) {
-      return { ok: false, text: `The graph was rejected. Fix every error and call propose_graph again:\n- ${result.errors.join("\n- ")}` };
-    }
-    const graph = result.graph;
+    const checked = await checkCandidate(projectDir, name, raw, current, nodeDefault, deps, "propose_graph");
+    if (!checked.ok) return checked;
+    const graph = checked.graph;
     const diff = diffGraphs(current, graph);
     const proposal: Proposal = { graph, diff, createdAt: new Date().toISOString(), base };
     await writeAtomic(proposalPath(projectDir, name), JSON.stringify(proposal, null, 2) + "\n");
     log(`proposal stored for "${name}" v${graph.version}: ${graph.nodes.length} nodes`);
     return { ok: true, text: `proposal shown to the user (v${graph.version}, ${graph.nodes.length} nodes, ${graph.edges.length} edges). The user decides whether to apply it; do not propose again until they reply.` };
+  };
+}
+
+export interface EditGraphResult extends ProposeResult {
+  /** On success: the stored graph and its diff against the previous one. */
+  graph?: Graph;
+  diff?: string[];
+}
+
+/**
+ * Architect edit_graph: a complete updated graph, checked like propose_graph, that may NOT change the goal, written to
+ * graph.json at once (no user Apply). The goal, name, version and default model stay under the app's control. The
+ * caller (the engine) then syncs the running graph.
+ */
+export function createEditGraphHandler(projectDir: string, log: (msg: string) => void = () => {}, deps: ProposeDeps = {}) {
+  return async (graphName: string, raw: unknown): Promise<EditGraphResult> => {
+    if (!isObj(raw)) return { ok: false, text: "graph must be an object" };
+    const current = await readJson<Graph>(graphJsonPath(projectDir, graphName)).catch(() => null);
+    if (!current) return { ok: false, text: `Graph "${graphName}" has no applied graph.json yet: edit_graph changes a graph that was applied. Use propose_graph.` };
+    if (typeof raw.goal !== "string" || raw.goal !== current.goal) {
+      return { ok: false, text: "edit_graph may not change the graph's goal. Send the complete graph with the goal exactly as it is now (read .graph/" + graphName + "/graph.json); to change the goal, use propose_graph and the user's Apply." };
+    }
+    const checked = await checkCandidate(projectDir, graphName, raw, current, current.defaultModel ?? "", deps, "edit_graph");
+    if (!checked.ok) return checked;
+    const graph = checked.graph;
+    const diff = diffGraphs(current, graph);
+    await writeAtomic(graphJsonPath(projectDir, graphName), JSON.stringify(graph, null, 2) + "\n");
+    log(`graph "${graphName}" edited by the Architect: v${graph.version}`);
+    return { ok: true, text: `graph edited (v${graph.version}, ${graph.nodes.length} nodes, ${graph.edges.length} edges)`, graph, diff };
   };
 }
 

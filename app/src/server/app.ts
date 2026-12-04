@@ -7,7 +7,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readdir, rm, stat } from "node:fs/promises";
 import { loadGraph, validateGraph } from "../shared/validate.ts";
 import type { Graph } from "../shared/types.ts";
-import { maxAttemptRaiseIds, type LiveRunState } from "../shared/runstate.ts";
+import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runstate.ts";
 import { readJson, writeAtomic } from "./fsutil.ts";
 import {
   applyProposal, createArchitectForGraph, deleteGraphState, discardProposal, listArchitects, maxAttachments, readArchitect, readProposal,
@@ -196,11 +196,16 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
           const counts: Record<string, number> = {};
           for (const n of Object.values(live?.nodes ?? {})) counts[n.status] = (counts[n.status] ?? 0) + 1;
           const maxAttemptRaises = loaded?.legacy ? [] : maxAttemptRaiseIds(live);
+          const open = live?.inbox.filter(needsUser) ?? [];
+          const recentActions = (live?.actions ?? []).slice(-10).map((a) => ({ id: a.id, tool: a.tool, title: a.title, reasoning: a.reasoning }));
           list.push({
             name, title, goal: graph.goal, version: graph.version, status: live?.status ?? "draft",
             counts: Object.keys(counts).length ? counts : { waiting: graph.nodes.length },
-            needYou: (live?.inbox.filter((i) => !i.resolved).length ?? 0) + (proposal ? 1 : 0) + skillProposals.length,
+            // A raise the Architect is still handling does not need the user yet.
+            needYou: open.length + (proposal ? 1 : 0) + skillProposals.length,
             ...(maxAttemptRaises.length ? { maxAttemptRaises } : {}),
+            ...(open.length ? { userItems: open.map((i) => ({ id: i.id, node: i.node, ...(i.reason ? { reason: i.reason } : {}), text: i.text.slice(0, 300) })) } : {}),
+            ...(recentActions.length ? { actions: recentActions } : {}),
             model: graph.defaultModel ?? meta?.model, draft: false,
             ...(loaded?.legacy ? { legacy: loaded.legacy } : {}),
             lastActivity: await lastActivity(name, proposal?.createdAt),
@@ -590,8 +595,18 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
         if (!engine) return (await legacyRefusal(c, name)) ?? c.json({ errors: ["the engine is not running"] }, 503);
         if (!(await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")))) return c.json({ errors: ["no such graph"] }, 404);
         if (await readProposal(projectDir, name)) return c.json({ errors: ["there is a pending proposal — apply or discard it first"] }, 409);
+        const before = await engine.run.runView(name).catch(() => null);
         const started = await engine.run.startRun(name);
         if (!started.ok) return c.json({ errors: [started.error] }, 409);
+        // The run starts: the Architect carries a compact summary of the plan, the goal and what the user wants into supervising it.
+        // In the background (a summary is one model call); a failure leaves the transcript as it was.
+        const neverStarted = !before || !Object.values(before.nodes).some((n) => n.conversationId !== null);
+        if (neverStarted && engine.compactArchitect) {
+          const meta = await readArchitect(projectDir, name).catch(() => null);
+          if (meta) void engine.compactArchitect(meta.conversationId).then((r) => {
+            if (!r.ok) console.warn(`graph "${name}": could not compact the Architect conversation: ${r.error}`);
+          }).catch(() => {});
+        }
         return c.json({ ok: true });
       });
     });
@@ -743,7 +758,20 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
       const name = c.req.param("name");
       if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
       if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
-      return openStream(c, async (emit) => engine.run.watchRun(name, (run) => emit("state", run)));
+      return openStream(c, async (emit) => {
+        // "action": every Architect run-control action as it happens (the client turns it into a desktop notification).
+        const stopActions = engine.run.watchActions(name, (action) => emit("action", action));
+        const stopRun = await engine.run.watchRun(name, (run) => emit("state", run));
+        return async () => { stopActions(); await stopRun(); };
+      });
+    });
+
+    /** What the Architect did to this run: [{ id, time, tool, title, reasoning, details }], oldest first. */
+    api.get("/graphs/:name/run/actions", async (c) => {
+      const name = c.req.param("name");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+      return c.json({ actions: (await engine.run.runView(name))?.actions ?? [] });
     });
 
     api.get("/graphs/:name/nodes/:node/stream", async (c) => {

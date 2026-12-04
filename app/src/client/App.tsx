@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { ReactFlowProvider } from "@xyflow/react";
-import type { LiveRunState } from "../shared/runstate.ts";
+import { maxAttemptRaiseIds, type LiveRunState } from "../shared/runstate.ts";
 import { isHeldStatus, ST, type RunNodeStatus } from "./status.ts";
 import { graphTitle } from "../shared/graphTitle.ts";
 import { openGraphState, startDraftState } from "./draft.ts";
@@ -402,6 +402,7 @@ export function App() {
           // Finish/Reopen updates the list immediately; SSE may still show the opposite status.
           ...g, status: g.status === "finished" || live.status === "finished" ? g.status : live.status,
           counts: Object.keys(counts).length ? counts : g.counts,
+          maxAttemptRaises: g.legacy || data.legacy ? [] : maxAttemptRaiseIds(live),
           needYou: g.legacy || data.legacy ? 0 : countRunAttention(live) + (data.proposal ? 1 : 0) + (data.skillProposals?.length ?? 0),
         };
       });
@@ -423,6 +424,7 @@ export function App() {
   const snapshots = useMemo<GraphSnapshot[]>(() => Object.entries(mergedGraphs).flatMap(([pid, list]) =>
     (list ?? []).filter((g) => !g.invalid).map((g) => ({
       key: `${pid}/${g.name}`, name: graphTitle(g.name, g.title), status: g.status, needYou: g.needYou, failed: g.counts.failed ?? 0,
+      maxAttemptRaises: g.maxAttemptRaises,
     }))), [mergedGraphs]);
   useEffect(() => {
     const need = snapshots.reduce((sum, g) => sum + g.needYou, 0);

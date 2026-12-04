@@ -86,7 +86,7 @@ function graph(): Graph {
       agent("userA", "WRITE user.md|A; SUBMIT", ["user.md"], ["choice.md"]),
       agent("userB", "WRITE user.md|B; SUBMIT", ["user.md"], ["choice.md"]),
       join("userPick", "ASKOPT Which branch?|userA,userB; PICK userB|user chose B; SUBMIT", { mode: "pick-one", pickBy: "user" }, ["user.md"], ["user.md"]),
-      // A check that fails once, then passes on attempt 2.
+      // A check that fails once, then passes in the same attempt.
       agent("flaky", "WRITE flaky.md|flaky; SUBMIT; SUBMIT; SUBMIT", ["flaky.md"], ["choice.md", "user.md"], {
         output: { files: ["flaky.md"], summary: true, check: "test -f flaky-marker || { touch flaky-marker; exit 1; }" },
       }),
@@ -152,7 +152,8 @@ describe("one graph with every node kind and edge type", () => {
     expect(v.nodes.agentPick.mergedBranches).toEqual(["pickB"]);
     expect(v.nodes.userPick.picked).toBe("userB");
     expect(v.nodes.userPick.mergedBranches).toEqual(["userB"]);
-    expect(v.nodes.flaky.attempt).toBe(2);
+    expect(v.nodes.flaky.attempt).toBe(1);
+    expect(v.nodes.flaky.checkFailures).toBe(1);
     expect(existsSync(pathJoin(v.nodes.flaky.workspaceDir!, "flaky-marker"))).toBe(true);
     expect(v.inbox.filter((i) => i.kind === "failed" && !i.resolved)).toEqual([]);
 

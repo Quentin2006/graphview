@@ -118,7 +118,7 @@ const waitApiDone = (port: number, name: string, predicate: (v: any) => boolean,
   }, ms);
 
 /** A node of a test that must fail on its first attempt: the attempt limit is a global run setting now. */
-const one = (n: GraphNode): GraphNode => { setRunSettings({ maxAttempts: 1 }); return n; };
+const one = (n: GraphNode): GraphNode => { setRunSettings({ maxAttempts: 1, raiseAfter: 1 }); return n; };
 
 const graph3 = (cap?: number): Graph => ({
   name: "g", goal: "parallel demo", version: 1, nodes: [
@@ -225,25 +225,22 @@ describe("MVP run engine", () => {
     } finally { await stopWorker(second.proc); }
   }, 180_000);
 
-  it("Retry aborts the failed attempt before starting a new session", async () => {
-    await setup({ name: "g", goal: "retry abort", version: 1, 
-      nodes: [one(node("a", "A", "WRITE src/a.ts|ok; SUBMIT; BASH sleep 20; SUBMIT; SUBMIT", ["src/a.ts"], "node check-strict.js"))], edges: [] });
+  it("blocks further work after a check holds the node, then Retry reuses its session", async () => {
+    await setup({ name: "g", goal: "retry held check", version: 1,
+      nodes: [one(node("a", "A", "WRITE src/a.ts|ok; SUBMIT; BASH touch rogue.txt; SUBMIT ON RETRY", ["src/a.ts"], "node check-strict.js"))], edges: [] });
     writeFileSync(join(dir, "check-strict.js"), "process.exit(1);\n");
     expect((await post("/api/graphs/g/run")).status).toBe(200);
-    await until("the node to fail", async () => (await view("g"))?.nodes.a?.status === "failed" ? true : null, 40_000);
-    const oldId = (await view("g"))!.nodes.a.conversationId!;
-    await until("the failed attempt to stay active", async () => (await engine!.items(oldId)).busy ? true : null, 10_000);
-    // Wait until the old attempt has used up its SUBMITs and is parked in the long sleep; otherwise a leftover
-    // SUBMIT could pass the repaired check and finish the node by itself.
-    await until("the old attempt to park in its sleep", async () =>
-      (await engine!.items(oldId)).items.some((i: any) => i.kind === "tool" && /sleep 20/.test(i.summary ?? "")) ? true : null, 10_000);
-
+    const held = await waitDone("g");
+    expect(held.nodes.a.status).toBe("held");
+    const oldId = held.nodes.a.conversationId!;
+    await until("post-hold command to be blocked", async () =>
+      (await engine!.items(oldId)).items.some((i: any) => i.kind === "tool" && i.status === "error" && /rogue.txt/.test(i.summary ?? "")));
+    expect(existsSync(join(dir, "rogue.txt"))).toBe(false);
     writeFileSync(join(dir, "check-strict.js"), "console.log('ok');\n");
     expect((await post("/api/graphs/g/nodes/a/retry")).status).toBe(200);
-    await until("the old conversation to be aborted", async () => !(await engine!.items(oldId)).busy ? true : null, 10_000);
     const done = await waitDone("g");
     expect(done.nodes.a.status).toBe("done");
-    expect(done.nodes.a.conversationId).toBe(oldId); // Retry resumes the same conversation
+    expect(done.nodes.a.conversationId).toBe(oldId);
   }, 120_000);
 
   it("Retry and completion resolve the node's stale fail item", async () => {
@@ -252,13 +249,13 @@ describe("MVP run engine", () => {
     writeFileSync(join(dir, "check-strict.js"), "process.exit(1);\n");
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const failed = await waitDone("g");
-    expect(failed.inbox.some((i) => i.kind === "failed" && !i.resolved)).toBe(true);
+    expect(failed.inbox.some((i) => i.kind === "raise" && !i.resolved)).toBe(true);
     await until("the failed conversation to become idle", async () => !(await engine!.items(failed.nodes.a.conversationId!)).busy);
     writeFileSync(join(dir, "check-strict.js"), "console.log('ok');\n");
     expect((await post("/api/graphs/g/nodes/a/retry")).status).toBe(200);
     const done = await waitDone("g");
     expect(done.nodes.a.status, done.nodes.a.failure).toBe("done");
-    expect(done.inbox.some((i) => i.kind === "failed" && !i.resolved)).toBe(false);
+    expect(done.inbox.some((i) => i.kind === "raise" && !i.resolved)).toBe(false);
   }, 120_000);
 
   it("pause during a long check releases the lock only after the check process exits", async () => {
@@ -298,7 +295,7 @@ fs.appendFileSync(process.env.GV_CHECK_LOG, 'BSTART ' + process.pid + ' ' + n + 
       nodes: [one(node("a", "A", "WRITE src/a.ts|ok; SUBMIT", ["src/a.ts"], "false && true"))], edges: [] });
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const done = await waitDone("g");
-    expect(done.nodes.a.status).toBe("failed");
+    expect(done.nodes.a.status).toBe("held");
     expect(done.nodes.a.failure).toMatch(/Check command failed/);
   }, 120_000);
 
@@ -398,9 +395,9 @@ setTimeout(() => process.exit(0), 500);
     await until("the next waiter to run", () => readFileSync(process.env.GV_CHECK_LOG!, "utf8").includes("SURVIVOR_NEXT"), 12_000);
     const done = await until("B to finish", async () => (await view("g"))?.nodes.b?.status === "done" ? view("g") : null, 10_000);
     const message = `check process could not be stopped (pid ${group}); kill it manually\ncheck stderr before stop\n`;
-    expect(done!.nodes.a.status).toBe("failed");
+    expect(done!.nodes.a.status).toBe("held");
     expect(done!.nodes.a.failure).toBe(message);
-    expect(done!.inbox.some((i) => i.kind === "failed" && i.node === "a" && !i.resolved && i.text === message)).toBe(true);
+    expect(done!.inbox.some((i) => i.kind === "raise" && i.node === "a" && !i.resolved && i.text === message)).toBe(true);
   }, 30_000);
 
   it("records the real failure when a tool task is aborted concurrently", async () => {
@@ -409,9 +406,9 @@ setTimeout(() => process.exit(0), 500);
     process.env.GV_TEST_ABORT_NODE = "a";
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const done = await waitDone("g");
-    expect(done.nodes.a.status).toBe("failed");
+    expect(done.nodes.a.status).toBe("held");
     expect(done.nodes.a.failure).toMatch(/^Check command failed \(false,/);
-    expect(done.inbox.some((i) => i.kind === "failed" && i.node === "a" && !i.resolved && /^Check command failed \(false,/.test(i.text))).toBe(true);
+    expect(done.inbox.some((i) => i.kind === "raise" && i.node === "a" && !i.resolved && /^Check command failed \(false,/.test(i.text))).toBe(true);
   }, 120_000);
 
   it("keeps the last 64 KiB of check output and shows its tail", async () => {
@@ -420,7 +417,7 @@ setTimeout(() => process.exit(0), 500);
     writeFileSync(join(dir, "huge.js"), `process.stdout.write('A'.repeat(70000) + 'TAILMARK'); process.exit(1);\n`);
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const done = await waitDone("g");
-    expect(done.nodes.a.status).toBe("failed");
+    expect(done.nodes.a.status).toBe("held");
     const fail = done.nodes.a.failure!;
     expect(fail).toContain("TAILMARK");
     expect(fail.length).toBeGreaterThan(65_000);
@@ -434,7 +431,7 @@ setTimeout(() => process.exit(0), 500);
     writeFileSync(join(dir, "huge-utf8.js"), `process.stdout.write('€'.repeat(21846) + 'UTF8TAIL'); process.exit(1);\n`);
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const done = await waitDone("g");
-    expect(done.nodes.a.status).toBe("failed");
+    expect(done.nodes.a.status).toBe("held");
     const fail = done.nodes.a.failure!;
     const output = fail.slice(fail.indexOf(":\n") + 2);
     expect(output.startsWith("€")).toBe(true);
@@ -449,7 +446,7 @@ setTimeout(() => process.exit(0), 500);
     writeFileSync(join(dir, "check-strict.js"), "console.error('intentional check failure'); process.exit(1);\n");
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const failed = await waitDone("g");
-    expect(failed.nodes.a.status).toBe("failed");
+    expect(failed.nodes.a.status).toBe("held");
     expect(failed.nodes.a.failure).toMatch(/Check command failed.*exit 1.*intentional check failure/s);
 
     // Fix the check in the same folder; no git branch to bring up to date.
@@ -460,8 +457,8 @@ setTimeout(() => process.exit(0), 500);
     expect(done.nodes.a.status, done.nodes.a.failure).toBe("done");
     expect(readFileSync(join(dir, "src/a.ts"), "utf8")).toBe("ok");
     const items = (await engine!.items(done.nodes.a.conversationId!)).items as any[];
-    const continuation = items.find((i) => i.kind === "user" && /Inspect the files you already wrote/.test(i.text ?? ""));
-    expect(continuation?.text).toMatch(/repair/s);
+    const continuation = items.find((i) => i.kind === "user" && /The output check failed/.test(i.text ?? ""));
+    expect(continuation?.text).toMatch(/repair/is);
   }, 120_000);
 
   it("fails a node whose literal output is missing", async () => {
@@ -485,7 +482,7 @@ setTimeout(() => process.exit(0), 500);
       nodes: [one(node("a", "A", "WRITE src/a.ts|ok; SUBMIT", ["src/a.ts"], "git commit -m evil"))], edges: [] });
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const done = await waitDone("g");
-    expect(done.nodes.a.status).toBe("failed");
+    expect(done.nodes.a.status).toBe("held");
     expect(done.nodes.a.failure).toMatch(/Check command blocked.*git history/s);
   }, 120_000);
 

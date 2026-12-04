@@ -21,6 +21,7 @@ export interface GraphSummary {
   status: string;
   counts: Record<string, number>;
   needYou: number;
+  maxAttemptRaises?: string[];
   draft?: boolean;
   invalid?: boolean;
   /** Set when the graph uses removed features: read-only, cannot be started. */

@@ -1,6 +1,6 @@
 import type { RunDocState } from "./run.ts";
 
-export type RaiseKind = "check-failed" | "loop-exhausted" | "max-attempts" | "conflict" | "contract" | "changes-requested" | "base-moved" | "merge-denied";
+export type RaiseKind = "node-failed" | "check-failed" | "loop-exhausted" | "max-attempts" | "conflict" | "contract" | "changes-requested" | "base-moved" | "merge-denied";
 
 /** Apply a raise in the same durable transaction as any associated node state. */
 export function raise(run: RunDocState, nodeId: string, kind: RaiseKind, details: string): void {

@@ -319,7 +319,7 @@ describe("POST /graphs/:name/nodes/:node/messages", () => {
     const live = await until("run/done/fail/ask settled", async () => {
       const v = await view("g");
       const s = (n: string) => v?.nodes[n]?.status;
-      return v && s("run") === "running" && s("done") === "done" && s("ask") === "running" && s("fail") === "failed" && v.inbox.some((i) => i.kind === "question" && !i.resolved) ? v : null;
+      return v && s("run") === "running" && s("done") === "done" && s("ask") === "running" && s("fail") === "needs-user" && v.inbox.some((i) => i.kind === "question" && !i.resolved) ? v : null;
     }, 60_000);
     expect(live.nodes.wait?.status).not.toBe("running");
 

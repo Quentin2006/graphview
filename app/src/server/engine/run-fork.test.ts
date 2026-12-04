@@ -105,7 +105,7 @@ const worktreeCount = () => git("worktree", "list", "--porcelain").split("\n").f
 
 describe("fork workspaces and retries", () => {
   it("an uncommitted upstream output is visible in both branches; branches are isolated from each other and main", async () => {
-    setRunSettings({ maxAttempts: 1 }); // the conflicting join cannot finish: fail it on the first attempt
+    setRunSettings({ maxAttempts: 1 }); // the conflicting join cannot finish: stop it on the first attempt
     await setup(forkGraph(
       agent("up", "WRITE base.txt|base; SUBMIT", ["base.txt"]),
       agent("left", "WRITE shared.txt|left; SUBMIT", ["shared.txt"]),
@@ -120,7 +120,7 @@ describe("fork workspaces and retries", () => {
     expect(v.nodes.left.status).toBe("done");
     expect(v.nodes.right.status).toBe("done");
     // Both branches changed shared.txt, so the join starts its resolver; with no instructions it cannot finish.
-    expect(v.nodes.join.status).toBe("failed");
+    expect(v.nodes.join.status).toBe("needs-user");
     expect(v.nodes.join.failure).toContain("no valid submit_output");
     expect(v.nodes.join.conflicts).toEqual(["shared.txt"]);
     expect(v.status).toBe("attention");
@@ -183,7 +183,7 @@ describe("fork workspaces and retries", () => {
     expect(worktreeCount()).toBe(1);
   }, 120_000);
 
-  it("maxAttempts=2 auto-retries a failing check once, then succeeds without an inbox failure", async () => {
+  it("re-prompts a failing check once, then succeeds within the same attempt", async () => {
     setRunSettings({ maxAttempts: 2 });
     const flaky: GraphNode = {
       ...agent("up", "WRITE base.txt|base; SUBMIT; SUBMIT; SUBMIT", ["base.txt"]),
@@ -195,7 +195,8 @@ describe("fork workspaces and retries", () => {
     const v = await waitDone("g");
     expect(v.status).toBe("done");
     expect(v.nodes.up.status).toBe("done");
-    expect(v.nodes.up.attempt).toBe(2);
+    expect(v.nodes.up.attempt).toBe(1);
+    expect(v.nodes.up.checkFailures).toBe(1);
     expect(v.nodes.up.maxAttempts).toBe(2);
     expect(v.inbox.filter((i) => i.kind === "failed")).toEqual([]);
   }, 120_000);

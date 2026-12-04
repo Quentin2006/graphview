@@ -13,7 +13,7 @@ export interface OutputContract {
   /** Every node also hands over a written summary. */
   summary: true;
   /** Optional check command run in the node's workspace before its output is accepted. */
-  check?: string;
+  check?: string | null;
 }
 
 export type NodeKind = "agent" | "condition" | "join" | "milestone";

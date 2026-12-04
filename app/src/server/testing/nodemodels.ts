@@ -4,7 +4,7 @@
 //   BASH <command>          -> tool bash(command)
 //   ASK <question>          -> tool ask_user(question)
 //   SUBMIT                  -> tool submit_output(files=the node's declared outputs, summary)
-//   SUBMIT_ROUTE <name>     -> tool submit_output(..., route=name) for a node that feeds a condition
+//   SUBMIT_ROUTE <name>     -> tool submit_route(route=name, reason) in a condition
 //   SUBMIT ON RETRY         -> end the turn until a repair message arrives, then submit
 // When the plan is exhausted the model ends its turn with a plain text reply.
 import type { Message } from "@earendil-works/pi-ai";
@@ -42,6 +42,8 @@ export function nodeModels() {
     const lastUser = msgs.findLastIndex((m) => m.role === "user");
     if (msgs.slice(lastUser + 1).some((m) => m.role === "toolResult" && textOf(m.content).includes("Graphview restarts the node automatically")))
       return fauxAssistantMessage("Waiting for the next attempt.");
+    if (msgs.slice(lastUser + 1).some((m) => m.role === "toolResult" && textOf(m.content).includes("Stop here.")) && sys.includes("# Routing decision"))
+      return fauxAssistantMessage("Route recorded.");
     const toolResults = msgs.filter((m) => m.role === "toolResult");
     const firstMessage = textOf(msgs.find((m) => m.role === "user")?.content);
     const outputs = declaredOutputs(firstMessage);
@@ -65,12 +67,12 @@ export function nodeModels() {
     }
     if (action === "SUBMIT ON RETRY") {
       const lastUser = msgs.findLast((m) => m.role === "user");
-      if (!textOf(lastUser?.content).startsWith("Your previous attempt failed")) {
+      if (!/Your previous attempt failed|The output check failed/.test(textOf(lastUser?.content))) {
         return fauxAssistantMessage("Waiting for a retry.");
       }
     }
-    if (action.startsWith("SUBMIT_ROUTE ")) {
-      return fauxAssistantMessage(fauxToolCall("submit_output", { files: outputs, summary: "done: SUBMIT", route: action.slice("SUBMIT_ROUTE ".length).trim() }), { stopReason: "toolUse" });
+    if (action === "DEFAULT_ROUTE" || action.startsWith("SUBMIT_ROUTE ")) {
+      return fauxAssistantMessage(fauxToolCall("submit_route", { reason: "faux condition decision", ...(action === "DEFAULT_ROUTE" ? {} : { route: action.slice("SUBMIT_ROUTE ".length).trim() }) }), { stopReason: "toolUse" });
     }
     if (action === "SUBMIT" || action === "SUBMIT ON RETRY") {
       return fauxAssistantMessage(fauxToolCall("submit_output", { files: outputs, summary: "done: SUBMIT" }), { stopReason: "toolUse" });

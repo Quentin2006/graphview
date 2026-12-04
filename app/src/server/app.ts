@@ -7,7 +7,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readdir, rm, stat } from "node:fs/promises";
 import { loadGraph, validateGraph } from "../shared/validate.ts";
 import type { Graph } from "../shared/types.ts";
-import type { LiveRunState } from "../shared/runstate.ts";
+import { maxAttemptRaiseIds, type LiveRunState } from "../shared/runstate.ts";
 import { readJson, writeAtomic } from "./fsutil.ts";
 import {
   applyProposal, createArchitectForGraph, deleteGraphState, discardProposal, listArchitects, maxAttachments, readArchitect, readProposal,
@@ -195,10 +195,12 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
           }
           const counts: Record<string, number> = {};
           for (const n of Object.values(live?.nodes ?? {})) counts[n.status] = (counts[n.status] ?? 0) + 1;
+          const maxAttemptRaises = loaded?.legacy ? [] : maxAttemptRaiseIds(live);
           list.push({
             name, title, goal: graph.goal, version: graph.version, status: live?.status ?? "draft",
             counts: Object.keys(counts).length ? counts : { waiting: graph.nodes.length },
             needYou: (live?.inbox.filter((i) => !i.resolved).length ?? 0) + (proposal ? 1 : 0) + skillProposals.length,
+            ...(maxAttemptRaises.length ? { maxAttemptRaises } : {}),
             model: graph.defaultModel ?? meta?.model, draft: false,
             ...(loaded?.legacy ? { legacy: loaded.legacy } : {}),
             lastActivity: await lastActivity(name, proposal?.createdAt),

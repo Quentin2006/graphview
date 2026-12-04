@@ -102,14 +102,14 @@ describe("retries and the gate", () => {
     expect(v.nodes.a.status).toBe("done");
   }, 60_000);
 
-  it("agent retries default to 5 attempts and then fail into the inbox", async () => {
-    await setup(graph("g", [agent("a", "SUBMIT", ["missing.txt"])], []));
+  it("agent attempts that end without a submission stop at the configured limit", async () => {
+    await setup(graph("g", [agent("a", "", ["missing.txt"])], []));
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const v = await waitDone("g");
-    expect(v.nodes.a.status).toBe("failed");
+    expect(v.nodes.a.status).toBe("needs-user");
     expect(v.nodes.a.attempt).toBe(5);
     expect(v.nodes.a.maxAttempts).toBe(5);
-    expect(v.inbox.filter((i) => i.kind === "failed" && i.node === "a" && !i.resolved)).toHaveLength(1);
+    expect(v.inbox.filter((i) => !i.resolved)).toMatchObject([{ kind: "raise", node: "a", reason: "max-attempts" }]);
   }, 60_000);
 });
 
@@ -179,12 +179,13 @@ describe("fork edge cases", () => {
     ], [fork("up", "left"), fork("up", "right"), edge("left", "join"), edge("right", "join")]);
     await setup(g, { git: true });
     expect((await post("/api/graphs/g/run")).status).toBe(200);
-    const v = await until("left failed", async () => {
+    const v = await until("left raised", async () => {
       const x = await view("g");
-      return x?.nodes.left?.status === "failed" && x.nodes.right?.status === "done" ? x : null;
+      return x?.nodes.left?.status === "held" && x.nodes.right?.status === "done" ? x : null;
     });
     expect(v.nodes.right.status).toBe("done");
     expect(v.nodes.join.status).toBe("waiting");
+    expect(v.inbox.filter((i) => !i.resolved)).toMatchObject([{ kind: "raise", node: "left", reason: "contract" }]);
     expect(readFileSync(pathJoin(worktreeDir("g", "up", "right"), "ok.txt"), "utf8")).toBe("ok\n");
     expect(existsSync(pathJoin(dir, "ok.txt"))).toBe(false); // the join never merged anything
     expect(existsSync(worktreeDir("g", "up", "left"))).toBe(true);
@@ -221,6 +222,7 @@ describe("join safeguards", () => {
     expect(v.status).toBe("done");
     expect(v.nodes.join.status).toBe("done");
     expect(v.nodes.join.conversationId).not.toBeNull();
+    expect(v.nodes.join).toMatchObject({ checkFailures: 1, attempt: 1 });
     expect(read("base.txt")).toBe("fixed");
     expect(worktreeCount()).toBe(1);
   }, 60_000);

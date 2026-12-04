@@ -2,7 +2,7 @@
 
 import type { NodeKind } from "./types.ts";
 
-export type NodeStatus = "waiting" | "running" | "done" | "failed" | "skipped" | "held";
+export type NodeStatus = "waiting" | "running" | "done" | "failed" | "skipped" | "held" | "needs-user";
 export type GraphStatus = "draft" | "running" | "paused" | "done" | "attention" | "finished";
 
 /** Where a node ran. Container nodes get a lane clone and a container. */
@@ -62,8 +62,12 @@ export interface LiveNode {
   lastModelError?: string;
   /** True when Retry would continue the node's existing conversation. */
   resumable?: boolean;
-  /** Condition: the chosen route; agent feeding a condition: the route it submitted. */
+  /** Condition: the chosen route. */
   route?: string;
+  routeReason?: string;
+  /** Back-edge pass counts keyed by target node ID on the source condition. */
+  loopPasses?: Record<string, number>;
+  checkFailures?: number;
   /** Effective isolation of this node's execution ("container" by default). */
   isolation?: NodeIsolation;
   /** Lane id and container used by this node (container nodes). */
@@ -111,4 +115,10 @@ export interface LiveRunState {
   /** When the graph was finished, and the status it had before finishing. */
   finishedAt?: string;
   previousStatus?: GraphStatus;
+}
+
+/** Identify newly stopped nodes even if another inbox item was resolved between client polls. */
+export function maxAttemptRaiseIds(run: LiveRunState | null | undefined): string[] {
+  return run?.inbox.filter((i) => !i.resolved && i.kind === "raise" && i.reason === "max-attempts" &&
+    run.nodes[i.node]?.status === "needs-user").map((i) => i.id) ?? [];
 }

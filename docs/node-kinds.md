@@ -151,6 +151,16 @@ Sets node status to `"held"` (others continue), creates inbox item of type `"rai
 
 If the graph has an Architect, every raise (also `node-failed`, `base-moved`, `merge-denied`) queues a **hidden system turn** to its conversation (not a user message; the chat never shows it). The raise inbox item carries `to: "architect"`; the node stays held and the other nodes keep running. The Architect resolves it with a run-control action (`restart_node`, `release_node`, `message_node`, `edit_graph`, `pause_run`/`resume_run`) or calls `notify_user`. A raise still unresolved when the Architect's turn ends (or after a server restart) is handed to the user (`to: "user"`, needs-you item + notification). Without an Architect the user handles it. Every run-control action is logged in the run state (`actions`: id, time, tool, title, reasoning, details), served with the run view and `GET /graphs/:name/run/actions`, and streamed as an `action` event on the run stream. When a run starts, the Architect conversation is compacted.
 
+### Architect run control
+
+While a graph runs, the Architect acts as its operator. A raise wakes it with a hidden system turn; it should:
+
+1. **Fix it itself first.** Inspect the run, then use a run-control tool: `edit_graph` (a complete updated graph, validated like a proposal), `restart_node` (continue, or `fresh: true`), `message_node` (steer a running node), `release_node` (let a held node continue) or `pause_run`/`resume_run`. A node stays held until it is released or restarted.
+2. **Stay within the goal.** Edits must serve the goal and the user's plan. `edit_graph` cannot change the goal; that needs `propose_graph` and the user's Apply.
+3. **Notify the user only when something really goes wrong**, with `notify_user` (a needs-you item plus a desktop notification). A raise still unresolved at the end of its turn is handed to the user automatically.
+
+Every action is logged with its reasoning and shown as a card in the Architect panel; a node held by an open Architect raise reads "held · Architect" on the canvas, and raises the Architect is handling don't count as needs-you.
+
 ### Global limits (never graph fields)
 
 All numeric bounds live in **Run settings** (`settings.json`, global, not per-project). The Architect must not be able to set these on any graph or node.

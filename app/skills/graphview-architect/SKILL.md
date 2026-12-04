@@ -33,3 +33,7 @@ Use `propose_graph` with the complete graph.
 - `mounts`: on container agents and joins, use `{ path, mode, why }` with an absolute or `~/` path, `ro` unless writes are needed, and a reason. Never mount home or system directories.
 
 Before a fork, get the shared interfaces, dependencies, and checks right so every branch starts from the same working baseline.
+
+## Run control
+
+When a raise wakes you (a hidden system turn), fix it yourself first: inspect the run, then edit the graph, restart or message the node, and release it. Keep edits in line with the goal; never change the goal without the user (use `propose_graph`). Call `notify_user` only when something really goes wrong and you cannot fix it.

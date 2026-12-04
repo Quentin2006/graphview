@@ -61,10 +61,7 @@ function flakyModels(failFirst = 0, errorText = CONNECT_TIMEOUT, onlyWhenPrompt?
     }
     if (action?.startsWith("ASK ")) return fauxAssistantMessage(fauxToolCall("ask_user", { question: action.slice(4) }), { stopReason: "toolUse" });
     if (action?.startsWith("BASH ")) return fauxAssistantMessage(fauxToolCall("bash", { command: action.slice(5) }), { stopReason: "toolUse" });
-    if (action?.startsWith("COMMIT ")) {
-      const rest = action.slice(7), i = rest.indexOf("|");
-      return fauxAssistantMessage(fauxToolCall("commit", { message: rest.slice(0, i).trim(), files: rest.slice(i + 1).split(",").map((s) => s.trim()) }), { stopReason: "toolUse" });
-    }
+    if (action === "APPROVE") return fauxAssistantMessage(fauxToolCall("submit_output", { files: [], summary: "Looks good", verdict: "approve" }), { stopReason: "toolUse" });
     return fauxAssistantMessage("idle.");
   };
   faux.appendResponses(Array.from({ length: 2000 }, () => reply as any));
@@ -87,7 +84,7 @@ afterEach(async () => {
   await engine?.close().catch(() => {});
   engine = undefined;
   app = undefined;
-  for (const k of ["GRAPHVIEW_DATA_DIR", "GV_RESUME_DELAYS_MS"]) delete process.env[k];
+  for (const k of ["GRAPHVIEW_DATA_DIR", "GV_RESUME_DELAYS_MS", "GV_TEST_HOST_ISOLATION"]) delete process.env[k];
 });
 
 const agent = (id: string, directive: string, outputs: string[], check?: string): GraphNode => ({
@@ -102,11 +99,12 @@ async function setup(graph: Graph, failFirst = 0, git = false, errorText = MODEL
   mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
   writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify({ ...graph, defaultModel: `${flaky.model.provider}/${flaky.model.modelId}` }, null, 2));
   if (git) {
+    process.env.GV_TEST_HOST_ISOLATION = "0";
     const gitCmd = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", env: {
       ...process.env, GIT_AUTHOR_NAME: "Example", GIT_AUTHOR_EMAIL: "example@example.invalid",
       GIT_COMMITTER_NAME: "Example", GIT_COMMITTER_EMAIL: "example@example.invalid",
     } });
-    gitCmd("init", "-q");
+    gitCmd("init", "-qb", "main");
     gitCmd("config", "user.name", "Example");
     gitCmd("config", "user.email", "example@example.invalid");
     writeFileSync(join(dir, "seed.txt"), "seed\n");
@@ -227,33 +225,20 @@ describe("node conversation resume", () => {
     expect((await post("/api/graphs/g/nodes/a/retry")).status).toBe(200);
     expect((await post("/api/graphs/g/nodes/a/retry", { fresh: true })).status).toBe(200);
   });
-
-  it("a milestone that resumes after a transient error keeps its tool filter and does not commit twice", async () => {
-    const upstream: GraphNode = { id: "up", title: "up", prompt: "DIRECTIVE: WRITE a.txt|A; SUBMIT", input: { files: [] }, output: { files: ["a.txt"], summary: true } };
-    const milestone: GraphNode = {
-      id: "m", title: "M", kind: "milestone", prompt: "DIRECTIVE: COMMIT feat: add|a.txt; SUBMIT",
-      input: { files: [] }, output: { files: [], summary: true },
-    };
-    const g = graphOf([upstream, milestone]);
-    g.edges = [{ from: "up", to: "m", label: "a" }];
-    await setup(g, 1, true, MODEL_ERROR, /DIRECTIVE: COMMIT/);
+  it("a transient milestone review error resumes in the visible conversation and delivers only once", async () => {
+    const up = { ...agent("up", "WRITE a.txt|A; SUBMIT", ["a.txt"]), isolation: "host" as const };
+    const m: GraphNode = { ...agent("m", "APPROVE", []), kind: "milestone" };
+    const graph = graphOf([up, m]);
+    graph.edges = [{ from: "up", to: "m", label: "a.txt" }];
+    setRunSettings({ mergeNeedsApproval: false });
+    await setup(graph, 1, true, MODEL_ERROR, /DIRECTIVE: APPROVE/);
     expect((await post("/api/graphs/g/run")).status).toBe(200);
-    // The first milestone model call is the failing one; the first model call is the milestone's; the error is transient and must resume in the SAME conversation.
-    await until("milestone resume", async () => {
-      const v = await view("g");
-      return v?.nodes.m?.resumes === 1 ? v : null;
-    });
-    const id = (await view("g"))!.nodes.m.conversationId!;
     const done = await waitDone("g");
-    expect(done.nodes.m.status).toBe("done");
-    expect(done.nodes.m.conversationId).toBe(id);
-    expect(done.nodes.m.commits).toHaveLength(1);
-    expect(flaky.state()).toBeGreaterThanOrEqual(2);
-    // The tool filter is durable per conversation: only the short continuation was submitted, with commit still available.
-    const items = (await engine!.items(id)).items as any[];
+    expect(done.nodes.m).toMatchObject({ status: "done", resumes: 1, attempt: 1 });
+    const items = (await engine!.items(done.nodes.m.conversationId!)).items;
     const continuation = items.findLast((i) => i.kind === "user");
-    expect(continuation?.text).toMatch(/previous model call failed/);
-    expect(continuation?.text).not.toMatch(/# Your input contract/);
-    expect(execFileSync("git", ["log", "--format=%s"], { cwd: dir, encoding: "utf8" }).split("\n").filter((s) => s === "feat: add")).toHaveLength(1);
-  }, 60_000);
+    expect(continuation && "text" in continuation && continuation.text).toMatch(/previous model call failed/);
+    expect(execFileSync("git", ["rev-list", "--count", "main"], { cwd: dir, encoding: "utf8" }).trim()).toBe("2");
+  });
+
 });

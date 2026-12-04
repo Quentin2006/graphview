@@ -3,7 +3,7 @@ import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 
-/** DIRECTIVE: WRITE path|content; BASH command; ASKOPT question|a,b; PICK branch|reason; COMMIT msg|a,b; SUBMIT. */
+/** DIRECTIVE: WRITE path|content; BASH command; ASKOPT question|a,b; PICK branch|reason; VERDICT approve|summary; SUBMIT. */
 export function directiveModels() {
   const faux = fauxProvider();
   const models = createModels();
@@ -18,6 +18,9 @@ export function directiveModels() {
     const plan = (/DIRECTIVE: (.*)/.exec(sys ? getSystemMessageText(sys as any) : "")?.[1] ?? "");
     const actions = plan.split(";").map((s) => s.trim()).filter(Boolean);
     const first = textOf(msgs.find((m) => m.role === "user")?.content);
+    const lastUser = msgs.findLastIndex((m) => m.role === "user");
+    if (msgs.slice(lastUser + 1).some((m) => m.role === "toolResult" && textOf(m.content).includes("Graphview restarts the node automatically")))
+      return fauxAssistantMessage("Waiting for the next attempt.");
     const action = actions[msgs.filter((m) => m.role === "toolResult").length];
     if (!action) return fauxAssistantMessage("node finished.");
     const arg = (prefix: string) => action.slice(prefix.length);
@@ -39,9 +42,9 @@ export function directiveModels() {
       const [branch, reason] = pair(arg("PICK "));
       return fauxAssistantMessage(fauxToolCall("pick_branch", { branch, reason }), { stopReason: "toolUse" });
     }
-    if (action.startsWith("COMMIT ")) {
-      const [message, list] = pair(arg("COMMIT "));
-      return fauxAssistantMessage(fauxToolCall("commit", { message, files: list.split(",").map((s) => s.trim()) }), { stopReason: "toolUse" });
+    if (action.startsWith("VERDICT ")) {
+      const [verdict, summary] = pair(arg("VERDICT "));
+      return fauxAssistantMessage(fauxToolCall("submit_output", { verdict, summary, files: [] }), { stopReason: "toolUse" });
     }
     if (action === "SUBMIT") return fauxAssistantMessage(fauxToolCall("submit_output", { files: outputs(first), summary: "done" }), { stopReason: "toolUse" });
     return fauxAssistantMessage("idle.");

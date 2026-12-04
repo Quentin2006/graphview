@@ -606,7 +606,7 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
           if (finished.unsaved) return c.json({ errors: [finished.error], unsaved: finished.unsaved }, 409);
           return c.json({ errors: [finished.error] }, 409);
         }
-        return c.json({ ok: true, previousStatus: finished.previousStatus });
+        return c.json(finished);
       });
     });
 
@@ -622,7 +622,7 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
           if (result.unsaved) return c.json({ errors: [result.error], unsaved: result.unsaved }, 409);
           return c.json({ errors: [result.error] }, 409);
         }
-        return c.json({ ok: true, previousStatus: result.previousStatus });
+        return c.json(result);
       });
     });
 
@@ -714,7 +714,7 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
       if (typeof taskId !== "number" || typeof allow !== "boolean") return c.json({ errors: ["taskId (number) and allow (boolean) are required"] }, 400);
       return (await engine.run.decideHeld(name, node, taskId, allow))
         ? c.json({ ok: true })
-        : c.json({ errors: ["no held command for that node and taskId"] }, 404);
+        : c.json({ errors: ["no held action for that node and taskId"] }, 404);
     });
 
     api.post("/graphs/:name/nodes/:node/retry", async (c) => {

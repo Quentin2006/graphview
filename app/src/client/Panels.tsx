@@ -4,9 +4,9 @@ import type { Graph, GraphNode } from "../shared/types.ts";
 import type { SkillProposal, SkillSummary } from "../shared/skills.ts";
 import { diffGraph, lineDiff } from "../shared/graphdiff.ts";
 import { diffCountsText } from "./proposalDiff.ts";
-import type { LiveInboxItem, LiveNode } from "../shared/runstate.ts";
+import type { GraphPrInfo, LiveInboxItem, LiveNode } from "../shared/runstate.ts";
 import { nodeKind } from "../shared/validate.ts";
-import { attemptLabel, conditionChoice, conditionRoutesLabel, joinModeLabel, kindLabel, milestoneSpecLabel, outputTail, parseCommitRequest, pickByLabel, pickQuestionOptions, shortHash, type LiveConditionFields } from "./kinds.ts";
+import { attemptLabel, conditionChoice, conditionRoutesLabel, joinModeLabel, kindLabel, milestoneSpecLabel, outputTail, pickByLabel, pickQuestionOptions, type LiveConditionFields } from "./kinds.ts";
 import type { ArchItem, StreamEvent } from "../shared/arch.ts";
 import { ApiError, type ProjectApi, type Proposal } from "./api.ts";
 import { displayStatus, isHeldStatus, ST, type RunNodeStatus } from "./status.ts";
@@ -712,13 +712,10 @@ function SkippedNote() {
   </div>;
 }
 
-/** Milestone outcome: short hashes (zero, one or several) and messages from the summary. */
+/** Milestone outcome and review summary. */
 function MilestoneResult({ live }: { live: LiveNode | null }) {
   return <div className="card kind-result">
     <div className="chead"><I.Flag /><h4>Graph review</h4></div>
-    {live?.commits?.length
-      ? <ul className="commits">{live.commits.map((c, i) => <li key={`${c}-${i}`}><code>{shortHash(c)}</code></li>)}</ul>
-      : null}
     {live?.summary && <div className="cbody"><Markdown text={live.summary} /></div>}
   </div>;
 }
@@ -727,10 +724,11 @@ function MilestoneResult({ live }: { live: LiveNode | null }) {
  * Node chat. The header shows the node's model: editable (auto = graph default) for waiting/failed nodes,
  * read-only (node.model ?? graph.defaultModel) otherwise. A change calls client.setNodeModel, then `onAction`.
  */
-export function NodePanel({ client, graph, node, status, live, inbox, onAction, onBack, readOnly = false }: {
+export function NodePanel({ client, graph, node, status, live, graphPr, inbox, onAction, onBack, readOnly = false }: {
   client: ProjectApi;
   graph: Graph; node: GraphNode; status: RunNodeStatus; live: (LiveNode & LiveConditionFields) | null;
   readOnly?: boolean;
+  graphPr?: GraphPrInfo;
   inbox: LiveInboxItem[]; onAction: () => void; onBack: () => void;
 }) {
   const [answer, setAnswer] = useState("");
@@ -793,7 +791,6 @@ export function NodePanel({ client, graph, node, status, live, inbox, onAction, 
     finally { setModelBusy(false); }
   };
 
-  const commitReq = held && held.reason === "milestone commit" ? parseCommitRequest(held.text) : null;
   const questionOpts = question ? pickQuestionOptions(node, graph, question.text, question.options) : [];
   let composer: ReactNode;
   if (readOnly) {
@@ -805,6 +802,8 @@ export function NodePanel({ client, graph, node, status, live, inbox, onAction, 
     composer = <div className="card attn">
       <div className="chead"><I.Alert /><h4>{status === "needs-user" ? "Needs your help" : "Held"}</h4></div>
       <div className="cbody">{details ? <Markdown text={details} /> : statusNote(status)}</div>
+      {raised && <div className="cactions"><button className="sm" disabled={busy}
+        onClick={() => void act(() => client.retryNode(graph.name, node.id))}>Retry</button></div>}
     </div>;
   } else if (question) {
     const sendAnswer = (value: string) => { if (value.trim()) void act(() => client.answer(graph.name, node.id, question.taskId!, value.trim())); };
@@ -820,19 +819,9 @@ export function NodePanel({ client, graph, node, status, live, inbox, onAction, 
       </div>
       <Composer value={answer} onChange={setAnswer} onSend={() => sendAnswer(answer)} canSend={!busy && !!answer.trim()} placeholder="Your answer…" />
     </>;
-  } else if (held && commitReq) {
-    composer = <div className="card attn">
-      <div className="chead"><I.Flag /><h4>Wants to commit</h4></div>
-      <div className="cbody"><b>Message:</b> {commitReq.message}</div>
-      {commitReq.files.length > 0 && <ul className="commit-files">{commitReq.files.map((f) => <li key={f}><code>{f}</code></li>)}</ul>}
-      <div className="cactions">
-        <button className="primary sm" disabled={busy} onClick={() => void act(() => client.decideHeld(graph.name, node.id, held.taskId!, true))}>Allow once</button>
-        <button className="danger sm" disabled={busy} onClick={() => void act(() => client.decideHeld(graph.name, node.id, held.taskId!, false))}>Deny</button>
-      </div>
-    </div>;
   } else if (held) {
     composer = <div className="card attn">
-      <div className="chead"><I.Shield /><h4>Wants to run a command</h4></div>
+      <div className="chead"><I.Shield /><h4>{held.reason === "graph PR merge" ? "Wants to merge the graph PR" : "Wants to run a command"}</h4></div>
       <pre className="cmd"><code>{held.text}</code></pre>
       <div className="cactions">
         <button className="primary sm" disabled={busy} onClick={() => void act(() => client.decideHeld(graph.name, node.id, held.taskId!, true))}>Allow once</button>
@@ -873,7 +862,7 @@ export function NodePanel({ client, graph, node, status, live, inbox, onAction, 
           <button className="iconbtn back" title="Back to Architect" aria-label="Back to Architect" onClick={onBack}><I.Back /></button>
           <h2 title={node.title}>{node.title}</h2>
           <Chip color={st.color} label={st.label} spin={status === "running"} />
-          {nodeKind(node) === "milestone" && <PrChip live={live} />}
+          {nodeKind(node) === "milestone" && <PrChip pr={graphPr} />}
         </div>
         <KindDetails node={node} live={live} />
         {!legacyCommand && <div className="phmodel">
@@ -902,7 +891,7 @@ export function NodePanel({ client, graph, node, status, live, inbox, onAction, 
         {nodeKind(node) === "milestone" && <MilestoneResult live={live} />}
         {legacyCommand && <LegacyTaskDetails node={node} live={live} />}
         {!readOnly && !legacyCommand && (
-          <ContainerView client={client} graph={graph.name} node={node} live={live} visible={pageVisible} />
+          <ContainerView client={client} graph={graph.name} node={node} live={live} visible={pageVisible} graphPr={nodeKind(node) === "milestone" ? graphPr : undefined} />
         )}
         {status === "skipped" && <SkippedNote />}
         {hasSession ? <>
@@ -914,7 +903,7 @@ export function NodePanel({ client, graph, node, status, live, inbox, onAction, 
       {(composer || (!readOnly && status === "running") || errors.length > 0) && <div className="dock"><div className="col">
         {composer}
         {!readOnly && status === "running" && <div className="cactions">
-          <button className="sm" disabled={busy} title={FRESH_RETRY_TITLE}
+          <button className="sm" disabled={busy} title="Restart in a new conversation. Uncommitted lane changes are saved in a recoverable stash."
             onClick={() => void act(() => client.retryNode(graph.name, node.id, { fresh: true }))}>Start fresh</button>
         </div>}
         <Errors errors={errors} />

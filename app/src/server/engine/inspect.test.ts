@@ -43,7 +43,7 @@ describe("formatRunOverview", () => {
       nodes: {
         build: { status: "done", conversationId: 1, attempt: 2, maxAttempts: 3, summary: "wrote a.ts", outputFiles: ["src/a.ts", "src/b.ts"] },
         test: { status: "failed", conversationId: null, exitCode: 2, failure: "npm test failed", outputFiles: [] },
-        ship: { status: "running", conversationId: 3, kind: "milestone", commits: ["abc123"], outputFiles: [] },
+        ship: { status: "running", conversationId: 3, kind: "milestone", outputFiles: [] },
       },
       inbox: [
         { id: "i1", kind: "question", node: "build", conversationId: 1, taskId: 7, text: "Which approach?" },
@@ -57,7 +57,7 @@ describe("formatRunOverview", () => {
     expect(out).toContain("status: done attempt=2/3 conversation=1");
     expect(out).toContain("outputFiles: 2: src/a.ts, src/b.ts");
     expect(out).toContain("status: failed exitCode=2");
-    expect(out).toContain("status: running commits=abc123 conversation=3");
+    expect(out).toContain("status: running conversation=3");
     expect(out).toContain("Title of wait [agent]\nstatus: waiting (not started)");
     expect(out).toContain("question node=build");
     expect(out).toContain("held node=test reason=destructive");

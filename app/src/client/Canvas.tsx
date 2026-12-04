@@ -5,7 +5,7 @@ import {
   type EdgeProps, type NodeProps, type Edge, type Node,
 } from "@xyflow/react";
 import type { Graph, GraphNode } from "../shared/types.ts";
-import type { LiveNode } from "../shared/runstate.ts";
+import type { GraphPrInfo, LiveNode } from "../shared/runstate.ts";
 import { backEdges } from "../shared/validate.ts";
 import type { GraphDiff } from "../shared/graphdiff.ts";
 import { NODE_W, estimateNodeHeight, layoutGraph } from "./layout.ts";
@@ -180,7 +180,7 @@ export type CanvasMode = "current" | "proposed";
 export function Canvas({ graph, statuses, selection, onSelect, live, attention, legacy, diff, mode = "current", onModeChange }: {
   graph: Graph; statuses: Statuses; selection: Selection; onSelect: (s: Selection) => void;
   /** Optional live run state: supplies the current attempt on node cards. */
-  live?: { nodes: Record<string, LiveNode & LiveConditionFields> } | null;
+  live?: { nodes: Record<string, LiveNode & LiveConditionFields>; graphPr?: GraphPrInfo } | null;
   /** Node ids waiting for the user (open question or held command): shown with a '!' badge. */
   attention?: Record<string, boolean>;
   legacy?: string;
@@ -225,7 +225,7 @@ export function Canvas({ graph, statuses, selection, onSelect, live, attention, 
         tint: inDiff ? "" : branchTint(workspace, workspaces), workspace,
         diffStatus: deco?.status, diffTag: deco?.tag, diffDetail: deco?.detail,
         isolation: inDiff ? undefined : effectiveIsolation(n) === "host" ? "host" : undefined,
-        prState: !inDiff && n.kind === "milestone" ? live?.nodes[n.id]?.pr?.state : undefined,
+        prState: !inDiff && n.kind === "milestone" ? live?.graphPr?.state : undefined,
       },
       initialWidth: NODE_W, initialHeight: estimateNodeHeight(n.title, detailRows.get(n.id), n),
       draggable: false, connectable: false,

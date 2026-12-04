@@ -267,7 +267,9 @@ describe("branch-model forks and joins", () => {
     expect(v.nodes.left.status).toBe("done");
     expect(v.nodes.right.status).toBe("done");
     expect(v.nodes.join.status).toBe("done");
-    for (const root of ["left", "right"]) expect(git("rev-parse", "--verify", `gv/g/f/${root}`)).toMatch(/^[0-9a-f]{40}$/);
+    const source = git("rev-parse", "gv/g/l/up");
+    for (const root of ["left", "right"]) expect(git("rev-parse", `gv/g/f/${root}^`)).toBe(source);
+    expect(v.nodes.join.conversationId).toBeNull();
     const lanes = Object.values(v.lanes ?? {});
     expect(lanes.length).toBeGreaterThanOrEqual(4);
     expect(lanes.every((l: any) => existsSync(join(l.dir, ".git")))).toBe(true);

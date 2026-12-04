@@ -32,7 +32,6 @@ function statusOf(live: LiveNode | undefined): string {
     ["attempt", live.attempt !== undefined ? `${live.attempt}/${live.maxAttempts ?? "?"}` : undefined],
     ["exitCode", val(live.exitCode)],
     ["route", live.route],
-    ["commits", live.commits?.length ? live.commits.join(", ") : undefined],
     ["resumes", live.resumes !== undefined ? `${live.resumes}${live.maxResumes !== undefined ? `/${live.maxResumes}` : ""}` : undefined],
     ["lastModelError", live.lastModelError ? head(live.lastModelError, 300) : undefined],
     ["resumeAt", live.resumeAt],

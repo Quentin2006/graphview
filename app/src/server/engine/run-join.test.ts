@@ -1,5 +1,6 @@
-// Join (merge-all, pick-one, resolver) and Milestone commits against a real temporary git repo.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+// Join (merge-all, pick-one, resolver) integration tests.
+import { agent as laneAgent, deliveryFixture, edge as laneEdge, graphOf } from "../testing/delivery.ts";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -27,7 +28,7 @@ async function until<T>(what: string, fn: () => Promise<T | undefined | null | f
 /**
  * Test-only deterministic faux model. `DIRECTIVE: <plan>` in the node prompt is a `;`-separated action list:
  *   WRITE <path>|<content>, BASH <command>, ASK <question>, ASKOPT <question>|<a,b>,
- *   PICK <branch>|<reason>, COMMIT <msg>|<a,b>, SUBMIT
+ *   PICK <branch>|<reason>, SUBMIT
  * The model replays from the durable transcript; the action index is the number of tool results so far.
  */
 function joinModels() {
@@ -63,10 +64,6 @@ function joinModels() {
       const rest = action.slice(5), i = rest.indexOf("|");
       return fauxAssistantMessage(fauxToolCall("pick_branch", { branch: rest.slice(0, i).trim(), reason: rest.slice(i + 1) }), { stopReason: "toolUse" });
     }
-    if (action.startsWith("COMMIT ")) {
-      const rest = action.slice(7), i = rest.indexOf("|");
-      return fauxAssistantMessage(fauxToolCall("commit", { message: rest.slice(0, i).trim(), files: rest.slice(i + 1).split(",").map((s) => s.trim()) }), { stopReason: "toolUse" });
-    }
     if (action === "SUBMIT") return fauxAssistantMessage(fauxToolCall("submit_output", { files: outputs, summary: "done" }), { stopReason: "toolUse" });
     return fauxAssistantMessage("idle.");
   };
@@ -101,12 +98,7 @@ function joinNode(directive: string, opts: GraphNode["join"], outputs: string[] 
     input: { files: [] }, output: { files: outputs, summary: true, ...(check ? { check } : {}) },
   };
 }
-function milestone(id: string, directive: string): GraphNode {
-  return {
-    id, title: id, kind: "milestone", prompt: `DIRECTIVE: ${directive}`,
-    input: { files: [] }, output: { files: [], summary: true },
-  };
-}
+
 
 async function setup(graph: Graph) {
   setRunSettings({ ...runSettings(), parallelCap: 6 }); // wide forks run all their branches at once
@@ -160,7 +152,7 @@ function forkGraph(roots: GraphNode[], join: GraphNode, source = "up"): Graph {
   };
 }
 
-describe("join and milestone nodes", () => {
+describe("legacy worktree joins", () => {
   it("merge-all of two clean branches finishes with no conversation and removes the worktrees", async () => {
     await setup(forkGraph([
       agent("left", "WRITE left.txt|L; SUBMIT", ["left.txt"]),
@@ -336,45 +328,22 @@ describe("join and milestone nodes", () => {
     expect(v.nodes.join.status).toBe("done");
     expect(readFileSync(join(dir, "conflict.txt"), "utf8")).toBe("resolved");
   }, 120_000);
+});
 
-  it("a milestone commits only graph-produced files and rejects others", async () => {
-    await setup(forkGraph([
-      agent("left", "WRITE a.txt|A; SUBMIT", ["a.txt"]),
-      agent("right", "WRITE b.txt|B; SUBMIT", ["b.txt"]),
-    ], joinNode("", { mode: "merge-all" }, ["a.txt", "b.txt"])));
-    // Add the milestone after its parents are known (validation was already done by the graph helper).
-    const g = JSON.parse(readFileSync(join(dir, ".graph/g/graph.json"), "utf8")) as Graph;
-    g.nodes.push(milestone("commit", "COMMIT bad message|unrelated.txt; COMMIT feat: add files|a.txt,b.txt; SUBMIT"));
-    g.edges.push({ from: "join", to: "commit", label: "merged" });
-    writeFileSync(join(dir, ".graph/g/graph.json"), JSON.stringify(g, null, 2));
-    writeFileSync(join(dir, "unrelated.txt"), "do not commit\n");
-    expect((await post("/api/graphs/g/run")).status).toBe(200);
-    const v = await waitDone("g");
-    expect(v.status).toBe("done");
-    expect(v.nodes.commit.status).toBe("done");
-    expect(v.nodes.commit.commits).toHaveLength(1);
-    expect(git("log", "-1", "--format=%s")).toBe("feat: add files");
-    expect(git("show", "--name-only", "--format=", "HEAD").split("\n").filter(Boolean).sort()).toEqual(["a.txt", "b.txt"]);
-    expect(git("status", "--porcelain")).toContain("?? unrelated.txt"); // never committed
-  }, 120_000);
-
-  it("a replayed commit call records the same sha without a second commit", async () => {
-    await setup(forkGraph([
-      agent("left", "WRITE only.txt|only; SUBMIT", ["only.txt"]),
-      agent("right", "SUBMIT", []),
-    ], joinNode("", { mode: "merge-all" })));
-    const g = JSON.parse(readFileSync(join(dir, ".graph/g/graph.json"), "utf8")) as Graph;
-    g.nodes.push(milestone("commit", "COMMIT feat: one|a.txt,only.txt; COMMIT again: two|a.txt,only.txt; SUBMIT"));
-    g.edges.push({ from: "join", to: "commit", label: "merged" });
-    // a.txt is graph-produced by a command in main? Give the milestone a declared upstream output instead:
-    // A replay of the same commit call (after a restart) must not create a second commit.
-    g.nodes[g.nodes.findIndex((n) => n.id === "commit")].prompt =
-      "DIRECTIVE: COMMIT feat: one|only.txt; COMMIT feat: one|only.txt; SUBMIT";
-    writeFileSync(join(dir, ".graph/g/graph.json"), JSON.stringify(g, null, 2));
-    expect((await post("/api/graphs/g/run")).status).toBe(200);
-    const v = await waitDone("g");
-    expect(v.nodes.commit.status).toBe("done");
-    expect(v.nodes.commit.commits).toHaveLength(1);
-    expect(git("log", "--oneline").split("\n").length).toBe(2); // initial + exactly one milestone commit
-  }, 120_000);
+it("resolves a fork conflict in the join lane and records both branches as ancestors", async () => {
+  const run = deliveryFixture(graphOf([
+    laneAgent("root", "SUBMIT"), laneAgent("left", "WRITE common.txt|left; SUBMIT", ["common.txt"]),
+    laneAgent("right", "WRITE common.txt|right; SUBMIT", ["common.txt"]),
+    laneAgent("join", "WRITE common.txt|resolved; SUBMIT", ["common.txt"], {
+      kind: "join", join: { mode: "merge-all" }, output: { files: ["common.txt"], summary: true, check: "grep -qx resolved common.txt" },
+    }),
+  ], [{ ...laneEdge("root", "left"), fork: true }, { ...laneEdge("root", "right"), fork: true }, laneEdge("left", "join"), laneEdge("right", "join")]));
+  try {
+    await run.open(); await run.start();
+    const done = await run.done();
+    expect(done.nodes.join).toMatchObject({ status: "done", conflicts: ["common.txt"], mergedBranches: ["left", "right"] });
+    expect(done.nodes.join.conversationId).not.toBeNull();
+    for (const branch of ["left", "right"]) expect(run.git(["merge-base", `gv/delivery/f/${branch}`, run.branch])).toBe(run.git(["rev-parse", `gv/delivery/f/${branch}`]));
+    expect(run.git(["show", `${run.branch}:common.txt`])).toBe("resolved");
+  } finally { await run.dispose(); vi.unstubAllEnvs(); }
 });

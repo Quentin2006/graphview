@@ -83,6 +83,10 @@ Then open http://127.0.0.1:4317 and sign in under **Settings -> Accounts** (Anth
 
 The server listens on `127.0.0.1:4317` (`PORT` changes the port). The default project is `PROJECT_DIR` (an absolute path) or the directory you start it in; more projects can be added from the sidebar.
 
+### Refreshing models
+
+Use **Settings → Models → Refresh models** to check for catalog changes and see the results. Graphview also refreshes automatically on start (at most once every six hours) and after signing in. Catalogs are cached in `~/.config/graphview/models-cache.json`; OpenCode models removed by the provider are hidden from the picker. Image support is detected from provider metadata first, with models.dev as a fallback; when support is unknown the model is treated as text-only. For custom endpoints, fetched image support is pre-filled when detected and can be changed before saving.
+
 ### Color schemes
 
 Settings -> Appearance offers four schemes: **System** follows your OS light/dark setting, **Light** and **Dark** are Graphview's built-in palettes, and **Omarchy** maps your active Omarchy desktop theme onto Graphview's colours (it falls back to System when no theme is available). The server reads the active theme from Omarchy's XDG state dir (`~/.local/state/omarchy/current/theme`, with `~/.config/omarchy/current/theme` as a legacy fallback) — `colors.toml`, `alacritty.toml`, `ghostty.conf` or `kitty.conf`, with the `light.mode` marker — and the client refreshes it while the page is visible. For a non-standard theme location, set `OMARCHY_THEME_DIR` before starting the server to point at the active theme directory. Omarchy is optional: on machines without it the other three schemes work as usual.

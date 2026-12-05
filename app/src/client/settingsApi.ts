@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import type {
-  CustomEndpoint, EndpointInput, EndpointPatch, LoginAnswer, LoginStarted, LoginState, LoginType, ModelOption,
+  CustomEndpoint, EndpointInput, EndpointPatch, LoginAnswer, LoginStarted, LoginState, LoginType, ModelOption, ModelsRefreshResult,
   PodmanStatus, PrBackend, ProbeInput, ProbeResult, ProviderStatus, SettingsPatch, SettingsView, TestResult, RunSettings,
 } from "../shared/settings.ts";
 
@@ -50,6 +50,7 @@ export const putSettings = (patch: SettingsPatch) => send("PUT", "/api/settings"
 export const putRunSettings = (patch: NonNullable<SettingsPatch["run"]>) =>
   send("PUT", "/api/settings/run", patch).then((r) => json<RunSettings>(r));
 export const getModels = (signal?: AbortSignal) => send("GET", "/api/models", undefined, signal).then((r) => json<ModelOption[]>(r));
+export const refreshModels = (providers?: string[]) => send("POST", "/api/models/refresh", { providers }).then((r) => json<ModelsRefreshResult>(r));
 /** Cached Podman detection; `refresh` forces a recheck (the dialog's Re-check button). */
 export const getPodmanStatus = (refresh = false, signal?: AbortSignal) =>
   send("GET", `/api/podman/status${refresh ? "?refresh=1" : ""}`, undefined, signal).then((r) => json<PodmanStatus>(r));
@@ -88,7 +89,7 @@ const listeners = new Set<() => void>();
 const notify = () => listeners.forEach((l) => l());
 
 function load(force: boolean): Promise<void> {
-  if (inflight) return inflight;
+  if (inflight) return force ? inflight.then(() => load(true)) : inflight;
   if (cache && !force) return Promise.resolve();
   inflight = getModels()
     .then((m) => { cache = m; cacheError = ""; })
@@ -99,7 +100,7 @@ function load(force: boolean): Promise<void> {
 }
 
 /** Drop the cached model list and reload it (call after accounts or endpoints change). */
-export function refreshModels(): Promise<void> { return load(true); }
+export function reloadModels(): Promise<void> { return load(true); }
 
 export interface UseModels {
   models: ModelOption[];

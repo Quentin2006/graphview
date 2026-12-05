@@ -7,6 +7,7 @@ import { createEngine } from "./engine/engine.ts";
 import { SkillStore } from "./skills.ts";
 import { createProposeSkillHandler } from "./architect.ts";
 import { createGraphviewModels } from "./engine/models.ts";
+import { initializeModelsRefreshedAt, refreshAllModels } from "./engine/model-refresh.ts";
 import { createProjects } from "./projects.ts";
 
 const appDir = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -14,7 +15,7 @@ const appDir = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const projectDir = process.env.PROJECT_DIR ? resolve(process.env.PROJECT_DIR) : process.cwd();
 
 // The server starts even with no provider configured, so the user can open Settings and log in.
-const { models, store, settings } = createGraphviewModels();
+const { models, store, settings, modelsStore } = createGraphviewModels();
 const defaultModel = await settings.resolveArchitectModel().catch(() => undefined);
 if (!defaultModel) console.log("[graphview] no model configured yet: open Settings in the browser to sign in");
 const skills = new SkillStore();
@@ -40,12 +41,24 @@ const app = createApp({
   ...(defaultModel ? { defaultModel } : {}),
   projects,
   skills,
-  settings: { models, store, settings },
+  settings: { models, store, settings, modelsStore },
 });
 
 // 127.0.0.1 only: no login, never exposed to the network.
 const server = serve({ fetch: app.fetch, hostname: "127.0.0.1", port }, (info) => {
   console.log(`Graphview server on http://127.0.0.1:${info.port}  project: ${projectDir}`);
+  void (async () => {
+    const ids = models.getProviders().map((provider) => provider.id);
+    const checked = await initializeModelsRefreshedAt(modelsStore, ids).catch(() => undefined);
+    // Restore persisted provider catalogs even when the network refresh is not due.
+    const restored = await models.refresh({ allowNetwork: false, signal: AbortSignal.timeout(30_000) });
+    for (const id of restored.errors.keys()) console.warn(`[graphview] model refresh failed for ${id}`);
+    if (checked !== undefined && Date.now() - checked < 6 * 60 * 60_000) return;
+    const result = await refreshAllModels({ models, store, settings, modelsStore });
+    for (const provider of result.providers) if (provider.status === "error") console.warn(`[graphview] model refresh failed for ${provider.id}`);
+  })().catch(() => {
+    for (const provider of models.getProviders()) console.warn(`[graphview] model refresh failed for ${provider.id}`);
+  });
 });
 
 let closing = false;

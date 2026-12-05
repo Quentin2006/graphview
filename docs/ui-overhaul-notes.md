@@ -2,6 +2,10 @@
 
 ## What changed
 
+### Refreshing models
+
+Use **Settings → Models → Refresh models** to check for catalog changes and see the results. Graphview also refreshes automatically on start (at most once every six hours) and after signing in. Catalogs are cached in `~/.config/graphview/models-cache.json`; OpenCode models removed by the provider are hidden from the picker. Image support is detected from provider metadata first, with models.dev as a fallback; when support is unknown the model is treated as text-only. For custom endpoints, fetched image support is pre-filled when detected and can be changed before saving.
+
 **Providers and models**
 - Settings dialog (**Settings -> Accounts / Models / Endpoints**): sign in with an Anthropic or OpenAI subscription, store an OpenAI key, or use the built-in OpenCode Go and OpenCode Zen cards (API-key only, no sign-in step; the key may also come from `OPENCODE_API_KEY`). Custom OpenAI-compatible endpoints are still available. `npm run login -- <provider>` still works.
 - Model choices: `architectModel`, `defaultNodeModel` and `titleModel` in `~/.config/graphview/settings.json`, a per-Architect picker and a per-node picker in the UI. The Architect can also pick node models in its proposal.

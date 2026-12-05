@@ -205,7 +205,12 @@ export const MODEL_ROLES: readonly ModelRole[] = ["architectModel", "defaultNode
  * The isolation fields are optional on the wire so older servers (and test fakes) stay assignable;
  * the updated settings API always sends them, filled with the defaults from IsolationSettings.
  */
+export type ProviderRefreshStatus = "ok" | "error" | "skipped" | "static";
+export interface ProviderRefresh { id: string; name: string; status: ProviderRefreshStatus; added: string[]; removed: string[]; error?: string }
+export interface ModelsRefreshResult { refreshedAt: string; providers: ProviderRefresh[] }
+
 export interface SettingsView extends ModelSettings, Partial<IsolationSettings> {
+  modelsRefreshedAt: string | null;
   effective: ModelSettings;
   /** Whether Podman is installed and usable (see GET /podman/status). */
   podmanAvailable?: boolean;

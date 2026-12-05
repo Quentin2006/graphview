@@ -8,6 +8,7 @@ import {
   type ProbeResult, type ProviderStatus, type SettingsView, type TestResult,
 } from "../shared/settings.ts";
 import { PR_BACKENDS, checkRunPatch } from "../shared/settings.ts";
+import { detectCapabilities } from "./engine/model-capabilities.ts";
 import { detectPodman } from "./engine/podman.ts";
 import { checkBaseUrl, loginOptions } from "./engine/providers.ts";
 import { SettingsError, checkApiKey, type SettingsService } from "./engine/settings.ts";
@@ -374,12 +375,19 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
     const list: unknown = Array.isArray(json) ? json : isRecord(json) ? (json.data ?? json.models) : undefined;
     if (!Array.isArray(list)) return bad(c, `${url.value}/models did not return a model list`, 502);
     const ids = new Set<string>();
+    const details: NonNullable<ProbeResult["details"]> = Object.create(null);
     for (const m of list) {
       const id = typeof m === "string" ? m : isRecord(m) ? (typeof m.id === "string" ? m.id : typeof m.name === "string" ? m.name : undefined) : undefined;
-      if (id && id.length <= 200 && !/\s/.test(id)) ids.add(id);
+      if (id && id.length <= 200 && !/\s/.test(id)) {
+        ids.add(id);
+        if (isRecord(m)) {
+          const detected = detectCapabilities(m);
+          if (Object.keys(detected).length > 0) details[id] = detected;
+        }
+      }
       if (ids.size >= 1000) break;
     }
-    const result: ProbeResult = { models: [...ids] };
+    const result: ProbeResult = { models: [...ids], ...(Object.keys(details).length ? { details } : {}) };
     return c.json(result);
   });
 

@@ -314,7 +314,8 @@ export interface LoginAnswer { promptId: string; text: string }
 
 /** POST /endpoints/probe. `endpointId` reuses that endpoint's stored key when no apiKey is given. */
 export interface ProbeInput { baseUrl: string; apiKey?: string; api?: EndpointApi; endpointId?: string }
-export interface ProbeResult { models: string[] }
+export interface DetectedCapabilitiesView { images?: boolean; contextWindow?: number; maxTokens?: number; reasoning?: boolean; name?: string }
+export interface ProbeResult { models: string[]; details?: Record<string, DetectedCapabilitiesView> }
 
 /** POST /endpoints/:id/test. */
 export interface TestResult { ok: boolean; message: string }

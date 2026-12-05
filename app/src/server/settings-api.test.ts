@@ -321,6 +321,21 @@ describe("custom endpoints", () => {
 });
 
 describe("POST /endpoints/probe", () => {
+  it("returns detected metadata for image and text models", async () => {
+    const doFetch = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ data: [
+      { id: "image-model", modalities: { input: ["text", "image"] } },
+      { id: "text-model", modalities: { input: ["text"] } },
+      { id: "unknown-model" },
+    ] })));
+    mount({ fetch: doFetch });
+    const r = await call<ProbeResult>("POST", "/endpoints/probe", { baseUrl: "https://example.com/v1" });
+    expect(r.status).toBe(200);
+    expect(r.body).toEqual({ models: ["image-model", "text-model", "unknown-model"], details: {
+      "image-model": { images: true }, "text-model": { images: false },
+    } });
+    expect(doFetch).toHaveBeenCalledOnce();
+  });
+
   it("lists the models of an OpenAI-compatible /models endpoint, sending the key but never returning it", async () => {
     const gw = await fakeGateway((req, res) => {
       res.setHeader("content-type", "application/json");

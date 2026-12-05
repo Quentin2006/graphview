@@ -11,6 +11,7 @@ import {
 import { PR_BACKENDS, RUN_NUMBER_SPECS, runSettingProblem, type RunSettings } from "../shared/settings.ts";
 import { RUN_GROUPS, parseRunInput, runFieldInfo } from "./runSettings.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
+import { refreshLines } from "./modelRefreshText.ts";
 import { api, type ProjectSummary } from "./api.ts";
 import { THEME_PREFS, useTheme, type ThemePref } from "./theme.ts";
 import type { Skill, SkillInput, SkillScope } from "../shared/skills.ts";
@@ -85,7 +86,7 @@ export function SettingsDialog({ onClose, projectId }: { onClose: () => void; pr
             </div>
           )}
           {tab === "accounts" && <AccountsTab onChanged={changed} />}
-          {tab === "models" && <ModelsTab settings={settings} models={models} onSettings={setSettings} onGoAccounts={() => setTab("accounts")} />}
+          {tab === "models" && <ModelsTab settings={settings} models={models} onSettings={setSettings} onGoAccounts={() => setTab("accounts")} onReloadModels={reloadModels} />}
           {settings?.run ? <div hidden={tab !== "run"}>
             <RunTab run={settings.run} onSaved={(key, next) => setSettings((prev) => prev?.run
               ? { ...prev, run: { ...prev.run, [key]: next[key] } } : prev)} />
@@ -179,7 +180,7 @@ function AccountsTab({ onChanged }: { onChanged: () => void }) {
     catch (e) { setError(settingsErrText(e)); }
   }, []);
   useEffect(() => { void reload(); }, [reload]);
-  const done = useCallback(() => { void reload(); void refreshModels(); onChanged(); }, [reload, onChanged]);
+  const done = useCallback(() => { void reload(); onChanged(); }, [reload, onChanged]);
 
   return (
     <section className="set-sec">
@@ -455,11 +456,27 @@ const ROLES: RoleDef[] = [
   { role: "titleModel", label: "Title model", help: "Names new graphs. A small, fast model is plenty.", autoLabel: "Same as default agent" },
 ];
 
-function ModelsTab({ settings, models, onSettings, onGoAccounts }: {
-  settings: SettingsView | null; models: ModelOption[]; onSettings: (s: SettingsView) => void; onGoAccounts: () => void;
+function relativeTime(timestamp: string): string {
+  const time = Date.parse(timestamp);
+  if (!Number.isFinite(time)) return timestamp;
+  const seconds = Math.max(0, Math.floor((Date.now() - time) / 1000));
+  if (seconds < 60) return "just now";
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} hr ago`;
+  const days = Math.floor(hours / 24);
+  return `${days} day${days === 1 ? "" : "s"} ago`;
+}
+
+function ModelsTab({ settings, models, onSettings, onGoAccounts, onReloadModels }: {
+  settings: SettingsView | null; models: ModelOption[]; onSettings: (s: SettingsView) => void; onGoAccounts: () => void; onReloadModels: () => Promise<void>;
 }) {
   const [status, setStatus] = useState<Partial<Record<ModelRole, "saving" | "saved" | "failed">>>({});
   const [errors, setErrors] = useState<Partial<Record<ModelRole, string>>>({});
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshResult, setRefreshResult] = useState<import("../shared/settings.ts").ModelsRefreshResult | null>(null);
+  const [refreshError, setRefreshError] = useState("");
   const timers = useRef<Partial<Record<ModelRole, ReturnType<typeof setTimeout>>>>({});
   useEffect(() => () => { Object.values(timers.current).forEach((t) => t && clearTimeout(t)); }, []);
 
@@ -478,10 +495,29 @@ function ModelsTab({ settings, models, onSettings, onGoAccounts }: {
   };
 
   const nameOf = (ref: string | null | undefined) => (ref ? models.find((m) => m.ref === ref)?.name ?? ref : null);
+  const refresh = async () => {
+    if (refreshing) return;
+    setRefreshing(true); setRefreshError(""); setRefreshResult(null);
+    try {
+      const result = await refreshModels();
+      // All pickers share useModels' cache. Reload even if loading settings fails.
+      setRefreshResult(result);
+      const [, updatedSettings] = await Promise.all([onReloadModels(), getSettings()]);
+      onSettings(updatedSettings);
+    } catch (e) { setRefreshError(settingsErrText(e)); }
+    finally { setRefreshing(false); }
+  };
 
   return (
     <section className="set-sec">
-      <h3>Models</h3>
+      <div className="set-actions">
+        <h3>Models</h3>
+        <button type="button" className="sm" disabled={refreshing} onClick={() => void refresh()}>{refreshing ? "Refreshing…" : "Refresh models"}</button>
+      </div>
+      <div className="set-help">{settings?.modelsRefreshedAt ? `Last refreshed: ${relativeTime(settings.modelsRefreshedAt)}` : "Never refreshed"}</div>
+      {refreshResult && <div role="status" aria-live="polite">{refreshLines(refreshResult, (ref) => nameOf(ref) ?? ref).map((line, i) =>
+        <div key={i} className={line.includes(": failed — ") ? "errors" : "set-help"}>{line}</div>)}</div>}
+      {refreshError && <div className="errors" role="alert">{refreshError}</div>}
       <p className="set-help">Changes are saved immediately. Leave a role on automatic to let Graphview choose from what you have connected.</p>
       {!settings && <div className="set-note">Loading…</div>}
       {settings && models.length === 0 && (
@@ -748,13 +784,15 @@ function EndpointsTab({ endpoints, loaded, onChanged }: { endpoints: CustomEndpo
   );
 }
 
+type ModelDraft = EndpointModel & { detectedImages?: boolean };
+
 function EndpointForm({ initial, onChanged, onClose }: { initial: CustomEndpoint | null; onChanged: () => void; onClose: () => void }) {
   const [id, setId] = useState<string | null>(initial?.id ?? null); // set once the endpoint exists on the server
   const [name, setName] = useState(initial?.name ?? "");
   const [baseUrl, setBaseUrl] = useState(initial?.baseUrl ?? "");
   const [api, setApi] = useState<EndpointApi>(initial?.api ?? "openai-completions");
   const [keyless, setKeyless] = useState(initial?.keyless ?? false);
-  const [models, setModels] = useState<EndpointModel[]>(initial?.models.length ? initial.models.map((m) => ({ ...m })) : [{ id: "" }]);
+  const [models, setModels] = useState<ModelDraft[]>(initial?.models.length ? initial.models.map((m) => ({ ...m })) : [{ id: "" }]);
   const [hasKey, setHasKey] = useState(initial?.hasKey ?? false);
   const [keyMode, setKeyMode] = useState<"keep" | "set" | "remove">(initial?.hasKey ? "keep" : "set");
   const [key, setKey] = useState("");
@@ -764,7 +802,7 @@ function EndpointForm({ initial, onChanged, onClose }: { initial: CustomEndpoint
   const [result, setResult] = useState<{ ok: boolean; message: string } | null>(null);
 
   const cleanModels = () =>
-    models.map((m) => ({ ...m, id: m.id.trim(), name: m.name?.trim() || undefined })).filter((m) => m.id);
+    models.map(({ detectedImages: _detectedImages, ...m }) => ({ ...m, id: m.id.trim(), name: m.name?.trim() || undefined })).filter((m) => m.id);
 
   /** Create or update; returns the endpoint id. */
   const persist = async (): Promise<string> => {
@@ -810,13 +848,13 @@ function EndpointForm({ initial, onChanged, onClose }: { initial: CustomEndpoint
       });
       const have = new Set(models.map((m) => m.id.trim()));
       const added = r.models.filter((m) => !have.has(m));
-      setModels((cur) => [...cur.filter((m) => m.id.trim()), ...added.map((m) => ({ id: m }))]);
+      setModels((cur) => [...cur.filter((m) => m.id.trim()), ...added.map((m) => ({ id: m, ...(r.details?.[m]?.images !== undefined ? { images: r.details[m].images, detectedImages: true } : {}) }))]);
       setInfo(r.models.length ? `Found ${r.models.length} model${r.models.length === 1 ? "" : "s"}${added.length ? `, added ${added.length}` : ", all already listed"}.` : "The server listed no models. Add them by hand.");
     } catch (er) { setError(settingsErrText(er)); }
     finally { setBusy(""); }
   };
 
-  const setModel = (i: number, patch: Partial<EndpointModel>) =>
+  const setModel = (i: number, patch: Partial<ModelDraft>) =>
     setModels((cur) => cur.map((m, j) => (j === i ? { ...m, ...patch } : m)));
   const canSave = name.trim() && baseUrl.trim() && models.some((m) => m.id.trim());
 
@@ -872,11 +910,11 @@ function EndpointForm({ initial, onChanged, onClose }: { initial: CustomEndpoint
         <div className="set-models">
           {models.map((m, i) => (
             <div className="set-model" key={i}>
-              <input className="txt" value={m.id} spellCheck={false} placeholder="model id" aria-label="Model id" onChange={(e) => setModel(i, { id: e.target.value })} />
+              <input className="txt" value={m.id} spellCheck={false} placeholder="model id" aria-label="Model id" onChange={(e) => setModel(i, { id: e.target.value, ...(m.detectedImages ? { images: undefined, detectedImages: false } : {}) })} />
               <input className="txt" value={m.name ?? ""} placeholder="display name (optional)" aria-label="Display name" onChange={(e) => setModel(i, { name: e.target.value })} />
               <label className="set-img" title="Enable if the model can read screenshots">
-                <input type="checkbox" checked={!!m.images} onChange={(e) => setModel(i, { images: e.target.checked })} />
-                images
+                <input type="checkbox" checked={!!m.images} onChange={(e) => setModel(i, { images: e.target.checked, detectedImages: false })} />
+                images {m.detectedImages && <span className="set-help">detected</span>}
               </label>
               <button type="button" className="iconbtn" aria-label="Remove model" title="Remove"
                 onClick={() => setModels((cur) => (cur.length > 1 ? cur.filter((_, j) => j !== i) : [{ id: "" }]))}>

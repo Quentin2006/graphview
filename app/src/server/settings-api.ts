@@ -5,10 +5,10 @@ import type { MutableModels, Provider } from "@earendil-works/pi-ai/models";
 import {
   BUILTIN_PROVIDER_IDS, ENDPOINT_APIS, MODEL_ROLES,
   type CustomEndpoint, type EndpointApi, type LoginEvent, type LoginPrompt, type LoginState, type LoginType, type ModelOption,
-  type ProbeResult, type ProviderStatus, type SettingsView, type TestResult,
+  type ProviderStatus, type SettingsView, type TestResult,
 } from "../shared/settings.ts";
 import { PR_BACKENDS, checkRunPatch } from "../shared/settings.ts";
-import { detectCapabilities } from "./engine/model-capabilities.ts";
+import { endpointListHeaders, parseEndpointModelList } from "./engine/live-models-others.ts";
 import { detectPodman } from "./engine/podman.ts";
 import { checkBaseUrl, loginOptions } from "./engine/providers.ts";
 import { SettingsError, checkApiKey, type SettingsService } from "./engine/settings.ts";
@@ -355,10 +355,7 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
       const cred = await store.read(b.endpointId).catch(() => undefined);
       if (cred?.type === "api_key" && cred.key) key = cred.key;
     }
-    const headers: Record<string, string> = { accept: "application/json" };
-    if (key) {
-      if (api2 === "anthropic-messages") { headers["x-api-key"] = key; headers["anthropic-version"] = "2023-06-01"; } else headers.authorization = `Bearer ${key}`;
-    }
+    const headers = endpointListHeaders(api2, key);
     let res: Response;
     try {
       res = await doFetch(`${url.value}/models`, { headers, signal: AbortSignal.timeout(probeTimeout), redirect: "manual" });
@@ -372,22 +369,8 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
     if (text.length > PROBE_MAX_BYTES) return bad(c, "the model list is too large", 502);
     let json: unknown;
     try { json = JSON.parse(text); } catch { return bad(c, `${url.value}/models did not return JSON`, 502); }
-    const list: unknown = Array.isArray(json) ? json : isRecord(json) ? (json.data ?? json.models) : undefined;
-    if (!Array.isArray(list)) return bad(c, `${url.value}/models did not return a model list`, 502);
-    const ids = new Set<string>();
-    const details: NonNullable<ProbeResult["details"]> = Object.create(null);
-    for (const m of list) {
-      const id = typeof m === "string" ? m : isRecord(m) ? (typeof m.id === "string" ? m.id : typeof m.name === "string" ? m.name : undefined) : undefined;
-      if (id && id.length <= 200 && !/\s/.test(id)) {
-        ids.add(id);
-        if (isRecord(m)) {
-          const detected = detectCapabilities(m);
-          if (Object.keys(detected).length > 0) details[id] = detected;
-        }
-      }
-      if (ids.size >= 1000) break;
-    }
-    const result: ProbeResult = { models: [...ids], ...(Object.keys(details).length ? { details } : {}) };
+    const result = parseEndpointModelList(json);
+    if (!result) return bad(c, `${url.value}/models did not return a model list`, 502);
     return c.json(result);
   });
 

@@ -20,6 +20,7 @@ import {
 } from "../../shared/settings.ts";
 import { configDir } from "./paths.ts";
 import { dynamicOpenCodeProvider } from "./live-models.ts";
+import { dynamicCatalogProvider } from "./live-models-others.ts";
 
 /** Sent as the api key to keyless servers: SDKs refuse an empty key, local servers ignore it. */
 export const KEYLESS_PLACEHOLDER = "not-needed";
@@ -30,7 +31,7 @@ export const KEYLESS_PLACEHOLDER = "not-needed";
  * OpenCode Go (API key), OpenCode Zen (API key), GitHub Copilot (subscription device-code OAuth or token).
  */
 export function builtinProviders(): Provider[] {
-  return [anthropicProvider(), openaiProvider(), openaiCodexProvider(), dynamicOpenCodeProvider(opencodeGoProvider(), "https://opencode.ai/zen/go/v1/models"), dynamicOpenCodeProvider(opencodeProvider(), "https://opencode.ai/zen/v1/models"), githubCopilotProvider()] as Provider[];
+  return [dynamicCatalogProvider(anthropicProvider()), dynamicCatalogProvider(openaiProvider()), openaiCodexProvider(), dynamicOpenCodeProvider(opencodeGoProvider(), "https://opencode.ai/zen/go/v1/models"), dynamicOpenCodeProvider(opencodeProvider(), "https://opencode.ai/zen/v1/models"), githubCopilotProvider()] as Provider[];
 }
 
 export const isBuiltinProvider = (id: string): boolean => BUILTIN_PROVIDER_IDS.includes(id);

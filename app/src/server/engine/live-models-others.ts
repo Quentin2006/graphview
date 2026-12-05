@@ -25,6 +25,7 @@ export function parseEndpointModelList(json: unknown): ProbeResult | undefined {
   const details: NonNullable<ProbeResult["details"]> = Object.create(null);
   for (const m of list) {
     const item = record(m);
+    if (typeof item.type === "string" && !["chat", "llm", "vlm", "model"].includes(item.type.toLowerCase())) continue;
     const id = typeof m === "string" ? m : typeof item.id === "string" ? item.id : typeof item.name === "string" ? item.name : undefined;
     if (id && id.length <= 200 && !/\s/.test(id)) {
       ids.add(id);
@@ -128,6 +129,7 @@ export function dynamicCatalogProvider(base: Provider, doFetch?: typeof fetch): 
           const id = item.id;
           if (typeof id !== "string" || !id || seen.has(id)) continue;
           seen.add(id);
+          if (typeof item.type === "string" && item.type !== "model" && item.type !== "chat") continue;
           if (providerId === "openai" && !openAIChat(dev, id)) continue;
           const template = providerId === "anthropic" ? sibling(catalog, id) : newest(catalog.filter((model) => /^gpt-/.test(model.id))) ?? newest(catalog);
           if (!template) continue;

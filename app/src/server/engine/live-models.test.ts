@@ -55,6 +55,12 @@ describe("opencode live conversion", () => {
     expect(a[1]).toMatchObject({ api: "openai-completions", compat: { supportsStore: false, supportsStrictMode: true, maxTokensField: "max_tokens" } });
   });
 
+  it("rejects credential-bearing or insecure upstream URLs", () => {
+    const urls = ["https://user:secret@example.test/v1", "https://example.test/v1?key=secret", "https://example.test/v1#secret", "http://example.test/v1", "not a url"];
+    const entries = urls.map((base_url, i) => ({ ...liveItem, id: `bad-${i}`, api: { responses: { base_url } } }));
+    expect(opencodeLiveModels("opencode", list(...entries), new Set()).added).toEqual([]);
+  });
+
   it("uses models.dev only as a fallback to live capabilities", () => {
     const item = { ...liveItem, modalities: undefined, limit: { context: 2048 }, capabilities: undefined };
     const dev = { opencode: { models: { [item.id]: { modalities: { input: ["image/png"] }, limit: { context: 4096, output: 1000 }, reasoning: true } } } };
@@ -90,6 +96,7 @@ describe("dynamic provider refresh", () => {
     expect(restart.getModels("opencode").map((m) => m.id)).toEqual(["iceman-free", liveItem.id]);
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(new Headers(vi.mocked(fetcher).mock.calls[0]![1]?.headers).get("authorization")).toBe("Bearer secret-key-123");
+    expect(vi.mocked(fetcher).mock.calls[0]![1]?.redirect).toBe("manual");
   });
 
   it("returns a safe error and retains both the catalog and the last successful state", async () => {

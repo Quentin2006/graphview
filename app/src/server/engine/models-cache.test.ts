@@ -79,6 +79,12 @@ describe("FileModelsStore", () => {
     expect(readFileSync(path, "utf8")).not.toContain("secret");
   });
 
+  it("removes credential aliases from the entire cache entry", async () => {
+    const value = { ...entry("first"), access_token: "secret-top", models: [{ ...entry("first").models[0], "api-key": "secret-key", nested: { client_secret: "secret-client", refreshToken: "secret-refresh" } }] } as unknown as ModelsStoreEntry;
+    await store.write("first", value);
+    expect(readFileSync(path, "utf8")).not.toContain("secret-");
+  });
+
   it("serializes concurrent updates across separate instances", async () => {
     await Promise.all(Array.from({ length: 8 }, (_, i) =>
       new FileModelsStore(path).write(`provider-${i}`, entry(`model-${i}`))));

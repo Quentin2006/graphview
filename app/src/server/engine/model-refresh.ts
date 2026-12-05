@@ -40,10 +40,11 @@ export async function refreshAllModels(
   await Promise.race([Promise.all(providers.map(async (p) => {
     try {
       const auth = await models.checkAuth(p.id, { signal });
+      if (signal.aborted) return;
       if (auth) configured.add(p.id);
       results.set(p.id, { id: p.id, name: p.name, status: !auth ? "skipped" : endpointIds.has(p.id) || p.refreshModels ? "ok" : "static", added: [], removed: [] });
     } catch {
-      results.set(p.id, { id: p.id, name: p.name, status: "error", added: [], removed: [], error: "Failed to check provider configuration" });
+      if (!signal.aborted) results.set(p.id, { id: p.id, name: p.name, status: "error", added: [], removed: [], error: "Failed to check provider configuration" });
     }
   })), aborted]);
   for (const p of providers) if (!results.has(p.id)) {
@@ -58,6 +59,7 @@ export async function refreshAllModels(
   endpointSettings.appendEndpointModels = settings.appendEndpointModels.bind(settings);
   const tasks = [
     (async () => {
+      if (!builtinIds.length || signal.aborted) return;
       try {
         const result = await models.refresh({ providers: builtinIds, force: opts?.force, allowNetwork: true, signal });
         for (const id of builtinIds) {
@@ -78,6 +80,7 @@ export async function refreshAllModels(
     (async () => {
       try {
         const entries = await refreshEndpointModels(endpointSettings, store, deps.fetch ?? fetch, signal);
+        if (signal.aborted) return;
         for (const entry of entries) if (entry.status === "error") {
           const item = results.get(entry.id);
           if (item) { item.status = "error"; item.error = "Failed to refresh endpoint model list"; }

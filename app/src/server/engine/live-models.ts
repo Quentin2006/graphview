@@ -35,6 +35,9 @@ export function opencodeLiveModels(providerId: OpenCodeId, data: unknown, catalo
     if (!key) continue;
     const api = apiMap[key];
     const rawBaseUrl = record(apis[key]).base_url as string;
+    let url: URL;
+    try { url = new URL(rawBaseUrl); } catch { continue; }
+    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) continue;
     const baseUrl = api === "anthropic-messages" ? rawBaseUrl.replace(/\/v1\/?$/, "") : rawBaseUrl;
     const capabilities = mergeCapabilities(detectCapabilities(item), lookupModelsDev(devCatalog, providerId, id));
     const contextWindow = capabilities.contextWindow ?? 128000;
@@ -78,7 +81,7 @@ export function dynamicOpenCodeProvider(base: Provider, listUrl: string, doFetch
       const request = doFetch ?? fetch;
       try {
         const key = context.credential?.type === "api_key" ? context.credential.key : undefined;
-        const response = await request(listUrl, { signal, ...(key ? { headers: { Authorization: `Bearer ${key}` } } : {}) });
+        const response = await request(listUrl, { signal, redirect: "manual", ...(key ? { headers: { Authorization: `Bearer ${key}` } } : {}) });
         if (!response.ok) throw new Error("HTTP failure");
         const data: unknown = await response.json();
         if (!Array.isArray(record(data).data)) throw new Error("Invalid list");

@@ -6,14 +6,14 @@ import { modelsCachePath } from "./paths.ts";
 
 type CacheData = { version: 1; providers: Record<string, ModelsStoreEntry> };
 
-const secretProperties = new Set(["apikey", "key", "token", "access", "refresh", "authorization", "headers"]);
+const secretProperties = new Set(["apikey", "key", "token", "access", "refresh", "authorization", "headers", "password", "secret", "credential", "credentials", "accesstoken", "refreshtoken", "clientsecret"]);
 
 /** Remove sensitive properties at any depth within a model, including objects in arrays. */
 function stripSecrets(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(stripSecrets);
   if (value === null || typeof value !== "object") return value;
   return Object.fromEntries(
-    Object.entries(value).filter(([key]) => !secretProperties.has(key.toLowerCase()))
+    Object.entries(value).filter(([key]) => !secretProperties.has(key.toLowerCase().replace(/[-_]/g, "")))
       .map(([key, child]) => [key, stripSecrets(child)]),
   );
 }
@@ -65,10 +65,7 @@ export class FileModelsStore implements ModelsStore {
   }
 
   async #save(data: CacheData): Promise<void> {
-    const providers = Object.fromEntries(Object.entries(data.providers).map(([id, entry]) => [id, {
-      ...entry,
-      models: entry.models.map(stripSecrets),
-    }]));
+    const providers = Object.fromEntries(Object.entries(data.providers).map(([id, entry]) => [id, stripSecrets(entry)]));
     const tmp = `${this.path}.${process.pid}.tmp`;
     try {
       const handle = await open(tmp, "w", 0o600);

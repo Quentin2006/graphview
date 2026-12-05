@@ -99,6 +99,29 @@ describe("model refresh API", () => {
     expect(fetcher).not.toHaveBeenCalled();
   });
 
+  it("keeps a cancelled auth check from changing a completed result", async () => {
+    const { refreshAllModels } = await import("./engine/model-refresh.ts");
+    let resolveAuth!: (value: { source: string; type: "api_key" }) => void;
+    const check = new Promise<{ source: string; type: "api_key" }>((resolve) => { resolveAuth = resolve; });
+    vi.spyOn(built.models, "checkAuth").mockReturnValue(check);
+    const controller = new AbortController();
+    const pending = refreshAllModels(built, { providers: ["opencode"], signal: controller.signal });
+    controller.abort();
+    const result = await pending;
+    expect(result.providers[0]?.status).toBe("error");
+    resolveAuth({ source: "test", type: "api_key" });
+    await check;
+    await Promise.resolve();
+    expect(result.providers[0]?.status).toBe("error");
+  });
+
+  it("does not invoke builtin refresh when only an endpoint is selected", async () => {
+    await built.settings.addEndpoint({ id: "local-one", name: "Local", baseUrl: "http://example.test/v1", keyless: true, models: [{ id: "old" }] });
+    const refresh = vi.spyOn(built.models, "refresh");
+    await post({ providers: ["local-one"] });
+    expect(refresh).not.toHaveBeenCalled();
+  });
+
   it("validates bodies and permits an empty request", async () => {
     for (const invalid of [{ providers: "openai" }, { providers: [1] }, [], null]) expect((await post(invalid)).status).toBe(400);
     expect((await app.request("/api/models/refresh", { method: "POST", body: "{" })).status).toBe(400);

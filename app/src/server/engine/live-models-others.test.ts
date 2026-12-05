@@ -8,7 +8,7 @@ import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { builtinProviders } from "./providers.ts";
 import { FileCredentialStore } from "./credentials.ts";
 import { FileModelsStore } from "./models-cache.ts";
-import { dynamicCatalogProvider, refreshEndpointModels } from "./live-models-others.ts";
+import { dynamicCatalogProvider, parseEndpointModelList, refreshEndpointModels } from "./live-models-others.ts";
 import { SettingsService } from "./settings.ts";
 
 const dirs: string[] = [];
@@ -117,6 +117,10 @@ describe("other built-in catalogs", () => {
 });
 
 describe("endpoint refresh", () => {
+  it("excludes explicitly non-chat models from discovery", () => {
+    expect(parseEndpointModelList({ data: ["unknown", { id: "chat", type: "chat" }, { id: "local", type: "llm" }, { id: "vision", type: "vlm" }, { id: "embed", type: "embedding" }, { id: "image", type: "image" }, { id: "audio", type: "audio" }] })?.models)
+      .toEqual(["unknown", "chat", "local", "vision"]);
+  });
   it("caps additions at 500 without changing existing models", async () => {
     const dir = temp();
     const store = new FileCredentialStore(join(dir, "auth.json"));

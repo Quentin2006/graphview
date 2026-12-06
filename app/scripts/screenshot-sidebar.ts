@@ -7,7 +7,7 @@ import { cpSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright-core";
+import { chromium } from "@playwright/test";
 
 const appDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const exe = process.env.SHOT_CHROME ?? "/usr/bin/google-chrome-stable";

@@ -1,7 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createProvider } from "@earendil-works/pi-ai/models";
@@ -20,7 +18,8 @@ let configDir: string;
 let projectDir: string;
 let built: ReturnType<typeof createGraphviewModels>;
 let app: ReturnType<typeof createApp>;
-let servers: Server[] = [];
+let gateways: Map<string, (input: string | URL | Request, init?: RequestInit) => Promise<Response>>;
+let gatewayId = 0;
 
 const AMBIENT = [
   "ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY",
@@ -38,13 +37,19 @@ beforeEach(() => {
   projectDir = realpathSync(mkdtempSync(join(tmpdir(), "graphview-sapi-proj-")));
   process.env.GRAPHVIEW_CONFIG_DIR = configDir;
   for (const name of AMBIENT) vi.stubEnv(name, "");
+  gateways = new Map();
+  vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    const gateway = gateways.get(url.origin);
+    if (!gateway) throw new Error("network forbidden");
+    return gateway(input, init);
+  }));
   built = createGraphviewModels(new FileCredentialStore());
   mount();
 });
 afterEach(async () => {
   await app.close();
-  for (const s of servers) s.close();
-  servers = [];
+  vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   delete process.env.GRAPHVIEW_CONFIG_DIR;
   rmSync(configDir, { recursive: true, force: true });
@@ -64,20 +69,30 @@ async function until<T>(fn: () => Promise<T | undefined | false>, what: string):
   throw new Error(`timeout: ${what}`);
 }
 
-/** A local http server standing in for an OpenAI-compatible gateway. */
-async function fakeGateway(handler: (req: IncomingMessage, res: ServerResponse, body: string) => void) {
+/** A fetch-only OpenAI-compatible gateway; tests never open network sockets. */
+async function fakeGateway(handler: (_req: unknown, res: { statusCode: number; setHeader(name: string, value: string): void; write(text: string): void; end(text?: string): void }, body: string) => void) {
   const requests: { url: string; auth?: string; body: string }[] = [];
-  const server = createServer((req, res) => {
-    let body = "";
-    req.on("data", (d) => (body += d));
-    req.on("end", () => {
-      requests.push({ url: req.url ?? "", auth: req.headers.authorization, body });
-      handler(req, res, body);
+  const origin = `http://gateway-${++gatewayId}.test`;
+  gateways.set(origin, async (input, init) => {
+    const req = new Request(input, init);
+    const url = new URL(req.url);
+    const body = req.body ? await req.text() : "";
+    requests.push({ url: url.pathname + url.search, auth: req.headers.get("authorization") ?? undefined, body });
+    return new Promise<Response>((resolve, reject) => {
+      const headers = new Headers();
+      let text = "";
+      const res = {
+        statusCode: 200,
+        setHeader: (name: string, value: string) => headers.set(name, value),
+        write: (chunk: string) => { text += chunk; },
+        end: (chunk = "") => resolve(new Response(text + chunk, { status: res.statusCode, headers })),
+      };
+      req.signal.addEventListener("abort", () => reject(req.signal.reason), { once: true });
+      if (req.signal.aborted) reject(req.signal.reason);
+      else handler(undefined, res, body);
     });
   });
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-  servers.push(server);
-  return { baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`, requests, server };
+  return { baseUrl: `${origin}/v1`, requests };
 }
 
 const endpointBody = (over: Record<string, unknown> = {}) => ({
@@ -90,6 +105,7 @@ describe("settings + models with nothing configured", () => {
     expect(s.status).toBe(200);
     expect(s.body).toEqual({
       architectModel: null, defaultNodeModel: null, titleModel: null,
+      modelsRefreshedAt: null,
       prBackend: "auto", run: defaultRunSettings(),
       podmanAvailable: expect.any(Boolean),
       effective: { architectModel: null, defaultNodeModel: null, titleModel: null }, ready: false, customEndpoints: [],
@@ -321,6 +337,21 @@ describe("custom endpoints", () => {
 });
 
 describe("POST /endpoints/probe", () => {
+  it("returns detected metadata for image and text models", async () => {
+    const doFetch = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ data: [
+      { id: "image-model", modalities: { input: ["text", "image"] } },
+      { id: "text-model", modalities: { input: ["text"] } },
+      { id: "unknown-model" },
+    ] })));
+    mount({ fetch: doFetch });
+    const r = await call<ProbeResult>("POST", "/endpoints/probe", { baseUrl: "https://example.com/v1" });
+    expect(r.status).toBe(200);
+    expect(r.body).toEqual({ models: ["image-model", "text-model", "unknown-model"], details: {
+      "image-model": { images: true }, "text-model": { images: false },
+    } });
+    expect(doFetch).toHaveBeenCalledOnce();
+  });
+
   it("lists the models of an OpenAI-compatible /models endpoint, sending the key but never returning it", async () => {
     const gw = await fakeGateway((req, res) => {
       res.setHeader("content-type", "application/json");
@@ -354,7 +385,6 @@ describe("POST /endpoints/probe", () => {
     const r2 = await call("POST", "/endpoints/probe", { baseUrl: hang.baseUrl });
     expect(r2.status).toBe(502);
     expect(r2.body.errors[0]).toMatch(/no answer/);
-    hang.server.closeAllConnections();
 
     expect((await call("POST", "/endpoints/probe", { baseUrl: "ftp://x" })).status).toBe(400);
     expect((await call("POST", "/endpoints/probe", {})).status).toBe(400);

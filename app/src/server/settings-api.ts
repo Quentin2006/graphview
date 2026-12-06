@@ -1,14 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { Hono, type Context } from "hono";
-import type { AuthEvent, AuthPrompt, CredentialStore } from "@earendil-works/pi-ai";
+import { InMemoryModelsStore, type AuthEvent, type AuthPrompt, type CredentialStore, type ModelsStore } from "@earendil-works/pi-ai";
 import type { MutableModels, Provider } from "@earendil-works/pi-ai/models";
 import {
   BUILTIN_PROVIDER_IDS, ENDPOINT_APIS, MODEL_ROLES,
   type CustomEndpoint, type EndpointApi, type LoginEvent, type LoginPrompt, type LoginState, type LoginType, type ModelOption,
-  type ProbeResult, type ProviderStatus, type SettingsView, type TestResult,
+  type ProviderStatus, type SettingsView, type TestResult,
 } from "../shared/settings.ts";
 import { PR_BACKENDS, checkRunPatch } from "../shared/settings.ts";
+import { endpointListHeaders, parseEndpointModelList } from "./engine/live-models-others.ts";
 import { detectPodman } from "./engine/podman.ts";
+import { lastRefreshedAt, refreshAllModels } from "./engine/model-refresh.ts";
 import { checkBaseUrl, loginOptions } from "./engine/providers.ts";
 import { SettingsError, checkApiKey, type SettingsService } from "./engine/settings.ts";
 
@@ -16,6 +18,7 @@ export interface SettingsApiDeps {
   models: MutableModels;
   store: CredentialStore;
   settings: SettingsService;
+  modelsStore?: ModelsStore;
   /** For probe/test requests; tests inject a stub. Default: global fetch. */
   fetch?: typeof fetch;
   /** Login sessions expire after this long. Default 10 minutes. */
@@ -75,6 +78,13 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
   const probeTimeout = deps.probeTimeoutMs ?? 8000;
   const api = new Hono() as SettingsApi;
   const sessions = new Map<string, Session>();
+  const modelsStore = deps.modelsStore ?? new InMemoryModelsStore();
+  const refreshDeps = { models, store, settings, modelsStore, fetch: doFetch };
+  const refreshProvider = (id: string) => {
+    void refreshAllModels(refreshDeps, { providers: [id], force: true }).then((result) => {
+      for (const provider of result.providers) if (provider.status === "error") console.warn(`[graphview] model refresh failed for ${provider.id}`);
+    }).catch(() => console.warn(`[graphview] model refresh failed for ${id}`));
+  };
 
   api.onError((e, c) => {
     if (e instanceof SettingsError) return c.json({ errors: e.errors }, e.status);
@@ -129,6 +139,7 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
     const customEndpoints: CustomEndpoint[] = [];
     for (const e of s.customEndpoints) customEndpoints.push({ ...e, hasKey: await settings.hasKey(e.id) });
     return {
+      modelsRefreshedAt: lastRefreshedAt(),
       architectModel: s.architectModel ?? null,
       defaultNodeModel: s.defaultNodeModel ?? null,
       titleModel: s.titleModel ?? null,
@@ -187,6 +198,19 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
     return c.json(settings.run());
   });
 
+  api.post("/models/refresh", async (c) => {
+    const text = await c.req.text();
+    let input: unknown = {};
+    if (text.trim()) {
+      try { input = JSON.parse(text); } catch { return bad(c, "body must be a JSON object"); }
+    }
+    if (!isRecord(input)) return bad(c, "body must be a JSON object");
+    if (input.providers !== undefined && (!Array.isArray(input.providers) || input.providers.some((id) => typeof id !== "string"))) {
+      return bad(c, "providers must be an array of strings");
+    }
+    return c.json(await refreshAllModels(refreshDeps, { providers: input.providers as string[] | undefined, force: true, signal: c.req.raw.signal }));
+  });
+
   api.get("/models", async (c) => {
     const available = await models.getAvailable().catch(() => []);
     const order = new Map(providerList().map((p, i) => [p.id, i]));
@@ -218,7 +242,9 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
     if (!p.auth.apiKey) return bad(c, `${p.name} has no API-key sign-in; use the login route`);
     const key = checkApiKey(b.key);
     await store.modify(p.id, async () => ({ type: "api_key", key }));
-    return c.json(await statusOf(p));
+    const status = await statusOf(p);
+    refreshProvider(p.id);
+    return c.json(status);
   });
 
   api.delete("/providers/:id/credential", async (c) => {
@@ -235,6 +261,7 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
     if (error !== undefined) s.error = error;
     for (const pend of s.pending.values()) pend.reject(new Error("login finished"));
     s.pending.clear();
+    if (status === "done") refreshProvider(s.providerId);
   }
 
   function drop(s: Session) {
@@ -354,10 +381,7 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
       const cred = await store.read(b.endpointId).catch(() => undefined);
       if (cred?.type === "api_key" && cred.key) key = cred.key;
     }
-    const headers: Record<string, string> = { accept: "application/json" };
-    if (key) {
-      if (api2 === "anthropic-messages") { headers["x-api-key"] = key; headers["anthropic-version"] = "2023-06-01"; } else headers.authorization = `Bearer ${key}`;
-    }
+    const headers = endpointListHeaders(api2, key);
     let res: Response;
     try {
       res = await doFetch(`${url.value}/models`, { headers, signal: AbortSignal.timeout(probeTimeout), redirect: "manual" });
@@ -371,15 +395,8 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
     if (text.length > PROBE_MAX_BYTES) return bad(c, "the model list is too large", 502);
     let json: unknown;
     try { json = JSON.parse(text); } catch { return bad(c, `${url.value}/models did not return JSON`, 502); }
-    const list: unknown = Array.isArray(json) ? json : isRecord(json) ? (json.data ?? json.models) : undefined;
-    if (!Array.isArray(list)) return bad(c, `${url.value}/models did not return a model list`, 502);
-    const ids = new Set<string>();
-    for (const m of list) {
-      const id = typeof m === "string" ? m : isRecord(m) ? (typeof m.id === "string" ? m.id : typeof m.name === "string" ? m.name : undefined) : undefined;
-      if (id && id.length <= 200 && !/\s/.test(id)) ids.add(id);
-      if (ids.size >= 1000) break;
-    }
-    const result: ProbeResult = { models: [...ids] };
+    const result = parseEndpointModelList(json);
+    if (!result) return bad(c, `${url.value}/models did not return a model list`, 502);
     return c.json(result);
   });
 

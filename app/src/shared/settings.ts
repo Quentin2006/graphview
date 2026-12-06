@@ -205,7 +205,12 @@ export const MODEL_ROLES: readonly ModelRole[] = ["architectModel", "defaultNode
  * The isolation fields are optional on the wire so older servers (and test fakes) stay assignable;
  * the updated settings API always sends them, filled with the defaults from IsolationSettings.
  */
+export type ProviderRefreshStatus = "ok" | "error" | "skipped" | "static";
+export interface ProviderRefresh { id: string; name: string; status: ProviderRefreshStatus; added: string[]; removed: string[]; error?: string }
+export interface ModelsRefreshResult { refreshedAt: string; providers: ProviderRefresh[] }
+
 export interface SettingsView extends ModelSettings, Partial<IsolationSettings> {
+  modelsRefreshedAt: string | null;
   effective: ModelSettings;
   /** Whether Podman is installed and usable (see GET /podman/status). */
   podmanAvailable?: boolean;
@@ -314,7 +319,8 @@ export interface LoginAnswer { promptId: string; text: string }
 
 /** POST /endpoints/probe. `endpointId` reuses that endpoint's stored key when no apiKey is given. */
 export interface ProbeInput { baseUrl: string; apiKey?: string; api?: EndpointApi; endpointId?: string }
-export interface ProbeResult { models: string[] }
+export interface DetectedCapabilitiesView { images?: boolean; contextWindow?: number; maxTokens?: number; reasoning?: boolean; name?: string }
+export interface ProbeResult { models: string[]; details?: Record<string, DetectedCapabilitiesView> }
 
 /** POST /endpoints/:id/test. */
 export interface TestResult { ok: boolean; message: string }

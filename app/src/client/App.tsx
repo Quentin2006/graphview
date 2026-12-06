@@ -14,6 +14,7 @@ import {
   type GraphSnapshot, type NotifyPermission,
 } from "./notifications.ts";
 import { ArchitectPanel, NewGraphPanel, NodePanel } from "./Panels.tsx";
+import { drawerVisible, phoneViewAfterSelect, useIsMobile, type PhoneView } from "./mobile.ts";
 import { SettingsDialog } from "./SettingsDialog.tsx";
 import { Icon, Sidebar, type ActivityRow, type NotifyState } from "./Sidebar.tsx";
 
@@ -50,7 +51,7 @@ const PANEL_DEFAULT = 440;
 const PANEL_MAX = 900;
 
 /** Canvas | drag handle | right panel. The panel width is the CSS variable --panel-w on <main>. */
-function Workspace({ canvas, panel }: { canvas: ReactNode; panel: ReactNode }) {
+function Workspace({ canvas, panel, phoneView }: { canvas: ReactNode; panel: ReactNode; phoneView: PhoneView }) {
   const mainRef = useRef<HTMLElement>(null);
   const drag = useRef<{ x: number; w: number } | null>(null);
   const [pref, setPref] = useState(() => {
@@ -101,7 +102,7 @@ function Workspace({ canvas, panel }: { canvas: ReactNode; panel: ReactNode }) {
   };
 
   return (
-    <main ref={mainRef} className={resizing ? "resizing" : undefined} style={{ "--panel-w": `${width}px` } as CSSProperties}>
+    <main ref={mainRef} className={(resizing ? "resizing " : "") + "phone-" + phoneView} style={{ "--panel-w": `${width}px` } as CSSProperties}>
       {canvas}
       <div className="resizer" role="separator" aria-orientation="vertical" aria-label="Resize panel" tabIndex={0}
         aria-valuenow={width} aria-valuemin={PANEL_MIN} aria-valuemax={max} title="Drag to resize (double-click to reset)"
@@ -135,6 +136,10 @@ export function App() {
   /** Canvas view when a proposal is pending. */
   const [canvasMode, setCanvasMode] = useState<CanvasMode>("current");
   const [seenProposalKey, setSeenProposalKey] = useState<string | null>(null);
+  const isMobile = useIsMobile();
+  /** Phone only: the sidebar drawer, and which half (canvas / panel) fills the screen. */
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [phoneView, setPhoneView] = useState<PhoneView>("canvas");
   const [collapsed, setCollapsed] = useState(() => {
     const saved = lsGet(LS_SIDEBAR);
     if (saved === "1" || saved === "0") return saved === "1";
@@ -271,13 +276,18 @@ export function App() {
     if (sel.type === "node" && !data.graph.nodes.some((n) => n.id === sel.id)) setSel({ type: "architect" });
   }, [data, sel]);
 
-  const select = (s: Selection) => setSel(s);
+  const select = (s: Selection) => {
+    setSel(s);
+    setPhoneView((v) => phoneViewAfterSelect(v, s.type === "node"));
+  };
   const applyReset = (r: ReturnType<typeof startDraftState>["reset"]) => {
     setData(r.data); setLive(r.live); setSel(r.selection); setError(r.error);
     setCanvasMode(r.canvasMode); setSeenProposalKey(r.seenProposalKey);
   };
   const openGraph = (pid: string, graphName: string | null) => {
     setDraft(null);
+    setDrawerOpen(false);
+    setPhoneView("canvas");
     const next = openGraphState(current, pid, graphName);
     setCurrent(next.current);
     if (next.reset) applyReset(next.reset);
@@ -473,13 +483,15 @@ export function App() {
   const notifyHintShown = notifyHint || (notifyState === "blocked" && notifyOn
     ? "Notifications are blocked in the browser." : "");
 
+  // On a phone the drawer always shows the full list: the desktop rail (collapsed) state does not apply.
   const sidebar = (
-    <Sidebar projects={projects} graphsByProject={mergedGraphs} expanded={expanded} current={current} query={query} onQueryChange={setQuery}
+    <Sidebar drawer={isMobile} drawerOpen={drawerVisible(isMobile, drawerOpen)} onClose={() => setDrawerOpen(false)}
+      projects={projects} graphsByProject={mergedGraphs} expanded={expanded} current={current} query={query} onQueryChange={setQuery}
       onToggle={toggle} onOpen={openGraph} onProjectAdded={projectAdded} onProjectRemoved={projectRemoved}
-      onGraphDeleted={graphDeleted} onNewGraph={startDraft} onGraphStatusChanged={graphStatusChanged}
+      onGraphDeleted={graphDeleted} onNewGraph={(pid) => { setDrawerOpen(false); startDraft(pid); }} onGraphStatusChanged={graphStatusChanged}
       activity={graph && !draft ? { graph: curKey ?? graph.name, title, rows: activityRows, done: doneRows } : null}
-      collapsed={collapsed} onToggleCollapsed={() => setCollapsed((c) => !c)} railAlert={railAlert}
-      onOpenSettings={() => setSettingsOpen(true)}
+      collapsed={isMobile ? false : collapsed} onToggleCollapsed={() => setCollapsed((c) => !c)} railAlert={railAlert}
+      onOpenSettings={() => { setDrawerOpen(false); setSettingsOpen(true); }}
       notify={{ state: notifyState, hint: notifyHintShown, onToggle: () => void toggleNotify() }} />
   );
 
@@ -488,12 +500,19 @@ export function App() {
   );
   const empty = (title: string, hint: string, action?: ReactNode) => (
     <div className="maincol">
+      <header className="phone-only-bar">{menuButton}<div className="crumb"><b>Graphview</b></div></header>
       <div className="empty center"><h2>{title}</h2><div>{hint}</div>{action}</div>
       {errorBar}
     </div>
   );
   const newGraphButton = projectId && (
     <button className="primary sm" onClick={() => startDraft(projectId)}><Icon.Plus /> New graph</button>
+  );
+
+  // Phone top bar: opens the drawer. Shown in every state so the sidebar is always reachable.
+  const menuButton = isMobile && (
+    <button className="iconbtn menu-btn" aria-label="Open sidebar" title="Projects and graphs"
+      aria-expanded={drawerOpen} onClick={() => setDrawerOpen(true)}><Icon.Menu /></button>
   );
 
   let content;
@@ -504,6 +523,7 @@ export function App() {
     content = (
       <div className="maincol">
         <header>
+          {menuButton}
           <div className="crumb">
             <span className="proj" title="project">{dName}</span>
             <span className="sep">/</span>
@@ -563,6 +583,7 @@ export function App() {
     content = (
       <div className="maincol">
         <header>
+          {menuButton}
           <div className="crumb">
             <span className="proj" title="project">{projectName}</span>
             <span className="sep">/</span>
@@ -573,12 +594,20 @@ export function App() {
             {live ? `${live.status} · ${running} running` : "not run yet"}
           </span>
           {waiting > 0 && <span className="waiting-note"><span className="bang">!</span>{waiting} waiting on you</span>}
-          <button className={"sm" + (isRunning ? "" : " primary")} onClick={() => void toggleRun()} disabled={!!legacy || !graph.nodes.length}>
+          {isMobile && (
+            <div className="segmented phone-switch" role="group" aria-label="Phone view">
+              <button type="button" className={phoneView === "canvas" ? "active" : ""} aria-pressed={phoneView === "canvas"}
+                onClick={() => setPhoneView("canvas")}>Canvas</button>
+              <button type="button" className={phoneView === "panel" ? "active" : ""} aria-pressed={phoneView === "panel"}
+                onClick={() => setPhoneView("panel")}>{sel.type === "node" ? "Node" : "Chat"}</button>
+            </div>
+          )}
+          <button className={"sm run-btn" + (isRunning ? "" : " primary")} onClick={() => void toggleRun()} disabled={!!legacy || !graph.nodes.length}>
             {isRunning ? <><Icon.Pause /> Pause</> : <><Icon.Play /> {live ? "Resume run" : "Run graph"}</>}
           </button>
         </header>
         {errorBar}
-        <Workspace
+        <Workspace phoneView={phoneView}
           canvas={<ReactFlowProvider key={projectId + graph.name}>
             <Canvas graph={graph} statuses={statuses} selection={sel} onSelect={select} live={live} attention={attention} legacy={legacy}
               diff={proposal && graphDiff ? { current: graph, proposalGraph: proposal.graph, diff: graphDiff } : null}
@@ -592,6 +621,9 @@ export function App() {
   return (
     <>
       {sidebar}
+      {drawerVisible(isMobile, drawerOpen) && (
+        <div className="drawer-backdrop" onClick={() => setDrawerOpen(false)} aria-hidden="true" />
+      )}
       {content}
       {notifierReady && (
         <Notifier key={watchKey} snapshots={snapshots} onOpen={(k) => openFromNotificationRef.current(k)} />

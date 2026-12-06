@@ -27,6 +27,7 @@ export const Icon = {
   Bell: () => <Svg><path d="M4 11V7a4 4 0 0 1 8 0v4l1.2 1.5H2.8L4 11ZM6.7 14.3a1.4 1.4 0 0 0 2.6 0" /></Svg>,
   BellOff: () => <Svg><path d="M4 11V7c0-.5.1-1 .3-1.4M6 3.3A4 4 0 0 1 12 7v4l1.2 1.5H5M6.7 14.3a1.4 1.4 0 0 0 2.6 0M2 2l12 12" /></Svg>,
   PanelLeft: () => <Svg><rect x="2" y="3" width="12" height="10" rx="2" /><path d="M6 3v10" /></Svg>,
+  Menu: () => <Svg><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" /></Svg>,
   Sparkle: () => <Svg><path d="M8 2.2c.4 2.9 1.9 4.4 4.8 4.8-2.9.4-4.4 1.9-4.8 4.8-.4-2.9-1.9-4.4-4.8-4.8C6.1 6.6 7.6 5.1 8 2.2ZM12.6 11.2c.2 1 .6 1.4 1.6 1.6-1 .2-1.4.6-1.6 1.6-.2-1-.6-1.4-1.6-1.6 1-.2 1.4-.6 1.6-1.6Z" /></Svg>,
 };
 
@@ -52,6 +53,12 @@ export interface ActivityRow {
 export type NotifyState = "on" | "off" | "blocked";
 
 export interface SidebarProps {
+  /** Phone layout: the sidebar is an off-canvas drawer, always expanded, and closed by the close button. */
+  drawer?: boolean;
+  /** Phone drawer is open (slides in). */
+  drawerOpen?: boolean;
+  /** Drawer close (phone). Called after the user picks a graph or project action. */
+  onClose?: () => void;
   projects: ProjectSummary[];
   /** Graph lists per project id; undefined = not loaded yet. */
   graphsByProject: Record<string, GraphSummary[] | undefined>;
@@ -444,9 +451,10 @@ export function Sidebar(p: SidebarProps) {
     : p.railAlert === "attention" ? "Something needs you" : "";
   const toggleLabel = collapsed ? "Expand sidebar" : "Collapse sidebar";
   return (
-    <nav id="inbox" className={"sidebar" + (collapsed ? " collapsed" : "")} aria-label="Projects and activity">
+    <nav id="inbox" className={"sidebar" + (collapsed ? " collapsed" : "") + (p.drawer ? " drawer" : "") + (p.drawer && p.drawerOpen ? " open" : "")} aria-label="Projects and activity">
       <div className="sb-brand">
         {!collapsed && <span className="brand-name"><Icon.Logo /> Graphview</span>}
+        {p.drawer && <button type="button" className="iconbtn drawer-close" aria-label="Close sidebar" onClick={p.onClose}><Icon.X /></button>}
         <button type="button" className="iconbtn sb-toggle" aria-expanded={!collapsed} aria-label={toggleLabel}
           title={`${toggleLabel}${alertTip ? ` · ${alertTip}` : ""} (Ctrl/Cmd+B)`} onClick={p.onToggleCollapsed}>
           {collapsed ? <><span className="t-logo"><Icon.Logo /></span><span className="t-panel"><Icon.PanelLeft /></span></> : <Icon.PanelLeft />}

@@ -1,4 +1,5 @@
 {
+  "_superseded": "Superseded by FINAL.md (2026-12-06); historical record only.",
   "schema": "graphview-qa-backlog/1",
   "generatedAt": "2026-12-06T03:26:20Z",
   "source": "qa-combined run 1, commit 11e67286740eebf66d8c21d764c27fbfbb9976a6; evidence in test-reports/current.json and test-reports/combined.md",

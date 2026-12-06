@@ -1,3 +1,5 @@
+> Superseded by FINAL.md (2026-12-06); historical record only.
+
 # Combined QA run — qa-combined, run 1
 
 **Verdict: FAIL** (`current.json` verdict `FAIL`, with a top-level `failures` array). The official `bash scripts/qa-run.sh all` run exited **1**. Typecheck and build fail. The harness cannot parse the Vitest result. In the official run, 40 of 50 Chromium tests fail. When the UI is built with `vite build` only, 28–29 of 50 fail. Nothing below counts as a pass unless this run measured it as one. No source, spec, script, or workflow was patched.

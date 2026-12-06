@@ -1,3 +1,5 @@
+> Superseded by FINAL.md (2026-12-06); historical record only.
+
 # Next repair: HARN-TYPECHECK-QA-LIVE-TS2322
 
 - **Stable ID:** `HARN-TYPECHECK-QA-LIVE-TS2322`

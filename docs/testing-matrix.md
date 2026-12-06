@@ -1,72 +1,46 @@
 # Testing Matrix — graph "whole-graph-is-done"
 
-Maps **existing** evidence (test files present and run at HEAD `3e3d306`, from the fresh
-`npm test` run: 61 files / 864 passed + 2 skipped / 0 failed) against **planned** evidence
-(the features named in this node's contract: graph lifecycle, node kinds, scheduler,
-delivery, projects, settings, catalogs, chat, recovery, UI). Counts come from the branch
-reports (`client-tests.md`, `server-tests.md`, `engine-tests.md`) which are consistent with
-the current checkout; the baseline source is the fresh full-suite run in `baseline.md`.
+This matrix distinguishes older measured evidence from the latest authoritative retest. The latest fresh run (`test-reports/current.json`, node `qa-retest`, run 1) is **FAIL/BLOCKED**, command `cd app && bash scripts/qa-run.sh all`, exit 1. Dependencies `tsc`, Vitest/Vite plugin packages, and `@playwright/test` were missing; reporter validation also failed. There are no test totals or coverage measurements from that run. It is not acceptable to infer green from an older baseline.
 
----
+## Feature matrix
 
-## Matrix
+| Feature | Existing test evidence (historical, not latest-run proof) | Remaining gaps / corrected documentation |
+|---|---|---|
+| Graph lifecycle and loops | Baseline listed lifecycle/restart/resume/reset/legacy/all-kinds/audit/loop/fork/join/condition/milestone/review tests. Historical baseline: 61 files, 864 passed, 2 gated skips, 0 failed. | No current execution due missing dependencies. Graphs remain acyclic: no loops through route edges. Loops are a node behavior/configuration, not graph cycles; do not describe all loops as absent. `runstate.ts` has no dedicated test in the historical matrix. |
+| Node kinds | Validation and shape unit tests were present historically. | Only `agent`, `condition`, `join`, and `milestone` are graph node kinds. A condition is an agent conversation that selects a route with `submit_route`; it is not a no-LLM command-exit router. `command` is not a kind. See `docs/node-kinds.md`. |
+| Scheduler / Run settings | Historical tests included lane, host-lane, Podman, finish-guard, and run-settings coverage. | `parallelCap` and `maxAttempts` are not per-graph/per-node configuration. Run settings belong in global Settings; do not document retired attempt budgets. Podman integration is gated and environment-dependent. |
+| Delivery / PR | Historical tests covered gitflow, GitHub, finish guards, diff, milestone, review. | Do not describe per-node PR/reviewer rounds. A milestone handles graph-level merge/approval; node branches are integrated according to the current implementation. |
+| Projects | Historical `projects.test.ts` and `projects-api.test.ts`. | Shared projects helpers lacked dedicated tests in the historical matrix. Latest suite not run. |
+| Settings | Historical settings API/shared/client run-settings tests. | `settingsApi.ts` lacked a direct dedicated test historically. Separate client cache reload from server model-catalog refresh. |
+| Model catalogs / refresh | Historical provider and graph-model tests. | `POST /api/models/refresh` and the model-refresh/live-models/cache feature are absent from the reviewed combined tree; backlog `APP-MODELS-REFRESH-ENDPOINT-MISSING` reports 404. Client-side `refreshModels()`/`load(true)` is only a local cache reload and does not establish server refresh. Verify ancestry/source before claiming server refresh support. |
+| Chat | Historical chat items and API tests. | Engine `items.ts` lacked a dedicated test historically. |
+| Recovery | Historical client resume and engine resume/reset/restart tests. | Engine `raise.ts` lacked dedicated tests historically. |
+| UI | Historical component/unit tests; 22 visual screen slots are described in `test-reports/FINAL.md`. | Visual inspection is incomplete: 01–07 generated historically but not viewed; 08–14 and 15–22 not produced in the supplied visual review. No visual pass. |
 
-| Feature | Existing evidence (test files + counts) | Planned / absent evidence | Gap notes |
-|---|---|---|---|
-| **Graph lifecycle** (run start/resume/reset/restart/legacy/loops/fork/join/condition/milestone/review/audit/lanes) | `src/server/engine/run.test.ts` (22), `run-restart.test.ts` (5), `run-resume.test.ts`, `run-reset.test.ts`, `run-legacy.test.ts` (3), `run-all-kinds.test.ts` (1), `run-audit.test.ts`, `run-loops.test.ts`, `run-fork.test.ts`, `run-join.test.ts`, `run-condition.test.ts`, `run-milestone.test.ts` (8), `run-review.test.ts` (7), `engine.test.ts`, `src/shared/graphdiff.test.ts` (22) | `src/shared/runstate.ts` has **no** dedicated test; model-refresh merge (`d03f41d`) affects lifecycle/milestone delivery but is absent | `runstate.ts` untested; lifecycle evidence is strong but the model-refresh lifecycle path is missing. |
-| **Node kinds** (agent/condition/join/milestone) | `src/shared/validate.test.ts` (133) [shared/validate.ts], `src/client/kinds.test.ts` (18) [client/kinds.ts], `src/client/shapes.test.ts` (11) [client/shapes.ts], `run-condition.test.ts`, `run-join.test.ts`, `run-milestone.test.ts` (8), `run-all-kinds.test.ts` (1) | `src/client/shapes.ts` planned by graph `node-edge-styles` (shape geometry + SVG paths); already present + tested | Node-kind validation + shape evidence is complete; no gap. |
-| **Scheduler** (parallel scheduling, lanes, containers, global settings) | `src/server/engine/run-lanes.test.ts`, `run-host-lanes.test.ts` (4), `podman.test.ts` (22 + 2 skipped), `confined.test.ts`, `finish-guard.test.ts`, `run-settings.test.ts`, `src/shared/lanes.test.ts` (12) | `src/server/engine/run.ts` scheduling core; global Run settings (`maxAttempts`/`parallelCap`) managed outside graphs | Scheduler evidence strong; 2 Podman integration cases gated (skipped), not failures. |
-| **Delivery** (gitflow, github, finish-guard, diff, milestone merge, review) | `src/server/engine/gitflow.test.ts`, `github.test.ts`, `finish-guard.test.ts`, `diff.test.ts`, `run-milestone.test.ts` (8), `run-review.test.ts` (7) | `src/server/engine/milestone.ts`, `diff.ts`, `finish-guard.ts` covered by the above tests | Delivery evidence complete; no gap. |
-| **Projects** | `src/server/projects.test.ts` (8), `projects-api.test.ts` (8) | `src/shared/projects.ts` has **no** dedicated shared test | Shared `projects.ts` untested; server-side evidence covers the API. |
-| **Settings** | `src/server/settings-api.test.ts` (27), `src/shared/settings.test.ts` (5), `src/client/runSettings.test.ts` (3), `src/server/engine/run-settings.test.ts` | `src/client/settingsApi.ts` has **no** dedicated test (covered indirectly via `refreshModels()`/`load(true)`) | Settings evidence strong; client `settingsApi.ts` untested directly. |
-| **Catalogs (models)** | `src/server/graph-models.test.ts` (30), `src/server/providers.test.ts` (23) | **ABSENT**: server `POST /api/models/refresh` + `model-refresh.ts` / `live-models.ts` / `live-models-others.ts` / `models-cache.ts` / `modelRefreshText.ts` are in `origin/main` but **not** in HEAD (`d03f41d` not an ancestor). `src/server/engine/models.ts` has **no** test file in HEAD. | **Catalog gap:** model-refresh feature absent from this checkout; only client-side cache refresh (`settingsApi.ts:102`) present. Engine `models.ts` untested. |
-| **Chat** | `src/server/chat-items.test.ts` (18), `src/server/api.test.ts` (25) | `src/server/engine/items.ts` has **no** dedicated engine test | Chat evidence covers server items/API; engine `items.ts` untested directly. |
-| **Recovery** (resume/reset/restart/raise) | `src/client/resume.test.ts` (5), `src/server/engine/run-resume.test.ts`, `run-reset.test.ts`, `run-restart.test.ts` (5) | `src/server/engine/raise.ts` has **no** dedicated test; recovery graph (`resilient-node-resume`) plans resume evidence | Recovery evidence strong on client/engine resume+reset+restart; engine `raise.ts` untested. |
-| **UI** (client components) | `src/client/container.test.ts` (7), `draft.test.ts` (5), `layout.test.ts` (8), `markdown.test.ts` (30), `mentions.test.ts` (9), `notifications.test.ts` (25), `omarchyPalette.test.ts` (10), `panels.test.ts` (3), `proposalDiff.test.ts` (16), `sidebarOrder.test.ts` (11), `theme.test.ts` (19), `timeline.test.ts` (24); server UI-adjacent: `omarchy.test.ts` (15), `browse.test.ts` (13), `skills.test.ts` (25), `architect-guide.test.ts` (5), `architect-run-command.test.ts` (6), `architect-skills.test.ts` (4), `uploads.test.ts` (31) | `src/client/notifications.ts` planned by graph `ui-overhaul` (browser notifications + tab attention); already present + tested (25) | UI evidence is the strongest block (204 client tests + server UI-adjacent); no gap. `notifications.ts`/`shapes.ts` planned modules are present and tested. |
+## Exact totals and coverage status
 
----
+| Evidence point | Files | Passed | Failed | Skipped | Total | Coverage |
+|---|---:|---:|---:|---:|---:|---|
+| Historical baseline (`baseline.md`) | 61 | 864 | 0 | 2 | 866 | Not supplied |
+| Historical combined direct Vitest (`combined.md`) | 65 | 885 | 0 | 2 | 887 | Statements 72.23%; branches 63.54%; functions 60.27%; lines 77.99% |
+| Latest fresh retest (`current.json`) | Not obtained | Not obtained | Not obtained | Not obtained | Not obtained | Not obtained: Vitest dependencies unavailable |
 
-## Untested / absent areas (preserved, not failures)
+The baseline and combined counts differ because they are distinct checkouts/runs; do not merge or present them as one run. **Coverage delta is not measurable**: no comparable coverage baseline percentage and no coverage result from the latest retest. Latest overall result is 5 recorded failure entries including unavailable-suite/harness failures, not a five-test failure count.
 
-These are coverage gaps, recorded for completeness — none are test failures:
+## Known defects, blocks, and test-quality issues
 
-- **Engine modules without dedicated tests:** `models.ts` (catalog), `items.ts` (chat),
-  `raise.ts` (recovery), `search-worker.ts`, `titles.ts`, `paths.ts`, `workspaces.ts`,
-  `directive-model.ts`, `credentials.ts`, `filelock.ts`.
-- **Server modules without dedicated tests:** `skills-api.ts`, `fsutil.ts`, `index.ts`.
-- **Client modules without dedicated tests:** `api.ts`, `containerApi.ts`, `settingsApi.ts`,
-  `status.ts` (covered indirectly by other suites).
-- **Shared modules without dedicated tests:** `arch.ts`, `browse.ts`, `graphTitle.ts`,
-  `omarchy.ts`, `runstate.ts`, `types.ts` (server-side counterparts `browse.test.ts` /
-  `omarchy.test.ts` cover the server versions).
-- **Model-refresh feature absent:** server refresh endpoint + `model-refresh.ts` /
-  `live-models.ts` / `models-cache.ts` / `modelRefreshText.ts` exist in `origin/main` but
-  not in HEAD; `d03f41d` is not an ancestor of this checkout.
+No backlog changes or repairs were verified in the latest run (`backlogChanges: []`, `confirmedIssuesRemain: true`). Refer to `test-reports/backlog.json` for stable IDs (25 confirmed issues; 3 separately blocked items). Priority open findings include missing server model-refresh endpoint, compile type error in historical combined run, QA Vitest report schema/output-path defects, fail-closed handling of Podman skips, Chromium without fresh build, and E2E fixture/model/git/test-flag issues. Historic intermittent visual-extra and missing/weak screenshot-state assertions remain quality risks.
 
----
+Latest run was blocked by absent local dependencies: `tsc`; Vitest plus `vitest/config` and `@vitejs/plugin-react`; and `@playwright/test`. `qa-report` rejected missing Vitest summary/Playwright stats. Command: `cd app && bash scripts/qa-run.sh all` (exit 1). No dependency install or fix was attempted.
 
-## Planned evidence (from `.graph/` prompts)
+## Live and CI evidence
 
-- `ui-overhaul` graph: plans `src/client/notifications.ts` + `notifications.test.ts`
-  (browser notifications, tab attention) — **present and tested** (25 tests).
-- `node-edge-styles` graph: plans `src/client/shapes.ts` + `shapes.test.ts` (node-kind shape
-  geometry, SVG paths) — **present and tested** (11 tests).
-- `is-there-way-you` graph (model-refresh): plans server `POST /api/models/refresh`,
-  `model-refresh.ts`, `live-models.ts`, `models-cache.ts`, `modelRefreshText.ts` —
-  **ABSENT from this checkout** (merge `d03f41d` not in ancestry).
-- `resilient-node-resume` graph: plans resume/recovery evidence — covered by
-  `resume.test.ts` (5), `run-resume.test.ts`, `run-reset.test.ts`, `run-restart.test.ts` (5).
+- Public models.dev fetch historically returned HTTP 200 with 327 providers; this is not authenticated provider execution.
+- Signed-in live model smoke is blocked without explicit isolated `GV_QA_LIVE_CONFIG_DIR`; no personal credentials were used.
+- A separate upstream Podman report says 22/22 passed; it was not rerun in this workspace and is not current-run evidence.
+- No GitHub Actions run occurred. Workflow lint/static analysis and planned workflow checks are not actual CI-green evidence. See final report and `docs/live-testing.md`.
+- Package validation in `docs/package-validation.md` describes a verified-package procedure/workflow, not deployment. No deployment or release is claimed.
 
----
+## Historical inventory notes (not current verification)
 
-## Totals (consistent with baseline.md)
-
-- Client & shared: 20 files, **376 passed, 0 failed** (client 204 + shared 172).
-- Server (engine excluded): 14 files, **238 passed, 0 failed**.
-- Engine: 27 files, **250 passed + 2 skipped** (252 total).
-- Full suite (`npm test`): 61 files, **864 passed + 2 skipped (866)** — **0 failed**.
-
-All features above have existing evidence except the catalog/model-refresh gap and the
-untested engine/shared modules noted; no failing tests anywhere.
-
-**Verdict: approve** — matrix mapped; gaps preserved as coverage notes, not failures.
+The former matrix's file-level inventory included client/shared 20 files / 376 tests, server excluding engine 14 / 238, engine 27 / 250 passed + 2 skipped. These sum to the historical 61-file baseline (864 passed + 2 skipped). They are useful inventory only; the latest dependency-blocked run did not rerun them. Untested modules recorded historically included engine `models.ts`, `items.ts`, `raise.ts`, `search-worker.ts`, `titles.ts`, `paths.ts`, `workspaces.ts`, `directive-model.ts`, `credentials.ts`, `filelock.ts`; client `api.ts`, `containerApi.ts`, `settingsApi.ts`, `status.ts`; and shared `runstate.ts` among others.

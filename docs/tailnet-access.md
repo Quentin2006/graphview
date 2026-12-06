@@ -34,11 +34,13 @@ currently gets 403, not the app. No reset was needed.
 ## What you must do next (after this graph merges)
 
 1. Stop the currently running Graphview server (the old code).
-2. Rebuild and start in tailnet mode:
+2. From the repository root, run:
 
-       cd app && npm run build && npm run start:tailnet
+       make run
 
-   `start:tailnet` sets `GRAPHVIEW_TAILSCALE=1`. The server still binds
+   This builds the app, makes sure `tailscale serve` proxies to it, prints the
+   phone URL and starts the server in tailnet mode (`GRAPHVIEW_TAILSCALE=1`).
+   Ctrl+C stops it. `make serve-off` turns phone access off again. The server still binds
    `127.0.0.1` and only answers the ts.net host for your own Tailscale login
    (`124484154+Quentin2006@users.noreply.github.com`). Requests from other tailnet users, including
    shared-in users, get 403.

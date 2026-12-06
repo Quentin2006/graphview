@@ -66,10 +66,12 @@ Details and verified implementation deviations (including the `gv/<graph>/main` 
 Graphview can be opened from your phone through `tailscale serve`. It is off by default; nothing changes unless you start it with the tailnet script.
 
 ```sh
-cd app && npm run build && npm run start:tailnet
+make run    # from the repo root
 ```
 
-On the desktop, once: `tailscale serve --bg http://127.0.0.1:4317`. Then open `https://<machine>.<tailnet>.ts.net` on the phone (the server prints the exact URL at startup).
+`make run` builds the app, makes sure `tailscale serve` proxies to it, prints the phone URL (`https://<machine>.<tailnet>.ts.net/`), and starts the server in tailnet mode in the foreground. Stop it with Ctrl+C. Open that URL on the phone while Tailscale is connected.
+
+If `tailscale` is not on PATH, `make run` starts the app local-only and says so. If a different `tailscale serve` config already exists, it is left untouched and a warning is printed. `make serve-off` removes the phone proxy, and `make run-local` starts without touching serve at all.
 
 - The server still listens on `127.0.0.1` only. `tailscale serve` terminates HTTPS and proxies to it.
 - Being on the tailnet is not enough: a device can be shared in from another account. Every remote request must carry the `Tailscale-User-Login` header that `tailscale serve` adds, and it must be on the allowed list. Otherwise the request gets a 403.

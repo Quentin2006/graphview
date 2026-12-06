@@ -1,12 +1,12 @@
 // Finish-guard tests: detectUnsavedWork detects unmerged work on lanes and graph branches.
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { execFile } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { detectUnsavedWork, type UnsavedItem } from "./finish-guard.ts";
-import { commitAll, attachLaneClone, ensureGraphBranch, systemGitRunner } from "./gitflow.ts";
+import { commitAll, attachLaneClone, ensureGraphBranch, fetchToHost, systemGitRunner } from "./gitflow.ts";
 import { projectId } from "./paths.ts";
 
 const run = promisify(execFile);
@@ -136,5 +136,79 @@ describe("detectUnsavedWork", () => {
       baseBranch: "main", graphBranch: "gv/demo/main", runner: systemGitRunner,
     });
     expect(result.ok).toBe(true);
+  });
+
+  it("returns ok when the graph branch is merged on the remote and the local base is stale", async () => {
+    const origin = join(root, "origin.git");
+    await git(root, "init", "-q", "--bare", origin);
+    await git(host, "remote", "add", "origin", origin);
+
+    await ensureGraphBranch({ hostRepo: host, graph: "demo" });
+    await git(host, "checkout", "-q", "gv/demo/main");
+    await write(host, "branch.txt", "branch work\n");
+    await git(host, "add", "-A");
+    await git(host, "commit", "-qm", "branch work");
+    await git(host, "checkout", "-q", "main");
+
+    // Simulate the PR being merged on GitHub: main (with the graph work) is pushed.
+    await git(host, "merge", "-q", "gv/demo/main");
+    await git(host, "push", "-q", "origin", "main");
+    // ...but the host checkout of main is now stale (reset back before the merge).
+    await git(host, "reset", "--hard", "HEAD~1");
+    expect(await head(host, "main")).not.toBe(await head(host, "origin/main"));
+    // The graph branch is NOT an ancestor of the local base anymore.
+    const isAncestorLocally = await git(host, "merge-base", "--is-ancestor", "gv/demo/main", "main")
+      .then(() => true, () => false);
+    expect(isAncestorLocally).toBe(false);
+
+    const result = await detectUnsavedWork({
+      dataDir, projectDir: host, graph: "demo",
+      baseBranch: "main", graphBranch: "gv/demo/main", runner: systemGitRunner,
+    });
+    expect(result.ok).toBe(true);
+  });
+
+  it("accepts a lane published to the remote when the local branch ref is gone", async () => {
+    const origin = join(root, "origin.git");
+    await git(root, "init", "-q", "--bare", origin);
+    await git(host, "remote", "add", "origin", origin);
+
+    await ensureGraphBranch({ hostRepo: host, graph: "demo" });
+    const laneRoot = join(dataDir, "lanes", pid, "demo");
+    await mkdir(laneRoot, { recursive: true });
+    const lane = join(laneRoot, "lane-r");
+    await attachLaneClone({ hostRepo: host, laneDir: lane, branch: "gv/demo/l/r", from: "main", runner: systemGitRunner });
+    await write(lane, "pushed.txt", "published work\n");
+    await commitAll({ laneDir: lane, message: "published work", runner: systemGitRunner });
+
+    // Fetch the lane commit into the host, push it to origin, then drop the local
+    // host ref so only the remote-tracking ref can accept the lane HEAD.
+    await fetchToHost({ hostRepo: host, laneDir: lane, branch: "gv/demo/l/r", runner: systemGitRunner });
+    await git(host, "push", "-q", "origin", "gv/demo/l/r");
+    await git(host, "update-ref", "-d", "refs/heads/gv/demo/l/r");
+
+    const result = await detectUnsavedWork({
+      dataDir, projectDir: host, graph: "demo",
+      baseBranch: "main", graphBranch: "gv/demo/main", runner: systemGitRunner,
+    });
+    expect(result.ok).toBe(true);
+  });
+
+  it("still flags unmerged work when no remote is configured", async () => {
+    await ensureGraphBranch({ hostRepo: host, graph: "demo" });
+    await git(host, "checkout", "-q", "gv/demo/main");
+    await write(host, "lonely.txt", "never merged\n");
+    await git(host, "add", "-A");
+    await git(host, "commit", "-qm", "never merged");
+    await git(host, "checkout", "-q", "main");
+
+    // No `git remote add`: the best-effort fetch in the guard silently fails.
+    const result = await detectUnsavedWork({
+      dataDir, projectDir: host, graph: "demo",
+      baseBranch: "main", graphBranch: "gv/demo/main", runner: systemGitRunner,
+    });
+    expect(result.ok).toBe(false);
+    const unsaved: UnsavedItem[] = result.ok ? [] : result.unsaved;
+    expect(unsaved.some((u) => u.kind === "branch" && u.name === "gv/demo/main")).toBe(true);
   });
 });

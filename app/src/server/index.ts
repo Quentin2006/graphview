@@ -33,6 +33,7 @@ const engine = await createEngine({
 const projects = createProjects({ defaultProjectDir: projectDir, models, settings, defaultEngine: engine, skills });
 
 const port = Number(process.env.PORT ?? 4317);
+const listenPort = process.env.GRAPHVIEW_E2E === "1" && port === 0 ? 0 : port;
 const app = createApp({
   projectDir,
   staticDir: process.env.NODE_ENV === "production" ? join(appDir, "dist") : undefined,
@@ -44,8 +45,9 @@ const app = createApp({
 });
 
 // 127.0.0.1 only: no login, never exposed to the network.
-const server = serve({ fetch: app.fetch, hostname: "127.0.0.1", port }, (info) => {
+const server = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: listenPort }, (info) => {
   console.log(`Graphview server on http://127.0.0.1:${info.port}  project: ${projectDir}`);
+  if (process.env.GRAPHVIEW_E2E === "1") console.log(`GRAPHVIEW_READY ${JSON.stringify({ url: `http://127.0.0.1:${info.port}`, port: info.port })}`);
 });
 
 let closing = false;

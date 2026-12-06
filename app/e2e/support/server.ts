@@ -76,7 +76,10 @@ export async function startIsolatedServer(options: ServerOptions = {}): Promise<
       if (closed) return;
       closed = true;
       await stop(server.child);
-      if (ownedRoot) await rm(root, { recursive: true, force: true });
+      if (ownedRoot) {
+        await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 })
+          .catch((err) => console.warn(`[e2e] scratch cleanup incomplete for ${root}:`, (err as Error).message));
+      }
     },
   };
 }

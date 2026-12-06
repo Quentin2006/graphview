@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 /** Graphview's own config dir. Never ~/.pi. GRAPHVIEW_CONFIG_DIR overrides it (tests only). */
 export const configDir = (): string => process.env.GRAPHVIEW_CONFIG_DIR ?? join(homedir(), ".config", "graphview");
 export const credentialsPath = (): string => join(configDir(), "credentials.json");
+export const modelsCachePath = (): string => join(configDir(), "models-cache.json");
 export const settingsPath = (): string => join(configDir(), "settings.json");
 
 /** Databases live OUTSIDE the repo (it may sit in a synced folder). GRAPHVIEW_DATA_DIR overrides (tests only). */

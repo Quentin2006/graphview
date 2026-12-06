@@ -50,6 +50,25 @@ It is standalone: it never reads `~/.pi`, and keeps its own credentials, setting
 
 Details and verified implementation deviations (including the `gv/<graph>/main` graph branch) are in [docs/container-isolation.md](docs/container-isolation.md).
 
+## Phone access over Tailscale
+
+Graphview can be opened from your phone through `tailscale serve`. It is off by default; nothing changes unless you start it with the tailnet script.
+
+```sh
+make run    # from the repo root
+```
+
+`make run` builds the app, makes sure `tailscale serve` proxies to it, prints the phone URL (`https://<machine>.<tailnet>.ts.net/`), and starts the server in tailnet mode in the foreground. Stop it with Ctrl+C. Open that URL on the phone while Tailscale is connected.
+
+If `tailscale` is not on PATH, `make run` starts the app local-only and says so. If a different `tailscale serve` config already exists, it is left untouched and a warning is printed. `make serve-off` removes the phone proxy, and `make run-local` starts without touching serve at all.
+
+- The server still listens on `127.0.0.1` only. `tailscale serve` terminates HTTPS and proxies to it.
+- Being on the tailnet is not enough: a device can be shared in from another account. Every remote request must carry the `Tailscale-User-Login` header that `tailscale serve` adds, and it must be on the allowed list. Otherwise the request gets a 403.
+- Allowed users and the host are detected from `tailscale status --json` (your own login and the Self DNS name). Override or extend them with `GRAPHVIEW_ALLOWED_USERS` (comma list of Tailscale logins) and `GRAPHVIEW_ALLOWED_HOSTS`. If no user is allowed, all remote requests are refused and the reason is logged.
+- The env var `GRAPHVIEW_TAILSCALE=1` turns it on (set by `start:tailnet`).
+- To turn it off: `tailscale serve reset`. Restarting without `GRAPHVIEW_TAILSCALE` leaves the server local-only.
+- The container panel's embedded browser uses `127.0.0.1` ports on the desktop, so it will not work from the phone.
+
 ## The trade-off
 
 Nodes operate within isolated lanes when container isolation is enabled, and fork branches are integrated through joins. Graph-level milestone review/approval governs final integration; this is not a per-node PR-and-reviewer loop. Host-isolation nodes still share the project folder and keep the host gate/lock mitigations. Non-overlapping output contracts remain useful because they prevent merge conflicts between lanes.
@@ -71,6 +90,10 @@ cd app && npm install && npm run build && npm start
 Then open http://127.0.0.1:4317 and sign in under **Settings -> Accounts** (Anthropic or OpenAI subscription, an OpenAI API key, one of the built-in OpenCode Go or OpenCode Zen cards, or a custom endpoint). OpenCode Go and Zen are API-key only: paste the key from opencode.ai on its card, or set `OPENCODE_API_KEY` in the environment when you start Graphview. You can also sign in from the terminal: `npm run login -- <provider>`, where `<provider>` is `anthropic`, `openai-codex` (the OpenAI subscription), `openai`, `opencode-go` or `opencode` (an API key).
 
 The server listens on `127.0.0.1:4317` (`PORT` changes the port). The default project is `PROJECT_DIR` (an absolute path) or the directory you start it in; more projects can be added from the sidebar.
+
+### Refreshing models
+
+Use **Settings → Models → Refresh models** to check for catalog changes and see the results. Graphview also refreshes automatically on start (at most once every six hours) and after signing in. Catalogs are cached in `~/.config/graphview/models-cache.json`; OpenCode models removed by the provider are hidden from the picker. Image support is detected from provider metadata first, with models.dev as a fallback; when support is unknown the model is treated as text-only. For custom endpoints, fetched image support is pre-filled when detected and can be changed before saving.
 
 ### Color schemes
 

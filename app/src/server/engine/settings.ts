@@ -337,27 +337,45 @@ export class SettingsService {
   }
 
   updateEndpoint(id: string, patch: EndpointPatch & Record<string, unknown>): Promise<EndpointConfig> {
+    return this.#serial(() => this.#updateEndpoint(id, patch));
+  }
+
+  /** Serialize discovery with edits so refresh never overwrites intervening user changes. */
+  appendEndpointModels(id: string, candidates: import("../../shared/settings.ts").EndpointModel[], expected: Pick<EndpointConfig, "baseUrl" | "api">): Promise<string[]> {
     return this.#serial(async () => {
-      const old = this.#data.customEndpoints.find((e) => e.id === id);
-      if (!old) throw new SettingsError(`no such endpoint "${id}"`, 404);
-      if (typeof patch !== "object" || patch === null) throw new SettingsError("body must be an object");
-      const key = patch.apiKey === undefined || patch.apiKey === null ? undefined : checkApiKey(patch.apiKey);
-      const merged: Record<string, unknown> = { ...old };
-      for (const f of ["name", "baseUrl", "api", "keyless", "models"] as const) if (patch[f] !== undefined) merged[f] = patch[f];
-      merged.id = id;
-      const checked = checkEndpointConfig(merged);
-      if (!checked.ok) throw new SettingsError(checked.errors);
-      const ep = checked.value;
-      const next: Settings = { ...this.#data, customEndpoints: this.#data.customEndpoints.map((e) => (e.id === id ? ep : e)) };
-      this.#clearRefs(next, id, new Set(ep.models.map((m) => m.id)));
-      if (key) await this.#putKey(id, key);
-      else if (patch.apiKey === null) await this.#store.delete(id);
-      const prev = this.#data;
-      this.#data = next;
-      try { this.#write(); } catch (e) { this.#data = prev; throw e; }
-      registerEndpoint(this.#models, ep);
-      return structuredClone(ep);
+      const old = this.#data.customEndpoints.find((ep) => ep.id === id);
+      if (!old || old.baseUrl !== expected.baseUrl || old.api !== expected.api) throw new SettingsError("endpoint changed during refresh");
+      const seen = new Set(old.models.map((model) => model.id));
+      const extra = candidates.filter((model) => {
+        if (seen.has(model.id)) return false;
+        seen.add(model.id);
+        return true;
+      }).slice(0, Math.max(0, 500 - old.models.length));
+      if (extra.length) await this.#updateEndpoint(id, { models: [...old.models, ...extra] });
+      return extra.map((model) => model.id);
     });
+  }
+
+  async #updateEndpoint(id: string, patch: EndpointPatch & Record<string, unknown>): Promise<EndpointConfig> {
+    const old = this.#data.customEndpoints.find((e) => e.id === id);
+    if (!old) throw new SettingsError(`no such endpoint "${id}"`, 404);
+    if (typeof patch !== "object" || patch === null) throw new SettingsError("body must be an object");
+    const key = patch.apiKey === undefined || patch.apiKey === null ? undefined : checkApiKey(patch.apiKey);
+    const merged: Record<string, unknown> = { ...old };
+    for (const f of ["name", "baseUrl", "api", "keyless", "models"] as const) if (patch[f] !== undefined) merged[f] = patch[f];
+    merged.id = id;
+    const checked = checkEndpointConfig(merged);
+    if (!checked.ok) throw new SettingsError(checked.errors);
+    const ep = checked.value;
+    const next: Settings = { ...this.#data, customEndpoints: this.#data.customEndpoints.map((e) => (e.id === id ? ep : e)) };
+    this.#clearRefs(next, id, new Set(ep.models.map((m) => m.id)));
+    if (key) await this.#putKey(id, key);
+    else if (patch.apiKey === null) await this.#store.delete(id);
+    const prev = this.#data;
+    this.#data = next;
+    try { this.#write(); } catch (e) { this.#data = prev; throw e; }
+    registerEndpoint(this.#models, ep);
+    return structuredClone(ep);
   }
 
   removeEndpoint(id: string): Promise<void> {

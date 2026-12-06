@@ -448,6 +448,9 @@ const LS_SETTLED = "graphview:settled-shown";
 
 export function Sidebar(p: SidebarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
+  // True when the Projects popover was opened by the New graph button: picking a
+  // project then starts a draft there instead of merely switching scope (T3-style).
+  const [menuNew, setMenuNew] = useState(false);
   const { collapsed, query } = p;
   const searching = !!query.trim();
   const searchInput = useRef<HTMLInputElement>(null);
@@ -478,7 +481,7 @@ export function Sidebar(p: SidebarProps) {
   // T3's new-thread button goes straight to a draft when the scope is unambiguous.
   const onNewGraphClick = () => {
     if (usable.length === 1) p.onNewGraph(usable[0].id);
-    else setMenuOpen(true);
+    else { setMenuNew(true); setMenuOpen(true); }
   };
   const newGraphTitle = usable.length === 1 ? `New graph in ${usable[0].name}`
     : usable.length === 0 ? "New graph (add a project first)" : "New graph (pick a project)";
@@ -529,7 +532,7 @@ export function Sidebar(p: SidebarProps) {
             {query && <button type="button" className="iconbtn" aria-label="Clear graph search" onClick={clearSearch}><Icon.X /></button>}
           </div>
           <button type="button" className="iconbtn sb-scope" aria-label="Projects" title="Projects"
-            aria-expanded={menuOpen} aria-haspopup="menu" onClick={() => setMenuOpen((v) => !v)}>
+            aria-expanded={menuOpen} aria-haspopup="menu" onClick={() => { setMenuNew(false); setMenuOpen((v) => !v); }}>
             <Icon.Folder />
             <span className="chev"><Icon.ChevronDown /></span>
           </button>
@@ -537,7 +540,7 @@ export function Sidebar(p: SidebarProps) {
             disabled={!usable.length} onClick={onNewGraphClick}><Icon.SquarePen /></button>
           {menuOpen && (
             <ProjectMenu projects={p.projects} currentProjectId={p.current?.projectId ?? null}
-              onSelect={(id) => { setMenuOpen(false); p.onOpen(id, null); }}
+              onSelect={(id) => { setMenuOpen(false); if (menuNew) p.onNewGraph(id); else p.onOpen(id, null); setMenuNew(false); }}
               onProjectAdded={p.onProjectAdded}
               onProjectRemoved={p.onProjectRemoved} />
           )}

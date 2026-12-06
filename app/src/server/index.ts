@@ -59,13 +59,13 @@ const server = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: listenPort
     console.log(`[graphview] tailnet access on${url ? `: open ${url} on your phone (run "tailscale serve --bg http://127.0.0.1:${info.port}" once)` : ": no remote host detected"}`);
     console.log(`[graphview] allowed Tailscale users: ${remote.users.length ? remote.users.join(", ") : "none (all remote requests are refused)"}`);
   }
+  // Isolated E2E config has no credentials; local fixture model refresh remains offline-safe.
   void (async () => {
     const ids = models.getProviders().map((provider) => provider.id);
     const checked = await initializeModelsRefreshedAt(modelsStore, ids).catch(() => undefined);
-    // Restore persisted provider catalogs even when the network refresh is not due.
     const restored = await models.refresh({ allowNetwork: false, signal: AbortSignal.timeout(30_000) });
     for (const id of restored.errors.keys()) console.warn(`[graphview] model refresh failed for ${id}`);
-    if (checked !== undefined && Date.now() - checked < 6 * 60 * 60_000) return;
+    if (process.env.GRAPHVIEW_E2E === "1" || (checked !== undefined && Date.now() - checked < 6 * 60 * 60_000)) return;
     const result = await refreshAllModels({ models, store, settings, modelsStore });
     for (const provider of result.providers) if (provider.status === "error") console.warn(`[graphview] model refresh failed for ${provider.id}`);
   })().catch(() => {

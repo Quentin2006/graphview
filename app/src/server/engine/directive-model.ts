@@ -4,7 +4,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 
 /** DIRECTIVE: WRITE path|content; BASH command; ASKOPT question|a,b; PICK branch|reason; VERDICT approve|summary; SUBMIT. */
-export function directiveModels(architect?: (ctx: { messages: Message[] }) => ReturnType<typeof fauxAssistantMessage>) {
+export function directiveModels(architect?: (ctx: { messages: Message[] }) => ReturnType<typeof fauxAssistantMessage> | Promise<ReturnType<typeof fauxAssistantMessage>>) {
   const faux = fauxProvider();
   const models = createModels();
   models.setProvider(faux.provider);
@@ -17,7 +17,7 @@ export function directiveModels(architect?: (ctx: { messages: Message[] }) => Re
     const sys = msgs.find((m) => m.role === "system");
     const sysText = sys ? getSystemMessageText(sys as any) : "";
     // The Architect's conversation shares the model: a scripted responder plays it.
-    if (architect && sysText.includes("You are the Architect in Graphview")) return architect(ctx);
+    if (architect && (sysText.includes("You are the Architect in Graphview") || sysText.startsWith("You name software projects.") || (!sysText && textOf(msgs[0]?.content).startsWith("Goal: ")))) return architect(ctx);
     const plan = (/DIRECTIVE: (.*)/.exec(sysText)?.[1] ?? "");
     const actions = plan.split(";").map((s) => s.trim()).filter(Boolean);
     const first = textOf(msgs.find((m) => m.role === "user")?.content);
@@ -33,13 +33,17 @@ export function directiveModels(architect?: (ctx: { messages: Message[] }) => Re
     };
     if (action.startsWith("WRITE ")) {
       const [path, content] = pair(arg("WRITE "));
-      return fauxAssistantMessage(fauxToolCall("write", { path, content }), { stopReason: "toolUse" });
+      return fauxAssistantMessage(fauxToolCall("write", { path, content: content.replaceAll("\\n", "\n") }), { stopReason: "toolUse" });
     }
     if (action.startsWith("BASH ")) return fauxAssistantMessage(fauxToolCall("bash", { command: arg("BASH ") }), { stopReason: "toolUse" });
     if (action.startsWith("ASK ")) return fauxAssistantMessage(fauxToolCall("ask_user", { question: arg("ASK ") }), { stopReason: "toolUse" });
     if (action.startsWith("ASKOPT ")) {
       const [question, list] = pair(arg("ASKOPT "));
       return fauxAssistantMessage(fauxToolCall("ask_user", { question, options: list.split(",").map((s) => s.trim()) }), { stopReason: "toolUse" });
+    }
+    if (action.startsWith("ROUTE ")) {
+      const [route, reason] = pair(arg("ROUTE "));
+      return fauxAssistantMessage(fauxToolCall("submit_route", { route, reason }), { stopReason: "toolUse" });
     }
     if (action.startsWith("PICK ")) {
       const [branch, reason] = pair(arg("PICK "));

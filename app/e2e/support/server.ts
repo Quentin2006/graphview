@@ -6,17 +6,16 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { once } from "node:events";
-import type { BuiltModel } from "./models.ts";
-import { defaultModelRef } from "./models.ts";
-import { qaLegacy, VALID_SCENARIOS } from "./graphs.ts";
-import type { CatalogState } from "./catalog.ts";
-void (undefined as CatalogState | undefined);
 
-export interface ServerOptions { root?: string; projectName?: string; model?: BuiltModel; catalog?: CatalogState; port?: number }
+import type { CatalogState } from "./catalog.ts";
+
+
+export interface ServerOptions { root?: string; projectName?: string; catalog?: CatalogState; port?: number }
 export interface IsolatedServer {
   readonly root: string; readonly projectDir: string; readonly baseURL: string; readonly port: number;
   readonly process: ChildProcess;
   restart(): Promise<void>;
+  setCatalog(state: CatalogState): Promise<void>;
   assertHealthy(): Promise<void>;
   close(): Promise<void>;
 }
@@ -24,7 +23,7 @@ const appRoot = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const execFile = promisify(execFileCallback);
 const allowedEnv = ["PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TZ", "NODE_OPTIONS"];
 
-/** Start the real production server with isolated HOME/config/data and no inherited provider credentials. */
+/** Start the real application with isolated HOME/config/data and no inherited provider credentials. */
 export async function startIsolatedServer(options: ServerOptions = {}): Promise<IsolatedServer> {
   const root = options.root ? resolve(options.root) : await mkdtemp(join(tmpdir(), "graphview-e2e-"));
   const ownedRoot = !options.root;
@@ -36,23 +35,33 @@ export async function startIsolatedServer(options: ServerOptions = {}): Promise<
   await Promise.all([projectDir, home, config, data, scratch, join(projectDir, ".graph", "skills")].map((p) => mkdir(p, { recursive: true })));
   await writeFile(join(projectDir, "README.md"), "# Isolated Graphview fixture project\n");
   await seedProject(projectDir);
-  await execFile("git", ["init", "-q"], { cwd: projectDir });
+  await execFile("git", ["init", "-q", "-b", "main"], { cwd: projectDir });
   await execFile("git", ["-c", "user.name=Graphview E2E", "-c", "user.email=e2e@localhost", "add", "."], { cwd: projectDir });
   await execFile("git", ["-c", "user.name=Graphview E2E", "-c", "user.email=e2e@localhost", "commit", "-qm", "Seed E2E project"], { cwd: projectDir });
+  await execFile("git", ["config", "user.name", "Graphview E2E"], { cwd: projectDir });
+  await execFile("git", ["config", "user.email", "e2e@localhost"], { cwd: projectDir });
   const secondProject = join(projectDir, "second-project");
-  await execFile("git", ["init", "-q"], { cwd: secondProject });
+  await execFile("git", ["init", "-q", "-b", "main"], { cwd: secondProject });
   await execFile("git", ["-c", "user.name=Graphview E2E", "-c", "user.email=e2e@localhost", "add", "."], { cwd: secondProject });
   await execFile("git", ["-c", "user.name=Graphview E2E", "-c", "user.email=e2e@localhost", "commit", "-qm", "Seed second E2E project"], { cwd: secondProject });
-  // Settings provide a deterministic local model; no provider API key is present or needed.
-  await writeFile(join(config, "settings.json"), JSON.stringify({ architectModel: options.model ? defaultModelRef(options.model) : "fixture/directive", defaultNodeModel: options.model ? defaultModelRef(options.model) : "fixture/directive", customEndpoints: [], prBackend: "local" }, null, 2));
-  const server = await launch(root, projectDir, home, config, data, scratch, options.port ?? 0, options.model);
+  await execFile("git", ["config", "user.name", "Graphview E2E"], { cwd: secondProject });
+  await execFile("git", ["config", "user.email", "e2e@localhost"], { cwd: secondProject });
+  // Keep fixture settings aligned with the faux model registered by e2e-server.
+  const { directiveModels } = await import("../../src/server/engine/directive-model.ts");
+  const fixtureModel = directiveModels().model;
+  const fixtureRef = `${fixtureModel.provider}/${fixtureModel.modelId}`;
+  await writeFile(join(config, "settings.json"), JSON.stringify({ architectModel: fixtureRef, defaultNodeModel: fixtureRef, customEndpoints: [], prBackend: "local", run: { mergeNeedsApproval: false } }, null, 2));
+  const setCatalog = (state: CatalogState) => writeFile(join(config, "fixture-catalog.json"), JSON.stringify(state));
+  await setCatalog(options.catalog ?? "initial");
+  const server = await launch(projectDir, home, config, data, scratch, options.port ?? 0);
   let closed = false;
   return {
     root, projectDir, get baseURL() { return server.url; }, get port() { return server.port; }, get process() { return server.child; },
+    setCatalog,
     async restart() {
       if (closed) throw new Error("Cannot restart a closed fixture server");
       await stop(server.child);
-      const next = await launch(root, projectDir, home, config, data, scratch, server.port, options.model);
+      const next = await launch(projectDir, home, config, data, scratch, server.port);
       Object.assign(server, next);
     },
     async assertHealthy() {
@@ -73,25 +82,18 @@ export async function startIsolatedServer(options: ServerOptions = {}): Promise<
 }
 
 async function seedProject(projectDir: string): Promise<void> {
-  const graphs = join(projectDir, ".graph", "graphs");
   const projects = join(projectDir, "second-project");
-  await mkdir(graphs, { recursive: true }); await mkdir(projects, { recursive: true });
-  for (const [key, graph] of Object.entries(VALID_SCENARIOS)) {
-    await writeFile(join(graphs, `${key}.json`), `${JSON.stringify(graph, null, 2)}\n`);
-  }
-  await writeFile(join(graphs, "qa-legacy.json"), `${JSON.stringify(qaLegacy, null, 2)}\n`);
+  await mkdir(projects, { recursive: true });
   await writeFile(join(projects, "README.md"), "# Second project fixture\n");
   await writeFile(join(projects, "fixture.txt"), "second project data\n");
-  // Catalog/model fixture metadata is consumed by API smoke verification and remains local.
-  await writeFile(join(projectDir, ".graph", "e2e-fixtures.json"), JSON.stringify({ finished: { id: "qa-finished", status: "finished", title: "Finished fixture" }, titled: { id: "qa-titled", title: "A titled fixture" }, fallback: { id: "qa-fallback", title: "" }, secondProject: "second-project" }, null, 2) + "\n");
+  await writeFile(join(projectDir, ".gitignore"), "second-project/\n");
 }
 
-async function launch(root: string, projectDir: string, home: string, config: string, data: string, scratch: string, port: number, model?: BuiltModel) {
+async function launch(projectDir: string, home: string, config: string, data: string, scratch: string, port: number) {
   const env: NodeJS.ProcessEnv = {};
   for (const key of allowedEnv) if (process.env[key] !== undefined) env[key] = process.env[key];
-  Object.assign(env, { NODE_ENV: "production", PROJECT_DIR: projectDir, HOME: home, XDG_CONFIG_HOME: config, GRAPHVIEW_CONFIG_DIR: config, GRAPHVIEW_DATA_DIR: data, TMPDIR: scratch, PORT: String(port), GRAPHVIEW_E2E: "1", GV_TEST_HOST_ISOLATION: "1" });
-  if (model) env.GRAPHVIEW_E2E_MODEL = defaultModelRef(model);
-  const child = spawn(process.execPath, [join(appRoot, "src/server/index.ts")], { cwd: appRoot, env, stdio: ["ignore", "pipe", "pipe"] });
+  Object.assign(env, { NODE_ENV: "test", PROJECT_DIR: projectDir, HOME: home, XDG_CONFIG_HOME: config, GRAPHVIEW_CONFIG_DIR: config, GRAPHVIEW_DATA_DIR: data, TMPDIR: scratch, PORT: String(port), GV_TEST_HOST_ISOLATION: "0", GV_TEST_FAKE_PODMAN: "1", GV_TEST_FAKE_GH: "1" });
+  const child = spawn(process.execPath, [join(appRoot, "e2e/support/e2e-server.ts")], { cwd: appRoot, env, stdio: ["ignore", "pipe", "pipe"] });
   let output = "";
   child.stdout!.on("data", (chunk: Buffer) => { output += chunk.toString(); });
   child.stderr!.on("data", (chunk: Buffer) => { output += chunk.toString(); });
@@ -109,7 +111,7 @@ async function launch(root: string, projectDir: string, home: string, config: st
   throw new Error(`Timed out waiting for fixture server ready JSON:\n${output}`);
 }
 async function stop(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.killed) return;
+  if (child.exitCode !== null || child.signalCode !== null) return;
   child.kill("SIGTERM");
   await Promise.race([once(child, "exit"), new Promise((r) => setTimeout(r, 5_000))]);
   if (child.exitCode === null) { child.kill("SIGKILL"); await once(child, "exit").catch(() => {}); }

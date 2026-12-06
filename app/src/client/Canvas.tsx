@@ -1,8 +1,8 @@
-import { useMemo } from "react";
+import { useCallback, useMemo, useState } from "react";
 import "./canvas.css";
 import {
   Background, BackgroundVariant, BaseEdge, Controls, EdgeLabelRenderer, Handle, Position, ReactFlow, getBezierPath, getSmoothStepPath,
-  type EdgeProps, type NodeProps, type Edge, type Node,
+  type EdgeProps, type NodeChangeset, type NodeProps, type Edge, type Node,
 } from "@xyflow/react";
 import type { Graph, GraphNode } from "../shared/types.ts";
 import type { GraphPrInfo, LiveInboxItem, LiveNode } from "../shared/runstate.ts";
@@ -212,6 +212,24 @@ export function Canvas({ graph, statuses, selection, onSelect, live, attention, 
   const selId = selection.type === "node" ? selection.id : null;
   const status = (id: string): RunNodeStatus => statuses[id] ?? "waiting";
 
+  // React Flow 13 drops the handle bounds when a controlled node is replaced without its
+  // measurements. Carry them forward so status and selection updates don't erase edges.
+  const [measurements, setMeasurements] = useState<Record<string, NonNullable<Node["measured"]>>>({});
+  const onNodesChange = useCallback((changes: NodeChangeset<Node<NodeData>>) => {
+    const dimensions = changes.getByType("dimensions");
+    if (!dimensions.length) return;
+    setMeasurements((previous) => {
+      const next = { ...previous };
+      let changed = false;
+      for (const { id, dimensions: size } of dimensions) {
+        if (size && (next[id]?.width !== size.width || next[id]?.height !== size.height)) {
+          next[id] = size;
+          changed = true;
+        }
+      }
+      return changed ? next : previous;
+    });
+  }, []);
   const architectHeld = heldByArchitect(live?.inbox);
   const nodes: Node<NodeData>[] = shown.nodes.map((n: GraphNode) => {
     const workspace = workspaces?.workspaceOf[n.id] ?? "main";
@@ -232,7 +250,7 @@ export function Canvas({ graph, statuses, selection, onSelect, live, attention, 
         byArchitect: !inDiff && architectHeld.has(n.id),
       },
       initialWidth: NODE_W, initialHeight: estimateNodeHeight(n.title, detailRows.get(n.id), n),
-      draggable: false, connectable: false,
+      measured: measurements[n.id], draggable: false, connectable: false,
     };
   });
   const rowBottoms = new Map<number, number>();
@@ -270,7 +288,7 @@ export function Canvas({ graph, statuses, selection, onSelect, live, attention, 
           {inDiff && <span className="diff-legend" title="added · changed · removed">{diffLegend(diff.diff) || "no changes"}</span>}
         </div>
       )}
-      <ReactFlow key={shown.name} nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes}
+      <ReactFlow key={shown.name} nodes={nodes} onNodesChange={onNodesChange} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes}
         fitView fitViewOptions={{ padding: loops.length ? { top: 32, bottom: 32, left: 30, right: "30%" } : 0.12, maxZoom: 1 }} minZoom={0.3}
         nodesDraggable={false} nodesConnectable={false} elementsSelectable={false}
         proOptions={{ hideAttribution: true }}

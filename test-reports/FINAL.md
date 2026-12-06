@@ -1,8 +1,16 @@
 # Final QA report — whole-graph-is-done (run 1)
 
+## Current local QA — run 13
+
+The required command `cd app && npx tsc -p . && npx vitest run && npm run e2e` exited 0. TypeScript passed; Vitest passed **973 tests across 73 files** with **2 existing skips**; the full Chromium suite passed **50/50, 0 failed, 0 skipped, 0 retries**. Submission checks exposed two browser synchronization issues (48/50) and then a scheduler lost wake (49/50). All were repaired and the required command was rerun. A targeted scheduler regression now passes, and the parallel browser test passed **12/12** independent executions after the fix. The E2E command builds the client and selects the Playwright config explicitly. Diagnosis and run-by-run totals are in [e2e-green.md](e2e-green.md).
+
+This verifies the deterministic local suite, not a live provider, real Podman or GitHub integration, hosted CI run, manual visual sign-off, or deployment. The prior report below is preserved as historical evidence, not as the status of run 13.
+
+## Historical QA — run 1
+
 ## Verdict: BLOCKED / FAIL — not ready
 
-The latest fresh authoritative run is `test-reports/current.json` from `qa-retest`, not the older combined run or baseline. It ran `cd app && bash scripts/qa-run.sh all` at 2026-12-06 03:26:20Z and exited **1**. Do not describe this checkout as green. The workspace lacks required local dependencies; no installation or repairs were performed. The reporter also rejected fallback reports.
+For that historical retest, the authoritative run was `test-reports/current.json` from `qa-retest`, not the older combined run or baseline. It ran `cd app && bash scripts/qa-run.sh all` at 2026-12-06 03:26:20Z and exited **1**. Do not describe this checkout as green. The workspace lacks required local dependencies; no installation or repairs were performed. The reporter also rejected fallback reports.
 
 ### Latest run: exact results
 

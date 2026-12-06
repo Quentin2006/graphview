@@ -14,7 +14,8 @@ test("delete a completed graph and refuse deletion while a graph is running", as
   const projectId = projects[0]?.id;
   expect(projectId).toBeTruthy();
 
-  // Mark this isolated graph as completed so it appears in the sidebar's finished section.
+  const sidebar = page.getByRole("navigation", { name: "Projects and activity" });
+  // Complete a real run before exercising deletion.
   const completed = await api.request(`/api/projects/${encodeURIComponent(projectId!)}/graphs/${encodeURIComponent(doneName)}/run`, { method: "POST" });
   expect(completed.status).toBe(200);
   await waitFor(async () => {
@@ -22,39 +23,39 @@ test("delete a completed graph and refuse deletion while a graph is running", as
     return listing.find((graph) => graph.name === doneName)?.status;
   }, (status) => status === "done", "fixture graph should complete");
   await page.reload();
-  await expect(page.getByText(doneName, { exact: true })).toBeVisible();
+  await expect(sidebar.getByText(doneName, { exact: true })).toBeVisible();
   await confirmDelete(page, doneName);
-  await expect(page.getByText(doneName, { exact: true })).toHaveCount(0);
+  await expect(sidebar.getByText(doneName, { exact: true })).toHaveCount(0);
   await page.reload();
-  await expect(page.getByText(doneName, { exact: true })).toHaveCount(0);
+  await expect(sidebar.getByText(doneName, { exact: true })).toHaveCount(0);
   const deleted = await api.request(`/api/projects/${encodeURIComponent(projectId!)}/graphs/${encodeURIComponent(doneName)}`);
   expect(deleted.status).toBe(404);
 
-  const runningName = await createGraph("qa-handoff", "delete-running-graph");
+  const runningName = await createGraph("qa-question", "delete-running-graph");
   const started = await api.request(`/api/projects/${encodeURIComponent(projectId!)}/graphs/${encodeURIComponent(runningName)}/run`, { method: "POST" });
   expect(started.status).toBe(200);
   await waitFor(async () => {
-    const result = await api.json<{ body?: { live?: { status?: string } } }>(`/api/graphs/${encodeURIComponent(runningName)}`);
-    return result.body?.live?.status;
+    const result = await api.json<{ live?: { status?: string } }>(`/api/graphs/${encodeURIComponent(runningName)}`);
+    return result.live?.status;
   }, (status) => status === "running", "fixture graph should be running");
   await page.reload();
-  await expect(page.getByText(runningName, { exact: true })).toBeVisible();
+  await expect(sidebar.getByText(runningName, { exact: true })).toBeVisible();
   await confirmDelete(page, runningName);
   await expect(page.getByText(/graph is running.*pause the run first/i)).toBeVisible();
-  const remainsRunning = await api.json<{ body: { graph: { name: string }; live: { status: string } } }>(`/api/graphs/${encodeURIComponent(runningName)}`);
-  expect(remainsRunning.body.graph.name).toBe(runningName);
-  expect(remainsRunning.body.live.status).toBe("running");
+  const remainsRunning = await api.json<{ graph: { name: string }; live: { status: string } }>(`/api/graphs/${encodeURIComponent(runningName)}`);
+  expect(remainsRunning.graph.name).toBe(runningName);
+  expect(remainsRunning.live.status).toBe("running");
 
   const paused = await api.request(`/api/projects/${encodeURIComponent(projectId!)}/graphs/${encodeURIComponent(runningName)}/run/pause`, { method: "POST" });
   expect(paused.status).toBe(200);
   await waitFor(async () => {
-    const result = await api.json<{ body?: { live?: { status?: string } } }>(`/api/graphs/${encodeURIComponent(runningName)}`);
-    return result.body?.live?.status;
+    const result = await api.json<{ live?: { status?: string } }>(`/api/graphs/${encodeURIComponent(runningName)}`);
+    return result.live?.status;
   }, (status) => status === "paused", "graph should pause before deletion");
   await page.reload();
   await expect(page.getByRole("button", { name: `Delete graph ${runningName}` })).toBeVisible();
   await confirmDelete(page, runningName);
-  await expect(page.getByText(runningName, { exact: true })).toHaveCount(0);
+  await expect(sidebar.getByText(runningName, { exact: true })).toHaveCount(0);
   const removed = await api.request(`/api/projects/${encodeURIComponent(projectId!)}/graphs/${encodeURIComponent(runningName)}`);
   expect(removed.status).toBe(404);
 });

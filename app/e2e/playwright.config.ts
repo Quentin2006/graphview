@@ -8,6 +8,7 @@ export default defineConfig({
   testDir: fileURLToPath(new URL(".", import.meta.url)),
   testMatch: /.*\.spec\.ts/,
   fullyParallel: true,
+  workers: 5, // Each worker runs its own browser, server, database and temporary repositories.
   forbidOnly: Boolean(process.env.CI),
   retries: 0,
   reporter: "list",

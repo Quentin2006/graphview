@@ -41,8 +41,6 @@ async function readEvents(response: Response, count: number): Promise<SseFrame[]
 
 test("bounded graph and transcript SSE snapshots, updates, and reconnect without duplicates", async ({ server, api, createGraph, waitFor }) => {
   const name = "events-live";
-  const created = await api.request("/api/graphs", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name, goal: "Exercise SSE integration." }) });
-  expect(created.status, await created.clone().text()).toBe(201);
   await createGraph(qaHandoff, name);
   const project = (await api.json<Array<{ id: string }>>("/api/projects"))[0]!;
   const prefix = `/api/projects/${project.id}/graphs/${encodeURIComponent(name)}`;

@@ -13,7 +13,8 @@
     "typecheck": "tsc -p .",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
-    "e2e": "playwright test",
+    "pree2e": "vite build",
+    "e2e": "playwright test --config=e2e/playwright.config.ts",
     "login": "node scripts/login.ts",
     "screenshot": "npm run build && node scripts/screenshot.ts"
   },

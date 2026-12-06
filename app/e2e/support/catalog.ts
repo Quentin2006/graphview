@@ -1,5 +1,3 @@
-import type { Page, Route } from "@playwright/test";
-
 /** A deterministic catalog state consumed by GET /api/models. */
 export type CatalogModel = {
   provider: string;
@@ -33,49 +31,7 @@ export function catalogFor(state: CatalogState): CatalogModel[] {
   return rows;
 }
 
-export interface CatalogFixture {
-  readonly state: CatalogState;
-  /** Count of intercepted API requests (only expected GET /api/models requests). */
-  readonly requests: number;
-  /** Fail immediately with a useful diagnostic if the test issued an unexpected upstream call. */
-  assertNoUnexpectedCalls(): void;
-  /** Remove the route handler. Call in test teardown. */
-  dispose(): Promise<void>;
-}
-
-/**
- * Install before navigating the page. Every request is rejected except the exact catalog
- * endpoint; no network access or provider credentials are involved. `partial-failure`
- * serves the stable initial catalog while marking the response as a partial provider error.
- */
-export async function installCatalog(page: Page, state: CatalogState = "initial"): Promise<CatalogFixture> {
-  let count = 0;
-  const unexpected: string[] = [];
-  const handler = async (route: Route) => {
-    const request = route.request();
-    const url = new URL(request.url());
-    if (request.method() !== "GET" || url.pathname !== "/api/models" || url.search !== "") {
-      unexpected.push(`${request.method()} ${url.pathname}${url.search}`);
-      await route.abort("blockedbyclient");
-      return;
-    }
-    count++;
-    const headers: Record<string, string> = { "cache-control": "no-store" };
-    if (state === "partial-failure") headers["x-catalog-partial-failure"] = "fixture-provider-unavailable";
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      headers,
-      body: JSON.stringify(catalogFor(state)),
-    });
-  };
-  await page.route("**/*", handler);
-  return {
-    state,
-    get requests() { return count; },
-    assertNoUnexpectedCalls() {
-      if (unexpected.length) throw new Error(`Unexpected upstream request(s): ${unexpected.join(", ")}`);
-    },
-    dispose: () => page.unroute("**/*", handler),
-  };
-}
+export const fixtureOptions = (state: CatalogState) => catalogFor(state).map((row) => ({
+  ref: `${row.provider}/${row.id}`, provider: row.provider, providerName: row.providerName,
+  id: row.id, name: row.name, images: row.input.includes("image"), contextWindow: row.contextWindow,
+}));

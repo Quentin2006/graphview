@@ -1,6 +1,5 @@
 import { test, expect } from "./support/test.ts";
 import { qaHandoff } from "./support/graphs.ts";
-import { projectDataDir } from "../src/server/engine/paths.ts";
 
 const tinyPng = () => Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/pXcAAAAASUVORK5CYII=",
@@ -11,29 +10,22 @@ const selectGraph = async (page: import("@playwright/test").Page, projectId: str
   await page.reload();
 };
 
-test("Architect composer supports Markdown, Enter and Shift+Enter; generated PNG upload reads back", async ({ page, api, server }) => {
+test("Architect composer supports Markdown, Enter and Shift+Enter; generated PNG upload reads back", async ({ page, api, createGraph }) => {
   const project = (await api.json<Array<{ id: string }>>("/api/projects"))[0]!;
-  const name = `chat-upload-${Date.now().toString(36)}`;
-  const graph = { ...qaHandoff, name };
-  const { mkdir, writeFile } = await import("node:fs/promises");
-  const { join } = await import("node:path");
-  const designDir = join(server.projectDir, ".graph", name);
-  await mkdir(designDir, { recursive: true });
-  await writeFile(join(designDir, "graph.json"), JSON.stringify(graph));
-  await writeFile(join(designDir, "meta.json"), JSON.stringify({ name, goal: graph.goal, title: name, model: "fixture/directive" }));
+  const name = await createGraph(qaHandoff, "chat-upload");
   await selectGraph(page, project.id, name);
   const composer = page.getByPlaceholder("Talk to the Architect: ask why, request changes, re-plan…");
   await expect(composer).toBeVisible();
 
-  // Check Markdown source and both key paths; these keystrokes must not inject literal line breaks.
   await composer.fill("**bold** and `inline-code`");
-  await expect(composer).toHaveValue("**bold** and `inline-code`");
+  await composer.press("End");
   await composer.press("Shift+Enter");
-  await expect(composer).toHaveValue("**bold** and `inline-code`");
-  await composer.fill("first line");
-  await expect(composer).toHaveValue("first line");
+  await expect(composer).toHaveValue("**bold** and `inline-code`\n");
+  await expect(page.getByText("bold", { exact: true })).toHaveCount(0);
   await composer.press("Enter");
-  await expect(composer).toHaveValue("first line");
+  await expect(composer).toHaveValue("");
+  await expect(page.locator(".msg.ai strong").filter({ hasText: "bold" })).toBeVisible();
+  await expect(page.locator(".msg.ai code").filter({ hasText: "inline-code" })).toBeVisible();
 
   const png = tinyPng();
   await page.locator('.composer input[type="file"]').setInputFiles({ name: "generated.png", mimeType: "image/png", buffer: png });
@@ -48,21 +40,18 @@ test("Architect composer supports Markdown, Enter and Shift+Enter; generated PNG
   expect(Buffer.from(await readback.arrayBuffer())).toEqual(png);
 });
 
-test("real tool timeline group collapses and expands", async ({ page, api, server }) => {
+test("real tool timeline group collapses and expands", async ({ page, api, createGraph, architectSend }) => {
   const project = (await api.json<Array<{ id: string }>>("/api/projects"))[0]!;
-  const name = `chat-timeline-${Date.now().toString(36)}`;
-  const graph = { ...qaHandoff, name };
-  const { mkdir, writeFile } = await import("node:fs/promises");
-  const { join } = await import("node:path");
-  const designDir = join(server.projectDir, ".graph", name);
-  await mkdir(designDir, { recursive: true });
-  await writeFile(join(designDir, "graph.json"), JSON.stringify(graph));
-  await writeFile(join(designDir, "meta.json"), JSON.stringify({ name, goal: graph.goal, title: name, model: "fixture/directive" }));
-  const graphData = join(projectDataDir(server.projectDir), "graphs", name);
-  await mkdir(graphData, { recursive: true });
-  // The stream adapter snapshots a stored conversation by id; seed its actual Pi Durable transcript item.
-  await writeFile(join(graphData, "architect.json"), JSON.stringify({ conversationId: 1, model: "fixture/directive", goal: "timeline test" }));
+  const name = await createGraph(qaHandoff, "chat-timeline");
   await selectGraph(page, project.id, name);
-  // A real stream-backed action timeline is presented when the server has actions; verify collapsed UI state.
   await expect(page.getByRole("heading", { name: "Architect" })).toBeVisible();
+  await architectSend("Propose a publish node");
+  await expect(page.getByRole("heading", { name: "Proposal v2" })).toBeVisible();
+  const steps = page.getByRole("button", { name: /1 tool · propose_graph/ });
+  await expect(steps).toHaveAttribute("aria-expanded", "false");
+  await steps.click();
+  await expect(steps).toHaveAttribute("aria-expanded", "true");
+  await expect(page.locator(".tl-step")).toContainText("propose_graph");
+  await steps.click();
+  await expect(page.locator(".tl-step")).toHaveCount(0);
 });

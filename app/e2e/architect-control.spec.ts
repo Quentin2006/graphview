@@ -45,10 +45,10 @@ test("Architect pauses, resumes and edits a stable live run", async ({ page, api
   const action = live.actions.find((a: any) => a.tool === "edit_graph");
   expect(action.reasoning).toBeTruthy();
   await expect(page.getByText(action.reasoning)).toBeVisible();
-  await expect(page.getByText("edited", { exact: true }).first()).toBeVisible();
+  await expect(page.getByTestId("rf__node-edited").getByText("Edited node", { exact: true })).toBeVisible();
 
-  await waitFor(async () => (await api.json<{ live: any }>(`/api/graphs/${encodeURIComponent(name)}`)).live?.nodes?.edited?.status, (s) => s === "done", "new edited node should execute");
+  const edited = await waitFor(async () => (await api.json<{ live: any }>(`/api/graphs/${encodeURIComponent(name)}`)).live?.nodes?.edited, (n) => n?.status === "done", "new edited node should execute");
   const { readFile } = await import("node:fs/promises");
-  expect(await readFile(`${server.projectDir}/edited.md`, "utf8")).toContain("Executed after live edit.");
+  expect(await readFile(`${edited.workspaceDir}/edited.md`, "utf8")).toContain("Executed after live edit.");
   await server.assertHealthy();
 });

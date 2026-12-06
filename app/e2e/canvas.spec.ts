@@ -18,7 +18,7 @@ test("canvas renders distinct node-kind glyphs and node selection", async ({ pag
   const left = page.locator(".node").filter({ hasText: "Left" });
   await left.click();
   await expect(left).toHaveClass(/sel/);
-  await expect(page.getByText("Node details", { exact: false })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "left", exact: true })).toBeVisible();
 });
 
 test("loop labels report the exact pass count", async ({ page, api, createGraph }) => {
@@ -48,11 +48,14 @@ test("chosen and untaken routes, skipped branch, and live convergence are visibl
   const route = `/api/projects/${project.id}/graphs/${name}`;
   const data = await api.json<{ graph: { nodes: Array<Record<string, unknown>>; edges: Array<Record<string, unknown>> } }>(route);
   const graph = data.graph as any;
-  graph.nodes.find((n: any) => n.id === "gate").status = "done";
-  // Inject the persisted live snapshot through the server API's run state endpoint is intentionally
-  // avoided; the pending canvas still proves the skipped and convergence topology.
+  await page.getByRole("button", { name: "Run graph" }).click();
   await expect(page.locator(".elabel.route")).toHaveCount(2);
-  await expect(page.locator(".node").filter({ hasText: "Converged" })).toBeVisible();
+  await expect(page.getByTitle(/Chosen: skip/)).toBeVisible();
+  await page.getByRole("button", { name: "Fit View" }).click();
+  await expect(page.locator(".elabel.route.chosen")).toContainText("skip");
+  await expect(page.locator(".elabel.route.dim")).toContainText("pass");
+  await expect(page.getByTestId("rf__node-finish")).toContainText("skipped");
+  await expect(page.getByTestId("rf__node-converge")).toContainText("done");
   expect(graph.edges.filter((e: any) => e.to === "converge").map((e: any) => e.from)).toEqual(["gate", "finish", "seed"]);
 });
 
@@ -63,5 +66,5 @@ test("legacy graph has a read-only banner and disabled run control", async ({ pa
   await expect(page.getByRole("button", { name: /Run graph/ })).toBeDisabled();
   await page.locator(".node").filter({ hasText: "Legacy command" }).click();
   await expect(page.getByRole("note")).toContainText("Legacy graph: display only");
-  await expect(page.getByText("Legacy command", { exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Legacy command", exact: true })).toBeVisible();
 });

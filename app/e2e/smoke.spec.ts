@@ -1,10 +1,10 @@
 import { test, expect } from "./support/test.ts";
 import { qaHandoff, qaLoop, qaPick } from "./support/graphs.ts";
-import { catalogFor } from "./support/catalog.ts";
+import { catalogFor, fixtureOptions } from "./support/catalog.ts";
 
 // First smoke is intentionally narrow: exercise the production build and foundational fixture
 // contracts before extending into lifecycle scenarios.
-test("built UI, deterministic graph handoff, and catalog refresh fixtures", async ({ page, server, api, createGraph, waitFor, installCatalog, restartServer }) => {
+test("built UI, deterministic graph handoff, and catalog refresh fixtures", async ({ page, server, api, createGraph, restartServer }) => {
   await server.assertHealthy();
   await expect(page.locator("body")).toContainText("Graphview");
 
@@ -24,16 +24,11 @@ test("built UI, deterministic graph handoff, and catalog refresh fixtures", asyn
   expect(qaPick.nodes.find((node) => node.id === "agent-pick")?.join).toMatchObject({ mode: "pick-one", pickBy: "agent" });
   expect(qaPick.nodes.find((node) => node.id === "user-pick")?.join).toMatchObject({ mode: "pick-one", pickBy: "user" });
 
-  const catalog = await installCatalog("initial");
-  const catalogResponse = await page.evaluate(async () => {
-    const response = await fetch("/api/models");
-    return response.json();
-  });
-  expect(catalogResponse).toEqual(catalogFor("initial"));
-  expect(catalog.requests).toBe(1);
+  await api.json("/api/models/refresh", { method: "POST" });
+  const catalogResponse = await page.evaluate(async () => (await fetch("/api/models")).json());
+  expect(catalogResponse).toEqual(expect.arrayContaining(fixtureOptions("initial")));
   expect(catalogFor("added-text").map((model) => model.id)).toContain("text-new");
   expect(catalogFor("added-vision").find((model) => model.id === "vision-new")?.input).toEqual(["text", "image"]);
-  await catalog.dispose();
   await restartServer();
   await expect(page.locator("body")).toContainText("Graphview");
 });

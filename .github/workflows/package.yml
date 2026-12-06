@@ -1,0 +1,75 @@
+name: Package verification
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4.2.2
+      - name: Set up Node.js
+        uses: actions/setup-node@v4.4.0
+        with:
+          node-version: 22.19.0
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+        working-directory: app
+      - name: Build
+        run: npm run build
+        working-directory: app
+      - name: Assemble runnable package
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/graphview-package"
+          mkdir -p "$stage/app"
+          cp -a app/dist app/src app/package.json app/package-lock.json app/.npmrc "$stage/app/"
+          cat > "$stage/README.txt" <<'EOF'
+          Graphview packaged build
+
+          Requirements: Node.js 22.19 or newer and npm.
+          Install production dependencies: cd app && npm ci --omit=dev
+          Start: PROJECT_DIR="$PWD" npm start
+          Open http://127.0.0.1:4317. Set PORT to change the port.
+          The server is intentionally bound to loopback only.
+          EOF
+          tar -czf "$RUNNER_TEMP/graphview.tar.gz" -C "$RUNNER_TEMP" graphview-package
+          sha256sum "$RUNNER_TEMP/graphview.tar.gz" > "$RUNNER_TEMP/graphview.tar.gz.sha256"
+      - name: Verify package startup and HTTP response
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/graphview-package"
+          cd "$stage/app"
+          npm ci --omit=dev
+          PROJECT_DIR="$RUNNER_TEMP" PORT=4317 NODE_ENV=production npm start > "$RUNNER_TEMP/package-server.log" 2>&1 &
+          pid=$!
+          cleanup() { kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; }
+          trap cleanup EXIT
+          for attempt in $(seq 1 40); do
+            if curl --fail --silent http://127.0.0.1:4317/ -o "$RUNNER_TEMP/package-response.html"; then break; fi
+            if ! kill -0 "$pid" 2>/dev/null; then cat "$RUNNER_TEMP/package-server.log"; exit 1; fi
+            sleep 1
+          done
+          test -s "$RUNNER_TEMP/package-response.html"
+          grep -qi '<html' "$RUNNER_TEMP/package-response.html"
+      - name: Upload package and SHA-256 checksum
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: graphview-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/graphview.tar.gz
+            ${{ runner.temp }}/graphview.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 14

@@ -1,5 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { execFile as execFileCallback } from "node:child_process";
+import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,6 +21,7 @@ export interface IsolatedServer {
   close(): Promise<void>;
 }
 const appRoot = resolve(fileURLToPath(new URL("../..", import.meta.url)));
+const execFile = promisify(execFileCallback);
 const allowedEnv = ["PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TZ", "NODE_OPTIONS"];
 
 /** Start the real production server with isolated HOME/config/data and no inherited provider credentials. */
@@ -33,6 +36,13 @@ export async function startIsolatedServer(options: ServerOptions = {}): Promise<
   await Promise.all([projectDir, home, config, data, scratch, join(projectDir, ".graph", "skills")].map((p) => mkdir(p, { recursive: true })));
   await writeFile(join(projectDir, "README.md"), "# Isolated Graphview fixture project\n");
   await seedProject(projectDir);
+  await execFile("git", ["init", "-q"], { cwd: projectDir });
+  await execFile("git", ["-c", "user.name=Graphview E2E", "-c", "user.email=e2e@localhost", "add", "."], { cwd: projectDir });
+  await execFile("git", ["-c", "user.name=Graphview E2E", "-c", "user.email=e2e@localhost", "commit", "-qm", "Seed E2E project"], { cwd: projectDir });
+  const secondProject = join(projectDir, "second-project");
+  await execFile("git", ["init", "-q"], { cwd: secondProject });
+  await execFile("git", ["-c", "user.name=Graphview E2E", "-c", "user.email=e2e@localhost", "add", "."], { cwd: secondProject });
+  await execFile("git", ["-c", "user.name=Graphview E2E", "-c", "user.email=e2e@localhost", "commit", "-qm", "Seed second E2E project"], { cwd: secondProject });
   // Settings provide a deterministic local model; no provider API key is present or needed.
   await writeFile(join(config, "settings.json"), JSON.stringify({ architectModel: options.model ? defaultModelRef(options.model) : "fixture/directive", defaultNodeModel: options.model ? defaultModelRef(options.model) : "fixture/directive", customEndpoints: [], prBackend: "local" }, null, 2));
   const server = await launch(root, projectDir, home, config, data, scratch, options.port ?? 0, options.model);

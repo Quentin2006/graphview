@@ -64,3 +64,9 @@ Workflow status is **planned/static analysis only, not CI-green**. Historical ac
 ## Readiness decision
 
 Not ready. Required next evidence: provision dependencies with the documented clean install; repair and rerun the deterministic QA/report pipeline until typecheck, build, unit/coverage, and E2E gates are genuinely green; resolve or explicitly scope known issues; capture and inspect all 22 requested screens; run isolated live checks only when their prerequisites are provided; and obtain an actual green CI run. Preserve credentials and generated artifacts outside the report; none are included here.
+
+## Merged latest main — integration retest
+
+Latest main was merged into this checkout. The `SettingsView` test fixture now provides `modelsRefreshedAt: null`; typecheck passes. Fresh validation: **972 passed, 2 skipped / 974 total across 73 Vitest files**; TypeScript and production build pass. The focused run-loops/run-resume suites passed **5/5 consecutive runs** (13 tests each).
+
+E2E remains **FAIL / not green**: explicit `npx playwright test --config=e2e/playwright.config.ts` ran 50 tests with **21 passed, 29 failed, 0 skipped** before the final fixture git-initialization adjustment; there was no post-adjustment full rerun. Failure causes include unavailable Podman for container-dependent cases and E2E fixture/catalog/UI mismatches. `npm run e2e` also has config autodiscovery interference from the colocated Vitest/Vite config. Build emitted nonfatal bundle-size and module-directive warnings. Exact commands and limitations are recorded in `test-reports/integrate.md`.

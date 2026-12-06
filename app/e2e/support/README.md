@@ -1,6 +1,6 @@
 # Browser smoke harness
 
-`test.ts` is the Playwright fixture entry point. It launches the built production UI against an isolated real server and per-test data; no API mock is installed except when a test explicitly installs the provider catalog route. Use imports from `./support/test.ts` (or `./test.ts` within support).
+`test.ts` is the Playwright fixture entry point. It launches the built production UI against an isolated real server and per-test data; no application API requests are intercepted. Use imports from `./support/test.ts` (or `./test.ts` within support).
 
 ## Exports
 
@@ -16,12 +16,12 @@ Each test receives:
 - `server`: real production app with isolated project/HOME/config/data; its child and owned root are stopped/removed at teardown.
 - `page`: browser page initially navigated to the built UI.
 - `api`: same-origin real server request helpers.
-- `createGraph(scenario, name?)`: persists either a named `VALID_SCENARIOS` scenario or supplied `Graph`, returning the graph name.
+- `createGraph(scenario, name?)`: creates an Architect via the real API and imports a named `VALID_SCENARIOS` scenario or supplied `Graph`, returning the graph name.
 - `openGraph(name)`: click the graph entry in the sidebar.
 - `architectSend(text)`: fill and send a message in Architect.
 - `architectApply()`: apply the visible graph proposal and wait for the confirmation.
 - `waitFor(read, predicate, message?)`: poll an async/synchronous value for up to 20 seconds and return the matched value.
-- `installCatalog(state?)`: register the local `/api/models` route and return `CatalogFixture`; unexpected requests fail fixture teardown. State is from `CatalogState` (`initial`, `added-text`, `added-vision`, `unchanged`, `partial-failure`).
+- `server.setCatalog(state)`: set the offline provider’s upstream fixture state, then exercise the real refresh API or UI.
 - `restartServer()`: stop/relaunch the production process with persistent fixture state and reload the page.
 
-Scenario graphs, types, and catalog helpers remain exported by `graphs.ts`, `models.ts`, and `catalog.ts`. See adjacent `fixtures.md`, `architect.md`, `catalog.md`, and `server.md` for behavior and safety details. Build first (`npm run build`); run `npm run typecheck` and `npm run e2e` from `app/`.
+Scenario graphs, types, and catalog helpers remain exported by `graphs.ts`, `models.ts`, and `catalog.ts`. See adjacent `fixtures.md`, `architect.md`, `catalog.md`, and `server.md` for behavior and safety details. Run `npm run typecheck` and `npm run e2e` from `app/`. The npm E2E script builds the client before launching Playwright.

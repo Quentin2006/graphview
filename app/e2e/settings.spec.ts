@@ -13,7 +13,7 @@ test("settings tabs, Copilot access, run validation and durable preferences", as
 
   await dialog.getByRole("button", { name: "Accounts", exact: true }).click();
   const copilot = dialog.locator(".set-card").filter({ hasText: "GitHub Copilot" });
-  await expect(copilot.getByText("Not configured", { exact: true })).toBeVisible();
+  await expect(copilot.getByText("Unknown", { exact: true })).toBeVisible();
   await expect(copilot.getByRole("button", { name: "Sign in", exact: true })).toBeEnabled();
 
   await dialog.getByRole("button", { name: "Run", exact: true }).click();

@@ -3,8 +3,9 @@ import { qaHandoff } from "./support/graphs.ts";
 import { join } from "node:path";
 import type { Graph, GraphEdge, GraphNode } from "../src/shared/types.ts";
 
-test("preview and apply v2 proposal diff with added node and edge", async ({ page, api, server, createGraph, openGraph, waitFor }) => {
-  const name = await createGraph(qaHandoff, "proposal-diff");
+test("preview and apply v2 proposal diff with added node and edge", async ({ page, api, server, createGraph, openGraph, waitFor, architectSend }) => {
+  const shared = "\n" + Array.from({ length: 9 }, (_, i) => `Keep fixture requirement ${i + 1}.`).join("\n");
+  const name = await createGraph({ ...qaHandoff, nodes: qaHandoff.nodes.map((n) => n.id === "seed" ? { ...n, prompt: n.prompt + shared } : n) }, "proposal-diff");
   await page.reload();
   await openGraph(name);
 
@@ -19,27 +20,19 @@ test("preview and apply v2 proposal diff with added node and edge", async ({ pag
   const addedEdge: GraphEdge = { from: "review-gate", to: "publish", label: "approved" };
   const proposed: Graph = { ...original.graph, version: 2, nodes: [...original.graph.nodes, addedNode], edges: [...original.graph.edges, addedEdge] };
 
-  // proposal.json is Architect-owned state. Seed it in the isolated test server only; review and
-  // approval below use the real production UI and approve API. No graph execution or mounts occur.
-  const { mkdir, writeFile, readFile } = await import("node:fs/promises");
-  const { createHash } = await import("node:crypto");
-  const graphFile = join(server.projectDir, ".graph", name, "graph.json");
-  const graphBytes = await readFile(graphFile);
-  const base = { sha256: createHash("sha256").update(graphBytes).digest("hex") };
-  const proposal = { graph: proposed, diff: [], createdAt: new Date().toISOString(), base };
-  const stateDir = join(server.root, "data", "graphs", name);
-  await mkdir(stateDir, { recursive: true });
-  await writeFile(join(stateDir, "proposal.json"), `${JSON.stringify(proposal, null, 2)}\n`);
-
-  await page.reload();
+  await architectSend("Propose a publish node");
+  const { readFile } = await import("node:fs/promises");
+  const stateDir = join(server.root, "data", projectId, "graphs", name);
   await expect(page.getByRole("heading", { name: "Proposal v2" })).toBeVisible();
   await expect(page.getByText("5 nodes · 4 edges")).toBeVisible();
   await page.getByRole("button", { name: "Review changes" }).click();
-  await expect(page.getByRole("heading", { name: "Proposed changes" })).toBeVisible();
-  await expect(page.getByText("+ new node", { exact: true })).toBeVisible();
-  await expect(page.getByText("publish", { exact: true }).first()).toBeVisible();
+  await expect(page.getByRole("button", { name: "Proposed changes", pressed: true })).toBeVisible();
+  await expect(page.getByText("+ new", { exact: true })).toBeVisible();
+  await expect(page.getByTestId("rf__node-publish").getByText("Publish", { exact: true })).toBeVisible();
   await expect(page.getByText("added", { exact: true }).first()).toBeVisible();
 
+  await page.getByTestId("rf__node-seed").click();
+  await expect(page.getByRole("heading", { name: "Proposed changes" })).toBeVisible();
   const unchanged = page.getByRole("button", { name: /unchanged lines/i });
   await expect(unchanged.first()).toBeVisible();
   await unchanged.first().click();
@@ -49,10 +42,10 @@ test("preview and apply v2 proposal diff with added node and edge", async ({ pag
   // validation of data and deliberately does not mount anything.
   const { validateGraph } = await import("../src/shared/validate.ts");
   const diagnostics = validateGraph(proposed);
-  expect(diagnostics.ok, diagnostics.errors.join("\n")).toBe(true);
+  expect(diagnostics.ok, (diagnostics.ok ? [] : diagnostics.errors).join("\n")).toBe(true);
   const outputs = proposed.nodes.flatMap((node) => node.output.files);
   expect(new Set(outputs).size, "proposal must not duplicate output files").toBe(outputs.length);
-  expect(diagnostics.errors.join("\n")).not.toMatch(/mount|host access|broad/i);
+  expect((diagnostics.ok ? [] : diagnostics.errors).join("\n")).not.toMatch(/mount|host access|broad/i);
   expect(proposed.nodes.every((node) => !node.mounts?.length)).toBe(true);
 
   await page.getByRole("button", { name: "Back to Architect" }).click();

@@ -37,18 +37,19 @@ test("New graph form creates an Architect proposal; Apply then Run verifies both
   }, Boolean, "Run did not finish");
   expect(finished!.nodes.prepare?.status).toBe("done");
   expect(finished!.nodes.finish?.status).toBe("done");
-  const projectFile = (file: string) => readFile(join(server.projectDir, ".graph", name, file), "utf8");
+  const projectFile = (file: string) => readFile(join(finished!.nodes.finish!.workspaceDir!, file), "utf8");
   expect(await projectFile("prepare.md")).toContain("A deterministic handoff.");
   expect(await projectFile("finish.md")).toContain("Uses the prepared note.");
 });
 
-test("Discarding an Architect proposal keeps the draft unchanged", async ({ page, api, waitFor, createGraph }) => {
+test("Discarding an Architect proposal keeps the draft unchanged", async ({ page, api, waitFor, createGraph, architectSend }) => {
   const name = await createGraph("qa-handoff", "discard-draft");
   const before = await api.json<{ graph: unknown }>(`/api/graphs/${name}`);
   await page.reload();
   const graphLink = page.getByLabel("Projects and activity").getByText(name, { exact: true }).first();
   await expect(graphLink).toBeVisible();
   await graphLink.click();
+  await architectSend("Propose a replacement for discard");
   await waitFor(() => api.json<{ proposal: unknown }>(`/api/graphs/${name}`), (value) => !!value.proposal, "Discard fixture proposal was not generated");
   const proposed = await api.json<{ graph: unknown; proposal: { graph: unknown } }>(`/api/graphs/${name}`);
   await page.getByRole("button", { name: "Discard", exact: true }).click();

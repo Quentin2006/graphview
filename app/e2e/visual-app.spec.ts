@@ -61,6 +61,7 @@ test("@visual sidebar and settings captures 01–07", async ({ page, api, create
 test("@visual narrow layout smoke", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.getByRole("button", { name: "Open sidebar" }).click();
   await expect(page.getByRole("navigation", { name: "Projects and activity" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Settings", exact: true }).last()).toBeVisible();
   await page.getByRole("button", { name: "Settings", exact: true }).last().click();

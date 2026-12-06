@@ -1,104 +1,44 @@
 import { test, expect } from "./support/test.ts";
-import type { Graph, GraphNode } from "../src/shared/types.ts";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import type { Graph } from "../src/shared/types.ts";
 
-const exec = promisify(execFile);
-
-const concurrentGraph = (name: string, nodeCount: number): Graph => {
-  const nodes: GraphNode[] = Array.from({ length: nodeCount }, (_, index) => {
+const concurrentGraph = (name: string, count: number): Graph => ({
+  name, goal: "Exercise several graphs concurrently", version: 1, edges: [],
+  nodes: Array.from({ length: count }, (_, index) => {
     const id = `worker-${index + 1}`;
-    return {
-      id, title: id,
-      // Fixed directive fixture writes harmless output and waits for a test-controlled filesystem gate.
-      prompt: `DIRECTIVE: WRITE ${id}.md|# ${id}\nCompleted.\n`,
-      input: { files: [] },
-      output: { files: [`${id}.md`], summary: true, check: `test -f .e2e-gates/${id} || { sleep 1; exit 1; }` },
-    };
-  });
-  return { name, goal: "Exercise several graphs concurrently", version: 1, nodes, edges: [] };
-};
+    return { id, title: id, prompt: `DIRECTIVE: ASK Release ${id}?; WRITE ${id}.md|Completed.; SUBMIT`,
+      input: { files: [] }, output: { files: [`${id}.md`], summary: true } };
+  }),
+});
 
-type RunSnapshot = { status: string; nodes: Record<string, { status: string }> };
-
-async function snapshots(api: { json<T>(path: string): Promise<T> }, projectId: string, names: string[]) {
-  return Promise.all(names.map((name) => api.json<{ live: RunSnapshot | null }>(`/api/projects/${projectId}/graphs/${name}`).then((result) => result.live)));
-}
-
-async function releaseGates(root: string, count: number) {
-  const { mkdir, writeFile } = await import("node:fs/promises");
-  const { join } = await import("node:path");
-  const gateDir = join(root, "server", "project", ".e2e-gates");
-  await mkdir(gateDir, { recursive: true });
-  await Promise.all(Array.from({ length: count }, (_, i) => writeFile(join(gateDir, `worker-${i + 1}`), "go\n")));
-}
-
-test("enforces the configured parallel cap at two and four, then completes six simultaneous graph runs", async ({ api, scratchRoot, waitFor }) => {
-  const project = (await api.json<Array<{ id: string }>>("/api/projects"))[0]!;
+test("enforces the configured parallel cap at two and four, then completes six simultaneous graph runs", async ({ api, createGraph, waitFor }) => {
+  const json = { "content-type": "application/json" };
   const names = ["parallel-two", "parallel-four", ...Array.from({ length: 6 }, (_, i) => `parallel-six-${i + 1}`)];
-
-  // A graph-wide live snapshot includes actual node states; gate files keep started workers busy
-  // until the test has observed the precise running count.
-  for (const name of names) {
-    const graph = concurrentGraph(name, name === "parallel-two" ? 4 : name === "parallel-four" ? 6 : 2);
-    const { mkdir, writeFile } = await import("node:fs/promises");
-    const { join } = await import("node:path");
-    const dir = join(scratchRoot, "server", "project", ".graph", name);
-    await mkdir(dir, { recursive: true });
-    await writeFile(join(dir, "graph.json"), `${JSON.stringify(graph, null, 2)}\n`);
-    await writeFile(join(dir, "meta.json"), `${JSON.stringify({ name, goal: graph.goal, title: name, model: "fixture/directive" }, null, 2)}\n`);
-    const created = await api.request(`/api/projects/${project.id}/graphs/${name}`);
-    expect(created.ok, `fixture graph ${name} should be registered`).toBeTruthy();
-  }
-
-  const setCap = async (parallelCap: number) => {
-    const response = await api.request("/api/settings/run", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ parallelCap }) });
-    expect(response.ok, `set parallel cap ${parallelCap}`).toBeTruthy();
+  for (const [i, name] of names.entries()) await createGraph(concurrentGraph(name, i === 0 ? 4 : i === 1 ? 6 : 2), name);
+  const setCap = (parallelCap: number) => api.json("/api/settings/run", { method: "PUT", headers: json, body: JSON.stringify({ parallelCap }) });
+  const start = (name: string) => api.json(`/api/graphs/${name}/run`, { method: "POST" });
+  type Run = { status: string; nodes: Record<string, { status: string }>; inbox: Array<{ kind: string; resolved: boolean; node: string; taskId: number }> };
+  const live = async (name: string) => (await api.json<{ live: Run }>(`/api/graphs/${name}`)).live;
+  const questions = (run: Run) => run.inbox.filter((i) => i.kind === "question" && !i.resolved);
+  const release = (name: string, run: Run) => Promise.all(questions(run).map(({ node, taskId }) => api.json(`/api/graphs/${name}/nodes/${node}/answer`, { method: "POST", headers: json, body: JSON.stringify({ taskId, text: "continue" }) })));
+  const finish = async (name: string) => {
+    const run = await waitFor(() => live(name), (r) => r.status === "done", `${name} completes`);
+    expect(Object.values(run.nodes).every((node) => node.status === "done")).toBe(true);
+    return run;
   };
-  const start = async (name: string) => {
-    const response = await api.request(`/api/projects/${project.id}/graphs/${name}/run`, { method: "POST" });
-    expect(response.ok, `start ${name}: ${await response.clone().text()}`).toBeTruthy();
-  };
-  const runningCount = (snapshot: RunSnapshot | null, count: number) => snapshot ? Object.values(snapshot.nodes).filter((node) => node.status === "running").length === count : false;
-
-  try {
-    // The isolated fixture starts with ordinary files but no repository metadata; initialize its
-    // project before graph runs so the production run engine can create branches and commits.
-    await exec("git", ["init", "-q"], { cwd: `${scratchRoot}/server/project` });
-    await exec("git", ["-C", `${scratchRoot}/server/project`, "add", "."]);
-    await exec("git", ["-C", `${scratchRoot}/server/project`, "-c", "user.name=E2E", "-c", "user.email=e2e@example.invalid", "commit", "-qm", "fixture seed"]);
-    // The production fixture runner normally uses Podman. Force its documented host-test mode
-    // for this isolated E2E server (the fixed test directive and checks need no shell from users).
-
-    await setCap(2);
-    await start("parallel-two");
-    const two = await waitFor(async () => (await snapshots(api, project.id, ["parallel-two"]))[0]!, (run) => runningCount(run, 2), "cap=2 must start exactly two gated workers");
-    expect(Object.values(two!.nodes).filter((node) => node.status === "running")).toHaveLength(2);
-    await releaseGates(scratchRoot, 4);
-    await waitFor(async () => (await snapshots(api, project.id, ["parallel-two"]))[0]!, (run) => run?.status === "finished", "cap=2 graph should finish after gate release");
-
-    await setCap(4);
-    await start("parallel-four");
-    const four = await waitFor(async () => (await snapshots(api, project.id, ["parallel-four"]))[0]!, (run) => runningCount(run, 4), "cap=4 must start exactly four gated workers");
-    expect(Object.values(four!.nodes).filter((node) => node.status === "running")).toHaveLength(4);
-    await releaseGates(scratchRoot, 6);
-    await waitFor(async () => (await snapshots(api, project.id, ["parallel-four"]))[0]!, (run) => run?.status === "finished", "cap=4 graph should finish after gate release");
-
-    // Six independent runs are launched together. The per-graph gate holds each run in a real
-    // running state; poll all six live API states, release only after all have started, then verify
-    // every graph reaches a terminal successful state and every worker is done.
-    await setCap(4);
-    await Promise.all(names.slice(2).map(start));
-    await waitFor(async () => snapshots(api, project.id, names.slice(2)), (runs) => runs.every((run) => run && Object.values(run.nodes).some((node) => node.status === "running")), "all six graphs must enter running state");
-    await releaseGates(scratchRoot, 2);
-    const completed = await waitFor(async () => snapshots(api, project.id, names.slice(2)), (runs) => runs.every((run) => run?.status === "finished" && Object.values(run.nodes).every((node) => node.status === "done")), "all six concurrent graph runs must finish successfully");
-    expect(completed).toHaveLength(6);
-    for (const run of completed) {
-      expect(run?.status).toBe("finished");
-      expect(Object.values(run!.nodes).every((node) => node.status === "done")).toBe(true);
-    }
-  } finally {
-    // Avoid leaving any run blocked if an assertion fails before its gate release.
-    await releaseGates(scratchRoot, 6);
+  for (const [name, cap, remaining] of [[names[0]!, 2, 2], [names[1]!, 4, 2]] as const) {
+    await setCap(cap);
+    await start(name);
+    const batch = await waitFor(() => live(name), (r) => questions(r).length === cap, `cap=${cap} reaches its gate`);
+    expect(Object.values(batch.nodes).filter((node) => node.status === "running")).toHaveLength(cap);
+    expect(Object.values(batch.nodes).filter((node) => node.status === "waiting")).toHaveLength(remaining);
+    await release(name, batch);
+    await release(name, await waitFor(() => live(name), (r) => questions(r).length === remaining));
+    await finish(name);
   }
+  const concurrent = names.slice(2);
+  await Promise.all(concurrent.map(start));
+  const gated = await waitFor(() => Promise.all(concurrent.map(live)), (runs) => runs.every((r) => questions(r).length === 2));
+  expect(gated.every((r) => r.status === "running")).toBe(true);
+  await Promise.all(concurrent.map((name, i) => release(name, gated[i]!)));
+  expect(await Promise.all(concurrent.map(finish))).toHaveLength(6);
 });

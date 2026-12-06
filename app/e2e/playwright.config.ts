@@ -1,0 +1,32 @@
+import { defineConfig, devices } from "@playwright/test";
+
+const baseURL = process.env.PLAYWRIGHT_BASE_URL ?? "http://127.0.0.1:4317";
+const firefox = process.env.PLAYWRIGHT_FIREFOX === "1";
+
+export default defineConfig({
+  testDir: "e2e",
+  testMatch: /.*\.spec\.ts/,
+  fullyParallel: true,
+  forbidOnly: Boolean(process.env.CI),
+  retries: 0,
+  reporter: "list",
+  timeout: 30_000,
+  expect: { timeout: 5_000 },
+  grep: process.env.PLAYWRIGHT_GREP ? new RegExp(process.env.PLAYWRIGHT_GREP) : undefined,
+  use: {
+    baseURL,
+    actionTimeout: 5_000,
+    navigationTimeout: 10_000,
+    trace: "retain-on-failure",
+    screenshot: "only-on-failure",
+  },
+  projects: [
+    {
+      name: firefox ? "firefox-smoke" : "chromium",
+      use: { ...devices[firefox ? "Desktop Firefox" : "Desktop Chrome"] },
+      ...(firefox ? { grep: /@smoke/ } : {}),
+    },
+  ],
+  outputDir: "test-results",
+  snapshotPathTemplate: "e2e/screenshots/{testFilePath}/{arg}{ext}",
+});

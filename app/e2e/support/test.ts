@@ -29,7 +29,10 @@ export interface TestFixtures {
 export const test = base.extend<TestFixtures>({
   scratchRoot: async ({}, use) => {
     const root = await mkdtemp(join(tmpdir(), "graphview-test-"));
-    try { await use(root); } finally { await rm(root, { recursive: true, force: true }); }
+    try { await use(root); } finally {
+      await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 })
+        .catch((err) => console.warn(`[e2e] scratch cleanup incomplete for ${root}:`, (err as Error).message));
+    }
   },
   server: async ({ scratchRoot }, use) => {
     const server = await startIsolatedServer({ root: join(scratchRoot, "server") });

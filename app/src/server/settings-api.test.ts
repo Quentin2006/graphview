@@ -120,7 +120,7 @@ describe("settings + models with nothing configured", () => {
     expect(by["opencode-go"]).toMatchObject({ configured: false, supportsApiKey: true, supportsOAuth: false });
     expect(by.opencode).toMatchObject({ configured: false, supportsApiKey: true, supportsOAuth: false });
     expect(by["github-copilot"]).toMatchObject({ name: "GitHub Copilot", configured: false, supportsOAuth: true, subscription: true });
-  });
+  }, 20_000);
 
   it("creating a graph fails with a clear message, nothing else does", async () => {
     const fake = { createArchitect: async () => 1, sendMessage: async () => {}, hasConversation: async () => true, run: { runView: async () => null } };

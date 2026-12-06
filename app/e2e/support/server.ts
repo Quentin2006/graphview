@@ -18,7 +18,7 @@ export interface IsolatedServer {
   assertHealthy(): Promise<void>;
   close(): Promise<void>;
 }
-const appRoot = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
+const appRoot = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const allowedEnv = ["PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TZ", "NODE_OPTIONS"];
 
 /** Start the real production server with isolated HOME/config/data and no inherited provider credentials. */
@@ -38,7 +38,7 @@ export async function startIsolatedServer(options: ServerOptions = {}): Promise<
   const server = await launch(root, projectDir, home, config, data, scratch, options.port ?? 0, options.model);
   let closed = false;
   return {
-    root, projectDir, baseURL: server.url, port: server.port, process: server.child,
+    root, projectDir, get baseURL() { return server.url; }, get port() { return server.port; }, get process() { return server.child; },
     async restart() {
       if (closed) throw new Error("Cannot restart a closed fixture server");
       await stop(server.child);

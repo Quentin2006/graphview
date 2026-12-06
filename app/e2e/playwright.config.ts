@@ -1,10 +1,11 @@
 import { defineConfig, devices } from "@playwright/test";
+import { fileURLToPath } from "node:url";
 
 const baseURL = process.env.PLAYWRIGHT_BASE_URL ?? "http://127.0.0.1:4317";
 const firefox = process.env.PLAYWRIGHT_FIREFOX === "1";
 
 export default defineConfig({
-  testDir: "e2e",
+  testDir: fileURLToPath(new URL(".", import.meta.url)),
   testMatch: /.*\.spec\.ts/,
   fullyParallel: true,
   forbidOnly: Boolean(process.env.CI),

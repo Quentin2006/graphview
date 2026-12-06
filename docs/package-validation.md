@@ -1,0 +1,53 @@
+# Verified downloadable package
+
+The **Package verification** GitHub Actions workflow runs on pushes to `main` and can also be started from the Actions tab with **Run workflow**. It builds the app, assembles a tarball, installs only production dependencies into the staged package, starts that staged build in production mode, and checks that its root URL returns HTML over HTTP. Startup uses a temporary project directory, so verification does not touch repository or user project data.
+
+The workflow uploads `graphview.tar.gz` and `graphview.tar.gz.sha256` as the `graphview-<commit SHA>` artifact (14-day retention). This is a workflow artifact, not a GitHub Release. Download both files from the completed workflow run and verify the checksum in the directory containing them:
+
+```sh
+sha256sum --check graphview.tar.gz.sha256
+```
+
+## Run the packaged app
+
+Requirements: Node.js 22.19 or newer and npm. Extract the archive, then install runtime dependencies and start it:
+
+```sh
+tar -xzf graphview.tar.gz
+cd graphview-package/app
+npm ci --omit=dev
+PROJECT_DIR="$PWD" npm start
+```
+
+Open <http://127.0.0.1:4317>. `PORT` changes the port; the server intentionally listens on loopback. To use another project, set `PROJECT_DIR` to its absolute path before `npm start`. Sign in through **Settings → Accounts**; model credentials are not part of the package. The packaged README contains the same quick-start information.
+
+## Validate locally
+
+From the repository root, run the same build and production startup/HTTP smoke check used by CI. The following creates a temporary stage and removes it on exit:
+
+```sh
+set -eu
+stage="$(mktemp -d)"
+cleanup() { kill "${server_pid:-}" 2>/dev/null || true; rm -rf "$stage"; }
+trap cleanup EXIT
+(
+  cd app
+  npm ci
+  npm run build
+)
+mkdir -p "$stage/app"
+cp -a app/dist app/src app/package.json app/package-lock.json app/.npmrc "$stage/app/"
+(
+  cd "$stage/app"
+  npm ci --omit=dev
+  PROJECT_DIR="$stage" PORT=4317 NODE_ENV=production npm start > "$stage/server.log" 2>&1
+) &
+server_pid=$!
+for attempt in $(seq 1 40); do
+  if curl --fail --silent http://127.0.0.1:4317/ -o "$stage/response.html"; then break; fi
+  if ! kill -0 "$server_pid" 2>/dev/null; then cat "$stage/server.log"; exit 1; fi
+  sleep 1
+done
+test -s "$stage/response.html"
+grep -qi '<html' "$stage/response.html"
+```

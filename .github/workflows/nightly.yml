@@ -1,0 +1,133 @@
+name: Nightly CI
+
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e-repeat:
+    name: Repeated Chromium lifecycle E2E
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeba8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22.19.0
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Install dependencies and Chromium
+        working-directory: app
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Build production app
+        working-directory: app
+        run: npm run build
+      - name: Run all E2E tests three times
+        working-directory: app
+        run: |
+          for repetition in 1 2 3; do
+            echo "E2E repetition ${repetition}/3"
+            npx playwright test --config=e2e/playwright.config.ts --project=chromium
+          done
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nightly-chromium-failure
+          path: app/test-results/
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 6
+
+  firefox-smoke:
+    name: Firefox smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeba8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22.19.0
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Install dependencies and Firefox
+        working-directory: app
+        run: |
+          npm ci
+          npx playwright install --with-deps firefox
+      - name: Build production app
+        working-directory: app
+        run: npm run build
+      - name: Run tagged Firefox smoke tests
+        working-directory: app
+        env:
+          PLAYWRIGHT_FIREFOX: "1"
+        run: npx playwright test --config=e2e/playwright.config.ts --project=firefox-smoke --grep @smoke
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nightly-firefox-failure
+          path: app/test-results/
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 6
+
+  rootless-podman:
+    name: Rootless Podman lifecycle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeba8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22.19.0
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Install rootless Podman
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes podman uidmap
+          podman info --format '{{.Host.Security.Rootless}}'
+      - name: Install dependencies and Chromium
+        working-directory: app
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Build production app
+        working-directory: app
+        run: npm run build
+      - name: Run Podman integration tests
+        working-directory: app
+        run: GV_PODMAN_TESTS=1 npx vitest run src/server/engine/podman.test.ts
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nightly-podman-failure
+          path: app/test-results/
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 6

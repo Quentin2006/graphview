@@ -1,0 +1,71 @@
+import { test, expect, type ApiFixture } from "./support/test.ts";
+import { qaQuestion } from "./support/graphs.ts";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
+
+const post = (api: ApiFixture, name: string, path: string) => api.json(`/api/graphs/${name}/${path}`, { method: "POST" });
+const view = async (api: ApiFixture, name: string) => (await api.json<any>(`/api/graphs/${name}`)).live;
+
+// Park a real run at a durable question. Asking before writing leaves the worktree clean.
+async function park(api: ApiFixture, name: string) {
+  await post(api, name, "run");
+  await expect.poll(async () => (await view(api, name)).inbox.some((i: any) => i.kind === "question" && !i.resolved)).toBe(true);
+  await post(api, name, "run/pause");
+  expect((await view(api, name)).status).toBe("paused");
+}
+
+test("Finish moves a row to Finished and Reopen restores its prior paused state", async ({ page, createGraph, api }) => {
+  const name = await createGraph(qaQuestion, "sidebar-finish-reopen");
+  await park(api, name);
+  await page.reload();
+  await page.getByRole("button", { name: `Finish graph ${name}` }).click();
+  await page.getByRole("button", { name: "Finish", exact: true }).click();
+  await page.getByRole("button", { name: "Finished (1)" }).click();
+  await expect(page.getByRole("button", { name: `Reopen graph ${name}` })).toBeVisible();
+  await page.getByRole("button", { name: `Reopen graph ${name}` }).click();
+  await expect(page.getByRole("button", { name: `Finish graph ${name}` })).toBeVisible();
+  expect((await view(api, name)).status).toBe("paused");
+});
+
+test("Reset a paused run clears only its node state", async ({ page, createGraph, api }) => {
+  const first = await createGraph(qaQuestion, "sidebar-reset-first");
+  const second = await createGraph(qaQuestion, "sidebar-reset-second");
+  await park(api, first);
+  await park(api, second);
+  const before = await view(api, second);
+  // In the sidebar Reset is exposed after Finish; the run was paused without completing it.
+  await post(api, first, "finish");
+  await page.reload();
+  await page.getByRole("button", { name: "Finished (1)" }).click();
+  await page.getByRole("button", { name: `Reset run for graph ${first}` }).click();
+  await page.getByRole("button", { name: "Reset", exact: true }).click();
+  await expect.poll(() => view(api, first)).toBeNull();
+  expect((await view(api, second)).nodes).toEqual(before.nodes);
+  expect(before.nodes).toHaveProperty("asker");
+});
+
+test("Force tooltips distinguish finishing from resetting when the guard offers Force", async ({ page, createGraph, api, server }) => {
+  const finishName = await createGraph(qaQuestion, "sidebar-force-finish");
+  const resetName = await createGraph(qaQuestion, "sidebar-force-reset");
+  await park(api, finishName);
+  const lane = (await view(api, finishName)).nodes.asker.workspaceDir;
+  await writeFile(join(lane, "uncommitted.md"), "Unsaved fixture work\n");
+  await park(api, resetName);
+  await post(api, resetName, "finish");
+  // Model an externally recovered lane holding unsaved work after the run was finished.
+  const { attachLaneClone, systemGitRunner } = await import("../src/server/engine/gitflow.ts");
+  const project = (await api.json<Array<{ id: string }>>("/api/projects"))[0]!;
+  const recovered = join(server.root, "data", project.id, "lanes", project.id, resetName, "recovered");
+  expect((await attachLaneClone({ hostRepo: server.projectDir, laneDir: recovered, branch: `gv/${resetName}/l/recovered`, from: "main", runner: systemGitRunner })).ok).toBe(true);
+  await writeFile(join(recovered, "recovered.md"), "Recovered fixture work\n");
+  await page.reload();
+  await page.getByRole("button", { name: `Finish graph ${finishName}` }).click();
+  await page.getByRole("button", { name: "Finish", exact: true }).click();
+  const force = page.getByRole("button", { name: "Force", exact: true });
+  await expect(force).toHaveAttribute("title", "Skip the unsaved-work check and finish the graph anyway (unmerged work is lost)");
+  await page.getByRole("button", { name: "Keep", exact: true }).click();
+  await page.getByRole("button", { name: "Finished (1)" }).click();
+  await page.getByRole("button", { name: `Reset run for graph ${resetName}` }).click();
+  await page.getByRole("button", { name: "Reset", exact: true }).click();
+  await expect(force).toHaveAttribute("title", "Skip the unsaved-work check and reset the run anyway (unmerged work is lost)");
+});

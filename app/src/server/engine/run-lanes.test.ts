@@ -1,7 +1,7 @@
 // Lane/container engine tests: chain, parallel and diamond graphs; exec routing; host nodes;
 // engine-owned auto-commit; file-tool confinement; Podman blocking; port-in-use recreate.
 // All Podman calls go through the injectable fake runner: no real container is needed.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,6 +11,7 @@ import { createEngine, type Engine } from "./engine.ts";
 import { setRunSettings } from "./settings.ts";
 import { nodeModels } from "../testing/nodemodels.ts";
 import { resetTestFakePodman, testFakePodman } from "./run.ts";
+import * as gitflow from "./gitflow.ts";
 import { resetPodmanCache } from "./podman.ts";
 import { setNodeFileRoots, ConfineError, resolveInRoots } from "./confined.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
@@ -72,6 +73,7 @@ afterEach(async () => {
   await engine?.close().catch(() => {});
   engine = undefined;
   app = undefined;
+  vi.restoreAllMocks();
   for (const k of ["GV_TEST_HOST_ISOLATION", "GV_TEST_FAKE_PODMAN", "GRAPHVIEW_DATA_DIR"]) delete process.env[k];
 });
 
@@ -83,10 +85,10 @@ const post = (path: string, body?: unknown) => json(path, {
   method: "POST", headers: { "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
 });
 const view = async (name: string) => (await json(`/api/graphs/${name}`)).body.live as LiveRunState | null;
-const waitDone = (name: string) => until(`run ${name} done`, async () => {
+const waitDone = (name: string, timeout = 60_000) => until(`run ${name} done`, async () => {
   const v = await view(name);
   return v && ["done", "attention"].includes(v.status) ? v : null;
-}, 60_000);
+}, timeout);
 
 describe("lane engine", () => {
   it("a chain gets lane clones, a shared lane branch and an auto-commit on gv/<graph>/main", async () => {
@@ -111,6 +113,46 @@ describe("lane engine", () => {
     expect(git(["log", "--oneline", "gv/g/main"])).toMatch(/g\/b/);
     expect(git(["log", "--oneline", "gv/g/main"])).toMatch(/g\/a/);
   }, 90_000);
+
+  it("refills both slots when a node finishes during slow startup of another lane", async () => {
+    setRunSettings({ parallelCap: 2 });
+    let notifyClone!: () => void;
+    let resumeClone!: () => void;
+    const cloneStarted = new Promise<void>((resolve) => { notifyClone = resolve; });
+    const cloneGate = new Promise<void>((resolve) => { resumeClone = resolve; });
+    const gitRunner = gitflow.systemGitRunner;
+    vi.spyOn(gitflow, "systemGitRunner").mockImplementation(async (args, cwd, env) => {
+      if (args[0] === "clone" && args.at(-1)?.endsWith("/c")) {
+        notifyClone();
+        await cloneGate;
+      }
+      return gitRunner(args, cwd, env);
+    });
+    const names = ["a", "b", "c", "d"];
+    const questions = async () => (await view("g"))?.inbox.filter((i) => i.kind === "question" && !i.resolved) ?? [];
+    const answer = async (id: string) => {
+      const item = (await questions()).find((i) => i.node === id)!;
+      expect((await post(`/api/graphs/g/nodes/${id}/answer`, { taskId: item.taskId, text: "continue" })).status).toBe(200);
+    };
+    try {
+      await setup({ name: "g", goal: "Refill slots during lane startup", version: 1, edges: [],
+        nodes: names.map((id) => node(id, `ASK Continue ${id}?; WRITE ${id}.txt|done; SUBMIT`, [`${id}.txt`])) });
+      expect((await post("/api/graphs/g/run")).status).toBe(200);
+      await until("first two workers park", async () => (await questions()).length === 2, 3000);
+      await answer("a");
+      await Promise.race([cloneStarted, sleep(3000).then(() => { throw new Error("third lane did not start"); })]);
+      await answer("b");
+      await until("second worker finishes during clone", async () => (await view("g"))?.nodes.b?.status === "done", 3000);
+      // Outlast the old 100 ms best-effort poke while the scheduler still holds its one-slot snapshot.
+      await sleep(250);
+      resumeClone();
+      await until("both remaining workers park without any additional nudge", async () => (await questions()).length === 2, 3000);
+      await Promise.all([answer("c"), answer("d")]);
+      expect((await waitDone("g", 3000)).status).toBe("done");
+    } finally {
+      resumeClone();
+    }
+  }, 20_000);
 
   it("parallel nodes each get their own lane and container; diamonds share the converging lane", async () => {
     setRunSettings({ maxAttempts: 5, parallelCap: 3 });

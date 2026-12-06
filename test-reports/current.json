@@ -1,0 +1,10 @@
+{
+  "verdict": "pass",
+  "counts": {
+    "vitest.passed": 973,
+    "vitest.failed": 0,
+    "vitest.skipped": 2,
+    "vitest.total": 975
+  },
+  "failures": []
+}

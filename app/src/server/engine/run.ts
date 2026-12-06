@@ -840,17 +840,15 @@ export function createRunEngine(opts: RunEngineOptions): {
       await createRunTask(name);
       return;
     }
-    await harness.signal(doc.runTaskId as never, RunPoke, `poke.${(await readRun(name))?.pokeSeq ?? 0}`, { ok: true }, ctx).catch(() => {});
-    // A poke that lands while a scheduler pass is still committing can be missed: that pass
-    // waits on the NEXT poke number. Repeat once, after the pass has had time to register it.
-    const retry = setTimeout(() => {
-      void (async () => {
-        const latest = await readRun(name);
-        if (latest?.runTaskId && (await taskState(latest.runTaskId)) === "live")
-          await harness.signal(latest.runTaskId as never, RunPoke, `poke.${latest.pokeSeq ?? 0}`, { ok: true }, ctx).catch(() => {});
-      })().catch(() => {});
-    }, 100);
-    retry.unref();
+    // A pass waits on the generation it READ, not a new generation allocated just
+    // before sleeping. The signal and generation advance must commit together so a
+    // completion during a slow pass remains visible even before the sleep is installed.
+    await harness.commit(async (tx) => {
+      const d = await runDoc(tx, name);
+      if (d.runTaskId !== doc.runTaskId) return;
+      const result = await tx.signal(doc.runTaskId as never, RunPoke, `poke.${d.pokeSeq}`, { ok: true });
+      if (result === "delivered" || result === "duplicate") d.pokeSeq += 1;
+    }, ctx);
   }
 
   /** Conversation ids aborted by an explicit Pause/Retry/Start fresh, whose in-flight failure is no longer relevant. */
@@ -2762,8 +2760,8 @@ export function createRunEngine(opts: RunEngineOptions): {
     phases: {
       schedule: async (task, runtime, context) => {
         const name = task.input.name;
-        const graph = await readGraph(name);
         const doc = await readRun(name, context);
+        const graph = await readGraph(name);
         const unrunnable = graph && doc ? await unrunnableReason(name) : undefined;
         if (unrunnable) {
           await runtime.commit(() => ({ status: "terminal" as const, outcome: { status: "failed" as const, error: { message: unrunnable } } }), context);
@@ -2774,6 +2772,8 @@ export function createRunEngine(opts: RunEngineOptions): {
           return;
         }
 
+        const poke = RunPoke.key(`poke.${doc.pokeSeq}`);
+        const checkpoint: RunTaskCheckpoint = { phase: "schedule", name };
         const forward = withoutBackEdges(graph);
 
         // A node conversation that settled while its status stayed "running" ended without a valid submit_output:
@@ -2899,11 +2899,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         const waiting = graph.nodes.filter((n) => (now?.nodes[n.id]?.status ?? "waiting") === "waiting");
         if (allRunning.length && running.length === 0 && waiting.length === 0) {
           // Nodes parked on a resume keep their slots and the scheduler task alive; the timer will poke it.
-          await runtime.commit(async (tx) => {
-            const d = await runDoc(tx, name);
-            d.pokeSeq = (d.pokeSeq ?? 0) + 1;
-            return { status: "sleeping" as const, checkpoint: { phase: "schedule" as const, name } as RunTaskCheckpoint, signals: [RunPoke.key(`poke.${d.pokeSeq}`)] };
-          }, context);
+          await runtime.commit(() => ({ status: "sleeping" as const, checkpoint, signals: [poke] }), context);
           return;
         }
         const hasRunnable = waiting.some((n) => (nodeKind(n) !== "milestone" || !now || milestoneReady(graph, n.id, now)) &&
@@ -2912,6 +2908,8 @@ export function createRunEngine(opts: RunEngineOptions): {
           const allDone = graph.nodes.every((n) => ["done", "skipped"].includes(now?.nodes[n.id]?.status ?? "waiting"));
           await runtime.commit(async (tx) => {
             const d = await runDoc(tx, name);
+            // Re-evaluate instead of closing on a snapshot superseded by a wake.
+            if (d.pokeSeq !== doc.pokeSeq) return { status: "sleeping" as const, checkpoint, signals: [poke] };
             d.status = allDone ? "done" : "attention";
             return { status: "terminal" as const, outcome: { status: "completed" as const, result: { graph: name, done: allDone } } };
           }, context);
@@ -2924,13 +2922,9 @@ export function createRunEngine(opts: RunEngineOptions): {
             return rec?.failure && rec.notifyKey && rec.conversationId !== null && !rec.resumeNote
               ? [SubmissionSettled.key(rec.notifyKey)] : [];
           }),
-          RunPoke.key(`poke.${(now?.pokeSeq ?? 0) + 1}`),
+          poke,
         ];
-        await runtime.commit(async (tx) => {
-          const d = await runDoc(tx, name);
-          d.pokeSeq = (d.pokeSeq ?? 0) + 1;
-          return { status: "sleeping" as const, checkpoint: { phase: "schedule" as const, name } as RunTaskCheckpoint, signals };
-        }, context);
+        await runtime.commit(() => ({ status: "sleeping" as const, checkpoint, signals }), context);
       },
     },
     abort: async (_task, runtime, context) => {

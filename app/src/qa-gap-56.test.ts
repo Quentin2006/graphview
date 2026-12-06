@@ -20,8 +20,8 @@ const summary = (name: string, status: string): GraphSummary => ({ name, status,
 
 const sidebarProps = (overrides: Partial<SidebarProps> = {}): SidebarProps => ({
   projects: [project], graphsByProject: { p1: [summary("active", "running"), summary("done", "finished")] },
-  expanded: { p1: true }, query: "", onQueryChange: vi.fn(), current: { projectId: "p1", name: "active" },
-  onToggle: vi.fn(), onOpen: vi.fn(), onProjectAdded: vi.fn(), onProjectRemoved: vi.fn(),
+  query: "", onQueryChange: vi.fn(), current: { projectId: "p1", name: "active" },
+  onOpen: vi.fn(), onProjectAdded: vi.fn(), onProjectRemoved: vi.fn(),
   onGraphDeleted: vi.fn(), onNewGraph: vi.fn(), onGraphStatusChanged: vi.fn(),
   activity: null, collapsed: false, onToggleCollapsed: vi.fn(), railAlert: null,
   onOpenSettings: vi.fn(), notify: { state: "off", hint: "", onToggle: vi.fn() }, ...overrides,
@@ -57,15 +57,16 @@ describe("Canvas component contract", () => {
 });
 
 describe("Sidebar component contract", () => {
-  it("shows expanded project loading/empty states and selected graph navigation", () => {
+  it("shows the flat list's loading/empty states and the settled shelf", () => {
     const loading = renderToStaticMarkup(createElement(Sidebar, { ...sidebarProps(), graphsByProject: { p1: undefined } }));
     expect(loading).toContain("Loading…");
     const empty = renderToStaticMarkup(createElement(Sidebar, { ...sidebarProps(), graphsByProject: { p1: [] } }));
     expect(empty).toContain("No graphs yet");
     const html = renderToStaticMarkup(createElement(Sidebar, sidebarProps()));
     expect(html).toContain("active");
-    expect(html).toContain("Fixture project");
-    expect(html).toContain("Finished (1)");
+    // No folder rows: the project only appears in each row's tooltip (name, path, goal, status).
+    expect(html).toContain("/fixture");
+    expect(html).toContain("Settled");
   });
 
   it("shows searchable empty/loading/error-safe output and collapsed rail actions", () => {

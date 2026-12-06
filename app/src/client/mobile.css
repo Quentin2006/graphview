@@ -78,15 +78,18 @@
   #inbox .sb-brand .brand-name { font-size: 15px; }
   #inbox .sb-body { padding-bottom: env(safe-area-inset-bottom); }
   #inbox .sb-foot { padding-bottom: calc(8px + env(safe-area-inset-bottom)); }
-  #inbox .sb-search .txt, #inbox input.txt, #inbox textarea { font-size: 16px; }
-  #inbox .trow, #inbox .prow { min-height: 44px; }
-  #inbox .trow .del, #inbox .trow .graph-acts .hov, #inbox .prow .acts .hov { opacity: 1; }
+  #inbox .sb-search input, #inbox input.txt, #inbox textarea { font-size: 16px; }
+  #inbox .sb-search { height: 40px; }
+  #inbox .trow, #inbox .project-menu .pm-item { min-height: 44px; }
+  #inbox .trow .del, #inbox .trow .graph-acts .hov { opacity: 1; }
   #inbox .iconbtn, #inbox button.foot-btn, #inbox button.donetoggle { min-height: 40px; min-width: 40px; }
   #inbox button.foot-btn, #inbox button.donetoggle { min-height: 40px; font-size: 14px; }
   #inbox .iconbtn { width: 40px; height: 40px; }
   #inbox .act { padding: 8px 10px; }
   #inbox .graph-acts .iconbtn { width: 36px; height: 36px; }
   #inbox .sb-search .iconbtn { width: 32px; height: 32px; }
+  #inbox button.sb-scope { width: 40px; height: 40px; min-height: 40px; }
+  #inbox button.shelf { min-height: 40px; }
 
   .drawer-backdrop {
     display: block; position: fixed; inset: 0; z-index: 940; background: var(--scrim);
@@ -165,7 +168,7 @@
   .set-dialog textarea, .set-dialog input, .set-dialog select { font-size: 16px; }
   input.txt, textarea, select { min-height: 40px; }
   .panel .composer textarea { min-height: 24px; }
-  .sb-search input.txt { min-height: 40px; }
+  .sb-search input { min-height: 40px; }
 
   /* ---- Modals: fit the screen -------------------------------------------- */
   .set-backdrop { padding: 0; align-items: stretch; justify-content: stretch; }
@@ -188,7 +191,7 @@
   .lb-back { padding: env(safe-area-inset-top) 8px env(safe-area-inset-bottom); }
 
   /* Model picker and other popovers stay on screen. */
-  .mp-pop, .mp-menu, .popover { max-width: calc(100vw - 16px); }
+  .mp-pop, .mp-menu, .popover, .project-menu { max-width: calc(100vw - 16px); }
 
   /* Generic cards and rows: tap targets >= 40px. */
   button, .react-flow__controls-button { touch-action: manipulation; }

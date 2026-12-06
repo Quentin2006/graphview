@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { graphTitle, humanizeGraphId } from "../shared/graphTitle.ts";
 import type { GraphSummary, ProjectSummary } from "./api.ts";
-import { graphRank, isFinishedGraph, searchGraphs, sortGraphs, splitGraphs } from "./sidebarOrder.ts";
+import { graphRank, graphStatusKind, isFinishedGraph, searchGraphs, sortGraphs, splitFlatGraphs, splitGraphs } from "./sidebarOrder.ts";
 
 const g = (name: string, status = "draft", extra: Partial<GraphSummary> = {}): GraphSummary => ({
   name, status, goal: "", version: 1, counts: {}, needYou: 0, ...extra,
 });
+const project = (id: string, missing = false): ProjectSummary => ({ id, name: `Project ${id}`, path: `/${id}`, isDefault: false, missing });
 
 describe("sidebar graph order", () => {
   it("classifies finished graphs", () => {
@@ -66,6 +67,54 @@ describe("finished graph grouping", () => {
   });
 });
 
+describe("flat cross-project sidebar list", () => {
+  const a = project("a");
+  const b = project("b");
+  const gone = project("gone", true);
+  const lists = {
+    a: [g("run", "running"), g("fin-a", "finished")],
+    b: [g("bad", "paused", { counts: { failed: 1 } }), g("you", "attention", { needYou: 1 }), g("fin-b", "finished")],
+    gone: [g("hidden", "running")],
+  };
+
+  it("merges all projects into one list: unfinished (urgency-sorted) first, settled last", () => {
+    const { unfinished, finished } = splitFlatGraphs([a, b, gone], lists);
+    expect(unfinished.map((e) => e.graph.name)).toEqual(["bad", "you", "run"]);
+    expect(finished.map((e) => e.graph.name)).toEqual(["fin-a", "fin-b"]);
+  });
+
+  it("skips missing projects and unloaded lists", () => {
+    const { unfinished, finished } = splitFlatGraphs([a, gone], { a: lists.a });
+    expect(unfinished.map((e) => e.graph.name)).toEqual(["run"]);
+    expect(finished.map((e) => e.graph.name)).toEqual(["fin-a"]);
+  });
+
+  it("keeps the project with each graph and sorts ties by displayed title", () => {
+    const { unfinished } = splitFlatGraphs([a, b], { a: [g("zeta")], b: [g("alpha")] });
+    expect(unfinished.map((e) => [e.project.id, e.graph.name])).toEqual([["b", "alpha"], ["a", "zeta"]]);
+  });
+});
+
+describe("graph status kind (right-side row icon)", () => {
+  it("reports failed for failed or invalid graphs", () => {
+    expect(graphStatusKind(g("a", "paused", { counts: { failed: 1 } }))).toBe("failed");
+    expect(graphStatusKind(g("a", "done", { invalid: true }))).toBe("failed");
+  });
+
+  it("reports attention for needYou or an attention status", () => {
+    expect(graphStatusKind(g("a", "paused", { needYou: 2 }))).toBe("attention");
+    expect(graphStatusKind(g("a", "attention"))).toBe("attention");
+  });
+
+  it("reports running, done (incl. finished), draft and waiting", () => {
+    expect(graphStatusKind(g("a", "running"))).toBe("running");
+    expect(graphStatusKind(g("a", "done"))).toBe("done");
+    expect(graphStatusKind(g("a", "finished"))).toBe("done");
+    expect(graphStatusKind(g("a", "draft", { draft: true }))).toBe("draft");
+    expect(graphStatusKind(g("a", "paused"))).toBe("waiting");
+  });
+});
+
 describe("graph titles", () => {
   it("humanises legacy ids and prefers stored titles", () => {
     expect(humanizeGraphId("waht-nodes_do_have")).toBe("Waht nodes do have");
@@ -76,7 +125,6 @@ describe("graph titles", () => {
 });
 
 describe("sidebar search", () => {
-  const project = (id: string, missing = false): ProjectSummary => ({ id, name: `Project ${id}`, path: `/${id}`, isDefault: false, missing });
   const a = project("a");
   const b = project("b");
   const projects = [a, b, project("not-loaded"), project("missing", true)];

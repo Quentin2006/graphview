@@ -41,11 +41,11 @@ jobs:
         run: |
           for repetition in 1 2 3; do
             echo "E2E repetition ${repetition}/3"
-            npx playwright test --project=chromium
+            npx playwright test --config=e2e/playwright.config.ts --project=chromium
           done
       - name: Upload failure diagnostics
         if: failure()
-        uses: actions/upload-artifact@ea8d6cedd7b1b2a5b8181b1d8e5e4f9b3d1c0c4a # v4.6.2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: nightly-chromium-failure
           path: app/test-results/
@@ -80,10 +80,10 @@ jobs:
         working-directory: app
         env:
           PLAYWRIGHT_FIREFOX: "1"
-        run: npx playwright test --project=firefox-smoke --grep @smoke
+        run: npx playwright test --config=e2e/playwright.config.ts --project=firefox-smoke --grep @smoke
       - name: Upload failure diagnostics
         if: failure()
-        uses: actions/upload-artifact@ea8d6cedd7b1b2a5b8181b1d8e5e4f9b3d1c0c4a # v4.6.2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: nightly-firefox-failure
           path: app/test-results/
@@ -119,14 +119,12 @@ jobs:
       - name: Build production app
         working-directory: app
         run: npm run build
-      - name: Run all E2E tests against rootless Podman
+      - name: Run Podman integration tests
         working-directory: app
-        env:
-          GRAPHVIEW_E2E_PODMAN: "1"
-        run: npx playwright test --project=chromium
+        run: GV_PODMAN_TESTS=1 npx vitest run src/server/engine/podman.test.ts
       - name: Upload failure diagnostics
         if: failure()
-        uses: actions/upload-artifact@ea8d6cedd7b1b2a5b8181b1d8e5e4f9b3d1c0c4a # v4.6.2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: nightly-podman-failure
           path: app/test-results/

@@ -2,7 +2,7 @@ import { test, expect } from "./support/test.ts";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
-test("New graph form creates an Architect proposal; Apply then Run verifies both nodes and handoff", async ({ page, api, server, waitFor }) => {
+test("@smoke New graph form creates an Architect proposal; Apply then Run verifies both nodes and handoff", async ({ page, api, server, waitFor }) => {
   await expect(page.getByRole("button", { name: "New graph", exact: true })).toBeVisible();
   await page.getByRole("button", { name: "New graph", exact: true }).click();
   await expect(page.getByRole("heading", { name: "New graph" })).toBeVisible();

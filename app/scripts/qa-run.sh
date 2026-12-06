@@ -35,7 +35,7 @@ if [[ "$MODE" == all || "$MODE" == typecheck ]]; then
   printf '{"status":"%s"}\n' "$([[ ${entries[-1]} == 0 ]] && echo pass || echo fail)" > "$OUT/typecheck.json"
 fi
 if [[ "$MODE" == all || "$MODE" == coverage ]]; then
-  run coverage "$OUT/vitest.json" env VITEST_JSON_OUTPUT_FILE="$OUT/vitest.json" npx vitest run --coverage --reporter=json
+  run coverage "$OUT/vitest.json" npx vitest run --coverage --reporter=json --outputFile="$OUT/vitest.json"
 fi
 if [[ "$MODE" == all || "$MODE" == build ]]; then
   run build "$OUT/build.json" npm run build

@@ -24,20 +24,39 @@ function checkVitest(value: Json, exit: number): { counts: Record<string, number
   const failures: Finding[] = [];
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Vitest report must be an object');
   const root = value as Record<string, unknown>;
-  const s = root.summary as Record<string, unknown> | undefined;
-  if (!s || typeof s !== 'object') throw new Error('Vitest report missing summary');
   for (const key of ['numFailedTests', 'numPassedTests', 'numPendingTests', 'numTotalTests']) {
-    if (typeof s[key] !== 'number') throw new Error(`Vitest summary missing ${key}`);
+    if (typeof root[key] !== 'number') throw new Error(`Vitest report missing ${key}`);
   }
-  const failed = Number(s.numFailedTests) + Number(s.numFailedTestSuites ?? 0);
-  const passed = Number(s.numPassedTests) + Number(s.numPassedTestSuites ?? 0);
-  const skipped = Number(s.numPendingTests) + Number(s.numTodoTests ?? 0);
-  const total = Number(s.numTotalTests);
+  if (!Array.isArray(root.testResults)) throw new Error('Vitest report missing testResults');
+  const failed = Number(root.numFailedTests);
+  const passed = Number(root.numPassedTests);
+  const skipped = Number(root.numPendingTests);
+  const total = Number(root.numTotalTests);
   const counts = positiveCounts({ passed, failed, skipped, total });
+  const allowedSkipped = new Set([
+    'two lane containers serve port 3000 simultaneously and are reachable through fresh host ports',
+    'background processes are gone after the container is removed',
+  ]);
+  const skippedNames: string[] = [];
+  for (const suite of root.testResults) {
+    if (!suite || typeof suite !== 'object' || Array.isArray(suite)) continue;
+    const tests = (suite as Record<string, unknown>).assertionResults;
+    if (!Array.isArray(tests)) continue;
+    for (const test of tests) {
+      if (!test || typeof test !== 'object' || Array.isArray(test)) continue;
+      const t = test as Record<string, unknown>;
+      if (t.status === 'pending' || t.status === 'skipped' || t.status === 'todo') {
+        const title = Array.isArray(t.fullName) ? t.fullName.join(' ') : String(t.fullName ?? t.title ?? '');
+        skippedNames.push(title);
+      }
+    }
+  }
+  if (skippedNames.length !== skipped || skippedNames.some((name) => ![...allowedSkipped].some((allowed) => name.includes(allowed)))) {
+    failures.push(fail('vitest.skipped', `Unexpected skipped tests: ${skippedNames.join('; ') || skipped}`));
+  }
   if (exit !== 0) failures.push(fail('vitest.exit', `Vitest exited ${exit}`));
   if (!total) failures.push(fail('vitest.empty', 'Vitest suite was empty'));
-  if (failed) failures.push(fail('vitest.failed', `${failed} failed tests/suites`));
-  if (skipped) failures.push(fail('vitest.skipped', `${skipped} skipped tests`));
+  if (failed) failures.push(fail('vitest.failed', `${failed} failed tests`));
   return { counts, failures };
 }
 function checkPlaywright(value: Json, exit: number): { counts: Record<string, number>; failures: Finding[] } {

@@ -96,6 +96,8 @@ jobs:
         run: npm ci
       - name: Install Chromium and OS dependencies
         run: npx playwright install --with-deps chromium
+      - name: Build app
+        run: npm run build
       - name: Run fail-closed Chromium suite
         run: bash scripts/qa-run.sh chromium
       - name: Upload functional reports and traces

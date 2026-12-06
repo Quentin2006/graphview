@@ -79,7 +79,7 @@ async function seedProject(projectDir: string): Promise<void> {
 async function launch(root: string, projectDir: string, home: string, config: string, data: string, scratch: string, port: number, model?: BuiltModel) {
   const env: NodeJS.ProcessEnv = {};
   for (const key of allowedEnv) if (process.env[key] !== undefined) env[key] = process.env[key];
-  Object.assign(env, { NODE_ENV: "production", PROJECT_DIR: projectDir, HOME: home, XDG_CONFIG_HOME: config, GRAPHVIEW_CONFIG_DIR: config, GRAPHVIEW_DATA_DIR: data, TMPDIR: scratch, PORT: String(port), GRAPHVIEW_E2E: "1" });
+  Object.assign(env, { NODE_ENV: "production", PROJECT_DIR: projectDir, HOME: home, XDG_CONFIG_HOME: config, GRAPHVIEW_CONFIG_DIR: config, GRAPHVIEW_DATA_DIR: data, TMPDIR: scratch, PORT: String(port), GRAPHVIEW_E2E: "1", GV_TEST_HOST_ISOLATION: "1" });
   if (model) env.GRAPHVIEW_E2E_MODEL = defaultModelRef(model);
   const child = spawn(process.execPath, [join(appRoot, "src/server/index.ts")], { cwd: appRoot, env, stdio: ["ignore", "pipe", "pipe"] });
   let output = "";

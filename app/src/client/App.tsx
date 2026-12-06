@@ -19,7 +19,6 @@ import { SettingsDialog } from "./SettingsDialog.tsx";
 import { Icon, Sidebar, type ActivityRow, type NotifyState } from "./Sidebar.tsx";
 
 const LS_CURRENT = "graphview:current";
-const LS_EXPANDED = "graphview:expanded";
 const LS_PANEL_W = "graphview:panel-w";
 const LS_SIDEBAR = "graphview:sidebar-collapsed";
 const HIDDEN_POLL_MS = 10_000;
@@ -125,7 +124,6 @@ export function App() {
   const [current, setCurrent] = useState<Current | null>(null);
   /** Identity of the New graph draft; null when not drafting. */
   const [draft, setDraft] = useState<{ projectId: string; n: number } | null>(null);
-  const [expanded, setExpanded] = useState<Record<string, boolean>>(() => lsJson<Record<string, boolean>>(LS_EXPANDED, {}));
   const [query, setQuery] = useState("");
   const [graphsByProject, setGraphsByProject] = useState<Record<string, GraphSummary[] | undefined>>({});
   const [data, setData] = useState<GraphData | null>(null);
@@ -174,12 +172,7 @@ export function App() {
   }, []);
 
   useEffect(() => { if (current) lsSet(LS_CURRENT, JSON.stringify(current)); }, [current]);
-  useEffect(() => { lsSet(LS_EXPANDED, JSON.stringify(expanded)); }, [expanded]);
   useEffect(() => { lsSet(LS_SIDEBAR, collapsed ? "1" : "0"); }, [collapsed]);
-  // Auto-expand the active project.
-  useEffect(() => {
-    if (projectId) setExpanded((e) => (e[projectId] ? e : { ...e, [projectId]: true }));
-  }, [projectId]);
 
   // Ctrl/Cmd+B toggles the sidebar. Only contenteditable would give it another meaning (bold).
   useEffect(() => {
@@ -211,10 +204,9 @@ export function App() {
     } catch { /* keep the previous list; the next poll retries */ }
   }, []);
 
-  // Search also loads graph lists in collapsed projects, through the existing project API.
+  // The sidebar is one flat list across every project, so all of them are polled.
   const available = projects.filter((p) => !p.missing);
-  const watchKey = available.filter((p) => notifyActive || expanded[p.id] || p.id === projectId).map((p) => p.id).join("|");
-  const pollKey = !collapsed && query.trim() ? available.map((p) => p.id).join("|") : watchKey;
+  const pollKey = available.map((p) => p.id).join("|");
   useEffect(() => {
     if (!pollKey) return;
     const ids = pollKey.split("|");
@@ -293,23 +285,19 @@ export function App() {
     if (next.reset) applyReset(next.reset);
   };
   const startDraft = (pid: string) => {
-    setExpanded((e) => (e[pid] ? e : { ...e, [pid]: true }));
     const next = startDraftState(current, draft, pid);
     setDraft(next.draft);
     setCurrent(next.current);
     applyReset(next.reset);
   };
-  const toggle = (id: string) => setExpanded((e) => ({ ...e, [id]: !e[id] }));
   const projectAdded = (p: ProjectSummary) => {
     setProjects((l) => (l.some((x) => x.id === p.id) ? l : [...l, p]));
-    setExpanded((e) => ({ ...e, [p.id]: true }));
   };
   const projectRemoved = (id: string) => {
     const rest = projects.filter((p) => p.id !== id);
     setProjects(rest);
     graphRequests.current.delete(id);
     setGraphsByProject((m) => { const { [id]: _gone, ...others } = m; return others; });
-    setExpanded((e) => { const { [id]: _gone, ...others } = e; return others; });
     if (draft?.projectId === id) setDraft(null);
     if (id === projectId) {
       const next = rest.find((p) => p.isDefault) ?? rest[0];
@@ -317,7 +305,6 @@ export function App() {
     }
   };
   const graphCreated = (pid: string, graphName: string) => {
-    setExpanded((e) => ({ ...e, [pid]: true }));
     openGraph(pid, graphName);
     void refreshProjectGraphs(pid);
   };
@@ -444,7 +431,7 @@ export function App() {
     const failed = snapshots.reduce((sum, g) => sum + g.failed, 0);
     updateTabAttention(need, failed, title);
   }, [snapshots, title]);
-  const polledIds = watchKey ? watchKey.split("|") : [];
+  const polledIds = pollKey ? pollKey.split("|") : [];
   const notifierReady = projectsLoaded && polledIds.length > 0 && polledIds.every((id) => graphsByProject[id] !== undefined);
 
   // Open a graph from a notification, then select what needs attention once it has loaded.
@@ -486,8 +473,8 @@ export function App() {
   // On a phone the drawer always shows the full list: the desktop rail (collapsed) state does not apply.
   const sidebar = (
     <Sidebar drawer={isMobile} drawerOpen={drawerVisible(isMobile, drawerOpen)} onClose={() => setDrawerOpen(false)}
-      projects={projects} graphsByProject={mergedGraphs} expanded={expanded} current={current} query={query} onQueryChange={setQuery}
-      onToggle={toggle} onOpen={openGraph} onProjectAdded={projectAdded} onProjectRemoved={projectRemoved}
+      projects={projects} graphsByProject={mergedGraphs} current={current} query={query} onQueryChange={setQuery}
+      onOpen={openGraph} onProjectAdded={projectAdded} onProjectRemoved={projectRemoved}
       onGraphDeleted={graphDeleted} onNewGraph={(pid) => { setDrawerOpen(false); startDraft(pid); }} onGraphStatusChanged={graphStatusChanged}
       activity={graph && !draft ? { graph: curKey ?? graph.name, title, rows: activityRows, done: doneRows } : null}
       collapsed={isMobile ? false : collapsed} onToggleCollapsed={() => setCollapsed((c) => !c)} railAlert={railAlert}
@@ -626,7 +613,7 @@ export function App() {
       )}
       {content}
       {notifierReady && (
-        <Notifier key={watchKey} snapshots={snapshots} onOpen={(k) => openFromNotificationRef.current(k)} />
+        <Notifier key={pollKey} snapshots={snapshots} onOpen={(k) => openFromNotificationRef.current(k)} />
       )}
       {settingsOpen && <SettingsDialog projectId={projectId} onClose={() => setSettingsOpen(false)} />}
     </>

@@ -20,7 +20,7 @@ test("Finish moves a row to Finished and Reopen restores its prior paused state"
   await page.reload();
   await page.getByRole("button", { name: `Finish graph ${name}` }).click();
   await page.getByRole("button", { name: "Finish", exact: true }).click();
-  await page.getByRole("button", { name: "Finished (1)" }).click();
+  await page.getByRole("button", { name: "Settled" }).click(); // finished graphs live behind the Settled shelf
   await expect(page.getByRole("button", { name: `Reopen graph ${name}` })).toBeVisible();
   await page.getByRole("button", { name: `Reopen graph ${name}` }).click();
   await expect(page.getByRole("button", { name: `Finish graph ${name}` })).toBeVisible();
@@ -36,7 +36,7 @@ test("Reset a paused run clears only its node state", async ({ page, createGraph
   // In the sidebar Reset is exposed after Finish; the run was paused without completing it.
   await post(api, first, "finish");
   await page.reload();
-  await page.getByRole("button", { name: "Finished (1)" }).click();
+  await page.getByRole("button", { name: "Settled" }).click();
   await page.getByRole("button", { name: `Reset run for graph ${first}` }).click();
   await page.getByRole("button", { name: "Reset", exact: true }).click();
   await expect.poll(() => view(api, first)).toBeNull();
@@ -64,8 +64,23 @@ test("Force tooltips distinguish finishing from resetting when the guard offers 
   const force = page.getByRole("button", { name: "Force", exact: true });
   await expect(force).toHaveAttribute("title", "Skip the unsaved-work check and finish the graph anyway (unmerged work is lost)");
   await page.getByRole("button", { name: "Keep", exact: true }).click();
-  await page.getByRole("button", { name: "Finished (1)" }).click();
+  await page.getByRole("button", { name: "Settled" }).click();
   await page.getByRole("button", { name: `Reset run for graph ${resetName}` }).click();
   await page.getByRole("button", { name: "Reset", exact: true }).click();
   await expect(force).toHaveAttribute("title", "Skip the unsaved-work check and reset the run anyway (unmerged work is lost)");
+});
+
+test("a parked question marks its row with the needYou bang and tooltip", async ({ page, createGraph, api }) => {
+  const name = await createGraph(qaQuestion, "sidebar-need-you");
+  await post(api, name, "run");
+  await expect.poll(async () => (await view(api, name)).inbox.some((i: any) => i.kind === "question" && !i.resolved)).toBe(true);
+  // The needYou count merges from the live run, so the parked graph must be the open one.
+  const project = (await api.json<Array<{ id: string }>>("/api/projects"))[0]!;
+  await page.evaluate(({ projectId, name }) => localStorage.setItem("graphview:current", JSON.stringify({ projectId, name })), { projectId: project.id, name });
+  await page.reload();
+  const sidebar = page.getByRole("navigation", { name: "Projects and activity" });
+  const row = sidebar.locator(".trow").filter({ hasText: name });
+  await expect(row).toBeVisible();
+  await expect(row.locator(".bang")).toHaveAttribute("aria-label", "1 need you");
+  await expect(row).toHaveAttribute("title", new RegExp(`1 need you`));
 });

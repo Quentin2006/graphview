@@ -78,7 +78,7 @@ jobs:
 
   chromium:
     name: Chromium functional suite
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     defaults:
       run:
@@ -114,7 +114,7 @@ jobs:
 
   visual:
     name: Chromium @visual screen capture
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     defaults:
       run:

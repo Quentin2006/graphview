@@ -316,9 +316,9 @@ textarea::placeholder, input.txt::placeholder { color: var(--muted); opacity: .8
 .picker .pstat { color: var(--muted); font-size: 11.5px; }
 .picker .row button.primary { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* --- Sidebar ------------------------------------------------------------ */
+/* --- Sidebar (T3 Code look): 256px, flat graph list, borderless search ---- */
 #inbox.sidebar {
-  width: 280px; flex: none; display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+  width: 256px; flex: none; display: flex; flex-direction: column; min-height: 0; overflow: hidden;
   background: var(--panel); border-right: 1px solid var(--line-soft);
   transition: width 180ms ease;
 }
@@ -339,12 +339,65 @@ button.sb-toggle svg.ic { width: 15px; height: 15px; }
 .raildot.failed { background: var(--failed); }
 .raildot.attention { background: var(--attention); }
 
-.sb-body { flex: 1; min-height: 0; width: 280px; display: flex; flex-direction: column; }
+.sb-body { flex: 1; min-height: 0; width: 256px; display: flex; flex-direction: column; }
 .sb-body[hidden] { display: none; }
-.sb-search { flex: none; position: relative; padding: 4px 8px; }
-.sb-search input.txt { padding-right: 32px; }
+
+/* Header row: inline search field (rounded, borderless) + scope/new-graph icon buttons. */
+.sb-top { position: relative; flex: none; display: flex; align-items: center; gap: 4px; padding: 4px 8px 6px; }
+.sb-search {
+  flex: 1 1 auto; min-width: 0; height: 32px; display: flex; align-items: center; gap: 8px;
+  padding: 0 4px 0 8px; border-radius: var(--radius-sm); color: var(--muted);
+  background: transparent; transition: background var(--t), color var(--t), box-shadow var(--t);
+}
+.sb-search:hover, .sb-search:focus-within {
+  background: var(--bg-hover); color: var(--text);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 70%, transparent);
+}
+.sb-search .sic { display: inline-flex; color: var(--muted); }
+.sb-search .sic svg.ic { width: 15px; height: 15px; }
+.sb-search input {
+  flex: 1; min-width: 0; height: 100%; padding: 0; border: 0; background: transparent; outline: none;
+  color: inherit; font: 500 13px/1.3 var(--font-sans); resize: none;
+}
+.sb-search input::placeholder { color: var(--muted); opacity: 1; }
 .sb-search input::-webkit-search-cancel-button { display: none; }
-.sb-search .iconbtn { position: absolute; right: 11px; top: 50%; transform: translateY(-50%); }
+.sb-search > .iconbtn { flex: none; width: 22px; height: 22px; min-height: 22px; }
+.sb-search > .iconbtn svg.ic { width: 12px; height: 12px; }
+
+/* Compact project-scope + new-graph buttons (T3's 28px icon buttons). */
+button.sb-scope { position: relative; width: 28px; height: 28px; min-height: 28px; flex: none; padding: 0; }
+button.sb-scope svg.ic { width: 14px; height: 14px; }
+button.sb-scope .chev { position: absolute; right: 3px; bottom: 1px; line-height: 0; color: var(--muted); }
+button.sb-scope .chev svg.ic { width: 7px; height: 7px; }
+
+/* Projects popover under the header row. */
+.project-menu {
+  position: absolute; top: calc(100% + 2px); left: 8px; right: 8px; z-index: 30;
+  display: flex; flex-direction: column; gap: 2px; padding: 6px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+  box-shadow: var(--shadow-pop); max-height: min(60vh, 420px); overflow-y: auto;
+}
+.project-menu .pm-head { padding: 2px 6px 4px; font-size: 11px; font-weight: 600; letter-spacing: .02em; color: var(--muted); text-transform: uppercase; }
+.project-menu .pm-item { display: flex; align-items: center; gap: 2px; border-radius: var(--radius-sm); transition: background var(--t); }
+.project-menu .pm-item:hover { background: var(--bg-hover); }
+.project-menu .pm-item.active { background: var(--bg-active); }
+.project-menu .pm-main {
+  flex: 1; min-width: 0; justify-content: flex-start; gap: 7px; padding: 5px 6px; min-height: 28px;
+  background: transparent; border-color: transparent; text-align: left; font-size: 13px;
+}
+.project-menu .pm-main svg.ic { width: 13px; height: 13px; color: var(--muted); flex: none; }
+.project-menu .pm-main .pname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.project-menu .pm-main > svg.ic:last-child { color: var(--accent); }
+.project-menu .pm-item.missing .pm-main { color: var(--muted); }
+.project-menu .pm-item.missing .pname { text-decoration: line-through; }
+.project-menu .pm-sep { height: 1px; margin: 4px 2px; background: var(--line-soft); }
+.project-menu .pm-add {
+  justify-content: flex-start; gap: 7px; min-height: 28px; padding: 5px 6px;
+  background: transparent; border-color: transparent; color: var(--muted); font-size: 13px;
+}
+.project-menu .pm-add svg.ic { width: 13px; height: 13px; }
+.project-menu .newg { margin: 2px 0 0; }
+
 .sb-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 0 8px 12px; }
 .sb-head { display: flex; align-items: center; justify-content: space-between; min-height: 28px; padding: 6px 4px 2px 8px; font-size: 12px; color: var(--muted); }
 .sb-note { padding: 4px 10px 8px; color: var(--muted); font-size: 12px; }
@@ -364,37 +417,43 @@ button.bell.blocked { color: var(--attention); }
 button.rail-btn { width: 32px; height: 32px; }
 button.rail-btn svg.ic { width: 15px; height: 15px; }
 
-/* project rows: small rounded-square tile, name, hover actions */
-.prow { display: flex; align-items: center; gap: 4px; min-height: 32px; padding: 3px 4px; border-radius: var(--radius-sm); cursor: pointer; color: var(--text); transition: background var(--t); user-select: none; }
-.prow:hover { background: var(--bg-hover); }
-.prow .chev { width: 16px; height: 16px; display: grid; place-items: center; color: var(--muted); transition: transform var(--t); flex: none; }
-.prow .chev svg.ic { width: 12px; height: 12px; }
-.prow.open .chev { transform: rotate(90deg); }
-.prow > svg.ic { box-sizing: content-box; width: 12px; height: 12px; padding: 4px; border-radius: 6px; background: var(--bg-active); color: var(--muted); }
-.prow .pname { flex: 1; min-width: 0; margin-left: 4px; overflow-wrap: anywhere; font-weight: 500; line-height: 1.3; }
-.prow.missing .pname { color: var(--muted); text-decoration: line-through; }
-.prow .acts { display: flex; align-items: center; gap: 0; flex: none; }
-.prow .acts .hov { opacity: 0; transition: opacity var(--t), background var(--t), color var(--t); }
-.prow:hover .acts .hov, .prow:focus-within .acts .hov, .prow .acts .hov.on { opacity: 1; }
-.pchildren { margin: 1px 0 6px 15px; padding-left: 6px; border-left: 1px solid var(--line-soft); }
+/* "Settled" shelf header (T3 collapsible section): label — count — chevron, 12px medium, hairline feel. */
+button.shelf {
+  width: 100%; height: 32px; margin: 4px 2px 2px; padding: 0 8px 0 10px; gap: 8px;
+  display: flex; align-items: center; justify-content: flex-start;
+  background: transparent; border-color: transparent; border-radius: var(--radius-sm);
+  color: var(--muted); font-size: 12px; font-weight: 500;
+}
+button.shelf:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
+button.shelf .slabel { flex: 1; min-width: 0; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button.shelf .scount { font-weight: 400; font-variant-numeric: tabular-nums; }
+button.shelf .schev { display: inline-flex; transform: rotate(-90deg); transition: transform var(--t); }
+button.shelf .schev.open { transform: rotate(0deg); }
+button.shelf .schev svg.ic { width: 11px; height: 11px; }
 
-/* graph rows: plain rows with a tiny status dot, soft active fill (no border) */
-.trow { position: relative; display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 3px 4px 3px 8px; border-radius: var(--radius-sm); cursor: pointer; transition: background var(--t); }
+/* graph rows: single-line title, soft hover/active fills, right-side status icon (no border, no dot) */
+.trow { position: relative; display: flex; align-items: center; gap: 6px; min-height: 32px; padding: 5px 4px 5px 10px; margin: 1px 0; border-radius: var(--radius-sm); cursor: pointer; transition: background var(--t); }
 .trow:hover { background: var(--bg-hover); }
 .trow.active { background: var(--bg-active); }
-.trow .sdot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--waiting); }
-.trow .tbody { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-.trow .tname { overflow-wrap: anywhere; line-height: 1.35; }
-/* Finished graphs: struck through, dimmed, sorted to the very bottom. */
-.trow.finished .tname { text-decoration: line-through; color: var(--muted); }
-.trow.finished .tsub { opacity: .75; }
+.trow .tname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 500; line-height: 1.35; }
+.trow .tname .tproj { color: var(--muted); font-weight: 400; }
+/* Settled (finished) graphs: receded text, sorted to the very bottom. */
+.trow.settled .tname { color: color-mix(in srgb, var(--text) 55%, transparent); }
+.trow.settled:hover .tname { color: var(--text); }
+/* Right-side status icon (T3 status set): one small coloured icon replaces the old status dot. */
+.trow .tstat { flex: none; display: inline-flex; color: var(--waiting); }
+.trow .tstat svg.ic { width: 14px; height: 14px; }
+.trow .tstat.failed { color: var(--failed); }
+.trow .tstat.attention { color: var(--arch); }
+.trow .tstat.running { color: var(--running); }
+.trow .tstat.done { color: var(--done); }
+.trow .tstat.draft { color: var(--muted); }
+.trow .tstat.waiting { color: var(--waiting); }
 .trow .graph-acts { flex: none; display: inline-flex; align-items: center; gap: 2px; }
 .trow .graph-acts .hov { opacity: 0; transition: opacity var(--t); }
 .trow:hover .graph-acts .hov, .trow:focus-within .graph-acts .hov { opacity: 1; }
-.trow.finished .del { opacity: 0; }
-.trow.finished:hover .del, .trow.finished:focus-within .del { opacity: 1; }
-.trow .tsub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11.5px; line-height: 1.3; }
-.trow .tsub.bad { color: var(--failed); }
+.trow.settled .del { opacity: 0; }
+.trow.settled:hover .del, .trow.settled:focus-within .del { opacity: 1; }
 .trow .del { flex: none; opacity: 0; transition: opacity var(--t), background var(--t), color var(--t); }
 .trow:hover .del, .trow:focus-within .del { opacity: 1; }
 .trow:hover .bang.hide-on-hover { display: none; }
@@ -436,5 +495,5 @@ button.donetoggle .chev svg.ic { width: 12px; height: 12px; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0.01ms !important; }
-  #inbox.sidebar, .prow .chev, button.donetoggle .chev, .resizer::before { transition: none; }
+  #inbox.sidebar, button.shelf .schev, button.donetoggle .chev, .resizer::before { transition: none; }
 }

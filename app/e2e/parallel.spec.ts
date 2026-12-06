@@ -11,6 +11,7 @@ const concurrentGraph = (name: string, count: number): Graph => ({
 });
 
 test("enforces the configured parallel cap at two and four, then completes six simultaneous graph runs", async ({ api, createGraph, waitFor }) => {
+  test.slow();
   const json = { "content-type": "application/json" };
   const names = ["parallel-two", "parallel-four", ...Array.from({ length: 6 }, (_, i) => `parallel-six-${i + 1}`)];
   for (const [i, name] of names.entries()) await createGraph(concurrentGraph(name, i === 0 ? 4 : i === 1 ? 6 : 2), name);

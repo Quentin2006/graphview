@@ -3,8 +3,10 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 test("@smoke New graph form creates an Architect proposal; Apply then Run verifies both nodes and handoff", async ({ page, api, server, waitFor }) => {
-  await expect(page.getByRole("button", { name: "New graph", exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "New graph", exact: true }).click();
+  // The sidebar also has a "New graph" scope button; this flow uses the main-column empty-state one.
+  const newGraph = page.locator(".maincol").getByRole("button", { name: "New graph", exact: true });
+  await expect(newGraph).toBeVisible();
+  await newGraph.click();
   await expect(page.getByRole("heading", { name: "New graph" })).toBeVisible();
   const goal = "Build a tiny handoff artifact";
   await page.getByPlaceholder("Describe your goal…").fill(goal);

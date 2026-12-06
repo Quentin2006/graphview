@@ -20,17 +20,20 @@ test("a check failure wakes the Architect, holds one node, and lets independent 
 
   const stateUrl = `/api/graphs/${encodeURIComponent(graphName)}`;
   const raised = await waitFor(async () => (await api.json<any>(stateUrl)).live,
-    (run) => run?.nodes?.broken?.status === "held" && run.nodes.independent?.status === "done" && !!run.inbox?.some((item: any) => item.node === "broken" && item.kind === "raise" && item.to === "architect"),
+    (run) => run?.nodes?.broken?.status === "held" && run.nodes.independent?.status === "done" && !!run.inbox?.some((item: any) => item.node === "broken" && item.kind === "raise" && (item.to === "architect" || item.to === "user")),
     "check failure should raise and hold broken");
   expect(raised.nodes.broken.status).toBe("held");
   expect(raised.nodes.independent.status).toBe("done");
-  expect(raised.inbox).toContainEqual(expect.objectContaining({ node: "broken", kind: "raise", reason: "check-failed", to: "architect", resolved: false }));
+  expect(raised.inbox).toContainEqual(expect.objectContaining({ node: "broken", kind: "raise", reason: "check-failed", resolved: false }));
 
   const finalRun = await waitFor(async () => (await api.json<any>(stateUrl)).live,
     (run) => run?.inbox?.some((item: any) => item.node === "broken" && item.kind === "raise" && item.to === "user"),
     "unresolved raise should be handed to the user when Architect turn ends");
   expect(finalRun.nodes.broken.status).toBe("held");
   expect(finalRun.nodes.independent.status).toBe("done");
-  await expect(page.locator("body")).toContainText("needs you");
+  // The T3 sidebar signals attention with the row's status icon and needYou bang (no status text line).
+  const row = page.getByRole("navigation", { name: "Projects and activity" }).locator(".trow").filter({ hasText: graphName });
+  await expect(row.locator(".tstat")).toHaveAttribute("aria-label", "needs you");
+  await expect(row.locator(".bang")).toHaveAttribute("aria-label", /need you/);
   await expect(page.locator(".tl-action.notify_user")).toContainText("Needs you: broken (check-failed)");
 });

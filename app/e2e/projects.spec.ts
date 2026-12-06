@@ -10,7 +10,10 @@ test("folder browser adds a project, opens its graph in scope, then removes only
 
   const scratchPath = join(server.projectDir, "scratch-project");
   await mkdir(scratchPath, { recursive: true });
-  await page.getByRole("button", { name: "Add project" }).click();
+  // Projects are managed from the sidebar's project-scope popover.
+  await page.getByRole("button", { name: "Projects", exact: true }).click();
+  const menu = page.getByRole("menu", { name: "Projects" });
+  await menu.getByRole("menuitem", { name: "Add project" }).click();
   // The initial asynchronous browse populates the path input; wait for that listing
   // before typing, otherwise its response can replace the path we just entered.
   await expect(page.getByRole("button", { name: "Add this folder: home", exact: true })).toBeEnabled();
@@ -44,19 +47,21 @@ test("folder browser adds a project, opens its graph in scope, then removes only
   expect(scratchRead.graph.goal).toBe("Scratch project graph");
 
   await page.reload();
-  const scratchRow = page.locator(".prow").and(page.getByTitle(scratchPath, { exact: true }));
-  const scratchProjectNode = scratchRow.locator("..");
-  await expect(scratchRow).toBeVisible();
-  if (!(await scratchRow.evaluate((row) => row.classList.contains("open")))) await scratchRow.click();
-  const graphRow = scratchProjectNode.locator(".pchildren").getByText(graphName, { exact: true });
-  await expect(graphRow).toBeVisible();
-  await graphRow.click();
+  // The flat sidebar lists identically named graphs from every project; the scratch project's
+  // row is the one whose tooltip carries the scratch folder path and goal.
+  const scratchRow = page.locator(`.trow[title*="${scratchPath}"]`);
+  await expect(scratchRow).toHaveCount(1);
+  await expect(scratchRow).toContainText(graphName);
+  await scratchRow.click();
   await expect(page.locator("header .crumb b")).toHaveAttribute("title", "Scratch project graph");
 
+  await page.getByRole("button", { name: "Projects", exact: true }).click();
+  await expect(page.getByRole("menu", { name: "Projects" }).getByRole("menuitem", { name: "scratch-project" })).toBeVisible();
   await page.getByRole("button", { name: "Remove project scratch-project" }).click();
   await expect(page.getByText("Remove “scratch-project” from Graphview? Its folder and graphs stay on disk.")).toBeVisible();
   await page.getByRole("button", { name: "Remove", exact: true }).click();
-  await expect(scratchProjectNode.locator(".prow")).toHaveCount(0);
+  await expect(page.locator(`.trow[title*="${scratchPath}"]`)).toHaveCount(0);
+  await expect(page.getByRole("menu", { name: "Projects" }).getByRole("menuitem", { name: "scratch-project" })).toHaveCount(0);
   const remaining = await api.json<Array<{ id: string }>>("/api/projects");
   expect(remaining.map((p) => p.id)).toContain(original.id);
   expect(remaining.map((p) => p.id)).not.toContain(added.id);

@@ -11,8 +11,8 @@ test("@visual sidebar and settings captures 01–07", async ({ page, api, create
   const currentName = await createGraph(qaHandoff, "visual-current");
   const finishedName = await createGraph(qaStableRun, "visual-finished");
   const project = (await api.json<Array<{ id: string }>>("/api/projects"))[0]!;
-  // The sidebar groups finished runs by live run status; exercise the Finished view via its
-  // deterministic available group rather than altering graph design with a synthetic status.
+  // The sidebar's Settled shelf groups finished runs; exercise it via its deterministic available
+  // state rather than altering graph design with a synthetic status.
   await page.evaluate(({ projectId, name }) => localStorage.setItem("graphview:current", JSON.stringify({ projectId, name })), { projectId: project.id, name: currentName });
   await page.reload();
   await expect(page.getByTitle("Hand a result through a linear chain", { exact: true })).toBeVisible();
@@ -20,7 +20,7 @@ test("@visual sidebar and settings captures 01–07", async ({ page, api, create
   const shot = async (name: string) => page.screenshot({ path: `test-results/visual/${name}.png`, animations: "disabled" });
 
   await shot("01-home");
-  // The empty Finished section is intentionally omitted by the app unless a completed run exists.
+  // The empty Settled shelf is intentionally omitted by the app unless a finished graph exists.
   // Capture this stable sidebar state as screen 02, then proceed to search.
   await shot("02-finished");
 

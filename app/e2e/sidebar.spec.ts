@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 const json = { "content-type": "application/json" };
 
-test("sidebar displays generated, saved, and fallback graph titles; Finished groups collapse", async ({ page, api, createGraph, server, waitFor }) => {
+test("sidebar displays generated, saved, and fallback graph titles; the Settled (finished) section collapses", async ({ page, api, createGraph, server, waitFor }) => {
   const generated = await api.json<{ title: string }>("/api/graphs", { method: "POST", headers: json, body: JSON.stringify({ goal: "Sidebar generated title" }) });
   expect(generated.title).toBe("Sidebar generated title");
   const saved = await createGraph(qaHandoff, "sidebar-saved-key");
@@ -21,14 +21,33 @@ test("sidebar displays generated, saved, and fallback graph titles; Finished gro
   await expect(page.getByText("Sidebar generated title", { exact: true })).toBeVisible();
   await expect(page.getByText("Sidebar saved key", { exact: true })).toBeVisible();
   await expect(page.getByRole("navigation", { name: "Projects and activity" }).getByText("Qa fallback", { exact: true })).toBeVisible();
-  const toggle = page.getByRole("button", { name: "Finished (1)" });
-  await expect(toggle).toHaveAttribute("aria-expanded", "false");
-  await toggle.click();
-  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  // The finished graphs live behind the shared "Settled" shelf, collapsed by default and showing its count.
+  const shelf = page.getByRole("button", { name: "Settled" });
+  await expect(shelf).toHaveAttribute("aria-expanded", "false");
+  await expect(shelf).toContainText("1");
+  await shelf.click();
+  await expect(shelf).toHaveAttribute("aria-expanded", "true");
   await expect(page.getByText(finished, { exact: true })).toBeVisible();
-  await toggle.click();
-  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await shelf.click();
+  await expect(shelf).toHaveAttribute("aria-expanded", "false");
   await expect(page.getByText(finished, { exact: true })).toHaveCount(0);
+});
+
+test("the expanded Settled shelf stays expanded across reloads", async ({ page, api, createGraph, waitFor }) => {
+  const finished = await createGraph(qaHandoff, "sidebar-settle-persist");
+  await api.json(`/api/graphs/${finished}/run`, { method: "POST" });
+  await waitFor(async () => (await api.json<any>(`/api/graphs/${finished}`)).live?.status, (status) => status === "done");
+  await api.json(`/api/graphs/${finished}/finish`, { method: "POST" });
+  const sidebar = page.getByRole("navigation", { name: "Projects and activity" });
+  const shelf = sidebar.getByRole("button", { name: "Settled" });
+  await expect(shelf).toHaveAttribute("aria-expanded", "false"); // collapsed by default on a fresh profile
+  await shelf.click();
+  await expect(shelf).toHaveAttribute("aria-expanded", "true");
+  await expect(sidebar.getByText(finished, { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(page.getByRole("navigation", { name: "Projects and activity" }).getByRole("button", { name: "Settled" }))
+    .toHaveAttribute("aria-expanded", "true");
+  await expect(sidebar.getByText(finished, { exact: true })).toBeVisible();
 });
 
 test("sidebar searches titles and IDs across projects, shows empty state, and sorts matches", async ({ page, api, server, createGraph }) => {
@@ -50,6 +69,11 @@ test("sidebar searches titles and IDs across projects, shows empty state, and so
   await search.fill("qa-");
   const rows = results.locator(".trow .tname");
   await expect(rows).toHaveCount(3);
-  const titles = await rows.allTextContents();
+  // Flat search results prefix the project name; compare the graph titles themselves.
+  const titles = await rows.evaluateAll((els) => els.map((el) => {
+    const copy = el.cloneNode(true) as HTMLElement;
+    copy.querySelectorAll(".tproj").forEach((n) => n.remove());
+    return (copy.textContent ?? "").trim();
+  }));
   expect(titles).toEqual(["qa-alpha", "qa-zulu", "Qa pick"]); // sorted by title within each project
 });

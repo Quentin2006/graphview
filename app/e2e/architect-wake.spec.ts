@@ -31,6 +31,9 @@ test("a check failure wakes the Architect, holds one node, and lets independent 
     "unresolved raise should be handed to the user when Architect turn ends");
   expect(finalRun.nodes.broken.status).toBe("held");
   expect(finalRun.nodes.independent.status).toBe("done");
-  await expect(page.locator("body")).toContainText("needs you");
+  // The T3 sidebar signals attention with the row's status icon and needYou bang (no status text line).
+  const row = page.getByRole("navigation", { name: "Projects and activity" }).locator(".trow").filter({ hasText: graphName });
+  await expect(row.locator(".tstat")).toHaveAttribute("aria-label", "needs you");
+  await expect(row.locator(".bang")).toHaveAttribute("aria-label", /need you/);
   await expect(page.locator(".tl-action.notify_user")).toContainText("Needs you: broken (check-failed)");
 });

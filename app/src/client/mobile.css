@@ -1,0 +1,210 @@
+/* ==========================================================================
+   Phone layout (iPhone 15 Pro: 390 x 844 CSS px, Safari). Everything here is
+   inside max-width media queries, so the desktop look (>= 760px) is unchanged.
+   Loaded after styles.css, so these rules win at phone width.
+
+   - Sidebar becomes an off-canvas drawer (hamburger in the top bar).
+   - The right panel and the canvas take turns: a segmented switch in the top
+     bar, plus opening a node from the canvas, shows the node panel full screen.
+   - Tap targets >= 40px, text inputs >= 16px (iOS does not zoom), dvh units,
+     safe-area insets, long code / diff / tool output scrolls inside its block.
+   ========================================================================== */
+
+/* Only shown on phones; hidden on desktop. */
+.menu-btn, .phone-switch, .drawer-close, .drawer-backdrop, .phone-only-bar { display: none; }
+
+@media (max-width: 759px) {
+  /* ---- Page shell: no page-level scroll, use the dynamic viewport --------- */
+  html, body { overflow: hidden; overscroll-behavior: none; }
+  body { font-size: 14px; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+  #root { height: 100vh; height: 100dvh; overflow: hidden; max-width: 100vw; }
+  .maincol { min-width: 0; max-width: 100vw; }
+
+  /* ---- Top bar: wraps; run controls stay reachable ------------------------ */
+  header {
+    flex-wrap: wrap; row-gap: 6px; column-gap: 8px; min-height: 52px; align-items: center;
+    padding: calc(6px + env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) 6px max(10px, env(safe-area-inset-left));
+  }
+  /* Row 1: menu + title (full width, wraps). Row 2: view switch, status, run control. */
+  header .crumb { flex: 1 1 auto; min-width: 140px; font-size: 14px; line-height: 1.3; }
+  header .crumb b { overflow-wrap: anywhere; }
+  /* Force the second row: the run controls start a new line and the status sits before the run button. */
+  header .spacer { display: block; flex: 0 0 100%; height: 0; order: 3; }
+  header .run-btn { margin-left: auto; }
+  header .runstat { font-size: 12px; }
+  header .waiting-note { font-size: 12px; }
+  header button.run-btn { min-height: 40px; padding: 6px 14px; font-size: 14px; }
+  header button.sm { min-height: 40px; }
+  header > .runstat, header > .waiting-note { order: 5; margin-left: auto; }
+  header .run-btn { order: 6; }
+  header .phone-switch { order: 4; flex: 0 0 auto; }
+  header .phone-switch button { min-height: 40px; padding: 6px 12px; font-size: 13px; }
+  .segmented button { min-height: 40px; }
+
+  .menu-btn {
+    display: inline-flex; flex: none; width: 40px; min-width: 40px; height: 40px; min-height: 40px; padding: 0;
+    color: var(--text); border-color: transparent; background: transparent;
+  }
+  .menu-btn svg.ic { width: 18px; height: 18px; }
+  .phone-only-bar {
+    display: flex; min-height: 52px; padding: calc(6px + env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) 6px max(10px, env(safe-area-inset-left));
+  }
+  .phone-only-bar .crumb { font-size: 14px; }
+
+  /* The phone switch lives in the top bar (shown only with an open graph). */
+  .phone-switch { display: flex; }
+
+  /* ---- Sidebar -> off-canvas drawer -------------------------------------- */
+  #inbox.sidebar, #inbox.sidebar.collapsed {
+    position: fixed; top: 0; bottom: 0; left: 0; z-index: 950;
+    width: min(340px, 86vw); max-width: 86vw; height: 100dvh;
+    padding-top: env(safe-area-inset-top); padding-left: env(safe-area-inset-left);
+    background: var(--panel); border-right: 1px solid var(--line-soft);
+    transform: translateX(-102%); visibility: hidden;
+    transition: transform 220ms ease, visibility 0s linear 220ms, box-shadow 220ms ease;
+    box-shadow: none;
+  }
+  /* Open drawer: Sidebar adds class "open" to #inbox when App says the drawer is open. */
+  #inbox.sidebar.drawer.open {
+    transform: none; visibility: visible; transition: transform 220ms ease, visibility 0s;
+    box-shadow: 8px 0 28px rgba(0, 0, 0, .35);
+  }
+  .sb-body, .sb-body[hidden], .sidebar.collapsed .sb-body { display: flex; width: 100%; }
+  .sb-rail, .sidebar.collapsed .sb-rail { display: none; }
+  #inbox .sb-toggle { display: none; }
+  #inbox .sb-brand, #inbox.sidebar.collapsed .sb-brand { justify-content: space-between; padding: 0 8px 0 14px; height: 52px; padding-top: env(safe-area-inset-top); }
+  #inbox .drawer-close { display: inline-flex; width: 40px; height: 40px; min-height: 40px; color: var(--muted); border-color: transparent; background: transparent; }
+  #inbox .drawer-close svg.ic { width: 18px; height: 18px; }
+  #inbox .sb-brand .brand-name { font-size: 15px; }
+  #inbox .sb-body { padding-bottom: env(safe-area-inset-bottom); }
+  #inbox .sb-foot { padding-bottom: calc(8px + env(safe-area-inset-bottom)); }
+  #inbox .sb-search .txt, #inbox input.txt, #inbox textarea { font-size: 16px; }
+  #inbox .trow, #inbox .prow { min-height: 44px; }
+  #inbox .trow .del, #inbox .trow .graph-acts .hov, #inbox .prow .acts .hov { opacity: 1; }
+  #inbox .iconbtn, #inbox button.foot-btn, #inbox button.donetoggle { min-height: 40px; min-width: 40px; }
+  #inbox button.foot-btn, #inbox button.donetoggle { min-height: 40px; font-size: 14px; }
+  #inbox .iconbtn { width: 40px; height: 40px; }
+  #inbox .act { padding: 8px 10px; }
+  #inbox .graph-acts .iconbtn { width: 36px; height: 36px; }
+  #inbox .sb-search .iconbtn { width: 32px; height: 32px; }
+
+  .drawer-backdrop {
+    display: block; position: fixed; inset: 0; z-index: 940; background: var(--scrim);
+    animation: drawer-fade 200ms ease;
+  }
+  @keyframes drawer-fade { from { opacity: 0; } to { opacity: 1; } }
+
+  /* ---- Main: canvas and panel take turns -------------------------------- */
+  .maincol > main { position: relative; min-height: 0; }
+  .resizer { display: none !important; }
+  main.phone-canvas > aside.panel { display: none; }
+  main.phone-panel > #canvas { display: none; }
+  main.phone-panel > aside.panel { display: flex; flex: 1 1 auto; width: 100%; min-width: 0; border-left: 0; }
+  main.phone-canvas > #canvas { flex: 1 1 auto; min-width: 0; }
+  /* One visible pane at a time. Desktop keeps both side by side. */
+  main > aside.panel { flex: 1 1 auto; width: 100%; min-width: 0; }
+  main > aside.panel.full { width: 100%; }
+
+  /* Canvas: fills the pane; touch pan and pinch are left to xyflow. */
+  #canvas { touch-action: none; overscroll-behavior: contain; }
+  .react-flow, .react-flow__pane, .react-flow__viewport { touch-action: none; }
+  .react-flow__controls { margin: 10px; }
+  .react-flow__controls-button { width: 36px; height: 36px; }
+  .react-flow__controls-button svg { width: 14px; height: 14px; max-width: 14px; max-height: 14px; }
+  .react-flow__minimap { display: none; }
+  .diff-bar { top: 8px; left: 8px; right: 8px; flex-wrap: wrap; }
+  .diff-bar .segmented button { min-height: 40px; padding: 6px 10px; font-size: 12px; }
+  .diff-legend { display: none; }
+  .legacy-banner { top: 8px; right: 8px; font-size: 11px; }
+
+  /* ---- Panel (Architect chat / node) full-screen ------------------------- */
+  aside.panel { width: 100% !important; }
+  .panel .ph { padding: 6px max(12px, env(safe-area-inset-right)) 6px max(12px, env(safe-area-inset-left)); }
+  .panel .ph h2 { font-size: 15px; }
+  .panel .ph .back, .panel .iconbtn.back { width: 40px; height: 40px; min-height: 40px; }
+  .panel .ph .back svg.ic, .panel .iconbtn.back svg.ic { width: 18px; height: 18px; }
+  .panel #convo { padding: 14px max(12px, env(safe-area-inset-right)) 8px max(12px, env(safe-area-inset-left)); }
+  .panel .msg.user .bubble { max-width: 92%; font-size: 15px; }
+  .panel .msg.ai, .panel .msg.ai .md { font-size: 15px; }
+  .panel .dock { padding: 8px max(12px, env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); }
+  .panel .composer { padding: 10px 10px 8px 12px; }
+  .panel .composer textarea, .panel textarea, .panel input.txt { font-size: 16px !important; max-height: 40dvh; }
+  .panel .composer .send { width: 40px; height: 40px; min-height: 40px; }
+  .panel .composer .send svg.ic { width: 18px; height: 18px; }
+  .panel .composer .cbar button, .panel .composer .cbar .att-btn { min-height: 40px; min-width: 40px; }
+  .panel .composer .chint { display: none; }
+  .panel .cactions button, .panel .card button { min-height: 40px; }
+  .panel .card .pick-options button { min-height: 40px; }
+  .panel .card { padding: 12px 14px 12px 16px; }
+  .panel details.fold > summary { min-height: 40px; }
+  .panel .phmodel button.mp-trigger { min-height: 40px; }
+  .panel .mention-pop { left: 0; right: 0; }
+  .panel .mention-list { max-height: 45dvh; }
+  .panel button.mention-item { min-height: 40px; }
+  .panel .pdiff-scroll { min-height: 0; }
+  .panel .pdiff-col { padding: 12px max(12px, env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); }
+  .panel .pdiff-value { grid-template-columns: 44px minmax(0, 1fr); }
+  .panel .empty-new { padding: 32px 12px 16px; }
+  .panel.full #convo .col { min-height: 100%; }
+
+  /* Long code / diff / tool output scrolls horizontally inside its block. */
+  .panel .msg.ai pre, .panel .card pre, .md pre, .panel .prompt,
+  .panel .card .cmd, .panel .card .skill-diff, .panel .card .cmd.output,
+  .tl-diff-scroll, .tl-out, .tl pre, .tl-diff, .tl-amsg,
+  .panel .pdiff-lines, .panel .pdiff-lines.full, .panel .ct-table-wrap {
+    max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch;
+  }
+  .panel .msg.ai .md .md-code, .panel .card .md .md-code, .md .md-code { max-width: 100%; }
+  .panel .msg.ai .md pre code, .md pre code, .panel .card .cmd code { white-space: pre; overflow-wrap: normal; }
+  .md .md-table, .panel .md-table { overflow-x: auto; }
+  .panel .msg.user .bubble, .panel .msg.user .bubble code { overflow-wrap: anywhere; }
+  .panel .worktree .wpath, .panel .contract li, .panel .pdiff-value code, .panel .pdiff-edges li { overflow-x: auto; }
+
+  /* Text inputs: 16px stops iOS Safari from zooming on focus. */
+  input, select, textarea, button.mp-trigger, .set-field select, .panel textarea, .panel .composer textarea,
+  .set-dialog textarea, .set-dialog input, .set-dialog select { font-size: 16px; }
+  input.txt, textarea, select { min-height: 40px; }
+  .panel .composer textarea { min-height: 24px; }
+  .sb-search input.txt { min-height: 40px; }
+
+  /* ---- Modals: fit the screen -------------------------------------------- */
+  .set-backdrop { padding: 0; align-items: stretch; justify-content: stretch; }
+  .set-backdrop .set-dialog {
+    width: 100%; height: 100dvh; max-height: 100dvh; border-radius: 0; border: 0;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+  .set-tabs { overflow-x: auto; flex-wrap: nowrap; }
+  button.set-tab { min-height: 40px; white-space: nowrap; }
+  .set-body { padding: 14px 14px 20px; }
+  button.set-x { width: 40px; height: 40px; top: calc(4px + env(safe-area-inset-top)); right: 4px; }
+  .set-row-label, .set-row-ctl { flex-basis: 100%; }
+  .set-model { grid-template-columns: minmax(0, 1fr); }
+  .set-inline input.txt { min-width: 0; width: 100%; }
+  .set-card-title { overflow-wrap: anywhere; }
+  .set-url { white-space: normal; overflow-wrap: anywhere; }
+  .set-actions button, .set-inline button { min-height: 40px; }
+  .set-segment button { min-height: 36px; }
+  .set-dialog button { min-height: 40px; }
+  .lb-back { padding: env(safe-area-inset-top) 8px env(safe-area-inset-bottom); }
+
+  /* Model picker and other popovers stay on screen. */
+  .mp-pop, .mp-menu, .popover { max-width: calc(100vw - 16px); }
+
+  /* Generic cards and rows: tap targets >= 40px. */
+  button, .react-flow__controls-button { touch-action: manipulation; }
+  button.sm { min-height: 36px; padding: 6px 12px; font-size: 13px; }
+  button.iconbtn { min-width: 40px; min-height: 40px; }
+  button.iconbtn.menu-btn { width: 40px; height: 40px; }
+  #inbox button.iconbtn.drawer-close { width: 40px; height: 40px; }
+  .pill, .tag { font-size: 12px; }
+  .errors { overflow-wrap: anywhere; }
+
+  /* No horizontal page scroll anywhere. */
+  .react-flow__node .node { max-width: 240px; }
+  main, .maincol, #root, aside.panel, .panel .col { min-width: 0; max-width: 100%; }
+}
+
+/* Phones also in landscape keep the same layout; nothing extra needed. */
+@media (max-width: 759px) and (prefers-reduced-motion: reduce) {
+  #inbox.sidebar, .drawer-backdrop { transition: none; animation: none; }
+}

@@ -1,4 +1,5 @@
 // Headless screenshot of a production build: serves dist/ + a scratch copy of the fixtures.
+// `--mobile` renders at iPhone 15 Pro size (390x844) and writes screenshot-mobile.png.
 import { spawn, spawnSync } from "node:child_process";
 import { cpSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,6 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const appDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const mobile = process.argv.includes("--mobile");
 const scratch = mkdtempSync(join(tmpdir(), "graphview-shot-"));
 const project = join(scratch, "recipe-app");
 cpSync(join(appDir, "fixtures", "recipe-app"), project, { recursive: true });
@@ -23,11 +25,12 @@ try {
     if (await fetch(url).then((r) => r.ok, () => false)) break;
     await new Promise((r) => setTimeout(r, 100));
   }
-  const out = join(appDir, "screenshot.png");
+  const out = join(appDir, mobile ? "screenshot-mobile.png" : "screenshot.png");
+  const size = mobile ? "--window-size=390,844" : "--window-size=1600,820";
   const r = spawnSync("google-chrome-stable", [
     "--headless", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
     "--user-data-dir=" + join(scratch, "chrome"),
-    "--window-size=1600,820", "--virtual-time-budget=6000", `--screenshot=${out}`, url,
+    size, "--virtual-time-budget=6000", `--screenshot=${out}`, url,
   ], { stdio: "inherit" });
   if (r.status !== 0) throw new Error("chrome exited " + r.status);
   console.log("wrote", out);

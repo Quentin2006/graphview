@@ -1,3 +1,5 @@
+> Superseded by FINAL.md (2026-12-06); historical record only.
+
 # Repair log
 
 ## HARN-TYPECHECK-QA-LIVE-TS2322 — no action

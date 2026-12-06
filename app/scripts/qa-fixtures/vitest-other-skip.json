@@ -1,0 +1,14 @@
+{
+  "numFailedTests": 0,
+  "numPassedTests": 1,
+  "numPendingTests": 1,
+  "numTotalTests": 2,
+  "testResults": [
+    {
+      "name": "/workspace/app/src/server/ordinary.test.ts",
+      "assertionResults": [
+        { "fullName": "ordinary pending test", "status": "pending" }
+      ]
+    }
+  ]
+}

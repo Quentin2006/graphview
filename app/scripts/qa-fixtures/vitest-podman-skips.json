@@ -1,0 +1,21 @@
+{
+  "numFailedTests": 0,
+  "numPassedTests": 1,
+  "numPendingTests": 2,
+  "numTotalTests": 3,
+  "testResults": [
+    {
+      "name": "/workspace/app/src/server/engine/podman.test.ts",
+      "assertionResults": [
+        { "fullName": "live podman creates isolated container", "status": "pending" },
+        { "fullName": "live podman removes container", "status": "skipped" }
+      ]
+    },
+    {
+      "name": "/workspace/app/src/server/other.test.ts",
+      "assertionResults": [
+        { "fullName": "ordinary test", "status": "passed" }
+      ]
+    }
+  ]
+}

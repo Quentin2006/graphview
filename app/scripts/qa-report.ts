@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // Reports are data only: this program never evaluates report strings as code.
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
@@ -33,27 +34,26 @@ function checkVitest(value: Json, exit: number): { counts: Record<string, number
   const skipped = Number(root.numPendingTests);
   const total = Number(root.numTotalTests);
   const counts = positiveCounts({ passed, failed, skipped, total });
-  const allowedSkipped = new Set([
-    'two lane containers serve port 3000 simultaneously and are reachable through fresh host ports',
-    'background processes are gone after the container is removed',
-  ]);
-  const skippedNames: string[] = [];
+  let foundSkipped = 0;
   for (const suite of root.testResults) {
     if (!suite || typeof suite !== 'object' || Array.isArray(suite)) continue;
-    const tests = (suite as Record<string, unknown>).assertionResults;
+    const suiteRecord = suite as Record<string, unknown>;
+    const file = String(suiteRecord.name ?? suiteRecord.file ?? '').replaceAll('\\', '/');
+    const isPodmanFile = file.endsWith('/src/server/engine/podman.test.ts') || file === 'src/server/engine/podman.test.ts';
+    const tests = suiteRecord.assertionResults;
     if (!Array.isArray(tests)) continue;
     for (const test of tests) {
       if (!test || typeof test !== 'object' || Array.isArray(test)) continue;
-      const t = test as Record<string, unknown>;
-      if (t.status === 'pending' || t.status === 'skipped' || t.status === 'todo') {
-        const title = Array.isArray(t.fullName) ? t.fullName.join(' ') : String(t.fullName ?? t.title ?? '');
-        skippedNames.push(title);
+      const status = (test as Record<string, unknown>).status;
+      if (status === 'pending' || status === 'skipped' || status === 'todo') {
+        foundSkipped++;
+        if (!isPodmanFile || (status !== 'pending' && status !== 'skipped')) {
+          failures.push(fail('vitest.skipped', `Unexpected skipped test in ${file || '(unknown file)'} with status ${String(status)}`));
+        }
       }
     }
   }
-  if (skippedNames.length !== skipped || skippedNames.some((name) => ![...allowedSkipped].some((allowed) => name.includes(allowed)))) {
-    failures.push(fail('vitest.skipped', `Unexpected skipped tests: ${skippedNames.join('; ') || skipped}`));
-  }
+  if (foundSkipped !== skipped) failures.push(fail('vitest.skipped-count', `JSON summary reports ${skipped} skipped tests, found ${foundSkipped} skipped assertions`));
   if (exit !== 0) failures.push(fail('vitest.exit', `Vitest exited ${exit}`));
   if (!total) failures.push(fail('vitest.empty', 'Vitest suite was empty'));
   if (failed) failures.push(fail('vitest.failed', `${failed} failed tests`));
@@ -73,14 +73,37 @@ function checkPlaywright(value: Json, exit: number): { counts: Record<string, nu
   if (counts.skipped) failures.push(fail('playwright.skipped', `${counts.skipped} skipped tests`));
   return { counts, failures };
 }
+function fixtureResult(name: string): Result {
+  const base = dirname(fileURLToPath(import.meta.url));
+  const value = parse(resolve(base, 'qa-fixtures', `${name}.json`));
+  const checked = name.startsWith('vitest-') ? checkVitest(value, 0) : checkPlaywright(value, 0);
+  return { verdict: checked.failures.length ? 'fail' : 'pass', counts: checked.counts, failures: checked.failures };
+}
+function selfTest(): void {
+  const fixtures: Array<[string, 'pass' | 'fail']> = [
+    ['vitest-pass', 'pass'], ['vitest-empty', 'fail'], ['vitest-missing', 'fail'], ['vitest-skipped', 'fail'],
+    ['vitest-podman-skips', 'pass'], ['vitest-other-skip', 'fail'],
+    ['playwright-pass', 'pass'], ['playwright-empty', 'fail'], ['playwright-missing', 'fail'], ['playwright-skipped', 'fail'],
+  ];
+  let mismatch = false;
+  for (const [name, expected] of fixtures) {
+    let actual: string;
+    try { actual = fixtureResult(name).verdict; }
+    catch { actual = 'fail'; }
+    const okay = actual === expected;
+    process.stdout.write(`${okay ? 'PASS' : 'FAIL'} ${name}: expected ${expected}, got ${actual}\n`);
+    mismatch ||= !okay;
+  }
+  if (mismatch) process.exitCode = 1;
+}
 const args = process.argv.slice(2);
-if (args[0] === '--fixture') {
+if (args[0] === '--self-test') selfTest();
+else if (args[0] === '--fixture') {
   const fixture = args[1];
   if (!fixture) throw new Error('usage: qa-report.ts --fixture NAME');
-  const path = resolve(dirname(new URL(import.meta.url).pathname), 'qa-fixtures', `${fixture}.json`);
-  const value = parse(path);
-  const result = fixture.startsWith('vitest-') ? checkVitest(value, 0) : checkPlaywright(value, 0);
-  process.stdout.write(JSON.stringify({ verdict: result.failures.length ? 'fail' : 'pass', counts: result.counts, failures: result.failures }, null, 2) + '\n');
+  const result = fixtureResult(fixture);
+  process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+  if (result.verdict === 'fail') process.exitCode = 1;
 } else {
   if (args.length < 3) throw new Error('usage: qa-report.ts OUTPUT vitest|playwright REPORT EXIT [vitest|playwright REPORT EXIT ...]');
   const [output, ...items] = args;

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -uo pipefail
+set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 OUT="${QA_OUTPUT_DIR:-$ROOT/qa-output}"
@@ -37,7 +37,7 @@ fi
 if [[ "$MODE" == all || "$MODE" == coverage ]]; then
   run coverage "$OUT/vitest.json" npx vitest run --coverage --reporter=json --outputFile="$OUT/vitest.json"
 fi
-if [[ "$MODE" == all || "$MODE" == build ]]; then
+if [[ "$MODE" == all || "$MODE" == build || "$MODE" == chromium || "$MODE" == visual ]]; then
   run build "$OUT/build.json" npm run build
   printf '{"status":"%s"}\n' "$([[ ${entries[-1]} == 0 ]] && echo pass || echo fail)" > "$OUT/build.json"
 fi

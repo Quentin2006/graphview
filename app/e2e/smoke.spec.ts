@@ -4,7 +4,7 @@ import { catalogFor, fixtureOptions } from "./support/catalog.ts";
 
 // First smoke is intentionally narrow: exercise the production build and foundational fixture
 // contracts before extending into lifecycle scenarios.
-test("built UI, deterministic graph handoff, and catalog refresh fixtures", async ({ page, server, api, createGraph, restartServer }) => {
+test("@smoke built UI, deterministic graph handoff, and catalog refresh fixtures", async ({ page, server, api, createGraph, restartServer }) => {
   await server.assertHealthy();
   await expect(page.locator("body")).toContainText("Graphview");
 

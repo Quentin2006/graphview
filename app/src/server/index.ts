@@ -9,6 +9,7 @@ import { createProposeSkillHandler } from "./architect.ts";
 import { createGraphviewModels } from "./engine/models.ts";
 import { initializeModelsRefreshedAt, refreshAllModels } from "./engine/model-refresh.ts";
 import { createProjects } from "./projects.ts";
+import { loadRemoteConfig, phoneUrl } from "./remote.ts";
 
 const appDir = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 // The default project: PROJECT_DIR if set, otherwise the directory Graphview was started in.
@@ -34,6 +35,9 @@ const engine = await createEngine({
 const projects = createProjects({ defaultProjectDir: projectDir, models, settings, defaultEngine: engine, skills });
 
 const port = Number(process.env.PORT ?? 4317);
+// Tailnet access is off unless GRAPHVIEW_TAILSCALE=1 (see remote.ts). The socket stays on 127.0.0.1 either way:
+// `tailscale serve` is what reaches it.
+const remote = await loadRemoteConfig();
 const app = createApp({
   projectDir,
   staticDir: process.env.NODE_ENV === "production" ? join(appDir, "dist") : undefined,
@@ -42,11 +46,17 @@ const app = createApp({
   projects,
   skills,
   settings: { models, store, settings, modelsStore },
+  remote,
 });
 
 // 127.0.0.1 only: no login, never exposed to the network.
 const server = serve({ fetch: app.fetch, hostname: "127.0.0.1", port }, (info) => {
   console.log(`Graphview server on http://127.0.0.1:${info.port}  project: ${projectDir}`);
+  if (remote.enabled) {
+    const url = phoneUrl(remote);
+    console.log(`[graphview] tailnet access on${url ? `: open ${url} on your phone (run "tailscale serve --bg http://127.0.0.1:${info.port}" once)` : ": no remote host detected"}`);
+    console.log(`[graphview] allowed Tailscale users: ${remote.users.length ? remote.users.join(", ") : "none (all remote requests are refused)"}`);
+  }
   void (async () => {
     const ids = models.getProviders().map((provider) => provider.id);
     const checked = await initializeModelsRefreshedAt(modelsStore, ids).catch(() => undefined);

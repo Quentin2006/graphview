@@ -28,6 +28,7 @@ import { SkillStore } from "./skills.ts";
 import { createGlobalSkillsApi, mountProjectSkills } from "./skills-api.ts";
 import { OMARCHY_THEME_PATH } from "../shared/omarchy.ts";
 import { detectPodman, PODMAN_SETUP } from "./engine/podman.ts";
+import { decideHost, originAllowed, type RemoteConfig } from "./remote.ts";
 import { setIsolationSettingsProvider } from "./engine/run.ts";
 import { defaultOmarchyThemeDir, readOmarchyTheme } from "./omarchy.ts";
 
@@ -71,6 +72,8 @@ export interface AppOptions {
   settings?: SettingsApiDeps;
   /** Skill store; a new SkillStore() (global config dir) is used when omitted. */
   skills?: SkillStore;
+  /** Tailnet access config (remote.ts). Omitted or disabled: local-only, exactly as before. */
+  remote?: RemoteConfig;
   /** Active Omarchy theme directory; defaults to the standard active-theme path. */
   omarchyThemeDir?: string;
 }
@@ -787,21 +790,21 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
   return api;
 }
 
-export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, skills = new SkillStore(), omarchyThemeDir = defaultOmarchyThemeDir() }: AppOptions): GraphviewApp {
+export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, skills = new SkillStore(), omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] } }: AppOptions): GraphviewApp {
   const app = new Hono() as GraphviewApp;
 
-  // Local-only app: refuse requests addressed to any other host name (DNS rebinding).
+  // Local-only by default: refuse requests addressed to any other host name (DNS rebinding).
+  // With tailnet access on, an allowed remote host is accepted only for an allowed Tailscale identity.
   app.use("*", async (c, next) => {
-    const host = (c.req.header("host") ?? "").replace(/:\d+$/, "");
-    if (host !== "127.0.0.1" && host !== "localhost" && host !== "") return c.text("forbidden host", 403);
+    const decision = decideHost(remote, c.req.header("host"), c.req.header("tailscale-user-login"), c.req.header("x-forwarded-host"));
+    if (decision.kind === "refuse") return c.text(decision.reason, decision.status);
     await next();
   });
   app.use("/api/*", async (c, next) => {
     if (c.req.method !== "GET" && c.req.method !== "HEAD") {
       const origin = c.req.header("origin");
       if (origin !== undefined) {
-        let ok = false;
-        try { ok = new URL(origin).host === c.req.header("host"); } catch {}
+        const ok = originAllowed(remote, origin, c.req.header("host"), c.req.header("x-forwarded-host"), c.req.header("tailscale-user-login"));
         if (!ok) return c.json({ errors: ["cross-origin request refused"] }, 403);
       }
     }

@@ -61,6 +61,23 @@ It is standalone: it never reads `~/.pi`, and keeps its own credentials, setting
 
 Details and verified implementation deviations (including the `gv/<graph>/main` graph branch) are in [docs/container-isolation.md](docs/container-isolation.md).
 
+## Phone access over Tailscale
+
+Graphview can be opened from your phone through `tailscale serve`. It is off by default; nothing changes unless you start it with the tailnet script.
+
+```sh
+cd app && npm run build && npm run start:tailnet
+```
+
+On the desktop, once: `tailscale serve --bg http://127.0.0.1:4317`. Then open `https://<machine>.<tailnet>.ts.net` on the phone (the server prints the exact URL at startup).
+
+- The server still listens on `127.0.0.1` only. `tailscale serve` terminates HTTPS and proxies to it.
+- Being on the tailnet is not enough: a device can be shared in from another account. Every remote request must carry the `Tailscale-User-Login` header that `tailscale serve` adds, and it must be on the allowed list. Otherwise the request gets a 403.
+- Allowed users and the host are detected from `tailscale status --json` (your own login and the Self DNS name). Override or extend them with `GRAPHVIEW_ALLOWED_USERS` (comma list of Tailscale logins) and `GRAPHVIEW_ALLOWED_HOSTS`. If no user is allowed, all remote requests are refused and the reason is logged.
+- The env var `GRAPHVIEW_TAILSCALE=1` turns it on (set by `start:tailnet`).
+- To turn it off: `tailscale serve reset`. Restarting without `GRAPHVIEW_TAILSCALE` leaves the server local-only.
+- The container panel's embedded browser uses `127.0.0.1` ports on the desktop, so it will not work from the phone.
+
 ## The trade-off
 
 By default nodes do not share a working tree: each lane has its own clone and container, and each node gets a commit, PR and reviewer before its changes are merged into the lane's target branch. Your checkout is never modified by a node; the only changes Graphview makes to your git history are engine-owned `gv/*` branches, fetches from lane clones and approved merges. Host-isolation nodes still share the project folder and keep the older gate/lock mitigations. Non-overlapping output contracts remain useful because they prevent merge conflicts between lanes.

@@ -1,0 +1,100 @@
+{
+  "name": "can-go-ahead-expose",
+  "goal": "Make Graphview usable from the user's iPhone over their Tailscale tailnet: opt-in, identity-checked remote access behind `tailscale serve` (HTTPS, tailnet-only), a phone-friendly responsive UI, and the serve config enabled on this machine.",
+  "version": 2,
+  "nodes": [
+    {
+      "id": "remote-access",
+      "title": "Opt-in tailnet access in the server",
+      "model": "anthropic/claude-haiku-5-5",
+      "prompt": "Graphview (TypeScript, Hono, Node >= 22.19, code in app/) currently refuses every request whose Host header is not 127.0.0.1/localhost (see the DNS-rebinding middleware at the top of createApp in app/src/server/app.ts) and binds 127.0.0.1:4317 in app/src/server/index.ts. There is no login, and the Architect's run_command gives full shell on the host, so remote access must be safe.\n\nGoal: let the user open Graphview from their phone through `tailscale serve` (which terminates HTTPS at https://myhost.tailnet.ts.net and reverse-proxies to http://127.0.0.1:4317, preserving the original Host header and adding X-Forwarded-Host/Proto plus the identity headers `Tailscale-User-Login`, `Tailscale-User-Name`). NOTE: the tailnet contains a device shared in by ANOTHER user (other-user@example.com), so being on the tailnet is NOT enough: requests must be identity-checked.\n\nImplement, in a new module app/src/server/remote.ts plus small edits to app.ts and index.ts:\n1. Keep binding 127.0.0.1 only. Remote access is OFF by default; behaviour with no env vars must be exactly as today.\n2. Config from env: `GRAPHVIEW_TAILSCALE=1` turns it on and auto-detects (once at startup, via `tailscale status --json`, with a timeout and clear log on failure) the allowed host = Self.DNSName without the trailing dot, and the allowed user = the LoginName of the User whose ID equals Self.UserID. `GRAPHVIEW_ALLOWED_HOSTS` (comma list) and `GRAPHVIEW_ALLOWED_USERS` (comma list of Tailscale login names) override/extend the detection. Make the detection injectable so tests never call the real tailscale binary.\n3. Host middleware: local hosts behave as today. A request for an allowed remote host is accepted ONLY if its `Tailscale-User-Login` header is in the allowed-users list (case-insensitive); otherwise 403 with a short plain-text reason. Unknown hosts stay 403 \"forbidden host\". If remote is enabled but the allowed-users list ends up empty, refuse all remote requests and log why.\n4. The cross-origin check for non-GET /api requests must still pass for same-origin requests made through the proxy (Origin https://<ts host> vs Host <ts host>, with or without a port; also handle a proxy that rewrites Host to 127.0.0.1 by comparing against X-Forwarded-Host only when the request came for an allowed remote host). Never weaken it for local requests.\n5. On startup log the phone URL (https://<host>/) and the allowed users when remote is on.\n6. Add `\"start:tailnet\": \"GRAPHVIEW_TAILSCALE=1 NODE_ENV=production node src/server/index.ts\"` to app/package.json scripts.\n7. Tests in app/src/server/remote.test.ts (and keep app/src/server/api.test.ts passing): default-off rejects ts host; allowed host + allowed user OK; allowed host + other user (other-user@example.com) 403; missing identity header 403; unknown host 403; POST with same-origin Origin through the proxy OK, foreign Origin 403; detection parsing from a sample `tailscale status --json` payload.\n8. Add a short \"Phone access over Tailscale\" section to README.md: `cd app && npm run build && npm run start:tailnet`, then on the desktop once `tailscale serve --bg http://127.0.0.1:4317`, open https://<machine>.<tailnet>.ts.net on the phone; explain the identity check, the env vars, how to turn it off (`tailscale serve reset`), and that the container panel's embedded browser (127.0.0.1 ports) won't work from the phone.\n\nDo not touch client files (another node is doing the mobile UI in parallel). Run `npm run typecheck` and the server tests before submitting.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/server/remote.ts",
+          "app/src/server/remote.test.ts",
+          "app/src/server/app.ts",
+          "app/src/server/index.ts",
+          "app/package.json",
+          "README.md"
+        ],
+        "summary": true,
+        "check": "cd app && (test -d node_modules || npm ci --no-audit --no-fund) && npm run typecheck && npx vitest run src/server/remote.test.ts src/server/api.test.ts"
+      }
+    },
+    {
+      "id": "mobile-layout",
+      "title": "Phone-friendly responsive UI",
+      "model": "anthropic/claude-haiku-5-5",
+      "prompt": "Graphview's web UI (React 19 + Vite, in app/src/client/) is desktop-only: a sidebar (Cmd/Ctrl+B collapses it), a main column with a top bar (crumb `project / graph`, run status, run button) and a read-only graph canvas (@xyflow/react), and a resizable right panel (`main` uses a `--panel-w` CSS var and a `.resizer`) holding the Architect chat or a node panel. Only settings.css has a max-width media query. The user wants to use it from an iPhone 15 Pro (390x844 CSS px, Safari) over their tailnet.\n\nMake it genuinely usable on a phone without changing the desktop look (>= 900px wide must look and behave exactly as today):\n- Add `<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">` to app/src/client/index.html (if missing) and respect safe-area insets.\n- Below ~760px: the sidebar becomes an off-canvas drawer opened by a hamburger button in the top bar and closed by tapping a backdrop or picking a graph; the right panel (Architect chat / node panel) becomes a full-screen view, with an easy way to switch between Canvas and Chat/Panel (e.g. a two-tab segmented control in the top bar) and to go back from a node panel; selecting a node on the canvas opens its panel; the resizer is hidden.\n- Top bar wraps or condenses so run controls stay reachable; tap targets >= 40px; text inputs/composer use font-size >= 16px on mobile so iOS does not zoom; the composer stays above the on-screen keyboard (use dvh units, not 100vh); long code/diff/tool output scrolls horizontally inside its block instead of widening the page; no horizontal page scroll anywhere.\n- The canvas should fit-view on open and support touch pan/pinch (xyflow supports this; make sure nothing blocks it).\n- Modals (Settings, proposal diff, approval cards) fit the screen.\nPrefer CSS media queries and a small `useIsMobile` hook (matchMedia) over restructuring components; put pure logic in a small tested module if you add any (tests are vitest files next to the source, e.g. app/src/client/mobile.test.ts).\nOptionally add a `--mobile` flag to app/scripts/screenshot.ts that uses `--window-size=390,844` and writes app/screenshot-mobile.png; google-chrome-stable may not exist in your container, so do not rely on it for verification.\n\nDo not touch server files (another node is doing server-side remote access in parallel). Run `npm run typecheck`, `npx vitest run src/client` and `npm run build` before submitting, and describe in your summary exactly what changes at phone width.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/client/**",
+          "app/scripts/screenshot.ts"
+        ],
+        "summary": true,
+        "check": "cd app && (test -d node_modules || npm ci --no-audit --no-fund) && npm run typecheck && npx vitest run src/client && npx vite build --logLevel error"
+      }
+    },
+    {
+      "id": "enable-serve",
+      "title": "Enable tailscale serve on this machine",
+      "model": "anthropic/claude-haiku-5-5",
+      "prompt": "You run on the user's real desktop (host 'omarchy', tailnet tailnet.ts.net, Tailscale operator user is user so `tailscale` needs no sudo). The Graphview server serving THIS run is listening on 127.0.0.1:4317. NEVER stop, restart or kill it, and never run npm start yourself: that would kill the run.\n\nUpstream, the server gained opt-in tailnet access (see the remote-access summary and README section): it only answers the ts.net host when started with GRAPHVIEW_TAILSCALE=1 and only for the user's own Tailscale login (124484154+Quentin2006@users.noreply.github.com). The currently running server is the OLD code, which rejects any non-local Host with 403 \"forbidden host\".\n\nSteps:\n1. `tailscale serve status`. If a different serve config already exists, do not overwrite it: stop and report it in your summary.\n2. Run `tailscale serve --bg http://127.0.0.1:4317` (HTTPS on 443). If Tailscale says HTTPS/Serve must be enabled for the tailnet, do not retry in a loop: record the exact message and URL it prints.\n3. SAFETY VERIFICATION: `curl -sS -o /dev/null -w '%{http_code}' https://myhost.tailnet.ts.net/` and also fetch the body. With the old server running, the expected result is 403 \"forbidden host\" (proves serve preserves the Host header, so the server's host check is effective). If you get 200 or the Graphview page, the proxy rewrote Host and the app would be open to everyone on the tailnet: immediately run `tailscale serve reset`, confirm with `tailscale serve status`, and report it clearly.\n4. Write docs/tailnet-access.md: the phone URL (https://myhost.tailnet.ts.net/), current `tailscale serve status` output, what the user must do next (after this graph merges: stop the current Graphview, then `cd app && npm run build && npm run start:tailnet`; open the URL on the iPhone with the Tailscale app connected; optionally Add to Home Screen), how to verify the identity check, and how to turn everything off (`tailscale serve reset`). Include any manual step Tailscale required (e.g. enabling HTTPS in the admin console).",
+      "isolation": "host",
+      "input": {
+        "files": [
+          "README.md",
+          "app/src/server/remote.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "docs/tailnet-access.md"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "makefile",
+      "title": "Makefile with `make run`",
+      "model": "anthropic/claude-haiku-5-5",
+      "prompt": "Add a GNU Makefile at the repository root (the app lives in app/, Node >= 22.19, npm scripts in app/package.json: build, start, start:tailnet, dev, test, typecheck). The user wants ONE command, `make run`, that starts Graphview reachable from their phone, so they never have to remember the Tailscale steps.\n\nTargets:\n- `run` (the default target, first in the file): `cd app`, run `npm ci` only if app/node_modules is missing, `npm run build`, then make sure tailscale serve is proxying to the app, then exec `npm run start:tailnet` in the foreground (Ctrl+C stops it). Ensuring serve must be idempotent and safe: if `tailscale` is not on PATH, print a one-line note and still start the app (local only works); if `tailscale serve status` already shows a proxy to http://127.0.0.1:$(PORT), do nothing; if it says there is no serve config, run `tailscale serve --bg http://127.0.0.1:$(PORT)`; if a DIFFERENT serve config exists, do not touch it, print a warning and continue. Before starting, print the phone URL (from `tailscale status --json` Self.DNSName without the trailing dot, e.g. https://myhost.tailnet.ts.net/) if it can be found.\n- `run-local`: build and `npm start` (127.0.0.1 only, no tailnet).\n- `dev`: `npm run dev`. `test`: typecheck + `npm test`. `build`. `serve-off`: `tailscale serve reset`. `help`: list the targets with one-line descriptions.\n- `PORT ?= 4317`, exported so the server uses it. Mark targets .PHONY. Keep shell logic small and POSIX sh; put anything longer than a few lines in app/scripts/ensure-serve.sh (executable, `set -eu`) instead of the Makefile.\n\nIMPORTANT: Graphview is running this graph right now on 127.0.0.1:4317. Do NOT run `make run`, `make run-local`, `make dev`, `make serve-off`, `npm start` or any tailscale command: that could kill the run or change the live serve config. Check your work with `make -n run`, `make help`, `sh -n app/scripts/ensure-serve.sh` (and shellcheck if available).\n\nThen update the instructions so they say `make run` instead of the manual steps: the \"Phone access over Tailscale\" section in README.md and the \"what to do next\" part of docs/tailnet-access.md (stop the current Graphview, then `make run` from the repo root, open the URL on the phone). Keep everything else in those docs, including the safety verification record.",
+      "input": {
+        "files": [
+          "app/package.json",
+          "README.md",
+          "docs/tailnet-access.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "Makefile",
+          "app/scripts/ensure-serve.sh",
+          "README.md",
+          "docs/tailnet-access.md"
+        ],
+        "summary": true,
+        "check": "test -f Makefile && grep -qE '^run:' Makefile && sh -n app/scripts/ensure-serve.sh && (! command -v make >/dev/null || (make -n run >/dev/null && make help >/dev/null))"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "remote-access",
+      "to": "enable-serve",
+      "label": "server supports ts.net host + identity check"
+    },
+    {
+      "from": "enable-serve",
+      "to": "makefile",
+      "label": "serve config + docs to fold into make run"
+    }
+  ],
+  "defaultModel": "strata/qwen4-35b-a3b-compact"
+}

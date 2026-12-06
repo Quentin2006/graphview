@@ -1,0 +1,85 @@
+{
+  "name": "make-ci-green",
+  "goal": "Make CI green: fix the failing Chromium functional and visual jobs caused by ubuntu-latest now resolving to Ubuntu 26.04, which Playwright 1.58.2 refuses to install on, without destabilizing the e2e/visual suites.",
+  "version": 3,
+  "nodes": [
+    {
+      "id": "fix-wake-race",
+      "title": "Fix architect-wake e2e race",
+      "prompt": "Goal: make the GitHub Actions CI green. One chromium e2e test still fails on CI: app/e2e/architect-wake.spec.ts ('a check failure wakes the Architect, holds one node, and lets independent work progress').\n\nRoot cause (confirmed from CI run 47685870153 artifact): the first waitFor predicate at lines 22-24 requires an inbox raise item with `item.to === \"architect\"` at the same poll where `broken` is held AND `independent` is done. On loaded CI runners the Architect's turn ends before the `independent` node finishes, so the raise is already handed to the user (`to: \"user\"`) — the predicate never matches and the test times out after 20s. The final state in the log shows the raise sitting as `\"to\":\"user\", \"resolved\": false`, which is exactly the state the test is supposed to observe one waitFor later.\n\nMake this single-file edit to app/e2e/architect-wake.spec.ts (no other files):\n1. In the first waitFor predicate (line 22-24), accept the raise addressed to the Architect OR already handed to the user: change `item.to === \"architect\"` to `(item.to === \"architect\" || item.to === \"user\")` inside the `!!run.inbox?.some(...)` clause. Keep `run?.nodes?.broken?.status === \"held\" && run.nodes.independent?.status === \"done\"` unchanged.\n2. At line 27, relax the snapshot assertion accordingly: `expect(raised.inbox).toContainEqual(expect.objectContaining({ node: \"broken\", kind: \"raise\", reason: \"check-failed\", resolved: false }))` — drop the strict `to: \"architect\"` requirement from that one assertion, because the handoff-to-user behaviour is already verified by the second waitFor (lines 29-31) and the UI assertions on lines 34-35.\n3. Do not change anything else: same timeout budgets, same assertions elsewhere, same graph setup. Do NOT increase waitFor deadlines — the fix is the loosened predicate, not longer waits.\n\nAfter editing, sanity-check the file parses (e.g. `npx tsc --noEmit app/e2e/architect-wake.spec.ts` if tooling is available, otherwise careful review). Submit app/e2e/architect-wake.spec.ts.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/e2e/architect-wake.spec.ts"
+        ],
+        "summary": true,
+        "check": "grep -q 'item.to === \"user\"' app/e2e/architect-wake.spec.ts || { echo 'predicate still requires to === architect only'; exit 1; }; grep -q 'test.slow' app/e2e/parallel.spec.ts || { echo 'regression: parallel.spec lost test.slow()'; exit 1; }; exit 0"
+      }
+    },
+    {
+      "id": "review-loop",
+      "title": "Review fix, loop back if still broken",
+      "prompt": "You verify the e2e race fix before the final review. Read app/e2e/architect-wake.spec.ts and the upstream summary, plus the check output if one was attached.\n\nRoute 'ready' ONLY if: (a) the first waitFor predicate now accepts an unresolved raise on node 'broken' addressed to either 'architect' or 'user' while still requiring broken held and independent done; (b) the line ~27 snapshot assertion no longer strictly requires to === \"architect\" but still requires node/kind/reason/resolved; (c) nothing else changed — no other files, no weakened UI assertions (the 'needs you' and .tl-action.notify_user checks and the second waitFor for the user handoff must remain); (d) the file is syntactically plausible TypeScript.\n\nRoute 'needs-more' if any of the above is missing, the predicate still races (e.g. it dropped the held/done conditions), the change touched other files, or the check output shows a failure. Put concrete repair instructions in the reason.",
+      "input": {
+        "files": [
+          "app/e2e/architect-wake.spec.ts"
+        ]
+      },
+      "output": {
+        "files": [],
+        "summary": true
+      },
+      "kind": "condition",
+      "condition": {
+        "routes": [
+          {
+            "name": "ready",
+            "description": "The race fix is correct and complete; proceed to final review."
+          },
+          {
+            "name": "needs-more",
+            "description": "The fix is missing, incomplete or racy; loop back with repair instructions in the reason."
+          }
+        ],
+        "default": "ready"
+      }
+    },
+    {
+      "id": "final-review",
+      "title": "Final CI-green review",
+      "prompt": "Final review of the graph diff against the base for the goal: make CI green. Across this graph's history the landed fixes are: ci.yml pinning the chromium/visual jobs to ubuntu-24.04 (PR #25), best-effort scratch cleanup in e2e fixtures + test.slow() + settings timeout (PR #26), and now the architect-wake race fix. Verify this attempt's diff only touches app/e2e/architect-wake.spec.ts, loosens the racy predicate correctly, keeps all other assertions intact, and compiles. Submit your verdict.",
+      "input": {
+        "files": [
+          "app/e2e/architect-wake.spec.ts"
+        ]
+      },
+      "output": {
+        "files": [],
+        "summary": true
+      },
+      "kind": "milestone"
+    }
+  ],
+  "edges": [
+    {
+      "from": "fix-wake-race",
+      "to": "review-loop",
+      "label": "spec fix for review"
+    },
+    {
+      "from": "review-loop",
+      "to": "fix-wake-race",
+      "label": "still broken: repair",
+      "route": "needs-more"
+    },
+    {
+      "from": "review-loop",
+      "to": "final-review",
+      "label": "ready for final review",
+      "route": "ready"
+    }
+  ],
+  "defaultModel": "strata/qwen4-35b-a3b"
+}

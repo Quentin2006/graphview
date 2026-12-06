@@ -1,0 +1,211 @@
+{
+  "name": "left-sidebar-thing-can",
+  "goal": "Replace the Graphview left sidebar with a full visual copy of the T3 Code sidebar (pingdotgg/t3code): flat graph list, no project folder tree, T3-style header and rows — while keeping every existing sidebar capability working.",
+  "version": 5,
+  "nodes": [
+    {
+      "id": "t3-spec",
+      "title": "Extract the T3 Code sidebar design spec",
+      "prompt": "Clone the reference repo with `git clone --depth 1 https://github.com/pingdotgg/t3code /tmp/t3code` (network may be available; gh is authenticated on the host). Study its sidebar: apps/web/src/components/sidebar/SidebarThreadHeader.tsx, SidebarThreadRow.tsx, SidebarChrome.tsx, sidebarRowLayout.ts, components/ui/sidebar.tsx, styles for sidebar tokens (search for --sidebar- CSS variables), and docs/user/thread-sidebar.md.\n\nWrite ONE spec document to docs/design/t3-sidebar-spec.md describing exactly what a visual copy needs, concretely enough that another engineer who never saw the repo can implement it:\n- Header anatomy: the search field (shape, radius, inner search icon, placeholder, clear button, focus/hover states) and the new-item icon button beside it.\n- Row anatomy: height/padding, title typography and truncation, hover/active/selected backgrounds, muted/receded styling, right-side status icon set (running, done, needs-input, other states) and hover-revealed action buttons.\n- Section anatomy: how collapsible groups (Pinned/Active/Settled style) are rendered — headers, counts, chevrons.\n- Exact colors/tokens where the repo defines them (map to Graphview's existing CSS variables in app/src/client/styles.css where they correspond, e.g. background, border, hover, selected, text-muted), spacing scale, border radii, font sizes.\n- What the sidebar does NOT contain (no folder tree, no heavy subtexts) so the copy stays faithful.\nIf the clone fails (no network), reconstruct the spec from any cached knowledge you have of T3 Code's UI and mark uncertain values as approximate. Keep the doc under ~150 lines; it is an implementation guide, not an essay.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "docs/design/t3-sidebar-spec.md"
+        ],
+        "summary": true,
+        "check": "test -s docs/design/t3-sidebar-spec.md"
+      }
+    },
+    {
+      "id": "sidebar-ui",
+      "title": "Rebuild the sidebar UI in the T3 Code look",
+      "prompt": "Rewrite the Graphview client's left sidebar into a full visual copy of the T3 Code sidebar, following docs/design/t3-sidebar-spec.md. Read the current app/src/client/Sidebar.tsx, App.tsx, styles.css and mobile.css first.\n\nREMOVE: the project folder tree (ProjectNode folder rows, chevrons, folder icons, per-project expansion sections).\nBUILD (per the spec):\n- T3-style header: rounded inline search input with a search icon inside (keep existing cross-project search behavior, Escape-to-clear, empty state), plus a compact project picker control beside it (like T3's project-scope control) that lists projects, exposes the existing AddProject folder-picker flow as a popover/dialog, and allows removing projects. The New graph button goes straight to draft when exactly one usable project exists, otherwise opens the project menu.\n- ONE flat scrollable list of all graphs across all projects: unfinished first, then a collapsible 'Settled (N)' section for finished graphs (keep the current localStorage show-finished toggle behavior). Row style per spec: single-line title, subtle rounded hover background, active/selected background, right-side status icon instead of the colored dot (running/done/needs-you/failed; keep the needYou bang), muted styling for settled rows. Tooltips keep project path, goal, status.\n- KEEP all functionality: graph row actions (Finish / Reset / Reopen / Delete) with their confirm boxes and unsaved-work handling, the Activity section, the footer (Settings + notifications + hint), the collapsed rail with alert dot and rail buttons, the mobile drawer, and the nav landmark. Search results replace the flat list while searching.\nUpdate App.tsx wiring (per-project expansion state can go away), styles.css / mobile.css. Update src/client unit tests your changes break (keep their intent). Do not change server code or the API.\nVERIFY: `cd app && npm run typecheck && npx vitest run src/client` passes before submitting. List in your summary exactly which files changed and any spec deviations.",
+      "input": {
+        "files": [
+          "docs/design/t3-sidebar-spec.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/client/Sidebar.tsx",
+          "app/src/client/App.tsx",
+          "app/src/client/styles.css",
+          "app/src/client/mobile.css",
+          "app/src/client/sidebarOrder.ts",
+          "app/src/client/*.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npx vitest run src/client"
+      }
+    },
+    {
+      "id": "sidebar-tests",
+      "title": "Adapt unit and e2e tests to the new sidebar",
+      "prompt": "The sidebar has been rewritten as a flat T3 Code-style list (docs/design/t3-sidebar-spec.md describes the design; app/src/client/Sidebar.tsx is the implementation). Update the test suite to match, preserving every existing assertion's INTENT with new selectors/labels:\n- app/e2e/sidebar.spec.ts: titles, cross-project search + empty state, collapsed/expanded Settled (finished) section — it previously asserted a 'Finished (N)' toggle.\n- app/e2e/sidebar-actions.spec.ts: Finish/Reopen/Reset/Delete flows, needYou flows.\n- app/e2e/projects.spec.ts and any visual-*.spec.ts touching the sidebar or project UI.\n- Unit tests in app/src/client (sidebarOrder.test.ts, layout.test.ts, mobile.test.ts, anything else your reading shows depends on the old sidebar structure); adapt to new helper exports, add tests for new sidebar logic.\n- Make sure every aria-label/title the tests rely on exists in the implementation; fix the implementation's labels ONLY if they are inconsistent with the T3 spec, never weaken an assertion.\nIf the implementation already matches and nothing needs changing, verify and say so in your summary.\nVERIFY: `cd app && npm run typecheck` passes (this typechecks e2e specs too) and `npx vitest run src/client` passes.",
+      "input": {
+        "files": [
+          "docs/design/t3-sidebar-spec.md",
+          "app/src/client/Sidebar.tsx",
+          "app/src/client/App.tsx",
+          "app/src/client/styles.css",
+          "app/src/client/mobile.css"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/sidebar.spec.ts",
+          "app/e2e/sidebar-actions.spec.ts",
+          "app/e2e/projects.spec.ts",
+          "app/e2e/visual-app.spec.ts",
+          "app/e2e/visual-extra.spec.ts",
+          "app/e2e/visual-graph.spec.ts",
+          "app/src/client/*.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npx vitest run src/client"
+      }
+    },
+    {
+      "id": "sidebar-shot",
+      "title": "Capture the new sidebar visually",
+      "prompt": "Produce visual proof of the new sidebar. Run `cd app && npm run build && npm run screenshot` (scripts/screenshot.ts uses Playwright). If Playwright browsers are missing, run `npx playwright install chromium` first (host isolation is enabled for this node precisely because it needs the real machine). Save the resulting sidebar screenshot to docs/sidebar-after.png at the repo root (copy it there from wherever the script writes). Also write a short docs/sidebar-after-notes.md noting how to reproduce and what the screenshot shows (sidebar expanded state; if the script supports it, also a collapsed-rail capture). If the app cannot boot for screenshots, fix startup issues only if trivial; otherwise describe precisely in your summary why it could not be captured — do not fake the image.",
+      "input": {
+        "files": [
+          "app/src/client/Sidebar.tsx"
+        ]
+      },
+      "output": {
+        "files": [
+          "docs/sidebar-after.png",
+          "docs/sidebar-after-notes.md"
+        ],
+        "summary": true,
+        "check": "test -s docs/sidebar-after.png"
+      },
+      "isolation": "host"
+    },
+    {
+      "id": "sidebar-crit",
+      "title": "Critique: does it really look like T3 Code?",
+      "prompt": "Read-only critique of the sidebar rework against the reference design. Read docs/design/t3-sidebar-spec.md, the implementation (app/src/client/Sidebar.tsx, styles.css, mobile.css, App.tsx), the test updates, and the visual proof (docs/sidebar-after.png + notes). You may clone pingdotgg/t3code again to compare.\n\nJudge strictly: (1) Is the project folder tree gone? (2) Does the header match the spec (inline search with icon, project picker, new-item button)? (3) Do rows match the spec (single-line title, hover/active states, right-side status icons, muted settled rows, hover actions)? (4) Is the finished group a quiet collapsible section? (5) Does the screenshot show a coherent, T3-like sidebar rather than the old look? (6) Are tests updated without weakened assertions?\n\nRoute 'revise-ui' if the visual/implementation deviates from the spec; route 'revise-tests' only if the implementation is right but tests are stale/wrong; route 'ship' when the copy is faithful and everything verifies. Ignore taste-level nitpicks; route 'ship' when remaining deviations are cosmetic. State concrete reasons.",
+      "input": {
+        "files": [
+          "docs/design/t3-sidebar-spec.md",
+          "app/src/client/Sidebar.tsx",
+          "app/src/client/styles.css",
+          "app/src/client/mobile.css",
+          "docs/sidebar-after.png",
+          "docs/sidebar-after-notes.md"
+        ]
+      },
+      "output": {
+        "files": [],
+        "summary": true
+      },
+      "kind": "condition",
+      "condition": {
+        "routes": [
+          {
+            "name": "revise-ui",
+            "description": "Implementation deviates from the T3 spec — rebuild the UI per the reason given"
+          },
+          {
+            "name": "revise-tests",
+            "description": "UI is faithful but the updated tests are stale or weakened — fix the tests"
+          },
+          {
+            "name": "ship",
+            "description": "Sidebar copy is faithful, checks pass, tests are sound — send to final review"
+          }
+        ],
+        "default": "revise-ui"
+      }
+    },
+    {
+      "id": "review-pack",
+      "title": "Compact the review package for final review",
+      "prompt": "Produce a single compact document a reviewer can use to review the entire T3 Code sidebar overhaul without reading the raw diff. Gather the material yourself: run `git log --oneline -10` and `git diff origin/main --stat` (and targeted `git diff origin/main -- <path>` per file) in the repo; if git access is limited, read the changed files directly — they are app/src/client/Sidebar.tsx, App.tsx, styles.css, mobile.css, sidebarOrder.ts, sidebarOrder.test.ts, the e2e specs, docs/design/t3-sidebar-spec.md, docs/sidebar-after-notes.md, app/scripts/screenshot-sidebar.ts.\n\nWrite docs/design/sidebar-review-pack.md (target 250-450 lines): \n1. What changed and why (goal: full T3 Code sidebar copy, project folders removed).\n2. Per-file change summaries with the 5-15 most important code excerpts (header markup, row rendering, Settled section, key CSS blocks) — enough that a reviewer can judge fidelity without opening the files.\n3. How each T3 spec requirement is satisfied (map to docs/design/t3-sidebar-spec.md sections).\n4. Test coverage: which e2e/unit tests were updated and what each still asserts.\n5. Visual proof: describe docs/sidebar-after.png from sidebar-after-notes.md.\n6. Residual risks or deviations.\nDo not paste whole files; excerpt only. Do not open image files.",
+      "input": {
+        "files": [
+          "docs/design/t3-sidebar-spec.md",
+          "docs/sidebar-after-notes.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "docs/design/sidebar-review-pack.md"
+        ],
+        "summary": true,
+        "check": "test -s docs/design/sidebar-review-pack.md"
+      },
+      "model": "anthropic/claude-opus-5-5"
+    },
+    {
+      "id": "final-review",
+      "title": "Final review: T3 Code sidebar",
+      "prompt": "Final reviewer for the T3 Code sidebar overhaul. Read docs/design/sidebar-review-pack.md (it summarizes the full diff with key excerpts), then spot-check it against the real sources (app/src/client/Sidebar.tsx, styles.css, and one or two e2e specs) to confirm the pack is accurate. Also run `cd app && npm run typecheck` once to confirm the tree is green.\n\nWrite docs/design/sidebar-final-review.md with: a verdict line (APPROVE / REQUEST CHANGES), findings grouped as blockers vs. nits (each with file:line where possible), confirmation that project folders are gone and all prior capabilities (search, Activity, footer, rail, drawer, row actions) survive, and a one-paragraph summary of what shipped. Keep the review text-based; do not open image files.",
+      "input": {
+        "files": [
+          "docs/design/sidebar-review-pack.md",
+          "docs/design/t3-sidebar-spec.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "docs/design/sidebar-final-review.md"
+        ],
+        "summary": true,
+        "check": "test -s docs/design/sidebar-final-review.md"
+      },
+      "model": "anthropic/claude-opus-5-5"
+    }
+  ],
+  "edges": [
+    {
+      "from": "t3-spec",
+      "to": "sidebar-ui",
+      "label": "design spec"
+    },
+    {
+      "from": "sidebar-ui",
+      "to": "sidebar-tests",
+      "label": "new sidebar UI"
+    },
+    {
+      "from": "sidebar-tests",
+      "to": "sidebar-shot",
+      "label": "tests adapted"
+    },
+    {
+      "from": "sidebar-shot",
+      "to": "sidebar-crit",
+      "label": "visual proof"
+    },
+    {
+      "from": "sidebar-crit",
+      "to": "sidebar-ui",
+      "label": "revise the UI",
+      "route": "revise-ui"
+    },
+    {
+      "from": "sidebar-crit",
+      "to": "sidebar-tests",
+      "label": "revise the tests",
+      "route": "revise-tests"
+    },
+    {
+      "from": "sidebar-crit",
+      "to": "review-pack",
+      "label": "ship: compact the review package",
+      "route": "ship"
+    },
+    {
+      "from": "review-pack",
+      "to": "final-review",
+      "label": "compact review package"
+    }
+  ],
+  "defaultModel": "strata/qwen4-35b-a3b"
+}

@@ -1,0 +1,109 @@
+{
+  "name": "graphview-self-bootstrap",
+  "goal": "Stop Graphview from losing work: host-isolated nodes commit and merge like container nodes, Finish refuses to delete unmerged work, and a finished or stale run can be reset to start fresh.",
+  "version": 2,
+  "parallelCap": 2,
+  "nodes": [
+    {
+      "id": "host-lane-prs",
+      "title": "Host nodes commit, PR and merge like container nodes",
+      "prompt": "Graphview app (TypeScript, app/; engine in app/src/server/engine/run.ts). Bug: nodes with `isolation: \"host\"` get a lane clone and a node branch from prepareNodeLane (~line 1018), but their work is NEVER committed or merged into the graph branch `gv/<graph>/main`. afterNodeAccepted (~line 1521) returns early with `if (!rec || rec.isolation !== \"container\" || !rec.lane || ...) return { ok: true }`, so the per-node commit → fetchToHost → PR → review → merge pipeline only runs for container nodes. A host node's changes stay uncommitted in its lane folder; the next node in the same lane then trips over them, and the milestone's graph PR does not contain them. A recent run lost all of its work this way.\n\nFix: whenever a node has a lane clone (rec.lane, rec.branch, rec.laneTarget and rec.workspaceDir are set), run the same submission pipeline regardless of isolation. Container vs host should only decide WHERE commands execute (podman exec vs host shell) and whether the classify/lock gates apply — not whether work is committed, reviewed and merged. Audit every `isolation === \"container\"` / `!== \"container\"` gate in run.ts (at least ~1523 afterNodeAccepted, ~1626 the parked-review `parked` lookup in submit_output, ~2034, ~2402 command nodes, ~2509 join checks, ~2593 join lane refresh via startNodeBranch) and switch the ones that are about git/PR/lane state to 'has a lane' while keeping the execution and classify/lock ones tied to isolation. Make sure host command nodes (the `afterNodeAccepted(name, nodeId, `exit ${exitCode}`)` call ~line 2466) and host joins are covered too. Keep the legacy test mode (legacyHostTests(), where host nodes run in plain folders with no lane: rec.lane is null) unchanged so the existing run suites still pass.\n\nTests: add app/src/server/engine/run-host-lanes.test.ts modeled on the existing lane/PR suites (run-lanes.test.ts, run-review.test.ts, run-milestone.test.ts; see how they turn off legacyHostTests and fake git/podman/gh runners). Cover: a host agent node's change is committed, merged into gv/<graph>/main and visible to the next node in the same lane (no 'uncommitted changes' leftovers); a host command node's output is committed and merged; the graph PR / milestone diff contains host-node work. Run `cd app && npm run typecheck` and the related run-*.test.ts suites before submitting. Do not touch finishGraph/forgetGraph/reopenGraph (another node owns them).",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/run.ts",
+          "app/src/server/engine/run-host-lanes.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && (test -x node_modules/.bin/vitest || npm ci) && npm run typecheck && npx vitest run src/server/engine/run-host-lanes.test.ts src/server/engine/run-lanes.test.ts src/server/engine/run-review.test.ts src/server/engine/run-milestone.test.ts src/server/engine/run.test.ts"
+      },
+      "model": "freellmapi/auto"
+    },
+    {
+      "id": "safe-finish-reset",
+      "title": "Finish guards unmerged work; Reset run",
+      "prompt": "Graphview app (TypeScript, app/). Two data-loss / stuck-state problems around finishing graphs. The previous node made host and container nodes both commit and merge through the lane pipeline in app/src/server/engine/run.ts; build on that.\n\n1. Finish must not silently delete work. finishGraph (app/src/server/engine/run.ts ~line 3537) removes every lane clone (removeGraphLanes) and deletes the graph's branches (deleteGraphBranches) unconditionally. Before deleting anything, detect unsaved work: (a) any lane clone under the graph's lane dir with uncommitted or untracked changes (`git status --porcelain`), or with commits not reachable from the host repo's graph branch; (b) the graph branch `gv/<graph>/main` (and node/fork branches) having commits not merged into the run's base branch (doc.baseBranch). If any exist and the caller did not pass `force: true`, return `{ ok: false, error, unsaved: [{ kind: \"lane\"|\"branch\", name, detail }] }` without deleting or stopping anything. With `force: true`, proceed as today. Put the detection in a small exported helper (e.g. in app/src/server/engine/gitflow.ts or a new app/src/server/engine/finish-guard.ts) using the injectable GitRunner. Wire `force` through the POST /graphs/:name/finish route in app/src/server/app.ts (409 with the unsaved list when refused) and client api.ts `finishGraph(name, { force })`.\n\n2. Reset run. Re-applying a proposal for an existing graph name currently brings back the old run state: nodes stay 'done' even though their lane folders were deleted by Finish, and Retry only works on failed nodes, so the graph can never run again. Add `resetRun(name)` to the run engine: refuse while running, apply the same unsaved-work guard as Finish (with `force`), then stop/remove the graph's containers and lane clones, delete its gv/<graph>/* branches, and retire the run state (see forgetGraph ~line 3512 for how RunDoc/NodeIndex/LockDoc are retired) while KEEPING .graph/<name>/graph.json and the Architect conversation, so the next Run starts every node fresh from the current HEAD. Expose POST /graphs/:name/run/reset in app.ts and `resetRun(name, { force })` in app/src/client/api.ts.\n\n3. Client (app/src/client/Sidebar.tsx and the graph panel/toolbar that holds Run/Pause — find it in app/src/client/*.tsx): Finish shows the unsaved list in a confirm dialog when the server refuses and only then retries with force. Add a 'Reset run' action (same confirm flow) next to Finish/Reopen. Follow the existing styles and dialogs.\n\nTests: server/engine tests for the guard (dirty lane, unmerged graph branch, clean → finishes) and for resetRun (done nodes become fresh, graph.json and the Architect remain), plus API tests in the style of app/src/server/api.test.ts. Run `cd app && npm run typecheck` and the touched tests before submitting.",
+      "input": {
+        "files": [
+          "app/src/server/engine/run.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/run.ts",
+          "app/src/server/engine/gitflow.ts",
+          "app/src/server/engine/finish-guard.ts",
+          "app/src/server/engine/finish-guard.test.ts",
+          "app/src/server/engine/run-reset.test.ts",
+          "app/src/server/app.ts",
+          "app/src/server/api.test.ts",
+          "app/src/client/api.ts",
+          "app/src/client/Sidebar.tsx",
+          "app/src/client/Panels.tsx",
+          "app/src/client/App.tsx"
+        ],
+        "summary": true,
+        "check": "cd app && (test -x node_modules/.bin/vitest || npm ci) && npm run typecheck && npx vitest run src/server/engine/finish-guard.test.ts src/server/engine/run-reset.test.ts src/server/api.test.ts"
+      },
+      "model": "freellmapi/auto"
+    },
+    {
+      "id": "verify-all",
+      "title": "Full verification",
+      "prompt": "Two changes landed in the Graphview app: host-isolated nodes now commit, PR and merge through the lane pipeline (run.ts), and Finish refuses to delete unmerged work plus a new Reset run action (run.ts, app.ts, client). First confirm with `git log` and `git diff` against the graph's base that both are present. Then run `cd app && npm ci && npm run typecheck && npm test && npm run build` and fix every failure with minimal edits that keep the intended behavior. Do not weaken or delete tests. Update README.md where it describes Finish, isolation host or run state so it matches the new behavior. Summarize what you fixed.",
+      "input": {
+        "files": [
+          "app/src/server/engine/run.ts",
+          "app/src/server/app.ts",
+          "app/src/client/api.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/**",
+          "README.md"
+        ],
+        "summary": true,
+        "check": "cd app && npm ci && npm run typecheck && npm test && npm run build"
+      },
+      "model": "freellmapi/auto"
+    },
+    {
+      "id": "release-no-lost-work",
+      "title": "Graph PR: no more lost work",
+      "prompt": "Review the graph PR: host nodes commit and merge like container nodes, Finish guards unmerged work, Reset run.",
+      "kind": "milestone",
+      "milestone": {
+        "approve": true
+      },
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [],
+        "summary": true
+      },
+      "model": "freellmapi/auto"
+    }
+  ],
+  "edges": [
+    {
+      "from": "host-lane-prs",
+      "to": "safe-finish-reset",
+      "label": "run.ts with host lane submissions"
+    },
+    {
+      "from": "safe-finish-reset",
+      "to": "verify-all",
+      "label": "finish guard + reset run"
+    },
+    {
+      "from": "verify-all",
+      "to": "release-no-lost-work",
+      "label": "verified build"
+    }
+  ],
+  "defaultModel": "openai-codex/gpt-6.2-sol"
+}

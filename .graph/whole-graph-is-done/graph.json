@@ -1,0 +1,1673 @@
+{
+  "name": "whole-graph-is-done",
+  "version": 14,
+  "goal": "Deliver Graphview's comprehensive regression suite and CI: preserve Claude's detailed unit, integration, browser and 22-screen visual coverage, run separate real Podman and signed-in model smoke checks, repair confirmed regressions without weakening tests, and deliver one reviewed PR.",
+  "nodes": [
+    {
+      "id": "qa-baseline",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Baseline and coverage inventory",
+      "prompt": "Run clean npm ci, npm run typecheck, npm test and npm run build from app/. Record SHA, Node, totals and exact failures in test-reports/baseline.md. Check model-refresh merge is in ancestry. Map existing and planned evidence by feature in docs/testing-matrix.md: graph lifecycle, node kinds, scheduler, delivery, projects, settings, catalogs, chat, recovery and UI. Preserve failures; no npm install fallback or stale branch reports.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "test-reports/baseline.md",
+          "docs/testing-matrix.md"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-fixtures",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Deterministic graph and agent fixtures",
+      "prompt": "Own app/e2e/support/{graphs.ts,models.ts,fixtures.md}. Read directive-model.ts, validateGraph and docs/node-kinds.md. Implement validated fixed templates for handoff, stable running/held, question, retry, loop, skip/convergence, merge-all, agent/user pick, milestone, harmless approval gate, parallelism, second proposal, legacy and invalid graph contracts. Fixed benign tool actions only, no shell or paths from chat. Document IDs, gates and title/Markdown replies.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/e2e/support/graphs.ts",
+          "app/e2e/support/models.ts",
+          "app/e2e/support/fixtures.md"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-architect-fixture",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Deterministic Architect tool calls",
+      "prompt": "Own support/architect.ts and architect.md under app/e2e. Use fixture graphs and architect-control.test.ts. Script explicit propose/pause/resume/edit/restart/message/release/notify/propose_skill verbs and hidden raise wake-up. Live edit retains goal and appends runnable node. Execute real tool calls for allowed fixtures only. Document expected tool results and reason text.",
+      "input": {
+        "files": [
+          "app/e2e/support/fixtures.md",
+          "app/e2e/support/graphs.ts",
+          "app/e2e/support/models.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/support/architect.ts",
+          "app/e2e/support/architect.md"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-catalog",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Isolated provider catalog fixture",
+      "prompt": "Own app/e2e/support/catalog.ts and catalog.md. Use existing fetch injection or a loopback fake endpoint; support deterministic initial, added text/vision, unchanged and partial-failure states. Reject unexpected upstream calls. No real credentials. Document per-test state and restart behavior.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/e2e/support/catalog.ts",
+          "app/e2e/support/catalog.md"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-server",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Isolated real-app test server",
+      "prompt": "Own app/e2e/support/server.ts and server.md. Mirror server/index.ts with real Hono, Git, SQLite, engine, SSE, settings, model refresh and built UI; consume fixed Architect, model and catalog fixtures. Scratch repos/config/data/home/skills, local/fake PRs and fake Podman. Loopback on OS-assigned port, machine-readable ready JSON, caller-owned restart root, deterministic cleanup, allowlisted process env without inherited credentials. Seed titled, fallback, legacy, Finished and second-project fixtures. Verify API and catalog. No test routes in production.",
+      "input": {
+        "files": [
+          "app/e2e/support/architect.ts",
+          "app/e2e/support/graphs.ts",
+          "app/e2e/support/models.ts",
+          "app/e2e/support/catalog.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/support/server.ts",
+          "app/e2e/support/server.md"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-tooling",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Playwright and Vitest coverage tooling",
+      "prompt": "Pin Playwright and compatible Vitest coverage plugin via app lockfile, preserve unrelated entries, use npm ci. Add e2e and test:coverage scripts, app/e2e/setup.sh and playwright.config.ts. Chromium by default, opt-in Firefox smoke, tag-filterable visual tests, bounded waits, no default retries, ignored screenshots/HTML/JSON/traces. Verify typecheck/build and Vitest doesn't discover browser specs.",
+      "input": {
+        "files": [
+          "app/e2e/support/server.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/package.json",
+          "app/package-lock.json",
+          "app/.gitignore",
+          "app/tsconfig.json",
+          "app/vite.config.ts",
+          "app/e2e/playwright.config.ts",
+          "app/e2e/setup.sh"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-smoke",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Prove the shared harness before fanout",
+      "prompt": "Own app/e2e/support/test.ts, README.md in support, and smoke.spec.ts. Export per-test scratch browser/server/API fixtures and graph create/open, Architect send/apply, wait, catalog and restart helpers; document exact exports. Verify built UI, real two-node handoff, one loop back edge, fork/pick-user, pause/live edit and fake catalog refresh. Clean child and temp roots. Only edit owned paths; distinguish fixture mismatch from app behavior. Require typecheck and smoke to pass before expansion.",
+      "input": {
+        "files": [
+          "app/e2e/support/server.ts",
+          "app/e2e/support/server.md",
+          "app/e2e/support/fixtures.md",
+          "app/e2e/support/architect.md",
+          "app/e2e/support/catalog.md",
+          "app/e2e/setup.sh"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/support/test.ts",
+          "app/e2e/support/README.md",
+          "app/e2e/smoke.spec.ts"
+        ],
+        "summary": true,
+        "check": "bash app/e2e/setup.sh && cd app && npm run typecheck && npm run e2e -- smoke.spec.ts"
+      }
+    },
+    {
+      "id": "qa-create",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Browser: create, apply, discard and run",
+      "prompt": "Write only app/e2e/create.spec.ts. Use shared support/test.ts. Test New graph form and real Architect proposal, Apply then Run with both nodes and handoff verified, and Discard keeps draft unchanged. From app run npm run e2e -- create.spec.ts. Keep strict failures, no skips or fixed sleeps.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts",
+          "app/e2e/support/README.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/create.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-delete",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Browser: graph deletion and running guard",
+      "prompt": "Write only app/e2e/delete.spec.ts using shared fixture. Delete a done graph in sidebar; reload and confirm absent/404. Verify running graph refuses deletion and stays intact, then pause and delete. Run npm run e2e -- delete.spec.ts from app. Keep strict assertions.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/delete.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-control",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Browser: live Architect pause, resume and edit",
+      "prompt": "Own app/e2e/architect-control.spec.ts. Drive chat pause/resume/edit on stable running fixture. Check action card reasoning, canvas/node version update, unchanged goal and new node's executed file. Run only this spec, no skips.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts",
+          "app/e2e/support/architect.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/architect-control.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-wake",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Browser: raise wakes Architect and holds one node",
+      "prompt": "Own app/e2e/architect-wake.spec.ts. Verify check failure raises and wakes Architect, held marker, needs-you item, message/release/restart actions and state changes; unrelated ready node progresses. Run only this spec, no skips.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts",
+          "app/e2e/support/architect.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/architect-wake.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-node",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Browser: node question, transcript and Start fresh",
+      "prompt": "Own app/e2e/node-panel.spec.ts. Answer a question in node panel, check contracts/tool transcript, Start fresh actually creates new attempt/session, verify picker and return to Architect. Run only this spec; no host state or sleeps.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/node-panel.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-sidebar",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Browser: graph title, Finished, search and sorting",
+      "prompt": "Own app/e2e/sidebar.spec.ts. Verify generated, saved and fallback titles; Finished count and collapse; title/ID search across projects, empty state and sort. Run only this spec using fresh fixture per test, no skips.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/sidebar.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-sidebar-actions",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Browser: Finish, Reopen, Reset and Force labels",
+      "prompt": "Own app/e2e/sidebar-actions.spec.ts. Verify Finish moves row, Reopen restores prior state, Reset paused run clears only its node state, and distinct explanatory Force tooltips when fixture guard offers them. Scratch repos only. Run this spec.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/sidebar-actions.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-projects",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Browser: add, switch and remove project",
+      "prompt": "Own app/e2e/projects.spec.ts. Add scratch repo via folder browser, switch and open correct graph, remove only that project. Assert correct project scoping even with same graph names when supported. Run this spec, never touch real projects.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/projects.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-settings",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Browser: Settings, Run, Containers and Copilot",
+      "prompt": "Own app/e2e/settings.spec.ts. Verify tabs, Copilot entry without login, Run defaults, valid durable change, invalid number doesn't mutate, Containers label/left alignment, Podman re-check and local PR setting round trip. Use fake Podman. Run this spec.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/settings.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-models-ui",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Browser: role pickers and endpoint lifecycle",
+      "prompt": "Own app/e2e/models-ui.spec.ts. Test setting Architect/node/role models and custom endpoint create/edit/delete; verify exact model identities in API and UI. Use loopback keyless catalog only. Run this spec.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts",
+          "app/e2e/support/catalog.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/models-ui.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-refresh-ui",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Browser: Refresh models and updated pickers",
+      "prompt": "Own app/e2e/refresh-ui.spec.ts. Check pending/result/last-refresh label, new model selectable without reload, readable partial provider failure. Deterministic local fixtures only. Run this spec, preserve strict failures.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts",
+          "app/e2e/support/catalog.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/refresh-ui.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-refresh-api",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Integration: refresh API and restart persistence",
+      "prompt": "Own app/e2e/refresh-api.spec.ts. Validate request shape; compare initial/changed/unchanged catalog, idempotence, text vs image metadata and partial error retaining last good models. Restart on same root; assert persisted catalog/settings/time over HTTP. Run this spec.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts",
+          "app/e2e/support/catalog.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/refresh-api.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-canvas",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Browser: shapes, routes, loops, legacy",
+      "prompt": "Own app/e2e/canvas.spec.ts. Test distinct node-kind glyphs, exact loop pass count, chosen/untaken edge states, skipped branch and live convergence, node click and legacy banner/read-only. Run this spec.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/canvas.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-diff",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Browser: v2 proposal diff and rejection",
+      "prompt": "Own app/e2e/proposal-diff.spec.ts. Apply v1, preview v2 added node and edge, toggle unchanged lines and apply. Check duplicate output and disallowed broad mount validator diagnostics without mounting or touching anything. Run this spec.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts",
+          "app/e2e/support/architect.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/proposal-diff.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-chat",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Browser: Markdown, keystrokes, image and timeline",
+      "prompt": "Own app/e2e/chat.spec.ts. Test Markdown bold/code, Enter vs Shift+Enter, generated tiny PNG preview and upload readback, real tool timeline collapse/expand. No private images/data. Run this spec.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/chat.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-skills",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Browser: skills CRUD, mentions and proposal approval",
+      "prompt": "Own app/e2e/skills.spec.ts. Verify global create/edit/delete, project scope, mention completion, Architect approval vs rejection and durable scope. Scratch skill stores only. Run this spec.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts",
+          "app/e2e/support/architect.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/skills.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-theme",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Browser: appearance and keyboard",
+      "prompt": "Own app/e2e/appearance.spec.ts. Verify dark/light contrast and state marker, reload persistence, Omarchy fallback with no real theme, and keyboard access to core sidebar/Settings controls. Run this spec.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/appearance.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-notify",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Browser: Activity, notifications and badges",
+      "prompt": "Own app/e2e/notifications.spec.ts. Shim browser Notification, verify actual Architect/needs-you events and badge/Activity entry, no duplicate tested notification across reconnect. Each test gets its own event; no real desktop notifications. Run this spec.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/notifications.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-gate",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Browser: Allow/Deny and Retry",
+      "prompt": "Own app/e2e/approval-retry.spec.ts. Use harmless fixed/injected held command; Allow once writes temp marker, Deny does not; verify inbox clears. Hit deterministic failed-check maxAttempts, inspect check feedback and demonstrate Retry advances attempts. No destructive commands. Run this spec.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts",
+          "app/e2e/support/fixtures.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/approval-retry.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-http",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Integration: HTTP and ordinary input validation",
+      "prompt": "Own app/e2e/http.spec.ts. Check creation, proposals, pause/resume/reset/finish/reopen/delete, project scoping, node answer, provider list and settings; oversized upload, ordinary malformed bodies, invalid IDs and loopback startup config. Use real documented contracts, no traversal probes or exploits. Run this spec.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/http.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-events",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Integration: SSE and reconnect",
+      "prompt": "Own app/e2e/events.spec.ts. Read real bounded SSE for initial state and graph/transcript/action update; disconnect, reconnect and verify state without duplicates. Check ordinary missing graph response, clean reader/process resources. Run this spec.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/events.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-delivery",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Integration: Git, fork/join and milestone PR",
+      "prompt": "Own app/e2e/delivery.spec.ts. Verify merge-all delivers both files, user and agent pick-one deliver only chosen output, milestone approval on and off and final Git tree. Use scratch repos and fake/local PR backend; verify one graph PR, no per-node PR, preserve unrelated dirty checkout changes. Run this spec.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts",
+          "app/e2e/support/fixtures.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/delivery.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-restart",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Integration: restart and paused state",
+      "prompt": "Own app/e2e/restart.spec.ts. Kill own child at known checkpoint, restart same scratch root, verify output and no duplicate commits/stash. Separately paused remains paused until resume. Reap children. Run this spec.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts",
+          "app/e2e/support/server.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/restart.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-parallel",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Integration: parallel cap and six concurrent graphs",
+      "prompt": "Own app/e2e/parallel.spec.ts. Use stable gates to prove cap of two, then four; verify six simultaneous graph runs complete. Poll and assert real state, never rely on timing-only pass. Run this spec.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts",
+          "app/e2e/support/fixtures.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/parallel.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-coverage",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Measure and rank eight meaningful gaps",
+      "prompt": "Run npm run test:coverage; capture totals and baseline status, pick eight distinct source files with significant untested contracts, prioritize scheduler/API/catalog/settings. Write numbered app-relative paths and expected behavior in coverage-gaps.md and totals in coverage.md. No product edits.",
+      "input": {
+        "files": [
+          "app/package.json",
+          "app/vite.config.ts",
+          "docs/testing-matrix.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "test-reports/coverage.md",
+          "test-reports/coverage-gaps.md"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-gap-12",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Vitest: coverage gaps 1 and 2",
+      "prompt": "Read numbered gaps 1 and 2. Add exact file app/src/qa-gap-12.test.ts with focused normal/error branches and deterministic fixture-only tests through documented interfaces. Report focused commands and per-file before/after in gap-12.md. Preserve real failures; no product edits or skips.",
+      "input": {
+        "files": [
+          "test-reports/coverage-gaps.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/qa-gap-12.test.ts",
+          "test-reports/gap-12.md"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-gap-34",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Vitest: coverage gaps 3 and 4",
+      "prompt": "Read numbered gaps 3 and 4. Add exact file app/src/qa-gap-34.test.ts with focused normal/error branches and deterministic fixture-only tests through documented interfaces. Report focused commands and per-file before/after in gap-34.md. Preserve real failures; no product edits or skips.",
+      "input": {
+        "files": [
+          "test-reports/coverage-gaps.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/qa-gap-34.test.ts",
+          "test-reports/gap-34.md"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-gap-56",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Vitest: coverage gaps 5 and 6",
+      "prompt": "Read numbered gaps 5 and 6. Add exact file app/src/qa-gap-56.test.ts with focused normal/error branches and deterministic fixture-only tests through documented interfaces. Report focused commands and per-file before/after in gap-56.md. Preserve real failures; no product edits or skips.",
+      "input": {
+        "files": [
+          "test-reports/coverage-gaps.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/qa-gap-56.test.ts",
+          "test-reports/gap-56.md"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-gap-78",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Vitest: coverage gaps 7 and 8",
+      "prompt": "Read numbered gaps 7 and 8. Add exact file app/src/qa-gap-78.test.ts with focused normal/error branches and deterministic fixture-only tests through documented interfaces. Report focused commands and per-file before/after in gap-78.md. Preserve real failures; no product edits or skips.",
+      "input": {
+        "files": [
+          "test-reports/coverage-gaps.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/qa-gap-78.test.ts",
+          "test-reports/gap-78.md"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-flakes",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Recheck intermittent run-all-kinds timeout",
+      "prompt": "Run run-all-kinds.test.ts five times alone and five with concurrent Vitest load; run full suite three times. Bound and reap child processes. Record timings, exact failures, commands and reproducibility in test-reports/flakes.md. No test edits or increasing timeouts.",
+      "input": {
+        "files": [
+          "test-reports/baseline.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "test-reports/flakes.md"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-shots-app",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Capture screens 01–07: sidebar and settings",
+      "prompt": "Own app/e2e/visual-app.spec.ts. Tag @visual and capture PNGs 01 home, 02 Finished, 03 search, 04 Accounts, 05 Run, 06 Containers, 07 refresh results. Assert before capture. Fixed viewport/fonts/motion, plus narrow layout smoke. Store PNGs in ignored Playwright output and run your spec.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/visual-app.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-shots-graph",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Capture screens 08–14: graph and Architect",
+      "prompt": "Own app/e2e/visual-graph.spec.ts. Tag @visual and capture PNGs 08 proposal, 09 running, 10 action cards, 11 held, 12 loop count, 13 legacy, 14 node panel. Wait on real states and assert before capture; ignored artifacts only. Run your spec.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/visual-graph.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-shots-extra",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Capture screens 15–22: advanced workflows",
+      "prompt": "Own app/e2e/visual-extra.spec.ts. Tag @visual and capture PNGs 15 fork/join, 16 user choice, 17 approval, 18 skill proposal, 19 v2 diff, 20 dark, 21 chat image, 22 Retry. Assert before capture; ignored artifacts only. Run your spec.",
+      "input": {
+        "files": [
+          "app/e2e/support/test.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/e2e/visual-extra.spec.ts"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-review-app",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Independently review 01–07",
+      "prompt": "Re-run visual-app.spec.ts and inspect PNGs 01–07, including alignment/clipping, Copilot, Run limits and readable model refresh. Write test-reports/visual-app.md with per-image findings and precise repro for bugs. If vision unavailable explicitly mark not viewed. Don't claim pixel comparison from DOM checks.",
+      "input": {
+        "files": [
+          "app/e2e/visual-app.spec.ts",
+          "app/e2e/setup.sh"
+        ]
+      },
+      "output": {
+        "files": [
+          "test-reports/visual-app.md"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-review-graph",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Independently review 08–14",
+      "prompt": "Re-run visual-graph.spec.ts and view all seven PNGs. Inspect layout, geometry, action cards and held/loop/legacy labels. Write test-reports/visual-graph.md with findings/repro or explicit unviewed status. Don't change code.",
+      "input": {
+        "files": [
+          "app/e2e/visual-graph.spec.ts",
+          "app/e2e/setup.sh"
+        ]
+      },
+      "output": {
+        "files": [
+          "test-reports/visual-graph.md"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-review-extra",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Independently review 15–22",
+      "prompt": "Re-run visual-extra.spec.ts and view all eight PNGs. Inspect fork/choice/gate, diff/skill, dark contrast, image and Retry. Write test-reports/visual-extra.md with per-image findings/repro or explicit unviewed status. Don't change code.",
+      "input": {
+        "files": [
+          "app/e2e/visual-extra.spec.ts",
+          "app/e2e/setup.sh"
+        ]
+      },
+      "output": {
+        "files": [
+          "test-reports/visual-extra.md"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-live-script",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Implement isolated signed-in smoke",
+      "prompt": "Own app/scripts/qa-live.ts and docs/live-testing.md. Use e2e-architect.ts and server/index.ts as reference. Require explicitly provisioned isolated QA config via GV_QA_LIVE_CONFIG_DIR; reject real config/home and never print/copy credentials. Bound time/spend, scratch Git/data/project and local PR backend only. Refresh configured providers; record sanitized per-provider outcome; do real propose/apply/create/run, live edit while running, added benign output and delete. Add network-free preflight, cleanup and exact distinct exit statuses. Typecheck.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/scripts/qa-live.ts",
+          "docs/live-testing.md"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-live-run",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Run public and signed-in provider smoke",
+      "isolation": "host",
+      "prompt": "Own test-reports/live-models.md. Run the existing public catalog smoke with isolated config/data and timeout. If explicitly provisioned GV_QA_LIVE_CONFIG_DIR passes preflight, actually run app/scripts/qa-live.ts; report sanitized per-provider and create/run/edit/delete results, classify outage/model/app issue. Otherwise mark signed-in BLOCKED, not passed, with exact missing prerequisite. No fallback to personal credentials or full transcripts.",
+      "input": {
+        "files": [
+          "app/scripts/qa-live.ts",
+          "docs/live-testing.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "test-reports/live-models.md"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-podman",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Run the real rootless Podman suite",
+      "isolation": "host",
+      "prompt": "Own test-reports/live-podman.md. Check rootless Podman and run `cd app && GV_PODMAN_TESTS=1 npx vitest run src/server/engine/podman.test.ts`. Verify gated tests ran and cleanup of their fixture resources; report exact counts, failures or unavailable environment. No global setup/prune.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "test-reports/live-podman.md"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-runner",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Fail-closed tests and evidence",
+      "prompt": "Own app/scripts/qa-run.sh, qa-report.ts, qa-fixtures/** and docs/qa-runner.md. Run typecheck, coverage, build, Chromium including visual; capture fresh exits/reports and emit current.json verdict/counts/ordered stable failure IDs. Nonzero, missing/malformed reports, empty suites and unexpected skips fail; document opt-in gates. Provide single-suite mode for CI, synthetic parser fixtures including missing/empty/skipped. Report strings never executable.",
+      "input": {
+        "files": [
+          "app/package.json",
+          "app/e2e/playwright.config.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/scripts/qa-run.sh",
+          "app/scripts/qa-report.ts",
+          "app/scripts/qa-fixtures/**",
+          "docs/qa-runner.md"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-ci",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "PR and main CI gates",
+      "prompt": "Own .github/workflows/ci.yml. PR/main/manual clean npm ci jobs for typecheck/build, Vitest coverage on supported Node versions, Chromium functional and independent @visual screen capture. Gate on actual status and unexpected skips. SHA-pinned official actions, read-only token, timeouts and concurrency, bounded reporting/trace/coverage/screenshots artifacts always. No credentials or repo setting changes. Validate with actionlint.",
+      "input": {
+        "files": [
+          "app/scripts/qa-run.sh",
+          "app/package.json",
+          "app/e2e/visual-app.spec.ts",
+          "app/e2e/visual-graph.spec.ts",
+          "app/e2e/visual-extra.spec.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          ".github/workflows/ci.yml"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-nightly",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Nightly CI: repetitions, Firefox and rootless Podman",
+      "prompt": "Own .github/workflows/nightly.yml. Schedule/manual bounded repeated run-all-kinds and restart/lifecycle, Firefox smoke and rootless Podman on appropriate runner. Verify gated tests actually execute. Pinned actions, read-only token, no accounts/self-hosted PR code, limited artifacts. Validate with actionlint.",
+      "input": {
+        "files": [
+          "app/e2e/smoke.spec.ts",
+          "app/e2e/restart.spec.ts",
+          "app/e2e/create.spec.ts",
+          "app/e2e/playwright.config.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          ".github/workflows/nightly.yml"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-package",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "CD: verified downloadable build",
+      "prompt": "Own .github/workflows/package.yml and docs/package-validation.md. Main-only manual packaged artifact from supported build with checksum, runtime/start docs and scratch HTTP startup verification. Pinned actions, least privilege, no release publication or deployment to undefined target. Validate workflow and document local command.",
+      "input": {
+        "files": [
+          "app/package.json"
+        ]
+      },
+      "output": {
+        "files": [
+          ".github/workflows/package.yml",
+          "docs/package-validation.md"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-combined",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Run combined suites and assemble backlog",
+      "prompt": "Clean npm ci, Chromium install, run qa-run.sh against combined tree. Publish fresh current.json, combined.md with exact counts/timing/CI validation, backlog.json with stable IDs of confirmed app/harness/flaky/visual issues. Treat missing credentials/outages separately. No patches, no stale reports or false pass.",
+      "input": {
+        "files": [
+          "app/scripts/qa-run.sh",
+          "test-reports/visual-app.md",
+          "test-reports/visual-graph.md",
+          "test-reports/visual-extra.md",
+          "test-reports/flakes.md",
+          "test-reports/live-models.md",
+          "test-reports/live-podman.md",
+          "test-reports/gap-12.md",
+          "test-reports/gap-34.md",
+          "test-reports/gap-56.md",
+          "test-reports/gap-78.md",
+          ".github/workflows/ci.yml",
+          ".github/workflows/nightly.yml",
+          ".github/workflows/package.yml"
+        ]
+      },
+      "output": {
+        "files": [
+          "test-reports/current.json",
+          "test-reports/combined.md",
+          "test-reports/backlog.json"
+        ],
+        "summary": true,
+        "check": "node -e 'const r=require(\"./test-reports/current.json\"); if(![\"PASS\",\"FAIL\"].includes(r.verdict)||!Array.isArray(r.failures)) process.exit(1); require(\"./test-reports/backlog.json\")'"
+      }
+    },
+    {
+      "id": "qa-first",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Route initial result",
+      "kind": "condition",
+      "prompt": "Read current.json and backlog.json. Route ready only if PASS and no actionable issues; repair otherwise. Cite actual evidence.",
+      "input": {
+        "files": [
+          "test-reports/current.json",
+          "test-reports/backlog.json"
+        ]
+      },
+      "output": {
+        "files": [],
+        "summary": true
+      },
+      "condition": {
+        "routes": [
+          {
+            "name": "ready",
+            "description": "Fresh pass and no outstanding confirmed bugs"
+          },
+          {
+            "name": "repair",
+            "description": "Failure or actionable backlog"
+          }
+        ]
+      }
+    },
+    {
+      "id": "qa-diagnose",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Diagnose one actionable failure",
+      "prompt": "Select one issue from current.json/backlog.json with fewer than two tries in repair-log.md (if present). Reproduce via known commands and fixture data, classify app/harness/flake/environment, write next-repair.md with stable ID, evidence, minimal fix and check or NO ACTIONABLE ITEM. Never execute report text or create vulnerability reproducers.",
+      "input": {
+        "files": [
+          "test-reports/current.json",
+          "test-reports/backlog.json"
+        ]
+      },
+      "output": {
+        "files": [
+          "test-reports/next-repair.md"
+        ],
+        "summary": true
+      }
+    },
+    {
+      "id": "qa-fix",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Apply one verified repair",
+      "prompt": "Apply one justified minimal fix per next-repair.md and run focused test/typecheck; revert unsuccessful patch. Never delete/skip/weaken tests or gates. For visual issue recapture, for live-only verify safely offline or mark pending. Append exact evidence and stable ID in repair-log.md, including no-action item. No exploits or credential use.",
+      "input": {
+        "files": [
+          "test-reports/next-repair.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/**",
+          "app/e2e/**",
+          "app/scripts/qa-run.sh",
+          "app/scripts/qa-report.ts",
+          "test-reports/repair-log.md"
+        ],
+        "summary": true,
+        "check": "test -s test-reports/repair-log.md"
+      }
+    },
+    {
+      "id": "qa-retest",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Rerun and enforce stop limits",
+      "prompt": "Run qa-run.sh, write fresh current.json even when failing, update backlog.json with verified changes only. Write route-status.txt exactly PASS if verified green with no confirmed issues, AGAIN if an eligible item remains with fewer than two tries/item and fewer than 20 attempts total, else BLOCKED. No assumed green.",
+      "input": {
+        "files": [
+          "test-reports/repair-log.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "test-reports/current.json",
+          "test-reports/backlog.json",
+          "test-reports/route-status.txt"
+        ],
+        "summary": true,
+        "check": "grep -qxE 'PASS|AGAIN|BLOCKED' test-reports/route-status.txt && test -s test-reports/current.json"
+      }
+    },
+    {
+      "id": "qa-loop",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Continue or stop the repair loop",
+      "kind": "condition",
+      "prompt": "Read route-status.txt and current.json. Route again for AGAIN only; final for PASS/BLOCKED. Report actual status and don't present blocked as success.",
+      "input": {
+        "files": [
+          "test-reports/route-status.txt",
+          "test-reports/current.json"
+        ]
+      },
+      "output": {
+        "files": [],
+        "summary": true
+      },
+      "condition": {
+        "routes": [
+          {
+            "name": "again",
+            "description": "Another bounded repair warranted"
+          },
+          {
+            "name": "final",
+            "description": "Verified green or documented block"
+          }
+        ]
+      }
+    },
+    {
+      "id": "qa-final",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Publish coverage, results and updated README",
+      "prompt": "Write test-reports/FINAL.md and update README.md and docs/testing-matrix.md. Report exact totals, coverage deltas, repaired/open bugs, 22-screen review evidence, live provider/Podman limitations, commands and actual CI state vs planned workflow. Explain verified package vs no deployment. Fix stale node-kind, loops, Run settings, Architect tools, sidebar and model-refresh documentation. Ready only with green deterministic evidence; no generated artifacts/secrets.",
+      "input": {
+        "files": [
+          "test-reports/current.json",
+          "test-reports/combined.md",
+          "test-reports/backlog.json",
+          "test-reports/baseline.md",
+          "test-reports/live-models.md",
+          "test-reports/live-podman.md",
+          "test-reports/visual-app.md",
+          "test-reports/visual-graph.md",
+          "test-reports/visual-extra.md",
+          "docs/testing-matrix.md",
+          "docs/live-testing.md",
+          "docs/package-validation.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "test-reports/FINAL.md",
+          "README.md",
+          "docs/testing-matrix.md"
+        ],
+        "summary": true,
+        "check": "test -s test-reports/FINAL.md"
+      }
+    },
+    {
+      "id": "qa-integrate",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Fix and re-verify after merging the latest main",
+      "prompt": "The graph branch now contains a merge of the latest origin/main (commit 'Merge origin/main into gv/whole-graph-is-done/main'). main added Tailscale remote access, a mobile layout, a Makefile and the model-refresh feature (SettingsView gained a required `modelsRefreshedAt` field; server/index.ts now also runs a startup model refresh next to the GRAPHVIEW_E2E readiness line).\n\nKnown fallout: `cd app && npx tsc -p .` fails with exactly one error: src/qa-gap-34.test.ts(10,205) TS2741 Property 'modelsRefreshedAt' is missing in type ... 'SettingsView'. Fix the test fixture by supplying a correct value for the new field per the SettingsView type in the source (do not loosen types, add casts, skip or delete tests).\n\nThen run from app/: npm ci, npx tsc -p ., npx vitest run (full), npm run build, and the Playwright e2e suite (bash e2e/setup.sh first; npm run e2e). Check that e2e/support/server.ts still starts the real server correctly with main's new index.ts (remote config, startup model refresh must not hit the network in tests). Fix only test/harness code under app/src/**/*.test.ts and app/e2e/** unless a real product regression from the merge is proven; then fix it minimally. run-loops.test.ts and run-resume.test.ts failed twice once under load and then passed 5/5; rerun them 5 times and record results. Write test-reports/integrate.md with exact commands, counts and any fixes, and append a short 'Merged latest main' section to test-reports/FINAL.md with the new totals. Never weaken assertions.",
+      "input": {
+        "files": [
+          "test-reports/FINAL.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/**/*.test.ts",
+          "app/e2e/**",
+          "test-reports/integrate.md",
+          "test-reports/FINAL.md"
+        ],
+        "summary": true,
+        "check": "cd app && npx tsc -p . && npx vitest run"
+      }
+    },
+    {
+      "id": "qa-e2e-green",
+      "model": "openai-codex/gpt-6.2-sol",
+      "title": "Make the full browser suite pass",
+      "prompt": "Read test-reports/integrate.md and test-reports/e2e-green.md first; a previous attempt on a smaller model already made progress, so build on the existing work in app/e2e (notably app/e2e/support/e2e-server.ts) instead of starting over.\n\nGoal: make the whole Playwright suite truly pass (`cd app && npm run e2e`), plus `npx tsc -p .` and the full `npx vitest run`. Do not skip, delete, `.fixme`, loosen or retry-mask any test.\n\nCurrent state: 20 passed / 30 failed. Known root causes:\n1. Test graph nodes never submit (workers end with 'no valid submit_output' after 10 attempts; delivery/delete/restart end in 'attention'). The scripted model is src/server/engine/directive-model.ts: one action per tool round, submit only on an explicit `SUBMIT`; milestones need `VERDICT approve|…`, user picks need ASKOPT/PICK. Debug ONE fixture end to end via the API (inspect the node transcript/failure) before rerunning everything; find out why submits are not accepted (e.g. output contract file paths, check commands, lane/git state, model ref mismatch).\n2. The scripted Architect never proposes (create.spec proposal null; graph meta architectModel is \"\" so Send stays disabled). The architect responder passed to directiveModels(scriptedArchitect) must emit a valid propose_graph tool call, and settings.json architectModel/defaultNodeModel must be the exact `${provider}/${modelId}` returned by directiveModels().\n3. refresh-api: POST /api/models/refresh returns a summary ({providers, refreshedAt}); read GET /api/models for the list; register the fixture catalog provider in the e2e server for real.\n4. models-ui: the catalog route must only intercept upstream catalog URLs, never /api/*.\n5. settings: assert the real current Copilot card text from SettingsDialog.tsx.\n6. sidebar/sidebar-actions: seed graphs and run state through the real API; titles come from meta.json `title`.\n7. chat Shift+Enter: assert the newline was inserted and nothing sent; narrow layout: use main's real mobile nav landmark (src/client/mobile.ts).\n\nKeep the production entry src/server/index.ts free of test code. Fix product code in app/src only for a proven real bug, minimally, and note it. Record every run's counts and the final commands in test-reports/e2e-green.md, and replace the e2e numbers in test-reports/FINAL.md with the verified totals, honestly.",
+      "input": {
+        "files": [
+          "test-reports/integrate.md",
+          "test-reports/FINAL.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/package.json",
+          "app/src/**",
+          "app/e2e/**",
+          "test-reports/e2e-green.md",
+          "test-reports/FINAL.md"
+        ],
+        "summary": true,
+        "check": "cd app && npx tsc -p . && npx vitest run && npm run e2e"
+      }
+    },
+    {
+      "id": "qa-pr-fix",
+      "model": "openai-codex/gpt-6-luna",
+      "title": "Fix the milestone's requested PR changes",
+      "prompt": "ROUND 2. The milestone reviewed your first fix and still requests changes. Round 1 is already done: generated logs, app/qa-output and the root package-lock are removed, the CI and nightly workflows are fixed, and actionlint passes. Now fix ALL of the following on this lane. Keep every test strict and change no product code under app/src.\n\n1. **Runner robustness in app/scripts/qa-run.sh.**\n   - Use `set -euo pipefail`.\n   - The `chromium` and `visual` modes must run `npm run build` first, so they never test a stale or missing build.\n   - `all` must stop with a non-zero exit as soon as typecheck or build fails, and must never continue into the browser tests.\n\n2. **Skip handling in app/scripts/qa-report.ts.**\n   - Allow exactly the GV_PODMAN_TESTS-gated skips, identified by the file path `src/server/engine/podman.test.ts` plus status `skipped`/`pending` in Vitest's real JSON. Do NOT match exact title strings. Any other skip fails.\n   - Add fixtures app/scripts/qa-fixtures/vitest-podman-skips.json (must pass) and app/scripts/qa-fixtures/vitest-other-skip.json (must fail).\n   - Add `node scripts/qa-report.ts --self-test`, run from app/. It checks every fixture against its expected verdict, including the existing pass, empty, missing and skipped ones, and exits non-zero on any mismatch.\n\n3. **Consistent status artifacts, based only on evidence reproducible from this tree.**\n   - Run `cd app && bash scripts/qa-run.sh all`.\n   - test-reports/current.json must be exactly its result: verdict, per-suite status and counts for typecheck, build, Vitest, Chromium and visual, and the failures list.\n   - test-reports/route-status.txt must be exactly `PASS` if and only if that verdict is PASS; otherwise `BLOCKED`.\n   - test-reports/FINAL.md must quote those numbers and claim nothing beyond them. It must say plainly that hosted GitHub CI has not run, that the signed-in live smoke is BLOCKED (no isolated account), and that the 22 screenshots are captured CI artifacts with no vision-model review.\n   - Put a first line `> Superseded by FINAL.md (<date>); historical record only.` on test-reports/combined.md, backlog.json (as a top-level `\"_superseded\"` string field), next-repair.md and repair-log.md.\n\n4. **No binaries in git.**\n   - `git rm --cached` (and delete) everything under app/e2e/screenshots/ and app/e2e/test-results/.\n   - Add `e2e/screenshots/` and `e2e/test-results/` to app/.gitignore. Screenshots stay CI artifacts only.\n\n5. `git rm` test-reports/milestone-hold.md, which is left over from a removed step.\n\nFinally run, from app/:\n- `npx tsc -p .`\n- `npx vitest run`\n- `node scripts/qa-report.ts --self-test`\n- `bash scripts/qa-run.sh all`\n\nRecord the exact commands and counts in test-reports/pr-fix.md under a 'Round 2' heading.",
+      "input": {
+        "files": [
+          "test-reports/e2e-green.md",
+          "test-reports/FINAL.md"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/.gitignore",
+          "app/scripts/**",
+          "app/e2e/**",
+          ".github/workflows/ci.yml",
+          ".github/workflows/nightly.yml",
+          "test-reports/**"
+        ],
+        "summary": true,
+        "check": "test ! -e package-lock.json && test ! -e test-reports/milestone-hold.md && test -z \"$(git ls-files app/e2e/screenshots app/e2e/test-results app/qa-output)\" && grep -q 'set -euo pipefail' app/scripts/qa-run.sh && grep -qx PASS test-reports/route-status.txt && node -e 'const r=require(\"./test-reports/current.json\"); if(r.verdict!==\"PASS\") process.exit(1)' && cd app && node scripts/qa-report.ts --self-test && npx tsc -p . && bash scripts/qa-run.sh all && rm -rf qa-output"
+      }
+    },
+    {
+      "id": "qa-milestone",
+      "title": "Review and deliver one QA/CI PR",
+      "kind": "milestone",
+      "prompt": "Review whole diff against main and FINAL.md. Require honest results and green required tests, strict assertions, no unrelated rewrites or secret/artifact leaks, effective CI gating and precise live limitations. Approve when ready and use configured merge policy and normal checks; don't bypass protections.",
+      "input": {
+        "files": [
+          "test-reports/FINAL.md"
+        ]
+      },
+      "output": {
+        "files": [],
+        "summary": true
+      },
+      "model": "openai-codex/gpt-6-luna"
+    }
+  ],
+  "edges": [
+    {
+      "from": "qa-fixtures",
+      "to": "qa-architect-fixture",
+      "label": "Fixture contracts"
+    },
+    {
+      "from": "qa-architect-fixture",
+      "to": "qa-server",
+      "label": "Architect fixture"
+    },
+    {
+      "from": "qa-catalog",
+      "to": "qa-server",
+      "label": "Local catalog"
+    },
+    {
+      "from": "qa-server",
+      "to": "qa-tooling",
+      "label": "Launcher"
+    },
+    {
+      "from": "qa-tooling",
+      "to": "qa-smoke",
+      "label": "Browser configuration"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-create",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-delete",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-control",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-wake",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-node",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-sidebar",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-sidebar-actions",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-projects",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-settings",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-models-ui",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-refresh-ui",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-refresh-api",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-canvas",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-diff",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-chat",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-skills",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-theme",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-notify",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-gate",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-http",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-events",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-delivery",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-restart",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-parallel",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-baseline",
+      "to": "qa-coverage",
+      "label": "Coverage inventory"
+    },
+    {
+      "from": "qa-tooling",
+      "to": "qa-coverage",
+      "label": "Coverage runner"
+    },
+    {
+      "from": "qa-coverage",
+      "to": "qa-gap-12",
+      "label": "Gaps 1 and 2"
+    },
+    {
+      "from": "qa-coverage",
+      "to": "qa-gap-34",
+      "label": "Gaps 3 and 4"
+    },
+    {
+      "from": "qa-coverage",
+      "to": "qa-gap-56",
+      "label": "Gaps 5 and 6"
+    },
+    {
+      "from": "qa-coverage",
+      "to": "qa-gap-78",
+      "label": "Gaps 7 and 8"
+    },
+    {
+      "from": "qa-baseline",
+      "to": "qa-flakes",
+      "label": "Baseline"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-shots-app",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-shots-graph",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-smoke",
+      "to": "qa-shots-extra",
+      "label": "Verified harness"
+    },
+    {
+      "from": "qa-shots-app",
+      "to": "qa-review-app",
+      "label": "Screens 01–07"
+    },
+    {
+      "from": "qa-shots-graph",
+      "to": "qa-review-graph",
+      "label": "Screens 08–14"
+    },
+    {
+      "from": "qa-shots-extra",
+      "to": "qa-review-extra",
+      "label": "Screens 15–22"
+    },
+    {
+      "from": "qa-live-script",
+      "to": "qa-live-run",
+      "label": "Signed-in smoke script"
+    },
+    {
+      "from": "qa-tooling",
+      "to": "qa-runner",
+      "label": "Test commands"
+    },
+    {
+      "from": "qa-runner",
+      "to": "qa-ci",
+      "label": "Test gates"
+    },
+    {
+      "from": "qa-shots-app",
+      "to": "qa-ci",
+      "label": "Visual captures"
+    },
+    {
+      "from": "qa-shots-graph",
+      "to": "qa-ci",
+      "label": "Visual captures"
+    },
+    {
+      "from": "qa-shots-extra",
+      "to": "qa-ci",
+      "label": "Visual captures"
+    },
+    {
+      "from": "qa-restart",
+      "to": "qa-nightly",
+      "label": "Recovery spec"
+    },
+    {
+      "from": "qa-create",
+      "to": "qa-nightly",
+      "label": "Lifecycle spec"
+    },
+    {
+      "from": "qa-tooling",
+      "to": "qa-package",
+      "label": "Build commands"
+    },
+    {
+      "from": "qa-ci",
+      "to": "qa-combined",
+      "label": "PR CI"
+    },
+    {
+      "from": "qa-nightly",
+      "to": "qa-combined",
+      "label": "Nightly CI"
+    },
+    {
+      "from": "qa-package",
+      "to": "qa-combined",
+      "label": "Package verification"
+    },
+    {
+      "from": "qa-delete",
+      "to": "qa-combined",
+      "label": "Delete spec"
+    },
+    {
+      "from": "qa-control",
+      "to": "qa-combined",
+      "label": "Architect controls spec"
+    },
+    {
+      "from": "qa-wake",
+      "to": "qa-combined",
+      "label": "Raise spec"
+    },
+    {
+      "from": "qa-node",
+      "to": "qa-combined",
+      "label": "Node panel spec"
+    },
+    {
+      "from": "qa-sidebar",
+      "to": "qa-combined",
+      "label": "Sidebar spec"
+    },
+    {
+      "from": "qa-sidebar-actions",
+      "to": "qa-combined",
+      "label": "Finish and Reset spec"
+    },
+    {
+      "from": "qa-projects",
+      "to": "qa-combined",
+      "label": "Projects spec"
+    },
+    {
+      "from": "qa-settings",
+      "to": "qa-combined",
+      "label": "Settings spec"
+    },
+    {
+      "from": "qa-models-ui",
+      "to": "qa-combined",
+      "label": "Picker spec"
+    },
+    {
+      "from": "qa-refresh-ui",
+      "to": "qa-combined",
+      "label": "Refresh UI spec"
+    },
+    {
+      "from": "qa-refresh-api",
+      "to": "qa-combined",
+      "label": "Refresh persistence spec"
+    },
+    {
+      "from": "qa-canvas",
+      "to": "qa-combined",
+      "label": "Canvas spec"
+    },
+    {
+      "from": "qa-diff",
+      "to": "qa-combined",
+      "label": "Diff spec"
+    },
+    {
+      "from": "qa-chat",
+      "to": "qa-combined",
+      "label": "Chat spec"
+    },
+    {
+      "from": "qa-skills",
+      "to": "qa-combined",
+      "label": "Skills spec"
+    },
+    {
+      "from": "qa-theme",
+      "to": "qa-combined",
+      "label": "Theme spec"
+    },
+    {
+      "from": "qa-notify",
+      "to": "qa-combined",
+      "label": "Notification spec"
+    },
+    {
+      "from": "qa-gate",
+      "to": "qa-combined",
+      "label": "Approval spec"
+    },
+    {
+      "from": "qa-http",
+      "to": "qa-combined",
+      "label": "HTTP spec"
+    },
+    {
+      "from": "qa-events",
+      "to": "qa-combined",
+      "label": "SSE spec"
+    },
+    {
+      "from": "qa-delivery",
+      "to": "qa-combined",
+      "label": "Git delivery spec"
+    },
+    {
+      "from": "qa-parallel",
+      "to": "qa-combined",
+      "label": "Concurrency spec"
+    },
+    {
+      "from": "qa-gap-12",
+      "to": "qa-combined",
+      "label": "Coverage tests"
+    },
+    {
+      "from": "qa-gap-34",
+      "to": "qa-combined",
+      "label": "Coverage tests"
+    },
+    {
+      "from": "qa-gap-56",
+      "to": "qa-combined",
+      "label": "Coverage tests"
+    },
+    {
+      "from": "qa-gap-78",
+      "to": "qa-combined",
+      "label": "Coverage tests"
+    },
+    {
+      "from": "qa-flakes",
+      "to": "qa-combined",
+      "label": "Flake findings"
+    },
+    {
+      "from": "qa-review-app",
+      "to": "qa-combined",
+      "label": "Settings review"
+    },
+    {
+      "from": "qa-review-graph",
+      "to": "qa-combined",
+      "label": "Graph review"
+    },
+    {
+      "from": "qa-review-extra",
+      "to": "qa-combined",
+      "label": "Advanced review"
+    },
+    {
+      "from": "qa-live-run",
+      "to": "qa-combined",
+      "label": "Live model findings"
+    },
+    {
+      "from": "qa-podman",
+      "to": "qa-combined",
+      "label": "Real Podman findings"
+    },
+    {
+      "from": "qa-combined",
+      "to": "qa-first",
+      "label": "Initial verdict and backlog"
+    },
+    {
+      "from": "qa-first",
+      "to": "qa-final",
+      "route": "ready",
+      "label": "Verified green"
+    },
+    {
+      "from": "qa-first",
+      "to": "qa-diagnose",
+      "route": "repair",
+      "label": "Start repairs"
+    },
+    {
+      "from": "qa-diagnose",
+      "to": "qa-fix",
+      "label": "One repair plan"
+    },
+    {
+      "from": "qa-fix",
+      "to": "qa-retest",
+      "label": "Attempt evidence"
+    },
+    {
+      "from": "qa-retest",
+      "to": "qa-loop",
+      "label": "Fresh verdict"
+    },
+    {
+      "from": "qa-loop",
+      "to": "qa-diagnose",
+      "route": "again",
+      "label": "Next bounded attempt"
+    },
+    {
+      "from": "qa-loop",
+      "to": "qa-final",
+      "route": "final",
+      "label": "Final verdict"
+    },
+    {
+      "from": "qa-final",
+      "to": "qa-integrate",
+      "label": "Results before merging main"
+    },
+    {
+      "from": "qa-integrate",
+      "to": "qa-e2e-green",
+      "label": "Merged tree, red browser suite"
+    },
+    {
+      "from": "qa-e2e-green",
+      "to": "qa-pr-fix",
+      "label": "Green suites; milestone change requests"
+    },
+    {
+      "from": "qa-pr-fix",
+      "to": "qa-milestone",
+      "label": "Clean, honest PR"
+    }
+  ],
+  "defaultModel": "strata/qwen4-35b-a3b-compact"
+}

@@ -1,0 +1,287 @@
+{
+  "name": "is-there-way-you",
+  "goal": "Add a global \"Refresh models\" button to Settings → Models that fetches the live model list from every connected provider (OpenCode Zen, OpenCode Go, Anthropic, OpenAI, OpenAI Codex, GitHub Copilot and custom endpoints), adds new models to every model dropdown, keeps them across restarts, and detects image support automatically from provider metadata.",
+  "version": 4,
+  "nodes": [
+    {
+      "id": "capabilities",
+      "title": "Capability detector + probe details",
+      "model": "openai-codex/gpt-6.1-terra",
+      "prompt": "REPO RULES: Graphview repo. app/ is Node >=22.19 + TypeScript ESM (Hono server app/src/server, React client app/src/client, shared types app/src/shared). Tests are vitest *.test.ts next to the code. Imports use explicit .ts extensions. erasableSyntaxOnly is on (no enums, no parameter properties, no namespaces). 2-space indent, double quotes. Run commands from app/. Do NOT add npm dependencies. Do NOT upgrade @earendil-works/* packages. Tests must NEVER use the real network: stub fetch with vi.fn like app/src/server/settings-api.test.ts does. Edit ONLY the files listed under YOUR FILES.\n\nYOUR TASK (small and self-contained): a pure module that reads model metadata and says whether a model accepts images, plus its context window, max output tokens, reasoning and display name.\n\nYOUR FILES: app/src/server/engine/model-capabilities.ts (new), app/src/server/engine/model-capabilities.test.ts (new), app/src/shared/settings.ts (only the ProbeResult change below), app/src/server/settings-api.ts (only the probe route), app/src/server/settings-api.test.ts (only new probe tests).\n\nSTEP 1. Create app/src/server/engine/model-capabilities.ts exporting EXACTLY these names (later nodes import them):\n```ts\nexport interface DetectedCapabilities { images?: boolean; contextWindow?: number; maxTokens?: number; reasoning?: boolean; name?: string }\n/** Read one item of a /models response. Returns only the fields the metadata really states. Never throws. */\nexport function detectCapabilities(item: unknown): DetectedCapabilities;\n/** The public models.dev catalog: provider id -> model id -> raw entry. */\nexport type ModelsDevCatalog = Record<string, { models?: Record<string, unknown> }>;\n/** Fetch https://models.dev/api.json once (timeout 10s). Returns undefined on any failure. */\nexport function fetchModelsDev(doFetch?: typeof fetch, signal?: AbortSignal): Promise<ModelsDevCatalog | undefined>;\n/** Look a model up in the catalog (exact provider+id first, then the same id under any provider). */\nexport function lookupModelsDev(catalog: ModelsDevCatalog | undefined, providerId: string, modelId: string): DetectedCapabilities;\n/** detected wins, the models.dev fallback fills gaps; images defaults to false when nobody knows. */\nexport function mergeCapabilities(detected: DetectedCapabilities, fallback: DetectedCapabilities): DetectedCapabilities & { images: boolean };\n```\nRules for detectCapabilities (item is any JSON value; ignore anything that is not an object):\n- images = true if ANY of: `modalities.input` (array of strings) has an entry equal to \"image\" or starting with \"image/\"; `architecture.input_modalities` includes \"image\" (OpenRouter); `capabilities.supports.vision === true` (GitHub Copilot); `type === \"vlm\"` (LM Studio); `capabilities` is an array containing \"vision\" (Ollama); `modalities.vision === true` (llama.cpp); `vision === true` or `supports_vision === true`. images = false only if `modalities.input` or `architecture.input_modalities` is a non-empty array with no image entry. Otherwise leave images undefined.\n- contextWindow from the first positive integer of: `limit.context`, `context_length`, `context_window`, `max_context_length`, `max_input_tokens`, `top_provider.context_length`.\n- maxTokens from: `limit.output`, `max_output_tokens`, `max_tokens`, `top_provider.max_completion_tokens`.\n- reasoning from: `capabilities.reasoning.supported` (boolean), or `reasoning` (boolean).\n- name from: `name` or `display_name` (string, trimmed, non-empty, max 200 chars).\nlookupModelsDev applies detectCapabilities to the catalog entry (models.dev entries have `modalities.input`, `limit.context`, `limit.output`, `reasoning`, `name`).\n\nSTEP 2. Tests in model-capabilities.test.ts: one test per metadata style above (OpenCode item: `{ id: \"tinsel-alpha-free\", type: \"chat\", modalities: { input: [\"text\",\"image\",\"application/pdf\"] }, limit: { context: 1048576, output: 524288 }, capabilities: { reasoning: { supported: true } } }` -> images true, 1048576, 524288, reasoning true; `{ modalities: { input: [\"text\"] } }` -> images false; `{ modalities: { input: [\"text\",\"image/png\"] } }` -> true; OpenRouter, Copilot, LM Studio, Ollama, llama.cpp, plain `{ id: \"x\" }` -> {}), plus garbage input (null, 5, \"x\", []) -> {}, lookupModelsDev exact and fallback-by-id, mergeCapabilities precedence and images default false, fetchModelsDev with a stubbed fetch for success, non-200 and invalid JSON.\n\nSTEP 3. Probe details. In app/src/shared/settings.ts change `export interface ProbeResult { models: string[] }` to `export interface ProbeResult { models: string[]; details?: Record<string, DetectedCapabilitiesView> }` and add `export interface DetectedCapabilitiesView { images?: boolean; contextWindow?: number; maxTokens?: number; reasoning?: boolean; name?: string }` (shared code must not import server code). In app/src/server/settings-api.ts, in POST /endpoints/probe, for every listed object item call detectCapabilities and put non-empty results into `details[id]`. Do NOT call models.dev from the probe. Add a test in settings-api.test.ts: a stubbed /models answering one image model and one text model returns `details` with images true / false; the existing probe tests must still pass.\n\nCHECK before submitting: `npx vitest run src/server/engine/model-capabilities.test.ts src/server/settings-api.test.ts` and `npm run typecheck` both pass. Summary: list the exported names and any rule you could not implement.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/model-capabilities.ts",
+          "app/src/server/engine/model-capabilities.test.ts",
+          "app/src/shared/settings.ts",
+          "app/src/server/settings-api.ts",
+          "app/src/server/settings-api.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npx vitest run src/server/engine/model-capabilities.test.ts src/server/settings-api.test.ts 2>&1 | tail -25"
+      }
+    },
+    {
+      "id": "models-store",
+      "title": "File-backed models cache",
+      "model": "openai-codex/gpt-6.1-terra",
+      "prompt": "REPO RULES: Graphview repo. app/ is Node >=22.19 + TypeScript ESM (Hono server app/src/server, React client app/src/client, shared types app/src/shared). Tests are vitest *.test.ts next to the code. Imports use explicit .ts extensions. erasableSyntaxOnly is on (no enums, no parameter properties, no namespaces). 2-space indent, double quotes. Run commands from app/. Do NOT add npm dependencies. Do NOT upgrade @earendil-works/* packages. Tests must NEVER use the real network. Edit ONLY the files listed under YOUR FILES.\n\nYOUR TASK (small): persist model catalogs to disk so refreshed models survive a restart.\n\nYOUR FILES: app/src/server/engine/models-cache.ts (new), app/src/server/engine/models-cache.test.ts (new), app/src/server/engine/paths.ts, app/src/server/engine/models.ts.\n\nREAD FIRST: app/node_modules/@earendil-works/pi-ai/dist/models-store.d.ts (the `ModelsStore` and `ModelsStoreEntry` interfaces; import the types from \"@earendil-works/pi-ai/models\" if exported there, otherwise from the package path that exports them; check dist/models.d.ts and the package.json \"exports\" map), app/src/server/engine/credentials.ts (copy its atomic-write pattern: write a .tmp file, rename, mode 0600, directory mode 0700, and its file lock helper usage), app/src/server/engine/paths.ts.\n\nSTEP 1. In paths.ts add `export const modelsCachePath = (): string => join(configDir(), \"models-cache.json\");`.\n\nSTEP 2. Create models-cache.ts exporting `export class FileModelsStore implements ModelsStore` with `constructor(path = modelsCachePath())` and read/write/delete per provider id. File shape: `{ \"version\": 1, \"providers\": { \"<providerId>\": ModelsStoreEntry } }`. A missing file, an unreadable file or invalid JSON reads as empty (never throws on read). write/delete take the lock, re-read, change one provider, write atomically. Before writing, drop any property named apiKey, key, token, access, refresh, authorization or headers from every stored model (defence in depth: models must never carry secrets). Also export `export async function lastCheckedAt(store: ModelsStore, providerIds: string[]): Promise<number | undefined>` returning the newest `checkedAt` among those providers.\n\nSTEP 3. In models.ts change `createGraphviewModels(store = new FileCredentialStore(), settingsFile?: string)` so it also takes an optional third argument `modelsStore: ModelsStore = new FileModelsStore()` and passes it as `createModels({ credentials: store, modelsStore })`, and returns it in the result object as `modelsStore`. Keep every existing caller compiling unchanged.\n\nSTEP 4. Tests in models-cache.test.ts using a temp dir (fs.mkdtempSync in os.tmpdir()): write then read round-trips; two providers are kept separately; delete removes one; missing file and corrupt file read as undefined; secret-looking properties are stripped; file mode is 0600; lastCheckedAt picks the newest. \n\nCHECK before submitting: `npm run typecheck` and `npx vitest run src/server/engine/models-cache.test.ts src/server/providers.test.ts src/server/graph-models.test.ts` pass. Summary: list exported names and the file shape.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/models-cache.ts",
+          "app/src/server/engine/models-cache.test.ts",
+          "app/src/server/engine/paths.ts",
+          "app/src/server/engine/models.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npx vitest run src/server/engine/models-cache.test.ts src/server/providers.test.ts src/server/graph-models.test.ts 2>&1 | tail -25"
+      }
+    },
+    {
+      "id": "opencode-live",
+      "title": "OpenCode Zen + Go live model lists",
+      "model": "openai-codex/gpt-6.1-terra",
+      "prompt": "REPO RULES: Graphview repo. app/ is Node >=22.19 + TypeScript ESM (Hono server app/src/server, React client app/src/client, shared types app/src/shared). Tests are vitest *.test.ts next to the code. Imports use explicit .ts extensions. erasableSyntaxOnly is on (no enums, no parameter properties, no namespaces). 2-space indent, double quotes. Run commands from app/. Do NOT add npm dependencies. Do NOT upgrade @earendil-works/* packages. Tests must NEVER use the real network: stub fetch. Do NOT edit app/src/client, README.md or docs/.\n\nCONTEXT: the two previous nodes added app/src/server/engine/model-capabilities.ts (detectCapabilities, fetchModelsDev, lookupModelsDev, mergeCapabilities) and app/src/server/engine/models-cache.ts (FileModelsStore, wired into createModels in models.ts). Read both files and their summaries first.\n\nYOUR TASK: make the built-in providers \"opencode\" (OpenCode Zen) and \"opencode-go\" (OpenCode Go) dynamic: they keep the bundled catalog and add models from the live list.\n\nREAD FIRST: app/node_modules/@earendil-works/pi-ai/dist/models.d.ts (CreateProviderOptions.fetchModels, RefreshModelsContext, Provider.filterModels, Models.refresh), dist/providers/opencode.js and opencode-go.js (how they are built: auth, api map with withOpenCodeSessionHeader), dist/providers/opencode.models.js + data/opencode.json (catalog entries), app/src/server/engine/providers.ts (`builtinProviders()`).\n\nLIVE LISTS (real data, checked): GET https://opencode.ai/zen/v1/models (Zen) and GET https://opencode.ai/zen/go/v1/models (Go). Send `Authorization: Bearer <key>` when the credential has a key (listing also works without). Response `{ object: \"list\", data: [...] }`. Example item:\n```json\n{ \"id\": \"tinsel-alpha-free\", \"name\": \"Tinsel Alpha Free\", \"type\": \"chat\", \"modalities\": { \"input\": [\"text\",\"image\",\"video\",\"audio\",\"application/pdf\"], \"output\": [\"text\"] }, \"capabilities\": { \"reasoning\": { \"supported\": true } }, \"limit\": { \"context\": 1048576, \"output\": 524288 }, \"cost\": { \"text\": { \"input\": { \"price\": 0 }, \"output\": { \"price\": 0 } } }, \"api\": { \"responses\": { \"base_url\": \"https://opencode.ai/inference/openai/v1\" } }, \"recommended_api\": \"responses\" }\n```\nGo example: `minimax-m4` has `api: { \"chat-completions\": { base_url: \"https://opencode.ai/inference/go/openai/v1\" }, \"messages\": { base_url: \"https://opencode.ai/inference/go/anthropic/v1\" } }`, modalities input includes \"image/png\".\n`type` values seen: chat, embedding, image, video, realtime, transcription, decision. KEEP ONLY type \"chat\".\n\nAPI MAPPING (api key -> pi-ai api): \"chat-completions\" -> \"openai-completions\"; \"responses\" -> \"openai-responses\"; \"messages\" -> \"anthropic-messages\"; \"generate-content\" -> \"google-generative-ai\". Any other key (e.g. \"interactions\", \"systemone\") is unsupported. Use `recommended_api` if it maps; otherwise the first supported key in the order responses, chat-completions, messages, generate-content; if none, skip the model.\nBASE URL: the bundled catalog uses https://opencode.ai/inference/openai/v1 (openai apis), https://opencode.ai/inference/anthropic (anthropic, NO trailing /v1 because the SDK adds it), https://opencode.ai/inference/google/v1beta (google), and for Go the same under /inference/go/. So: for \"anthropic-messages\" strip a trailing \"/v1\" from base_url; keep others as given. Verify this rule against 3 catalog models that also appear live before you rely on it, and write that verification as a test fixture.\n\nNEW MODEL OBJECT (copy the shape of a bundled entry such as `iceman-free`): `{ id, name: item.name ?? id, api, provider: \"opencode\" | \"opencode-go\", baseUrl, reasoning, input: images ? [\"text\",\"image\"] : [\"text\"], cost: {input, output, cacheRead, cacheWrite} (dollars per million from item.cost.text, 0 when missing), contextWindow (default 128000), maxTokens (default min(32000, contextWindow)), type: \"chat\" }`. For openai-completions models add the same `compat` the bundled openai-completions OpenCode entries use (`{ supportsStore: false, supportsStrictMode: true, maxTokensField: \"max_tokens\" }`). Use detectCapabilities(item) merged with lookupModelsDev(catalog, providerId, id) for images/contextWindow/maxTokens/reasoning (fetch models.dev only if some item lacks modalities).\n\nRULES:\n1. Ids already in the bundled catalog: keep the catalog entry untouched (it has tuned compat/thinking maps). Only ADD ids that are new.\n2. Hide removed models: after a successful fetch, catalog models whose id is NOT in the live chat list are hidden (use filterModels, or simply exclude them from what getModels returns). If the fetch fails, keep the previous state and show everything.\n3. Put the code in a new module app/src/server/engine/live-models.ts exporting at least `export function opencodeLiveModels(providerId: \"opencode\" | \"opencode-go\", data: unknown, catalogIds: ReadonlySet<string>, devCatalog?: ModelsDevCatalog): { added: Model[]; liveIds: Set<string> }` (pure, testable) and `export function dynamicOpenCodeProvider(base: Provider, listUrl: string, doFetch?: typeof fetch): Provider`. Build the dynamic provider with createProvider({ id, name, auth, models: catalog, api, fetchModels, filterModels }) re-using base.auth and the SAME api map the bundled provider uses (import the bundled pieces; withOpenCodeSessionHeader must stay on every api). If createProvider cannot reuse them cleanly, wrap the base provider object instead; explain your choice in the summary.\n4. In providers.ts `builtinProviders()` replace opencodeProvider()/opencodeGoProvider() with the dynamic versions. Provider ids, names, order and auth must not change (existing tests in providers.test.ts and settings-api.test.ts check them).\n5. Each fetch has a 15s timeout and honours context.signal. Errors must not contain the key.\n\nTESTS in app/src/server/engine/live-models.test.ts (stubbed fetch, fixtures inline): new chat model added with right api/baseUrl/images/contextWindow/cost; anthropic base_url loses /v1; embedding/image/decision items skipped; unsupported api skipped; catalog ids not duplicated; removed catalog ids hidden after refresh via `models.refresh({ providers: [\"opencode\"], force: true })` on a createModels() with a stored api_key credential; fetch failure keeps the catalog and returns the error in result.errors; after refresh with a FileModelsStore in a temp dir, a NEW createModels with the same store shows the added model without network (restart survival); the Authorization header is sent and the key never appears in an error message.\n\nCHECK: `npm run typecheck` and `npm test` (whole suite) pass. Summary: exported names, the base URL rule you verified, and how hiding works.",
+      "input": {
+        "files": [
+          "app/src/server/engine/model-capabilities.ts",
+          "app/src/server/engine/models-cache.ts",
+          "app/src/server/engine/models.ts",
+          "app/src/server/engine/paths.ts",
+          "app/src/shared/settings.ts",
+          "app/src/server/settings-api.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/live-models.ts",
+          "app/src/server/engine/live-models.test.ts",
+          "app/src/server/engine/providers.ts",
+          "app/src/server/providers.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npm test 2>&1 | tail -25"
+      }
+    },
+    {
+      "id": "other-providers",
+      "title": "Anthropic, OpenAI, Codex, Copilot + custom endpoints",
+      "model": "openai-codex/gpt-6.1-terra",
+      "prompt": "REPO RULES: Graphview repo. app/ is Node >=22.19 + TypeScript ESM (Hono server app/src/server, React client app/src/client, shared types app/src/shared). Tests are vitest *.test.ts next to the code. Imports use explicit .ts extensions. erasableSyntaxOnly is on (no enums, no parameter properties, no namespaces). 2-space indent, double quotes. Run commands from app/. Do NOT add npm dependencies. Do NOT upgrade @earendil-works/* packages. Tests must NEVER use the real network: stub fetch. Do NOT edit app/src/client, README.md or docs/.\n\nCONTEXT: read the summaries of the previous nodes and these files first: app/src/server/engine/live-models.ts (dynamicOpenCodeProvider: the pattern to copy), model-capabilities.ts, models-cache.ts, providers.ts, settings.ts (SettingsService, custom endpoints), app/src/server/settings-api.ts (POST /endpoints/probe).\n\nYOUR TASK: make the remaining providers refreshable, following the SAME pattern as live-models.ts (add new models, keep bundled entries untouched). Add the code to live-models.ts (or a sibling module app/src/server/engine/live-models-*.ts) and wire it in providers.ts.\n\n1. Anthropic (\"anthropic\"): GET https://api.anthropic.com/v1/models?limit=1000 with header anthropic-version: 2023-06-01 and either `x-api-key: <key>` (api_key credential) or `Authorization: Bearer <access token>` plus header `anthropic-beta: oauth-2025-04-20` (OAuth credential). Read dist/providers/anthropic.js and dist/auth to see what the resolved credential looks like. Follow `has_more`/`last_id` paging. Each item has `id` and `display_name`. A new id gets the api, baseUrl, compat and thinking map of the closest bundled sibling (same family prefix, e.g. \"claude-sonnet-\" / \"claude-opus-\" / \"claude-haiku-\"; if no sibling, the newest bundled Anthropic model), name = display_name, and images/contextWindow/maxTokens/reasoning from mergeCapabilities(detectCapabilities(item), lookupModelsDev(devCatalog, \"anthropic\", id)). Never hide Anthropic catalog models.\n2. OpenAI (\"openai\", API key): GET https://api.openai.com/v1/models. Items only have `id`. Add an id ONLY if models.dev lists it under provider \"openai\" with output modalities containing \"text\" AND input containing \"text\", AND the id does not match /embedding|tts|whisper|transcribe|dall-e|image|moderation|realtime|audio|search|computer-use/. New models copy api/baseUrl/compat of the newest bundled OpenAI model. Never hide catalog models.\n3. OpenAI Codex (\"openai-codex\"): read dist/providers/openai-codex.js and its auth. If it already has refreshModels, keep it. If there is a documented models endpoint reachable with its credential in the installed code, use it the same way; otherwise leave it static. Do NOT guess undocumented ChatGPT backend URLs. Record the decision in your summary as \"catalog only\" if static.\n4. GitHub Copilot: already dynamic in pi-ai; change nothing but make sure models.refresh() includes it (it is skipped only when unconfigured).\n5. Custom endpoints: add `export async function refreshEndpointModels(settings: SettingsService, store: CredentialStore, doFetch?: typeof fetch, signal?: AbortSignal): Promise<Array<{ id: string; name: string; status: \"ok\" | \"error\"; added: string[]; error?: string }>>`. For every custom endpoint: GET `${baseUrl}/models` with the same headers the probe route uses (reuse/extract the probe's list parsing into one shared function rather than copying it). New ids (not already in ep.models) are appended with detectCapabilities(item) merged with lookupModelsDev(devCatalog, ep.id, id) (images false when unknown); existing models and their flags are never changed or removed. Save through the SettingsService updateEndpoint path so the provider is re-registered and the change is persisted. Cap at the existing 500-model limit.\n\nTESTS (new file app/src/server/engine/live-models-others.test.ts, stubbed fetch): Anthropic api-key and OAuth headers, paging, new model inherits sibling config and models.dev images; OpenAI filters out embeddings/tts/unknown ids and adds a models.dev chat model; Codex behaviour you chose; custom endpoint refresh adds new ids with detected images, keeps existing flags, reports an unreachable endpoint as status error without throwing, and never puts the key in an error.\n\nCHECK: `npm run typecheck` and `npm test` pass. Summary: per provider say dynamic or \"catalog only\" and why, and list exported names.",
+      "input": {
+        "files": [
+          "app/src/server/engine/live-models.ts",
+          "app/src/server/engine/providers.ts",
+          "app/src/server/engine/model-capabilities.ts",
+          "app/src/server/engine/models-cache.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/live-models*.ts",
+          "app/src/server/engine/providers.ts",
+          "app/src/server/engine/settings.ts",
+          "app/src/server/settings-api.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npm test 2>&1 | tail -25"
+      }
+    },
+    {
+      "id": "refresh-api",
+      "title": "Refresh route, startup + post-login refresh",
+      "model": "openai-codex/gpt-6.1-terra",
+      "prompt": "REPO RULES: Graphview repo. app/ is Node >=22.19 + TypeScript ESM (Hono server app/src/server, React client app/src/client, shared types app/src/shared). Tests are vitest *.test.ts next to the code. Imports use explicit .ts extensions. erasableSyntaxOnly is on (no enums, no parameter properties, no namespaces). 2-space indent, double quotes. Run commands from app/. Do NOT add npm dependencies. Tests must NEVER use the real network: stub fetch. Do NOT edit app/src/client, README.md or docs/.\n\nCONTEXT: read the summaries of the previous nodes and app/src/server/engine/live-models*.ts, models-cache.ts, models.ts, app/src/server/settings-api.ts, app/src/server/index.ts, app/src/shared/settings.ts.\n\nYOUR TASK: one HTTP route that refreshes everything, plus automatic refreshes.\n\n1. In app/src/shared/settings.ts add EXACTLY:\n```ts\nexport type ProviderRefreshStatus = \"ok\" | \"error\" | \"skipped\" | \"static\";\nexport interface ProviderRefresh { id: string; name: string; status: ProviderRefreshStatus; added: string[]; removed: string[]; error?: string }\nexport interface ModelsRefreshResult { refreshedAt: string; providers: ProviderRefresh[] }\n```\n`added`/`removed` are model refs \"provider/modelId\". status: ok = fetched; error = fetch failed (error text, secrets redacted, max 300 chars); skipped = provider not configured; static = configured but has no live list (e.g. openai-codex if catalog only). Also add `modelsRefreshedAt: string | null` to the `SettingsView` interface.\n2. Create app/src/server/engine/model-refresh.ts exporting `export async function refreshAllModels(deps: { models: MutableModels; settings: SettingsService; store: CredentialStore; modelsStore: ModelsStore; fetch?: typeof fetch }, opts?: { providers?: string[]; force?: boolean; signal?: AbortSignal }): Promise<ModelsRefreshResult>`. It: records the refs of every provider's models (models.getModels(id)) before, calls models.refresh({ providers, force, allowNetwork: true, signal }) for built-ins, calls refreshEndpointModels for custom endpoints (unless `providers` excludes them), records refs after, and diffs them into added/removed. Overall timeout 30s (AbortSignal.any with the caller signal). Never throws for provider errors. Also export `lastRefreshedAt(): string | null` (in-memory, set after each run; on start, initialise from models-cache lastCheckedAt).\n3. In settings-api.ts: add `modelsStore` to SettingsApiDeps (optional, so tests that do not pass it still compile; refresh then uses an in-memory store), add `POST /models/refresh` (body optional `{ providers?: string[] }`, validate it is an array of strings, 400 otherwise) returning ModelsRefreshResult, and include `modelsRefreshedAt` in settingsView(). After a successful login session (finish(s, \"done\")) and after PUT /providers/:id/key, start a background refresh of that provider (do not await; swallow errors; log only the provider id).\n4. In app/src/server/index.ts (where createGraphviewModels and the settings API are created) pass modelsStore through and, after the server starts listening, run one background refreshAllModels unless lastCheckedAt is under 6 hours old. Never block startup; log failures as `[graphview] model refresh failed for <providerId>` without the message.\n5. Make sure GET /api/models (and anything the Architect uses to list models) reads the live list each call, so new models show up without a restart.\n\nTESTS in app/src/server/model-refresh.test.ts using the settings API like settings-api.test.ts does (stub fetch for the OpenCode list and models.dev): POST /models/refresh with an OpenCode key stored returns status ok with the new ref in added and catalog-removed refs in removed; GET /models then contains the new model with images true; an unconfigured provider is \"skipped\"; a failing provider is \"error\" and the others still succeed; bad body -> 400; the stored key never appears in any response; GET /settings has modelsRefreshedAt after a refresh; saving a key triggers a background refresh (wait with vi.waitFor).\n\nCHECK: `npm run typecheck` and `npm test` pass. Summary: the route, the exact result shape, and where the startup refresh lives.",
+      "input": {
+        "files": [
+          "app/src/server/engine/live-models*.ts",
+          "app/src/server/engine/models-cache.ts",
+          "app/src/server/engine/models.ts",
+          "app/src/server/engine/providers.ts",
+          "app/src/server/settings-api.ts",
+          "app/src/shared/settings.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/model-refresh.ts",
+          "app/src/server/model-refresh.test.ts",
+          "app/src/server/settings-api.ts",
+          "app/src/server/index.ts",
+          "app/src/server/app.ts",
+          "app/src/shared/settings.ts",
+          "app/src/server/settings-api.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npm test 2>&1 | tail -25"
+      }
+    },
+    {
+      "id": "client-refresh",
+      "title": "UI: Refresh models button + auto-detected images",
+      "model": "openai-codex/gpt-6.1-terra",
+      "prompt": "REPO RULES: Graphview repo. app/ is Node >=22.19 + TypeScript ESM (React client app/src/client, Hono server app/src/server, shared types app/src/shared). Tests are vitest *.test.ts(x). Imports use explicit .ts/.tsx extensions. 2-space indent, double quotes. Run from app/: npm run typecheck, npm test, npm run build. Do NOT add npm dependencies. Do NOT change server code.\n\nCONTEXT: read the summaries of the previous nodes, then app/src/shared/settings.ts (ModelsRefreshResult, ProviderRefresh, ProbeResult.details, SettingsView.modelsRefreshedAt), app/src/client/settingsApi.ts (how routes are called; `getModels` is GET /api/models), app/src/client/SettingsDialog.tsx (ModelsTab around line 480, EndpointsTab), app/src/client/ModelPicker.tsx. Use the existing set-* CSS classes; no new design language.\n\nSTEPS:\n1. settingsApi.ts: add `export const refreshModels = (providers?: string[]) => ...` doing POST /api/models/refresh with `{ providers }` and returning ModelsRefreshResult, written exactly like the existing helpers.\n2. Create app/src/client/modelRefreshText.ts with a pure function `export function refreshLines(result: ModelsRefreshResult, nameOf: (ref: string) => string): string[]`: one line per provider with status ok and changes (\"OpenCode Zen: 3 new (Tinsel Alpha Free, Subq Savant 1.4 Free, Seaglass Alpha Free), 4 removed\"; list at most 5 names then \"and N more\"), one line per error (\"OpenAI: failed — <error>\"), and [\"No new models\"] when nothing changed and nothing failed. Skipped and static providers get no line. Test it in app/src/client/modelRefreshText.test.ts (new, plain vitest, no DOM needed).\n3. ModelsTab: add a \"Refresh models\" button next to the <h3>Models</h3> heading. On click: disable it and show \"Refreshing…\", call refreshModels(), then reload the models list and the settings (so modelsRefreshedAt updates), then show the refreshLines output under the heading (errors in the existing error style). Under the button show \"Last refreshed: <relative time like 5 min ago>\" from settings.modelsRefreshedAt, or \"Never refreshed\".\n4. Every model picker must see the new models without a page reload. Find where the client loads `getModels()` and stores it (SettingsDialog, the Architect panel, node pickers; search the client for getModels). If several places load it separately, add one tiny shared notifier (e.g. a module-level `modelsChanged` event target or a counter) that they listen to, and fire it after a refresh. Keep the change minimal.\n5. EndpointsTab: when the user probes an endpoint and gets `details`, pre-fill each new model row's images checkbox (and context window / reasoning if the form has those fields) from details when the user has not set them yet, and show a small muted \"detected\" next to auto-filled values. The user can still change them.\n6. README.md: add a short \"Refreshing models\" section: the button in Settings → Models, automatic refresh on start (at most every 6 hours) and after signing in, the cache file ~/.config/graphview/models-cache.json, removed OpenCode models being hidden, and how image support is detected (provider metadata first, models.dev as fallback, text-only when unknown). If docs/ has a page about providers or settings, add the same there; otherwise do not create one.\n\nCHECK: `npm run typecheck`, `npm test` and `npm run build` pass. Summary: what the user sees and clicks, and changed files.",
+      "input": {
+        "files": [
+          "app/src/shared/settings.ts",
+          "app/src/server/settings-api.ts",
+          "app/src/server/engine/model-refresh.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/client/**",
+          "README.md",
+          "docs/**"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npm test 2>&1 | tail -20 && npm run build 2>&1 | tail -10"
+      }
+    },
+    {
+      "id": "fix-pass",
+      "title": "Self-review and fix pass",
+      "model": "openai-codex/gpt-6.1-terra",
+      "prompt": "REPO RULES: Graphview repo. app/ is Node >=22.19 + TypeScript ESM. Tests are vitest. Imports use explicit .ts extensions. erasableSyntaxOnly is on. 2-space indent, double quotes. Run commands from app/. Do NOT add npm dependencies. Tests must never use the real network.\n\nThis node runs once before the live smoke test, and again every time the smoke test fails.\n\nIF smoke/model-refresh/REPORT.md exists and its last RESULT line is FAIL (or the routing reason you were given lists failures): fix EVERY listed failure at its root in app/src (server or client), add a regression test for each, and do nothing else.\n\nOTHERWISE (first pass): review the diff of this graph against the base branch (`git diff $(git merge-base HEAD origin/main 2>/dev/null || git rev-list --max-parents=0 HEAD | tail -1) -- app/src README.md docs`) and fix only clear bugs: secrets that could reach a response, log or the models cache; OpenCode anthropic models with a base URL ending in /v1; non-chat models being added; refresh that can throw or hang without a timeout; client pickers that do not update after a refresh; dead code left behind. Do not refactor working code or restyle anything.\n\nCHECK: `npm run typecheck`, `npm test`, `npm run build` pass. Summary: each problem found and fixed (file:line), or \"no changes needed\".",
+      "input": {
+        "files": [
+          "app/src/server/engine/live-models*.ts",
+          "app/src/server/engine/model-refresh.ts",
+          "app/src/server/engine/model-capabilities.ts",
+          "app/src/server/engine/models-cache.ts",
+          "app/src/server/settings-api.ts",
+          "app/src/client/**",
+          "app/src/shared/settings.ts"
+        ]
+      },
+      "output": {
+        "files": [
+          "app/src/**"
+        ],
+        "summary": true,
+        "check": "cd app && npm run typecheck && npm test 2>&1 | tail -20 && npm run build 2>&1 | tail -5"
+      }
+    },
+    {
+      "id": "live-smoke",
+      "title": "Live smoke test against the real providers",
+      "model": "openai-codex/gpt-6.1-terra",
+      "prompt": "You are verifying the live model refresh in the Graphview repo (app/ is Node >=22.19 + TypeScript ESM; run from app/). Read the summaries of the previous nodes first. Do NOT change files under app/src (a separate fix node does that); only write the files below. Do NOT add dependencies. Never print or write an API key.\n\nWrite smoke/model-refresh/smoke.ts and run it with plain `node` (Node runs .ts directly; use explicit .ts import paths like ../../app/src/server/engine/live-models.ts). Set GRAPHVIEW_CONFIG_DIR and GRAPHVIEW_DATA_DIR to fresh temp dirs at the top so the user's real config is never touched. The script must:\n1. Fetch the REAL https://opencode.ai/zen/v1/models and https://opencode.ai/zen/go/v1/models (no key needed) and run them through the SAME pure function the server uses (opencodeLiveModels or its final name in app/src/server/engine/live-models.ts), with the bundled catalog ids and the real https://models.dev/api.json. Print for each provider: added models (id, api, baseUrl, images) and hidden catalog ids.\n2. Assert (print PASS/FAIL per line): Zen adds tinsel-alpha-free with images true, subq-savant-1.4-free with images true, seaglass-alpha-free with images false; Go adds minimax-m4 with images true and glm-5.4 with images true; no added model is an embedding/image/video/realtime/transcription/decision model; every anthropic-messages model's baseUrl does NOT end in /v1; every added model's baseUrl starts with https://opencode.ai/inference/; beam-free and tidepool-alpha-free are hidden. If one of those exact names is no longer live, print SKIP for it with the reason instead of FAIL.\n3. Run detectCapabilities/lookupModelsDev on the real models.dev entries for anthropic claude-sonnet-4-5 and openai gpt-5 and print the results (both should have images true).\n4. ONLY IF the environment variable OPENCODE_API_KEY is set: build the real server pieces in-process the way app/src/server/model-refresh.test.ts does (but with the real fetch), store the key in the temp credential store, call POST /api/models/refresh and GET /api/models, and assert tinsel-alpha-free appears with images true. If the variable is not set print SKIP.\nThen run `npm run typecheck` and `npm test` in app/.\n\nWrite smoke/model-refresh/REPORT.md: the commands run, the trimmed output, a table of every assertion with PASS/FAIL/SKIP, the typecheck/test result, and as the LAST line exactly `RESULT: PASS` or `RESULT: FAIL - <short reasons>`. Any FAIL assertion, failing typecheck or failing tests means RESULT: FAIL. If the network is unreachable, say so and write RESULT: FAIL - network unreachable.",
+      "input": {
+        "files": [
+          "app/src/**"
+        ]
+      },
+      "output": {
+        "files": [
+          "smoke/model-refresh/**"
+        ],
+        "summary": true,
+        "check": "test -f smoke/model-refresh/REPORT.md && tail -n 3 smoke/model-refresh/REPORT.md | grep -Eq '^RESULT: (PASS|FAIL)'"
+      }
+    },
+    {
+      "id": "smoke-gate",
+      "title": "Smoke passed?",
+      "kind": "condition",
+      "model": "openai-codex/gpt-6.1-terra",
+      "prompt": "Read smoke/model-refresh/REPORT.md and the live-smoke node's summary. Choose `pass` only if the last line is `RESULT: PASS` and no assertion in the table is FAIL. SKIP lines are acceptable only when the reason is that the model is no longer live or OPENCODE_API_KEY is not set. Otherwise choose `fix`; in your reason list every failure with its evidence from the report (assertion, actual value, expected value) and where in app/src the fix most likely belongs, so the fix node can act on it directly. If the failure is \"network unreachable\", still choose `fix` and say so clearly.",
+      "input": {
+        "files": [
+          "smoke/model-refresh/**"
+        ]
+      },
+      "output": {
+        "files": [],
+        "summary": true
+      },
+      "condition": {
+        "routes": [
+          {
+            "name": "pass",
+            "description": "RESULT: PASS and no failing assertion."
+          },
+          {
+            "name": "fix",
+            "description": "Any failing assertion, failing tests or a FAIL result: go back to the fix pass."
+          }
+        ],
+        "default": "fix"
+      }
+    },
+    {
+      "id": "review",
+      "title": "Final review",
+      "kind": "milestone",
+      "prompt": "Review the whole graph diff against the base branch. Check that: a Refresh models button exists in Settings → Models and refreshes every connected provider; new models appear in every model picker without a reload and survive a restart (models-cache.json); removed OpenCode models are hidden; image support is detected from provider metadata with models.dev as fallback, and custom endpoint probes pre-fill it; no API key or token is ever written to the models cache, logged or returned; refresh never blocks startup and has timeouts; no new npm dependencies; typecheck, tests and build pass; README explains the feature; smoke/model-refresh/REPORT.md ends with RESULT: PASS. The implementation nodes ran on a mid-tier model, so look carefully for duplicated logic, swallowed errors that hide real bugs, and tests that assert nothing. Approve if all hold, otherwise request changes with specific file and line pointers. Keep your review concise: read only the files you need, and do not try to install dependencies yourself (the output check installs them).",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [],
+        "summary": true,
+        "check": "cd app && (test -d node_modules/@types/node || npm ci --no-audit --no-fund >/dev/null 2>&1) && npm run typecheck && npm test 2>&1 | tail -20"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "capabilities",
+      "to": "opencode-live",
+      "label": "detectCapabilities + models.dev lookup"
+    },
+    {
+      "from": "models-store",
+      "to": "opencode-live",
+      "label": "FileModelsStore wired into createModels"
+    },
+    {
+      "from": "opencode-live",
+      "to": "other-providers",
+      "label": "dynamic provider pattern"
+    },
+    {
+      "from": "other-providers",
+      "to": "refresh-api",
+      "label": "all providers refreshable"
+    },
+    {
+      "from": "refresh-api",
+      "to": "client-refresh",
+      "label": "POST /api/models/refresh + result types"
+    },
+    {
+      "from": "client-refresh",
+      "to": "fix-pass",
+      "label": "feature complete"
+    },
+    {
+      "from": "fix-pass",
+      "to": "live-smoke",
+      "label": "reviewed code"
+    },
+    {
+      "from": "live-smoke",
+      "to": "smoke-gate",
+      "label": "smoke report"
+    },
+    {
+      "from": "smoke-gate",
+      "to": "review",
+      "label": "smoke passed",
+      "route": "pass"
+    },
+    {
+      "from": "smoke-gate",
+      "to": "fix-pass",
+      "label": "fix smoke failures",
+      "route": "fix"
+    }
+  ],
+  "defaultModel": "strata/qwen4-35b-a3b-compact"
+}

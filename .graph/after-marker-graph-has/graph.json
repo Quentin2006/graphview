@@ -1,0 +1,47 @@
+{
+  "name": "after-marker-graph-has",
+  "goal": "Fix Graphview's finish/reset guard so it stops flagging work that is already merged upstream: detectUnsavedWork should fetch (best-effort) and treat a gv/* branch or lane commit as saved when it is merged into the remote tracking ref of the base branch, not just the stale local checkout.",
+  "version": 1,
+  "nodes": [
+    {
+      "id": "guard-remote-aware",
+      "title": "Finish-guard: remote-aware merged checks",
+      "prompt": "Fix a false-positive in the Graphview finish/reset unsaved-work guard.\n\nBug: app/src/server/engine/finish-guard.ts decides whether a branch is merged with `git merge-base --is-ancestor <branch> <baseBranch>` against the LOCAL base branch only (see checkGraphBranches, lines ~44-60, and checkLaneClone, lines ~16-41). It never fetches and never looks at remote tracking refs. Repro: a graph's PR gets merged on GitHub (PR commits land on origin/main) while the host checkout of main is stale (behind origin/main). Finish then reports 'has commits not merged into main' for gv/<graph>/main and its l/* lane branches even though nothing would be lost — the guard blocks Finish/Reset needlessly.\n\nImplement in app/src/server/engine/finish-guard.ts (keep the injectable GitRunner; no direct execFile):\n1. Add a best-effort sync step at the start of detectUnsavedWork: on the host repo run `git fetch --quiet` (best effort — ignore any failure: no remote, offline, auth errors; never throw, never surface the failure).\n2. Add a helper that resolves candidate 'remote base' refs for the baseBranch: its upstream via `git rev-parse --abbrev-ref <baseBranch>@{upstream}` (may fail → skip), plus `refs/remotes/origin/<baseBranch>` if present (use `git rev-parse --verify`). Deduplicate; may be empty (no remote).\n3. checkGraphBranches: a gv/* branch counts as merged if it is an ancestor of baseBranch OR of any resolved remote base ref. Keep the item shape for genuinely unmerged work.\n4. checkLaneClone: extend the existing ancestry acceptance (published branch, graphBranch) the same way — also accept when lane HEAD is an ancestor of refs/remotes/origin/<published> if that ref exists, and of the remote base refs. Do not change the stash or uncommitted-changes detection.\n5. Leave run.ts, the Sidebar UI and deleteGraphBranches untouched.\n\nTests in app/src/server/engine/finish-guard.test.ts (follow the existing real-git harness with systemGitRunner; create remotes with `git init --bare` + `git push`):\n- Work merged on the remote, stale local base: bare origin with main containing the graph branch's commits (merge locally then push), local main reset/back so the graph branch is NOT an ancestor of local main → detectUnsavedWork returns ok (the fetch in the guard picks it up).\n- No remote configured: behavior unchanged (still flags unmerged graph branches, still ok when clean).\n- Existing cases keep passing (clean graph, dirty lane, unmerged branch with no remote).\n\nVerify with `npx vitest run src/server/engine/finish-guard.test.ts` and `npx tsc -p .` from app/. Submit both files.",
+      "input": {
+        "files": []
+      },
+      "output": {
+        "files": [
+          "app/src/server/engine/finish-guard.ts",
+          "app/src/server/engine/finish-guard.test.ts"
+        ],
+        "summary": true,
+        "check": "cd app && npx vitest run src/server/engine/finish-guard.test.ts && npx tsc -p ."
+      }
+    },
+    {
+      "id": "final-review",
+      "title": "Review finish-guard remote-awareness fix",
+      "prompt": "Review the graph diff against the base for the goal: the finish/reset unsaved-work guard must not flag work already merged into the remote tracking ref of the base branch. Verify: fetch is best-effort and cannot throw; ancestry is accepted against local base OR remote refs (upstream + origin/<base>); lane-clone stash/uncommitted detection is unchanged; genuinely unmerged work with no remote is still flagged; tests cover merged-on-remote-with-stale-local, no-remote, and the pre-existing cases; no unrelated files changed.",
+      "input": {
+        "files": [
+          "app/src/server/engine/finish-guard.ts",
+          "app/src/server/engine/finish-guard.test.ts"
+        ]
+      },
+      "output": {
+        "files": [],
+        "summary": true
+      },
+      "kind": "milestone"
+    }
+  ],
+  "edges": [
+    {
+      "from": "guard-remote-aware",
+      "to": "final-review",
+      "label": "fix + tests for review"
+    }
+  ],
+  "defaultModel": "strata/qwen4-35b-a3b"
+}

@@ -91,7 +91,7 @@ try {
     } catch { providerOutcomes.push({ provider: provider.id, outcome: "failed" }); }
   }
   console.log(`provider outcomes: ${providerOutcomes.map((x) => `${x.provider}=${x.outcome}`).join(", ") || "none"}`);
-  if (!refreshed) { failure = EXIT.provider; throw new Error("no configured provider credentials could be refreshed"); }
+  if (!refreshed) { failure = EXIT.smoke; throw new Error("no configured provider credentials could be refreshed"); }
 
   const model = await settings.resolveArchitectModel();
   const { SkillStore } = await import("../src/server/skills.ts");

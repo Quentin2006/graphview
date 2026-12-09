@@ -14,6 +14,7 @@ import {
   sendArchitectMessage, writeArchitect,
 } from "./architect.ts";
 import { maxUploadBytes, missingUpload, readUpload, saveUpload, UPLOAD_ID_RE, UploadError } from "./uploads.ts";
+import { isPreviewAsset, previewHeaders, readPreviewFile } from "./preview.ts";
 import type { Engine } from "./engine/engine.ts";
 import type { Projects } from "./projects.ts";
 import { projectId } from "./engine/paths.ts";
@@ -26,10 +27,16 @@ import { generateGraphTitle, sanitizeName, uniqueName } from "./engine/titles.ts
 import { createSettingsApi, type SettingsApiDeps } from "./settings-api.ts";
 import { SkillStore } from "./skills.ts";
 import { createGlobalSkillsApi, mountProjectSkills } from "./skills-api.ts";
+import { LibraryStore } from "./library.ts";
+import { createGlobalLibraryApi, mountProjectLibrary } from "./library-api.ts";
+import { buildExportBundle } from "./export.ts";
+import { AutomationError, type AutomationService } from "./automations.ts";
 import { OMARCHY_THEME_PATH } from "../shared/omarchy.ts";
 import { detectPodman, PODMAN_SETUP } from "./engine/podman.ts";
 import { decideHost, originAllowed, type RemoteConfig } from "./remote.ts";
 import { setIsolationSettingsProvider } from "./engine/run.ts";
+import { systemGitRunner } from "./engine/gitflow.ts";
+import { analyzeLanes } from "../shared/lanes.ts";
 import { defaultOmarchyThemeDir, readOmarchyTheme } from "./omarchy.ts";
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
@@ -44,6 +51,7 @@ const API_BASE_HEADER = "x-graphview-api-base";
 const API_BASE_RE = /^\/api\/projects\/[0-9a-f]{16}$/;
 
 interface ProjectContext {
+  projectId: string;
   projectDir: string;
   engine: Engine | null;
   defaultModel?: ModelRef;
@@ -55,6 +63,10 @@ interface ProjectContext {
   settings?: SettingsService;
   /** Skills on disk; the same store is shared by every project router. */
   skills: SkillStore;
+  /** Graph library on disk; the same store is shared by every project router. */
+  library: LibraryStore;
+  /** Scheduled graph runs; shared by every project router, scoped by `projectId` per record. Absent: routes answer 503. */
+  automations?: AutomationService | null;
 }
 
 export interface AppOptions {
@@ -72,6 +84,10 @@ export interface AppOptions {
   settings?: SettingsApiDeps;
   /** Skill store; a new SkillStore() (global config dir) is used when omitted. */
   skills?: SkillStore;
+  /** Library store; a new LibraryStore() (global config dir) is used when omitted. */
+  library?: LibraryStore;
+  /** Automation service (one per server, constructed and started by index.ts). Omitted: automation routes answer 503, like a missing engine. */
+  automations?: AutomationService;
   /** Tailnet access config (remote.ts). Omitted or disabled: local-only, exactly as before. */
   remote?: RemoteConfig;
   /** Active Omarchy theme directory; defaults to the standard active-theme path. */
@@ -80,6 +96,10 @@ export interface AppOptions {
 
 /** A steering message to a node is at most this long. */
 const MAX_STEER_CHARS = 20_000;
+/** Nodes a user can reference in one Architect message. */
+const MAX_REFERENCED_NODES = 20;
+/** Character cap of a lane diff response (the chat diff budget in engine/diff.ts); past it, `truncated` is set. */
+const MAX_LANE_DIFF_CHARS = 40_000;
 
 export type GraphviewApp = Hono & { close(): Promise<void> };
 
@@ -88,7 +108,7 @@ const draftGraph = (name: string, goal: string, model?: string): Graph => ({
 });
 
 /** The graph routes of one project, relative to its mount point (/graphs, /graphs/:name/...). */
-function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel, models, settings, skills }: ProjectContext): Hono {
+function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultModel, resolveArchitectModel, models, settings, skills, library, automations }: ProjectContext): Hono {
     // One write per graph at a time: an approve, PUT or run cannot land between another's checks and write.
     const pendingOps = new Map<string, Promise<unknown>>();
     const keyed = <T>(name: string, fn: () => Promise<T>): Promise<T> => {
@@ -148,6 +168,23 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
       return { ok: true, ids };
     };
 
+    /** `nodes` of an Architect message: referenced node ids, at most MAX_REFERENCED_NODES, each one in graph.json. Duplicates are merged. */
+    const checkReferencedNodes = async (name: string, raw: unknown): Promise<{ ok: true; ids: string[] } | { ok: false; error: string }> => {
+      if (raw === undefined || raw === null) return { ok: true, ids: [] };
+      if (!Array.isArray(raw) || raw.some((v) => typeof v !== "string")) return { ok: false, error: "nodes must be an array of node ids" };
+      const ids = [...new Set(raw as string[])];
+      if (ids.length > MAX_REFERENCED_NODES) return { ok: false, error: `at most ${MAX_REFERENCED_NODES} referenced nodes per message` };
+      if (!ids.length) return { ok: true, ids };
+      let graph: Graph | null;
+      try { graph = await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")); } catch (e) {
+        return { ok: false, error: `graph files are unreadable: ${(e as Error).message}` };
+      }
+      const known = new Set(graph?.nodes.map((n) => n.id) ?? []);
+      const bad = ids.find((id) => !known.has(id));
+      if (bad !== undefined) return { ok: false, error: `unknown node "${bad.slice(0, 60)}"` };
+      return { ok: true, ids };
+    };
+
     /** An error text when this model does not take images (the registry decides), else null. */
     const imageGate = (ref: ModelRef | undefined): string | null => {
       const label = ref ? formatModel(ref) : "(none)";
@@ -160,10 +197,18 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
     };
 
     const metaPath = (name: string) => join(projectDir, ".graph", name, "meta.json");
-    const readTitle = async (name: string) => {
-      const meta = await readJson<{ title?: unknown }>(metaPath(name)).catch(() => null);
-      return typeof meta?.title === "string" ? meta.title.trim() || undefined : undefined;
-    };
+    /** Raw meta.json object ({} when missing/unreadable); unknown fields are preserved on write. */
+    const readMeta = async (name: string): Promise<Record<string, unknown>> =>
+      (await readJson<Record<string, unknown>>(metaPath(name)).catch(() => null)) ?? {};
+    const writeMeta = async (name: string, meta: Record<string, unknown>) =>
+      writeAtomic(metaPath(name), JSON.stringify(meta, null, 2) + "\n");
+    /** Sidebar fields of a meta object, tolerant of missing/invalid values on old metas. */
+    const metaFields = (meta: Record<string, unknown>) => ({
+      title: typeof meta.title === "string" ? meta.title.trim() || undefined : undefined,
+      pin: meta.pin === true,
+      snoozeUntil: typeof meta.snoozeUntil === "string" && !Number.isNaN(Date.parse(meta.snoozeUntil)) ? meta.snoozeUntil : null,
+    });
+    const readTitle = async (name: string) => metaFields(await readMeta(name)).title;
 
     /** graph.json loaded for display: removed fields dropped, `legacy` set for graphs that use removed features. */
     const readLoaded = async (name: string) => {
@@ -181,9 +226,11 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
       const list = [];
       for (const name of await graphNames()) {
         let title: string | undefined;
+        let pin = false;
+        let snoozeUntil: string | null = null;
         try {
           if (!NAME_RE.test(name)) throw new Error("directory name is not a valid graph name");
-          title = await readTitle(name);
+          ({ title, pin, snoozeUntil } = metaFields(await readMeta(name)));
           const loaded = await readLoaded(name);
           const graph = loaded?.graph ?? null;
           const meta = await readArchitect(projectDir, name);
@@ -192,7 +239,7 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
           const live = await liveOf(name);
           if (!graph) {
             if (!meta) continue; // not a graph folder
-            list.push({ name, title, goal: meta.goal, version: 0, status: "draft", counts: { waiting: 0 }, needYou: 1 + skillProposals.length,
+            list.push({ name, title, pin, snoozeUntil, goal: meta.goal, version: 0, status: "draft", counts: { waiting: 0 }, needYou: 1 + skillProposals.length,
               model: meta.model, draft: true, lastActivity: await lastActivity(name, proposal?.createdAt) });
             continue;
           }
@@ -202,7 +249,7 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
           const open = live?.inbox.filter(needsUser) ?? [];
           const recentActions = (live?.actions ?? []).slice(-10).map((a) => ({ id: a.id, tool: a.tool, title: a.title, reasoning: a.reasoning }));
           list.push({
-            name, title, goal: graph.goal, version: graph.version, status: live?.status ?? "draft",
+            name, title, pin, snoozeUntil, goal: graph.goal, version: graph.version, status: live?.status ?? "draft",
             counts: Object.keys(counts).length ? counts : { waiting: graph.nodes.length },
             // A raise the Architect is still handling does not need the user yet.
             needYou: open.length + (proposal ? 1 : 0) + skillProposals.length,
@@ -214,7 +261,7 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
             lastActivity: await lastActivity(name, proposal?.createdAt),
           });
         } catch (e) {
-          list.push({ name, title, goal: "", version: 0, status: "draft", counts: {}, needYou: 0, invalid: true,
+          list.push({ name, title, pin, snoozeUntil, goal: "", version: 0, status: "draft", counts: {}, needYou: 0, invalid: true,
             error: String((e as Error).message ?? e), lastActivity: "" });
         }
       }
@@ -223,6 +270,78 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
 
     const api = new Hono();
     mountProjectSkills(api, { projectDir, store: skills, engine });
+    mountProjectLibrary(api, { projectDir, store: library });
+
+    // Automations: one shared service, but every route is scoped to this project's id (forced from
+    // the route context — a body `projectId` may only repeat it). The service rearms timers itself
+    // on create/update/delete/fire (see server/automations.ts), so routes add no timer code.
+    const automationUnavailable = (c: Context) => c.json({ errors: ["automations are not available on this server"] }, 503);
+    const automationError = (c: Context, e: unknown) => {
+      if (e instanceof AutomationError) return c.json({ errors: e.errors }, e.status);
+      console.error(`[graphview] automations api error: ${e instanceof Error ? e.name : "unknown"}`);
+      return c.json({ errors: ["internal error"] }, 500);
+    };
+    const ownAutomation = async (id: string) => {
+      await automations!.load();
+      const rec = automations!.get(id);
+      return rec && rec.projectId === ctxProjectId ? rec : null;
+    };
+    const automationBody = async (c: Context) => {
+      let body: unknown;
+      try { body = await c.req.json(); } catch { return null; }
+      return typeof body === "object" && body !== null && !Array.isArray(body) ? body as Record<string, unknown> : null;
+    };
+
+    api.get("/automations", async (c) => {
+      if (!automations) return automationUnavailable(c);
+      try {
+        await automations.load();
+        return c.json(automations.list(ctxProjectId));
+      } catch (e) { return automationError(c, e); }
+    });
+
+    api.post("/automations", async (c) => {
+      if (!automations) return automationUnavailable(c);
+      const body = await automationBody(c);
+      if (!body) return c.json({ errors: ["body must be a JSON object"] }, 400);
+      if (body.projectId !== undefined && body.projectId !== ctxProjectId)
+        return c.json({ errors: [`projectId must be "${ctxProjectId}" for this project`] }, 400);
+      try {
+        return c.json(await automations.create({ ...body, projectId: ctxProjectId }), 201);
+      } catch (e) { return automationError(c, e); }
+    });
+
+    api.put("/automations/:id", async (c) => {
+      if (!automations) return automationUnavailable(c);
+      const id = c.req.param("id");
+      const body = await automationBody(c);
+      if (!body) return c.json({ errors: ["body must be a JSON object"] }, 400);
+      if (body.projectId !== undefined && body.projectId !== ctxProjectId)
+        return c.json({ errors: [`projectId must be "${ctxProjectId}" for this project`] }, 400);
+      try {
+        if (!(await ownAutomation(id))) return c.json({ errors: [`no such automation "${id}"`] }, 404);
+        return c.json(await automations.update(id, { ...body, projectId: ctxProjectId }));
+      } catch (e) { return automationError(c, e); }
+    });
+
+    api.delete("/automations/:id", async (c) => {
+      if (!automations) return automationUnavailable(c);
+      const id = c.req.param("id");
+      try {
+        if (!(await ownAutomation(id))) return c.json({ errors: [`no such automation "${id}"`] }, 404);
+        await automations.delete(id);
+        return c.json({ ok: true });
+      } catch (e) { return automationError(c, e); }
+    });
+
+    api.post("/automations/:id/run-now", async (c) => {
+      if (!automations) return automationUnavailable(c);
+      const id = c.req.param("id");
+      try {
+        if (!(await ownAutomation(id))) return c.json({ errors: [`no such automation "${id}"`] }, 404);
+        return c.json(await automations.runNow(id));
+      } catch (e) { return automationError(c, e); }
+    });
 
     api.get("/graphs", async (c) => c.json(await listGraphs()));
 
@@ -255,12 +374,21 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
     api.post("/graphs", async (c) => {
       let body: unknown;
       try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
-      const { name: rawName, goal, model: rawModel, attachments: rawAttachments } = (body ?? {}) as { name?: unknown; goal?: unknown; model?: unknown; attachments?: unknown };
+      const { name: rawName, goal, model: rawModel, attachments: rawAttachments, template: rawTemplate } = (body ?? {}) as { name?: unknown; goal?: unknown; model?: unknown; attachments?: unknown; template?: unknown };
       const generate = rawName === undefined || rawName === null || (typeof rawName === "string" && rawName.trim() === "");
       if (!generate && (typeof rawName !== "string" || !NAME_RE.test(rawName))) {
         return c.json({ errors: ["name must be a simple identifier (letters, digits, - _)"] }, 400);
       }
+      if (!generate && rawName === "library") {
+        return c.json({ errors: ['name "library" is reserved for the graph library'] }, 400);
+      }
       if (typeof goal !== "string" || goal.trim() === "") return c.json({ errors: ["goal must be a non-empty string"] }, 400);
+      let template: string | undefined;
+      if (rawTemplate !== undefined && rawTemplate !== null) {
+        if (typeof rawTemplate !== "string" || rawTemplate.trim() === "") return c.json({ errors: ["template must be the name of a library template"] }, 400);
+        template = rawTemplate.trim();
+        if (!(await library.get("template", template, projectDir))) return c.json({ errors: [`no template named "${template}"`] }, 400);
+      }
       if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
       let model = defaultModel;
       if (rawModel !== undefined && rawModel !== null && rawModel !== "") {
@@ -289,7 +417,7 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
       const explicitName = generate ? undefined : rawName as string;
       const title = explicitName ? humanizeGraphId(explicitName)
         : await generateGraphTitle(goalText, { models, titleModel, signal: c.req.raw.signal });
-      const slug = sanitizeName(title);
+      const slug = sanitizeName(title) === "library" ? "library-graph" : sanitizeName(title);
       for (let attempt = 0; attempt < 5; attempt++) {
         const name = explicitName ?? uniqueName(slug, await graphNames());
         const outcome = await keyed(name, async () => {
@@ -301,6 +429,8 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
           const metaExisted = existsSync(metaPath(name));
           /** Undo what this request wrote, so a failed creation leaves no half-made graph behind. */
           const undo = async () => {
+            // Forget the Architect first, as DELETE does (deleteGraphState): the entry check above proved no meta pre-existed, so any meta now is this request's.
+            if (await readArchitect(projectDir, name).catch(() => null)) await deleteGraphState(projectDir, name, engine).catch(() => {});
             if (!dirExisted) await rm(graphDir, { recursive: true, force: true }).catch(() => {});
             else if (!metaExisted) await rm(metaPath(name), { force: true }).catch(() => {});
           };
@@ -312,7 +442,7 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
             return c.json({ errors: [`could not save the graph title: ${(e as Error).message}`] }, 500);
           }
           try {
-            await createArchitectForGraph(projectDir, name, goalText, architectModel, engine, attached.ids);
+            await createArchitectForGraph(projectDir, name, goalText, architectModel, engine, attached.ids, template);
           } catch (e) {
             await undo();
             return c.json({ errors: [`could not start the Architect: ${(e as Error).message}`] }, 500);
@@ -383,7 +513,9 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
           return c.json({ errors: [`node "${nodeId}" is ${status}: its model can no longer be changed`] }, 409);
         }
         const { model: _old, ...rest } = graph.nodes[index]!;
-        const next: Graph = { ...graph, nodes: graph.nodes.map((n, i) => (i === index ? (wanted ? { ...rest, model: wanted } : rest) : n)) };
+        // Bump version (graph was re-read inside the keyed lock): a stale editor's PUT CAS must fail after this write.
+        const version = Number.isInteger(graph.version) && graph.version >= 1 ? graph.version : 1;
+        const next: Graph = { ...graph, version: version + 1, nodes: graph.nodes.map((n, i) => (i === index ? (wanted ? { ...rest, model: wanted } : rest) : n)) };
         await writeAtomic(path, JSON.stringify(next, null, 2) + "\n");
         return c.json({ ok: true, graph: next });
       });
@@ -399,10 +531,13 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
       if (!meta) return c.json({ errors: ["no such graph"] }, 404);
       let body: unknown;
       try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
-      const { text, attachments: rawAttachments } = (body ?? {}) as { text?: unknown; attachments?: unknown };
+      const { text, attachments: rawAttachments, nodes: rawNodes, mode } = (body ?? {}) as { text?: unknown; attachments?: unknown; nodes?: unknown; mode?: unknown };
       if (typeof text !== "string" || text.trim() === "") return c.json({ errors: ["text must be a non-empty string"] }, 400);
+      if (mode !== undefined && mode !== "queue" && mode !== "interrupt") return c.json({ errors: ['mode must be "queue" or "interrupt"'] }, 400);
       const attached = await checkAttachments(rawAttachments);
       if (!attached.ok) return c.json({ errors: [attached.error] }, 400);
+      const referenced = await checkReferencedNodes(name, rawNodes);
+      if (!referenced.ok) return c.json({ errors: [referenced.error] }, 400);
       if (!(await engine.hasConversation(meta.conversationId))) return c.json({ errors: ["the Architect conversation is missing"] }, 404);
       return keyed(name, async () => {
         // architect.json is read again inside the lock: it records the attachments, which other messages also change.
@@ -414,13 +549,16 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
           const refused = imageGate(ref);
           if (refused) return c.json({ errors: [refused] }, 422);
         }
+        let sent: Awaited<ReturnType<typeof sendArchitectMessage>> | undefined;
         try {
-          await sendArchitectMessage(projectDir, name, fresh, text.trim(), attached.ids, engine);
+          sent = await sendArchitectMessage(projectDir, name, fresh, text.trim(), attached.ids, engine, undefined, referenced.ids, mode === "interrupt" ? "interrupt" : "queue");
         } catch (e) {
           if (e instanceof UploadError) return c.json({ errors: [e.message] }, e.status);
           throw e;
         }
-        return c.json({ ok: true });
+        // `{ queued: true }`: the interrupt was admitted but its abort/continue failed — the message stays in
+        // pi.inbox and is delivered at the next turn. (A fake engine may return nothing; treat it as sent.)
+        return c.json({ ok: true, ...(sent?.queued ? { queued: true } : {}) });
       });
     });
 
@@ -454,6 +592,62 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
           "content-security-policy": "default-src 'none'; sandbox",
         },
       });
+    });
+
+    // Embedded HTML preview: a node's output file (entry page or its assets) at /graphs/:name/files/<relpath>.
+    // Root resolution (confinement per root, extension allowlist, size cap and headers live in preview.ts):
+    //   ?node=<id> present (Panels always sends it for the entry file): ONLY that node's workspaceDir
+    //     (its lane dir when workspaceDir is absent), plus projectDir iff that node's effective isolation
+    //     is "host" (live record wins; the graph node's isolation is the fallback). An unknown node gets
+    //     no roots (404) — so a container node can never read another node's lane, or the project root
+    //     (other graphs' graph.json, library entries, configs) through its preview URL.
+    //   No ?node= (relative assets inherit the entry path but not its query): asset extensions
+    //     (css/js/img/font — isPreviewAsset) resolve under every live node's workspaceDir and lane dir
+    //     plus projectDir; entry-type files (.html/.htm/.json/.txt/.md) resolve ONLY via a host-node
+    //     match in this graph (live or graph host node ⇒ projectDir, the host workspace) — or, with no
+    //     live run at all (no engine / never run), projectDir as before.
+    // Residual, by design: asset requests without ?node= stay readable across this graph's lanes and
+    // the project root, because browsers drop the entry's query for relative assets. The extension
+    // allowlist (no .env/secrets), realpath confinement and the size cap still apply to them.
+    api.get("/graphs/:name/files/*", async (c) => {
+      const name = c.req.param("name");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      if (!existsSync(join(projectDir, ".graph", name, "graph.json"))) return c.json({ errors: ["no such graph"] }, 404);
+      const pathname = new URL(c.req.url).pathname;
+      const marker = `/graphs/${name}/files/`;
+      const at = pathname.indexOf(marker);
+      const relpath = at >= 0 ? pathname.slice(at + marker.length) : "";
+      const live = await liveOf(name);
+      const asked = c.req.query("node");
+      const graph = (await readLoaded(name).catch(() => null))?.graph ?? null;
+      const graphNodeById = (id: string) => graph?.nodes?.find((n) => n.id === id);
+      const roots: string[] = [];
+      if (asked) {
+        const rec = live?.nodes[asked];
+        const wsDir = rec?.workspaceDir ?? (rec?.lane ? live?.lanes?.[rec.lane]?.dir : undefined);
+        if (wsDir) roots.push(wsDir);
+        if ((rec?.isolation ?? graphNodeById(asked)?.isolation) === "host") roots.push(projectDir);
+      } else if (isPreviewAsset(relpath)) {
+        if (live) {
+          for (const n of Object.values(live.nodes)) if (n.workspaceDir) roots.push(n.workspaceDir);
+          for (const lane of Object.values(live.lanes ?? {})) if (lane.dir) roots.push(lane.dir);
+        }
+        roots.push(projectDir);
+      } else if (!live) {
+        roots.push(projectDir);
+      } else {
+        for (const [id, rec] of Object.entries(live.nodes)) {
+          if ((rec.isolation ?? graphNodeById(id)?.isolation) !== "host") continue;
+          if (rec.workspaceDir) roots.push(rec.workspaceDir);
+          const laneDir = rec.lane ? live.lanes?.[rec.lane]?.dir : undefined;
+          if (laneDir) roots.push(laneDir);
+          roots.push(projectDir);
+        }
+        if (graph?.nodes?.some((n) => n.isolation === "host")) roots.push(projectDir);
+      }
+      const out = await readPreviewFile([...new Set(roots)], relpath);
+      if (!out.ok) return c.json({ errors: [out.error] }, out.status);
+      return new Response(out.bytes as unknown as BodyInit, { headers: previewHeaders(out.mime, out.bytes.length) });
     });
 
     api.get("/graphs/:name/architect/stream", async (c) => {
@@ -558,9 +752,27 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
       return keyed(name, async () => {
         // Read the live run view here, inside the mutex: never a cached poll value.
         const live = await liveOf(name);
+        // Actively running: the run is in "running" status or a node is executing. Paused, waiting,
+        // finished/done and never-started runs stay editable (pauseRun flips running nodes to waiting).
+        const running =
+          live?.status === "running" ||
+          Object.values(live?.nodes ?? {}).some((n) => n.status === "running");
+        if (running) return c.json({ errors: ["graph is running — pause it to edit"] }, 409);
+        // CAS: re-read inside the lock so a save/proposal landing after the editor opened is not silently overwritten.
+        let onDisk: Graph | null;
+        try { onDisk = await readJson<Graph>(join(graphDir, "graph.json")); } catch (e) {
+          return c.json({ errors: [`graph files are unreadable: ${(e as Error).message}`] }, 422);
+        }
+        if (!onDisk) return c.json({ errors: ["no such graph"] }, 404);
+        const currentVersion = Number.isInteger(onDisk.version) && onDisk.version >= 1 ? onDisk.version : 1;
+        if (graph.version !== currentVersion) return c.json({ errors: ["graph changed elsewhere — reopen to edit the latest version"] }, 409);
+        const next = { ...graph, version: currentVersion + 1 };
         await mkdir(graphDir, { recursive: true });
-        await writeAtomic(join(graphDir, "graph.json"), JSON.stringify(graph, null, 2) + "\n");
-        return c.json({ graph, live });
+        await writeAtomic(join(graphDir, "graph.json"), JSON.stringify(next, null, 2) + "\n");
+        // Mirror the Architect's edit_graph path: reconcile run records with the new node set. syncGraph
+        // no-ops when there is no run yet, so this is safe for never-started graphs.
+        if (engine && typeof engine.run.syncGraph === "function") await engine.run.syncGraph(name);
+        return c.json({ graph: next, live });
       });
     });
 
@@ -658,6 +870,42 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
       });
     });
 
+    // Sidebar meta for one graph (pin / snooze), persisted in meta.json beside the title.
+    // Partial update: only the fields present change; other meta fields are preserved.
+    api.put("/graphs/:name/meta", async (c) => {
+      const name = c.req.param("name");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      let body: unknown;
+      try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
+      if (typeof body !== "object" || body === null || Array.isArray(body)) return c.json({ errors: ["body must be a JSON object"] }, 400);
+      const { pin, snoozeUntil } = body as { pin?: unknown; snoozeUntil?: unknown };
+      const hasPin = "pin" in body;
+      const hasSnooze = "snoozeUntil" in body;
+      if (!hasPin && !hasSnooze) return c.json({ errors: ["pin or snoozeUntil is required"] }, 400);
+      if (hasPin && typeof pin !== "boolean") return c.json({ errors: ["pin must be a boolean"] }, 400);
+      let snoozeISO: string | null | undefined;
+      if (hasSnooze) {
+        if (snoozeUntil === null) snoozeISO = null;
+        else if (typeof snoozeUntil === "string" && !Number.isNaN(Date.parse(snoozeUntil))) snoozeISO = new Date(snoozeUntil).toISOString();
+        else return c.json({ errors: ["snoozeUntil must be an ISO date string or null"] }, 400);
+      }
+      return keyed(name, async () => {
+        const known = existsSync(join(projectDir, ".graph", name, "graph.json"))
+          || (await readArchitect(projectDir, name).catch(() => null)) !== null;
+        if (!known) return c.json({ errors: ["no such graph"] }, 404);
+        const meta = await readMeta(name);
+        if (hasPin) meta.pin = pin;
+        if (hasSnooze) {
+          if (snoozeISO === null) delete meta.snoozeUntil;
+          else meta.snoozeUntil = snoozeISO;
+        }
+        await mkdir(join(projectDir, ".graph", name), { recursive: true });
+        await writeMeta(name, meta);
+        const fields = metaFields(meta);
+        return c.json({ ok: true, pin: fields.pin, snoozeUntil: fields.snoozeUntil });
+      });
+    });
+
     api.get("/graphs/:name/containers", async (c) => {
       const name = c.req.param("name");
       if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
@@ -675,6 +923,93 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
       if (!(await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")))) return c.json({ errors: ["no such graph"] }, 404);
       const container = await engine.run.container(name, lane);
       return container ? c.json({ container }) : c.json({ errors: ["no such lane container"] }, 404);
+    });
+
+    // Run export bundle (JSON download): graph.json + per-node status/summary/usage and transcripts.
+    // Transcripts come from engine.items — the same buildItems snapshot behind the node stream route
+    // (nodeConversation resolves the conversation, as that route does) — so existing item caps apply.
+    // Redaction and the total size cap live in export.ts; no engine means waiting nodes, empty transcripts.
+    api.get("/graphs/:name/export", async (c) => {
+      const name = c.req.param("name");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      let graph: Graph | null;
+      try { graph = await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")); }
+      catch (e) { return c.json({ errors: [`graph files are unreadable: ${(e as Error).message}`] }, 422); }
+      if (!graph) return c.json({ errors: ["no such graph"] }, 404);
+      const bundle = await buildExportBundle({
+        graph,
+        live: await liveOf(name),
+        transcriptOf: async (nodeId, conversationId) => {
+          if (!engine || typeof engine.items !== "function") return [];
+          let cid = conversationId;
+          if (cid === null && typeof engine.run?.nodeConversation === "function") {
+            try { cid = await engine.run.nodeConversation(name, nodeId); } catch { cid = null; }
+          }
+          if (cid === null) return [];
+          try { return (await engine.items(cid))?.items ?? []; } catch { return []; }
+        },
+      });
+      const slug = name.replace(/[^A-Za-z0-9_-]/g, "-");
+      return new Response(JSON.stringify(bundle), {
+        headers: {
+          "content-type": "application/json",
+          "content-disposition": `attachment; filename="${slug}-export.json"`,
+        },
+      });
+    });
+
+    // Live per-lane diff: the node's lane clone against its parent branch. Parent ref derivation
+    // mirrors prepareNodeLane in run.ts (liveOf exposes lane/workspaceDir, not the internal branch):
+    // a fork lane's parent is the fork source's lane, any other lane's parent is the lane feeding
+    // its first node; that lane's branch is gv/<graph>/f/<forkRoot> for a fork lane, else
+    // gv/<graph>/l/<lane>. In a lane clone only origin/<parent> usually resolves (the clone-time
+    // copy); in a legacy host worktree the local branch does. Fallback: gv/<graph>/main.
+    // `git diff <ref> -- .` in the lane dir is the worktree (committed + staged/unstaged tracked
+    // changes) versus <ref>; untracked files are not shown. Lane-cwd git is lane-sanitised.
+    api.get("/graphs/:name/nodes/:node/diff", async (c) => {
+      const name = c.req.param("name");
+      const node = c.req.param("node");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      let graph: Graph | null;
+      try { graph = (await readLoaded(name))?.graph ?? null; }
+      catch (e) { return c.json({ errors: [`graph files are unreadable: ${(e as Error).message}`] }, 422); }
+      if (!graph) return c.json({ errors: ["no such graph"] }, 404);
+      const live = await liveOf(name);
+      const rec = live?.nodes[node];
+      const laneDir = rec?.workspaceDir ?? (rec?.lane ? live?.lanes?.[rec.lane]?.dir : undefined);
+      // workspaceDir defaults to the project dir for never-started nodes, so a lane needs the
+      // lane id or a workspace outside the project.
+      const hasLane = !!rec && (!!rec.lane || (!!laneDir && resolve(laneDir) !== resolve(projectDir)));
+      if (!rec || !hasLane || !laneDir) return c.json({ errors: [`no lane for node "${node}"`] }, 404);
+      const analysis = analyzeLanes(graph);
+      const lane = analysis.lanes.find((l) => l.id === (rec.lane ?? analysis.laneOf[node]));
+      const branchOf = (l: (typeof analysis.lanes)[number]): string =>
+        l.forkRoot ? `gv/${name}/f/${l.forkRoot}` : `gv/${name}/l/${l.id}`;
+      const parentIds = lane?.forkRoot && lane.parentForkLane ? [lane.parentForkLane] : lane?.parentLanes ?? [];
+      const candidates: string[] = [];
+      for (const pid of parentIds) {
+        const parent = analysis.lanes.find((l) => l.id === pid);
+        if (parent) candidates.push(branchOf(parent), `origin/${branchOf(parent)}`);
+      }
+      candidates.push(`gv/${name}/main`, `origin/gv/${name}/main`);
+      const laneOpts = resolve(laneDir) !== resolve(projectDir) ? { lane: true } : undefined;
+      let ref: string | null = null;
+      for (const cand of [...new Set(candidates)]) {
+        const check = await systemGitRunner(["rev-parse", "--verify", `${cand}^{commit}`], laneDir, undefined, laneOpts);
+        if (check.ok) { ref = cand; break; }
+      }
+      if (!ref) return c.json({ errors: [`no parent branch for node "${node}" (tried ${[...new Set(candidates)].join(", ")})`] }, 409);
+      const result = await systemGitRunner(
+        ["diff", "--no-color", "--no-ext-diff", "--no-textconv", ref, "--", "."],
+        laneDir, undefined, laneOpts);
+      if (!result.ok) return c.json({ errors: [`could not diff the lane for node "${node}": ${result.stderr.trim() || result.stdout.trim() || "git diff failed"}`] }, 500);
+      const truncated = result.stdout.length > MAX_LANE_DIFF_CHARS;
+      let diff = result.stdout;
+      if (truncated) {
+        const cut = diff.slice(0, MAX_LANE_DIFF_CHARS);
+        diff = cut.slice(0, cut.lastIndexOf("\n") + 1) || cut;
+      }
+      return c.json({ diff, truncated, ref });
     });
 
     api.post("/graphs/:name/run/pause", async (c) => {
@@ -711,13 +1046,14 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
       if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
       let body: unknown;
       try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
-      const { text } = (body ?? {}) as { text?: unknown };
+      const { text, mode } = (body ?? {}) as { text?: unknown; mode?: unknown };
       if (typeof text !== "string" || text.trim() === "") return c.json({ errors: ["text must be a non-empty string"] }, 400);
       if (text.length > MAX_STEER_CHARS) return c.json({ errors: [`text is too long (max ${MAX_STEER_CHARS} characters)`] }, 400);
+      if (mode !== undefined && mode !== "queue" && mode !== "interrupt") return c.json({ errors: ['mode must be "queue" or "interrupt"'] }, 400);
       // An Engine without the method (a fake) cannot steer.
       if (typeof engine.run.sendNodeMessage !== "function") return c.json({ errors: ["node is not running"] }, 409);
       return keyed(name, async () => {
-        const sent = await engine.run.sendNodeMessage(name, node, text.trim());
+        const sent = await engine.run.sendNodeMessage(name, node, text.trim(), mode === "interrupt" ? "interrupt" : "queue");
         if (sent.ok) return c.json({ ok: true });
         return c.json({ errors: [sent.error] }, sent.reason === "unknown" ? 404 : 409);
       });
@@ -757,6 +1093,20 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
       });
     });
 
+    // Rewind a container lane's files to the node's current-attempt checkpoint; the node waits retry-ready.
+    api.post("/graphs/:name/nodes/:node/rewind", async (c) => {
+      const name = c.req.param("name");
+      const node = c.req.param("node");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      if (!engine) return (await legacyRefusal(c, name)) ?? c.json({ errors: ["the engine is not running"] }, 503);
+      if (typeof engine.run.rewindNode !== "function") return c.json({ errors: ["rewind is not available for this node"] }, 409);
+      return keyed(name, async () => {
+        const rewound = await engine.run.rewindNode(name, node);
+        if (!rewound.ok) return c.json({ errors: [rewound.error] }, 409);
+        return c.json({ ok: true, live: await engine.run.runView(name) });
+      });
+    });
+
     api.get("/graphs/:name/run/stream", async (c) => {
       const name = c.req.param("name");
       if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
@@ -790,7 +1140,7 @@ function buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel
   return api;
 }
 
-export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, skills = new SkillStore(), omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] } }: AppOptions): GraphviewApp {
+export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, skills = new SkillStore(), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] } }: AppOptions): GraphviewApp {
   const app = new Hono() as GraphviewApp;
 
   // Local-only by default: refuse requests addressed to any other host name (DNS rebinding).
@@ -820,7 +1170,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   const resolveArchitectModel = settings ? () => settings.settings.resolveArchitectModel() : undefined;
   const models = settings?.models;
   const runtimeSettings = settings?.settings;
-  const defaultApi = buildGraphApi({ projectDir, engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills });
+  const defaultApi = buildGraphApi({ projectId: projectId(projectDir), projectDir, engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, library, automations });
 
   // Without a registry (tests), the single project is the one given.
   const registry: Pick<Projects, "list" | "add" | "remove"> & { get(id: string): Promise<{ summary: ProjectSummary; projectDir: string; engine: Engine | null } | null> } = projects ?? (() => {
@@ -904,7 +1254,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
     } else {
       let entry = subApps.get(pid);
       if (!entry || entry.engine !== handle.engine || entry.dir !== handle.projectDir) {
-        entry = { engine: handle.engine, dir: handle.projectDir, app: buildGraphApi({ projectDir: handle.projectDir, engine: handle.engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills }) };
+        entry = { engine: handle.engine, dir: handle.projectDir, app: buildGraphApi({ projectId: pid, projectDir: handle.projectDir, engine: handle.engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, library, automations }) };
         subApps.set(pid, entry);
       }
       sub = entry.app;
@@ -924,6 +1274,9 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
 
   // Global skills live in the config dir; project skills are on the graph routers above.
   app.route("/api", createGlobalSkillsApi(skills));
+
+  // Global library likewise; project library routes are on the graph routers above.
+  app.route("/api", createGlobalLibraryApi(library));
 
   // Legacy un-prefixed routes: the default project.
   app.route("/api", defaultApi);

@@ -3,6 +3,7 @@ import "./proposal-diff.css";
 import type { Graph } from "../shared/types.ts";
 import { diffGraphAccess, lineDiff, type EdgeDiff, type FieldChange, type GraphDiff, type NodeDiff } from "../shared/graphdiff.ts";
 import { kindLabel } from "./kinds.ts";
+import { PlanDiagram } from "./PlanDiagram.tsx";
 import { accessFlags, collapseUnchanged, compactValue, diffCountsText, fieldLabel, isPromptField, listItems, type AccessFlag, type CollapsedLine } from "./proposalDiff.ts";
 
 const Back = () => <svg className="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3 5 8l5 5" /></svg>;
@@ -58,14 +59,14 @@ function ValueChange({ change, status }: { change: FieldChange; status: NodeDiff
   );
 }
 
-function FieldList({ changes, status }: { changes: FieldChange[]; status: NodeDiff["status"] }) {
+export function FieldList({ changes, status }: { changes: FieldChange[]; status: NodeDiff["status"] }) {
   return <>{changes.map((c, i) => isPromptField(c)
     ? <LineChange key={c.field + i} change={c} added={status === "added"} removed={status === "removed"} />
     : <ValueChange key={c.field + i} change={c} status={status} />)}</>;
 }
 
 /** Prominent approval highlights: host isolation, rw mounts, and other access changes. */
-function AccessList({ flags }: { flags: AccessFlag[] }) {
+export function AccessList({ flags }: { flags: AccessFlag[] }) {
   if (!flags.length) return null;
   const warnings = flags.filter((f) => f.severity === "warning").length;
   return (
@@ -86,15 +87,15 @@ function AccessList({ flags }: { flags: AccessFlag[] }) {
   );
 }
 
-function EdgeChanges({ edges }: { edges: EdgeDiff[] }) {
+export function EdgeChanges({ edges }: { edges: EdgeDiff[] }) {
   const changed = edges.filter((e) => e.status !== "unchanged");
   if (!changed.length) return <div className="pdiff-none">No edge changes.</div>;
   return <ul className="pdiff-edges">{changed.map((e) => (
     <li key={e.key} className={e.status}>
       <span className="pdiff-estatus">{e.status === "added" ? "+" : e.status === "removed" ? "−" : "~"}</span>
       <code>{e.key}</code>
-      {e.status !== "added" && <span className="pdiff-edge-label">before: {e.before?.label ?? "—"}{e.before?.fork ? " (fork)" : ""}</span>}
-      {e.status !== "removed" && <span className="pdiff-edge-label">after: {e.after?.label ?? "—"}{e.after?.fork ? " (fork)" : ""}</span>}
+      {e.status !== "added" && <span className="pdiff-edge-label">before: {e.before?.label ?? "—"}{e.before?.fork ? " (fork)" : ""}{e.before?.route ? ` (route: ${e.before.route})` : ""}</span>}
+      {e.status !== "removed" && <span className="pdiff-edge-label">after: {e.after?.label ?? "—"}{e.after?.fork ? " (fork)" : ""}{e.after?.route ? ` (route: ${e.after.route})` : ""}</span>}
     </li>
   ))}</ul>;
 }
@@ -123,6 +124,10 @@ export function ProposalDiff({ current, proposalGraph, diff, nodeId, onBack }: {
       </div>
       <div className="pdiff-scroll">
         <div className="pdiff-col">
+          <details open>
+            <summary style={{ cursor: "pointer", fontSize: 12, fontWeight: 600, marginBottom: 6 }}>Plan diagram</summary>
+            <PlanDiagram graph={proposalGraph} />
+          </details>
           <div className={"pdiff-status " + status}>
             {status === "added" ? "+ new node" : status === "removed" ? "− removed node" : status === "changed" ? "~ changed node" : "unchanged node"}
           </div>

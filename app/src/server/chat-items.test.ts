@@ -4,8 +4,9 @@ import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { createApp } from "./app.ts";
+import { writeArchitect } from "./architect.ts";
 import { createEngine, type Engine } from "./engine/engine.ts";
 import { runSettings } from "./engine/settings.ts";
 import { buildItems, diffItems, STEER_PREFIX, type ArchItem, type EntryLike } from "./engine/items.ts";
@@ -368,6 +369,146 @@ describe("POST /graphs/:name/nodes/:node/messages", () => {
     expect((await nodeItems("g", "run")).some((i) => i.kind === "user" && i.text === "too late")).toBe(false);
   }, 180_000);
 
+  it("mode=interrupt kills the in-flight sleep, delivers the steer at once, spends no attempt; invalid mode 400; held gate refused", async () => {
+    await setupNodes({
+      name: "g", goal: "steer interrupt", version: 1, nodes: [
+        node("int", "BASH sleep 5 && touch src/slept.txt; WRITE src/int.ts|x; SUBMIT", ["src/int.ts"]),
+        node("hold", "BASH rm -rf src/holdtarget; WRITE src/hold.ts|x; SUBMIT", ["src/hold.ts"]),
+      ], edges: [],
+    });
+    mkdirSync(join(dir, "src"), { recursive: true });
+    const url = (n: string) => `/api/graphs/g/nodes/${n}/messages`;
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    // Both nodes reach their bash tool; hold parks on its held gate, int is inside the sleep.
+    await until("int sleeping in bash, hold gated", async () => {
+      const v = await view("g");
+      const held = v?.inbox.find((i) => i.node === "hold" && i.kind === "held" && !i.resolved);
+      if (!v || v.nodes.int?.status !== "running" || !held) return null;
+      const shell = (await nodeItems("g", "int")).find((i) => i.kind === "tool" && i.tool === "shell");
+      return (shell as { command?: string } | undefined)?.command?.includes("sleep 5") ? v : null;
+    }, 60_000);
+    const bashSeenAt = Date.now();
+
+    // An open held gate refuses interrupt (allow/deny it instead); a bogus mode is a 400.
+    const gated = await post(url("hold"), { text: "interrupt you", mode: "interrupt" });
+    expect(gated.status).toBe(409);
+    expect(gated.body.errors[0]).toMatch(/held/);
+    const bad = await post(url("int"), { text: "hi", mode: "bogus" });
+    expect(bad.status).toBe(400);
+    expect(bad.body.errors[0]).toMatch(/mode/);
+
+    const attempt = (await view("g"))?.nodes.int?.attempt;
+    expect(attempt).toBe(1);
+    const t0 = Date.now();
+    const sent = await post(url("int"), { text: "stop sleeping and finish", mode: "interrupt" });
+    expect(sent).toEqual({ status: 200, body: { ok: true } });
+    const consumed = await until("interrupt steer consumed", async () => {
+      const it = (await nodeItems("g", "int")).find((i) => i.kind === "user" && i.text === "stop sleeping and finish");
+      return it && !(it as any).queued ? it : null;
+    }, 30_000);
+    // Consumed and done well before the 5s sleep would have elapsed on its own.
+    expect(Date.now() - t0).toBeLessThan(4000);
+    expect(consumed.id).toBeDefined();
+    const finished = await until("int done", async () => {
+      const v = await view("g");
+      return v?.nodes.int?.status === "done" ? v : null;
+    }, 60_000);
+    expect(Date.now() - t0).toBeLessThan(4000);
+    expect(finished.nodes.int?.attempt).toBe(attempt); // the abort spent no attempt
+    expect(finished.nodes.int?.failure).toBeUndefined();
+    expect(finished.inbox.some((i) => i.node === "int" && i.kind === "failed")).toBe(false);
+    expect(existsSync(join(dir, "src/int.ts"))).toBe(true);
+    // The sleep actually died: past its original deadline the chained touch still never ran.
+    expect(existsSync(join(dir, "src/slept.txt"))).toBe(false);
+    const waitMs = bashSeenAt + 6500 - Date.now();
+    if (waitMs > 0) await sleep(waitMs);
+    expect(existsSync(join(dir, "src/slept.txt"))).toBe(false);
+
+    // A late interrupt after completion is refused and resurrects nothing.
+    const late = await post(url("int"), { text: "too late", mode: "interrupt" });
+    expect([late.status, late.body.errors?.[0]]).toEqual([409, "node is not running"]);
+
+    // Release the held gate so the graph finishes cleanly.
+    const heldItem = (await view("g"))?.inbox.find((i) => i.node === "hold" && i.kind === "held" && !i.resolved);
+    expect(heldItem).toBeDefined();
+    expect((await post("/api/graphs/g/nodes/hold/held", { taskId: heldItem!.taskId, allow: true })).status).toBe(200);
+    await until("hold done", async () => (await view("g"))?.nodes.hold?.status === "done" ? true : null);
+  }, 180_000);
+
+  it("a queued steer survives a restart mid-flight: the node is healed and completes with it consumed", async () => {
+    await setupNodes({
+      name: "g", goal: "steer crash window", version: 1, nodes: [
+        node("int", "BASH sleep 3 && touch src/slept.txt; WRITE src/int.ts|x; SUBMIT", ["src/int.ts"]),
+      ], edges: [],
+    });
+    mkdirSync(join(dir, "src"), { recursive: true });
+    const url = (n: string) => `/api/graphs/g/nodes/${n}/messages`;
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("int sleeping in bash", async () => {
+      if ((await engine!.run.nodeConversation("g", "int")) === null) return null;
+      const shell = (await nodeItems("g", "int")).find((i) => i.kind === "tool" && i.tool === "shell");
+      return (shell as { command?: string } | undefined)?.command?.includes("sleep 3") ? true : null;
+    }, 60_000);
+    // Queue the steer, then "crash" (close the engine) before the sleep ends: no live run survives,
+    // the node record stays running+submitted with the steer kept — the interrupt crash window.
+    expect((await post(url("int"), { text: "finish after restart" })).status).toBe(200);
+    expect((await nodeItems("g", "int")).some((i) => i.kind === "user" && i.text === "finish after restart" && (i as any).queued)).toBe(true);
+    const attempt = (await view("g"))?.nodes.int?.attempt;
+    await engine!.close();
+    const { models, model } = nodeModels();
+    engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
+    app = createApp({ projectDir: dir, engine, defaultModel: model });
+    const finished = await until("int done after restart", async () => {
+      const v = await view("g");
+      return v?.nodes.int?.status === "done" ? v : null;
+    }, 90_000);
+    expect(finished.nodes.int?.attempt).toBe(attempt);
+    const item = (await nodeItems("g", "int")).find((i) => i.kind === "user" && i.text === "finish after restart");
+    expect(item).toBeDefined();
+    expect((item as any).queued).toBeUndefined();
+    expect(existsSync(join(dir, "src/int.ts"))).toBe(true);
+  }, 180_000);
+
+  it("queued steers survive a pause (abort) and are delivered on resume", async () => {
+    await setupNodes({
+      name: "g", goal: "steer pause", version: 1, nodes: [
+        node("run", "BASH sleep 5 && touch src/slept.txt; WRITE src/run.ts|x; SUBMIT", ["src/run.ts"]),
+      ], edges: [],
+    });
+    mkdirSync(join(dir, "src"), { recursive: true });
+    const url = (n: string) => `/api/graphs/g/nodes/${n}/messages`;
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("run sleeping in bash", async () => {
+      if ((await engine!.run.nodeConversation("g", "run")) === null) return null;
+      const shell = (await nodeItems("g", "run")).find((i) => i.kind === "tool" && i.tool === "shell");
+      return (shell as { command?: string } | undefined)?.command?.includes("sleep 5") ? true : null;
+    }, 60_000);
+    // Queue two steers behind the sleep, then pause: the abort must not withdraw them.
+    for (const text of ["first kept steer", "second kept steer"])
+      expect((await post(url("run"), { text })).status).toBe(200);
+    const steers = () => nodeItems("g", "run").then((items) => items.filter((i) => i.kind === "user"));
+    expect((await steers()).filter((i) => (i as any).queued).map((i) => (i as any).text))
+      .toEqual(["first kept steer", "second kept steer"]);
+
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+
+    const finished = await until("run done after resume", async () => {
+      const v = await view("g");
+      return v?.nodes.run?.status === "done" ? v : null;
+    }, 90_000);
+    expect(finished.nodes.run?.status).toBe("done");
+    expect(existsSync(join(dir, "src/run.ts"))).toBe(true);
+    // Both pre-pause steers were delivered (consumed, no longer queued) after the resume.
+    await until("both kept steers consumed", async () => {
+      const users = await steers();
+      return ["first kept steer", "second kept steer"].every((t) => {
+        const item = users.find((i) => (i as any).text === t);
+        return item !== undefined && !(item as any).queued;
+      }) ? true : null;
+    }, 60_000);
+  }, 180_000);
+
   it("a fake engine without sendNodeMessage answers 409", async () => {
     const fake: any = { run: {}, items: async () => ({ items: [], busy: false }) };
     dir = mkdtempSync(join(tmpdir(), "graphview-chat-"));
@@ -427,5 +568,83 @@ describe("Architect: a message sent while busy", () => {
     } finally {
       await stop();
     }
+  }, 60_000);
+
+  it("mode=interrupt kills the in-flight sleep tool, delivers the steer at once; idle degrades to a normal send", async () => {
+    const faux = fauxProvider();
+    const models = createModels();
+    models.setProvider(faux.provider);
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("run_command", { command: "sleep 4 && touch slept.txt; echo slept-done" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("after interrupt"),
+      fauxAssistantMessage("idle answer"),
+    ]);
+    const m = faux.getModel();
+    const model = { provider: m.provider, modelId: m.id };
+    dir = mkdtempSync(join(tmpdir(), "graphview-chat-"));
+    mkdirSync(join(dir, ".graph"), { recursive: true });
+    engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
+    const cid = await engine.createArchitect({ graphName: "g", model });
+
+    await engine.sendMessage(cid, "first");
+    const toolSeenAt = await until("run_command sleeping", async () => {
+      const shell = (await engine!.items(cid)).items.find((i) => i.kind === "tool" && i.name === "run_command");
+      return (shell as { command?: string; status?: string } | undefined)?.status === "running"
+        && (shell as { command?: string } | undefined)?.command?.includes("sleep 4") ? Date.now() : null;
+    });
+
+    const t0 = Date.now();
+    expect(await engine.sendMessage(cid, "second stop", undefined, "interrupt")).toEqual({ ok: true });
+    const consumed = await until("interrupt steer consumed", async () => {
+      const it = (await engine!.items(cid)).items.find((i) => i.kind === "user" && i.text === "second stop");
+      return it && !(it as any).queued ? it : null;
+    });
+    expect(consumed).toBeDefined();
+    // Consumed well before the 4s sleep would have elapsed on its own.
+    expect(Date.now() - t0).toBeLessThan(3500);
+    await until("answer after interrupt, then idle", async () => {
+      const r = await engine!.items(cid);
+      return !r.busy && r.items.some((i) => i.kind === "ai" && i.text === "after interrupt") ? r.items : null;
+    });
+    // The sleep actually died: past its original deadline the chained touch still never ran.
+    const waitMs = toolSeenAt + 4600 - Date.now();
+    if (waitMs > 0) await sleep(waitMs);
+    expect(existsSync(join(dir, "slept.txt"))).toBe(false);
+
+    // Idle: interrupt degrades to a normal send, no abort needed.
+    expect(await engine.sendMessage(cid, "third idle", undefined, "interrupt")).toEqual({ ok: true });
+    const final = await until("idle answer", async () => {
+      const r = await engine!.items(cid);
+      return !r.busy && r.items.some((i) => i.kind === "ai" && i.text === "idle answer") ? r.items : null;
+    });
+    expect(final.filter((i) => i.kind === "user").map((i) => [i.kind === "user" && i.text, (i as any).queued]))
+      .toEqual([["first", undefined], ["second stop", undefined], ["third idle", undefined]]);
+  }, 60_000);
+
+  it("the messages route rejects a bogus mode without sending, and accepts mode=interrupt (idle)", async () => {
+    const faux = fauxProvider();
+    const models = createModels();
+    models.setProvider(faux.provider);
+    faux.setResponses([fauxAssistantMessage("route idle answer")]);
+    const m = faux.getModel();
+    const model = { provider: m.provider, modelId: m.id };
+    dir = mkdtempSync(join(tmpdir(), "graphview-chat-"));
+    mkdirSync(join(dir, ".graph"), { recursive: true });
+    engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
+    const cid = await engine.createArchitect({ graphName: "g", model });
+    await writeArchitect(dir, "g", { conversationId: cid, goal: "g", model: `${model.provider}/${model.modelId}` });
+    app = createApp({ projectDir: dir, engine, defaultModel: model });
+
+    const bad = await post("/api/graphs/g/architect/messages", { text: "hi", mode: "bogus" });
+    expect(bad.status).toBe(400);
+    expect(bad.body.errors[0]).toMatch(/mode/);
+    expect((await engine.items(cid)).items.filter((i) => i.kind === "user")).toEqual([]);
+
+    const ok = await post("/api/graphs/g/architect/messages", { text: "hello interrupt idle", mode: "interrupt" });
+    expect(ok).toEqual({ status: 200, body: { ok: true } });
+    await until("route answer", async () => {
+      const r = await engine!.items(cid);
+      return !r.busy && r.items.some((i) => i.kind === "ai" && i.text === "route idle answer") ? r.items : null;
+    });
   }, 60_000);
 });

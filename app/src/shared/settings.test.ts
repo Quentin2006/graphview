@@ -6,11 +6,11 @@ import {
 describe("run settings defaults and bounds", () => {
   it("has the contract's defaults", () => {
     const d = defaultRunSettings();
-    expect(d).toMatchObject({ maxAttempts: 10, raiseAfter: 3, parallelCap: 2, mergeNeedsApproval: true });
+    expect(d).toMatchObject({ maxAttempts: 10, raiseAfter: 3, parallelCap: 2, checkTimeoutSec: 600, mergeNeedsApproval: true });
     expect(d.resumeDelaysMs).toEqual([10000, 30000, 60000, 120000, 300000]);
     expect(d.publishedPorts).toEqual([3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888]);
     // every limit constant that shaped a run is a setting
-    for (const key of ["readMaxBytes", "readMaxLines", "listMaxFiles", "walkMaxFiles", "searchMaxMatches", "searchMaxFileBytes", "searchMaxFiles",
+    for (const key of ["checkTimeoutSec", "readMaxBytes", "readMaxLines", "listMaxFiles", "walkMaxFiles", "searchMaxMatches", "searchMaxFileBytes", "searchMaxFiles",
       "reportMaxChars", "failureChars", "summaryChars", "detailChars", "transcriptTextChars", "overviewMaxFiles", "detailMaxFiles",
       "reasoningChars", "toolOutputChars", "toolResultChars", "commandChars", "diffSourceChars", "uploadMaxBytes", "maxAttachments"]) {
       expect(RUN_SETTINGS_KEYS, key).toContain(key);

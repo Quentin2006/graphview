@@ -8,14 +8,23 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 export interface GitResult { ok: boolean; code: number; stdout: string; stderr: string }
-export type GitRunner = (args: string[], cwd: string, env?: NodeJS.ProcessEnv) => Promise<GitResult>;
+export type GitRunner = (args: string[], cwd: string, env?: NodeJS.ProcessEnv, opts?: { timeoutMs?: number; lane?: boolean }) => Promise<GitResult>;
 
 /** Default runner: real git, with wrapped errors that include stderr. */
-export const systemGitRunner: GitRunner = async (args, cwd, env = {}) => {
+export const systemGitRunner: GitRunner = async (args, cwd, env = {}, opts = {}) => {
+  // Bounded so a stalled transfer cannot hang the caller: clone 600s, fetch/push 300s, other (local) ops 120s.
+  const timeoutMs = opts.timeoutMs ?? (args[0] === "clone" ? 600_000 : args[0] === "fetch" || args[0] === "push" ? 300_000 : 120_000);
+  // Lane clones are agent-writable, so their .git/config/hooks must not execute host-side:
+  // /dev/null as hooksPath makes git look up /dev/null/<hook> and find nothing executable.
+  // Host-repo invocations keep their argv (and credential helpers) unchanged.
+  const laneArgs = opts.lane
+    ? ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.pager=cat", "-c", "credential.helper=", ...args]
+    : args;
   try {
-    const { stdout, stderr } = await execFileAsync("git", args, {
+    const { stdout, stderr } = await execFileAsync("git", laneArgs, {
       cwd,
-      env: { ...process.env, ...env },
+      env: { ...process.env, ...env, ...(opts.lane ? { GIT_TERMINAL_PROMPT: "0" } : {}) },
+      timeout: timeoutMs,
       maxBuffer: 64 * 1024 * 1024,
     });
     return { ok: true, code: 0, stdout: String(stdout), stderr: String(stderr) };
@@ -24,7 +33,8 @@ export const systemGitRunner: GitRunner = async (args, cwd, env = {}) => {
       ok: false,
       code: typeof err?.code === "number" ? err.code : 1,
       stdout: String(err?.stdout ?? ""),
-      stderr: String(err?.stderr ?? ""),
+      // No AbortSignal is passed here, so a killed child means the timeout fired.
+      stderr: String(err?.stderr ?? "") || (err?.killed ? `timed out after ${timeoutMs}ms` : ""),
     };
   }
 };
@@ -69,13 +79,56 @@ function identityEnv(identity: { name: string; email: string }): NodeJS.ProcessE
   };
 }
 
-async function refExists(ref: string, cwd: string, runner: GitRunner): Promise<boolean> {
-  const result = await runner(["show-ref", "--verify", "--quiet", `refs/heads/${cleanRef(ref)}`], cwd);
+/**
+ * Lane clones are agent-writable, so their .git/config can plant executors that engine
+ * lane ops run host-side (filter drivers via .gitattributes, merge/diff drivers,
+ * core.sshCommand, credential helpers, include.path inclusions, remote transports).
+ * Scrub the lane-local config (deny-list; `--local` so global/host config is untouched
+ * and included files are not enumerated — removing the include.* keys disables them).
+ * hooksPath/fsmonitor are rewritten to neutral values so the file itself stays safe.
+ * Residual risk: denylist drift — a new executor-bearing key needs adding here.
+ * Returns an ErrorResult on any real failure so callers fail loudly, never unsanitised.
+ */
+async function scrubLaneConfig(dir: string, runner: GitRunner): Promise<ErrorResult | null> {
+  const listed = await runner(["config", "--local", "--get-regexp", ".*"], dir, undefined, { lane: true });
+  if (!listed.ok && listed.code !== 1) return fail(gitError(["config", "--get-regexp"], dir, listed)); // 1 = no local keys
+  const sections = new Set<string>();
+  const unsets = new Set<string>();
+  const sectionOf = (key: string) => key.slice(0, key.lastIndexOf("."));
+  for (const line of listed.stdout.split("\n")) {
+    const key = line.split(/\s/, 1)[0]?.trim();
+    if (!key) continue;
+    const lower = key.toLowerCase();
+    if (lower === "core.hookspath" || lower === "core.fsmonitor") continue; // rewritten neutral below
+    if (/^core\.(sshcommand|gitproxy|editor|attributesfile)$/.test(lower)) unsets.add(key);
+    else if (/^filter\./.test(lower) || /^(include|includeif)\./.test(lower) || /^credential\./.test(lower) || /^protocol\./.test(lower)) sections.add(sectionOf(key));
+    else if (lower === "diff.external" || /^merge\..*\.driver$/.test(lower) || /^diff\..*\.textconv$/.test(lower) || /^remote\..*\.(uploadpack|receivepack|promisor|proxy)$/.test(lower)) unsets.add(key);
+  }
+  // Include sections first so included keys stop applying before the rest are removed.
+  for (const section of [...sections].sort((a, b) => Number(/^include/i.test(b)) - Number(/^include/i.test(a)))) {
+    const argv = ["config", "--local", "--remove-section", section];
+    const removed = await runner(argv, dir, undefined, { lane: true });
+    if (!removed.ok && !/no such section/i.test(removed.stderr)) return fail(gitError(argv, dir, removed));
+  }
+  for (const key of unsets) {
+    const argv = ["config", "--local", "--unset-all", key];
+    const removed = await runner(argv, dir, undefined, { lane: true });
+    if (!removed.ok && removed.code !== 5) return fail(gitError(argv, dir, removed)); // 5 = key already gone
+  }
+  for (const argv of [["config", "--local", "core.hooksPath", "/dev/null"], ["config", "--local", "core.fsmonitor", "false"]]) {
+    const written = await runner(argv, dir, undefined, { lane: true });
+    if (!written.ok) return fail(gitError(argv, dir, written));
+  }
+  return null;
+}
+
+async function refExists(ref: string, cwd: string, runner: GitRunner, lane = false): Promise<boolean> {
+  const result = await runner(["show-ref", "--verify", "--quiet", `refs/heads/${cleanRef(ref)}`], cwd, undefined, lane ? { lane: true } : undefined);
   return result.ok;
 }
 
-async function revParse(ref: string, cwd: string, runner: GitRunner): Promise<string | null> {
-  const result = await runner(["rev-parse", "--verify", `${ref}^{commit}`], cwd);
+async function revParse(ref: string, cwd: string, runner: GitRunner, lane = false): Promise<string | null> {
+  const result = await runner(["rev-parse", "--verify", `${ref}^{commit}`], cwd, undefined, lane ? { lane: true } : undefined);
   return result.ok ? result.stdout.trim() || null : null;
 }
 
@@ -131,29 +184,34 @@ export async function attachLaneClone(args: {
   hostRepo: string; laneDir: string; branch: string; from: string; runner: GitRunner; reattach?: boolean;
 }): Promise<{ ok: true } | ErrorResult> {
   const { hostRepo, laneDir, branch, from, runner } = args;
-  const current = await runner(["symbolic-ref", "--quiet", "--short", "HEAD"], laneDir);
-  if (current.ok && current.stdout.trim() === branch) return { ok: true };
+  const current = await runner(["symbolic-ref", "--quiet", "--short", "HEAD"], laneDir, undefined, { lane: true });
+  if (current.ok && current.stdout.trim() === branch) {
+    const scrubbed = await scrubLaneConfig(laneDir, runner);
+    return scrubbed ?? { ok: true };
+  }
   // A crash can leave the clone initialized but the lane branch not yet checked out.
   // The marker is written only after initialization (before the first conversation).
   const marker = join(laneDir, ".git", "graphview-lane-ready");
-  if (existsSync(marker) || (args.reattach && (current.ok || await revParse("HEAD", laneDir, runner))) || await refExists(branch, laneDir, runner))
+  if (existsSync(marker) || (args.reattach && (current.ok || await revParse("HEAD", laneDir, runner, true))) || await refExists(branch, laneDir, runner, true))
     return fail(`Lane ${laneDir} is not on ${branch}; its working tree was left intact.`);
   const identity = await hostIdentity(hostRepo, runner);
   if (!("name" in identity)) return identity;
   const source = await revParse(`refs/heads/${branch}`, hostRepo, runner) ?? from;
-  if (!current.ok && !await revParse("HEAD", laneDir, runner)) {
+  if (!current.ok && !await revParse("HEAD", laneDir, runner, true)) {
     await mkdir(laneDir, { recursive: true });
     const argv = ["clone", "--no-local", hostRepo, laneDir];
-    const cloned = await runner(argv, hostRepo, identityEnv(identity));
+    const cloned = await runner(argv, hostRepo, identityEnv(identity), { timeoutMs: 600_000 });
     if (!cloned.ok) return fail(gitError(argv, hostRepo, cloned));
   }
   for (const argv of [
     ["remote", "set-url", "--push", "origin", "DISABLED"],
     ["config", "user.name", identity.name], ["config", "user.email", identity.email],
   ]) {
-    const result = await runner(argv, laneDir);
+    const result = await runner(argv, laneDir, undefined, { lane: true });
     if (!result.ok) return fail(gitError(argv, laneDir, result));
   }
+  const scrubbed = await scrubLaneConfig(laneDir, runner);
+  if (scrubbed) return scrubbed;
   try {
     const hooks = join(laneDir, ".git", "hooks");
     await mkdir(hooks, { recursive: true });
@@ -164,33 +222,39 @@ export async function attachLaneClone(args: {
     return fail(`Cannot initialize lane metadata in ${laneDir}: ${(err as Error).message}`);
   }
   const argv = ["checkout", "--no-overwrite-ignore", "-b", branch, source];
-  const checkout = await runner(argv, laneDir, identityEnv(identity));
+  const checkout = await runner(argv, laneDir, identityEnv(identity), { lane: true });
   if (!checkout.ok) return fail(gitError(argv, laneDir, checkout));
+  const scrubbedAfterCheckout = await scrubLaneConfig(laneDir, runner);
+  if (scrubbedAfterCheckout) return scrubbedAfterCheckout;
   await writeFile(marker, branch).catch(() => {}); // the checked-out branch also protects replay
   return { ok: true };
 }
 
 export async function stashLane(dir: string, label: string, runner: GitRunner): Promise<{ ok: true; sha?: string } | ErrorResult> {
-  const before = await revParse("refs/stash", dir, runner);
+  const scrubbed = await scrubLaneConfig(dir, runner);
+  if (scrubbed) return scrubbed;
+  const before = await revParse("refs/stash", dir, runner, true);
   const argv = ["stash", "push", "--include-untracked", "-m", label];
-  const result = await runner(argv, dir);
+  const result = await runner(argv, dir, undefined, { lane: true });
   if (!result.ok) return fail(`${gitError(argv, dir, result)}. Start fresh did not discard the workspace.`);
-  const sha = await revParse("refs/stash", dir, runner);
+  const sha = await revParse("refs/stash", dir, runner, true);
   return { ok: true, ...(sha && sha !== before ? { sha } : {}) };
 }
 
 /** Merge into a lane, leaving the working tree and MERGE_HEAD available to a resolver. */
 export async function mergeInLane(dir: string, head: string, runner: GitRunner) {
-  const pending = await revParse("MERGE_HEAD", dir, runner);
+  const scrubbed = await scrubLaneConfig(dir, runner);
+  if (scrubbed) return { ok: false as const, error: scrubbed.error, conflicted: [] as string[] };
+  const pending = await revParse("MERGE_HEAD", dir, runner, true);
   if (!pending) {
-    const fetched = await runner(["fetch", "origin", head], dir);
+    const fetched = await runner(["fetch", "origin", head], dir, undefined, { timeoutMs: 300_000, lane: true });
     if (!fetched.ok) return { ok: false as const, error: gitError(["fetch", "origin", head], dir, fetched), conflicted: [] as string[] };
     const argv = ["merge", "--no-edit", "--no-overwrite-ignore", "FETCH_HEAD"];
-    const merged = await runner(argv, dir);
+    const merged = await runner(argv, dir, undefined, { lane: true });
     if (merged.ok) return { ok: true as const };
-    if (!await revParse("MERGE_HEAD", dir, runner)) return { ok: false as const, error: gitError(argv, dir, merged), conflicted: [] as string[] };
+    if (!await revParse("MERGE_HEAD", dir, runner, true)) return { ok: false as const, error: gitError(argv, dir, merged), conflicted: [] as string[] };
   }
-  const files = await runner(["diff", "--name-only", "--diff-filter=U", "-z"], dir);
+  const files = await runner(["diff", "--name-only", "--diff-filter=U", "-z"], dir, undefined, { lane: true });
   return { ok: false as const, error: `Merge of ${head} has unresolved work in ${dir}.`, conflicted: files.stdout.split("\0").filter(Boolean) };
 }
 
@@ -216,7 +280,7 @@ async function advanceBranch(repo: string, ref: string, before: string, sha: str
   if (!gitDir.ok) return fail(gitError(["rev-parse", "--absolute-git-dir"], repo, gitDir));
   // Fetch's own checked-out-branch guard also covers rebase/bisect and a checkout made after our scan.
   const argv = ["fetch", "--no-write-fetch-head", "--no-tags", gitDir.stdout.replace(/\r?\n$/, ""), `${sha}:${ref}`];
-  const updated = await runner(argv, repo);
+  const updated = await runner(argv, repo, undefined, { timeoutMs: 300_000 });
   return updated.ok ? { ok: true, sha } : fail(gitError(argv, repo, updated));
 }
 
@@ -225,25 +289,79 @@ export async function commitAll(args: {
   laneDir: string; message: string; runner?: GitRunner;
 }): Promise<{ ok: true; sha: string; changed: string[]; nothing: boolean } | ErrorResult> {
   const { laneDir, message, runner = systemGitRunner } = args;
-  const name = await runner(["config", "--local", "user.name"], laneDir);
-  const email = await runner(["config", "--local", "user.email"], laneDir);
+  const scrubbed = await scrubLaneConfig(laneDir, runner);
+  if (scrubbed) return scrubbed;
+  const name = await runner(["config", "--local", "user.name"], laneDir, undefined, { lane: true });
+  const email = await runner(["config", "--local", "user.email"], laneDir, undefined, { lane: true });
   if (!name.ok || !name.stdout.trim() || !email.ok || !email.stdout.trim()) {
     return fail("git identity is not configured (set user.name and user.email)");
   }
-  const staged = await runner(["add", "-A"], laneDir);
+  const staged = await runner(["add", "-A"], laneDir, undefined, { lane: true });
   if (!staged.ok) return fail(gitError(["add", "-A"], laneDir, staged));
-  const quiet = await runner(["diff", "--cached", "--quiet"], laneDir);
-  const merging = await revParse("MERGE_HEAD", laneDir, runner);
+  const quiet = await runner(["diff", "--cached", "--quiet"], laneDir, undefined, { lane: true });
+  const merging = await revParse("MERGE_HEAD", laneDir, runner, true);
   if (quiet.ok && !merging) return { ok: true, sha: "", changed: [], nothing: true };
   if (!quiet.ok && quiet.code !== 1) return fail(gitError(["diff", "--cached", "--quiet"], laneDir, quiet));
-  const changedOut = await runner(["diff", "--cached", "--name-only", "-z"], laneDir);
+  const changedOut = await runner(["diff", "--cached", "--name-only", "-z"], laneDir, undefined, { lane: true });
   if (!changedOut.ok) return fail(gitError(["diff", "--cached", "--name-only", "-z"], laneDir, changedOut));
   const changed = changedOut.stdout.split("\0").filter(Boolean);
-  const committed = await runner(["commit", "-m", message], laneDir);
+  const committed = await runner(["commit", "-m", message], laneDir, undefined, { lane: true });
   if (!committed.ok) return fail(gitError(["commit", "-m", message], laneDir, committed));
-  const sha = await revParse("HEAD", laneDir, runner);
+  const sha = await revParse("HEAD", laneDir, runner, true);
   if (!sha) return fail(`Cannot resolve HEAD after committing in ${laneDir}.`);
   return { ok: true, sha, changed, nothing: false };
+}
+
+/**
+ * Create a checkpoint commit object from the lane tree WITHOUT touching index,
+ * worktree or HEAD (`git stash create`): the sha is a rewind target that
+ * preserves staged/unstaged state exactly (restart-resume contract), unlike
+ * commitAll which advances the branch. Clean tree records HEAD. The created
+ * commit is dangling (unreachable) until a rewind references it — a later
+ * `git gc` may prune it; v1 accepts that lifetime bound.
+ */
+export async function createCheckpointCommit(args: {
+  laneDir: string; message: string; runner?: GitRunner;
+}): Promise<{ ok: true; sha: string } | ErrorResult> {
+  const { laneDir, message, runner = systemGitRunner } = args;
+  const scrubbed = await scrubLaneConfig(laneDir, runner);
+  if (scrubbed) return scrubbed;
+  const name = await runner(["config", "--local", "user.name"], laneDir, undefined, { lane: true });
+  const email = await runner(["config", "--local", "user.email"], laneDir, undefined, { lane: true });
+  if (!name.ok || !name.stdout.trim() || !email.ok || !email.stdout.trim()) {
+    return fail("git identity is not configured (set user.name and user.email)");
+  }
+  const argv = ["stash", "create", "-m", message];
+  const created = await runner(argv, laneDir, undefined, { lane: true });
+  if (!created.ok) return fail(gitError(argv, laneDir, created));
+  const sha = created.stdout.trim();
+  if (sha) return { ok: true, sha };
+  const head = await revParse("HEAD", laneDir, runner, true);
+  if (!head) return fail(`Cannot resolve HEAD in ${laneDir}.`);
+  return { ok: true, sha: head };
+}
+
+/**
+ * Rewind a lane worktree to a checkpoint commit: reset --hard, then clean -fd.
+ * Untracked files are deleted; ignored files (e.g. node_modules installed in the
+ * clone) survive, so a retry does not pay a reinstall. Lane-sanitised like every
+ * other lane op here (config scrubbed first, lane runner flags).
+ */
+export async function rewindLane(args: {
+  laneDir: string; sha: string; runner?: GitRunner;
+}): Promise<{ ok: true; sha: string } | ErrorResult> {
+  const { laneDir, sha, runner = systemGitRunner } = args;
+  const scrubbed = await scrubLaneConfig(laneDir, runner);
+  if (scrubbed) return scrubbed;
+  const target = await revParse(sha, laneDir, runner, true);
+  if (!target) return fail(`Checkpoint ${sha} does not resolve to a commit in ${laneDir}.`);
+  const resetArgv = ["reset", "--hard", target];
+  const reset = await runner(resetArgv, laneDir, undefined, { lane: true });
+  if (!reset.ok) return fail(gitError(resetArgv, laneDir, reset));
+  const cleanArgv = ["clean", "-fd"];
+  const cleaned = await runner(cleanArgv, laneDir, undefined, { lane: true });
+  if (!cleaned.ok) return fail(gitError(cleanArgv, laneDir, cleaned));
+  return { ok: true, sha: target };
 }
 
 /**
@@ -258,7 +376,7 @@ export async function fetchToHost(args: {
   // Keep the durable fetch and the pushable branch in sync, even if Git rejects either update.
   const head = `refs/heads/${cleanRef(branch)}`;
   const argv = ["fetch", "--atomic", laneDir, `${head}:${ref}`, `${head}:${head}`];
-  const fetched = await runner(argv, hostRepo);
+  const fetched = await runner(argv, hostRepo, undefined, { timeoutMs: 300_000 });
   if (!fetched.ok) return fail(gitError(argv, hostRepo, fetched));
   const sha = await revParse(ref, hostRepo, runner);
   if (!sha) return fail(`Fetched branch ${branch} has no commit in ${hostRepo}.`);
@@ -315,7 +433,7 @@ export async function syncRemoteBranch(args: {
   const ref = `refs/heads/${cleanRef(target)}`;
   const remote = `refs/remotes/origin/${cleanRef(target)}`;
   const fetch = ["fetch", "origin", `${ref}:${remote}`];
-  const fetched = await runner(fetch, hostRepo);
+  const fetched = await runner(fetch, hostRepo, undefined, { timeoutMs: 300_000 });
   if (!fetched.ok) return fail(gitError(fetch, hostRepo, fetched));
   const before = await revParse(ref, hostRepo, runner);
   const tip = await revParse(remote, hostRepo, runner);

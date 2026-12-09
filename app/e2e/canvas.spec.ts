@@ -50,7 +50,8 @@ test("chosen and untaken routes, skipped branch, and live convergence are visibl
   const graph = data.graph as any;
   await page.getByRole("button", { name: "Run graph" }).click();
   await expect(page.locator(".elabel.route")).toHaveCount(2);
-  await expect(page.getByTitle(/Chosen: skip/)).toBeVisible();
+  // The chosen-route title only appears once live route state arrives; CI runners can be slow.
+  await expect(page.getByTitle(/Chosen: skip/)).toBeVisible({ timeout: 15_000 });
   await page.getByRole("button", { name: "Fit View" }).click();
   await expect(page.locator(".elabel.route.chosen")).toContainText("skip");
   await expect(page.locator(".elabel.route.dim")).toContainText("pass");

@@ -178,6 +178,8 @@ it("edit_graph validates like propose_graph and refuses a graph with no applied 
   expect((await edit(graph.name, { ...graph, goal: undefined })).ok).toBe(false);
   const good = await edit(graph.name, { ...graph, nodes: [fine(), agent("z", "SUBMIT", ["z.txt"], { input: { files: ["ok.txt"] } })], edges: [edge("ok", "z")] });
   expect(good).toMatchObject({ ok: true });
+  expect(good.graph?.version).toBe(2); // exactly one bump from the on-disk v1, despite checkCandidate's forcing
+  expect(t.graphJson().version).toBe(2);
 });
 
 it("records pause, resume and notify_user in the action log; a refused action is not logged", async () => {

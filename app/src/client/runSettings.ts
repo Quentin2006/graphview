@@ -14,6 +14,12 @@ export const RUN_GROUPS: ReadonlyArray<{ title: string; help: string; keys: read
     keys: ["reasoningChars", "toolOutputChars", "toolResultChars", "commandChars", "diffSourceChars"] },
   { title: "Uploads", help: "Limit screenshot attachments to Architect messages.",
     keys: ["uploadMaxBytes", "maxAttachments"] },
+  { title: "Checks", help: "Set how long an output check command may run before it fails.",
+    keys: ["checkTimeoutSec"] },
+  { title: "Budgets", help: "Warn or pause a run when its total token use passes a limit. 0 turns a limit off.",
+    keys: ["tokenWarnAt", "tokenStopAt"] },
+  { title: "Automations", help: "Limit how often automations fire each day.",
+    keys: ["automationMaxRunsPerDay"] },
 ];
 
 export function runFieldInfo(key: Key): { label: string; help: string } {
@@ -22,7 +28,7 @@ export function runFieldInfo(key: Key): { label: string; help: string } {
   if (key === "publishedPorts") return { label: "Published container ports", help: "Comma-separated, distinct ports. Leave empty to publish none." };
   const spec: NumberSpec = RUN_NUMBER_SPECS[key];
   const help = `${spec.min.toLocaleString()}–${spec.max.toLocaleString()}${spec.unit ? ` ${spec.unit}` : ""}.`;
-  return { label: spec.label, help: key === "raiseAfter" ? `Counts check failures or loop passes. ${help}` : help };
+  return { label: spec.label, help: key === "raiseAfter" ? `Counts check failures or loop passes. ${help}` : key === "checkTimeoutSec" ? `For agent, join and milestone output.check commands. ${help}` : (key === "tokenWarnAt" || key === "tokenStopAt") ? `0 = off. Totals cover node conversations (not the Architect); the stop limit takes effect at settle boundaries — in-flight generation is not interrupted. ${help}` : help };
 }
 
 /** Malformed or empty tokens must not be interpreted as zero. */

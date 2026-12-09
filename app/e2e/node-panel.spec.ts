@@ -29,8 +29,8 @@ test("node question, transcript, fresh attempt, picker and return to Architect",
   const fresh = await waitFor(async () => (await live()).nodes.asker, (n) => n.conversationId && n.conversationId !== before.conversationId, "fresh session must use a new conversation");
   expect(fresh.attempt).toBeGreaterThan(before.attempt);
   await expect(page.getByRole("button", { name: "blue", exact: true })).toBeVisible();
-  await page.getByPlaceholder("Your answer…").fill("blue");
-  await page.getByRole("button", { name: "Send" }).last().click();
+  // Server-supplied options hide the free-text composer; answer by clicking the option.
+  await page.getByRole("button", { name: "blue", exact: true }).click();
   await waitFor(async () => (await live()).nodes.asker.status, (s) => s === "done", "Question node did not complete after answer");
   await page.getByRole("button", { name: /tools · ask_user/ }).click();
   await page.locator(".tl-row").filter({ hasText: "ask_user" }).click();

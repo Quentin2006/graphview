@@ -77,3 +77,27 @@ test("sidebar searches titles and IDs across projects, shows empty state, and so
   }));
   expect(titles).toEqual(["qa-alpha", "qa-zulu", "Qa pick"]); // sorted by title within each project
 });
+
+test("New graph with several projects starts a draft in the picked project, not a scope switch", async ({ page, api, server, createGraph }) => {
+  await createGraph(qaHandoff, "qa-existing");
+  const dir = join(server.projectDir, "second-project");
+  const second = await api.json<{ id: string }>("/api/projects", { method: "POST", headers: json, body: JSON.stringify({ path: dir }) });
+
+  await page.reload();
+  // With more than one usable project the header button opens the Projects popover.
+  const sidebar = page.getByRole("navigation", { name: "Projects and activity" });
+  await sidebar.getByRole("button", { name: "New graph", exact: true }).click();
+  const menu = page.getByRole("menu", { name: "Projects" });
+  await expect(menu).toBeVisible();
+  // Picking a project in "new graph" intent starts a draft there (was: silently switched scope).
+  await menu.getByRole("menuitem", { name: "second-project" }).click();
+  await expect(page.locator("h2").filter({ hasText: "New graph" })).toBeVisible();
+  expect(second.id).toBeTruthy();
+
+  // Opening the menu from the scope button must NOT carry the "new" intent: selecting
+  // a project only switches scope, with no draft panel.
+  await page.reload();
+  await page.getByRole("button", { name: "Projects", exact: true }).click();
+  await menu.getByRole("menuitem", { name: "second-project" }).click();
+  await expect(page.locator("h2").filter({ hasText: "New graph" })).toHaveCount(0);
+});

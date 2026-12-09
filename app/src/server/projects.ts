@@ -5,8 +5,9 @@ import { basename, isAbsolute, join, resolve } from "node:path";
 import type { Models } from "@earendil-works/pi-ai";
 import type { SettingsService } from "./engine/settings.ts";
 import type { ProjectSummary } from "../shared/projects.ts";
-import { createEditGraphHandler, createProposeHandler, createProposeSkillHandler, listArchitects, readArchitect } from "./architect.ts";
+import { createEditGraphHandler, createProposeHandler, createProposeSkillHandler, createSaveLibraryEntryHandler, listArchitects, readArchitect } from "./architect.ts";
 import { SkillStore } from "./skills.ts";
+import { LibraryStore } from "./library.ts";
 import { createEngine, type Engine } from "./engine/engine.ts";
 import { configDir, projectId } from "./engine/paths.ts";
 import { readJson, writeAtomic } from "./fsutil.ts";
@@ -22,6 +23,8 @@ export interface ProjectsOptions {
   defaultEngine?: Engine;
   /** Skill store shared by every project's engine and API. */
   skills?: SkillStore;
+  /** Library store shared by every project's engine and API. */
+  library?: LibraryStore;
 }
 
 export interface ProjectHandle { summary: ProjectSummary; projectDir: string; engine: Engine }
@@ -48,14 +51,17 @@ export function createProjects(opts: ProjectsOptions): Projects {
   const defaultDir = resolve(opts.defaultProjectDir);
   const defaultId = projectId(defaultDir);
   const skills = opts.skills ?? new SkillStore();
+  const library = opts.library ?? new LibraryStore();
   const makeEngine = opts.makeEngine ?? ((projectDir: string) =>
     createEngine({
       projectDir,
       models: opts.models,
       ...(opts.settings ? { settings: opts.settings } : {}),
       skills,
+      library,
       onPropose: createProposeHandler(projectDir, log, { models: opts.models, skills, ...(opts.settings ? { settings: opts.settings } : {}) }),
       onProposeSkill: createProposeSkillHandler(projectDir, skills),
+      onSaveLibraryEntry: createSaveLibraryEntryHandler(projectDir, library, skills),
       graphOfConversation: async (id) => (await listArchitects(projectDir)).find(([, m]) => m.conversationId === id)?.[0] ?? null,
       conversationOfGraph: async (name) => (await readArchitect(projectDir, name))?.conversationId ?? null,
       onEditGraph: createEditGraphHandler(projectDir, log, { models: opts.models, skills, ...(opts.settings ? { settings: opts.settings } : {}) }),

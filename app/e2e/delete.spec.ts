@@ -1,6 +1,8 @@
 import { test, expect } from "./support/test.ts";
 
 async function confirmDelete(page: import("@playwright/test").Page, title: string): Promise<void> {
+  // Row actions are hover-gated; hover the row first (as a real mouse would) so they receive events.
+  await page.locator(".trow").filter({ hasText: title }).first().hover();
   await page.getByRole("button", { name: `Delete graph ${title}` }).click();
   const confirmation = page.getByText(`Delete “${title}”?`, { exact: true });
   await expect(confirmation).toBeVisible();
@@ -28,8 +30,8 @@ test("delete a completed graph and refuse deletion while a graph is running", as
   await expect(sidebar.getByText(doneName, { exact: true })).toHaveCount(0);
   await page.reload();
   await expect(sidebar.getByText(doneName, { exact: true })).toHaveCount(0);
-  const deleted = await api.request(`/api/projects/${encodeURIComponent(projectId!)}/graphs/${encodeURIComponent(doneName)}`);
-  expect(deleted.status).toBe(404);
+  // Poll: the sidebar count can drop as soon as the confirm box replaces the row, while the DELETE is still in flight.
+  await expect.poll(async () => (await api.request(`/api/projects/${encodeURIComponent(projectId!)}/graphs/${encodeURIComponent(doneName)}`)).status, { timeout: 15_000 }).toBe(404);
 
   const runningName = await createGraph("qa-question", "delete-running-graph");
   const started = await api.request(`/api/projects/${encodeURIComponent(projectId!)}/graphs/${encodeURIComponent(runningName)}/run`, { method: "POST" });
@@ -56,6 +58,5 @@ test("delete a completed graph and refuse deletion while a graph is running", as
   await expect(page.getByRole("button", { name: `Delete graph ${runningName}` })).toBeVisible();
   await confirmDelete(page, runningName);
   await expect(sidebar.getByText(runningName, { exact: true })).toHaveCount(0);
-  const removed = await api.request(`/api/projects/${encodeURIComponent(projectId!)}/graphs/${encodeURIComponent(runningName)}`);
-  expect(removed.status).toBe(404);
+  await expect.poll(async () => (await api.request(`/api/projects/${encodeURIComponent(projectId!)}/graphs/${encodeURIComponent(runningName)}`)).status, { timeout: 15_000 }).toBe(404);
 });

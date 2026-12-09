@@ -1,0 +1,21 @@
+{
+  "kind": "part",
+  "name": "fork-join-closed",
+  "title": "Fork and join (closed)",
+  "description": "Fork from a shared seed into two parallel branches and close the group with a merge-all join.",
+  "version": 1,
+  "nodes": [
+    { "id": "seed", "title": "Seed", "prompt": "Write the shared input both branches will build on.", "input": { "files": [] }, "output": { "files": ["seed.md"], "summary": true } },
+    { "id": "left", "title": "Left branch", "prompt": "Do the left branch of the work from the shared input.", "input": { "files": ["seed.md"] }, "output": { "files": ["left.md"], "summary": true } },
+    { "id": "right", "title": "Right branch", "prompt": "Do the right branch of the work from the shared input.", "input": { "files": ["seed.md"] }, "output": { "files": ["right.md"], "summary": true } },
+    { "id": "merge", "title": "Merge branches", "prompt": "Resolve any conflicts between the branches and merge them.", "kind": "join", "join": { "mode": "merge-all" }, "input": { "files": ["left.md", "right.md"] }, "output": { "files": ["merged.md"], "summary": true } }
+  ],
+  "edges": [
+    { "from": "seed", "to": "left", "label": "seed.md", "fork": true },
+    { "from": "seed", "to": "right", "label": "seed.md", "fork": true },
+    { "from": "left", "to": "merge", "label": "left.md" },
+    { "from": "right", "to": "merge", "label": "right.md" }
+  ],
+  "entries": ["seed"],
+  "exits": [{ "node": "merge" }]
+}

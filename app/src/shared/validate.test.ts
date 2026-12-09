@@ -38,7 +38,7 @@ describe("validateGraph", () => {
 
   it("rejects an input no upstream node produces", () => {
     const g = base([node("a", [], ["a.md"]), node("b", ["missing.md"], ["b.md"])], [["a", "b"]]);
-    expect(errs(g)).toEqual(['node "b": input "missing.md" is not produced by any upstream node']);
+    expect(errs(g)).toEqual(['node "b": input "missing.md" is not produced by any upstream node; remove it if it is an existing repo file (no declaration needed), or add an edge from a node that produces it']);
   });
 
   it("rejects an input produced only by a non-upstream node", () => {
@@ -323,7 +323,7 @@ describe("node kinds and fork edges", () => {
   it("rejects a fork group with no join", () => {
     const g = base([node("a", [], ["a.md"]), node("b1", ["a.md"], ["b1.md"]), node("b2", ["a.md"], ["b2.md"])], []);
     g.edges = [fork("a", "b1"), fork("a", "b2")];
-    expect(errs(g).join("\n")).toMatch(/no join/);
+    expect(errs(g).join("\n")).toMatch(/has no join; every fork group needs exactly one join; add a join node fed by every branch end/);
   });
 
   it("rejects a milestone in a branch", () => {
@@ -834,7 +834,7 @@ describe("condition nodes", () => {
     expect(errs(g).join("\n")).toMatch(/edge verdict → ship: an edge leaving condition "verdict" must have a route/);
     const h = exampleB();
     h.edges[1] = route("verdict", "ship", "maybe");
-    expect(errs(h).join("\n")).toMatch(/route "maybe" is not one of condition "verdict"'s routes/);
+    expect(errs(h).join("\n")).toMatch(/route "maybe" is not one of condition "verdict"'s routes; declared routes: approve, rework/);
   });
   it("rejects route on an edge from a non-condition", () => {
     const g = exampleB();

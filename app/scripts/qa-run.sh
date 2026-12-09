@@ -9,6 +9,7 @@ case "$MODE" in typecheck|coverage|build|chromium|visual|all) ;; *) echo "usage:
 [[ $# -le 1 ]] || { echo "single suite only" >&2; exit 2; }
 
 fail=0
+build_rc=0
 entries=()
 run() {
   local suite="$1" report="$2"; shift 2
@@ -17,13 +18,13 @@ run() {
   if [[ "$suite" == chromium || "$suite" == visual ]]; then
     local raw="$OUT/$suite-raw.json"
     [[ "$suite" == visual ]] && raw="$OUT/visual-raw.json"
-    "$@" >"$log" 2>&1; rc=$?
+    rc=0; "$@" >"$log" 2>&1 || rc=$?
     if [[ -f "$raw" ]]; then mv "$raw" "$report"; else printf '{}' > "$report"; fi
   elif [[ "$suite" == coverage ]]; then
-    "$@" >"$log" 2>&1; rc=$?
+    rc=0; "$@" >"$log" 2>&1 || rc=$?
     [[ -f "$report" ]] || printf '{}' > "$report"
   else
-    "$@" >"$log" 2>&1; rc=$?
+    rc=0; "$@" >"$log" 2>&1 || rc=$?
   fi
   cat "$log"
   entries+=("$suite" "$report" "$rc")
@@ -39,24 +40,29 @@ if [[ "$MODE" == all || "$MODE" == coverage ]]; then
 fi
 if [[ "$MODE" == all || "$MODE" == build || "$MODE" == chromium || "$MODE" == visual ]]; then
   run build "$OUT/build.json" npm run build
+  build_rc="${entries[-1]}"
   printf '{"status":"%s"}\n' "$([[ ${entries[-1]} == 0 ]] && echo pass || echo fail)" > "$OUT/build.json"
 fi
 if [[ "$MODE" == all || "$MODE" == chromium || "$MODE" == visual ]]; then
-  if [[ "${QA_SKIP_BROWSER_INSTALL:-0}" != 1 ]]; then npx playwright install chromium >>"$OUT/browser-install.log" 2>&1 || fail=1; fi
-  if [[ "$MODE" == visual ]]; then
-    run visual "$OUT/playwright-visual.json" env PLAYWRIGHT_JSON_OUTPUT_NAME="$OUT/visual-raw.json" npx playwright test --config=e2e/playwright.config.ts --grep @visual --reporter=json
+  if [[ "$build_rc" != 0 ]]; then
+    echo "== QA: skipping browser suite (build failed) =="
   else
-    run chromium "$OUT/playwright.json" env PLAYWRIGHT_JSON_OUTPUT_NAME="$OUT/chromium-raw.json" npx playwright test --config=e2e/playwright.config.ts --reporter=json
+    if [[ "${QA_SKIP_BROWSER_INSTALL:-0}" != 1 ]]; then npx playwright install chromium >>"$OUT/browser-install.log" 2>&1 || fail=1; fi
+    if [[ "$MODE" == visual ]]; then
+      run visual "$OUT/playwright-visual.json" env PLAYWRIGHT_JSON_OUTPUT_NAME="$OUT/visual-raw.json" npx playwright test --config=e2e/playwright.config.ts --grep @visual --reporter=json
+    else
+      run chromium "$OUT/playwright.json" env PLAYWRIGHT_JSON_OUTPUT_NAME="$OUT/chromium-raw.json" npx playwright test --config=e2e/playwright.config.ts --reporter=json
+    fi
   fi
 fi
-# Evidence includes fresh exit status and parsed suite counts. Build/typecheck are represented by synthetic reports.
+# Evidence includes fresh exit status and parsed suite counts. Build/typecheck synthetic reports ({"status":...}) are forwarded to qa-report as exit/status checks.
 report_args=()
 for ((i=0; i<${#entries[@]}; i+=3)); do
   suite="${entries[i]}" report="${entries[i+1]}" rc="${entries[i+2]}"
   case "$suite" in
     coverage) report_args+=(vitest "$report" "$rc");;
     chromium|visual) report_args+=(playwright "$report" "$rc");;
-    typecheck|build) printf '{"status":"%s"}\n' "$([[ "$rc" == 0 ]] && echo pass || echo fail)" > "$report";;
+    typecheck|build) report_args+=("$suite" "$report" "$rc");;
   esac
 done
 if ((${#report_args[@]})); then

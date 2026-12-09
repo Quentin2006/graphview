@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { graphTitle, humanizeGraphId } from "../shared/graphTitle.ts";
 import type { GraphSummary, ProjectSummary } from "./api.ts";
-import { graphRank, graphStatusKind, isFinishedGraph, searchGraphs, sortGraphs, splitFlatGraphs, splitGraphs } from "./sidebarOrder.ts";
+import { graphRank, graphStatusKind, isFinishedGraph, isSnoozedActive, partitionGraphs, relativeTime, searchGraphs, sortGraphs, splitFlatGraphs, splitGraphs } from "./sidebarOrder.ts";
 
 const g = (name: string, status = "draft", extra: Partial<GraphSummary> = {}): GraphSummary => ({
   name, status, goal: "", version: 1, counts: {}, needYou: 0, ...extra,
@@ -95,6 +95,85 @@ describe("flat cross-project sidebar list", () => {
   });
 });
 
+describe("pin / snooze partition", () => {
+  const NOW = Date.parse("2026-01-01T12:00:00.000Z");
+  const future = new Date(NOW + 3_600_000).toISOString();
+  const past = new Date(NOW - 3_600_000).toISOString();
+
+  it("puts pinned graphs in their own shelf and the rest in main", () => {
+    const pinned = g("pinned-one", "draft", { pin: true });
+    const plain = g("plain-one");
+    const out = partitionGraphs([plain, pinned], NOW);
+    expect(out.pinned).toEqual([pinned]);
+    expect(out.main).toEqual([plain]);
+    expect(out.snoozed).toEqual([]);
+    expect(out.settled).toEqual([]);
+  });
+
+  it("keeps urgency order within the pinned shelf", () => {
+    const pinnedFail = g("z-failed", "paused", { pin: true, counts: { failed: 1 } });
+    const pinnedPlain = g("a-plain", "draft", { pin: true });
+    expect(partitionGraphs([pinnedPlain, pinnedFail], NOW).pinned.map((x) => x.name)).toEqual(["z-failed", "a-plain"]);
+  });
+
+  it("snoozes a quiet graph until its wake time, and a pinned+snoozed graph sits in Snoozed", () => {
+    const snoozed = g("snoozed-one", "paused", { snoozeUntil: future });
+    const pinnedSnoozed = g("pinned-snoozed", "paused", { pin: true, snoozeUntil: future });
+    expect(isSnoozedActive(snoozed, NOW)).toBe(true);
+    const out = partitionGraphs([snoozed, pinnedSnoozed], NOW);
+    expect(out.snoozed.map((x) => x.name)).toEqual(["pinned-snoozed", "snoozed-one"]);
+    expect(out.pinned).toEqual([]);
+    expect(out.main).toEqual([]);
+  });
+
+  it("wakes a snoozed graph early on needYou, failure, or running", () => {
+    const needYou = g("needs-you", "paused", { snoozeUntil: future, needYou: 1 });
+    const needYouPinned = g("needs-you-pinned", "paused", { snoozeUntil: future, needYou: 2, pin: true });
+    const failed = g("failed-one", "paused", { snoozeUntil: future, counts: { failed: 1 } });
+    const running = g("running-one", "running", { snoozeUntil: future });
+    for (const graph of [needYou, failed, running]) expect(isSnoozedActive(graph, NOW)).toBe(false);
+    const out = partitionGraphs([needYou, failed, running], NOW);
+    expect(out.snoozed).toEqual([]);
+    expect(out.main.map((x) => x.name)).toEqual(["failed-one", "needs-you", "running-one"]);
+    // Woken but still pinned: back to the pinned shelf.
+    expect(partitionGraphs([needYouPinned], NOW).pinned).toEqual([needYouPinned]);
+  });
+
+  it("an expired (or expiring) snooze is no longer snoozed", () => {
+    const expired = g("expired", "paused", { snoozeUntil: past });
+    const atNow = g("at-now", "paused", { snoozeUntil: new Date(NOW).toISOString() });
+    const garbled = g("garbled", "paused", { snoozeUntil: "not-a-date" });
+    expect(partitionGraphs([expired, atNow, garbled], NOW).snoozed).toEqual([]);
+    expect(partitionGraphs([expired, atNow, garbled], NOW).main).toHaveLength(3);
+  });
+
+  it("settled wins over both pin and snooze", () => {
+    const finishedPinned = g("finished-pinned", "finished", { pin: true, snoozeUntil: future });
+    const out = partitionGraphs([finishedPinned], NOW);
+    expect(out.settled).toEqual([finishedPinned]);
+    expect(out.pinned).toEqual([]);
+    expect(out.snoozed).toEqual([]);
+    expect(out.main).toEqual([]);
+  });
+
+  it("splitFlatGraphs exposes the shelves across projects, keeping the legacy fields", () => {
+    const a = project("a");
+    const b = project("b");
+    const lists = {
+      a: [g("main-a"), g("pin-a", "draft", { pin: true })],
+      b: [g("snooze-b", "paused", { snoozeUntil: future }), g("fin-b", "finished", { pin: true })],
+    };
+    const flat = splitFlatGraphs([a, b], lists, NOW);
+    expect(flat.pinned.map((e) => e.graph.name)).toEqual(["pin-a"]);
+    expect(flat.snoozed.map((e) => e.graph.name)).toEqual(["snooze-b"]);
+    expect(flat.main.map((e) => e.graph.name)).toEqual(["main-a"]);
+    expect(flat.finished.map((e) => e.graph.name)).toEqual(["fin-b"]);
+    expect(flat.settled).toBe(flat.finished);
+    // Legacy unfinished still holds every non-settled graph, urgency-sorted.
+    expect(flat.unfinished.map((e) => e.graph.name)).toEqual(["main-a", "pin-a", "snooze-b"]);
+  });
+});
+
 describe("graph status kind (right-side row icon)", () => {
   it("reports failed for failed or invalid graphs", () => {
     expect(graphStatusKind(g("a", "paused", { counts: { failed: 1 } }))).toBe("failed");
@@ -121,6 +200,34 @@ describe("graph titles", () => {
     expect(humanizeGraphId("use__HTTP-client")).toBe("Use HTTP client");
     expect(graphTitle("new_graph-2", " ")).toBe("New graph 2");
     expect(graphTitle("new_graph-2", "Simplify graph nodes")).toBe("Simplify graph nodes");
+  });
+});
+
+describe("relative time (graph row right slot)", () => {
+  const NOW = Date.parse("2026-01-01T12:00:00.000Z");
+  const ago = (ms: number) => new Date(NOW - ms).toISOString();
+  const MIN = 60_000, HOUR = 60 * MIN, DAY = 24 * HOUR;
+
+  it("formats now/minutes/hours/days", () => {
+    expect(relativeTime(ago(0), NOW)).toBe("now");
+    expect(relativeTime(ago(30_000), NOW)).toBe("now");
+    expect(relativeTime(ago(59_000), NOW)).toBe("now");
+    expect(relativeTime(ago(MIN), NOW)).toBe("1m");
+    expect(relativeTime(ago(5 * MIN), NOW)).toBe("5m");
+    expect(relativeTime(ago(59 * MIN), NOW)).toBe("59m");
+    expect(relativeTime(ago(HOUR), NOW)).toBe("1h");
+    expect(relativeTime(ago(2 * HOUR), NOW)).toBe("2h");
+    expect(relativeTime(ago(23 * HOUR), NOW)).toBe("23h");
+    expect(relativeTime(ago(DAY), NOW)).toBe("1d");
+    expect(relativeTime(ago(3 * DAY), NOW)).toBe("3d");
+    expect(relativeTime(ago(45 * DAY), NOW)).toBe("45d");
+  });
+
+  it("gives \"\" for missing/invalid input and clamps future times to now", () => {
+    expect(relativeTime(undefined, NOW)).toBe("");
+    expect(relativeTime("", NOW)).toBe("");
+    expect(relativeTime("not-a-date", NOW)).toBe("");
+    expect(relativeTime(new Date(NOW + 5 * MIN).toISOString(), NOW)).toBe("now");
   });
 });
 

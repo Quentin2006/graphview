@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -134,6 +135,29 @@ describe("lane delivery", () => {
     const sha = await head(a.laneDir);
     expect(await commitAll({ ...a, message: "engine" })).toMatchObject({ ok: true, nothing: true });
     expect(await fetchToHost(a)).toEqual({ ok: true, sha });
+  });
+
+  it("scrubs planted lane config executors before committing", async () => {
+    const a = lane("scrub");
+    expect(await attachLaneClone(a)).toEqual({ ok: true });
+    const pwned = join(root, "pwned");
+    await write(root, "evil.cfg", `[filter "inc"]\n\tclean = touch ${pwned}\n`);
+    for (const [key, value] of [
+      ["filter.evil.clean", `touch ${pwned}`], ["core.sshCommand", `touch ${pwned}`],
+      ["include.path", join(root, "evil.cfg")], ["credential.helper", "store"],
+      ["diff.external", "evil"], ["merge.evil.driver", "evil"], ["diff.evil.textconv", "evil"],
+      ["remote.origin.uploadpack", "evil"], ["core.hooksPath", "/tmp/evilhooks"],
+      ["protocol.ext.allow", "always"],
+    ] as const) await git(a.laneDir, "config", key, value);
+    await write(a.laneDir, ".gitattributes", "*.txt filter=evil\n");
+    await write(a.laneDir, "scrub.txt", "data\n");
+    expect(await commitAll({ ...a, message: "scrubbed" })).toMatchObject({ ok: true });
+    expect(existsSync(pwned)).toBe(false);
+    const cfg = (await git(a.laneDir, "config", "--local", "--list")).stdout.toLowerCase();
+    for (const gone of ["filter.evil", "sshcommand", "include.path", "credential.", "diff.external", "merge.evil", "textconv", "uploadpack", "protocol.ext"])
+      expect(cfg).not.toContain(gone);
+    expect(cfg).toContain("core.hookspath=/dev/null");
+    expect(cfg).toContain("core.fsmonitor=false");
   });
 
   it("only explicit Start fresh stashes the lane", async () => {

@@ -1,7 +1,7 @@
 /** Pure helpers shared by the canvas and the node panel for node kinds / fork edges. */
 import type { Graph, GraphEdge, GraphNode } from "../shared/types.ts";
 import { nodeKind, analyzeWorkspaces, routeEdges, type NodeKind, type WorkspaceAnalysis } from "../shared/validate.ts";
-import type { LiveNode } from "../shared/runstate.ts";
+import type { AskOption, LiveNode, NodeUsage } from "../shared/runstate.ts";
 import type { RunNodeStatus } from "./status.ts";
 
 export type { NodeKind };
@@ -38,9 +38,12 @@ export function kindCardDetail(n: GraphNode): string {
   return "";
 }
 
-/** Route names of a condition, in declaration order, joined by " · ". */
-export function conditionRoutesLabel(n: GraphNode): string {
-  return nodeKind(n) === "condition" ? (n.condition?.routes ?? []).map((r) => r.name).join(" · ") : "";
+/** Route names of a condition (first two, then +N; full=true lists all), in declaration order. */
+export function conditionRoutesLabel(n: GraphNode, full = false): string {
+  if (nodeKind(n) !== "condition") return "";
+  const routes = (n.condition?.routes ?? []).map((r) => r.name);
+  if (full || routes.length <= 2) return routes.join(", ");
+  return `${routes.slice(0, 2).join(", ")} +${routes.length - 2}`;
 }
 
 /** Optional second detail line (a condition shows its route names). */
@@ -75,6 +78,46 @@ export function milestoneSpecLabel(n: GraphNode): string {
 /** Show only the attempt that actually ran, not a graph or node limit. */
 export function attemptLabel(live: LiveNode | null): string | null {
   return live?.attempt ? `attempt ${live.attempt}` : null;
+}
+
+/** Compact token count: 999 tok, 12.4k tok, 1.5M tok. */
+export function formatTokenCount(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0 tok";
+  const scaled = (v: number) => v.toFixed(1).replace(/\.0$/, "");
+  if (n < 1_000) return `${Math.round(n)} tok`;
+  if (n < 1_000_000) return `${scaled(n / 1_000)}k tok`;
+  if (n < 1_000_000_000) return `${scaled(n / 1_000_000)}M tok`;
+  return `${scaled(n / 1_000_000_000)}B tok`;
+}
+
+/** Formatted usage amount, or "" when there is nothing worth showing (absent, unknown, or a known 0). */
+export function usageAmountLabel(usage: NodeUsage | null | undefined): string {
+  if (!usage?.known || usage.totalTokens <= 0) return "";
+  return formatTokenCount(usage.totalTokens);
+}
+
+/** A node's usage label: the amount, "usage unknown" when no snapshot was ever captured, "" before a node starts. */
+export function usageLabel(live: LiveNode | null | undefined): string {
+  if (!live?.usage) return "";
+  if (!live.usage.known) return "usage unknown";
+  return usageAmountLabel(live.usage);
+}
+
+/** Providers whose catalog cost must never be shown (subscription-billed; their cost.total is not a bill). */
+const COST_SUPPRESSED_PROVIDERS = new Set(["openai-codex", "github-copilot"]);
+
+/** Title-attribute detail for a usage figure. The $ figure is title-only, catalog cost, and suppressed
+ *  for openai-codex/github-copilot models (computed per-model so their cost never leaks into a total). */
+export function usageTitle(usage: NodeUsage | null | undefined): string {
+  if (!usage) return "";
+  if (!usage.known) return "Token usage unknown (no usage snapshot for this conversation)";
+  const entries = Object.entries(usage.byModel ?? {});
+  const shownCost = entries.length
+    ? entries.filter(([key]) => !COST_SUPPRESSED_PROVIDERS.has(key.split("/")[0]))
+        .reduce((sum, [, m]) => sum + (Number.isFinite(m.costTotal) ? m.costTotal : 0), 0)
+    : 0;
+  const cost = shownCost > 0 ? ` · ~$${shownCost.toFixed(2)} catalog cost` : "";
+  return `${usage.totalTokens.toLocaleString()} tokens · in ${usage.input.toLocaleString()} · out ${usage.output.toLocaleString()} · cache read ${usage.cacheRead.toLocaleString()} · cache write ${usage.cacheWrite.toLocaleString()}${cost}`;
 }
 
 /** The condition's per-edge counters are keyed by target ID. Older runs used summary for the reason. */
@@ -170,12 +213,21 @@ export function parseCommitRequest(text: string): { message: string; files: stri
 }
 
 /**
+ * Normalize ask options to {id,label}: legacy strings are their own id and
+ * label (e.g. join branch ids); typed options pass through. Absent/empty => [].
+ * The answer submitted must be the id; the label is only for display.
+ */
+export function askOptionsFor(options?: Array<string | AskOption> | null): AskOption[] {
+  return (options ?? []).map((o) => (typeof o === "string" ? { id: o, label: o } : o));
+}
+
+/**
  * Options for a pick-one user question. The preferred source is the optional
  * `options` field on a LiveInboxItem; older run states only carry text, so also
  * accept a simple "Options:" / numbered / bulleted list in the text.
  */
-export function questionOptions(text: string, options?: string[]): string[] {
-  if (options?.length) return options;
+export function questionOptions(text: string, options?: Array<string | AskOption>): AskOption[] {
+  if (options?.length) return askOptionsFor(options);
   const lines = text.split("\n").map((l) => l.trim());
   const start = lines.findIndex((l) => /^(options?|choices?)\s*:/i.test(l));
   if (start < 0) return []; // a free-form question has no options to offer
@@ -183,7 +235,7 @@ export function questionOptions(text: string, options?: string[]): string[] {
   const opts = body
     .map((l) => l.replace(/^(?:[-*•]|\d+[.)]|[A-Za-z][.)])\s*/, "").trim())
     .filter((l) => l.length > 0);
-  return opts;
+  return askOptionsFor(opts);
 }
 
 /**
@@ -191,12 +243,12 @@ export function questionOptions(text: string, options?: string[]): string[] {
  * explicit options list in the question. Older run states only carry the
  * question text, so for a pick-one join fall back to its branch root ids.
  */
-export function pickQuestionOptions(node: GraphNode, graph: Graph, text: string, inboxOptions?: string[]): string[] {
+export function pickQuestionOptions(node: GraphNode, graph: Graph, text: string, inboxOptions?: Array<string | AskOption>): AskOption[] {
   const explicit = questionOptions(text, inboxOptions);
   if (explicit.length) return explicit;
   if (nodeKind(node) !== "join" || node.join?.mode !== "pick-one") return [];
   const parents = new Set(graph.edges.filter((e) => e.to === node.id).map((e) => e.from));
-  return graph.edges.filter((e) => e.fork === true && parents.has(e.to)).map((e) => e.to);
+  return askOptionsFor(graph.edges.filter((e) => e.fork === true && parents.has(e.to)).map((e) => e.to));
 }
 
 /** Short command output tail: keep its last lines, never invent text when empty. */

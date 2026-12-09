@@ -50,7 +50,7 @@ function filesLine(files: string[] | undefined, max: number): string {
 }
 
 /** One block per node, identical in the overview and the detail view apart from the clipping limits. */
-function formatNode(node: GraphNode, live: LiveNode | undefined, detail: boolean): string {
+export function formatNode(node: GraphNode, live: LiveNode | undefined, detail: boolean): string {
   const rs = runSettings();
   const limit = detail ? rs.detailChars : rs.summaryChars;
   const lines = [

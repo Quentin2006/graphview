@@ -4,6 +4,7 @@ import type { ProjectSummary } from "../shared/projects.ts";
 import type { BrowseEntry, BrowseResult } from "../shared/browse.ts";
 import type { SkillProposal } from "../shared/skills.ts";
 import { projectSkills } from "./skillsApi.ts";
+import { projectLibrary } from "./libraryApi.ts";
 
 export type { ProjectSummary, BrowseEntry, BrowseResult };
 
@@ -27,6 +28,10 @@ export interface GraphSummary {
   /** The Architect's latest run-control actions (up to 10, oldest first). */
   actions?: Array<{ id: string; tool: string; title: string; reasoning?: string }>;
   draft?: boolean;
+  /** Pinned to the top shelf of the sidebar (persisted in the graph's meta.json). */
+  pin?: boolean;
+  /** ISO wake time for a snoozed graph; null when not snoozed. */
+  snoozeUntil?: string | null;
   invalid?: boolean;
   /** Set when the graph uses removed features: read-only, cannot be started. */
   legacy?: string;
@@ -108,18 +113,25 @@ function makeProjectApi(projectId: string) {
   const base = projectPath(projectId);
   /** Effective skills (project overrides global), plus proposal decisions. */
   const skills = projectSkills(base);
+  const library = projectLibrary(base);
   const graphsPath = `${base}/graphs`;
   const graphPath = (name: string) => `${graphsPath}/${encodeURIComponent(name)}`;
   const nodePath = (name: string, node: string) => `${graphPath(name)}/nodes/${encodeURIComponent(node)}`;
   return {
     graphs: () => fetch(graphsPath).then((r) => json<GraphSummary[]>(r)),
     graph: (name: string, signal?: AbortSignal) => fetch(graphPath(name), { signal }).then((r) => json<GraphData>(r)),
-    /** Create a graph from a goal. Without `name` the server generates one; without `model` it uses the Architect default. */
-    createGraph: (goal: string, opts?: { name?: string; model?: string; attachments?: string[] }) =>
+    /** Replace graph.json (human edit). 409 while the run is actively running — pause it first. */
+    putGraph: (name: string, graph: Graph) =>
+      fetch(graphPath(name), { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(graph) })
+        .then((r) => json<{ graph: Graph; live: LiveRunState | null }>(r)),
+    /** Create a graph from a goal. Without `name` the server generates one; without `model` it uses the Architect default.
+     *  With `template`, the server notes the Architect to load that library template and substitute the goal before proposing. */
+    createGraph: (goal: string, opts?: { name?: string; model?: string; template?: string; attachments?: string[] }) =>
       post(graphsPath, {
         goal,
         ...(opts?.name ? { name: opts.name } : {}),
         ...(opts?.model ? { model: opts.model } : {}),
+        ...(opts?.template ? { template: opts.template } : {}),
         ...(opts?.attachments?.length ? { attachments: opts.attachments } : {}),
       })
         .then((r) => json<{ name: string; title: string; goal: string; model: string }>(r)),
@@ -130,6 +142,10 @@ function makeProjectApi(projectId: string) {
     setNodeModel: (name: string, node: string, model: string | null) =>
       post(`${nodePath(name, node)}/model`, { model }).then((r) => json<{ ok: true; graph: Graph }>(r)),
     deleteGraph: (name: string) => fetch(graphPath(name), { method: "DELETE" }).then((r) => json<{ ok: true }>(r)),
+    /** Update a graph's sidebar meta (pin / snooze). `snoozeUntil: null` clears the snooze. */
+    setGraphMeta: (name: string, patch: { pin?: boolean; snoozeUntil?: string | null }) =>
+      fetch(`${graphPath(name)}/meta`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(patch) })
+        .then((r) => json<{ ok: true; pin: boolean; snoozeUntil: string | null }>(r)),
     /** Stop and remove the graph's containers and lane clones; mark the graph finished.
      *  With force:true skips the unsaved-work guard.
      *  Throws ApiError with unsaved items when refused.
@@ -142,16 +158,28 @@ function makeProjectApi(projectId: string) {
     /** Reset run: refuse while running, check for unsaved work (force skips), delete lanes/branches, retire state but keep graph.json/Architect. */
     resetRun: (name: string, opts?: { force?: boolean }) =>
       post(`${graphPath(name)}/run/reset`, opts).then((r) => json<{ ok: true; previousStatus: string; unsaved?: Array<{ kind: string; name: string; detail: string }> }>(r)),
-    /** `attachments` are ids returned by uploadImage. */
-    architectMessage: (name: string, text: string, attachments?: string[]) =>
-      post(`${graphPath(name)}/architect/messages`, { text, ...(attachments?.length ? { attachments } : {}) })
-        .then((r) => json<{ ok: true }>(r)),
+    /** `attachments` are ids returned by uploadImage; `nodes` are referenced graph node ids.
+     *  `mode: "interrupt"` stops the Architect's current turn first (idle: a normal send);
+     *  `queued: true` in the reply means the interrupt failed after admission and the message
+     *  will be delivered at the next turn instead. */
+    architectMessage: (name: string, text: string, attachments?: string[], nodes?: string[], mode?: "queue" | "interrupt") =>
+      post(`${graphPath(name)}/architect/messages`, { text, ...(attachments?.length ? { attachments } : {}), ...(nodes?.length ? { nodes } : {}), ...(mode ? { mode } : {}) })
+        .then((r) => json<{ ok: true; queued?: boolean }>(r)),
     /** Upload one image (raw bytes, content-type from the file). 415/413/400 come back as ApiError. */
     uploadImage: (file: Blob) =>
       fetch(`${base}/uploads`, { method: "POST", headers: { "content-type": file.type || "application/octet-stream" }, body: file })
         .then((r) => json<UploadedImage>(r)),
     /** Project-scoped GET url of an uploaded image (for <img src>). */
     uploadUrl: (id: string) => `${base}/uploads/${encodeURIComponent(id)}`,
+    /**
+     * URL of a preview file of a graph (GET /graphs/:name/files/<relpath>): `relpath` keeps its
+     * slashes, each segment encoded. `nodeId` (optional) points the server at that node's lane
+     * workspace first; linked assets of the entry page resolve without it.
+     */
+    previewUrl: (graphName: string, relpath: string, nodeId?: string) => {
+      const rel = relpath.replace(/^\/+/, "").split("/").map(encodeURIComponent).join("/");
+      return `${graphPath(graphName)}/files/${rel}${nodeId ? `?node=${encodeURIComponent(nodeId)}` : ""}`;
+    },
     architectStream: (name: string) => `${graphPath(name)}/architect/stream`,
     approve: (name: string) => post(`${graphPath(name)}/proposal/approve`).then((r) => json<{ graph: Graph }>(r)),
     discard: (name: string) => post(`${graphPath(name)}/proposal/discard`).then((r) => json<{ ok: true }>(r)),
@@ -164,9 +192,19 @@ function makeProjectApi(projectId: string) {
     /** Retry a failed node. By default the existing conversation resumes; `fresh` starts a new one. */
     retryNode: (name: string, node: string, opts?: { fresh?: boolean }) =>
       post(`${nodePath(name, node)}/retry`, opts?.fresh ? { fresh: true } : undefined).then((r) => json<{ ok: true }>(r)),
-    /** Steer a RUNNING node: queued for its next turn. 409 when the node is not running or has an open question. */
-    nodeMessage: (name: string, node: string, text: string) =>
-      post(`${nodePath(name, node)}/messages`, { text }).then((r) => json<{ ok: true }>(r)),
+    /** Rewind a container lane's files to the node's current-attempt checkpoint; returns the updated view.
+     *  409 while the node or graph is running, and for host nodes (no checkpoint). */
+    rewindNode: (name: string, node: string) =>
+      post(`${nodePath(name, node)}/rewind`).then((r) => json<{ ok: true; live: LiveRunState | null }>(r)),
+    /** Steer a RUNNING node: `queue` (default) delivers at its next turn; `interrupt` stops its current work first.
+     *  409 when the node is not running, has an open question, or (interrupt) an open held gate. */
+    nodeMessage: (name: string, node: string, text: string, mode?: "queue" | "interrupt") =>
+      post(`${nodePath(name, node)}/messages`, { text, ...(mode ? { mode } : {}) }).then((r) => json<{ ok: true }>(r)),
+    /** Live per-lane diff: capped unified diff of the node's lane vs its parent branch (`ref`). 404 ApiError when the node has no lane yet. */
+    nodeDiff: (name: string, node: string, signal?: AbortSignal) =>
+      fetch(`${nodePath(name, node)}/diff`, { signal }).then((r) => json<{ diff: string; truncated: boolean; ref: string }>(r)),
+    /** GET url of the run export bundle (JSON download; Content-Disposition names the file). */
+    exportUrl: (name: string) => `${graphPath(name)}/export`,
     runStream: (name: string) => `${graphPath(name)}/run/stream`,
     nodeStream: (name: string, node: string) => `${nodePath(name, node)}/stream`,
     /** Effective skills for this project (project skills override globals), with markdown content. */
@@ -177,6 +215,8 @@ function makeProjectApi(projectId: string) {
     removeSkill: skills.remove,
     approveSkillProposal: skills.approveProposal,
     rejectSkillProposal: skills.rejectProposal,
+    /** Library templates usable in this project (merged project > global > builtin), summaries only. */
+    listTemplates: library.listTemplates,
   };
 }
 

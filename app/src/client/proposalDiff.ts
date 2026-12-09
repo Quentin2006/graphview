@@ -101,7 +101,14 @@ export function diffCountsText(d: GraphDiff): string {
   if (d.counts.added) parts.push(`${d.counts.added} added`);
   if (d.counts.changed) parts.push(`${d.counts.changed} changed`);
   if (d.counts.removed) parts.push(`${d.counts.removed} removed`);
-  return parts.length ? `${parts.join(" · ")}` : "no structural changes";
+  if (parts.length) return parts.join(" · ");
+  // Edge-only changes (e.g. a route-only edit) are structural too; node counts above stay node-only.
+  const edgeParts: string[] = [];
+  for (const status of ["added", "changed", "removed"] as const) {
+    const n = d.edges.filter((e) => e.status === status).length;
+    if (n) edgeParts.push(`${n} edge ${status}`);
+  }
+  return edgeParts.length ? edgeParts.join(" · ") : "no structural changes";
 }
 
 /** Collapse runs of unchanged lines to a single fold row (click to expand in the UI). */

@@ -81,6 +81,21 @@ describe("other built-in catalogs", () => {
     expect(models.getModel("openai", "gpt-99")).toBeDefined();
   });
 
+  it("normalizes inherited and cached Anthropic thinking mappings", async () => {
+    const base = anthropicProvider();
+    const template = { ...base.getModels().find((model) => model.id === "claude-sonnet-5-5")!,
+      thinkingLevelMap: { off: "none", low: "low", medium: "none" } };
+    const fetcher: typeof fetch = async (url) => String(url).includes("models.dev")
+      ? Response.json(dev) : Response.json({ data: [{ id: "claude-sonnet-9" }] });
+    const { models, store } = await setup({ ...base, getModels: () => [template] }, fetcher);
+    await store.write("anthropic", { models: [{ ...template, id: "cached-sonnet" }] });
+    expect((await models.refresh({ force: true })).errors.size).toBe(0);
+    for (const id of ["cached-sonnet", "claude-sonnet-9"]) {
+      expect(models.getModel("anthropic", id)?.thinkingLevelMap).toEqual({ off: null, low: "low" });
+    }
+    expect(template.thinkingLevelMap.off).toBe("none");
+  });
+
   it("keeps Codex catalog-only and preserves Copilot's installed provider", () => {
     const providers = builtinProviders();
     expect(providers.find((p) => p.id === "openai-codex")?.refreshModels).toBeUndefined();

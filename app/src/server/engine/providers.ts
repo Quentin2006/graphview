@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Model } from "@earendil-works/pi-ai";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ApiKeyAuth, LoginOptions } from "@earendil-works/pi-ai";
 import { createProvider, type MutableModels, type Provider } from "@earendil-works/pi-ai/models";
 import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy";
@@ -19,11 +19,26 @@ import {
   type EndpointApi, type EndpointConfig, type EndpointModel,
 } from "../../shared/settings.ts";
 import { configDir } from "./paths.ts";
-import { dynamicOpenCodeProvider } from "./live-models.ts";
+import { dynamicOpenCodeProvider, sanitizeThinkingLevelMap } from "./live-models.ts";
 import { dynamicCatalogProvider } from "./live-models-others.ts";
 
 /** Sent as the api key to keyless servers: SDKs refuse an empty key, local servers ignore it. */
 export const KEYLESS_PLACEHOLDER = "not-needed";
+
+function sanitizeModel(model: Model<Api>): Model<Api> {
+  return model.thinkingLevelMap && Object.values(model.thinkingLevelMap).includes("none")
+    ? { ...model, thinkingLevelMap: sanitizeThinkingLevelMap(model.thinkingLevelMap) }
+    : model;
+}
+
+function sanitizeBuiltinCatalog(provider: Provider): Provider {
+  return {
+    ...provider,
+    getModels: () => provider.getModels().map(sanitizeModel),
+    getAllModels: () => (provider.getAllModels?.() ?? provider.getModels()).map((model) =>
+      model.type === undefined || model.type === "chat" ? sanitizeModel(model) : model),
+  };
+}
 
 /**
  * The built-in providers Graphview wires:
@@ -31,7 +46,14 @@ export const KEYLESS_PLACEHOLDER = "not-needed";
  * OpenCode Go (API key), OpenCode Zen (API key), GitHub Copilot (subscription device-code OAuth or token).
  */
 export function builtinProviders(): Provider[] {
-  return [dynamicCatalogProvider(anthropicProvider()), dynamicCatalogProvider(openaiProvider()), openaiCodexProvider(), dynamicOpenCodeProvider(opencodeGoProvider(), "https://opencode.ai/zen/go/v1/models"), dynamicOpenCodeProvider(opencodeProvider(), "https://opencode.ai/zen/v1/models"), githubCopilotProvider()] as Provider[];
+  return [
+    dynamicCatalogProvider(sanitizeBuiltinCatalog(anthropicProvider())),
+    dynamicCatalogProvider(sanitizeBuiltinCatalog(openaiProvider())),
+    sanitizeBuiltinCatalog(openaiCodexProvider()),
+    dynamicOpenCodeProvider(sanitizeBuiltinCatalog(opencodeGoProvider()), "https://opencode.ai/zen/go/v1/models"),
+    dynamicOpenCodeProvider(sanitizeBuiltinCatalog(opencodeProvider()), "https://opencode.ai/zen/v1/models"),
+    sanitizeBuiltinCatalog(githubCopilotProvider()),
+  ];
 }
 
 export const isBuiltinProvider = (id: string): boolean => BUILTIN_PROVIDER_IDS.includes(id);

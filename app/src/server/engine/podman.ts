@@ -3,10 +3,11 @@
 // Host ports are NEVER stored: `podman port` is read afresh on every inspection.
 import { runSettings } from "./settings.ts";
 import { execFile, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { NodeMount } from "../../shared/types.ts";
 
@@ -123,44 +124,64 @@ export type EnsureImageResult =
   | { ok: true; tag: string; hash: string; rebuilt: boolean }
   | { ok: false; error: string };
 
+// One build per image tag at a time: parallel lanes must not race the same stamp/tag.
+const imageBuilds = new Map<string, Promise<unknown>>();
+const keyedBuild = <T>(tag: string, fn: () => Promise<T>): Promise<T> => {
+  const run = (imageBuilds.get(tag) ?? Promise.resolve()).catch(() => {}).then(fn);
+  imageBuilds.set(tag, run);
+  return run.finally(() => { if (imageBuilds.get(tag) === run) imageBuilds.delete(tag); });
+};
+
 /** Lazily build `graphview-<hash>` from the project Dockerfile or the bundled one. */
 export async function ensureImage(args: {
   projectDir: string;
   bundledDockerfile: string;
   dataDir: string;
   runner?: CliRunner;
+  /** Committed Dockerfile text (e.g. from the graph branch tip); wins over the host checkout file. */
+  dockerfileText?: string;
 }): Promise<EnsureImageResult> {
   const runner = args.runner ?? systemPodmanRunner;
+  // Threaded text wins over the host checkout, whose file may be uncommitted or on another branch;
+  // identical text feeds the identical hash whether it came from the file or the caller.
   let text: string;
-  let source: string;
-  try {
-    source = join(args.projectDir, ".graph", "Dockerfile");
-    text = await readFile(source, "utf8");
-  } catch {
-    source = args.bundledDockerfile;
-    try { text = await readFile(source, "utf8"); }
-    catch (err) { return { ok: false, error: `cannot read Dockerfile ${source}: ${(err as Error).message}` }; }
+  let source: string | null = null;
+  if (args.dockerfileText !== undefined) {
+    text = args.dockerfileText;
+  } else {
+    try {
+      source = join(args.projectDir, ".graph", "Dockerfile");
+      text = await readFile(source, "utf8");
+    } catch {
+      source = args.bundledDockerfile;
+      try { text = await readFile(source, "utf8"); }
+      catch (err) { return { ok: false, error: `cannot read Dockerfile ${source}: ${(err as Error).message}` }; }
+    }
   }
   const hash = dockerfileHash(text);
   const tag = `graphview-${hash}`;
   const stampDir = join(args.dataDir, "images", hash);
   const stamp = join(stampDir, "built");
-  try {
-    const exists = await runner(["image", "exists", tag], { timeoutMs: 15_000 });
-    if (exists.ok) {
-      try { await writeFile(stamp, `${tag}\n`, "utf8"); } catch { /* stamp is only a cache hint */ }
-      return { ok: true, tag, hash, rebuilt: false };
+  // The exists check sits inside the lock, so a waiter re-checks after the builder finishes.
+  return keyedBuild(tag, async () => {
+    try {
+      const exists = await runner(["image", "exists", tag], { timeoutMs: 15_000 });
+      if (exists.ok) {
+        try { await writeFile(stamp, `${tag}\n`, "utf8"); } catch { /* stamp is only a cache hint */ }
+        return { ok: true, tag, hash, rebuilt: false };
+      }
+      await mkdir(stampDir, { recursive: true });
+      const dockerfile = join(stampDir, "Dockerfile");
+      if (source !== null) await copyFile(source, dockerfile);
+      else await writeFile(dockerfile, text, "utf8");
+      const build = await runner(["build", "-t", tag, "-f", dockerfile, stampDir], { timeoutMs: 20 * 60_000 });
+      if (!build.ok) return { ok: false, error: `podman build failed: ${build.stderr.trim() || build.stdout.trim()}` };
+      await writeFile(stamp, `${tag}\n`, "utf8");
+      return { ok: true, tag, hash, rebuilt: true };
+    } catch (err) {
+      return { ok: false, error: `cannot ensure image ${tag}: ${(err as Error).message}` };
     }
-    await mkdir(stampDir, { recursive: true });
-    const dockerfile = join(stampDir, "Dockerfile");
-    await copyFile(source, dockerfile);
-    const build = await runner(["build", "-t", tag, "-f", dockerfile, stampDir], { timeoutMs: 20 * 60_000 });
-    if (!build.ok) return { ok: false, error: `podman build failed: ${build.stderr.trim() || build.stdout.trim()}` };
-    await writeFile(stamp, `${tag}\n`, "utf8");
-    return { ok: true, tag, hash, rebuilt: true };
-  } catch (err) {
-    return { ok: false, error: `cannot ensure image ${tag}: ${(err as Error).message}` };
-  }
+  });
 }
 
 export function laneContainerName(shortProjectHash: string, graph: string, lane: string): string {
@@ -178,12 +199,90 @@ export interface BuildRunArgsInput {
   labels: Record<string, string>;
   /** Defaults to the global run setting `publishedPorts`, read when the container is started. */
   publishedPorts?: readonly number[];
+  /** Podman network mode (e.g. "none"); omitted = Podman's default network, as lanes have always run. */
+  network?: string;
 }
 
-function expandHome(p: string): string {
-  if (p === "~") return homedir();
-  if (p.startsWith("~/") || p.startsWith("~\\")) return join(homedir(), p.slice(2));
-  return p;
+/**
+ * Canonical host mount path: expand a leading `~`, collapse `//`/`.`/`..` lexically, then
+ * realpath the nearest existing ancestor (resolving symlinked components) and re-append the
+ * non-existent remainder. Synchronous on purpose: mount lists are tiny and the callers
+ * (buildRunArgs, containerFingerprint, lane start) are synchronous.
+ */
+export function canonicalMountPath(raw: string, home: string = homedir()): string {
+  const expanded = raw === "~" ? home
+    : raw.startsWith("~/") || raw.startsWith("~\\") ? join(home, raw.slice(2))
+    : raw;
+  const lexical = resolve(expanded);
+  let cur = lexical;
+  const rest: string[] = [];
+  for (;;) {
+    try {
+      const real = realpathSync(cur);
+      return rest.length ? join(real, ...rest.reverse()) : real;
+    } catch {
+      const parent = dirname(cur);
+      if (parent === cur) return lexical;
+      rest.push(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+// Mirrors PROTECTED_MOUNT_DIRS in shared/validate.ts (the client checks stay as UX; this is the
+// authoritative server-side copy, applied to the RESOLVED path so lexical/symlink bypasses fail).
+const PROTECTED_MOUNT_DIRS = [
+  "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys", "/var", "/home", "/root",
+] as const;
+// Home subpaths a container may read but never write.
+const SENSITIVE_HOME_DIRS = [".ssh", ".aws", ".gnupg", ".kube"] as const;
+
+const insideOrEqual = (root: string, p: string): boolean => p === root || p.startsWith(root + sep);
+
+export type CanonicalMountsResult =
+  | { ok: true; mounts: NodeMount[] }
+  | { ok: false; error: string };
+
+/**
+ * Canonicalise + authorise a lane's unioned mounts. Denies, on the resolved path: the filesystem
+ * root, the home directory itself, any protected system directory or a parent of one (validate.ts
+ * semantics), and — for rw only — anything inside ~/.ssh, ~/.aws, ~/.gnupg or ~/.kube. The same
+ * canonical path twice with different modes is an error; with the same mode it dedupes silently.
+ */
+export function resolveCanonicalMounts(
+  mounts: readonly NodeMount[],
+  opts?: { home?: string },
+): CanonicalMountsResult {
+  const homeArg = opts?.home ?? homedir();
+  const home = canonicalMountPath(homeArg);
+  // Protected dirs compared in both lexical and canonical form (/bin realpaths to /usr/bin).
+  const protectedDirs = PROTECTED_MOUNT_DIRS.flatMap((d) => [...new Set([d, canonicalMountPath(d, homeArg)])]);
+  const byPath = new Map<string, NodeMount>();
+  for (const m of mounts) {
+    const resolved = canonicalMountPath(m.path, homeArg);
+    const refuse = (detail: string): CanonicalMountsResult =>
+      ({ ok: false, error: `refusing mount "${m.path}" (resolves to "${resolved}"): ${detail}` });
+    if (resolved === "/" || resolved === home) {
+      return refuse("is the home directory or filesystem root");
+    }
+    const protectedHit = protectedDirs.find((d) => resolved === d);
+    if (protectedHit) return refuse(`is the protected system directory "${protectedHit}"`);
+    const parentHit = protectedDirs.find((d) => d.startsWith(resolved + sep));
+    if (parentHit) return refuse(`is a parent of the protected system directory "${parentHit}"`);
+    if (m.mode === "rw") {
+      const hit = SENSITIVE_HOME_DIRS.find((seg) => insideOrEqual(join(home, seg), resolved));
+      if (hit) return refuse(`is inside the sensitive home directory "~/${hit}" and mounts are rw`);
+    }
+    const prev = byPath.get(resolved);
+    if (prev) {
+      if (prev.mode !== m.mode) {
+        return { ok: false, error: `refusing conflicting mounts for "${resolved}": declared as both "${prev.mode}" and "${m.mode}" (mount "${m.path}")` };
+      }
+      continue;
+    }
+    byPath.set(resolved, { path: resolved, mode: m.mode, why: m.why });
+  }
+  return { ok: true, mounts: [...byPath.values()] };
 }
 
 /** Pure arg builder. Least privilege: a path shared by nodes is rw only if one of them asks for rw. */
@@ -192,17 +291,21 @@ export function buildRunArgs(input: BuildRunArgsInput): string[] {
   for (const key of Object.keys(input.labels).sort()) {
     args.push("--label", `${key}=${input.labels[key]}`);
   }
+  if (input.network) args.push(`--network=${input.network}`);
   if (input.envFile) args.push("--env-file", input.envFile);
   const lane = input.laneDir.replace(/\/+$/, "") || "/";
   args.push("-v", `${lane}:${lane}:rw`);
+  const laneCanon = canonicalMountPath(lane);
   const byPath = new Map<string, "ro" | "rw">();
   for (const mount of input.mounts) {
-    const path = expandHome(mount.path);
-    if (path === lane || byPath.get(path) === "rw" || (byPath.has(path) && mount.mode !== "rw")) continue;
+    // Canonical paths are what podman receives; production callers pre-authorise via
+    // resolveCanonicalMounts, so the rw-wins dedupe below is only a final safety net here.
+    const path = canonicalMountPath(mount.path);
+    if (path === lane || path === laneCanon || byPath.get(path) === "rw" || (byPath.has(path) && mount.mode !== "rw")) continue;
     byPath.set(path, mount.mode);
   }
   for (const path of [...byPath.keys()].sort()) {
-    if (path === lane) continue;
+    if (path === lane || path === laneCanon) continue;
     args.push("-v", `${path}:${path}:${byPath.get(path)}`);
   }
   args.push("-w", input.workdir);
@@ -210,6 +313,14 @@ export function buildRunArgs(input: BuildRunArgsInput): string[] {
   for (const port of input.publishedPorts ?? runSettings().publishedPorts) args.push("-p", `127.0.0.1::${port}`);
   args.push("--init", input.image, "sleep", "infinity");
   return args;
+}
+
+/** sha256 over the exact `podman run` args plus env-file bytes; the content is hashed, never logged. */
+export function containerFingerprint(input: BuildRunArgsInput, envFileContent?: string | Buffer): string {
+  const hash = createHash("sha256");
+  hash.update(buildRunArgs(input).join("\0"));
+  if (envFileContent !== undefined) { hash.update("\0"); hash.update(envFileContent); }
+  return hash.digest("hex");
 }
 
 export interface ExecOptions {
@@ -243,6 +354,7 @@ export interface StartLaneArgs {
   name: string; image: string; laneDir: string; workdir: string; mounts: NodeMount[];
   envFile?: string; labels: Record<string, string>; runner?: CliRunner;
   publishedPorts?: readonly number[];
+  network?: string;
 }
 export type StartLaneResult =
   | { ok: true; handle: LaneHandle; recreated: boolean; note?: string }
@@ -292,10 +404,12 @@ function makeHandle(name: string, runner: CliRunner): LaneHandle {
 /** Start (or recreate on port collision) one lane container from the same image and clone. */
 export async function startLaneContainer(args: StartLaneArgs): Promise<StartLaneResult> {
   const runner = args.runner ?? systemPodmanRunner;
+  const resolved = resolveCanonicalMounts(args.mounts);
+  if (!resolved.ok) return { ok: false, error: `cannot start lane container ${args.name}: ${resolved.error}`, recreates: 0 };
   const runArgs = buildRunArgs({
     name: args.name, image: args.image, laneDir: args.laneDir, workdir: args.workdir,
-    mounts: args.mounts, envFile: args.envFile, labels: args.labels,
-    publishedPorts: args.publishedPorts,
+    mounts: resolved.mounts, envFile: args.envFile, labels: args.labels,
+    publishedPorts: args.publishedPorts, network: args.network,
   });
   let recreates = 0;
   let note: string | undefined;
@@ -313,6 +427,49 @@ export async function startLaneContainer(args: StartLaneArgs): Promise<StartLane
     recreates++;
     note = `recreated lane container ${args.name} ${recreates} time(s): a published host port was in use`;
     await runner(["rm", "-f", args.name], { timeoutMs: 60_000 });
+  }
+}
+
+export interface RunEphemeralCheckArgs {
+  image: string;
+  /** Candidate worktree, bind-mounted read-write at this same absolute path inside the container. */
+  dir: string;
+  command: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  runner?: CliRunner;
+  name?: string;
+  labels?: Record<string, string>;
+}
+
+export interface EphemeralCheckResult {
+  ok: boolean; code: number; out: string; killed: boolean;
+  /** Set only when the image/container could not be started; a check that ran and failed omits it. */
+  unavailable?: string;
+}
+
+/**
+ * One-off, networkless container for a single check command, reusing the lane machinery
+ * (buildRunArgs/startLaneContainer, so the rootless user mapping is the lanes': container
+ * root maps to the host user and written files stay host-owned). `podman rm -f` always runs
+ * once the container started, so a timeout/abort cannot orphan it. No ports, no extra
+ * mounts, no env file: the candidate tree is the only host path inside.
+ */
+export async function runEphemeralCheck(args: RunEphemeralCheckArgs): Promise<EphemeralCheckResult> {
+  const name = args.name ?? `gv-check-${randomUUID().slice(0, 12)}`;
+  const started = await startLaneContainer({
+    name, image: args.image, laneDir: args.dir, workdir: args.dir, mounts: [],
+    labels: { ...args.labels, "graphview.check": "1" },
+    publishedPorts: [], network: "none",
+    ...(args.runner ? { runner: args.runner } : {}),
+  });
+  if (!started.ok) return { ok: false, code: 125, out: started.error, killed: false, unavailable: started.error };
+  try {
+    const cmd = ["bash", "-lc", args.command];
+    const result = await started.handle.exec(cmd, { cmd, timeoutMs: args.timeoutMs, signal: args.signal, cwd: args.dir });
+    return { ok: result.ok, code: result.code, out: result.out, killed: result.killed };
+  } finally {
+    await started.handle.remove().catch(() => {});
   }
 }
 
@@ -417,14 +574,17 @@ export async function listGraphviewContainers(runner: CliRunner = systemPodmanRu
   return items;
 }
 
-/** Remove only this server's containers whose graph is no longer live. */
-export async function reapStaleContainers(args: { liveGraphs: string[]; serverId: string; runner?: CliRunner }): Promise<string[]> {
+/** Remove only this server's (and, when given, this project's) containers whose graph is no longer live.
+ *  One server hosts several projects: a container stamped graphview.project=<other> is never reaped here.
+ *  Unlabeled legacy containers stay eligible by server+graph. */
+export async function reapStaleContainers(args: { liveGraphs: string[]; serverId: string; projectHash?: string; runner?: CliRunner }): Promise<string[]> {
   const runner = args.runner ?? systemPodmanRunner;
   const items = await listGraphviewContainers(runner);
   const live = new Set(args.liveGraphs);
   const removed: string[] = [];
   for (const item of items) {
     if (item.labels["graphview.server"] !== args.serverId) continue;
+    if (args.projectHash && item.labels["graphview.project"] && item.labels["graphview.project"] !== args.projectHash) continue;
     const graph = item.labels["graphview.graph"];
     if (!graph || live.has(graph)) continue;
     const result = await runner(["rm", "-f", item.name], { timeoutMs: 60_000 });

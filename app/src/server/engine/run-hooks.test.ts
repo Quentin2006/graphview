@@ -1,0 +1,237 @@
+// Lifecycle hooks (v1): project `.graph/hooks.json` fired by the run engine, exercised end-to-end with the faux model.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createApp } from "../app.ts";
+import { createEngine, type Engine } from "./engine.ts";
+import { nodeModels } from "../testing/nodemodels.ts";
+import { resetHooksCacheForTests } from "./hooks.ts";
+import type { Graph, GraphNode } from "../../shared/types.ts";
+import type { LiveRunState } from "../../shared/runstate.ts";
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function until<T>(what: string, fn: () => Promise<T | undefined | null | false>, ms = 60_000): Promise<T> {
+  const end = Date.now() + ms;
+  for (;;) {
+    const v = await fn();
+    if (v) return v as T;
+    if (Date.now() > end) throw new Error(`timeout: ${what}`);
+    await sleep(50);
+  }
+}
+
+let dir: string;
+let dataDir: string;
+let engine: Engine | undefined;
+let app: ReturnType<typeof createApp> | undefined;
+
+beforeEach(() => {
+  dataDir = mkdtempSync(join(tmpdir(), "graphview-hooks-data-"));
+  process.env.GRAPHVIEW_DATA_DIR = dataDir;
+  resetHooksCacheForTests();
+});
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await engine?.close().catch(() => {});
+  engine = undefined;
+  app = undefined;
+  delete process.env.GRAPHVIEW_DATA_DIR;
+});
+
+const agent = (directive: string): GraphNode => ({
+  id: "a", title: "A", prompt: `DIRECTIVE: ${directive}`,
+  input: { files: [] }, output: { files: ["src/a.ts"], summary: true },
+});
+
+/** Write a one-node graph, the given hooks.json body (object or raw string), and start an engine with the faux model. */
+async function setup(directive: string, hooks: unknown, check?: string): Promise<void> {
+  dir = mkdtempSync(join(tmpdir(), "graphview-hooks-"));
+  mkdirSync(join(dir, ".graph", "g"), { recursive: true });
+  const a = agent(directive);
+  if (check !== undefined) a.output.check = check;
+  const graph: Graph = { name: "g", goal: "hooks demo", version: 1, nodes: [a], edges: [] };
+  const { models, model } = nodeModels();
+  writeFileSync(join(dir, ".graph", "g", "graph.json"), JSON.stringify({ ...graph, defaultModel: `${model.provider}/${model.modelId}` }, null, 2));
+  writeFileSync(join(dir, ".graph", "hooks.json"), typeof hooks === "string" ? hooks : JSON.stringify(hooks));
+  engine = await createEngine({ projectDir: dir, dataDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
+  app = createApp({ projectDir: dir, engine, defaultModel: model });
+}
+
+/** A hook script in the project: record the stdin payload to `hook-<event>.json` in the project dir. */
+function writeRecorder(): void {
+  writeFileSync(join(dir, ".graph", "record.js"), `
+    const fs = require("fs");
+    let d = "";
+    process.stdin.on("data", (c) => { d += c; });
+    process.stdin.on("end", () => {
+      const p = JSON.parse(d);
+      fs.writeFileSync("hook-" + p.event + ".json", JSON.stringify(p));
+      console.log("hook out " + p.event); // noisy on purpose: exercises the action-log recording seam
+    });
+  `);
+}
+
+const view = async (): Promise<LiveRunState | null> =>
+  (await (await app!.request(`/api/graphs/g`)).json() as any).live as LiveRunState | null;
+const waitDone = () => until("run to finish", async () => {
+  const v = await view();
+  return v && (v.status === "done" || v.status === "attention") ? v : null;
+});
+const startRun = async () => (await app!.request(`/api/graphs/g/run`, { method: "POST" })).status;
+
+describe("lifecycle hooks", () => {
+  it("node_start and node_done shell hooks receive the node payload", async () => {
+    await setup("WRITE src/a.ts|ok; SUBMIT", {
+      events: {
+        node_start: [{ command: "node .graph/record.js" }],
+        node_done: [{ command: "node .graph/record.js" }],
+      },
+    });
+    writeRecorder();
+    expect(await startRun()).toBe(200);
+    const done = await waitDone();
+    expect(done.nodes.a.status).toBe("done");
+    const start = JSON.parse(readFileSync(join(dir, "hook-node_start.json"), "utf8"));
+    expect(start).toMatchObject({ event: "node_start", graph: "g", node: "a", kind: "agent", status: "running", attempt: 1 });
+    const donePayload = JSON.parse(readFileSync(join(dir, "hook-node_done.json"), "utf8"));
+    expect(donePayload).toMatchObject({ event: "node_done", graph: "g", node: "a", kind: "agent", status: "done" });
+    expect(donePayload.files).toContain("src/a.ts");
+    // The noisy handlers' stdout landed in the run's action log as `hook` entries.
+    const actions = (await view())?.actions ?? [];
+    expect(actions.some((a) => a.tool === "hook" && /hook out node_done/.test(a.details))).toBe(true);
+  }, 120_000);
+
+  it("terminal hook dedupe persists across a restart (no re-fire for the same seq)", async () => {
+    await setup("WRITE src/a.ts|ok; SUBMIT", {
+      events: { node_done: [{ command: "node .graph/record.js" }] },
+    });
+    writeRecorder();
+    expect(await startRun()).toBe(200);
+    const done = await waitDone();
+    expect(done.nodes.a.status).toBe("done");
+    expect(existsSync(join(dir, "hook-node_done.json"))).toBe(true);
+    await engine!.close();
+    engine = undefined;
+    // The dedupe marker is durable in the run store, not just in-memory.
+    expect(readFileSync(join(dataDir, "graphview.sqlite"), "utf8")).toContain("terminalHook");
+    rmSync(join(dir, "hook-node_done.json"));
+    // New engine instance on the same project/data dirs: starting the (already done) run must not re-fire.
+    const { models, model } = nodeModels();
+    engine = await createEngine({ projectDir: dir, dataDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
+    app = createApp({ projectDir: dir, engine, defaultModel: model });
+    resetHooksCacheForTests();
+    expect(await startRun()).toBe(200);
+    await waitDone();
+    await sleep(500);
+    expect(existsSync(join(dir, "hook-node_done.json"))).toBe(false);
+  }, 120_000);
+
+  it("tool_pre HTTP {decision:deny} blocks the tool; other tools pass", async () => {
+    const seen: any[] = [];
+    const server = createServer((req, res) => {
+      let d = "";
+      req.on("data", (c) => { d += c; });
+      req.on("end", () => {
+        const p = JSON.parse(d);
+        seen.push(p);
+        const deny = p.tool === "bash";
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(deny ? { decision: "deny", reason: "http hook says no" } : { decision: "allow" }));
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    try {
+      const port = (server.address() as { port: number }).port;
+      await setup("BASH touch rogue.txt; WRITE src/a.ts|ok; SUBMIT", {
+        events: { tool_pre: [{ url: `http://127.0.0.1:${port}/hook` }] },
+      });
+      expect(await startRun()).toBe(200);
+      const done = await waitDone();
+      expect(done.nodes.a.status).toBe("done");
+      expect(existsSync(join(dir, "rogue.txt"))).toBe(false);
+      expect(seen.some((p) => p.event === "tool_pre" && p.tool === "bash" && p.input?.command === "touch rogue.txt")).toBe(true);
+      const items = (await engine!.items(done.nodes.a.conversationId!)).items as any[];
+      expect(items.some((i) => i.kind === "tool" && i.name === "bash" && /http hook says no/.test(`${i.result ?? ""} ${i.summary ?? ""}`))).toBe(true);
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  }, 120_000);
+
+  it("tool_pre shell exit 2 blocks the bash tool and the model sees the reason", async () => {
+    await setup("BASH touch rogue.txt; WRITE src/a.ts|ok; SUBMIT", {
+      events: { tool_pre: [{ command: "node .graph/deny-bash.js" }] },
+    });
+    writeFileSync(join(dir, ".graph", "deny-bash.js"), `
+      let d = "";
+      process.stdin.on("data", (c) => { d += c; });
+      process.stdin.on("end", () => {
+        const p = JSON.parse(d);
+        if (p.tool === "bash") { console.error("hook says no: bash denied"); process.exit(2); }
+      });
+    `);
+    expect(await startRun()).toBe(200);
+    const done = await waitDone();
+    expect(done.nodes.a.status).toBe("done"); // denial is a tool error; the node adapts and submits
+    expect(existsSync(join(dir, "rogue.txt"))).toBe(false);
+    const items = (await engine!.items(done.nodes.a.conversationId!)).items as any[];
+    const blocked = items.filter((i) => i.kind === "tool" && i.name === "bash" && i.status === "error");
+    expect(blocked.length).toBeGreaterThan(0);
+    expect(blocked.some((i) => /hook says no: bash denied/.test(`${i.result ?? ""} ${i.summary ?? ""}`))).toBe(true);
+  }, 120_000);
+
+  it("tool_pre payload for submit_output carries the check command and cwd; deny-by-check blocks the submit", async () => {
+    await setup("WRITE src/a.ts|ok; SUBMIT", {
+      events: { tool_pre: [{ command: "node .graph/deny-check.js" }] },
+    }, "touch check-ran.txt");
+    writeFileSync(join(dir, ".graph", "deny-check.js"), `
+      const fs = require("fs");
+      let d = "";
+      process.stdin.on("data", (c) => { d += c; });
+      process.stdin.on("end", () => {
+        const p = JSON.parse(d);
+        if (p.tool === "submit_output") {
+          fs.appendFileSync("hook-submit.jsonl", JSON.stringify({ check: p.check ?? null, cwd: p.cwd ?? null }) + "\\n");
+          if (typeof p.check === "string" && p.check.includes("check-ran.txt")) { console.error("hook says no: check denied"); process.exit(2); }
+        }
+      });
+    `);
+    expect(await startRun()).toBe(200);
+    // The denied submit surfaces as a tool error the model sees; the check itself never runs.
+    await until("submit denial seen", async () => {
+      const cid = (await view())?.nodes.a?.conversationId;
+      if (!cid) return null;
+      const items = (await engine!.items(cid)).items as any[];
+      return items.some((i) => i.kind === "tool" && i.name === "submit_output" && /hook says no: check denied/.test(`${i.result ?? ""} ${i.summary ?? ""}`)) ? true : null;
+    }, 60_000);
+    await sleep(300);
+    expect(existsSync(join(dir, "check-ran.txt"))).toBe(false);
+    expect((await view())?.nodes.a?.status).not.toBe("done");
+    const seen = readFileSync(join(dir, "hook-submit.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(seen[0]).toMatchObject({ check: "touch check-ran.txt", cwd: dir });
+    await engine!.run.pauseRun("g");
+  }, 120_000);
+
+  it("tool_pre timeout fails open: the tool proceeds well under 10s", async () => {
+    await setup("BASH touch ok.txt; WRITE src/a.ts|ok; SUBMIT", {
+      events: { tool_pre: [{ command: "sleep 30", timeoutMs: 500 }] },
+    });
+    const t0 = Date.now();
+    expect(await startRun()).toBe(200);
+    const done = await waitDone();
+    expect(Date.now() - t0).toBeLessThan(10_000);
+    expect(done.nodes.a.status).toBe("done");
+    expect(existsSync(join(dir, "ok.txt"))).toBe(true); // the bash tool really ran
+  }, 120_000);
+
+  it("malformed hooks.json is ignored (one warning) and the run completes", async () => {
+    const warns: string[] = [];
+    vi.spyOn(console, "warn").mockImplementation((...a: unknown[]) => { warns.push(a.join(" ")); });
+    await setup("WRITE src/a.ts|ok; SUBMIT", "{not json");
+    expect(await startRun()).toBe(200);
+    const done = await waitDone();
+    expect(done.nodes.a.status).toBe("done");
+    expect(warns.filter((w) => w.includes("hooks.json"))).toHaveLength(1);
+  }, 120_000);
+});

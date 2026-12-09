@@ -5,6 +5,24 @@ import { detectCapabilities, fetchModelsDev, lookupModelsDev, mergeCapabilities,
 type OpenCodeId = "opencode" | "opencode-go";
 const record = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+/** A null off mapping tells pi-ai to omit the unsupported "none" value. */
+export function sanitizeThinkingLevelMap(raw: unknown, omitUnspecifiedOff = false): Model<Api>["thinkingLevelMap"] {
+  const input = record(raw);
+  const map: NonNullable<Model<Api>["thinkingLevelMap"]> = {};
+  for (const level of thinkingLevels) {
+    const value = input[level];
+    if (value === "none") {
+      if (level === "off") map.off = null;
+    } else if (value === null || typeof value === "string") {
+      map[level] = value;
+    }
+  }
+  if (omitUnspecifiedOff && map.off === undefined) map.off = null;
+  return Object.keys(map).length ? map : undefined;
+}
+
 const apiMap = {
   responses: "openai-responses",
   "chat-completions": "openai-completions",
@@ -14,6 +32,9 @@ const apiMap = {
 type ApiKey = keyof typeof apiMap;
 const apiOrder = Object.keys(apiMap) as ApiKey[];
 const price = (value: unknown): number => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+// pi-ai Responses otherwise sends "none" for newly discovered reasoning models with no off mapping.
+const discoveredThinking = (raw: unknown, api: Api, reasoning: boolean) =>
+  sanitizeThinkingLevelMap(raw, api === "openai-responses" && reasoning);
 
 /** Convert a live list without changing any of the hand-tuned bundled models. */
 export function opencodeLiveModels(providerId: OpenCodeId, data: unknown, catalogIds: ReadonlySet<string>, devCatalog?: ModelsDevCatalog): { added: Model<Api>[]; liveIds: Set<string> } {
@@ -40,13 +61,15 @@ export function opencodeLiveModels(providerId: OpenCodeId, data: unknown, catalo
     if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) continue;
     const baseUrl = api === "anthropic-messages" ? rawBaseUrl.replace(/\/v1\/?$/, "") : rawBaseUrl;
     const capabilities = mergeCapabilities(detectCapabilities(item), lookupModelsDev(devCatalog, providerId, id));
+    const reasoning = capabilities.reasoning ?? false;
+    const thinkingLevelMap = discoveredThinking(item.thinkingLevelMap, api, reasoning);
     const contextWindow = capabilities.contextWindow ?? 128000;
     const textCost = record(record(item.cost).text);
     const inputCost = record(textCost.input);
     const cache = record(inputCost.cache);
     added.push({
       id, name: typeof item.name === "string" ? item.name : id, api, provider: providerId, baseUrl,
-      reasoning: capabilities.reasoning ?? false,
+      reasoning, ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
       input: capabilities.images ? ["text", "image"] : ["text"],
       cost: { input: price(inputCost.price), output: price(record(textCost.output).price), cacheRead: price(cache.read), cacheWrite: price(cache.write) },
       contextWindow, maxTokens: capabilities.maxTokens ?? Math.min(32000, contextWindow), type: "chat",
@@ -73,7 +96,11 @@ export function dynamicOpenCodeProvider(base: Provider, listUrl: string, doFetch
         // Store the complete visible chat list so an empty list also survives restart.
         const stored = context.stored.models.filter((model): model is Model<Api> => model.provider === providerId && (model.type === undefined || model.type === "chat"));
         const byId = new Map(stored.map((model) => [model.id, model]));
-        const restored = [...catalog.filter((model) => byId.has(model.id)), ...stored.filter((model) => !catalogIds.has(model.id))];
+        const discovered = stored.filter((model) => !catalogIds.has(model.id)).map((model) => {
+          const thinkingLevelMap = discoveredThinking(model.thinkingLevelMap, model.api, model.reasoning);
+          return { ...model, thinkingLevelMap };
+        });
+        const restored = [...catalog.filter((model) => byId.has(model.id)), ...discovered];
         if (!await context.publish({ update: () => { visible = restored; } })) return;
       }
       if (!context.allowNetwork) return;

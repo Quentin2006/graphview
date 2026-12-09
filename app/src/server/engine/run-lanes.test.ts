@@ -12,7 +12,7 @@ import { setRunSettings } from "./settings.ts";
 import { nodeModels } from "../testing/nodemodels.ts";
 import { resetTestFakePodman, testFakePodman } from "./run.ts";
 import * as gitflow from "./gitflow.ts";
-import { resetPodmanCache } from "./podman.ts";
+import { dockerfileHash, resetPodmanCache } from "./podman.ts";
 import { setNodeFileRoots, ConfineError, resolveInRoots } from "./confined.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
@@ -253,6 +253,23 @@ describe("lane engine", () => {
     expect(fake.calls.filter((c) => c[0] === "rm").length).toBeGreaterThanOrEqual(1);
   }, 90_000);
 
+  it("a committed .graph/Dockerfile change rebuilds the image and recreates the lane container at the next node", async () => {
+    const fake = await setup({ name: "g", goal: "dockerfile from tip", version: 1, edges: [{ from: "a", to: "b", label: "b" }],
+      nodes: [node("a", "WRITE .graph/Dockerfile|FROM debian:stable-slim; SUBMIT", [".graph/Dockerfile"]), node("b", "WRITE src/b.ts|B; SUBMIT", ["src/b.ts"])] });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(Object.values(done.nodes).map((n) => n.status)).toEqual(["done", "done"]);
+    const lane = done.lanes![done.nodes.b.lane!]!;
+    // The host checkout has no .graph/Dockerfile: only a's committed lane tip can supply this text.
+    expect(existsSync(join(dir, ".graph", "Dockerfile"))).toBe(false);
+    expect(git(["show", "gv/g/l/a:.graph/Dockerfile"])).toBe("FROM debian:stable-slim");
+    expect(lane.imageHash).toBe(dockerfileHash("FROM debian:stable-slim"));
+    expect(lane.fingerprint).toMatch(/^[0-9a-f]{64}$/);
+    expect(done.notes?.some((n) => n.includes("configuration changed"))).toBe(true);
+    expect(fake.containers.size).toBe(1);
+    expect(fake.calls.filter((c) => c[0] === "rm").length).toBeGreaterThanOrEqual(1);
+  }, 90_000);
+
   it("gitignores .graph/container.env when the file exists", async () => {
     await setup({ name: "g", goal: "env", version: 1,  edges: [],
       nodes: [node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"])] });
@@ -333,17 +350,155 @@ it("delivers a node's own commit even with a clean workspace at submit", async (
   expect(git(["show", "gv/g/main:a.txt"])).toBe("from a node commit");
 });
 
-it("holds a plain convergence conflict, keeps both lane commits and lets unrelated work finish", async () => {
+it("resolves a plain convergence conflict in the converging node's conversation", async () => {
   const nodes = [node("a", "WRITE same.txt|A; SUBMIT", ["same.txt"]), node("b", "WRITE same.txt|B; SUBMIT", ["same.txt"]),
-    node("next", "SUBMIT", []), node("other", "WRITE other.txt|OK; SUBMIT", ["other.txt"])];
+    node("next", "WRITE same.txt|RESOLVED; SUBMIT", ["same.txt"]), node("other", "WRITE other.txt|OK; SUBMIT", ["other.txt"])];
   await setup({ name: "g", goal: "non-join conflict", version: 1, nodes,
     edges: [{ from: "a", to: "next", label: "A" }, { from: "b", to: "next", label: "B" }] });
   expect((await post("/api/graphs/g/run")).status).toBe(200);
   const run = await waitDone("g");
-  expect(run.nodes.next.status).toBe("held");
+  expect(run.nodes.next.status).toBe("done");
   expect(run.nodes.other.status).toBe("done");
-  expect(run.inbox.find((i) => i.node === "next")).toMatchObject({ kind: "raise", reason: "conflict", text: expect.stringContaining("same.txt") });
   expect(git(["show", "gv/g/l/a:same.txt"])).toBe("A");
   expect(git(["show", "gv/g/l/b:same.txt"])).toBe("B");
+  expect(git(["show", "gv/g/main:same.txt"])).toBe("RESOLVED");
   expect(git(["show", "gv/g/main:other.txt"])).toBe("OK");
 });
+
+it("rewinds a paused container lane to its attempt-start checkpoint, then retry reruns it", async () => {
+  await setup({ name: "g", goal: "rewind", version: 1, edges: [{ from: "a", to: "b", label: "b" }],
+    nodes: [
+      node("a", "WRITE out.txt|original; SUBMIT", ["out.txt"]),
+      node("b", "ASK before?; WRITE out.txt|modified; ASK pause?; SUBMIT", ["out.txt"]),
+    ] });
+  expect((await post("/api/graphs/g/run")).status).toBe(200);
+  const openQuestion = async (text: string) => (await view("g"))?.inbox.find((i) => i.kind === "question" && !i.resolved && i.node === "b" && i.text.includes(text));
+  const firstAsk = await until("b asks before", async () => openQuestion("before?"));
+  // Rewind refuses while the node (and graph) is running.
+  const refused = await post("/api/graphs/g/nodes/b/rewind");
+  expect(refused.status).toBe(409);
+  expect(refused.body.errors[0]).toMatch(/running|pause/);
+  expect((await post("/api/graphs/g/nodes/b/answer", { taskId: firstAsk.taskId, text: "go" })).status).toBe(200);
+  // b overwrites out.txt with uncommitted work, then parks on its second question.
+  await until("b asks pause", async () => openQuestion("pause?"));
+  const laneDir = (await view("g"))!.nodes.b.workspaceDir!;
+  expect(readFileSync(join(laneDir, "out.txt"), "utf8")).toBe("modified");
+  // Pause checkpoints the dirty tree; the attempt-start checkpoint still holds a's original.
+  expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+  const lastSha = ((await view("g"))!.nodes.b as any)?.checkpointLastSha as string | undefined;
+  expect(lastSha).toBeTruthy();
+  expect(git(["log", "--format=%s", "-1", lastSha!], laneDir)).toContain("graphview checkpoint: b attempt 1 pause");
+  const startSha = ((await view("g"))!.nodes.b as any)?.checkpointStartSha as string | undefined;
+  expect(startSha).toBeTruthy();
+  expect(git(["show", `${startSha}:out.txt`], laneDir)).toBe("original");
+  // Untracked junk is cleaned by the rewind; ignored deps (node_modules/) survive it.
+  writeFileSync(join(laneDir, "junk.txt"), "junk");
+  writeFileSync(join(laneDir, ".git", "info", "exclude"), "node_modules/\n");
+  mkdirSync(join(laneDir, "node_modules"), { recursive: true });
+  writeFileSync(join(laneDir, "node_modules", "keep.txt"), "keep");
+  const rewound = await post("/api/graphs/g/nodes/b/rewind");
+  expect(rewound.status).toBe(200);
+  expect(rewound.body.live.nodes.b.status).toBe("waiting");
+  expect(rewound.body.live.nodes.b.conversationId).toBeNull();
+  expect(readFileSync(join(laneDir, "out.txt"), "utf8")).toBe("original");
+  expect(existsSync(join(laneDir, "junk.txt"))).toBe(false);
+  expect(existsSync(join(laneDir, "node_modules", "keep.txt"))).toBe(true);
+  // Retry composes with the rewind: a fresh conversation reruns the directive on the restored tree.
+  expect((await post("/api/graphs/g/nodes/b/retry")).status).toBe(200);
+  expect((await post("/api/graphs/g/run")).status).toBe(200);
+  const done = await until("b done after retry", async () => {
+    const v = await view("g");
+    const q = v?.inbox.find((i) => i.kind === "question" && !i.resolved && i.node === "b");
+    if (q) await post("/api/graphs/g/nodes/b/answer", { taskId: q.taskId, text: "go" });
+    return v?.nodes.b?.status === "done" ? v : null;
+  }, 60_000);
+  expect(done.nodes.b.attempt).toBe(2);
+  expect(git(["show", "gv/g/main:out.txt"])).toBe("modified");
+}, 90_000);
+
+it("refuses to rewind a done node (downstream may have built on it)", async () => {
+  await setup({ name: "g", goal: "rewind done", version: 1, edges: [{ from: "a", to: "b", label: "b" }],
+    nodes: [
+      node("a", "WRITE out.txt|original; SUBMIT", ["out.txt"]),
+      node("b", "WRITE out.txt|modified; SUBMIT", ["out.txt"]),
+    ] });
+  expect((await post("/api/graphs/g/run")).status).toBe(200);
+  const done = await waitDone("g");
+  expect(done.nodes.b.status).toBe("done");
+  for (const id of ["a", "b"]) {
+    const rewound = await post(`/api/graphs/g/nodes/${id}/rewind`);
+    expect(rewound.status).toBe(409);
+    expect(rewound.body.errors[0]).toMatch(/done/);
+  }
+  // Nothing was discarded: the published tree still holds b's output.
+  expect(git(["show", "gv/g/main:out.txt"])).toBe("modified");
+}, 90_000);
+
+it("a Run started during rewind's git ops aborts the rewind without discarding the node", async () => {
+  let armed = false;
+  let gateUsed = false;
+  let notifyGate!: () => void;
+  let releaseGate!: () => void;
+  const gateHit = new Promise<void>((resolve) => { notifyGate = resolve; });
+  const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+  const realRunner = gitflow.systemGitRunner;
+  vi.spyOn(gitflow, "systemGitRunner").mockImplementation(async (args, cwd, env, opts) => {
+    if (armed && !gateUsed && args[0] === "config" && args.includes("--get-regexp") && cwd.includes("lanes")) {
+      gateUsed = true;
+      notifyGate();
+      await gate; // held inside rewindLane's config scrub, before any reset
+    }
+    return realRunner(args, cwd, env, opts);
+  });
+  await setup({ name: "g", goal: "rewind race", version: 1, edges: [{ from: "a", to: "b", label: "b" }],
+    nodes: [
+      node("a", "WRITE out.txt|original; SUBMIT", ["out.txt"]),
+      node("b", "ASK before?; WRITE out.txt|modified; ASK pause?; SUBMIT", ["out.txt"]),
+    ] });
+  expect((await post("/api/graphs/g/run")).status).toBe(200);
+  const openQuestion = async (text: string) => (await view("g"))?.inbox.find((i) => i.kind === "question" && !i.resolved && i.node === "b" && i.text.includes(text));
+  const firstAsk = await until("b asks before", async () => openQuestion("before?"));
+  expect((await post("/api/graphs/g/nodes/b/answer", { taskId: firstAsk.taskId, text: "go" })).status).toBe(200);
+  await until("b asks pause", async () => openQuestion("pause?"));
+  expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+  const convAtPause = (await view("g"))!.nodes.b.conversationId;
+  expect(convAtPause).not.toBeNull();
+  // Start the rewind, hold it inside its first git call, then start the run underneath it.
+  armed = true;
+  const rewindPromise = post("/api/graphs/g/nodes/b/rewind");
+  await Promise.race([gateHit, sleep(10_000).then(() => { throw new Error("rewind never reached its git ops"); })]);
+  // Direct engine call, bypassing the HTTP route's per-graph key: the Architect's run tools reach
+  // startRun this way, which is how a Run can start underneath an in-flight rewind.
+  expect(await engine!.run.startRun("g")).toEqual({ ok: true });
+  // Wait until the resumed node has actually been started (running, parked on a question, or done).
+  await until("b started after resume", async () => {
+    const v = await view("g");
+    return v && (v.nodes.b?.status === "running" || v.nodes.b?.status === "done" ||
+      v.inbox.some((i) => i.kind === "question" && !i.resolved && i.node === "b")) ? v : null;
+  });
+  releaseGate();
+  const rewound = await rewindPromise;
+  expect(rewound.status).toBe(409);
+  expect(rewound.body.errors[0]).toMatch(/changed while rewinding|changed while rewind was starting/);
+  // The node the Run started was not discarded: its conversation survives and it reaches done.
+  const doneB = await until("b done after resume", async () => {
+    const v = await view("g");
+    const q = v?.inbox.find((i) => i.kind === "question" && !i.resolved && i.node === "b");
+    if (q) await post("/api/graphs/g/nodes/b/answer", { taskId: q.taskId, text: "go" });
+    if (v?.nodes.b?.status === "done") return v;
+    if (v && v.nodes.b?.status !== "running" && !q) throw new Error(`b stuck: ${JSON.stringify({ b: v.nodes.b, inbox: v.inbox.map((i) => [i.kind, i.node, i.resolved]) })}`);
+    return null;
+  });
+  expect(doneB.nodes.b.conversationId).toBe(convAtPause);
+}, 90_000);
+
+it("refuses to rewind a host node", async () => {
+  await setup({ name: "g", goal: "host rewind", version: 1, edges: [],
+    nodes: [node("a", "ASK wait?; WRITE out.txt|H; SUBMIT", ["out.txt"], { isolation: "host" })] });
+  expect((await post("/api/graphs/g/run")).status).toBe(200);
+  await until("host node asks", async () => (await view("g"))?.inbox.find((i) => i.kind === "question" && !i.resolved && i.node === "a"));
+  expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+  const rewound = await post("/api/graphs/g/nodes/a/rewind");
+  expect(rewound.status).toBe(409);
+  expect(rewound.body.errors[0]).toMatch(/container/);
+}, 90_000);

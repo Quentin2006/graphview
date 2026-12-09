@@ -36,6 +36,21 @@ describe("node and Architect controls", () => {
     expect(html).not.toContain("<textarea");
   });
 
+  it("shows the Edit affordance for a waiting node, not when read-only or running", () => {
+    const waiting = renderToStaticMarkup(createElement(NodePanel, {
+      client, graph, node, status: "waiting", live: null, inbox: [], onAction: noop, onBack: noop,
+    }));
+    expect(waiting).toContain(">Edit</button>");
+    const readOnlyHtml = renderToStaticMarkup(createElement(NodePanel, {
+      client, graph, node, status: "waiting", live: null, readOnly: true, inbox: [], onAction: noop, onBack: noop,
+    }));
+    expect(readOnlyHtml).not.toContain(">Edit</button>");
+    const running = renderToStaticMarkup(createElement(NodePanel, {
+      client, graph, node, status: "running", live: { status: "running", conversationId: 42 }, inbox: [], onAction: noop, onBack: noop,
+    }));
+    expect(running).not.toContain(">Edit</button>");
+  });
+
   it("disables applying a proposal to a legacy graph", () => {
     const html = renderToStaticMarkup(createElement(ArchitectPanel, {
       client, graph, hasArchitect: true, readOnly: true, proposal: { graph, diff: [], createdAt: "2026-01-01" },

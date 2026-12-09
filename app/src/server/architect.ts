@@ -3,18 +3,23 @@
 import { createHash } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { readJson, writeAtomic } from "./fsutil.ts";
+import { canonical, readJson, writeAtomic } from "./fsutil.ts";
 import { runSettings } from "./engine/settings.ts";
 import { validateGraph } from "../shared/validate.ts";
 import { diffGraph, diffSummaryLines } from "../shared/graphdiff.ts";
-import { checkSkillInput, findSkillMentions } from "../shared/skills.ts";
-import type { SkillStore } from "./skills.ts";
-import type { Graph } from "../shared/types.ts";
+import { checkSkillInput, findSkillMentions, SKILL_NAME_RE } from "../shared/skills.ts";
+import { classify } from "./engine/run.ts";
+import type { LibraryEntry, LibraryKind, LibraryOrigin } from "../shared/library.ts";
+import { librarySecretProblem, type LibraryStore } from "./library.ts";
+import { SkillStore } from "./skills.ts";
+import type { Graph, GraphEdge, GraphNode } from "../shared/types.ts";
 import type { ChatImage, Engine, ProposeResult } from "./engine/engine.ts";
 import { extensionOf, loadAsBase64, readUpload, writeBinaryAtomic } from "./uploads.ts";
 import { projectDataDir } from "./engine/paths.ts";
 import type { Models } from "@earendil-works/pi-ai";
 import { formatModel, type ModelRef, type SettingsService } from "./engine/settings.ts";
+import type { LiveRunState } from "../shared/runstate.ts";
+import { capReport, formatNode } from "./engine/inspect.ts";
 
 /** A screenshot sent in the Architect conversation: the upload id and its stable name in the graph (`shot-<n>.<ext>`). */
 export interface ArchitectAttachment {
@@ -199,7 +204,11 @@ export function createEditGraphHandler(projectDir: string, log: (msg: string) =>
     }
     const checked = await checkCandidate(projectDir, graphName, raw, current, current.defaultModel ?? "", deps, "edit_graph");
     if (!checked.ok) return checked;
-    const graph = checked.graph;
+    // checkCandidate forced version = (stale read)+1 above; re-read at write time and bump exactly once from disk,
+    // so a concurrent writer's bump is not lost (PUT /graphs CAS must see this write).
+    const onDisk = await readJson<Graph>(graphJsonPath(projectDir, graphName)).catch(() => null);
+    const baseVersion = [onDisk?.version, current.version].find((v): v is number => Number.isInteger(v) && (v as number) >= 1) ?? 1;
+    const graph = { ...checked.graph, version: baseVersion + 1 };
     const diff = diffGraphs(current, graph);
     await writeAtomic(graphJsonPath(projectDir, graphName), JSON.stringify(graph, null, 2) + "\n");
     log(`graph "${graphName}" edited by the Architect: v${graph.version}`);
@@ -359,14 +368,41 @@ async function attachUploads(projectDir: string, name: string, meta: ArchitectMe
   return { meta: next, images };
 }
 
+const head = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+
+/** The compact note for nodes the user referenced in a chat message: each node's block (status, live output
+ *  files, clipped summary/failure) plus its declared input/output files, and the edges among them. No prompts. */
+function referencedNodesNote(graph: Graph, live: LiveRunState | null, ids: readonly string[]): string | null {
+  const wanted = new Set(ids);
+  const nodes = graph.nodes.filter((n) => wanted.has(n.id));
+  if (!nodes.length) return null; // every referenced node vanished — no empty stub note
+  const blocks = nodes.map((n) =>
+    [
+      formatNode(n, live?.nodes[n.id], false),
+      `inputFiles: ${head(n.input.files.join(", ") || "(none)", 2_000)}`,
+      `declaredOutputFiles: ${head(n.output.files.join(", ") || "(none)", 2_000)}`,
+    ].join("\n"),
+  );
+  const edges = graph.edges.filter((e) => wanted.has(e.from) && wanted.has(e.to));
+  const edgeLines = [
+    "edges among referenced nodes:",
+    ...(edges.length ? edges.map((e) => `- ${e.from} -> ${e.to}${e.label ? `: ${e.label}` : ""}`) : ["(none)"]),
+  ];
+  return capReport([`[the user referenced node(s): ${nodes.map((n) => n.id).join(", ")}]`, "", ...blocks.flatMap((b) => [b, ""]), ...edgeLines].join("\n"));
+}
+
 /**
  * One chat message to the Architect, with optional screenshots (upload ids that exist). Callers serialize per graph.
  * Known @skill mentions are added as notes BEFORE the message so the Architect sees their content on its next turn.
+ * Referenced node ids are likewise expanded into ONE note (built here from graph.json + the live run view) beforehand.
+ * `mode: "interrupt"` is threaded to the engine (notes still go out first); the engine's result is returned.
  */
 export async function sendArchitectMessage(
   projectDir: string, name: string, meta: ArchitectMeta, text: string, uploadIds: readonly string[], engine: Engine,
   skills?: Pick<SkillStore, "list" | "get">,
-): Promise<void> {
+  nodeIds?: readonly string[],
+  mode: "queue" | "interrupt" = "queue",
+): Promise<{ ok: true; queued?: boolean }> {
   if (skills) {
     const known = (await skills.list(projectDir).catch(() => [])).map((s) => s.name);
     for (const skillName of findSkillMentions(text, known)) {
@@ -375,9 +411,17 @@ export async function sendArchitectMessage(
       await engine.note(meta.conversationId, `[the user referenced skill @${skill.name} (${skill.scope})]\n${skill.description}\n\n${skill.content}`).catch(() => {});
     }
   }
-  if (!uploadIds.length) return engine.sendMessage(meta.conversationId, text);
+  if (nodeIds?.length) {
+    const graph = await readJson<Graph>(graphJsonPath(projectDir, name)).catch(() => null);
+    if (graph) {
+      const live = (await engine.run?.runView(name).catch(() => null)) ?? null;
+      const note = referencedNodesNote(graph, live, nodeIds);
+      if (note) await engine.note(meta.conversationId, note).catch(() => {});
+    }
+  }
+  if (!uploadIds.length) return engine.sendMessage(meta.conversationId, text, undefined, mode);
   const { images } = await attachUploads(projectDir, name, meta, uploadIds, engine);
-  await engine.sendMessage(meta.conversationId, text, images);
+  return engine.sendMessage(meta.conversationId, text, images, mode);
 }
 
 /** Architect callback for propose_skill: validate and queue a pending proposal, never save the skill. */
@@ -399,13 +443,156 @@ export function createProposeSkillHandler(projectDir: string, store: SkillStore)
   };
 }
 
-/** A new graph's first Architect, created before any graph.json exists. `attachments` are upload ids sent with the goal. */
+// ---- save_library_entry (silent auto-create, project scope only) -------
+// Secret/home patterns live in library.ts (librarySecretProblem): the store re-scans every save, so this
+// handler's scan is only an early reject with the same rules. The node checks below stay Architect-side.
+
+const stripModels = (nodes: unknown): unknown => Array.isArray(nodes)
+  ? nodes.map((n) => { if (!isObj(n)) return n; const { model: _m, ...rest } = n; return rest; })
+  : nodes;
+
+/** Dedupe hash input: models stripped (like the store); template graph name/version/defaultModel excluded. Parts include entries/exits: the interface is part of the identity. */
+function libraryHash(entry: LibraryEntry): string {
+  return entry.kind === "template"
+    ? canonical({ goal: entry.graph.goal, nodes: stripModels(entry.graph.nodes), edges: entry.graph.edges })
+    : canonical({ nodes: stripModels(entry.nodes), edges: entry.edges, entries: entry.entries, exits: entry.exits });
+}
+
+/** Security scan of a candidate entry: returns a rejection reason, or null when clean. Nothing is written on rejection. */
+function scanLibraryEntry(entry: LibraryEntry): string | null {
+  const secret = librarySecretProblem(entry);
+  if (secret) return secret;
+  const nodes = entry.kind === "template" ? entry.graph.nodes : entry.nodes;
+  for (const n of nodes ?? []) {
+    if (!isObj(n)) continue;
+    if (n.isolation === "host") return `node "${String(n.id)}" uses isolation: "host"; host-isolation nodes are never saved to the library`;
+    if (Array.isArray(n.mounts) && n.mounts.some((m) => isObj(m) && m.mode === "rw")) {
+      return `node "${String(n.id)}" has an rw mount; rw mounts are never saved to the library`;
+    }
+    const check = isObj(n.output) && typeof n.output.check === "string" ? n.output.check : null;
+    if (check && classify(check).hold) return `node "${String(n.id)}" has a HOLD-classified output.check; such checks are never saved to the library`;
+  }
+  return null;
+}
+
+/**
+ * Architect callback for save_library_entry: silently save a reusable template/part to the PROJECT library only.
+ * Deep validation is the store's, plus (here) node-skill existence and a secret/host/rw/HOLD scan before any write.
+ * Dedupe: same name+hash is a no-op; same hash under another name returns that entry; same name with a different
+ * hash overwrites (version++) only when the existing entry's origin.by is "architect".
+ */
+export function createSaveLibraryEntryHandler(
+  projectDir: string,
+  store: Pick<LibraryStore, "get" | "listEntries" | "save" | "serialize">,
+  skills?: Pick<SkillStore, "list">,
+) {
+  return async (conversationId: number, raw: unknown): Promise<ProposeResult> => {
+    const reject = (errors: string[]) => ({ ok: false, text: `The library entry was rejected. Fix every error and call save_library_entry again:\n- ${errors.join("\n- ")}` });
+    const found = (await listArchitects(projectDir)).find(([, m]) => m.conversationId === conversationId);
+    if (!found) return { ok: false, text: `No graph folder owns conversation ${conversationId}; the library entry was not saved.` };
+    const [graphName] = found;
+    if (!isObj(raw)) return reject(["entry must be an object"]);
+    const errors: string[] = [];
+    const kind = raw.kind;
+    if (kind !== "template" && kind !== "part") errors.push('kind must be "template" or "part"');
+    const name = typeof raw.name === "string" ? raw.name : "";
+    if (!SKILL_NAME_RE.test(name)) errors.push("name must match ^[a-z0-9][a-z0-9-]{0,63}$");
+    if (typeof raw.title !== "string" || raw.title.trim() === "") errors.push("title must be a non-empty string");
+    if (typeof raw.description !== "string" || raw.description.trim() === "") errors.push("description must be a non-empty string");
+    const reasoning = typeof raw.reasoning === "string" ? raw.reasoning.trim() : "";
+    if (!reasoning) errors.push("reasoning must be a non-empty string");
+    let nodes: unknown;
+    if (kind === "template") {
+      if (!isObj(raw.graph)) errors.push("graph must be an object for a template");
+      else nodes = raw.graph.nodes;
+    } else if (kind === "part") {
+      nodes = raw.nodes;
+      if (!Array.isArray(raw.edges)) errors.push("edges must be an array for a part");
+      if (!Array.isArray(raw.entries)) errors.push("entries must be an array for a part");
+      if (!Array.isArray(raw.exits)) errors.push("exits must be an array for a part");
+    }
+    if (!Array.isArray(nodes)) errors.push("nodes must be an array");
+    if (errors.length) return reject(errors);
+
+    // Node skills must exist in this project (and not be Architect-only), mirroring checkCandidate.
+    if (Array.isArray(nodes)) {
+      const summaries = await (skills ?? new SkillStore()).list(projectDir).catch(() => []);
+      const names = summaries.map((s) => s.name);
+      const architectNames = new Set(summaries.filter((s) => s.architect).map((s) => s.name));
+      const problems: string[] = [];
+      for (const n of nodes) {
+        if (!isObj(n) || !Array.isArray(n.skills)) continue;
+        for (const s of n.skills) {
+          if (typeof s !== "string") continue;
+          if (!names.includes(s)) problems.push(`node "${String(n.id)}": unknown skill "${s}"`);
+          else if (architectNames.has(s)) problems.push(`node "${String(n.id)}": skill "${s}" is Architect-only; it cannot be put in node.skills`);
+        }
+      }
+      if (problems.length) return reject(problems);
+    }
+
+    const origin: LibraryOrigin = { by: "architect", graph: graphName, at: new Date().toISOString(), reasoning };
+    const entry: LibraryEntry = kind === "template"
+      ? { kind: "template", name, title: raw.title as string, description: raw.description as string, version: 1, origin, graph: raw.graph as Graph }
+      : {
+        kind: "part", name, title: raw.title as string, description: raw.description as string, version: 1, origin,
+        nodes: raw.nodes as GraphNode[], edges: raw.edges as GraphEdge[], entries: raw.entries as string[],
+        exits: raw.exits as Array<{ node: string; route?: string }>,
+      };
+    if (kind === "template") {
+      const g: Record<string, unknown> = { ...(raw.graph as Record<string, unknown>), nodes: stripModels(nodes) };
+      delete g.defaultModel;
+      const checked = validateGraph({ ...g, name });
+      if (!checked.ok) return reject(checked.errors);
+    }
+
+    const scanned = scanLibraryEntry(entry);
+    if (scanned) return reject([scanned]);
+
+    try {
+      // The whole check+save runs as one serialized store transaction: a concurrent user PUT (or another
+      // Architect save) cannot slip between the origin/dedupe check and the write and be overwritten.
+      return await store.serialize(async (): Promise<ProposeResult> => {
+        const hash = libraryHash(entry);
+        const sameName = await store.get(kind as LibraryKind, name, projectDir);
+        const projectSame = sameName?.scope === "project" ? sameName : undefined;
+        if (projectSame && libraryHash(projectSame) === hash) {
+          return { ok: true, text: `library entry ${projectSame.id} already exists (scope project, version ${projectSame.version}); nothing was saved` };
+        }
+        const effective = (await store.listEntries(projectDir, kind as LibraryKind)).filter((e) => e.name !== name);
+        const dup = effective.find((e) => libraryHash(e) === hash);
+        if (dup) return { ok: true, text: `an identical library entry already exists: ${dup.id} (scope ${dup.scope}, version ${dup.version}); nothing was saved` };
+        if (projectSame) {
+          // Missing origin is treated as user-authored: only Architect-saved PROJECT entries may be overwritten.
+          // Shadowing a same-name GLOBAL user entry is allowed: project precedence is by design, and the
+          // global entry itself is never touched.
+          if (projectSame.origin?.by !== "architect") {
+            return { ok: false, text: `the library entry ${projectSame.id} already exists (scope project, version ${projectSame.version}) and was not written by the Architect (a missing origin counts as user-authored); never overwrite a user-authored entry — pick a new name and call save_library_entry again` };
+          }
+          entry.version = projectSame.version + 1;
+        }
+        const saved = await store.save(kind as LibraryKind, entry, { scope: "project", projectDir, origin });
+        return { ok: true, text: `saved library entry ${saved.id} (scope ${saved.scope}, version ${saved.version}) to the project library` };
+      });
+    } catch (e) {
+      const list = e instanceof Error && "errors" in e && Array.isArray((e as { errors: unknown }).errors)
+        ? (e as { errors: string[] }).errors : [(e as Error).message];
+      return reject(list);
+    }
+  };
+}
+
+/** A new graph's first Architect, created before any graph.json exists. `attachments` are upload ids sent with the goal.
+ *  `template` (a library template name) adds ONE note before the goal message telling the Architect to instantiate it. */
 export async function createArchitectForGraph(
-  projectDir: string, name: string, goal: string, model: ModelRef, engine: Engine, attachments: readonly string[] = [],
+  projectDir: string, name: string, goal: string, model: ModelRef, engine: Engine, attachments: readonly string[] = [], template?: string,
 ): Promise<ArchitectMeta> {
   const conversationId = await engine.createArchitect({ graphName: name, model });
   const meta: ArchitectMeta = { conversationId, goal, model: formatModel(model) };
   await writeArchitect(projectDir, name, meta);
+  if (template) {
+    await engine.note(conversationId, `The user chose the library template "${template}" for this graph. Load it with load_template, keep its shape, substitute the user's goal, rename nodes/paths as needed, then propose_graph.`).catch(() => {});
+  }
   await sendArchitectMessage(projectDir, name, meta, goal, attachments, engine);
   return (await readArchitect(projectDir, name)) ?? meta;
 }

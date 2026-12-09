@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { api, ApiError, projectApi, type BrowseResult, type GraphSummary, type ProjectSummary } from "./api.ts";
 import { finishedCount } from "./status.ts";
 import { graphTitle } from "../shared/graphTitle.ts";
-import { graphStatusKind, isFinishedGraph, searchGraphs, splitFlatGraphs, type FlatGraphEntry } from "./sidebarOrder.ts";
+import { graphStatusKind, isFinishedGraph, isSnoozedActive, relativeTime, searchGraphs, splitFlatGraphs, type FlatGraphEntry } from "./sidebarOrder.ts";
 
 /* ---- Inline SVG icons (stroke = currentColor; sized by svg.ic in styles.css) ---- */
 const Svg = ({ children }: { children: ReactNode }) => (
@@ -27,6 +27,8 @@ export const Icon = {
   Up: () => <Svg><path d="M8 13V3.5M4 7l4-3.5L12 7" /></Svg>,
   Home: () => <Svg><path d="M2.5 7.6 8 3l5.5 4.6M4 6.8v5.7c0 .4.3.7.7.7h6.6c.4 0 .7-.3.7-.7V6.8" /></Svg>,
   Gear: () => <Svg><g transform="scale(.6667)" strokeWidth="2.4"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" /></g></Svg>,
+  Pin: () => <Svg><path d="M6 2.8h4l-.4 3.9L12 9.6H9.8v3.9H6.2V9.6H4l2.4-2.9L6 2.8Z" /></Svg>,
+  Clock: () => <Svg><circle cx="8" cy="8" r="6.2" /><path d="M8 5.2V8l2 1.4" /></Svg>,
   Bell: () => <Svg><path d="M4 11V7a4 4 0 0 1 8 0v4l1.2 1.5H2.8L4 11ZM6.7 14.3a1.4 1.4 0 0 0 2.6 0" /></Svg>,
   BellOff: () => <Svg><path d="M4 11V7c0-.5.1-1 .3-1.4M6 3.3A4 4 0 0 1 12 7v4l1.2 1.5H5M6.7 14.3a1.4 1.4 0 0 0 2.6 0M2 2l12 12" /></Svg>,
   PanelLeft: () => <Svg><rect x="2" y="3" width="12" height="10" rx="2" /><path d="M6 3v10" /></Svg>,
@@ -41,6 +43,20 @@ export const Icon = {
 };
 
 const errText = (e: unknown) => (e instanceof ApiError ? e.errors.join("; ") : e instanceof Error ? e.message : String(e));
+
+/** The one snooze duration (v1): until tomorrow at 09:00 local time. */
+const snoozeUntilTomorrow9 = () => {
+  const d = new Date();
+  d.setDate(d.getDate() + 1);
+  d.setHours(9, 0, 0, 0);
+  return d.toISOString();
+};
+
+/** Short absolute wake time for a snoozed row's right slot ("10 Dec 09:00"). */
+const wakeLabel = (iso: string) => {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? "" : d.toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+};
 
 /** Unsaved-work detail returned by Finish / Reset when there is unmerged work. */
 type UnsavedItem = { kind: string; name: string; detail: string };
@@ -179,6 +195,7 @@ function graphStatusText(g: GraphSummary): string {
   if (g.invalid) return "invalid";
   const failed = g.counts.failed ?? 0;
   if (failed > 0) return `${failed} failed`;
+  if (g.needYou > 0) return `${g.needYou} need you`;
   if (g.draft || g.status === "draft") return "draft";
   if (g.status === "attention") return "needs you";
   if (g.status === "done" || g.status === "finished") {
@@ -198,9 +215,14 @@ function StatusIcon({ g }: { g: GraphSummary }) {
   return <span className={"tstat " + kind} role="img" aria-label={graphStatusText(g)}>{icons[kind]}</span>;
 }
 
-type GraphActions = Pick<SidebarProps, "current" | "onOpen" | "onGraphDeleted" | "onGraphStatusChanged">;
+type GraphActions = Pick<SidebarProps, "current" | "onOpen" | "onGraphDeleted" | "onGraphStatusChanged"> & {
+  /** Sidebar-local pin/snooze overrides, applied until the next poll brings the server values. */
+  onMetaChanged?: (projectId: string, name: string, patch: { pin?: boolean; snoozeUntil?: string | null }) => void;
+  /** Delayed-finish toast (Sidebar-owned): the row hands over {projectId,name}; Undo simply never runs it. */
+  onFinishRequest?: (req: { projectId: string; name: string; title: string }) => void;
+};
 
-function GraphRow({ g, project, showProject, current, onOpen, onGraphDeleted, onGraphStatusChanged }: GraphActions & {
+function GraphRow({ g, project, showProject, current, onOpen, onGraphDeleted, onGraphStatusChanged, onMetaChanged, onFinishRequest }: GraphActions & {
   g: GraphSummary; project: ProjectSummary; showProject?: boolean;
 }) {
   type ConfirmMode = "" | "delete" | "finish" | "reset";
@@ -211,7 +233,35 @@ function GraphRow({ g, project, showProject, current, onOpen, onGraphDeleted, on
   const client = projectApi(project.id);
   const active = current?.projectId === project.id && current.name === g.name;
   const settled = isFinishedGraph(g);
+  const snoozed = isSnoozedActive(g);
+  const snoozeStored = !!g.snoozeUntil && Date.parse(g.snoozeUntil) > Date.now();
+  const rel = snoozed && g.snoozeUntil ? wakeLabel(g.snoozeUntil) : relativeTime(g.lastActivity);
   const title = graphTitle(g.name, g.title);
+  const kind = graphStatusKind(g);
+  const rowRef = useRef<HTMLDivElement>(null);
+  const confirmRef = useRef<HTMLDivElement>(null);
+  const wasConfirmingRef = useRef(false);
+  const restoreRowRef = useRef(false);
+  // Swapping the row for its confirm box drops focus to <body>; move it into the
+  // confirm, and back to the row when the confirm closes.
+  useEffect(() => {
+    if (confirming) {
+      wasConfirmingRef.current = true;
+      (confirmRef.current?.querySelector<HTMLButtonElement>("button[data-keep]:not(:disabled)")
+        ?? confirmRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)"))?.focus();
+    } else if (wasConfirmingRef.current) {
+      wasConfirmingRef.current = false;
+      rowRef.current?.focus();
+    }
+  }, [confirming]);
+  useEffect(() => {
+    if (restoreRowRef.current && !busy && !confirming) {
+      restoreRowRef.current = false;
+      const ae = document.activeElement;
+      if (ae === document.body || (ae && (rowRef.current?.contains(ae) || confirmRef.current?.contains(ae))))
+        rowRef.current?.focus({ preventScroll: true });
+    }
+  }, [busy, confirming]);
 
   /** Run an action; if it fails with an ApiError that carries unsaved items, show them and let the user decide whether to force. */
   const run = async (fn: () => Promise<unknown>, clearOnSuccess: boolean) => {
@@ -244,8 +294,17 @@ function GraphRow({ g, project, showProject, current, onOpen, onGraphDeleted, on
   }, true);
   const reopen = () => run(async () => {
     const { status } = await client.reopenGraph(g.name);
+    restoreRowRef.current = true;
     onGraphStatusChanged(project.id, g.name, status);
   }, false);
+  const updateMeta = async (patch: { pin?: boolean; snoozeUntil?: string | null }) => {
+    setBusy(true); setError("");
+    try {
+      const r = await client.setGraphMeta(g.name, patch);
+      onMetaChanged?.(project.id, g.name, { pin: r.pin, snoozeUntil: r.snoozeUntil });
+    } catch (e) { setError(errText(e)); }
+    finally { setBusy(false); }
+  };
   const tip = [g.name, project.path, g.goal,
     g.needYou > 0 ? `${g.needYou} need you` : "",
     g.invalid ? (g.error ?? "invalid graph") : ""].filter(Boolean).join("\n");
@@ -265,7 +324,7 @@ function GraphRow({ g, project, showProject, current, onOpen, onGraphDeleted, on
     const forceVerb = isFinish ? "finish the graph" : "reset the run";
     return (
       <div className="trow confirm" onClick={(e) => e.stopPropagation()}>
-        <div className="confirmbox">
+        <div className="confirmbox" ref={confirmRef}>
           <span title={g.name}>{question}</span>
           {unsaved.length > 0 && (
             <details open className="unsaved" style={{ margin: "4px 0", fontSize: 12 }}>
@@ -285,7 +344,7 @@ function GraphRow({ g, project, showProject, current, onOpen, onGraphDeleted, on
               onClick={() => void action(true)}
               title={`Skip the unsaved-work check and ${forceVerb} anyway (unmerged work is lost)`}>Force</button>
           )}
-          <button className="sm" disabled={busy} onClick={() => setConfirming("")}>Keep</button>
+          <button className="sm" data-keep="" disabled={busy} onClick={() => setConfirming("")}>Keep</button>
         </div>
       </div>
     );
@@ -294,13 +353,18 @@ function GraphRow({ g, project, showProject, current, onOpen, onGraphDeleted, on
   if (confirming && !g.legacy) return renderConfirmBox(confirming);
   return (
     <>
-      <div className={"trow" + (active ? " active" : "") + (settled ? " settled" : "")}
-        onClick={() => onOpen(project.id, g.name)} title={tip}>
+      <div ref={rowRef} role="button" tabIndex={0} aria-label={title} className={"trow" + (active ? " active" : "") + (settled ? " settled" : "")}
+        onClick={() => onOpen(project.id, g.name)} title={tip}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return; // nested action buttons handle their own keys
+          if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpen(project.id, g.name); }
+        }}>
         <span className="tname">
           {showProject && <span className="tproj">{project.name} · </span>}
           {title}
         </span>
-        {!g.legacy && g.needYou > 0 && <span className="bang hide-on-hover" title={`${g.needYou} need you`} aria-label={`${g.needYou} need you`}>!</span>}
+        {!g.legacy && g.needYou > 0 && kind !== "attention" && <span className="bang hide-on-hover" title={`${g.needYou} need you`} aria-label={`${g.needYou} need you`}>!</span>}
+        {rel && <span className="trel" title={snoozed ? g.snoozeUntil ?? undefined : g.lastActivity}>{rel}</span>}
         {!g.legacy && <StatusIcon g={g} />}
         {!g.legacy && <span className="acts graph-acts" onClick={(e) => e.stopPropagation()}>
           {settled ? (
@@ -312,8 +376,22 @@ function GraphRow({ g, project, showProject, current, onOpen, onGraphDeleted, on
             </>
           ) : (
             <button className="iconbtn hov" title="Finish graph (stop its containers)" aria-label={`Finish graph ${title}`} disabled={busy}
-              onClick={() => { setError(""); setConfirming("finish"); }}><Icon.Check /></button>
+              onClick={() => {
+                setError(""); setUnsaved([]);
+                // Delayed execute: the toast's Undo cancels before any server call.
+                // If the server then refuses (unsaved work), run() falls back to the confirm box.
+                if (onFinishRequest) onFinishRequest({ projectId: project.id, name: g.name, title });
+                else setConfirming("finish");
+              }}><Icon.Check /></button>
           )}
+          {!settled && <>
+          <button className="iconbtn hov" title={g.pin ? `Unpin ${title}` : `Pin ${title}`} aria-label={g.pin ? `Unpin graph ${title}` : `Pin graph ${title}`}
+            aria-pressed={!!g.pin} disabled={busy}
+            onClick={() => void updateMeta({ pin: !g.pin })}><Icon.Pin /></button>
+          <button className="iconbtn hov" title={snoozeStored ? `Unsnooze ${title}` : `Snooze ${title} until tomorrow 9:00`} aria-label={snoozeStored ? `Unsnooze graph ${title}` : `Snooze graph ${title} until tomorrow 9:00`}
+            aria-pressed={snoozeStored} disabled={busy}
+            onClick={() => void updateMeta({ snoozeUntil: snoozeStored ? null : snoozeUntilTomorrow9() })}><Icon.Clock /></button>
+          </>}
           <button className="iconbtn danger del" title="Delete graph" aria-label={`Delete graph ${title}`}
             onClick={(e) => { e.stopPropagation(); setError(""); setConfirming("delete"); }}><Icon.Trash /></button>
         </span>}
@@ -445,21 +523,112 @@ function NotifyButton({ notify, iconOnly }: { notify: SidebarProps["notify"]; ic
 
 /** Collapsed-state key of the "Settled" shelf (shared by the whole flat list). */
 const LS_SETTLED = "graphview:settled-shown";
+/** Collapsed-state key of the "Snoozed" shelf (same pattern as Settled). */
+const LS_SNOOZED = "graphview:snoozed-shown";
 
 export function Sidebar(p: SidebarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
+  // True when the Projects popover was opened by the New graph button: picking a
+  // project then starts a draft there instead of merely switching scope (T3-style).
+  const [menuNew, setMenuNew] = useState(false);
   const { collapsed, query } = p;
   const searching = !!query.trim();
   const searchInput = useRef<HTMLInputElement>(null);
   const topRef = useRef<HTMLDivElement>(null);
   const clearSearch = () => { p.onQueryChange(""); searchInput.current?.focus(); };
-  const results = useMemo(() => searchGraphs(p.projects, p.graphsByProject, query), [p.projects, p.graphsByProject, query]);
+  // Pin/snooze edits apply locally right away; App's poll (every few seconds) then
+  // brings the same values from the server, at which point the override is dropped.
+  const [metaOverrides, setMetaOverrides] = useState<Record<string, { pin?: boolean; snoozeUntil?: string | null }>>({});
+  const onMetaChanged = useCallback((projectId: string, name: string, patch: { pin?: boolean; snoozeUntil?: string | null }) => {
+    const key = `${projectId}/${name}`;
+    setMetaOverrides((m) => ({ ...m, [key]: { ...m[key], ...patch } }));
+  }, []);
+  const listsWithMeta = useMemo(() => {
+    if (!Object.keys(metaOverrides).length) return p.graphsByProject;
+    const out: Record<string, GraphSummary[] | undefined> = { ...p.graphsByProject };
+    for (const [pid, list] of Object.entries(out)) {
+      if (list) out[pid] = list.map((g) => {
+        const o = metaOverrides[`${pid}/${g.name}`];
+        return o ? { ...g, ...o } : g;
+      });
+    }
+    return out;
+  }, [p.graphsByProject, metaOverrides]);
+  useEffect(() => {
+    if (!Object.keys(metaOverrides).length) return;
+    setMetaOverrides((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const [key, o] of Object.entries(prev)) {
+        const slash = key.lastIndexOf("/");
+        const g = p.graphsByProject[key.slice(0, slash)]?.find((x) => x.name === key.slice(slash + 1));
+        if (!g) continue;
+        const pinMatches = o.pin === undefined || !!g.pin === o.pin;
+        const snoozeMatches = o.snoozeUntil === undefined || (g.snoozeUntil ?? null) === o.snoozeUntil;
+        if (pinMatches && snoozeMatches) { delete next[key]; changed = true; }
+      }
+      return changed ? next : prev;
+    });
+  }, [metaOverrides, p.graphsByProject]);
+
+  // Single delayed-finish toast, executed from here (not via a row closure, which may
+  // have unmounted): Undo drops it before any server call, the timer runs it 5s later,
+  // and a new Finish FLUSHES a still-pending one immediately instead of overwriting it.
+  // Unsaved-work refusals land in a Sidebar-owned confirm box (pendingRefusal below).
+  type FinishReq = { projectId: string; name: string; title: string };
+  const [pendingFinish, setPendingFinish] = useState<FinishReq | null>(null);
+  const [pendingRefusal, setPendingRefusal] = useState<{ projectId: string; name: string; title: string; unsaved: UnsavedItem[] } | null>(null);
+  const [refusalBusy, setRefusalBusy] = useState(false);
+  const [finishError, setFinishError] = useState("");
+  const pendingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingRef = useRef<FinishReq | null>(null);
+  const statusChangedRef = useRef(p.onGraphStatusChanged);
+  statusChangedRef.current = p.onGraphStatusChanged;
+  const executeFinish = useCallback(async (req: FinishReq, force?: boolean) => {
+    setFinishError("");
+    try {
+      await projectApi(req.projectId).finishGraph(req.name, { force });
+      statusChangedRef.current(req.projectId, req.name, "finished");
+      setPendingRefusal((cur) => (cur?.projectId === req.projectId && cur.name === req.name ? null : cur));
+    } catch (e) {
+      const items = e instanceof ApiError ? e.unsaved : undefined;
+      if (items?.length) setPendingRefusal({ projectId: req.projectId, name: req.name, title: req.title, unsaved: items });
+      else setFinishError(errText(e));
+    }
+  }, []);
+  const clearPendingFinish = useCallback(() => {
+    if (pendingTimerRef.current) clearTimeout(pendingTimerRef.current);
+    pendingTimerRef.current = null;
+    pendingRef.current = null;
+    setPendingFinish(null);
+  }, []);
+  const requestFinish = useCallback((req: FinishReq) => {
+    const prev = pendingRef.current;
+    if (pendingTimerRef.current) clearTimeout(pendingTimerRef.current);
+    pendingTimerRef.current = null;
+    pendingRef.current = null;
+    setPendingFinish(null);
+    if (prev) void executeFinish(prev); // flush: never silently drop a requested finish
+    pendingRef.current = req;
+    setPendingFinish(req);
+    pendingTimerRef.current = setTimeout(() => {
+      const cur = pendingRef.current;
+      pendingTimerRef.current = null;
+      pendingRef.current = null;
+      setPendingFinish(null);
+      if (cur) void executeFinish(cur);
+    }, 5000);
+  }, [executeFinish]);
+  useEffect(() => () => { if (pendingTimerRef.current) clearTimeout(pendingTimerRef.current); }, []);
+
+  const results = useMemo(() => searchGraphs(p.projects, listsWithMeta, query), [p.projects, listsWithMeta, query]);
   const searchLoading = searching && p.projects.some((proj) => !proj.missing && !p.graphsByProject[proj.id]);
   const listLoading = p.projects.some((proj) => !proj.missing && p.graphsByProject[proj.id] === undefined);
   const graphActions: GraphActions = {
     current: p.current, onOpen: p.onOpen, onGraphDeleted: p.onGraphDeleted, onGraphStatusChanged: p.onGraphStatusChanged,
+    onMetaChanged, onFinishRequest: requestFinish,
   };
-  const flat = useMemo(() => splitFlatGraphs(p.projects, p.graphsByProject), [p.projects, p.graphsByProject]);
+  const flat = useMemo(() => splitFlatGraphs(p.projects, listsWithMeta), [p.projects, listsWithMeta]);
   const [showSettled, setShowSettled] = useState(() => {
     try { return localStorage.getItem(LS_SETTLED) === "1"; } catch { return false; }
   });
@@ -470,18 +639,36 @@ export function Sidebar(p: SidebarProps) {
       return next;
     });
   };
+  const [showSnoozed, setShowSnoozed] = useState(() => {
+    try { return localStorage.getItem(LS_SNOOZED) === "1"; } catch { return false; }
+  });
+  const toggleSnoozed = () => {
+    setShowSnoozed((shown) => {
+      const next = !shown;
+      try { localStorage.setItem(LS_SNOOZED, next ? "1" : "0"); } catch { /* storage unavailable */ }
+      return next;
+    });
+  };
+  const dupTitles = useMemo(() => {
+    const seen = new Map<string, Set<string>>();
+    for (const proj of p.projects.filter((x) => !x.missing)) for (const g of p.graphsByProject[proj.id] ?? []) {
+      const t = graphTitle(g.name, g.title);
+      seen.set(t, (seen.get(t) ?? new Set<string>()).add(proj.id));
+    }
+    return new Set([...seen].filter(([, s]) => s.size > 1).map(([t]) => t));
+  }, [p.projects, p.graphsByProject]);
   const graphRow = ({ project, graph: g }: FlatGraphEntry) => (
-    <GraphRow key={`${project.id}/${g.name}`} g={g} project={project} {...graphActions} />
+    <GraphRow key={`${project.id}/${g.name}`} g={g} project={project} showProject={dupTitles.has(graphTitle(g.name, g.title))} {...graphActions} />
   );
 
   const usable = p.projects.filter((x) => !x.missing);
   // T3's new-thread button goes straight to a draft when the scope is unambiguous.
   const onNewGraphClick = () => {
     if (usable.length === 1) p.onNewGraph(usable[0].id);
-    else setMenuOpen(true);
+    else { setMenuNew(true); setMenuOpen(true); }
   };
-  const newGraphTitle = usable.length === 1 ? `New graph in ${usable[0].name}`
-    : usable.length === 0 ? "New graph (add a project first)" : "New graph (pick a project)";
+  const newGraphTitle = (usable.length === 1 ? `New graph in ${usable[0].name}`
+    : usable.length === 0 ? "New graph (add a project first)" : "New graph (pick a project)") + " (⌘N)";
 
   // Close the projects popover when clicking anywhere outside it.
   useEffect(() => {
@@ -510,7 +697,7 @@ export function Sidebar(p: SidebarProps) {
       </div>
       {collapsed && (
         <div className="sb-rail">
-          <button type="button" className="iconbtn rail-btn" title="New graph" aria-label="New graph"
+          <button type="button" className="iconbtn rail-btn" title="New graph (⌘N)" aria-label="New graph"
             disabled={!draftProject} onClick={() => draftProject && p.onNewGraph(draftProject)}><Icon.SquarePen /></button>
           <div className="rail-spacer" />
           <NotifyButton notify={p.notify} iconOnly />
@@ -529,7 +716,7 @@ export function Sidebar(p: SidebarProps) {
             {query && <button type="button" className="iconbtn" aria-label="Clear graph search" onClick={clearSearch}><Icon.X /></button>}
           </div>
           <button type="button" className="iconbtn sb-scope" aria-label="Projects" title="Projects"
-            aria-expanded={menuOpen} aria-haspopup="menu" onClick={() => setMenuOpen((v) => !v)}>
+            aria-expanded={menuOpen} aria-haspopup="menu" onClick={() => { setMenuNew(false); setMenuOpen((v) => !v); }}>
             <Icon.Folder />
             <span className="chev"><Icon.ChevronDown /></span>
           </button>
@@ -537,12 +724,13 @@ export function Sidebar(p: SidebarProps) {
             disabled={!usable.length} onClick={onNewGraphClick}><Icon.SquarePen /></button>
           {menuOpen && (
             <ProjectMenu projects={p.projects} currentProjectId={p.current?.projectId ?? null}
-              onSelect={(id) => { setMenuOpen(false); p.onOpen(id, null); }}
+              onSelect={(id) => { setMenuOpen(false); if (menuNew) p.onNewGraph(id); else p.onOpen(id, null); setMenuNew(false); }}
               onProjectAdded={p.onProjectAdded}
               onProjectRemoved={p.onProjectRemoved} />
           )}
         </div>
         <div className="sb-scroll">
+          <div className="sb-scroll-in">
           {searching ? (
             <section aria-label="Graph search results" aria-busy={searchLoading}>
               {results.map(({ project, graph: g }) => (
@@ -553,25 +741,69 @@ export function Sidebar(p: SidebarProps) {
             </section>
           ) : (
             <section aria-label="Graphs">
-              {flat.unfinished.map(graphRow)}
-              {!p.projects.length && <div className="sb-note">No projects</div>}
-              {!!flat.finished.length && (
+              {!!flat.pinned.length && (
                 <>
-                  <button type="button" className="shelf" aria-expanded={showSettled} onClick={toggleSettled}>
-                    <span className="slabel">Settled</span>
-                    <span className="scount">{flat.finished.length}</span>
-                    <span className={"schev" + (showSettled ? " open" : "")}><Icon.ChevronDown /></span>
-                  </button>
-                  {showSettled && flat.finished.map(graphRow)}
+                  <div className="sb-head pinned-head"><span>Pinned</span><span>{flat.pinned.length}</span></div>
+                  {flat.pinned.map(graphRow)}
                 </>
               )}
-              {!!p.projects.length && !flat.unfinished.length && !flat.finished.length && (
+              {flat.main.map(graphRow)}
+              {!p.projects.length && <div className="sb-note">No projects</div>}
+              {!!flat.snoozed.length && (
+                <>
+                  <button type="button" className="shelf" aria-expanded={showSnoozed} onClick={toggleSnoozed}>
+                    <span className="slabel">Snoozed</span>
+                    <span className="scount">{flat.snoozed.length}</span>
+                    <span className={"schev" + (showSnoozed ? " open" : "")}><Icon.ChevronDown /></span>
+                  </button>
+                  {showSnoozed && flat.snoozed.map(graphRow)}
+                </>
+              )}
+              {!!p.projects.length && !flat.pinned.length && !flat.main.length && !flat.snoozed.length && !flat.finished.length && (
                 <div className="sb-note">{listLoading ? "Loading…" : "No graphs yet"}</div>
               )}
             </section>
           )}
           {p.activity && <ActivitySection key={p.activity.graph} activity={p.activity} />}
+          {!searching && !!flat.finished.length && (
+            <div className="sb-settled">
+              <button type="button" className="shelf" aria-expanded={showSettled} onClick={toggleSettled}>
+                <span className="slabel">Settled</span>
+                <span className="scount">{flat.finished.length}</span>
+                <span className={"schev" + (showSettled ? " open" : "")}><Icon.ChevronDown /></span>
+              </button>
+              {showSettled && flat.finished.map(graphRow)}
+            </div>
+          )}
+          </div>
         </div>
+        {pendingFinish && (
+          <div className="finish-toast" role="status">
+            <span>Finishing {pendingFinish.title}</span>
+            <button type="button" className="sm" onClick={clearPendingFinish}>Undo</button>
+          </div>
+        )}
+        {finishError && <div className="errors" role="alert">{finishError}</div>}
+        {pendingRefusal && (
+          <div className="trow confirm" onClick={(e) => e.stopPropagation()}>
+            <div className="confirmbox">
+              <span title={pendingRefusal.name}>Finish “{pendingRefusal.title}”? Its containers will be stopped.</span>
+              <details open className="unsaved" style={{ margin: "4px 0", fontSize: 12 }}>
+                <summary>{pendingRefusal.unsaved.length} item(s) with unmerged work</summary>
+                <ul style={{ margin: 0, paddingLeft: 16 }}>
+                  {pendingRefusal.unsaved.map((u, i) => <li key={i}>{u.kind}: {u.name} — {u.detail}</li>)}
+                </ul>
+              </details>
+              <button className="sm primary" disabled={refusalBusy}
+                onClick={() => { setRefusalBusy(true); void executeFinish(pendingRefusal).finally(() => setRefusalBusy(false)); }}
+                title="Check again; stops if unmerged work remains">Finish</button>
+              <button className="sm primary" disabled={refusalBusy}
+                onClick={() => { setRefusalBusy(true); void executeFinish(pendingRefusal, true).finally(() => setRefusalBusy(false)); }}
+                title="Skip the unsaved-work check and finish the graph anyway (unmerged work is lost)">Force</button>
+              <button className="sm" data-keep="" disabled={refusalBusy} onClick={() => setPendingRefusal(null)}>Keep</button>
+            </div>
+          </div>
+        )}
         <div className="sb-foot">
           <div className="foot-row">
             <button type="button" className="foot-btn" onClick={p.onOpenSettings}><Icon.Gear /> Settings</button>

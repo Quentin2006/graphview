@@ -16,7 +16,7 @@
 |---|---|---|---|
 | `id` | string | yes | `^[a-z0-9][a-z0-9-]{0,62}$`; unique across the graph |
 | `title` | string | yes | Human label shown on canvas |
-| `prompt` | string | no | System-instruction snippet injected at start |
+| `prompt` | string | yes | System-instruction snippet injected at start; must be a string, non-empty after trim for `agent` nodes, may be `""` for `join`/`milestone`/`condition` nodes |
 | `input.files` | `string[]` | no | Read-only file globs at start; glob must match ≥1 file |
 | `output.files` | `string[]` | no | Output contract globs; declared `check` commands see them pre-submission |
 | `output.summary` | boolean | **yes** | Must be `true` |
@@ -53,16 +53,17 @@ Invariants: `output.files` must be `[]`. Every outgoing edge from a condition ca
 
 Merges parallel fork branches. Spec:
 ```jsonc
-"join": { "mode": "merge-all" | "pick-one", "pickBy"?: "agent" | "user" }
+"join": { "mode": "merge-all" | "pick-one", "pickBy"?: "agent" | "user", "criteria"?: string }
 ```
-- `merge-all`: auto-merges all fork branches via git, then lets the join's lane agent reconcile conflicts.
-- `pick-one`: shows each branch's changed-file stat; the agent picks the best branch.
+- `merge-all`: auto-merges all fork branches via git, then lets the join's lane agent reconcile conflicts. `pickBy` is forbidden here.
+- `pick-one`: shows each branch's changed-file stat. `pickBy` is required: with `pickBy: "agent"` the agent picks the best branch by `criteria`; with `pickBy: "user"` it asks the user.
+- `criteria` is a required non-empty string when `pickBy: "agent"`, and forbidden when `pickBy: "user"`.
 
 Waits silently until all parents are settled. If conflicts remain after merge, enters a resolver conversation. Runs `output.check` if declared, then `submit_output(files, summary)`. Forked branches get their own lane rooted at the fork source commit; the join lane roots at the merged parent.
 
 #### Milestone node (= review agent)
 
-Reviews the completed graph branch against the base, then opens/updates the graph PR. Spec is empty `{}`.
+Reviews the completed graph branch against the base, then opens/updates the graph PR. There is no milestone spec field — a `milestone` field on a new node is rejected. A milestone is a base-fields node with `kind: "milestone"`, `title`, `prompt` (may be `""`), `input.files`, and `output: { "files": [], "summary": true }`.
 
 - Milestones sit on the main tree. Each reviews the work completed so far after upstream and ungated work settles; later stages can be gated by earlier milestones.
 - Reviews the full `gv/<graph>/main` diff in a visible conversation.
@@ -74,8 +75,9 @@ Reviews the completed graph branch against the base, then opens/updates the grap
 ### Edges
 
 ```jsonc
-{ "from": string, "to": string, "label": string?, "fork": boolean?, "route": string? }
+{ "from": string, "to": string, "label": string, "fork": boolean?, "route": string? }
 ```
+- `label` is a required string (may be `""`); validation rejects a missing or non-string `label`, and neither `loadGraph` nor graphdiff defaults one in — do not rely on omission being filled.
 - Plain edges: sequential or converging paths.
 - Fork edges: create diverging lanes; paired with a join.
 - Route edges: leave a condition; `route` must match a name in that condition's spec.
@@ -100,7 +102,7 @@ Canvas: agents = rounded rect, conditions = hexagon, joins = funnel, milestones 
 
 ### Routing pass
 
-At every scheduler tick: edge is **live** when source is `done` and either has no `route` or chosen route matches edge's `route`. A condition whose chosen route has no matching edge is **failed**; all downstream paths become `skipped`. Nodes whose every incoming path is dead also become `skipped`.
+At every scheduler tick: edge is **live** when source is `done` and either has no `route` or chosen route matches edge's `route`. A condition whose chosen route has no matching edge ends that path and completes normally (no node starts via that route); nodes reachable only via unchosen routes become `skipped`. Nodes whose every incoming path is dead also become `skipped`.
 
 ### Loop rules
 
@@ -245,3 +247,55 @@ Legacy notes appear in canvas metadata panel; run button disabled for legacy gra
 | Gate before PR | Condition with `approved`/`changes` routes feeding milestone or another condition |
 
 Keep loops small (≤ 5 iterations recommended) and give conditions clear criteria in their `prompt` for deterministic routing.
+
+---
+
+## 8. Hooks (v1)
+
+A project may declare lifecycle hooks in `.graph/hooks.json` (beside the graph folders). They are **project-owner code**:
+shell handlers run `bash -lc` **on the host**, in the project dir, inheriting the server's environment, with the payload
+JSON on stdin; HTTP handlers get the payload as a POST body. This is the same trust class as `.graph/Dockerfile` and
+`.graph/container.env`: expecting every project you open and run to be trusted. A repo that commits `hooks.json` opts in
+deliberately by being run — do not run graphs from projects whose hooks you have not reviewed.
+
+```jsonc
+{
+  "events": {
+    "node_start":  [{ "command": "your-script-or-command" }],
+    "node_done":   [{ "command": "..." }, { "url": "http://127.0.0.1:9000/hook", "timeoutMs": 5000 }],
+    "node_failed": [{ "command": "..." }],
+    "tool_pre":    [{ "command": "...", "timeoutMs": 500 }]
+  }
+}
+```
+
+A handler is `{ "command": string }` (shell; wins if both keys are present) or `{ "url": string }` (HTTP POST,
+`content-type: application/json`). `timeoutMs` defaults to 10 000 and is capped at 60 000. Handlers for one event run
+**sequentially in file order**. The config is re-stat'ed on every fire and re-parsed when its mtime/size changes (no
+watcher; edits take effect on the next event). A missing file means no hooks; a malformed file is ignored with one
+warning per file version.
+
+### Events and payloads
+
+Every payload is a JSON object carrying an `event` field plus:
+
+| Event | Fires | Payload fields |
+|---|---|---|
+| `node_start` | A node's conversation is submitted for the first time at a given seq (the single `startConversation` seam all kinds pass through; **milestones excluded in v1**) | `graph`, `node`, `kind`, `status` (`"running"`), `attempt` |
+| `node_done` | A node is committed `done` (submit accepted, clean join, route finalised, milestone completed) | above with `status: "done"`, plus `files` (recorded outputs) |
+| `node_failed` | A node is committed terminally `failed` (the `failNode` path only — not retryable attempt failures, check re-prompts, or `needs-user` at max attempts) | above with `status: "failed"`, plus `failure` (the failure text) |
+| `tool_pre` | Before every node tool call executes (after the built-in not-running/classify blocks) | `graph`, `node`, `tool`, `input` (tool arguments), `attempt` |
+
+### Deny and fail-open semantics
+
+- **`tool_pre` is the only blocking event.** A shell handler exiting with code **2** denies the tool call; the first
+  stderr line is the reason. An HTTP handler answering **200** with `{ "decision": "deny", "reason": "..." }` also
+  denies. A denial stops the handler chain and returns the reason to the model as a tool error (same `{block}` shape
+  as the built-in command classify), so the node can adapt and carry on.
+- **Everything else fails open.** Any other non-zero exit, timeout, spawn or network error, or malformed HTTP reply
+  only logs a warning and lets execution proceed. The three `node_*` events are notifications: they never block or
+  fail the node, whatever a handler does.
+- With no `tool_pre` handlers configured, tool calls pay only one `stat` of `hooks.json` — no processes, no latency.
+- Notification hook stdout/stderr (last ~2k chars) is recorded as a `hook` entry in the run's action log when a
+  handler produced output or failed; failures also warn on the server console. A `tool_pre` denial reason reaches the
+  model directly as the blocked tool result.

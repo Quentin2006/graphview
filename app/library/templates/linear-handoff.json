@@ -1,0 +1,21 @@
+{
+  "kind": "template",
+  "name": "linear-handoff",
+  "title": "Linear handoff",
+  "description": "Outline, draft, then review in a simple chain, handing each output to the next node.",
+  "version": 1,
+  "graph": {
+    "name": "write-guide",
+    "goal": "Write a short user guide",
+    "version": 1,
+    "nodes": [
+      { "id": "outline", "title": "Outline", "prompt": "Outline the guide.", "input": { "files": [] }, "output": { "files": ["docs/outline.md"], "summary": true } },
+      { "id": "draft", "title": "Draft guide", "prompt": "Write the full guide from the outline.", "input": { "files": ["docs/outline.md"] }, "output": { "files": ["docs/guide.md"], "summary": true } },
+      { "id": "review", "title": "Review", "prompt": "Review the guide against the goal.", "kind": "milestone", "input": { "files": [] }, "output": { "files": [], "summary": true } }
+    ],
+    "edges": [
+      { "from": "outline", "to": "draft", "label": "docs/outline.md" },
+      { "from": "draft", "to": "review", "label": "docs/guide.md" }
+    ]
+  }
+}

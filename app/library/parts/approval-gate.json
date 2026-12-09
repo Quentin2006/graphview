@@ -1,0 +1,18 @@
+{
+  "kind": "part",
+  "name": "approval-gate",
+  "title": "Approval gate",
+  "description": "Inspect work behind an approval condition: approval leaves the part, requested changes go to a fix node.",
+  "version": 1,
+  "nodes": [
+    { "id": "inspect", "title": "Inspect", "prompt": "Inspect the work and write up the result for approval.", "input": { "files": [] }, "output": { "files": ["inspect.md"], "summary": true } },
+    { "id": "gate", "title": "Approval", "prompt": "Decide whether the inspected work is ready. Choose approved when it needs no changes, or changes when a fix is needed first.", "kind": "condition", "condition": { "routes": [{ "name": "approved", "description": "the work is approved as it stands" }, { "name": "changes", "description": "the work needs a requested change" }], "default": "approved" }, "input": { "files": [] }, "output": { "files": [], "summary": true } },
+    { "id": "fix", "title": "Fix", "prompt": "Make the requested change to the inspected work.", "input": { "files": ["inspect.md"] }, "output": { "files": ["fix.md"], "summary": true } }
+  ],
+  "edges": [
+    { "from": "inspect", "to": "gate", "label": "inspect.md" },
+    { "from": "gate", "to": "fix", "label": "requested change", "route": "changes" }
+  ],
+  "entries": ["inspect"],
+  "exits": [{ "node": "gate", "route": "approved" }, { "node": "fix" }]
+}

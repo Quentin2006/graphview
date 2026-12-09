@@ -7,12 +7,13 @@ import {
   type CustomEndpoint, type EndpointApi, type LoginEvent, type LoginPrompt, type LoginState, type LoginType, type ModelOption,
   type ProviderStatus, type SettingsView, type TestResult,
 } from "../shared/settings.ts";
-import { PR_BACKENDS, checkRunPatch } from "../shared/settings.ts";
+import { HOST_REVIEWS, PR_BACKENDS, checkRunPatch } from "../shared/settings.ts";
 import { endpointListHeaders, parseEndpointModelList } from "./engine/live-models-others.ts";
 import { detectPodman } from "./engine/podman.ts";
 import { lastRefreshedAt, refreshAllModels } from "./engine/model-refresh.ts";
 import { checkBaseUrl, loginOptions } from "./engine/providers.ts";
 import { SettingsError, checkApiKey, type SettingsService } from "./engine/settings.ts";
+import { readNotifyWebhookUrl, writeNotifyWebhookUrl } from "./engine/credentials.ts";
 
 export interface SettingsApiDeps {
   models: MutableModels;
@@ -162,7 +163,7 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
     const b = await body(c);
     if (!b) return bad(c, "body must be a JSON object");
     const patch: Partial<Record<(typeof MODEL_ROLES)[number], string | null>> & {
-      prBackend?: string; run?: Record<string, unknown>;
+      prBackend?: string; hostReview?: string; run?: Record<string, unknown>;
     } = {};
     const errors: string[] = [];
     for (const role of MODEL_ROLES) {
@@ -176,6 +177,11 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
         errors.push("prBackend must be auto, github or local");
       else patch.prBackend = b.prBackend as import("../shared/settings.ts").PrBackend;
     }
+    if (b.hostReview !== undefined) {
+      if (typeof b.hostReview !== "string" || !(HOST_REVIEWS as readonly string[]).includes(b.hostReview))
+        errors.push("hostReview must be ask or auto");
+      else patch.hostReview = b.hostReview as import("../shared/settings.ts").HostReview;
+    }
     if (b.run !== undefined) {
       const checked = checkRunPatch(b.run);
       if (!checked.ok) errors.push(...checked.errors);
@@ -184,6 +190,40 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
     if (errors.length) return bad(c, errors);
     await settings.update(patch as any);
     return c.json(await settingsView());
+  });
+
+  // The server-side notify webhook: the URL is a credential-store secret (like a provider
+  // key), presence = enabled. Only {webhookConfigured} ever comes back, never the URL.
+  // SSRF note: the URL is user-entered on their own server by design (ntfy.sh-style target).
+  api.get("/settings/webhook", async (c) => c.json({ webhookConfigured: !!(await readNotifyWebhookUrl(store)) }));
+
+  api.put("/settings/webhook", async (c) => {
+    const b = await body(c);
+    if (!b) return bad(c, "body must be a JSON object like {\"webhookUrl\": \"https://...\"}");
+    if (b.webhookUrl === null) {
+      await writeNotifyWebhookUrl(store, null);
+      return c.json({ webhookConfigured: false });
+    }
+    if (typeof b.webhookUrl !== "string") return bad(c, "webhookUrl must be a string or null");
+    const url = b.webhookUrl.trim();
+    if (!url) return bad(c, "webhookUrl must not be empty");
+    if (url.length > 512) return bad(c, "webhookUrl is too long (max 512 characters)");
+    let parsed: URL;
+    try { parsed = new URL(url); } catch { return bad(c, "webhookUrl must be a valid http(s) URL"); }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return bad(c, "webhookUrl must be a valid http(s) URL");
+    // Reject private/loopback/link-local URL literals (the URL parser normalizes exotic IPv4 forms to dotted quads).
+    // Literal checks only (v1): a public hostname that resolves to a private address at fetch time
+    // (DNS rebinding) is a documented residual — the URL is owner-entered on their own server by design.
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    const quad = /^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(host);
+    const privateHost = host === "localhost" || host === "::1"
+      || (quad !== null && (Number(quad[1]) === 127 || Number(quad[1]) === 10
+        || (Number(quad[1]) === 172 && Number(quad[2]) >= 16 && Number(quad[2]) <= 31)
+        || (Number(quad[1]) === 192 && Number(quad[2]) === 168)
+        || (Number(quad[1]) === 169 && Number(quad[2]) === 254)));
+    if (privateHost) return bad(c, "webhookUrl must not point to a private, loopback or link-local address");
+    await writeNotifyWebhookUrl(store, url);
+    return c.json({ webhookConfigured: true });
   });
 
   // The global run settings (limits that shape a run). PUT takes a partial object; null resets a key to its default.

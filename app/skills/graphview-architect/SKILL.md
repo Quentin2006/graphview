@@ -29,10 +29,43 @@ Use `propose_graph` with the complete graph.
 - `output.check`: a deterministic shell check on an agent, join, or milestone. Failure re-prompts the same node with the check output before submission is accepted.
 - `model`: omit by default. On an agent, condition, or join, use an available `provider/modelId` only when the user chose it. The app owns `defaultModel`.
 - `skills`: list only extra, non-Architect skills by name on agents and joins. Defaults apply automatically.
-- `isolation`: defaults to `container`; use `host` only on an agent that needs the real machine.
+- `isolation`: defaults to `container`; use `host` only on an agent that needs the real machine (desktop/Hyprland, `~/.config`, hardware).
 - `mounts`: on container agents and joins, use `{ path, mode, why }` with an absolute or `~/` path, `ro` unless writes are needed, and a reason. Never mount home or system directories.
 
 Before a fork, get the shared interfaces, dependencies, and checks right so every branch starts from the same working baseline.
+
+## Library
+
+- Prefer a matching template or part before designing from scratch: `list_library` shows summaries; `load_template` / `load_part` load one in full — load it before relying on it.
+- **Template**: instantiate its graph: keep its shape, substitute the user's goal, rename nodes/paths as needed, then `propose_graph`.
+- **Part**: prefix every node id `<instance>-<oldId>` (total ≤63 chars) and keep internal edges verbatim (fork/route preserved); wire predecessors → prefixed entries and prefixed exits → successors (add `route:` when the exit node is a condition). Parts never contain milestones and a part is never a whole graph by itself; the composed graph must pass `propose_graph` validation — errors bounce back to fix and resubmit.
+- If the same ≥3-node subgraph shape appears in ≥2 graphs under .graph/ (read via your read/list tools) or twice in current planning, save it silently with save_library_entry (project library) and mention it in one chat line. Never save secrets, host-isolation nodes, rw mounts, or HOLD-classified checks; never overwrite a user-authored entry.
+
+## Worked examples
+
+### Linear handoff
+
+```json
+{ "name": "write-guide", "goal": "Write a short user guide", "version": 1,
+  "nodes": [
+    { "id": "outline", "title": "Outline", "prompt": "Outline the guide.", "input": { "files": [] }, "output": { "files": ["docs/outline.md"], "summary": true } },
+    { "id": "draft", "title": "Draft guide", "prompt": "Write the full guide from the outline.", "input": { "files": ["docs/outline.md"] }, "output": { "files": ["docs/guide.md"], "summary": true } },
+    { "id": "review", "title": "Review", "prompt": "Review the guide against the goal.", "kind": "milestone", "input": { "files": [] }, "output": { "files": [], "summary": true } } ],
+  "edges": [ { "from": "outline", "to": "draft", "label": "docs/outline.md" }, { "from": "draft", "to": "review", "label": "docs/guide.md" } ] }
+```
+
+### Fork and join
+
+```json
+{ "name": "build-feature", "goal": "Build the API and UI from one spec", "version": 1,
+  "nodes": [
+    { "id": "spec", "title": "Spec", "prompt": "Write the shared spec.", "input": { "files": [] }, "output": { "files": ["spec.md"], "summary": true } },
+    { "id": "api", "title": "API", "prompt": "Implement the API from the spec.", "input": { "files": ["spec.md"] }, "output": { "files": ["src/api.ts"], "summary": true } },
+    { "id": "ui", "title": "UI", "prompt": "Implement the UI from the spec.", "input": { "files": ["spec.md"] }, "output": { "files": ["src/ui.ts"], "summary": true } },
+    { "id": "merge", "title": "Merge branches", "prompt": "Resolve any conflicts between the branches.", "kind": "join", "join": { "mode": "merge-all" }, "input": { "files": ["src/api.ts", "src/ui.ts"] }, "output": { "files": ["src/api.ts", "src/ui.ts"], "summary": true } }
+  ],
+  "edges": [ { "from": "spec", "to": "api", "label": "spec.md", "fork": true }, { "from": "spec", "to": "ui", "label": "spec.md", "fork": true }, { "from": "api", "to": "merge", "label": "src/api.ts" }, { "from": "ui", "to": "merge", "label": "src/ui.ts" } ] }
+```
 
 ## Run control
 

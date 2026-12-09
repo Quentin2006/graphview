@@ -106,7 +106,7 @@ describe("settings + models with nothing configured", () => {
     expect(s.body).toEqual({
       architectModel: null, defaultNodeModel: null, titleModel: null,
       modelsRefreshedAt: null,
-      prBackend: "auto", run: defaultRunSettings(),
+      prBackend: "auto", hostReview: "ask", run: defaultRunSettings(),
       podmanAvailable: expect.any(Boolean),
       effective: { architectModel: null, defaultNodeModel: null, titleModel: null }, ready: false, customEndpoints: [],
     });
@@ -162,6 +162,16 @@ describe("isolation settings and Podman status", () => {
     expect(updated.body).not.toHaveProperty("reviewModel");
     expect((await call("PUT", "/settings", { prBackend: "nope" })).status).toBe(400);
     expect((await call<SettingsView>("GET", "/settings")).body).toMatchObject({ prBackend: "local" });
+  });
+
+  it("round-trips hostReview, defaults it to ask and rejects other values", async () => {
+    expect((await call<SettingsView>("GET", "/settings")).body).toMatchObject({ hostReview: "ask" });
+    const updated = await call<SettingsView>("PUT", "/settings", { hostReview: "auto" });
+    expect(updated.status).toBe(200);
+    expect(updated.body).toMatchObject({ hostReview: "auto" });
+    expect((await call("PUT", "/settings", { hostReview: "nope" })).status).toBe(400);
+    expect((await call("PUT", "/settings", { hostReview: 3 })).status).toBe(400);
+    expect((await call<SettingsView>("GET", "/settings")).body).toMatchObject({ hostReview: "auto" });
   });
 
   it("serves, updates, resets and validates the global run settings", async () => {
@@ -257,6 +267,44 @@ describe("provider credentials", () => {
     expect((await call("PUT", "/providers/openai/key", { key: "a\nb" })).status).toBe(400);
     expect((await call("PUT", "/providers/openai/key", { nokey: 1 })).status).toBe(400);
     expect((await call("PUT", "/providers/openai-codex/key", { key: "abc" })).status).toBe(400); // OAuth only
+  });
+});
+
+describe("notify webhook settings", () => {
+  const HOOK = "https://ntf.sh/graphview-test-topic-SECRET";
+  it("round-trips the webhook URL through the credential store only, and never returns it", async () => {
+    expect((await call("GET", "/settings/webhook")).body).toEqual({ webhookConfigured: false });
+
+    for (const badBody of [{ webhookUrl: "ftp://ntf.sh/x" }, { webhookUrl: "not a url" }, { webhookUrl: "" }, { webhookUrl: 7 }, {}, { webhookUrl: `https://ntf.sh/${"a".repeat(600)}` },
+      { webhookUrl: "http://127.0.0.1/x" }, { webhookUrl: "https://10.0.0.5/x" }, { webhookUrl: "http://172.16.0.1/x" },
+      { webhookUrl: "http://192.168.1.1/x" }, { webhookUrl: "http://169.254.1.1/x" }, { webhookUrl: "http://localhost/x" }, { webhookUrl: "http://[::1]/x" }]) {
+      const r = await call("PUT", "/settings/webhook", badBody);
+      expect(r.status, JSON.stringify(badBody)).toBe(400);
+      expect(r.body.errors.length).toBeGreaterThan(0);
+      expect(r.text).not.toContain("SECRET");
+    }
+    expect((await call("GET", "/settings/webhook")).body).toEqual({ webhookConfigured: false });
+
+    const put = await call("PUT", "/settings/webhook", { webhookUrl: HOOK });
+    expect(put.status).toBe(200);
+    expect(put.body).toEqual({ webhookConfigured: true });
+    expect(put.text).not.toContain(HOOK);
+
+    const got = await call("GET", "/settings/webhook");
+    expect(got.body).toEqual({ webhookConfigured: true });
+    expect(got.text).not.toContain(HOOK);
+    // Not in the settings view either, and only the credential store holds it.
+    expect((await call("GET", "/settings")).text).not.toContain(HOOK);
+    expect(readFileSync(join(configDir, "credentials.json"), "utf8")).toContain(HOOK);
+    if (existsSync(join(configDir, "settings.json"))) expect(readFileSync(join(configDir, "settings.json"), "utf8")).not.toContain(HOOK);
+
+    const cleared = await call("PUT", "/settings/webhook", { webhookUrl: null });
+    expect(cleared.status).toBe(200);
+    expect(cleared.body).toEqual({ webhookConfigured: false });
+    expect((await call("GET", "/settings/webhook")).body).toEqual({ webhookConfigured: false });
+    expect(readFileSync(join(configDir, "credentials.json"), "utf8")).not.toContain(HOOK);
+    // Clearing again is a no-op success.
+    expect((await call("PUT", "/settings/webhook", { webhookUrl: null })).body).toEqual({ webhookConfigured: false });
   });
 });
 

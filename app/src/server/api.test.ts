@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "./app.ts";
+import { sendArchitectMessage, writeArchitect } from "./architect.ts";
 import { projectId } from "./engine/paths.ts";
 import type { Graph } from "../shared/types.ts";
 
@@ -30,12 +32,66 @@ describe("API", () => {
     expect(list.every((g: any) => !g.archived && g.status === "draft")).toBe(true);
   });
 
+  it("PUT meta pin/snooze round-trips into the list and preserves other meta fields", async () => {
+    writeFileSync(join(dir, ".graph/recipe-app-v1/meta.json"), JSON.stringify({ title: "My Recipe", custom: 1 }) + "\n");
+    const putMeta = (body: unknown) => app.request("/api/graphs/recipe-app-v1/meta", {
+      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+
+    const res = await putMeta({ pin: true, snoozeUntil: "2027-01-02T09:00:00.000Z" });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, pin: true, snoozeUntil: "2027-01-02T09:00:00.000Z" });
+    const entry = (await (await get("/api/graphs")).json()).find((g: any) => g.name === "recipe-app-v1");
+    expect(entry).toMatchObject({ title: "My Recipe", pin: true, snoozeUntil: "2027-01-02T09:00:00.000Z" });
+    expect(JSON.parse(readFileSync(join(dir, ".graph/recipe-app-v1/meta.json"), "utf8")))
+      .toMatchObject({ title: "My Recipe", custom: 1, pin: true, snoozeUntil: "2027-01-02T09:00:00.000Z" });
+
+    // Partial update: clearing the snooze keeps the pin.
+    const cleared = await putMeta({ snoozeUntil: null });
+    expect(cleared.status).toBe(200);
+    expect(await cleared.json()).toEqual({ ok: true, pin: true, snoozeUntil: null });
+    const after = (await (await get("/api/graphs")).json()).find((g: any) => g.name === "recipe-app-v1");
+    expect(after).toMatchObject({ pin: true, snoozeUntil: null });
+    expect(JSON.parse(readFileSync(join(dir, ".graph/recipe-app-v1/meta.json"), "utf8"))).toMatchObject({ title: "My Recipe" });
+  });
+
+  it("PUT meta works when meta.json does not exist yet and defaults are false/null", async () => {
+    // Fixture graphs ship without meta.json.
+    const before = (await (await get("/api/graphs")).json()).find((g: any) => g.name === "add-dark-mode");
+    expect(before).toMatchObject({ pin: false, snoozeUntil: null });
+    const res = await app.request("/api/graphs/add-dark-mode/meta", {
+      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ pin: true }),
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, pin: true, snoozeUntil: null });
+    expect(JSON.parse(readFileSync(join(dir, ".graph/add-dark-mode/meta.json"), "utf8"))).toMatchObject({ pin: true });
+  });
+
+  it("PUT meta validates types, bad names and unknown graphs", async () => {
+    const putMeta = (name: string, body: unknown) => app.request(`/api/graphs/${name}/meta`, {
+      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+    const badPin = await putMeta("recipe-app-v1", { pin: "yes" });
+    expect(badPin.status).toBe(400);
+    expect((await badPin.json()).errors).toEqual(["pin must be a boolean"]);
+    expect((await putMeta("recipe-app-v1", { snoozeUntil: "not-a-date" })).status).toBe(400);
+    expect((await putMeta("recipe-app-v1", { snoozeUntil: 42 })).status).toBe(400);
+    expect((await putMeta("recipe-app-v1", {})).status).toBe(400);
+    expect((await putMeta("nope", { pin: true })).status).toBe(404);
+    expect((await putMeta("..%2Fetc", { pin: true })).status).toBe(400);
+    // Nothing was written by the refused calls above beyond any pre-existing state.
+    const entry = (await (await get("/api/graphs")).json()).find((g: any) => g.name === "recipe-app-v1");
+    expect(entry.pin).toBe(false);
+  });
+
   it("round-trips an edit to a graph", async () => {
     const { graph } = await (await get("/api/graphs/recipe-app-v1")).json();
     graph.nodes.find((n: any) => n.id === "apitest").prompt = "EDITED prompt";
     const res = await put("recipe-app-v1", graph);
     expect(res.status).toBe(200);
+    expect((await res.json()).graph.version).toBe(graph.version + 1);
     const again = await (await get("/api/graphs/recipe-app-v1")).json();
+    expect(again.graph.version).toBe(graph.version + 1);
     expect(again.graph.nodes.find((n: any) => n.id === "apitest").prompt).toBe("EDITED prompt");
   });
 
@@ -75,13 +131,170 @@ describe("API", () => {
 
   it("PUT reads the live run view, not a cache", async () => {
     let reads = 0;
-    const fake = { run: { runView: async () => { reads++; return { status: "running", nodes: {}, inbox: [] }; } } };
+    const fake = { run: { runView: async () => { reads++; return { status: "paused", nodes: {}, inbox: [] }; } } };
     app = createApp({ projectDir: dir, engine: fake as any });
     const { graph } = await (await get("/api/graphs/recipe-app-v1")).json();
     reads = 0; // the GET above reads it too; each PUT must re-read
-    expect((await put("recipe-app-v1", graph)).status).toBe(200);
-    expect((await put("recipe-app-v1", graph)).status).toBe(200);
+    const first = await put("recipe-app-v1", graph);
+    expect(first.status).toBe(200);
+    const { graph: bumped } = await first.json(); // CAS: the second PUT must carry the bumped version
+    expect((await put("recipe-app-v1", bumped)).status).toBe(200);
     expect(reads).toBe(2);
+  });
+
+  it("rejects PUT while the graph is running and syncs the run after an allowed edit", async () => {
+    let status = "running";
+    let nodeStatus = "waiting";
+    const synced: string[] = [];
+    const fake = {
+      run: {
+        runView: async () => ({ status, nodes: { apitest: { status: nodeStatus } }, inbox: [] }),
+        syncGraph: async (name: string) => { synced.push(name); return { removed: [], added: [] }; },
+      },
+    };
+    app = createApp({ projectDir: dir, engine: fake as any });
+    const { graph } = await (await get("/api/graphs/recipe-app-v1")).json();
+    graph.nodes.find((n: any) => n.id === "apitest").prompt = "EDITED prompt";
+
+    const refused = await put("recipe-app-v1", graph);
+    expect(refused.status).toBe(409);
+    expect((await refused.json()).errors).toEqual(["graph is running — pause it to edit"]);
+    expect(synced).toEqual([]);
+    const afterRefusal = await (await get("/api/graphs/recipe-app-v1")).json();
+    expect(afterRefusal.graph.nodes.find((n: any) => n.id === "apitest").prompt).not.toBe("EDITED prompt");
+
+    status = "paused";
+    const allowed = await put("recipe-app-v1", graph);
+    expect(allowed.status).toBe(200);
+    const { graph: bumped } = await allowed.json();
+    expect(synced).toEqual(["recipe-app-v1"]);
+
+    // A node still executing blocks the edit even when the graph status has not caught up.
+    nodeStatus = "running";
+    expect((await put("recipe-app-v1", bumped)).status).toBe(409);
+    expect(synced).toEqual(["recipe-app-v1"]);
+  });
+
+  it("rejects a stale-version PUT with 409 and writes nothing", async () => {
+    const synced: string[] = [];
+    const fake = {
+      run: {
+        runView: async () => ({ status: "paused", nodes: {}, inbox: [] }),
+        syncGraph: async (name: string) => { synced.push(name); return { removed: [], added: [] }; },
+      },
+    };
+    app = createApp({ projectDir: dir, engine: fake as any });
+    const { graph } = await (await get("/api/graphs/recipe-app-v1")).json();
+    const originalVersion = graph.version;
+    graph.nodes.find((n: any) => n.id === "apitest").prompt = "FIRST edit";
+    const first = await put("recipe-app-v1", graph);
+    expect(first.status).toBe(200);
+    expect((await first.json()).graph.version).toBe(originalVersion + 1);
+    expect(synced).toEqual(["recipe-app-v1"]);
+
+    // The pre-edit copy is now stale: 409, no write, no sync.
+    const stale = structuredClone(graph);
+    stale.nodes.find((n: any) => n.id === "apitest").prompt = "STALE edit";
+    const res = await put("recipe-app-v1", stale);
+    expect(res.status).toBe(409);
+    expect((await res.json()).errors).toEqual(["graph changed elsewhere — reopen to edit the latest version"]);
+    expect(synced).toEqual(["recipe-app-v1"]);
+    const again = await (await get("/api/graphs/recipe-app-v1")).json();
+    expect(again.graph.version).toBe(originalVersion + 1);
+    expect(again.graph.nodes.find((n: any) => n.id === "apitest").prompt).toBe("FIRST edit");
+  });
+
+  it("expands referenced nodes into one note before the Architect message", async () => {
+    await writeArchitect(dir, "recipe-app-v1", { conversationId: 7, goal: "g", model: "faux/m" });
+    const calls: string[] = [];
+    const notes: string[] = [];
+    const sent: string[] = [];
+    const fake = {
+      hasConversation: async () => true,
+      note: async (_id: number, text: string) => { calls.push("note"); notes.push(text); },
+      sendMessage: async (_id: number, text: string) => { calls.push("send"); sent.push(text); },
+      run: {
+        runView: async () => ({
+          status: "paused",
+          nodes: {
+            schema: { status: "done", conversationId: 1, summary: "designed the schema", outputFiles: ["schema.md"] },
+            spec: { status: "waiting", conversationId: null },
+          },
+          inbox: [],
+        }),
+      },
+    };
+    app = createApp({ projectDir: dir, engine: fake as any });
+    const post = (body: unknown) => app.request("/api/graphs/recipe-app-v1/architect/messages", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+
+    // No referenced nodes: unchanged behaviour, no note.
+    expect((await post({ text: "plain" })).status).toBe(200);
+    expect(calls).toEqual(["send"]);
+
+    calls.length = 0;
+    expect((await post({ text: "look at these", nodes: ["spec", "schema", "schema"] })).status).toBe(200);
+    expect(calls).toEqual(["note", "send"]); // note first, then the user's text untouched
+    expect(sent).toEqual(["plain", "look at these"]);
+    expect(notes).toHaveLength(1);
+    const note = notes[0]!;
+    expect(note).toContain("[the user referenced node(s): schema, spec]");
+    expect(note).toContain("## schema — Design data schema [agent]");
+    expect(note).toContain("status: done");
+    expect(note).toContain("inputFiles: (none)");
+    expect(note).toContain("declaredOutputFiles: prisma/schema.prisma, schema.md");
+    expect(note).toContain("outputFiles: 1: schema.md"); // live resolved files, from formatNode
+    expect(note).toContain("summary:\ndesigned the schema");
+    expect(note).toContain("## spec — Write API spec [agent]");
+    expect(note).toContain("inputFiles: schema.md");
+    expect(note).toContain("- schema -> spec: schema.md");
+    expect(note).not.toContain("Design the database schema for users"); // no prompts
+    expect(note).not.toContain("Write API spec for recipes");
+  });
+
+  it("skips the referenced-node note entirely when every referenced node has vanished", async () => {
+    const notes: string[] = [];
+    const sent: string[] = [];
+    const fake = {
+      note: async (_id: number, text: string) => { notes.push(text); },
+      sendMessage: async (_id: number, text: string) => { sent.push(text); },
+    };
+    const meta = { conversationId: 7, goal: "g", model: "faux/m" };
+    // All vanished: no stub note, message still sent.
+    await sendArchitectMessage(dir, "recipe-app-v1", meta, "anyone there?", [], fake as any, undefined, ["vanished", "gone"]);
+    expect(notes).toEqual([]);
+    expect(sent).toEqual(["anyone there?"]);
+    // Partial survival: note names only the survivor.
+    await sendArchitectMessage(dir, "recipe-app-v1", meta, "and this?", [], fake as any, undefined, ["schema", "vanished"]);
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toContain("[the user referenced node(s): schema]");
+    expect(sent).toEqual(["anyone there?", "and this?"]);
+  });
+
+  it("rejects malformed, unknown or too many referenced nodes without sending", async () => {
+    await writeArchitect(dir, "recipe-app-v1", { conversationId: 7, goal: "g", model: "faux/m" });
+    const calls: string[] = [];
+    const fake = {
+      hasConversation: async () => true,
+      note: async () => { calls.push("note"); },
+      sendMessage: async () => { calls.push("send"); },
+      run: { runView: async () => null },
+    };
+    app = createApp({ projectDir: dir, engine: fake as any });
+    const post = (nodes: unknown) => app.request("/api/graphs/recipe-app-v1/architect/messages", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "hi", nodes }),
+    });
+
+    const unknown = await post(["nope"]);
+    expect(unknown.status).toBe(400);
+    expect((await unknown.json()).errors).toEqual(['unknown node "nope"']);
+    expect((await post("schema")).status).toBe(400);
+    expect((await post([42])).status).toBe(400);
+    const tooMany = await post(Array.from({ length: 21 }, (_, i) => `n${i}`));
+    expect(tooMany.status).toBe(400);
+    expect((await tooMany.json()).errors[0]).toMatch(/at most 20 referenced nodes/);
+    expect(calls).toEqual([]);
   });
 
   it("rejects an invalid graph with errors and leaves the file unchanged", async () => {
@@ -100,7 +313,7 @@ describe("API", () => {
     graph.nodes.find((n: any) => n.id === "apitest").input.files = ["nothing.md"];
     const res = await put("recipe-app-v1", graph);
     expect(res.status).toBe(400);
-    expect((await res.json()).errors).toEqual(['node "apitest": input "nothing.md" is not produced by any upstream node']);
+    expect((await res.json()).errors).toEqual(['node "apitest": input "nothing.md" is not produced by any upstream node; remove it if it is an existing repo file (no declaration needed), or add an edge from a node that produces it']);
   });
 
   it("rejects bad names, unknown graphs, bad JSON and foreign hosts", async () => {
@@ -120,13 +333,15 @@ describe("API", () => {
 
   it("requires a same-origin Origin on PUT", async () => {
     const { graph } = await (await get("/api/graphs/recipe-app-v1")).json();
-    const send = (origin?: string) => app.request("/api/graphs/recipe-app-v1", {
-      method: "PUT", body: JSON.stringify(graph),
+    const send = (origin?: string, body: unknown = graph) => app.request("/api/graphs/recipe-app-v1", {
+      method: "PUT", body: JSON.stringify(body),
       headers: { "content-type": "application/json", host: "127.0.0.1:4317", ...(origin ? { origin } : {}) },
     });
     expect((await send("http://evil.example")).status).toBe(403);
-    expect((await send("http://127.0.0.1:4317")).status).toBe(200);
-    expect((await send()).status).toBe(200);
+    const ok = await send("http://127.0.0.1:4317");
+    expect(ok.status).toBe(200);
+    const { graph: bumped } = await ok.json(); // CAS: resend with the bumped version, not the stale copy
+    expect((await send(undefined, bumped)).status).toBe(200);
   });
 
   it("caps the request body at 1 MB", async () => {
@@ -283,6 +498,32 @@ describe("container and finish routes", () => {
       expect((await app.request(`/api/graphs/nope/${route}`, { method: route === "containers" ? "GET" : "POST" })).status).toBe(404);
       expect((await app.request(`/api/graphs/..%2Fetc/${route}`, { method: route === "containers" ? "GET" : "POST" })).status).toBe(400);
     }
+  });
+
+  it("lane diff 404s with no lane, and diffs committed + uncommitted lane changes vs the parent branch", async () => {
+    const missing = await app.request("/api/graphs/recipe-app-v1/nodes/apitest/diff");
+    expect(missing.status).toBe(404);
+    expect((await missing.json()).errors).toEqual(['no lane for node "apitest"']);
+
+    const laneDir = mkdtempSync(join(tmpdir(), "graphview-lane-diff-"));
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: laneDir, encoding: "utf8" });
+    git("init", "-q", "-b", "main");
+    git("config", "user.email", "t@t"); git("config", "user.name", "T");
+    writeFileSync(join(laneDir, "f.txt"), "a\nb\n");
+    git("add", "-A"); git("commit", "-qm", "init");
+    git("branch", "gv/recipe-app-v1/main");
+    writeFileSync(join(laneDir, "f.txt"), "a\nB\n");
+    git("add", "-A"); git("commit", "-qm", "change");
+    writeFileSync(join(laneDir, "f.txt"), "a\nB2\n"); // uncommitted tracked change
+
+    const fake = { run: { runView: async () => ({ status: "running", nodes: { apitest: { status: "running", conversationId: 1, workspaceDir: laneDir, lane: "apitest" } }, inbox: [] }) } };
+    app = createApp({ projectDir: dir, engine: fake as any });
+    const res = await app.request("/api/graphs/recipe-app-v1/nodes/apitest/diff");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.ref).toBe("gv/recipe-app-v1/main");
+    expect(body.truncated).toBe(false);
+    expect(body.diff).toContain("-b\n+B2");
   });
 
   it("reset run returns previous status", async () => {

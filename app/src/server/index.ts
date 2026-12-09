@@ -5,7 +5,9 @@ import { createApp } from "./app.ts";
 import { createEditGraphHandler, createProposeHandler, listArchitects, readArchitect } from "./architect.ts";
 import { createEngine } from "./engine/engine.ts";
 import { SkillStore } from "./skills.ts";
-import { createProposeSkillHandler } from "./architect.ts";
+import { LibraryStore } from "./library.ts";
+import { AutomationService } from "./automations.ts";
+import { createProposeSkillHandler, createSaveLibraryEntryHandler } from "./architect.ts";
 import { createGraphviewModels } from "./engine/models.ts";
 import { initializeModelsRefreshedAt, refreshAllModels } from "./engine/model-refresh.ts";
 import { createProjects } from "./projects.ts";
@@ -20,19 +22,34 @@ const { models, store, settings, modelsStore } = createGraphviewModels();
 const defaultModel = await settings.resolveArchitectModel().catch(() => undefined);
 if (!defaultModel) console.log("[graphview] no model configured yet: open Settings in the browser to sign in");
 const skills = new SkillStore();
+const library = new LibraryStore();
 const engine = await createEngine({
   projectDir,
   models,
   settings,
   skills,
+  library,
   onPropose: createProposeHandler(projectDir, (m) => console.log(`[graphview] ${m}`), { models, settings, skills }),
   onProposeSkill: createProposeSkillHandler(projectDir, skills),
+  onSaveLibraryEntry: createSaveLibraryEntryHandler(projectDir, library, skills),
   graphOfConversation: async (id) => (await listArchitects(projectDir)).find(([, m]) => m.conversationId === id)?.[0] ?? null,
   conversationOfGraph: async (name) => (await readArchitect(projectDir, name))?.conversationId ?? null,
   onEditGraph: createEditGraphHandler(projectDir, (m) => console.log(`[graphview] ${m}`), { models, skills, ...(settings ? { settings } : {}) }),
 });
 
-const projects = createProjects({ defaultProjectDir: projectDir, models, settings, defaultEngine: engine, skills });
+const projects = createProjects({ defaultProjectDir: projectDir, models, settings, defaultEngine: engine, skills, library });
+
+// One automation service for the whole server; the engine of a project is resolved lazily through
+// the projects registry (projects.get() creates a non-default project's engine on first use, which
+// only happens when one of its automations actually fires).
+const automations = new AutomationService({
+  engineFor: async (pid) => {
+    const h = await projects.get(pid);
+    return h ? { projectDir: h.projectDir, run: h.engine.run } : null;
+  },
+  library,
+});
+await automations.start().catch((e: unknown) => console.warn(`[graphview] automations could not start: ${(e as Error).message}`));
 
 const port = Number(process.env.PORT ?? 4317);
 // Tailnet access is off unless GRAPHVIEW_TAILSCALE=1 (see remote.ts). The socket stays on 127.0.0.1 either way:
@@ -45,6 +62,8 @@ const app = createApp({
   ...(defaultModel ? { defaultModel } : {}),
   projects,
   skills,
+  library,
+  automations,
   settings: { models, store, settings, modelsStore },
   remote,
 });
@@ -77,6 +96,7 @@ async function shutdown(signal: string) {
   closing = true;
   console.log(`\n${signal}: closing the engines…`);
   server.close();
+  automations.close();
   await projects.close().catch((e: unknown) => console.error(String(e)));
   process.exit(0);
 }

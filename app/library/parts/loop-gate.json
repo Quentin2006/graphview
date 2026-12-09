@@ -1,0 +1,21 @@
+{
+  "kind": "part",
+  "name": "loop-gate",
+  "title": "Loop gate",
+  "description": "Repeat a build until a condition gate passes, then hand the accepted result to a finish node.",
+  "version": 1,
+  "nodes": [
+    { "id": "plan", "title": "Plan", "prompt": "Write the plan the build will follow.", "input": { "files": [] }, "output": { "files": ["plan.md"], "summary": true } },
+    { "id": "build", "title": "Build", "prompt": "Build from the plan and summarise the result for the gate.", "input": { "files": ["plan.md"] }, "output": { "files": ["build.md"], "summary": true } },
+    { "id": "gate", "title": "Gate", "prompt": "Check the build result against the plan. Choose pass when the result is acceptable, or again when it needs another iteration.", "kind": "condition", "condition": { "routes": [{ "name": "pass", "description": "the build result is acceptable" }, { "name": "again", "description": "the build needs another iteration" }], "default": "pass" }, "input": { "files": [] }, "output": { "files": [], "summary": true } },
+    { "id": "finish", "title": "Finish", "prompt": "Write the completion note from the accepted build.", "input": { "files": ["build.md"] }, "output": { "files": ["finish.md"], "summary": true } }
+  ],
+  "edges": [
+    { "from": "plan", "to": "build", "label": "plan.md" },
+    { "from": "build", "to": "gate", "label": "build.md" },
+    { "from": "gate", "to": "finish", "label": "accepted build", "route": "pass" },
+    { "from": "gate", "to": "build", "label": "needs another iteration", "route": "again" }
+  ],
+  "entries": ["plan"],
+  "exits": [{ "node": "finish" }]
+}

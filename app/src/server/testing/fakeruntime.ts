@@ -35,6 +35,8 @@ export function fakePodman(opts: {
     calls.push([...args]);
     const ok = (stdout = "", stderr = ""): CliResult => ({ ok: true, code: 0, stdout, stderr });
     const bad = (stderr: string, code = 125): CliResult => ({ ok: false, code, stdout: "", stderr });
+    // A missing binary fails every invocation, not just `version`.
+    if (opts.unavailable) return bad("podman: command not found", 127);
     switch (args[0]) {
       case "version": return opts.unavailable ? bad("podman: command not found", 127) : ok("6.2.1\n");
       case "image": return (opts.imageExists ?? true) ? ok("") : bad("no such image");

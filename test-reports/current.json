@@ -1,11 +1,22 @@
 {
-  "verdict": "PASS",
-  "suites": {
-    "typecheck": { "status": "PASS" },
-    "build": { "status": "PASS" },
-    "vitest": { "status": "PASS", "passed": 973, "failed": 0, "skipped": 2, "total": 975 },
-    "chromium": { "status": "PASS", "passed": 50, "failed": 0, "skipped": 0, "total": 50 },
-    "visual": { "status": "PASS", "passed": 11, "failed": 0, "skipped": 0, "total": 11 }
+  "verdict": "pass",
+  "counts": {
+    "typecheck.passed": 1,
+    "typecheck.failed": 0,
+    "typecheck.skipped": 0,
+    "typecheck.total": 1,
+    "vitest.passed": 1171,
+    "vitest.failed": 0,
+    "vitest.skipped": 2,
+    "vitest.total": 1173,
+    "build.passed": 1,
+    "build.failed": 0,
+    "build.skipped": 0,
+    "build.total": 1,
+    "playwright.passed": 53,
+    "playwright.failed": 0,
+    "playwright.skipped": 0,
+    "playwright.total": 53
   },
   "failures": []
 }

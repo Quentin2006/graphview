@@ -18,8 +18,10 @@ test("Finish moves a row to Finished and Reopen restores its prior paused state"
   const name = await createGraph(qaQuestion, "sidebar-finish-reopen");
   await park(api, name);
   await page.reload();
+  await page.locator(".trow").filter({ hasText: name }).first().hover();
   await page.getByRole("button", { name: `Finish graph ${name}` }).click();
-  await page.getByRole("button", { name: "Finish", exact: true }).click();
+  // Clean finishes execute from a 5s Undo toast instead of a confirm box.
+  await expect.poll(async () => (await view(api, name)).status, { timeout: 15_000 }).toBe("finished");
   await page.getByRole("button", { name: "Settled" }).click(); // finished graphs live behind the Settled shelf
   await expect(page.getByRole("button", { name: `Reopen graph ${name}` })).toBeVisible();
   await page.getByRole("button", { name: `Reopen graph ${name}` }).click();
@@ -37,6 +39,7 @@ test("Reset a paused run clears only its node state", async ({ page, createGraph
   await post(api, first, "finish");
   await page.reload();
   await page.getByRole("button", { name: "Settled" }).click();
+  await page.locator(".trow").filter({ hasText: first }).first().hover();
   await page.getByRole("button", { name: `Reset run for graph ${first}` }).click();
   await page.getByRole("button", { name: "Reset", exact: true }).click();
   await expect.poll(() => view(api, first)).toBeNull();
@@ -59,12 +62,15 @@ test("Force tooltips distinguish finishing from resetting when the guard offers 
   expect((await attachLaneClone({ hostRepo: server.projectDir, laneDir: recovered, branch: `gv/${resetName}/l/recovered`, from: "main", runner: systemGitRunner })).ok).toBe(true);
   await writeFile(join(recovered, "recovered.md"), "Recovered fixture work\n");
   await page.reload();
+  await page.locator(".trow").filter({ hasText: finishName }).first().hover();
   await page.getByRole("button", { name: `Finish graph ${finishName}` }).click();
-  await page.getByRole("button", { name: "Finish", exact: true }).click();
+  // Unsaved work: the delayed finish executes after the Undo toast, is refused, and surfaces the Force confirm box.
   const force = page.getByRole("button", { name: "Force", exact: true });
+  await expect(force).toBeVisible({ timeout: 15_000 });
   await expect(force).toHaveAttribute("title", "Skip the unsaved-work check and finish the graph anyway (unmerged work is lost)");
   await page.getByRole("button", { name: "Keep", exact: true }).click();
   await page.getByRole("button", { name: "Settled" }).click();
+  await page.locator(".trow").filter({ hasText: resetName }).first().hover();
   await page.getByRole("button", { name: `Reset run for graph ${resetName}` }).click();
   await page.getByRole("button", { name: "Reset", exact: true }).click();
   await expect(force).toHaveAttribute("title", "Skip the unsaved-work check and reset the run anyway (unmerged work is lost)");
@@ -81,6 +87,8 @@ test("a parked question marks its row with the needYou bang and tooltip", async 
   const sidebar = page.getByRole("navigation", { name: "Projects and activity" });
   const row = sidebar.locator(".trow").filter({ hasText: name });
   await expect(row).toBeVisible();
-  await expect(row.locator(".bang")).toHaveAttribute("aria-label", "1 need you");
+  // Attention kind carries the count on the status icon; the separate "!" bang is suppressed for it.
+  await expect(row.locator(".tstat")).toHaveAttribute("aria-label", "1 need you");
+  await expect(row.locator(".bang")).toHaveCount(0);
   await expect(row).toHaveAttribute("title", new RegExp(`1 need you`));
 });

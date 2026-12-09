@@ -33,7 +33,7 @@ test("a check failure wakes the Architect, holds one node, and lets independent 
   expect(finalRun.nodes.independent.status).toBe("done");
   // The T3 sidebar signals attention with the row's status icon and needYou bang (no status text line).
   const row = page.getByRole("navigation", { name: "Projects and activity" }).locator(".trow").filter({ hasText: graphName });
-  await expect(row.locator(".tstat")).toHaveAttribute("aria-label", "needs you");
-  await expect(row.locator(".bang")).toHaveAttribute("aria-label", /need you/);
+  await expect(row.locator(".tstat")).toHaveAttribute("aria-label", "1 need you");
+  await expect(row.locator(".bang")).toHaveCount(0);
   await expect(page.locator(".tl-action.notify_user")).toContainText("Needs you: broken (check-failed)");
 });

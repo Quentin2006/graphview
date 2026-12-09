@@ -17,8 +17,7 @@
         ],
         "summary": true,
         "check": "npm run build"
-      },
-      "checkpoint": false
+      }
     },
     {
       "id": "apply",
@@ -35,8 +34,7 @@
         ],
         "summary": true,
         "check": "npm run build"
-      },
-      "checkpoint": false
+      }
     },
     {
       "id": "toggle",
@@ -54,8 +52,7 @@
         ],
         "summary": true,
         "check": "npm test -- theme"
-      },
-      "checkpoint": true
+      }
     }
   ],
   "edges": [

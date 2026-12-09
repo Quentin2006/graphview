@@ -76,6 +76,10 @@ describe("decorations", () => {
     expect(diffCountsText(diffGraph(graph([node("a")]), graph([])))).toBe("1 removed");
     expect(diffLegend(diffGraph(null, graph([node("a"), node("b")])))).toBe("+2");
     expect(diffCountsText(diffGraph(null, graph([node("a"), node("b")])))).toBe("new graph · 2 nodes");
+    const routeOnly = diffGraph(graph([node("a"), node("b")], [{ from: "a", to: "b", label: "x", route: "pass" }]),
+      graph([node("a"), node("b")], [{ from: "a", to: "b", label: "x", route: "fail" }]));
+    expect(diffCountsText(routeOnly)).toBe("1 edge changed");
+    expect(diffLegend(routeOnly)).toBe("~1");
     expect(diffLegend(diffGraph(before, before))).toBe("");
   });
 });

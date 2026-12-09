@@ -1,7 +1,7 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import "./canvas.css";
 import {
-  Background, BackgroundVariant, BaseEdge, Controls, EdgeLabelRenderer, Handle, Position, ReactFlow, getBezierPath, getSmoothStepPath,
+  Background, BackgroundVariant, BaseEdge, Controls, EdgeLabelRenderer, Handle, MiniMap, Position, ReactFlow, getBezierPath, getSmoothStepPath,
   type EdgeProps, type NodeChangeset, type NodeProps, type Edge, type Node,
 } from "@xyflow/react";
 import type { Graph, GraphNode } from "../shared/types.ts";
@@ -11,7 +11,7 @@ import type { GraphDiff } from "../shared/graphdiff.ts";
 import { NODE_W, estimateNodeHeight, layoutGraph } from "./layout.ts";
 import { edgeShape, edgeShapeStyle, loopEdgePath, nodeShape, shapePath, type EdgeShape, type NodeShape } from "./shapes.ts";
 import { ST, displayStatus, heldByArchitect, isHeldStatus, statusShort, type DisplayStatus, type RunNodeStatus } from "./status.ts";
-import { attemptLabel, branchTint, conditionChoice, edgeStroke, loopPassLabel, kindCardDetail, kindGlyph, kindLabel, routeEdgeState, routeEdgeStyle, safeWorkspaces, type LiveConditionFields } from "./kinds.ts";
+import { attemptLabel, branchTint, conditionChoice, edgeStroke, loopPassLabel, kindCardDetail, kindGlyph, kindLabel, routeEdgeState, routeEdgeStyle, safeWorkspaces, usageTitle, type LiveConditionFields } from "./kinds.ts";
 import { diffBackEdges, diffLegend, edgeDiffStatus, mergeForDiff, nodeDecoration, type DiffStatus } from "./proposalDiff.ts";
 import { effectiveIsolation } from "./container.ts";
 
@@ -29,6 +29,9 @@ interface NodeData extends Record<string, unknown> {
   prState?: string;
   /** The Architect is handling this node's raise: the card reads "held · Architect". */
   byArchitect?: boolean;
+  /** Token-budget state from the live run; a badge shows only on warn/stop. */
+  budget?: "warn" | "stop";
+  usageTitle?: string;
 }
 interface EdgeData extends Record<string, unknown> {
   label: string; dashed: boolean; hot: boolean; fork: boolean; shape: EdgeShape; diffStatus?: DiffStatus;
@@ -82,6 +85,7 @@ function GNode({ data }: NodeProps<Node<NodeData>>) {
         {data.attempt && <span className="attempt">{data.attempt}</span>}
         <span title={data.byArchitect ? "Held while the Architect handles it" : undefined}>{diff ? (diff === "unchanged" ? "unchanged" : diff) : statusShort(data.status, !!data.byArchitect)}</span>
         {data.prState && <span className={"pr-tag pr-" + data.prState} title={`Pull request: ${data.prState}`}>PR {data.prState}</span>}
+        {data.budget && <span className="pr-tag" style={{ color: data.budget === "warn" ? "var(--attention)" : "var(--failed)" }} title={data.usageTitle}>{data.budget === "warn" ? "token budget" : "token stop"}</span>}
       </div>
       <Handle type="source" position={Position.Bottom} />
     </div>
@@ -142,6 +146,7 @@ function GEdge({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPosit
     ? edgeStroke(d.fork, d.hot)
     : routeEdgeStyle(d.routeState ?? "pending", d.hot, d.fork);
   const routeDim = d.routeState === "not-chosen";
+  const plainLabel = !d.hot && !d.fork && d.route === undefined && d.shape !== "loop" && !(d.diffStatus && d.diffStatus !== "unchanged");
   const diffColors: Record<DiffStatus, string> = {
     added: "var(--add)", removed: "var(--del)", changed: "var(--attention)", unchanged: "var(--edge)",
   };
@@ -156,10 +161,9 @@ function GEdge({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPosit
       <g opacity={opacity}>
         <EdgeCaps shape={d.shape} stroke={stroke} sourceX={sourceX} sourceY={sourceY} targetX={targetX} targetY={targetY} path={path} />
       </g>
-      {(d.hot || d.fork || d.route !== undefined || (d.diffStatus && d.diffStatus !== "unchanged"))
-        && (d.label || d.route !== undefined) && (
+      {(d.loopLabel || d.route !== undefined || d.label) && (
         <EdgeLabelRenderer>
-          <div className={"elabel" + (d.hot ? " hot" : "") + (d.fork && !d.hot ? " fork" : "")
+          <div className={"elabel" + (plainLabel ? " plain" : "") + (d.hot ? " hot" : "") + (d.fork && !d.hot ? " fork" : "")
             + (d.route !== undefined ? " route" : "") + (d.routeState === "chosen" ? " chosen" : "") + (routeDim ? " dim" : "")
             + (d.shape === "loop" ? " loop" : "")
             + (d.diffStatus ? " diff-" + d.diffStatus : "")}
@@ -178,9 +182,30 @@ const edgeTypes = { g: GEdge };
 export type Selection = { type: "architect" } | { type: "node"; id: string };
 export type CanvasMode = "current" | "proposed";
 
+type XY = { x: number; y: number };
+const POS_PREFIX = "graphview:pos:";
+
+/** Stored drag positions for one graph, pruned to ids that graph still has. */
+function loadOverrides(key: string, ids: ReadonlySet<string>): Record<string, XY> {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(key) ?? "{}") as Record<string, XY>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, XY> = {};
+    for (const [id, p] of Object.entries(parsed)) {
+      if (ids.has(id) && Number.isFinite(p?.x) && Number.isFinite(p?.y)) out[id] = { x: p.x, y: p.y };
+    }
+    return out;
+  } catch { return {}; }
+}
+
 /** Read-only canvas: the graph is the Architect's design; status colors come from the live run. */
-export function Canvas({ graph, statuses, selection, onSelect, live, attention, legacy, diff, mode = "current", onModeChange }: {
+export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [], onToggleRef, onSetRefs, graphKey, live, attention, legacy, diff, mode = "current", onModeChange }: {
   graph: Graph; statuses: Statuses; selection: Selection; onSelect: (s: Selection) => void;
+  referencedIds?: string[]; onToggleRef?: (id: string) => void;
+  /** Bulk-replace the referenced set (selection-box result). Absent: no lasso/selectable. */
+  onSetRefs?: (ids: string[]) => void;
+  /** "<projectId>/<graphName>" (full "graphview:pos:…" key also accepted): scopes persisted drag positions. */
+  graphKey?: string;
   /** Optional live run state: supplies the current attempt on node cards. */
   live?: { nodes: Record<string, LiveNode & LiveConditionFields>; graphPr?: GraphPrInfo; inbox?: LiveInboxItem[] } | null;
   /** Node ids waiting for the user (open question or held command): shown with a '!' badge. */
@@ -210,26 +235,89 @@ export function Canvas({ graph, statuses, selection, onSelect, live, attention, 
     [shown, detailKey, loopIndices]);
   const rightEdge = Math.max(0, ...Object.values(positions).map(({ x }) => x + NODE_W));
   const selId = selection.type === "node" ? selection.id : null;
+  const refSet = new Set(referencedIds);
   const status = (id: string): RunNodeStatus => statuses[id] ?? "waiting";
+
+  // Dragged positions are a per-browser view preference: merged over layoutGraph(),
+  // persisted under graphKey, never written into the Graph. Locked in diff mode,
+  // on legacy graphs, and while any node is running.
+  const storageKey = !graphKey ? `${POS_PREFIX}${shown.name}`
+    : graphKey.startsWith(POS_PREFIX) ? graphKey : `${POS_PREFIX}${graphKey}`;
+  const nodeIdsKey = shown.nodes.map((n) => n.id).join("\u0000");
+  const shownIds = useMemo(() => new Set(nodeIdsKey ? nodeIdsKey.split("\u0000") : []), [nodeIdsKey]);
+  const dragEnabled = mode === "current" && !inDiff && !legacy
+    && !Object.values(statuses).some((s) => s === "running");
+  const [overrides, setOverrides] = useState<Record<string, XY>>(() => loadOverrides(storageKey, shownIds));
+  const [loadedKey, setLoadedKey] = useState(storageKey);
+  if (loadedKey !== storageKey) {
+    setLoadedKey(storageKey);
+    setOverrides(loadOverrides(storageKey, shownIds));
+  }
+  const effectiveOverrides: Record<string, XY> = {};
+  if (!inDiff) {
+    for (const [id, p] of Object.entries(overrides)) if (shownIds.has(id)) effectiveOverrides[id] = p;
+  }
+  const hasOverrides = Object.keys(effectiveOverrides).length > 0;
+  useEffect(() => {
+    if (inDiff) return;
+    const pruned: Record<string, XY> = {};
+    for (const [id, p] of Object.entries(overrides)) if (shownIds.has(id)) pruned[id] = p;
+    try {
+      if (!Object.keys(pruned).length) localStorage.removeItem(storageKey);
+      else localStorage.setItem(storageKey, JSON.stringify(pruned));
+    } catch { /* storage unavailable: overrides stay in memory */ }
+  }, [overrides, shownIds, storageKey, inDiff]);
 
   // React Flow 13 drops the handle bounds when a controlled node is replaced without its
   // measurements. Carry them forward so status and selection updates don't erase edges.
   const [measurements, setMeasurements] = useState<Record<string, NonNullable<Node["measured"]>>>({});
-  const onNodesChange = useCallback((changes: NodeChangeset<Node<NodeData>>) => {
+  const onNodesChange = (changes: NodeChangeset<Node<NodeData>>) => {
     const dimensions = changes.getByType("dimensions");
-    if (!dimensions.length) return;
-    setMeasurements((previous) => {
-      const next = { ...previous };
-      let changed = false;
-      for (const { id, dimensions: size } of dimensions) {
-        if (size && (next[id]?.width !== size.width || next[id]?.height !== size.height)) {
-          next[id] = size;
-          changed = true;
+    if (dimensions.length) {
+      setMeasurements((previous) => {
+        const next = { ...previous };
+        let changed = false;
+        for (const { id, dimensions: size } of dimensions) {
+          if (size && (next[id]?.width !== size.width || next[id]?.height !== size.height)) {
+            next[id] = size;
+            changed = true;
+          }
         }
+        return changed ? next : previous;
+      });
+    }
+    // Capture positions only on drag end (dragging:false); intermediate moves stay
+    // in React Flow's store, so a status re-render mid-drag cannot fight the drag.
+    if (!dragEnabled) return;
+    const finals = changes.getByType("position").filter((c) => c.dragging === false);
+    if (!finals.length) return;
+    setOverrides((previous) => {
+      const next = { ...previous };
+      for (const c of finals) {
+        const p = c.position ?? c.positionAbsolute;
+        if (p && shownIds.has(c.id)) next[c.id] = { x: p.x, y: p.y };
       }
-      return changed ? next : previous;
+      return next;
     });
-  }, []);
+  };
+  // Selection box only: clicks also change React Flow's internal selection, and
+  // those must not replace the referenced set (plain click selects, meta-click toggles).
+  const boxSelecting = useRef(false);
+  const boxIds = useRef<string[] | null>(null);
+  const onSelectionChange = useCallback(({ nodes: selectedNodes }: { nodes: Node<NodeData>[] }) => {
+    if (!boxSelecting.current || !onSetRefs) return;
+    const ids = selectedNodes.map((n) => n.id);
+    const prev = boxIds.current;
+    boxIds.current = ids;
+    if (prev && prev.join("\u0000") === ids.join("\u0000")) return;
+    onSetRefs(ids);
+  }, [onSetRefs]);
+  const onSelectionStart = useCallback(() => { boxSelecting.current = true; boxIds.current = []; }, []);
+  const onSelectionEnd = useCallback(() => {
+    boxSelecting.current = false;
+    if (boxIds.current) onSetRefs?.(boxIds.current);
+    boxIds.current = null;
+  }, [onSetRefs]);
   const architectHeld = heldByArchitect(live?.inbox);
   const nodes: Node<NodeData>[] = shown.nodes.map((n: GraphNode) => {
     const workspace = workspaces?.workspaceOf[n.id] ?? "main";
@@ -237,10 +325,11 @@ export function Canvas({ graph, statuses, selection, onSelect, live, attention, 
     const choiceText = choice ? `Chosen: ${choice.route}${choice.reason ? ` — ${choice.reason}` : ""}` : "";
     const deco = inDiff ? decorations?.get(n.id) : undefined;
     return {
-      id: n.id, type: "g", position: positions[n.id]!,
+      id: n.id, type: "g", position: effectiveOverrides[n.id] ?? positions[n.id]!,
+      selected: selId === n.id || refSet.has(n.id),
       data: {
         title: n.title, status: inDiff ? "waiting" : displayStatus(status(n.id), attention?.[n.id]),
-        selected: selId === n.id,
+        selected: selId === n.id || refSet.has(n.id),
         glyph: kindGlyph(n), detail: kindCardDetail(n), choice: choiceText,
         kind: kindLabel(n), shape: nodeShape(n), attempt: inDiff ? null : attemptLabel(live?.nodes[n.id] ?? null),
         tint: inDiff ? "" : branchTint(workspace, workspaces), workspace,
@@ -248,9 +337,11 @@ export function Canvas({ graph, statuses, selection, onSelect, live, attention, 
         isolation: inDiff ? undefined : effectiveIsolation(n) === "host" ? "host" : undefined,
         prState: !inDiff && n.kind === "milestone" ? live?.graphPr?.state : undefined,
         byArchitect: !inDiff && architectHeld.has(n.id),
+        budget: inDiff ? undefined : live?.nodes[n.id]?.budget,
+        usageTitle: inDiff ? undefined : usageTitle(live?.nodes[n.id]?.usage) || undefined,
       },
       initialWidth: NODE_W, initialHeight: estimateNodeHeight(n.title, detailRows.get(n.id), n),
-      measured: measurements[n.id], draggable: false, connectable: false,
+      measured: measurements[n.id], draggable: dragEnabled, connectable: false,
     };
   });
   const rowBottoms = new Map<number, number>();
@@ -260,7 +351,7 @@ export function Canvas({ graph, statuses, selection, onSelect, live, attention, 
   }
   const edges: Edge<EdgeData>[] = shown.edges.map((e) => {
     const loopIndex = loopIndices.get(e);
-    const isSel = selId !== null && (e.from === selId || e.to === selId);
+    const isSel = refSet.has(e.from) || refSet.has(e.to) || (selId !== null && (e.from === selId || e.to === selId));
     return {
       id: `${e.from}->${e.to}`, source: e.from, target: e.to, type: "g",
       data: { label: e.label ?? "", dashed: !inDiff && status(e.from) !== "done", hot: isSel,
@@ -288,14 +379,23 @@ export function Canvas({ graph, statuses, selection, onSelect, live, attention, 
           {inDiff && <span className="diff-legend" title="added · changed · removed">{diffLegend(diff.diff) || "no changes"}</span>}
         </div>
       )}
+      {dragEnabled && hasOverrides && (
+        <button type="button" className="sm reset-layout"
+          onClick={() => { setOverrides({}); try { localStorage.removeItem(storageKey); } catch { /* storage unavailable */ } }}>
+          Reset layout
+        </button>
+      )}
       <ReactFlow key={shown.name} nodes={nodes} onNodesChange={onNodesChange} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes}
         fitView fitViewOptions={{ padding: loops.length ? { top: 32, bottom: 32, left: 30, right: "30%" } : 0.12, maxZoom: 1 }} minZoom={0.3}
-        nodesDraggable={false} nodesConnectable={false} elementsSelectable={false}
+        nodesDraggable={dragEnabled} nodesConnectable={false} elementsSelectable={!!onSetRefs}
+        selectionKeyCode={onSetRefs ? "Shift" : null} selectionOnDrag={!!onSetRefs} deleteKeyCode={null}
+        onSelectionChange={onSelectionChange} onSelectionStart={onSelectionStart} onSelectionEnd={onSelectionEnd}
         proOptions={{ hideAttribution: true }}
-        onNodeClick={(_, n) => onSelect({ type: "node", id: n.id })}
+        onNodeClick={(e, n) => (e.shiftKey || e.metaKey || e.ctrlKey) && !inDiff ? onToggleRef?.(n.id) : onSelect({ type: "node", id: n.id })}
         onPaneClick={() => onSelect({ type: "architect" })}>
         <Background variant={BackgroundVariant.Dots} gap={22} size={1} color="var(--dot)" />
         <Controls showInteractive={false} position="bottom-right" />
+        <MiniMap position="bottom-right" pannable zoomable />
       </ReactFlow>
     </div>
   );

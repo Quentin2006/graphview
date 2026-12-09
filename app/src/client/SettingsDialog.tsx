@@ -2,13 +2,14 @@ import "./attachments.css";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import type {
-  CustomEndpoint, EndpointApi, EndpointModel, LoginState, LoginType, ModelOption, ModelRole, PodmanStatus, PrBackend, ProviderStatus, SettingsView,
+  CustomEndpoint, EndpointApi, EndpointModel, HostReview, LoginState, LoginType, ModelOption, ModelRole, PodmanStatus, PrBackend, ProviderStatus, SettingsView,
 } from "./settingsApi.ts";
 import {
-  answerLogin, cancelLogin, createEndpoint, deleteEndpoint, deleteProviderCredential, getLogin, getPodmanStatus, getProviders, getSettings,
-  probeEndpoint, putProviderKey, putRunSettings, putSettings, refreshModels, settingsErrText, startLogin, testEndpoint, updateEndpoint, useModels,
+  answerLogin, cancelLogin, createAutomation, createEndpoint, deleteAutomation, deleteEndpoint, deleteProviderCredential, getLogin, getPodmanStatus, getProviders, getSettings, getWebhookStatus,
+  listAutomationTemplates, listAutomations, probeEndpoint, putProviderKey, putRunSettings, putSettings, putWebhookUrl, refreshModels, runAutomationNow, setAutomationEnabled, settingsErrText, startLogin, testEndpoint, updateEndpoint, useModels,
 } from "./settingsApi.ts";
-import { PR_BACKENDS, RUN_NUMBER_SPECS, runSettingProblem, type RunSettings } from "../shared/settings.ts";
+import type { AutomationRecord, AutomationSchedule } from "../shared/automations.ts";
+import { HOST_REVIEWS, PR_BACKENDS, RUN_NUMBER_SPECS, runSettingProblem, type RunSettings } from "../shared/settings.ts";
 import { RUN_GROUPS, parseRunInput, runFieldInfo } from "./runSettings.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { refreshLines } from "./modelRefreshText.ts";
@@ -19,7 +20,7 @@ import { SKILL_NAME_RE } from "../shared/skills.ts";
 import { globalSkills, projectSkills, skillsErrText, type ProjectSkillsApi } from "./skillsApi.ts";
 import "./settings.css";
 
-type Tab = "accounts" | "models" | "run" | "containers" | "skills" | "endpoints" | "appearance";
+type Tab = "accounts" | "models" | "run" | "containers" | "skills" | "automations" | "endpoints" | "appearance";
 
 export function SettingsDialog({ onClose, projectId }: { onClose: () => void; projectId?: string | null }) {
   const [tab, setTab] = useState<Tab>("accounts");
@@ -54,6 +55,8 @@ export function SettingsDialog({ onClose, projectId }: { onClose: () => void; pr
     { id: "run", label: "Run" },
     { id: "containers", label: "Containers" },
     { id: "skills", label: "Skills" },
+    // Automations belong to one project: only offered when the dialog has a project context.
+    ...(projectId ? [{ id: "automations" as Tab, label: "Automations" }] : []),
     { id: "endpoints", label: "Endpoints" },
     { id: "appearance", label: "Appearance" },
   ];
@@ -86,13 +89,16 @@ export function SettingsDialog({ onClose, projectId }: { onClose: () => void; pr
             </div>
           )}
           {tab === "accounts" && <AccountsTab onChanged={changed} />}
+          {/* WebhookCard stays mounted (hidden) off-tab, like RunTab, so a typed URL survives tab switches. */}
+          <div hidden={tab !== "accounts"}><WebhookCard /></div>
           {tab === "models" && <ModelsTab settings={settings} models={models} onSettings={setSettings} onGoAccounts={() => setTab("accounts")} onReloadModels={reloadModels} />}
           {settings?.run ? <div hidden={tab !== "run"}>
-            <RunTab run={settings.run} onSaved={(key, next) => setSettings((prev) => prev?.run
+            <RunTab run={settings.run} hostReview={settings.hostReview ?? "ask"} onSettings={setSettings} onSaved={(key, next) => setSettings((prev) => prev?.run
               ? { ...prev, run: { ...prev.run, [key]: next[key] } } : prev)} />
           </div> : tab === "run" && <div className="set-note">{settings ? "Run settings are unavailable." : "Loading settings…"}</div>}
           {tab === "containers" && <ContainersTab settings={settings} onSettings={setSettings} />}
           {tab === "skills" && <SkillsTab currentProject={projectId ?? null} />}
+          {projectId && <div hidden={tab !== "automations"}><AutomationsTab projectId={projectId} /></div>}
           {tab === "endpoints" && <EndpointsTab endpoints={settings?.customEndpoints ?? []} loaded={settings !== null} onChanged={changed} />}
           {tab === "appearance" && <AppearanceTab />}
         </div>
@@ -192,6 +198,55 @@ function AccountsTab({ onChanged }: { onChanged: () => void }) {
         <AccountCard key={def.id} def={def} providers={providers} onChanged={done} />
       ))}
     </section>
+  );
+}
+
+/** Server-side notify webhook (ntfy.sh-style POST): survives this tab closing. URL is write-only here. */
+function WebhookCard() {
+  const [configured, setConfigured] = useState<boolean | null>(null);
+  const [url, setUrl] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let dead = false;
+    getWebhookStatus().then((r) => { if (!dead) setConfigured(r.webhookConfigured); })
+      .catch((e) => { if (!dead) setError(settingsErrText(e)); });
+    return () => { dead = true; };
+  }, []);
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!url.trim() || busy) return;
+    setBusy(true); setError("");
+    try { const r = await putWebhookUrl(url.trim()); setConfigured(r.webhookConfigured); setUrl(""); }
+    catch (er) { setError(settingsErrText(er)); }
+    finally { setBusy(false); }
+  };
+  const clear = async () => {
+    if (busy) return;
+    setBusy(true); setError("");
+    try { const r = await putWebhookUrl(null); setConfigured(r.webhookConfigured); setUrl(""); }
+    catch (er) { setError(settingsErrText(er)); }
+    finally { setBusy(false); }
+  };
+  return (
+    <div className={`set-card${configured ? " ok" : ""}`}>
+      <div className="set-card-head">
+        <div className="set-card-title">Notifications webhook</div>
+        {configured !== null && <span className={`pill${configured ? " ok" : ""}`}>{configured ? "Webhook configured" : "Not configured"}</span>}
+      </div>
+      <div className="set-help">
+        The server POSTs JSON here when a node needs you, fails, or finishes — including when no browser tab is open
+        (for example an <code>ntfy.sh</code> topic URL). The URL is stored only in the credential store and is never shown again.
+      </div>
+      {configured && <div className="set-ok">Webhook configured</div>}
+      <form className="set-inline" onSubmit={(e) => void save(e)}>
+        <input className="txt" type="password" autoComplete="off" spellCheck={false} value={url} placeholder="https://ntf.sh/…"
+          aria-label="Notification webhook URL" onChange={(e) => setUrl(e.target.value)} />
+        <button type="submit" className="sm primary" disabled={busy || !url.trim()}>Save</button>
+        <button type="button" className="sm" disabled={busy || !configured} onClick={() => void clear()}>Clear</button>
+      </form>
+      {error && <div className="errors">{error}</div>}
+    </div>
   );
 }
 
@@ -553,10 +608,33 @@ function ModelsTab({ settings, models, onSettings, onGoAccounts, onReloadModels 
 type RunKey = keyof RunSettings;
 type OnRunSaved = (key: RunKey, next: RunSettings) => void;
 
-function RunTab({ run, onSaved }: { run: RunSettings; onSaved: OnRunSaved }) {
+function RunTab({ run, hostReview, onSettings, onSaved }: {
+  run: RunSettings; hostReview: HostReview; onSettings: (s: SettingsView) => void; onSaved: OnRunSaved;
+}) {
+  const [reviewSaving, setReviewSaving] = useState(false);
+  const [reviewError, setReviewError] = useState("");
+  const saveHostReview = async (next: HostReview) => {
+    setReviewSaving(true); setReviewError("");
+    try { onSettings(await putSettings({ hostReview: next })); }
+    catch (e) { setReviewError(settingsErrText(e)); }
+    finally { setReviewSaving(false); }
+  };
   return <section className="set-sec">
     <h3>Run</h3>
     <p className="set-help">These settings apply to all graphs. Edits save when you press Enter or leave a field; the checkbox saves when toggled.</p>
+    <div className="set-row">
+      <div className="set-row-label">
+        <div className="set-row-name">Host gate review</div>
+        <div className="set-help">Risky host commands and check commands wait for you (Ask), or a reviewer model decides first (Auto-review). If the reviewer times out or errors, the decision still comes to you.</div>
+      </div>
+      <div className="set-row-ctl">
+        <select aria-label="Host gate review" value={hostReview}
+          disabled={reviewSaving} onChange={(e) => void saveHostReview(e.target.value as HostReview)}>
+          {HOST_REVIEWS.map((v) => <option key={v} value={v}>{v === "ask" ? "Ask me (default)" : "Auto-review"}</option>)}
+        </select>
+      </div>
+      {reviewError && <div className="errors set-row-err" role="alert">{reviewError}</div>}
+    </div>
     {RUN_GROUPS.map(({ title, help, keys }) => <section key={title} className="set-run-group">
       <h4>{title}</h4>
       <p className="set-help">{help}</p>
@@ -1237,5 +1315,236 @@ function SkillForm({ scope, initial, client, onDone, onClose }: {
         <button type="submit" className="sm primary" disabled={!canSave || busy}>{busy ? "Saving…" : "Save"}</button>
       </div>
     </form>
+  );
+}
+
+/* ===================== Automations ===================== */
+
+const AUTOMATION_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+function automationScheduleText(s: AutomationSchedule): string {
+  if (s.type === "interval") return s.everyMinutes % 60 === 0 ? `Every ${s.everyMinutes / 60}h` : `Every ${s.everyMinutes} min`;
+  const days = s.weekdays?.length ? ` (${[...s.weekdays].sort((a, b) => a - b).map((d) => AUTOMATION_WEEKDAYS[d]).join(", ")})` : "";
+  return `Daily ${s.time}${days}`;
+}
+
+const automationWhen = (iso: string | null): string => {
+  if (!iso) return "never";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
+};
+
+/** Scheduled graph runs for the selected project: list, toggle, run now, delete, and a create form. */
+function AutomationsTab({ projectId }: { projectId: string }) {
+  const [records, setRecords] = useState<AutomationRecord[] | null>(null);
+  const [templates, setTemplates] = useState<string[]>([]);
+  const [templatesLoaded, setTemplatesLoaded] = useState(false);
+  const [userEditedTarget, setUserEditedTarget] = useState(false);
+  const [error, setError] = useState("");
+  const [confirm, setConfirm] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  const [name, setName] = useState("");
+  const [enabled, setEnabled] = useState(true);
+  const [kind, setKind] = useState<"graph" | "template">("graph");
+  const [targetName, setTargetName] = useState("");
+  const [schedType, setSchedType] = useState<"interval" | "daily">("interval");
+  const [everyMinutes, setEveryMinutes] = useState("60");
+  const [dailyTime, setDailyTime] = useState("09:00");
+  const [weekdays, setWeekdays] = useState<number[]>([1, 2, 3, 4, 5]);
+  const [goal, setGoal] = useState("");
+  const [formError, setFormError] = useState("");
+  const [creating, setCreating] = useState(false);
+
+  const reload = useCallback(async () => {
+    try { setRecords(await listAutomations(projectId)); setError(""); }
+    catch (e) { setError(settingsErrText(e)); }
+  }, [projectId]);
+  useEffect(() => { void reload(); }, [reload]);
+  useEffect(() => {
+    listAutomationTemplates(projectId)
+      .then((list) => setTemplates(list.map((t) => t.name)))
+      .catch(() => setTemplates([])) // fallback: the plain text target field below
+      .finally(() => setTemplatesLoaded(true));
+  }, [projectId]);
+
+  const replace = (rec: AutomationRecord) =>
+    setRecords((cur) => (cur ? cur.map((r) => (r.id === rec.id ? rec : r)) : [rec]));
+
+  const toggle = async (rec: AutomationRecord, value: boolean) => {
+    setBusyId(rec.id); setError("");
+    try { replace(await setAutomationEnabled(projectId, rec.id, value)); }
+    catch (e) { setError(settingsErrText(e)); }
+    finally { setBusyId(null); }
+  };
+
+  const runNow = async (rec: AutomationRecord) => {
+    setBusyId(rec.id); setError("");
+    try { replace(await runAutomationNow(projectId, rec.id)); }
+    catch (e) { setError(settingsErrText(e)); }
+    finally { setBusyId(null); }
+  };
+
+  const remove = async (rec: AutomationRecord) => {
+    setBusyId(rec.id); setError("");
+    try {
+      await deleteAutomation(projectId, rec.id);
+      setConfirm(null);
+      setRecords((cur) => cur?.filter((r) => r.id !== rec.id) ?? null);
+    } catch (e) { setError(settingsErrText(e)); }
+    finally { setBusyId(null); }
+  };
+
+  const create = async (e: FormEvent) => {
+    e.preventDefault();
+    if (creating) return;
+    setFormError("");
+    let schedule: AutomationSchedule;
+    if (schedType === "interval") {
+      const minutes = Number(everyMinutes);
+      if (!Number.isInteger(minutes) || minutes < 15) { setFormError("Interval must be at least 15 minutes."); return; }
+      schedule = { type: "interval", everyMinutes: minutes };
+    } else {
+      schedule = { type: "daily", time: dailyTime, ...(weekdays.length && weekdays.length < 7 ? { weekdays: [...weekdays].sort((a, b) => a - b) } : {}) };
+    }
+    setCreating(true);
+    try {
+      const rec = await createAutomation(projectId, {
+        name: name.trim(), enabled,
+        target: { kind, name: targetName.trim() }, schedule,
+        ...(goal.trim() ? { goal: goal.trim() } : {}),
+      });
+      setRecords((cur) => (cur ? [rec, ...cur] : [rec]));
+      setName(""); setTargetName(""); setUserEditedTarget(false); setGoal("");
+    } catch (er) { setFormError(settingsErrText(er)); }
+    finally { setCreating(false); }
+  };
+
+  return (
+    <section className="set-sec">
+      <h3>Automations</h3>
+      <p className="set-help">An automation starts a graph run on a schedule in this project: an existing graph, or a fresh instance of a library template each time it fires.</p>
+      {error && <div className="errors">{error}</div>}
+      {records === null && !error && <div className="set-note">Loading…</div>}
+      {records?.length === 0 && <div className="set-note">No automations in this project yet.</div>}
+      {records?.map((rec) => (
+        <div className="set-card" key={rec.id}>
+          <div className="set-card-head">
+            <div className="set-card-title">{rec.name}</div>
+            <span className="pill">{rec.target.kind === "graph" ? `Graph: ${rec.target.name}` : `Template: ${rec.target.name}`}</span>
+            <span className={`pill${rec.enabled ? " ok" : ""}`}>{rec.enabled ? "enabled" : "disabled"}</span>
+          </div>
+          <div className="set-help">
+            {automationScheduleText(rec.schedule)} · Next run: {automationWhen(rec.nextRunAt)}
+          </div>
+          {rec.goal && <div className="set-help">Goal override: {rec.goal}</div>}
+          {rec.lastOutcome ? (
+            <div className="set-help">
+              Last run: {rec.lastOutcome.kind} · {automationWhen(rec.lastOutcome.at)}
+              {rec.lastOutcome.graphName ? ` · graph "${rec.lastOutcome.graphName}"` : ""}
+              {rec.lastOutcome.message ? ` — ${rec.lastOutcome.message}` : ""}
+            </div>
+          ) : <div className="set-help">Never run yet.</div>}
+          <div className="set-row">
+            <div className="set-row-label"><div className="set-row-name">Enabled</div></div>
+            <div className="set-row-ctl">
+              <input type="checkbox" checked={rec.enabled} disabled={busyId === rec.id}
+                aria-label={`Enable ${rec.name}`} onChange={(e) => void toggle(rec, e.target.checked)} />
+            </div>
+          </div>
+          <div className="set-actions">
+            <button type="button" className="sm" disabled={busyId === rec.id} onClick={() => void runNow(rec)}>Run now</button>
+            {confirm === rec.id ? (
+              <>
+                <span className="set-help">Delete this automation?</span>
+                <button type="button" className="sm danger" disabled={busyId === rec.id} onClick={() => void remove(rec)}>Delete</button>
+                <button type="button" className="sm" onClick={() => setConfirm(null)}>Keep</button>
+              </>
+            ) : (
+              <button type="button" className="sm" onClick={() => setConfirm(rec.id)}>Delete</button>
+            )}
+          </div>
+        </div>
+      ))}
+
+      <form className="set-form" onSubmit={(e) => void create(e)}>
+        <h4>New automation</h4>
+        <label className="set-field">
+          <span>Name</span>
+          <input className="txt" value={name} placeholder="Nightly checks" aria-label="Automation name"
+            onChange={(e) => setName(e.target.value)} />
+        </label>
+        <label className="set-field">
+          <span>Target</span>
+          <select value={kind} aria-label="Target kind" onChange={(e) => { setKind(e.target.value as "graph" | "template"); setTargetName(""); setUserEditedTarget(false); }}>
+            <option value="graph">Graph</option>
+            <option value="template">Template</option>
+          </select>
+        </label>
+        <label className="set-field">
+          <span>{kind === "graph" ? "Graph name" : "Template name"}</span>
+          {kind === "template" && templatesLoaded && templates.length > 0 && !userEditedTarget ? (
+            <select value={targetName} aria-label="Template name" onChange={(e) => setTargetName(e.target.value)}>
+              <option value="">Select a template…</option>
+              {templates.map((t) => <option key={t} value={t}>{t}</option>)}
+            </select>
+          ) : (
+            <input className="txt" value={targetName} spellCheck={false}
+              placeholder={kind === "graph" ? "my-graph" : "nightly-template"}
+              aria-label={kind === "graph" ? "Graph name" : "Template name"}
+              onChange={(e) => { setTargetName(e.target.value); setUserEditedTarget(true); }} />
+          )}
+        </label>
+        <label className="set-field">
+          <span>Schedule</span>
+          <select value={schedType} aria-label="Schedule type" onChange={(e) => setSchedType(e.target.value as "interval" | "daily")}>
+            <option value="interval">Interval</option>
+            <option value="daily">Daily</option>
+          </select>
+        </label>
+        {schedType === "interval" ? (
+          <label className="set-field">
+            <span>Every (minutes, at least 15)</span>
+            <input className="txt" type="number" min={15} step={15} value={everyMinutes} aria-label="Interval minutes"
+              onChange={(e) => setEveryMinutes(e.target.value)} />
+          </label>
+        ) : (
+          <>
+            <label className="set-field">
+              <span>Time</span>
+              <input className="txt" type="time" value={dailyTime} aria-label="Daily time"
+                onChange={(e) => setDailyTime(e.target.value)} />
+            </label>
+            <div className="set-field">
+              <span>Weekdays <em>(none selected = every day)</em></span>
+              <div className="set-actions">
+                {AUTOMATION_WEEKDAYS.map((d, i) => (
+                  <label key={d} className="chk set-chk">
+                    <input type="checkbox" checked={weekdays.includes(i)}
+                      onChange={(e) => setWeekdays((cur) => (e.target.checked ? [...cur, i] : cur.filter((n) => n !== i)))} />
+                    {d}
+                  </label>
+                ))}
+              </div>
+            </div>
+          </>
+        )}
+        <label className="set-field">
+          <span>Goal override <em>(optional, templates)</em></span>
+          <textarea className="txt" value={goal} rows={3} placeholder="Overrides the template's goal for every run"
+            aria-label="Goal override" onChange={(e) => setGoal(e.target.value)} />
+        </label>
+        <label className="chk set-chk">
+          <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
+          Enabled
+        </label>
+        {formError && <div className="errors">{formError}</div>}
+        <div className="set-actions">
+          <button type="submit" className="sm primary" disabled={creating || !name.trim() || !targetName.trim()}>
+            {creating ? "Creating…" : "Create automation"}
+          </button>
+        </div>
+      </form>
+    </section>
   );
 }

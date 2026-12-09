@@ -139,7 +139,7 @@
 @keyframes node-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .4; } }
 @media (prefers-reduced-motion: reduce) { .dot.running { animation: none; } }
 
-/* --- Edge labels: only the selected node's edges get one ---------------- */
+/* --- Edge labels: plain labels always, dimmed; special labels stand out - */
 .elabel {
   position: absolute; pointer-events: none;
   max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -148,6 +148,7 @@
   background: var(--bg);
 }
 .elabel.hot { color: var(--muted); }
+.elabel.plain { opacity: 0.55; }
 /* route edges show their route name; chosen routes are accented, untaken routes dimmed */
 .elabel.route { color: color-mix(in srgb, var(--accent-text) 75%, var(--muted)); }
 .elabel.route.chosen { color: var(--accent-text); }
@@ -167,7 +168,9 @@
 .react-flow__controls-button:last-child { border-bottom: 0; }
 .react-flow__controls-button:hover { background: var(--bg-active); color: var(--text); }
 .react-flow__controls-button svg { width: 12px; height: 12px; fill: currentColor; max-width: 12px; max-height: 12px; }
-.react-flow__minimap { background: var(--surface); border: 1px solid var(--line-soft); border-radius: var(--radius-sm); }
+/* Bottom-right, nudged left of Controls so the two don't overlap. */
+.react-flow__minimap { margin-right: 56px; width: 170px; height: 125px; background: var(--surface); border: 1px solid var(--line-soft); border-radius: var(--radius-sm); }
+.react-flow__minimap svg { display: block; width: 100%; height: 100%; }
 .react-flow__attribution { display: none; }
 
 /* --- Node kinds & branches ---------------------------------------------- */
@@ -252,6 +255,12 @@
 .node:is(.held, .needs-user) .s { color: var(--attention); }
 .node .detail.mono.route-choice { color: var(--accent-text); }
 .elabel.loop { border: 1px solid var(--line); }
+.reset-layout {
+  position: absolute; left: 12px; bottom: 12px; z-index: 5;
+  background: var(--surface); border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
+  color: var(--muted);
+}
+.reset-layout:hover { color: var(--text); }
 .legacy-banner {
   position: absolute; top: 10px; right: 12px; z-index: 6;
   padding: 4px 8px; font-size: 12px; color: var(--attention);

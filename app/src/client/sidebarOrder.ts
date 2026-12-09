@@ -33,6 +33,43 @@ export function splitGraphs(list: GraphSummary[]) {
   return { unfinished, finished };
 }
 
+/**
+ * Whether a snooze is currently in effect: wake time still in the future and nothing
+ * needs the user right now. A graph that needs you, failed, or is running wakes early.
+ */
+export function isSnoozedActive(g: GraphSummary, now: number = Date.now()): boolean {
+  const until = g.snoozeUntil ? Date.parse(g.snoozeUntil) : NaN;
+  return Number.isFinite(until) && until > now
+    && !g.invalid && g.needYou <= 0 && (g.counts.failed ?? 0) === 0 && g.status !== "running";
+}
+
+/** Which sidebar shelf a graph belongs to. Settled wins over snooze and pin. */
+export function shelfOf(g: GraphSummary, now: number = Date.now()): "settled" | "snoozed" | "pinned" | "main" {
+  if (isFinishedGraph(g)) return "settled";
+  if (isSnoozedActive(g, now)) return "snoozed";
+  if (g.pin) return "pinned";
+  return "main";
+}
+
+/**
+ * Partition one project's graphs into sidebar shelves, preserving the urgency order
+ * within each shelf. A pinned graph that is snoozed sits in Snoozed until it wakes.
+ */
+export function partitionGraphs(list: GraphSummary[], now: number = Date.now()) {
+  const pinned: GraphSummary[] = [];
+  const snoozed: GraphSummary[] = [];
+  const main: GraphSummary[] = [];
+  const settled: GraphSummary[] = [];
+  for (const g of sortGraphs(list)) {
+    const shelf = shelfOf(g, now);
+    if (shelf === "settled") settled.push(g);
+    else if (shelf === "snoozed") snoozed.push(g);
+    else if (shelf === "pinned") pinned.push(g);
+    else main.push(g);
+  }
+  return { pinned, snoozed, main, settled };
+}
+
 /** The T3-style right-side status icon a graph row shows; highest urgency wins. */
 export type GraphStatusKind = "failed" | "attention" | "running" | "done" | "draft" | "waiting";
 
@@ -54,15 +91,27 @@ export interface FlatGraphEntry {
 /**
  * One flat list of all graphs across all projects (missing projects skipped):
  * unfinished graphs first (urgency-sorted), settled (finished) graphs last.
+ * `pinned` / `snoozed` / `main` partition the unfinished graphs into shelves
+ * (same order within each shelf); `unfinished` keeps its legacy meaning
+ * (every non-settled graph) and `settled` mirrors `finished`.
  */
-export function splitFlatGraphs(projects: ProjectSummary[], lists: Record<string, GraphSummary[] | undefined>) {
+export function splitFlatGraphs(projects: ProjectSummary[], lists: Record<string, GraphSummary[] | undefined>, now: number = Date.now()) {
   const unfinished: FlatGraphEntry[] = [];
   const finished: FlatGraphEntry[] = [];
+  const pinned: FlatGraphEntry[] = [];
+  const snoozed: FlatGraphEntry[] = [];
+  const main: FlatGraphEntry[] = [];
   for (const project of projects) {
     if (project.missing) continue;
-    const { unfinished: u, finished: f } = splitGraphs(lists[project.id] ?? []);
-    for (const graph of u) unfinished.push({ project, graph });
-    for (const graph of f) finished.push({ project, graph });
+    for (const graph of lists[project.id] ?? []) {
+      const entry = { project, graph };
+      const shelf = shelfOf(graph, now);
+      if (shelf === "settled") finished.push(entry);
+      else unfinished.push(entry);
+      if (shelf === "pinned") pinned.push(entry);
+      else if (shelf === "snoozed") snoozed.push(entry);
+      else if (shelf === "main") main.push(entry);
+    }
   }
   const byUrgency = (a: FlatGraphEntry, b: FlatGraphEntry) =>
     graphRank(a.graph) - graphRank(b.graph)
@@ -70,7 +119,28 @@ export function splitFlatGraphs(projects: ProjectSummary[], lists: Record<string
     || a.project.id.localeCompare(b.project.id);
   unfinished.sort(byUrgency);
   finished.sort(byUrgency);
-  return { unfinished, finished };
+  pinned.sort(byUrgency);
+  snoozed.sort(byUrgency);
+  main.sort(byUrgency);
+  return { unfinished, finished, settled: finished, pinned, snoozed, main };
+}
+
+/**
+ * Tiny relative time for a graph row's right slot ("now", "5m", "2h", "3d").
+ * `iso` is GraphSummary.lastActivity (graph.json mtime-ish); format only.
+ * Empty/invalid input gives ""; future times clamp to "now".
+ */
+export function relativeTime(iso: string | undefined, now: number = Date.now()): string {
+  if (!iso) return "";
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return "";
+  const s = Math.max(0, Math.floor((now - t) / 1000));
+  if (s < 60) return "now";
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h`;
+  return `${Math.floor(h / 24)}d`;
 }
 
 export function searchGraphs(projects: ProjectSummary[], lists: Record<string, GraphSummary[] | undefined>, query: string) {

@@ -81,7 +81,9 @@
   #inbox .sb-search input, #inbox input.txt, #inbox textarea { font-size: 16px; }
   #inbox .sb-search { height: 40px; }
   #inbox .trow, #inbox .project-menu .pm-item { min-height: 44px; }
-  #inbox .trow .del, #inbox .trow .graph-acts .hov { opacity: 1; }
+  #inbox .trow .graph-acts { position: static; transform: none; opacity: 1; pointer-events: auto; }
+  #inbox .trow:hover .tstat, #inbox .trow:focus-within .tstat { opacity: 1; }
+  #inbox .trow:hover .bang.hide-on-hover, #inbox .trow:focus-within .bang.hide-on-hover { display: inline-grid; }
   #inbox .iconbtn, #inbox button.foot-btn, #inbox button.donetoggle { min-height: 40px; min-width: 40px; }
   #inbox button.foot-btn, #inbox button.donetoggle { min-height: 40px; font-size: 14px; }
   #inbox .iconbtn { width: 40px; height: 40px; }

@@ -181,6 +181,15 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
 }
 .panel .composer.drag-over.blocked, .panel .composer.drag-over.blocked:focus-within { border-color: var(--you); }
 .panel .composer .att-strip { padding: 0 0 4px; }
+/* referenced-node chips above the Architect composer (layout from .att-strip, chip from .pill) */
+.panel .ref-strip { padding: 0 0 2px; gap: 6px; }
+.panel .ref-chip { max-width: 100%; }
+.panel .ref-chip .ref-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.panel .ref-chip .ref-x {
+  flex: none; width: 16px; height: 16px; min-height: 0; padding: 0; line-height: 1;
+  background: transparent; border-color: transparent; color: var(--muted);
+}
+.panel .ref-chip .ref-x:hover:not(:disabled) { color: var(--text); background: var(--bg-active); }
 .panel .msg.user .bubble .chat-images { max-width: 100%; }
 
 /* --- New graph: empty state --------------------------------------------- */
@@ -210,6 +219,9 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
 .panel .kindrow .kindname { color: var(--text); font-weight: 500; }
 .panel .kindrow .kindmode, .panel .kindrow .kindws { font: 11.5px/1.5 var(--font-mono); }
 .panel .kindrow .kindattempt { font-variant-numeric: tabular-nums; }
+.panel .kindrow .kindusage { font-variant-numeric: tabular-nums; }
+.panel .kindrow .kindusage.warn { color: var(--attention); }
+.panel .kindrow .kindusage.stop { color: var(--failed); }
 .panel .worktree { display: flex; align-items: center; gap: 4px; min-width: 0; margin: 2px 0; }
 .panel .worktree .wpath { min-width: 0; flex: 1; font: 11.5px/1.5 var(--font-mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .panel .worktree .copy svg.ic { width: 12px; height: 12px; }
@@ -271,6 +283,23 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
 
 /* Graph proposal card: counts and a jump to the canvas diff. */
 .panel .card.arch .pdiff-card-note { font-size: 11.5px; color: var(--muted); }
+
+/* Node edit form (GraphNodeEditor): stacked labelled fields in the scrolling column. */
+.panel .node-edit-bar { margin: 2px 0 6px; }
+.panel .node-edit { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.panel .node-edit fieldset { border: 0; margin: 0; padding: 0; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+.panel .node-edit .f { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); min-width: 0; }
+.panel .node-edit .f select { width: 100%; }
+.panel .node-edit .hint { font-size: 11.5px; }
+.panel .node-edit .warn, .panel .node-edit-lock { color: var(--attention); font-size: 12px; overflow-wrap: anywhere; }
+.panel .node-edit .route-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 6px; align-items: center; }
+.panel .node-edit .edge-row, .panel .node-edit .edge-add { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.panel .node-edit .edge-row select, .panel .node-edit .edge-row input.txt,
+.panel .node-edit .edge-add select, .panel .node-edit .edge-add input.txt { flex: 1 1 96px; min-width: 0; width: auto; }
+.panel .node-edit .edge-fork { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }
+.panel .node-edit .edge-sub { font-size: 12px; font-weight: 600; color: var(--text); margin-top: 4px; }
+.panel .node-edit .mount-row { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto; gap: 6px; align-items: center; }
+.panel .node-edit .skill-row { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12.5px; color: var(--text); overflow-wrap: anywhere; }
 
 /* Count pill on sidebar proposal activity rows (scoped via the panel sheet). */
 #inbox .activity .act { position: relative; }

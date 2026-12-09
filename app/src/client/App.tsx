@@ -6,6 +6,7 @@ import { graphTitle } from "../shared/graphTitle.ts";
 import { openGraphState, startDraftState } from "./draft.ts";
 import { api, ApiError, projectApi, type GraphData, type GraphSummary, type ProjectSummary } from "./api.ts";
 import { Canvas, type CanvasMode, type Selection } from "./Canvas.tsx";
+import { buildPlanDiagramHtml } from "./PlanDiagram.tsx";
 import { diffCountsText } from "./proposalDiff.ts";
 import { diffGraph } from "../shared/graphdiff.ts";
 import { ProposalDiff } from "./ProposalDiff.tsx";
@@ -13,13 +14,17 @@ import {
   disableNotifications, enableNotifications, getNotifyPrefs, notifyPermission, updateTabAttention, useNotifier,
   type GraphSnapshot, type NotifyPermission,
 } from "./notifications.ts";
-import { ArchitectPanel, NewGraphPanel, NodePanel } from "./Panels.tsx";
+import { ArchitectPanel, NewGraphPanel, NodePanel, PanelTabs, type PanelTab } from "./Panels.tsx";
 import { drawerVisible, phoneViewAfterSelect, useIsMobile, type PhoneView } from "./mobile.ts";
 import { SettingsDialog } from "./SettingsDialog.tsx";
 import { Icon, Sidebar, type ActivityRow, type NotifyState } from "./Sidebar.tsx";
+import { Palette, type PaletteAction } from "./Palette.tsx";
+import { usageAmountLabel, usageTitle } from "./kinds.ts";
+import { searchGraphs, splitFlatGraphs } from "./sidebarOrder.ts";
 
 const LS_CURRENT = "graphview:current";
 const LS_PANEL_W = "graphview:panel-w";
+const LS_SB_W = "graphview:sidebar-w";
 const LS_SIDEBAR = "graphview:sidebar-collapsed";
 const HIDDEN_POLL_MS = 10_000;
 function lsGet(key: string): string | null {
@@ -48,6 +53,10 @@ const NO_STATUSES: Record<string, RunNodeStatus> = {};
 const PANEL_MIN = 320;
 const PANEL_DEFAULT = 440;
 const PANEL_MAX = 900;
+
+const SB_MIN = 160;
+const SB_DEFAULT = 256;
+const SB_MAX = 420;
 
 /** Canvas | drag handle | right panel. The panel width is the CSS variable --panel-w on <main>. */
 function Workspace({ canvas, panel, phoneView }: { canvas: ReactNode; panel: ReactNode; phoneView: PhoneView }) {
@@ -128,9 +137,23 @@ export function App() {
   const [graphsByProject, setGraphsByProject] = useState<Record<string, GraphSummary[] | undefined>>({});
   const [data, setData] = useState<GraphData | null>(null);
   const [live, setLive] = useState<LiveRunState | null>(null);
+  /** SSE errored: live is stale, so polled summaries win until the next valid frame. */
+  const [liveStale, setLiveStale] = useState(false);
+  /** Bumped on window focus while stale to recreate a CLOSED EventSource (browsers never reopen one after an HTTP failure). */
+  const [esRetry, setEsRetry] = useState(0);
   const [sel, setSel] = useState<Selection>({ type: "architect" });
+  /** Right-panel tab; selection changes drive it, tab clicks only move this (the canvas selection stays). */
+  const [panelTab, setPanelTab] = useState<PanelTab>("chat");
+  const [referencedIds, setReferencedIds] = useState<string[]>([]);
+  const toggleRef = (id: string) => {
+    // Belt-and-braces vs Canvas: proposed-only ids are filtered from chips/canvas, so never strand them in referencedIds.
+    if (!data?.graph.nodes.some((n) => n.id === id)) return;
+    setReferencedIds((prev) => prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]);
+  };
+  const setRefs = useCallback((ids: string[]) => setReferencedIds(ids), []);
   const [error, setError] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   /** Canvas view when a proposal is pending. */
   const [canvasMode, setCanvasMode] = useState<CanvasMode>("current");
   const [seenProposalKey, setSeenProposalKey] = useState<string | null>(null);
@@ -143,6 +166,38 @@ export function App() {
     if (saved === "1" || saved === "0") return saved === "1";
     return typeof window !== "undefined" && window.innerWidth < 900;
   });
+  // Expanded sidebar width (--sb-w on .sb-wrap), mirroring Workspace's right-panel preference.
+  const clampSb = (w: number) => Math.round(Math.max(SB_MIN, Math.min(SB_MAX, w)));
+  const [sbPref, setSbPref] = useState(() => {
+    const n = Number(lsGet(LS_SB_W));
+    return Number.isFinite(n) && n > 0 ? n : SB_DEFAULT;
+  });
+  const [sbResizing, setSbResizing] = useState(false);
+  const sbDrag = useRef<{ x: number; w: number } | null>(null);
+  const sbWidth = clampSb(sbPref);
+  useEffect(() => { if (!sbResizing) lsSet(LS_SB_W, String(sbPref)); }, [sbPref, sbResizing]);
+  const sbDown = (e: PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    sbDrag.current = { x: e.clientX, w: sbWidth };
+    setSbResizing(true);
+  };
+  const sbMove = (e: PointerEvent<HTMLDivElement>) => {
+    const d = sbDrag.current;
+    if (d) setSbPref(clampSb(d.w + e.clientX - d.x));
+  };
+  const sbUp = (e: PointerEvent<HTMLDivElement>) => {
+    if (!sbDrag.current) return;
+    sbDrag.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+    setSbResizing(false);
+  };
+  const sbKey = (e: KeyboardEvent<HTMLDivElement>) => {
+    const step = e.shiftKey ? 48 : 16;
+    if (e.key === "ArrowRight") { e.preventDefault(); setSbPref(clampSb(sbWidth + step)); }
+    else if (e.key === "ArrowLeft") { e.preventDefault(); setSbPref(clampSb(sbWidth - step)); }
+  };
   const [notifyOn, setNotifyOn] = useState(() => getNotifyPrefs().enabled);
   const [notifyPerm, setNotifyPerm] = useState<NotifyPermission>(() => notifyPermission());
   const [notifyHint, setNotifyHint] = useState("");
@@ -156,9 +211,15 @@ export function App() {
   const notifyActive = notifyOn && notifyPerm === "granted";
   const notifyActiveRef = useRef(notifyActive);
   notifyActiveRef.current = notifyActive;
+  const projectsLastFetch = useRef(0);
+  /** Sequence token: bumped by each projects fetch and each optimistic add/remove; a fetch applies only if unchanged since it started. */
+  const projectsSeq = useRef(0);
+  const liveStaleRef = useRef(liveStale);
+  liveStaleRef.current = liveStale;
 
   // Projects + restore the last selection.
   useEffect(() => {
+    projectsLastFetch.current = Date.now();
     api.projects().then((list) => {
       setProjects(list);
       const saved = lsJson<Current | null>(LS_CURRENT, null);
@@ -175,9 +236,11 @@ export function App() {
   useEffect(() => { lsSet(LS_SIDEBAR, collapsed ? "1" : "0"); }, [collapsed]);
 
   // Ctrl/Cmd+B toggles the sidebar. Only contenteditable would give it another meaning (bold).
+  // Skipped while the settings modal is open (⌘K/⌘1-9 already guard on it).
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== "b") return;
+      if (settingsOpen) return;
       const t = e.target as HTMLElement | null;
       if (t?.isContentEditable) return;
       e.preventDefault();
@@ -185,7 +248,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [settingsOpen]);
 
   // Browser permission can change behind our back.
   useEffect(() => {
@@ -204,31 +267,20 @@ export function App() {
     } catch { /* keep the previous list; the next poll retries */ }
   }, []);
 
-  // The sidebar is one flat list across every project, so all of them are polled.
-  const available = projects.filter((p) => !p.missing);
-  const pollKey = available.map((p) => p.id).join("|");
-  useEffect(() => {
-    if (!pollKey) return;
-    const ids = pollKey.split("|");
-    let last = 0;
-    const poll = () => {
-      const now = Date.now();
-      if (document.visibilityState === "hidden" && (!notifyActiveRef.current || now - last < HIDDEN_POLL_MS - 500)) return;
-      last = now;
-      ids.forEach((id) => void refreshProjectGraphs(id));
-    };
-    poll();
-    const timer = setInterval(poll, 5000);
-    document.addEventListener("visibilitychange", poll);
-    return () => { clearInterval(timer); document.removeEventListener("visibilitychange", poll); };
-  }, [pollKey, refreshProjectGraphs]);
-
-  // No graph open in the active project: open the first one (never while drafting a new graph).
-  const activeGraphs = projectId ? graphsByProject[projectId] : undefined;
-  useEffect(() => {
-    if (draft || !projectId || name || !activeGraphs?.length) return;
-    setCurrent({ projectId, name: activeGraphs[0]!.name });
-  }, [draft, projectId, name, activeGraphs]);
+  // Re-fetch projects so externally moved/added folders appear; failures keep the previous list.
+  // A response is dropped if an optimistic add/remove (or a newer fetch) bumped the sequence while it was in flight.
+  const refreshProjects = useCallback(async () => {
+    const now = Date.now();
+    if (now - projectsLastFetch.current < 4000) return;
+    projectsLastFetch.current = now;
+    const seq = ++projectsSeq.current;
+    try {
+      const list = await api.projects();
+      if (seq !== projectsSeq.current) return;
+      setProjects(list);
+      setProjectsLoaded(true);
+    } catch { /* keep the previous list; the next poll/focus retries */ }
+  }, []);
 
   const refresh = useCallback(async () => {
     if (!name || !client) return;
@@ -240,10 +292,51 @@ export function App() {
     catch (e) { setError(String(e)); }
   }, [client, name]);
 
+  // The sidebar is one flat list across every project, so all of them are polled.
+  const available = projects.filter((p) => !p.missing);
+  const pollKey = available.map((p) => p.id).join("|");
+  useEffect(() => {
+    if (!pollKey) return;
+    const ids = pollKey.split("|");
+    let last = 0;
+    const poll = () => {
+      const now = Date.now();
+      if (document.visibilityState === "hidden" && (!notifyActiveRef.current || now - last < HIDDEN_POLL_MS - 500)) return;
+      last = now;
+      void refreshProjects();
+      ids.forEach((id) => void refreshProjectGraphs(id));
+      // Dead SSE never restocks `live`; reload the open graph so data.live (see effLive) stays fresh.
+      if (liveStaleRef.current) void refresh();
+    };
+    poll();
+    const timer = setInterval(poll, 5000);
+    document.addEventListener("visibilitychange", poll);
+    return () => { clearInterval(timer); document.removeEventListener("visibilitychange", poll); };
+  }, [pollKey, refreshProjectGraphs, refreshProjects, refresh]);
+
+  // A folder moved/added while away shows up on return, even when no project poll is running.
+  // stale SSE: also recreate the (CLOSED) EventSource — one attempt per focus, no loop.
+  useEffect(() => {
+    const onFocus = () => {
+      void refreshProjects();
+      if (liveStaleRef.current) setEsRetry((c) => c + 1);
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [refreshProjects]);
+
+  // No graph open in the active project: open the first one (never while drafting a new graph).
+  const activeGraphs = projectId ? graphsByProject[projectId] : undefined;
+  useEffect(() => {
+    if (draft || !projectId || name || !activeGraphs?.length) return;
+    setCurrent({ projectId, name: activeGraphs[0]!.name });
+  }, [draft, projectId, name, activeGraphs]);
+
   useEffect(() => {
     if (!name || !client) return;
     const ctl = new AbortController();
     setLive(null);
+    setLiveStale(false);
     client.graph(name, ctl.signal).then(setData).catch((e) => {
       if (ctl.signal.aborted) return;
       if (e instanceof ApiError && e.status === 404 && projectId) {
@@ -259,23 +352,37 @@ export function App() {
   useEffect(() => {
     if (!name || !client || !data?.live) return;
     const es = new EventSource(client.runStream(name));
-    es.addEventListener("state", (e) => setLive(JSON.parse((e as MessageEvent).data) as LiveRunState | null));
+    es.addEventListener("state", (e) => {
+      try {
+        setLive(JSON.parse((e as MessageEvent).data) as LiveRunState | null);
+        setLiveStale(false);
+      } catch { /* malformed frame: ignore, keep previous live */ }
+    });
+    es.addEventListener("error", () => setLiveStale(true));
     return () => es.close();
-  }, [client, name, Boolean(data?.live)]);
+  }, [client, name, Boolean(data?.live), esRetry]);
 
+  // Referenced ids belong to one graph: clear on switch, and prune ids deleted from it.
+  useEffect(() => { setReferencedIds([]); }, [curKey]);
   useEffect(() => {
     if (!data) return;
-    if (sel.type === "node" && !data.graph.nodes.some((n) => n.id === sel.id)) setSel({ type: "architect" });
+    if (sel.type === "node" && !data.graph.nodes.some((n) => n.id === sel.id)) { setSel({ type: "architect" }); setPanelTab("chat"); }
+    setReferencedIds((prev) => {
+      const next = prev.filter((id) => data.graph.nodes.some((n) => n.id === id));
+      return next.length === prev.length ? prev : next;
+    });
   }, [data, sel]);
 
   const select = (s: Selection) => {
     setSel(s);
+    setPanelTab(s.type === "node" ? "node" : "chat");
     setPhoneView((v) => phoneViewAfterSelect(v, s.type === "node"));
   };
-  const applyReset = (r: ReturnType<typeof startDraftState>["reset"]) => {
-    setData(r.data); setLive(r.live); setSel(r.selection); setError(r.error);
+  const applyReset = useCallback((r: ReturnType<typeof startDraftState>["reset"]) => {
+    setData(r.data); setLive(r.live); setLiveStale(false); setSel(r.selection); setError(r.error);
     setCanvasMode(r.canvasMode); setSeenProposalKey(r.seenProposalKey);
-  };
+    setPanelTab(r.selection.type === "node" ? "node" : "chat");
+  }, []);
   const openGraph = (pid: string, graphName: string | null) => {
     setDraft(null);
     setDrawerOpen(false);
@@ -284,16 +391,38 @@ export function App() {
     setCurrent(next.current);
     if (next.reset) applyReset(next.reset);
   };
-  const startDraft = (pid: string) => {
+  const startDraft = useCallback((pid: string) => {
     const next = startDraftState(current, draft, pid);
     setDraft(next.draft);
     setCurrent(next.current);
     applyReset(next.reset);
-  };
+  }, [current, draft, applyReset]);
+
+  // Ctrl/Cmd+N drafts a new graph in the current (else first usable) project, like the
+  // sidebar New button's draft path. Same guard shape as Ctrl/Cmd+B above: contenteditable
+  // keeps its meaning, everything else (inputs included) is handled; preventDefault only
+  // when a project actually resolves, so the browser shortcut survives otherwise.
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== "n") return;
+      if (settingsOpen) return;
+      const t = e.target as HTMLElement | null;
+      if (t?.isContentEditable) return;
+      const pid = projectId ?? projects.find((p) => !p.missing)?.id;
+      if (!pid) return;
+      e.preventDefault();
+      setDrawerOpen(false);
+      startDraft(pid);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [projectId, projects, startDraft, settingsOpen]);
   const projectAdded = (p: ProjectSummary) => {
+    projectsSeq.current++;
     setProjects((l) => (l.some((x) => x.id === p.id) ? l : [...l, p]));
   };
   const projectRemoved = (id: string) => {
+    projectsSeq.current++;
     const rest = projects.filter((p) => p.id !== id);
     setProjects(rest);
     graphRequests.current.delete(id);
@@ -308,13 +437,20 @@ export function App() {
     openGraph(pid, graphName);
     void refreshProjectGraphs(pid);
   };
+  // Background dispatch: the graph was created, but stay on a fresh draft in the same
+  // project (the ⌘N path) instead of opening it; the list refresh makes it appear.
+  const graphCreatedAndDraft = (pid: string) => {
+    void refreshProjectGraphs(pid);
+    setDrawerOpen(false);
+    startDraft(pid);
+  };
   const graphDeleted = (pid: string, graphName: string) => {
     const rest = (graphsByProject[pid] ?? []).filter((g) => g.name !== graphName);
     setGraphsByProject((m) => ({ ...m, [pid]: rest }));
     if (pid === projectId && graphName === name) {
       const next = rest[0]?.name ?? null;
       setCurrent({ projectId: pid, name: next });
-      setData(null); setLive(null); setSel({ type: "architect" });
+      setData(null); setLive(null); setSel({ type: "architect" }); setPanelTab("chat");
     }
     void refreshProjectGraphs(pid);
   };
@@ -336,6 +472,7 @@ export function App() {
       setSeenProposalKey(proposalKey);
       setCanvasMode("proposed");
       setSel({ type: "architect" });
+      setPanelTab("chat");
     } else if (!proposalKey && seenProposalKey) {
       setSeenProposalKey(null);
       setCanvasMode("current");
@@ -344,10 +481,65 @@ export function App() {
 
   const graphDiff = useMemo(() => proposal && graph ? diffGraph(graph, proposal.graph) : null, [proposal, graph]);
 
+  // While SSE is stale, `live` is frozen: read statuses/panels/run state from the polled snapshot (data.live, restocked by the poll above).
+  const effLive = liveStale ? (data?.live ?? null) : live;
+  // Run/pause + finish/reopen for the header button and the ⌘K palette. Finish/reopen
+  // mirror the sidebar row calls (finish keeps the server unsaved-work guard; the
+  // sidebar's force-after-refusal confirm flow is not replicated in the palette).
+  const toggleRun = async () => {
+    if (legacy || !client || !name) return;
+    try {
+      if (effLive?.status === "running") await client.pause(name); else await client.run(name);
+      await refresh();
+    } catch (e) { setError(e instanceof ApiError ? e.errors.join("; ") : String(e)); }
+  };
+  const finishCurrent = async () => {
+    if (!client || !name || !projectId) return;
+    try {
+      await client.finishGraph(name);
+      graphStatusChanged(projectId, name, "finished");
+      await refresh();
+    } catch (e) { setError(e instanceof ApiError ? e.errors.join("; ") : String(e)); }
+  };
+  const reopenCurrent = async () => {
+    if (!client || !name || !projectId) return;
+    try {
+      const { status } = await client.reopenGraph(name);
+      graphStatusChanged(projectId, name, status);
+      await refresh();
+    } catch (e) { setError(e instanceof ApiError ? e.errors.join("; ") : String(e)); }
+  };
+  // Run export bundle (graph + node status/transcripts, JSON) from the server; the anchor's
+  // navigation downloads it under the Content-Disposition filename. Same-origin GET, no auth headers.
+  const exportBundle = () => {
+    if (!client || !name) return;
+    const a = document.createElement("a");
+    a.href = client.exportUrl(name);
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
+  // Standalone HTML of the CURRENT graph (never a pending proposal), downloaded via a Blob URL.
+  const exportHtml = () => {
+    if (!graph) return;
+    try {
+      const html = buildPlanDiagramHtml(graph, { title: String(title || graph.name), goal: graph.goal });
+      const url = URL.createObjectURL(new Blob([html], { type: "text/html" }));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${graph.name.replace(/[/\\]/g, "-") || "graph"}-plan.html`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (e) {
+      setError(`Export HTML failed: ${(e as Error).message}`);
+    }
+  };
   const statuses: Record<string, RunNodeStatus> = graph
-    ? Object.fromEntries(graph.nodes.map((n) => [n.id, live?.nodes[n.id]?.status ?? "waiting"]))
+    ? Object.fromEntries(graph.nodes.map((n) => [n.id, effLive?.nodes[n.id]?.status ?? "waiting"]))
     : NO_STATUSES;
-  const inbox = live?.inbox.filter((i) => !i.resolved) ?? [];
+  const inbox = effLive?.inbox.filter((i) => !i.resolved) ?? [];
   const nodeById = (id: string) => graph?.nodes.find((n) => n.id === id);
   /** Nodes waiting on the user: an unresolved question or held command (failures are shown as failed). */
   const attention: Record<string, boolean> = {};
@@ -365,7 +557,7 @@ export function App() {
         selected: sel.type === "node" && sel.id === n.id, onClick: () => select({ type: "node", id: n.id }),
       });
       if (st === "failed") {
-        const why = live?.nodes[n.id]?.failure ?? inbox.find((i) => i.node === n.id && i.kind === "failed")?.text ?? "";
+        const why = effLive?.nodes[n.id]?.failure ?? inbox.find((i) => i.node === n.id && i.kind === "failed")?.text ?? "";
         failedRows.push(row("failed", why.slice(0, 120)));
       } else if (attention[n.id] || isHeldStatus(st)) {
         const it = inbox.find((i) => i.node === n.id && i.kind !== "failed");
@@ -388,12 +580,13 @@ export function App() {
   });
   const activityRows = [...failedRows, ...attentionRows, ...proposalRows, ...runningRows];
 
-  // Polled summaries with the open graph's live state merged over them (SSE is faster than the poll).
+  // Polled summaries with the open graph's live state merged over them (SSE is faster than the poll;
+  // while liveStale the polled values win).
   const mergedGraphs = useMemo(() => {
     const out: Record<string, GraphSummary[] | undefined> = {};
     for (const [pid, list] of Object.entries(graphsByProject)) {
       out[pid] = list?.map((g) => {
-        if (!live || !data || `${pid}/${g.name}` !== curKey) return g;
+        if (!live || liveStale || !data || `${pid}/${g.name}` !== curKey) return g;
         const counts: Record<string, number> = {};
         for (const n of Object.values(live.nodes)) counts[n.status] = (counts[n.status] ?? 0) + 1;
         return {
@@ -408,7 +601,67 @@ export function App() {
       });
     }
     return out;
-  }, [graphsByProject, live, data, curKey]);
+  }, [graphsByProject, live, liveStale, data, curKey]);
+
+  // ⌘K palette actions, from handlers/data already in App (no new fetches).
+  const paletteActions: PaletteAction[] = [];
+  const newGraphPid = projectId ?? projects.find((p) => !p.missing)?.id;
+  if (newGraphPid) paletteActions.push({
+    id: "new-graph", label: "New graph", hint: projects.find((p) => p.id === newGraphPid)?.name,
+    run: () => { setDrawerOpen(false); startDraft(newGraphPid); },
+  });
+  paletteActions.push({ id: "settings", label: "Settings", run: () => setSettingsOpen(true) });
+  if (!draft && client && name && graph && !legacy) {
+    if (graph.nodes.length) paletteActions.push({
+      id: "run-toggle",
+      label: effLive?.status === "running" ? "Pause run" : effLive ? "Resume run" : "Run graph",
+      run: () => void toggleRun(),
+    });
+    const curSummary = mergedGraphs[projectId!]?.find((g) => g.name === name);
+    if (curSummary?.status === "finished") {
+      paletteActions.push({ id: "reopen", label: "Reopen graph", run: () => void reopenCurrent() });
+    } else {
+      paletteActions.push({ id: "finish", label: "Finish graph", run: () => void finishCurrent() });
+    }
+  }
+
+  // Ctrl/Cmd+K toggles the palette; Ctrl/Cmd+1-9 opens the nth graph in visible sidebar
+  // order (search results while searching, else pinned->main->snoozed->settled as shown).
+  // Stricter guard than Ctrl/Cmd+B/N (contenteditable-only, kept as-is there): form
+  // fields keep their meaning here. Keys pressed inside sandboxed iframe previews
+  // never reach this listener — unfixable from the parent.
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
+      const t = e.target as HTMLElement | null;
+      const inForm = !!t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable);
+      if (e.key.toLowerCase() === "k") {
+        // Toggle-off first: with the palette open its input has focus, so the form guard must not block closing.
+        if (paletteOpen) { e.preventDefault(); setPaletteOpen(false); return; }
+        if (settingsOpen || inForm) return;
+        e.preventDefault();
+        setPaletteOpen(true);
+      } else if (/^[1-9]$/.test(e.key)) {
+        if (paletteOpen || settingsOpen || inForm) return;
+        let visible = searchGraphs(projects, mergedGraphs, query);
+        if (!query.trim()) {
+          // Mirror the rendered shelf order: pinned -> main -> snoozed (if shown) -> settled (if shown).
+          const flat = splitFlatGraphs(projects, mergedGraphs);
+          visible = [
+            ...flat.pinned, ...flat.main,
+            ...(lsGet("graphview:snoozed-shown") === "1" ? flat.snoozed : []),
+            ...(lsGet("graphview:settled-shown") === "1" ? flat.finished : []),
+          ];
+        }
+        const entry = visible[Number(e.key) - 1];
+        if (!entry) return;
+        e.preventDefault();
+        openGraph(entry.project.id, entry.graph.name);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [openGraph, paletteOpen, projects, query, settingsOpen, mergedGraphs]);
 
   const railAlert = useMemo(() => {
     let need = false;
@@ -446,10 +699,11 @@ export function App() {
   const openFromNotificationRef = useRef(openFromNotification);
   openFromNotificationRef.current = openFromNotification;
   useEffect(() => {
-    if (!pendingFocus.current || pendingFocus.current !== curKey || !data || (data.live && !live)) return;
+    if (!pendingFocus.current || pendingFocus.current !== curKey || !data || (data.live && !effLive)) return;
     pendingFocus.current = null;
     const target = data.graph.nodes.find((n) => attention[n.id]) ?? data.graph.nodes.find((n) => statuses[n.id] === "failed");
     setSel(target ? { type: "node", id: target.id } : { type: "architect" });
+    setPanelTab(target ? "node" : "chat");
   }); // runs after every render; cheap and guarded by the ref
 
   const toggleNotify = async () => {
@@ -480,6 +734,14 @@ export function App() {
       collapsed={isMobile ? false : collapsed} onToggleCollapsed={() => setCollapsed((c) => !c)} railAlert={railAlert}
       onOpenSettings={() => { setDrawerOpen(false); setSettingsOpen(true); }}
       notify={{ state: notifyState, hint: notifyHintShown, onToggle: () => void toggleNotify() }} />
+  );
+
+  // Drag handle on the sidebar's right edge (expanded desktop only; the phone drawer is fixed-width).
+  const sbHandle = !isMobile && !collapsed && (
+    <div className={"resizer sb-resizer" + (sbResizing ? " resizing" : "")} role="separator" aria-orientation="vertical" aria-label="Resize sidebar" tabIndex={0}
+      aria-valuenow={sbWidth} aria-valuemin={SB_MIN} aria-valuemax={SB_MAX} title="Drag to resize (double-click to reset)"
+      onPointerDown={sbDown} onPointerMove={sbMove} onPointerUp={sbUp} onPointerCancel={sbUp} onKeyDown={sbKey}
+      onDoubleClick={() => setSbPref(SB_DEFAULT)} />
   );
 
   const errorBar = error && (
@@ -520,7 +782,8 @@ export function App() {
         {errorBar}
         <main>
           <NewGraphPanel key={draft.projectId + draft.n} full client={dClient}
-            onCreated={(created) => graphCreated(draft.projectId, created)} />
+            onCreated={(created) => graphCreated(draft.projectId, created)}
+            onCreatedAndDraft={() => graphCreatedAndDraft(draft.projectId)} />
         </main>
       </div>
     );
@@ -535,36 +798,43 @@ export function App() {
     error ? newGraphButton : undefined);
   else {
     const running = Object.values(statuses).filter((s) => s === "running").length;
-    const isRunning = live?.status === "running";
-    const toggleRun = async () => {
-      if (legacy) return;
-      try {
-        if (isRunning) await client.pause(name); else await client.run(name);
-        await refresh();
-      } catch (e) { setError(e instanceof ApiError ? e.errors.join("; ") : String(e)); }
-    };
+    const isRunning = effLive?.status === "running";
+    // Live state, falling back to the initial snapshot (data.live) before the SSE stream connects.
+    const graphRunning = (effLive ?? data.live)?.status === "running";
     const projectName = projects.find((p) => p.id === projectId)?.name ?? projectId;
-    const waiting = legacy ? 0 : countRunAttention(live) + (proposal ? 1 : 0) + skillCount;
+    const waiting = legacy ? 0 : countRunAttention(effLive) + (proposal ? 1 : 0) + skillCount;
 
+    const nodeForPanel = sel.type === "node" ? nodeById(sel.id) : undefined;
+    const activeTab: PanelTab = panelTab === "node" && nodeForPanel ? "node" : "chat";
     let panel;
     if (graphDiff && canvasMode === "proposed" && sel.type === "node" && proposal) {
+      // Proposed-mode takeover, unchanged: the diff replaces the panel and the tabs hide with it.
       panel = <ProposalDiff key={projectId + graph.name + sel.id + proposal.createdAt}
         current={graph} proposalGraph={proposal.graph} diff={graphDiff} nodeId={sel.id}
         onBack={() => select({ type: "architect" })} />;
-    } else if (sel.type === "node" && nodeById(sel.id)) {
-      const node = nodeById(sel.id)!;
-      panel = <NodePanel key={projectId + graph.name + node.id} client={client} graph={graph} node={node} readOnly={!!legacy} status={statuses[node.id]!}
-        live={live?.nodes[node.id] ?? null} graphPr={live?.graphPr} inbox={inbox.filter((i) => i.node === node.id)}
-        onAction={() => void refresh()} onBack={() => select({ type: "architect" })} />;
     } else {
-      panel = <ArchitectPanel key={projectId + graph.name} client={client} graph={graph} readOnly={!!legacy} proposal={proposal ?? null}
-        actions={live?.actions ?? []} raises={inbox.filter((i) => i.kind === "raise" && i.to === "architect")}
-        skillProposals={data.skillProposals ?? []}
-        hasArchitect={data.architect !== false} architectModel={data.architectModel || graph.defaultModel}
-        onRefresh={() => void refresh()}
-        onReview={graphDiff ? () => setCanvasMode("proposed") : undefined}
-        onApprove={async () => { await client.approve(graph.name); setCanvasMode("current"); setSeenProposalKey(null); await refresh(); }}
-        onDiscard={async () => { await client.discard(graph.name); setCanvasMode("current"); setSeenProposalKey(null); await refresh(); }} />;
+      panel = (
+        <div className="panelcol">
+          <PanelTabs tab={activeTab} hasNode={!!nodeForPanel} onChange={setPanelTab} />
+          {activeTab === "node" && nodeForPanel ? (
+            <NodePanel key={projectId + graph.name + nodeForPanel.id} client={client} graph={graph} node={nodeForPanel} readOnly={!!legacy} graphRunning={graphRunning} status={statuses[nodeForPanel.id]!}
+              live={effLive?.nodes[nodeForPanel.id] ?? null} graphPr={effLive?.graphPr} inbox={inbox.filter((i) => i.node === nodeForPanel.id)}
+              onAction={() => void refresh()} onBack={() => select({ type: "architect" })} />
+          ) : (
+            <ArchitectPanel key={projectId + graph.name} client={client} graph={graph} readOnly={!!legacy} proposal={proposal ?? null}
+              actions={effLive?.actions ?? []} raises={inbox.filter((i) => i.kind === "raise" && i.to === "architect")}
+              skillProposals={data.skillProposals ?? []}
+              hasArchitect={data.architect !== false} architectModel={data.architectModel || graph.defaultModel}
+              referencedNodes={referencedIds.flatMap((id) => { const n = graph.nodes.find((x) => x.id === id); return n ? [{ id: n.id, title: n.title }] : []; })}
+              onRemoveReferenced={(id) => setReferencedIds((prev) => prev.filter((x) => x !== id))}
+              onClearReferenced={() => setReferencedIds([])}
+              onRefresh={() => void refresh()}
+              onReview={graphDiff ? () => setCanvasMode("proposed") : undefined}
+              onApprove={async () => { await client.approve(graph.name); setCanvasMode("current"); setSeenProposalKey(null); await refresh(); }}
+              onDiscard={async () => { await client.discard(graph.name); setCanvasMode("current"); setSeenProposalKey(null); await refresh(); }} />
+          )}
+        </div>
+      );
     }
 
     content = (
@@ -577,8 +847,13 @@ export function App() {
             <b title={graph.goal || title}>{title}</b>
           </div>
           <span className="spacer" />
-          <span className={"runstat " + (live?.status ?? "idle")} title="nodes run in the project folder; review with git diff">
-            {live ? `${live.status} · ${running} running` : "not run yet"}
+          <span className={"runstat " + (effLive?.status ?? "idle")} title="nodes run in the project folder; review with git diff">
+            {effLive ? `${effLive.status} · ${running} running` : "not run yet"}
+            {effLive?.usage && usageAmountLabel(effLive.usage) && (
+              <span title={usageTitle(effLive.usage)}
+                style={effLive.budget === "warn" ? { color: "var(--attention)" } : effLive.budget === "stop" ? { color: "var(--failed)" } : undefined}>
+                · {usageAmountLabel(effLive.usage)}
+              </span>)}
           </span>
           {waiting > 0 && <span className="waiting-note"><span className="bang">!</span>{waiting} waiting on you</span>}
           {isMobile && (
@@ -586,17 +861,22 @@ export function App() {
               <button type="button" className={phoneView === "canvas" ? "active" : ""} aria-pressed={phoneView === "canvas"}
                 onClick={() => setPhoneView("canvas")}>Canvas</button>
               <button type="button" className={phoneView === "panel" ? "active" : ""} aria-pressed={phoneView === "panel"}
-                onClick={() => setPhoneView("panel")}>{sel.type === "node" ? "Node" : "Chat"}</button>
+                onClick={() => setPhoneView("panel")}>{activeTab === "node" ? "Node" : "Chat"}</button>
             </div>
           )}
+          <button className="sm" title="Download this graph as a standalone HTML plan" onClick={exportHtml}>Export HTML</button>
+          <button className="sm" title="Download this run as a JSON bundle (graph, node status and transcripts; secrets redacted best-effort)" onClick={exportBundle}>Export bundle</button>
           <button className={"sm run-btn" + (isRunning ? "" : " primary")} onClick={() => void toggleRun()} disabled={!!legacy || !graph.nodes.length}>
-            {isRunning ? <><Icon.Pause /> Pause</> : <><Icon.Play /> {live ? "Resume run" : "Run graph"}</>}
+            {isRunning ? <><Icon.Pause /> Pause</> : <><Icon.Play /> {effLive ? "Resume run" : "Run graph"}</>}
           </button>
         </header>
         {errorBar}
         <Workspace phoneView={phoneView}
           canvas={<ReactFlowProvider key={projectId + graph.name}>
-            <Canvas graph={graph} statuses={statuses} selection={sel} onSelect={select} live={live} attention={attention} legacy={legacy}
+            <Canvas graph={graph} statuses={statuses} selection={sel} onSelect={select}
+              referencedIds={referencedIds.filter((id) => graph.nodes.some((n) => n.id === id))} onToggleRef={toggleRef}
+              onSetRefs={setRefs} graphKey={curKey ?? undefined}
+              live={effLive} attention={attention} legacy={legacy}
               diff={proposal && graphDiff ? { current: graph, proposalGraph: proposal.graph, diff: graphDiff } : null}
               mode={proposal ? canvasMode : "current"} onModeChange={setCanvasMode} />
           </ReactFlowProvider>}
@@ -607,7 +887,8 @@ export function App() {
 
   return (
     <>
-      {sidebar}
+      <div className={"sb-wrap" + (sbResizing ? " sb-resizing" : "")} style={{ "--sb-w": `${sbWidth}px` } as CSSProperties}>{sidebar}</div>
+      {sbHandle}
       {drawerVisible(isMobile, drawerOpen) && (
         <div className="drawer-backdrop" onClick={() => setDrawerOpen(false)} aria-hidden="true" />
       )}
@@ -616,6 +897,14 @@ export function App() {
         <Notifier key={pollKey} snapshots={snapshots} onOpen={(k) => openFromNotificationRef.current(k)} />
       )}
       {settingsOpen && <SettingsDialog projectId={projectId} onClose={() => setSettingsOpen(false)} />}
+      {paletteOpen && (
+        <Palette onClose={() => setPaletteOpen(false)}
+          projects={projects} graphsByProject={mergedGraphs}
+          nodes={draft ? [] : (graph?.nodes ?? [])}
+          actions={paletteActions}
+          onOpenGraph={(pid, g) => { setPaletteOpen(false); openGraph(pid, g); }}
+          onSelectNode={(id) => { setPaletteOpen(false); select({ type: "node", id }); }} />
+      )}
     </>
   );
 }

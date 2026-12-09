@@ -235,6 +235,36 @@ svg.ic { width: 14px; height: 14px; flex: none; fill: none; stroke: currentColor
 main.resizing { user-select: none; -webkit-user-select: none; cursor: col-resize; }
 main.resizing > :not(.resizer) { pointer-events: none; }
 
+/* Sidebar width wrapper: carries --sb-w (set inline by App) to the sidebar; the
+   phone drawer is fixed-position, so the wrapper dissolves there (mobile.css widths win). */
+.sb-wrap { flex: none; display: flex; min-height: 0; }
+.sb-wrap.sb-resizing { user-select: none; -webkit-user-select: none; }
+.sb-wrap.sb-resizing #inbox.sidebar { transition: none; }
+.sb-resizer.resizing::before { background: var(--accent); width: 2px; margin-left: -1px; }
+@media (max-width: 759px) { .sb-wrap { display: contents; } }
+
+/* Right panel column: the Chat | Node tab bar above whichever panel is shown.
+   The column carries the --panel-w width/border so aside.panel can fill it. */
+.panelcol {
+  display: flex; flex-direction: column; flex: none; width: var(--panel-w, 440px);
+  min-width: 0; min-height: 0; background: var(--bg); border-left: 1px solid var(--line-soft);
+}
+.panelcol > aside.panel { flex: 1; min-height: 0; width: 100%; border-left: 0; }
+.panel-tabs { flex: none; display: flex; gap: 2px; padding: 6px 12px; background: var(--bg); border-bottom: 1px solid var(--line-soft); }
+button.panel-tab {
+  min-height: 26px; padding: 4px 10px; background: transparent; border-color: transparent;
+  color: var(--muted); font-size: 12px; font-weight: 500; border-radius: var(--radius-sm);
+}
+button.panel-tab:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
+button.panel-tab[aria-selected="true"] { background: var(--bg-active); color: var(--text); }
+@media (max-width: 759px) {
+  /* mobile.css hides/shows aside.panel as a direct child of main; the column takes that role here. */
+  main > .panelcol { flex: 1 1 auto; width: 100%; min-width: 0; }
+  main.phone-canvas > .panelcol { display: none; }
+  main.phone-panel > .panelcol { display: flex; flex: 1 1 auto; width: 100%; min-width: 0; }
+  button.panel-tab { min-height: 40px; padding: 6px 12px; font-size: 13px; }
+}
+
 /* slim top bar: "project / graph" (full names wrap, never ellipsised) + status text + run control */
 header {
   flex: none; min-height: 40px; display: flex; gap: 12px; align-items: center; padding: 4px 12px 4px 16px;
@@ -318,7 +348,7 @@ textarea::placeholder, input.txt::placeholder { color: var(--muted); opacity: .8
 
 /* --- Sidebar (T3 Code look): 256px, flat graph list, borderless search ---- */
 #inbox.sidebar {
-  width: 256px; flex: none; display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+  width: var(--sb-w, 256px); flex: none; display: flex; flex-direction: column; min-height: 0; overflow: hidden;
   background: var(--panel); border-right: 1px solid var(--line-soft);
   transition: width 180ms ease;
 }
@@ -339,14 +369,14 @@ button.sb-toggle svg.ic { width: 15px; height: 15px; }
 .raildot.failed { background: var(--failed); }
 .raildot.attention { background: var(--attention); }
 
-.sb-body { flex: 1; min-height: 0; width: 256px; display: flex; flex-direction: column; }
+.sb-body { flex: 1; min-height: 0; width: var(--sb-w, 256px); display: flex; flex-direction: column; }
 .sb-body[hidden] { display: none; }
 
 /* Header row: inline search field (rounded, borderless) + scope/new-graph icon buttons. */
 .sb-top { position: relative; flex: none; display: flex; align-items: center; gap: 4px; padding: 4px 8px 6px; }
 .sb-search {
   flex: 1 1 auto; min-width: 0; height: 32px; display: flex; align-items: center; gap: 8px;
-  padding: 0 4px 0 8px; border-radius: var(--radius-sm); color: var(--muted);
+  padding: 0 4px 0 8px; border-radius: 6px; color: var(--muted);
   background: transparent; transition: background var(--t), color var(--t), box-shadow var(--t);
 }
 .sb-search:hover, .sb-search:focus-within {
@@ -357,7 +387,7 @@ button.sb-toggle svg.ic { width: 15px; height: 15px; }
 .sb-search .sic svg.ic { width: 15px; height: 15px; }
 .sb-search input {
   flex: 1; min-width: 0; height: 100%; padding: 0; border: 0; background: transparent; outline: none;
-  color: inherit; font: 500 13px/1.3 var(--font-sans); resize: none;
+  color: inherit; font: 500 14px/1.3 var(--font-sans); resize: none;
 }
 .sb-search input::placeholder { color: var(--muted); opacity: 1; }
 .sb-search input::-webkit-search-cancel-button { display: none; }
@@ -399,6 +429,11 @@ button.sb-scope .chev svg.ic { width: 7px; height: 7px; }
 .project-menu .newg { margin: 2px 0 0; }
 
 .sb-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 0 8px 12px; }
+/* Flex column filling the scrollport height: Settled's mt-auto pins it to the bottom
+   when content is short, and collapses to 0 once content exceeds the viewport (normal scroll). */
+.sb-scroll-in { display: flex; flex-direction: column; min-height: 100%; }
+.sb-scroll-in > * { flex: none; }
+.sb-settled { margin-top: auto; }
 .sb-head { display: flex; align-items: center; justify-content: space-between; min-height: 28px; padding: 6px 4px 2px 8px; font-size: 12px; color: var(--muted); }
 .sb-note { padding: 4px 10px 8px; color: var(--muted); font-size: 12px; }
 
@@ -431,36 +466,48 @@ button.shelf .schev { display: inline-flex; transform: rotate(-90deg); transitio
 button.shelf .schev.open { transform: rotate(0deg); }
 button.shelf .schev svg.ic { width: 11px; height: 11px; }
 
+/* "Pinned" shelf header: plain .sb-head row (always expanded, above the main list). */
+.pinned-head { margin-top: 2px; }
+/* Pressed row actions (pin / snooze toggles) stay visibly on. */
+button.iconbtn[aria-pressed="true"] { color: var(--accent-text); }
+/* Delayed-finish undo toast (above the footer while a finish is pending). */
+.finish-toast { flex: none; display: flex; align-items: center; gap: 8px; margin: 0 8px 6px; padding: 6px 8px 6px 10px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-sm); font-size: 12px; }
+.finish-toast span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 /* graph rows: single-line title, soft hover/active fills, right-side status icon (no border, no dot) */
 .trow { position: relative; display: flex; align-items: center; gap: 6px; min-height: 32px; padding: 5px 4px 5px 10px; margin: 1px 0; border-radius: var(--radius-sm); cursor: pointer; transition: background var(--t); }
 .trow:hover { background: var(--bg-hover); }
 .trow.active { background: var(--bg-active); }
-.trow .tname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 500; line-height: 1.35; }
+.trow:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.trow .tname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 500; line-height: 1.35; }
 .trow .tname .tproj { color: var(--muted); font-weight: 400; }
 /* Settled (finished) graphs: receded text, sorted to the very bottom. */
-.trow.settled .tname { color: color-mix(in srgb, var(--text) 55%, transparent); }
+.trow.settled .tname { color: color-mix(in srgb, var(--text) 75%, transparent); }
 .trow.settled:hover .tname { color: var(--text); }
 /* Right-side status icon (T3 status set): one small coloured icon replaces the old status dot. */
-.trow .tstat { flex: none; display: inline-flex; color: var(--waiting); }
-.trow .tstat svg.ic { width: 14px; height: 14px; }
+.trow .tstat { flex: none; display: inline-flex; color: var(--waiting); transition: opacity var(--t); pointer-events: none; }
+.trow .tstat svg.ic { width: 16px; height: 16px; }
 .trow .tstat.failed { color: var(--failed); }
 .trow .tstat.attention { color: var(--arch); }
 .trow .tstat.running { color: var(--running); }
 .trow .tstat.done { color: var(--done); }
 .trow .tstat.draft { color: var(--muted); }
 .trow .tstat.waiting { color: var(--waiting); }
-.trow .graph-acts { flex: none; display: inline-flex; align-items: center; gap: 2px; }
-.trow .graph-acts .hov { opacity: 0; transition: opacity var(--t); }
-.trow:hover .graph-acts .hov, .trow:focus-within .graph-acts .hov { opacity: 1; }
-.trow.settled .del { opacity: 0; }
-.trow.settled:hover .del, .trow.settled:focus-within .del { opacity: 1; }
-.trow .del { flex: none; opacity: 0; transition: opacity var(--t), background var(--t), color var(--t); }
-.trow:hover .del, .trow:focus-within .del { opacity: 1; }
-.trow:hover .bang.hide-on-hover { display: none; }
+/* Row actions overlay the right edge (no layout width when hidden) so the
+   status icon sits flush right and titles use the full row width; the status
+   icon / "!" badge fade out while the actions are shown. */
+.trow .graph-acts { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); display: inline-flex; align-items: center; gap: 2px; opacity: 0; pointer-events: none; transition: opacity var(--t); }
+.trow:hover .graph-acts, .trow:focus-within .graph-acts { opacity: 1; pointer-events: auto; }
+.trow .graph-acts .del { flex: none; }
+.trow:hover .tstat, .trow:focus-within .tstat { opacity: 0; }
+.trow:hover .bang.hide-on-hover, .trow:focus-within .bang.hide-on-hover { display: none; }
+/* Relative last-activity time in the right slot; the row actions overlay it on hover/focus. */
+.trow .trel { flex: none; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.trow:hover .trel, .trow:focus-within .trel { display: none; }
 .trow.confirm { cursor: default; background: var(--bg-hover); }
 .trow .confirmbox { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; }
 .trow .confirmbox span { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 12px; }
-.pchildren .errors, .sb-scroll > .errors { margin: 4px 4px 6px; }
+.sb-scroll .errors { margin: 4px 4px 6px; }
 .pconfirm { margin: 2px 4px 6px; padding: 8px; border-left: 2px solid var(--you); background: var(--surface); border-radius: var(--radius-sm); font-size: 12px; display: flex; flex-direction: column; gap: 6px; }
 .pconfirm .row { display: flex; gap: 6px; justify-content: flex-end; }
 
@@ -492,6 +539,36 @@ button.donetoggle:hover:not(:disabled) { background: var(--bg-hover); color: var
 button.donetoggle .chev { display: grid; place-items: center; width: 16px; transition: transform var(--t); }
 button.donetoggle .chev.open { transform: rotate(90deg); }
 button.donetoggle .chev svg.ic { width: 12px; height: 12px; }
+
+/* --- Command palette (⌘K): settings-dialog shell, top-anchored ------------- */
+.pal-backdrop {
+  position: fixed; inset: 0; z-index: 1000; display: flex; align-items: flex-start; justify-content: center;
+  padding: 12vh 16px 16px; background: var(--scrim);
+}
+.pal-dialog {
+  display: flex; flex-direction: column; width: min(560px, 100%); max-height: 70vh;
+  background: var(--surface); color: var(--text); border: 1px solid var(--line);
+  border-radius: var(--radius-lg); box-shadow: var(--shadow-pop); overflow: hidden; outline: none;
+}
+.pal-input {
+  flex: none; width: 100%; padding: 13px 16px; border: 0; border-bottom: 1px solid var(--line-soft);
+  background: transparent; color: var(--text); font: 500 15px/1.3 var(--font-sans); outline: none;
+}
+.pal-input::placeholder { color: var(--muted); }
+.pal-list { flex: 1; min-height: 0; overflow-y: auto; padding: 6px; }
+.pal-opt {
+  display: flex; align-items: baseline; gap: 10px; padding: 7px 10px; border-radius: var(--radius-sm);
+  cursor: pointer; transition: background var(--t);
+}
+.pal-opt.active { background: var(--bg-active); }
+.pal-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pal-sub { flex: none; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.pal-empty { padding: 10px; color: var(--muted); font-size: 12px; }
+.pal-foot { flex: none; padding: 7px 12px; border-top: 1px solid var(--line-soft); color: var(--muted); font-size: 11px; }
+@media (max-width: 620px) {
+  .pal-backdrop { padding: 8px; }
+  .pal-dialog { width: 100%; }
+}
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0.01ms !important; }

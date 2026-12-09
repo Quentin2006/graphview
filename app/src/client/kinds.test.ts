@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { Graph, GraphNode } from "../shared/types.ts";
+import type { NodeUsage } from "../shared/runstate.ts";
 import { nodeKind, analyzeWorkspaces } from "../shared/validate.ts";
-import { attemptLabel, branchTint, conditionChoice, conditionRouteEdges, conditionRoutesLabel, edgeStroke, hasExtraCardLine, joinModeLabel, kindCardDetail, kindGlyph, kindLabel, loopPassLabel, milestoneSpecLabel, outputTail, parseCommitRequest, pickByLabel, pickQuestionOptions, questionOptions, routeEdgeState, routeEdgeStyle, shortHash } from "./kinds.ts";
+import { askOptionsFor, attemptLabel, branchTint, conditionChoice, conditionRouteEdges, conditionRoutesLabel, edgeStroke, formatTokenCount, hasExtraCardLine, joinModeLabel, kindCardDetail, kindGlyph, kindLabel, loopPassLabel, milestoneSpecLabel, outputTail, parseCommitRequest, pickByLabel, pickQuestionOptions, questionOptions, routeEdgeState, routeEdgeStyle, shortHash, usageAmountLabel, usageLabel, usageTitle } from "./kinds.ts";
 import { displayStatus, finishedCount, isFinishedStatus, ST } from "./status.ts";
 
 const n = (extra: Partial<GraphNode> = {}): GraphNode => ({
@@ -22,8 +23,11 @@ describe("kind helpers", () => {
 
   it("condition card lists route names and reserves a detail line", () => {
     const cond = n({ kind: "condition", condition: { routes: [{ name: "pass", description: "p" }, { name: "fail", description: "f" }], default: "fail" } });
-    expect(conditionRoutesLabel(cond)).toBe("pass · fail");
-    expect(kindCardDetail(cond)).toBe("pass · fail");
+    expect(conditionRoutesLabel(cond)).toBe("pass, fail");
+    expect(kindCardDetail(cond)).toBe("pass, fail");
+    const many = n({ kind: "condition", condition: { routes: [{ name: "pass", description: "p" }, { name: "fail", description: "f" }, { name: "retry", description: "r" }, { name: "skip", description: "s" }] } });
+    expect(conditionRoutesLabel(many)).toBe("pass, fail +2");
+    expect(conditionRoutesLabel(many, true)).toBe("pass, fail, retry, skip");
     expect(hasExtraCardLine(cond)).toBe(true);
     expect(kindCardDetail(n({ kind: "condition" }))).toBe("");
     expect(hasExtraCardLine(n({ kind: "condition" }))).toBe(false);
@@ -186,11 +190,24 @@ describe("kind helpers", () => {
   });
 
   it("shows question options from the inbox field or older text", () => {
-    expect(questionOptions("Which branch?", ["pick-x", "pick-y"])).toEqual(["pick-x", "pick-y"]);
-    expect(questionOptions("Which branch?\nOptions:\n1. pick-x\n2. pick-y\n")).toEqual(["pick-x", "pick-y"]);
-    expect(questionOptions("Choose one\nchoices:\n- A\n- B\n")).toEqual(["A", "B"]);
+    expect(questionOptions("Which branch?", ["pick-x", "pick-y"])).toEqual([{ id: "pick-x", label: "pick-x" }, { id: "pick-y", label: "pick-y" }]);
+    expect(questionOptions("Which branch?\nOptions:\n1. pick-x\n2. pick-y\n")).toEqual([{ id: "pick-x", label: "pick-x" }, { id: "pick-y", label: "pick-y" }]);
+    expect(questionOptions("Choose one\nchoices:\n- A\n- B\n")).toEqual([{ id: "A", label: "A" }, { id: "B", label: "B" }]);
     expect(questionOptions("Which branch?")).toEqual([]);
     expect(questionOptions("")).toEqual([]);
+  });
+
+  it("normalizes typed, legacy string and mixed ask options to {id,label}", () => {
+    expect(askOptionsFor(undefined)).toEqual([]);
+    expect(askOptionsFor(null)).toEqual([]);
+    expect(askOptionsFor([])).toEqual([]);
+    expect(askOptionsFor(["pick-x"])).toEqual([{ id: "pick-x", label: "pick-x" }]);
+    expect(askOptionsFor([{ id: "a", label: "Alpha" }])).toEqual([{ id: "a", label: "Alpha" }]);
+    expect(askOptionsFor(["x", { id: "y", label: "Why" }])).toEqual([{ id: "x", label: "x" }, { id: "y", label: "Why" }]);
+    expect(questionOptions("Which?", [{ id: "a", label: "Alpha" }, { id: "b", label: "Beta" }]))
+      .toEqual([{ id: "a", label: "Alpha" }, { id: "b", label: "Beta" }]);
+    expect(questionOptions("Which?", ["x", { id: "y", label: "Why" }]))
+      .toEqual([{ id: "x", label: "x" }, { id: "y", label: "Why" }]);
   });
 
   it("offers branch roots for an old pick-one question without an options field", () => {
@@ -203,11 +220,57 @@ describe("kind helpers", () => {
         { from: "try1", to: "pick", label: "A" }, { from: "try2", to: "pick", label: "B" },
       ],
     };
-    expect(pickQuestionOptions(join, graph, "Which solution?", undefined)).toEqual(["try1", "try2"]);
-    expect(pickQuestionOptions(join, graph, "Which?", ["custom"])).toEqual(["custom"]);
-    expect(pickQuestionOptions(join, graph, "Which?\nOptions:\n- one\n- two")).toEqual(["one", "two"]);
+    expect(pickQuestionOptions(join, graph, "Which solution?", undefined)).toEqual([{ id: "try1", label: "try1" }, { id: "try2", label: "try2" }]);
+    expect(pickQuestionOptions(join, graph, "Which?", ["custom"])).toEqual([{ id: "custom", label: "custom" }]);
+    expect(pickQuestionOptions(join, graph, "Which?", [{ id: "c1", label: "Choice 1" }])).toEqual([{ id: "c1", label: "Choice 1" }]);
+    expect(pickQuestionOptions(join, graph, "Which?", ["x", { id: "y", label: "Why" }])).toEqual([{ id: "x", label: "x" }, { id: "y", label: "Why" }]);
+    expect(pickQuestionOptions(join, graph, "Which?\nOptions:\n- one\n- two")).toEqual([{ id: "one", label: "one" }, { id: "two", label: "two" }]);
     expect(pickQuestionOptions(n({ id: "agent" }), graph, "Which?")).toEqual([]);
     expect(pickQuestionOptions(n({ id: "m", kind: "join", join: { mode: "merge-all" } }), graph, "Which?")).toEqual([]);
+  });
+
+  it("formats token counts compactly and hides absent/zero amounts", () => {
+    expect(formatTokenCount(0)).toBe("0 tok");
+    expect(formatTokenCount(999)).toBe("999 tok");
+    expect(formatTokenCount(12_400)).toBe("12.4k tok");
+    expect(formatTokenCount(1_000_000)).toBe("1M tok");
+    expect(formatTokenCount(1_500_000)).toBe("1.5M tok");
+    const base = { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, costTotal: 0, byModel: {}, known: true };
+    expect(usageAmountLabel(base)).toBe("15 tok");
+    expect(usageAmountLabel({ ...base, totalTokens: 0 })).toBe("");
+    expect(usageAmountLabel({ ...base, known: false })).toBe("");
+    expect(usageAmountLabel(undefined)).toBe("");
+  });
+
+  it("labels a node's usage, with unknown only when a snapshot was never captured", () => {
+    const live = (usage?: NodeUsage) => ({ status: "done" as const, conversationId: 1, ...(usage ? { usage } : {}) });
+    const u = { input: 9000, output: 3400, cacheRead: 0, cacheWrite: 0, totalTokens: 12_400, costTotal: 0.01, byModel: {}, known: true };
+    expect(usageLabel(null)).toBe("");
+    expect(usageLabel(live())).toBe("");
+    expect(usageLabel(live({ ...u, totalTokens: 0, known: true }))).toBe("");
+    expect(usageLabel(live({ ...u, known: false }))).toBe("usage unknown");
+    expect(usageLabel(live(u))).toBe("12.4k tok");
+  });
+
+  it("puts catalog cost in the title only, suppressed for subscription providers", () => {
+    const model = (costTotal: number) => ({ input: 100, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 150, costTotal });
+    const u = { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 150, costTotal: 0.03,
+      byModel: { "anthropic/claude-x": model(0.03) }, known: true };
+    expect(usageTitle(u)).toContain("150 tokens");
+    expect(usageTitle(u)).toContain("~$0.03 catalog cost");
+    // Subscription-billed providers: their cost must never appear, even aggregated.
+    const sub = { ...u, costTotal: 5, byModel: { "openai-codex/gpt-x": model(5) } };
+    expect(usageTitle(sub)).not.toContain("$");
+    const copilot = { ...u, costTotal: 5, byModel: { "github-copilot/gpt-x": model(5) } };
+    expect(usageTitle(copilot)).not.toContain("$");
+    // No per-model breakdown: the aggregate costTotal must not leak either.
+    expect(usageTitle({ ...u, costTotal: 5, byModel: {} })).not.toContain("$");
+    // Mixed: only the non-suppressed model's cost is shown.
+    const mixed = { ...u, costTotal: 5.03, byModel: { "anthropic/claude-x": model(0.03), "openai-codex/gpt-x": model(5) } };
+    expect(usageTitle(mixed)).toContain("~$0.03 catalog cost");
+    expect(usageTitle(mixed)).not.toContain("5.03");
+    expect(usageTitle({ ...u, known: false })).toContain("unknown");
+    expect(usageTitle(undefined)).toBe("");
   });
 
   it("shows only the tail of a long command output and handles empty output", () => {

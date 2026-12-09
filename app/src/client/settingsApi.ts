@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useState } from "react";
 import type {
-  CustomEndpoint, EndpointInput, EndpointPatch, LoginAnswer, LoginStarted, LoginState, LoginType, ModelOption, ModelsRefreshResult,
-  PodmanStatus, PrBackend, ProbeInput, ProbeResult, ProviderStatus, SettingsPatch, SettingsView, TestResult, RunSettings,
+  CustomEndpoint, EndpointInput, EndpointPatch, HostReview, LoginAnswer, LoginStarted, LoginState, LoginType, ModelOption, ModelsRefreshResult,
+  PodmanStatus, PrBackend, ProbeInput, ProbeResult, ProviderStatus, SettingsPatch, SettingsView, TestResult, RunSettings, WebhookStatus,
 } from "../shared/settings.ts";
+import type { AutomationCreateInput, AutomationPatch, AutomationRecord } from "../shared/automations.ts";
+import type { LibrarySummary } from "../shared/library.ts";
+
+export type { AutomationCreateInput, AutomationPatch, AutomationRecord } from "../shared/automations.ts";
 
 export type {
-  CustomEndpoint, EndpointInput, EndpointPatch, LoginAnswer, LoginState, LoginType, ModelOption,
-  PodmanStatus, PrBackend, ProbeInput, ProbeResult, ProviderStatus, SettingsPatch, SettingsView, TestResult,
+  CustomEndpoint, EndpointInput, EndpointPatch, HostReview, LoginAnswer, LoginState, LoginType, ModelOption,
+  PodmanStatus, PrBackend, ProbeInput, ProbeResult, ProviderStatus, SettingsPatch, SettingsView, TestResult, WebhookStatus,
 };
 export type {
   EndpointApi, EndpointModel, LoginEvent, LoginPrompt, ModelRole, ModelSettings,
@@ -49,6 +53,11 @@ export const getSettings = (signal?: AbortSignal) => send("GET", "/api/settings"
 export const putSettings = (patch: SettingsPatch) => send("PUT", "/api/settings", patch).then((r) => json<SettingsView>(r));
 export const putRunSettings = (patch: NonNullable<SettingsPatch["run"]>) =>
   send("PUT", "/api/settings/run", patch).then((r) => json<RunSettings>(r));
+/** Server-side notify webhook status; the URL itself is never returned. */
+export const getWebhookStatus = (signal?: AbortSignal) => send("GET", "/api/settings/webhook", undefined, signal).then((r) => json<WebhookStatus>(r));
+/** Set (`url`) or clear (`null`) the server-side notify webhook URL. */
+export const putWebhookUrl = (webhookUrl: string | null) =>
+  send("PUT", "/api/settings/webhook", { webhookUrl }).then((r) => json<WebhookStatus>(r));
 export const getModels = (signal?: AbortSignal) => send("GET", "/api/models", undefined, signal).then((r) => json<ModelOption[]>(r));
 export const refreshModels = (providers?: string[]) => send("POST", "/api/models/refresh", { providers }).then((r) => json<ModelsRefreshResult>(r));
 /** Cached Podman detection; `refresh` forces a recheck (the dialog's Re-check button). */
@@ -79,6 +88,33 @@ export const probeEndpoint = (input: ProbeInput) =>
   send("POST", "/api/endpoints/probe", input).then((r) => json<ProbeResult>(r));
 export const testEndpoint = (id: string, model?: string) =>
   send("POST", `/api/endpoints/${enc(id)}/test`, model ? { model } : {}).then((r) => json<TestResult>(r));
+
+/* --- Automations: project-scoped, on the per-project API base (see api.ts) -------------------- */
+
+const automationBase = (projectId: string) => `/api/projects/${enc(projectId)}/automations`;
+
+export const listAutomations = (projectId: string, signal?: AbortSignal) =>
+  send("GET", automationBase(projectId), undefined, signal).then((r) => json<AutomationRecord[]>(r));
+
+/** The server forces `projectId` from the route; the caller only supplies the rest. */
+export const createAutomation = (projectId: string, input: Omit<AutomationCreateInput, "projectId">) =>
+  send("POST", automationBase(projectId), { ...input, projectId }).then((r) => json<AutomationRecord>(r));
+
+export const updateAutomation = (projectId: string, id: string, patch: AutomationPatch) =>
+  send("PUT", `${automationBase(projectId)}/${enc(id)}`, patch).then((r) => json<AutomationRecord>(r));
+
+export const setAutomationEnabled = (projectId: string, id: string, enabled: boolean) =>
+  updateAutomation(projectId, id, { enabled });
+
+export const deleteAutomation = (projectId: string, id: string) =>
+  send("DELETE", `${automationBase(projectId)}/${enc(id)}`).then((r) => json<{ ok: true }>(r));
+
+export const runAutomationNow = (projectId: string, id: string) =>
+  send("POST", `${automationBase(projectId)}/${enc(id)}/run-now`).then((r) => json<AutomationRecord>(r));
+
+/** Template names usable as an automation target in this project (GET /library?kind=template). */
+export const listAutomationTemplates = (projectId: string, signal?: AbortSignal) =>
+  send("GET", `/api/projects/${enc(projectId)}/library?kind=template`, undefined, signal).then((r) => json<LibrarySummary[]>(r));
 
 /* --- useModels: GET /models loaded once, cached module-level ---------------- */
 

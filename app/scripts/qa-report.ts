@@ -73,6 +73,15 @@ function checkPlaywright(value: Json, exit: number): { counts: Record<string, nu
   if (counts.skipped) failures.push(fail('playwright.skipped', `${counts.skipped} skipped tests`));
   return { counts, failures };
 }
+function checkStatus(value: Json, exit: number, kind: string): { counts: Record<string, number>; failures: Finding[] } {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${kind} report must be an object`);
+  const status = (value as Record<string, unknown>).status;
+  const failures: Finding[] = [];
+  if (exit !== 0) failures.push(fail(`${kind}.exit`, `${kind} exited ${exit}`));
+  else if (status !== 'pass') failures.push(fail(`${kind}.status`, `${kind} reported ${String(status)}`));
+  const ok = exit === 0 && status === 'pass';
+  return { counts: positiveCounts({ passed: ok ? 1 : 0, failed: ok ? 0 : 1, skipped: 0, total: 1 }), failures };
+}
 function fixtureResult(name: string): Result {
   const base = dirname(fileURLToPath(import.meta.url));
   const value = parse(resolve(base, 'qa-fixtures', `${name}.json`));
@@ -105,16 +114,16 @@ else if (args[0] === '--fixture') {
   process.stdout.write(JSON.stringify(result, null, 2) + '\n');
   if (result.verdict === 'fail') process.exitCode = 1;
 } else {
-  if (args.length < 3) throw new Error('usage: qa-report.ts OUTPUT vitest|playwright REPORT EXIT [vitest|playwright REPORT EXIT ...]');
+  if (args.length < 3) throw new Error('usage: qa-report.ts OUTPUT vitest|playwright|typecheck|build REPORT EXIT [vitest|playwright|typecheck|build REPORT EXIT ...]');
   const [output, ...items] = args;
   const failures: Finding[] = [];
   const counts: Record<string, number> = {};
   for (let i = 0; i < items.length;) {
     const kind = items[i++]; const path = items[i++]; const exitText = items[i++];
-    if ((kind !== 'vitest' && kind !== 'playwright') || !path || !exitText || !/^\d+$/.test(exitText)) throw new Error('malformed report arguments');
+    if ((kind !== 'vitest' && kind !== 'playwright' && kind !== 'typecheck' && kind !== 'build') || !path || !exitText || !/^\d+$/.test(exitText)) throw new Error('malformed report arguments');
     const exit = Number(exitText);
     try {
-      const checked = kind === 'vitest' ? checkVitest(parse(path), exit) : checkPlaywright(parse(path), exit);
+      const checked = kind === 'vitest' ? checkVitest(parse(path), exit) : kind === 'playwright' ? checkPlaywright(parse(path), exit) : checkStatus(parse(path), exit, kind);
       Object.entries(checked.counts).forEach(([key, n]) => counts[`${kind}.${key}`] = n);
       failures.push(...checked.failures);
     } catch (error) { failures.push(fail(`${kind}.report`, String(error))); }

@@ -10,16 +10,19 @@ const execFileAsync = promisify(execFile);
 
 export interface GhResult { ok: boolean; code: number; stdout: string; stderr: string }
 export type GhRunner = (args: string[], opts: {
-  cwd?: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal;
+  cwd?: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal; timeoutMs?: number;
 }) => Promise<GhResult>;
 
 /** Default runner: real `gh`, with stderr carried in failed results. */
 export const systemGhRunner: GhRunner = async (args, opts = {}) => {
+  // Every gh call hits the GitHub API; bound it at 300s so a stalled request cannot hang the caller.
+  const timeoutMs = opts.timeoutMs ?? 300_000;
   try {
     const { stdout, stderr } = await execFileAsync("gh", args, {
       cwd: opts.cwd,
       env: { ...process.env, ...opts.env },
       signal: opts.signal,
+      timeout: timeoutMs,
       maxBuffer: 64 * 1024 * 1024,
     });
     return { ok: true, code: 0, stdout: String(stdout), stderr: String(stderr) };
@@ -28,7 +31,8 @@ export const systemGhRunner: GhRunner = async (args, opts = {}) => {
       ok: false,
       code: typeof err?.code === "number" ? err.code : 1,
       stdout: String(err?.stdout ?? ""),
-      stderr: String(err?.stderr ?? ""),
+      // With no caller signal, a killed child means the timeout fired (not an abort).
+      stderr: String(err?.stderr ?? "") || (err?.killed && !opts.signal ? `timed out after ${timeoutMs}ms` : ""),
     };
   }
 };
@@ -86,7 +90,7 @@ export async function pushBranch(args: {
   const ref = `refs/heads/${branch}`;
   // A literal commit has no upstream; Graphview fetches and pushes node refs explicitly.
   const argv = ["push", ...(sha ? [] : ["-u"]), "origin", `${sha ?? ref}:${ref}`];
-  const result = await runner(argv, hostRepo);
+  const result = await runner(argv, hostRepo, undefined, { timeoutMs: 300_000 });
   const detail = result.stderr.trim() || result.stdout.trim();
   return result.ok ? { ok: true } : { ok: false, error: `git ${argv.join(" ")} failed${detail ? `: ${detail}` : ""}` };
 }

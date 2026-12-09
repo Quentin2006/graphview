@@ -8,7 +8,7 @@ const node = (id: string, title: string, extra: Partial<GraphNode> = {}): GraphN
   output: { files: [`${id}.md`], summary: true },
   ...extra,
 });
-const edge = (from: string, to: string, label = "x", fork?: boolean): GraphEdge => ({ from, to, label, ...(fork === undefined ? {} : { fork }) });
+const edge = (from: string, to: string, label = "x", fork?: boolean, route?: string): GraphEdge => ({ from, to, label, ...(fork === undefined ? {} : { fork }), ...(route === undefined ? {} : { route }) });
 const graph = (nodes: GraphNode[], edges: GraphEdge[], extra: Partial<Graph> = {}): Graph => ({
   name: "t", goal: "goal", version: 1,  nodes, edges, ...extra,
 });
@@ -105,6 +105,25 @@ describe("diffGraph edges", () => {
     expect(diff.edges[0].after?.label).toBe("new");
     expect(diff.edges[2].before?.fork).toBeUndefined();
     expect(diff.edges[2].after?.fork).toBe(true);
+  });
+
+  it("detects route-only changes (same label/fork), including gaining or keeping a route", () => {
+    const before = graph([], [edge("a", "b", "same", undefined, "pass"), edge("c", "d", "same"), edge("e", "f", "same", undefined, "go")]);
+    const after = graph([], [edge("a", "b", "same", undefined, "fail"), edge("c", "d", "same", undefined, "now"), edge("e", "f", "same", undefined, "go")]);
+    const diff = diffGraph(before, after);
+    expect(diff.edges.map((e) => [e.key, e.status])).toEqual([
+      ["a→b", "changed"], ["c→d", "changed"], ["e→f", "unchanged"],
+    ]);
+    expect(diff.edges[0].before?.route).toBe("pass");
+    expect(diff.edges[0].after?.route).toBe("fail");
+    expect(diff.edges[1].before?.route).toBeUndefined();
+    expect(diff.edges[1].after?.route).toBe("now");
+    expect(diffSummaryLines(diff)).toEqual([
+      "+ edge a→b: same (route: fail)",
+      "+ edge c→d: same (route: now)",
+      "- edge a→b: same (route: pass)",
+      "- edge c→d: same",
+    ]);
   });
 });
 

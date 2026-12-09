@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { agent, deliveryFixture, edge, graphOf, milestone } from "../testing/delivery.ts";
+import { agent, deliveryFixture, edge, graphOf, milestone, until } from "../testing/delivery.ts";
 import { setRunSettings } from "./settings.ts";
 
 let fixture: ReturnType<typeof deliveryFixture>;
@@ -34,11 +34,18 @@ it("checks the reviewed tree and re-prompts the milestone before raising at the 
   m.prompt = "DIRECTIVE: VERDICT approve|First review; VERDICT approve|Second review";
   m.output.check = `grep -qx 'visible diff' a.txt && { echo 'checked the candidate'; false; }`;
   fixture = deliveryFixture(withReview(m));
+  // No Podman: each host fallback needs its own held-check-host Allow before the host check may run.
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
   await fixture.open();
   await fixture.start();
+  const first = await fixture.inbox("m", "held");
+  expect(first.id).toMatch(/^held-check-host-/);
+  await fixture.engine.run.decideHeld("delivery", "m", first.taskId!, true);
+  const second = await fixture.inbox("m", "held", first.id);
+  await fixture.engine.run.decideHeld("delivery", "m", second.taskId!, true);
   const v = await fixture.done();
   expect(v.nodes.m).toMatchObject({ status: "held", attempt: 1, checkFailures: 2 });
-  expect(v.inbox).toMatchObject([{ kind: "raise", reason: "check-failed", text: expect.stringContaining("checked the candidate") }]);
+  expect(v.inbox.find((i) => i.kind === "raise")).toMatchObject({ reason: "check-failed", text: expect.stringContaining("checked the candidate") });
   expect(existsSync(join(fixture.repo, "a.txt"))).toBe(false);
   const items = (await fixture.engine.items(v.nodes.m.conversationId!)).items;
   expect(items.some((i) => i.kind === "user" && i.text.includes("The output check failed") && i.text.includes("checked the candidate"))).toBe(true);
@@ -139,4 +146,238 @@ it("re-reviews only after a repaired upstream lane changes the patch", async () 
   const items = (await fixture.engine.items(second.conversationId)).items;
   const user = items.find((i) => i.kind === "user");
   expect(user && "text" in user && user.text).toContain("+added tests");
+});
+
+it("resolves a milestone-parent merge conflict in a parked resolver worktree, then reviews", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.prompt = "DIRECTIVE: WRITE same.txt|RESOLVED; SUBMIT; VERDICT approve|Resolved and reviewed";
+  fixture = deliveryFixture(graphOf([
+    agent("a", "WRITE same.txt|from-a; SUBMIT", ["same.txt"]),
+    agent("b", "WRITE same.txt|from-b; SUBMIT", ["same.txt"]),
+    m,
+  ], [edge("a", "m"), edge("b", "m")]));
+  await fixture.open();
+  await fixture.start();
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  expect(fixture.git(["show", "gv/delivery/main:same.txt"])).toBe("RESOLVED");
+  expect(fixture.git(["show", "main:same.txt"])).toBe("RESOLVED");
+  const items = (await fixture.engine.items(run.nodes.m.conversationId!)).items;
+  const userTexts = items.filter((i) => i.kind === "user").map((i) => ("text" in i ? i.text : ""));
+  expect(userTexts.some((t) => t.includes("+RESOLVED"))).toBe(true);
+});
+
+it("runs the milestone check in an ephemeral networkless container, not on the host", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.output.check = "echo checked-in-container";
+  fixture = deliveryFixture(withReview(m));
+  await fixture.open();
+  await fixture.start();
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  expect(fixture.git(["show", "main:a.txt"])).toBe("visible diff");
+  const exec = fixture.podman.execs.find((e) => e.includes("echo checked-in-container"));
+  expect(exec).toBeTruthy();
+  expect(exec![0]).toMatch(/^gv-check-/);
+  const runCall = fixture.podman.calls.find((c) => c[0] === "run" && c.includes(exec![0]))!;
+  expect(runCall).toContain("--network=none");
+  expect(runCall.join(" ")).toContain("graphview.check=1");
+  expect(runCall).not.toContain("-p");
+  const mount = runCall[runCall.indexOf("-v") + 1]!;
+  expect(mount).toMatch(/^(\/.+):\1:rw$/);
+  expect(mount).toContain("milestone-check-");
+  expect(fixture.podman.calls).toContainEqual(["rm", "-f", exec![0]]);
+});
+
+it("runs the milestone check on the host only after Allow when no check container is available", async () => {
+  setRunSettings({ raiseAfter: 1, mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.output.check = "echo host-marker; false";
+  fixture = deliveryFixture(withReview(m));
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  await fixture.open();
+  await fixture.start();
+  const held = await fixture.inbox("m", "held");
+  expect(held.id).toMatch(/^held-check-host-/);
+  expect(held.reason).toMatch(/container unavailable/);
+  // Parked at the gate: the host check has not run, so nothing has failed or raised yet.
+  expect((await fixture.view())?.inbox.some((i) => i.kind === "raise")).toBe(false);
+  await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m).toMatchObject({ status: "held", checkFailures: 1 });
+  expect(run.inbox.find((i) => i.kind === "raise")).toMatchObject({
+    reason: "check-failed", text: expect.stringContaining("host-marker"),
+  });
+  expect(existsSync(join(fixture.repo, "a.txt"))).toBe(false);
+});
+
+it("a risky-check Allow does not count for the host fallback: the fallback parks on its own gate", async () => {
+  setRunSettings({ raiseAfter: 1, mergeNeedsApproval: false });
+  const m = milestone("m");
+  // rm -rf is a HOLD pattern, so the risky-check gate parks first; the echo proves the host run after the fallback Allow.
+  m.output.check = "rm -rf scratch; echo host-fallback-ran";
+  fixture = deliveryFixture(withReview(m));
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  await fixture.open();
+  await fixture.start();
+  const risky = await fixture.inbox("m", "held");
+  expect(risky.id).toMatch(/^held-check-\d+$/);
+  expect(risky.reason).toBe("risky check command");
+  await fixture.engine.run.decideHeld("delivery", "m", risky.taskId!, true);
+  // Container unavailable: the host fallback must park on its OWN gate, not reuse the Allow above.
+  const fallback = await fixture.inbox("m", "held", risky.id);
+  expect(fallback.id).toMatch(/^held-check-host-\d+$/);
+  expect(fallback.reason).toMatch(/container unavailable/);
+  // Parked at the fallback gate: the host check has not run yet (no failure raised).
+  expect((await fixture.view())?.inbox.some((i) => i.kind === "raise")).toBe(false);
+  await fixture.engine.run.decideHeld("delivery", "m", fallback.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  expect(fixture.git(["show", "main:a.txt"])).toBe("visible diff");
+});
+
+it("fails the milestone check without running it on the host when the fallback is denied", async () => {
+  setRunSettings({ raiseAfter: 1, mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.output.check = "echo should-not-run";
+  fixture = deliveryFixture(withReview(m));
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  await fixture.open();
+  await fixture.start();
+  const held = await fixture.inbox("m", "held");
+  expect(held.id).toMatch(/^held-check-host-/);
+  await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, false);
+  const run = await fixture.done();
+  expect(run.nodes.m).toMatchObject({ status: "held", checkFailures: 1 });
+  expect(run.inbox.find((i) => i.kind === "raise")).toMatchObject({
+    reason: "check-failed", text: expect.stringContaining("user denied running it on the host"),
+  });
+  // The check would have passed on the host; the milestone completing would prove it ran.
+  expect(existsSync(join(fixture.repo, "a.txt"))).toBe(false);
+});
+
+const conflictGraph = (check: string) => {
+  const m = milestone("m");
+  m.prompt = "DIRECTIVE: WRITE same.txt|RESOLVED; SUBMIT; VERDICT approve|Resolved and reviewed";
+  m.output.check = check;
+  return graphOf([
+    agent("a", "WRITE same.txt|from-a; SUBMIT", ["same.txt"]),
+    agent("b", "WRITE same.txt|from-b; SUBMIT", ["same.txt"]),
+    m,
+  ], [edge("a", "m"), edge("b", "m")]);
+};
+
+it("runs the milestone-resolver check in an ephemeral container over the resolver dir, not on the host", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  fixture = deliveryFixture(conflictGraph("echo resolver-checked"));
+  await fixture.open();
+  await fixture.start();
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  expect(fixture.git(["show", "main:same.txt"])).toBe("RESOLVED");
+  const execs = fixture.podman.execs.filter((e) => e.includes("echo resolver-checked"));
+  expect(execs.length).toBeGreaterThan(0);
+  expect(execs.every((e) => e[0]!.startsWith("gv-check-"))).toBe(true);
+  const resolverRun = fixture.podman.calls.find((c) => c[0] === "run" && c.some((a) => a.includes("milestone-resolver-")))!;
+  expect(resolverRun).toBeTruthy();
+  expect(resolverRun).toContain("--network=none");
+  expect(fixture.podman.calls).toContainEqual(["rm", "-f", execs[0]![0]]);
+});
+
+it("runs the resolver check on the host in the resolver dir only after the held-check-host Allow when no container is available", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  fixture = deliveryFixture(conflictGraph("grep -qx RESOLVED same.txt && echo resolver-host-ran"));
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  await fixture.open();
+  await fixture.start();
+  const first = await fixture.inbox("m", "held");
+  expect(first.id).toMatch(/^held-check-host-/);
+  expect(first.reason).toMatch(/container unavailable/);
+  await fixture.engine.run.decideHeld("delivery", "m", first.taskId!, true);
+  // The review-phase check is container-unavailable too: its own held-check-host Allow.
+  const second = await fixture.inbox("m", "held", first.id);
+  expect(second.id).toMatch(/^held-check-host-/);
+  await fixture.engine.run.decideHeld("delivery", "m", second.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  expect(fixture.git(["show", "main:same.txt"])).toBe("RESOLVED");
+  // The check only reads (echo to stdout): nothing check-written rides along in the merge commit.
+  expect(() => fixture.git(["show", "main:resolver-check-ran.txt"])).toThrow();
+  expect(fixture.podman.execs.some((e) => e.join(" ").includes("resolver-host-ran"))).toBe(false);
+});
+
+it("fails the resolver submit without running its check on the host when the container-unavailable fallback is denied", async () => {
+  setRunSettings({ raiseAfter: 1, mergeNeedsApproval: false });
+  fixture = deliveryFixture(conflictGraph("echo should-not-run > resolver-check-ran.txt"));
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  await fixture.open();
+  await fixture.start();
+  const held = await fixture.inbox("m", "held");
+  expect(held.id).toMatch(/^held-check-host-/);
+  expect(held.reason).toMatch(/container unavailable/);
+  await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, false);
+  const run = await fixture.done();
+  expect(run.nodes.m).toMatchObject({ status: "held", checkFailures: 1 });
+  expect(run.inbox.find((i) => i.kind === "raise")).toMatchObject({
+    reason: "check-failed", text: expect.stringContaining("user denied running it on the host"),
+  });
+  // The resolved merge was never published and the host check never ran.
+  expect(fixture.git(["show", "gv/delivery/main:same.txt"])).not.toBe("RESOLVED");
+  expect(() => fixture.git(["show", "gv/delivery/main:resolver-check-ran.txt"])).toThrow();
+});
+
+it("refuses a resolver submit whose check wrote files outside the conflicted set", async () => {
+  setRunSettings({ raiseAfter: 1, mergeNeedsApproval: false });
+  fixture = deliveryFixture(conflictGraph("echo extra > extra-check.txt && grep -qx RESOLVED same.txt"));
+  // Host fallback (no Podman): the fake container runner never executes the check, so this path is
+  // the one that can actually write into the resolver dir.
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  await fixture.open();
+  await fixture.start();
+  const held = await fixture.inbox("m", "held");
+  expect(held.reason).toMatch(/container unavailable/);
+  await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m).toMatchObject({ status: "held", checkFailures: 1 });
+  expect(run.inbox.find((i) => i.kind === "raise")).toMatchObject({
+    reason: "check-failed",
+    text: expect.stringContaining("outside the conflicted set (same.txt): extra-check.txt"),
+  });
+  // The check's file was not committed with the merge, and the merge was not published.
+  expect(fixture.git(["show", "gv/delivery/main:same.txt"])).not.toBe("RESOLVED");
+  expect(() => fixture.git(["show", "gv/delivery/main:extra-check.txt"])).toThrow();
+});
+
+it("re-parks a resolver whose graph tip moved after parking, instead of publishing against the stale base", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.prompt = "DIRECTIVE: ASK resolver ready?; WRITE same.txt|RESOLVED; SUBMIT; VERDICT approve|Resolved and reviewed";
+  fixture = deliveryFixture(graphOf([
+    agent("a", "WRITE same.txt|from-a; SUBMIT", ["same.txt"]),
+    agent("b", "WRITE same.txt|from-b; SUBMIT", ["same.txt"]),
+    m,
+  ], [edge("a", "m"), edge("b", "m")]));
+  await fixture.open();
+  await fixture.start();
+  const firstAsk = await fixture.inbox("m", "question");
+  // Advance the graph branch tip while the resolver is parked on its base.
+  const advanceDir = join(fixture.root, "advance-wt");
+  fixture.git(["worktree", "add", "-q", advanceDir, fixture.branch]);
+  writeFileSync(join(advanceDir, "same.txt"), "from-elsewhere");
+  fixture.git(["add", "same.txt"], advanceDir);
+  fixture.git(["commit", "-qm", "graph tip advances"], advanceDir);
+  fixture.git(["worktree", "remove", "--force", advanceDir]);
+  expect(await fixture.engine.run.answerQuestion("delivery", "m", firstAsk.taskId!, "go")).toBe(true);
+  // The stale resolver is discarded and re-parked; answer its fresh ASK the same way.
+  const run = await until("milestone done after stale re-park", async () => {
+    const v = await fixture.view();
+    const q = v.inbox.find((i) => i.kind === "question" && !i.resolved && i.node === "m");
+    if (q) await fixture.engine.run.answerQuestion("delivery", "m", q.taskId!, "go");
+    return v.status === "done" || v.status === "attention" ? v : undefined;
+  }, 60_000);
+  expect(run.nodes.m.status).toBe("done");
+  expect(run.notes?.some((n) => n.includes("stale tip"))).toBe(true);
+  expect(fixture.git(["show", "main:same.txt"])).toBe("RESOLVED");
 });

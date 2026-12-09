@@ -141,7 +141,7 @@ describe("condition routing", { timeout: 90_000 }, () => {
     expect(invalid?.result).toContain("pass, fail");
   });
 
-  it("fails a chosen route without an edge and skips its downstream paths", async () => {
+  it("ends the path on a chosen route without an edge and skips its downstream paths", async () => {
     const graph = testGraph("fail");
     graph.edges = graph.edges.filter((e) => e.from !== "check" || e.route !== "fail");
     graph.nodes = graph.nodes.filter((n) => n.id !== "fail");
@@ -149,7 +149,7 @@ describe("condition routing", { timeout: 90_000 }, () => {
     await setup(graph);
     expect(await start("cond")).toBe(200);
     const v = await waitDone("cond");
-    expect(v.nodes.check).toMatchObject({ status: "failed", failure: expect.stringContaining("has no outgoing edge") });
+    expect(v.nodes.check).toMatchObject({ status: "done", route: "fail" });
     expect(v.nodes.pass.status).toBe("skipped");
     expect(v.nodes.final.status).toBe("skipped");
   });

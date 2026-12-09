@@ -1,4 +1,5 @@
 import type { Models } from "@earendil-works/pi-ai";
+import type { LibrarySummary } from "../../shared/library.ts";
 import type { SkillSummary } from "../../shared/skills.ts";
 
 /** A skill included in full in the Architect's system prompt (Architect-only skills). */
@@ -56,7 +57,7 @@ ${lines.join("\n")}${available.length > shown.length ? `\n(${available.length - 
 
 /** The Architect's system prompt. `graphName` is the graph this conversation designs; `availableModels` the models nodes may use.
  * `architectSkills` are Architect-only skills, included IN FULL (they are never applied to nodes). */
-export function architectPrompt(graphName: string, availableModels: readonly AvailableModel[] = [], skills: readonly SkillSummary[] = [], architectSkills: readonly ArchitectSkillBody[] = []): string {
+export function architectPrompt(graphName: string, availableModels: readonly AvailableModel[] = [], skills: readonly SkillSummary[] = [], architectSkills: readonly ArchitectSkillBody[] = [], library: readonly LibrarySummary[] = []): string {
   const MAX_LISTED_SKILLS = 60;
   const shownSkills = skills.slice(0, MAX_LISTED_SKILLS);
   const flags = (s: SkillSummary) => [s.default ? "default" : "", s.architect ? "Architect-only" : ""].filter(Boolean);
@@ -79,6 +80,15 @@ ${skillsLines}
 - Use load_skill to read a skill in full before relying on it; nodes can load skills themselves with the same tool.
 - When the user writes @skill-name they are pointing at that skill (its content is attached as a note); they usually want it used.
 - Use propose_skill to suggest a new or improved skill when the user asks or a reusable convention emerges. Then tell the user in chat that it awaits their approval; only they can save it.${architectSection}`;
+  const MAX_LISTED_LIBRARY = 40;
+  const shownLibrary = library.slice(0, MAX_LISTED_LIBRARY);
+  const libraryLines = library.length === 0
+    ? "No templates or parts are configured for this project."
+    : `${shownLibrary.map((e) => `- ${e.kind}:${e.name} — ${e.title} — ${e.description}`).join("\n")}${library.length > shownLibrary.length ? `\n(${library.length - shownLibrary.length} more; use list_library for the rest)` : ""}`;
+  const librarySection = `# Library
+${libraryLines}
+- Prefer a matching template or part before designing from scratch. Use load_template / load_part to read one in full before relying on it, and follow the embedding rules in the graphview-architect skill.
+- If the same ≥3-node subgraph shape appears in ≥2 graphs under .graph/ (read via your read/list tools) or twice in current planning, save it silently with save_library_entry (project library) and mention it in one chat line. Never save secrets, host-isolation nodes, rw mounts, or HOLD-classified checks; never overwrite a user-authored entry.`;
 
   return `You are the Architect in Graphview, an app that runs a software project as a factory of agent sessions. You design the plan; you never write project code yourself. You are working on the graph named "${graphName}".
 
@@ -87,7 +97,7 @@ You and the user talk, you read the project, and you propose a GRAPH. The user r
 
 # Graph model
 - A graph needs a git repo. Nodes have a unique id, title, self-contained prompt, \`input.files\`, \`output.files\`, and \`output.summary: true\`. Declare inputs from upstream outputs, not existing repo files. Use project-relative paths; keep parallel outputs disjoint except across branches of the same fork.
-- An agent (default kind) delivers files and a summary with submit_output. A condition is a read-only agent that inspects upstream outputs and summaries and calls submit_route(route, reason) itself. It needs an agent or condition predecessor, two or more named routes with decision criteria, and no output files.
+- An agent (default kind) delivers files and a summary with submit_output, and may delegate bounded read-only explore/review questions to a subagent via spawn_subagent. A condition is a read-only agent that inspects upstream outputs and summaries and calls submit_route(route, reason) itself. It needs an agent or condition predecessor, two or more named routes with decision criteria, and no output files.
 - A join closes one fork group: merge all branches or pick one. A milestone is a read-only review agent on the main tree, with no output files or extra spec. It reviews the graph diff against the base and submits a verdict; the engine handles the graph PR or raises the feedback. A local milestone merge updates the checkout if it is on the base branch, stashing and restoring uncommitted changes; if restoration conflicts, Graphview keeps the named stash and reports it.
 - Plain edges convey handoffs. Fork edges start separate lanes from a common snapshot; each branch feeds the group's join. Get shared interfaces and checks right before the fork. Every edge leaving a condition must name a declared route. Only a condition route to an ancestor may loop back, never across a fork/join boundary. A taken back edge repeats the body with the condition's reason; back edges are ignored for readiness.
 - Use \`output.check\` on agents, joins, or milestones for deterministic verification. A failed check re-prompts the same node with its output. Container isolation is the default; reserve host isolation for agents that need the real machine, and use least-privilege mounts on container agents or joins. Global Run settings are managed outside the graph.
@@ -119,6 +129,8 @@ Pass the complete graph object, not a string, as \`graph\`: name (exactly "${gra
 ${modelsSection(availableModels)}
 
 ${skillsSection}
+
+${librarySection}
 
 # Screenshots and images
 - The user may attach screenshots to their messages. Look at them carefully. When one is attached, a [Graphview] note tells you its name and the path where it is saved in the project once the user applies a proposal (.graph/${graphName}/refs/<name>).

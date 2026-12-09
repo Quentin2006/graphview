@@ -3,8 +3,8 @@ import { dirname } from "node:path";
 import type { CredentialStore, Models } from "@earendil-works/pi-ai";
 import type { MutableModels } from "@earendil-works/pi-ai/models";
 import {
-  MODEL_ROLES, PR_BACKENDS, RUN_SETTINGS_KEYS, checkRunPatch, defaultRunSettings, runSettingProblem, slugify,
-  type EndpointConfig, type EndpointInput, type EndpointPatch, type ModelRole, type ModelSettings, type PrBackend, type RunSettings,
+  HOST_REVIEWS, MODEL_ROLES, PR_BACKENDS, RUN_SETTINGS_KEYS, checkRunPatch, defaultRunSettings, runSettingProblem, slugify,
+  type EndpointConfig, type EndpointInput, type EndpointPatch, type HostReview, type ModelRole, type ModelSettings, type PrBackend, type RunSettings,
 } from "../../shared/settings.ts";
 import { checkEndpointConfig, checkEndpointId, registerEndpoint, unregisterEndpoint, isBuiltinProvider } from "./providers.ts";
 import { settingsPath } from "./paths.ts";
@@ -52,6 +52,8 @@ export interface Settings {
   customEndpoints: EndpointConfig[];
   /** Per-node PR backend; old settings.json files default to "auto". */
   prBackend?: PrBackend;
+  /** Host-gate review mode; old settings.json files default to "ask". */
+  hostReview?: HostReview;
   /** Overrides of the global run settings; a missing key means the default. */
   run?: Partial<RunSettings>;
 }
@@ -59,6 +61,7 @@ export interface Settings {
 /** Defaults applied when reading old settings.json or writing the settings API view. */
 export const ISOLATION_DEFAULTS = {
   prBackend: "auto" as PrBackend,
+  hostReview: "ask" as HostReview,
 };
 
 // ---- run settings: one global, live copy ---------------------------------------------------------------------
@@ -126,6 +129,9 @@ export function parseSettings(text: string): { settings: Settings; migrated: boo
   if (typeof raw.prBackend === "string" && (PR_BACKENDS as readonly string[]).includes(raw.prBackend))
     settings.prBackend = raw.prBackend as PrBackend;
   else if (raw.prBackend !== undefined) console.warn(`[graphview] ignoring invalid prBackend in settings.json: ${String(raw.prBackend)}`);
+  if (typeof raw.hostReview === "string" && (HOST_REVIEWS as readonly string[]).includes(raw.hostReview))
+    settings.hostReview = raw.hostReview as HostReview;
+  else if (raw.hostReview !== undefined) console.warn(`[graphview] ignoring invalid hostReview in settings.json: ${String(raw.hostReview)}`);
   // reviewRounds and reviewModel were removed: silently ignored (and not written back).
   if (typeof raw.run === "object" && raw.run !== null && !Array.isArray(raw.run)) {
     const run: Record<string, unknown> = {};
@@ -238,7 +244,7 @@ export class SettingsService {
    * undefined leaves a field untouched.
    */
   update(patch: Partial<Record<ModelRole, string | null>> & Partial<{
-    prBackend: PrBackend; run: { [K in keyof RunSettings]?: RunSettings[K] | null };
+    prBackend: PrBackend; hostReview: HostReview; run: { [K in keyof RunSettings]?: RunSettings[K] | null };
   }>): Promise<Settings> {
     return this.#serial(async () => {
       const next: Settings = { ...this.#data };
@@ -252,6 +258,10 @@ export class SettingsService {
       if (patch.prBackend !== undefined) {
         if ((PR_BACKENDS as readonly string[]).includes(patch.prBackend)) next.prBackend = patch.prBackend;
         else errors.push("prBackend must be auto, github or local");
+      }
+      if (patch.hostReview !== undefined) {
+        if ((HOST_REVIEWS as readonly string[]).includes(patch.hostReview)) next.hostReview = patch.hostReview;
+        else errors.push("hostReview must be ask or auto");
       }
       if (patch.run !== undefined) {
         const checked = checkRunPatch(patch.run);
@@ -276,8 +286,11 @@ export class SettingsService {
   }
 
   /** Isolation settings with defaults filled in, for GET /settings. */
-  isolation(): { prBackend: PrBackend } {
-    return { prBackend: this.#data.prBackend ?? ISOLATION_DEFAULTS.prBackend };
+  isolation(): { prBackend: PrBackend; hostReview: HostReview } {
+    return {
+      prBackend: this.#data.prBackend ?? ISOLATION_DEFAULTS.prBackend,
+      hostReview: this.#data.hostReview ?? ISOLATION_DEFAULTS.hostReview,
+    };
   }
 
   /** The run settings with defaults filled in, for GET /settings. */

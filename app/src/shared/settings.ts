@@ -77,9 +77,14 @@ export interface EndpointPatch {
 export type PrBackend = "auto" | "github" | "local";
 export const PR_BACKENDS: readonly PrBackend[] = ["auto", "github", "local"];
 
+/** How a risky host command/check escalates: to the user ("ask"), or to an auto-reviewer first ("auto"). */
+export type HostReview = "ask" | "auto";
+export const HOST_REVIEWS: readonly HostReview[] = ["ask", "auto"];
+
 /** The container/isolation settings. All additive with defaults; old settings.json stays valid. */
 export interface IsolationSettings {
   prBackend: PrBackend;
+  hostReview: HostReview;
 }
 
 // ---- run settings ------------------------------------------------------------------------------------------
@@ -93,6 +98,7 @@ export const RUN_NUMBER_SPECS = {
   maxAttempts: { default: 10, min: 1, max: 100, label: "Max attempts per node" },
   raiseAfter: { default: 3, min: 1, max: 50, label: "Raise to the Architect after N failures" },
   parallelCap: { default: 2, min: 1, max: 16, label: "Nodes running at once" },
+  checkTimeoutSec: { default: 600, min: 1, max: 3600, unit: "seconds", label: "Check command: timeout" },
   // file tools (confined read/list/search)
   readMaxBytes: { default: 50_000, min: 1_000, max: 5_000_000, unit: "bytes", label: "Read tool: max bytes per call" },
   readMaxLines: { default: 2000, min: 10, max: 100_000, label: "Read tool: max lines per call" },
@@ -118,6 +124,11 @@ export const RUN_NUMBER_SPECS = {
   // uploads (screenshots)
   uploadMaxBytes: { default: 8 * 1024 * 1024, min: 1024, max: 100 * 1024 * 1024, unit: "bytes", label: "Screenshot upload: max size" },
   maxAttachments: { default: 5, min: 1, max: 20, label: "Screenshots per Architect message" },
+  // automations (per-automation daily fire cap; 0 blocks every fire as skipped-cap)
+  automationMaxRunsPerDay: { default: 20, min: 0, max: 1000, label: "Automations: max fires per day per automation" },
+  // token budgets (graph totals across nodes; 0 = off, warn never pauses, stop pauses at settle boundaries)
+  tokenWarnAt: { default: 0, min: 0, max: 1_000_000_000, unit: "tokens", label: "Tokens: warn at (whole graph)" },
+  tokenStopAt: { default: 0, min: 0, max: 1_000_000_000, unit: "tokens", label: "Tokens: stop graph at (whole graph)" },
 } as const satisfies Record<string, NumberSpec>;
 
 export type RunNumberKey = keyof typeof RUN_NUMBER_SPECS;
@@ -280,6 +291,12 @@ export type LoginType = "oauth" | "api_key";
 
 /** Body of PUT /providers/:id/key. */
 export interface KeyInput { key: string }
+
+/** GET /settings/webhook. The URL itself is never returned; presence of a stored URL means enabled. */
+export interface WebhookStatus { webhookConfigured: boolean }
+
+/** Body of PUT /settings/webhook. `webhookUrl: null` clears the stored URL. */
+export interface WebhookInput { webhookUrl: string | null }
 
 /** Progress notes of a login flow, in order. */
 export type LoginEvent =

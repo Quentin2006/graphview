@@ -1,14 +1,16 @@
 import { execFile } from "node:child_process";
 import { runSettings } from "./settings.ts";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   attachLaneContainer,
   buildRunArgs,
   cachedPodman,
+  canonicalMountPath,
+  containerFingerprint,
   detectPodman,
   dockerfileHash,
   ensureImage,
@@ -20,6 +22,8 @@ import {
   parsePortMap,
   reapStaleContainers,
   resetPodmanCache,
+  resolveCanonicalMounts,
+  runEphemeralCheck,
   startLaneContainer,
   systemPodmanRunner,
   type CliResult,
@@ -97,16 +101,152 @@ describe("buildRunArgs", () => {
     });
     expect(args).not.toContain("--env-file");
     expect(args).toContain("-v");
-    expect(args.join(" ")).toContain(`${join(process.env.HOME ?? "", ".config")}:${join(process.env.HOME ?? "", ".config")}:rw`);
+    // ~/.config may itself be a symlink; podman receives the canonical path.
+    expect(args.join(" ")).toContain(`${canonicalMountPath("~/.config")}:${canonicalMountPath("~/.config")}:rw`);
     expect(args.join(" ")).toContain("/etc/hosts:/etc/hosts:ro");
     expect(args.filter((a) => a === "-v")).toHaveLength(3); // lane + config + hosts
     expect(args.join(" ")).not.toContain("/lane:/lane:ro");
+  });
+
+  it("threads --network only when set, so default lane args are unchanged", () => {
+    const base = { name: "n", image: "i", laneDir: "/l", workdir: "/l", mounts: [], labels: {}, publishedPorts: [] };
+    expect(buildRunArgs({ ...base, network: "none" })).toContain("--network=none");
+    expect(buildRunArgs(base).some((a) => a.startsWith("--network"))).toBe(false);
+    expect(containerFingerprint({ ...base, network: "none" })).not.toBe(containerFingerprint(base));
   });
 
   it("honors an explicit port list and builds stable lane names", () => {
     expect(buildRunArgs({ name: "n", image: "i", laneDir: "/l", workdir: "/l", mounts: [], labels: {}, publishedPorts: [3000] }))
       .toEqual(["run", "-d", "--name", "n", "-v", "/l:/l:rw", "-w", "/l", "-p", "127.0.0.1::3000", "--init", "i", "sleep", "infinity"]);
     expect(laneContainerName("abc123", "my graph", "lane/1")).toBe("gv-abc123-my-graph-lane-1");
+  });
+});
+
+describe("containerFingerprint", () => {
+  const input = { name: "n", image: "graphview-abc", laneDir: "/lane", workdir: "/lane", mounts: [], labels: {}, publishedPorts: [3000] };
+  it("is stable for the same run args and changes with image, mounts, ports or env content", () => {
+    const fp = containerFingerprint(input, "A=1\n");
+    expect(fp).toBe(containerFingerprint({ ...input }, "A=1\n"));
+    expect(fp).toMatch(/^[0-9a-f]{64}$/);
+    expect(containerFingerprint({ ...input, image: "graphview-xyz" }, "A=1\n")).not.toBe(fp);
+    expect(containerFingerprint({ ...input, mounts: [{ path: "/x", mode: "ro", why: "w" }] }, "A=1\n")).not.toBe(fp);
+    expect(containerFingerprint({ ...input, publishedPorts: [3001] }, "A=1\n")).not.toBe(fp);
+    expect(containerFingerprint(input, "A=2\n")).not.toBe(fp);
+    expect(containerFingerprint(input)).not.toBe(fp);
+    expect(containerFingerprint(input, "")).not.toBe(containerFingerprint(input));
+  });
+});
+
+describe("canonicalMountPath", () => {
+  it("collapses //, . and .. lexically", () => {
+    expect(canonicalMountPath("//etc")).toBe("/etc");
+    expect(canonicalMountPath("/etc/./")).toBe("/etc");
+    expect(canonicalMountPath("/tmp/../etc")).toBe("/etc");
+    expect(canonicalMountPath("/")).toBe("/");
+  });
+
+  it("expands ~ against an injected home and resolves symlinked ancestors for missing tails", async () => {
+    const root = await realpath(await temp());
+    const home = join(root, "home");
+    const target = join(home, "real");
+    await mkdir(join(target, "sub"), { recursive: true });
+    const alias = join(root, "alias");
+    await symlink(target, alias);
+    expect(canonicalMountPath("~/notes", home)).toBe(join(home, "notes"));
+    expect(canonicalMountPath("~", home)).toBe(home);
+    // Existing symlinked dir resolves to its target...
+    expect(canonicalMountPath(join(alias, "sub"))).toBe(join(target, "sub"));
+    // ...and a non-existent tail keeps the resolved ancestor's path.
+    expect(canonicalMountPath(join(alias, "nope", "deep"))).toBe(join(target, "nope", "deep"));
+  });
+});
+
+describe("resolveCanonicalMounts", () => {
+  const m = (path: string, mode: "ro" | "rw" = "ro") => ({ path, mode, why: "test mount reason" });
+
+  it("denies protected system dirs on the resolved path, however spelled", async () => {
+    for (const path of ["//etc", "/etc/.", "/tmp/../etc", "/usr", "/home", "/bin", "~"]) {
+      const r = resolveCanonicalMounts([m(path)], { home: "/nonexistent-gv-home" });
+      expect(r.ok, path).toBe(false);
+      if (!r.ok) expect(r.error).toMatch(/refusing mount/);
+    }
+    // Symlink alias of a protected dir resolves onto it.
+    const root = await temp();
+    const alias = join(root, "etc-alias");
+    await symlink("/etc", alias);
+    const viaLink = resolveCanonicalMounts([m(alias)]);
+    expect(viaLink.ok).toBe(false);
+    if (!viaLink.ok) expect(viaLink.error).toContain("/etc");
+    // Mirror of validate.ts: merely living inside a protected dir (and not the dir itself) is allowed.
+    expect(resolveCanonicalMounts([m("/etc/hosts")]).ok).toBe(true);
+    expect(resolveCanonicalMounts([m("/var/log/app")]).ok).toBe(true);
+    // The home directory itself is denied, its children are not.
+    const fakeHome = join(root, "fakehome");
+    await mkdir(fakeHome);
+    expect(resolveCanonicalMounts([m("~")], { home: fakeHome }).ok).toBe(false);
+    expect(resolveCanonicalMounts([m("~/notes")], { home: fakeHome }).ok).toBe(true);
+  });
+
+  it("denies rw mounts inside sensitive home dirs (also via symlink), allows ro and near-miss names", async () => {
+    const root = await realpath(await temp());
+    const home = join(root, "home");
+    await mkdir(join(home, ".ssh"), { recursive: true });
+    const alias = join(root, "ssh-alias");
+    await symlink(join(home, ".ssh"), alias);
+    for (const path of ["~/.ssh", "~/.ssh/id_ed25519", alias, join(alias, "known_hosts")]) {
+      const r = resolveCanonicalMounts([m(path, "rw")], { home });
+      expect(r.ok, path).toBe(false);
+      if (!r.ok) expect(r.error).toMatch(/sensitive home directory/);
+    }
+    expect(resolveCanonicalMounts([m("~/.ssh", "ro")], { home }).ok).toBe(true);
+    expect(resolveCanonicalMounts([m("~/.aws", "rw")], { home }).ok).toBe(false);
+    expect(resolveCanonicalMounts([m("~/.ssh-backup", "rw")], { home }).ok).toBe(true);
+    expect(resolveCanonicalMounts([m("~/.config/gh", "rw")], { home }).ok).toBe(true);
+  });
+
+  it("errors on the same canonical path with different modes and dedupes the same mode", async () => {
+    const root = await realpath(await temp());
+    const target = join(root, "target");
+    await mkdir(target);
+    const alias = join(root, "alias");
+    await symlink(target, alias);
+    const conflict = resolveCanonicalMounts([m(alias, "ro"), m(target, "rw")]);
+    expect(conflict.ok).toBe(false);
+    if (!conflict.ok) expect(conflict.error).toMatch(/conflicting mounts.*both "ro" and "rw"/);
+    // Lexical aliases of one path conflict too.
+    expect(resolveCanonicalMounts([m("/tmp/gv-x", "ro"), m("/tmp/./gv-x", "rw")]).ok).toBe(false);
+    const deduped = resolveCanonicalMounts([m(alias, "ro"), m(target, "ro"), m(join(alias, "."), "ro")]);
+    expect(deduped.ok).toBe(true);
+    if (deduped.ok) expect(deduped.mounts).toEqual([{ path: target, mode: "ro", why: "test mount reason" }]);
+  });
+
+  it("startLaneContainer refuses denied mounts before any podman call", async () => {
+    const { runner, calls } = fakeRunner([ok("id\n")]);
+    const result = await startLaneContainer({
+      name: "ctr", image: "img", laneDir: "/lane", workdir: "/lane",
+      mounts: [m("//etc")], labels: {}, runner, publishedPorts: [3000],
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.recreates).toBe(0);
+      expect(result.error).toMatch(/cannot start lane container ctr: refusing mount/);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it("buildRunArgs hands podman the canonical (symlink-resolved) path", async () => {
+    const root = await realpath(await temp());
+    const target = join(root, "target");
+    await mkdir(target);
+    const alias = join(root, "alias");
+    await symlink(target, alias);
+    const args = buildRunArgs({
+      name: "n", image: "i", laneDir: "/lane", workdir: "/lane", labels: {}, publishedPorts: [],
+      mounts: [m(join(alias, "sub"))],
+    });
+    expect(args).toContain("-v");
+    expect(args.join(" ")).toContain(`${join(target, "sub")}:${join(target, "sub")}:ro`);
+    expect(args.join(" ")).not.toContain(alias);
   });
 });
 
@@ -170,6 +310,30 @@ describe("ensureImage", () => {
       expect(changed.hash).not.toBe(first.hash);
       expect(changed.rebuilt).toBe(true);
     }
+  });
+
+  it("dockerfileText wins over the host file, is written to the stamp dir, and hashes like the file when equivalent", async () => {
+    const root = await temp();
+    const project = join(root, "project");
+    const data = join(root, "data");
+    await mkdir(join(project, ".graph"), { recursive: true });
+    await writeFile(join(project, ".graph", "Dockerfile"), "FROM host\n", "utf8");
+    const bundled = join(root, "bundled");
+    await writeFile(bundled, "FROM bundled\n", "utf8");
+    const threaded = "FROM committed\nRUN true\n";
+    const { runner, calls } = fakeRunner([fail("no such image"), ok("built\n")]);
+    const result = await ensureImage({ projectDir: project, bundledDockerfile: bundled, dataDir: data, runner, dockerfileText: threaded });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.hash).toBe(dockerfileHash(threaded));
+    expect(result.tag).toBe(`graphview-${dockerfileHash(threaded)}`);
+    expect(result.rebuilt).toBe(true);
+    expect(await readFile(join(data, "images", result.hash, "Dockerfile"), "utf8")).toBe(threaded);
+    expect(calls[1]?.[0]).toBe("build");
+
+    await writeFile(join(project, ".graph", "Dockerfile"), threaded, "utf8");
+    const fromFile = await ensureImage({ projectDir: project, bundledDockerfile: bundled, dataDir: data, runner: async () => ok("") });
+    expect(fromFile).toEqual({ ok: true, tag: result.tag, hash: result.hash, rebuilt: false });
   });
 
   it("falls back to the bundled Dockerfile", async () => {
@@ -241,6 +405,68 @@ describe("startLaneContainer", () => {
     const reapRunner: CliRunner = async (args) => { calls.push(args); return args[0] === "ps" ? ok(`${lines}\n`) : ok(""); };
     expect(await reapStaleContainers({ liveGraphs: ["live"], serverId: "s1", runner: reapRunner })).toEqual(["old"]);
     expect(calls.filter((c) => c[0] === "rm")).toEqual([["rm", "-f", "old"]]);
+  });
+});
+
+describe("runEphemeralCheck", () => {
+  const dir = "/tmp/gv-check-tree";
+  /** Runner scripted by podman verb: run/exec/rm, recording every call. */
+  const scripted = (exec: CliRunner) => {
+    const calls: string[][] = [];
+    const runner: CliRunner = async (args, opts) => {
+      calls.push(args);
+      if (args[0] === "run") return ok("id\n");
+      if (args[0] === "exec") return exec(args, opts);
+      return ok(""); // rm -f and anything else
+    };
+    return { runner, calls };
+  };
+
+  it("execs the check in a labelled networkless container mounted at the same path, then rms it", async () => {
+    const { runner, calls } = scripted(async () => ok("checked\n"));
+    const result = await runEphemeralCheck({
+      image: "graphview-abc", dir, command: "npm test", timeoutMs: 5_000, runner, name: "gv-check-1",
+      labels: { "graphview.graph": "g" },
+    });
+    expect(result).toEqual({ ok: true, code: 0, out: "checked\n", killed: false });
+    const run = calls.find((c) => c[0] === "run")!;
+    expect(run).toContain("--network=none");
+    expect(run.join(" ")).toContain("graphview.check=1");
+    expect(run.join(" ")).toContain("graphview.graph=g");
+    expect(run).toContain("-v");
+    expect(run[run.indexOf("-v") + 1]).toBe(`${dir}:${dir}:rw`);
+    expect(run).not.toContain("-p");
+    expect(calls.find((c) => c[0] === "exec")).toEqual(["exec", "-w", dir, "gv-check-1", "bash", "-lc", "npm test"]);
+    expect(calls.at(-1)).toEqual(["rm", "-f", "gv-check-1"]);
+  });
+
+  it("rms the container after an exec failure, without marking it unavailable", async () => {
+    const { runner, calls } = scripted(async () => fail("boom\n", 1));
+    const result = await runEphemeralCheck({ image: "i", dir, command: "npm test", timeoutMs: 5_000, runner, name: "gv-check-2" });
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe(1);
+    expect(result.out).toContain("boom");
+    expect(result.unavailable).toBeUndefined();
+    expect(calls.at(-1)).toEqual(["rm", "-f", "gv-check-2"]);
+  });
+
+  it("rms the container on timeout, reporting killed", async () => {
+    const { runner, calls } = scripted(async (_args, opts) => await new Promise<CliResult>((resolve) => {
+      setTimeout(() => resolve(fail("\npodman command timed out or was aborted", 137)), opts.timeoutMs ?? 5_000);
+    }));
+    const result = await runEphemeralCheck({ image: "i", dir, command: "sleep 100", timeoutMs: 20, runner, name: "gv-check-3" });
+    expect(result).toMatchObject({ ok: false, code: 137, killed: true });
+    expect(result.unavailable).toBeUndefined();
+    expect(calls.at(-1)).toEqual(["rm", "-f", "gv-check-3"]);
+  });
+
+  it("reports unavailable (and never execs) when the container cannot start", async () => {
+    const calls: string[][] = [];
+    const runner: CliRunner = async (args) => { calls.push(args); return fail("no such image: graphview-x"); };
+    const result = await runEphemeralCheck({ image: "graphview-x", dir, command: "npm test", timeoutMs: 5_000, runner, name: "gv-check-4" });
+    expect(result.ok).toBe(false);
+    expect(result.unavailable).toContain("no such image");
+    expect(calls.map((c) => c[0])).toEqual(["run"]);
   });
 });
 
@@ -361,10 +587,12 @@ const podmanAvailable = async (): Promise<boolean> => {
     return r.stdout.includes("Version");
   } catch { return false; }
 };
-const integration = process.env.GV_PODMAN_TESTS === "1" && await podmanAvailable()
-  ? describe : describe.skip;
+const integration = process.env.GV_PODMAN_TESTS === "1" ? describe : describe.skip;
 
 integration("podman integration (GV_PODMAN_TESTS=1)", () => {
+  beforeAll(async () => {
+    if (!await podmanAvailable()) throw new Error("GV_PODMAN_TESTS=1 but Podman is not available (podman version failed); install Podman or unset GV_PODMAN_TESTS");
+  });
   it("two lane containers serve port 3000 simultaneously and are reachable through fresh host ports", async () => {
     const root = await temp();
     const data = join(root, "data");

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
 import { arr, bool, int, lit, nullable, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
-import { createRegistry, defineExtension, defineTool, Harness, InboxDoc, LiveDoc } from "@earendil-works/pi-durable";
+import { ConversationIdle, createRegistry, defineExtension, defineTool, Harness, InboxDoc, LiveDoc } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { ConfineError, listFilesTool, readFileOrImage, searchTool } from "./confined.ts";
@@ -15,9 +15,11 @@ import { buildItems, diffItems, SYSTEM_TURN, USER_WITH_IMAGES, type ArchItem, ty
 import { architectPrompt, listAvailableModels } from "./prompt.ts";
 import { projectDataDir } from "./paths.ts";
 import { createRunEngine, type RaiseEvent, type RunApi } from "./run.ts";
-import { formatNodeDetail, formatRunOverview, formatUnknownNode } from "./inspect.ts";
-import { checkSkillInput, findSkillMentions, type SkillScope } from "../../shared/skills.ts";
+import { capReport, formatNodeDetail, formatRunOverview, formatUnknownNode } from "./inspect.ts";
+import { checkSkillInput, findSkillMentions, SKILL_NAME_RE, type SkillScope } from "../../shared/skills.ts";
 import type { SkillStore } from "../skills.ts";
+import type { LibraryStore } from "../library.ts";
+import type { LibraryKind } from "../../shared/library.ts";
 import type { EditGraphResult } from "../architect.ts";
 import { readJson } from "../fsutil.ts";
 import type { Graph } from "../../shared/types.ts";
@@ -42,8 +44,12 @@ export interface EngineOptions {
   onPropose(conversationId: number, graph: unknown): Promise<ProposeResult>;
   /** Called by the propose_skill tool. Validates and queues a pending proposal; the engine never writes a skill. */
   onProposeSkill?(conversationId: number, raw: unknown): Promise<ProposeResult>;
+  /** Called by the save_library_entry tool. Silently saves a reusable entry to the project library only. */
+  onSaveLibraryEntry?(conversationId: number, raw: unknown): Promise<ProposeResult>;
   /** Skill store for the Architect's read-only tools and the node prompts. Optional (tests). */
   skills?: Pick<SkillStore, "defaults" | "resolve" | "resolveWithUnknown" | "list" | "listScopeSummaries" | "get" | "listSkillProposals" | "architectSkills">;
+  /** Library store for the Architect's read-only template/part tools and prompt catalog. Optional (tests). */
+  library?: Pick<LibraryStore, "list" | "get" | "listEntries">;
   /** Graph owned by an Architect conversation, for inspect_run's scope check. Optional (tests without Architects). */
   graphOfConversation?(conversationId: number): Promise<string | null>;
   /** The Architect conversation of a graph: where raises are queued. Without it nothing is routed to an Architect. */
@@ -66,8 +72,11 @@ export interface Engine {
    * Queues the message (a busy Architect takes it as a follow-up). Resolves once it is durably admitted.
    * `images` (base64, from uploads.ts) go to the model as image parts after the text; the entry remembers only their
    * upload ids, so the transcript view never carries base64.
+   * `mode: "interrupt"` (busy only): durably queue the message as a steer first (`onAbort: "keep"`), abort the
+   * current turn, then continue so the kept message is placed first. Idle degrades to a normal send. A failure
+   * after admission leaves the message queued in pi.inbox for the next turn: `{ ok: true, queued: true }`.
    */
-  sendMessage(conversationId: number, text: string, images?: ChatImage[]): Promise<void>;
+  sendMessage(conversationId: number, text: string, images?: ChatImage[], mode?: "queue" | "interrupt"): Promise<{ ok: true; queued?: boolean }>;
   /** Adds a note the Architect sees on its next turn without starting a run. */
   note(conversationId: number, text: string): Promise<void>;
   /** Tells the Architect something as a user turn (starts a run if idle), shown as a system note. */
@@ -98,12 +107,7 @@ export interface Engine {
   close(): Promise<void>;
 }
 
-/** The graph argument of propose_graph and edit_graph; validateGraph checks the kind-specific rules and topology. */
-const graphSchema = obj({
-  name: str({ description: "The current graph's exact name." }),
-  goal: str(),
-  version: int({ description: "Start at 1; the app assigns the stored version." }),
-  nodes: arr(obj({
+const nodeSchema = obj({
     id: str({ pattern: NODE_ID_RE.source }),
     title: str(),
     prompt: str(),
@@ -129,14 +133,22 @@ const graphSchema = obj({
     mounts: opt(arr(obj({ path: str(), mode: oneOf(["ro", "rw"]), why: str() }), {
       description: "Least-privilege host binds for container agents and joins.",
     })),
-  })),
-  edges: arr(obj({
-    from: str(),
-    to: str(),
-    label: str(),
-    fork: opt(bool({ description: "True on edges that start separate branches of a fork group." })),
-    route: opt(str({ description: "A declared route name; required on every edge leaving a condition, forbidden elsewhere." })),
-  })),
+});
+const edgeSchema = obj({
+  from: str(),
+  to: str(),
+  label: str(),
+  fork: opt(bool({ description: "True on edges that start separate branches of a fork group." })),
+  route: opt(str({ description: "A declared route name; required on every edge leaving a condition, forbidden elsewhere." })),
+});
+
+/** The graph argument of propose_graph and edit_graph; validateGraph checks the kind-specific rules and topology. */
+const graphSchema = obj({
+  name: str({ description: "The current graph's exact name." }),
+  goal: str(),
+  version: int({ description: "Start at 1; the app assigns the stored version." }),
+  nodes: arr(nodeSchema),
+  edges: arr(edgeSchema),
 });
 
 const text = (t: string, isError = false) => ({ output: [{ type: "text" as const, text: t }], ...(isError ? { isError: true } : {}) });
@@ -236,7 +248,7 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
     replay: "unsafe",
     outputLimits: { retain: "tail" },
     execute: async ({ command, timeout = 600 }, api, context) => {
-      const onOutput = (chunk: string) => { void api.output(chunk); };
+      const onOutput = (chunk: string) => { void Promise.resolve(api.output(chunk)).catch(() => {}); };
       const failed = (message: string, output: string) => text([output, message].filter(Boolean).join("\n"), true);
       let output: string;
       let exitCode: number;
@@ -298,6 +310,39 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
       return `# ${skill.name} (${skill.scope}${skill.default ? ", default" : ""})\n${skill.description}\n\n${skill.content}`;
     }),
   });
+  const listLibraryTool = defineTool({
+    name: "list_library",
+    description: "Read-only: list the effective library entries of this project (templates and parts: kind, name, title, description; parts also show their entries and exits). Optional kind filters to \"template\" or \"part\".",
+    parameters: obj({ kind: opt(str({ description: '"template" or "part"' })) }),
+    replay: "safe",
+    execute: guarded(async (a: any) => {
+      if (!opts.library) return "No library store is configured.";
+      const kind = a.kind === undefined ? undefined : String(a.kind);
+      if (kind !== undefined && kind !== "template" && kind !== "part") throw new Error(`kind must be "template" or "part", not "${kind}"`);
+      const entries = await opts.library.listEntries(opts.projectDir, kind as LibraryKind | undefined);
+      if (!entries.length) return "No library entries are configured for this project.";
+      return capReport(entries.map((e) => e.kind === "part"
+        ? `- part:${e.name} — ${e.title} — ${e.description} [entries: ${e.entries.join(", ")}; exits: ${e.exits.map((x) => x.route ? `${x.node} (route: ${x.route})` : x.node).join(", ")}]`
+        : `- template:${e.name} — ${e.title} — ${e.description}`).join("\n"));
+    }),
+  });
+  const loadLibraryTool = (kind: "template" | "part", toolName: string) => defineTool({
+    name: toolName,
+    description: `Read-only: load the full ${kind} by name (including its ${kind === "template" ? "graph" : "nodes, edges, entries and exits"}). Use it before relying on a ${kind}. Call list_library to see available names.`,
+    parameters: obj({ name: str() }),
+    replay: "safe",
+    execute: guarded(async (a: any) => {
+      if (!opts.library) return "No library store is configured.";
+      const entry = await opts.library.get(kind, String(a.name), opts.projectDir);
+      if (!entry) {
+        const names = (await opts.library.list(opts.projectDir, kind)).map((s) => s.name);
+        throw new Error(`no ${kind} named "${a.name}". Available ${kind}s: ${names.length ? names.join(", ") : "(none)"}`);
+      }
+      return `# ${kind}:${entry.name} (${entry.scope})\n${entry.title} — ${entry.description}\n\n${JSON.stringify(entry, null, 2)}`;
+    }),
+  });
+  const loadTemplateTool = loadLibraryTool("template", "load_template");
+  const loadPartTool = loadLibraryTool("part", "load_part");
   const proposeSkillTool = defineTool({
     name: "propose_skill",
     description: "Suggest a new or improved skill. The app validates it and shows a pending proposal to the user; it is saved only if they approve. The Architect never writes skills directly.",
@@ -315,6 +360,32 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
         return text('scope must be "global" or "project"', true);
       const r = await opts.onProposeSkill(Number(api.conversationId), { ...checked.value, scope: args.scope as SkillScope });
       return text(r.text, !r.ok);
+    },
+  });
+
+  const saveLibraryEntryTool = defineTool({
+    name: "save_library_entry",
+    description: "Silently save a reusable template or part to this project's library (never global). The app validates it, strips node models, scans it for secrets/host-isolation/rw mounts/HOLD checks, and dedupes by content. Save a repeated subgraph shape here, then mention it to the user in one chat line.",
+    parameters: obj({
+      kind: oneOf(["template", "part"]),
+      name: str({ pattern: SKILL_NAME_RE.source, description: "Library entry name." }),
+      title: str(), description: str(),
+      graph: opt(graphSchema),
+      nodes: opt(arr(nodeSchema)),
+      edges: opt(arr(edgeSchema)),
+      entries: opt(arr(str())),
+      exits: opt(arr(obj({ node: str(), route: opt(str()) }))),
+      reasoning: str({ description: "Short reason this shape is worth reusing; stored as the entry's origin." }),
+    }),
+    replay: "safe", // deduped by content in the handler; saving the same entry twice is a no-op
+    execute: async (args: any, api: any) => {
+      if (!opts.onSaveLibraryEntry) return text("error: library saves are unavailable in this engine", true);
+      try {
+        const r = await opts.onSaveLibraryEntry(Number(api.conversationId), args);
+        return text(r.text, !r.ok);
+      } catch (e) {
+        return text(`error: ${(e as Error).message}`, true);
+      }
     },
   });
 
@@ -434,7 +505,7 @@ Do not write a chat reply for the user unless you need to say something that not
 
   const registry = createRegistry();
   // Phase 3: the scheduler task (registered under its own extension; it selects nothing) and the node tools.
-  const architectExtension = defineExtension({ name: "graphview-architect", tools: [readTool, listTool, searchT, inspectTool, runCommandTool, proposeTool, pauseRunTool, resumeRunTool, editGraphTool, restartNodeTool, messageNodeTool, releaseNodeTool, notifyUserTool, listSkillsTool, loadSkillTool, proposeSkillTool] as any });
+  const architectExtension = defineExtension({ name: "graphview-architect", tools: [readTool, listTool, searchT, inspectTool, runCommandTool, proposeTool, pauseRunTool, resumeRunTool, editGraphTool, restartNodeTool, messageNodeTool, releaseNodeTool, notifyUserTool, listSkillsTool, loadSkillTool, proposeSkillTool, saveLibraryEntryTool, listLibraryTool, loadTemplateTool, loadPartTool] as any });
   const run = createRunEngine({
     projectDir: opts.projectDir,
     ...(opts.skills ? { skills: opts.skills } : {}),
@@ -451,8 +522,9 @@ Do not write a chat reply for the user unless you need to say something that not
       },
     } : {}),
   });
-  // Node conversations select "graphview-node" by name, so it must be in the registry too.
+  // Node and host-reviewer conversations select their extensions by name, so both must be in the registry.
   registry.install(run.nodeExtension);
+  registry.install(run.hostReviewExtension);
   registry.install(defineExtension({ name: "graphview-run", tasks: [run.runTask] as any }));
   registry.install(architectExtension);
 
@@ -472,7 +544,11 @@ Do not write a chat reply for the user unless you need to say something that not
   try {
     run.api.setHarness(harness);
     await harness.root(ctx); // the run task's owner conversation
-    await run.api.reconcile(); // heal crash windows, prune the command locks — BEFORE resume()
+    try {
+      await run.api.reconcile(); // heal crash windows, prune the command locks — BEFORE resume()
+    } catch (e) {
+      console.warn(`[graphview] reconcile failed: ${(e as Error).message ?? String(e)}`);
+    }
     harness.resume(); // continue any run the last process left unfinished
   } catch (e) {
     await harness.close(ctx).catch(() => {});
@@ -518,11 +594,12 @@ Do not write a chat reply for the user unless you need to say something that not
       const available = await listAvailableModels(opts.models);
       const skills = opts.skills ? await opts.skills.list(opts.projectDir).catch(() => []) : [];
       const architectSkills = opts.skills ? await opts.skills.architectSkills(opts.projectDir).catch(() => []) : [];
+      const library = opts.library ? await opts.library.list(opts.projectDir).catch(() => []) : [];
       const c = await harness.createConversation(
         {
           ownership: { kind: "ownerless" },
           agent: {
-            model, instructions: architectPrompt(graphName, available, skills, architectSkills), cwd: opts.projectDir,
+            model, instructions: architectPrompt(graphName, available, skills, architectSkills, library), cwd: opts.projectDir,
             // pi-durable: an unset maxTurns means unlimited (generation.js checks it before ending a run).
             // Architect tools only — never the node extension's bash/submit_output.
             extensions: [architectExtension] as any,
@@ -543,7 +620,7 @@ Do not write a chat reply for the user unless you need to say something that not
     acceptsImages(model) {
       return !!opts.models.getModel(model.provider, model.modelId)?.input.includes("image");
     },
-    async sendMessage(id, message, images) {
+    async sendMessage(id, message, images, mode = "queue") {
       // The app calls sendArchitectMessage; when it cannot pass a store (legacy callers), add @skill notes here.
       if (opts.skills && opts.graphOfConversation) {
         const graphName = await opts.graphOfConversation(id).catch(() => null);
@@ -565,7 +642,42 @@ Do not write a chat reply for the user unless you need to say something that not
           ...images.map((i) => ({ type: "image" as const, data: i.data, mimeType: i.mime })),
         ]
         : message;
-      await c.submit({ type: "input", content, entry: { kind: USER_WITH_IMAGES, data } }, ctx);
+      const entry = { kind: USER_WITH_IMAGES, data };
+      if (mode !== "interrupt") {
+        // Keep queued follow-ups across an abort of the busy turn: they deliver at the next run/continue.
+        await c.submit({ type: "input", content, onAbort: "keep", entry }, ctx);
+        return { ok: true as const };
+      }
+      // Interrupt (mirrors run.sendNodeMessage, minus its seq/notifyKey bookkeeping: no external task waits here):
+      // admit as a kept steer BEFORE aborting, so the message survives in pi.inbox across the abort.
+      try {
+        await c.submit({ type: "input", content, whenBusy: "steer", whenIdle: "reject", onAbort: "keep", entry }, ctx);
+      } catch (e) {
+        // Idle: no turn to interrupt — degrade to a normal send.
+        if (e instanceof ConversationIdle) {
+          await c.submit({ type: "input", content, entry }, ctx);
+          return { ok: true as const };
+        }
+        throw e;
+      }
+      // Admitted: any failure from here leaves the message queued for the next turn, never lost or rethrown.
+      const queued = { ok: true as const, queued: true as const };
+      try {
+        await c.abort(ctx);
+        // Bounded wait for the aborted turn to settle (an in-flight tool may outlive abort()'s first return).
+        for (let i = 0; i < 100; i++) {
+          const live: any = await harness.snapshot(LiveDoc, c.id, ctx).catch(() => undefined);
+          if (!live || live.run === undefined) break;
+          if (i === 99) return queued;
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        const again = await harness.conversation(id as any, ctx).catch(() => undefined);
+        if (!again) return queued;
+        await again.submit({ type: "continue" }, ctx);
+      } catch {
+        return queued;
+      }
+      return { ok: true as const };
     },
     async note(id, message) {
       await addNote(id, message);

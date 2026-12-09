@@ -208,7 +208,11 @@ const PROTECTED_MOUNT_DIRS = [
  * Why a host mount path is unsafe, or null. Unlike pathProblem() this accepts absolute and "~" paths:
  * mounts are host paths deliberately bind-mounted into containers at the same absolute path.
  */
-export function mountProblem(path: string, home: string = process.env.HOME ?? "/root"): string | null {
+export function mountProblem(
+  path: string,
+  // `process` does not exist in the browser, where validateGraph also runs.
+  home: string = typeof process !== "undefined" ? process.env.HOME ?? "/root" : "/root",
+): string | null {
   if (typeof path !== "string" || path.trim() === "") return "is empty";
   if (path.includes("\0")) return "contains a NUL character";
   if (!path.startsWith("/") && !path.startsWith("~")) return "must be absolute or start with ~";
@@ -263,7 +267,7 @@ const KIND_FIELDS = ["join", "condition"] as const;
 export const REMOVED_NODE_FIELDS = ["command", "timeoutSec", "maxAttempts", "review", "milestone"] as const;
 const REMOVED_HINT = "limits and command execution are not part of the graph (limits live in the global Run settings)";
 
-function checkShape(g: unknown, errors: string[]): g is Graph {
+export function checkShape(g: unknown, errors: string[]): g is Graph {
   if (!isObj(g)) {
     errors.push("graph must be an object");
     return false;
@@ -282,8 +286,8 @@ function checkShape(g: unknown, errors: string[]): g is Graph {
       const w = typeof n.id === "string" ? `node "${n.id}"` : at;
       if (typeof n.id !== "string" || !NODE_ID_RE.test(n.id))
         errors.push(`${w}: node id must match ^[a-z0-9][a-z0-9-]{0,62}$ (lowercase letters, digits and hyphens)`);
-      if (typeof n.title !== "string" || !n.title) errors.push(`${w}: title must be a non-empty string`);
-      if (typeof n.prompt !== "string") errors.push(`${w}: prompt must be a string`);
+      if (typeof n.title !== "string" || !n.title.trim()) errors.push(`${w}: title must be a non-empty string`);
+      if (typeof n.prompt !== "string" || (((n.kind ?? "agent") === "agent") && !n.prompt.trim())) errors.push(`${w}: prompt must be a string`);
       if (n.model !== undefined && typeof n.model !== "string") errors.push(`${w}: model must be a string`);
 
       for (const f of REMOVED_NODE_FIELDS)
@@ -339,7 +343,7 @@ function checkShape(g: unknown, errors: string[]): g is Graph {
             errors.push(`${w}: join.pickBy is required when join.mode is "pick-one"`);
           if (j.mode === "merge-all" && j.pickBy !== undefined)
             errors.push(`${w}: join.pickBy is forbidden when join.mode is "merge-all"`);
-          if (j.pickBy === "agent" && (j.criteria === undefined || j.criteria === ""))
+          if (j.pickBy === "agent" && (j.criteria === undefined || (typeof j.criteria === "string" && !j.criteria.trim())))
             errors.push(`${w}: join.criteria is required when join.pickBy is "agent"`);
           if (j.pickBy === "user" && j.criteria !== undefined)
             errors.push(`${w}: join.criteria is only allowed when join.pickBy is "agent"`);
@@ -513,7 +517,7 @@ export function validateGraph(input: unknown): ValidationResult {
       if (e.fork === true) errors.push(`edge ${e.from} → ${e.to}: an edge leaving a condition may not be a fork edge`);
       if (e.route === undefined) errors.push(`edge ${e.from} → ${e.to}: an edge leaving condition "${c.id}" must have a route`);
       else if (!names.has(e.route))
-        errors.push(`edge ${e.from} → ${e.to}: route "${e.route}" is not one of condition "${c.id}"'s routes`);
+        errors.push(`edge ${e.from} → ${e.to}: route "${e.route}" is not one of condition "${c.id}"'s routes; declared routes: ${[...names].join(", ")}`);
     }
   }
   for (const e of g.edges) {
@@ -638,7 +642,7 @@ export function validateGraph(input: unknown): ValidationResult {
   }
   for (const source of forkEdgesFrom.keys()) {
     if (!groupKeyBySource.has(source) && forkEdgesFrom.get(source)!.length >= 2)
-      errors.push(`fork group from node "${source}" has no join; every fork group needs exactly one join`);
+      errors.push(`fork group from node "${source}" has no join; every fork group needs exactly one join; add a join node fed by every branch end`);
   }
 
   // Group membership: every branch (and every node inside it) must feed the group's join.
@@ -679,7 +683,7 @@ export function validateGraph(input: unknown): ValidationResult {
     const upstream = [...anc(n.id)].map((id) => byId.get(id)!);
     for (const f of n.input.files) {
       if (!upstream.some((u) => u.output.files.some((o) => covers(o, f))))
-        errors.push(`node "${n.id}": input "${f}" is not produced by any upstream node`);
+        errors.push(`node "${n.id}": input "${f}" is not produced by any upstream node; remove it if it is an existing repo file (no declaration needed), or add an edge from a node that produces it`);
     }
   }
 
@@ -728,6 +732,259 @@ export function validateGraph(input: unknown): ValidationResult {
   }
 
   return errors.length ? { ok: false, errors } : { ok: true, graph: g };
+}
+
+export type PartValidationResult = { ok: boolean; errors: string[] };
+
+/**
+ * Structural rules for a library part (a subgraph fragment spliced into a graph later):
+ * at least one node, unique ids, no dangling/duplicate edges, entries/exits naming real nodes,
+ * every node reachable from an entry and able to reach an exit, no milestone nodes, fork groups
+ * fully internal and closed (exactly one internal join consumes each group, no exit inside a
+ * branch), entries never fork targets, every condition route has an internal edge or is a
+ * declared exit, and cycles only via a condition back edge to an ancestor. Node/edge *shape*
+ * (titles, inputs/outputs, ...) is checkShape's job; input/output provenance is not checked
+ * here because a part's inputs may be produced outside it.
+ */
+export function validatePart(
+  nodes: GraphNode[],
+  edges: GraphEdge[],
+  entries: string[],
+  exits: Array<{ node: string; route?: string }>,
+): PartValidationResult {
+  const errors: string[] = [];
+  if (!Array.isArray(nodes)) return { ok: false, errors: ["part nodes must be an array"] };
+  if (!Array.isArray(edges)) errors.push("part edges must be an array");
+  else edges.forEach((e, i) => { if (!isObj(e) || typeof e.from !== "string" || typeof e.to !== "string" || typeof e.label !== "string") errors.push(`edges[${i}] must have string from, to and label`); });
+  const es: GraphEdge[] = (Array.isArray(edges) ? edges : []).filter((e) => isObj(e) && typeof e.from === "string" && typeof e.to === "string");
+  if (!nodes.length) errors.push("part must have at least one node");
+
+  const ids = new Set<string>();
+  for (const n of nodes) {
+    if (typeof n?.id !== "string") continue;
+    if (ids.has(n.id)) errors.push(`duplicate node id "${n.id}"`);
+    ids.add(n.id);
+  }
+  const seenEdges = new Set<string>();
+  for (const e of es) {
+    const key = JSON.stringify([e.from, e.to]);
+    if (seenEdges.has(key)) errors.push(`duplicate edge ${e.from} → ${e.to}`);
+    seenEdges.add(key);
+  }
+  for (const e of es) {
+    if (!ids.has(e.from)) errors.push(`edge ${e.from} → ${e.to}: unknown node "${e.from}"`);
+    if (!ids.has(e.to)) errors.push(`edge ${e.from} → ${e.to}: unknown node "${e.to}"`);
+    if (e.from === e.to) errors.push(`edge ${e.from} → ${e.to}: a node cannot depend on itself`);
+  }
+  if (errors.length) return { ok: false, errors };
+
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  for (const n of nodes) if (nodeKind(n) === "milestone") errors.push(`node "${n.id}": milestone nodes are not allowed in a part`);
+
+  // entries / exits must name real nodes (and exit routes must be routes the node declares)
+  const entryList = Array.isArray(entries) ? entries : [];
+  if (!Array.isArray(entries)) errors.push("part entries must be an array");
+  else if (!entryList.length) errors.push("part must declare at least one entry");
+  const seenEntries = new Set<string>();
+  for (const id of entryList) {
+    if (typeof id !== "string" || !ids.has(id)) errors.push(`entry "${String(id)}" does not name a node in the part`);
+    else if (seenEntries.has(id)) errors.push(`duplicate entry "${id}"`);
+    else seenEntries.add(id);
+  }
+  const exitList = Array.isArray(exits) ? exits : [];
+  if (!Array.isArray(exits)) errors.push("part exits must be an array");
+  else if (!exitList.length) errors.push("part must declare at least one exit");
+  const seenExits = new Set<string>();
+  for (const x of exitList) {
+    if (!isObj(x) || typeof x.node !== "string" || !ids.has(x.node)) { errors.push(`exit "${String((x as { node?: unknown })?.node)}" does not name a node in the part`); continue; }
+    const key = JSON.stringify([x.node, x.route ?? null]);
+    if (seenExits.has(key)) errors.push(`duplicate exit "${x.node}"${x.route ? ` via route "${x.route}"` : ""}`);
+    else seenExits.add(key);
+    const xn = byId.get(x.node)!;
+    if (nodeKind(xn) === "condition" && x.route === undefined)
+      errors.push(`exit "${x.node}" is a condition node; an exit from a condition must name its route`);
+    else if (x.route !== undefined) {
+      if (!(xn.condition?.routes ?? []).some((r) => r.name === x.route))
+        errors.push(`exit "${x.node}" via route "${x.route}": route "${x.route}" is not one of node "${x.node}"'s condition routes`);
+    }
+  }
+
+  // cycles: only a condition route edge may close one (a back edge to an internal ancestor)
+  const g: Graph = { name: "part", goal: "", version: 1, nodes, edges: es };
+  const back = backEdges(g);
+  const isBack = new Set<GraphEdge>(back);
+  const fwd = es.filter((e) => !isBack.has(e));
+  const out = new Map<string, string[]>(nodes.map((n) => [n.id, []]));
+  const indeg = new Map<string, number>(nodes.map((n) => [n.id, 0]));
+  const parents = new Map<string, string[]>(nodes.map((n) => [n.id, []]));
+  for (const e of fwd) { out.get(e.from)?.push(e.to); indeg.set(e.to, indeg.get(e.to)! + 1); parents.get(e.to)?.push(e.from); }
+  const pending = new Map(indeg);
+  const ready = [...pending].filter(([, d]) => d === 0).map(([id]) => id);
+  const topo: string[] = [];
+  while (ready.length) {
+    const id = ready.pop()!;
+    topo.push(id);
+    for (const t of out.get(id)!) { pending.set(t, pending.get(t)! - 1); if (pending.get(t) === 0) ready.push(t); }
+  }
+  if (topo.length < nodes.length) {
+    const stuck = [...pending].filter(([, d]) => d > 0).map(([id]) => id);
+    errors.push(`cycle detected among: ${stuck.join(", ")}; a loop is only allowed as a condition route edge that points back to an ancestor`);
+    return { ok: false, errors };
+  }
+  for (const e of back) if (e.fork === true) errors.push(`edge ${e.from} → ${e.to}: a back edge may not be a fork edge`);
+  if (errors.length) return { ok: false, errors };
+
+  // fork targets and groups (mirrors validateGraph, plus closedness for a fragment)
+  const forkEdges = fwd.filter((e) => e.fork === true);
+  const forkEdgeInto = new Map<string, GraphEdge[]>();
+  const forkEdgesFrom = new Map<string, GraphEdge[]>();
+  for (const e of forkEdges) {
+    (forkEdgeInto.get(e.to) ?? forkEdgeInto.set(e.to, []).get(e.to)!).push(e);
+    (forkEdgesFrom.get(e.from) ?? forkEdgesFrom.set(e.from, []).get(e.from)!).push(e);
+  }
+  for (const id of entryList) if (typeof id === "string" && forkEdgeInto.has(id)) errors.push(`entry "${id}" is the target of a fork edge; a part entry cannot be a branch root`);
+  for (const [root, fes] of forkEdgeInto) {
+    if (parents.get(root)!.length !== 1 || fes.length !== 1)
+      errors.push(`node "${root}" is a branch root (target of a fork edge) and must have exactly one incoming edge (that fork edge); it has ${parents.get(root)!.length}`);
+    const k = nodeKind(byId.get(root)!);
+    if (k !== "agent") errors.push(`node "${root}" is a branch root and must be an agent node, not "${k}"`);
+  }
+  for (const e of forkEdges) {
+    const k = nodeKind(byId.get(e.to)!);
+    if (k === "join" || k === "milestone") errors.push(`fork edge ${e.from} → ${e.to}: a fork edge may not target a ${k} node`);
+    if (k === "condition") errors.push(`fork edge ${e.from} → ${e.to}: a fork edge may not target a condition node`);
+  }
+  for (const [source, fes] of forkEdgesFrom) {
+    if (fes.length < 2) errors.push(`fork group from node "${source}" needs at least 2 fork edges; it has ${fes.length}`);
+    if (new Set(fes.map((e) => e.to)).size !== fes.length) errors.push(`fork group from node "${source}" has duplicate branch roots`);
+  }
+
+  // workspaces (same scheme as validateGraph), then join -> group, mirroring its closedness rules
+  const spaces: Record<string, string> = Object.fromEntries(nodes.map((n) => [n.id, "main"]));
+  const parentWsOf = new Map<string, string>();
+  const parentWorkspaceOf = (w: string): string => parentWsOf.get(w) ?? "main";
+  for (const id of topo) {
+    const n = byId.get(id)!;
+    const fe = forkEdgeInto.get(id)?.[0];
+    if (fe) {
+      const prefix = spaces[fe.from] === "main" ? fe.from : spaces[fe.from];
+      spaces[id] = `${prefix}/${id}`;
+      parentWsOf.set(spaces[id]!, spaces[fe.from]!);
+      continue;
+    }
+    const ps = parents.get(id)!;
+    if (!ps.length) continue;
+    if (nodeKind(n) === "join") {
+      const w = parentWorkspaceOf(spaces[ps[0]!]!);
+      if (ps.some((p) => parentWorkspaceOf(spaces[p]!) !== w)) errors.push(`node "${id}": a join's parents must all be branches of the same fork group`);
+      spaces[id] = w;
+      continue;
+    }
+    const ws = new Set(ps.map((p) => spaces[p]));
+    if (ws.size > 1) errors.push(`node "${id}" takes inputs from different workspaces (${[...ws].join(", ")}); only a join can bring branches back`);
+    spaces[id] = ws.size === 1 ? ps.map((p) => spaces[p])[0]! : spaces[ps[0]!]!;
+  }
+  // Entries splice in from outside the part, so they must sit in the main workspace (fork targets were rejected above).
+  for (const id of entryList) {
+    if (typeof id === "string" && ids.has(id) && spaces[id] !== "main")
+      errors.push(`entry "${id}" is inside a fork branch of the part (workspace "${spaces[id]}"); entries must be in the main workspace`);
+  }
+  const ancestors = new Map<string, Set<string>>();
+  const anc = (id: string): Set<string> => {
+    let s = ancestors.get(id);
+    if (s) return s;
+    s = new Set([id]);
+    ancestors.set(id, s);
+    for (const p of parents.get(id)!) for (const a of anc(p)) s.add(a);
+    return s;
+  };
+  for (const n of nodes) anc(n.id);
+
+  const groupKeyBySource = new Map<string, string>();
+  for (const j of nodes.filter((n) => nodeKind(n) === "join")) {
+    const ps = parents.get(j.id)!;
+    if (!ps.length) { errors.push(`node "${j.id}": a join must have parents (branches of a fork group)`); continue; }
+    const sources = new Set<string>();
+    for (const p of ps) {
+      const ws = spaces[p]!;
+      const owners = [...forkEdgesFrom.entries()].filter(([, fes]) => fes.some((e) => spaces[e.to] === ws)).map(([s]) => s);
+      if (!owners.length) errors.push(`node "${j.id}": parent "${p}" is not in a branch of a fork group; a join's parents must all be branches of one fork group`);
+      else sources.add(owners.find((s) => spaces[s] === parentWorkspaceOf(ws)) ?? owners[0]!);
+    }
+    if (sources.size > 1) errors.push(`node "${j.id}" takes inputs from different fork groups (${[...sources].join(", ")}); a join can bring back exactly one group`);
+    if (sources.size === 1) {
+      const source = [...sources][0]!;
+      if (groupKeyBySource.has(source)) errors.push(`fork group from node "${source}" has more than one join ("${groupKeyBySource.get(source)}" and "${j.id}"); each fork group needs exactly one join`);
+      else groupKeyBySource.set(source, j.id);
+    }
+  }
+  for (const source of forkEdgesFrom.keys()) {
+    if (!groupKeyBySource.has(source) && forkEdgesFrom.get(source)!.length >= 2)
+      errors.push(`fork group from node "${source}" has no join inside the part; every fork group must be closed by exactly one join in the part`);
+  }
+  if (!errors.length) {
+    for (const [source, joinId] of groupKeyBySource) {
+      const branches = forkEdgesFrom.get(source)!.map((e) => ({ root: e.to, workspace: spaces[e.to]! }));
+      for (const b of branches) if (!anc(joinId).has(b.root)) errors.push(`fork group from node "${source}": branch "${b.root}" does not feed join "${joinId}"`);
+      for (const [w, members] of branchMembers(spaces, g)) {
+        if (!branches.some((b) => b.workspace === w)) continue;
+        for (const id of members) if (!anc(joinId).has(id)) errors.push(`node "${id}" is inside branch "${w}" of the fork group from "${source}" but is not an ancestor of join "${joinId}"; every branch node must feed the join`);
+      }
+    }
+  }
+  // closedness: no exit may cut a branch short — an exit inside a branch would splice a fork
+  // group whose join sits outside the part.
+  const branchWorkspaces = [...forkEdgesFrom.values()].flatMap((fes) => fes.map((e) => spaces[e.to]!));
+  for (const x of exitList) {
+    if (!isObj(x) || typeof x.node !== "string" || !ids.has(x.node)) continue;
+    const w = spaces[x.node]!;
+    if (branchWorkspaces.some((bw) => w === bw || w.startsWith(bw + "/")))
+      errors.push(`exit "${x.node}" is inside a fork branch of the part; fork groups must be closed inside the part (exit at the join or after it)`);
+  }
+
+  // condition routes: edges leaving a condition carry a declared route; every declared route
+  // has an internal edge or is a declared exit with that route.
+  const edgesFrom = new Map<string, GraphEdge[]>(nodes.map((n) => [n.id, []]));
+  for (const e of es) edgesFrom.get(e.from)?.push(e);
+  for (const c of nodes.filter((n) => nodeKind(n) === "condition")) {
+    const names = new Set((c.condition?.routes ?? []).map((r) => r.name));
+    for (const e of edgesFrom.get(c.id)!) {
+      if (e.fork === true) errors.push(`edge ${e.from} → ${e.to}: an edge leaving a condition may not be a fork edge`);
+      if (e.route === undefined) errors.push(`edge ${e.from} → ${e.to}: an edge leaving condition "${c.id}" must have a route`);
+      else if (!names.has(e.route)) errors.push(`edge ${e.from} → ${e.to}: route "${e.route}" is not one of condition "${c.id}"'s routes; declared routes: ${[...names].join(", ")}`);
+    }
+    for (const r of c.condition?.routes ?? []) {
+      const hasEdge = edgesFrom.get(c.id)!.some((e) => e.route === r.name);
+      const hasExit = exitList.some((x) => isObj(x) && x.node === c.id && x.route === r.name);
+      if (hasEdge && hasExit) errors.push(`node "${c.id}": route "${r.name}" has both an internal edge and a declared exit; a route leaves the part exactly once (internal edge XOR exit)`);
+      else if (!hasEdge && !hasExit) errors.push(`node "${c.id}": route "${r.name}" has no edge inside the part and is not a declared exit`);
+    }
+  }
+  for (const e of es) if (e.route !== undefined && nodeKind(byId.get(e.from)!) !== "condition") errors.push(`edge ${e.from} → ${e.to}: route is only allowed on edges leaving a condition node`);
+
+  // reachability: every node is reachable from some entry and can reach some exit
+  const reach = (seeds: string[], adj: Map<string, string[]>): Set<string> => {
+    const seen = new Set<string>();
+    const stack = [...seeds];
+    while (stack.length) {
+      const id = stack.pop()!;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      for (const t of adj.get(id) ?? []) stack.push(t);
+    }
+    return seen;
+  };
+  const fwdAdj = new Map<string, string[]>(nodes.map((n) => [n.id, []]));
+  const revAdj = new Map<string, string[]>(nodes.map((n) => [n.id, []]));
+  for (const e of es) { fwdAdj.get(e.from)?.push(e.to); revAdj.get(e.to)?.push(e.from); }
+  const fromEntries = reach(entryList.filter((id) => typeof id === "string" && ids.has(id)), fwdAdj);
+  const toExits = reach(exitList.filter((x) => isObj(x) && typeof x.node === "string" && ids.has(x.node)).map((x) => x.node as string), revAdj);
+  for (const n of nodes) {
+    if (!fromEntries.has(n.id)) errors.push(`node "${n.id}" is not reachable from any entry of the part`);
+    if (!toExits.has(n.id)) errors.push(`node "${n.id}" cannot reach any exit of the part`);
+  }
+
+  return errors.length ? { ok: false, errors } : { ok: true, errors: [] };
 }
 
 /**

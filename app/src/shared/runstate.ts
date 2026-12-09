@@ -22,7 +22,26 @@ export interface LaneInfo {
   node?: string;
   /** Content hash of the image the container was started from. */
   imageHash?: string;
+  /** sha256 of the run config (image, mounts, env file, ports) the container was created with. */
+  fingerprint?: string;
 }
+
+/** One model's token/cost totals. `costTotal` is the catalog cost (pi-ai `cost.total`). */
+export type ModelUsage = {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  totalTokens: number;
+  costTotal: number;
+};
+
+/** A node's (or the whole graph's) mirrored token usage: summed totals plus a per-model breakdown.
+ *  `known` is false when no usage snapshot was ever captured (old runs), so the UI can say so instead of showing 0. */
+export type NodeUsage = ModelUsage & {
+  byModel: Record<string, ModelUsage>;
+  known: boolean;
+};
 
 export interface LiveNode {
   status: NodeStatus;
@@ -72,10 +91,23 @@ export interface LiveNode {
   isolation?: NodeIsolation;
   /** Lane id and container used by this node (container nodes). */
   lane?: string;
+  /** Mirrored token usage (archived conversations folded in). Absent on old runs / never-started nodes. */
+  usage?: NodeUsage;
+  /** "warn" when this node's totalTokens passed the tokenWarnAt run setting. Stop is graph-level only. */
+  budget?: "warn" | "stop";
+  /** Lane checkpoint commit shas (start of current attempt / last boundary). Absent on old runs and host nodes. */
+  checkpointStartSha?: string | null;
+  checkpointLastSha?: string | null;
 
 }
 
 export type LiveInboxKind = "question" | "held" | "failed" | "raise";
+
+/** One typed ask_user option: `id` is the stable value the answer must equal, `label` is what the picker shows. */
+export type AskOption = {
+  id: string;
+  label: string;
+};
 
 export interface LiveInboxItem {
   id: string;
@@ -86,8 +118,12 @@ export interface LiveInboxItem {
   taskId: number | null;
   /** The question, the command or the failure text. */
   text: string;
-  /** ask_user options, when supplied; older run states only carry text. */
-  options?: string[];
+  /**
+   * ask_user options, when supplied; older run states only carry text. Typed options are {id,label};
+   * legacy items (e.g. join pick-by-user) carry plain strings, where the string is both id and label.
+   * Consumers must accept both shapes.
+   */
+  options?: Array<string | AskOption>;
   reason?: string;
   resolved?: boolean;
   /**
@@ -137,6 +173,10 @@ export interface LiveRunState {
   previousStatus?: GraphStatus;
   /** What the Architect did to this run, oldest first. */
   actions?: ArchitectAction[];
+  /** Token usage summed across all nodes (Architect conversations are not counted in v1). */
+  usage?: NodeUsage;
+  /** Graph token budget: warn past tokenWarnAt, stop past tokenStopAt (both 0 = off). */
+  budget?: "warn" | "stop";
 }
 
 /** Raise items still waiting for the user (not for the Architect). */

@@ -21,16 +21,28 @@ const SNAPSHOT_IDENTITY = {
 /** Result of a `git` call, with stderr included in errors. */
 type GitResult = { stdout: string; stderr: string };
 
-async function git(dir: string, args: string[], env: NodeJS.ProcessEnv = {}): Promise<GitResult> {
+/** Local ops only in this module; bound each git call so a stall cannot hang the caller. */
+const DEFAULT_TIMEOUT_MS = 120_000;
+
+/**
+ * Neutralise config-defined executors for every call. Worktree .git/config is the host
+ * repo's own (not agent-writable), so no local-config scrub is done here; residual risk:
+ * committed .gitattributes can name a filter driver defined in host config, which still
+ * runs on checkout/add — documented, structural fix later.
+ */
+const SANITISED_ARGS = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.pager=cat"];
+
+async function git(dir: string, args: string[], env: NodeJS.ProcessEnv = {}, timeoutMs: number = DEFAULT_TIMEOUT_MS): Promise<GitResult> {
   try {
-    return await execFileAsync("git", args, {
+    return await execFileAsync("git", [...SANITISED_ARGS, ...args], {
       cwd: dir,
       env: { ...process.env, ...env },
+      timeout: timeoutMs,
       maxBuffer: 64 * 1024 * 1024,
     });
   } catch (err: any) {
     const e = err as { stderr?: string | Buffer; stdout?: string | Buffer };
-    const stderr = String(e.stderr ?? "").trim();
+    const stderr = String(e.stderr ?? "").trim() || (err?.killed ? `timed out after ${timeoutMs}ms` : "");
     const detail = stderr ? `: ${stderr}` : "";
     const wrapped = new Error(`git ${args.join(" ")} failed in ${dir}${detail}`) as Error & { stdout?: string; stderr?: string; code?: number };
     wrapped.stdout = String(e.stdout ?? "");
@@ -105,10 +117,10 @@ export type GitInfo = { ok: true; topLevel: string; version: string } | { ok: fa
  * git 2.38 and is documented in 2.39; we require **git 2.40 or newer** to leave
  * margin for the conflicted-path output form (`--name-only` / `-z`).
  */
-export async function gitInfo(dir: string): Promise<GitInfo> {
+export async function gitInfo(dir: string, timeoutMs: number = DEFAULT_TIMEOUT_MS): Promise<GitInfo> {
   let version: string;
   try {
-    version = (await git(dir, ["--version"])).stdout.trim();
+    version = (await git(dir, ["--version"], {}, timeoutMs)).stdout.trim();
   } catch (err) {
     return { ok: false, error: `cannot run git: ${(err as Error).message}` };
   }
@@ -117,7 +129,7 @@ export async function gitInfo(dir: string): Promise<GitInfo> {
     return { ok: false, error: `git 2.40 or newer is required for forks (found ${parsed ? parsed.join(".") : version})` };
   }
   try {
-    const out = (await git(dir, ["rev-parse", "--show-toplevel"])).stdout.trim();
+    const out = (await git(dir, ["rev-parse", "--show-toplevel"], {}, timeoutMs)).stdout.trim();
     if (!out) return { ok: false, error: "forks need a git repository" };
     return { ok: true, topLevel: resolvePath(out), version };
   } catch {
@@ -126,9 +138,9 @@ export async function gitInfo(dir: string): Promise<GitInfo> {
 }
 
 /** Get the HEAD commit sha, or null when HEAD is unborn. */
-async function headCommit(dir: string, env: NodeJS.ProcessEnv = {}): Promise<string | null> {
+async function headCommit(dir: string, env: NodeJS.ProcessEnv = {}, timeoutMs: number = DEFAULT_TIMEOUT_MS): Promise<string | null> {
   try {
-    const out = (await git(dir, ["rev-parse", "--verify", "HEAD"], env)).stdout.trim();
+    const out = (await git(dir, ["rev-parse", "--verify", "HEAD"], env, timeoutMs)).stdout.trim();
     return out || null;
   } catch {
     return null;
@@ -140,21 +152,21 @@ async function headCommit(dir: string, env: NodeJS.ProcessEnv = {}): Promise<str
  * non-ignored files and deletions) using a temporary index. Real index, HEAD,
  * refs and working tree are never touched; works in linked worktrees too.
  */
-export async function snapshot(dir: string): Promise<string> {
+export async function snapshot(dir: string, timeoutMs: number = DEFAULT_TIMEOUT_MS): Promise<string> {
   const tmp = await mkdtemp(join(tmpdir(), "graphview-index-"));
   const index = join(tmp, "index");
   const env = { ...SNAPSHOT_IDENTITY, GIT_INDEX_FILE: index };
   try {
-    const parent = await headCommit(dir);
+    const parent = await headCommit(dir, {}, timeoutMs);
     const args = parent ? ["read-tree", parent] : ["read-tree", "--empty"];
-    await git(dir, args, env);
+    await git(dir, args, env, timeoutMs);
     const links = await outsideLinks(dir);
     const pathspecs = [".", ...[...links].map((p) => `:(exclude)${p}`)];
-    await git(dir, ["add", "-A", "--", ...pathspecs], env);
-    const tree = (await git(dir, ["write-tree"], env)).stdout.trim();
+    await git(dir, ["add", "-A", "--", ...pathspecs], env, timeoutMs);
+    const tree = (await git(dir, ["write-tree"], env, timeoutMs)).stdout.trim();
     const commitArgs = ["commit-tree", tree, "-m", "graphview snapshot"];
     if (parent) commitArgs.push("-p", parent);
-    const sha = (await git(dir, commitArgs, env)).stdout.trim();
+    const sha = (await git(dir, commitArgs, env, timeoutMs)).stdout.trim();
     if (!/^[0-9a-f]{40,}$/.test(sha)) throw new Error(`git commit-tree returned an unexpected sha: ${sha}`);
     return sha;
   } finally {
@@ -163,13 +175,13 @@ export async function snapshot(dir: string): Promise<string> {
 }
 
 /** Add a detached worktree at `commit`, creating parent dirs; leave existing worktrees alone. */
-export async function addWorktree(repoDir: string, path: string, commit: string): Promise<void> {
+export async function addWorktree(repoDir: string, path: string, commit: string, timeoutMs: number = DEFAULT_TIMEOUT_MS): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
   try {
-    await git(repoDir, ["worktree", "add", "--detach", path, commit]);
+    await git(repoDir, ["worktree", "add", "--detach", path, commit], {}, timeoutMs);
   } catch (err) {
     // Idempotent: an already-registered worktree at any commit is fine.
-    const listed = await git(repoDir, ["worktree", "list", "--porcelain"]).catch(() => ({ stdout: "" }));
+    const listed = await git(repoDir, ["worktree", "list", "--porcelain"], {}, timeoutMs).catch(() => ({ stdout: "" }));
     const blocks = listed.stdout.split(/\n\s*\n/);
     if (blocks.some((b) => b.split("\n").includes(`worktree ${resolvePath(path)}`))) return;
     throw err;
@@ -231,25 +243,25 @@ export async function linkDeps(fromDir: string, toDir: string): Promise<string[]
 }
 
 /** Remove a worktree and prune stale worktree metadata; idempotent when already gone. */
-export async function removeWorktree(repoDir: string, path: string): Promise<void> {
+export async function removeWorktree(repoDir: string, path: string, timeoutMs: number = DEFAULT_TIMEOUT_MS): Promise<void> {
   try {
-    await git(repoDir, ["worktree", "remove", "--force", path]);
+    await git(repoDir, ["worktree", "remove", "--force", path], {}, timeoutMs);
   } catch (err) {
     const msg = (err as Error).message;
     if (!/not a working tree|does not exist|is not a worktree|failed to remove/i.test(msg)) throw err;
   }
-  await git(repoDir, ["worktree", "prune"]);
+  await git(repoDir, ["worktree", "prune"], {}, timeoutMs);
 }
 
 /** Paths that differ between two commits (added, deleted or modified). */
-export async function changedFiles(repoDir: string, base: string, commit: string): Promise<string[]> {
-  const out = (await git(repoDir, ["diff", "--name-only", "-z", base, commit])).stdout;
+export async function changedFiles(repoDir: string, base: string, commit: string, timeoutMs: number = DEFAULT_TIMEOUT_MS): Promise<string[]> {
+  const out = (await git(repoDir, ["diff", "--name-only", "-z", base, commit], {}, timeoutMs)).stdout;
   return filterLinked(repoDir, out.split("\0").filter(Boolean), await outsideLinks(repoDir));
 }
 
 /** Human-readable diffstat of the changes between two commits. */
-export async function diffStat(repoDir: string, base: string, commit: string): Promise<string> {
-  const raw = (await git(repoDir, ["diff", "--stat", base, commit])).stdout.trimEnd();
+export async function diffStat(repoDir: string, base: string, commit: string, timeoutMs: number = DEFAULT_TIMEOUT_MS): Promise<string> {
+  const raw = (await git(repoDir, ["diff", "--stat", base, commit], {}, timeoutMs)).stdout.trimEnd();
   const links = await outsideLinks(repoDir);
   return raw.split("\n").filter((line) => ![...links].some((l) => line.trim().startsWith(l) || line.trim().endsWith(l))).join("\n");
 }
@@ -267,10 +279,11 @@ async function ensureParentDir(targetDir: string, path: string): Promise<void> {
 }
 
 /** Read a blob from a tree as bytes (needed for binary-safe file writes). */
-async function readBlob(dir: string, treeish: string, path: string, env: NodeJS.ProcessEnv): Promise<Buffer> {
-  const result = await execFileAsync("git", ["cat-file", "blob", `${treeish}:${path}`], {
+async function readBlob(dir: string, treeish: string, path: string, env: NodeJS.ProcessEnv, timeoutMs: number = DEFAULT_TIMEOUT_MS): Promise<Buffer> {
+  const result = await execFileAsync("git", [...SANITISED_ARGS, "cat-file", "blob", `${treeish}:${path}`], {
     cwd: dir,
     env: { ...process.env, ...env },
+    timeout: timeoutMs,
     encoding: "buffer",
     maxBuffer: 64 * 1024 * 1024,
   });
@@ -288,11 +301,12 @@ export async function mergeInto(
   targetDir: string,
   base: string,
   branchCommit: string,
+  timeoutMs: number = DEFAULT_TIMEOUT_MS,
 ): Promise<{ changed: string[]; conflicts: string[] }> {
-  const target = await snapshot(targetDir);
+  const target = await snapshot(targetDir, timeoutMs);
   const result = await git(targetDir, [
     "merge-tree", "--write-tree", "--name-only", `--merge-base=${base}`, target, branchCommit,
-  ]).then(
+  ], {}, timeoutMs).then(
     (r) => ({ ok: true as const, ...r }),
     (err) => {
       // merge-tree exits 1 on conflicts but still prints the tree and paths.
@@ -318,8 +332,8 @@ export async function mergeInto(
   const env = { ...SNAPSHOT_IDENTITY, GIT_INDEX_FILE: index };
   const changed: string[] = [];
   try {
-    await git(targetDir, ["read-tree", tree], env);
-    const stagedRows = (await git(targetDir, ["ls-files", "--cached", "-s", "-z"], env)).stdout.split("\0").filter(Boolean);
+    await git(targetDir, ["read-tree", tree], env, timeoutMs);
+    const stagedRows = (await git(targetDir, ["ls-files", "--cached", "-s", "-z"], env, timeoutMs)).stdout.split("\0").filter(Boolean);
     const modes = new Map<string, string>();
     for (const row of stagedRows) {
       const m = /^(\d+) [0-9a-f]+ \d+\t(.*)$/s.exec(row);
@@ -330,7 +344,7 @@ export async function mergeInto(
     const wanted = new Set([...entries, ...conflicts]);
     // Only paths that differ from the target snapshot need touching, so a target's
     // own uncommitted edits in untouched files are preserved.
-    const changedEntries = filterLinked(targetDir, (await git(targetDir, ["diff", "--cached", "--name-only", "-z", target], env)).stdout
+    const changedEntries = filterLinked(targetDir, (await git(targetDir, ["diff", "--cached", "--name-only", "-z", target], env, timeoutMs)).stdout
       .split("\0").filter(Boolean), links);
     const { writeFile, chmod } = await import("node:fs/promises");
     for (const path of [...wanted].sort()) {
@@ -341,7 +355,7 @@ export async function mergeInto(
       if (mode) {
         let data: Buffer;
         try {
-          data = await readBlob(targetDir, tree, path, env);
+          data = await readBlob(targetDir, tree, path, env, timeoutMs);
         } catch {
           continue;
         }
@@ -366,7 +380,7 @@ export async function mergeInto(
       changed.push(path);
     }
     // Delete files that exist in the target snapshot but not in the merged tree.
-    const previous = (await git(targetDir, ["ls-tree", "-r", "--name-only", "-z", target])).stdout.split("\0").filter(Boolean);
+    const previous = (await git(targetDir, ["ls-tree", "-r", "--name-only", "-z", target], {}, timeoutMs)).stdout.split("\0").filter(Boolean);
     for (const path of previous) {
       if (entries.includes(path)) continue; // still present in the merged tree
       if (entries.some((p) => p.startsWith(path + "/"))) continue; // replaced by a directory
@@ -384,17 +398,17 @@ export async function mergeInto(
  * The only function that touches the user's history: stage and pathspec-commit
  * exactly `files`. Other staged changes stay staged and uncommitted.
  */
-export async function commitFiles(repoDir: string, files: string[], message: string): Promise<string> {
+export async function commitFiles(repoDir: string, files: string[], message: string, timeoutMs: number = DEFAULT_TIMEOUT_MS): Promise<string> {
   if (!files.length) throw new Error("commitFiles needs at least one file");
-  const who = await git(repoDir, ["var", "GIT_AUTHOR_IDENT"]).catch(() => null);
+  const who = await git(repoDir, ["var", "GIT_AUTHOR_IDENT"], {}, timeoutMs).catch(() => null);
   if (!who?.stdout.trim()) {
     throw new Error("git identity is not configured (set user.name and user.email)");
   }
-  await git(repoDir, ["add", "-A", "--", ...files]);
-  const staged = (await git(repoDir, ["diff", "--cached", "--name-only", "-z", "--", ...files])).stdout
+  await git(repoDir, ["add", "-A", "--", ...files], {}, timeoutMs);
+  const staged = (await git(repoDir, ["diff", "--cached", "--name-only", "-z", "--", ...files], {}, timeoutMs)).stdout
     .split("\0").some(Boolean);
   if (!staged) throw new Error(`nothing changed in ${files.join(", ")}`);
-  await git(repoDir, ["commit", "-m", message, "--", ...files]);
-  const sha = (await git(repoDir, ["rev-parse", "HEAD"])).stdout.trim();
+  await git(repoDir, ["commit", "-m", message, "--", ...files], {}, timeoutMs);
+  const sha = (await git(repoDir, ["rev-parse", "HEAD"], {}, timeoutMs)).stdout.trim();
   return sha;
 }

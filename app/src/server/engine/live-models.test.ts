@@ -8,6 +8,7 @@ import { opencodeGoProvider } from "@earendil-works/pi-ai/providers/opencode-go"
 import { FileCredentialStore } from "./credentials.ts";
 import { FileModelsStore } from "./models-cache.ts";
 import { dynamicOpenCodeProvider, opencodeLiveModels } from "./live-models.ts";
+import { createGraphviewModels } from "./models.ts";
 
 const listUrl = "https://opencode.ai/zen/v1/models";
 const liveItem = {
@@ -18,6 +19,7 @@ const liveItem = {
   api: { responses: { base_url: "https://opencode.ai/inference/openai/v1" } }, recommended_api: "responses",
 };
 const list = (...data: unknown[]) => ({ object: "list", data });
+const muse = { ...liveItem, id: "muse-ember-1.1-free" };
 
 // URL fields captured from Zen's live list and compared with the installed bundled catalog.
 const catalogLiveUrls = [
@@ -66,6 +68,16 @@ describe("opencode live conversion", () => {
     const dev = { opencode: { models: { [item.id]: { modalities: { input: ["image/png"] }, limit: { context: 4096, output: 1000 }, reasoning: true } } } };
     expect(opencodeLiveModels("opencode", list(item), new Set(), dev).added[0]).toMatchObject({ input: ["text", "image"], contextWindow: 2048, maxTokens: 1000, reasoning: true });
   });
+
+  it("omits unsupported off effort for live reasoning models, including Responses without a map", () => {
+    const [completions, responses] = opencodeLiveModels("opencode-go", list({
+      ...liveItem, recommended_api: "chat-completions",
+      api: { "chat-completions": { base_url: "https://opencode.ai/inference/go/openai/v1" } },
+      thinkingLevelMap: { off: "none", low: "low", medium: "none", high: {}, unknown: "high" },
+    }, muse), new Set()).added;
+    expect(completions?.thinkingLevelMap).toEqual({ off: null, low: "low" });
+    expect(responses?.thinkingLevelMap).toEqual({ off: null });
+  });
 });
 
 describe("dynamic provider refresh", () => {
@@ -80,6 +92,26 @@ describe("dynamic provider refresh", () => {
     await credentials.modify(provider.id, async () => ({ type: "api_key", key: "secret-key-123" }));
     return { models, credentials, store, provider };
   };
+
+  it("normalizes bundled Go templates at registration without modifying the upstream catalog", () => {
+    const dir = mkdtempSync(join(tmpdir(), "live-models-")); dirs.push(dir);
+    const { models } = createGraphviewModels(new FileCredentialStore(join(dir, "credentials.json")), join(dir, "settings.json"));
+    const upstream = opencodeGoProvider().getModels().find((model) => model.id === "hy3")!;
+    expect(upstream).toMatchObject({ api: "openai-completions", thinkingLevelMap: { off: "none", low: "low" } });
+    expect(models.getModel("opencode-go", upstream.id)?.thinkingLevelMap).toEqual({ ...upstream.thinkingLevelMap, off: null });
+    expect(models.getAllModels("opencode-go")).toContainEqual({ ...upstream, thinkingLevelMap: { ...upstream.thinkingLevelMap, off: null } });
+    expect(upstream.thinkingLevelMap?.off).toBe("none");
+  });
+
+  it("restores a legacy Go discovery with the unsupported Responses default disabled", async () => {
+    const fetcher = vi.fn<typeof fetch>();
+    const { models, store } = await setup(fetcher, true);
+    const [model] = opencodeLiveModels("opencode-go", list(muse), new Set()).added;
+    await store.write("opencode-go", { models: [{ ...model!, thinkingLevelMap: undefined }] });
+    expect((await models.refresh({ providers: ["opencode-go"], allowNetwork: false })).errors.size).toBe(0);
+    expect(models.getModel("opencode-go", muse.id)?.thinkingLevelMap).toEqual({ off: null });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
 
   it("hides removed catalog entries, preserves tuned entries, and survives restart offline", async () => {
     const fetcher = vi.fn(async () => Response.json(list(liveItem, { ...catalogLiveUrls[2], modalities: { input: ["text"] } }))) as unknown as typeof fetch;

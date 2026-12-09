@@ -100,3 +100,22 @@ export class FileCredentialStore implements CredentialStore {
 }
 
 export { configDir };
+
+/**
+ * The server-side notify webhook URL lives in this store (never settings.json), under an
+ * api_key-shaped entry like a provider key. Presence of a stored URL = webhooks enabled.
+ * The URL itself is a secret-ish topic path (e.g. an ntfy topic): never log or return it.
+ */
+export const NOTIFY_WEBHOOK_URL_KEY = "notifyWebhookUrl";
+
+/** The stored notify webhook URL, or undefined when unset/unreadable. */
+export async function readNotifyWebhookUrl(store: Pick<CredentialStore, "read">): Promise<string | undefined> {
+	const cred = await store.read(NOTIFY_WEBHOOK_URL_KEY).catch(() => undefined);
+	return cred?.type === "api_key" && cred.key ? cred.key : undefined;
+}
+
+/** Store (`url`) or clear (`null`) the notify webhook URL, mirroring the provider-key write above. */
+export async function writeNotifyWebhookUrl(store: Pick<CredentialStore, "modify" | "delete">, url: string | null): Promise<void> {
+	if (url === null) await store.delete(NOTIFY_WEBHOOK_URL_KEY);
+	else await store.modify(NOTIFY_WEBHOOK_URL_KEY, async () => ({ type: "api_key", key: url }));
+}

@@ -375,19 +375,20 @@ describe("graph creation, Architect model switch and node models over HTTP", () 
     };
     const onDisk = () => JSON.parse(readFileSync(join(dir, ".graph", "g", "graph.json"), "utf8")) as Graph;
 
-    it("sets and clears a node's model without bumping the version", async () => {
+    it("sets and clears a node's model, bumping the version each write (PUT CAS sees it)", async () => {
       writeGraph();
       const set = await call("PUT", "/api/graphs/g/nodes/b/model", { model: "fx/big" });
       expect(set.status).toBe(200);
       expect(set.body.ok).toBe(true);
       expect(set.body.graph.nodes.find((n: any) => n.id === "b").model).toBe("fx/big");
-      expect(set.body.graph.version).toBe(3);
+      expect(set.body.graph.version).toBe(4);
       expect(onDisk().nodes[1]!.model).toBe("fx/big");
       expect(onDisk().nodes[0]!.model).toBeUndefined();
-      expect(onDisk().version).toBe(3);
+      expect(onDisk().version).toBe(4);
       const cleared = await call("POST", "/api/graphs/g/nodes/b/model", { model: null });
       expect(cleared.status).toBe(200);
       expect("model" in onDisk().nodes[1]!).toBe(false);
+      expect(onDisk().version).toBe(5);
       expect(onDisk().defaultModel).toBe("fx/small");
       expect((await call("GET", "/api/graphs/g")).body.graph.nodes[1].model).toBeUndefined();
     });
@@ -428,6 +429,7 @@ describe("graph creation, Architect model switch and node models over HTTP", () 
       ]);
       expect([r1.status, r2.status]).toEqual([200, 200]);
       expect(onDisk().nodes.map((n) => n.model)).toEqual(["fx/big", "fx/small"]);
+      expect(onDisk().version).toBe(5); // one bump per serialized write
     });
   });
 });

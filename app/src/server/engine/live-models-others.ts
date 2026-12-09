@@ -1,6 +1,7 @@
 import type { Api, CredentialStore, Model } from "@earendil-works/pi-ai";
 import type { Provider } from "@earendil-works/pi-ai/models";
 import type { EndpointApi, EndpointModel, ProbeResult } from "../../shared/settings.ts";
+import { sanitizeThinkingLevelMap } from "./live-models.ts";
 import { detectCapabilities, fetchModelsDev, lookupModelsDev, mergeCapabilities, type ModelsDevCatalog } from "./model-capabilities.ts";
 import type { SettingsService } from "./settings.ts";
 
@@ -85,7 +86,9 @@ export function dynamicCatalogProvider(base: Provider, doFetch?: typeof fetch): 
           seen.add(model.id);
           return true;
         });
-        if (!await context.publish({ update: () => { added = restored; } })) return;
+        if (!await context.publish({ update: () => {
+          added = restored.map((model) => ({ ...model, thinkingLevelMap: sanitizeThinkingLevelMap(model.thinkingLevelMap) }));
+        } })) return;
       }
       if (!context.allowNetwork) return;
       const signal = AbortSignal.any([context.signal, AbortSignal.timeout(15_000)]);
@@ -135,11 +138,12 @@ export function dynamicCatalogProvider(base: Provider, doFetch?: typeof fetch): 
           if (!template) continue;
           const caps = mergeCapabilities(detectCapabilities(item), lookupModelsDev(dev, providerId, id));
           const contextWindow = caps.contextWindow ?? 128000;
+          const thinkingLevelMap = sanitizeThinkingLevelMap(providerId === "anthropic" ? template.thinkingLevelMap : undefined);
           next.push({
             id, name: providerId === "anthropic" && typeof item.display_name === "string" ? item.display_name : caps.name ?? id,
             provider: providerId, api: template.api, baseUrl: template.baseUrl,
             ...(template.compat ? { compat: template.compat } : {}),
-            ...(providerId === "anthropic" && template.thinkingLevelMap ? { thinkingLevelMap: template.thinkingLevelMap } : {}),
+            ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
             input: caps.images ? ["text", "image"] : ["text"], reasoning: caps.reasoning ?? false,
             contextWindow, maxTokens: caps.maxTokens ?? Math.min(32000, contextWindow),
             cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, type: "chat",

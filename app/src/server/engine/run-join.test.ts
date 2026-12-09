@@ -59,6 +59,7 @@ function joinModels() {
       const rest = action.slice(7), i = rest.indexOf("|");
       return fauxAssistantMessage(fauxToolCall("ask_user", { question: rest.slice(0, i).trim(), options: rest.slice(i + 1).split(",").map((s) => s.trim()) }), { stopReason: "toolUse" });
     }
+    if (action.startsWith("ASKJ ")) return fauxAssistantMessage(fauxToolCall("ask_user", JSON.parse(action.slice(5))), { stopReason: "toolUse" });
     if (action.startsWith("ASK ")) return fauxAssistantMessage(fauxToolCall("ask_user", { question: action.slice(4) }), { stopReason: "toolUse" });
     if (action.startsWith("PICK ")) {
       const rest = action.slice(5), i = rest.indexOf("|");
@@ -257,6 +258,28 @@ describe("legacy worktree joins", () => {
     expect(v.nodes.join.picked).toBe("left");
     expect(v.nodes.join.mergedBranches).toEqual(["left"]);
     expect(readFileSync(join(dir, "choice.txt"), "utf8")).toBe("left");
+  }, 120_000);
+
+  it("typed ask_user options park structured, reject bad definitions and free-text answers", async () => {
+    // First call: invalid option id ("Bad ID") must error back without parking a question.
+    // Second call: valid typed options park with {id,label} on the inbox item; only an exact id answer resumes.
+    await setup({
+      name: "g", goal: "typed options", version: 1,
+      nodes: [agent("a", 'ASKJ {"question":"bad","options":[{"id":"Bad ID","label":"Nope"}]}; ASKJ {"question":"pick one?","options":[{"id":"yes","label":"Yes please"},{"id":"no","label":"No thanks"}]}; WRITE a.txt|ok; SUBMIT', ["a.txt"])],
+      edges: [],
+    });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const item = await until("typed pick question", async () => (await view("g"))?.inbox.find((i) => i.node === "a" && i.kind === "question" && !i.resolved));
+    expect(item.text).toBe("pick one?"); // the invalid first call parked nothing
+    expect((item as any).options).toEqual([{ id: "yes", label: "Yes please" }, { id: "no", label: "No thanks" }]);
+    expect((await view("g"))!.inbox.filter((i) => i.kind === "question")).toHaveLength(1);
+    expect(await engine!.run.answerQuestion("g", "a", item.taskId!, "maybe")).toBe(false); // free text rejected
+    expect(await engine!.run.answerQuestion("g", "a", item.taskId!, "")).toBe(false); // empty rejected
+    expect((await view("g"))!.inbox.find((i) => i.id === item.id)?.resolved).toBe(false); // still pending, re-answerable
+    expect(await engine!.run.answerQuestion("g", "a", item.taskId!, "yes")).toBe(true); // exact id accepted
+    const v = await waitDone("g");
+    expect(v.nodes.a.status).toBe("done");
+    expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("ok");
   }, 120_000);
 
   it("an unknown pick_branch id is rejected and a valid pick still merges once", async () => {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Graph } from "../shared/types.ts";
-import { NODE_H, NODE_W, ROW_GAP, edgeLabelAnchor, estimateNodeHeight, layoutGraph } from "./layout.ts";
+import { NODE_GAP_X, NODE_H, NODE_W, ROW_GAP, edgeLabelAnchor, estimateNodeHeight, layoutGraph } from "./layout.ts";
 import { loopChannelX } from "./shapes.ts";
 
 const node = (id: string, title: string) => ({
@@ -134,8 +134,8 @@ describe("layout", () => {
     expect(pos.c!.y).toBe(pos.d!.y);
   });
 
-  it("lays out a long chain without overflowing dagre's stack", () => {
-    const n = 1800;
+  it("lays out a 6000-node chain without overflowing the stack", () => {
+    const n = 6000;
     const graph: Graph = {
       name: "chain", goal: "", version: 1,
       nodes: Array.from({ length: n }, (_, i) => node(`n${i}`, `Node ${i}`)),
@@ -145,6 +145,21 @@ describe("layout", () => {
     expect(Object.keys(pos)).toHaveLength(n);
     expect(pos.n0!.y).toBeLessThan(pos[`n${n - 1}`]!.y);
     expect(pos[`n${n - 1}`]!.y - pos.n0!.y).toBeGreaterThanOrEqual((n - 1) * (NODE_H + ROW_GAP));
+  });
+
+  it("lays out several nodes in one row past the dagre cap", () => {
+    const n = 1501; // just past MAX_DAGRE_NODES
+    const graph: Graph = {
+      name: "wide", goal: "", version: 1,
+      nodes: Array.from({ length: n }, (_, i) => node(`n${i}`, `Node ${i}`)),
+      // n0..n1498 form a chain; n1499 and n1500 are extra roots in the first row.
+      edges: Array.from({ length: n - 3 }, (_, i) => ({ from: `n${i}`, to: `n${i + 1}`, label: "" })),
+    };
+    const pos = layoutGraph(graph);
+    expect(pos.n1499!.y).toBe(pos.n0!.y);
+    expect(pos.n1500!.y).toBe(pos.n0!.y);
+    expect(Math.abs(pos.n1499!.x - pos.n0!.x)).toBeGreaterThanOrEqual(NODE_W + NODE_GAP_X);
+    expect(Math.abs(pos.n1500!.x - pos.n1499!.x)).toBeGreaterThanOrEqual(NODE_W + NODE_GAP_X);
   });
 
   it("longest-path lower bound: a prep node never rises beside its own parent", () => {

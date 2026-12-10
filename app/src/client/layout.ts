@@ -1,4 +1,4 @@
-import dagre from "@dagrejs/dagre";
+import dagre, { type Graph as DagreGraph } from "@dagrejs/dagre";
 import type { Graph, GraphEdge, GraphNode } from "../shared/types.ts";
 import { withoutBackEdges } from "../shared/validate.ts";
 import { hasExtraCardLine } from "./kinds.ts";
@@ -42,6 +42,21 @@ export function estimateNodeHeight(title: string, detail: boolean | number = fal
   return Math.max(NODE_H, Math.max(1, lines) * LINE_H + CHROME_H) + Number(detail) * DETAIL_H;
 }
 
+/** Kahn's algorithm: dagre's topsort recurses per rank and overflows on long chains. */
+function topsortIterative(g: DagreGraph): string[] {
+  const indegree = new Map<string, number>();
+  for (const id of g.nodes()) indegree.set(id, g.predecessors(id)?.length ?? 0);
+  const order = g.nodes().filter((id) => indegree.get(id) === 0);
+  for (let i = 0; i < order.length; i++) {
+    for (const next of g.successors(order[i]!) ?? []) {
+      const left = indegree.get(next)! - 1;
+      indegree.set(next, left);
+      if (left === 0) order.push(next);
+    }
+  }
+  return order;
+}
+
 /** Top-to-bottom layout. Both dagre and row depth see only the forward DAG. */
 export function layoutGraph(graph: Graph, detailRows?: ReadonlyMap<string, number>,
   forward: readonly GraphEdge[] = withoutBackEdges(graph).edges): Record<string, { x: number; y: number }> {
@@ -55,8 +70,11 @@ export function layoutGraph(graph: Graph, detailRows?: ReadonlyMap<string, numbe
   for (const n of graph.nodes) g.setNode(n.id, { width: NODE_W, height: height[n.id]! });
   const edges = forward.filter((e) => g.hasNode(e.from) && g.hasNode(e.to));
   for (const e of edges) g.setEdge(e.from, e.to);
+  // Past the cap keep dagre's rank graph but lay rows out ourselves: dagre's
+  // order phase and its recursive topsort overflow the stack on long chains.
+  const useDagre = g.nodeCount() <= MAX_DAGRE_NODES;
   // An overlay can form a cycle from two individually valid DAGs. Prefer proposed edges (first).
-  if (!dagre.graphlib.alg.isAcyclic(g)) {
+  const dropCyclicEdges = (): void => {
     for (const e of g.edges()) g.removeEdge(e);
     for (const e of edges) {
       const seen = new Set<string>();
@@ -69,12 +87,21 @@ export function layoutGraph(graph: Graph, detailRows?: ReadonlyMap<string, numbe
       }
       if (!seen.has(e.from)) g.setEdge(e.from, e.to);
     }
+  };
+  let order: string[];
+  if (useDagre) {
+    if (!dagre.graphlib.alg.isAcyclic(g)) dropCyclicEdges();
+    dagre.layout(g);
+    order = dagre.graphlib.alg.topsort(g);
+  } else {
+    order = topsortIterative(g);
+    if (order.length < g.nodeCount()) {
+      dropCyclicEdges();
+      order = topsortIterative(g);
+    }
   }
-  // Past the cap keep dagre's rank graph (depth below is a plain topsort) but lay rows out ourselves.
-  const useDagre = g.nodeCount() <= MAX_DAGRE_NODES;
-  if (useDagre) dagre.layout(g);
   const depth = new Map<string, number>();
-  for (const id of dagre.graphlib.alg.topsort(g)) {
+  for (const id of order) {
     depth.set(id, Math.max(-1, ...(g.predecessors(id) ?? []).map((p) => depth.get(p)!)) + 1);
   }
   const rows = new Map<number, string[]>();

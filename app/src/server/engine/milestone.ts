@@ -20,6 +20,43 @@ export function graphPrInstructions(base: string): string {
 - On approval the engine handles the graph PR and merge. On changes it raises the feedback. Do not attempt to modify the workspace.`;
 }
 
+export const MERMAID_MAX_NODES = 100;
+const MERMAID_MAX_EDGES = 200;
+
+const mermaidId = (id: string) => id.replace(/[^A-Za-z0-9_]/g, "_") || "node";
+const mermaidLabel = (s: string) => s.replace(/[\r\n"]/g, " ").replace(/\s+/g, " ").trim().slice(0, 60);
+
+/** Flowchart of the graph (node kinds, route/fork edge labels), capped so a huge graph cannot bloat a PR body. */
+export function graphMermaid(graph: Graph): string {
+  const nodes = graph.nodes.slice(0, MERMAID_MAX_NODES);
+  const shown = new Set(nodes.map((n) => n.id));
+  const ids = new Map<string, string>();
+  const lines = ["flowchart TD"];
+  for (const n of nodes) {
+    let mid = mermaidId(n.id);
+    while ([...ids.values()].includes(mid)) mid += "_";
+    ids.set(n.id, mid);
+    lines.push(`  ${mid}["${mermaidLabel(n.title || n.id)} (${n.kind ?? "agent"})"]`);
+  }
+  let edgeCount = 0;
+  for (const e of graph.edges) {
+    if (!shown.has(e.from) || !shown.has(e.to) || edgeCount >= MERMAID_MAX_EDGES) continue;
+    edgeCount++;
+    const label = e.route ? `route: ${e.route}` : e.fork ? "fork" : "";
+    const arrow = label ? `-->${"|" + mermaidLabel(label) + "|"}` : "-->";
+    lines.push(`  ${ids.get(e.from)} ${arrow} ${ids.get(e.to)}`);
+  }
+  if (graph.nodes.length > nodes.length || graph.edges.length > edgeCount)
+    lines.push(`  %% truncated: showing ${nodes.length} of ${graph.nodes.length} nodes, ${edgeCount} of ${graph.edges.length} edges`);
+  return lines.join("\n");
+}
+
+/** Milestone PR body: the approval summary plus the graph diagram (with a visible note when truncated). */
+export function graphPrBody(summary: string, graph: Graph): string {
+  const truncated = graph.nodes.length > MERMAID_MAX_NODES;
+  return `${summary}\n\n## Graph\n\n\`\`\`mermaid\n${graphMermaid(graph)}\n\`\`\`${truncated ? `\n\n_Diagram truncated to the first ${MERMAID_MAX_NODES} nodes (of ${graph.nodes.length})._` : ""}`;
+}
+
 export function graphPrMessage(args: {
   graph: Graph; node: GraphNode; patch: string; summaries: string[]; base: string; head: string; approval: boolean;
 }): string {

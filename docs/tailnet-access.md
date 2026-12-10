@@ -31,6 +31,14 @@ This proves that `tailscale serve` forwards the `Host: myhost.tailnet.ts.net`
 header unchanged, so the server's host check is effective. Anyone on the tailnet
 currently gets 403, not the app. No reset was needed.
 
+Note the converse: because the proxy forwards `Host` unchanged, a tailnet client
+can spoof `Host: 127.0.0.1`. The server therefore never treats a request carrying
+a `Tailscale-User-Login` header as local, whatever its `Host` says — such requests
+must name an allowed remote host and an allowed user. Only requests with no
+identity header and a local `Host` are local; a missing `Host` is refused when
+remote access is on (with remote access off and no identity header it is treated
+as local, as before).
+
 ## What you must do next (after this graph merges)
 
 1. Stop the currently running Graphview server (the old code).

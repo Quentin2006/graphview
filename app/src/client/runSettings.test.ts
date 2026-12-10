@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { RUN_NUMBER_SPECS, RUN_SETTINGS_KEYS, defaultRunSettings, runSettingProblem } from "../shared/settings.ts";
-import { RUN_ADVANCED_GROUPS, RUN_GROUPS, RUN_HIDDEN_KEYS, humanizeBytes, humanizeResumeDelays, parseRunInput, runFieldInfo } from "./runSettings.ts";
+import { RUN_ADVANCED_GROUPS, RUN_GROUPS, RUN_HIDDEN_KEYS, humanizeBytes, humanizeResumeDelays, mergeSavedRunSetting, parseRunInput, runFieldInfo } from "./runSettings.ts";
 
 const DELETED_KEYS = [
   "reportMaxChars", "failureChars", "summaryChars", "detailChars", "transcriptTextChars",
@@ -49,6 +49,17 @@ describe("run settings form", () => {
     expect(runSettingProblem("maxAttempts", parseRunInput("maxAttempts", ""))).not.toBeNull();
     expect(runSettingProblem("resumeDelaysMs", parseRunInput("resumeDelaysMs", "0, 1000,"))).not.toBeNull();
     expect(parseRunInput("resumeDelaysMs", "0, 1000")).toEqual([0, 1000]);
+  });
+  it("keeps a newer save when an overlapping save's older full response resolves last", () => {
+    const base = defaultRunSettings();
+    // Field B saved and resolved first.
+    const afterB = { ...base, tokenStopAt: 500 };
+    // Field A's request was sent before B's save, so its full response still has the old B value.
+    const staleResponseA = { ...base, maxAttempts: 7 };
+    const merged = mergeSavedRunSetting(afterB, "maxAttempts", staleResponseA);
+    expect(merged.maxAttempts).toBe(7);
+    expect(merged.tokenStopAt).toBe(500);
+    expect(merged).not.toEqual(staleResponseA);
   });
   it("allows clearing the published ports but rejects duplicates", () => {
     expect(runSettingProblem("publishedPorts", parseRunInput("publishedPorts", " "))).toBeNull();

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Graph, GraphNode } from "../shared/types.ts";
-import { edgeShape, edgeShapeStyle, loopChannelX, loopEdgePath, nodeShape, shapeHalfWidth, shapePath, shapeTextInset, type EdgeShape, type NodeShape } from "./shapes.ts";
+import { edgeShape, edgeShapeStyle, loopChannelX, loopEdgePath, nodeShape, pathCapAngles, shapeHalfWidth, shapePath, shapeTextInset, type EdgeShape, type NodeShape } from "./shapes.ts";
 
 const n = (extra: Partial<GraphNode> = {}): GraphNode => ({
   id: "x", title: "X", prompt: "", input: { files: [] }, output: { files: [], summary: true }, ...extra,
@@ -134,6 +134,20 @@ describe("edge shapes", () => {
     // Entry is horizontal from the right, never the target's top handle.
     expect(path.endsWith("L 240,130")).toBe(true);
     expect(path).not.toContain("V 130");
+  });
+
+  it("derives cap angles from the path tangents, not the straight source-to-target line", () => {
+    // Route-edge bezier from a bottom handle: leaves straight down and enters
+    // straight down, even though the handles sit diagonally (straight line: 45°).
+    const right = pathCapAngles("M100,100 C100,200 300,200 300,300", 100, 100, 300, 300);
+    expect(right.startAngle).toBeCloseTo(90);
+    expect(right.endAngle).toBeCloseTo(90);
+    const left = pathCapAngles("M300,100 C300,200 100,200 100,300", 300, 100, 100, 300);
+    expect(left.startAngle).toBeCloseTo(90);
+    expect(left.endAngle).toBeCloseTo(90);
+    // Unparseable or degenerate paths fall back to the straight line (45° here).
+    expect(pathCapAngles("", 100, 100, 300, 300)).toEqual({ startAngle: 45, endAngle: 45 });
+    expect(pathCapAngles("M100,100 C100,100 300,200 300,300", 100, 100, 300, 300).startAngle).toBe(45);
   });
 
   it("assigns distinct path geometry and caps to every shape", () => {

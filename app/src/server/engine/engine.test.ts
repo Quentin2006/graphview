@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { createApp } from "../app.ts";
 import { createProposeHandler, readArchitect } from "../architect.ts";
 import { createEngine, type Engine } from "./engine.ts";
+import type { StreamEvent } from "../../shared/arch.ts";
 import { proposalModels } from "../testing/faux.ts";
 import { nodeModels } from "../testing/nodemodels.ts";
 import { startWorker, stopWorker } from "../testing/worker.ts";
@@ -228,6 +229,54 @@ describe("Architect proposals", () => {
 
     await reader.cancel();
     await until("the watcher to be removed", () => engine.activeWatches() === 0);
+  });
+
+  it("shares one upstream watch between subscribers and releases it with the last one", async () => {
+    expect((await createGraph("g")).status).toBe(201);
+    await pendingProposal("g");
+    const meta = (await readArchitect(dir, "g"))!;
+    const a = await engine.watch(meta.conversationId, () => {});
+    const b = await engine.watch(meta.conversationId, () => {});
+    expect(engine.activeWatches()).toBe(1);
+    await a();
+    expect(engine.activeWatches()).toBe(1);
+    await b();
+    expect(engine.activeWatches()).toBe(0);
+  });
+
+  it("replays missed events from the ring and resets on a cursor it cannot bridge", async () => {
+    expect((await createGraph("g")).status).toBe(201);
+    await pendingProposal("g");
+    const meta = (await readArchitect(dir, "g"))!;
+    const seen: StreamEvent[] = [];
+    const stop = await engine.watch(meta.conversationId, (e) => seen.push(e));
+    const snap = seen.find((e) => e.type === "snapshot") as Extract<StreamEvent, { type: "snapshot" }>;
+    expect(snap.epoch).toBe(engine.epoch);
+    await engine.sendMessage(meta.conversationId, "one more");
+    await until("an event after the snapshot", () => seen.some((e) => e.seq > snap.seq));
+
+    const replayed: StreamEvent[] = [];
+    const stopReplay = await engine.watch(meta.conversationId, (e) => replayed.push(e), `${engine.epoch}:${snap.seq}`);
+    expect(replayed.length).toBeGreaterThan(0);
+    expect(replayed[0]!.seq).toBe(snap.seq + 1);
+    expect(replayed.some((e) => e.type === "reset" || e.type === "snapshot")).toBe(false);
+
+    const resynced: StreamEvent[] = [];
+    const stopReset = await engine.watch(meta.conversationId, (e) => resynced.push(e), "another-epoch:1");
+    expect(resynced.map((e) => e.type)).toEqual(["reset", "snapshot"]);
+
+    await stop(); await stopReplay(); await stopReset();
+  });
+
+  it("caps subscribers per conversation", async () => {
+    expect((await createGraph("g")).status).toBe(201);
+    await pendingProposal("g");
+    const meta = (await readArchitect(dir, "g"))!;
+    const stops = [];
+    for (let i = 0; i < 8; i++) stops.push(await engine.watch(meta.conversationId, () => {}));
+    await expect(engine.watch(meta.conversationId, () => {})).rejects.toThrow(/too many open streams/);
+    for (const stop of stops) await stop();
+    expect(engine.activeWatches()).toBe(0);
   });
 });
 

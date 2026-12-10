@@ -1,10 +1,10 @@
 // Turns Pi Durable transcript entries (+ the live partial answer) into the flat items the UI shows.
-import type { ArchDiff, ArchItem, StreamEvent, ToolKind } from "../../shared/arch.ts";
+import type { ArchDiff, ArchItem, StreamDiff, ToolKind } from "../../shared/arch.ts";
 import { editDiff, splitLines, writeDiff } from "./diff.ts";
 import { UPLOAD_ID_RE } from "../uploads.ts";
 import { runSettings } from "./settings.ts";
 
-export type { ArchDiff, ArchItem, StreamEvent, ToolKind } from "../../shared/arch.ts";
+export type { ArchDiff, ArchItem, StreamDiff, StreamEvent, ToolKind } from "../../shared/arch.ts";
 
 const textOf = (content: unknown): string =>
   typeof content === "string"
@@ -346,8 +346,8 @@ export function buildItems(entries: readonly EntryLike[], live: any, inbox?: Inb
  * an unknown id at the END of its list, so when `next` has a new item in front of one the client already holds (a
  * message that was queued at the end), the later items are removed and appended again to restore the order.
  */
-export function diffItems(prev: ArchItem[], next: ArchItem[]): StreamEvent[] {
-  const events: StreamEvent[] = [];
+export function diffItems(prev: ArchItem[], next: ArchItem[]): StreamDiff[] {
+  const events: StreamDiff[] = [];
   const old = new Map(prev.map((i) => [i.id, i]));
   const keep = new Set(next.map((i) => i.id));
   for (const p of prev) if (!keep.has(p.id)) events.push({ type: "remove", id: p.id });

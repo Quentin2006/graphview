@@ -28,9 +28,19 @@ export type ArchItem =
   }
   | { id: string; kind: "sys"; text: string };
 
-export type StreamEvent =
-  | { type: "snapshot"; items: ArchItem[]; busy: boolean }
+/** A transcript change, before the stream hub stamps it with a sequence number. */
+export type StreamDiff =
   | { type: "item"; item: ArchItem }
   | { type: "delta"; id: string; text: string }
   | { type: "remove"; id: string }
   | { type: "busy"; busy: boolean };
+
+/**
+ * One SSE frame. `seq` is per-conversation and strictly increasing: the SSE `id` is `<epoch>:<seq>`, so a
+ * reconnecting client resumes after the last event it applied. `epoch` changes when the server restarts.
+ * `reset` says the sequence was lost: the client must expect a `snapshot` (which replaces its state).
+ */
+export type StreamEvent =
+  | { type: "snapshot"; items: ArchItem[]; busy: boolean; epoch: string; seq: number }
+  | { type: "reset"; seq: number }
+  | (StreamDiff & { seq: number });

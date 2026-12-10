@@ -804,6 +804,8 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       const meta = await readArchitect(projectDir, name);
       if (!meta) return c.json({ errors: ["no such graph"] }, 404);
       if (!(await engine.hasConversation(meta.conversationId))) return c.json({ errors: ["the Architect conversation is missing"] }, 404);
+      if (!engine.canWatch(meta.conversationId)) return c.json({ errors: ["too many open streams for this conversation"] }, 503);
+      const lastEventId = c.req.header("last-event-id");
       c.header("cache-control", "no-cache");
       return streamSSE(c, async (stream) => {
         const signal = c.req.raw.signal;
@@ -824,12 +826,14 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         };
         const sender = createSseSender({
           write: (m) => stream.writeSSE(m),
+          retry: 3000,
+          stallMs: 30_000,
           onError: () => void cleanup(),
         });
         stop = await engine.watch(meta.conversationId, (e) => {
-          sender.send(e.type, JSON.stringify(e));
+          sender.send(e.type, JSON.stringify(e), `${engine.epoch}:${e.seq}`);
           if (stream.aborted) void cleanup();
-        });
+        }, lastEventId);
         heartbeat = setInterval(() => {
           if (signal.aborted || stream.aborted || stream.closed) return void cleanup();
           sender.send("heartbeat", new Date().toISOString());
@@ -985,7 +989,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       });
     });
 
-    const openStream = (c: Context, attach: (emit: (event: string, data: unknown) => void) => Promise<() => Promise<void>>) => {
+    const openStream = (c: Context, attach: (emit: (event: string, data: unknown, id?: string) => void) => Promise<() => Promise<void>>) => {
       c.header("cache-control", "no-cache");
       return streamSSE(c, async (stream) => {
         const signal = c.req.raw.signal;
@@ -1004,13 +1008,15 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
           await stop().catch(() => {});
           await stream.close().catch(() => {});
         };
-        // Serialized + bounded: a slow client coalesces `state` to its newest
-        // snapshot instead of accumulating one queued payload per publication.
+        // Serialized + bounded: a slow client coalesces transcript frames instead of accumulating
+        // one queued payload per publication; a dead one is dropped after a stalled write.
         const sender = createSseSender({
           write: (m) => stream.writeSSE(m),
+          retry: 3000,
+          stallMs: 30_000,
           onError: () => void cleanup(),
         });
-        const emit = (event: string, data: unknown) => { sender.send(event, JSON.stringify(data)); };
+        const emit = (event: string, data: unknown, id?: string) => { sender.send(event, JSON.stringify(data), id); };
         stop = await attach(emit);
         heartbeat = setInterval(() => {
           if (signal.aborted || stream.aborted || stream.closed) return void cleanup();
@@ -1404,7 +1410,9 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
       const conversationId = await engine.run.nodeConversation(name, node);
       if (conversationId === null) return c.json({ errors: ["this node has no session yet"] }, 404);
-      return openStream(c, async (emit) => engine.watch(conversationId, (e) => emit(e.type, e)));
+      if (!engine.canWatch(conversationId)) return c.json({ errors: ["too many open streams for this conversation"] }, 503);
+      const lastEventId = c.req.header("last-event-id");
+      return openStream(c, async (emit) => engine.watch(conversationId, (e) => emit(e.type, e, `${engine.epoch}:${e.seq}`), lastEventId));
     });
 
   return api;

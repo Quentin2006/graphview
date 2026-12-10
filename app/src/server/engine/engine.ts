@@ -11,7 +11,8 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { ConfineError, listFilesTool, readFileOrImage, searchTool } from "./confined.ts";
 import { acquireFileLock, LockHeldError } from "./filelock.ts";
-import { buildItems, createItemBuildState, diffItems, SYSTEM_TURN, takeNewEntries, USER_WITH_IMAGES, type ArchItem, type EntryLike, type StreamEvent } from "./items.ts";
+import { buildItems, createItemBuildState, diffItems, SYSTEM_TURN, takeNewEntries, USER_WITH_IMAGES, type ArchItem, type EntryLike, type StreamDiff, type StreamEvent } from "./items.ts";
+import { appendToRing, createReplayRing, parseLastEventId, replayFrom, type ReplayRing } from "./streamhub.ts";
 import { architectPrompt, listAvailableModels } from "./prompt.ts";
 import { projectDataDir } from "./paths.ts";
 import { createRunEngine, type RaiseEvent, type RunApi } from "./run.ts";
@@ -34,6 +35,19 @@ const ctx = BACKGROUND_CONTEXT;
 // shortcut: no paging path in the UI, so a transcript longer than this shows only its newest entries; page older ones
 // (ConversationTranscript) when the UI grows a "load earlier".
 const WATCH_WINDOW_ENTRIES = 5000;
+
+/** Per-conversation stream hub bounds: subscribers, and the replay ring (events or bytes, whichever first). */
+export const HUB_MAX_SUBSCRIBERS = 8;
+const HUB_RING_EVENTS = 2000;
+const HUB_RING_BYTES = 4 * 1024 * 1024;
+
+/** watch() past the per-conversation subscriber cap. The route answers 503 before starting a stream. */
+export class WatchLimitError extends Error {
+  constructor() {
+    super(`too many open streams for this conversation (max ${HUB_MAX_SUBSCRIBERS})`);
+    this.name = "WatchLimitError";
+  }
+}
 
 /** One screenshot of a chat message: its upload id (for the transcript view) and the bytes for the model. */
 export interface ChatImage { id: string; mime: string; data: string }
@@ -102,8 +116,16 @@ export interface Engine {
    */
   compactArchitect(conversationId: number): Promise<{ ok: boolean; error?: string }>;
   items(conversationId: number): Promise<{ items: ArchItem[]; busy: boolean }>;
-  /** Streams a snapshot, then item/delta/remove/busy events. Returns a stop function. */
-  watch(conversationId: number, listener: (e: StreamEvent) => void): Promise<() => Promise<void>>;
+  /**
+   * Streams events from the conversation's hub. Without a usable `lastEventId` the listener first gets a
+   * `reset` and a `snapshot`; with one from this epoch and still in the replay ring it gets only the missed
+   * events. Throws WatchLimitError past the subscriber cap. Returns a stop function.
+   */
+  watch(conversationId: number, listener: (e: StreamEvent) => void, lastEventId?: string): Promise<() => Promise<void>>;
+  /** Whether watch() would accept another subscriber (checked before starting an SSE response). */
+  canWatch(conversationId: number): boolean;
+  /** This process's stream epoch; SSE ids are `<epoch>:<seq>`. */
+  readonly epoch: string;
   /** Number of live SSE watchers — used by tests to prove a disconnect releases its watch. */
   activeWatches(): number;
   hasConversation(conversationId: number): Promise<boolean>;
@@ -598,6 +620,89 @@ Do not write a chat reply for the user unless you need to say something that not
     }
   }
 
+  // ---- stream hub: ONE upstream watch per conversation, shared by every SSE subscriber ----
+  // Each conversation gets a refcounted hub that owns the watch, the incremental build state and the
+  // sequence number. Subscribers only receive stamped events; a reconnecting one replays from the ring.
+  const epoch = randomUUID();
+  interface Hub {
+    id: number;
+    w: any;
+    state: ReturnType<typeof createItemBuildState>;
+    seen: Set<number>;
+    prev: ArchItem[];
+    busy: boolean;
+    seq: number;
+    ring: ReplayRing;
+    subscribers: Set<(e: StreamEvent) => void>;
+    stopping: boolean;
+    stopUpstream: () => Promise<void>;
+  }
+  const hubs = new Map<number, Hub>();
+
+  const publish = (hub: Hub, event: StreamEvent) => {
+    appendToRing(hub.ring, event, HUB_RING_EVENTS, HUB_RING_BYTES);
+    for (const s of hub.subscribers) s(event);
+  };
+
+  /** Drop sequence tracking and hand every subscriber a fresh snapshot; the stream stays open. */
+  const resync = (hub: Hub) => {
+    for (const s of hub.subscribers) {
+      s({ type: "reset", seq: hub.seq });
+      s({ type: "snapshot", items: hub.prev, busy: hub.busy, epoch, seq: hub.seq });
+    }
+  };
+
+  const rebuild = (hub: Hub, view: any, emit = true): void => {
+    try {
+      const fresh = takeNewEntries(hub.seen, view.entries as EntryLike[]);
+      const live = view.docs?.["pi.live"];
+      const next = buildItems(fresh, live, view.docs?.["pi.inbox"] as any, hub.state);
+      const events: StreamDiff[] = diffItems(hub.prev, next);
+      hub.prev = next;
+      const nowBusy = live?.run !== undefined;
+      if (nowBusy !== hub.busy) { hub.busy = nowBusy; events.push({ type: "busy", busy: nowBusy }); }
+      // The first build only primes prev/busy: the subscriber's snapshot already carries it, so it must not
+      // consume sequence numbers (a replaying client would otherwise re-apply it).
+      if (emit) for (const e of events) publish(hub, { ...e, seq: ++hub.seq } as StreamEvent);
+    } catch (e) {
+      // A bad tick must not kill the stream (it used to be unhandled): resync and keep going.
+      console.warn(`[graphview] stream rebuild failed: ${(e as Error).message ?? String(e)}`);
+      resync(hub);
+    }
+  };
+
+  const hubFor = async (id: number): Promise<Hub> => {
+    const existing = hubs.get(id);
+    if (existing) return existing;
+    const c = await conv(id);
+    const cap = WATCH_WINDOW_ENTRIES;
+    const w = await c.watch(ctx, { from: 0 as any, min: cap, max: cap });
+    const raced = hubs.get(id); // another request finished starting while we awaited
+    if (raced) { await w.stop().catch(() => {}); return raced; }
+    const hub: Hub = {
+      id, w, state: createItemBuildState(), seen: new Set(), prev: [], busy: false, seq: 0,
+      ring: createReplayRing(), subscribers: new Set(), stopping: false, stopUpstream: async () => {},
+    };
+    hubs.set(id, hub);
+    rebuild(hub, w.value, false);
+    w.start(async (call: any) => { if (call.kind === "value") rebuild(hub, call.value); });
+    hub.stopUpstream = async () => {
+      if (hub.stopping) return;
+      hub.stopping = true;
+      watches.delete(hub.stopUpstream);
+      await w.stop();
+    };
+    watches.add(hub.stopUpstream);
+    return hub;
+  };
+
+  const unsubscribe = async (hub: Hub, listener: (e: StreamEvent) => void) => {
+    hub.subscribers.delete(listener);
+    if (hub.subscribers.size > 0 || hubs.get(hub.id) !== hub) return;
+    hubs.delete(hub.id);
+    await hub.stopUpstream().catch(() => {});
+  };
+
   return {
     dataDir,
     activeWatches: () => watches.size,
@@ -733,42 +838,28 @@ Do not write a chat reply for the user unless you need to say something that not
       const inbox: any = await harness.snapshot(InboxDoc, c.id, ctx);
       return { items: buildItems(await allEntries(c), live, inbox), busy: live?.run !== undefined };
     },
-    async watch(id, listener) {
-      const c = await conv(id);
-      // A view's window keeps only its newest `max` entries (default 100, dropping to `min` = 50). The UI has no paging
-      // path, so start the window at the beginning of the transcript: `from` is inclusive and the whole transcript is
-      // taken when it has at most `max` entries. Beyond the cap the oldest entries are dropped, as before this change.
-      const cap = WATCH_WINDOW_ENTRIES;
-      const w = await c.watch(ctx, { from: 0 as any, min: cap, max: cap });
-      // Later values repeat the window and append to it. Entries never change once committed, so only ids not seen
-      // before are built, and the item list is never rebuilt from the whole transcript.
-      const state = createItemBuildState();
-      const seen = new Set<number>();
-      let prev: ArchItem[] = [];
-      let busy = false;
-      const rebuild = (view: any): StreamEvent[] => {
-        const fresh = takeNewEntries(seen, view.entries as EntryLike[]);
-        const live = view.docs?.["pi.live"];
-        const next = buildItems(fresh, live, view.docs?.["pi.inbox"] as any, state);
-        const events = diffItems(prev, next);
-        prev = next;
-        const nowBusy = live?.run !== undefined;
-        if (nowBusy !== busy) { busy = nowBusy; events.push({ type: "busy", busy }); }
-        return events;
+    async watch(id, listener, lastEventId) {
+      const hub = await hubFor(id);
+      if (hub.subscribers.size >= HUB_MAX_SUBSCRIBERS) throw new WatchLimitError();
+      const cursor = parseLastEventId(lastEventId);
+      const replay = cursor && cursor.epoch === epoch ? replayFrom(hub.ring, hub.seq, cursor.seq) : null;
+      hub.subscribers.add(listener);
+      if (replay) {
+        for (const e of replay) listener(e);
+      } else {
+        // No usable cursor (first connect, restart, evicted): from here the client replaces its state.
+        listener({ type: "reset", seq: hub.seq });
+        listener({ type: "snapshot", items: hub.prev, busy: hub.busy, epoch, seq: hub.seq });
+      }
+      let stopped = false;
+      return async () => {
+        if (stopped) return;
+        stopped = true;
+        await unsubscribe(hub, listener);
       };
-      rebuild(w.value);
-      listener({ type: "snapshot", items: prev, busy });
-      w.start(async (call: any) => {
-        if (call.kind !== "value") return;
-        for (const ev of rebuild(call.value)) listener(ev);
-      });
-      const stop = async () => {
-        watches.delete(stop);
-        await w.stop();
-      };
-      watches.add(stop);
-      return stop;
     },
+    canWatch: (id) => (hubs.get(id)?.subscribers.size ?? 0) < HUB_MAX_SUBSCRIBERS,
+    epoch,
     async close() {
       for (const stop of [...watches]) await stop().catch(() => {});
       await run.api.close().catch(() => {}); // no check process may outlive the server

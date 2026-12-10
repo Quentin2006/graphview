@@ -117,7 +117,7 @@ When a back edge is taken:
 - Every node on the path from target to condition (the **loop body**) resets to `waiting`; seq increments.
 - Each body node's conversation is **compacted** (pi-durable), then re-prompted with: last summary/outputs, the condition's `reason` field, fresh upstream handoffs.
 - Each back edge carries a **pass counter** (stored in condition run state); increments each loop fire.
-- Loop counters feed into raising (§4): when a back edge's pass count reaches `loopBudget`, the condition is raised once (`loop-exhausted`). The loop budget is separate from `raiseAfter` (the check-failure limit).
+- Loop counters feed into raising (§4): when a back edge's pass count reaches or exceeds `loopBudget`, the condition is raised (`loop-exhausted`) — including on a later pass after a Retry or after `loopBudget` is lowered mid-run. The loop budget is separate from `raiseAfter` (the check-failure limit).
 
 ---
 
@@ -137,7 +137,7 @@ Moves the problem to the Architect via inbox; does **not** fail the whole run. O
 | Trigger | Counter | Action |
 |---|---|---|
 | Check failures | check-fail counter | `raise(graph, node, "check-failed", details)` |
-| Loop passes | back-edge pass counter reaching `loopBudget` (raised exactly once, at that count) | `raise(graph, node, "loop-exhausted", details)` |
+| Loop passes | back-edge pass counter reaching or exceeding `loopBudget` | `raise(graph, node, "loop-exhausted", details)` |
 | Max attempts reached | attempt counter | `raise(graph, node, "max-attempts", details)` |
 | Merge conflict outside join | — | `raise(graph, node, "conflict", details)` |
 | Output contract violation | — | `raise(graph, node, "contract", details)` |

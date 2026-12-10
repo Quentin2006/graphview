@@ -125,9 +125,9 @@ it("loops in a real lane, compacts before re-prompting, and takes the forward ro
   expect(events.indexOf("build:loop")).toBeGreaterThan(events.indexOf("compact"));
 });
 
-it("holds just the condition once at loopBudget (ignoring raiseAfter) and Retry continues the counted pass", async () => {
+it("holds at loopBudget (ignoring raiseAfter) and raises again on the next pass after Retry", async () => {
   const events: string[] = [];
-  // raiseAfter: 1 would have held at every pass under the old code; loopBudget: 2 must hold only at pass 2.
+  // raiseAfter: 1 must not hold at pass 1; loopBudget: 2 holds at pass 2 and again at pass 3 after Retry.
   setRunSettings({ raiseAfter: 1, loopBudget: 2, parallelCap: 1 });
   const graph = { ...loop, nodes: [...loop.nodes, agent("independent")] };
   let gateRoutes = 0;
@@ -144,11 +144,34 @@ it("holds just the condition once at loopBudget (ignoring raiseAfter) and Retry 
   await fixture.restart();
   expect((await view())?.nodes.gate.loopPasses).toEqual({ build: 2 });
   expect((await fixture.run.retryNode(graph.name, "gate")).ok).toBe(true);
-  // Pass 3 (gate route 3) must not raise again; route 4 passes forward and finishes with the count intact.
+  // Pass 3 (gate route 3) loops again, so it must raise again rather than run uncapped past the budget.
+  await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
+    gate: { status: "held", loopPasses: { build: 3 } }, publish: { status: "waiting" },
+  } }), { timeout: 3_000 });
+  expect((await view())!.inbox.filter((i) => i.reason === "loop-exhausted" && !i.resolved)).toHaveLength(1);
+  expect((await fixture.run.retryNode(graph.name, "gate")).ok).toBe(true);
+  // Route 4 passes forward and finishes with the count intact.
   await vi.waitFor(async () => expect(await view()).toMatchObject({ status: "done", nodes: {
     gate: { status: "done", route: "pass", loopPasses: { build: 3 } }, publish: { status: "done" },
   } }), { timeout: 3_000 });
-  expect((await view())!.inbox.filter((i) => i.reason === "loop-exhausted")).toHaveLength(1);
+});
+
+it("raises on the next pass after loopBudget is lowered mid-run below the existing count", async () => {
+  const events: string[] = [];
+  setRunSettings({ loopBudget: 10, parallelCap: 1 });
+  let gateRoutes = 0;
+  // On the second gate decision (pass 1 already counted), drop the budget to 1 before it loops again:
+  // the next pass increments to 2, past the lowered budget, and must raise.
+  const fixture = await setup(loop, runModel(events, () => {
+    if (++gateRoutes === 2) setRunSettings({ loopBudget: 1, parallelCap: 1 });
+    return true;
+  }));
+  const { view } = fixture;
+  expect((await fixture.run.startRun(loop.name)).ok).toBe(true);
+  await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
+    gate: { status: "held", loopPasses: { build: 2 } }, publish: { status: "waiting" },
+  } }), { timeout: 3_000 });
+  expect((await view())!.inbox.filter((i) => !i.resolved)).toMatchObject([{ kind: "raise", reason: "loop-exhausted", node: "gate" }]);
 });
 
 it("uses the condition model override and rejects write and submit_output", async () => {

@@ -44,7 +44,7 @@ export function runFieldInfo(key: Key): { label: string; help: string } {
   const range = `${spec.min.toLocaleString()}–${spec.max.toLocaleString()}${spec.unit ? ` ${spec.unit}` : ""}.`;
   if (key === "maxAttempts") return { label: spec.label, help: `Retry a failed step up to this many times. ${range}` };
   if (key === "raiseAfter") return { label: "Escalate after N failures", help: `Counts check failures. ${range}` };
-  if (key === "loopBudget") return { label: "Stop a loop after N passes", help: `Raises once when a loop's pass count reaches this budget. Loops are not affected by the failure limit above. ${range}` };
+  if (key === "loopBudget") return { label: "Stop a loop after N passes", help: `Raises when a loop's pass count reaches or exceeds this budget. Loops are not affected by the failure limit above. ${range}` };
   if (key === "parallelCap") return { label: spec.label, help: `Steps running in parallel. ${range}` };
   if (key === "checkTimeoutSec") return { label: "Check commands time out after (seconds)", help: `For agent, join and milestone output.check commands. ${range}` };
   if (key === "tokenWarnAt") return { label: "Warn at (tokens, 0 = off)", help: `0 = off. Totals cover node conversations (not the Architect); the stop limit takes effect at settle boundaries — in-flight generation is not interrupted. ${range}` };

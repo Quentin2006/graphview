@@ -3837,7 +3837,7 @@ Do the work now.`;
         for (const edge of backs) {
           const count = (r.loopPasses[edge.to] ?? 0) + 1;
           r.loopPasses[edge.to] = count;
-          if (count === limit) raised.push(`${edge.to}: pass ${count}`);
+          if (count >= limit) raised.push(`${edge.to}: pass ${count}`);
         }
         if (raised.length) {
           r.loopPending = true;

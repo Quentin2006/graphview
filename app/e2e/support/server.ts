@@ -133,8 +133,11 @@ async function launch(projectDir: string, home: string, config: string, data: st
   await stop(child, signal);
   throw new Error(`Timed out waiting for fixture server ready JSON:\n${output}`);
 }
-async function stop(child: ChildProcess, signal?: AbortSignal): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
+/** A child is gone once it has an exit code or a signal; a signal death leaves exitCode null. */
+const hasExited = (child: ChildProcess) => child.exitCode !== null || child.signalCode !== null;
+
+export async function stop(child: ChildProcess, signal?: AbortSignal): Promise<void> {
+  if (hasExited(child)) return;
   const exited = once(child, "exit").catch(() => {});
   if (signal?.aborted) { child.kill("SIGKILL"); await exited; return; }
   child.kill("SIGTERM");
@@ -145,7 +148,7 @@ async function stop(child: ChildProcess, signal?: AbortSignal): Promise<void> {
   });
   await Promise.race([exited, new Promise((r) => setTimeout(r, 5_000)), aborted]);
   if (onAbort) signal?.removeEventListener("abort", onAbort);
-  if (child.exitCode === null && child.signalCode === null) {
+  if (!hasExited(child)) {
     child.kill("SIGKILL");
     await Promise.race([exited, new Promise((r) => setTimeout(r, 5_000))]);
   }

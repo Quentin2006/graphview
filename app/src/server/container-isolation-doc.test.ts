@@ -34,6 +34,19 @@ describe("container-isolation spec vs the code", () => {
     expect(settings).toContain("hostReview");
   });
 
+  it("matches the GitHub API signatures it documents", () => {
+    const github = read("./engine/github.ts");
+    const pushBranchArgs = (src: string) => {
+      const match = src.match(/pushBranch\(args: \{([\s\S]*?)\}\)/);
+      if (!match) throw new Error("pushBranch args not found");
+      return match[1];
+    };
+    const documented = pushBranchArgs(doc);
+    // Every parameter the code takes, with its optionality and type, is in the doc.
+    for (const [, name, optional, type] of pushBranchArgs(github).matchAll(/(\w+)(\?)?: (\w+)/g))
+      expect(documented).toContain(`${name}${optional ?? ""}: ${type}`);
+  });
+
   it("matches the gitflow and host-gate APIs it names", () => {
     const gitflow = read("./engine/gitflow.ts");
     const run = read("./engine/run.ts");

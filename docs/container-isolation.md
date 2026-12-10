@@ -33,7 +33,8 @@ The sections below are the specification. Where the implementation deliberately 
   their behavior follows from the rootless `podman run` mount and the Finish implementation.
 * **Milestone legacy compatibility:** `scope: "working-tree"` is ignored by graph-PR milestones;
   the old commit-tool candidate logic remains only for replaying pre-existing run states.
-  `approve: false` still gates the final graph-PR merge through the inbox.
+  `approve` is a removed field (`loadGraph` drops it); the `mergeNeedsApproval` run setting alone
+  decides whether the graph-PR merge waits for the user in the inbox.
 * **No per-node PRs, reviewer rounds or `GraphNode.review`:** sequential lane-mates share one lane
   clone and lane branch (`gv/<graph>/l/<lane>`); a terminal lane head merges into `gv/<graph>/main`
   on the host. The only PR is the single graph PR recorded as `GraphPrInfo` (`LiveRunState.graphPr`),
@@ -566,7 +567,7 @@ export const systemGhRunner: GhRunner;
 export function detectGitHub(args: {
   hostRepo: string; prBackend: "auto" | "github" | "local"; runner?: GhRunner; gitRunner?: GitRunner;
 }): Promise<{ ok: true; use: boolean; owner?: string; repo?: string; reason?: string }>;
-export function pushBranch(args: { hostRepo: string; branch: string; runner?: GhRunner }): Promise<{ ok: true } | { ok: false; error: string }>;
+export function pushBranch(args: { hostRepo: string; branch: string; sha?: string; runner?: GitRunner }): Promise<{ ok: true } | { ok: false; error: string }>;
 export function createPr(args: {
   hostRepo: string; base: string; head: string; title: string; body: string; runner?: GhRunner;
 }): Promise<{ ok: true; number: number; url: string } | { ok: false; error: string }>;

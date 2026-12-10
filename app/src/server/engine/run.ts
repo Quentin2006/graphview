@@ -1170,6 +1170,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (!r || r.status !== "running") return;
     r.maxAttempts = runSettings().maxAttempts;
     r.resumeAt = null;
+    r.lastModelError = null;
     if (r.attempt >= r.maxAttempts) {
       raise(d, nodeId, "max-attempts", `Attempt ${r.attempt} reached the limit (${r.maxAttempts}). ${why}`);
       r.status = "needs-user";
@@ -4276,6 +4277,7 @@ Do the work now.`;
         rec.seq = seq;
         rec.notifyKey = notifyKey;
         rec.resumeAt = null;
+        rec.lastModelError = null;
         rec.submitted = false;
       }, ctx);
       await conv.submit({
@@ -4508,6 +4510,7 @@ Do the work now.`;
               notifyKey: `node.${node.id}.${seq}`,
               kind, workspace, workspaceDir,
               attempt: Math.max(1, prev.attempt), maxAttempts: runSettings().maxAttempts,
+              lastModelError: null,
               exitCode: null, commandTaskId: null, route: null, routeReason: null,
             };
           }, context);

@@ -212,15 +212,15 @@ export function SettingsDialog({ onClose, projectId, initialTab = "models", invo
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" /></svg>
           </button>
           {loadError && <div className="errors">{loadError}</div>}
-          {tab === "models" && <ModelsTab settings={settings} models={models} onSettings={setSettings} onChanged={changed} focusAccount={focusAccount} endpoints={settings?.customEndpoints ?? []} endpointsLoaded={settings !== null} onReloadModels={reloadModels} />}
-          {/* WebhookCard stays mounted (hidden) off-tab, like RunTab, so a typed URL survives tab switches. */}
+          {/* Tabs with in-progress forms stay mounted (hidden) off-tab so typed work survives tab switches. */}
+          <div hidden={tab !== "models"}><ModelsTab settings={settings} models={models} onSettings={setSettings} onChanged={changed} focusAccount={focusAccount} endpoints={settings?.customEndpoints ?? []} endpointsLoaded={settings !== null} onReloadModels={reloadModels} /></div>
           <div hidden={tab !== "models"}><WebhookCard /></div>
           {settings?.run ? <div hidden={tab !== "run"}>
             <RunTab run={settings.run} hostReview={settings.hostReview ?? "ask"} onSettings={setSettings} onSaved={(key, next) => setSettings((prev) => prev?.run
               ? { ...prev, run: mergeSavedRunSetting(prev.run, key, next) } : prev)} />
           </div> : tab === "run" && <div className="set-note">{settings ? "Run settings are unavailable." : "Loading settings…"}</div>}
           {tab === "containers" && <ContainersTab settings={settings} onSettings={setSettings} />}
-          {tab === "skills" && <SkillsTab currentProject={projectId ?? null} />}
+          <div hidden={tab !== "skills"}><SkillsTab currentProject={projectId ?? null} /></div>
           {projectId && <div hidden={tab !== "automations"}><AutomationsTab projectId={projectId} projectName={projectName} /></div>}
           {tab === "appearance" && <AppearanceTab onViewPrefChange={onViewPrefChange} />}
         </div>

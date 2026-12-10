@@ -32,7 +32,7 @@ import {
 } from "./workspaces.ts";
 import { branchRoots, branchChanges, emptyJoinState, groupForJoin, joinInstructions, joinSummary, mergeBranch, pickerFirstMessage, resolverFirstMessage, type JoinState } from "./join.ts";
 import { graphPrBody, graphPrInstructions, graphPrMessage, reviewSnapshot, type ReviewSnapshot } from "./milestone.ts";
-import { addWorktree, gitInfo, removeWorktree, snapshot } from "./worktree.ts";
+import { addWorktree, gitInfo, linkDeps, removeWorktree, snapshot, unlinkDeps } from "./worktree.ts";
 import { reopenSkipped, routeNames, routeInstructions, routingPass } from "./condition.ts";
 import {
   attachLaneClone, commitAll, createCheckpointCommit, deleteGraphBranches, fetchToHost,
@@ -2174,12 +2174,27 @@ export function createRunEngine(opts: RunEngineOptions): {
     containerUnavailable?: string;
   }
 
+  /** Seed a fresh check worktree with the host checkout's installed `node_modules` (gitignored,
+   *  so a plain worktree lacks them and the networkless check cannot install). The returned
+   *  read-only mounts put each linked source at its host path inside the check container, so
+   *  the absolute symlinks resolve there; candidate code cannot mutate the host install. */
+  async function seedCheckDeps(dir: string): Promise<{ mounts: NodeMount[]; linked: string[] }> {
+    const linked = await linkDeps(projectDir, dir).catch(() => [] as string[]);
+    const rels = new Set(linked);
+    try { if (lstatSync(join(dir, "node_modules")).isSymbolicLink()) rels.add("node_modules"); } catch { /* no seed (yet) */ }
+    return {
+      mounts: [...rels].map((rel) => ({ path: join(projectDir, rel), mode: "ro" as const, why: "milestone check dependencies (read-only)" })),
+      linked,
+    };
+  }
+
   /** Host execution of a milestone check; reached only through the held-check-host gate (see submit_output). */
   async function runMilestoneCheckOnHost(command: string, head: string, signal?: AbortSignal): Promise<MilestoneCheckResult> {
     const parent = await mkdtemp(join(dataDir, "milestone-check-"));
     const dir = join(parent, "tree");
     try {
       await addWorktree(projectDir, dir, head);
+      await seedCheckDeps(dir);
       return await runShell(command, checkTimeoutMs(), signal, dir);
     } catch (err) {
       signal?.throwIfAborted();
@@ -2194,7 +2209,7 @@ export function createRunEngine(opts: RunEngineOptions): {
    *  (the milestone temp worktree, or the milestone-resolver worktree). The caller owns `dir`;
    *  candidate code never runs on the host implicitly. */
   async function runCheckInContainer(command: string, dir: string, signal?: AbortSignal,
-    meta?: { graph?: string; node?: string; dockerfileRefs?: string[] }): Promise<MilestoneCheckResult> {
+    meta?: { graph?: string; node?: string; dockerfileRefs?: string[] }, mounts?: NodeMount[]): Promise<MilestoneCheckResult> {
     try {
       const dockerfileText = meta?.dockerfileRefs ? await dockerfileTextAtRefs(meta.dockerfileRefs) : undefined;
       const image = await ensureImage({
@@ -2203,7 +2218,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       });
       if (!image.ok) return { ok: false, out: image.error, code: 125, killed: false, groupAlive: false, containerUnavailable: image.error };
       const checked = await runEphemeralCheck({
-        image: image.tag, dir, command, timeoutMs: checkTimeoutMs(), signal, runner: podmanRunner,
+        image: image.tag, dir, command, timeoutMs: checkTimeoutMs(), signal, runner: podmanRunner, mounts,
         labels: {
           "graphview.project": shortHash, "graphview.server": opts.serverId ?? "graphview",
           ...(meta?.graph ? { "graphview.graph": meta.graph } : {}),
@@ -2227,7 +2242,8 @@ export function createRunEngine(opts: RunEngineOptions): {
     const dir = join(parent, "tree");
     try {
       await addWorktree(projectDir, dir, head);
-      return await runCheckInContainer(command, dir, signal, meta);
+      const { mounts } = await seedCheckDeps(dir);
+      return await runCheckInContainer(command, dir, signal, meta, mounts);
     } catch (err) {
       signal?.throwIfAborted();
       return { ok: false, out: (err as Error).message, code: 125, killed: false, groupAlive: false };
@@ -2505,38 +2521,45 @@ export function createRunEngine(opts: RunEngineOptions): {
           if (node.output.check) {
             // Snapshot before the check: commitResolverTree's `add -A` must never publish files the
             // check itself wrote outside the conflicted set.
-            const preCheckStatus = await resolverStatus(dir);
-            let result = await trackCheck(Number(api.conversationId), runCheckInContainer(node.output.check, dir, context.abortSignal,
-              { graph: name, node: where.node, dockerfileRefs: [state.head, state.target] }));
-            if (result.containerUnavailable !== undefined) {
-              // Same fail-closed fallback as the milestone check, but its OWN gate: an Allow of the
-              // risky-check gate above (user or auto-reviewer) never counts as consent to run
-              // candidate code on the host — this fallback is always presented separately.
-              const suffix = checkGateSuffix(node.output.check);
-              const key = `held-check-host.${api.taskId}.${suffix}`;
-              const gate = await api.readSignal(GateDecision, key, context);
-              if (gate?.kind === "value" && !gate.value.allow)
-                return failCheck(`Milestone check container unavailable (${result.containerUnavailable}) and the user denied running it on the host: ${node.output.check}`);
-              if (gate === undefined) {
-                await api.commit(async (tx) => {
-                  const doc = await runDoc(tx, name);
-                  pushInbox(doc, {
-                    id: `held-check-host-${api.taskId}-${suffix}`, kind: "held", node: where.node,
-                    conversationId: Number(api.conversationId), taskId: Number(api.taskId),
-                    text: node.output.check!, reason: "run milestone check on host (container unavailable)", resolved: false,
-                  });
-                }, context);
-                return { kind: "sleep", signals: [GateDecision.key(key)] } as any;
+            const seeded = await seedCheckDeps(dir);
+            try {
+              const preCheckStatus = await resolverStatus(dir);
+              let result = await trackCheck(Number(api.conversationId), runCheckInContainer(node.output.check, dir, context.abortSignal,
+                { graph: name, node: where.node, dockerfileRefs: [state.head, state.target] }, seeded.mounts));
+              if (result.containerUnavailable !== undefined) {
+                // Same fail-closed fallback as the milestone check, but its OWN gate: an Allow of the
+                // risky-check gate above (user or auto-reviewer) never counts as consent to run
+                // candidate code on the host — this fallback is always presented separately.
+                const suffix = checkGateSuffix(node.output.check);
+                const key = `held-check-host.${api.taskId}.${suffix}`;
+                const gate = await api.readSignal(GateDecision, key, context);
+                if (gate?.kind === "value" && !gate.value.allow)
+                  return failCheck(`Milestone check container unavailable (${result.containerUnavailable}) and the user denied running it on the host: ${node.output.check}`);
+                if (gate === undefined) {
+                  await api.commit(async (tx) => {
+                    const doc = await runDoc(tx, name);
+                    pushInbox(doc, {
+                      id: `held-check-host-${api.taskId}-${suffix}`, kind: "held", node: where.node,
+                      conversationId: Number(api.conversationId), taskId: Number(api.taskId),
+                      text: node.output.check!, reason: "run milestone check on host (container unavailable)", resolved: false,
+                    });
+                  }, context);
+                  return { kind: "sleep", signals: [GateDecision.key(key)] } as any;
+                }
+                result = await trackCheck(Number(api.conversationId), runShell(node.output.check, checkTimeoutMs(), context.abortSignal, dir));
               }
-              result = await trackCheck(Number(api.conversationId), runShell(node.output.check, checkTimeoutMs(), context.abortSignal, dir));
+              const failure = checkFailure(node.output.check, result);
+              if (failure) return failCheck(failure, result.groupAlive);
+              const postCheckStatus = await resolverStatus(dir);
+              const offending = [...postCheckStatus.entries()]
+                .filter(([path, xy]) => preCheckStatus.get(path) !== xy).map(([path]) => path);
+              if (offending.length)
+                return failCheck(`The milestone check changed files outside the conflicted set (${state.files.join(", ")}): ${offending.join(", ")}. The resolved merge was not committed; remove those changes and submit again.`, false);
+            } finally {
+              // Drop the dep symlinks on every path (denied fallback, held-host sleep, failure):
+              // commitResolverTree's `git add -A` must never publish them into the graph branch.
+              await unlinkDeps(dir);
             }
-            const failure = checkFailure(node.output.check, result);
-            if (failure) return failCheck(failure, result.groupAlive);
-            const postCheckStatus = await resolverStatus(dir);
-            const offending = [...postCheckStatus.entries()]
-              .filter(([path, xy]) => preCheckStatus.get(path) !== xy).map(([path]) => path);
-            if (offending.length)
-              return failCheck(`The milestone check changed files outside the conflicted set (${state.files.join(", ")}): ${offending.join(", ")}. The resolved merge was not committed; remove those changes and submit again.`, false);
           }
           context.abortSignal?.throwIfAborted();
           if (isSuperseded(name, where.node, rec.seq)) return text("This submission is no longer active.", true);

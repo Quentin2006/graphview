@@ -1219,6 +1219,23 @@ export function createRunEngine(opts: RunEngineOptions): {
   };
   const nodeOf = (g: Graph, id: string) => g.nodes.find((n) => n.id === id);
 
+  /** The one place a conversation id is dropped: the file-root map is process-wide, so its entry must go too. */
+  function dropConversationRoots(id: number | null | undefined): void {
+    if (typeof id === "number") setNodeFileRoots(id, undefined);
+  }
+
+  /** Point a record at another conversation (or none), releasing the roots of the one it leaves. */
+  function reuseConversation(r: { conversationId: number | null }, next: number | null): void {
+    if (r.conversationId !== next) dropConversationRoots(r.conversationId);
+    r.conversationId = next;
+  }
+
+  /** A commit that drops a conversation may decline (guard): release its roots only once the stored record moved on. */
+  async function releaseIfDiscarded(name: string, nodeId: string, outgoing: number | null): Promise<void> {
+    if (outgoing === null) return;
+    if ((await readRun(name))?.nodes[nodeId]?.conversationId !== outgoing) dropConversationRoots(outgoing);
+  }
+
   type RunTx = Parameters<Parameters<Harness["commit"]>[0]>[0];
   /** One accessor for stored snapshots: never hand an old-shape doc to a reader. */
   const readRun = async (name: string, context: Context = ctx): Promise<RunDocState | undefined> =>
@@ -1244,7 +1261,10 @@ export function createRunEngine(opts: RunEngineOptions): {
   async function removeNodes(tx: RunTx, d: RunDocState, ids: string[]): Promise<void> {
     for (const id of ids) {
       const rec = d.nodes[id];
-      if (rec?.conversationId != null) await tx.retireDoc(NodeIndex, String(rec.conversationId));
+      if (rec?.conversationId != null) {
+        await tx.retireDoc(NodeIndex, String(rec.conversationId));
+        dropConversationRoots(rec.conversationId);
+      }
       delete d.nodes[id];
       delete d.joins[id];
       delete d.forks[id];
@@ -1517,13 +1537,17 @@ export function createRunEngine(opts: RunEngineOptions): {
     return cleared;
   }
 
-  /** Abort a node's previous conversation and wait until its tools have stopped before reusing the node. */
-  async function abortConversation(rec: NodeRunRec): Promise<void> {
+  /** Abort a node's previous conversation and wait until its tools have stopped before reusing the node.
+   *  `keepRoots` is for the steer path, which continues the same conversation after the abort. */
+  async function abortConversation(rec: NodeRunRec, opts?: { keepRoots?: boolean }): Promise<void> {
     if (rec.conversationId === null) return;
     const id = rec.conversationId;
     await abortRegisteredChildren(id).catch(() => {});
     const conv = await harness.conversation(id as never, ctx).catch(() => undefined);
-    if (!conv) return;
+    if (!conv) {
+      if (!opts?.keepRoots) dropConversationRoots(id);
+      return;
+    }
     requestedNodeAborts.add(id);
     try {
       await conv.abort(ctx).catch(() => {});
@@ -1536,6 +1560,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       }
     } finally {
       requestedNodeAborts.delete(id);
+      if (!opts?.keepRoots) dropConversationRoots(id);
     }
   }
 
@@ -2582,7 +2607,7 @@ export function createRunEngine(opts: RunEngineOptions): {
               const folded = recUsageView(r) ?? normalizeNodeUsage(r.usageArchived);
               r.usageArchived = folded;
               r.usage = folded;
-              r.conversationId = null;
+              reuseConversation(r, null);
               r.freshNext = true;
               r.milestoneResolver = null;
               r.workspaceDir = projectDir;
@@ -2615,7 +2640,7 @@ export function createRunEngine(opts: RunEngineOptions): {
             const folded = recUsageView(r) ?? normalizeNodeUsage(r.usageArchived);
             r.usageArchived = folded;
             r.usage = folded;
-            r.conversationId = null;
+            reuseConversation(r, null);
             r.freshNext = true;
             r.milestoneResolver = null;
             r.workspaceDir = projectDir;
@@ -3572,6 +3597,7 @@ export function createRunEngine(opts: RunEngineOptions): {
           r.conversationId = null;
           r.freshNext = true;
         }, ctx);
+        await releaseIfDiscarded(name, nodeId, outgoing);
       }
     }
     if (convId !== null && rec.freshNext) {
@@ -3585,6 +3611,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         r.usage = folded;
         r.conversationId = null;
       }, ctx);
+      await releaseIfDiscarded(name, nodeId, outgoing);
     }
     if (convId !== null && typeof model !== "string" && rec.conversationModel !== null && rec.conversationModel !== formatModel(model)) {
       // The node's resolved model changed: a new conversation is required (old records say "unknown model" -> resume).
@@ -3598,6 +3625,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         r.usage = folded;
         r.conversationId = null;
       }, ctx);
+      await releaseIfDiscarded(name, nodeId, outgoing);
     }
     if (convId === null) {
       if (typeof model === "string") {
@@ -3637,19 +3665,20 @@ export function createRunEngine(opts: RunEngineOptions): {
         idx.graph = name;
         idx.node = nodeId;
       }, ctx);
-      // File-tool roots need the final conversation id; set them for both container and host lanes.
-      if (!legacyHostTests()) {
-        const graphNow = await readGraph(name);
-        const nodeNow = graphNow && nodeOf(graphNow, nodeId);
-        const unsafe = unsafeMounts(nodeNow?.mounts);
-        if (unsafe) throw new Error(`refusing to use mounts: ${unsafe}`);
-        setNodeFileRoots(convId, {
-          readRoots: [(await readRun(name))?.nodes[nodeId]?.workspaceDir ?? projectDir,
-            ...(nodeNow?.mounts ?? []).map((m) => expandMountPath(m.path))],
-          writeRoots: [(await readRun(name))?.nodes[nodeId]?.workspaceDir ?? projectDir,
-            ...(nodeNow?.mounts ?? []).filter((m) => m.mode === "rw").map((m) => expandMountPath(m.path))],
-        });
-      }
+    }
+    // File-tool roots need the final conversation id; set them for both container and host lanes,
+    // on every start (a conversation can be reused after pause/resume or reopen).
+    if (convId !== null && !legacyHostTests()) {
+      const graphNow = await readGraph(name);
+      const nodeNow = graphNow && nodeOf(graphNow, nodeId);
+      const unsafe = unsafeMounts(nodeNow?.mounts);
+      if (unsafe) throw new Error(`refusing to use mounts: ${unsafe}`);
+      setNodeFileRoots(convId, {
+        readRoots: [(await readRun(name))?.nodes[nodeId]?.workspaceDir ?? projectDir,
+          ...(nodeNow?.mounts ?? []).map((m) => expandMountPath(m.path))],
+        writeRoots: [(await readRun(name))?.nodes[nodeId]?.workspaceDir ?? projectDir,
+          ...(nodeNow?.mounts ?? []).filter((m) => m.mode === "rw").map((m) => expandMountPath(m.path))],
+      });
     }
 
     // A reused conversation already has its first message and any merge/commit work in the transcript: continue it,
@@ -3666,7 +3695,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     if ((created || !rec.conversationStarted) && opts.firstMessage && rec.nextNotes && !firstMessage.includes(rec.nextNotes)) firstMessage += `\n\n${rec.nextNotes}`;
     if (rec.loopNote) firstMessage += `\n\n${rec.loopNote}\n\n# Fresh upstream handoffs\n${handoffs.handoffs.join("\n") || "(none)"}`;
     const conv = await harness.conversation(convId as never, ctx);
-    if (!conv) return;
+    if (!conv) { dropConversationRoots(convId); return; }
     // node_start: startConversation is the single choke point every kind's conversation passes through
     // (milestone excluded inside fireLifecycleHook). Deduped per seq there, so continuations don't re-fire.
     await fireLifecycleHook("node_start", name, nodeId);
@@ -5081,7 +5110,7 @@ Do the work now.`;
             const folded = recUsageView(cur) ?? normalizeNodeUsage(cur.usageArchived);
             cur.usageArchived = folded;
             cur.usage = folded;
-            cur.conversationId = null;
+            reuseConversation(cur, null);
             cur.freshNext = true;
           }
           cur.submitted = false;
@@ -5261,7 +5290,7 @@ Do the work now.`;
             child.failure = null;
             const childFold = childFolds.get(e.to);
             if (childFold) { child.usageArchived = childFold; child.usage = childFold; }
-            child.conversationId = null;
+            reuseConversation(child, null);
             child.submitted = false;
             child.inputsMerged = false;
             child.mergeConflict = null;
@@ -5279,7 +5308,7 @@ Do the work now.`;
         // A retry is a new submission even in the same conversation.
         r.seq = rec.seq + 1;
         r.notifyKey = `node.${node}.${rec.seq + 1}`;
-        r.conversationId = fresh && r.kind !== "milestone" ? null : conv;
+        reuseConversation(r, fresh && r.kind !== "milestone" ? null : conv);
         if (foldedMain && discardConv !== null && r.conversationId === null) {
           r.usageArchived = foldedMain;
           r.usage = foldedMain;
@@ -5361,7 +5390,7 @@ Do the work now.`;
           r.route = null; r.routeReason = null; r.loopPending = false; r.submitted = false;
           r.seq = (r.seq ?? 0) + 1;
           r.notifyKey = `node.${id}.${r.seq}`;
-          r.conversationId = null;
+          reuseConversation(r, null);
           const folded = folds.get(id);
           if (folded) { r.usageArchived = folded; r.usage = folded; }
           r.freshNext = true;
@@ -5458,7 +5487,7 @@ Do the work now.`;
         r.submitted = false;
         r.seq = seq0 + 1;
         r.notifyKey = `node.${node}.${seq0 + 1}`;
-        r.conversationId = null;
+        reuseConversation(r, null);
         if (folded) { r.usageArchived = folded; r.usage = folded; }
         r.freshNext = true;
         r.resumeAt = null;
@@ -5551,7 +5580,8 @@ Do the work now.`;
         }
         try {
           // (c) Abort the current generation/tool round; the kept steer survives in pi.inbox.
-          await abortConversation(rec);
+          // The same conversation continues below, so keep its file roots.
+          await abortConversation(rec, { keepRoots: true });
           // (d) Still running on the same conversation under the new seq? Otherwise the node ended meanwhile: drop it.
           const after = (await readRun(name))?.nodes[node];
           if (!after || after.status !== "running" || after.conversationId !== rec.conversationId || after.seq !== newSeq) {
@@ -5727,6 +5757,8 @@ Do the work now.`;
         d.lanes = {};
         if (!cleanup.ok) d.notes = [...d.notes, cleanup.error];
       }, ctx);
+      // The run's conversations are no longer live: release their file roots (a reopen re-sets them on start).
+      for (const rec of Object.values(current?.nodes ?? doc.nodes)) dropConversationRoots(rec.conversationId);
       return { ok: true, previousStatus: previous, ...(!cleanup.ok ? { warning: cleanup.error } : {}) };
     },
 
@@ -5861,7 +5893,7 @@ Do the work now.`;
                 const r = d.nodes[id]!;
                 const fold = obsoleteFolds.get(id);
                 if (fold && r.conversationId === rec.conversationId) { r.usageArchived = fold; r.usage = fold; }
-                r.conversationId = null; r.freshNext = true; r.submitted = false; r.resumeAt = null;
+                reuseConversation(r, null); r.freshNext = true; r.submitted = false; r.resumeAt = null;
                 r.seq = rec.seq + 1; r.notifyKey = `node.${id}.${r.seq}`;
                 r.resumeNote = "Graphview upgraded the review flow. Your lane work is intact.";
                 for (const item of d.inbox) if (item.node === id && !item.resolved) item.resolved = true;
@@ -5873,6 +5905,7 @@ Do the work now.`;
               for (const cid of [rec.conversationId, hidden]) if (typeof cid === "number") {
                 const conv = await harness.conversation(cid as never, ctx).catch(() => undefined);
                 await conv?.abort(ctx).catch(() => {});
+                dropConversationRoots(cid);
               }
             }
           }

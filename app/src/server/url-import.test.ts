@@ -22,8 +22,16 @@ describe("checkImportUrl", () => {
       "https://100.64.0.1/graph.json", "https://0.0.0.0/graph.json", "https://localhost/graph.json",
       "https://sub.localhost/graph.json", "https://[::1]/graph.json", "https://[fe80::1]/graph.json",
       "https://[fd00::1]/graph.json", "https://2130706433/graph.json",
+      // trailing-dot localhost and IPv4-mapped IPv6 (dotted and hex-normalized forms)
+      "https://localhost./graph.json", "https://sub.localhost./graph.json", "https://LOCALHOST./graph.json",
+      "https://[::ffff:127.0.0.1]/graph.json", "https://[::ffff:169.254.169.254]/graph.json",
+      "https://[::ffff:7f00:1]/graph.json", "https://[::ffff:a9fe:a9fe]/graph.json",
+      "https://[::ffff:10.0.0.1]/graph.json", "https://[::ffff:192.168.1.1]/graph.json",
+      "https://[0:0:0:0:0:ffff:127.0.0.1]/graph.json",
     ]) expect(checkImportUrl(u).ok, u).toBe(false);
     expect(checkImportUrl("https://172.32.0.1/graph.json").ok).toBe(true); // just outside 172.16/12
+    expect(checkImportUrl("https://[::ffff:8.8.8.8]/graph.json").ok).toBe(true); // public mapped IPv4
+    expect(checkImportUrl("https://[::ffff:172.32.0.1]/graph.json").ok).toBe(true); // just outside 172.16/12, mapped
   });
 });
 
@@ -46,6 +54,38 @@ describe("fetchGraphFromUrl", () => {
       .toMatchObject({ ok: false, status: 502 });
     const hdr = async () => new Response("{}", { headers: { "content-length": String(2 * 1024 * 1024) } });
     expect(await fetchGraphFromUrl("https://example.com/g", hdr as typeof fetch)).toMatchObject({ ok: false, status: 502 });
+  });
+  it("aborts a streaming body as soon as the cap is exceeded, without reading to the end", async () => {
+    // Never-closing stream: buffering the full body (res.text()) would hang; early abort must cancel it.
+    let pulls = 0; let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(c) { pulls++; c.enqueue(new Uint8Array(600 * 1024)); },
+      cancel() { cancelled = true; },
+    });
+    const r = await fetchGraphFromUrl("https://example.com/g", (async () => new Response(stream)) as typeof fetch);
+    expect(r).toMatchObject({ ok: false, status: 502 });
+    expect(cancelled).toBe(true);
+    expect(pulls).toBeLessThanOrEqual(4);
+  });
+  it("cancels redirect response bodies (followed, refused, and too-many)", async () => {
+    const mkRedirect = (loc: string, onCancel: () => void) => {
+      const stream = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new TextEncoder().encode("x")); }, cancel() { onCancel(); } });
+      return new Response(stream, { status: 302, headers: { location: loc } });
+    };
+    let n = 0; let followedCancelled = false;
+    const okFetch = async () => (++n === 1 ? mkRedirect("https://cdn.example.invalid/g.json", () => { followedCancelled = true; }) : jsonRes({ name: "g" }));
+    expect((await fetchGraphFromUrl("https://example.com/g.json", okFetch as typeof fetch)).ok).toBe(true);
+    expect(followedCancelled).toBe(true);
+
+    let refusedCancelled = false;
+    const toPrivate = async () => mkRedirect("https://127.0.0.1/g.json", () => { refusedCancelled = true; });
+    expect(await fetchGraphFromUrl("https://example.com/g.json", toPrivate as typeof fetch)).toMatchObject({ ok: false, status: 400 });
+    expect(refusedCancelled).toBe(true);
+
+    let lastCancelled = false; let calls = 0;
+    const loop = async () => mkRedirect("https://example.com/g.json", () => { if (++calls >= 4) lastCancelled = true; });
+    expect(await fetchGraphFromUrl("https://example.com/g.json", loop as typeof fetch)).toMatchObject({ ok: false, status: 502 });
+    expect(lastCancelled).toBe(true);
   });
   it("follows an https redirect but refuses a redirect to a private or http target", async () => {
     const okFetch = vi.fn(async (_u: unknown, init?: RequestInit) =>

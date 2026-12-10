@@ -105,7 +105,7 @@ jobs:
       - name: Merge shard coverage
         run: |
           shopt -s globstar nullglob
-          files=(merged-input/*/app/coverage/coverage-final.json)
+          files=(merged-input/**/coverage-final.json)  # upload-artifact strips the common app/ prefix
           echo "found ${#files[@]} shard coverage files"
           [[ ${#files[@]} -eq 2 ]] || { echo "expected exactly 2 shard coverage files" >&2; exit 1; }
           mkdir -p coverage-merged

@@ -7,7 +7,7 @@ import { createApp } from "../src/server/app.ts";
 import { createEditGraphHandler, createProposeHandler, readArchitect } from "../src/server/architect.ts";
 import { createEngine } from "../src/server/engine/engine.ts";
 import { createGraphviewModels } from "../src/server/engine/models.ts";
-import { assertQaOutput, QA_OUTPUT_FILE, waitForRunDone } from "./qa-live-verify.ts";
+import { assertQaOutput, qaOutputContent, waitForRunDone } from "./qa-live-verify.ts";
 
 // Exit codes are intentionally distinct for automation.
 const EXIT = { usage: 2, unsafe: 3, provider: 4, smoke: 5, cleanup: 6 } as const;
@@ -125,16 +125,15 @@ try {
   }
   if (!proposal) throw new Error("Architect proposal deadline exceeded");
   graph = proposal.graph;
-  // Approve/apply, create local PR, start a real run. The expected output must not pre-exist:
-  // only the run may create it, so its presence/content below proves the run produced it.
-  const output = join(project, QA_OUTPUT_FILE);
-  if (existsSync(output)) throw new Error(`${QA_OUTPUT_FILE} already exists before the run; refusing to verify a pre-existing file`);
+  // Approve/apply, create local PR, start a real run. No pre-existing-output guard:
+  // the scratch project/data dirs are fresh per run and the committed baseline has no
+  // qa-live-output.txt, so lane clones created by the run cannot start with it.
   await apiCheck(app, `/api/graphs/${graphName}/proposal/approve`, "POST", {});
   await apiCheck(app, `/api/graphs/${graphName}/run`, "POST", {});
-  await waitForRunDone(() => apiCheck(app, `/api/graphs/${graphName}`), { deadline, sleep });
-  assertQaOutput(existsSync(output) ? readFileSync(output, "utf8") : null);
-  rmSync(output);
-  if (existsSync(output)) throw new Error("QA output cleanup failed");
+  const live = await waitForRunDone(() => apiCheck(app, `/api/graphs/${graphName}`), { deadline, sleep });
+  // Nodes write in lane clones, not the host project tree; verify in the run's lane workspace(s).
+  // (The whole scratch tree is removed in `finally`, so no per-file cleanup is needed.)
+  assertQaOutput(qaOutputContent(live, (p) => (existsSync(p) ? readFileSync(p, "utf8") : null)));
   console.log(`QA live completed: providers=${providerOutcomes.length}, graphNodes=${graph.nodes.length}, editedWhileRunning=${editWhileBusy}`);
 } catch (e) {
   console.error(`QA live failed: ${e instanceof Error ? e.message : "unknown failure"}`);

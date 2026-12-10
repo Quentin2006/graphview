@@ -1,4 +1,5 @@
 // Pure wait/verify logic for qa-live.ts, split out so it can be regression-tested without a live run.
+import { join } from "node:path";
 import type { LiveRunState } from "../src/shared/runstate.ts";
 
 export const QA_OUTPUT_FILE = "qa-live-output.txt";
@@ -30,6 +31,25 @@ export async function waitForRunDone(
     await sleep(pollMs);
   }
   throw new Error("run did not reach done before the QA deadline");
+}
+
+/**
+ * Output produced by a finished run, read where the run actually wrote it.
+ * Nodes execute in lane clones under the data dir (not the host project tree, which only
+ * milestone merges reach), so look in each node's workspaceDir, falling back to its lane dir.
+ */
+export function qaOutputContent(live: LiveRunState, read: (path: string) => string | null): string | null {
+  const dirs = new Set<string>();
+  for (const n of Object.values(live.nodes)) {
+    if (n.workspaceDir) dirs.add(n.workspaceDir);
+    else if (n.lane && live.lanes?.[n.lane]?.dir) dirs.add(live.lanes[n.lane].dir);
+  }
+  for (const lane of Object.values(live.lanes ?? {})) dirs.add(lane.dir);
+  for (const dir of dirs) {
+    const content = read(join(dir, QA_OUTPUT_FILE));
+    if (content != null) return content;
+  }
+  return null;
 }
 
 /** The harness must never write this file itself: content is whatever the finished run left on disk (null when absent). */

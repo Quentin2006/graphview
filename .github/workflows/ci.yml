@@ -167,7 +167,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-          persist-credentials: false
       - name: Install gitleaks (pinned version, checksum-verified)
         run: |
           set -euo pipefail

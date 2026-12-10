@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 
 // actions/checkout persists GITHUB_TOKEN in .git/config unless told not to, and
 // these workflows run `npm ci` (and its dependency lifecycle scripts) afterwards.
-describe.each(["ci.yml", "package.yml"])("%s checkout hardening", (workflow) => {
+describe.each(["ci.yml", "package.yml", "pages.yml"])("%s checkout hardening", (workflow) => {
   it("never persists the GitHub token", () => {
     const lines = readFileSync(new URL(`../../.github/workflows/${workflow}`, import.meta.url), "utf8").split("\n");
     const steps: string[][] = [];
@@ -13,6 +13,9 @@ describe.each(["ci.yml", "package.yml"])("%s checkout hardening", (workflow) => 
     }
     const checkouts = steps.filter((step) => step.some((line) => line.includes("actions/checkout@")));
     expect(checkouts.length).toBeGreaterThan(0);
-    for (const step of checkouts) expect(step.join("\n")).toContain("persist-credentials: false");
+    // Exactly one: a duplicate key is invalid workflow YAML, and `true` opts back in.
+    for (const step of checkouts) {
+      expect(step.join("\n").match(/persist-credentials: false/g)).toHaveLength(1);
+    }
   });
 });

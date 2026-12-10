@@ -177,8 +177,11 @@ export async function nodeReadFile(conversationId: number, p: string, offset?: n
   return out || "(empty file or offset past the end)\n";
 }
 
-// Write through an O_NOFOLLOW fd so a symlink swapped in after resolveInRoots cannot redirect the write.
-async function writeNoFollow(abs: string, content: string, p: string): Promise<void> {
+// Write through an O_NOFOLLOW fd: that makes the final-component check atomic with open.
+// Intermediate components are re-resolved after mkdir in nodeWriteFile (and before the write in
+// nodeEditFile), which narrows — but without openat cannot atomically close — the window in
+// which an intermediate dir swapped for a symlink could redirect the write.
+export async function writeNoFollow(abs: string, content: string, p: string): Promise<void> {
   let fh;
   try {
     fh = await open(abs, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW, 0o666);
@@ -194,7 +197,10 @@ export async function nodeWriteFile(conversationId: number, p: string, content: 
   if (!roots) throw new ConfineError("this node has no confined file roots");
   const abs = await resolveInRoots(roots.writeRoots, p, true, cwd);
   await mkdir(dirname(abs), { recursive: true });
-  await writeNoFollow(abs, content, p);
+  // Re-resolve after mkdir: parents now exist, so realpath catches an intermediate dir swapped
+  // for a symlink between the first resolve and mkdir.
+  const abs2 = await resolveInRoots(roots.writeRoots, p, true, cwd);
+  await writeNoFollow(abs2, content, p);
   return `Wrote ${p}`;
 }
 
@@ -207,7 +213,8 @@ export async function nodeEditFile(conversationId: number, p: string, oldText: s
   const at = text.indexOf(oldText);
   if (at < 0) throw new ConfineError(`oldText was not found in "${p}"`);
   if (text.indexOf(oldText, at + oldText.length) !== -1) throw new ConfineError(`oldText is not unique in "${p}"`);
-  await writeNoFollow(abs, text.slice(0, at) + newText + text.slice(at + oldText.length), p);
+  const abs2 = await resolveInRoots(roots.writeRoots, p, true, cwd);
+  await writeNoFollow(abs2, text.slice(0, at) + newText + text.slice(at + oldText.length), p);
   return `Edited ${p}`;
 }
 

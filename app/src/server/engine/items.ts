@@ -212,6 +212,20 @@ export interface ItemBuildState {
 export const createItemBuildState = (): ItemBuildState => ({ items: [], toolAt: new Map() });
 
 /**
+ * The entries of `batch` not in `seen` yet, added to `seen`. A watch window may append an entry with a lower id than
+ * one already seen (appends are in commit order, and ids have holes), so this is a set, never a high-water mark.
+ */
+export function takeNewEntries(seen: Set<number>, batch: readonly EntryLike[]): EntryLike[] {
+  const fresh: EntryLike[] = [];
+  for (const e of batch) {
+    if (seen.has(e.id)) continue;
+    seen.add(e.id);
+    fresh.push(e);
+  }
+  return fresh;
+}
+
+/**
  * `state` (optional) carries the items and tool positions of entries already added: new entries append to it instead
  * of rebuilding the whole transcript. Entries are immutable once committed, so a long-lived watcher can call this
  * with each new window and pay only for what arrived.
@@ -260,19 +274,21 @@ export function buildItems(entries: readonly EntryLike[], live: any, inbox?: Inb
       const found = toolAt.get(m.toolCallId);
       const it = found === undefined ? undefined : items[found.at];
       if (found && it && it.kind === "tool") {
-        it.status = m.isError ? "error" : "done";
+        // A new object, never a mutation: the previous snapshot shares the old one, and diffItems must see the change.
+        const next: ToolItem = { ...it, status: m.isError ? "error" : "done" };
         const text = [textOf(m.content), imageNote(m.content)].filter(Boolean).join("\n");
-        it.result = text.slice(0, MAX_RESULT_CHARS());
+        next.result = text.slice(0, MAX_RESULT_CHARS());
         const out = text.replace(HARNESS_BLOCK, "");
-        if (out) it.output = it.tool === "shell" ? tail(out, MAX_OUTPUT_CHARS()) : head(out, MAX_OUTPUT_CHARS());
-        if (it.tool === "shell") {
+        if (out) next.output = next.tool === "shell" ? tail(out, MAX_OUTPUT_CHARS()) : head(out, MAX_OUTPUT_CHARS());
+        if (next.tool === "shell") {
           const code = exitCodeOf(e.data);
-          if (code !== undefined) it.exitCode = code;
-          else if (!m.isError) it.exitCode = 0;
+          if (code !== undefined) next.exitCode = code;
+          else if (!m.isError) next.exitCode = 0;
         }
-        if (typeof m.durationMs === "number") it.durationMs = Math.round(m.durationMs);
-        else if (typeof m.timestamp === "number" && found.startedAt !== undefined) it.durationMs = Math.max(0, m.timestamp - found.startedAt);
-        if (m.isError) delete it.diff; // the edit did not happen
+        if (typeof m.durationMs === "number") next.durationMs = Math.round(m.durationMs);
+        else if (typeof m.timestamp === "number" && found.startedAt !== undefined) next.durationMs = Math.max(0, m.timestamp - found.startedAt);
+        if (m.isError) delete next.diff; // the edit did not happen
+        items[found.at] = next;
       }
     }
   }
@@ -306,18 +322,21 @@ export function buildItems(entries: readonly EntryLike[], live: any, inbox?: Inb
   }
   const fail = live?.runFailure;
   if (fail && !live?.run) out.push({ id: `fail${fail.taskId}`, kind: "sys", text: `Run stopped: ${fail.reason}${fail.detail ? ` (${fail.detail})` : ""}` });
-  const seen = new Set(out.map((i) => i.id));
-  for (const q of inbox?.items ?? []) {
-    if (q.mode !== "steer" && q.mode !== "followUp") continue;
-    if (q.entry?.kind && q.entry.kind !== USER_WITH_IMAGES) continue; // a note or notification, not a message of the user
-    const text = textOf(q.content).replace(STEER_RE, "");
-    const images = imagesOf(q.entry?.data);
-    if (!text.trim() && !images) continue;
-    const token = userToken(q.entry?.data);
-    const id = token ? `u${token}` : `q${q.id}`;
-    if (seen.has(id)) continue; // the entry exists already: the inbox and the transcript were read a moment apart
-    seen.add(id);
-    out.push({ id, kind: "user", text, ...(images ? { images } : {}), queued: true });
+  const queued = inbox?.items ?? [];
+  if (queued.length) {
+    const seen = new Set(out.map((i) => i.id));
+    for (const q of queued) {
+      if (q.mode !== "steer" && q.mode !== "followUp") continue;
+      if (q.entry?.kind && q.entry.kind !== USER_WITH_IMAGES) continue; // a note or notification, not a message of the user
+      const text = textOf(q.content).replace(STEER_RE, "");
+      const images = imagesOf(q.entry?.data);
+      if (!text.trim() && !images) continue;
+      const token = userToken(q.entry?.data);
+      const id = token ? `u${token}` : `q${q.id}`;
+      if (seen.has(id)) continue; // the entry exists already: the inbox and the transcript were read a moment apart
+      seen.add(id);
+      out.push({ id, kind: "user", text, ...(images ? { images } : {}), queued: true });
+    }
   }
   return out;
 }
@@ -335,7 +354,8 @@ export function diffItems(prev: ArchItem[], next: ArchItem[]): StreamEvent[] {
   for (const n of next) {
     const o = old.get(n.id);
     if (!o) events.push({ type: "item", item: n });
-    else if (JSON.stringify(o) !== JSON.stringify(n)) {
+    // Unchanged items keep their object identity between builds; only compare the content of the ones that changed.
+    else if (o !== n && JSON.stringify(o) !== JSON.stringify(n)) {
       if (o.kind === "ai" && n.kind === "ai" && n.text.startsWith(o.text)) events.push({ type: "delta", id: n.id, text: n.text.slice(o.text.length) });
       else events.push({ type: "item", item: n });
     }

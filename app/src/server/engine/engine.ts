@@ -11,7 +11,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { ConfineError, listFilesTool, readFileOrImage, searchTool } from "./confined.ts";
 import { acquireFileLock, LockHeldError } from "./filelock.ts";
-import { buildItems, createItemBuildState, diffItems, SYSTEM_TURN, USER_WITH_IMAGES, type ArchItem, type EntryLike, type StreamEvent } from "./items.ts";
+import { buildItems, createItemBuildState, diffItems, SYSTEM_TURN, takeNewEntries, USER_WITH_IMAGES, type ArchItem, type EntryLike, type StreamEvent } from "./items.ts";
 import { architectPrompt, listAvailableModels } from "./prompt.ts";
 import { projectDataDir } from "./paths.ts";
 import { createRunEngine, type RaiseEvent, type RunApi } from "./run.ts";
@@ -27,6 +27,11 @@ import { loadGraph, NODE_ID_RE, ROUTE_NAME_RE } from "../../shared/validate.ts";
 import { formatModel, type ModelRef, type SettingsService } from "./settings.ts";
 
 const ctx = BACKGROUND_CONTEXT;
+
+// Entries a conversation watch keeps in its window: the whole transcript up to this bound, newest entries beyond it.
+// shortcut: no paging path in the UI, so a transcript longer than this shows only its newest entries; page older ones
+// (ConversationTranscript) when the UI grows a "load earlier".
+const WATCH_WINDOW_ENTRIES = 5000;
 
 /** One screenshot of a chat message: its upload id (for the transcript view) and the bytes for the model. */
 export interface ChatImage { id: string; mime: string; data: string }
@@ -723,20 +728,19 @@ Do not write a chat reply for the user unless you need to say something that not
     },
     async watch(id, listener) {
       const c = await conv(id);
-      const w = await c.watch(ctx);
-      // The first value is a window of the newest entries; later values append to it. Entries never change once
-      // committed, so only new ids are added and the item list is never rebuilt from the whole transcript.
+      // A view's window keeps only its newest `max` entries (default 100, dropping to `min` = 50). The UI has no paging
+      // path, so start the window at the beginning of the transcript: `from` is inclusive and the whole transcript is
+      // taken when it has at most `max` entries. Beyond the cap the oldest entries are dropped, as before this change.
+      const cap = WATCH_WINDOW_ENTRIES;
+      const w = await c.watch(ctx, { from: 0 as any, min: cap, max: cap });
+      // Later values repeat the window and append to it. Entries never change once committed, so only ids not seen
+      // before are built, and the item list is never rebuilt from the whole transcript.
       const state = createItemBuildState();
-      let lastId = -Infinity;
+      const seen = new Set<number>();
       let prev: ArchItem[] = [];
       let busy = false;
       const rebuild = (view: any): StreamEvent[] => {
-        const fresh: EntryLike[] = [];
-        for (const e of view.entries as EntryLike[]) {
-          if (e.id <= lastId) continue;
-          fresh.push(e);
-          lastId = e.id;
-        }
+        const fresh = takeNewEntries(seen, view.entries as EntryLike[]);
         const live = view.docs?.["pi.live"];
         const next = buildItems(fresh, live, view.docs?.["pi.inbox"] as any, state);
         const events = diffItems(prev, next);

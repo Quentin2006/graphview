@@ -735,7 +735,7 @@ Existing style: project router under `/api/projects/:pid/...`, `NAME_RE` validat
 
 | Route | Request | Response |
 | --- | --- | --- |
-| `POST /api/projects/:pid/graphs/:name/finish` | none | `{ ok: true, previousStatus: string }` or `{ errors }` (404 no graph, 409 if not finishable) |
+| `POST /api/projects/:pid/graphs/:name/finish` | `{ force?: boolean }` (400 if `force` is present and not a boolean; same for `POST .../run/reset`) | `{ ok: true, previousStatus: string }` or `{ errors }` (400 bad `force`, 404 no graph, 409 if not finishable) |
 | `POST /api/projects/:pid/graphs/:name/reopen` | none | `{ ok: true, status: string }` or `{ errors }` (409 unless `finished`) |
 | `GET /api/projects/:pid/graphs/:name/containers` | none | `{ containers: LaneInspection[] }`; `[]` when graph has no lanes; 404 no graph |
 | `GET /api/projects/:pid/graphs/:name/containers/:lane` | none | `{ container: LaneInspection }` or 404 |

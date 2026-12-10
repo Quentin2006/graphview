@@ -2025,7 +2025,7 @@ export function App() {
           {nodeForPanel && (
             <NodePanel key={projectId + graph.name + nodeForPanel.id} client={client} graph={graph} node={nodeForPanel} readOnly={!!legacy} graphRunning={graphRunning} status={statuses[nodeForPanel.id]!}
               graphKey={curKey ?? undefined} hidden={activeTab !== "node"}
-              live={effLive?.nodes[nodeForPanel.id] ?? null} graphPr={effLive?.graphPr} inbox={inbox.filter((i) => i.node === nodeForPanel.id)}
+              live={effLive?.nodes[nodeForPanel.id] ?? null} graphPr={effLive?.graphPr} providerCooldowns={effLive?.providerCooldowns} inbox={inbox.filter((i) => i.node === nodeForPanel.id)}
               onAction={() => void refresh()} onBack={() => select({ type: "architect" })} onDismissToCanvas={() => setPhoneView("canvas")} onAnnounce={announce} onRunGraph={() => void toggleRun()}
               onOpenSettings={(tab, invoker) => openSettings(tab, invoker)} />
           )}

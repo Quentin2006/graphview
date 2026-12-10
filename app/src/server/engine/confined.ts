@@ -49,8 +49,8 @@ function pathScore(wanted: string, cand: string): number | null {
   return dist <= Math.max(3, Math.ceil(refLen / 3)) ? dist + Math.abs(w.length - c.length) / 100 : null;
 }
 
-/** Nearest existing paths to `wanted` (relative, forward slashes) inside `root`, best first (max 3). */
-async function suggestNearest(root: string, wanted: string): Promise<string[]> {
+/** Nearest existing paths to `wanted` (relative, forward slashes) inside `root`, best first (max 3), with scores. */
+async function suggestNearestScored(root: string, wanted: string): Promise<{ c: string; s: number }[]> {
   const want = wanted.split(sep).join("/").replace(/\/+$/, "");
   if (!want || want === ".") return [];
   let rootReal: string;
@@ -71,12 +71,16 @@ async function suggestNearest(root: string, wanted: string): Promise<string[]> {
     .filter((x): x is { c: string; s: number } => x.s !== null)
     .sort((a, b) => a.s - b.s || a.c.localeCompare(b.c));
   // Keep only candidates that exist now and resolve inside the root (drops deleted-but-tracked files and escaping symlinks).
-  const out: string[] = [];
-  for (const { c } of scored) {
+  const out: { c: string; s: number }[] = [];
+  for (const hit of scored) {
     if (out.length >= 3) break;
-    try { if (inside(rootReal, await realpath(join(rootReal, c)))) out.push(c); } catch { /* gone now */ }
+    try { if (inside(rootReal, await realpath(join(rootReal, hit.c)))) out.push(hit); } catch { /* gone now */ }
   }
   return out;
+}
+
+async function suggestNearest(root: string, wanted: string): Promise<string[]> {
+  return (await suggestNearestScored(root, wanted)).map((h) => h.c);
 }
 
 async function notExistMessage(root: string, p: string, wanted = p): Promise<string> {
@@ -121,8 +125,11 @@ export function editAnchorHint(text: string, oldText: string): string {
   const nLines = lines.map(norm), nOld = oldLines.map(norm);
   const shown = Math.min(oldLines.length, 10);
   // Whitespace-only difference: a window matching once each line's whitespace is collapsed.
+  // Compare full lines here (uncapped): the 500-char cap above could hide a real difference past char 500.
+  const fullNorm = (s: string) => s.trim().replace(/\s+/g, " ");
+  const fLines = lines.map(fullNorm), fOld = oldLines.map(fullNorm);
   for (let i = 0; i + oldLines.length <= lines.length; i++) {
-    if (nOld.every((o, k) => o === nLines[i + k])) {
+    if (fOld.every((o, k) => o === fLines[i + k])) {
       return `the text differs only in whitespace at line ${i + 1} — retry with the exact text from there:\n${numbered(lines, i + 1, shown)}`;
     }
   }
@@ -243,15 +250,21 @@ export async function resolveInRoots(roots: readonly string[], p: string, forWri
     real = await realpath(target);
   } catch (e) {
     if (!forWrite || (e as NodeJS.ErrnoException).code !== "ENOENT") {
-      // Suggest the nearest existing path in whichever root is closest (relative when under a root, else by basename).
+      // Suggest the nearest existing path across all roots: a root containing the target wins,
+      // otherwise the best score wins (not the first root with any suggestion).
       let msg = `"${p}" does not exist`;
+      let best: { c: string; s: number; contains: boolean } | undefined;
       for (const rootRaw of roots) {
         const root = await realpath(rootRaw).catch(() => undefined);
         if (!root) continue;
-        const relToRoot = inside(root, target) ? relative(root, target) : basename(target);
-        const hits = await suggestNearest(root, relToRoot).catch(() => []);
-        if (hits.length) { msg = `"${p}" does not exist. Did you mean "${hits[0]}"?`; break; }
+        const contains = inside(root, target);
+        const relToRoot = contains ? relative(root, target) : basename(target);
+        const hits = await suggestNearestScored(root, relToRoot).catch(() => []);
+        if (!hits.length) continue;
+        const cand = { ...hits[0]!, contains };
+        if (!best || (cand.contains && !best.contains) || (cand.contains === best.contains && cand.s < best.s)) best = cand;
       }
+      if (best) msg = `"${p}" does not exist. Did you mean "${best.c}"?`;
       throw new ConfineError(msg);
     }
     // The final path (or several parents) may not exist yet: realpath the nearest existing ancestor.

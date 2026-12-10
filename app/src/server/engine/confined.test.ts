@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ConfineError, editAnchorHint, listFilesTool, nodeEditFile, nodeReadFile, readFileTool, resolveInside, searchTool, setNodeFileRoots } from "./confined.ts";
+import { ConfineError, editAnchorHint, listFilesTool, nodeEditFile, nodeReadFile, readFileTool, resolveInRoots, resolveInside, searchTool, setNodeFileRoots } from "./confined.ts";
 
 let dir: string;
 
@@ -137,6 +137,31 @@ describe("Architect tool confinement", () => {
       expect(await nodeEditFile(990002, rel, "omega", "OMEGA")).toBe(`Edited ${rel}`);
       expect(await readFileTool(dir, rel)).toContain("OMEGA");
     } finally { setNodeFileRoots(990002, undefined); }
+  });
+
+  it("resolveInRoots suggests from the containing root, else the best-scoring root", async () => {
+    const rootA = mkdtempSync(join(tmpdir(), "graphview-roots-a-"));
+    const rootB = mkdtempSync(join(tmpdir(), "graphview-roots-b-"));
+    mkdirSync(join(rootA, "src"));
+    writeFileSync(join(rootA, "src/app.ts"), "x\n");
+    writeFileSync(join(rootB, "apx.ts"), "x\n"); // exact basename match, but in the wrong root
+    // Target lives under rootA and rootB is listed first: rootA's near match must win.
+    await expect(resolveInRoots([rootB, rootA], join(rootA, "src/apx.ts"))).rejects.toThrow(/Did you mean "src\/app\.ts"/);
+    // Target under neither root: the best basename score wins over first-with-any-hit.
+    const weak = mkdtempSync(join(tmpdir(), "graphview-roots-weak-"));
+    writeFileSync(join(weak, "apz.ts"), "x\n");
+    const outside = mkdtempSync(join(tmpdir(), "graphview-roots-outside-"));
+    await expect(resolveInRoots([weak, rootB], join(outside, "apx.ts"))).rejects.toThrow(/Did you mean "apx\.ts"/);
+  });
+
+  it("editAnchorHint does not claim a whitespace-only diff when long lines differ past 500 chars", () => {
+    const prefix = "a".repeat(600);
+    const text = `head\n${prefix}   real-tail\nfoot`;
+    const hint = editAnchorHint(text, `${prefix} fake-tail`);
+    expect(hint).not.toContain("differs only in whitespace");
+    expect(hint).toContain("closest matching region is lines 2-2");
+    // A genuine whitespace-only diff past char 500 is still claimed.
+    expect(editAnchorHint(text, `${prefix} real-tail`)).toContain("differs only in whitespace at line 2");
   });
 
   it("rejects glob escapes in list_files and search", async () => {

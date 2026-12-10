@@ -1367,7 +1367,7 @@ function EndpointForm({ initial, onChanged, onClose }: { initial: CustomEndpoint
  * Skills are folders of markdown instructions. Globals apply everywhere; project skills replace a global
  * skill of the same name. Both lists are loaded here and refreshed after every change.
  */
-function SkillsTab({ currentProject }: { currentProject: string | null }) {
+export function SkillsTab({ currentProject }: { currentProject: string | null }) {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [project, setProject] = useState(currentProject ?? "");
   const [globals, setGlobals] = useState<Skill[] | null>(null);
@@ -1388,13 +1388,18 @@ function SkillsTab({ currentProject }: { currentProject: string | null }) {
     }).catch((e) => setError(skillsErrText(e)));
   }, []);
 
+  // Only the newest reload may apply its result: switching projects (or a slow first request)
+  // must never overwrite the current project's list with another project's skills.
+  const reloadSeq = useRef(0);
   const reload = useCallback(async () => {
+    const seq = ++reloadSeq.current;
     if (!project) { setGlobals([]); setLocals([]); setError(""); return; }
     setError("");
     try {
       const [g, l] = await Promise.all([globalSkills.list(), projectSkills(`/api/projects/${encodeURIComponent(project)}`).listProject()]);
+      if (seq !== reloadSeq.current) return;
       setGlobals(g); setLocals(l);
-    } catch (e) { setError(skillsErrText(e)); }
+    } catch (e) { if (seq === reloadSeq.current) setError(skillsErrText(e)); }
   }, [project]);
   useEffect(() => { void reload(); }, [reload]);
 

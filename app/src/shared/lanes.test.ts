@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { analyzeLanes } from "./lanes.ts";
+import { analyzeLanes, laneEgress } from "./lanes.ts";
 import type { Graph, GraphEdge, GraphNode } from "./types.ts";
 
 const node = (id: string): GraphNode => ({
@@ -10,6 +10,53 @@ const graph = (ids: string[], edges: GraphEdge[], name = "g"): Graph => ({
   name, goal: "goal", version: 1,  nodes: ids.map(node), edges,
 });
 const chains = (g: Graph) => analyzeLanes(g).lanes.map((l) => l.nodes);
+
+describe("laneEgress", () => {
+  const chain = (patch: Array<Partial<GraphNode>>, name = "g"): Graph => {
+    const g = graph(["a", "b"], [edge("a", "b")], name);
+    patch.forEach((p, i) => { if (p) g.nodes[i] = { ...g.nodes[i]!, ...p }; });
+    return g;
+  };
+  const allow = (hosts: string[]) => ({ mode: "allowlist" as const, hosts, why: "needs the registry" });
+
+  it("is open by default", () => {
+    expect(laneEgress(chain([{}]), "a")).toEqual({ mode: "open" });
+  });
+
+  it("offline wins over allowlist in the same lane", () => {
+    expect(laneEgress(chain([{ egress: allow(["example.com"]) }, { egress: { mode: "offline" } }]), "a")).toEqual({ mode: "offline" });
+    expect(laneEgress(chain([{ egress: { mode: "offline" } }, { egress: allow(["example.com"]) }]), "a")).toEqual({ mode: "offline" });
+  });
+
+  it("unions, normalises, dedupes and sorts allowlist hosts", () => {
+    const g = chain([
+      { egress: allow(["b.example.com", "A.example.com:443"]) },
+      { egress: allow(["a.example.com", "*.Example.org:8443", "a.example.com:443"]) },
+    ]);
+    expect(laneEgress(g, "a")).toEqual({ mode: "allowlist", hosts: ["*.example.org:8443", "a.example.com", "a.example.com:443", "b.example.com"] });
+  });
+
+  it("turns open plus allowlist into allowlist", () => {
+    expect(laneEgress(chain([{}, { egress: allow(["example.com"]) }]), "a")).toEqual({ mode: "allowlist", hosts: ["example.com"] });
+  });
+
+  it("only reads the nodes of the requested lane", () => {
+    const g = graph(["a", "b", "c"], [edge("a", "b"), edge("a", "c")]);
+    g.nodes[2] = { ...g.nodes[2]!, egress: { mode: "offline" } };
+    expect(laneEgress(g, "b")).toEqual({ mode: "open" });
+    expect(laneEgress(g, "c")).toEqual({ mode: "offline" });
+  });
+
+  it("throws on malformed data", () => {
+    expect(() => laneEgress(chain([{ egress: allow(["http://example.com"]) }]), "a")).toThrow(/malformed egress host/);
+    expect(() => laneEgress(chain([{ egress: { mode: "weird" } as any }]), "a")).toThrow(/malformed egress/);
+  });
+
+  it("throws on a non-open policy on a host-isolation node", () => {
+    expect(() => laneEgress(chain([{ isolation: "host", egress: { mode: "offline" } }]), "a")).toThrow(/only enforceable in containers/);
+    expect(laneEgress(chain([{ isolation: "host", egress: { mode: "open" } }]), "a")).toEqual({ mode: "open" });
+  });
+});
 
 describe("analyzeLanes", () => {
   it("keeps a simple chain in one lane", () => {

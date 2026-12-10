@@ -3,6 +3,7 @@ import { ReactFlowProvider } from "@xyflow/react";
 import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runstate.ts";
 import { isHeldStatus, ST, type RunNodeStatus } from "./status.ts";
 import { graphTitle } from "../shared/graphTitle.ts";
+import { backEdges } from "../shared/validate.ts";
 import { openGraphState, startDraftState } from "./draft.ts";
 import { api, ApiError, humanError, isNetworkError, projectApi, type GraphData, type GraphSummary, type ProjectSummary } from "./api.ts";
 import { Canvas, type CanvasMode, type Selection } from "./Canvas.tsx";
@@ -22,6 +23,7 @@ import { Icon, Sidebar, type ActivityRow, type NotifyState } from "./Sidebar.tsx
 import { Palette, type PaletteAction } from "./Palette.tsx";
 import { usageAmountLabel, usageTitle } from "./kinds.ts";
 import { isNeverRunGraph, searchGraphs, splitFlatGraphs } from "./sidebarOrder.ts";
+import type { LibrarySummary } from "../shared/library.ts";
 
 const LS_CURRENT = "graphview:current";
 const LS_PANEL_W = "graphview:panel-w";
@@ -141,6 +143,146 @@ function Workspace({ canvas, panel, phoneView }: { canvas: ReactNode; panel: Rea
   );
 }
 
+interface PartDetail { entries: string[]; exits: Array<{ node: string; route?: string }>; nodes: number }
+
+/** Library front door: templates (with "Use template") and read-only parts, for the current project. */
+function LibraryDialog({ projectId, projectName, onClose, onUseTemplate }: {
+  projectId: string | null; projectName?: string;
+  onClose: () => void; onUseTemplate: (projectId: string, templateName: string) => void;
+}) {
+  const [templates, setTemplates] = useState<LibrarySummary[]>([]);
+  const [parts, setParts] = useState<LibrarySummary[]>([]);
+  const [partDetails, setPartDetails] = useState<Record<string, PartDetail>>({});
+  const [loading, setLoading] = useState(!!projectId);
+  const [error, setError] = useState("");
+  const downOnBackdrop = useRef(false);
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); onClose(); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  useEffect(() => {
+    if (!projectId) { setLoading(false); return; }
+    let dead = false;
+    setLoading(true); setError("");
+    // Parts list mirrors libraryApi's project route (libraryApi.ts only exposes templates).
+    const base = `/api/projects/${encodeURIComponent(projectId)}`;
+    const listParts = () => fetch(`${base}/library?kind=part`).then(async (r) => {
+      const body = await r.json().catch(() => ({})) as { items?: LibrarySummary[]; errors?: string[] };
+      if (!r.ok) throw new Error(body.errors?.[0] ?? r.statusText);
+      return body.items ?? [];
+    });
+    (async () => {
+      try {
+        const [t, p] = await Promise.all([projectApi(projectId).listTemplates(), listParts()]);
+        if (dead) return;
+        setTemplates(t.items); setParts(p);
+        // Summaries carry no entries/exits: fetch each full part for its one-line summary.
+        const details = await Promise.allSettled(p.map((s) =>
+          fetch(`${base}/library/part/${encodeURIComponent(s.name)}`).then((r) => (r.ok ? r.json() : Promise.reject(new Error(r.statusText))))));
+        if (dead) return;
+        const byName: Record<string, PartDetail> = {};
+        details.forEach((d, i) => {
+          if (d.status !== "fulfilled") return;
+          const e = d.value as { entries?: string[]; exits?: PartDetail["exits"]; nodes?: unknown[] };
+          byName[p[i]!.name] = { entries: Array.isArray(e.entries) ? e.entries : [], exits: Array.isArray(e.exits) ? e.exits : [], nodes: Array.isArray(e.nodes) ? e.nodes.length : 0 };
+        });
+        setPartDetails(byName);
+      } catch (e) { if (!dead) setError(humanError(e)); }
+      finally { if (!dead) setLoading(false); }
+    })();
+    return () => { dead = true; };
+  }, [projectId]);
+  const scope = (s: LibrarySummary) => `${s.scope}${s.source === "builtin" ? " · built-in" : ""}`;
+  return (
+    <div className="set-backdrop"
+      onMouseDown={(e) => { downOnBackdrop.current = e.target === e.currentTarget; }}
+      onClick={(e) => { if (e.target === e.currentTarget && downOnBackdrop.current) onClose(); }}>
+      <div className="set-dialog" role="dialog" aria-modal="true" aria-label="Library" style={{ display: "block" }}>
+        <div className="set-body" style={{ textAlign: "left" }}>
+          <button type="button" className="iconbtn set-x" aria-label="Close library" title="Close" onClick={onClose}>×</button>
+          <section className="set-sec">
+            <h3>Library</h3>
+            {projectName && <div className="set-help">Templates and parts for {projectName} (project &gt; global &gt; built-in).</div>}
+            {!projectId && <div className="set-note">Add a project folder from the sidebar to browse the library.</div>}
+            {error && <div className="errors">{error}</div>}
+            {loading && <div className="set-note">Loading…</div>}
+            {!loading && projectId && <>
+              <h4>Templates</h4>
+              {templates.map((t) => (
+                <div className="set-card" key={t.id}>
+                  <div className="set-card-head"><div className="set-card-title">{t.title}</div><span className="pill">{scope(t)}</span></div>
+                  <div className="set-help">{t.description}</div>
+                  <div className="set-actions"><button type="button" className="sm primary" onClick={() => onUseTemplate(projectId, t.name)}>Use template</button></div>
+                </div>
+              ))}
+              {!templates.length && <div className="set-note">No templates yet.</div>}
+              <h4>Parts</h4>
+              {parts.map((s) => {
+                const d = partDetails[s.name];
+                return (
+                  <div className="set-card" key={s.id}>
+                    <div className="set-card-head"><div className="set-card-title">{s.title}</div><span className="pill">{scope(s)}</span></div>
+                    <div className="set-help">{s.description}</div>
+                    {d && <div className="set-help">Entries: {d.entries.join(", ") || "—"} · Exits: {d.exits.map((x) => (x.route ? `${x.node} (${x.route})` : x.node)).join(", ") || "—"} · {d.nodes} nodes</div>}
+                  </div>
+                );
+              })}
+              {!parts.length && <div className="set-note">No parts yet.</div>}
+            </>}
+          </section>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+const SHORTCUT_ROWS: Array<[string, string]> = [
+  ["⌘K", "Open the command palette"],
+  ["⌘N", "New graph"],
+  ["⌘B", "Toggle sidebar"],
+  ["⌘↵", "Context actions — send, dispatch & new draft, or steer opposite"],
+  ["⌘1–9", "Jump to graph 1–9 in the sidebar (⌘0 = 10th)"],
+  ["Esc", "Close layers"],
+];
+
+/** Keyboard shortcuts reference (? key or the palette action). */
+function ShortcutsDialog({ onClose }: { onClose: () => void }) {
+  const downOnBackdrop = useRef(false);
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); onClose(); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  return (
+    <div className="set-backdrop"
+      onMouseDown={(e) => { downOnBackdrop.current = e.target === e.currentTarget; }}
+      onClick={(e) => { if (e.target === e.currentTarget && downOnBackdrop.current) onClose(); }}>
+      <div className="set-dialog" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts" style={{ display: "block" }}>
+        <div className="set-body" style={{ textAlign: "left" }}>
+          <button type="button" className="iconbtn set-x" aria-label="Close shortcuts" title="Close" onClick={onClose}>×</button>
+          <section className="set-sec">
+            <h3>Keyboard shortcuts</h3>
+            {SHORTCUT_ROWS.map(([keys, desc]) => (
+              <div className="set-row" key={keys}>
+                <div className="set-row-label">
+                  <div className="set-row-name">{keys}</div>
+                  <div className="set-help">{desc}</div>
+                </div>
+              </div>
+            ))}
+            <div className="set-actions"><button type="button" className="sm primary" autoFocus onClick={onClose}>Close</button></div>
+          </section>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /** Renders nothing; mounts the notifier only once the first full load is done (the first diff is a silent baseline). */
 function Notifier({ snapshots, onOpen }: { snapshots: GraphSnapshot[]; onOpen: (key: string) => void }) {
   useNotifier(snapshots, onOpen);
@@ -188,11 +330,29 @@ export function App() {
   const openSettings = (tab: SettingsTab = "accounts", invoker: HTMLElement | null = null) => {
     setSettingsTab(tab); setSettingsInvoker(invoker); setSettingsOpen(true);
   };
+  // Run-button no-model popover: Run stays clickable and explains itself (no disabled title).
+  const [runHintOpen, setRunHintOpen] = useState(false);
+  const runBtnRef = useRef<HTMLButtonElement>(null);
+  const runWrapRef = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!runHintOpen) return;
+    const onDown = (e: Event) => { if (!runWrapRef.current?.contains(e.target as Node)) setRunHintOpen(false); };
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") { setRunHintOpen(false); runBtnRef.current?.focus({ preventScroll: true }); }
+    };
+    window.addEventListener("pointerdown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => { window.removeEventListener("pointerdown", onDown); window.removeEventListener("keydown", onKey); };
+  }, [runHintOpen]);
   // Single no-model source for the whole app: the (cached) models list, once loaded.
   const { models, loading: modelsLoading, error: modelsError } = useModels();
   // A failed models fetch is not "no model" (panels show a models error note instead of falling back silently).
   const noModel = !modelsLoading && !modelsError && models.length === 0;
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [libraryOpen, setLibraryOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  /** Template preselected for the next New-graph draft (Library "Use template"); cleared by every plain startDraft. */
+  const [draftTemplate, setDraftTemplate] = useState<string | null>(null);
   /** Canvas view when a proposal is pending. */
   const [canvasMode, setCanvasMode] = useState<CanvasMode>("current");
   const [seenProposalKey, setSeenProposalKey] = useState<string | null>(null);
@@ -237,6 +397,23 @@ export function App() {
     if (e.key === "ArrowRight") { e.preventDefault(); setSbPref(clampSb(sbWidth + step)); }
     else if (e.key === "ArrowLeft") { e.preventDefault(); setSbPref(clampSb(sbWidth - step)); }
   };
+  // Single polite live region for screen-reader announcements (deduped within 1s below).
+  const [announcement, setAnnouncement] = useState("");
+  const announceRef = useRef({ text: "", time: 0, seq: 0 });
+  const announce = useCallback((msg: string) => {
+    const now = Date.now();
+    const last = announceRef.current;
+    if (msg === last.text && now - last.time < 1000) return;
+    last.text = msg; last.time = now;
+    const seq = ++last.seq;
+    setAnnouncement("");
+    if (typeof requestAnimationFrame === "function")
+      requestAnimationFrame(() => { if (announceRef.current.seq === seq) setAnnouncement(msg); });
+    else setAnnouncement(msg);
+  }, []);
+  const openedGraphRef = useRef<string | null>(null);
+  const prevRunRef = useRef<{ key: string | null; status: string | null }>({ key: null, status: null });
+  const prevSearchCountRef = useRef<number | null>(null);
   const [notifyOn, setNotifyOn] = useState(() => getNotifyPrefs().enabled);
   const [notifyPerm, setNotifyPerm] = useState<NotifyPermission>(() => notifyPermission());
   const [notifyHint, setNotifyHint] = useState("");
@@ -571,6 +748,10 @@ export function App() {
     setSel(s);
     setPanelTab(s.type === "node" ? "node" : "chat");
     setPhoneView((v) => phoneViewAfterSelect(v, s.type === "node"));
+    if (s.type === "node") {
+      const n = data?.graph.nodes.find((x) => x.id === s.id) ?? data?.proposal?.graph.nodes.find((x) => x.id === s.id);
+      announce(n ? `${n.title} selected` : "Node selected");
+    }
   };
 
   // Canvas keyboard: RF nodes are DOM-focusable (tabIndex=0 by default), but RF's own
@@ -631,12 +812,21 @@ export function App() {
     }
   };
   const startDraft = useCallback((pid: string) => {
+    setDraftTemplate(null);
     const next = startDraftState(current, draft, pid);
     setDraft(next.draft);
     prevSnapshotRef.current = null;
     setCurrent(next.current);
     applyReset(next.reset);
   }, [current, draft, applyReset]);
+  /** Library "Use template": start a draft in that project with the template preselected
+   *  (set after startDraft, whose template clear is batched away by this later set). */
+  const useLibraryTemplate = (pid: string, templateName: string) => {
+    setLibraryOpen(false);
+    setDrawerOpen(false);
+    startDraft(pid);
+    setDraftTemplate(templateName);
+  };
 
   // Ctrl/Cmd+N drafts a new graph in the current (else first usable) project, like the
   // sidebar New button's draft path. Same guard shape as Ctrl/Cmd+B above: contenteditable
@@ -730,8 +920,10 @@ export function App() {
     if (legacy || !client || !name) return;
     if (effLive?.status !== "running" && noModel) { setError("No model connected. Add one in Settings → Accounts."); return; }
     try {
-      if (effLive?.status === "running") await client.pause(name); else await client.run(name);
+      const wasRunning = effLive?.status === "running";
+      if (wasRunning) await client.pause(name); else await client.run(name);
       await refresh();
+      announce(wasRunning ? "Run paused" : "Run running");
     } catch (e) { setError(humanError(e)); }
   };
   // (Finish/reopen for the palette live beside it below, revalidating before they POST.)
@@ -753,7 +945,7 @@ export function App() {
       const url = URL.createObjectURL(new Blob([html], { type: "text/html" }));
       const a = document.createElement("a");
       a.href = url;
-      a.download = `${graph.name.replace(/[/\\]/g, "-") || "graph"}-plan.html`;
+      a.download = `${graph.name.replace(/[/\\]/g, "-") || "graph"}-graph.html`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -830,6 +1022,35 @@ export function App() {
     return out;
   }, [graphsByProject, live, liveStale, data, curKey]);
 
+  // Live-region announcements: graph opened, node selected, run transitions, search count.
+  useEffect(() => {
+    if (!curKey || !data || !graph || data.graph.name !== name) return;
+    if (openedGraphRef.current === curKey) return;
+    openedGraphRef.current = curKey;
+    announce(`${title || graph.name} opened — ${graph.nodes.length} node${graph.nodes.length === 1 ? "" : "s"}`);
+  }, [curKey, data, graph, name, title, announce]);
+  useEffect(() => {
+    const status = effLive?.status ?? null;
+    if (prevRunRef.current.key !== curKey) { prevRunRef.current = { key: curKey, status }; return; }
+    if (prevRunRef.current.status === status) return;
+    const prev = prevRunRef.current.status;
+    prevRunRef.current = { key: curKey, status };
+    if (prev === null || !status) return; // first status for a graph is a baseline, not a transition
+    if (status === "running") announce("Run running");
+    else if (status === "paused") announce("Run paused");
+    else if (status === "finished" || status === "done") announce("Run finished");
+  }, [curKey, effLive?.status, announce]);
+  useEffect(() => {
+    if (!query.trim()) { prevSearchCountRef.current = null; return; }
+    const t = window.setTimeout(() => {
+      const count = searchGraphs(projects, mergedGraphs, query).length;
+      if (prevSearchCountRef.current === count) return;
+      prevSearchCountRef.current = count;
+      announce(`${count} search result${count === 1 ? "" : "s"}`);
+    }, 600);
+    return () => window.clearTimeout(t);
+  }, [query, projects, mergedGraphs, announce]);
+
   // Palette items are render-time snapshots and can go stale while the palette is open,
   // so palette activations revalidate against the server before acting. Returning a
   // string keeps the palette open with that inline error instead of closing.
@@ -869,6 +1090,7 @@ export function App() {
     try {
       if (st === "running") await client.pause(name); else await client.run(name);
       await refresh();
+      announce(st === "running" ? "Run paused" : "Run running");
     } catch (e) { return humanError(e); }
   };
   const paletteFinish = async (): Promise<void | string> => {
@@ -883,7 +1105,11 @@ export function App() {
       await client.finishGraph(name);
       graphStatusChanged(projectId, name, "finished");
       await refresh();
-    } catch (e) { return humanError(e); }
+    } catch (e) {
+      if (e instanceof ApiError && e.unsaved?.length)
+        return `Cannot finish: unsaved work — ${e.unsaved.map((u) => `${u.kind} ${u.name}: ${u.detail}`).join("; ")}`;
+      return humanError(e);
+    }
   };
   const paletteReopen = async (): Promise<void | string> => {
     if (!client || !name || !projectId) return "No graph is open";
@@ -908,6 +1134,28 @@ export function App() {
     run: () => { setDrawerOpen(false); startDraft(newGraphPid); },
   });
   paletteActions.push({ id: "settings", label: "Settings", run: () => openSettings() });
+  // Settings deep links for plain palette search (plainOnly keeps the `>` list unchanged):
+  // one entry per tab plus the fields people actually search for by name.
+  const settingsLinks: Array<{ id: string; label: string; hint: string; tab: SettingsTab }> = [
+    { id: "set-accounts", label: "Settings · Accounts", hint: "Settings · providers sign in credentials", tab: "accounts" },
+    { id: "set-models", label: "Settings · Models", hint: "Settings · model picks architect default", tab: "models" },
+    { id: "set-run", label: "Settings · Run limits", hint: "Settings · limits attempts tokens timeout", tab: "run" },
+    { id: "set-containers", label: "Settings · Runtime & Git", hint: "Settings · containers podman git pr", tab: "containers" },
+    { id: "set-skills", label: "Settings · Skills", hint: "Settings · skill instructions global project", tab: "skills" },
+    { id: "set-endpoints", label: "Settings · Endpoints", hint: "Settings · custom endpoint url api", tab: "endpoints" },
+    { id: "set-appearance", label: "Settings · Appearance", hint: "Settings · theme color dark light", tab: "appearance" },
+    { id: "set-webhook", label: "Settings · Webhook", hint: "Settings · Accounts · notifications webhook", tab: "accounts" },
+    { id: "set-pr-backend", label: "Settings · PR backend (Runtime & Git)", hint: "Settings · Runtime & Git · pr backend github pull request", tab: "containers" },
+    { id: "set-host-gate", label: "Settings · Host-gate review (Run limits)", hint: "Settings · Run limits · host gate review", tab: "run" },
+    { id: "set-token-budgets", label: "Settings · Token budgets (Run limits)", hint: "Settings · Run limits · token budget warn stop tokens", tab: "run" },
+    { id: "set-max-attempts", label: "Settings · Max attempts (Run limits)", hint: "Settings · Run limits · max attempts per node", tab: "run" },
+    ...(projectId ? [{ id: "set-automations", label: "Settings · Automations", hint: "Settings · schedule automation cron", tab: "automations" as SettingsTab }] : []),
+  ];
+  for (const link of settingsLinks) paletteActions.push({ ...link, plainOnly: true, run: () => openSettings(link.tab) });
+  paletteActions.push({ id: "library", label: "Open library", run: () => setLibraryOpen(true) });
+  paletteActions.push({ id: "shortcuts", label: "Keyboard shortcuts", run: () => setShortcutsOpen(true) });
+  paletteActions.push({ id: "toggle-sidebar", label: "Toggle sidebar", run: () => setCollapsed((c) => !c) });
+  if (projectId) paletteActions.push({ id: "automations", label: "Automations", hint: "Settings", run: () => openSettings("automations") });
   // Exports live in the palette too: on narrow screens they leave the header (mobile.css).
   if (!draft && client && name && graph) {
     paletteActions.push({ id: "export-html", label: "Export HTML", run: exportHtml });
@@ -970,6 +1218,20 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [openGraph, paletteOpen, projects, query, settingsOpen, mergedGraphs]);
 
+  // "?" opens the shortcuts dialog when not typing (guard editable targets, like ⌘B).
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== "?" || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (settingsOpen || paletteOpen || libraryOpen || shortcutsOpen) return;
+      const t = e.target as HTMLElement | null;
+      if (t?.isContentEditable || t?.closest?.("input, textarea, select")) return;
+      e.preventDefault();
+      setShortcutsOpen(true);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [settingsOpen, paletteOpen, libraryOpen, shortcutsOpen]);
+
   const railAlert = useMemo(() => {
     let need = false;
     for (const list of Object.values(mergedGraphs)) {
@@ -1011,6 +1273,7 @@ export function App() {
     const target = data.graph.nodes.find((n) => attention[n.id]) ?? data.graph.nodes.find((n) => statuses[n.id] === "failed");
     setSel(target ? { type: "node", id: target.id } : { type: "architect" });
     setPanelTab(target ? "node" : "chat");
+    if (target) announce(`${target.title} selected`);
   }); // runs after every render; cheap and guarded by the ref
 
   const toggleNotify = async () => {
@@ -1051,6 +1314,9 @@ export function App() {
       activity={graph && !draft ? { graph: curKey ?? graph.name, title, rows: activityRows, done: doneRows } : null}
       collapsed={isMobile ? false : collapsed} onToggleCollapsed={() => setCollapsed((c) => !c)} railAlert={railAlert}
       onOpenSettings={(invoker) => { setDrawerOpen(false); openSettings("accounts", invoker); }}
+      onAnnounce={announce}
+      onOpenPalette={() => setPaletteOpen(true)}
+      onOpenLibrary={() => setLibraryOpen(true)}
       notify={{ state: notifyState, hint: notifyHintShown, onToggle: () => void toggleNotify() }} />
   );
 
@@ -1106,7 +1372,7 @@ export function App() {
         </header>
         {errorBar}
         <main>
-          <NewGraphPanel key={draft.projectId + draft.n} full client={dClient}
+          <NewGraphPanel key={draft.projectId + draft.n} full client={dClient} initialTemplate={draftTemplate}
             onCreated={(created) => graphCreated(draft.projectId, created)}
             onCreatedAndDraft={() => graphCreatedAndDraft(draft.projectId)}
             onOpenSettings={(tab, invoker) => openSettings(tab, invoker)} />
@@ -1129,6 +1395,15 @@ export function App() {
       : undefined);
   else {
     const isRunning = effLive?.status === "running";
+    // Header goal line: progress from live statuses; first ready = waiting node whose
+    // forward inputs (loop/back edges excluded) are all done, or a root.
+    const doneCount = graph.nodes.filter((n) => statuses[n.id] === "done").length;
+    const loopEdges = backEdges(graph);
+    const firstReady = graph.nodes.find((n) => statuses[n.id] === "waiting"
+      && graph.edges.filter((e) => e.to === n.id && !loopEdges.includes(e)).every((e) => statuses[e.from] === "done"));
+    const goalProgress = `${doneCount}/${graph.nodes.length} run${firstReady ? ` · starts with ${firstReady.title}` : ""}`;
+    const runNoModel = !isRunning && noModel && !legacy && !offline && graph.nodes.length > 0;
+    const showRunHint = runHintOpen && runNoModel;
     // Live state, falling back to the initial snapshot (data.live) before the SSE stream connects.
     const graphRunning = (effLive ?? data.live)?.status === "running";
     const projectName = projects.find((p) => p.id === projectId)?.name ?? projectId;
@@ -1151,7 +1426,7 @@ export function App() {
             <NodePanel key={projectId + graph.name + nodeForPanel.id} client={client} graph={graph} node={nodeForPanel} readOnly={!!legacy} graphRunning={graphRunning} status={statuses[nodeForPanel.id]!}
               graphKey={curKey ?? undefined} hidden={activeTab !== "node"}
               live={effLive?.nodes[nodeForPanel.id] ?? null} graphPr={effLive?.graphPr} inbox={inbox.filter((i) => i.node === nodeForPanel.id)}
-              onAction={() => void refresh()} onBack={() => select({ type: "architect" })}
+              onAction={() => void refresh()} onBack={() => select({ type: "architect" })} onAnnounce={announce}
               onOpenSettings={(tab, invoker) => openSettings(tab, invoker)} />
           )}
           <ArchitectPanel key={projectId + graph.name} client={client} graph={graph} readOnly={!!legacy} proposal={proposal ?? null}
@@ -1176,10 +1451,18 @@ export function App() {
       <div className="maincol">
         <header>
           {menuButton}
-          <div className="crumb">
-            <span className="proj" title="project">{projectName}</span>
-            <span className="sep">/</span>
-            <b title={graph.goal || title}>{title}</b>
+          <div className="crumbcol">
+            <div className="crumb">
+              <span className="proj" title="project">{projectName}</span>
+              <span className="sep">/</span>
+              <b title={graph.goal || title}>{title}</b>
+            </div>
+            {graph.goal && (
+              <div className="goal-line">
+                <span className="goal-text">{graph.goal}</span>
+                <span className="goal-prog">· {goalProgress}</span>
+              </div>
+            )}
           </div>
           <span className="spacer" />
           <span className={"runstat " + (effLive?.status ?? "idle")} title="nodes run in the project folder; review with git diff">
@@ -1195,16 +1478,29 @@ export function App() {
               <button type="button" className={phoneView === "canvas" ? "active" : ""} aria-pressed={phoneView === "canvas"}
                 onClick={() => setPhoneView("canvas")}>Canvas</button>
               <button type="button" className={phoneView === "panel" ? "active" : ""} aria-pressed={phoneView === "panel"}
-                onClick={() => setPhoneView("panel")}>{activeTab === "node" ? "Node" : "Chat"}</button>
+                onClick={() => setPhoneView("panel")}>{activeTab === "node" ? "Node" : "Architect"}</button>
             </div>
           )}
-          <button className="sm header-export" title="Download this graph as a standalone HTML plan" onClick={exportHtml}>Export HTML</button>
-          <button className="sm header-export" title="Download this run as a JSON bundle (graph, node status and transcripts; secrets redacted best-effort)" onClick={exportBundle}>Export bundle</button>
-          <button className={"sm run-btn" + (isRunning ? "" : " primary")} onClick={() => void toggleRun()}
-            disabled={offline || !!legacy || !graph.nodes.length || (!isRunning && noModel)}
-            title={offline ? "Offline" : legacy ?? (!graph.nodes.length ? undefined : !isRunning && noModel ? "No model configured — open Settings" : undefined)}>
-            {isRunning ? <><Icon.Pause /> Pause</> : <><Icon.Play /> {effLive ? "Resume run" : "Run graph"}</>}
-          </button>
+          <button className="sm header-export" title="Download this graph as a standalone HTML page" onClick={exportHtml}>Export HTML</button>
+          <button className="sm header-export" title="Download this graph's run data as a JSON bundle (secrets removed)" onClick={exportBundle}>Export bundle</button>
+          <span className="run-wrap" ref={runWrapRef}>
+            <button ref={runBtnRef} className={"sm run-btn" + (isRunning ? "" : " primary")}
+              aria-haspopup={runNoModel ? "dialog" : undefined} aria-expanded={runNoModel ? runHintOpen : undefined}
+              onClick={() => { if (runNoModel) { setRunHintOpen((v) => !v); return; } void toggleRun(); }}
+              disabled={offline || !!legacy || !graph.nodes.length}
+              title={offline ? "Offline" : legacy ?? undefined}>
+              {isRunning ? <><Icon.Pause /> Pause</> : <><Icon.Play /> {effLive ? "Resume run" : "Run graph"}</>}
+            </button>
+            {showRunHint && (
+              <div className="run-pop" role="dialog" aria-label="No model connected">
+                <span>Connect a model to run this graph.</span>
+                <button type="button" className="sm primary" autoFocus
+                  onClick={() => { setRunHintOpen(false); openSettings("accounts", runBtnRef.current); }}>
+                  Connect in Settings → Accounts
+                </button>
+              </div>
+            )}
+          </span>
         </header>
         {errorBar}
         <Workspace phoneView={phoneView}
@@ -1223,6 +1519,8 @@ export function App() {
 
   return (
     <>
+      <h1 className="sr-only">Graphview{title ? ` — ${title}` : ""}</h1>
+      <div className="sr-only" aria-live="polite" aria-atomic="true">{announcement}</div>
       <div className={"sb-wrap" + (sbResizing ? " sb-resizing" : "")} style={{ "--sb-w": `${sbWidth}px` } as CSSProperties}>{sidebar}</div>
       {sbHandle}
       {drawerVisible(isMobile, drawerOpen) && (
@@ -1233,6 +1531,14 @@ export function App() {
         <Notifier key={pollKey} snapshots={snapshots} onOpen={(k) => openFromNotificationRef.current(k)} />
       )}
       {settingsOpen && <SettingsDialog projectId={projectId} initialTab={settingsTab} invoker={settingsInvoker} onClose={() => setSettingsOpen(false)} />}
+      {libraryOpen && (
+        <LibraryDialog
+          projectId={draft?.projectId ?? projectId ?? projects.find((p) => !p.missing)?.id ?? null}
+          projectName={projects.find((p) => p.id === (draft?.projectId ?? projectId))?.name}
+          onClose={() => setLibraryOpen(false)}
+          onUseTemplate={useLibraryTemplate} />
+      )}
+      {shortcutsOpen && <ShortcutsDialog onClose={() => setShortcutsOpen(false)} />}
       {paletteOpen && (
         <Palette onClose={() => setPaletteOpen(false)}
           projects={projects} graphsByProject={mergedGraphs}

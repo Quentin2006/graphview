@@ -39,7 +39,7 @@
   header .run-btn { order: 6; }
   header .phone-switch { order: 4; flex: 0 0 auto; }
   header .phone-switch button { min-height: 40px; padding: 6px 12px; font-size: 13px; }
-  .segmented button { min-height: 40px; }
+  .segmented button { min-height: 40px; border-radius: 8px; }
 
   .menu-btn {
     display: inline-flex; flex: none; width: 40px; min-width: 40px; height: 40px; min-height: 40px; padding: 0;
@@ -61,12 +61,12 @@
     padding-top: env(safe-area-inset-top); padding-left: env(safe-area-inset-left);
     background: var(--panel); border-right: 1px solid var(--line-soft);
     transform: translateX(-102%); visibility: hidden;
-    transition: transform 220ms ease, visibility 0s linear 220ms, box-shadow 220ms ease;
+    transition: transform var(--dur-panel) var(--ease-out), visibility 0s linear var(--dur-panel), box-shadow var(--dur-panel) var(--ease-out);
     box-shadow: none;
   }
   /* Open drawer: Sidebar adds class "open" to #inbox when App says the drawer is open. */
   #inbox.sidebar.drawer.open {
-    transform: none; visibility: visible; transition: transform 220ms ease, visibility 0s;
+    transform: none; visibility: visible; transition: transform var(--dur-panel) var(--ease-out), visibility 0s;
     box-shadow: 8px 0 28px rgba(0, 0, 0, .35);
   }
   .sb-body, .sb-body[hidden], .sidebar.collapsed .sb-body { display: flex; width: 100%; }
@@ -95,7 +95,9 @@
 
   .drawer-backdrop {
     display: block; position: fixed; inset: 0; z-index: 940; background: var(--scrim);
-    animation: drawer-fade 200ms ease;
+    /* Mounted on open (no exit), so the entrance is an animation synced to the drawer token. */
+    animation: drawer-fade var(--dur-panel) var(--ease-out);
+    transition: opacity var(--dur-panel) var(--ease-out);
   }
   @keyframes drawer-fade { from { opacity: 0; } to { opacity: 1; } }
 
@@ -106,6 +108,9 @@
   main.phone-panel > #canvas { display: none; }
   main.phone-panel > aside.panel { display: flex; flex: 1 1 auto; width: 100%; min-width: 0; border-left: 0; }
   main.phone-canvas > #canvas { flex: 1 1 auto; min-width: 0; }
+  /* Node sheet entrance when the phone panel opens. */
+  main.phone-panel > .panelcol { animation: phone-in 180ms var(--ease-out); }
+  @keyframes phone-in { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
   /* One visible pane at a time. Desktop keeps both side by side. */
   main > aside.panel { flex: 1 1 auto; width: 100%; min-width: 0; }
   main > aside.panel.full { width: 100%; }
@@ -212,9 +217,12 @@
 /* Phones also in landscape keep the same layout; nothing extra needed. */
 @media (max-width: 759px) and (prefers-reduced-motion: reduce) {
   #inbox.sidebar, .drawer-backdrop { transition: none; animation: none; }
+  main.phone-panel > .panelcol { animation: none; }
 }
 
-/* ≤640px: header exports move to the palette actions (App adds them there). */
+/* ≤640px: header exports move to the palette actions (App adds them there);
+   breadcrumb drops the project segment so the title stays on one row. */
 @media (max-width: 640px) {
   header .header-export { display: none; }
+  header .crumb .proj, header .crumb .sep { display: none; }
 }

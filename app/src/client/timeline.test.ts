@@ -206,7 +206,7 @@ describe("held by the Architect", () => {
     expect([...held]).toEqual(["build"]);
     expect(statusShort("held", true)).toBe("held · Architect");
     expect(statusShort("needs-user", true)).toBe("held · Architect");
-    expect(statusShort("needs-user", false)).toBe("needs you");
-    expect(statusShort("running", true)).toBe("running");
+    expect(statusShort("needs-user", false)).toBe("Needs you");
+    expect(statusShort("running", true)).toBe("Running");
   });
 });

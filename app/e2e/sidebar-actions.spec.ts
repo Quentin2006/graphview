@@ -69,6 +69,7 @@ test("Force tooltips distinguish finishing from resetting when the guard offers 
   const force = page.getByRole("button", { name: "Force", exact: true });
   await expect(force).toBeVisible({ timeout: 15_000 });
   await expect(force).toHaveAttribute("title", "Skip the unsaved-work check and finish the graph anyway (unmerged work is lost)");
+  await page.waitForTimeout(400); // confirm grace guard
   await page.getByRole("button", { name: "Keep", exact: true }).click();
   await page.getByRole("button", { name: "Settled" }).click();
   await page.locator(".trow").filter({ hasText: resetName }).first().hover();

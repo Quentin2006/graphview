@@ -1,5 +1,5 @@
 /* Graph canvas: calm and flat. Dotted grid, flat node cards, ghosted controls. Uses tokens from styles.css. */
-#canvas { position: relative; flex: 1; min-width: 0; height: 100%; background: var(--bg); }
+#canvas { --rf-zoom: 1; position: relative; flex: 1; min-width: 0; height: 100%; background: var(--bg); }
 
 .react-flow {
   --xy-background-color: var(--bg);
@@ -98,7 +98,7 @@
 .node:not(.kind-rounded).diff-added .shape .ring,
 .node:not(.kind-rounded).diff-changed .shape .ring,
 .node:not(.kind-rounded).diff-removed .shape .ring { opacity: 1; }
-.node .t { display: flex; align-items: flex-start; gap: 8px; min-width: 0; font-size: 12.5px; font-weight: 500; line-height: 17px; }
+.node .t { display: flex; align-items: flex-start; gap: 8px; min-width: 0; font-size: 13px; font-weight: 500; line-height: 17px; }
 .node .t .dot { margin-top: 5px; }
 .node .tt { min-width: 0; white-space: normal; overflow-wrap: anywhere; word-break: normal; }
 .node .s { padding-left: 15px; font-size: 11px; color: var(--muted); line-height: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -139,12 +139,15 @@
 @keyframes node-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .4; } }
 @media (prefers-reduced-motion: reduce) { .dot.running { animation: none; } }
 
-/* --- Edge labels: plain labels always, dimmed; special labels stand out - */
+/* --- Edge labels: plain labels always, dimmed; special labels stand out -
+   Screen-space, so size counter-scales by --rf-zoom (set in Canvas onMove):
+   11/zoom clamped to 9-13px (zoom 0.85 floor -> ~13px, 1 -> 11px, >=1.3 -> 9px). */
 .elabel {
   position: absolute; pointer-events: none;
   max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   padding: 0 6px; border-radius: var(--radius-xs);
-  font: 10px/16px var(--font-mono); color: var(--muted);
+  font-family: var(--font-mono); font-weight: 500; line-height: 1.45;
+  font-size: clamp(9px, calc(11px / var(--rf-zoom, 1)), 13px); color: var(--muted);
   background: var(--bg);
 }
 .elabel.hot { color: var(--muted); }
@@ -170,6 +173,7 @@
 .react-flow__controls-button svg { width: 12px; height: 12px; fill: currentColor; max-width: 12px; max-height: 12px; }
 /* Bottom-right, nudged left of Controls so the two don't overlap. */
 .react-flow__minimap { margin-right: 56px; width: 170px; height: 125px; background: var(--surface); border: 1px solid var(--line-soft); border-radius: var(--radius-sm); }
+:root:not([data-theme="light"]) .react-flow__minimap { border-color: var(--line); }
 .react-flow__minimap svg { display: block; width: 100%; height: 100%; }
 .react-flow__attribution { display: none; }
 
@@ -218,7 +222,7 @@
   border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
 }
 .segmented button {
-  padding: 4px 10px; font-size: 11.5px; line-height: 16px; color: var(--muted);
+  padding: 4px 10px; font-size: 12px; line-height: 16px; color: var(--muted);
   background: transparent; border: 0; border-radius: 6px; white-space: nowrap;
 }
 .segmented button:hover { color: var(--text); background: var(--bg-hover); }
@@ -254,7 +258,7 @@
 }
 .node:is(.held, .needs-user) .s { color: var(--attention); }
 .node .detail.mono.route-choice { color: var(--accent-text); }
-.elabel.loop { border: 1px solid var(--line); }
+.elabel.loop { border: 1px solid var(--line); color: var(--attention); }
 .reset-layout {
   position: absolute; left: 12px; bottom: 12px; z-index: 5;
   background: var(--surface); border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
@@ -265,4 +269,7 @@
   position: absolute; top: 10px; right: 12px; z-index: 6;
   padding: 4px 8px; font-size: 12px; color: var(--attention);
   background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-sm);
+}
+@media (forced-colors: active) {
+  .elabel { color: CanvasText; fill: CanvasText; }
 }

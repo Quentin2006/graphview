@@ -11,6 +11,8 @@ export interface PaletteAction {
   id: string;
   label: string;
   hint?: string;
+  /** Plain-search only (and only with a query): hidden from the `>` actions list and the empty list. */
+  plainOnly?: boolean;
   run: () => void | string | Promise<void | string>;
 }
 
@@ -103,7 +105,8 @@ export function Palette({ onClose, projects, graphsByProject, nodes, actions, on
 
   const items = useMemo<Item[]>(() => {
     const acts: Item[] = actions
-      .filter((a) => !needle || a.label.toLowerCase().includes(needle) || (a.hint ?? "").toLowerCase().includes(needle))
+      .filter((a) => (!a.plainOnly || (!actionMode && !!needle))
+        && (!needle || a.label.toLowerCase().includes(needle) || a.id.toLowerCase().includes(needle) || (a.hint ?? "").toLowerCase().includes(needle)))
       .map((action) => ({ type: "action", action }));
     if (actionMode) return acts;
     let graphEntries = searchGraphs(projects, graphsByProject, needle);
@@ -197,9 +200,9 @@ export function Palette({ onClose, projects, graphsByProject, nodes, actions, on
           {items.map((item, i) => {
             const isActive = i === activeIdx;
             const [title, sub] = item.type === "graph"
-              ? [graphTitle(item.graph.name, item.graph.title), `${item.project.name} · ${graphStatusKind(item.graph)}`]
+              ? [graphTitle(item.graph.name, item.graph.title), `${item.project.name} · ${graphStatusKind(item.graph) === "draft" ? "not run yet" : graphStatusKind(item.graph)}`]
               : item.type === "node"
-                ? [item.node.title, `${item.node.kind ?? "agent"} · ${item.node.id}`]
+                ? [item.node.title, `${item.node.kind ?? "agent"} · lane ${item.node.id}`]
                 : [item.action.label, item.action.hint ?? ""];
             return (
               <div key={item.type === "graph" ? `g:${item.project.id}/${item.graph.name}` : item.type === "node" ? `n:${item.node.id}` : `a:${item.action.id}`}

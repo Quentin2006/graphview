@@ -6,7 +6,7 @@ import type {
 } from "./settingsApi.ts";
 import {
   answerLogin, cancelLogin, createAutomation, createEndpoint, deleteAutomation, deleteEndpoint, deleteProviderCredential, getLogin, getPodmanStatus, getProviders, getSettings, getWebhookStatus,
-  listAutomationTemplates, listAutomations, probeEndpoint, putProviderKey, putRunSettings, putSettings, putWebhookUrl, refreshModels, runAutomationNow, setAutomationEnabled, settingsErrText, startLogin, testEndpoint, updateEndpoint, useModels,
+  listAutomationTemplates, listAutomations, probeEndpoint, putProviderKey, putRunSettings, putSettings, putWebhookUrl, refreshModels, runAutomationNow, setAutomationEnabled, settingsErrText, startLogin, testEndpoint, updateAutomation, updateEndpoint, useModels,
 } from "./settingsApi.ts";
 import type { AutomationRecord, AutomationSchedule } from "../shared/automations.ts";
 import { checkAutomation } from "../shared/automations.ts";
@@ -14,7 +14,8 @@ import { HOST_REVIEWS, PR_BACKENDS, RUN_NUMBER_SPECS, runSettingProblem, type Ru
 import { RUN_GROUPS, parseRunInput, runFieldInfo } from "./runSettings.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { refreshLines } from "./modelRefreshText.ts";
-import { api, type ProjectSummary } from "./api.ts";
+import { api, projectApi, type GraphSummary, type ProjectSummary } from "./api.ts";
+import type { LibrarySummary } from "../shared/library.ts";
 import { THEME_PREFS, useTheme, type ThemePref } from "./theme.ts";
 import type { Skill, SkillInput, SkillScope } from "../shared/skills.ts";
 import { SKILL_NAME_RE } from "../shared/skills.ts";
@@ -32,6 +33,31 @@ const imeStart = () => { imeComposing = true; };
 const imeEnd = () => { imeComposing = false; };
 const imeActive = (e?: { nativeEvent?: { isComposing?: boolean } }) => imeComposing || !!e?.nativeEvent?.isComposing;
 
+/** Humanize a server validation message at display time (server strings unchanged):
+ *  known field errors get plain sentences; other "<key> must …" leaks drop the key. */
+export function humanizeSettingsError(msg: string): string {
+  const one = (s: string): string => {
+    if (/^webhookUrl must be/.test(s) || /^webhookUrl must not be empty/.test(s))
+      return "That isn't a valid URL. Use an http:// or https:// address — e.g. https://ntf.sh/my-topic.";
+    if (/^name must be a non-empty string/.test(s)) return "Give this automation a name.";
+    if (/^target\.name/.test(s)) return "Choose a graph (or template) for this automation to run.";
+    if (/^schedule\.everyMinutes/.test(s)) return "Interval must be between 15 and 43,200 minutes.";
+    const leak = s.match(/^[a-z][a-zA-Z0-9_.]*\s+(?=[a-z])/);
+    if (leak) {
+      const rest = s.slice(leak[0].length);
+      if (/[A-Z.]/.test(leak[0]) || rest.startsWith("must "))
+        return rest.charAt(0).toUpperCase() + rest.slice(1);
+    }
+    return s;
+  };
+  return msg.split("; ").map(one).join("; ");
+}
+
+/** One-line scope caption under each tab heading (where the settings apply). */
+function ScopeCaption({ text }: { text: string }) {
+  return <div className="set-scope">{text}</div>;
+}
+
 export function SettingsDialog({ onClose, projectId, initialTab = "accounts", invoker = null }: {
   onClose: () => void; projectId?: string | null;
   /** Tab shown on open (the dialog mounts fresh per open). */
@@ -40,17 +66,27 @@ export function SettingsDialog({ onClose, projectId, initialTab = "accounts", in
   invoker?: HTMLElement | null;
 }) {
   const [tab, setTab] = useState<Tab>(initialTab);
+  const [tabQuery, setTabQuery] = useState("");
   const [settings, setSettings] = useState<SettingsView | null>(null);
+  const [projectName, setProjectName] = useState<string | null>(null);
   const [loadError, setLoadError] = useState("");
   const { models, refresh: reloadModels } = useModels();
   const downOnBackdrop = useRef(false);
   const dialog = useRef<HTMLDivElement>(null);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const reloadSettings = useCallback(async () => {
     try { setSettings(await getSettings()); setLoadError(""); }
     catch (e) { setLoadError(settingsErrText(e)); }
   }, []);
   useEffect(() => { void reloadSettings(); void reloadModels(); }, [reloadSettings, reloadModels]);
+  // Project display name for the Automations scope caption ("This project" until/unless it resolves).
+  useEffect(() => {
+    if (!projectId) { setProjectName(null); return; }
+    let dead = false;
+    api.projects().then((list) => { if (!dead) setProjectName(list.find((p) => p.id === projectId)?.name ?? null); }).catch(() => {});
+    return () => { dead = true; };
+  }, [projectId]);
   // External changes (another tab/client) resync on return; RunField keeps a focused
   // field's draft, so this never clobbers what is being typed.
   useEffect(() => {
@@ -96,7 +132,7 @@ export function SettingsDialog({ onClose, projectId, initialTab = "accounts", in
       const ae = document.activeElement;
       invokerElement.current = invoker ?? (ae instanceof HTMLElement && ae !== document.body ? ae : null);
     }
-    dialog.current?.querySelector<HTMLButtonElement>(".set-tab")?.focus();
+    (dialog.current?.querySelector<HTMLButtonElement>(".set-tab.on") ?? dialog.current?.querySelector<HTMLButtonElement>(".set-tab"))?.focus();
     return () => {
       const target = invokerElement.current;
       const ae = document.activeElement as HTMLElement | null;
@@ -108,18 +144,24 @@ export function SettingsDialog({ onClose, projectId, initialTab = "accounts", in
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const tabs: { id: Tab; label: string }[] = [
-    { id: "accounts", label: "Accounts" },
-    { id: "models", label: "Models" },
-    { id: "run", label: "Run" },
-    { id: "containers", label: "Containers" },
-    { id: "skills", label: "Skills" },
+  const tabs: { id: Tab; label: string; keywords?: string }[] = [
+    { id: "accounts", label: "Accounts", keywords: "webhook notifications credentials providers sign in api key" },
+    { id: "models", label: "Models", keywords: "model architect default title refresh picks" },
+    { id: "run", label: "Run limits", keywords: "limits attempts host gate tokens budget token timeout parallel check resume" },
+    { id: "containers", label: "Runtime & Git", keywords: "runtime git pr backend github podman containers pr pull request" },
+    { id: "skills", label: "Skills", keywords: "skills instructions global project markdown" },
     // Automations belong to one project: only offered when the dialog has a project context.
-    ...(projectId ? [{ id: "automations" as Tab, label: "Automations" }] : []),
-    { id: "endpoints", label: "Endpoints" },
-    { id: "appearance", label: "Appearance" },
+    ...(projectId ? [{ id: "automations" as Tab, label: "Automations", keywords: "automations schedule cron run graph template" }] : []),
+    { id: "endpoints", label: "Endpoints", keywords: "endpoints custom api base url models provider" },
+    { id: "appearance", label: "Appearance", keywords: "appearance theme color dark light omarchy browser" },
   ];
   const notReady = settings !== null && !settings.ready;
+  const visibleTabs = tabQuery.trim()
+    ? tabs.filter((t) => {
+        const q = tabQuery.trim().toLowerCase();
+        return t.label.toLowerCase().includes(q) || (t.keywords ?? "").includes(q);
+      })
+    : tabs;
 
   return (
     <div className="set-backdrop"
@@ -127,14 +169,31 @@ export function SettingsDialog({ onClose, projectId, initialTab = "accounts", in
       onClick={(e) => { if (e.target === e.currentTarget && downOnBackdrop.current) onClose(); }}>
       <div className="set-dialog" role="dialog" aria-modal="true" aria-label="Settings" tabIndex={-1} ref={dialog}
         onCompositionStart={imeStart} onCompositionEnd={imeEnd}>
-        <nav className="set-tabs" aria-label="Settings sections">
-          <div className="set-title">Settings</div>
-          {tabs.map((t) => (
-            <button key={t.id} type="button" className={`set-tab${tab === t.id ? " on" : ""}`} aria-current={tab === t.id}
-              onClick={() => setTab(t.id)}>{t.label}</button>
+        <nav className="set-tabs" role="tablist" aria-label="Settings sections">
+          <div className="set-title" role="presentation">Settings</div>
+          <input className="txt set-tab-search" type="search" aria-label="Search settings sections" placeholder="Search settings"
+            value={tabQuery} onChange={(e) => setTabQuery(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setTabQuery(""); } }} />
+          {visibleTabs.map((t, i) => (
+            <button key={t.id} ref={(el) => { tabRefs.current[i] = el; }} type="button" role="tab" id={`settings-tab-${t.id}`}
+              className={`set-tab${tab === t.id ? " on" : ""}`} aria-selected={tab === t.id} aria-controls="settings-panel"
+              tabIndex={tab === t.id ? 0 : -1}
+              onClick={() => setTab(t.id)}
+              onKeyDown={(e) => {
+                let n: number | null = null;
+                if (e.key === "ArrowDown" || e.key === "ArrowRight") n = (i + 1) % visibleTabs.length;
+                else if (e.key === "ArrowUp" || e.key === "ArrowLeft") n = (i - 1 + visibleTabs.length) % visibleTabs.length;
+                else if (e.key === "Home") n = 0;
+                else if (e.key === "End") n = visibleTabs.length - 1;
+                else return;
+                e.preventDefault();
+                setTab(visibleTabs[n]!.id);
+                tabRefs.current[n]?.focus();
+              }}>{t.label}</button>
           ))}
+          {visibleTabs.length === 0 && <div className="set-note">No matching sections</div>}
         </nav>
-        <div className="set-body" style={tab === "containers" ? { textAlign: "left" } : undefined}>
+        <div className="set-body" id="settings-panel" role="tabpanel" aria-labelledby={`settings-tab-${tab}`} style={tab === "containers" ? { textAlign: "left" } : undefined}>
           <button type="button" className="iconbtn set-x" aria-label="Close settings" title="Close" onClick={onClose}>
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" /></svg>
           </button>
@@ -154,7 +213,7 @@ export function SettingsDialog({ onClose, projectId, initialTab = "accounts", in
           </div> : tab === "run" && <div className="set-note">{settings ? "Run settings are unavailable." : "Loading settings…"}</div>}
           {tab === "containers" && <ContainersTab settings={settings} onSettings={setSettings} />}
           {tab === "skills" && <SkillsTab currentProject={projectId ?? null} />}
-          {projectId && <div hidden={tab !== "automations"}><AutomationsTab projectId={projectId} /></div>}
+          {projectId && <div hidden={tab !== "automations"}><AutomationsTab projectId={projectId} projectName={projectName} /></div>}
           {tab === "endpoints" && <EndpointsTab endpoints={settings?.customEndpoints ?? []} loaded={settings !== null} onChanged={changed} />}
           {tab === "appearance" && <AppearanceTab />}
         </div>
@@ -190,6 +249,7 @@ function AppearanceTab() {
   return (
     <section className="set-sec">
       <h3>Appearance</h3>
+      <ScopeCaption text="This browser only — doesn't sync" />
       <div className="set-row">
         <div className="set-row-label">
           <div className="set-row-name">Color scheme</div>
@@ -251,11 +311,12 @@ function AccountsTab({ onChanged }: { onChanged: () => void }) {
   return (
     <section className="set-sec">
       <h3>Accounts</h3>
+      <ScopeCaption text="Server · all projects" />
       <p className="set-help">Connect at least one provider. Credentials stay on this machine. Hidden after saving.</p>
       {error && <div className="errors">{error}</div>}
       {!providers && !error && <div className="set-note">Loading…</div>}
-      {providers && ACCOUNTS.map((def) => (
-        <AccountCard key={def.id} def={def} providers={providers} onChanged={done} />
+      {providers && ACCOUNTS.map((def, i) => (
+        <AccountCard key={def.id} def={def} providers={providers} onChanged={done} primary={i === 0} />
       ))}
     </section>
   );
@@ -301,8 +362,8 @@ function WebhookCard() {
         {configured !== null && <span className={`pill${configured ? " ok" : ""}`}>{configured ? "Webhook configured" : "Not configured"}</span>}
       </div>
       <div className="set-help">
-        The server POSTs JSON here when a node needs you, fails, or finishes — including when no browser tab is open
-        (for example an <code>ntfy.sh</code> topic URL). The URL is stored only in the credential store. Hidden after saving.
+        POST JSON here when a node needs attention, fails, or finishes — works even with no browser
+        tab open (e.g. an <code>ntfy.sh</code> topic). Stored in the credential store; hidden after saving.
       </div>
       <form className="set-inline" onSubmit={(e) => void save(e)}>
         <input className="txt" type="password" autoComplete="off" spellCheck={false} value={url} placeholder="https://ntf.sh/…"
@@ -312,12 +373,12 @@ function WebhookCard() {
           onClick={() => { if (!clearArm) { setClearArm(true); return; } setClearArm(false); void clear(); }}>
           {clearArm ? "Click again to remove" : "Clear"}</button>
       </form>
-      {error && <div className="errors">{error}</div>}
+      {error && <div className="errors">{humanizeSettingsError(error)}</div>}
     </div>
   );
 }
 
-function AccountCard({ def, providers, onChanged }: { def: AccountDef; providers: ProviderStatus[]; onChanged: () => void }) {
+function AccountCard({ def, providers, onChanged, primary = false }: { def: AccountDef; providers: ProviderStatus[]; onChanged: () => void; /** First card: its .primary buttons stay filled; later cards render them as outline. */ primary?: boolean }) {
   const [login, setLogin] = useState(false);
   const [keyOpen, setKeyOpen] = useState(false);
   const [key, setKey] = useState("");
@@ -379,7 +440,7 @@ function AccountCard({ def, providers, onChanged }: { def: AccountDef; providers
   };
 
   return (
-    <div className={`set-card${configured ? " ok" : ""}`}>
+    <div className={`set-card acct${configured ? " ok" : ""}${primary ? " primary" : ""}`}>
       <div className="set-card-head">
         <div className="set-card-title">{def.title}</div>
         {(oauthStatus || keyStatus)
@@ -391,24 +452,28 @@ function AccountCard({ def, providers, onChanged }: { def: AccountDef; providers
         <div className="set-actions">
           {canOAuth && (
             <button type="button" className={`sm${!configured ? " primary" : ""}`} disabled={busy}
+              aria-label={oauthOn ? `Sign in to ${def.title} again` : `Sign in to ${def.title}`}
               onClick={() => { setLogin(true); setKeyOpen(false); setError(""); }}>
               {oauthOn ? "Sign in again" : "Sign in"}
             </button>
           )}
           {canKey && !keyOpen && (
             <button type="button" className={`sm${!configured && !canOAuth ? " primary" : ""}`} disabled={busy}
+              aria-label={keyOn ? `Replace API key for ${def.title}` : `Set API key for ${def.title}`}
               onClick={() => { setKeyOpen(true); setError(""); }}>
               {keyOn ? "Replace API key" : "Set API key"}
             </button>
           )}
           {canSignOutOAuth && (
             <button type="button" className="sm" disabled={busy}
+              aria-label={arm === "oauth" ? `Click again to remove ${def.title} sign-in` : `Sign out of ${def.title}`}
               onClick={() => { if (arm !== "oauth") { setArm("oauth"); return; } setArm(null); void signOut(oauthId); }}>
               {arm === "oauth" ? "Click again to remove" : canSignOutKey && oauthId !== keyId ? "Sign out of ChatGPT" : "Sign out"}
             </button>
           )}
           {canSignOutKey && (
             <button type="button" className="sm" disabled={busy}
+              aria-label={arm === "key" ? `Click again to remove API key for ${def.title}` : `Remove API key for ${def.title}`}
               onClick={() => { if (arm !== "key") { setArm("key"); return; } setArm(null); void signOut(keyId); }}>
               {arm === "key" ? "Click again to remove" : canSignOutOAuth ? "Remove API key" : "Sign out"}
             </button>
@@ -608,9 +673,9 @@ function PromptForm({ sid, prompt, hasUrl, onSent }: {
 
 interface RoleDef { role: ModelRole; label: string; help: string; autoLabel: string }
 const ROLES: RoleDef[] = [
-  { role: "architectModel", label: "Architect model", help: "Default for new Architect chats.", autoLabel: "Automatic" },
-  { role: "defaultNodeModel", label: "Default agent model", help: "Default for nodes without their own.", autoLabel: "Automatic" },
-  { role: "titleModel", label: "Title model", help: "Names new graphs.", autoLabel: "Same as default agent" },
+  { role: "architectModel", label: "Architect model", help: "Default for new Architect chats.", autoLabel: "Auto" },
+  { role: "defaultNodeModel", label: "Default agent model", help: "Default for nodes without their own.", autoLabel: "Auto" },
+  { role: "titleModel", label: "Title model", help: "Names new graphs.", autoLabel: "Same as Default agent model" },
 ];
 
 function relativeTime(timestamp: string): string {
@@ -671,6 +736,7 @@ function ModelsTab({ settings, models, onSettings, onGoAccounts, onReloadModels 
         <h3>Models</h3>
         <button type="button" className="sm" disabled={refreshing} onClick={() => void refresh()}>{refreshing ? "Refreshing…" : "Refresh models"}</button>
       </div>
+      <ScopeCaption text="Server · all projects" />
       <div className="set-help">{settings?.modelsRefreshedAt ? `Last refreshed: ${relativeTime(settings.modelsRefreshedAt)}` : "Never refreshed"}</div>
       {refreshResult && <div role="status" aria-live="polite">{refreshLines(refreshResult, (ref) => nameOf(ref) ?? ref).map((line, i) =>
         <div key={i} className={line.includes(": failed — ") ? "errors" : "set-help"}>{line}</div>)}</div>}
@@ -721,8 +787,30 @@ function RunTab({ run, hostReview, onSettings, onSaved }: {
     catch (e) { setReviewError(settingsErrText(e)); }
     finally { setReviewSaving(false); }
   };
+  // Live drafts of the token-budget pair, for the non-blocking cross-field warning below.
+  const [tokenDrafts, setTokenDrafts] = useState<Partial<Record<"tokenWarnAt" | "tokenStopAt", string>>>({});
+  const onDraft = (key: RunKey, draft: string | null) => {
+    if (key !== "tokenWarnAt" && key !== "tokenStopAt") return;
+    setTokenDrafts((prev) => {
+      if (draft === null) {
+        if (!(key in prev)) return prev;
+        const next = { ...prev }; delete next[key]; return next;
+      }
+      return prev[key] === draft ? prev : { ...prev, [key]: draft };
+    });
+  };
+  const effToken = (key: "tokenWarnAt" | "tokenStopAt"): number => {
+    const d = tokenDrafts[key];
+    if (d !== undefined) { const n = parseRunInput(key, d); return typeof n === "number" ? n : NaN; }
+    return run[key];
+  };
+  const tokWarn = effToken("tokenWarnAt");
+  const tokStop = effToken("tokenStopAt");
+  const tokenCrossWarning = tokWarn > 0 && tokStop > 0 && tokWarn > tokStop
+    ? "Warn is above Stop — the graph will stop before warning." : undefined;
   return <section className="set-sec">
-    <h3>Run</h3>
+    <h3>Run limits</h3>
+    <ScopeCaption text="Server · all graphs" />
     <p className="set-help">These settings apply to all graphs.</p>
     <div className="set-row">
       <div className="set-row-label">
@@ -740,46 +828,70 @@ function RunTab({ run, hostReview, onSettings, onSaved }: {
     {RUN_GROUPS.map(({ title, help, keys }) => <section key={title} className="set-run-group">
       <h4>{title}</h4>
       <p className="set-help">{help}</p>
-      {keys.map((key) => <RunField key={key} setting={key} value={run[key]} onSaved={onSaved} />)}
+      {keys.map((key) => <RunField key={key} setting={key} value={run[key]} onSaved={onSaved} onDraft={onDraft}
+        warning={(key === "tokenWarnAt" || key === "tokenStopAt") ? tokenCrossWarning : undefined} />)}
     </section>)}
   </section>;
 }
 
-function RunField({ setting, value, onSaved }: { setting: RunKey; value: RunSettings[RunKey]; onSaved: OnRunSaved }) {
+/** Swap a leading "<key> " in a run-setting problem for the field's human label. */
+function humanizeRunError(setting: RunKey, label: string, text: string): string {
+  const prefix = `${setting} `;
+  const at = text.indexOf(prefix);
+  return at >= 0 ? `${text.slice(0, at)}${label} ${text.slice(at + prefix.length)}` : text;
+}
+
+function RunField({ setting, value, onSaved, onDraft, warning }: {
+  setting: RunKey; value: RunSettings[RunKey]; onSaved: OnRunSaved;
+  onDraft?: (key: RunKey, draft: string | null) => void; warning?: string;
+}) {
   const id = useId();
   const shown = Array.isArray(value) ? value.join(", ") : String(value);
   const [draft, setDraft] = useState<string | null>(null);
+  const setDraftBoth = (v: string | null) => { setDraft(v); onDraft?.(setting, v); };
   const [error, setError] = useState("");
   const [status, setStatus] = useState<"" | "saving" | "saved">("");
   const focusedRef = useRef(false);
   // External settings change (focus reload / another save): a field that is not being
   // edited shows the server value instead of a stale draft; the focused field keeps typing.
   useEffect(() => {
-    if (draft !== null && !focusedRef.current) { setDraft(null); setError(""); }
+    if (draft !== null && !focusedRef.current) { setDraftBoth(null); setError(""); }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value]);
-  const { label, help } = runFieldInfo(setting);
+  const { label, help: specHelp } = runFieldInfo(setting);
+  // Shorter budget helpers (runSettings.ts keeps the long shared text for other callers).
+  const help = setting === "tokenWarnAt"
+    ? "Warn when total token use reaches this limit. 0 = off. Range 0–1,000,000,000."
+    : setting === "tokenStopAt"
+      ? "Pause the run at this limit — takes effect between steps; a step already running finishes first. 0 = off."
+      : specHelp;
   const save = async (next: RunSettings[RunKey]) => {
     if (status === "saving") return;
     const problem = runSettingProblem(setting, next);
     // Rejected save: the field reverts to the last persisted value (draft=null shows it); the alert stays.
-    if (problem) { setError(problem); setDraft(null); return; }
+    if (problem) { setError(humanizeRunError(setting, label, problem)); setDraftBoth(null); return; }
     setError("");
-    if (JSON.stringify(next) === JSON.stringify(value)) { setDraft(null); return; }
+    if (JSON.stringify(next) === JSON.stringify(value)) { setDraftBoth(null); return; }
     setStatus("saving");
     try {
       // The PUT returns the full run settings; the parent resyncs the dialog from it.
       onSaved(setting, await putRunSettings({ [setting]: next }));
-      setDraft(null); setStatus("saved");
-    } catch (e) { setError(settingsErrText(e)); setDraft(null); setStatus(""); }
+      setDraftBoth(null); setError(""); setStatus("saved");
+    } catch (e) { setError(humanizeRunError(setting, label, settingsErrText(e))); setDraftBoth(null); setStatus(""); }
   };
-  // Range-only help ("1–100.") adds nothing over the label: skip it.
+  // Range-only help ("1–100.") adds nothing over the label: skip it (unless modified, below).
   const rangeOnly = /^\d[\d,]*–[\d,]+( [a-z]+)?\.$/.test(help.trim());
-  const describedBy = [rangeOnly ? "" : `${id}-help`, error ? `${id}-error` : ""].filter(Boolean).join(" ");
+  const numSpec = (RUN_NUMBER_SPECS as Record<string, { default: number; unit?: string }>)[setting];
+  const modified = !!numSpec && typeof value === "number" && value !== numSpec.default;
+  const showHelp = !rangeOnly || modified;
+  const describedBy = [showHelp ? `${id}-help` : "", error ? `${id}-error` : "", warning ? `${id}-warn` : ""].filter(Boolean).join(" ");
   return <div className="set-row">
     <div className="set-row-label">
       <label className="set-row-name" htmlFor={id}>{label}</label>
-      {!rangeOnly && <div className="set-help" id={`${id}-help`}>{help}</div>}
+      {showHelp && <div className="set-help" id={`${id}-help`}>
+        {rangeOnly ? "" : help}
+        {modified && numSpec && <span> ● modified · Default: {numSpec.default.toLocaleString()}{numSpec.unit ? ` ${numSpec.unit}` : ""}</span>}
+      </div>}
     </div>
     <div className="set-row-ctl set-run-ctl">
       {typeof value === "boolean" ? <input id={id} type="checkbox" checked={value} aria-describedby={describedBy} aria-invalid={!!error}
@@ -787,13 +899,14 @@ function RunField({ setting, value, onSaved }: { setting: RunKey; value: RunSett
         : <input id={id} className="txt" inputMode={setting in RUN_NUMBER_SPECS ? "numeric" : "text"}
           value={draft ?? shown} spellCheck={false} aria-describedby={describedBy} aria-invalid={!!error}
           readOnly={status === "saving"}
-          onChange={(e) => { setDraft(e.currentTarget.value); setError(""); setStatus(""); }}
+          onChange={(e) => { setDraftBoth(e.currentTarget.value); setError(""); setStatus(""); }}
           onFocus={() => { focusedRef.current = true; }}
           onBlur={() => { focusedRef.current = false; if (draft !== null) void save(parseRunInput(setting, draft)); }}
           onKeyDown={(e) => { if (e.key === "Enter" && !imeActive(e)) e.currentTarget.blur(); }} />}
       <span className={`set-saved ${status}`} role="status">{status === "saving" ? "Saving…" : status === "saved" ? "Saved" : ""}</span>
     </div>
     {error && <div id={`${id}-error`} className="errors set-row-err" role="alert">{error}</div>}
+    {warning && <div id={`${id}-warn`} className="set-warn set-row-err">{warning}</div>}
   </div>;
 }
 
@@ -876,7 +989,8 @@ function ContainersTab({ settings, onSettings }: {
   };
   return (
     <section className="set-sec">
-      <h3>Containers</h3>
+      <h3>Runtime &amp; Git</h3>
+      <ScopeCaption text="Server · all projects" />
       <p className="set-help">Changes are saved immediately. Nodes run in isolated containers unless a graph asks for host execution.</p>
       <PodmanCard />
       {!settings && <div className="set-note">Loading settings…</div>}
@@ -933,10 +1047,11 @@ function EndpointsTab({ endpoints, loaded, onChanged }: { endpoints: CustomEndpo
   return (
     <section className="set-sec">
       <h3>Custom endpoints</h3>
+      <ScopeCaption text="Server · all projects" />
       <p className="set-help">
         Connect any server that speaks a supported chat API. For OpenCode Go or Zen, use the Accounts tab instead.
       </p>
-      {error && <div className="errors">{error}</div>}
+      {error && <div className="errors">{humanizeSettingsError(error)}</div>}
       {!loaded && <div className="set-note">Loading…</div>}
       {loaded && endpoints.length === 0 && <div className="set-note">No custom endpoints yet.</div>}
       {endpoints.map((ep) => {
@@ -968,7 +1083,7 @@ function EndpointsTab({ endpoints, loaded, onChanged }: { endpoints: CustomEndpo
         );
       })}
       <div className="set-actions">
-        <button type="button" className="sm primary" onClick={() => setEditing("new")}>+ Add endpoint</button>
+        <button type="button" className="sm primary" onClick={() => setEditing("new")}>Add endpoint</button>
       </div>
     </section>
   );
@@ -1100,11 +1215,11 @@ function EndpointForm({ initial, onChanged, onClose }: { initial: CustomEndpoint
         <div className="set-models">
           {models.map((m, i) => (
             <div className="set-model" key={i}>
-              <input className="txt" value={m.id} spellCheck={false} placeholder="model id" aria-label="Model id" onChange={(e) => setModel(i, { id: e.target.value, ...(m.detectedImages ? { images: undefined, detectedImages: false } : {}) })} />
+              <input className="txt" value={m.id} spellCheck={false} placeholder="Model ID, e.g. gpt-4o-mini" aria-label="Model id" onChange={(e) => setModel(i, { id: e.target.value, ...(m.detectedImages ? { images: undefined, detectedImages: false } : {}) })} />
               <input className="txt" value={m.name ?? ""} placeholder="display name (optional)" aria-label="Display name" onChange={(e) => setModel(i, { name: e.target.value })} />
-              <label className="set-img" title="Enable if the model can read screenshots">
+              <label className="set-img" title="Turn on if this model can read screenshot images.">
                 <input type="checkbox" checked={!!m.images} onChange={(e) => setModel(i, { images: e.target.checked, detectedImages: false })} />
-                images {m.detectedImages && <span className="set-help">detected</span>}
+                Vision {m.detectedImages && <span className="set-help">detected</span>}
               </label>
               <button type="button" className="iconbtn" aria-label="Remove model" title="Remove"
                 onClick={() => setModels((cur) => (cur.length > 1 ? cur.filter((_, j) => j !== i) : [{ id: "" }]))}>
@@ -1117,11 +1232,11 @@ function EndpointForm({ initial, onChanged, onClose }: { initial: CustomEndpoint
           <button type="button" className="sm" onClick={() => setModels((cur) => [...cur, { id: "" }])}>+ Add model</button>
           <button type="button" className="sm" disabled={!!busy} onClick={() => void fetchModels()}>{busy === "fetch" ? "Fetching…" : "Fetch models"}</button>
         </div>
-        <div className="set-help">Images: enable if the model can read screenshots.</div>
+        <div className="set-help">Vision: turn on if this model can read screenshot images.</div>
         {info && <div className="set-help">{info}</div>}
       </div>
 
-      {error && <div className="errors">{error}</div>}
+      {error && <div className="errors">{humanizeSettingsError(error)}</div>}
       {result && <div className={result.ok ? "set-ok" : "errors"}>{result.ok ? "Works: " : ""}{result.message}</div>}
       <div className="set-actions set-footer">
         <button type="button" className="sm" disabled={!!busy || !canSave} title="Saves the endpoint, then sends a short test message" onClick={() => void test()}>
@@ -1219,6 +1334,7 @@ function SkillsTab({ currentProject }: { currentProject: string | null }) {
     return (
       <SkillForm key={`${editing.scope}:${editing.skill === "new" ? "new" : editing.skill.name}`}
         scope={editing.scope} initial={editing.skill === "new" ? null : editing.skill} client={client}
+        projectName={projects.find((p) => p.id === project)?.name ?? null}
         onDone={() => { setEditing(null); void reload(); }} onClose={() => setEditing(null)} />
     );
   }
@@ -1249,7 +1365,7 @@ function SkillsTab({ currentProject }: { currentProject: string | null }) {
                 onReset={() => void reset("global", s)} onRemove={() => void remove("global", s)}
                 onEdit={() => setEditing({ scope: "global", skill: s })} />
             ))}
-            <div className="set-actions"><button type="button" className="sm primary" onClick={() => setEditing({ scope: "global", skill: "new" })}>+ New skill</button></div>
+            <div className="set-actions"><button type="button" className="sm primary" onClick={() => setEditing({ scope: "global", skill: "new" })}>New skill</button></div>
           </div>
           <div className="set-card">
             <div className="set-card-head">
@@ -1274,7 +1390,7 @@ function SkillsTab({ currentProject }: { currentProject: string | null }) {
                 onReset={() => void reset("project", s)} onRemove={() => void remove("project", s)}
                 onEdit={() => setEditing({ scope: "project", skill: s })} />
             ))}
-            <div className="set-actions"><button type="button" className="sm primary" onClick={() => setEditing({ scope: "project", skill: "new" })}>+ New skill</button></div>
+            <div className="set-actions"><button type="button" className="sm primary" onClick={() => setEditing({ scope: "project", skill: "new" })}>New skill</button></div>
           </div>
         </>
       )}
@@ -1346,8 +1462,8 @@ function SkillCard({ skill, scope, overrides, defaultStatus, architectStatus, de
 }
 
 /** Create or edit one skill. The name is validated live and locked on edit (the URL carries the name). */
-function SkillForm({ scope, initial, client, onDone, onClose }: {
-  scope: SkillScope; initial: Skill | null; client: ProjectSkillsApi; onDone: () => void; onClose: () => void;
+function SkillForm({ scope, initial, client, projectName, onDone, onClose }: {
+  scope: SkillScope; initial: Skill | null; client: ProjectSkillsApi; projectName?: string | null; onDone: () => void; onClose: () => void;
 }) {
   const [name, setName] = useState(initial?.name ?? "");
   const [description, setDescription] = useState(initial?.description ?? "");
@@ -1378,6 +1494,7 @@ function SkillForm({ scope, initial, client, onDone, onClose }: {
   return (
     <form className="set-sec set-form" onSubmit={(e) => void save(e)} onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onClose(); } }}>
       <h3>{initial ? `Edit ${initial.name}` : "New skill"}</h3>
+      {!initial && <ScopeCaption text={formScope === "project" ? `Project · ${projectName ?? "This project"}` : "Global · all projects"} />}
       <p className="set-help">A skill is a short description plus markdown instructions for the agent. The body is stored byte-for-byte.</p>
       <label className="set-field">
         <span>Name <em>(lowercase slug)</em></span>
@@ -1440,10 +1557,13 @@ const automationWhen = (iso: string | null): string => {
 };
 
 /** Scheduled graph runs for the selected project: list, toggle, run now, delete, and a create form. */
-function AutomationsTab({ projectId }: { projectId: string }) {
+function AutomationsTab({ projectId, projectName }: { projectId: string; projectName?: string | null }) {
   const [records, setRecords] = useState<AutomationRecord[] | null>(null);
-  const [templates, setTemplates] = useState<string[]>([]);
+  const [templates, setTemplates] = useState<LibrarySummary[]>([]);
   const [templatesLoaded, setTemplatesLoaded] = useState(false);
+  const [graphs, setGraphs] = useState<GraphSummary[]>([]);
+  const [graphsLoaded, setGraphsLoaded] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [userEditedTarget, setUserEditedTarget] = useState(false);
   const [error, setError] = useState("");
   const [confirm, setConfirm] = useState<string | null>(null);
@@ -1472,7 +1592,10 @@ function AutomationsTab({ projectId }: { projectId: string }) {
     target: { kind, name: targetName.trim() }, schedule: scheduleCandidate,
     ...(goal.trim() ? { goal: goal.trim() } : {}),
   });
-  const fieldError = (prefix: string) => (tried ? validationErrors.find((e) => e.startsWith(prefix)) : undefined);
+  const fieldError = (prefix: string) => {
+    const found = tried ? validationErrors.find((e) => e.startsWith(prefix)) : undefined;
+    return found ? humanizeSettingsError(found) : undefined;
+  };
 
   const reload = useCallback(async () => {
     try { setRecords(await listAutomations(projectId)); setError(""); }
@@ -1481,10 +1604,20 @@ function AutomationsTab({ projectId }: { projectId: string }) {
   useEffect(() => { void reload(); }, [reload]);
   useEffect(() => {
     listAutomationTemplates(projectId)
-      .then(({ items }) => setTemplates(items.map((t) => t.name)))
+      .then(({ items }) => setTemplates(items))
       .catch(() => setTemplates([])) // fallback: the plain text target field below
       .finally(() => setTemplatesLoaded(true));
   }, [projectId]);
+  useEffect(() => {
+    projectApi(projectId).graphs()
+      .then((list) => setGraphs(list))
+      .catch(() => setGraphs([])) // fallback: the plain text target field below
+      .finally(() => setGraphsLoaded(true));
+  }, [projectId]);
+  const showGraphSelect = kind === "graph" && graphsLoaded && graphs.length > 0
+    && (!userEditedTarget || graphs.some((g) => g.name === targetName));
+  const showTemplateSelect = kind === "template" && templatesLoaded && templates.length > 0
+    && (!userEditedTarget || templates.some((t) => t.name === targetName));
 
   const replace = (rec: AutomationRecord) =>
     setRecords((cur) => (cur ? cur.map((r) => (r.id === rec.id ? rec : r)) : [rec]));
@@ -1513,6 +1646,19 @@ function AutomationsTab({ projectId }: { projectId: string }) {
     finally { setBusyId(null); }
   };
 
+  const clearForm = () => {
+    setEditingId(null); setName(""); setTargetName(""); setUserEditedTarget(false);
+    setGoal(""); setTried(false); setFormError(""); setEnabled(true);
+    setKind("graph"); setSchedType("interval"); setEveryMinutes("60"); setDailyTime("09:00"); setWeekdays([1, 2, 3, 4, 5]);
+  };
+  const startEdit = (rec: AutomationRecord) => {
+    setEditingId(rec.id); setName(rec.name); setEnabled(rec.enabled);
+    setKind(rec.target.kind); setTargetName(rec.target.name); setUserEditedTarget(false);
+    setGoal(rec.goal ?? ""); setTried(false); setFormError("");
+    if (rec.schedule.type === "interval") { setSchedType("interval"); setEveryMinutes(String(rec.schedule.everyMinutes)); }
+    else { setSchedType("daily"); setDailyTime(rec.schedule.time); setWeekdays(rec.schedule.weekdays ?? []); }
+  };
+
   const create = async (e: FormEvent) => {
     e.preventDefault();
     if (imeComposing || creating) return;
@@ -1521,22 +1667,32 @@ function AutomationsTab({ projectId }: { projectId: string }) {
     if (validationErrors.length) return; // inline errors under the fields say what to fix
     setCreating(true);
     try {
-      const rec = await createAutomation(projectId, {
-        name: name.trim(), enabled,
-        target: { kind, name: targetName.trim() }, schedule: scheduleCandidate,
-        ...(goal.trim() ? { goal: goal.trim() } : {}),
-      });
-      setRecords((cur) => (cur ? [rec, ...cur] : [rec]));
-      setName(""); setTargetName(""); setUserEditedTarget(false); setGoal(""); setTried(false);
-    } catch (er) { setFormError(settingsErrText(er)); }
+      if (editingId) {
+        const rec = await updateAutomation(projectId, editingId, {
+          name: name.trim(), enabled,
+          target: { kind, name: targetName.trim() }, schedule: scheduleCandidate,
+          goal: goal.trim() ? goal.trim() : null,
+        });
+        replace(rec);
+      } else {
+        const rec = await createAutomation(projectId, {
+          name: name.trim(), enabled,
+          target: { kind, name: targetName.trim() }, schedule: scheduleCandidate,
+          ...(goal.trim() ? { goal: goal.trim() } : {}),
+        });
+        setRecords((cur) => (cur ? [rec, ...cur] : [rec]));
+      }
+      clearForm();
+    } catch (er) { setFormError(humanizeSettingsError(settingsErrText(er))); }
     finally { setCreating(false); }
   };
 
   return (
     <section className="set-sec">
       <h3>Automations</h3>
+      <ScopeCaption text={`Project · ${projectName ?? "This project"}`} />
       <p className="set-help">Run a graph on a schedule.</p>
-      {error && <div className="errors">{error}</div>}
+      {error && <div className="errors">{humanizeSettingsError(error)}</div>}
       {records === null && !error && <div className="set-note">Loading…</div>}
       {records?.length === 0 && <div className="set-note">No automations in this project yet.</div>}
       {records?.map((rec) => (
@@ -1570,6 +1726,7 @@ function AutomationsTab({ projectId }: { projectId: string }) {
             </div>
           </div>
           <div className="set-actions">
+            <button type="button" className="sm" disabled={busyId === rec.id} onClick={() => startEdit(rec)}>Edit</button>
             <button type="button" className="sm" disabled={busyId === rec.id} onClick={() => void runNow(rec)}>Run now</button>
             {confirm === rec.id ? (
               <>
@@ -1585,7 +1742,7 @@ function AutomationsTab({ projectId }: { projectId: string }) {
       ))}
 
       <form className="set-form" noValidate onSubmit={(e) => void create(e)}>
-        <h4>New automation</h4>
+        <h4>{editingId ? "Edit automation" : "New automation"}</h4>
         <label className="set-field">
           <span>Name</span>
           <input className="txt" value={name} placeholder="Nightly checks" aria-label="Automation name"
@@ -1601,10 +1758,15 @@ function AutomationsTab({ projectId }: { projectId: string }) {
         </label>
         <label className="set-field">
           <span>{kind === "graph" ? "Graph name" : "Template name"}</span>
-          {kind === "template" && templatesLoaded && templates.length > 0 && !userEditedTarget ? (
+          {showGraphSelect ? (
+            <select value={targetName} aria-label="Graph name" onChange={(e) => setTargetName(e.target.value)}>
+              <option value="">Select a graph…</option>
+              {graphs.map((g) => <option key={g.name} value={g.name}>{g.title?.trim() && g.title !== g.name ? `${g.title} (${g.name})` : g.name}</option>)}
+            </select>
+          ) : showTemplateSelect ? (
             <select value={targetName} aria-label="Template name" onChange={(e) => setTargetName(e.target.value)}>
               <option value="">Select a template…</option>
-              {templates.map((t) => <option key={t} value={t}>{t}</option>)}
+              {templates.map((t) => <option key={t.name} value={t.name}>{t.title?.trim() && t.title !== t.name ? `${t.title} (${t.name})` : t.name}</option>)}
             </select>
           ) : (
             <input className="txt" value={targetName} spellCheck={false}
@@ -1665,8 +1827,9 @@ function AutomationsTab({ projectId }: { projectId: string }) {
         {formError && <div className="errors">{formError}</div>}
         <div className="set-actions">
           <button type="submit" className="sm primary" disabled={creating}>
-            {creating ? "Creating…" : "Create automation"}
+            {creating ? (editingId ? "Saving…" : "Creating…") : editingId ? "Save automation" : "Create automation"}
           </button>
+          {editingId && <button type="button" className="sm" disabled={creating} onClick={clearForm}>Cancel edit</button>}
         </div>
       </form>
     </section>

@@ -78,7 +78,7 @@ describe("kind helpers", () => {
   });
 
   it("skipped is a finished status, never failed or needing attention", () => {
-    expect(ST.skipped).toMatchObject({ label: "skipped — route not taken", short: "skipped" });
+    expect(ST.skipped).toMatchObject({ label: "skipped — route not taken", short: "Skipped" });
     expect(displayStatus("skipped", true)).toBe("skipped");
     expect(displayStatus("failed", true)).toBe("failed");
     expect(isFinishedStatus("skipped")).toBe(true);

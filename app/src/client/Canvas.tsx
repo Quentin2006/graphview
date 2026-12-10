@@ -2,14 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import "./canvas.css";
 import {
   Background, BackgroundVariant, BaseEdge, Controls, EdgeLabelRenderer, Handle, MiniMap, Position, ReactFlow, getBezierPath, getSmoothStepPath,
-  type EdgeProps, type NodeChangeset, type NodeProps, type Edge, type Node,
+  type EdgeProps, type NodeChangeset, type NodeProps, type Edge, type Node, type Viewport,
 } from "@xyflow/react";
 import type { Graph, GraphNode } from "../shared/types.ts";
 import type { GraphPrInfo, LiveInboxItem, LiveNode } from "../shared/runstate.ts";
-import { backEdges } from "../shared/validate.ts";
+import { backEdges, nodeKind } from "../shared/validate.ts";
 import type { GraphDiff } from "../shared/graphdiff.ts";
-import { NODE_W, estimateNodeHeight, layoutGraph } from "./layout.ts";
-import { edgeShape, edgeShapeStyle, loopEdgePath, nodeShape, shapePath, type EdgeShape, type NodeShape } from "./shapes.ts";
+import { NODE_W, edgeLabelAnchor, estimateNodeHeight, layoutGraph } from "./layout.ts";
+import { edgeShape, edgeShapeStyle, loopChannelX, loopEdgePath, nodeShape, shapePath, type EdgeShape, type NodeShape } from "./shapes.ts";
 import { ST, displayStatus, heldByArchitect, isHeldStatus, statusShort, type DisplayStatus, type RunNodeStatus } from "./status.ts";
 import { attemptLabel, branchTint, conditionChoice, edgeStroke, loopPassLabel, kindCardDetail, kindGlyph, kindLabel, routeEdgeState, routeEdgeStyle, safeWorkspaces, usageTitle, type LiveConditionFields } from "./kinds.ts";
 import { diffBackEdges, diffLegend, edgeDiffStatus, mergeForDiff, nodeDecoration, type DiffStatus } from "./proposalDiff.ts";
@@ -19,8 +19,9 @@ type Statuses = Record<string, RunNodeStatus>;
 interface NodeData extends Record<string, unknown> {
   title: string; status: DisplayStatus; selected: boolean; glyph: string; detail: string;
   choice: string; kind: string; shape: NodeShape; attempt: string | null; tint: string;
-  /** "main" or the branch workspace id, shown on branch cards. */
+  /** "main" or the branch workspace id; the ws line shows only on lane roots. */
   workspace: string;
+  wsRoot?: boolean;
   /** Set only in diff mode. */
   diffStatus?: DiffStatus; diffTag?: string; diffDetail?: string;
   /** Isolation badge shown on host-isolation nodes. */
@@ -37,9 +38,12 @@ interface EdgeData extends Record<string, unknown> {
   label: string; dashed: boolean; hot: boolean; fork: boolean; shape: EdgeShape; diffStatus?: DiffStatus;
   /** Route name on an edge leaving a condition. */
   route?: string;
+  /** Loop side channel x and the right-side entry/exit points (flow coords). */
   loopX?: number;
-  loopRowBottom?: number;
+  loopFromX?: number; loopFromY?: number; loopToX?: number; loopToY?: number;
   loopLabel?: string;
+  /** Clearance-chosen label anchor for forward edges (flow coords). */
+  labelX?: number; labelY?: number;
   /** Visual state of a route edge after the condition chose a route. */
   routeState?: "chosen" | "not-chosen" | "pending";
 }
@@ -79,7 +83,7 @@ function GNode({ data }: NodeProps<Node<NodeData>>) {
       {data.detail && <div className="detail mono" title={data.detail}>{data.detail}</div>}
       {data.choice && <div className="detail mono route-choice" title={data.choice}>{data.choice}</div>}
       {data.diffDetail && <div className="detail mono diff-fields" title={data.diffDetail}>{data.diffDetail}</div>}
-      {data.workspace !== "main" && <div className="detail mono ws" title={`workspace ${data.workspace}`}>{data.workspace}</div>}
+      {data.wsRoot && data.workspace !== "main" && <div className="detail mono ws" title={`workspace ${data.workspace}`}>{data.workspace}</div>}
       <div className="s">
         {data.kind !== "Agent" && <span className="kindname">{data.kind}</span>}
         {data.attempt && <span className="attempt">{data.attempt}</span>}
@@ -138,10 +142,17 @@ function EdgeCaps({ shape, stroke, sourceX, sourceY, targetX, targetY, path }: {
 function GEdge({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, data }: EdgeProps<Edge<EdgeData>>) {
   const d = data!;
   const caps = edgeShapeStyle(d.shape);
-  const [path, lx, ly] = d.loopX !== undefined ? loopEdgePath(sourceX, sourceY, targetX, targetY, d.loopX, d.loopRowBottom)
+  const isLoop = d.shape === "loop" && d.loopX !== undefined;
+  // Loop edges run in the side channel between the cards' right sides, not
+  // between the RF bottom/top handles (which stay for forward edges).
+  const loopFrom = isLoop ? { x: d.loopFromX ?? sourceX, y: d.loopFromY ?? sourceY } : null;
+  const loopTo = isLoop ? { x: d.loopToX ?? targetX, y: d.loopToY ?? targetY } : null;
+  const [path, loopLx, loopLy] = isLoop ? loopEdgePath(loopFrom!.x, loopFrom!.y, loopTo!.x, loopTo!.y, d.loopX!)
     : caps.path === "smooth-step"
     ? getSmoothStepPath({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, borderRadius: 12 })
     : getBezierPath({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition });
+  const lx = isLoop ? loopLx : d.labelX ?? loopLx;
+  const ly = isLoop ? loopLy : d.labelY ?? loopLy;
   const style = d.route === undefined
     ? edgeStroke(d.fork, d.hot)
     : routeEdgeStyle(d.routeState ?? "pending", d.hot, d.fork);
@@ -150,16 +161,27 @@ function GEdge({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPosit
   const diffColors: Record<DiffStatus, string> = {
     added: "var(--add)", removed: "var(--del)", changed: "var(--attention)", unchanged: "var(--edge)",
   };
-  const stroke = d.diffStatus && d.diffStatus !== "unchanged" ? diffColors[d.diffStatus] : d.shape === "loop" ? "var(--accent)" : style.stroke;
+  const diffStroke = d.diffStatus && d.diffStatus !== "unchanged" ? diffColors[d.diffStatus] : undefined;
+  // Pending routes read solid accent at rest (Canvas override; kinds.ts untouched,
+  // hot/selection and diff states keep precedence). Loops are amber dashed.
+  const pendingRoute = d.route !== undefined && d.routeState === "pending" && !d.hot && !diffStroke;
+  const stroke = diffStroke ?? (d.shape === "loop" ? "var(--attention)" : pendingRoute ? "var(--accent)" : style.stroke);
+  const width = diffStroke || d.shape === "loop" ? 1.8 : pendingRoute ? 1.5 : style.width;
+  const dash = d.shape === "loop" && !diffStroke ? "5 4"
+    : pendingRoute ? undefined
+    : (d.dashed || d.diffStatus === "removed") ? "4 4" : undefined;
   const opacity = d.diffStatus === "unchanged" ? 0.45 : "opacity" in style ? style.opacity : 1;
+  const labelText = d.loopLabel ?? d.route ?? d.label;
+  const shownLabel = d.shape === "loop" && labelText && !/^[↶↩]/.test(labelText) ? `↩ ${labelText}` : labelText;
   return (
     <>
       <BaseEdge path={path}
         className={d.fork ? "fork" : undefined}
-        style={{ stroke, strokeWidth: (d.diffStatus && d.diffStatus !== "unchanged") || d.shape === "loop" ? 1.8 : style.width,
-          strokeDasharray: (d.dashed || d.diffStatus === "removed") ? "4 4" : undefined, opacity }} />
+        style={{ stroke, strokeWidth: width, strokeDasharray: dash, opacity }} />
       <g opacity={opacity}>
-        <EdgeCaps shape={d.shape} stroke={stroke} sourceX={sourceX} sourceY={sourceY} targetX={targetX} targetY={targetY} path={path} />
+        <EdgeCaps shape={d.shape} stroke={stroke}
+          sourceX={loopFrom?.x ?? sourceX} sourceY={loopFrom?.y ?? sourceY}
+          targetX={loopTo?.x ?? targetX} targetY={loopTo?.y ?? targetY} path={path} />
       </g>
       {(d.loopLabel || d.route !== undefined || d.label) && (
         <EdgeLabelRenderer>
@@ -168,8 +190,8 @@ function GEdge({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPosit
             + (d.shape === "loop" ? " loop" : "")
             + (d.diffStatus ? " diff-" + d.diffStatus : "")}
             style={{ transform: `translate(-50%,-50%) translate(${lx}px,${ly}px)` }}
-            title={d.loopLabel ?? (d.route !== undefined ? `route: ${d.route}` : undefined)}>
-            {d.loopLabel ?? d.route ?? d.label}
+            title={d.shape === "loop" ? shownLabel : d.route !== undefined ? `route: ${d.route}` : undefined}>
+            {shownLabel}
           </div>
         </EdgeLabelRenderer>
       )}
@@ -228,8 +250,39 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
   const loops = useMemo(() => inDiff ? diffBackEdges(current!, proposed!, shown) : backEdges(shown), [inDiff, current, proposed, shown]);
   const loopIndices = useMemo(() => new Map(loops.map((edge, index) => [edge, index])), [loops]);
   const decorations = useMemo(() => new Map(changes?.nodes.map((n) => [n.id, nodeDecoration(n)])), [changes]);
+  // Milestone cards drop the "graph PR" detail line (the ⚑ glyph already says it);
+  // filtered here so kinds.ts/milestoneSpecLabel stay untouched for the panel.
+  const cardDetail = (n: GraphNode): string => nodeKind(n) === "milestone" ? "" : kindCardDetail(n);
+  // Workspace line only on the lane root: first node per workspace in topo order.
+  const laneRoots = ((): Set<string> => {
+    const ids = new Set(shown.nodes.map((n) => n.id));
+    const indeg = new Map<string, number>(shown.nodes.map((n) => [n.id, 0]));
+    const succ = new Map<string, string[]>(shown.nodes.map((n) => [n.id, []]));
+    for (const e of shown.edges) {
+      if (loopIndices.has(e) || e.from === e.to || !ids.has(e.from) || !ids.has(e.to)) continue;
+      succ.get(e.from)!.push(e.to);
+      indeg.set(e.to, indeg.get(e.to)! + 1);
+    }
+    const queue = shown.nodes.filter((n) => !indeg.get(n.id)).map((n) => n.id);
+    const topo: string[] = [];
+    for (let i = 0; i < queue.length; i++) {
+      const id = queue[i]!;
+      topo.push(id);
+      for (const t of succ.get(id)!) { const d = indeg.get(t)! - 1; indeg.set(t, d); if (!d) queue.push(t); }
+    }
+    for (const n of shown.nodes) if (!topo.includes(n.id)) topo.push(n.id); // cyclic overlay fallback
+    const seen = new Set<string>();
+    const roots = new Set<string>();
+    for (const id of topo) {
+      const ws = workspaces?.workspaceOf[id] ?? "main";
+      if (ws === "main" || seen.has(ws)) continue;
+      seen.add(ws);
+      roots.add(id);
+    }
+    return roots;
+  })();
   const detailRows = new Map(shown.nodes.map((n) => [n.id,
-    Number(!!kindCardDetail(n)) + Number((workspaces?.workspaceOf[n.id] ?? "main") !== "main")
+    Number(!!cardDetail(n)) + Number(laneRoots.has(n.id))
     + Number(inDiff ? !!decorations.get(n.id)?.detail : n.kind === "condition" && !!live?.nodes[n.id]?.route),
   ]));
   const detailKey = JSON.stringify([...detailRows]);
@@ -278,7 +331,23 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
   const [dragPos, setDragPos] = useState<Record<string, XY>>({});
   const pendingDrag = useRef<Record<string, XY>>({});
   const dragRaf = useRef<number | null>(null);
-  useEffect(() => () => { if (dragRaf.current !== null) cancelAnimationFrame(dragRaf.current); }, []);
+  // Edge labels are screen-space (EdgeLabelRenderer), so CSS counter-sizes them by --rf-zoom.
+  const canvasRef = useRef<HTMLDivElement>(null);
+  const zoomRaf = useRef<number | null>(null);
+  const pendingZoom = useRef(1);
+  useEffect(() => () => {
+    if (dragRaf.current !== null) cancelAnimationFrame(dragRaf.current);
+    if (zoomRaf.current !== null) cancelAnimationFrame(zoomRaf.current);
+  }, []);
+  const onViewportMove = useCallback((_event: MouseEvent | TouchEvent | null, viewport: Viewport) => {
+    pendingZoom.current = viewport.zoom;
+    if (zoomRaf.current === null) {
+      zoomRaf.current = requestAnimationFrame(() => {
+        zoomRaf.current = null;
+        canvasRef.current?.style.setProperty("--rf-zoom", String(pendingZoom.current));
+      });
+    }
+  }, []);
   useEffect(() => { if (!dragEnabled) { pendingDrag.current = {}; setDragPos({}); } }, [dragEnabled]);
   // Selection box (lasso) stash. Root cause of the lost selection: in controlled mode RF emits
   // select changes via onNodesChange and expects the parent to apply them; ignoring them left
@@ -399,6 +468,17 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
   const onSelectionEnd = useCallback((event?: { clientX: number; clientY: number }) => {
     endBoxSelection(event?.clientX, event?.clientY);
   }, [endBoxSelection]);
+  // Camera moves animate via RF's built-in duration (fitView only: Controls zoom
+  // buttons expose no duration prop) — 0 under prefers-reduced-motion.
+  const [reduceMotion, setReduceMotion] = useState(() =>
+    typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  useEffect(() => {
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const onChange = () => setReduceMotion(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+  const camDuration = reduceMotion ? 0 : 350;
   const architectHeld = heldByArchitect(live?.inbox);
   const nodes: Node<NodeData>[] = shown.nodes.map((n: GraphNode) => {
     const workspace = workspaces?.workspaceOf[n.id] ?? "main";
@@ -411,9 +491,9 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
       data: {
         title: n.title, status: inDiff ? "waiting" : displayStatus(status(n.id), attention?.[n.id]),
         selected: selId === n.id || refSet.has(n.id),
-        glyph: kindGlyph(n), detail: kindCardDetail(n), choice: choiceText,
+        glyph: kindGlyph(n), detail: cardDetail(n), choice: choiceText,
         kind: kindLabel(n), shape: nodeShape(n), attempt: inDiff ? null : attemptLabel(live?.nodes[n.id] ?? null),
-        tint: inDiff ? "" : branchTint(workspace, workspaces), workspace,
+        tint: inDiff ? "" : branchTint(workspace, workspaces), workspace, wsRoot: laneRoots.has(n.id),
         diffStatus: deco?.status, diffTag: deco?.tag, diffDetail: deco?.detail,
         isolation: inDiff ? undefined : effectiveIsolation(n) === "host" ? "host" : undefined,
         prState: !inDiff && n.kind === "milestone" ? live?.graphPr?.state : undefined,
@@ -425,20 +505,42 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
       measured: measurements[n.id], draggable: dragEnabled, connectable: false,
     };
   });
-  const rowBottoms = new Map<number, number>();
-  for (const n of nodes) {
-    const { y } = n.position;
-    rowBottoms.set(y, Math.max(rowBottoms.get(y) ?? y, y + n.initialHeight!));
-  }
+  // Effective rects (layout + drag overrides/preview) drive loop channels and
+  // label clearance, so both follow a dragged card instead of the stale layout.
+  const nodeById = new Map(nodes.map((n) => [n.id, n]));
+  const rectOf = (id: string) => {
+    const n = nodeById.get(id);
+    return n ? { x: n.position.x, y: n.position.y, w: NODE_W, h: n.initialHeight ?? 56 } : null;
+  };
+  const rects = nodes.map((n) => ({ x: n.position.x, y: n.position.y, w: NODE_W, h: n.initialHeight ?? 56 }));
+  const effRightEdge = Math.max(rightEdge, ...rects.map((r) => r.x + r.w), 0);
+  const minimapShown = shown.nodes.length > 6;
+  // Seam: RF 13 Controls has no aria-hidden passthrough (buttons carry their own
+  // aria-labels; the inner SVGs are decorative) and MiniMap types aria-* props it
+  // never spreads onto its svg. Hide the mounted decorative SVGs imperatively;
+  // nodes persist across RF re-renders, so one pass per minimap mount suffices.
+  useEffect(() => {
+    const root = canvasRef.current;
+    if (!root) return;
+    root.querySelectorAll(".react-flow__controls svg").forEach((s) => s.setAttribute("aria-hidden", "true"));
+    root.querySelectorAll(".react-flow__minimap-svg").forEach((s) => s.setAttribute("aria-hidden", "true"));
+  }, [minimapShown]);
   const edges: Edge<EdgeData>[] = shown.edges.map((e) => {
     const loopIndex = loopIndices.get(e);
     const isSel = refSet.has(e.from) || refSet.has(e.to) || (selId !== null && (e.from === selId || e.to === selId));
+    const fromRect = rectOf(e.from), toRect = rectOf(e.to);
+    const anchor = loopIndex !== undefined || !fromRect || !toRect ? null
+      : edgeLabelAnchor(fromRect.x + NODE_W / 2, fromRect.y + fromRect.h, toRect.x + NODE_W / 2, toRect.y, rects);
     return {
       id: `${e.from}->${e.to}`, source: e.from, target: e.to, type: "g",
       data: { label: e.label ?? "", dashed: !inDiff && status(e.from) !== "done", hot: isSel,
         fork: e.fork === true, shape: edgeShape(e, shown, loopIndex !== undefined),
-        loopX: loopIndex === undefined ? undefined : rightEdge + 52 + loopIndex * 44,
-        loopRowBottom: loopIndex === undefined ? undefined : rowBottoms.get(positions[e.from]!.y),
+        loopX: loopIndex === undefined ? undefined : loopChannelX(effRightEdge, loopIndex),
+        loopFromX: loopIndex === undefined || !fromRect ? undefined : fromRect.x + NODE_W,
+        loopFromY: loopIndex === undefined || !fromRect ? undefined : fromRect.y + fromRect.h / 2,
+        loopToX: loopIndex === undefined || !toRect ? undefined : toRect.x + NODE_W,
+        loopToY: loopIndex === undefined || !toRect ? undefined : toRect.y + toRect.h / 2,
+        labelX: anchor?.x, labelY: anchor?.y,
         loopLabel: loopIndex === undefined ? undefined : inDiff ? `↶ ${e.route}` : loopPassLabel(e, live?.nodes[e.from]),
         diffStatus: inDiff ? edgeDiffStatus(`${e.from}→${e.to}`, changes!.edges) : undefined,
         route: e.route,
@@ -447,7 +549,7 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
   });
 
   return (
-    <div id="canvas">
+    <div id="canvas" ref={canvasRef}>
       {legacy && <div className="legacy-banner" role="note" title={legacy}>Legacy graph: display only</div>}
       {diff && onModeChange && (
         <div className="diff-bar">
@@ -467,16 +569,18 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
         </button>
       )}
       <ReactFlow key={shown.name} nodes={nodes} onNodesChange={onNodesChange} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes}
-        fitView fitViewOptions={{ padding: loops.length ? { top: 32, bottom: 32, left: 30, right: "30%" } : 0.12, maxZoom: 1 }} minZoom={0.3}
+        fitView fitViewOptions={{ padding: { top: loops.length ? 32 : 24, bottom: minimapShown ? 140 : 24, left: 24,
+            right: (minimapShown ? 190 : 24) + (loops.length ? 48 + (loops.length - 1) * 44 + 80 : 0) }, maxZoom: 1, duration: camDuration }} minZoom={0.85}
         nodesDraggable={dragEnabled} nodesConnectable={false} elementsSelectable={!!onSetRefs}
         selectionKeyCode={onSetRefs ? "Shift" : null} selectionOnDrag={!!onSetRefs} deleteKeyCode={null}
         onSelectionChange={onSelectionChange} onSelectionStart={onSelectionStart} onSelectionEnd={onSelectionEnd}
         proOptions={{ hideAttribution: true }}
+        onMove={onViewportMove}
         onNodeClick={(e, n) => (e.shiftKey || e.metaKey || e.ctrlKey) && !inDiff ? onToggleRef?.(n.id) : onSelect({ type: "node", id: n.id })}
         onPaneClick={() => onSelect({ type: "architect" })}>
         <Background variant={BackgroundVariant.Dots} gap={22} size={1} color="var(--dot)" />
-        <Controls showInteractive={false} position="bottom-right" />
-        {shown.nodes.length > 6 && <MiniMap position="bottom-right" pannable zoomable />}
+        <Controls showInteractive={false} position="bottom-right" fitViewOptions={{ duration: camDuration }} />
+        {minimapShown && <MiniMap position="bottom-right" pannable zoomable />}
       </ReactFlow>
     </div>
   );

@@ -7,7 +7,7 @@ test("model role pickers preserve exact catalog refs and custom endpoints comple
   const settingsButton = page.getByRole("button", { name: "Settings" });
   await settingsButton.click();
   const dialog = page.getByRole("dialog", { name: "Settings" });
-  await dialog.getByRole("button", { name: "Models", exact: true }).click();
+  await dialog.getByRole("tab", { name: "Models", exact: true }).click();
 
   const roles = [
     { label: "Architect model", ref: "fixture/text-small", name: "Fixture Text Small" },
@@ -28,8 +28,8 @@ test("model role pickers preserve exact catalog refs and custom endpoints comple
   }).toEqual(roles.map((r) => r.ref));
   expect(await api.json("/api/models")).toEqual(expect.arrayContaining(fixtureOptions("initial")));
 
-  await dialog.getByRole("button", { name: "Endpoints", exact: true }).click();
-  await dialog.getByRole("button", { name: "+ Add endpoint" }).click();
+  await dialog.getByRole("tab", { name: "Endpoints", exact: true }).click();
+  await dialog.getByRole("button", { name: "Add endpoint" }).click();
   await dialog.getByLabel("Name", { exact: true }).fill("Loopback Catalog");
   await dialog.getByLabel("Base URL").fill("http://127.0.0.1:9/v1");
   await dialog.getByLabel("No key needed (local server)").check();

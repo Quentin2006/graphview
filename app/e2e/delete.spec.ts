@@ -4,11 +4,11 @@ async function confirmDelete(page: import("@playwright/test").Page, title: strin
   // Row actions are hover-gated; hover the row first (as a real mouse would) so they receive events.
   await page.locator(".trow").filter({ hasText: title }).first().hover();
   await page.getByRole("button", { name: `Delete graph ${title}` }).click();
-  const confirmation = page.getByText(`Delete “${title}”?`, { exact: true });
+  const confirmation = page.getByText(`Delete “${title}”?`, { exact: false });
   await expect(confirmation).toBeVisible();
   await page.waitForTimeout(400); // confirm grace guard eats sub-350ms clicks (double-click protection)
   await confirmation.locator("..") // confirmbox parent
-    .getByRole("button", { name: "Delete", exact: true }).click();
+    .getByRole("button", { name: "Delete graph", exact: true }).click();
 }
 
 test("delete a completed graph and refuse deletion while a graph is running", async ({ page, api, createGraph, waitFor }) => {

@@ -116,7 +116,7 @@ export function diffCountsText(d: GraphDiff): string {
     const n = d.edges.filter((e) => e.status === status).length;
     if (n) edgeParts.push(`${n} edge ${status}`);
   }
-  return edgeParts.length ? edgeParts.join(" · ") : "no structural changes";
+  return edgeParts.length ? edgeParts.join(" · ") : "No structural changes.";
 }
 
 /** Collapse runs of unchanged lines to a single fold row (click to expand in the UI). */

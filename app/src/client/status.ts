@@ -1,15 +1,15 @@
 import type { NodeStatus } from "../shared/runstate.ts";
 
 export const ST: Record<string, { color: string; label: string; short: string }> = {
-  waiting: { color: "var(--waiting)", label: "waiting for inputs", short: "waiting" },
-  running: { color: "var(--running)", label: "running", short: "running" },
-  done: { color: "var(--done)", label: "done", short: "done" },
-  failed: { color: "var(--failed)", label: "failed", short: "failed" },
-  skipped: { color: "var(--waiting)", label: "skipped — route not taken", short: "skipped" },
-  held: { color: "var(--attention)", label: "held", short: "held" },
-  "needs-user": { color: "var(--attention)", label: "needs your help", short: "needs you" },
-  attention: { color: "var(--attention, #f2b84b)", label: "needs you", short: "needs you" },
-  finished: { color: "var(--muted)", label: "finished — containers stopped", short: "finished" },
+  waiting: { color: "var(--waiting)", label: "waiting for inputs", short: "Waiting" },
+  running: { color: "var(--running)", label: "running", short: "Running" },
+  done: { color: "var(--done)", label: "done", short: "Done" },
+  failed: { color: "var(--failed)", label: "failed", short: "Failed" },
+  skipped: { color: "var(--waiting)", label: "skipped — route not taken", short: "Skipped" },
+  held: { color: "var(--attention)", label: "held", short: "Held" },
+  "needs-user": { color: "var(--attention)", label: "needs your help", short: "Needs you" },
+  attention: { color: "var(--attention, #f2b84b)", label: "needs you", short: "Needs you" },
+  finished: { color: "var(--muted)", label: "finished — containers stopped", short: "Finished" },
 };
 
 /** What a node looks like: its run status, or "attention" when it waits on the user (a failed node stays failed). */

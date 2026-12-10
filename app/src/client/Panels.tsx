@@ -22,7 +22,7 @@ import { FRESH_RETRY_TITLE, lastModelErrorLine, resumeNotice, retryLabels } from
 import { filterMentions, insertMention, mentionQueryAt, splitMentions, type MentionQuery } from "./mentions.ts";
 import { ContainerView, PrChip } from "./ContainerView.tsx";
 import { HtmlPreview } from "./HtmlPreview.tsx";
-import { effectiveIsolation, isolationLabel } from "./container.ts";
+import { effectiveIsolation } from "./container.ts";
 
 const errText = (e: unknown): string => humanError(e);
 
@@ -265,13 +265,15 @@ function useLocalQueue(items: ArchItem[], resetKey: string) {
  * With `attachments` it also takes screenshots (attach button, paste, drop); `onSend` then gets the uploaded
  * ids and returns true (or resolves true) when the message went out, which clears the thumbnails.
  */
-function Composer({ value, onChange, onSend, onDispatch, onSendAlt, placeholder, canSend, hint, attachments = false, upload, blockedReason, attachTitle, leading, mentionSkills }: {
+function Composer({ value, onChange, onSend, onDispatch, onSendAlt, placeholder, canSend, hint, ariaLabel, attachments = false, upload, blockedReason, attachTitle, leading, mentionSkills }: {
   value: string; onChange: (v: string) => void; onSend: (attachments: string[]) => boolean | void | Promise<boolean | void>;
   /** ⌘↵ path (New graph dispatch only); absent = ⌘↵ behaves as plain Enter. Wins over onSendAlt when both are set. */
   onDispatch?: (attachments: string[]) => boolean | void | Promise<boolean | void>;
   /** ⌘↵ path when there is no dispatch (node steer: the opposite of the selected Queue/Steer mode). */
   onSendAlt?: (attachments: string[]) => boolean | void | Promise<boolean | void>;
   placeholder: string; canSend: boolean; hint?: string;
+  /** Accessible name for the textarea (a placeholder alone is not a label). */
+  ariaLabel?: string;
   attachments?: boolean;
   upload?: (file: Blob) => Promise<{ id: string }>;
   /** Set when the selected model cannot read images. */
@@ -359,7 +361,7 @@ function Composer({ value, onChange, onSend, onDispatch, onSendAlt, placeholder,
       {...(attachments ? drop.props : {})}>
       {attachments && <AttachmentStrip items={att.items} onRemove={att.remove} onRetry={att.retry} />}
       <div className="mention-wrap">
-      <textarea ref={ta} rows={1} value={value}
+      <textarea ref={ta} rows={1} value={value} aria-label={ariaLabel}
         onChange={(e) => { setOfflineNote(false); onChange(e.target.value); refreshQuery(e.target.value, e.target.selectionStart ?? e.target.value.length); }}
         onClick={(e) => refreshQuery(value, e.currentTarget.selectionStart ?? value.length)}
         onKeyUp={(e) => { if (!["ArrowUp", "ArrowDown", "Enter", "Tab", "Escape"].includes(e.key)) refreshQuery(value, e.currentTarget.selectionStart ?? value.length); }}
@@ -451,12 +453,45 @@ function SkillProposalCard({ proposal, busy, onDecide }: {
 
 export type PanelTab = "chat" | "node";
 
-/** Chat | Node tab bar above the right panel. Node stays disabled until a node is selected. */
+/** Next enabled tab index for Arrow/Home/End navigation; null for other keys. */
+function nextTabIndex(key: string, current: number, enabled: boolean[]): number | null {
+  if (!enabled.some(Boolean)) return null;
+  const move = (d: number) => {
+    let n = current;
+    do { n = (n + d + enabled.length) % enabled.length; } while (!enabled[n]);
+    return n;
+  };
+  if (key === "ArrowRight") return move(1);
+  if (key === "ArrowLeft") return move(-1);
+  if (key === "Home") return enabled.indexOf(true);
+  if (key === "End") return enabled.lastIndexOf(true);
+  return null;
+}
+
+/** Architect | Node tab bar above the right panel. Node stays disabled until a node is selected. */
 export function PanelTabs({ tab, hasNode, onChange }: { tab: PanelTab; hasNode: boolean; onChange: (tab: PanelTab) => void }) {
+  const tabs: { id: PanelTab; label: string; panelId: string; tabId: string; enabled: boolean }[] = [
+    { id: "chat", label: "Architect", panelId: "panel-chat", tabId: "panel-tab-chat", enabled: true },
+    { id: "node", label: "Node", panelId: "panel-node", tabId: "panel-tab-node", enabled: hasNode },
+  ];
+  const enabled = tabs.map((t) => t.enabled);
+  const selected = Math.max(0, tabs.findIndex((t) => t.id === tab && t.enabled));
+  const refs = useRef<Array<HTMLButtonElement | null>>([]);
+  const onKey = (e: ReactKeyboardEvent<HTMLButtonElement>, i: number) => {
+    const n = nextTabIndex(e.key, i, enabled);
+    if (n === null) return;
+    e.preventDefault();
+    onChange(tabs[n]!.id);
+    refs.current[n]?.focus();
+  };
   return (
     <div className="panel-tabs" role="tablist" aria-label="Right panel">
-      <button type="button" role="tab" className="panel-tab" aria-selected={tab === "chat"} onClick={() => onChange("chat")}>Chat</button>
-      <button type="button" role="tab" className="panel-tab" aria-selected={tab === "node"} disabled={!hasNode} onClick={() => onChange("node")}>Node</button>
+      {tabs.map((t, i) => (
+        <button key={t.id} ref={(el) => { refs.current[i] = el; }} type="button" role="tab" id={t.tabId}
+          className="panel-tab" aria-selected={i === selected} aria-controls={t.panelId} disabled={!t.enabled}
+          title={!t.enabled ? "Select a node on the canvas" : undefined}
+          tabIndex={i === selected ? 0 : -1} onClick={() => onChange(t.id)} onKeyDown={(e) => onKey(e, i)}>{t.label}</button>
+      ))}
     </div>
   );
 }
@@ -593,7 +628,7 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
     finally { setSending(false); }
   };
 
-  const chip = !hasArchitect ? <Chip color="var(--muted)" label="no Architect" />
+  const chip = !hasArchitect ? <Chip color="var(--muted)" label="No Architect" />
     : !connected ? <Chip color="var(--check)" label="reconnecting…" />
     : busy ? <Chip color="var(--running)" label="thinking" spin />
     : <Chip color="var(--done)" label="idle" />;
@@ -608,7 +643,7 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
   const toggleWarnings = () => { setShowWarnings((v) => !v); if (!inProposed) onReview?.(); };
 
   return (
-    <aside className="panel" hidden={hidden} aria-hidden={hidden || undefined} style={hidden ? { display: "none" } : undefined}>
+    <aside className="panel" id="panel-chat" role="tabpanel" aria-labelledby="panel-tab-chat" hidden={hidden} aria-hidden={hidden || undefined} style={hidden ? { display: "none" } : undefined}>
       <div className="ph">
         <div className="phrow">
           <h2><span className="hico"><I.Graph /></span>Architect</h2>
@@ -673,14 +708,16 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
               <ModelPicker compact value={model} models={models} onChange={(r) => void changeModel(r)}
                 onAddModel={(invoker) => onOpenSettings?.("accounts", invoker)}
                 disabled={!hasArchitect || busy || sending || modelBusy || !!modelsError} label="Architect model" placeholder="No model" />
-              <button type="button" className="sm" aria-pressed={sendMode === "interrupt"}
-                title={sendMode === "queue" ? "Queue" : "Steer"}
+              <button type="button" className="sm" aria-pressed={sendMode === "interrupt"} disabled={!busy}
+                title={busy ? (sendMode === "queue" ? "Queue" : "Steer") : "Nothing is running"}
                 onClick={() => setSendMode((m) => (m === "queue" ? "interrupt" : "queue"))}>{sendMode === "queue" ? "Queue" : "Steer"}</button>
             </>}
+            ariaLabel="Message the Architect"
             placeholder="Talk to the Architect: ask why, request changes, re-plan…"
-            hint={sendMode === "interrupt" ? "Enter to interrupt now · ⌘↵ to queue instead"
-              : busy ? "Enter to queue - it is sent when the agent is free · ⌘↵ to interrupt now"
-              : "Enter to send · ⌘↵ to interrupt now"}
+            hint={busy
+              ? (sendMode === "interrupt" ? "Enter to interrupt now · ⌘↵ to queue instead"
+                : "Enter to queue - it is sent when the agent is free · ⌘↵ to interrupt now")
+              : "Enter to send"}
             mentionSkills={mentionSkills}
             attachments upload={client.uploadImage} blockedReason={visionBlock(models, model)}
             attachTitle="Attach screenshots (saved with the graph so the nodes can look at them)" />}
@@ -693,7 +730,7 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
  * Right-hand panel for a graph that does not exist yet. Sends the goal (POST /graphs, name generated by the
  * server) and calls `onCreated(name)` on success; the parent then opens the real graph.
  */
-export function NewGraphPanel({ client, onCreated, onCreatedAndDraft, onOpenSettings, full = false }: {
+export function NewGraphPanel({ client, onCreated, onCreatedAndDraft, onOpenSettings, full = false, initialTemplate = null }: {
   client: ProjectApi; onCreated: (name: string) => void;
   /** Background dispatch (⌘↵): same create, then the parent opens a fresh draft instead of the graph. Absent = no dispatch. */
   onCreatedAndDraft?: (name: string) => void;
@@ -701,6 +738,8 @@ export function NewGraphPanel({ client, onCreated, onCreatedAndDraft, onOpenSett
   onOpenSettings?: OpenSettings;
   /** Draft view: fill the main area instead of sitting beside a canvas. */
   full?: boolean;
+  /** Template preselected by the Library ("Use template"); the panel remounts per draft, so mount-time is enough. */
+  initialTemplate?: string | null;
 }) {
   const [text, setText] = useState("");
   const [pending, setPending] = useState<string | null>(null);
@@ -709,7 +748,7 @@ export function NewGraphPanel({ client, onCreated, onCreatedAndDraft, onOpenSett
   const [initial, setInitial] = useState<string | null>(null);
   /** Library templates for the picker's "" = "No template" default. */
   const [templates, setTemplates] = useState<LibrarySummary[]>([]);
-  const [template, setTemplate] = useState("");
+  const [template, setTemplate] = useState(initialTemplate ?? "");
   const [templatesFailed, setTemplatesFailed] = useState(false);
   const { models, loading: modelsLoading, error: modelsError } = useModels();
   const noModel = !modelsLoading && !modelsError && models.length === 0;
@@ -726,7 +765,7 @@ export function NewGraphPanel({ client, onCreated, onCreatedAndDraft, onOpenSett
   // the picker to freeform — creation still works. `client` changes with the project.
   useEffect(() => {
     let dead = false;
-    setTemplates([]); setTemplate(""); setTemplatesFailed(false);
+    setTemplates([]); setTemplate(initialTemplate ?? ""); setTemplatesFailed(false);
     client.listTemplates().then(({ items }) => { if (!dead) setTemplates(items); })
       .catch(() => { if (!dead) setTemplatesFailed(true); });
     return () => { dead = true; };
@@ -796,12 +835,14 @@ export function NewGraphPanel({ client, onCreated, onCreatedAndDraft, onOpenSett
             <option value="">No template</option>
             {templates.map((t) => <option key={t.id} value={t.name}>{t.title}</option>)}
           </select>
+          {template && <div className="hint">{templates.find((t) => t.name === template)?.description || "Starts from this shape; the Architect adapts it to your goal."}</div>}
           {templatesFailed && <div className="phmodel-err">Couldn't load templates — freeform creation still works.</div>}
           {modelsError && <div className="phmodel-err" role="alert">Couldn't load models: {humanError(modelsError)}</div>}
         </div>
         <Composer value={text} onChange={setText} onSend={send} canSend={!creating && !!text.trim()}
           onDispatch={onCreatedAndDraft ? (ids) => send(ids, true) : undefined}
           hint={onCreatedAndDraft ? "Enter to send · ⌘↵ dispatch & new draft · Shift+Enter for newline" : undefined}
+          ariaLabel="Describe your goal"
           placeholder="Describe your goal…"
           leading={<ModelPicker compact value={model} models={models} onChange={(r) => setChoice(r)}
             onAddModel={(invoker) => onOpenSettings?.("accounts", invoker)}
@@ -824,7 +865,7 @@ function KindDetails({ node, live }: { node: GraphNode; live: LiveNode | null })
     <div className="kindrow">
       <KindIcon kind={kind} />
       <span className="kindname">{kindLabel(node)}</span>
-      {(kind === "agent" || kind === "join") && <span className={"iso-badge " + (effectiveIsolation(node) === "host" ? "host" : "container")}>{isolationLabel(effectiveIsolation(node))}</span>}
+      {(kind === "agent" || kind === "join") && <span className={"iso-badge " + (effectiveIsolation(node) === "host" ? "host" : "container")}>{effectiveIsolation(node) === "host" ? "Host" : "In container"}</span>}
       {kind === "join" && <span className="kindmode">{joinModeLabel(node)}</span>}
       {kind === "milestone" && <span className="kindmode">{milestoneSpecLabel(node)}</span>}
       {kind === "condition" && <span className="kindmode">{conditionRoutesLabel(node, true)}</span>}
@@ -1040,7 +1081,7 @@ type NodePanelTab = "chat" | "container" | "preview" | "diff";
  * Node chat. The header shows the node's model: editable (auto = graph default) for waiting/failed nodes,
  * read-only (node.model ?? graph.defaultModel) otherwise. A change calls client.setNodeModel, then `onAction`.
  */
-export function NodePanel({ client, graph, node, status, live, graphPr, inbox, onAction, onBack, onOpenSettings, readOnly = false, graphRunning, graphKey, hidden = false }: {
+export function NodePanel({ client, graph, node, status, live, graphPr, inbox, onAction, onBack, onAnnounce, onOpenSettings, readOnly = false, graphRunning, graphKey, hidden = false }: {
   client: ProjectApi;
   graph: Graph; node: GraphNode; status: RunNodeStatus; live: (LiveNode & LiveConditionFields) | null;
   readOnly?: boolean;
@@ -1048,6 +1089,8 @@ export function NodePanel({ client, graph, node, status, live, graphPr, inbox, o
   graphRunning?: boolean;
   graphPr?: GraphPrInfo;
   inbox: LiveInboxItem[]; onAction: () => void; onBack: () => void;
+  /** Announce via the App polite live region (e.g. "Saved" after the editor saves). */
+  onAnnounce?: (msg: string) => void;
   /** Open Settings (model-picker empty state); absent = no button there. */
   onOpenSettings?: OpenSettings;
   /** `<projectId>/<graphName>` for draft persistence; falls back to the graph name. */
@@ -1081,6 +1124,20 @@ export function NodePanel({ client, graph, node, status, live, graphPr, inbox, o
   const [rewindArm, setRewindArm] = useState(false);
   const [nodeTab, setNodeTab] = useState<NodePanelTab>("chat");
   useEffect(() => { setEditing(false); setRewindArm(false); setNodeTab("chat"); }, [node.id]);
+  const panelRef = useRef<HTMLElement>(null);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const deepTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  /** Return focus to the panel heading when the self-replacing editor unmounts (save/cancel). */
+  const focusHeading = () => requestAnimationFrame(() => headingRef.current?.focus());
+  // Opening the editor replaces the Edit button: move focus into its first field (Title).
+  // Seam: GraphNodeEditor owns the field order; Panels only lands focus after it mounts.
+  useEffect(() => {
+    if (!editing) return;
+    const raf = requestAnimationFrame(() => {
+      panelRef.current?.querySelector<HTMLElement>(".node-edit input, .node-edit textarea, .node-edit select")?.focus();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [editing]);
   useEffect(() => {
     if (!rewindArm) return;
     const t = window.setTimeout(() => setRewindArm(false), 3000);
@@ -1193,7 +1250,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, inbox, o
             onClick={() => sendAnswer(o.id)}>{o.label}</button>)}
         </div>}
       </div>
-      {!question.options?.length && <Composer value={answer} onChange={setAnswer} onSend={() => sendAnswer(answer)} canSend={!busy && !!answer.trim()} placeholder="Your answer…" />}
+      {!question.options?.length && <Composer value={answer} onChange={setAnswer} onSend={() => sendAnswer(answer)} canSend={!busy && !!answer.trim()} ariaLabel="Answer to node question" placeholder="Your answer…" />}
     </>;
   } else if (held) {
     composer = <div className="card attn">
@@ -1222,7 +1279,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, inbox, o
   } else if (status === "running") {
     composer = <>
       {live?.resumeAt && <ResumeNotice live={live} />}
-      <Composer value={steer} onChange={setSteer}
+      <Composer value={steer} onChange={setSteer} ariaLabel="Steer this node"
         onSend={() => sendSteer(steerMode)}
         onSendAlt={() => sendSteer(steerMode === "queue" ? "interrupt" : "queue")}
         canSend={!steering && !!steer.trim()}
@@ -1240,11 +1297,11 @@ export function NodePanel({ client, graph, node, status, live, graphPr, inbox, o
   }
 
   return (
-    <aside className="panel" hidden={hidden} aria-hidden={hidden || undefined} style={hidden ? { display: "none" } : undefined}>
+    <aside ref={panelRef} className="panel" id="panel-node" role="tabpanel" aria-labelledby="panel-tab-node" hidden={hidden} aria-hidden={hidden || undefined} style={hidden ? { display: "none" } : undefined}>
       <div className="ph">
         <div className="phrow">
           <button className="iconbtn back" title="Back to Architect" aria-label="Back to Architect" onClick={onBack}><I.Back /></button>
-          <h2 title={node.title}>{node.title}</h2>
+          <h2 ref={headingRef} tabIndex={-1} title={node.title}>{node.title}</h2>
           <Chip color={st.color} label={stKey === "waiting" ? "Waiting" : st.label} spin={status === "running"} />
           {nodeKind(node) === "milestone" && <PrChip pr={graphPr} />}
         </div>
@@ -1252,11 +1309,11 @@ export function NodePanel({ client, graph, node, status, live, graphPr, inbox, o
         {!legacyCommand && <div className="phmodel">
           <span className="phlabel">Model</span>
           {modelEditable
-            ? <ModelPicker compact allowAuto autoLabel="Auto (graph default)" value={node.model ?? null} models={models}
+            ? <ModelPicker compact allowAuto autoLabel="Auto (use my default model)" value={node.model ?? null} models={models}
                 onChange={(r) => void changeModel(r)} onAddModel={(invoker) => onOpenSettings?.("accounts", invoker)}
                 disabled={modelBusy || !!modelsError} label="Node model" />
             : <ModelPicker compact value={node.model ?? graph.defaultModel ?? null} models={models}
-                onChange={() => {}} disabled label="Node model (read-only)" placeholder="Default model" />}
+                onChange={() => {}} disabled label="Node model (read-only)" placeholder="Auto (use my default model)" />}
         </div>}
         {(legacyTimeout !== undefined || (!node.model && modelEditable && graph.defaultModel)) && (
           <div className="meta">{[
@@ -1283,17 +1340,36 @@ export function NodePanel({ client, graph, node, status, live, graphPr, inbox, o
         <details className="fold"><summary>Prompt</summary><div className="prompt">{node.prompt}</div></details>
       </div>
       <div className="panel-tabs" role="tablist" aria-label="Node details">
-        <button type="button" role="tab" className="panel-tab" aria-selected={activeTab === "chat"} onClick={() => setNodeTab("chat")}>Chat{needsUser && activeTab !== "chat" && <span className="bang" title="Needs you" aria-label="Needs you">!</span>}</button>
-        <button type="button" role="tab" className="panel-tab" aria-selected={activeTab === "container"} onClick={() => setNodeTab("container")}>Container</button>
-        <button type="button" role="tab" className="panel-tab" aria-selected={activeTab === "preview"} disabled={previewFiles.length === 0} title={previewFiles.length === 0 ? "No HTML output yet" : undefined} onClick={() => setNodeTab("preview")}>Preview</button>
-        <button type="button" role="tab" className="panel-tab" aria-selected={activeTab === "diff"} onClick={() => setNodeTab("diff")}>Diff</button>
+        {([
+          { id: "chat" as NodePanelTab, label: "Transcript", ariaLabel: "Node conversation", enabled: true, title: undefined as string | undefined },
+          { id: "container" as NodePanelTab, label: "Runtime", ariaLabel: undefined as string | undefined, enabled: true, title: undefined as string | undefined },
+          { id: "preview" as NodePanelTab, label: "Preview", ariaLabel: undefined as string | undefined, enabled: previewFiles.length > 0, title: previewFiles.length === 0 ? "No HTML output yet" : undefined },
+          { id: "diff" as NodePanelTab, label: "Diff", ariaLabel: undefined as string | undefined, enabled: true, title: undefined as string | undefined },
+        ]).map((t, i, tabs) => {
+          const enabled = tabs.map((x) => x.enabled);
+          const selIdx = Math.max(0, tabs.findIndex((x) => x.id === activeTab && x.enabled));
+          return (
+            <button key={t.id} ref={(el) => { deepTabRefs.current[i] = el; }} type="button" role="tab" id={`node-tab-${t.id}`}
+              className="panel-tab" aria-selected={i === selIdx} aria-controls={`node-panel-${t.id}`} aria-label={t.ariaLabel}
+              disabled={!t.enabled} title={t.title} tabIndex={i === selIdx ? 0 : -1}
+              onClick={() => setNodeTab(t.id)}
+              onKeyDown={(e) => {
+                const n = nextTabIndex(e.key, i, enabled);
+                if (n === null) return;
+                e.preventDefault();
+                setNodeTab(tabs[n]!.id);
+                deepTabRefs.current[n]?.focus();
+              }}>{t.label}{t.id === "chat" && needsUser && activeTab !== "chat" && <span className="bang" title="Needs you" aria-label="Needs you">!</span>}</button>
+          );
+        })}
       </div>
       <div id="convo" ref={scroll.ref} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}><div className="col">
         {/* Chat stays mounted (hidden) off-tab: its editor draft and (in the dock below)
             composer attachments must survive a trip to Diff/Preview/Container. */}
-        <div hidden={activeTab !== "chat"}>
+        <div id="node-panel-chat" role="tabpanel" aria-labelledby="node-tab-chat" hidden={activeTab !== "chat"}>
           {editing && <GraphNodeEditor client={client} graph={graph} node={node} models={models} locked={runLocked || !!graphRunning} graphKey={draftGk}
-            onCancel={() => setEditing(false)} onSaved={() => { setEditing(false); onAction(); }} />}
+            onCancel={() => { setEditing(false); focusHeading(); }}
+            onSaved={() => { setEditing(false); onAction(); onAnnounce?.("Saved"); focusHeading(); }} />}
           {isCondition && <ConditionResult node={node} live={live} />}
           {nodeKind(node) === "join" && <JoinResult node={node} live={live} />}
           {nodeKind(node) === "milestone" && <MilestoneResult live={live} />}
@@ -1303,22 +1379,28 @@ export function NodePanel({ client, graph, node, status, live, graphPr, inbox, o
             {stream.items.length === 0 && <div className="msg sys">{stream.connected ? "No conversation items yet." : "reconnecting…"}</div>}
             <Conversation items={stream.items} locals={queue.visible} uploadUrl={client.uploadUrl} />
           </> : !legacyCommand && !isHeldStatus(status) && status !== "skipped" && status !== "done"
-            && status !== "failed" && !failed
+            && status !== "failed" && !failed && !editing
             && <div className="msg sys">The node has not started yet.</div>}
         </div>
-        {activeTab === "container" && (!readOnly && !legacyCommand
-          ? <ContainerView client={client} graph={graph.name} node={node} live={live} visible={pageVisible} bare graphPr={nodeKind(node) === "milestone" ? graphPr : undefined} />
-          : <div className="msg sys">No container for this node.</div>)}
+        {activeTab === "container" && (
+          <div id="node-panel-container" role="tabpanel" aria-labelledby="node-tab-container">
+            {(!readOnly && !legacyCommand
+              ? <ContainerView client={client} graph={graph.name} node={node} live={live} visible={pageVisible} bare graphPr={nodeKind(node) === "milestone" ? graphPr : undefined} />
+              : <div className="msg sys">No container for this node.</div>)}
+          </div>)}
         {activeTab === "preview" && previewFiles.length > 0 && (
-          <div className="card">
+          <div className="card" id="node-panel-preview" role="tabpanel" aria-labelledby="node-tab-preview">
             <div className="chead"><I.Graph /><h4>Preview</h4></div>
             <div className="cbody">
               <HtmlPreview key={node.id} files={previewFiles} title={node.title} />
             </div>
           </div>
         )}
-        {activeTab === "diff" && <LaneDiffCard key={`${graph.name}:${node.id}`} client={client} graph={graph.name} node={node}
-          running={status === "running" || live?.status === "running"} />}
+        {activeTab === "diff" && (
+          <div id="node-panel-diff" role="tabpanel" aria-labelledby="node-tab-diff">
+            <LaneDiffCard key={`${graph.name}:${node.id}`} client={client} graph={graph.name} node={node}
+              running={status === "running" || live?.status === "running"} />
+          </div>)}
       </div></div>
       {(composer || (!readOnly && status === "running") || errors.length > 0) && <div className="dock" hidden={activeTab !== "chat"}><div className="col">
         {composer}

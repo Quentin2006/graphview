@@ -7,6 +7,7 @@ import { ApiError, type ProjectApi } from "./api.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
 import type { ModelOption } from "./settingsApi.ts";
 import { AccessList, EdgeChanges, FieldList } from "./ProposalDiff.tsx";
+import { kindLabel } from "./kinds.ts";
 import { accessFlags, diffCountsText } from "./proposalDiff.ts";
 import "./proposal-diff.css";
 
@@ -340,9 +341,9 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
         <select aria-label={dir === "in" ? "Incoming from" : "Outgoing to"} value={counterpart}
           onChange={(ev) => setCounterpart(i, dir, ev.target.value)}>
           {counterpart && !others.some((o) => o.id === counterpart)
-            ? <option value={counterpart}>{counterpart}</option> : null}
+            ? <option value={counterpart}>{byId.get(counterpart)?.title ? `${byId.get(counterpart)!.title} (${counterpart})` : counterpart}</option> : null}
           {others.map((o) => (
-            <option key={o.id} value={o.id} disabled={used.has(o.id) && o.id !== counterpart}>{o.id}</option>
+            <option key={o.id} value={o.id} disabled={used.has(o.id) && o.id !== counterpart}>{o.title} ({o.id})</option>
           ))}
         </select>
         <input className="txt" aria-label="Edge label" placeholder="label" value={e.label}
@@ -379,7 +380,7 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
       }}>
       {locked && <div className="node-edit-lock" role="alert">Graph is running — pause it to edit.</div>}
       <fieldset disabled={locked}>
-        <div className="hint">{draft.id} · {kind}</div>
+        <div className="hint">{kindLabel(draft)} node · Lane “{draft.id}”</div>
         <label className="f">Title<input className="txt" aria-invalid={titleInvalid || undefined} value={draft.title ?? ""}
           onChange={(e) => editDraft((d) => ({ ...d, title: e.target.value }))} /></label>
         {kind !== "milestone" && <label className="f">Prompt<textarea rows={6} aria-invalid={promptInvalid || undefined} value={draft.prompt ?? ""}
@@ -397,8 +398,8 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
           placeholder="Optional check command"
           onChange={(e) => editDraft((d) => ({ ...d, output: { ...d.output, check: e.target.value } }))} /></label>}
         {kind !== "milestone" && <div className="f"><span>Model</span>
-          <ModelPicker compact allowAuto autoLabel="Auto (graph default)" value={draft.model ?? null} models={models}
-            label="Node model" placeholder="Default model" disabled={locked}
+          <ModelPicker compact allowAuto autoLabel="Auto (use my default model)" value={draft.model ?? null} models={models}
+            label="Node model" placeholder="Auto (use my default model)" disabled={locked}
             onChange={(r) => editDraft((d) => { const nd = { ...d }; if (r) nd.model = r; else delete nd.model; return nd; })} />
         </div>}
         {kind === "agent" && <label className="f">Isolation
@@ -540,7 +541,7 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
             <select aria-label="New edge counterpart" value={newCounterpart}
               onChange={(e) => changeNewCounterpart(e.target.value)}>
               <option value="">Select node…</option>
-              {others.map((o) => <option key={o.id} value={o.id} disabled={usedForNew.has(o.id)}>{o.id}</option>)}
+              {others.map((o) => <option key={o.id} value={o.id} disabled={usedForNew.has(o.id)}>{o.title} ({o.id})</option>)}
             </select>
             <input className="txt" aria-label="New edge label" placeholder="label" value={newLabel}
               onChange={(e) => { invalidate(); setNewLabel(e.target.value); }} />

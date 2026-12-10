@@ -27,7 +27,13 @@ export const formatModel = (m: ModelRef) => `${m.provider}/${m.modelId}`;
 export function parseModel(s: string): ModelRef {
   const i = s.indexOf("/");
   if (i <= 0 || i === s.length - 1) throw new Error(`model "${s}" must look like provider/modelId`);
-  return { provider: s.slice(0, i), modelId: s.slice(i + 1) };
+  const provider = s.slice(0, i).trim();
+  const modelId = s.slice(i + 1).trim();
+  // Whitespace inside a part is never valid: it makes the provider unknown and hides a bad ref.
+  if (!provider || !modelId || /\s/.test(provider) || /\s/.test(modelId)) {
+    throw new Error(`model "${s}" must look like provider/modelId without spaces`);
+  }
+  return { provider, modelId };
 }
 
 /** Bad input to the settings service; `errors` go to the client as {errors}. */
@@ -50,7 +56,7 @@ export interface Settings {
   defaultNodeModel?: string;
   titleModel?: string;
   customEndpoints: EndpointConfig[];
-  /** Per-node PR backend; old settings.json files default to "auto". */
+  /** PR backend for the single graph PR; old settings.json files default to "auto". */
   prBackend?: PrBackend;
   /** Host-gate review mode; old settings.json files default to "ask". */
   hostReview?: HostReview;
@@ -382,11 +388,19 @@ export class SettingsService {
     const ep = checked.value;
     const next: Settings = { ...this.#data, customEndpoints: this.#data.customEndpoints.map((e) => (e.id === id ? ep : e)) };
     this.#clearRefs(next, id, new Set(ep.models.map((m) => m.id)));
-    if (key) await this.#putKey(id, key);
-    else if (patch.apiKey === null) await this.#store.delete(id);
+    // Settings first: a failed #write must not leave a changed/deleted credential behind an unchanged endpoint.
+    // A failed credential write rolls the settings back instead.
     const prev = this.#data;
     this.#data = next;
     try { this.#write(); } catch (e) { this.#data = prev; throw e; }
+    try {
+      if (key) await this.#putKey(id, key);
+      else if (patch.apiKey === null) await this.#store.delete(id);
+    } catch (e) {
+      this.#data = prev;
+      try { this.#write(); } catch { /* best effort: the credential error is the one to surface */ }
+      throw e;
+    }
     registerEndpoint(this.#models, ep);
     return structuredClone(ep);
   }

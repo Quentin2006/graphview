@@ -1,4 +1,4 @@
-FROM debian:stable-slim
+FROM debian:stable-slim@sha256:a64d9dbf633e2a2503afac76be521dc25d9b5765150b30d31a3914d4ae969cab
 RUN apt-get update && apt-get install -y --no-install-recommends \
       git curl ca-certificates build-essential python3 python3-pip python3-venv \
       ripgrep jq iproute2 procps \
@@ -14,6 +14,9 @@ RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
       arm64) node_arch=arm64 ;; \
       *) echo "Unsupported architecture '${arch}' for Node.js tarball (supported: amd64, arm64)" >&2; exit 1 ;; \
     esac; \
-    curl -fsSLo /tmp/node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz" \
-    && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
-    && rm -f /tmp/node.tar.xz
+    curl -fsSLo "/tmp/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz" "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz" \
+    && curl -fsSLo /tmp/SHASUMS256.txt "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt" \
+    && grep " node-v${NODE_VERSION}-linux-${node_arch}.tar.xz$" /tmp/SHASUMS256.txt > /tmp/node.sha256 \
+    && (cd /tmp && sha256sum -c node.sha256) \
+    && tar -xJf "/tmp/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz" -C /usr/local --strip-components=1 \
+    && rm -f "/tmp/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz" /tmp/SHASUMS256.txt /tmp/node.sha256

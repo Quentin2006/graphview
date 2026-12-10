@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -238,6 +238,38 @@ describe("API", () => {
     expect((await postImport({ graph: "nope" })).status).toBe(400);
   });
 
+  it("POST /graphs/import/url fetches, validates and writes only valid graphs", async () => {
+    const good = JSON.parse(readFileSync(join(dir, ".graph/recipe-app-v1/graph.json"), "utf8"));
+    good.name = "from-url-graph";
+    const bad = { ...good, name: "bad-url-graph", edges: [{ from: "nope", to: good.nodes[0].id, label: "x" }] };
+    const stub = async (input: unknown) => {
+      const url = String(input);
+      if (url.includes("good")) return new Response(JSON.stringify({ graph: good }), { status: 200, headers: { "content-type": "application/json" } });
+      if (url.includes("bad")) return new Response(JSON.stringify(bad), { status: 200 });
+      return new Response("nope", { status: 200 });
+    };
+    const urlApp = createApp({ projectDir: dir, importFetch: stub as typeof fetch });
+    const post = (body: unknown) => urlApp.request("/api/graphs/import/url", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+
+    const okRes = await post({ url: "https://example.com/good.json" });
+    expect(okRes.status).toBe(201);
+    expect((await okRes.json()).name).toBe("from-url-graph");
+    expect(existsSync(join(dir, ".graph/from-url-graph/graph.json"))).toBe(true);
+
+    const badRes = await post({ url: "https://example.com/bad.json" });
+    expect(badRes.status).toBe(400);
+    expect((await badRes.json()).errors.join()).toMatch(/unknown node/);
+    expect(existsSync(join(dir, ".graph/bad-url-graph"))).toBe(false);
+
+    expect((await post({ url: "https://example.com/other.json" })).status).toBe(502); // non-JSON
+    expect((await post({ url: "http://example.com/good.json" })).status).toBe(400); // https only
+    expect((await post({ url: "https://127.0.0.1/good.json" })).status).toBe(400); // private literal
+    expect((await post({})).status).toBe(400);
+    expect((await post({ url: 42 })).status).toBe(400);
+  });
+
   it("concurrent duplicate and import requests allocate distinct names instead of overwriting", async () => {
     const stored = (name: string) => JSON.parse(readFileSync(join(dir, `.graph/${name}/graph.json`), "utf8"));
     const dup = (name: string, newName: string) => app.request(`/api/graphs/${name}/duplicate`, {
@@ -288,6 +320,23 @@ describe("API", () => {
     const refused = await app.request("/api/graphs/recipe-app-v1/run/stop", { method: "POST" });
     expect(refused.status).toBe(409);
     expect((await refused.json()).errors).toEqual(["the graph is not running"]);
+  });
+
+  it("run/stream stops its watchActions subscription when watchRun throws", async () => {
+    let actionsStopped = false;
+    const fake = {
+      run: {
+        watchActions: () => () => { actionsStopped = true; },
+        watchRun: async () => { throw new Error("watchRun blew up"); },
+      },
+    };
+    app = createApp({ projectDir: dir, engine: fake as any });
+    // The SSE response opens 200; the attach failure surfaces inside the stream, so wait for the cleanup.
+    const res = await app.request("/api/graphs/recipe-app-v1/run/stream");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/event-stream");
+    await vi.waitFor(() => expect(actionsStopped).toBe(true));
+    await res.body?.cancel();
   });
 
   it("POST /graphs/sample writes a sample graph + meta without a model", async () => {

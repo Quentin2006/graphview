@@ -506,6 +506,10 @@ setTimeout(() => process.exit(0), 500);
   it("checks raw and unwrapped commands for holds and locks, and holds a wrapped rm -rf", async () => {
     expect(classify('bash -c ":"; npm test').lock).toBe(true);
     expect(classify('bash -c ":"; rm -rf x').hold).toBe(true);
+    for (const cmd of ["rm -rf x", "rm -fr x", "rm -r -f x", "rm -f -r x", "rm -Rf x", "rm -fR x", "rm -rfx y", "rm --recursive --force x", "rm --force --recursive x", "rm -r --force x", "rm --recursive -f x", 'bash -c "rm -r -f x"'])
+      expect(classify(cmd).hold, cmd).toBe(true);
+    for (const cmd of ["rm -r x", "rm -f x", "rm -R x", "rm --recursive x", "rm --force x", "rm -- -rf", "rm -r -- -f x", "rm -r x; rm -f y"])
+      expect(classify(cmd).hold, cmd).toBeUndefined();
     expect(classify('bash -c "git clean -fd"').block).toMatch(/git history/);
     expect(classify('bash -c "npm test"').lock).toBe(true); // unwrapped LOCK
     expect(classify("rm x ../y").block).toMatch(/outside the project/); // raw OUTSIDE_WRITE

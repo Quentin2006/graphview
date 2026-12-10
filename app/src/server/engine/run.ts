@@ -697,7 +697,30 @@ const GIT_BLOCK = /\bgit(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--wo
 // The attached -t alternative requires preceding whitespace so a path component
 // ending in "t" (my-project/, my-first/) is not mistaken for a -t flag token.
 const OUTSIDE_WRITE = /\b(rm|mv|cp|mkdir|touch|tee|ln)\b[^;&|]*(?:\s|--[A-Za-z][\w-]*=|-[A-Za-z]=|\s-[A-Za-z]*t)['"]*(\/|\.\.['"]*(?:\/|(?=$|[\s;&|)'"`])))/;
-const HOLD = /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b|curl[^|;&]*\|\s*(sudo\s+)?(ba)?sh\b|wget[^|;&]*\|\s*(ba)?sh\b|\bnpm\s+publish\b/;
+const HOLD = /curl[^|;&]*\|\s*(sudo\s+)?(ba)?sh\b|wget[^|;&]*\|\s*(ba)?sh\b|\bnpm\s+publish\b/;
+
+/** Recursive+force rm in any spelling: split flags, `-rf`/`-Rf` clusters, `--recursive`/`--force`, stopped by `--`. */
+function rmRecursiveForce(command: string): boolean {
+  for (const m of command.matchAll(/\brm\b/g)) {
+    const rest = command.slice(m.index + m[0].length).split(/[;|&\n]/, 1)[0]!;
+    let recursive = false, force = false;
+    for (const raw of rest.trim().split(/\s+/).filter(Boolean)) {
+      const token = raw.replace(/^['"]+|['"]+$/g, "");
+      if (token === "--") break;
+      if (token.startsWith("--")) {
+        const name = token.slice(2).split("=")[0]!.toLowerCase();
+        if (name === "recursive") recursive = true;
+        else if (name === "force") force = true;
+      } else if (token.startsWith("-")) {
+        const cluster = token.slice(1).match(/^[A-Za-z]+/)?.[0] ?? "";
+        if (/[rR]/.test(cluster)) recursive = true;
+        if (cluster.includes("f")) force = true;
+      }
+      if (recursive && force) return true;
+    }
+  }
+  return false;
+}
 const LOCK = /\b(npm|pnpm|yarn|bun)\s+(install|ci|publish|test|run\s+build|run\s+test)\b|\bnpx\s+(?:--yes\s+)?prisma\s+(migrate|db)\b|\bdocker(\s+compose)?\s+/;
 const SHELL_WRAP = /(?:^|[\s;&|`(])(?:(?:bash|sh|zsh|dash)\s+-c|eval)\s+(['"])([\s\S]*?)\1/i;
 
@@ -721,7 +744,7 @@ export function classify(command: string): Classified {
     return { block: "the command writes outside the project folder" };
   // Hold and lock are independent: an approved `npm publish` still waits for the graph's command lock.
   return {
-    ...(HOLD.test(command) || HOLD.test(inner) ? { hold: true } : {}),
+    ...(HOLD.test(command) || HOLD.test(inner) || rmRecursiveForce(command) || rmRecursiveForce(inner) ? { hold: true } : {}),
     ...(LOCK.test(command) || LOCK.test(inner) ? { lock: true } : {}),
   };
 }

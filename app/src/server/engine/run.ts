@@ -3383,6 +3383,9 @@ export function createRunEngine(opts: RunEngineOptions): {
       // A model problem on a resumed node is fatal: make the next attempt start fresh.
       if (convId !== null) {
         const outgoing = convId;
+        // Follow the commit: the branches below (and the submit at the end) must not keep
+        // using the conversation this clears, or they run an unwanted turn in it.
+        convId = null;
         const folded = await foldedArchivedUsage(name, nodeId, outgoing);
         await harness.commit(async (tx) => {
           const d = await runDoc(tx, name);

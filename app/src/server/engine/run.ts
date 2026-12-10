@@ -827,7 +827,7 @@ function safeFile(root: string, rel: string): boolean {
 }
 
 /** Walk the project without following symlinks; only ordinary files are candidates for glob outputs. */
-async function projectFiles(root: string, limit = 20_000): Promise<string[]> {
+async function projectFiles(root: string, limit = runSettings().walkMaxFiles): Promise<string[]> {
   const out: string[] = [];
   const walk = async (dir: string): Promise<void> => {
     for (const e of await readdir(dir, { withFileTypes: true })) {

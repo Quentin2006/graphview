@@ -1958,13 +1958,15 @@ export function createRunEngine(opts: RunEngineOptions): {
     return publishLaneHead(name, nodeId, rec);
   }
 
-  /** Always publish HEAD, including commits the agent made before submitting a clean tree. */
-  async function publishLaneHead(name: string, nodeId: string, rec: NodeRunRec) {
+  /** Always publish HEAD, including commits the agent made before submitting a clean tree. `force`
+   *  merges even when the node has outgoing edges: a condition whose chosen route (or failure) leaves
+   *  no live edge never hands its lane to a child, so the lane is terminal and must reach the graph branch. */
+  async function publishLaneHead(name: string, nodeId: string, rec: NodeRunRec, force = false) {
     if (!rec.lane || !rec.branch) return { ok: true as const };
     const fetched = await fetchToHost({ hostRepo: projectDir, laneDir: rec.workspaceDir, branch: rec.branch, runner: gitRunner });
     if (!fetched.ok) return fetched;
     const graph = await readGraph(name);
-    if (graph && !graph.edges.some((e) => e.from === nodeId)) {
+    if (force || (graph && !graph.edges.some((e) => e.from === nodeId))) {
       const merged = await mergeGraphHead(name, fetched.sha);
       if (!merged.ok) return { ...merged, error: [merged.error, ...merged.conflicted].join("\n"), conflict: true };
     }
@@ -3841,8 +3843,9 @@ Do the work now.`;
   async function finalizeRoute(name: string, graph: Graph, id: string, rec: NodeRunRec): Promise<void> {
     const matching = graph.edges.filter((e) => e.from === id && e.route === rec.route);
     const backs = backEdges(graph).filter((e) => matching.includes(e));
-    // Publish any engine-merged incoming tips before a forward route can start its child.
-    const accepted = matching.length && !backs.length ? await publishLaneHead(name, id, rec) : null;
+    // Publish any engine-merged incoming tips before a forward route can start its child. A route
+    // with no matching edge ends the path, so its lane (carrying upstream work) is terminal: force it in.
+    const accepted = !backs.length ? await publishLaneHead(name, id, rec, !matching.length) : null;
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
       const r = d.nodes[id];
@@ -4269,6 +4272,14 @@ Do the work now.`;
         const routes: Record<string, string | undefined> = Object.fromEntries(graph.nodes.map((n) => [n.id, afterFails.nodes[n.id]?.route ?? undefined]));
         // A condition that failed to choose a route has no live outgoing edges; its paths settle as skipped.
         const deadSources = new Set(graph.nodes.filter((n) => nodeKind(n) === "condition" && statusOf(n.id) === "failed").map((n) => n.id));
+        // A failed condition hands its lane to no child either: publish it (best-effort — the node is
+        // already failed, and a conflicted merge stays visible to the Finish guard on the lane branch).
+        for (const id of deadSources) {
+          const rec = afterFails.nodes[id];
+          if (!rec) continue;
+          const published = await publishLaneHead(name, id, rec, true).catch(() => null);
+          if (!published?.ok) console.warn(`[graphview] graph "${name}": publishing the lane of failed condition "${id}" to the graph branch failed; its work stays on the lane branch.`);
+        }
         const routing = routingPass(graph, statuses, routes, deadSources);
         if (routing.skip.length) {
           await runtime.commit(async (tx) => {

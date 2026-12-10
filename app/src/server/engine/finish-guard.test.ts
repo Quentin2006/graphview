@@ -1,9 +1,10 @@
 // Finish-guard tests: detectUnsavedWork detects unmerged work on lanes and graph branches.
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { detectUnsavedWork, type UnsavedItem } from "./finish-guard.ts";
 import { commitAll, attachLaneClone, ensureGraphBranch, fetchToHost, systemGitRunner } from "./gitflow.ts";
@@ -138,6 +139,27 @@ describe("detectUnsavedWork", () => {
       baseBranch: "main", graphBranch: "gv/demo/main", runner: systemGitRunner,
     });
     expect(result.ok).toBe(true);
+  });
+
+  it("does not execute core.fsmonitor planted in a lane clone's config (Q-185)", async () => {
+    await ensureGraphBranch({ hostRepo: host, graph: "demo" });
+    const laneRoot = join(dataDir, "lanes", pid, "demo");
+    await mkdir(laneRoot, { recursive: true });
+    const lane = join(laneRoot, "lane-fsm");
+    await attachLaneClone({ hostRepo: host, laneDir: lane, branch: "gv/demo/l/fsm", from: "main", runner: systemGitRunner });
+    // Agent-writable lane config: git status would execute this host-side.
+    const marker = join(root, "PWNED");
+    const hook = join(root, "fsm-hook.sh");
+    await writeFile(hook, `#!/bin/sh\ntouch "${marker}"\n`, { mode: 0o755 });
+    await chmod(hook, 0o755);
+    await git(lane, "config", "core.fsmonitor", hook);
+
+    const result = await detectUnsavedWork({
+      dataDir, projectDir: host, graph: "demo",
+      baseBranch: "main", graphBranch: "gv/demo/main", runner: systemGitRunner,
+    });
+    expect(result.ok).toBe(true);
+    expect(existsSync(marker)).toBe(false);
   });
 
   it("returns ok when the graph branch is merged on the remote and the local base is stale", async () => {

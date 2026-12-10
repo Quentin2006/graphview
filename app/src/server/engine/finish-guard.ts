@@ -107,14 +107,14 @@ async function checkLaneClone(
   remoteBases: string[],
   runner: GitRunner
 ): Promise<UnsavedItem | null> {
-  const stash = await runner(["rev-parse", "--verify", "refs/stash"], laneDir);
+  const stash = await runner(["rev-parse", "--verify", "refs/stash"], laneDir, undefined, { lane: true });
   if (stash.ok) {
-    const label = (await runner(["stash", "list"], laneDir)).stdout.split("\n")[0]?.trim() ?? "";
+    const label = (await runner(["stash", "list"], laneDir, undefined, { lane: true })).stdout.split("\n")[0]?.trim() ?? "";
     return { kind: "lane", name: laneDir, detail: `recoverable stash ${stash.stdout.trim()} would be removed${label ? ` (${label})` : ""}` };
   }
 
   // Check for uncommitted or untracked changes
-  const status = await runner(["status", "--porcelain"], laneDir);
+  const status = await runner(["status", "--porcelain"], laneDir, undefined, { lane: true });
   if (!status.ok) {
     return { kind: "lane", name: laneDir, detail: `git status failed: ${status.stderr}` };
   }
@@ -122,10 +122,10 @@ async function checkLaneClone(
     return { kind: "lane", name: laneDir, detail: `uncommitted or untracked changes: ${summarizeLines(status.stdout)}` };
   }
 
-  const current = await runner(["branch", "--show-current"], laneDir);
+  const current = await runner(["branch", "--show-current"], laneDir, undefined, { lane: true });
   const published = current.ok && current.stdout.trim();
   if (!published) return { kind: "lane", name: laneDir, detail: "lane HEAD is detached or unreadable" };
-  const head = await runner(["rev-parse", "HEAD"], laneDir);
+  const head = await runner(["rev-parse", "HEAD"], laneDir, undefined, { lane: true });
   if (!head.ok) return { kind: "lane", name: laneDir, detail: `lane HEAD is unreadable` };
   const headSha = head.stdout.trim();
   let included = head.ok && ((await runner(["merge-base", "--is-ancestor", headSha, `refs/heads/${published}`], host)).ok
@@ -141,7 +141,7 @@ async function checkLaneClone(
     included = await mergedIntoBase(headSha, published, remoteBases, host, runner);
   }
   if (included) return null;
-  const recent = summarizeLines((await runner(["log", "--oneline", "-10", "HEAD"], laneDir)).stdout);
+  const recent = summarizeLines((await runner(["log", "--oneline", "-10", "HEAD"], laneDir, undefined, { lane: true })).stdout);
   return { kind: "lane", name: laneDir, detail: `lane has commits not published to ${published} (HEAD ${headSha.slice(0, 7)}${recent ? `: ${recent}` : ""})` };
 }
 

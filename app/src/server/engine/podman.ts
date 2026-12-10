@@ -10,6 +10,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { NodeMount } from "../../shared/types.ts";
+import { PROTECTED_HOME_SUBTREES, PROTECTED_MOUNT_SUBTREES } from "../../shared/validate.ts";
 
 const execFileAsync = promisify(execFile);
 const OUTPUT_TAIL = 64 * 1024;
@@ -234,8 +235,6 @@ export function canonicalMountPath(raw: string, home: string = homedir()): strin
 const PROTECTED_MOUNT_DIRS = [
   "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys", "/var", "/home", "/root",
 ] as const;
-// Home subpaths a container may read but never write.
-const SENSITIVE_HOME_DIRS = [".ssh", ".aws", ".gnupg", ".kube"] as const;
 
 const insideOrEqual = (root: string, p: string): boolean => p === root || p.startsWith(root + sep);
 
@@ -245,8 +244,9 @@ export type CanonicalMountsResult =
 
 /**
  * Canonicalise + authorise a lane's unioned mounts. Denies, on the resolved path: the filesystem
- * root, the home directory itself, any protected system directory or a parent of one (validate.ts
- * semantics), and — for rw only — anything inside ~/.ssh, ~/.aws, ~/.gnupg or ~/.kube. The same
+ * root, the home directory itself, any protected system directory or a parent of one, anything
+ * inside a protected credential/kernel subtree (ro included: a mounted file can be read), a
+ * credential home subtree or Graphview's config directory (or a parent of either). The same
  * canonical path twice with different modes is an error; with the same mode it dedupes silently.
  */
 export function resolveCanonicalMounts(
@@ -257,6 +257,13 @@ export function resolveCanonicalMounts(
   const home = canonicalMountPath(homeArg);
   // Protected dirs compared in both lexical and canonical form (/bin realpaths to /usr/bin).
   const protectedDirs = PROTECTED_MOUNT_DIRS.flatMap((d) => [...new Set([d, canonicalMountPath(d, homeArg)])]);
+  // Subtrees are resolved too: a symlinked component must not smuggle a credential store past the check.
+  const protectedSubtrees = [
+    ...PROTECTED_MOUNT_SUBTREES.map((dir) => ({ dir: canonicalMountPath(dir, homeArg), label: dir })),
+    ...PROTECTED_HOME_SUBTREES.map((seg) => ({ dir: canonicalMountPath(join(home, seg), homeArg), label: `~/${seg}` })),
+  ];
+  const configDir = process.env.GRAPHVIEW_CONFIG_DIR;
+  const configRoot = configDir ? canonicalMountPath(configDir, homeArg) : undefined;
   const byPath = new Map<string, NodeMount>();
   for (const m of mounts) {
     const resolved = canonicalMountPath(m.path, homeArg);
@@ -269,10 +276,12 @@ export function resolveCanonicalMounts(
     if (protectedHit) return refuse(`is the protected system directory "${protectedHit}"`);
     const parentHit = protectedDirs.find((d) => d.startsWith(resolved + sep));
     if (parentHit) return refuse(`is a parent of the protected system directory "${parentHit}"`);
-    if (m.mode === "rw") {
-      const hit = SENSITIVE_HOME_DIRS.find((seg) => insideOrEqual(join(home, seg), resolved));
-      if (hit) return refuse(`is inside the sensitive home directory "~/${hit}" and mounts are rw`);
-    }
+    const subtreeHit = protectedSubtrees.find((s) => insideOrEqual(s.dir, resolved));
+    if (subtreeHit) return refuse(`is inside the protected directory "${subtreeHit.label}"`);
+    const subtreeParentHit = protectedSubtrees.find((s) => s.dir.startsWith(resolved + sep));
+    if (subtreeParentHit) return refuse(`is a parent of the protected directory "${subtreeParentHit.label}"`);
+    if (configRoot && (insideOrEqual(configRoot, resolved) || configRoot.startsWith(resolved + sep)))
+      return refuse("is Graphview's config directory or a parent of it");
     const prev = byPath.get(resolved);
     if (prev) {
       if (prev.mode !== m.mode) {

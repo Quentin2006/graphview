@@ -87,6 +87,8 @@ describe("remote access: identity check", () => {
   it("does not treat a missing Host as local", () => {
     expect(decideHost(remoteOn, undefined, OTHER)).toMatchObject({ kind: "refuse", status: 403 });
     expect(decideHost(remoteOn, "", undefined)).toMatchObject({ kind: "refuse", status: 403 });
+    // With remote access off, no identity and no Host stays local (in-process test helpers send no Host).
+    expect(decideHost({ enabled: false, hosts: [], users: [] }, undefined, undefined)).toEqual({ kind: "local" });
     // And a present identity never falls back to local, whatever the Host.
     expect(decideHost(remoteOn, "127.0.0.1", OTHER)).toMatchObject({ kind: "refuse", status: 403 });
     expect(decideHost(remoteOn, "localhost", OTHER, "localhost")).toMatchObject({ kind: "refuse", status: 403 });

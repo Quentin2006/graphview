@@ -11,6 +11,22 @@ afterEach(async () => { await fixture?.dispose(); vi.unstubAllEnvs(); });
 
 const withReview = (review = milestone("m")) => graphOf([agent("a", "WRITE a.txt|visible diff; SUBMIT", ["a.txt"]), review], [edge("a", "m")]);
 
+/** The next open held gate for node m after `firstId` was decided; throws fast if the run ends instead. */
+const parkedAgain = (firstId: string) => until("re-parked gate for edited check", async () => {
+  const v = await fixture.view();
+  const item = v?.inbox.find((i) => i.kind === "held" && !i.resolved && i.node === "m" && i.id !== firstId);
+  if (item) return item;
+  if (v && ["done", "attention"].includes(v.status)) throw new Error(`run ended without re-parking: ${JSON.stringify(v.inbox)}`);
+  return undefined;
+});
+
+/** Rewrite node m's check in graph.json, as edit_graph can while the node is parked. */
+const editCheck = (check: string) => {
+  const saved = JSON.parse(readFileSync(join(fixture.repo, ".graph", "delivery", "graph.json"), "utf8"));
+  saved.nodes.find((n: any) => n.id === "m").output.check = check;
+  writeFileSync(join(fixture.repo, ".graph", "delivery", "graph.json"), JSON.stringify(saved));
+};
+
 it("shows the full graph diff in its visible review conversation, then waits for Allow", async () => {
   fixture = deliveryFixture(withReview());
   await fixture.open();
@@ -225,12 +241,12 @@ it("a risky-check Allow does not count for the host fallback: the fallback parks
   await fixture.open();
   await fixture.start();
   const risky = await fixture.inbox("m", "held");
-  expect(risky.id).toMatch(/^held-check-\d+$/);
+  expect(risky.id).toMatch(/^held-check-\d+-[0-9a-f]+$/);
   expect(risky.reason).toBe("risky check command");
   await fixture.engine.run.decideHeld("delivery", "m", risky.taskId!, true);
   // Container unavailable: the host fallback must park on its OWN gate, not reuse the Allow above.
   const fallback = await fixture.inbox("m", "held", risky.id);
-  expect(fallback.id).toMatch(/^held-check-host-\d+$/);
+  expect(fallback.id).toMatch(/^held-check-host-\d+-[0-9a-f]+$/);
   expect(fallback.reason).toMatch(/container unavailable/);
   // Parked at the fallback gate: the host check has not run yet (no failure raised).
   expect((await fixture.view())?.inbox.some((i) => i.kind === "raise")).toBe(false);
@@ -238,6 +254,50 @@ it("a risky-check Allow does not count for the host fallback: the fallback parks
   const run = await fixture.done();
   expect(run.nodes.m.status).toBe("done");
   expect(fixture.git(["show", "main:a.txt"])).toBe("visible diff");
+});
+
+it("re-parks a risky check whose command changed while its gate was open, instead of reusing the Allow", async () => {
+  setRunSettings({ raiseAfter: 1, mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.output.check = "rm -rf scratch; echo check-c1";
+  fixture = deliveryFixture(withReview(m));
+  await fixture.open();
+  await fixture.start();
+  const first = await fixture.inbox("m", "held");
+  expect(first.text).toBe("rm -rf scratch; echo check-c1");
+  editCheck("rm -rf scratch; echo check-c2");
+  await fixture.engine.run.decideHeld("delivery", "m", first.taskId!, true);
+  // The C1 Allow must not carry over: the edited command parks on its own gate, unrun.
+  const second = await parkedAgain(first.id);
+  expect(second.text).toBe("rm -rf scratch; echo check-c2");
+  expect(fixture.podman.execs.some((e) => e.join(" ").includes("check-c2"))).toBe(false);
+  await fixture.engine.run.decideHeld("delivery", "m", second.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  expect(fixture.podman.execs.some((e) => e.join(" ").includes("echo check-c2"))).toBe(true);
+  expect(fixture.podman.execs.some((e) => e.join(" ").includes("echo check-c1"))).toBe(false);
+});
+
+it("re-parks the milestone host fallback when the check changed after its gate opened", async () => {
+  setRunSettings({ raiseAfter: 1, mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.output.check = "echo host-c1; false";
+  fixture = deliveryFixture(withReview(m));
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  await fixture.open();
+  await fixture.start();
+  const first = await fixture.inbox("m", "held");
+  expect(first.text).toBe("echo host-c1; false");
+  editCheck("echo host-c2; false");
+  await fixture.engine.run.decideHeld("delivery", "m", first.taskId!, true);
+  const second = await parkedAgain(first.id);
+  expect(second.text).toBe("echo host-c2; false");
+  await fixture.engine.run.decideHeld("delivery", "m", second.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m).toMatchObject({ status: "held", checkFailures: 1 });
+  const raise = run.inbox.find((i) => i.kind === "raise");
+  expect(raise).toMatchObject({ reason: "check-failed", text: expect.stringContaining("host-c2") });
+  expect(raise!.text).not.toContain("host-c1");
 });
 
 it("fails the milestone check without running it on the host when the fallback is denied", async () => {

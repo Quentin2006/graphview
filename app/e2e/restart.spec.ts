@@ -55,15 +55,42 @@ test("a paused run stays paused across a server restart until resumed", async ({
   await server.restart();
   await page.goto(server.baseURL);
   await waitFor(async () => (await runView()).status, (status) => status === "paused", "paused state was not durable");
-  await new Promise((resolve) => setTimeout(resolve, 500));
-  expect((await runView()).status).toBe("paused");
+  const pausedUntil = Date.now() + 1_000;
+  while (Date.now() < pausedUntil) {
+    expect((await runView()).status, "run did not stay paused after restart").toBe("paused");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
   expect((await runView()).nodes.held?.status).toBe("waiting");
   const resume = await api.request(`${path}/run`, { method: "POST" });
   expect(resume.status, await resume.clone().text()).toBe(200);
-  const pending = await waitFor(async () => await live(), (run) => run.status === "done" || run.status === "attention" || run.inbox.some((i: any) => i.node === "held" && i.kind === "question" && !i.resolved));
-  const question = pending.inbox.find((i: any) => i.node === "held" && i.kind === "question" && !i.resolved);
-  if (question) await api.json(`${path}/nodes/held/answer`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ taskId: question.taskId, text: "Continue" }) });
+  // Pause resolves the parked question and aborts its tool, so resume continues the node
+  // instead of re-asking it: there is no question left to answer here.
   const finished = await waitFor(live, (run) => run.status === "done" || run.status === "attention");
   expect(finished.status, JSON.stringify(finished.inbox)).toBe("done");
   expect((await runView()).nodes).toMatchObject({ stable: { status: "done" }, held: { status: "done" } });
+});
+
+test("a parked question survives a server restart and is answered in the same conversation", async ({ page, server, api, createGraph, waitFor }) => {
+  const graphName = await createGraph({
+    ...qaStableRun,
+    nodes: qaStableRun.nodes.map((node) => ({ ...node, isolation: "host" as const,
+      ...(node.id === "held" ? { prompt: "DIRECTIVE: ASK Continue after the restart?; WRITE held.md|A benign result.; SUBMIT", output: { files: ["held.md"], summary: true } } : {}) })),
+  }, "restart-question");
+  const project = (await api.json<Array<{ id: string }>>("/api/projects"))[0]!;
+  const path = `/api/projects/${project.id}/graphs/${graphName}`;
+  const start = await api.request(`${path}/run`, { method: "POST" });
+  expect(start.status, await start.clone().text()).toBe(200);
+  const live = async () => (await api.json<any>(path)).live;
+  const parked = await waitFor(async () => (await live()).inbox.find((i: any) => i.node === "held" && i.kind === "question" && !i.resolved), Boolean, "node did not park on its question");
+
+  await server.restart();
+  await page.goto(server.baseURL);
+  const question = await waitFor(async () => (await live()).inbox.find((i: any) => i.node === "held" && i.kind === "question" && !i.resolved), Boolean, "parked question did not survive the restart");
+  expect(question.taskId).toBe(parked.taskId);
+  expect((await live()).status).not.toBe("done");
+  await api.json(`${path}/nodes/held/answer`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ taskId: question.taskId, text: "Continue" }) });
+  const finished = await waitFor(live, (run) => run.status === "done" || run.status === "attention");
+  expect(finished.status, JSON.stringify(finished.inbox)).toBe("done");
+  expect((await live()).nodes.held).toMatchObject({ status: "done", conversationId: parked.conversationId });
+  expect(await readFile(join(server.projectDir, "held.md"), "utf8")).toContain("A benign result.");
 });

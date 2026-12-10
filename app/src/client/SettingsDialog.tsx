@@ -1,16 +1,16 @@
 import "./attachments.css";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import type { FormEvent } from "react";
 import type {
   CustomEndpoint, EndpointApi, EndpointModel, HostReview, LoginState, LoginType, ModelOption, ModelRole, PodmanStatus, PrBackend, ProviderStatus, SettingsView,
 } from "./settingsApi.ts";
 import {
   answerLogin, cancelLogin, createAutomation, createEndpoint, deleteAutomation, deleteEndpoint, deleteProviderCredential, getLogin, getPodmanStatus, getProviders, getSettings, getWebhookStatus,
-  listAutomationTemplates, listAutomations, probeEndpoint, putProviderKey, putRunSettings, putSettings, putWebhookUrl, refreshModels, runAutomationNow, setAutomationEnabled, settingsErrText, startLogin, testEndpoint, updateAutomation, updateEndpoint, useModels,
+  endpointProbeInput, listAutomationTemplates, listAutomations, probeEndpoint, putProviderKey, putRunSettings, putSettings, putWebhookUrl, refreshModels, runAutomationNow, setAutomationEnabled, settingsErrText, startLogin, testEndpoint, updateAutomation, updateEndpoint, useModels,
 } from "./settingsApi.ts";
 import type { AutomationRecord, AutomationSchedule } from "../shared/automations.ts";
 import { checkAutomation } from "../shared/automations.ts";
-import { HOST_REVIEWS, PR_BACKENDS, RUN_NUMBER_SPECS, runSettingProblem, type RunSettings } from "../shared/settings.ts";
+import { HOST_REVIEWS, MODEL_ROLES, PR_BACKENDS, RUN_NUMBER_SPECS, runSettingProblem, type RunSettings } from "../shared/settings.ts";
 import { RUN_ADVANCED_GROUPS, RUN_GROUPS, humanizeBytes, humanizeResumeDelays, mergeSavedRunSetting, parseRunInput, runFieldInfo } from "./runSettings.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { refreshLines } from "./modelRefreshText.ts";
@@ -752,8 +752,24 @@ function relativeTime(timestamp: string): string {
   return `${days} day${days === 1 ? "" : "s"} ago`;
 }
 
+/** Apply a PUT /settings response without reverting model roles changed after it was sent:
+ *  roles in `stale` (applied locally since this request started) keep `prev`'s value; the
+ *  effective model is kept for every role whose fallback chain includes a stale role
+ *  (architect↔default fall back to each other, title falls back to both — server
+ *  `effective()` in engine/settings.ts). Everything else comes from the response. */
+export function mergeSettingsForRole(prev: SettingsView | null, next: SettingsView, stale: ReadonlySet<ModelRole>): SettingsView {
+  if (!prev || stale.size === 0) return next;
+  const out: SettingsView = { ...next, effective: { ...next.effective } };
+  const chainStale = stale.has("architectModel") || stale.has("defaultNodeModel");
+  for (const r of MODEL_ROLES) {
+    if (stale.has(r)) out[r] = prev[r];
+    if (chainStale || stale.has(r)) out.effective[r] = prev.effective[r];
+  }
+  return out;
+}
+
 function ModelsTab({ settings, models, onSettings, onChanged, focusAccount = null, endpoints, endpointsLoaded, onReloadModels }: {
-  settings: SettingsView | null; models: ModelOption[]; onSettings: (s: SettingsView) => void; onChanged: () => void;
+  settings: SettingsView | null; models: ModelOption[]; onSettings: Dispatch<SetStateAction<SettingsView | null>>; onChanged: () => void;
   focusAccount?: { id: string; key?: boolean } | null; endpoints: CustomEndpoint[]; endpointsLoaded: boolean; onReloadModels: () => Promise<void>;
 }) {
   const [status, setStatus] = useState<Partial<Record<ModelRole, "saving" | "saved" | "failed">>>({});
@@ -763,16 +779,29 @@ function ModelsTab({ settings, models, onSettings, onChanged, focusAccount = nul
   const [refreshError, setRefreshError] = useState("");
   const timers = useRef<Partial<Record<ModelRole, ReturnType<typeof setTimeout>>>>({});
   useEffect(() => () => { Object.values(timers.current).forEach((t) => t && clearTimeout(t)); }, []);
+  // Overlapping saves resolve out of order: per-role sequence drops a response superseded
+  // by a newer change to the SAME role; `appliedAt` marks roles applied since a request
+  // started so its full view cannot revert them (see mergeSettingsForRole).
+  const roleSeq = useRef<Partial<Record<ModelRole, number>>>({});
+  const appliedTick = useRef(0);
+  const appliedAt = useRef<Partial<Record<ModelRole, number>>>({});
 
   const change = async (role: ModelRole, ref: string | null) => {
+    const seq = (roleSeq.current[role] = (roleSeq.current[role] ?? 0) + 1);
+    const startedAt = appliedTick.current;
     clearTimeout(timers.current[role]);
     setStatus((s) => ({ ...s, [role]: "saving" }));
     setErrors((s) => ({ ...s, [role]: undefined }));
     try {
-      onSettings(await putSettings({ [role]: ref }));
+      const view = await putSettings({ [role]: ref });
+      if (roleSeq.current[role] !== seq) return; // superseded by a newer change to this role
+      const stale = new Set(MODEL_ROLES.filter((r) => (appliedAt.current[r] ?? 0) > startedAt));
+      onSettings((prev) => mergeSettingsForRole(prev, view, stale));
+      appliedAt.current[role] = ++appliedTick.current;
       setStatus((s) => ({ ...s, [role]: "saved" }));
       timers.current[role] = setTimeout(() => setStatus((s) => ({ ...s, [role]: undefined })), 2500);
     } catch (e) {
+      if (roleSeq.current[role] !== seq) return;
       setStatus((s) => ({ ...s, [role]: "failed" }));
       setErrors((s) => ({ ...s, [role]: settingsErrText(e) }));
     }
@@ -1204,6 +1233,7 @@ type ModelDraft = EndpointModel & { detectedImages?: boolean };
 
 function EndpointForm({ initial, onChanged, onClose }: { initial: CustomEndpoint | null; onChanged: () => void; onClose: () => void }) {
   const [id, setId] = useState<string | null>(initial?.id ?? null); // set once the endpoint exists on the server
+  const [saved, setSaved] = useState(initial ? { baseUrl: initial.baseUrl, api: initial.api } : null); // last persisted values; refreshed by persist()
   const [name, setName] = useState(initial?.name ?? "");
   const [baseUrl, setBaseUrl] = useState(initial?.baseUrl ?? "");
   const [api, setApi] = useState<EndpointApi>(initial?.api ?? "openai-completions");
@@ -1229,7 +1259,7 @@ function EndpointForm({ initial, onChanged, onClose }: { initial: CustomEndpoint
     } else {
       ep = await createEndpoint({ ...body, ...(keyMode === "set" && key.trim() ? { apiKey: key.trim() } : {}) });
     }
-    setId(ep.id); setHasKey(ep.hasKey);
+    setId(ep.id); setSaved({ baseUrl: ep.baseUrl, api: ep.api }); setHasKey(ep.hasKey);
     setKey(""); setKeyMode(ep.hasKey ? "keep" : "set");
     onChanged();
     return ep.id;
@@ -1257,11 +1287,11 @@ function EndpointForm({ initial, onChanged, onClose }: { initial: CustomEndpoint
     if (!baseUrl.trim()) { setError("Enter the base URL first."); return; }
     setBusy("fetch"); setError(""); setInfo(""); setResult(null);
     try {
-      const r = await probeEndpoint({
-        baseUrl: baseUrl.trim(), api,
-        ...(keyMode === "set" && key.trim() ? { apiKey: key.trim() } : {}),
-        ...(id && (keyMode === "keep" || (keyMode === "set" && !key.trim())) ? { endpointId: id } : {}),
-      });
+      const r = await probeEndpoint(endpointProbeInput({
+        id, saved, baseUrl, api,
+        apiKey: keyMode === "set" && key.trim() ? key.trim() : undefined,
+        useStoredKey: keyMode === "keep" || (keyMode === "set" && !key.trim()),
+      }));
       const have = new Set(models.map((m) => m.id.trim()));
       const added = r.models.filter((m) => !have.has(m));
       setModels((cur) => [...cur.filter((m) => m.id.trim()), ...added.map((m) => ({ id: m, ...(r.details?.[m]?.images !== undefined ? { images: r.details[m].images, detectedImages: true } : {}) }))]);

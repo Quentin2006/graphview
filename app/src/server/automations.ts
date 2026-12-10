@@ -513,12 +513,22 @@ export class AutomationService {
         }
         return entries.filter((d) => d.isDirectory() || d.isSymbolicLink()).map((d) => d.name);
       };
+      // Refuse a symlinked .graph (e.g. planted by an untrusted checkout): readdir/mkdir would
+      // follow it and write the instance outside the project. Checked again after mkdir (TOCTOU).
+      const graphDir = join(handle.projectDir, ".graph");
+      const graphDirSymlink = async (): Promise<boolean> => {
+        try { return (await lstat(graphDir)).isSymbolicLink(); }
+        catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return false; throw e; }
+      };
+      const symlinkRefusal = `.graph in "${handle.projectDir}" is a symlink; refusing to write the instance graph through it`;
+      if (await graphDirSymlink()) return { outcome: outcome("error", symlinkRefusal), handle };
       // Like app.ts graphNames(): graph folders plus Architect-owned drafts (data-dir graph folders).
       const taken = [
-        ...await dirNames(join(handle.projectDir, ".graph")),
+        ...await dirNames(graphDir),
         ...await dirNames(join(projectDataDir(handle.projectDir), "graphs")),
       ];
-      await mkdir(join(handle.projectDir, ".graph"), { recursive: true });
+      await mkdir(graphDir, { recursive: true });
+      if (await graphDirSymlink()) return { outcome: outcome("error", symlinkRefusal), handle };
       // Exclusive-create the instance dir (non-recursive mkdir): EEXIST, a symlinked entry
       // or a pre-existing graph.json means the name is taken — regenerate the next suffix
       // instead of overwriting an existing graph.json or following a planted symlink.
@@ -527,7 +537,7 @@ export class AutomationService {
         const graph: Graph = { ...structuredClone(entry.graph), name: instance, goal: rec.goal ?? entry.graph.goal };
         const checked = validateGraph(graph);
         if (!checked.ok) return { outcome: outcome("error", `template "${entry.name}" is not a valid graph: ${checked.errors.join("; ")}`), handle };
-        const dir = join(handle.projectDir, ".graph", instance);
+        const dir = join(graphDir, instance);
         try {
           await mkdir(dir);
         } catch (e) {

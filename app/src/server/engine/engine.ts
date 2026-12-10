@@ -15,6 +15,8 @@ import { buildItems, createItemBuildState, diffItems, SYSTEM_TURN, takeNewEntrie
 import { architectPrompt, listAvailableModels } from "./prompt.ts";
 import { projectDataDir } from "./paths.ts";
 import { createRunEngine, type RaiseEvent, type RunApi } from "./run.ts";
+import type { GitRunner } from "./gitflow.ts";
+import type { CliRunner } from "./podman.ts";
 import { capReport, formatNodeDetail, formatRunOverview, formatUnknownNode } from "./inspect.ts";
 import { checkSkillInput, findSkillMentions, SKILL_NAME_RE, type SkillScope } from "../../shared/skills.ts";
 import type { SkillStore } from "../skills.ts";
@@ -61,6 +63,9 @@ export interface EngineOptions {
   conversationOfGraph?(graphName: string): Promise<number | null>;
   /** Called by the edit_graph tool: validate (like propose_graph, goal unchanged) and write graph.json. Without it edit_graph is unavailable. */
   onEditGraph?(graphName: string, graph: unknown): Promise<EditGraphResult>;
+  /** Injected git/podman runners, forwarded to the run engine (tests never touch real Podman). */
+  gitRunner?: GitRunner;
+  podmanRunner?: CliRunner;
 }
 
 export interface Engine {
@@ -517,6 +522,8 @@ Do not write a chat reply for the user unless you need to say something that not
     worktreeRoot: join(dataDir, "worktrees"),
     context: BACKGROUND_CONTEXT,
     models: opts.models,
+    ...(opts.gitRunner ? { gitRunner: opts.gitRunner } : {}),
+    ...(opts.podmanRunner ? { podmanRunner: opts.podmanRunner } : {}),
     ...(opts.settings ? { resolveNodeModel: () => opts.settings!.resolveNodeModel() } : {}),
     // A raise becomes a hidden background turn of the graph's Architect (no Architect: the user handles it).
     ...(opts.conversationOfGraph ? {

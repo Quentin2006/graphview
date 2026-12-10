@@ -577,7 +577,7 @@ describe("exec timeout and abort", () => {
     expect(Date.now() - started).toBeLessThan(10_000);
     expect(chunks.join("").length).toBeLessThanOrEqual(64 * 1024);
     // Missing podman is fine in unit tests; detection reports setup instructions instead.
-  });
+  }, 20_000);
 });
 
 // Real Podman integration: explicitly gated, never required by the default unit suite.

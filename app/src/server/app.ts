@@ -19,6 +19,7 @@ import type { Engine } from "./engine/engine.ts";
 import type { Projects } from "./projects.ts";
 import { projectId } from "./engine/paths.ts";
 import { browseDir } from "./browse.ts";
+import { withGraphLock } from "./graphlock.ts";
 import type { ProjectSummary } from "../shared/projects.ts";
 import type { Models } from "@earendil-works/pi-ai";
 import { formatModel, parseModel, type ModelRef, type SettingsService } from "./engine/settings.ts";
@@ -126,12 +127,8 @@ const sampleGraph = (name: string): Graph => ({
 /** The graph routes of one project, relative to its mount point (/graphs, /graphs/:name/...). */
 function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultModel, resolveArchitectModel, models, settings, skills, library, automations }: ProjectContext): Hono {
     // One write per graph at a time: an approve, PUT or run cannot land between another's checks and write.
-    const pendingOps = new Map<string, Promise<unknown>>();
-    const keyed = <T>(name: string, fn: () => Promise<T>): Promise<T> => {
-      const run = (pendingOps.get(name) ?? Promise.resolve()).catch(() => {}).then(fn);
-      pendingOps.set(name, run);
-      return run.finally(() => { if (pendingOps.get(name) === run) pendingOps.delete(name); });
-    };
+    // Shared with the Architect's edit_graph (graphlock.ts), which runs in the engine outside this router.
+    const keyed = <T>(name: string, fn: () => Promise<T>): Promise<T> => withGraphLock(projectDir, name, fn);
 
     const graphNames = async (): Promise<string[]> => {
       const names = new Set<string>();

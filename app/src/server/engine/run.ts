@@ -14,6 +14,7 @@ import {
 import { createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-durable/tools";
 import picomatch from "picomatch";
 import { runSettings } from "./settings.ts";
+import { classifyModelFailure, isAuthModelFailure } from "./model-errors.ts";
 import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
 import { backEdges, effectiveIsolation, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
@@ -123,45 +124,8 @@ export function testFakeGh(): ReturnType<typeof import("../testing/fakeruntime.t
 }
 export function resetTestFakeGh(): void { fakeGhSingleton = undefined; }
 
-/**
- * Is this a model/provider error worth retrying in the SAME conversation? Auth, missing models, context overflow and
- * invalid requests are fatal: they need a configuration change or a fresh context. Everything matching a network,
- * timeout, rate-limit, overload or 5xx pattern is transient.
- */
-export function classifyModelFailure(reason: string | undefined, detail: string | undefined): string | null {
-  const text = `${reason ?? ""} ${detail ?? ""}`;
-  const lower = text.toLowerCase();
-  const fatal = [
-    /context (?:window|length) (?:overflow|exceeded)/, /maximum context length/, /prompt is too long/,
-    /token limit/, /input.*too long/, /invalid (?:request|api key|authentication)/,
-    /\b401\b/, /\b403\b/, /unauthorized/, /forbidden/, /permission[_ -]?denied/,
-    /model (?:not found|does not exist|is not available|unknown)/, /unknown model/, /insufficient (?:quota|balance|credits)/,
-  ];
-  if (fatal.some((re) => re.test(lower))) return null;
-  const transient = [
-    /\btimeout\b|timed?[ -]?out/, /\bETIMEDOUT\b/i, /\bECONN(?:RESET|REFUSED|ABORTED)\b/i,
-    /\bE(?:HOST|AI)_?NOTFOUND\b/i, /\bENOTFOUND\b/i, /\bEAI_AGAIN\b/i, /\bESOCKETTIMEDOUT\b/i,
-    /\bUND_ERR_[A-Z0-9_]+\b/i, /socket hang up/i, /connection (?:reset|refused|closed|lost)/i,
-    /network|connect(?:ion)? (?:error|failed)/i, /\bHTTP\s*(?:408|409|425|429|[5]\d\d)\b/i,
-    /overload/i, /rate limit/i, /throttl/i, /service unavailable/i, /bad gateway/i,
-    /temporar(?:y|ily)/i, /retry(?:able| later)/i,
-  ];
-  return transient.some((re) => re.test(text) || re.test(lower)) ? (detail || reason || "model error") : null;
-}
-
-/**
- * Conservative auth-failure match (401/403 status or a credential word tied to invalid/missing/rejected):
- * retrying can never fix a bad API key, so these fail terminally instead of consuming attempts.
- */
-export function isAuthModelFailure(reason: string | undefined, detail: string | undefined): boolean {
-  const lower = `${reason ?? ""} ${detail ?? ""}`.toLowerCase();
-  return [
-    /\b401\b/, /\b403\b/, /unauthori[sz]ed/,
-    /invalid (?:api[_ -]?key|authentication|credentials?)/, /invalid_credential/,
-    /(?:api[_ -]?key|authentication|credentials?) (?:is )?(?:invalid|missing|expired|rejected|incorrect)/,
-    /authentication (?:failed|error)/,
-  ].some((re) => re.test(lower));
-}
+// Failure classification lives in model-errors.ts; re-exported so existing importers (tests included) stay unchanged.
+export { classifyModelFailure, isAuthModelFailure } from "./model-errors.ts";
 
 // ---- durable shapes -----------------------------------------------------------------
 

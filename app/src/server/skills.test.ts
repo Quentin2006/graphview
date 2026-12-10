@@ -211,6 +211,26 @@ describe(".agents/skills", () => {
     }
   });
 
+  it("does not follow project .agents symlinks out of the project", async () => {
+    const outside = mkdtempSync(join(tmpdir(), "graphview-skills-outside-"));
+    try {
+      makeAgentsSkill(outside, "leak", formatSkillMd(input("leak", { content: "OUTSIDE-SECRET-CONTENT" })));
+      mkdirSync(join(projectDir, ".agents", "skills"), { recursive: true });
+      symlinkSync(join(outside, "leak"), join(projectDir, ".agents", "skills", "leak"), "dir");
+      expect(await store.get("leak", projectDir)).toBeUndefined();
+      expect((await store.listScope("project", projectDir)).map((s) => s.name)).not.toContain("leak");
+
+      mkdirSync(join(projectDir, ".agents", "skills", "file-leak"));
+      symlinkSync(join(outside, "leak", "SKILL.md"), join(projectDir, ".agents", "skills", "file-leak", "SKILL.md"));
+      expect(await store.get("file-leak", projectDir)).toBeUndefined();
+
+      // Links that stay inside the project still work.
+      makeAgentsSkill(join(projectDir, ".agents", "skills"), "inside-target", formatSkillMd(input("inside", { content: "inside body" })));
+      symlinkSync(join(projectDir, ".agents", "skills", "inside-target"), join(projectDir, ".agents", "skills", "inside"), "dir");
+      expect((await store.get("inside", projectDir))?.content).toBe("inside body");
+    } finally { rmSync(outside, { recursive: true, force: true }); }
+  });
+
   it("accepts long folded descriptions and extra frontmatter keys from .agents skills", async () => {
     const long = "x".repeat(400);
     makeAgentsSkill(agentsDir, "verbose", [

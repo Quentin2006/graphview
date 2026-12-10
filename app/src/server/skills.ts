@@ -44,6 +44,8 @@ interface SkillRoot {
   base: string;
   source: SkillSource;
   followLinks: boolean;
+  /** When set with followLinks, symlink targets must stay inside this directory. */
+  confine?: string;
 }
 
 /** Built-in skills ship next to this module (app/skills), not relative to the cwd. */
@@ -60,7 +62,8 @@ type Roots = SkillRoot[];
 
 /**
  * Read one <name>/SKILL.md. Managed folders stay strictly inside the root (no symlinks);
- * .agents folders are user-owned dotfiles and may be symlinked anywhere.
+ * .agents folders are user-owned dotfiles and may be symlinked anywhere, except a
+ * project .agents root, whose links must stay inside the project.
  */
 async function readSkillFile(root: SkillRoot, name: string): Promise<SkillInput | null> {
   if (!SKILL_NAME_RE.test(name)) return null;
@@ -79,8 +82,9 @@ async function readSkillFile(root: SkillRoot, name: string): Promise<SkillInput 
       ]);
       if (!isInside(realBase, realDir) || !isInside(realDir, realFile)) return null;
     } else {
-      await realpath(dir);
-      await realpath(file);
+      const [realBase, realDir, realFile] = await Promise.all([realpath(root.base), realpath(dir), realpath(file)]);
+      // A project .agents root is repository content: follow links only within the project.
+      if (root.confine && (!isInside(root.confine, realBase) || !isInside(realBase, realDir) || !isInside(realDir, realFile))) return null;
     }
     const text = await readFile(file, "utf8");
     const parsed = parseSkillMd(text, root.source === "agents");
@@ -151,9 +155,10 @@ export class SkillStore {
       ];
     }
     const managed = this.projectDirRoot(projectDir!);
+    const project = resolve(projectDir!);
     return [
       { base: managed, source: "graphview", followLinks: false },
-      { base: join(resolve(projectDir!), ".agents", "skills"), source: "agents", followLinks: true },
+      { base: join(project, ".agents", "skills"), source: "agents", followLinks: true, confine: project },
     ];
   }
 

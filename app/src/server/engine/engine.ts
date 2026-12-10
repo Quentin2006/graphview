@@ -11,7 +11,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { ConfineError, listFilesTool, readFileOrImage, searchTool } from "./confined.ts";
 import { acquireFileLock, LockHeldError } from "./filelock.ts";
-import { buildItems, diffItems, SYSTEM_TURN, USER_WITH_IMAGES, type ArchItem, type EntryLike, type StreamEvent } from "./items.ts";
+import { buildItems, createItemBuildState, diffItems, SYSTEM_TURN, USER_WITH_IMAGES, type ArchItem, type EntryLike, type StreamEvent } from "./items.ts";
 import { architectPrompt, listAvailableModels } from "./prompt.ts";
 import { projectDataDir } from "./paths.ts";
 import { createRunEngine, type RaiseEvent, type RunApi } from "./run.ts";
@@ -724,14 +724,21 @@ Do not write a chat reply for the user unless you need to say something that not
     async watch(id, listener) {
       const c = await conv(id);
       const w = await c.watch(ctx);
-      const known = new Map<number, EntryLike>();
-      for (const e of await allEntries(c)) known.set(e.id, e);
+      // The first value is a window of the newest entries; later values append to it. Entries never change once
+      // committed, so only new ids are added and the item list is never rebuilt from the whole transcript.
+      const state = createItemBuildState();
+      let lastId = -Infinity;
       let prev: ArchItem[] = [];
       let busy = false;
       const rebuild = (view: any): StreamEvent[] => {
-        for (const e of view.entries as EntryLike[]) known.set(e.id, e);
+        const fresh: EntryLike[] = [];
+        for (const e of view.entries as EntryLike[]) {
+          if (e.id <= lastId) continue;
+          fresh.push(e);
+          lastId = e.id;
+        }
         const live = view.docs?.["pi.live"];
-        const next = buildItems([...known.values()].sort((a, b) => a.id - b.id), live, view.docs?.["pi.inbox"] as any);
+        const next = buildItems(fresh, live, view.docs?.["pi.inbox"] as any, state);
         const events = diffItems(prev, next);
         prev = next;
         const nowBusy = live?.run !== undefined;

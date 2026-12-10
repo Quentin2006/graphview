@@ -203,9 +203,22 @@ export interface InboxLike { items?: ReadonlyArray<{ id: number | string; mode: 
  * order after everything else. Limits: notes/notifications queued the same way are not shown, and a queued
  * message that the agent never consumes (run failed) stays queued until the next input places it.
  */
-export function buildItems(entries: readonly EntryLike[], live: any, inbox?: InboxLike | null): ArchItem[] {
-  const items: ArchItem[] = [];
-  const toolAt = new Map<string, { at: number; startedAt?: number }>();
+export interface ItemBuildState {
+  items: ArchItem[];
+  toolAt: Map<string, { at: number; startedAt?: number }>;
+}
+
+/** An empty state for incremental item building: pass it to `buildItems` with each new batch of entries. */
+export const createItemBuildState = (): ItemBuildState => ({ items: [], toolAt: new Map() });
+
+/**
+ * `state` (optional) carries the items and tool positions of entries already added: new entries append to it instead
+ * of rebuilding the whole transcript. Entries are immutable once committed, so a long-lived watcher can call this
+ * with each new window and pay only for what arrived.
+ */
+export function buildItems(entries: readonly EntryLike[], live: any, inbox?: InboxLike | null, state?: ItemBuildState): ArchItem[] {
+  const items = state?.items ?? [];
+  const toolAt = state?.toolAt ?? new Map<string, { at: number; startedAt?: number }>();
   for (const e of entries) {
     const m = e.model?.[0];
     if (e.kind === SYSTEM_TURN) continue;
@@ -263,12 +276,13 @@ export function buildItems(entries: readonly EntryLike[], live: any, inbox?: Inb
       }
     }
   }
-  // Running tools show their output so far.
+  // Running tools show their output so far. `out` is a copy: the live answer is not part of the durable state.
+  const out = items.slice();
   for (const slot of Array.isArray(live?.tools) ? live.tools : []) {
     const found = toolAt.get(slot?.callId);
-    const it = found === undefined ? undefined : items[found.at];
-    if (it && it.kind === "tool" && it.status === "running" && typeof slot.output === "string" && slot.output) {
-      it.output = it.tool === "shell" ? tail(slot.output, MAX_OUTPUT_CHARS()) : head(slot.output, MAX_OUTPUT_CHARS());
+    const it = found === undefined ? undefined : out[found.at];
+    if (found && it && it.kind === "tool" && it.status === "running" && typeof slot.output === "string" && slot.output) {
+      out[found.at] = { ...it, output: it.tool === "shell" ? tail(slot.output, MAX_OUTPUT_CHARS()) : head(slot.output, MAX_OUTPUT_CHARS()) };
     }
   }
   const msg = live?.generation?.message;
@@ -279,20 +293,20 @@ export function buildItems(entries: readonly EntryLike[], live: any, inbox?: Inb
     let textAt = -1;
     parts.forEach((p, i) => {
       if (p?.type === "text") {
-        if (textAt < 0) textAt = items.length;
+        if (textAt < 0) textAt = out.length;
         liveText += String(p.text ?? "");
       } else if (p?.type === "thinking") {
-        items.push({
+        out.push({
           id: `lr${i}`, kind: "reasoning", text: p.redacted ? "" : head(String(p.thinking ?? ""), MAX_REASONING_CHARS()),
           status: i === parts.length - 1 ? "running" : "done",
         });
       }
     });
-    if (liveText.trim()) items.splice(textAt, 0, { id: "live", kind: "ai", text: liveText });
+    if (liveText.trim()) out.splice(textAt, 0, { id: "live", kind: "ai", text: liveText });
   }
   const fail = live?.runFailure;
-  if (fail && !live?.run) items.push({ id: `fail${fail.taskId}`, kind: "sys", text: `Run stopped: ${fail.reason}${fail.detail ? ` (${fail.detail})` : ""}` });
-  const seen = new Set(items.map((i) => i.id));
+  if (fail && !live?.run) out.push({ id: `fail${fail.taskId}`, kind: "sys", text: `Run stopped: ${fail.reason}${fail.detail ? ` (${fail.detail})` : ""}` });
+  const seen = new Set(out.map((i) => i.id));
   for (const q of inbox?.items ?? []) {
     if (q.mode !== "steer" && q.mode !== "followUp") continue;
     if (q.entry?.kind && q.entry.kind !== USER_WITH_IMAGES) continue; // a note or notification, not a message of the user
@@ -303,9 +317,9 @@ export function buildItems(entries: readonly EntryLike[], live: any, inbox?: Inb
     const id = token ? `u${token}` : `q${q.id}`;
     if (seen.has(id)) continue; // the entry exists already: the inbox and the transcript were read a moment apart
     seen.add(id);
-    items.push({ id, kind: "user", text, ...(images ? { images } : {}), queued: true });
+    out.push({ id, kind: "user", text, ...(images ? { images } : {}), queued: true });
   }
-  return items;
+  return out;
 }
 
 /**

@@ -11,7 +11,7 @@ import {
 import type { AutomationRecord, AutomationSchedule } from "../shared/automations.ts";
 import { checkAutomation } from "../shared/automations.ts";
 import { HOST_REVIEWS, MODEL_ROLES, PR_BACKENDS, RUN_NUMBER_SPECS, runSettingProblem, type RunSettings } from "../shared/settings.ts";
-import { RUN_ADVANCED_GROUPS, RUN_GROUPS, humanizeBytes, humanizeResumeDelays, parseRunInput, runFieldInfo } from "./runSettings.ts";
+import { RUN_ADVANCED_GROUPS, RUN_GROUPS, humanizeBytes, humanizeResumeDelays, mergeSavedRunSetting, parseRunInput, runFieldInfo } from "./runSettings.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { refreshLines } from "./modelRefreshText.ts";
 import { api, projectApi, type GraphSummary, type ProjectSummary } from "./api.ts";
@@ -217,8 +217,8 @@ export function SettingsDialog({ onClose, projectId, initialTab = "models", invo
           {/* WebhookCard stays mounted (hidden) off-tab, like RunTab, so a typed URL survives tab switches. */}
           <div hidden={tab !== "models"}><WebhookCard /></div>
           {settings?.run ? <div hidden={tab !== "run"}>
-            <RunTab run={settings.run} hostReview={settings.hostReview ?? "ask"} onSettings={setSettings} onSaved={(_key, next) => setSettings((prev) => prev
-              ? { ...prev, run: next } : prev)} />
+            <RunTab run={settings.run} hostReview={settings.hostReview ?? "ask"} onSettings={setSettings} onSaved={(key, next) => setSettings((prev) => prev?.run
+              ? { ...prev, run: mergeSavedRunSetting(prev.run, key, next) } : prev)} />
           </div> : tab === "run" && <div className="set-note">{settings ? "Run settings are unavailable." : "Loading settings…"}</div>}
           {tab === "containers" && <ContainersTab settings={settings} onSettings={setSettings} />}
           {tab === "skills" && <SkillsTab currentProject={projectId ?? null} />}
@@ -1396,7 +1396,7 @@ function EndpointForm({ initial, onChanged, onClose }: { initial: CustomEndpoint
  * Skills are folders of markdown instructions. Globals apply everywhere; project skills replace a global
  * skill of the same name. Both lists are loaded here and refreshed after every change.
  */
-function SkillsTab({ currentProject }: { currentProject: string | null }) {
+export function SkillsTab({ currentProject }: { currentProject: string | null }) {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [project, setProject] = useState(currentProject ?? "");
   const [globals, setGlobals] = useState<Skill[] | null>(null);
@@ -1417,13 +1417,24 @@ function SkillsTab({ currentProject }: { currentProject: string | null }) {
     }).catch((e) => setError(skillsErrText(e)));
   }, []);
 
+  // A reload may only apply its result if it is the newest one AND still belongs to the selected
+  // project: switching projects (or a slow first request) must never overwrite the current list.
+  const projectRef = useRef(project);
+  projectRef.current = project;
+  const reloadSeq = useRef(0);
   const reload = useCallback(async () => {
+    // A remove/reset reload started from the previous project's closure must not touch this project.
+    if (project !== projectRef.current) return;
+    const seq = ++reloadSeq.current;
     if (!project) { setGlobals([]); setLocals([]); setError(""); return; }
+    const mine = () => seq === reloadSeq.current && project === projectRef.current;
     setError("");
+    setGlobals(null); setLocals(null);
     try {
       const [g, l] = await Promise.all([globalSkills.list(), projectSkills(`/api/projects/${encodeURIComponent(project)}`).listProject()]);
+      if (!mine()) return;
       setGlobals(g); setLocals(l);
-    } catch (e) { setError(skillsErrText(e)); }
+    } catch (e) { if (mine()) setError(skillsErrText(e)); }
   }, [project]);
   useEffect(() => { void reload(); }, [reload]);
 
@@ -1493,7 +1504,7 @@ function SkillsTab({ currentProject }: { currentProject: string | null }) {
               <span className="pill">all projects</span>
             </div>
             <div className="set-help">Stored in your Graphview config, available in every project.</div>
-            {globals === null && <div className="set-note">Loading…</div>}
+            {globals === null && (error ? <div className="set-note">Could not load global skills.</div> : <div className="set-note">Loading…</div>)}
             {globals?.length === 0 && <div className="set-note">No global skills yet.</div>}
             {globals?.map((s) => (
               <SkillCard key={s.name} skill={s} scope="global" overrides={false}
@@ -1518,7 +1529,7 @@ function SkillsTab({ currentProject }: { currentProject: string | null }) {
               </label>
             </div>
             <div className="set-help">Only in this project. A project skill with a global name overrides it here.</div>
-            {locals === null && <div className="set-note">Loading…</div>}
+            {locals === null && (error ? <div className="set-note">Could not load project skills.</div> : <div className="set-note">Loading…</div>)}
             {locals?.length === 0 && <div className="set-note">No project skills yet.</div>}
             {locals?.map((s) => (
               <SkillCard key={s.name} skill={s} scope="project" overrides={globalNames.has(s.name)}

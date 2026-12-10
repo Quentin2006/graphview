@@ -53,19 +53,30 @@ function pathScore(wanted: string, cand: string): number | null {
 async function suggestNearest(root: string, wanted: string): Promise<string[]> {
   const want = wanted.split(sep).join("/").replace(/\/+$/, "");
   if (!want || want === ".") return [];
+  let rootReal: string;
+  try { rootReal = await realpath(root); } catch { return []; }
   const cands = new Set<string>();
-  try { for (const f of (await listProjectFiles(root)).files) cands.add(f.split(sep).join("/")); } catch { /* fall through to parent listing */ }
+  try { for (const f of (await listProjectFiles(rootReal)).files) cands.add(f.split(sep).join("/")); } catch { /* fall through to parent listing */ }
   const parent = dirname(want);
   try {
-    for (const e of await readdir(parent === "." ? root : join(root, parent), { withFileTypes: true }))
-      cands.add(parent === "." ? e.name : `${parent}/${e.name}`);
+    // Same confinement rule as resolveInside: a symlinked parent escaping the root is never listed.
+    const realParent = await realpath(parent === "." ? rootReal : join(rootReal, parent));
+    if (inside(rootReal, realParent)) {
+      for (const e of await readdir(realParent, { withFileTypes: true }))
+        cands.add(parent === "." ? e.name : `${parent}/${e.name}`);
+    }
   } catch { /* parent itself may be missing; project files above still cover it */ }
-  return [...cands]
+  const scored = [...cands]
     .map((c) => ({ c, s: pathScore(want, c) }))
     .filter((x): x is { c: string; s: number } => x.s !== null)
-    .sort((a, b) => a.s - b.s || a.c.localeCompare(b.c))
-    .slice(0, 3)
-    .map((x) => x.c);
+    .sort((a, b) => a.s - b.s || a.c.localeCompare(b.c));
+  // Keep only candidates that exist now and resolve inside the root (drops deleted-but-tracked files and escaping symlinks).
+  const out: string[] = [];
+  for (const { c } of scored) {
+    if (out.length >= 3) break;
+    try { if (inside(rootReal, await realpath(join(rootReal, c)))) out.push(c); } catch { /* gone now */ }
+  }
+  return out;
 }
 
 async function notExistMessage(root: string, p: string, wanted = p): Promise<string> {
@@ -105,7 +116,8 @@ const numbered = (lines: string[], from1: number, count: number) =>
 export function editAnchorHint(text: string, oldText: string): string {
   const lines = text.split("\n");
   const oldLines = oldText.split("\n");
-  const norm = (s: string) => s.trim().replace(/\s+/g, " ");
+  // Slice before normalizing so very long lines stay cheap to compare; the hint shows exact original lines regardless.
+  const norm = (s: string) => s.slice(0, 500).trim().replace(/\s+/g, " ");
   const nLines = lines.map(norm), nOld = oldLines.map(norm);
   const shown = Math.min(oldLines.length, 10);
   // Whitespace-only difference: a window matching once each line's whitespace is collapsed.
@@ -114,19 +126,32 @@ export function editAnchorHint(text: string, oldText: string): string {
       return `the text differs only in whitespace at line ${i + 1} — retry with the exact text from there:\n${numbered(lines, i + 1, shown)}`;
     }
   }
-  // Closest window: positional line matches, tie-broken by whole-window edit distance on the first line.
+  // Closest window: positional line matches, tie-broken by edit distance on the first line.
+  // Distance is quadratic, so it runs only for windows that tie or beat the best match count,
+  // on a short prefix, under a total cell budget, over a bounded prefix of the file.
+  const scanMax = Math.min(lines.length, 2_000); // shortcut: gigantic files get a prefix scan, upgrade if misses reported
+  const cmpLines = Math.min(oldLines.length, 50);
+  let distBudget = 4_000_000;
+  const firstDist = (i: number): number => {
+    const a = (nOld[0] ?? "").slice(0, 120), b = (nLines[i] ?? "").slice(0, 120);
+    const cost = (a.length + 1) * (b.length + 1);
+    if (cost > distBudget) return Infinity;
+    distBudget -= cost;
+    return editDistance(a, b);
+  };
   let best = 0, bestMatches = -1, bestFirstDist = Infinity;
-  const scanMax = Math.min(lines.length, 20_000); // shortcut: gigantic files get a prefix scan, upgrade if misses reported
   for (let i = 0; i + oldLines.length <= scanMax; i++) {
     let matches = 0;
-    for (let k = 0; k < oldLines.length; k++) if (nOld[k] === nLines[i + k]) matches++;
-    const firstDist = editDistance((nOld[0] ?? "").slice(0, 300), (nLines[i] ?? "").slice(0, 300));
-    if (matches > bestMatches || (matches === bestMatches && firstDist < bestFirstDist)) { best = i; bestMatches = matches; bestFirstDist = firstDist; }
+    for (let k = 0; k < cmpLines; k++) if (nOld[k] === nLines[i + k]) matches++;
+    if (matches < bestMatches) continue;
+    const d = firstDist(i);
+    if (matches > bestMatches || d < bestFirstDist) { best = i; bestMatches = matches; bestFirstDist = d; }
+    if (bestMatches === cmpLines) break;
   }
   if (bestMatches <= 0 && oldLines.length > 1) {
     // No window lines up: fall back to the single most similar line to the first old line.
     let bi = 0, bd = Infinity;
-    for (let i = 0; i < scanMax; i++) { const d = editDistance((nOld[0] ?? "").slice(0, 300), (nLines[i] ?? "").slice(0, 300)); if (d < bd) { bd = d; bi = i; } }
+    for (let i = 0; i < scanMax; i++) { const d = firstDist(i); if (d < bd) { bd = d; bi = i; if (d === 0) break; } }
     best = bi;
   }
   const end = Math.min(best + oldLines.length, lines.length);

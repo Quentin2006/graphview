@@ -3,7 +3,7 @@
 // Agents share durable lane clones along sequential paths. Only milestones deliver the graph to its base.
 import { spawn } from "node:child_process";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { withoutAbortSignal, type Context } from "@earendil-works/chord/context";
 import { arr, bool, num, obj, opt, str, union } from "@earendil-works/pi-schema";
@@ -32,7 +32,7 @@ import {
 } from "./workspaces.ts";
 import { branchRoots, branchChanges, emptyJoinState, groupForJoin, joinInstructions, joinSummary, mergeBranch, pickerFirstMessage, resolverFirstMessage, type JoinState } from "./join.ts";
 import { graphPrInstructions, graphPrMessage, reviewSnapshot, type ReviewSnapshot } from "./milestone.ts";
-import { addWorktree, gitInfo, removeWorktree, snapshot } from "./worktree.ts";
+import { addWorktree, gitInfo, linkDeps, removeWorktree, snapshot } from "./worktree.ts";
 import { reopenSkipped, routeNames, routeInstructions, routingPass } from "./condition.ts";
 import {
   attachLaneClone, commitAll, createCheckpointCommit, deleteGraphBranches, fetchToHost,
@@ -1893,12 +1893,27 @@ export function createRunEngine(opts: RunEngineOptions): {
     containerUnavailable?: string;
   }
 
+  /** Seed a fresh check worktree with the host checkout's installed `node_modules` (gitignored,
+   *  so a plain worktree lacks them and the networkless check cannot install). The returned
+   *  read-only mounts put each linked source at its host path inside the check container, so
+   *  the absolute symlinks resolve there; candidate code cannot mutate the host install. */
+  async function seedCheckDeps(dir: string): Promise<{ mounts: NodeMount[]; linked: string[] }> {
+    const linked = await linkDeps(projectDir, dir).catch(() => [] as string[]);
+    const rels = new Set(linked);
+    try { if (lstatSync(join(dir, "node_modules")).isSymbolicLink()) rels.add("node_modules"); } catch { /* no seed (yet) */ }
+    return {
+      mounts: [...rels].map((rel) => ({ path: join(projectDir, rel), mode: "ro" as const, why: "milestone check dependencies (read-only)" })),
+      linked,
+    };
+  }
+
   /** Host execution of a milestone check; reached only through the held-check-host gate (see submit_output). */
   async function runMilestoneCheckOnHost(command: string, head: string, signal?: AbortSignal): Promise<MilestoneCheckResult> {
     const parent = await mkdtemp(join(dataDir, "milestone-check-"));
     const dir = join(parent, "tree");
     try {
       await addWorktree(projectDir, dir, head);
+      await seedCheckDeps(dir);
       return await runShell(command, checkTimeoutMs(), signal, dir);
     } catch (err) {
       signal?.throwIfAborted();
@@ -1913,7 +1928,7 @@ export function createRunEngine(opts: RunEngineOptions): {
    *  (the milestone temp worktree, or the milestone-resolver worktree). The caller owns `dir`;
    *  candidate code never runs on the host implicitly. */
   async function runCheckInContainer(command: string, dir: string, signal?: AbortSignal,
-    meta?: { graph?: string; node?: string; dockerfileRefs?: string[] }): Promise<MilestoneCheckResult> {
+    meta?: { graph?: string; node?: string; dockerfileRefs?: string[] }, mounts?: NodeMount[]): Promise<MilestoneCheckResult> {
     try {
       const dockerfileText = meta?.dockerfileRefs ? await dockerfileTextAtRefs(meta.dockerfileRefs) : undefined;
       const image = await ensureImage({
@@ -1922,7 +1937,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       });
       if (!image.ok) return { ok: false, out: image.error, code: 125, killed: false, groupAlive: false, containerUnavailable: image.error };
       const checked = await runEphemeralCheck({
-        image: image.tag, dir, command, timeoutMs: checkTimeoutMs(), signal, runner: podmanRunner,
+        image: image.tag, dir, command, timeoutMs: checkTimeoutMs(), signal, runner: podmanRunner, mounts,
         labels: {
           "graphview.project": shortHash, "graphview.server": opts.serverId ?? "graphview",
           ...(meta?.graph ? { "graphview.graph": meta.graph } : {}),
@@ -1946,7 +1961,8 @@ export function createRunEngine(opts: RunEngineOptions): {
     const dir = join(parent, "tree");
     try {
       await addWorktree(projectDir, dir, head);
-      return await runCheckInContainer(command, dir, signal, meta);
+      const { mounts } = await seedCheckDeps(dir);
+      return await runCheckInContainer(command, dir, signal, meta, mounts);
     } catch (err) {
       signal?.throwIfAborted();
       return { ok: false, out: (err as Error).message, code: 125, killed: false, groupAlive: false };
@@ -2223,9 +2239,10 @@ export function createRunEngine(opts: RunEngineOptions): {
           if (node.output.check) {
             // Snapshot before the check: commitResolverTree's `add -A` must never publish files the
             // check itself wrote outside the conflicted set.
+            const seeded = await seedCheckDeps(dir);
             const preCheckStatus = await resolverStatus(dir);
             let result = await trackCheck(Number(api.conversationId), runCheckInContainer(node.output.check, dir, context.abortSignal,
-              { graph: name, node: where.node, dockerfileRefs: [state.head, state.target] }));
+              { graph: name, node: where.node, dockerfileRefs: [state.head, state.target] }, seeded.mounts));
             if (result.containerUnavailable !== undefined) {
               // Same fail-closed fallback as the milestone check, but its OWN gate: an Allow of the
               // risky-check gate above (user or auto-reviewer) never counts as consent to run
@@ -2247,6 +2264,8 @@ export function createRunEngine(opts: RunEngineOptions): {
               }
               result = await trackCheck(Number(api.conversationId), runShell(node.output.check, checkTimeoutMs(), context.abortSignal, dir));
             }
+            // Drop the dep symlinks before the failure/commit steps: `git add -A` must never publish them.
+            for (const rel of seeded.linked) await unlink(join(dir, rel)).catch(() => {});
             const failure = checkFailure(node.output.check, result);
             if (failure) return failCheck(failure, result.groupAlive);
             const postCheckStatus = await resolverStatus(dir);

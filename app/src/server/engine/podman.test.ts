@@ -464,6 +464,17 @@ describe("runEphemeralCheck", () => {
     expect(calls.at(-1)).toEqual(["rm", "-f", "gv-check-1"]);
   });
 
+  it("mounts seeded deps read-only at their host paths so worktree symlinks resolve inside", async () => {
+    const { runner, calls } = scripted(async () => ok("checked\n"));
+    const result = await runEphemeralCheck({
+      image: "graphview-abc", dir, command: "npm test", timeoutMs: 5_000, runner, name: "gv-check-deps",
+      mounts: [{ path: "/host/project/node_modules", mode: "ro", why: "milestone check dependencies (read-only)" }],
+    });
+    expect(result.ok).toBe(true);
+    const run = calls.find((c) => c[0] === "run")!;
+    expect(run.join(" ")).toContain("-v /host/project/node_modules:/host/project/node_modules:ro");
+  });
+
   it("rms the container after an exec failure, without marking it unavailable", async () => {
     const { runner, calls } = scripted(async () => fail("boom\n", 1));
     const result = await runEphemeralCheck({ image: "i", dir, command: "npm test", timeoutMs: 5_000, runner, name: "gv-check-2" });

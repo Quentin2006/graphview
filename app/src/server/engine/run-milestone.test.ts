@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { agent, deliveryFixture, edge, graphOf, milestone, until } from "../testing/delivery.ts";
 import { setRunSettings } from "./settings.ts";
@@ -8,6 +8,15 @@ let fixture: ReturnType<typeof deliveryFixture>;
 afterEach(async () => { await fixture?.dispose(); vi.unstubAllEnvs(); });
 
 const withReview = (review = milestone("m")) => graphOf([agent("a", "WRITE a.txt|visible diff; SUBMIT", ["a.txt"]), review], [edge("a", "m")]);
+
+/** Install a fake dependency in the host checkout (gitignored, as a real install would be). */
+const installPkg = (f: typeof fixture) => {
+  mkdirSync(join(f.repo, "node_modules", "pkg"), { recursive: true });
+  writeFileSync(join(f.repo, "node_modules", "pkg", "index.js"), "module.exports = { value: 'pkg-loaded' };\n");
+  writeFileSync(join(f.repo, ".gitignore"), "node_modules\n");
+  f.git(["add", ".gitignore"]);
+  f.git(["commit", "-qm", "ignore deps"]);
+};
 
 it("shows the full graph diff in its visible review conversation, then waits for Allow", async () => {
   fixture = deliveryFixture(withReview());
@@ -189,6 +198,39 @@ it("runs the milestone check in an ephemeral networkless container, not on the h
   expect(mount).toMatch(/^(\/.+):\1:rw$/);
   expect(mount).toContain("milestone-check-");
   expect(fixture.podman.calls).toContainEqual(["rm", "-f", exec![0]]);
+});
+
+it("seeds the milestone check worktree with host node_modules, mounted read-only into the container", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.output.check = "node -e \"require('pkg')\"";
+  fixture = deliveryFixture(withReview(m));
+  installPkg(fixture);
+  await fixture.open();
+  await fixture.start();
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  const exec = fixture.podman.execs.find((e) => e.join(" ").includes("require('pkg')"))!;
+  const runCall = fixture.podman.calls.find((c) => c[0] === "run" && c.includes(exec[0]))!;
+  const deps = join(fixture.repo, "node_modules");
+  expect(runCall.join(" ")).toContain(`-v ${deps}:${deps}:ro`);
+});
+
+it("runs a dependency-using milestone check on the host fallback with seeded node_modules", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.output.check = "node -e \"if (require('pkg').value !== 'pkg-loaded') process.exit(1)\"";
+  fixture = deliveryFixture(withReview(m));
+  installPkg(fixture);
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  await fixture.open();
+  await fixture.start();
+  const held = await fixture.inbox("m", "held");
+  expect(held.id).toMatch(/^held-check-host-/);
+  await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  expect(fixture.git(["show", "main:a.txt"])).toBe("visible diff");
 });
 
 it("runs the milestone check on the host only after Allow when no check container is available", async () => {

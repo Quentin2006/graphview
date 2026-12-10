@@ -440,6 +440,8 @@ export interface RunEphemeralCheckArgs {
   runner?: CliRunner;
   name?: string;
   labels?: Record<string, string>;
+  /** Extra mounts (e.g. host-installed deps the candidate tree symlinks to), at their host paths. */
+  mounts?: NodeMount[];
 }
 
 export interface EphemeralCheckResult {
@@ -452,13 +454,13 @@ export interface EphemeralCheckResult {
  * One-off, networkless container for a single check command, reusing the lane machinery
  * (buildRunArgs/startLaneContainer, so the rootless user mapping is the lanes': container
  * root maps to the host user and written files stay host-owned). `podman rm -f` always runs
- * once the container started, so a timeout/abort cannot orphan it. No ports, no extra
- * mounts, no env file: the candidate tree is the only host path inside.
+ * once the container started, so a timeout/abort cannot orphan it. No ports, no env
+ * file: the candidate tree (plus any seeded-dep mounts) is the only host path inside.
  */
 export async function runEphemeralCheck(args: RunEphemeralCheckArgs): Promise<EphemeralCheckResult> {
   const name = args.name ?? `gv-check-${randomUUID().slice(0, 12)}`;
   const started = await startLaneContainer({
-    name, image: args.image, laneDir: args.dir, workdir: args.dir, mounts: [],
+    name, image: args.image, laneDir: args.dir, workdir: args.dir, mounts: args.mounts ?? [],
     labels: { ...args.labels, "graphview.check": "1" },
     publishedPorts: [], network: "none",
     ...(args.runner ? { runner: args.runner } : {}),

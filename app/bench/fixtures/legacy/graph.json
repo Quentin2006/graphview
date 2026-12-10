@@ -1,0 +1,9 @@
+{
+  "name": "bench-fixture-legacy",
+  "goal": "Legacy fixture graph",
+  "version": 1,
+  "nodes": [
+    { "id": "old", "title": "Old", "prompt": "run it", "kind": "command", "command": "true", "input": { "files": [] }, "output": { "files": [], "summary": true } }
+  ],
+  "edges": []
+}

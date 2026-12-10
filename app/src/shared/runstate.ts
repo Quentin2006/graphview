@@ -93,6 +93,10 @@ export interface LiveNode {
   /** Back-edge pass counts keyed by target node ID on the source condition. */
   loopPasses?: Record<string, number>;
   checkFailures?: number;
+  /** Workspace marker (tree/diff fingerprint) at the previous failed output check; null/absent on old runs. */
+  lastCheckFailSha?: string | null;
+  /** Consecutive check failures whose submission made no file changes since the previous failed check. */
+  noProgressChecks?: number;
   /** Effective isolation of this node's execution ("container" by default). */
   isolation?: NodeIsolation;
   /** Lane id and container used by this node (container nodes). */

@@ -35,6 +35,60 @@ The sections below are the specification. Where the implementation deliberately 
   the old commit-tool candidate logic remains only for replaying pre-existing run states.
   `approve: false` still gates the final graph-PR merge through the inbox.
 
+## Dependency cache (host lanes, E1 / BUG-6)
+
+Host-isolation lanes no longer each pay a full install. When a host lane is prepared
+(`prepareNodeLane` in `run.ts`, after inputs are merged) and has no complete
+`node_modules` (a tree stamped with a marker naming the current hash — see Hit),
+the engine calls `ensureLaneDeps` (`app/src/server/engine/deps-cache.ts`):
+
+* Key: `sha256` over every directory with both `package.json` and
+  `package-lock.json` governing the lane (the root and first-level subdirs such as
+  `app/` — a lone lockfile with no matching `package.json` participates in nothing);
+  entries live in `<dataDir>/deps/<hash>/` with a `.complete` marker naming the hash.
+  Changing a lockfile (or `package.json`) is a different key, so stale entries are
+  simply never read again. The key also mixes in the Node version, since native
+  deps differ across it. A cache entry is trusted only when its marker names its
+  own hash and every expected tree is present.
+* Hit: `node_modules` trees are **copied** from the entry into the lane, each via a
+  temp dir under `<dataDir>/deps/.lane-tmp/` (outside the lane, so a leftover can
+  never be picked up by `git add -A`) renamed into place, so an interrupted copy
+  never leaves a partial tree behind. All copies use `verbatimSymlinks: true`:
+  relative links inside `node_modules` (`.bin/*`, workspace links) stay relative
+  and resolve inside the destination tree — without it, `fs.cp` rewrites them to
+  absolute paths into the source lane/cache entry, which break when that source
+  is removed or pruned. Copies, not the legacy fork path's symlinks
+  (`linkDeps`): lane commits use plain `git add -A`, which would record an outside
+  symlink as a change, and a shared symlink would let one lane's install mutate the
+  others. A lane tree counts as ready only with the completion marker stamped after
+  a full install/copy into it, naming the current hash.
+* Miss: `npm ci` runs once per governing manifest dir (e.g. in `app/`) under a
+  cross-process file lock (`<hash>.lock`, so concurrent lanes cannot corrupt or
+  duplicate the entry — readers copy under it too, and prune skips locked entries).
+  The install runs in a staging dir sibling to the manifest dir (only
+  `package.json`/`package-lock.json`/`.npmrc` are copied in) and its
+  `node_modules` is swapped into the lane only after the install succeeds, so a
+  failed install — `npm ci` wipes its target's `node_modules` first — leaves the
+  lane's existing deps intact. The installed trees are then copied to a cache
+  publish staging dir (`<hash>.tmp-…`), stamped with the `.complete` marker, and
+  atomically renamed into `<dataDir>/deps/<hash>/`. Failures are best-effort —
+  prep never blocks on them and the agent can install itself. Other
+  managers/trees are left to the agent.
+* Sweep: every `ensureLaneDeps` call — including the "present" fast path for an
+  already-ready lane — first sweeps temp dirs older than an hour left by
+  hard-killed runs (cache publish stagings, lane-copy temps in
+  `<dataDir>/deps/.lane-tmp/`, and legacy lane-local / install-staging dirs).
+  Younger dirs, and publish stagings whose hash lock is held, are left alone.
+* Bound: after each publish, oldest entries are pruned down to 3 (skipping any in
+  use). Delete `<dataDir>/deps` any time to reset manually.
+
+Container lanes are unchanged: the cache is not mounted into containers because
+host-built `node_modules` may contain platform-specific binaries that do not run
+in the image, and a read-only mount would need container-fingerprint/mount changes
+in `podman.ts`. Container agents keep installing in their own clone.
+
+---
+
 ## 0. Scope and the agreed decisions (unchanged)
 
 A. **Isolation.** Every agent, command and join node runs in a rootless Podman container by
@@ -90,9 +144,10 @@ the base only after the user approves in the inbox (approve defaults to true for
 this model). The milestone `scope` option is dropped or ignored; document how old graphs behave.
 
 E. **Container image.** `.graph/Dockerfile` in the project if present, else bundled
-`app/docker/Dockerfile`, based on `debian:stable-slim` with git, curl, ca-certificates,
+`app/docker/Dockerfile`, based on `debian:stable-slim` pinned by `@sha256:` digest with git, curl, ca-certificates,
 build-essential, python3, python3-pip, python3-venv, Node LTS + npm, ripgrep, jq, iproute2 (for
-`ss`), procps. Images tagged by content hash, built lazily with `podman build`, cached. The image
+`ss`), procps. Debian's PEP 668 marker (`EXTERNALLY-MANAGED`) is removed so plain `pip install`
+works in a lane; `python3-venv` remains available for isolated environments. The bundled image is multi-arch: the Node tarball follows the build architecture (amd64 → x64, arm64 → arm64, via `TARGETARCH` with a `dpkg` fallback) and is verified against `SHASUMS256.txt` (`sha256sum -c`) before extraction. Images tagged by content hash, built lazily with `podman build`, cached. The image
 is rebuilt when a merged commit changes `.graph/Dockerfile`, and a lane's container is recreated
 at its next node start (the clone persists; running processes are lost). Nothing is automatic
 about Dockerfile edits: a node that finds a needed tool may add it to `.graph/Dockerfile` itself,
@@ -735,7 +790,7 @@ Existing style: project router under `/api/projects/:pid/...`, `NAME_RE` validat
 
 | Route | Request | Response |
 | --- | --- | --- |
-| `POST /api/projects/:pid/graphs/:name/finish` | none | `{ ok: true, previousStatus: string }` or `{ errors }` (404 no graph, 409 if not finishable) |
+| `POST /api/projects/:pid/graphs/:name/finish` | `{ force?: boolean }` (400 if `force` is present and not a boolean; same for `POST .../run/reset`) | `{ ok: true, previousStatus: string }` or `{ errors }` (400 bad `force`, 404 no graph, 409 if not finishable) |
 | `POST /api/projects/:pid/graphs/:name/reopen` | none | `{ ok: true, status: string }` or `{ errors }` (409 unless `finished`) |
 | `GET /api/projects/:pid/graphs/:name/containers` | none | `{ containers: LaneInspection[] }`; `[]` when graph has no lanes; 404 no graph |
 | `GET /api/projects/:pid/graphs/:name/containers/:lane` | none | `{ container: LaneInspection }` or 404 |
@@ -805,12 +860,13 @@ Update the `propose_graph` example object to show optional `isolation`, `review`
 ## 10. Container image file (`app/docker/Dockerfile`)
 
 ```
-FROM debian:stable-slim
+FROM debian:stable-slim@sha256:a64d9dbf633e2a2503afac76be521dc25d9b5765150b30d31a3914d4ae969cab
 RUN apt-get update && apt-get install -y --no-install-recommends \
       git curl ca-certificates build-essential python3 python3-pip python3-venv \
       ripgrep jq iproute2 procps \
     && rm -rf /var/lib/apt/lists/*
-# Node LTS + npm: install from nodejs.org tarball (curl is present) or NodeSource; pin LTS major.
+RUN rm -f /usr/lib/python3*/EXTERNALLY-MANAGED   # PEP 668: let pip install without a venv
+# Node LTS + npm: install from nodejs.org tarball, verified against SHASUMS256.txt before extraction; pin LTS major.
 ```
 No `sudo` required (root inside maps to host user). No host env baked in. `.graph/Dockerfile`,
 when present, replaces this file entirely for that project; agents are responsible for their own

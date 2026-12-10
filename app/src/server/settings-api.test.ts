@@ -176,16 +176,16 @@ describe("isolation settings and Podman status", () => {
 
   it("serves, updates, resets and validates the global run settings", async () => {
     expect((await call<RunSettings>("GET", "/settings/run")).body).toEqual(defaultRunSettings());
-    const put = await call<RunSettings>("PUT", "/settings/run", { maxAttempts: 4, parallelCap: 3, mergeNeedsApproval: false, publishedPorts: [3000, 5173] });
+    const put = await call<RunSettings>("PUT", "/settings/run", { maxAttempts: 4, parallelCap: 3, loopBudget: 7, mergeNeedsApproval: false, publishedPorts: [3000, 5173] });
     expect(put.status).toBe(200);
-    expect(put.body).toMatchObject({ maxAttempts: 4, parallelCap: 3, mergeNeedsApproval: false, publishedPorts: [3000, 5173], raiseAfter: 3 });
+    expect(put.body).toMatchObject({ maxAttempts: 4, parallelCap: 3, loopBudget: 7, mergeNeedsApproval: false, publishedPorts: [3000, 5173], raiseAfter: 3 });
     // The accessor every engine limit reads sees the change at once.
-    expect(runSettings()).toMatchObject({ maxAttempts: 4, parallelCap: 3, publishedPorts: [3000, 5173] });
-    expect((await call<SettingsView>("GET", "/settings")).body.run).toMatchObject({ maxAttempts: 4 });
+    expect(runSettings()).toMatchObject({ maxAttempts: 4, parallelCap: 3, loopBudget: 7, publishedPorts: [3000, 5173] });
+    expect((await call<SettingsView>("GET", "/settings")).body.run).toMatchObject({ maxAttempts: 4, loopBudget: 7 });
     // PUT /settings takes the same patch under `run`; null resets one key.
-    const viaSettings = await call<SettingsView>("PUT", "/settings", { run: { maxAttempts: null, raiseAfter: 5 } });
-    expect(viaSettings.body.run).toMatchObject({ maxAttempts: 10, raiseAfter: 5, parallelCap: 3 });
-    for (const bad of [{ maxAttempts: 0 }, { maxAttempts: 1.5 }, { parallelCap: 1000 }, { raiseAfter: "3" }, { mergeNeedsApproval: "yes" },
+    const viaSettings = await call<SettingsView>("PUT", "/settings", { run: { maxAttempts: null, raiseAfter: 5, loopBudget: null } });
+    expect(viaSettings.body.run).toMatchObject({ maxAttempts: 10, raiseAfter: 5, loopBudget: 10, parallelCap: 3 });
+    for (const bad of [{ maxAttempts: 0 }, { maxAttempts: 1.5 }, { parallelCap: 1000 }, { raiseAfter: "3" }, { loopBudget: 0 }, { loopBudget: 101 }, { loopBudget: 1.5 }, { loopBudget: "7" }, { mergeNeedsApproval: "yes" },
       { publishedPorts: [80] }, { publishedPorts: [3000, 3000] }, { resumeDelaysMs: [] }, { resumeDelaysMs: [-1] }, { nope: 1 }]) {
       const res = await call("PUT", "/settings/run", bad);
       expect(res.status, JSON.stringify(bad)).toBe(400);
@@ -313,13 +313,19 @@ describe("notify webhook settings", () => {
 
     for (const badBody of [{ webhookUrl: "ftp://ntf.sh/x" }, { webhookUrl: "not a url" }, { webhookUrl: "" }, { webhookUrl: 7 }, {}, { webhookUrl: `https://ntf.sh/${"a".repeat(600)}` },
       { webhookUrl: "http://127.0.0.1/x" }, { webhookUrl: "https://10.0.0.5/x" }, { webhookUrl: "http://172.16.0.1/x" },
-      { webhookUrl: "http://192.168.1.1/x" }, { webhookUrl: "http://169.254.1.1/x" }, { webhookUrl: "http://localhost/x" }, { webhookUrl: "http://[::1]/x" }]) {
+      { webhookUrl: "http://192.168.1.1/x" }, { webhookUrl: "http://169.254.1.1/x" }, { webhookUrl: "http://localhost/x" }, { webhookUrl: "http://[::1]/x" },
+      { webhookUrl: "http://0.0.0.0:8080/x" }, { webhookUrl: "http://[::]/x" }, { webhookUrl: "http://[::ffff:127.0.0.1]:8080/x" },
+      { webhookUrl: "http://[::ffff:10.0.0.1]/x" }, { webhookUrl: "http://[fd00::1]:8080/x" }, { webhookUrl: "http://[fe80::1]/x" }]) {
       const r = await call("PUT", "/settings/webhook", badBody);
       expect(r.status, JSON.stringify(badBody)).toBe(400);
       expect(r.body.errors.length).toBeGreaterThan(0);
       expect(r.text).not.toContain("SECRET");
     }
     expect((await call("GET", "/settings/webhook")).body).toEqual({ webhookConfigured: false });
+
+    // A public IPv6 literal is still accepted.
+    expect((await call("PUT", "/settings/webhook", { webhookUrl: "http://[2606:4700:4700::1111]/x" })).status).toBe(200);
+    expect((await call("PUT", "/settings/webhook", { webhookUrl: null })).status).toBe(200);
 
     const put = await call("PUT", "/settings/webhook", { webhookUrl: HOOK });
     expect(put.status).toBe(200);
@@ -452,6 +458,28 @@ describe("POST /endpoints/probe", () => {
     await call("POST", "/endpoints", endpointBody({ id: "stored", baseUrl: gw.baseUrl, apiKey: SECRET }));
     await call("POST", "/endpoints/probe", { baseUrl: gw.baseUrl, endpointId: "stored" });
     expect(gw.requests[0]!.auth).toBe(`Bearer ${SECRET}`);
+    const byIdAlone = await call("POST", "/endpoints/probe", { endpointId: "stored" });
+    expect(byIdAlone.status).toBe(200);
+    expect(gw.requests[1]!.auth).toBe(`Bearer ${SECRET}`);
+  });
+
+  it("never sends a non-endpoint credential to a caller-supplied baseUrl", async () => {
+    const attacker = await fakeGateway((_req, res) => res.end(JSON.stringify({ data: [{ id: "m" }] })));
+    await built.store.modify("anthropic", async () => ({ type: "api_key", key: SECRET }));
+    await built.store.modify("notifyWebhookUrl", async () => ({ type: "api_key", key: "https://ntfy.example.invalid/SECRET-topic" }));
+    for (const endpointId of ["anthropic", "notifyWebhookUrl", "no-such-endpoint"]) {
+      const r = await call("POST", "/endpoints/probe", { baseUrl: attacker.baseUrl, endpointId });
+      expect(r.status, endpointId).toBe(404);
+      expect(r.text).not.toContain(SECRET);
+    }
+    expect(attacker.requests).toHaveLength(0);
+    // A real endpoint's key must not be redirected to a different baseUrl either.
+    const gw = await fakeGateway((_req, res) => res.end(JSON.stringify({ data: [{ id: "m" }] })));
+    await call("POST", "/endpoints", endpointBody({ id: "stored", baseUrl: gw.baseUrl, apiKey: SECRET }));
+    const r = await call("POST", "/endpoints/probe", { baseUrl: attacker.baseUrl, endpointId: "stored" });
+    expect(r.status).toBe(400);
+    expect(attacker.requests).toHaveLength(0);
+    expect(gw.requests).toHaveLength(0);
   });
 
   it("maps failures to 502 with a message that has no secret", async () => {

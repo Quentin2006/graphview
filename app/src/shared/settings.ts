@@ -97,6 +97,7 @@ export interface NumberSpec { default: number; min: number; max: number; unit?: 
 export const RUN_NUMBER_SPECS = {
   maxAttempts: { default: 10, min: 1, max: 100, label: "Max attempts per node" },
   raiseAfter: { default: 3, min: 1, max: 50, label: "Raise to the Architect after N failures" },
+  loopBudget: { default: 10, min: 1, max: 100, label: "Stop a loop after N passes" },
   parallelCap: { default: 2, min: 1, max: 16, label: "Nodes running at once" },
   checkTimeoutSec: { default: 600, min: 1, max: 3600, unit: "seconds", label: "Check command: timeout" },
   // file tools (confined read/list/search)
@@ -334,8 +335,8 @@ export interface LoginState {
 /** Body of POST /logins/:sid/answer. */
 export interface LoginAnswer { promptId: string; text: string }
 
-/** POST /endpoints/probe. `endpointId` reuses that endpoint's stored key when no apiKey is given. */
-export interface ProbeInput { baseUrl: string; apiKey?: string; api?: EndpointApi; endpointId?: string }
+/** POST /endpoints/probe. `endpointId` must name a custom endpoint: it reuses that endpoint's stored key (when no apiKey is given) and probes its stored baseUrl/api; a body baseUrl/api, when given, must match the stored ones. */
+export interface ProbeInput { baseUrl?: string; apiKey?: string; api?: EndpointApi; endpointId?: string }
 export interface DetectedCapabilitiesView { images?: boolean; contextWindow?: number; maxTokens?: number; reasoning?: boolean; name?: string }
 export interface ProbeResult { models: string[]; details?: Record<string, DetectedCapabilitiesView> }
 

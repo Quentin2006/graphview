@@ -64,6 +64,7 @@ function flakyModels(failFirst = 0, errorText = CONNECT_TIMEOUT, onlyWhenPrompt?
     }
     if (action?.startsWith("ASK ")) return fauxAssistantMessage(fauxToolCall("ask_user", { question: action.slice(4) }), { stopReason: "toolUse" });
     if (action?.startsWith("BASH ")) return fauxAssistantMessage(fauxToolCall("bash", { command: action.slice(5) }), { stopReason: "toolUse" });
+    if (action === "HANG") return new Promise<any>((resolve) => { setTimeout(() => resolve(fauxAssistantMessage(fauxToolCall("submit_output", { files, summary: "done" }), { stopReason: "toolUse" })), 3_000); });
     if (action === "APPROVE") return fauxAssistantMessage(fauxToolCall("submit_output", { files: [], summary: "Looks good", verdict: "approve" }), { stopReason: "toolUse" });
     return fauxAssistantMessage("idle.");
   };
@@ -514,6 +515,38 @@ describe("node conversation resume", () => {
     expect((flaky.state() - firstRunCalls) * 3).toBe(firstRunCalls * 2);
     expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("A");
     expect(readFileSync(join(dir, "c.txt"), "utf8")).toBe("C");
+  }, 60_000);
+
+  it("run-from-here aborts the discarded node's live conversation instead of leaving it running", async () => {
+    // The blocked check raises the node to held (graph attention) while its conversation is still
+    // live: the model is mid-call (HANG resolves after 3s with another submit). Run-from-here must
+    // abort that conversation like retryNode does, so the pending submit never lands in it.
+    await setup(graphOf([
+      agent("a", "WRITE a.txt|ok; SUBMIT; HANG", ["a.txt"], "git commit -m x"),
+    ]));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const held = await until("node held with a live conversation", async () => {
+      const v = await view("g");
+      return v?.status === "attention" && v.nodes.a?.status === "held" && v.nodes.a.conversationId ? v : null;
+    });
+    const oldId = held.nodes.a.conversationId!;
+    // The re-run completes cleanly: no hang, benign check.
+    const graphPath = join(dir, ".graph", "g", "graph.json");
+    const graphJson = JSON.parse(readFileSync(graphPath, "utf8"));
+    graphJson.nodes[0].prompt = "DIRECTIVE: WRITE a.txt|v2; SUBMIT";
+    graphJson.nodes[0].output.check = "test -f a.txt";
+    writeFileSync(graphPath, JSON.stringify(graphJson, null, 2));
+    const res = await post("/api/graphs/g/nodes/a/run-from-here", {});
+    expect(res.status).toBe(200);
+    expect(res.body.reset).toEqual(["a"]);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("done");
+    expect(done.nodes.a.conversationId).not.toBe(oldId);
+    await sleep(5_000); // past the 3s hang: an unaborted old conversation would submit again by now
+    const oldItems = (await engine!.items(oldId)).items as any[];
+    expect(oldItems.filter((i) => i.kind === "tool" && i.name === "submit_output")).toHaveLength(1);
+    expect(oldItems.some((i) => i.kind === "sys" && /Run stopped: aborted/.test(i.text ?? ""))).toBe(true);
+    expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("v2");
   }, 60_000);
 
   it("run-from-here: 404 for unknown graph/node and 409 while the graph is running", async () => {

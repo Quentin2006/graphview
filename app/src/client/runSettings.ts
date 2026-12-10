@@ -3,7 +3,7 @@ import { RUN_NUMBER_SPECS, type NumberSpec, type RunSettings } from "../shared/s
 type Key = keyof RunSettings;
 export const RUN_GROUPS: ReadonlyArray<{ title: string; help: string; keys: readonly Key[] }> = [
   { title: "Scheduling & approval", help: "Control concurrency and when runs need attention.",
-    keys: ["maxAttempts", "raiseAfter", "parallelCap", "mergeNeedsApproval", "checkTimeoutSec"] },
+    keys: ["maxAttempts", "raiseAfter", "loopBudget", "parallelCap", "mergeNeedsApproval", "checkTimeoutSec"] },
   { title: "Budgets", help: "Warn or pause a run when its total token use passes a limit. 0 turns a limit off.",
     keys: ["tokenWarnAt", "tokenStopAt"] },
   { title: "Crash recovery & preview ports", help: "Set the automatic resume schedule and which container ports can be reached from the host.",
@@ -43,13 +43,19 @@ export function runFieldInfo(key: Key): { label: string; help: string } {
   const spec: NumberSpec = RUN_NUMBER_SPECS[key];
   const range = `${spec.min.toLocaleString()}–${spec.max.toLocaleString()}${spec.unit ? ` ${spec.unit}` : ""}.`;
   if (key === "maxAttempts") return { label: spec.label, help: `Retry a failed step up to this many times. ${range}` };
-  if (key === "raiseAfter") return { label: "Escalate after N failures", help: `Counts check failures or loop passes. ${range}` };
+  if (key === "raiseAfter") return { label: "Escalate after N failures", help: `Counts check failures. ${range}` };
+  if (key === "loopBudget") return { label: "Stop a loop after N passes", help: `Raises when a loop's pass count reaches or exceeds this budget. Loops are not affected by the failure limit above. ${range}` };
   if (key === "parallelCap") return { label: spec.label, help: `Steps running in parallel. ${range}` };
   if (key === "checkTimeoutSec") return { label: "Check commands time out after (seconds)", help: `For agent, join and milestone output.check commands. ${range}` };
   if (key === "tokenWarnAt") return { label: "Warn at (tokens, 0 = off)", help: `0 = off. Totals cover node conversations (not the Architect); the stop limit takes effect at settle boundaries — in-flight generation is not interrupted. ${range}` };
   if (key === "tokenStopAt") return { label: "Stop run at (tokens, 0 = off)", help: `0 = off. Totals cover node conversations (not the Architect); the stop limit takes effect at settle boundaries — in-flight generation is not interrupted. ${range}` };
   const dropped = DROP_LABEL_PREFIX.has(key) ? spec.label.replace(/^[^:]+:\s*/, "") : spec.label;
   return { label: dropped.charAt(0).toUpperCase() + dropped.slice(1), help: range };
+}
+
+/** Apply a PUT response without reverting fields saved by a request that overlapped it. */
+export function mergeSavedRunSetting(prev: RunSettings, key: Key, saved: RunSettings): RunSettings {
+  return { ...prev, [key]: saved[key] };
 }
 
 /** "10s, 30s, 1m, 2m, 5m" for the default resume delays (display only; storage stays ms csv). */

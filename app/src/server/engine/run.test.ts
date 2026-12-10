@@ -308,10 +308,13 @@ fs.appendFileSync(process.env.GV_CHECK_LOG, 'BSTART ' + process.pid + ' ' + n + 
     expect(done.nodes.a.status).toBe("done");
   }, 120_000);
 
-  it("node bash and check shells do not inherit the server's provider keys", async () => {
+  it("node bash and check shells drop provider keys but keep session, SSH agent and proxy variables", async () => {
+    vi.stubEnv("SSH_AUTH_SOCK", "ssh-agent-sock");
+    vi.stubEnv("HTTP_PROXY", "http://proxy.test:3128");
+    vi.stubEnv("WAYLAND_DISPLAY", "wayland-test");
     await setup({ name: "g", goal: "scrubbed env", version: 1, edges: [], nodes: [
-      node("a", "A", "BASH printenv OPENCODE_API_KEY > env.txt || true; SUBMIT", ["env.txt"],
-        `test -z "$OPENCODE_API_KEY" && test ! -s env.txt`),
+      node("a", "A", "BASH printenv OPENCODE_API_KEY > env.txt || true; BASH printenv SSH_AUTH_SOCK HTTP_PROXY WAYLAND_DISPLAY > session.txt || true; SUBMIT", ["env.txt", "session.txt"],
+        `test -z "$OPENCODE_API_KEY" && test ! -s env.txt && test "$SSH_AUTH_SOCK" = ssh-agent-sock && test "$HTTP_PROXY" = http://proxy.test:3128 && test "$WAYLAND_DISPLAY" = wayland-test && grep -qx ssh-agent-sock session.txt && grep -qx http://proxy.test:3128 session.txt && grep -qx wayland-test session.txt`),
     ] });
     vi.stubEnv("OPENCODE_API_KEY", "sk-test-must-not-leak");
     expect((await post("/api/graphs/g/run")).status).toBe(200);

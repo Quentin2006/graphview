@@ -1431,12 +1431,19 @@ export function createRunEngine(opts: RunEngineOptions): {
   };
 
   /** What a node's shell needs to run commands, never what the server holds: provider keys and the
-   *  rest of the process environment stay out. Project (GV_/GRAPHVIEW_) variables pass through.
+   *  rest of the process environment stay out. Session/desktop, SSH agent, proxy/CA and project
+   *  (GV_/GRAPHVIEW_) variables pass through.
    *  The Architect's run_command is the one shell that keeps full inheritance (documented in README). */
   const nodeShellEnv = (source: NodeJS.ProcessEnv = process.env): Record<string, string> => {
     const keep = [
       "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_MESSAGES",
       "TERM", "TMPDIR", "TZ", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
+      // Session/desktop plumbing (Wayland, Hyprland, X11, DBus) and the SSH agent are not provider secrets.
+      "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "HYPRLAND_INSTANCE_SIGNATURE", "DBUS_SESSION_BUS_ADDRESS",
+      "XDG_SESSION_TYPE", "XDG_SESSION_DESKTOP", "XDG_CURRENT_DESKTOP", "SSH_AUTH_SOCK",
+      // Proxy and CA settings a host node may need to reach the network or a corporate proxy.
+      "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+      "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
       // Windows shells need these to find bash and system tools.
       "SYSTEMROOT", "SystemRoot", "COMSPEC", "PATHEXT", "WINDIR", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP",
     ];

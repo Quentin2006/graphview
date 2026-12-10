@@ -1,0 +1,9 @@
+{
+  "name": "bench-fixture-sample",
+  "goal": "Sample fixture graph",
+  "version": 1,
+  "nodes": [
+    { "id": "a", "title": "A", "prompt": "do a", "input": { "files": [] }, "output": { "files": ["a.md"], "summary": true } }
+  ],
+  "edges": []
+}

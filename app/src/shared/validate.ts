@@ -1197,7 +1197,7 @@ export interface ExtensionAvailability {
 }
 
 export interface LoadGraphOptions {
-  /** Installed and enabled extensions. Without it, only the graph's own pins are checked. */
+  /** Installed and enabled extensions. Without it none is available, so an ext: kind graph is unrunnable. */
   extensions?: readonly ExtensionAvailability[];
 }
 
@@ -1242,7 +1242,7 @@ export function loadGraph(raw: unknown, opts: LoadGraphOptions = {}): LoadedGrap
   const pins = new Map<string, string>();
   for (const p of Array.isArray(g.extensions) ? g.extensions : [])
     if (isObj(p) && typeof p.id === "string" && typeof p.digest === "string") pins.set(p.id, p.digest);
-  const available = opts.extensions ? new Map(opts.extensions.map((e) => [e.id, e.digest])) : undefined;
+  const available = new Map((opts.extensions ?? []).map((e) => [e.id, e.digest]));
   const extProblems: string[] = [];
   for (const n of Array.isArray(g.nodes) ? g.nodes : []) {
     if (!isObj(n) || typeof n.kind !== "string") continue;
@@ -1251,8 +1251,8 @@ export function loadGraph(raw: unknown, opts: LoadGraphOptions = {}): LoadedGrap
     const id = typeof n.id === "string" ? n.id : "?";
     const pin = pins.get(parsed.extId);
     if (pin === undefined) extProblems.push(`extension "${parsed.extId}" is not pinned by this graph (node "${id}")`);
-    else if (available && !available.has(parsed.extId)) extProblems.push(`extension "${parsed.extId}" is not installed or enabled (node "${id}")`);
-    else if (available && available.get(parsed.extId) !== undefined && available.get(parsed.extId) !== pin)
+    else if (!available.has(parsed.extId)) extProblems.push(`extension "${parsed.extId}" is not installed or enabled (node "${id}")`);
+    else if (available.get(parsed.extId) !== undefined && available.get(parsed.extId) !== pin)
       extProblems.push(`extension "${parsed.extId}" changed since this graph was applied (node "${id}")`);
   }
   if (!extProblems.length) return legacy ? { graph, legacy } : { graph };

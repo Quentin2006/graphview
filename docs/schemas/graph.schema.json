@@ -11,6 +11,11 @@
     "version": { "type": "integer", "minimum": 1 },
     "defaultModel": { "type": "string" },
     "parallelCap": false,
+    "extensions": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/extensionPin" },
+      "description": "Extensions this graph's ext: kinds and tools come from, pinned by manifest digest (stamped at Apply)."
+    },
     "nodes": { "type": "array", "items": { "$ref": "#/$defs/node" } },
     "edges": { "type": "array", "items": { "$ref": "#/$defs/edge" } }
   },
@@ -25,7 +30,17 @@
         "input": { "$ref": "#/$defs/input" },
         "output": { "$ref": "#/$defs/output" },
         "model": { "type": "string" },
-        "kind": { "enum": ["agent", "condition", "join", "milestone"] },
+        "kind": {
+          "anyOf": [
+            { "enum": ["agent", "condition", "join", "milestone"] },
+            { "type": "string", "pattern": "^ext:[a-z0-9][a-z0-9-]{0,63}:[a-z0-9][a-z0-9-]{0,31}$" }
+          ],
+          "description": "Missing means agent. An extension kind is namespaced ext:<extId>:<kindName> and must be declared by an installed extension (validator rule)."
+        },
+        "config": {
+          "type": "object",
+          "description": "Options for an extension kind, checked against that kind's configSchema and limited to 8 KB serialized (validator rules). Only allowed on extension kinds."
+        },
         "join": { "$ref": "#/$defs/joinSpec" },
         "condition": { "$ref": "#/$defs/conditionSpec" },
         "skills": {
@@ -85,6 +100,16 @@
           }
         }
       ]
+    },
+    "extensionPin": {
+      "type": "object",
+      "required": ["id", "version", "digest"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,63}$" },
+        "version": { "type": "string" },
+        "digest": { "type": "string" }
+      },
+      "description": "One extension the graph was applied with. Extra fields are ignored by the validator."
     },
     "input": {
       "type": "object",

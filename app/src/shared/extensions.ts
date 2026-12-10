@@ -73,6 +73,8 @@ export interface ConfigSchema {
 const OBJECT_KEYWORDS = new Set(["type", "properties", "required", "additionalProperties"]);
 const FIELD_KEYWORDS = new Set(["type", "enum", "default", "minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems", "pattern"]);
 const FIELD_TYPES: readonly ConfigFieldType[] = ["string", "number", "integer", "boolean", "string[]"];
+/** Property names that would reach Object.prototype instead of a config field. */
+const DANGEROUS_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
@@ -121,6 +123,7 @@ export function validateConfigSchema(schema: unknown): string[] {
   if (schema.properties !== undefined && !isObj(schema.properties)) errors.push("properties must be an object");
   for (const [name, raw] of Object.entries(props)) {
     const at = `properties.${name}`;
+    if (DANGEROUS_KEYS.has(name)) { errors.push(`${at}: "${name}" is not an allowed property name`); continue; }
     if (!isObj(raw)) { errors.push(`${at} must be an object`); continue; }
     for (const k of Object.keys(raw)) if (!FIELD_KEYWORDS.has(k)) errors.push(`${at}: unknown keyword "${k}"`);
     const type = raw.type as ConfigFieldType;
@@ -137,7 +140,7 @@ export function validateConfigSchema(schema: unknown): string[] {
   }
   if (schema.required !== undefined) {
     if (!Array.isArray(schema.required) || schema.required.some((r) => typeof r !== "string")) errors.push("required must be an array of strings");
-    else for (const r of schema.required) if (!(r in props)) errors.push(`required names an unknown property "${r}"`);
+    else for (const r of schema.required) if (!Object.hasOwn(props, r)) errors.push(`required names an unknown property "${r}"`);
   }
   if (schema.additionalProperties !== undefined && typeof schema.additionalProperties !== "boolean") errors.push("additionalProperties must be a boolean");
   return errors;
@@ -149,9 +152,10 @@ export function validateConfigValue(schema: ConfigSchema | undefined, value: unk
   if (!isObj(value)) return [`${path} must be an object`];
   const errors: string[] = [];
   const props = schema.properties ?? {};
-  for (const key of schema.required ?? []) if (!(key in value)) errors.push(`${path}: missing required "${key}"`);
+  for (const key of schema.required ?? []) if (!Object.hasOwn(value, key)) errors.push(`${path}: missing required "${key}"`);
   for (const [key, v] of Object.entries(value)) {
-    const field = props[key];
+    if (DANGEROUS_KEYS.has(key)) { errors.push(`${path}: field "${key}" is not allowed`); continue; }
+    const field = Object.hasOwn(props, key) ? props[key] : undefined;
     if (!field) {
       if (schema.additionalProperties === false) errors.push(`${path}: unknown field "${key}"`);
       continue;

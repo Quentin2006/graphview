@@ -60,6 +60,16 @@ describe("config schema subset", () => {
     expect(validateConfigValue(schema, { scope: "all", extra: true }).join()).toMatch(/unknown field "extra"/);
     expect(validateConfigValue(undefined, { a: 1 }).join()).toMatch(/not accepted/);
   });
+
+  it("never walks the prototype chain and rejects dangerous keys", () => {
+    const closed: ConfigSchema = { type: "object", properties: { scope: { type: "string" } }, additionalProperties: false };
+    const value = JSON.parse('{"__proto__":{"polluted":true},"constructor":1,"prototype":2}');
+    const errors = validateConfigValue(closed, value).join();
+    for (const k of ["__proto__", "constructor", "prototype"]) expect(errors).toMatch(new RegExp(`field "${k}" is not allowed`));
+    // required is satisfied only by an own property, not by Object.prototype
+    expect(validateConfigValue({ type: "object", required: ["constructor"] }, {}).join()).toMatch(/missing required "constructor"/);
+    expect(validateConfigSchema({ type: "object", properties: JSON.parse('{"__proto__":{"type":"string"}}') }).join()).toMatch(/"__proto__" is not an allowed property name/);
+  });
 });
 
 describe("manifest validation", () => {
@@ -174,7 +184,8 @@ describe("loadGraph extension flag", () => {
     expect(loadGraph(g(), { extensions: [{ id: "other", digest: "abc" }] }).legacy).toMatch(/not installed or enabled/);
     expect(loadGraph(g(), { extensions: [{ id: "demo", digest: "different" }] }).legacy).toMatch(/changed since this graph was applied/);
     expect(loadGraph(g(), { extensions: [{ id: "demo", digest: "abc" }] }).legacy).toBeUndefined();
-    expect(loadGraph(g()).legacy).toBeUndefined(); // no server list: only the pin is checked
+    // Fail closed: no availability list means no extension is available to the run.
+    expect(loadGraph(g()).legacy).toMatch(/not installed or enabled/);
     expect(loadGraph(g("agent")).legacy).toBeUndefined();
   });
 });

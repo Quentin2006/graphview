@@ -1,8 +1,8 @@
 # Verified downloadable package
 
-The **Package verification** GitHub Actions workflow runs on pushes to `main` and can also be started from the Actions tab with **Run workflow**. It builds the app, assembles a tarball, installs only production dependencies into the staged package, starts that staged build in production mode, and checks that its root URL returns HTML over HTTP. Startup uses a temporary project directory, so verification does not touch repository or user project data.
+The **Package verification** GitHub Actions workflow runs on pull requests and pushes to `main`, and can also be started from the Actions tab with **Run workflow**. It builds the app, assembles a tarball, installs only production dependencies into the staged package, starts that staged build in production mode, and checks that its root URL returns HTML over HTTP. Startup uses a temporary project directory, so verification does not touch repository or user project data.
 
-The workflow uploads `graphview.tar.gz` and `graphview.tar.gz.sha256` as the `graphview-<commit SHA>` artifact (14-day retention). This is a workflow artifact, not a GitHub Release. Download both files from the completed workflow run and verify the checksum in the directory containing them:
+On pushes to `main` and manual runs (not pull requests, where it only verifies), the workflow uploads `graphview.tar.gz` and `graphview.tar.gz.sha256` as the `graphview-<commit SHA>` artifact (14-day retention). This is a workflow artifact, not a GitHub Release. Download both files from the completed workflow run and verify the checksum in the directory containing them:
 
 ```sh
 sha256sum --check graphview.tar.gz.sha256

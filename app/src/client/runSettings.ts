@@ -3,32 +3,65 @@ import { RUN_NUMBER_SPECS, type NumberSpec, type RunSettings } from "../shared/s
 type Key = keyof RunSettings;
 export const RUN_GROUPS: ReadonlyArray<{ title: string; help: string; keys: readonly Key[] }> = [
   { title: "Scheduling & approval", help: "Control concurrency and when runs need attention.",
-    keys: ["maxAttempts", "raiseAfter", "parallelCap", "mergeNeedsApproval"] },
-  { title: "Recovery & networking", help: "Set the automatic resume schedule and which container ports can be reached from the host.",
-    keys: ["resumeDelaysMs", "publishedPorts"] },
-  { title: "File tools", help: "Bound how much data an agent can scan or read in a tool call.",
-    keys: ["readMaxBytes", "readMaxLines", "listMaxFiles", "walkMaxFiles", "searchMaxMatches", "searchMaxFileBytes", "searchMaxFiles"] },
-  { title: "Inspect limits", help: "Limit the detail the Architect sees when it inspects a run.",
-    keys: ["reportMaxChars", "failureChars", "summaryChars", "detailChars", "transcriptTextChars", "overviewMaxFiles", "detailMaxFiles"] },
-  { title: "Timeline limits", help: "Limit reasoning, tool output and file diffs shown in transcripts.",
-    keys: ["reasoningChars", "toolOutputChars", "toolResultChars", "commandChars", "diffSourceChars"] },
-  { title: "Uploads", help: "Limit screenshot attachments to Architect messages.",
-    keys: ["uploadMaxBytes", "maxAttachments"] },
-  { title: "Checks", help: "Set how long an output check command may run before it fails.",
-    keys: ["checkTimeoutSec"] },
+    keys: ["maxAttempts", "raiseAfter", "parallelCap", "mergeNeedsApproval", "checkTimeoutSec"] },
   { title: "Budgets", help: "Warn or pause a run when its total token use passes a limit. 0 turns a limit off.",
     keys: ["tokenWarnAt", "tokenStopAt"] },
+  { title: "Crash recovery & preview ports", help: "Set the automatic resume schedule and which container ports can be reached from the host.",
+    keys: ["resumeDelaysMs", "publishedPorts"] },
+];
+
+/** Collapsed-by-default advanced groups (see RunTab's <details>). */
+export const RUN_ADVANCED_GROUPS: ReadonlyArray<{ title: string; help: string; keys: readonly Key[] }> = [
+  { title: "File tools", help: "Bound how much data an agent can scan or read in a tool call.",
+    keys: ["readMaxBytes", "readMaxLines", "listMaxFiles", "walkMaxFiles", "searchMaxMatches", "searchMaxFileBytes", "searchMaxFiles"] },
+  { title: "Inspect file counts", help: "Limit how many files the Architect sees listed.",
+    keys: ["overviewMaxFiles", "detailMaxFiles"] },
+  { title: "Timeline", help: "Limit the largest file diffed in transcripts.",
+    keys: ["diffSourceChars"] },
+  { title: "Uploads", help: "Limit screenshot attachments to Architect messages.",
+    keys: ["uploadMaxBytes", "maxAttachments"] },
   { title: "Automations", help: "Limit how often automations fire each day.",
     keys: ["automationMaxRunsPerDay"] },
 ];
 
+/** Deliberately not rendered: kept in RUN_NUMBER_SPECS/server defaults, never PUT by the UI. */
+export const RUN_HIDDEN_KEYS: readonly Key[] = [
+  "reportMaxChars", "failureChars", "summaryChars", "detailChars", "transcriptTextChars",
+  "reasoningChars", "toolOutputChars", "toolResultChars", "commandChars",
+];
+
+/** Advanced keys whose shared label prefix (e.g. "Read tool: ") is dropped under their subhead. */
+const DROP_LABEL_PREFIX = new Set<Key>([
+  "readMaxBytes", "readMaxLines", "listMaxFiles", "walkMaxFiles", "searchMaxMatches", "searchMaxFileBytes", "searchMaxFiles",
+  "overviewMaxFiles", "detailMaxFiles", "diffSourceChars", "automationMaxRunsPerDay",
+]);
+
 export function runFieldInfo(key: Key): { label: string; help: string } {
   if (key === "mergeNeedsApproval") return { label: "Require approval to merge", help: "Merging into the base branch waits for your approval in the inbox." };
-  if (key === "resumeDelaysMs") return { label: "Automatic resume delays", help: "Comma-separated milliseconds. Each entry is one resume after a crash or rate limit." };
-  if (key === "publishedPorts") return { label: "Published container ports", help: "Comma-separated, distinct ports. Leave empty to publish none." };
+  if (key === "resumeDelaysMs") return { label: "Resume delays after crash / rate limit", help: "Comma-separated milliseconds. Each entry is one resume after a crash or rate limit." };
+  if (key === "publishedPorts") return { label: "Preview ports published from containers", help: "Comma-separated, distinct ports. Leave empty to publish none." };
   const spec: NumberSpec = RUN_NUMBER_SPECS[key];
-  const help = `${spec.min.toLocaleString()}–${spec.max.toLocaleString()}${spec.unit ? ` ${spec.unit}` : ""}.`;
-  return { label: spec.label, help: key === "raiseAfter" ? `Counts check failures or loop passes. ${help}` : key === "checkTimeoutSec" ? `For agent, join and milestone output.check commands. ${help}` : (key === "tokenWarnAt" || key === "tokenStopAt") ? `0 = off. Totals cover node conversations (not the Architect); the stop limit takes effect at settle boundaries — in-flight generation is not interrupted. ${help}` : help };
+  const range = `${spec.min.toLocaleString()}–${spec.max.toLocaleString()}${spec.unit ? ` ${spec.unit}` : ""}.`;
+  if (key === "maxAttempts") return { label: spec.label, help: `Retry a failed step up to this many times. ${range}` };
+  if (key === "raiseAfter") return { label: "Escalate after N failures", help: `Counts check failures or loop passes. ${range}` };
+  if (key === "parallelCap") return { label: spec.label, help: `Steps running in parallel. ${range}` };
+  if (key === "checkTimeoutSec") return { label: "Check commands time out after (seconds)", help: `For agent, join and milestone output.check commands. ${range}` };
+  if (key === "tokenWarnAt") return { label: "Warn at (tokens, 0 = off)", help: `0 = off. Totals cover node conversations (not the Architect); the stop limit takes effect at settle boundaries — in-flight generation is not interrupted. ${range}` };
+  if (key === "tokenStopAt") return { label: "Stop run at (tokens, 0 = off)", help: `0 = off. Totals cover node conversations (not the Architect); the stop limit takes effect at settle boundaries — in-flight generation is not interrupted. ${range}` };
+  const dropped = DROP_LABEL_PREFIX.has(key) ? spec.label.replace(/^[^:]+:\s*/, "") : spec.label;
+  return { label: dropped.charAt(0).toUpperCase() + dropped.slice(1), help: range };
+}
+
+/** "10s, 30s, 1m, 2m, 5m" for the default resume delays (display only; storage stays ms csv). */
+export function humanizeResumeDelays(ms: readonly number[]): string {
+  return ms.map((n) => n === 0 ? "0s" : n % 60_000 === 0 ? `${n / 60_000}m` : n % 1_000 === 0 ? `${n / 1_000}s` : `${n}ms`).join(", ");
+}
+
+/** "8 MB" for the default upload cap (display only; storage stays bytes). */
+export function humanizeBytes(bytes: number): string {
+  if (bytes >= 1_048_576 && bytes % 1_048_576 === 0) return `${bytes / 1_048_576} MB`;
+  if (bytes >= 1_024 && bytes % 1_024 === 0) return `${bytes / 1_024} KB`;
+  return `${bytes} bytes`;
 }
 
 /** Malformed or empty tokens must not be interpreted as zero. */

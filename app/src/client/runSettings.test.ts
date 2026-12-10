@@ -1,10 +1,48 @@
 import { describe, expect, it } from "vitest";
-import { RUN_SETTINGS_KEYS, runSettingProblem } from "../shared/settings.ts";
-import { RUN_GROUPS, parseRunInput } from "./runSettings.ts";
+import { RUN_NUMBER_SPECS, RUN_SETTINGS_KEYS, defaultRunSettings, runSettingProblem } from "../shared/settings.ts";
+import { RUN_ADVANCED_GROUPS, RUN_GROUPS, RUN_HIDDEN_KEYS, humanizeBytes, humanizeResumeDelays, parseRunInput, runFieldInfo } from "./runSettings.ts";
+
+const DELETED_KEYS = [
+  "reportMaxChars", "failureChars", "summaryChars", "detailChars", "transcriptTextChars",
+  "reasoningChars", "toolOutputChars", "toolResultChars", "commandChars",
+] as const;
 
 describe("run settings form", () => {
-  it("renders every setting from the API exactly once", () => {
-    expect(RUN_GROUPS.flatMap((g) => g.keys).sort()).toEqual([...RUN_SETTINGS_KEYS].sort());
+  it("renders every non-hidden setting exactly once across visible and advanced groups", () => {
+    const rendered = [...RUN_GROUPS, ...RUN_ADVANCED_GROUPS].flatMap((g) => g.keys);
+    expect(new Set(rendered).size).toBe(rendered.length);
+    expect([...rendered].sort()).toEqual(
+      RUN_SETTINGS_KEYS.filter((k) => !(RUN_HIDDEN_KEYS as readonly string[]).includes(k)).sort());
+    expect(RUN_GROUPS.map((g) => g.title)).toEqual(["Scheduling & approval", "Budgets", "Crash recovery & preview ports"]);
+    expect(RUN_ADVANCED_GROUPS.map((g) => [g.title, g.keys.length])).toEqual([
+      ["File tools", 7], ["Inspect file counts", 2], ["Timeline", 1], ["Uploads", 2], ["Automations", 1],
+    ]);
+  });
+  it("keeps deleted fields out of the UI but in the specs and defaults", () => {
+    expect([...RUN_HIDDEN_KEYS]).toEqual([...DELETED_KEYS]);
+    const rendered = [...RUN_GROUPS, ...RUN_ADVANCED_GROUPS].flatMap((g) => g.keys);
+    const defaults = defaultRunSettings();
+    for (const key of DELETED_KEYS) {
+      expect(rendered).not.toContain(key);
+      expect(RUN_NUMBER_SPECS).toHaveProperty(key);
+      expect(defaults).toHaveProperty(key);
+    }
+  });
+  it("uses the restructured labels and drops file-tool prefixes", () => {
+    expect(runFieldInfo("maxAttempts").help).toContain("Retry a failed step up to this many times.");
+    expect(runFieldInfo("raiseAfter")).toMatchObject({ label: "Escalate after N failures", help: expect.stringContaining("Counts check failures or loop passes.") });
+    expect(runFieldInfo("parallelCap").help).toContain("Steps running in parallel.");
+    expect(runFieldInfo("checkTimeoutSec").label).toBe("Check commands time out after (seconds)");
+    expect(runFieldInfo("tokenWarnAt").label).toBe("Warn at (tokens, 0 = off)");
+    expect(runFieldInfo("tokenStopAt").label).toBe("Stop run at (tokens, 0 = off)");
+    expect(runFieldInfo("resumeDelaysMs").label).toBe("Resume delays after crash / rate limit");
+    expect(runFieldInfo("publishedPorts").label).toBe("Preview ports published from containers");
+    expect(runFieldInfo("readMaxBytes").label).toBe("Max bytes per call");
+    expect(runFieldInfo("searchMaxFiles").label).not.toContain(":");
+  });
+  it("humanizes resume delays and upload size for display", () => {
+    expect(humanizeResumeDelays([10_000, 30_000, 60_000, 120_000, 300_000])).toBe("10s, 30s, 1m, 2m, 5m");
+    expect(humanizeBytes(8 * 1024 * 1024)).toBe("8 MB");
   });
   it("keeps missing tokens invalid but accepts a zero resume delay", () => {
     expect(runSettingProblem("maxAttempts", parseRunInput("maxAttempts", ""))).not.toBeNull();

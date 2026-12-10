@@ -38,17 +38,28 @@ export function edgeShapeStyle(shape: EdgeShape): { path: EdgePathKind; startCap
   }
 }
 
-/** Curve outside the rows, then enter the top of the earlier node. */
+/** Dedicated side channel for the nth loop edge: clear of the rightmost card. */
+export const loopChannelX = (rightEdge: number, index: number): number => rightEdge + 48 + index * 44;
+
+const n2 = (v: number) => Number(v.toFixed(2));
+
+/**
+ * Loop/back edge in its own side channel: exit the source's RIGHT side
+ * horizontally, run vertically in the channel, enter the target's RIGHT side
+ * horizontally (arrow points left). Source/target are right-side points
+ * (right edge x, mid-height y). Orthogonal with rounded corners; the final
+ * segment is an explicit `L` so cap-angle parsing in Canvas sees the entry.
+ */
 export function loopEdgePath(sourceX: number, sourceY: number, targetX: number, targetY: number,
-  outerX: number, rowBottom = sourceY): [path: string, labelX: number, labelY: number] {
-  const x = Math.max(outerX, sourceX + 36, targetX + 36);
-  const bottom = Math.max(sourceY, rowBottom) + 18, top = targetY - 18;
-  const r = 12;
-  const path = `M ${sourceX},${sourceY} Q ${sourceX},${bottom} ${sourceX + r},${bottom}`
-    + ` H ${x - r} Q ${x},${bottom} ${x},${bottom - r}`
-    + ` V ${top + r} Q ${x},${top} ${x - r},${top}`
-    + ` H ${targetX + r} Q ${targetX},${top} ${targetX},${targetY}`;
-  return [path, x, (top + bottom) / 2];
+  channelX: number): [path: string, labelX: number, labelY: number] {
+  const x = Math.max(channelX, sourceX + 24, targetX + 24);
+  const dir = targetY >= sourceY ? 1 : -1;
+  const dy = Math.abs(targetY - sourceY);
+  const r = Math.max(2, Math.min(14, Math.abs(x - sourceX) / 2, Math.abs(x - targetX) / 2, dy > 0 ? dy / 2 : Infinity));
+  const path = `M ${n2(sourceX)},${n2(sourceY)} H ${n2(x - r)} Q ${n2(x)},${n2(sourceY)} ${n2(x)},${n2(sourceY + dir * r)}`
+    + ` V ${n2(targetY - dir * r)} Q ${n2(x)},${n2(targetY)} ${n2(x - r)},${n2(targetY)}`
+    + ` L ${n2(targetX)},${n2(targetY)}`;
+  return [path, x, (sourceY + targetY) / 2];
 }
 
 export type NodeShape = "rounded" | "square" | "hexagon" | "funnel" | "flag";

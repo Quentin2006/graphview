@@ -9,7 +9,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
-import { classifyModelFailure } from "./run.ts";
+import { classifyModelFailure, isAuthModelFailure } from "./run.ts";
 import { setRunSettings } from "./settings.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
@@ -148,6 +148,16 @@ describe("classifyModelFailure", () => {
     expect(classifyModelFailure("aborted", "the run was paused")).toBeNull();
     expect(classifyModelFailure("no_model", "faux/faux-1")).toBeNull();
   });
+  it("isAuthModelFailure matches only conservative auth patterns", () => {
+    for (const s of [
+      "401 Unauthorized", "403 Forbidden", "invalid API key (401)", "authentication failed",
+      "invalid credentials", "API key is invalid", "invalid_credential",
+    ]) expect(isAuthModelFailure("model_error", s), s).toBe(true);
+    for (const s of [
+      "UND_ERR_SOCKET", "HTTP 429 rate limit exceeded", "model not found", "Connect Timeout Error",
+      "your api key was mentioned in a prompt", "4030 widgets made",
+    ]) expect(isAuthModelFailure("model_error", s), s).toBe(false);
+  });
 });
 
 describe("node conversation resume", () => {
@@ -178,6 +188,25 @@ describe("node conversation resume", () => {
     expect(failed.nodes.a.status).toBe("needs-user");
     expect(failed.nodes.a.failure).toMatch(/Model error:.*UND_ERR_SOCKET/s);
     expect(failed.inbox).toMatchObject([{ kind: "raise", reason: "max-attempts" }]);
+  }, 60_000);
+
+  it("an auth model error fails terminally at attempt 1 (no resume/attempt loop) with the Settings hint", async () => {
+    await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 100, false, "401 Unauthorized: invalid API key");
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const failed = await until("node terminally failed", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.status === "failed" ? v : null;
+    });
+    const callsAtFail = flaky.state();
+    await sleep(250); // a retry loop would happily spend attempts here
+    const settled = (await view("g"))!;
+    expect(settled.nodes.a.status).toBe("failed");
+    expect(settled.nodes.a.attempt).toBe(1);
+    expect(settled.nodes.a.resumes ?? 0).toBe(0);
+    expect(settled.nodes.a.failure).toMatch(/401.*Check your API key in Settings/s);
+    expect(flaky.state()).toBe(callsAtFail);
+    expect(callsAtFail).toBeLessThan(5);
+    expect(failed.nodes.a.status).toBe("failed");
   }, 60_000);
 
   it("pause then Run continues the same conversation", async () => {

@@ -4,7 +4,7 @@ import type { Page } from "@playwright/test";
 async function modelsTab(page: Page) {
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Settings" });
-  await dialog.getByRole("button", { name: "Models", exact: true }).click();
+  await dialog.getByRole("tab", { name: "Models", exact: true }).click();
   return dialog;
 }
 

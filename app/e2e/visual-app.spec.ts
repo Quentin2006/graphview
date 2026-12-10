@@ -33,21 +33,21 @@ test("@visual sidebar and settings captures 01–07", async ({ page, api, create
   await page.getByRole("button", { name: "Settings", exact: true }).last().click();
   const dialog = page.getByRole("dialog", { name: "Settings" });
   await expect(dialog).toBeVisible();
-  await expect(page.getByRole("button", { name: "Accounts", exact: true })).toHaveAttribute("aria-current", "true");
+  await expect(page.getByRole("tab", { name: "Models", exact: true })).toHaveAttribute("aria-selected", "true");
   await shot("04-accounts");
 
-  await page.getByRole("button", { name: "Run", exact: true }).click();
-  await expect(dialog.getByRole("heading", { name: "Run", exact: true })).toBeVisible();
+  await page.getByRole("tab", { name: "Run limits", exact: true }).click();
+  await expect(dialog.getByRole("heading", { name: "Run limits", exact: true })).toBeVisible();
   await shot("05-run");
 
-  await page.getByRole("button", { name: "Containers", exact: true }).click();
-  await expect(dialog.getByRole("heading", { name: "Containers", exact: true })).toBeVisible();
+  await page.getByRole("tab", { name: "Runtime & Git", exact: true }).click();
+  await expect(dialog.getByRole("heading", { name: "Runtime & Git", exact: true })).toBeVisible();
   await shot("06-containers");
 
   const refresh = dialog.getByRole("button", { name: /refresh/i });
   if (await refresh.count()) {
     await refresh.first().click();
-    await expect(dialog.getByRole("heading", { name: "Containers", exact: true })).toBeVisible();
+    await expect(dialog.getByRole("heading", { name: "Runtime & Git", exact: true })).toBeVisible();
   } else {
     // Refresh the settings view from the server and verify the dialog remains healthy.
     await page.reload();

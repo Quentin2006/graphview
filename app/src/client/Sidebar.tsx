@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { api, ApiError, humanError, projectApi, type BrowseResult, type GraphSummary, type ProjectSummary } from "./api.ts";
 import { finishedCount } from "./status.ts";
 import { graphTitle } from "../shared/graphTitle.ts";
-import { firstSearchResult, graphStatusKind, isFinishedGraph, isNeverRunGraph, isSnoozedActive, relativeTime, searchGraphs, splitFlatGraphs, type FlatGraphEntry } from "./sidebarOrder.ts";
+import { firstSearchResult, graphStatusKind, isFinishedGraph, isNeverRunGraph, isSnoozedActive, searchGraphs, splitFlatGraphs, type FlatGraphEntry } from "./sidebarOrder.ts";
 
 /* ---- Inline SVG icons (stroke = currentColor; sized by svg.ic in styles.css) ---- */
 const Svg = ({ children }: { children: ReactNode }) => (
@@ -32,6 +32,7 @@ export const Icon = {
   Bell: () => <Svg><path d="M4 11V7a4 4 0 0 1 8 0v4l1.2 1.5H2.8L4 11ZM6.7 14.3a1.4 1.4 0 0 0 2.6 0" /></Svg>,
   BellOff: () => <Svg><path d="M4 11V7c0-.5.1-1 .3-1.4M6 3.3A4 4 0 0 1 12 7v4l1.2 1.5H5M6.7 14.3a1.4 1.4 0 0 0 2.6 0M2 2l12 12" /></Svg>,
   PanelLeft: () => <Svg><rect x="2" y="3" width="12" height="10" rx="2" /><path d="M6 3v10" /></Svg>,
+  Library: () => <Svg><path d="M3.5 2.8v10.4M6.6 2.8v10.4M3.5 13.2h3.1M9.8 4.2l2.7-1.1v8.3L9.8 12.5" /></Svg>,
   Menu: () => <Svg><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" /></Svg>,
   Sparkle: () => <Svg><path d="M8 2.2c.4 2.9 1.9 4.4 4.8 4.8-2.9.4-4.4 1.9-4.8 4.8-.4-2.9-1.9-4.4-4.8-4.8C6.1 6.6 7.6 5.1 8 2.2ZM12.6 11.2c.2 1 .6 1.4 1.6 1.6-1 .2-1.4.6-1.6 1.6-.2-1-.6-1.4-1.6-1.6 1-.2 1.4-.6 1.6-1.6Z" /></Svg>,
   /* Right-side row status icons (T3 set, 16px). */
@@ -57,18 +58,30 @@ function trapConfirmTab(e: { key: string; shiftKey: boolean; preventDefault: () 
   btns[next]?.focus({ preventScroll: true });
 }
 
-/** The one snooze duration (v1): until tomorrow at 09:00 local time. */
+/** Snooze options (menu): later today (17:00, or +1h if already past), tomorrow 09:00 (default), next week 09:00. */
+const snoozeLaterToday = () => {
+  const d = new Date();
+  d.setHours(17, 0, 0, 0);
+  if (d.getTime() <= Date.now()) d.setTime(Date.now() + 3600_000);
+  return d.toISOString();
+};
 const snoozeUntilTomorrow9 = () => {
   const d = new Date();
   d.setDate(d.getDate() + 1);
   d.setHours(9, 0, 0, 0);
   return d.toISOString();
 };
+const snoozeNextWeek = () => {
+  const d = new Date();
+  d.setDate(d.getDate() + 7);
+  d.setHours(9, 0, 0, 0);
+  return d.toISOString();
+};
 
-/** Short absolute wake time for a snoozed row's right slot ("10 Dec 09:00"). */
+/** Short absolute wake time for a snoozed row's right slot ("Dec 10, 9 AM"). */
 const wakeLabel = (iso: string) => {
   const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? "" : d.toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+  return Number.isNaN(d.getTime()) ? "" : d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric" });
 };
 
 /** Unsaved-work detail returned by Finish / Reset when there is unmerged work. */
@@ -118,6 +131,14 @@ export interface SidebarProps {
   railAlert: "failed" | "attention" | null;
   /** Receives the clicked Settings button so the dialog can return focus to it. */
   onOpenSettings: (invoker: HTMLElement) => void;
+  /** App polite live-region announcer (pin/snooze outcomes). */
+  onAnnounce?: (msg: string) => void;
+  /** Open the ⌘K palette (keyboard only now; no sidebar chip). */
+  onOpenPalette?: () => void;
+  /** Open the Library (templates + parts) dialog. */
+  onOpenLibrary?: () => void;
+  /** Open the keyboard-shortcuts dialog (? button in the footer/rail). */
+  onOpenShortcuts?: () => void;
   notify: { state: NotifyState; hint: string; onToggle: () => void };
   /** Humanized graph-list/projects load failure, when one is known; shown with a Retry button. */
   loadError?: string;
@@ -225,14 +246,17 @@ function graphStatusText(g: GraphSummary): string {
   return g.status;
 }
 
-/** Right-side status icon (T3 style): one small coloured icon instead of the old status dot. */
+/** Right-side status icon (T3 style): one small coloured icon instead of the old status dot.
+ *  Draft rows show no trailing glyph (draft-ness is in the row tooltip instead). */
 function StatusIcon({ g }: { g: GraphSummary }) {
   const kind = graphStatusKind(g);
+  if (kind === "draft") return null;
   const icons = {
     failed: <Icon.CircleAlert />, attention: <Icon.CircleQuestion />, running: <Icon.CircleDashed />,
-    done: <Icon.CircleCheck />, draft: <Icon.SquarePen />, waiting: <Icon.CircleDot />,
+    done: <Icon.CircleCheck />, waiting: <Icon.CircleDot />,
   };
-  return <span className={"tstat " + kind} role="img" aria-label={graphStatusText(g)}>{icons[kind]}</span>;
+  return <span className={"tstat " + kind} role="img" aria-label={graphStatusText(g)}
+    title={graphStatusText(g)}>{icons[kind]}</span>;
 }
 
 type GraphActions = Pick<SidebarProps, "current" | "onOpen" | "onGraphDeleted" | "onGraphStatusChanged"> & {
@@ -240,16 +264,29 @@ type GraphActions = Pick<SidebarProps, "current" | "onOpen" | "onGraphDeleted" |
   onMetaChanged?: (projectId: string, name: string, patch: { pin?: boolean; snoozeUntil?: string | null }) => void;
   /** Delayed-finish toast (Sidebar-owned): the row hands over {projectId,name}; Undo simply never runs it. */
   onFinishRequest?: (req: { projectId: string; name: string; title: string }) => void;
+  /** App polite live-region announcer (pin/snooze outcomes). */
+  onAnnounce?: (msg: string) => void;
 };
 
-function GraphRow({ g, project, showProject, pinMarker = false, current, onOpen, onGraphDeleted, onGraphStatusChanged, onMetaChanged, onFinishRequest }: GraphActions & {
+function GraphRow({ g, project, showProject, pinMarker = false, numKey, current, onOpen, onGraphDeleted, onGraphStatusChanged, onMetaChanged, onFinishRequest, onAnnounce }: GraphActions & {
   g: GraphSummary; project: ProjectSummary; showProject?: boolean; pinMarker?: boolean;
+  /** ⌘1–9/⌘0 jump digit ("1".."9","0") for the first ten visible rows; rendered tiny and muted. */
+  numKey?: string;
 }) {
   type ConfirmMode = "" | "delete" | "finish" | "reset";
   const [confirming, setConfirming] = useState<ConfirmMode>("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [unsaved, setUnsaved] = useState<UnsavedItem[]>([]);
+  const [snoozeOpen, setSnoozeOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const [draftTitle, setDraftTitle] = useState("");
+  const snoozeMenuRef = useRef<HTMLDivElement>(null);
+  const rowMenuRef = useRef<HTMLDivElement>(null);
+  /** Settled once a rename commits/cancels, so the blur after Enter/Esc cannot commit a second time. */
+  const renameDoneRef = useRef(false);
+  const overflowRef = useRef<HTMLButtonElement>(null);
   const client = projectApi(project.id);
   const active = current?.projectId === project.id && current.name === g.name;
   const settled = isFinishedGraph(g);
@@ -257,7 +294,7 @@ function GraphRow({ g, project, showProject, pinMarker = false, current, onOpen,
   const neverRun = isNeverRunGraph(g);
   const snoozed = isSnoozedActive(g);
   const snoozeStored = !!g.snoozeUntil && Date.parse(g.snoozeUntil) > Date.now();
-  const rel = snoozed && g.snoozeUntil ? wakeLabel(g.snoozeUntil) : relativeTime(g.lastActivity);
+  const rel = snoozed && g.snoozeUntil ? wakeLabel(g.snoozeUntil) : "";
   const title = graphTitle(g.name, g.title);
   const kind = graphStatusKind(g);
   const rowRef = useRef<HTMLDivElement>(null);
@@ -268,6 +305,10 @@ function GraphRow({ g, project, showProject, pinMarker = false, current, onOpen,
   // second click of a double-click would land on a confirm button. Ignore
   // clicks on the fresh confirm box for 350ms; keyboard activation is unaffected.
   const confirmOpenedAt = useRef(0);
+  // Long-press (600ms touch) toggles the pin; the trailing click must not open the graph.
+  const lpTimer = useRef<number | null>(null);
+  const lpAt = useRef(0);
+  const lpClear = () => { if (lpTimer.current !== null) { window.clearTimeout(lpTimer.current); lpTimer.current = null; } };
   // Swapping the row for its confirm box drops focus to <body>; move it into the
   // confirm, and back to the row when the confirm closes.
   useEffect(() => {
@@ -298,6 +339,28 @@ function GraphRow({ g, project, showProject, pinMarker = false, current, onOpen,
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [confirming, busy]);
+  // Overflow / snooze menus: Esc or a pointer-down outside the row/menus closes them (Projects-popover pattern).
+  // Esc returns focus to the ⋯ button when focus was inside the row or a menu.
+  useEffect(() => {
+    if (!menuOpen && !snoozeOpen) return;
+    const close = () => { setMenuOpen(false); setSnoozeOpen(false); };
+    const onDown = (e: globalThis.PointerEvent) => {
+      const t = e.target as Node;
+      if (!rowRef.current?.contains(t) && !rowMenuRef.current?.contains(t) && !snoozeMenuRef.current?.contains(t)) close();
+    };
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented) {
+        e.preventDefault();
+        const ae = document.activeElement;
+        const hadFocus = !!ae && (rowRef.current?.contains(ae) || rowMenuRef.current?.contains(ae) || snoozeMenuRef.current?.contains(ae));
+        close();
+        if (hadFocus) overflowRef.current?.focus({ preventScroll: true });
+      }
+    };
+    document.addEventListener("pointerdown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => { document.removeEventListener("pointerdown", onDown); window.removeEventListener("keydown", onKey); };
+  }, [menuOpen, snoozeOpen]);
 
   /** Run an action; if it fails with an ApiError that carries unsaved items, show them and let the user decide whether to force. */
   const run = async (fn: () => Promise<unknown>, clearOnSuccess: boolean) => {
@@ -334,14 +397,65 @@ function GraphRow({ g, project, showProject, pinMarker = false, current, onOpen,
     onGraphStatusChanged(project.id, g.name, status);
   }, false);
   const updateMeta = async (patch: { pin?: boolean; snoozeUntil?: string | null }) => {
+    // Focus sits on the ⋯ button (or a menu item): closing/disabling it drops
+    // focus to <body>, and a pin/snooze may also move the row to another shelf
+    // (remount), so record focus here and restore to the row's ⋯ button.
+    const ae = document.activeElement;
+    const hadFocus = !!ae && (rowRef.current?.contains(ae) || rowMenuRef.current?.contains(ae) || snoozeMenuRef.current?.contains(ae));
+    const snoozeWhen = (iso: string) => {
+      const d = new Date(iso), t = new Date(), tomorrow = new Date(t);
+      tomorrow.setDate(t.getDate() + 1);
+      return d.toDateString() === tomorrow.toDateString() && d.getHours() === 9 ? "tomorrow 9 AM"
+        : d.toDateString() === t.toDateString() ? "later today" : wakeLabel(iso);
+    };
+    const msg = patch.pin !== undefined ? (patch.pin ? `Pinned ${title}` : `Unpinned ${title}`)
+      : patch.snoozeUntil ? `Snoozed ${title} until ${snoozeWhen(patch.snoozeUntil)}`
+        : `Unsnoozed ${title}`;
+    const overflowLabel = `More actions for ${title}`;
     setBusy(true); setError("");
     try {
       const r = await client.setGraphMeta(g.name, patch);
       onMetaChanged?.(project.id, g.name, { pin: r.pin, snoozeUntil: r.snoozeUntil });
+      onAnnounce?.(msg);
+    } catch (e) { setError(errText(e)); }
+    finally {
+      setBusy(false);
+      if (hadFocus) setTimeout(() => {
+        document.querySelector<HTMLButtonElement>(`button[aria-label=${JSON.stringify(overflowLabel)}]`)
+          ?.focus({ preventScroll: true });
+      }, 0);
+    }
+  };
+  const pickSnooze = (iso: string) => { setSnoozeOpen(false); setMenuOpen(false); void updateMeta({ snoozeUntil: iso }); };
+  const startRename = () => { setDraftTitle(title); renameDoneRef.current = false; setRenaming(true); };
+  const finishRenameInput = (commit: boolean) => {
+    if (renameDoneRef.current) return;
+    renameDoneRef.current = true;
+    const next = draftTitle.trim();
+    setRenaming(false);
+    requestAnimationFrame(() => rowRef.current?.focus({ preventScroll: true }));
+    if (!commit || !next || next === title) return;
+    setBusy(true); setError("");
+    void client.renameGraph(g.name, next)
+      // Existing refresh path: App refetches this project's graph list, so the row title updates.
+      .then((r) => { onGraphStatusChanged(project.id, g.name, g.status); onAnnounce?.(`Renamed ${title} to ${r.title}`); })
+      .catch((e) => setError(errText(e)))
+      .finally(() => setBusy(false));
+  };
+  const duplicate = async () => {
+    setBusy(true); setError("");
+    try {
+      const r = await client.duplicateGraph(g.name);
+      // Same refresh path as rename: refetching the list makes the new row appear.
+      onGraphStatusChanged(project.id, r.name, "draft");
+      onAnnounce?.(`Duplicated ${title} as ${r.title}`);
     } catch (e) { setError(errText(e)); }
     finally { setBusy(false); }
   };
-  const tip = [g.name, project.path, g.goal,
+  const closeMenus = () => { setMenuOpen(false); setSnoozeOpen(false); };
+  const tip = [g.name, project.path, g.goal, g.lastActivity ?? "",
+    snoozed && g.snoozeUntil ? g.snoozeUntil : "",
+    kind === "draft" ? "Draft — not run yet" : "",
     g.needYou > 0 ? `${g.needYou} need you` : "",
     g.invalid ? (g.error ?? "invalid graph") : ""].filter(Boolean).join("\n");
 
@@ -352,8 +466,8 @@ function GraphRow({ g, project, showProject, pinMarker = false, current, onOpen,
       ? <>Finish “{title}”? Its containers will be stopped.</>
       : isReset
         ? <>Reset run for “{title}”? All lane clones and gv branches will be deleted (graph.json kept).</>
-        : <>Delete “{title}”?</>;
-    const label = isFinish ? "Finish" : isReset ? "Reset" : "Delete";
+        : <>Delete “{title}”?<br />This can't be undone.</>;
+    const label = isFinish ? "Finish" : isReset ? "Reset" : "Delete graph";
     const btnClass = isFinish || isReset ? "primary" : "danger";
     // Delete has no unsaved-work guard on the server, so only finish and reset can be forced.
     const action = isFinish ? finish : isReset ? reset : null;
@@ -384,7 +498,7 @@ function GraphRow({ g, project, showProject, pinMarker = false, current, onOpen,
               onClick={() => void action(true)}
               title={`Skip the unsaved-work check and ${forceVerb} anyway (unmerged work is lost)`}>Force</button>
           )}
-          <button className="sm" data-keep="" disabled={busy} onClick={() => setConfirming("")}>Keep</button>
+          <button className="sm" data-keep="" disabled={busy} onClick={() => setConfirming("")}>{mode === "delete" ? "Keep graph" : "Keep"}</button>
         </div>
       </div>
     );
@@ -394,7 +508,13 @@ function GraphRow({ g, project, showProject, pinMarker = false, current, onOpen,
   return (
     <>
       <div ref={rowRef} role="button" tabIndex={0} aria-label={title} className={"trow" + (active ? " active" : "") + (settled ? " settled" : "")}
-        onClick={() => onOpen(project.id, g.name)} title={tip}
+        onClick={() => { if (Date.now() - lpAt.current < 900) return; onOpen(project.id, g.name); }} title={tip}
+        onTouchStart={(e) => {
+          if (g.legacy || settled || busy || renaming || (e.target as HTMLElement).closest("button")) return;
+          lpClear();
+          lpTimer.current = window.setTimeout(() => { lpTimer.current = null; lpAt.current = Date.now(); void updateMeta({ pin: !g.pin }); }, 600);
+        }}
+        onTouchMove={lpClear} onTouchEnd={lpClear} onTouchCancel={lpClear}
         onKeyDown={(e) => {
           if (e.target !== e.currentTarget) return; // nested action buttons handle their own keys
           if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpen(project.id, g.name); }
@@ -406,43 +526,84 @@ function GraphRow({ g, project, showProject, pinMarker = false, current, onOpen,
           }
         }}>
         <span className="tname">
+          {numKey && <span className="gnum" aria-hidden="true" style={{ fontSize: 10, color: "var(--muted)", marginRight: 5 }}>{numKey}</span>}
           {showProject && <span className="tproj">{project.name} · </span>}
           {pinMarker && g.pin && <span className="tpin" title="Pinned" aria-label="Pinned"><Icon.Pin /></span>}
-          {title}
+          {renaming
+            ? <input className="txt" autoFocus value={draftTitle} aria-label={`Rename graph ${title}`} spellCheck={false}
+                onClick={(e) => e.stopPropagation()}
+                onFocus={(e) => e.currentTarget.select()}
+                onChange={(e) => setDraftTitle(e.target.value)}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.key === "Enter") { e.preventDefault(); finishRenameInput(true); }
+                  else if (e.key === "Escape") { e.preventDefault(); finishRenameInput(false); }
+                }}
+                onBlur={() => finishRenameInput(true)} />
+            : <span className="ttitle">{title}</span>}
         </span>
         {!g.legacy && g.needYou > 0 && kind !== "attention" && <span className="bang hide-on-hover" title={`${g.needYou} need you`} aria-label={`${g.needYou} need you`}>!</span>}
-        {rel && <span className="trel" title={snoozed ? g.snoozeUntil ?? undefined : g.lastActivity}>{rel}</span>}
+        {rel && <span className="trel" title={g.snoozeUntil ?? undefined}>{rel}</span>}
         {!g.legacy && <StatusIcon g={g} />}
-        {!g.legacy && <span className="acts graph-acts" onClick={(e) => e.stopPropagation()}>
-          {settled ? (
-            <>
-              <button className="iconbtn hov" title="Reopen graph" aria-label={`Reopen graph ${title}`} disabled={busy}
-                onClick={() => void reopen()}><Icon.Reopen /></button>
-              <button className="iconbtn hov" title="Reset run (delete lanes/branches, keep graph.json)" aria-label={`Reset run for graph ${title}`} disabled={busy}
-                onClick={() => { setError(""); setConfirming("reset"); }}><Icon.Reset /></button>
-            </>
-          ) : !neverRun ? (
-            <button className="iconbtn hov" title="Finish graph (stop its containers)" aria-label={`Finish graph ${title}`} disabled={busy}
-              onClick={() => {
-                setError(""); setUnsaved([]);
-                // Delayed execute: the toast's Undo cancels before any server call.
-                // If the server then refuses (unsaved work), run() falls back to the confirm box.
-                if (onFinishRequest) onFinishRequest({ projectId: project.id, name: g.name, title });
-                else setConfirming("finish");
-              }}><Icon.Check /></button>
-          ) : null}
-          {!settled && <>
-          <button className="iconbtn hov" title={g.pin ? `Unpin ${title}` : `Pin ${title}`} aria-label={g.pin ? `Unpin graph ${title}` : `Pin graph ${title}`}
-            aria-pressed={!!g.pin} disabled={busy}
-            onClick={() => void updateMeta({ pin: !g.pin })}><Icon.Pin /></button>
-          <button className="iconbtn hov" title={snoozeStored ? `Unsnooze ${title}` : `Snooze ${title} until tomorrow 9:00`} aria-label={snoozeStored ? `Unsnooze graph ${title}` : `Snooze graph ${title} until tomorrow 9:00`}
-            aria-pressed={snoozeStored} disabled={busy}
-            onClick={() => void updateMeta({ snoozeUntil: snoozeStored ? null : snoozeUntilTomorrow9() })}><Icon.Clock /></button>
-          </>}
-          <button className="iconbtn danger del" title="Delete graph" aria-label={`Delete graph ${title}`}
-            onClick={(e) => { e.stopPropagation(); setError(""); setConfirming("delete"); }}><Icon.Trash /></button>
+        {!g.legacy && <span className={"acts graph-acts" + ((menuOpen || snoozeOpen) ? " open" : "")} onClick={(e) => e.stopPropagation()}>
+          <button type="button" ref={overflowRef} className="iconbtn row-menu-btn" title="More actions"
+            aria-label={`More actions for ${title}`} aria-haspopup="menu" aria-expanded={menuOpen || snoozeOpen} disabled={busy}
+            onClick={() => { setSnoozeOpen(false); setMenuOpen((v) => !v); }}><span aria-hidden="true">⋯</span></button>
         </span>}
       </div>
+      {menuOpen && !snoozeOpen && (
+        <div className="project-menu row-menu" role="menu" aria-label={`Actions for ${title}`} ref={rowMenuRef}
+          style={{ position: "static", margin: "2px 8px 6px" }} onClick={(e) => e.stopPropagation()}>
+          {settled ? (
+            <>
+              <button type="button" role="menuitem" className="pm-main" aria-label={`Reopen graph ${title}`} disabled={busy}
+                onClick={() => { closeMenus(); void reopen(); }}>Reopen graph</button>
+              <button type="button" role="menuitem" className="pm-main" title="Reset run (delete lanes/branches, keep graph.json)" aria-label={`Reset run for graph ${title}`} disabled={busy}
+                onClick={() => { closeMenus(); setError(""); setConfirming("reset"); }}>Reset run</button>
+            </>
+          ) : (
+            <>
+              {!neverRun && (
+                <button type="button" role="menuitem" className="pm-main" title="Finish graph (stop its containers)" aria-label={`Finish graph ${title}`} disabled={busy}
+                  onClick={() => {
+                    closeMenus();
+                    setError(""); setUnsaved([]);
+                    // Delayed execute: the toast's Undo cancels before any server call.
+                    // If the server then refuses (unsaved work), run() falls back to the confirm box.
+                    if (onFinishRequest) onFinishRequest({ projectId: project.id, name: g.name, title });
+                    else setConfirming("finish");
+                  }}>Finish graph</button>
+              )}
+              <button type="button" role="menuitem" className="pm-main" aria-label={g.pin ? `Unpin graph ${title}` : `Pin graph ${title}`} disabled={busy}
+                onClick={() => { void updateMeta({ pin: !g.pin }); closeMenus(); }}>{g.pin ? "Unpin graph" : "Pin graph"}</button>
+              {snoozeStored ? (
+                <button type="button" role="menuitem" className="pm-main" aria-label={`Wake graph ${title}`} disabled={busy}
+                  onClick={() => { void updateMeta({ snoozeUntil: null }); closeMenus(); }}>Wake now</button>
+              ) : (
+                <button type="button" role="menuitem" className="pm-main" aria-label={`Snooze graph ${title}`} aria-haspopup="menu" aria-expanded={snoozeOpen} disabled={busy}
+                  onClick={() => { setMenuOpen(false); setSnoozeOpen(true); }}>Snooze graph…</button>
+              )}
+            </>
+          )}
+          <button type="button" role="menuitem" className="pm-main" aria-label={`Rename graph ${title}`} disabled={busy}
+            onClick={() => { closeMenus(); setError(""); startRename(); }}>Rename graph…</button>
+          <button type="button" role="menuitem" className="pm-main" title="Copy graph.json only (no run state)" aria-label={`Duplicate graph ${title}`} disabled={busy}
+            onClick={() => { closeMenus(); void duplicate(); }}>Duplicate graph</button>
+          <button type="button" role="menuitem" className="pm-main danger" aria-label={`Delete graph ${title}`} disabled={busy}
+            onClick={() => { closeMenus(); setError(""); setConfirming("delete"); }}>Delete graph</button>
+        </div>
+      )}
+      {snoozeOpen && !snoozeStored && (
+        <div className="project-menu" role="menu" aria-label={`Snooze ${title}`} ref={snoozeMenuRef}
+          style={{ position: "static", margin: "2px 8px 6px" }} onClick={(e) => e.stopPropagation()}>
+          <button type="button" role="menuitem" className="pm-main" disabled={busy}
+            onClick={() => pickSnooze(snoozeLaterToday())}>Later today</button>
+          <button type="button" role="menuitem" className="pm-main" disabled={busy} style={{ fontWeight: 600 }}
+            onClick={() => pickSnooze(snoozeUntilTomorrow9())}>Tomorrow 9:00 <span style={{ color: "var(--muted)", fontWeight: 400 }}>· default</span></button>
+          <button type="button" role="menuitem" className="pm-main" disabled={busy}
+            onClick={() => pickSnooze(snoozeNextWeek())}>Next week</button>
+        </div>
+      )}
       {error && <div className="errors">{error}</div>}
     </>
   );
@@ -564,6 +725,7 @@ function NotifyButton({ notify, iconOnly }: { notify: SidebarProps["notify"]; ic
     <button type="button" className={`iconbtn bell ${state}` + (iconOnly ? " rail-btn" : "")} aria-pressed={state === "on"}
       aria-label={label} title={notify.hint ? `${label}: ${notify.hint}` : label} onClick={notify.onToggle}>
       {state === "on" ? <Icon.Bell /> : <Icon.BellOff />}
+      {state === "blocked" && <span className="bell-dot" aria-hidden="true" />}
     </button>
   );
 }
@@ -693,7 +855,7 @@ export function Sidebar(p: SidebarProps) {
     : stalled && effectiveLoading ? "Still loading — server may be down." : "";
   const graphActions: GraphActions = {
     current: p.current, onOpen: p.onOpen, onGraphDeleted: p.onGraphDeleted, onGraphStatusChanged: p.onGraphStatusChanged,
-    onMetaChanged, onFinishRequest: requestFinish,
+    onMetaChanged, onFinishRequest: requestFinish, onAnnounce: p.onAnnounce,
   };
   const flat = useMemo(() => splitFlatGraphs(p.projects, listsWithMeta), [p.projects, listsWithMeta]);
   const [showSettled, setShowSettled] = useState(() => {
@@ -724,8 +886,10 @@ export function Sidebar(p: SidebarProps) {
     }
     return new Set([...seen].filter(([, s]) => s.size > 1).map(([t]) => t));
   }, [p.projects, p.graphsByProject]);
-  const graphRow = ({ project, graph: g }: FlatGraphEntry) => (
-    <GraphRow key={`${project.id}/${g.name}`} g={g} project={project} showProject={dupTitles.has(graphTitle(g.name, g.title))} {...graphActions} />
+  // ⌘1–9/⌘0 jump digits for the first ten visible rows (visible order below, as in App).
+  const numKeyOf = (i: number) => (i < 9 ? String(i + 1) : i === 9 ? "0" : undefined);
+  const graphRow = ({ project, graph: g }: FlatGraphEntry, numKey?: string) => (
+    <GraphRow key={`${project.id}/${g.name}`} g={g} project={project} pinMarker numKey={numKey} showProject={dupTitles.has(graphTitle(g.name, g.title))} {...graphActions} />
   );
 
   const usable = p.projects.filter((x) => !x.missing);
@@ -747,6 +911,8 @@ export function Sidebar(p: SidebarProps) {
     return () => document.removeEventListener("pointerdown", onDown);
   }, [menuOpen]);
 
+  // Phone drawer: swipe left on the open drawer closes it.
+  const drawerSwipeX = useRef<number | null>(null);
   // Phone drawer: Esc closes it (unless Settings is open above it — its Esc wins).
   useEffect(() => {
     if (!p.drawer || !p.drawerOpen) return;
@@ -764,13 +930,19 @@ export function Sidebar(p: SidebarProps) {
     : p.railAlert === "attention" ? "Something needs you" : "";
   const toggleLabel = collapsed ? "Expand sidebar" : "Collapse sidebar";
   return (
-    <nav id="inbox" className={"sidebar" + (collapsed ? " collapsed" : "") + (p.drawer ? " drawer" : "") + (p.drawer && p.drawerOpen ? " open" : "")} aria-label="Projects and activity">
+    <nav id="inbox" className={"sidebar" + (collapsed ? " collapsed" : "") + (p.drawer ? " drawer" : "") + (p.drawer && p.drawerOpen ? " open" : "")} aria-label="Projects and activity"
+      onTouchStart={(e) => { drawerSwipeX.current = e.touches[0]?.clientX ?? null; }}
+      onTouchEnd={(e) => {
+        const x = e.changedTouches[0]?.clientX;
+        if (p.drawer && p.drawerOpen && drawerSwipeX.current !== null && x !== undefined && x - drawerSwipeX.current < -60) p.onClose?.();
+        drawerSwipeX.current = null;
+      }}>
       <div className="sb-brand">
         {!collapsed && <span className="brand-name"><Icon.Logo /> Graphview</span>}
         {p.drawer && <button type="button" className="iconbtn drawer-close" aria-label="Close sidebar" onClick={p.onClose}><Icon.X /></button>}
         <button type="button" className="iconbtn sb-toggle" aria-expanded={!collapsed} aria-label={toggleLabel}
           title={`${toggleLabel}${alertTip ? ` · ${alertTip}` : ""} (Ctrl/Cmd+B)`} onClick={p.onToggleCollapsed}>
-          {collapsed ? <><span className="t-logo"><Icon.Logo /></span><span className="t-panel"><Icon.PanelLeft /></span></> : <Icon.PanelLeft />}
+          {collapsed ? <span className="t-expand" aria-hidden="true">›</span> : <Icon.PanelLeft />}
           {collapsed && p.railAlert && <span className={"raildot " + p.railAlert} aria-hidden="true" />}
         </button>
       </div>
@@ -778,9 +950,12 @@ export function Sidebar(p: SidebarProps) {
         <div className="sb-rail">
           <button type="button" className="iconbtn rail-btn" title="New graph (⌘N)" aria-label="New graph"
             disabled={!draftProject} onClick={() => draftProject && p.onNewGraph(draftProject)}><Icon.SquarePen /></button>
+          <button type="button" className="iconbtn rail-btn" title="Library — templates and parts" aria-label="Library"
+            onClick={() => p.onOpenLibrary?.()}><Icon.Library /></button>
           <div className="rail-spacer" />
           <NotifyButton notify={p.notify} iconOnly />
           <button type="button" className="iconbtn rail-btn" title="Settings" aria-label="Settings" onClick={(e) => p.onOpenSettings(e.currentTarget)}><Icon.Gear /></button>
+          <button type="button" className="iconbtn rail-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" onClick={() => p.onOpenShortcuts?.()}><span aria-hidden="true" style={{ fontWeight: 700 }}>?</span></button>
         </div>
       )}
       <div className="sb-body" hidden={collapsed} onKeyDown={(e) => {
@@ -790,7 +965,7 @@ export function Sidebar(p: SidebarProps) {
         <div className="sb-top" ref={topRef}>
           <div className="sb-search">
             <span className="sic" aria-hidden="true"><Icon.Search /></span>
-            <input ref={searchInput} type="search" aria-label="Search graphs across all projects" placeholder="Search"
+            <input ref={searchInput} type="search" aria-label="Search graphs across all projects" placeholder="Filter graphs…"
               value={query} onChange={(e) => p.onQueryChange(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key !== "Enter") return;
@@ -806,14 +981,21 @@ export function Sidebar(p: SidebarProps) {
             <Icon.Folder />
             <span className="chev"><Icon.ChevronDown /></span>
           </button>
-          <button type="button" className="iconbtn sb-scope" aria-label="New graph" title={newGraphTitle}
-            disabled={!usable.length} onClick={onNewGraphClick}><Icon.SquarePen /></button>
           {menuOpen && (
             <ProjectMenu projects={p.projects} currentProjectId={p.current?.projectId ?? null}
               onSelect={(id) => { setMenuOpen(false); if (menuNew) p.onNewGraph(id); else p.onOpen(id, null); setMenuNew(false); }}
               onProjectAdded={p.onProjectAdded}
               onProjectRemoved={p.onProjectRemoved} />
           )}
+        </div>
+        <div className="sb-librow">
+          <button type="button" className="shelf" title="Library — templates and parts" aria-label="Library"
+            onClick={() => p.onOpenLibrary?.()}>
+            <Icon.Library />
+            <span className="slabel">Library</span>
+          </button>
+          <button type="button" className="sm sb-newgraph" aria-label="New graph" title={newGraphTitle}
+            disabled={!usable.length} onClick={onNewGraphClick}>+ New graph</button>
         </div>
         <div className="sb-scroll">
           <div className="sb-scroll-in">
@@ -824,30 +1006,26 @@ export function Sidebar(p: SidebarProps) {
           )}
           {searching ? (
             <section aria-label="Graph search results" aria-busy={searchLoading}>
-              {results.map(({ project, graph: g }) => (
-                <GraphRow key={`${project.id}/${g.name}`} g={g} project={project} showProject={multiProjectResults} pinMarker {...graphActions} />
+              {results.map(({ project, graph: g }, i) => (
+                <GraphRow key={`${project.id}/${g.name}`} g={g} project={project} showProject={multiProjectResults} pinMarker numKey={numKeyOf(i)} {...graphActions} />
               ))}
               {searchLoading && !loadProblem ? <div className="sb-note" role="status">Loading graphs…</div>
                 : !results.length && !loadProblem && <div className="sb-note" role="status">No matching graphs</div>}
             </section>
           ) : (
             <section aria-label="Graphs">
-              {!!flat.pinned.length && (
-                <>
-                  <div className="sb-head pinned-head"><span>Pinned</span><span>{flat.pinned.length}</span></div>
-                  {flat.pinned.map(graphRow)}
-                </>
-              )}
-              {flat.main.map(graphRow)}
+              {flat.pinned.map((e, i) => graphRow(e, numKeyOf(i)))}
+              {!!flat.pinned.length && <div className="pinned-divider" role="separator" />}
+              {flat.main.map((e, i) => graphRow(e, numKeyOf(flat.pinned.length + i)))}
               {!p.projects.length && !loadProblem && <div className="sb-note">No projects</div>}
               {!!flat.snoozed.length && (
                 <>
                   <button type="button" className="shelf" aria-expanded={showSnoozed} onClick={toggleSnoozed}>
                     <span className="slabel">Snoozed</span>
-                    <span className="scount">{flat.snoozed.length}</span>
+                    {!showSnoozed && <span className="scount">{flat.snoozed.length}</span>}
                     <span className={"schev" + (showSnoozed ? " open" : "")}><Icon.ChevronDown /></span>
                   </button>
-                  {showSnoozed && flat.snoozed.map(graphRow)}
+                  {showSnoozed && flat.snoozed.map((e, i) => graphRow(e, numKeyOf(flat.pinned.length + flat.main.length + i)))}
                 </>
               )}
               {!!p.projects.length && !flat.pinned.length && !flat.main.length && !flat.snoozed.length && !flat.finished.length && !loadProblem && (
@@ -860,10 +1038,10 @@ export function Sidebar(p: SidebarProps) {
             <div className="sb-settled">
               <button type="button" className="shelf" aria-expanded={showSettled} onClick={toggleSettled}>
                 <span className="slabel">Settled</span>
-                <span className="scount">{flat.finished.length}</span>
+                {!showSettled && <span className="scount">{flat.finished.length}</span>}
                 <span className={"schev" + (showSettled ? " open" : "")}><Icon.ChevronDown /></span>
               </button>
-              {showSettled && flat.finished.map(graphRow)}
+              {showSettled && flat.finished.map((e, i) => graphRow(e, numKeyOf(flat.pinned.length + flat.main.length + (showSnoozed ? flat.snoozed.length : 0) + i)))}
             </div>
           )}
           </div>
@@ -905,6 +1083,7 @@ export function Sidebar(p: SidebarProps) {
         <div className="sb-foot">
           <div className="foot-row">
             <button type="button" className="foot-btn" onClick={(e) => p.onOpenSettings(e.currentTarget)}><Icon.Gear /> Settings</button>
+            <button type="button" className="foot-btn" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)" onClick={() => p.onOpenShortcuts?.()}><span aria-hidden="true" style={{ fontWeight: 700 }}>?</span> Shortcuts</button>
             <NotifyButton notify={p.notify} />
           </div>
           {p.notify.hint && <div className="foot-note" role="status">{p.notify.hint}</div>}

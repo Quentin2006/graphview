@@ -86,12 +86,56 @@ export function layoutGraph(graph: Graph, detailRows?: ReadonlyMap<string, numbe
     for (const id of ids) pos[id]!.y = y;
     y += Math.max(...ids.map((id) => height[id]!)) + ROW_GAP;
   }
-  for (const ids of rows.values()) {
-    ids.sort((a, b) => pos[a]!.x - pos[b]!.x);
+  // Order each row by the centroid of its parents' (already separated) x, then
+  // dagre x as tie-break. Dagre's x was optimized for its own stretched ranks;
+  // our rows are longest-path ranks, so parent-centroid ordering reduces
+  // crossings in the rows we actually draw. Rank pull-up is NOT done: under
+  // longest-path ranks a parent always sits at r-1, so moving a node to r-1
+  // would put it beside its own parent. See layout.test "longest-path lower bound".
+  for (const d of [...rows.keys()].sort((a, b) => a - b)) {
+    const ids = rows.get(d)!;
+    const centroid = (id: string): number => {
+      const parents = g.predecessors(id) ?? [];
+      if (!parents.length) return pos[id]!.x;
+      return parents.reduce((sum, p) => sum + (pos[p]?.x ?? pos[id]!.x), 0) / parents.length;
+    };
+    ids.sort((a, b) => centroid(a) - centroid(b) || pos[a]!.x - pos[b]!.x);
     for (let i = 1; i < ids.length; i++) {
       const min = pos[ids[i - 1]!]!.x + NODE_W + NODE_GAP_X;
       if (pos[ids[i]!]!.x < min) pos[ids[i]!]!.x = min;
     }
   }
   return pos;
+}
+
+/** Axis-aligned card rectangle in flow coordinates. */
+export interface NodeRect { x: number; y: number; w: number; h: number }
+
+/** Euclidean distance from a point to a rectangle (0 when inside). */
+function rectDistance(px: number, py: number, r: NodeRect): number {
+  const dx = Math.max(r.x - px, 0, px - (r.x + r.w));
+  const dy = Math.max(r.y - py, 0, py - (r.y + r.h));
+  return Math.hypot(dx, dy);
+}
+
+/**
+ * Label anchor for a forward edge: sample the cubic bezier (vertical tangents
+ * at both ends, like React Flow's) at t in {0.35, 0.5, 0.65} and keep the
+ * point farthest from every node rect. Ties prefer t=0.5 (evaluated first).
+ * Pure so Canvas and PlanDiagram share the same clearance behaviour.
+ */
+export function edgeLabelAnchor(sourceX: number, sourceY: number, targetX: number, targetY: number,
+  rects: readonly NodeRect[]): { x: number; y: number } {
+  const dy = Math.max(36, Math.abs(targetY - sourceY) / 2);
+  const c1x = sourceX, c1y = sourceY + dy, c2x = targetX, c2y = targetY - dy;
+  let best: { x: number; y: number } | null = null;
+  let bestDist = -1;
+  for (const t of [0.5, 0.35, 0.65]) {
+    const u = 1 - t;
+    const x = u * u * u * sourceX + 3 * u * u * t * c1x + 3 * u * t * t * c2x + t * t * t * targetX;
+    const y = u * u * u * sourceY + 3 * u * u * t * c1y + 3 * u * t * t * c2y + t * t * t * targetY;
+    const dist = rects.length ? Math.min(...rects.map((r) => rectDistance(x, y, r))) : Infinity;
+    if (dist > bestDist) { bestDist = dist; best = { x, y }; }
+  }
+  return best!;
 }

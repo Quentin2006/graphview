@@ -3,8 +3,7 @@ import "./proposal-diff.css";
 import type { Graph } from "../shared/types.ts";
 import { diffGraphAccess, lineDiff, type EdgeDiff, type FieldChange, type GraphDiff, type NodeDiff } from "../shared/graphdiff.ts";
 import { kindLabel } from "./kinds.ts";
-import { PlanDiagram } from "./PlanDiagram.tsx";
-import { accessFlags, collapseUnchanged, compactValue, diffCountsText, expandFieldChanges, fieldLabel, isPromptField, listItems, type AccessFlag, type CollapsedLine } from "./proposalDiff.ts";
+import { accessFlags, collapseUnchanged, compactValue, expandFieldChanges, fieldLabel, isPromptField, listItems, type AccessFlag, type CollapsedLine } from "./proposalDiff.ts";
 
 const Back = () => <svg className="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3 5 8l5 5" /></svg>;
 
@@ -49,10 +48,13 @@ function ValueChange({ change, status }: { change: FieldChange; status: NodeDiff
           {addedItems.map((x, i) => <div key={"a" + i} className="pdiff-item added">+ {x}</div>)}
           {!addedItems.length && !removedItems.length && <div className="pdiff-item">{before.length ? value(change.before) : "(none)"}</div>}
         </div>
+      ) : status === "added" || status === "removed" ? (
+        // Added/removed node: plain "+ value" / "− value" line, no before/after scaffolding.
+        <div className={`pdiff-item ${status}`}>{status === "added" ? "+ " : "− "}{value(status === "added" ? change.after : change.before)}</div>
       ) : (
         <div className="pdiff-values">
-          {status !== "added" && <div className="pdiff-value before"><span>before</span><code>{value(change.before)}</code></div>}
-          {status !== "removed" && <div className="pdiff-value after"><span>after</span><code>{value(change.after)}</code></div>}
+          <div className="pdiff-value before"><span>before</span><code>{value(change.before)}</code></div>
+          <div className="pdiff-value after"><span>after</span><code>{value(change.after)}</code></div>
         </div>
       )}
     </section>
@@ -106,11 +108,14 @@ export function ProposalDiff({ current, proposalGraph, diff, nodeId, onBack }: {
 }) {
   const nd = diff.nodes.find((n) => n.id === nodeId);
   const node = proposalGraph.nodes.find((n) => n.id === nodeId) ?? current.nodes.find((n) => n.id === nodeId);
+  // Added/removed nodes: plain field list. Title is already in the panel header, so don't re-list it.
   const allChanges: FieldChange[] = nd?.status === "added"
-    ? Object.entries(node ?? {}).filter(([k]) => k !== "id").map(([field, after]) => ({ field, before: undefined, after }))
+    ? Object.entries(node ?? {}).filter(([k]) => k !== "id" && k !== "title").map(([field, after]) => ({ field, before: undefined, after }))
     : nd?.status === "removed"
-      ? Object.entries(node ?? {}).filter(([k]) => k !== "id").map(([field, before]) => ({ field, before, after: undefined }))
+      ? Object.entries(node ?? {}).filter(([k]) => k !== "id" && k !== "title").map(([field, before]) => ({ field, before, after: undefined }))
       : nd?.changes ?? [];
+  const nodeEdges = diff.edges.filter((e) => e.before?.from === nodeId || e.before?.to === nodeId || e.after?.from === nodeId || e.after?.to === nodeId);
+  const hasEdgeChanges = nodeEdges.some((e) => e.status !== "unchanged");
   const status = nd?.status ?? "unchanged";
   const accessChange = diff.nodes
     .filter((n) => n.id === nodeId && n.status !== "unchanged")
@@ -124,10 +129,6 @@ export function ProposalDiff({ current, proposalGraph, diff, nodeId, onBack }: {
       </div>
       <div className="pdiff-scroll">
         <div className="pdiff-col">
-          <details open>
-            <summary style={{ cursor: "pointer", fontSize: 12, fontWeight: 600, marginBottom: 6 }}>Plan diagram</summary>
-            <PlanDiagram graph={proposalGraph} />
-          </details>
           <div className={"pdiff-status " + status}>
             {status === "added" ? "+ new node" : status === "removed" ? "− removed node" : status === "changed" ? "~ changed node" : "unchanged node"}
           </div>
@@ -135,15 +136,16 @@ export function ProposalDiff({ current, proposalGraph, diff, nodeId, onBack }: {
           <AccessList flags={flags} />
           {allChanges.length === 0 && <div className="pdiff-none">No field changes for this node.</div>}
           <FieldList changes={allChanges} status={status} />
-          <section className="pdiff-graph">
-            <h3>Graph</h3>
-            {diff.graph.length === 0
-              ? <div className="pdiff-none">No goal or parallel cap changes.</div>
-              : <FieldList changes={diff.graph} status="changed" />}
-            <h4>Edge changes</h4>
-            <EdgeChanges edges={diff.edges} />
-            <div className="pdiff-counts">{diffCountsText(diff)}</div>
-          </section>
+          {(diff.graph.length > 0 || hasEdgeChanges) && (
+            <section className="pdiff-graph">
+              <h3>Graph</h3>
+              {diff.graph.length > 0 && <FieldList changes={diff.graph} status="changed" />}
+              {hasEdgeChanges && <>
+                <h4>Edge changes</h4>
+                <EdgeChanges edges={nodeEdges} />
+              </>}
+            </section>
+          )}
         </div>
       </div>
     </aside>

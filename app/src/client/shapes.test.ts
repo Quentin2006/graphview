@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Graph, GraphNode } from "../shared/types.ts";
-import { edgeShape, edgeShapeStyle, loopEdgePath, nodeShape, shapeHalfWidth, shapePath, shapeTextInset, type EdgeShape, type NodeShape } from "./shapes.ts";
+import { edgeShape, edgeShapeStyle, loopChannelX, loopEdgePath, nodeShape, shapeHalfWidth, shapePath, shapeTextInset, type EdgeShape, type NodeShape } from "./shapes.ts";
 
 const n = (extra: Partial<GraphNode> = {}): GraphNode => ({
   id: "x", title: "X", prompt: "", input: { files: [] }, output: { files: [], summary: true }, ...extra,
@@ -119,15 +119,21 @@ describe("edge shapes", () => {
     expect(edgeShape({ from: "a", to: "m", label: "", fork: false }, graph)).toBe("milestone");
   });
 
-  it("curves a loop below the source row and points into the earlier target", () => {
+  it("routes a loop out the source right side, up the channel, into the target right side", () => {
     const edge = { from: "c", to: "a", label: "", route: "retry" };
     expect(edgeShape(edge, graph)).toBe("route");
     expect(edgeShape(edge, graph, true)).toBe("loop");
     expect(edgeShapeStyle("loop").endCap).toBe("arrow");
-    const [path, x, y] = loopEdgePath(120, 300, 100, 100, 320, 330);
-    expect(path).toMatch(/^M 120,300 Q 120,348/);
-    expect(path).toMatch(/Q 100,82 100,100$/);
-    expect([x, y]).toEqual([320, 215]);
+    // Right-side points: source (240,270), target (240,130), channel x=320.
+    const [path, x, y] = loopEdgePath(240, 270, 240, 130, 320);
+    expect(path).toMatch(/^M 240,270 H 306 Q 320,270 320,256 V 144 Q 320,130 306,130 L 240,130$/);
+    expect([x, y]).toEqual([320, 200]); // label at channel midpoint
+    // Channel sits clear of the rightmost card and steps per loop.
+    expect(loopChannelX(500, 0)).toBe(548);
+    expect(loopChannelX(500, 2)).toBe(500 + 48 + 88);
+    // Entry is horizontal from the right, never the target's top handle.
+    expect(path.endsWith("L 240,130")).toBe(true);
+    expect(path).not.toContain("V 130");
   });
 
   it("assigns distinct path geometry and caps to every shape", () => {

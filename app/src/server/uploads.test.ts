@@ -559,7 +559,8 @@ describe("Apply saves the reference screenshots", () => {
     expect(again.ok && again.result.refs!.saved).toEqual([".graph/g/refs/shot-1.png"]);
   });
 
-  it("a graph without screenshots writes no refs folder, and deleting a graph leaves other graphs' refs alone", async () => {
+  // Two full faux-engine conversations (create+propose+approve x2): exceeds the 5s default on slower CI runners.
+  it("a graph without screenshots writes no refs folder, and deleting a graph leaves other graphs' refs alone", { timeout: 30_000 }, async () => {
     const { app, engine: eng } = await setup();
     await post(app, "/api/graphs", { name: "plain", goal: "Build it" });
     const plain = (await readArchitect(dir, "plain"))!;

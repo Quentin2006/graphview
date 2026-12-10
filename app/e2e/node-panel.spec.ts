@@ -18,7 +18,7 @@ test("node question, transcript, fresh attempt, picker and return to Architect",
   // Select the asker node on the canvas.
   await page.getByText("asker", { exact: true }).first().click();
   await expect(page.getByRole("heading", { name: "asker" })).toBeVisible();
-  await page.locator("summary").filter({ hasText: /^Contracts/ }).click();
+  await page.locator("summary").filter({ hasText: /^Spec/ }).first().click();
   await expect(page.getByRole("heading", { name: "Input contract" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Output contract" })).toBeVisible();
   await expect(page.getByText("ask.md", { exact: true }).first()).toBeVisible();
@@ -36,8 +36,8 @@ test("node question, transcript, fresh attempt, picker and return to Architect",
   await page.locator(".tl-row").filter({ hasText: "ask_user" }).click();
   await expect(page.locator(".tl-out").filter({ hasText: "blue" })).toBeVisible();
 
-  // Ensure node-model picker exists in the panel, then return to Architect.
-  await expect(page.getByText("Model", { exact: true }).first()).toBeVisible();
+  // Ensure node-model picker exists in the panel meta line, then return to Architect.
+  await expect(page.getByRole("button", { name: /Node model/ }).first()).toBeVisible();
   await page.getByRole("button", { name: "Back to Architect" }).click();
   await expect(page.getByPlaceholder("Talk to the Architect: ask why, request changes, re-plan…")).toBeVisible();
 });

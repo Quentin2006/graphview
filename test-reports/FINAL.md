@@ -1,4 +1,4 @@
-# Final QA report — flawless-hardening (2026-12-09)
+# Final QA report — flawless-hardening + UI critics wave (2026-12-10)
 
 Reproducible tree verification: `cd app && QA_SKIP_BROWSER_INSTALL=1 bash scripts/qa-run.sh all` completed with verdict **PASS** ([current.json](current.json)):
 
@@ -6,7 +6,7 @@ Reproducible tree verification: `cd app && QA_SKIP_BROWSER_INSTALL=1 bash script
 |---|---|---|
 | Typecheck | PASS | passed |
 | Build | PASS | passed |
-| Vitest (coverage run) | PASS | 1171 passed, 0 failed, 2 skipped / 1173 total (70.11% statements) |
+| Vitest (coverage run) | PASS | 1199 passed, 0 failed, 2 skipped / 1201 total |
 | Chromium (Playwright) | PASS | 53 passed, 0 failed / 53 total (includes the @visual specs; the visual-grep subset also passes 4/4 standalone) |
 
 Additional gates run separately on this tree:

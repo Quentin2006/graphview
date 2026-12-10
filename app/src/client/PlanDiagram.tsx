@@ -1,9 +1,9 @@
 import { useMemo } from "react";
 import type { Graph } from "../shared/types.ts";
-import { backEdges } from "../shared/validate.ts";
+import { backEdges, nodeKind } from "../shared/validate.ts";
 import { kindCardDetail, kindGlyph, kindLabel, hasExtraCardLine } from "./kinds.ts";
-import { NODE_W, estimateNodeHeight, layoutGraph } from "./layout.ts";
-import { loopEdgePath } from "./shapes.ts";
+import { NODE_W, edgeLabelAnchor, estimateNodeHeight, layoutGraph } from "./layout.ts";
+import { loopChannelX, loopEdgePath } from "./shapes.ts";
 
 /** Escape every graph-supplied string before it enters the generated HTML. */
 const esc = (s: string) =>
@@ -103,9 +103,10 @@ export function buildPlanDiagramHtml(graph: Graph, opts?: { title?: string; goal
     return placeholder(preLoops);
   }
 
-  // Same detail-row accounting as Canvas's first term (kind detail line).
+  // Same detail-row accounting as Canvas (milestone "graph PR" line dropped there too).
+  const cardDetail = (n: Graph["nodes"][number]): string => nodeKind(n) === "milestone" ? "" : kindCardDetail(n);
   const detailRows = new Map(graph.nodes.map((n) => [n.id,
-    Number(!!kindCardDetail(n)) || Number(hasExtraCardLine(n))]));
+    Number(!!cardDetail(n)) || Number(hasExtraCardLine(n))]));
   const pos = layoutGraph(graph, detailRows);
   const height = new Map(graph.nodes.map((n) => [n.id, estimateNodeHeight(n.title, detailRows.get(n.id) ?? 0, n)]));
 
@@ -120,8 +121,9 @@ export function buildPlanDiagramHtml(graph: Graph, opts?: { title?: string; goal
   if (loops.length > MAX_DIAGRAM_LOOPS) return placeholder(loops.length);
   const contentRight = Math.max(0, ...graph.nodes.map((n) => (pos[n.id]?.x ?? 0) + NODE_W));
   const contentBottom = Math.max(0, ...graph.nodes.map((n) => (pos[n.id]?.y ?? 0) + (height.get(n.id) ?? 0)));
-  const loopOuter = (i: number) => contentRight + 44 + i * 36;
+  const loopOuter = (i: number) => loopChannelX(contentRight, i);
   const width = Math.max(contentRight, ...loops.map((_, i) => loopOuter(i))) + (loops.length ? 110 : 20); // room for loop labels
+  const rects = graph.nodes.map((n) => ({ x: pos[n.id]?.x ?? 0, y: pos[n.id]?.y ?? 0, w: NODE_W, h: height.get(n.id) ?? 0 }));
   const totalH = contentBottom + 24;
 
   const edges: string[] = [];
@@ -134,11 +136,14 @@ export function buildPlanDiagramHtml(graph: Graph, opts?: { title?: string; goal
     const li = loopIndex.get(e);
     let d: string, lx: number, ly: number;
     if (li !== undefined) {
-      [d, lx, ly] = loopEdgePath(sx, sy, tx, ty, loopOuter(li), sy);
+      // Side channel between right sides, same geometry as the canvas.
+      const sMidY = a.y + (height.get(e.from) ?? 0) / 2, tMidY = b.y + (height.get(e.to) ?? 0) / 2;
+      [d, lx, ly] = loopEdgePath(a.x + NODE_W, sMidY, b.x + NODE_W, tMidY, loopOuter(li));
     } else {
       const dy = Math.max(36, Math.abs(ty - sy) / 2);
       d = `M ${num(sx)},${num(sy)} C ${num(sx)},${num(sy + dy)} ${num(tx)},${num(ty - dy)} ${num(tx)},${num(ty)}`;
-      lx = (sx + tx) / 2; ly = (sy + ty) / 2;
+      const anchor = edgeLabelAnchor(sx, sy, tx, ty, rects);
+      lx = anchor.x; ly = anchor.y;
     }
     const fork = e.fork === true;
     const cls = li !== undefined ? "loop" : fork ? "fork" : e.route !== undefined ? "route" : "";
@@ -157,7 +162,7 @@ export function buildPlanDiagramHtml(graph: Graph, opts?: { title?: string; goal
     const p = pos[n.id];
     if (!p) continue;
     const glyph = kindGlyph(n);
-    const detail = kindCardDetail(n);
+    const detail = cardDetail(n);
     const kind = `${glyph ? `${glyph} ` : ""}${kindLabel(n)}${detail ? ` · ${detail}` : ""}`;
     const card = `<div class="card" style="left:${num(p.x)}px;top:${num(p.y)}px;width:${NODE_W}px;height:${height.get(n.id) ?? 0}px">`
       + `<div class="ttl">${esc(n.title)}</div><div class="kind">${esc(kind)}</div></div>`;

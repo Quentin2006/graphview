@@ -1,6 +1,6 @@
 import { test, expect } from "./support/test.ts";
 
-const tabs = ["Accounts", "Models", "Run", "Containers", "Skills", "Endpoints", "Appearance"];
+const tabs = ["Models", "Run limits", "Runtime & Git", "Skills", "Automations", "Appearance"];
 
 test("settings tabs, Copilot access, run validation and durable preferences", async ({ page, api }) => {
   const openSettings = async () => {
@@ -9,14 +9,14 @@ test("settings tabs, Copilot access, run validation and durable preferences", as
     return page.getByRole("dialog", { name: "Settings" });
   };
   const dialog = await openSettings();
-  for (const label of tabs) await expect(dialog.getByRole("button", { name: label, exact: true })).toBeVisible();
+  for (const label of tabs) await expect(dialog.getByRole("tab", { name: label, exact: true })).toBeVisible();
 
-  await dialog.getByRole("button", { name: "Accounts", exact: true }).click();
+  await dialog.getByRole("tab", { name: "Models", exact: true }).click();
   const copilot = dialog.locator(".set-card").filter({ hasText: "GitHub Copilot" });
   await expect(copilot.getByText("Unknown", { exact: true })).toBeVisible();
-  await expect(copilot.getByRole("button", { name: "Sign in", exact: true })).toBeEnabled();
+  await expect(copilot.getByRole("button", { name: "Sign in to GitHub Copilot", exact: true })).toBeEnabled();
 
-  await dialog.getByRole("button", { name: "Run", exact: true }).click();
+  await dialog.getByRole("tab", { name: "Run limits", exact: true }).click();
   const runInput = (label: string) => dialog.getByLabel(label);
   const initial = await api.json<{ maxAttempts: number; [key: string]: unknown }>("/api/settings/run");
   expect(initial.maxAttempts).toBeGreaterThan(0);
@@ -36,9 +36,9 @@ test("settings tabs, Copilot access, run validation and durable preferences", as
   // Invalid values revert to the last persisted value (alert stays).
   await expect(field).toHaveValue(validValue);
 
-  await dialog.getByRole("button", { name: "Containers", exact: true }).click();
+  await dialog.getByRole("tab", { name: "Runtime & Git", exact: true }).click();
   const body = dialog.locator(".set-body");
-  await expect(body.getByRole("heading", { name: "Containers" })).toBeVisible();
+  await expect(body.getByRole("heading", { name: "Runtime & Git" })).toBeVisible();
   await expect.poll(() => body.evaluate((el) => getComputedStyle(el).textAlign)).toBe("left");
   await expect(body.getByText("Podman", { exact: true })).toBeVisible();
   await expect(body.getByRole("button", { name: "Re-check" })).toBeEnabled();

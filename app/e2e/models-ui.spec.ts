@@ -7,7 +7,7 @@ test("model role pickers preserve exact catalog refs and custom endpoints comple
   const settingsButton = page.getByRole("button", { name: "Settings" });
   await settingsButton.click();
   const dialog = page.getByRole("dialog", { name: "Settings" });
-  await dialog.getByRole("button", { name: "Models", exact: true }).click();
+  await dialog.getByRole("tab", { name: "Models", exact: true }).click();
 
   const roles = [
     { label: "Architect model", ref: "fixture/text-small", name: "Fixture Text Small" },
@@ -15,6 +15,8 @@ test("model role pickers preserve exact catalog refs and custom endpoints comple
     { label: "Title model", ref: "fixture/text-small", name: "Fixture Text Small" },
   ];
   for (const role of roles) {
+    // Title model lives inside the collapsed Advanced disclosure.
+    if (role.label === "Title model") await dialog.getByText("Advanced", { exact: true }).click().catch(() => {});
     const picker = dialog.getByRole("button", { name: role.label });
     await picker.click();
     await page.locator('[role="option"]').filter({ hasText: role.name }).first().waitFor({ state: "visible", timeout: 15_000 });
@@ -28,14 +30,15 @@ test("model role pickers preserve exact catalog refs and custom endpoints comple
   }).toEqual(roles.map((r) => r.ref));
   expect(await api.json("/api/models")).toEqual(expect.arrayContaining(fixtureOptions("initial")));
 
-  await dialog.getByRole("button", { name: "Endpoints", exact: true }).click();
-  await dialog.getByRole("button", { name: "+ Add endpoint" }).click();
+  // Endpoints now live inside the Models tab (Local & custom servers section).
+  await dialog.getByRole("button", { name: "Add endpoint" }).click();
   await dialog.getByLabel("Name", { exact: true }).fill("Loopback Catalog");
   await dialog.getByLabel("Base URL").fill("http://127.0.0.1:9/v1");
   await dialog.getByLabel("No key needed (local server)").check();
   await dialog.getByLabel("Model id").fill("local/alpha");
   await dialog.getByLabel("Display name", { exact: true }).fill("Local Alpha");
-  await dialog.getByRole("button", { name: "Save", exact: true }).click();
+  // Webhook card also has a Save button; scope to the endpoint form.
+  await dialog.locator("form.set-form").getByRole("button", { name: "Save", exact: true }).click();
 
   const endpoints = async () => (await api.json<import("../src/shared/settings.ts").SettingsView>("/api/settings")).customEndpoints;
   await expect(dialog.getByText("Loopback Catalog", { exact: true })).toBeVisible();
@@ -48,7 +51,7 @@ test("model role pickers preserve exact catalog refs and custom endpoints comple
   await dialog.getByLabel("Name", { exact: true }).fill("Loopback Catalog Edited");
   await dialog.getByLabel("Model id").fill("local/beta");
   await dialog.getByLabel("Display name", { exact: true }).fill("Local Beta");
-  await dialog.getByRole("button", { name: "Save", exact: true }).click();
+  await dialog.locator("form.set-form").getByRole("button", { name: "Save", exact: true }).click();
   await expect(dialog.getByText("Loopback Catalog Edited", { exact: true })).toBeVisible();
   const edited = await endpoints();
   expect(edited).toHaveLength(1);

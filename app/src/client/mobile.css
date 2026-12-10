@@ -11,7 +11,7 @@
    ========================================================================== */
 
 /* Only shown on phones; hidden on desktop. */
-.menu-btn, .phone-switch, .drawer-close, .drawer-backdrop, .phone-only-bar { display: none; }
+.menu-btn, .phone-switch, .drawer-close, .drawer-backdrop, .phone-only-bar, .sheet-handle { display: none; }
 
 @media (max-width: 759px) {
   /* ---- Page shell: no page-level scroll, use the dynamic viewport --------- */
@@ -39,7 +39,7 @@
   header .run-btn { order: 6; }
   header .phone-switch { order: 4; flex: 0 0 auto; }
   header .phone-switch button { min-height: 40px; padding: 6px 12px; font-size: 13px; }
-  .segmented button { min-height: 40px; }
+  .segmented button { min-height: 40px; border-radius: 8px; }
 
   .menu-btn {
     display: inline-flex; flex: none; width: 40px; min-width: 40px; height: 40px; min-height: 40px; padding: 0;
@@ -61,12 +61,12 @@
     padding-top: env(safe-area-inset-top); padding-left: env(safe-area-inset-left);
     background: var(--panel); border-right: 1px solid var(--line-soft);
     transform: translateX(-102%); visibility: hidden;
-    transition: transform 220ms ease, visibility 0s linear 220ms, box-shadow 220ms ease;
+    transition: transform var(--dur-panel) var(--ease-out), visibility 0s linear var(--dur-panel), box-shadow var(--dur-panel) var(--ease-out);
     box-shadow: none;
   }
   /* Open drawer: Sidebar adds class "open" to #inbox when App says the drawer is open. */
   #inbox.sidebar.drawer.open {
-    transform: none; visibility: visible; transition: transform 220ms ease, visibility 0s;
+    transform: none; visibility: visible; transition: transform var(--dur-panel) var(--ease-out), visibility 0s;
     box-shadow: 8px 0 28px rgba(0, 0, 0, .35);
   }
   .sb-body, .sb-body[hidden], .sidebar.collapsed .sb-body { display: flex; width: 100%; }
@@ -81,7 +81,9 @@
   #inbox .sb-search input, #inbox input.txt, #inbox textarea { font-size: 16px; }
   #inbox .sb-search { height: 40px; }
   #inbox .trow, #inbox .project-menu .pm-item { min-height: 44px; }
-  #inbox .trow .graph-acts { position: static; transform: none; opacity: 1; pointer-events: auto; }
+  /* Row ⋯ button: touch shows it only on the selected/active row (or while its menu is open). */
+  #inbox .trow .graph-acts { display: none; }
+  #inbox .trow.active .graph-acts, #inbox .trow .graph-acts.open { display: inline-flex; position: static; transform: none; opacity: 1; pointer-events: auto; }
   #inbox .trow:hover .tstat, #inbox .trow:focus-within .tstat { opacity: 1; }
   #inbox .trow:hover .bang.hide-on-hover, #inbox .trow:focus-within .bang.hide-on-hover { display: inline-grid; }
   #inbox .iconbtn, #inbox button.foot-btn, #inbox button.donetoggle { min-height: 40px; min-width: 40px; }
@@ -95,7 +97,9 @@
 
   .drawer-backdrop {
     display: block; position: fixed; inset: 0; z-index: 940; background: var(--scrim);
-    animation: drawer-fade 200ms ease;
+    /* Mounted on open (no exit), so the entrance is an animation synced to the drawer token. */
+    animation: drawer-fade var(--dur-panel) var(--ease-out);
+    transition: opacity var(--dur-panel) var(--ease-out);
   }
   @keyframes drawer-fade { from { opacity: 0; } to { opacity: 1; } }
 
@@ -106,9 +110,27 @@
   main.phone-panel > #canvas { display: none; }
   main.phone-panel > aside.panel { display: flex; flex: 1 1 auto; width: 100%; min-width: 0; border-left: 0; }
   main.phone-canvas > #canvas { flex: 1 1 auto; min-width: 0; }
+  /* Node sheet entrance when the phone panel opens. */
+  main.phone-panel > .panelcol { animation: phone-in 180ms var(--ease-out); }
+  @keyframes phone-in { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
   /* One visible pane at a time. Desktop keeps both side by side. */
   main > aside.panel { flex: 1 1 auto; width: 100%; min-width: 0; }
   main > aside.panel.full { width: 100%; }
+
+  /* Node panel as a bottom sheet over the canvas (canvas peeks above, swipe-down dismisses).
+     Scoped to a visible node panel so the Architect tab keeps the full-screen pane. */
+  main.phone-panel:has(> .panelcol > aside#panel-node:not([hidden])) > #canvas { display: flex; }
+  main.phone-panel:has(> .panelcol > aside#panel-node:not([hidden])) > .panelcol {
+    position: absolute; left: 0; right: 0; bottom: 0; z-index: 60; width: 100%;
+    max-height: 70dvh; display: flex; flex-direction: column;
+    background: var(--panel); border-top: 1px solid var(--line); border-radius: 16px 16px 0 0;
+    box-shadow: 0 -8px 28px rgba(0, 0, 0, .35); padding-bottom: env(safe-area-inset-bottom);
+  }
+  .sheet-handle {
+    display: flex; justify-content: center; flex: none;
+    padding: 8px 0 6px; touch-action: pan-y;
+  }
+  .sheet-handle span { width: 44px; height: 5px; border-radius: 999px; background: var(--line); }
 
   /* Canvas: fills the pane; touch pan and pinch are left to xyflow. */
   #canvas { touch-action: none; overscroll-behavior: contain; }
@@ -212,9 +234,60 @@
 /* Phones also in landscape keep the same layout; nothing extra needed. */
 @media (max-width: 759px) and (prefers-reduced-motion: reduce) {
   #inbox.sidebar, .drawer-backdrop { transition: none; animation: none; }
+  main.phone-panel > .panelcol { animation: none; }
 }
 
-/* ≤640px: header exports move to the palette actions (App adds them there). */
+/* ≤640px — ONE top bar: hamburger 48 | title (1 line ellipsis) + state pill | Run 48.
+   Header exports move to the palette actions (App adds them there); breadcrumb drops the
+   project segment; the goal line hides (full goal stays in the crumb's title attribute);
+   the Canvas/Architect/Node switch floats over the canvas instead of taking a header row. */
 @media (max-width: 640px) {
   header .header-export { display: none; }
+  header .crumb .proj, header .crumb .sep { display: none; }
+  header {
+    flex-wrap: nowrap; row-gap: 0; column-gap: 6px;
+    min-height: calc(48px + env(safe-area-inset-top));
+    padding: env(safe-area-inset-top) max(8px, env(safe-area-inset-right)) 4px max(8px, env(safe-area-inset-left));
+  }
+  header .spacer { display: none; }
+  header .crumbcol { flex: 1 1 auto; min-width: 0; }
+  header .crumb { flex-wrap: nowrap; min-width: 0; min-height: 0; }
+  header .crumb b { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  header .goal-line { display: none; }
+  header .menu-btn { width: 48px; min-width: 48px; height: 48px; min-height: 48px; }
+  header .runstat { flex: none; margin-left: 0; max-width: 36vw; overflow: hidden; text-overflow: ellipsis; }
+  header .run-btn { flex: none; margin-left: 0; min-width: 48px; min-height: 48px; padding: 0 10px; }
+  header .run-label { display: none; } /* icon-only 48px Run; aria-label carries the name */
+  /* Segmented control as a floating pill over the canvas only (never over the sheet/dock). */
+  body:has(main.phone-canvas) header .phone-switch {
+    position: fixed; left: 50%; transform: translateX(-50%);
+    bottom: calc(14px + env(safe-area-inset-bottom)); z-index: 120;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 999px; padding: 3px;
+    box-shadow: 0 4px 18px rgba(0, 0, 0, .35);
+  }
+  body:has(main.phone-canvas) header .phone-switch button { min-height: 44px; border-radius: 999px; padding: 6px 14px; }
+  /* Duplicate outer Chat|Node row: hidden while the node sheet is open (deep tabs remain). */
+  main.phone-panel:has(> .panelcol > aside#panel-node:not([hidden])) > .panelcol > .panel-tabs { display: none; }
+  /* New graph: taller goal box, template select at touch height (chips deferred: none exist). */
+  .panel:has(textarea[aria-label="Describe your goal"]) .composer textarea { min-height: 56px; }
+  .panel select { min-height: 48px; }
+}
+
+/* Coarse pointers (any width): 48px targets where the mouse sizes are too small to tap.
+   Centralized here (loaded last) instead of per-file media blocks. */
+@media (pointer: coarse) {
+  .react-flow__controls-button { width: 48px; height: 48px; min-width: 48px; min-height: 48px; }
+  .set-dialog button, button.set-tab, .set-actions button, .set-inline button { min-height: 48px; }
+  button.set-x { width: 48px; height: 48px; }
+  details > summary, .panel details.fold > summary { min-height: 44px; }
+  .pal-opt { min-height: 48px; align-content: center; }
+  .panel label:has(> input[type="checkbox"]), .node-edit label.edge-fork { min-height: 44px; align-items: center; }
+  /* The ⌘K hint chip is meaningless without a keyboard. */
+  #inbox .sb-search button[aria-label="Open command palette"] { display: none; }
+}
+
+/* <=1100px: the goal line under the breadcrumb squeezes the header controls;
+   hide it (the full goal stays in the crumb's title attribute). */
+@media (max-width: 1100px) {
+  header .goal-line { display: none; }
 }

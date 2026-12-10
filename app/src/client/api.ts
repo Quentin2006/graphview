@@ -169,6 +169,13 @@ function makeProjectApi(projectId: string) {
     setNodeModel: (name: string, node: string, model: string | null) =>
       post(`${nodePath(name, node)}/model`, { model }).then((r) => json<{ ok: true; graph: Graph }>(r)),
     deleteGraph: (name: string) => fetch(graphPath(name), { method: "DELETE" }).then((r) => json<{ ok: true }>(r)),
+    /** Rename a graph (meta.json title; folder name unchanged). Title trimmed/non-empty/≤120 server-side. */
+    renameGraph: (name: string, title: string) =>
+      fetch(`${graphPath(name)}/title`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ title }) })
+        .then((r) => json<{ ok: true; title: string }>(r)),
+    /** Fresh draft copy of a graph (graph.json only; no Architect/run state). Without newName: `<name>-copy` unique-ified. */
+    duplicateGraph: (name: string, newName?: string) =>
+      post(`${graphPath(name)}/duplicate`, newName ? { newName } : {}).then((r) => json<{ name: string; title: string; source: string }>(r)),
     /** Update a graph's sidebar meta (pin / snooze). `snoozeUntil: null` clears the snooze. */
     setGraphMeta: (name: string, patch: { pin?: boolean; snoozeUntil?: string | null }) =>
       fetch(`${graphPath(name)}/meta`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(patch) })
@@ -212,6 +219,8 @@ function makeProjectApi(projectId: string) {
     discard: (name: string) => post(`${graphPath(name)}/proposal/discard`).then((r) => json<{ ok: true }>(r)),
     run: (name: string) => post(`${graphPath(name)}/run`).then((r) => json<{ ok: true }>(r)),
     pause: (name: string) => post(`${graphPath(name)}/run/pause`).then((r) => json<{ ok: true }>(r)),
+    /** Stop = pause server-side (run task aborted, status paused, completed nodes kept; Resume restarts it). */
+    stop: (name: string) => post(`${graphPath(name)}/run/stop`).then((r) => json<{ ok: true; status: string }>(r)),
     answer: (name: string, node: string, taskId: number, text: string) =>
       post(`${nodePath(name, node)}/answer`, { taskId, text }).then((r) => json<{ ok: true }>(r)),
     decideHeld: (name: string, node: string, taskId: number, allow: boolean) =>

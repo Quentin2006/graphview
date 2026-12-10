@@ -78,6 +78,7 @@ describe("detectUnsavedWork", () => {
       expect(result.unsaved![0].kind).toBe("lane");
       expect(result.unsaved![0].name).toContain("lane-a");
       expect(result.unsaved![0].detail).toContain("uncommitted");
+      expect(result.unsaved![0].detail).toContain("new.txt");
     }
   });
 
@@ -121,6 +122,7 @@ describe("detectUnsavedWork", () => {
     expect(result.ok).toBe(false);
     const unsaved: UnsavedItem[] = result.ok ? [] : result.unsaved;
     expect(unsaved.some((u) => u.kind === "branch" && u.name === "gv/demo/main")).toBe(true);
+    expect(unsaved.find((u) => u.name === "gv/demo/main")?.detail).toContain("branch work");
   });
 
   it("returns ok when lane work IS merged into graph branch", async () => {
@@ -210,5 +212,69 @@ describe("detectUnsavedWork", () => {
     expect(result.ok).toBe(false);
     const unsaved: UnsavedItem[] = result.ok ? [] : result.unsaved;
     expect(unsaved.some((u) => u.kind === "branch" && u.name === "gv/demo/main")).toBe(true);
+  });
+
+  it("returns ok when the graph branch is pushed to the remote but not merged into the base", async () => {
+    const origin = join(root, "origin.git");
+    await git(root, "init", "-q", "--bare", origin);
+    await git(host, "remote", "add", "origin", origin);
+    await git(host, "push", "-q", "origin", "main");
+
+    await ensureGraphBranch({ hostRepo: host, graph: "demo" });
+    const laneRoot = join(dataDir, "lanes", pid, "demo");
+    await mkdir(laneRoot, { recursive: true });
+    const lane = join(laneRoot, "lane-p");
+    await attachLaneClone({ hostRepo: host, laneDir: lane, branch: "gv/demo/l/p", from: "main", runner: systemGitRunner });
+    await write(lane, "pushed.txt", "graph work\n");
+    await commitAll({ laneDir: lane, message: "graph work", runner: systemGitRunner });
+    await fetchToHost({ hostRepo: host, laneDir: lane, branch: "gv/demo/l/p", runner: systemGitRunner });
+    // Publish like a submitted terminal node: merge the lane branch into gv/demo/main.
+    await git(host, "checkout", "-q", "gv/demo/main");
+    await git(host, "merge", "-q", "--no-edit", "gv/demo/l/p");
+    await git(host, "checkout", "-q", "main");
+    // The PR branch, pushed but not merged: deleting the local gv branches loses nothing.
+    await git(host, "push", "-q", "origin", "gv/demo/main");
+    const isAncestor = await git(host, "merge-base", "--is-ancestor", "gv/demo/main", "origin/main")
+      .then(() => true, () => false);
+    expect(isAncestor).toBe(false);
+
+    const result = await detectUnsavedWork({
+      dataDir, projectDir: host, graph: "demo",
+      baseBranch: "main", graphBranch: "gv/demo/main", runner: systemGitRunner,
+    });
+    expect(result.ok).toBe(true);
+  });
+
+  it("returns ok when the graph branch was squash-merged into the remote base", async () => {
+    const origin = join(root, "origin.git");
+    await git(root, "init", "-q", "--bare", origin);
+    await git(host, "remote", "add", "origin", origin);
+    await git(host, "push", "-q", "origin", "main");
+
+    await ensureGraphBranch({ hostRepo: host, graph: "demo" });
+    await git(host, "checkout", "-q", "gv/demo/main");
+    await write(host, "one.txt", "one\n");
+    await git(host, "add", "-A");
+    await git(host, "commit", "-qm", "work one");
+    await write(host, "two.txt", "two\n");
+    await git(host, "add", "-A");
+    await git(host, "commit", "-qm", "work two");
+    await git(host, "checkout", "-q", "main");
+
+    // Squash-merge on the remote (no ancestry, and `git cherry` cannot match
+    // the combined patch to the individual commits), then leave local main stale.
+    await git(host, "merge", "-q", "--squash", "gv/demo/main");
+    await git(host, "commit", "-qm", "squash merge gv/demo/main");
+    await git(host, "push", "-q", "origin", "main");
+    await git(host, "reset", "--hard", "-q", "HEAD~1");
+    const isAncestor = await git(host, "merge-base", "--is-ancestor", "gv/demo/main", "origin/main")
+      .then(() => true, () => false);
+    expect(isAncestor).toBe(false);
+
+    const result = await detectUnsavedWork({
+      dataDir, projectDir: host, graph: "demo",
+      baseBranch: "main", graphBranch: "gv/demo/main", runner: systemGitRunner,
+    });
+    expect(result.ok).toBe(true);
   });
 });

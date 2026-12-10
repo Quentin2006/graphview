@@ -19,7 +19,7 @@ const contrastRatio = (foreground: string, background: string): number => {
 test("dark and light appearance have readable contrast, state marker, and persist across reload", async ({ page }) => {
   await page.getByRole("button", { name: "Settings" }).click();
   const dialog = page.getByRole("dialog", { name: "Settings" });
-  await dialog.getByRole("button", { name: "Appearance" }).click();
+  await dialog.getByRole("tab", { name: "Appearance" }).click();
   const radios = dialog.getByRole("radiogroup", { name: "Color scheme" });
 
   for (const mode of ["dark", "light"] as const) {
@@ -35,7 +35,7 @@ test("dark and light appearance have readable contrast, state marker, and persis
     await page.reload();
     await expect(page.locator("html")).toHaveAttribute("data-theme", mode);
     await page.getByRole("button", { name: "Settings" }).click();
-    await page.getByRole("dialog", { name: "Settings" }).getByRole("button", { name: "Appearance" }).click();
+    await page.getByRole("dialog", { name: "Settings" }).getByRole("tab", { name: "Appearance" }).click();
     await expect(page.getByRole("radiogroup", { name: "Color scheme" }).getByRole("radio", { name: mode === "dark" ? "Dark" : "Light" })).toHaveAttribute("aria-checked", "true");
   }
 });
@@ -48,7 +48,7 @@ test("Omarchy without an available theme falls back to system", async ({ page })
   }));
   await page.getByRole("button", { name: "Settings" }).click();
   const dialog = page.getByRole("dialog", { name: "Settings" });
-  await dialog.getByRole("button", { name: "Appearance" }).click();
+  await dialog.getByRole("tab", { name: "Appearance" }).click();
   const omarchy = dialog.getByRole("radiogroup", { name: "Color scheme" }).getByRole("radio", { name: "Omarchy" });
   await omarchy.click();
   await expect(dialog.getByText(/Omarchy theme not found:.*Using System for now/)).toBeAttached();
@@ -71,7 +71,7 @@ test("sidebar and Settings controls are keyboard accessible", async ({ page }) =
   await page.keyboard.press("Enter");
   const dialog = page.getByRole("dialog", { name: "Settings" });
   await expect(dialog).toBeVisible();
-  const appearanceTab = dialog.getByRole("button", { name: "Appearance" });
+  const appearanceTab = dialog.getByRole("tab", { name: "Appearance" });
   await appearanceTab.focus();
   await page.keyboard.press("Enter");
   const systemRadio = dialog.getByRole("radiogroup", { name: "Color scheme" }).getByRole("radio", { name: "System" });

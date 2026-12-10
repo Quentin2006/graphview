@@ -55,8 +55,8 @@ test("chosen and untaken routes, skipped branch, and live convergence are visibl
   await page.getByRole("button", { name: "Fit View" }).click();
   await expect(page.locator(".elabel.route.chosen")).toContainText("skip");
   await expect(page.locator(".elabel.route.dim")).toContainText("pass");
-  await expect(page.getByTestId("rf__node-finish")).toContainText("skipped");
-  await expect(page.getByTestId("rf__node-converge")).toContainText("done");
+  await expect(page.getByTestId("rf__node-finish")).toContainText(/Skipped/);
+  await expect(page.getByTestId("rf__node-converge")).toContainText(/Done/);
   expect(graph.edges.filter((e: any) => e.to === "converge").map((e: any) => e.from)).toEqual(["gate", "finish", "seed"]);
 });
 

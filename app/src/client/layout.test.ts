@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Graph } from "../shared/types.ts";
-import { NODE_H, NODE_W, estimateNodeHeight, layoutGraph } from "./layout.ts";
+import { NODE_H, NODE_W, edgeLabelAnchor, estimateNodeHeight, layoutGraph } from "./layout.ts";
+import { loopChannelX } from "./shapes.ts";
 
 const node = (id: string, title: string) => ({
   id, title, prompt: "", input: { files: [] }, output: { files: [], summary: true as const },
@@ -92,5 +93,66 @@ describe("layout", () => {
     expect(pos.c!.y).toBeGreaterThanOrEqual(pos.a!.y + h("a"));
     expect(pos.d!.y).toBeGreaterThanOrEqual(pos.c!.y + h("c"));
     expect(Math.abs(pos.a!.x - pos.b!.x)).toBeGreaterThanOrEqual(NODE_W);
+  });
+
+  it("loop channels sit beyond the right edge, stepping per extra loop", () => {
+    expect(loopChannelX(1000, 0)).toBeGreaterThan(1000);
+    expect(loopChannelX(1000, 0)).toBe(1048);
+    expect(loopChannelX(1000, 1) - loopChannelX(1000, 0)).toBe(44);
+  });
+
+  it("label anchor samples t=0.35/0.5/0.65 and dodges a blocking card", () => {
+    // Vertical corridor x=120 from y=56 to y=200 with a card across the middle.
+    const rects = [
+      { x: 0, y: 0, w: 240, h: 56 },
+      { x: 0, y: 92, w: 240, h: 48 },
+      { x: 0, y: 200, w: 240, h: 56 },
+    ];
+    const anchor = edgeLabelAnchor(120, 56, 120, 200, rects);
+    // Midpoint (t=0.5, y=128) is inside the blocking card; t=0.65 clears below it.
+    expect(anchor.x).toBe(120);
+    expect(anchor.y).toBeGreaterThan(128);
+    expect(anchor.y).toBeLessThan(200);
+    // Without the blocker the midpoint wins (ties prefer t=0.5).
+    const clear = edgeLabelAnchor(120, 56, 120, 200, [rects[0]!, rects[2]!]);
+    expect(clear).toEqual({ x: 120, y: 128 });
+  });
+
+  it("orders a row by parent centroid, not declaration order", () => {
+    const graph: Graph = {
+      name: "cross", goal: "", version: 1,
+      nodes: [node("a", "A"), node("b", "B"), node("c", "C"), node("d", "D")],
+      edges: [
+        { from: "b", to: "c", label: "" }, { from: "a", to: "d", label: "" },
+      ],
+    };
+    const pos = layoutGraph(graph);
+    // c hangs off b, d off a (dagre's root order is its own): the row follows
+    // its parents, whichever root dagre placed on the left.
+    expect(pos.d!.x < pos.c!.x).toBe(pos.a!.x < pos.b!.x);
+    expect(Math.abs(pos.c!.x - pos.d!.x)).toBeGreaterThanOrEqual(NODE_W);
+    expect(pos.c!.y).toBe(pos.d!.y);
+  });
+
+  it("longest-path lower bound: a prep node never rises beside its own parent", () => {
+    // prep-sauce has two parents (plan rank 0, chop rank 1), so its rank is
+    // forced to 2 — a full row below prep-dough (rank 1). Pulling it to rank 1
+    // would seat it beside chop, its parent. Ordering fixes crossings, not this.
+    const graph: Graph = {
+      name: "recipe", goal: "", version: 1,
+      nodes: [node("plan", "Plan"), node("chop", "Chop"), node("prep-dough", "Prep dough"), node("prep-sauce", "Prep sauce"), node("cook", "Cook")],
+      edges: [
+        { from: "plan", to: "chop", label: "" },
+        { from: "plan", to: "prep-dough", label: "" },
+        { from: "plan", to: "prep-sauce", label: "" },
+        { from: "chop", to: "prep-sauce", label: "" },
+        { from: "prep-dough", to: "cook", label: "" },
+        { from: "prep-sauce", to: "cook", label: "" },
+      ],
+    };
+    const pos = layoutGraph(graph);
+    expect(pos["prep-dough"]!.y).toBeLessThan(pos["prep-sauce"]!.y);
+    expect(pos["prep-sauce"]!.y).toBeGreaterThan(pos.chop!.y);
+    expect(pos.cook!.y).toBeGreaterThan(pos["prep-sauce"]!.y);
   });
 });

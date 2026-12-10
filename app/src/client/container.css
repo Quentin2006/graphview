@@ -78,6 +78,7 @@
   background: var(--surface); color: var(--text); border: 1px solid var(--line-soft); border-radius: var(--radius-xs);
 }
 .panel .ct-address:focus { outline: none; border-color: var(--accent); }
+.panel .ct-address:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .panel .ct-iframe {
   display: block; width: 100%; height: min(70vh, 620px); min-height: 360px;
   background: white; border: 1px solid var(--line-soft); border-radius: var(--radius-sm);

@@ -43,10 +43,48 @@ async function resolveRemoteBaseRefs(
   return refs;
 }
 
+/** One-line summary of `lines` for a refusal detail, capped so it stays readable. */
+function summarizeLines(text: string, max = 10): string {
+  const lines = text.split("\n").map((s) => s.trim()).filter(Boolean);
+  const shown = lines.slice(0, max).join(", ");
+  return lines.length > max ? `${shown} (+${lines.length - max} more)` : shown;
+}
+
 /**
- * Is `head` an ancestor of baseBranch or any of the resolved remote base refs?
+ * Are `head`'s changes already applied in `candidate`, even without ancestry?
+ * Covers squash/rebase merges of a PR, where upstream has equivalent patches
+ * but none of the branch's commits: `git cherry` matches per-commit
+ * cherry-picks/rebases, and the changed-paths tree check matches a squash of
+ * several commits (the candidate tree already carries the branch's changes on
+ * every path the branch touched since the merge base).
+ */
+async function appliedUpstream(
+  head: string,
+  candidate: string,
+  hostRepo: string,
+  runner: GitRunner
+): Promise<boolean> {
+  if ((await runner(["merge-base", "--is-ancestor", head, candidate], hostRepo)).ok) return true;
+  const cherry = await runner(["cherry", candidate, head], hostRepo);
+  if (cherry.ok) {
+    const lines = cherry.stdout.split("\n").map((s) => s.trim()).filter(Boolean);
+    if (lines.length && lines.every((l) => l.startsWith("-"))) return true;
+  }
+  const mb = await runner(["merge-base", candidate, head], hostRepo);
+  if (!mb.ok || !mb.stdout.trim()) return false;
+  const paths = await runner(["diff", "--name-only", "-z", mb.stdout.trim(), head], hostRepo);
+  if (!paths.ok) return false;
+  const changed = paths.stdout.split("\0").filter(Boolean);
+  if (!changed.length) return true;
+  return (await runner(["diff", "--quiet", head, candidate, "--", ...changed], hostRepo)).ok;
+}
+
+/**
+ * Is `head` saved in baseBranch or any of the resolved remote base refs?
  * Remote refs cover the case where the PR was merged on the remote (e.g. GitHub)
- * while the host's checkout of the base branch is stale.
+ * while the host's checkout of the base branch is stale. Patch-equivalent
+ * upstream commits (appliedUpstream) cover squash/rebase merges, where
+ * ancestry checks alone would block Finish forever.
  */
 async function mergedIntoBase(
   head: string,
@@ -55,9 +93,8 @@ async function mergedIntoBase(
   hostRepo: string,
   runner: GitRunner
 ): Promise<boolean> {
-  if ((await runner(["merge-base", "--is-ancestor", head, baseBranch], hostRepo)).ok) return true;
-  for (const remoteBase of remoteBases) {
-    if ((await runner(["merge-base", "--is-ancestor", head, remoteBase], hostRepo)).ok) return true;
+  for (const candidate of [baseBranch, ...remoteBases]) {
+    if (await appliedUpstream(head, candidate, hostRepo, runner)) return true;
   }
   return false;
 }
@@ -71,7 +108,10 @@ async function checkLaneClone(
   runner: GitRunner
 ): Promise<UnsavedItem | null> {
   const stash = await runner(["rev-parse", "--verify", "refs/stash"], laneDir);
-  if (stash.ok) return { kind: "lane", name: laneDir, detail: `recoverable stash ${stash.stdout.trim()} would be removed` };
+  if (stash.ok) {
+    const label = (await runner(["stash", "list"], laneDir)).stdout.split("\n")[0]?.trim() ?? "";
+    return { kind: "lane", name: laneDir, detail: `recoverable stash ${stash.stdout.trim()} would be removed${label ? ` (${label})` : ""}` };
+  }
 
   // Check for uncommitted or untracked changes
   const status = await runner(["status", "--porcelain"], laneDir);
@@ -79,7 +119,7 @@ async function checkLaneClone(
     return { kind: "lane", name: laneDir, detail: `git status failed: ${status.stderr}` };
   }
   if (status.stdout.trim().length > 0) {
-    return { kind: "lane", name: laneDir, detail: "uncommitted or untracked changes" };
+    return { kind: "lane", name: laneDir, detail: `uncommitted or untracked changes: ${summarizeLines(status.stdout)}` };
   }
 
   const current = await runner(["branch", "--show-current"], laneDir);
@@ -100,7 +140,9 @@ async function checkLaneClone(
   if (!included) {
     included = await mergedIntoBase(headSha, published, remoteBases, host, runner);
   }
-  return included ? null : { kind: "lane", name: laneDir, detail: `lane has commits not published to ${published}` };
+  if (included) return null;
+  const recent = summarizeLines((await runner(["log", "--oneline", "-10", "HEAD"], laneDir)).stdout);
+  return { kind: "lane", name: laneDir, detail: `lane has commits not published to ${published} (HEAD ${headSha.slice(0, 7)}${recent ? `: ${recent}` : ""})` };
 }
 
 /** Check if a graph branch (or its node/fork branches) has commits not merged into baseBranch. */
@@ -116,8 +158,17 @@ async function checkGraphBranches(
   const refs = await runner(["for-each-ref", "--format=%(refname:short)", `refs/heads/gv/${graph}/`], hostRepo);
   if (refs.ok) {
     for (const branch of refs.stdout.split("\n").map((s) => s.trim()).filter(Boolean)) {
-      const included = await mergedIntoBase(branch, baseBranch, remoteBases, hostRepo, runner);
-      if (!included) unsaved.push({ kind: "branch", name: branch, detail: `has commits not merged into ${baseBranch}` });
+      let included = await mergedIntoBase(branch, baseBranch, remoteBases, hostRepo, runner);
+      if (!included) {
+        // Finish only deletes the LOCAL gv branches: a tip already contained in a
+        // remote-tracking branch (e.g. the pushed PR branch) survives intact.
+        const contained = await runner(["branch", "-r", "--contains", branch], hostRepo);
+        included = contained.ok && contained.stdout.trim().length > 0;
+      }
+      if (!included) {
+        const commits = summarizeLines((await runner(["log", "--oneline", "-10", `${baseBranch}..${branch}`], hostRepo)).stdout);
+        unsaved.push({ kind: "branch", name: branch, detail: `has commits not merged into ${baseBranch}${commits ? `: ${commits}` : ""}` });
+      }
     }
   }
   return unsaved;

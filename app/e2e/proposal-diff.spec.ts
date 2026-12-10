@@ -24,7 +24,7 @@ test("preview and apply v2 proposal diff with added node and edge", async ({ pag
   const { readFile } = await import("node:fs/promises");
   const stateDir = join(server.root, "data", projectId, "graphs", name);
   await expect(page.getByRole("heading", { name: "Proposal v2" })).toBeVisible();
-  await expect(page.getByText("5 nodes · 4 edges")).toBeVisible();
+  await expect(page.getByText(/Proposal v2 — \+1 node/)).toBeVisible();
   // Already auto-entered Proposed mode on proposal arrival; the button now toggles back.
   await expect(page.getByRole("button", { name: "Back to current graph" })).toBeVisible();
   await page.getByRole("button", { name: "Back to current graph" }).click();

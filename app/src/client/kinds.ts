@@ -132,6 +132,17 @@ export function loopPassLabel(edge: GraphEdge, live?: LiveConditionFields | null
   return `↶ ${edge.route} · ${passes} ${passes === 1 ? "pass" : "passes"}`;
 }
 
+/**
+ * Display text for a plain/fork edge's file label: strip a trailing "/**" glob
+ * suffix and middle-truncate paths over 28 chars (head + tail kept, so the
+ * filename stays visible). The full label belongs in the title attribute.
+ */
+export function shortFileLabel(label: string): string {
+  const stripped = label.endsWith("/**") ? label.slice(0, -3) : label;
+  if (stripped.length <= 28) return stripped;
+  return `${stripped.slice(0, 13)}…${stripped.slice(-14)}`;
+}
+
 /** Style of an edge: fork edges are tinted with the accent; dashed still means "source not done". */
 export function edgeStroke(fork: boolean, hot: boolean): { stroke: string; width: number; dash?: string } {
   return {

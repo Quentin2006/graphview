@@ -55,6 +55,7 @@ test("Discarding an Architect proposal keeps the draft unchanged", async ({ page
   await waitFor(() => api.json<{ proposal: unknown }>(`/api/graphs/${name}`), (value) => !!value.proposal, "Discard fixture proposal was not generated");
   const proposed = await api.json<{ graph: unknown; proposal: { graph: unknown } }>(`/api/graphs/${name}`);
   await page.getByRole("button", { name: "Discard", exact: true }).click();
+  await page.getByRole("button", { name: "Click again to discard", exact: true }).click();
   await expect(page.getByText("Proposal discarded.")).toBeVisible();
   const after = await api.json<{ graph: unknown; proposal: unknown }>(`/api/graphs/${name}`);
   expect(after.graph).toEqual(before.graph);

@@ -11,6 +11,13 @@ aside.panel {
   width: var(--panel-w, 440px); min-width: 0; flex: none; display: flex; flex-direction: column; min-height: 0;
   background: var(--bg); border-left: 1px solid var(--line-soft);
 }
+/* Panel/tab swaps fade in: panels toggle via hidden/display:none, which restarts
+   this animation on show. Opacity only, so no layout shift. */
+.panelcol > aside.panel { animation: fade-in 100ms ease; }
+.panel #node-panel-run, .panel #node-panel-output { animation: fade-in 100ms ease; }
+/* Output segmented control + container disclosure row inside the scrolling column. */
+.panel .node-output-seg { width: fit-content; max-width: 100%; margin-bottom: 12px; }
+.panel details.node-container-fold { margin: 0; padding: 0; border-top: 0; }
 .panel .col { width: 100%; max-width: 720px; margin: 0 auto; }
 /* The New graph draft has no canvas or resizer: it is the whole main area. */
 aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
@@ -20,7 +27,7 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
 .panel .phrow { display: flex; align-items: center; gap: 8px; min-height: 28px; }
 .panel .ph h2 {
   flex: 1; min-width: 0; margin: 0; display: flex; align-items: center; gap: 8px;
-  font-size: 13px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere;
+  font-size: 15px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere;
 }
 .panel .ph .hico { display: inline-flex; flex: none; color: var(--muted); }
 .panel .ph .hico svg.ic { width: 14px; height: 14px; }
@@ -28,10 +35,8 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
 .panel .ph .back { margin-left: -6px; flex: none; }
 .panel .ph .back svg.ic { width: 15px; height: 15px; }
 
-/* node header: model row, with the picker as a quiet text button */
-.panel .phmodel { display: flex; align-items: center; gap: 6px; min-width: 0; margin: 0 0 2px -6px; }
-.panel .phmodel .phlabel { flex: none; padding-left: 6px; font-size: 12px; color: var(--muted); }
-.panel .phmodel button.mp-trigger { flex: 0 1 auto; min-width: 0; max-width: 100%; }
+/* node header: model picker inline in the one meta line */
+.panel .kindrow button.mp-trigger { flex: 0 1 auto; min-width: 0; max-width: 100%; }
 .panel .phmodel-err { margin: 2px 0 4px; font-size: 11.5px; line-height: 1.4; color: var(--you); overflow-wrap: anywhere; }
 .panel .dock .phmodel-err { margin: 0; }
 
@@ -77,15 +82,15 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
 .panel .msg.user { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; margin-top: 8px; }
 .panel .msg.user .bubble {
   max-width: 85%; min-width: 0; padding: 8px 14px; background: var(--bubble); color: var(--text);
-  border-radius: var(--radius); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; font-size: 13.5px;
+  border-radius: var(--radius); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; font-size: 13px;
 }
 /* queued (steering) message: dimmed, with a small clock until the agent consumes it */
 .panel .msg.user.queued .bubble { opacity: .55; }
 .panel .msg.user .qlabel { display: inline-flex; align-items: center; gap: 4px; padding-right: 4px; font-size: 11px; color: var(--muted); }
 .panel .msg.user .qlabel svg.ic { width: 11px; height: 11px; }
 /* assistant: flat on the background, full width */
-.panel .msg.ai { font-size: 13.5px; line-height: 1.55; color: var(--text); }
-.panel .msg.ai .md { font-size: 13.5px; line-height: 1.55; }
+.panel .msg.ai { font-size: 13px; line-height: 1.55; color: var(--text); }
+.panel .msg.ai .md { font-size: 13px; line-height: 1.55; }
 .panel .msg.ai .md p, .panel .msg.ai .md ul, .panel .msg.ai .md ol, .panel .msg.ai .md blockquote,
 .panel .msg.ai .md .md-code, .panel .msg.ai .md .md-table { margin-bottom: 10px; }
 .panel .msg.ai .md > :last-child { margin-bottom: 0; }
@@ -155,10 +160,12 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
   transition: border-color var(--t), background var(--t);
 }
 .panel .composer:focus-within { border-color: var(--composer-focus); }
+/* Keyboard focus inside the borderless composer textarea gets a ring on the card, not the textarea. */
+.panel .composer:focus-within:has(textarea:focus-visible) { outline: 2px solid var(--accent); outline-offset: 1px; }
 .panel .composer textarea {
   display: block; width: 100%; min-width: 0; min-height: 24px; max-height: 200px; padding: 0; margin: 0; resize: none;
   background: transparent; border: 0; border-radius: 0; outline: none; box-shadow: none;
-  font: inherit; font-size: 13.5px; line-height: 1.5; color: var(--text);
+  font: inherit; font-size: 13px; line-height: 1.5; color: var(--text);
 }
 .panel .composer textarea:focus { border: 0; outline: none; }
 /* toolbar row inside the card: attach + model on the left, hint, round send on the right */
@@ -169,10 +176,10 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
 .panel .composer:focus-within .chint, .panel .composer.has-hint .chint { opacity: 1; }
 .panel .composer .send {
   flex: none; width: 28px; height: 28px; min-height: 28px; padding: 0; margin-left: auto; border-radius: 50%;
-  background: var(--accent); border-color: var(--accent); color: var(--accent-fg);
+  background: var(--accent-solid, var(--accent)); border-color: var(--accent-solid, var(--accent)); color: var(--accent-solid-fg, var(--accent-fg));
 }
 .panel .composer .send svg.ic { width: 15px; height: 15px; stroke-width: 2; }
-.panel .composer .send:hover:not(:disabled) { background: var(--accent-hover); }
+.panel .composer .send:hover:not(:disabled) { background: var(--accent-solid-hover, var(--accent-hover)); }
 .panel .composer .send:disabled { background: var(--bg-active); border-color: transparent; color: var(--muted); opacity: 1; }
 
 /* attachments in the composer */
@@ -203,22 +210,29 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
 .panel .empty-new h3 { margin: 0; font-size: 15px; font-weight: 600; }
 .panel .empty-new p { margin: 0; max-width: 32ch; font-size: 12.5px; line-height: 1.55; color: var(--muted); }
 
+/* --- New graph: template radio cards (description always visible) --------- */
+.panel .tpl-cards { display: flex; flex-direction: column; gap: 6px; }
+.panel .tpl-card {
+  display: flex; flex-direction: column; gap: 1px; padding: 8px 12px; cursor: pointer;
+  background: var(--surface); border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
+  transition: border-color var(--t), background var(--t);
+}
+.panel .tpl-card:hover { background: var(--bg-hover); }
+.panel .tpl-card:has(input:checked) { border-color: var(--accent); background: var(--bg-active); }
+.panel .tpl-card:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 1px; }
+.panel .tpl-card:has(input:disabled) { opacity: .55; cursor: default; }
+.panel .tpl-title { font-size: 13px; font-weight: 600; }
+.panel .tpl-desc { font-size: 12px; line-height: 1.45; color: var(--muted); overflow-wrap: anywhere; }
+
 /* --- Narrow / wide safety (panel is resizable 320-900px) ---------------- */
 .panel .msg.ai .md pre, .panel .card .md pre, .panel .msg.ai .md .md-code, .panel .card .md .md-code { max-width: 100%; }
 .panel .errors { overflow-wrap: anywhere; min-width: 0; }
 
-/* --- Isolation badge in the node header ------------------------------- */
-.panel .kindrow .iso-badge {
-  flex: none; padding: 0 5px; font: 10px/16px var(--font-mono); border-radius: var(--radius-xs);
-  color: var(--accent-text); background: color-mix(in srgb, var(--accent) 12%, transparent);
-}
-.panel .kindrow .iso-badge.host { color: var(--attention); background: color-mix(in srgb, var(--attention) 12%, transparent); }
-
-/* --- Node kind details in the header ------------------------------------ */
+/* --- Node header meta line (kind · isolation · model · …) -------------- */
 .panel .kindrow { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-height: 20px; font-size: 12px; color: var(--muted); }
+.panel .kindrow .metapart::before { content: "·"; }
 .panel .kindrow .kindname { color: var(--text); font-weight: 500; }
 .panel .kindrow .kindmode, .panel .kindrow .kindws { font: 11.5px/1.5 var(--font-mono); }
-.panel .kindrow .kindattempt { font-variant-numeric: tabular-nums; }
 .panel .kindrow .kindusage { font-variant-numeric: tabular-nums; }
 .panel .kindrow .kindusage.warn { color: var(--attention); }
 .panel .kindrow .kindusage.stop { color: var(--failed); }
@@ -278,9 +292,6 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
 .panel .card .skill-diff .dl-add { color: var(--done); }
 .panel .card .skill-diff .dl-del { color: var(--you); }
 .panel .card .skill-diff .dl-same { color: var(--muted); }
-.panel .ph .nodeskills { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; min-width: 0; margin: 2px 0; }
-.panel .ph .nodeskills-note { font-size: 11.5px; color: var(--muted); }
-
 /* Graph proposal card: counts and a jump to the canvas diff. */
 .panel .card.arch .pdiff-card-note { font-size: 11.5px; color: var(--muted); }
 
@@ -298,6 +309,23 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
 .panel .node-edit .edge-add select, .panel .node-edit .edge-add input.txt { flex: 1 1 96px; min-width: 0; width: auto; }
 .panel .node-edit .edge-fork { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }
 .panel .node-edit .edge-sub { font-size: 12px; font-weight: 600; color: var(--text); margin-top: 4px; }
+/* Editor disclosures: same chevron fold as the header folds, without the negative margins. */
+.panel .node-edit details.adv-fold > summary, .panel .node-edit details.in-fold > summary {
+  display: flex; align-items: center; gap: 8px; list-style: none; cursor: pointer; min-height: 28px;
+  color: var(--muted); font-size: 12px; user-select: none; transition: color var(--t);
+}
+.panel .node-edit details.adv-fold > summary::-webkit-details-marker,
+.panel .node-edit details.in-fold > summary::-webkit-details-marker { display: none; }
+.panel .node-edit details.adv-fold > summary::before, .panel .node-edit details.in-fold > summary::before {
+  content: ""; width: 5px; height: 5px; flex: none; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg); transition: transform var(--t); margin: 0 2px 0 1px;
+}
+.panel .node-edit details.adv-fold[open] > summary::before,
+.panel .node-edit details.in-fold[open] > summary::before { transform: rotate(45deg); }
+.panel .node-edit details.adv-fold > summary:hover, .panel .node-edit details.in-fold > summary:hover { color: var(--text); }
+.panel .node-edit .adv-body { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.panel .node-edit .check-row { flex-direction: row; align-items: center; }
+.panel .node-edit .check-row input.txt { flex: 1; min-width: 0; width: auto; }
 .panel .node-edit .mount-row { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto; gap: 6px; align-items: center; }
 .panel .node-edit .skill-row { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12.5px; color: var(--text); overflow-wrap: anywhere; }
 /* Editor touch target (sticky Cancel/Save footer is .node-edit-foot, F5's wrapper). */
@@ -312,6 +340,20 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
 .panel .node-edit-foot { position: sticky; bottom: 0; z-index: 2; display: flex; flex-direction: column; gap: 8px; padding: 8px 0 2px; background: var(--bg); }
 .panel .node-edit-foot .errors { margin: 0; }
 .panel .node-edit [aria-invalid="true"] { border-color: var(--failed); }
+
+/* App header: breadcrumb column with muted goal line beneath it. */
+.crumbcol { display: flex; flex-direction: column; min-width: 0; flex: 0 1 auto; }
+.goal-line { display: flex; align-items: baseline; gap: 6px; min-width: 0; font-size: 12px; line-height: 1.4; color: var(--muted); }
+.goal-line .goal-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.goal-line .goal-prog { flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* App header: Run no-model popover, anchored to the Run button. */
+.run-wrap { position: relative; display: inline-flex; flex: none; }
+.run-pop {
+  position: absolute; right: 0; top: calc(100% + 6px); z-index: 60; display: flex; flex-direction: column; gap: 8px;
+  align-items: flex-start; width: max-content; max-width: min(280px, calc(100vw - 16px)); padding: 10px 12px; font-size: 12.5px;
+  color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+  box-shadow: var(--shadow-pop);
+}
 
 /* Count pill on sidebar proposal activity rows (scoped via the panel sheet). */
 #inbox .activity .act { position: relative; }

@@ -35,14 +35,14 @@
 <section aria-labelledby="setup">
 <h2 id="setup">Setup</h2>
 <p>Clone the repo, then build and start the app from its <code>app/</code> directory:</p>
-<pre><code>cd app &amp;&amp; npm install &amp;&amp; npm run build &amp;&amp; npm start</code></pre>
+<pre tabindex="0" aria-label="Commands to build and start Graphview"><code>cd app &amp;&amp; npm install &amp;&amp; npm run build &amp;&amp; npm start</code></pre>
 <p>Then open <code>http://127.0.0.1:4317</code> and sign in under <strong>Settings&nbsp;→&nbsp;Accounts</strong> (Anthropic or OpenAI subscription, an OpenAI API key, an OpenCode Go or OpenCode Zen card, or a custom endpoint). You can also sign in from the terminal with <code>npm run login -- &lt;provider&gt;</code>.</p>
 <p>The server listens on <code>127.0.0.1:4317</code> only (<code>PORT</code> changes the port). The default project is <code>PROJECT_DIR</code> (an absolute path) or the directory you start it in; more projects can be added from the sidebar.</p>
 </section>
 <section aria-labelledby="phone">
 <h2 id="phone">Phone access (optional)</h2>
 <p>Graphview can also be opened from a phone through <code>tailscale serve</code> — off by default, and only enabled by the tailnet script:</p>
-<pre><code>make run    # from the repo root</code></pre>
+<pre tabindex="0" aria-label="Command to run Graphview for phone access"><code>make run    # from the repo root</code></pre>
 <p>This builds the app, proxies it through Tailscale, prints the phone URL, and starts the server in tailnet mode. See <a href="https://github.com/Quentin2006/graphview/blob/main/docs/tailnet-access.md">docs/tailnet-access.md</a> for who is allowed and how to turn it off.</p>
 </section>
 <p>Details on the files Graphview keeps (credentials, settings, projects, run data) are in the <a href="https://github.com/Quentin2006/graphview/blob/main/README.md#setup">README’s Setup section</a>.</p>

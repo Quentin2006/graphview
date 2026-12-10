@@ -21,6 +21,9 @@ export default defineConfig({
       provider: "v8",
       include: ["src/**/*.ts", "src/**/*.tsx"],
       exclude: ["src/**/*.test.ts", "src/**/testing/**"],
+      // Ratchet floor just below the measured baseline (65.4/58/54.04/71.54), so a coverage
+      // regression fails the CI coverage job. Raise these as coverage grows; never lower them.
+      thresholds: { statements: 63, branches: 56, functions: 52, lines: 69 },
     },
   },
 });

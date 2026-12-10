@@ -11,7 +11,7 @@ import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runs
 import { readJson, writeAtomic } from "./fsutil.ts";
 import { createSseSender } from "./sse.ts";
 import {
-  applyProposal, createArchitectForGraph, deleteGraphState, discardProposal, listArchitects, maxAttachments, readArchitect, readProposal,
+  applyProposal, createArchitectForGraph, deleteGraphState, discardProposal, listArchitects, maxAttachments, readArchitect, readProposal, readProposalChecked,
   sendArchitectMessage, writeArchitect,
 } from "./architect.ts";
 import { maxUploadBytes, missingUpload, readUpload, saveUpload, UPLOAD_ID_RE, UploadError } from "./uploads.ts";
@@ -767,10 +767,11 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
     // Embedded HTML preview: a node's output file (entry page or its assets) at /graphs/:name/files/<relpath>.
     // Root resolution (confinement per root, extension allowlist, size cap and headers live in preview.ts):
     //   ?node=<id> present (Panels always sends it for the entry file): ONLY that node's workspaceDir
-    //     (its lane dir when workspaceDir is absent), plus projectDir iff that node's effective isolation
-    //     is "host" (live record wins; the graph node's isolation is the fallback). An unknown node gets
-    //     no roots (404) — so a container node can never read another node's lane, or the project root
-    //     (other graphs' graph.json, library entries, configs) through its preview URL.
+    //     (its lane dir when workspaceDir is absent or still the project default), plus projectDir iff
+    //     that node's effective isolation is "host" (live record wins; the graph node's isolation is the
+    //     fallback). An unknown node gets no roots (404) — so a container node can never read another
+    //     node's lane, or the project root (other graphs' graph.json, library entries, configs)
+    //     through its preview URL.
     //   No ?node= (relative assets inherit the entry path but not its query): asset extensions
     //     (css/js/img/font — isPreviewAsset) resolve under every live node's workspaceDir and lane dir
     //     plus projectDir; entry-type files (.html/.htm/.json/.txt/.md) resolve ONLY via a host-node
@@ -794,9 +795,13 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       const roots: string[] = [];
       if (asked) {
         const rec = live?.nodes[asked];
-        const wsDir = rec?.workspaceDir ?? (rec?.lane ? live?.lanes?.[rec.lane]?.dir : undefined);
+        const isolation = rec?.isolation ?? graphNodeById(asked)?.isolation;
+        const laneDir = rec?.lane ? live?.lanes?.[rec.lane]?.dir : undefined;
+        // workspaceDir defaults to the project dir for never-started nodes: a container may only read
+        // its own lane, never the project root through ?node=.
+        const wsDir = rec?.workspaceDir && resolve(rec.workspaceDir) !== resolve(projectDir) ? rec.workspaceDir : laneDir;
         if (wsDir) roots.push(wsDir);
-        if ((rec?.isolation ?? graphNodeById(asked)?.isolation) === "host") roots.push(projectDir);
+        if (isolation === "host") roots.push(projectDir);
       } else if (isPreviewAsset(relpath)) {
         if (live) {
           for (const n of Object.values(live.nodes)) if (n.workspaceDir) roots.push(n.workspaceDir);
@@ -1049,7 +1054,9 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       return keyed(name, async () => {
         if (!engine) return (await legacyRefusal(c, name)) ?? c.json({ errors: ["the engine is not running"] }, 503);
         if (!(await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")))) return c.json({ errors: ["no such graph"] }, 404);
-        if (await readProposal(projectDir, name)) return c.json({ errors: ["there is a pending proposal — apply or discard it first"] }, 409);
+        const { proposal, error } = await readProposalChecked(projectDir, name);
+        if (error) return c.json({ errors: [`the pending proposal is unreadable (${error}) — discard it first`] }, 409);
+        if (proposal) return c.json({ errors: ["there is a pending proposal — apply or discard it first"] }, 409);
         const before = await engine.run.runView(name).catch(() => null);
         const started = await engine.run.startRun(name);
         if (!started.ok) return c.json({ errors: [started.error] }, 409);
@@ -1407,7 +1414,14 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       return openStream(c, async (emit) => {
         // "action": every Architect run-control action as it happens (the client turns it into a desktop notification).
         const stopActions = engine.run.watchActions(name, (action) => emit("action", action));
-        const stopRun = await engine.run.watchRun(name, (run) => emit("state", run));
+        let stopRun: () => Promise<void>;
+        try {
+          stopRun = await engine.run.watchRun(name, (run) => emit("state", run));
+        } catch (e) {
+          // watchActions registered first: stop it, or the listener (and the SSE stream it holds) leaks on every reconnect.
+          stopActions();
+          throw e;
+        }
         return async () => { stopActions(); await stopRun(); };
       });
     });

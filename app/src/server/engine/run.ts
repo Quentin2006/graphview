@@ -803,7 +803,8 @@ export class LockManager {
 // (e.g. -t"$DIR"/x), other writers (install/dd/rsync/…) and script indirection;
 // upgrade to shell parsing/a sandbox if those bypasses must be closed.
 
-const GIT_BLOCK = /\bgit(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*\s+(commit|push|reset|checkout|switch|branch|merge|rebase|restore|clean|worktree|update-ref)\b/i;
+// fetch is deliberately allowed: it only updates remote-tracking refs, never the user's branch or worktree.
+const GIT_BLOCK = /\bgit(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*\s+(commit|push|pull|reset|checkout|switch|branch|merge|rebase|restore|clean|worktree|update-ref|cherry-pick|revert|tag|am|apply|stash|gc|prune|reflog)\b/i;
 // The attached -t alternative requires preceding whitespace so a path component
 // ending in "t" (my-project/, my-first/) is not mistaken for a -t flag token.
 const OUTSIDE_WRITE = /\b(rm|mv|cp|mkdir|touch|tee|ln)\b[^;&|]*(?:\s|--[A-Za-z][\w-]*=|-[A-Za-z]=|\s-[A-Za-z]*t)['"]*(\/|\.\.['"]*(?:\/|(?=$|[\s;&|)'"`])))/;
@@ -826,7 +827,7 @@ export interface Classified { block?: string; hold?: boolean; lock?: boolean }
 export function classify(command: string): Classified {
   const inner = unwrap(command);
   if (GIT_BLOCK.test(command) || GIT_BLOCK.test(inner))
-    return { block: "the user owns git history; Graphview never commits, pushes, resets, checks out, branches, cleans or edits worktrees/refs" };
+    return { block: "the user owns git history; Graphview never commits, pushes, pulls, resets, checks out, branches, tags, cleans or edits worktrees/refs" };
   if (OUTSIDE_WRITE.test(command) || OUTSIDE_WRITE.test(inner))
     return { block: "the command writes outside the project folder" };
   // Hold and lock are independent: an approved `npm publish` still waits for the graph's command lock.
@@ -877,7 +878,7 @@ ${container ? `
 - You are root in your OWN container; root maps to the host user, so your files stay owned by them. You may \`apt install\` anything you need (no sudo). Each node has its own clone, dependencies and ports, so no per-graph command lock applies.
 - If a tool is missing, add it to \`.graph/Dockerfile\`: the engine rebuilds the image and recreates the container at the next node (the clone survives, running processes do not). Never put secrets there; use \`.graph/container.env\` (gitignored by Graphview).
 - Git is yours in this clone: branches, commits and merges are allowed (no push). Graphview commits and merges for you after submit_output.
-- Serve web apps on 0.0.0.0 and one of the published container ports: 3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888. Host ports are assigned dynamically and read from inspection.` : `- NEVER run git commit, push, reset, checkout, switch, branch, merge, clean, worktree or update-ref: the user owns git history. Blocked commands return an error.
+- Serve web apps on 0.0.0.0 and one of the published container ports: 3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888. Host ports are assigned dynamically and read from inspection.` : `- NEVER run git commit, push, pull, reset, checkout, switch, branch, merge, tag, cherry-pick, revert, stash, am, apply, gc, prune, reflog, clean, worktree or update-ref: the user owns git history. Blocked commands return an error.
 - Commands that touch shared state (install, test, build, migrate, docker) wait for a lock and run one at a time per graph.`}
 - The user may send you steering messages mid-task (they start with "${STEER_PREFIX.trim()}"): read them, adapt your plan, and still finish with submit_output.
 - Your read tool can open image files (png, jpeg, webp, gif) when your model supports images. Reference screenshots named in your task are under .graph/<graph>/refs/; look at them and compare your result to them when relevant. If you cannot see images, rely on the written description in your task.`;
@@ -1258,7 +1259,14 @@ export function createRunEngine(opts: RunEngineOptions): {
     pushInbox(state, { ...item, kind: "held", resolved: false });
 
   /** Gate signal key for a held inbox id: `held-check-7` → `held-check.7`, `held-check-host-7` → `held-check-host.7` (legacy `held-7` → `held.7`), so decideHeld resolves the gate the item was created for. */
-  const heldSignalKey = (id: string): string => id.replace(/-(\d+)$/, ".$1");
+  const heldSignalKey = (id: string): string => {
+    const m = /-(\d+)(?:-([0-9a-f]+))?$/.exec(id);
+    return m ? `${id.slice(0, m.index)}.${m[1]}${m[2] ? `.${m[2]}` : ""}` : id;
+  };
+
+  /** Bind a held check gate to the exact command shown on its card: a wake re-reads graph.json, so an
+   *  edited check must park again (new key, new card) instead of reusing an allowance for another command. */
+  const checkGateSuffix = (command: string): string => createHash("sha256").update(command).digest("hex").slice(0, 32);
 
   /** Terminal failures still go to the shared inbox. A failed condition has no live route. */
   function failNode(state: RunDocState, nodeId: string, why: string): void {
@@ -2416,7 +2424,8 @@ export function createRunEngine(opts: RunEngineOptions): {
         const cls = classify(node.output.check);
         if (cls.block) return holdCheck(`Check command blocked: ${cls.block} (${node.output.check})`);
         if (cls.hold) {
-          const key = `held-check.${api.taskId}`;
+          const suffix = checkGateSuffix(node.output.check);
+          const key = `held-check.${api.taskId}.${suffix}`;
           const state = await api.readSignal(GateDecision, key, context);
           if (state?.kind === "value" && !state.value.allow) return holdCheck(`The user denied the check command: ${node.output.check}`);
           if (state === undefined) {
@@ -2442,7 +2451,7 @@ export function createRunEngine(opts: RunEngineOptions): {
               await api.commit(async (tx) => {
                 const doc = await runDoc(tx, name);
                 pushInbox(doc, {
-                  id: `held-check-${api.taskId}`, kind: "held", node: where.node,
+                  id: `held-check-${api.taskId}-${suffix}`, kind: "held", node: where.node,
                   conversationId: Number(api.conversationId), taskId: Number(api.taskId),
                   text: node.output.check!, reason: "risky check command", resolved: false,
                 });
@@ -2477,7 +2486,8 @@ export function createRunEngine(opts: RunEngineOptions): {
               // Same fail-closed fallback as the milestone check, but its OWN gate: an Allow of the
               // risky-check gate above (user or auto-reviewer) never counts as consent to run
               // candidate code on the host — this fallback is always presented separately.
-              const key = `held-check-host.${api.taskId}`;
+              const suffix = checkGateSuffix(node.output.check);
+              const key = `held-check-host.${api.taskId}.${suffix}`;
               const gate = await api.readSignal(GateDecision, key, context);
               if (gate?.kind === "value" && !gate.value.allow)
                 return failCheck(`Milestone check container unavailable (${result.containerUnavailable}) and the user denied running it on the host: ${node.output.check}`);
@@ -2485,7 +2495,7 @@ export function createRunEngine(opts: RunEngineOptions): {
                 await api.commit(async (tx) => {
                   const doc = await runDoc(tx, name);
                   pushInbox(doc, {
-                    id: `held-check-host-${api.taskId}`, kind: "held", node: where.node,
+                    id: `held-check-host-${api.taskId}-${suffix}`, kind: "held", node: where.node,
                     conversationId: Number(api.conversationId), taskId: Number(api.taskId),
                     text: node.output.check!, reason: "run milestone check on host (container unavailable)", resolved: false,
                   });
@@ -2591,7 +2601,8 @@ export function createRunEngine(opts: RunEngineOptions): {
               // Fail closed: candidate code must not run on the host because Podman/a container
               // happened to be unavailable. The host fallback has its OWN gate: a risky-check
               // Allow above (user or auto-reviewer) never counts as consent for the host run.
-              const key = `held-check-host.${api.taskId}`;
+              const suffix = checkGateSuffix(node.output.check);
+              const key = `held-check-host.${api.taskId}.${suffix}`;
               const state = await api.readSignal(GateDecision, key, context);
               if (state?.kind === "value" && !state.value.allow)
                 return failCheck(`Milestone check container unavailable (${result.containerUnavailable}) and the user denied running it on the host: ${node.output.check}`);
@@ -2599,7 +2610,7 @@ export function createRunEngine(opts: RunEngineOptions): {
                 await api.commit(async (tx) => {
                   const doc = await runDoc(tx, name);
                   pushInbox(doc, {
-                    id: `held-check-host-${api.taskId}`, kind: "held", node: where.node,
+                    id: `held-check-host-${api.taskId}-${suffix}`, kind: "held", node: where.node,
                     conversationId: Number(api.conversationId), taskId: Number(api.taskId),
                     text: node.output.check!, reason: "run milestone check on host (container unavailable)", resolved: false,
                   });

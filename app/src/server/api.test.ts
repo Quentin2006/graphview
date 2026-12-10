@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -320,6 +320,23 @@ describe("API", () => {
     const refused = await app.request("/api/graphs/recipe-app-v1/run/stop", { method: "POST" });
     expect(refused.status).toBe(409);
     expect((await refused.json()).errors).toEqual(["the graph is not running"]);
+  });
+
+  it("run/stream stops its watchActions subscription when watchRun throws", async () => {
+    let actionsStopped = false;
+    const fake = {
+      run: {
+        watchActions: () => () => { actionsStopped = true; },
+        watchRun: async () => { throw new Error("watchRun blew up"); },
+      },
+    };
+    app = createApp({ projectDir: dir, engine: fake as any });
+    // The SSE response opens 200; the attach failure surfaces inside the stream, so wait for the cleanup.
+    const res = await app.request("/api/graphs/recipe-app-v1/run/stream");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/event-stream");
+    await vi.waitFor(() => expect(actionsStopped).toBe(true));
+    await res.body?.cancel();
   });
 
   it("POST /graphs/sample writes a sample graph + meta without a model", async () => {

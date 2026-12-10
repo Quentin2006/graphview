@@ -339,9 +339,20 @@ function Composer({ value, onChange, onSend, onDispatch, onSendAlt, placeholder,
     }
     return false;
   };
+  // Effective upload limits from Settings -> Run limits; the hook's defaults apply until they load (or on failure).
+  const [runLimits, setRunLimits] = useState<{ maxAttachments?: number; maxBytes?: number }>({});
+  useEffect(() => {
+    if (!attachments) return;
+    const ac = new AbortController();
+    getSettings(ac.signal)
+      .then((s) => setRunLimits({ maxAttachments: s.run?.maxAttachments, maxBytes: s.run?.uploadMaxBytes }))
+      .catch(() => { /* keep the defaults; the server still enforces its settings */ });
+    return () => ac.abort();
+  }, [attachments]);
   const att = useAttachments({
     upload: upload ?? (() => Promise.reject(new Error("uploads are not available here"))),
     blockedReason: attachments ? blockedReason : "Attachments are not available here",
+    ...runLimits,
   });
   const drop = useDropZone(att.addFiles);
   const { setMessage } = att;
@@ -1265,7 +1276,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
   const act = async (fn: () => Promise<unknown>) => {
     if (readOnly || busy) return;
     setBusy(true); setErrors([]); setRetryBlocked(false);
-    try { await fn(); setAnswer(""); onAction(); }
+    try { await fn(); onAction(); }
     catch (e) { setErrors(e instanceof ApiError ? e.errors.map(humanError) : [humanError(e)]); }
     finally { setBusy(false); }
   };
@@ -1372,7 +1383,9 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
         onClick={() => retryNode()}>Retry</button></div>}
     </div>;
   } else if (question) {
-    const sendAnswer = (value: string) => { if (value.trim()) void act(() => client.answer(graph.name, node.id, question.taskId!, value.trim())); };
+    const sendAnswer = (value: string) => {
+      if (value.trim()) void act(async () => { await client.answer(graph.name, node.id, question.taskId!, value.trim()); setAnswer(""); });
+    };
     composer = <>
       <div className="card attn">
         <div className="chead"><I.Alert /><h4>{questionOpts.length ? "Pick one" : "Question"}</h4>

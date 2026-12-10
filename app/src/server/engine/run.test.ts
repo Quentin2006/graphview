@@ -519,6 +519,17 @@ setTimeout(() => process.exit(0), 500);
     expect(blocked.every((i) => /blocked: the user owns git history/.test(i.result ?? ""))).toBe(true);
   }, 120_000);
 
+  it("blocks history-changing git subcommands beyond commit/merge, and still allows read-only ones", () => {
+    for (const cmd of [
+      "git pull origin main", "git pull --rebase", "git cherry-pick HEAD~1", "git revert HEAD",
+      "git tag -d v1", "git gc --prune=now", "git am x.patch", "git apply x.patch", "git stash",
+      "git prune", "git reflog expire --expire=now --all",
+    ]) expect(classify(cmd).block, cmd).toMatch(/git history/);
+    // fetch only moves remote-tracking refs; status/log/diff are read-only.
+    for (const cmd of ["git fetch origin", "git status", "git log --oneline", "git diff"])
+      expect(classify(cmd).block, cmd).toBeUndefined();
+  });
+
   it("checks raw and unwrapped commands for holds and locks, and holds a wrapped rm -rf", async () => {
     expect(classify('bash -c ":"; npm test').lock).toBe(true);
     expect(classify('bash -c ":"; rm -rf x').hold).toBe(true);

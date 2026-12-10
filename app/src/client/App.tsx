@@ -20,6 +20,7 @@ import {
 import { ArchitectPanel, NewGraphPanel, NodePanel, PanelTabs, type PanelTab } from "./Panels.tsx";
 import { drawerVisible, phoneViewAfterSelect, useIsMobile, type PhoneView } from "./mobile.ts";
 import { SettingsDialog, type SettingsTab } from "./SettingsDialog.tsx";
+import { useEscapeClose } from "./modalEscape.ts";
 import { useModels } from "./settingsApi.ts";
 import { Icon, Sidebar, type ActivityRow, type NotifyState } from "./Sidebar.tsx";
 import { Palette, type PaletteAction } from "./Palette.tsx";
@@ -522,13 +523,7 @@ function ConnectModelSheet({ onClose, onProvider, onCustom }: {
 }) {
   const downOnBackdrop = useRef(false);
   const dialogRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); onClose(); }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  useEscapeClose(onClose);
   const onTab = (e: KeyboardEvent<HTMLDivElement>) => trapTab(e, dialogRef.current);
   return (
     <div className="connect-backdrop"
@@ -636,7 +631,7 @@ export function App() {
     if (target && document.contains(target)) target.focus({ preventScroll: true });
   }, []);
   const openConnect = (invoker: HTMLElement | null) => { connectInvoker.current = invoker; setConnectOpen(true); };
-  const closeConnect = () => { setConnectOpen(false); focusGoalOrInvoker(); };
+  const closeConnect = () => { setConnectOpen(false); if (!settingsOpen) focusGoalOrInvoker(); };
   const openProviderFromSheet = (id: string, withKey: boolean, invoker: HTMLElement | null) => {
     openSettings("models", invoker);
     setSettingsFocusAccount({ id, key: withKey }); // after the clear in openSettings (same batch, later wins)

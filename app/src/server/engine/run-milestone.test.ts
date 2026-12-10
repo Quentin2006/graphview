@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { agent, deliveryFixture, edge, graphOf, milestone, until } from "../testing/delivery.ts";
 import { setRunSettings } from "./settings.ts";
 import { systemGitRunner, type GitRunner } from "./gitflow.ts";
@@ -527,4 +527,60 @@ it("re-parks a resolver whose graph tip moved after parking, instead of publishi
   expect(run.nodes.m.status).toBe("done");
   expect(run.notes?.some((n) => n.includes("stale tip"))).toBe(true);
   expect(fixture.git(["show", "main:same.txt"])).toBe("RESOLVED");
+});
+
+it("Finish removes a parked milestone resolver worktree instead of leaking it", async () => {
+  fixture = deliveryFixture(parkedResolverGraph());
+  const resolverDir = await parkResolver();
+  expect(fixture.git(["worktree", "list", "--porcelain"])).toContain(resolverDir);
+  // Pause keeps it (it must resume), Finish must not.
+  expect((await fixture.post("/run/pause")).status).toBe(200);
+  expect(existsSync(join(resolverDir, ".git"))).toBe(true);
+  expect((await fixture.post("/finish", { force: true })).status).toBe(200);
+  expect(existsSync(join(resolverDir, ".git"))).toBe(false);
+  expect(existsSync(dirname(resolverDir))).toBe(false);
+  expect(fixture.git(["worktree", "list", "--porcelain"])).not.toContain(resolverDir);
+});
+
+/** A milestone whose conflicted merge parks a resolver (it asks, so the run stays parked). */
+const parkedResolverGraph = () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.prompt = "DIRECTIVE: ASK resolver ready?; WRITE same.txt|RESOLVED; SUBMIT; VERDICT approve|Resolved and reviewed";
+  return graphOf([
+    agent("a", "WRITE same.txt|from-a; SUBMIT", ["same.txt"]),
+    agent("b", "WRITE same.txt|from-b; SUBMIT", ["same.txt"]),
+    m,
+  ], [edge("a", "m"), edge("b", "m")]);
+};
+const parkResolver = async () => {
+  await fixture.open();
+  await fixture.start();
+  await until("parked resolver question", async () =>
+    (await fixture.view())?.inbox.find((i) => i.kind === "question" && !i.resolved && i.node === "m"));
+  const dir = (await fixture.view()).nodes.m.workspaceDir!;
+  expect(dir).toContain("milestone-resolver-");
+  expect(existsSync(join(dir, ".git"))).toBe(true);
+  return dir;
+};
+
+it("Reset removes a parked milestone resolver worktree", async () => {
+  fixture = deliveryFixture(parkedResolverGraph());
+  const dir = await parkResolver();
+  expect((await fixture.post("/run/pause")).status).toBe(200);
+  expect((await fixture.post("/run/reset", { force: true })).status).toBe(200);
+  expect(existsSync(dir)).toBe(false);
+  expect(fixture.git(["worktree", "list", "--porcelain"])).not.toContain(dir);
+});
+
+it("startup sweeps orphaned resolver dirs but keeps a parked one a live run references", async () => {
+  fixture = deliveryFixture(parkedResolverGraph());
+  const parked = await parkResolver();
+  const orphan = join(fixture.dataDir, "milestone-resolver-orphan");
+  mkdirSync(join(orphan, "tree"), { recursive: true });
+  await fixture.post("/run/pause");
+  await fixture.close();
+  await fixture.open();
+  expect(existsSync(orphan)).toBe(false);
+  expect(existsSync(join(parked, ".git"))).toBe(true);
 });

@@ -1968,6 +1968,35 @@ export function createRunEngine(opts: RunEngineOptions): {
     return { ok: true };
   }
 
+  /** Remove a parked milestone merge resolver's worktree and its temp parent dir (idempotent). */
+  async function removeMilestoneResolverWorktree(s: NonNullable<NodeRunRec["milestoneResolver"]>): Promise<void> {
+    await removeWorktree(projectDir, s.dir).catch(() => {});
+    await rm(s.parentDir, { recursive: true, force: true }).catch(() => {});
+  }
+
+  /** Drop every parked resolver of a graph (Finish / Reset / Forget). Read before the run doc is retired. */
+  async function removeMilestoneResolvers(doc: RunDocState | undefined): Promise<void> {
+    for (const rec of Object.values(doc?.nodes ?? {})) if (rec.milestoneResolver) await removeMilestoneResolverWorktree(rec.milestoneResolver);
+  }
+
+  /** Startup sweep: resolver dirs no live run doc references are orphans (a crash before the run recorded them,
+   *  or a retired run). Every project engine keeps its own dataDir, so no other project's dirs are touched. */
+  async function sweepMilestoneResolvers(): Promise<void> {
+    const referenced = new Set<string>();
+    let entries: string[] = [];
+    try { entries = await readdir(dataDir); } catch { return; }
+    let graphs: string[] = [];
+    try { graphs = (await readdir(join(projectDir, ".graph"), { withFileTypes: true })).filter((e) => e.isDirectory()).map((e) => e.name); } catch {}
+    for (const name of graphs) for (const rec of Object.values((await readRun(name).catch(() => undefined))?.nodes ?? {}))
+      if (rec.milestoneResolver) referenced.add(rec.milestoneResolver.parentDir);
+    for (const entry of entries.filter((e) => e.startsWith("milestone-resolver-"))) {
+      const parentDir = join(dataDir, entry);
+      if (referenced.has(parentDir)) continue;
+      await removeWorktree(projectDir, join(parentDir, "tree")).catch(() => {});
+      await rm(parentDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
   /** Stop and remove every container labelled with this project's graph (including ones reattached after a
    *  restart), then forget only those lanes' handles. Other graphs'/projects' handles stay untouched. */
   async function removeGraphContainers(name: string): Promise<void> {
@@ -4927,12 +4956,16 @@ Do the work now.`;
       if (graph && rec.loopPending && !opts?.fresh) {
         const backs = backEdges(graph).filter((e) => e.from === node && e.route === rec.route);
         if (backs.length) {
+          const parkedBefore = Object.values(doc.nodes).flatMap((r) => (r.milestoneResolver ? [r.milestoneResolver] : []));
           await harness.commit(async (tx) => {
             const d = await runDoc(tx, name);
             if (!d.nodes[node].loopPending || d.nodes[node].seq !== rec.seq) return;
             resetLoop(d, graph, node, backs);
             if (d.status !== "paused") d.status = "running";
           }, ctx);
+          // resetLoop clears milestoneResolver: its worktree must not outlive the state that finds it.
+          const parkedAfter = new Set(Object.values((await readRun(name))?.nodes ?? {}).map((r) => r.milestoneResolver?.parentDir));
+          for (const s of parkedBefore) if (!parkedAfter.has(s.parentDir)) await removeMilestoneResolverWorktree(s);
           if (doc.status !== "paused") await wakeRun(name);
           return { ok: true };
         }
@@ -5400,6 +5433,8 @@ Do the work now.`;
       // Mirror finishGraph's cleanup order: containers (this project's graph labels) first,
       // then lane dirs, then gv/<graph>/* branches — a recreated graph must not reuse a stale branch tip.
       await removeGraphContainers(name);
+      // The run doc is retired above: a parked resolver worktree would be unreachable afterwards.
+      await removeMilestoneResolvers(doc ?? undefined);
       if (legacyHostTests()) await removeLegacyWorktrees(name, doc?.forks ?? {}, projectDir, worktreeRoot);
       else await removeGraphLanes(dataDir, projectDir, name);
       await removeGraphWorktrees(name, doc?.forks ?? {}, projectDir, worktreeRoot);
@@ -5429,6 +5464,7 @@ Do the work now.`;
       const current = await readRun(name);
       const previous: GraphStatus = current?.status ?? doc.status;
       await removeGraphContainers(name);
+      await removeMilestoneResolvers(current ?? doc);
       await removeGraphLanes(dataDir, projectDir, name);
       const cleanup = await deleteGraphBranches({ hostRepo: projectDir, graph: name, runner: gitRunner });
       await harness.commit(async (tx) => {
@@ -5457,6 +5493,7 @@ Do the work now.`;
       }
       const previous: GraphStatus = doc.status;
       await removeGraphContainers(name);
+      await removeMilestoneResolvers(await readRun(name) ?? doc);
       await removeGraphLanes(dataDir, projectDir, name);
       const cleanup = await deleteGraphBranches({ hostRepo: projectDir, graph: name, runner: gitRunner });
       // Retire RunDoc/NodeIndex/LockDoc but KEEP graph.json and Architect conversation (like forgetGraph).
@@ -5535,6 +5572,7 @@ Do the work now.`;
     async reconcile() {
       let dirs: Array<{ name: string; isDirectory: () => boolean }> = [];
       try { dirs = await readdir(join(projectDir, ".graph"), { withFileTypes: true }); } catch { return; }
+      await sweepMilestoneResolvers().catch(() => {});
       // Startup: reap this server's orphaned containers, then reattach the live ones by label.
       if (!legacyHostTests()) {
         await this.reapContainers();

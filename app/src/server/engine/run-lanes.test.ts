@@ -493,6 +493,128 @@ it("a Run started during rewind's git ops does not lose the rewind or corrupt th
   expect(git(["show", "gv/g/main:out.txt"])).toBe("modified");
 }, 90_000);
 
+it("a rewind whose git ops throw releases its claim so the node can be rewound again", async () => {
+  let armed = false;
+  const realRunner = gitflow.systemGitRunner;
+  vi.spyOn(gitflow, "systemGitRunner").mockImplementation(async (args, cwd, env, opts) => {
+    if (armed && args[0] === "reset" && cwd.includes("lanes")) {
+      armed = false;
+      throw new Error("git reset exploded");
+    }
+    return realRunner(args, cwd, env, opts);
+  });
+  await setup({ name: "g", goal: "rewind throw", version: 1, edges: [{ from: "a", to: "b", label: "b" }],
+    nodes: [
+      node("a", "WRITE out.txt|original; SUBMIT", ["out.txt"]),
+      node("b", "ASK before?; WRITE out.txt|modified; ASK pause?; SUBMIT", ["out.txt"]),
+    ] });
+  expect((await post("/api/graphs/g/run")).status).toBe(200);
+  const openQuestion = async (text: string) => (await view("g"))?.inbox.find((i) => i.kind === "question" && !i.resolved && i.node === "b" && i.text.includes(text));
+  const firstAsk = await until("b asks before", async () => openQuestion("before?"));
+  expect((await post("/api/graphs/g/nodes/b/answer", { taskId: firstAsk.taskId, text: "go" })).status).toBe(200);
+  await until("b asks pause", async () => openQuestion("pause?"));
+  expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+  armed = true;
+  // The first rewind throws out of rewindLane; the route reports it, and the claim must be gone.
+  const failed = await app!.request("/api/graphs/g/nodes/b/rewind", { method: "POST" });
+  expect(failed.status).toBe(500);
+  // Without the finally/rollback this second rewind would be refused as still in flight.
+  const second = await post("/api/graphs/g/nodes/b/rewind");
+  expect(second.status).toBe(200);
+  expect(second.body.live.nodes.b.status).toBe("waiting");
+  expect(readFileSync(join((await view("g"))!.nodes.b.workspaceDir!, "out.txt"), "utf8")).toBe("original");
+}, 90_000);
+
+it("a rewind claim left by a crash is cleared on restart instead of blocking the node forever", async () => {
+  let armed = false;
+  let notifyGate!: () => void;
+  let releaseGate!: () => void;
+  const gateHit = new Promise<void>((resolve) => { notifyGate = resolve; });
+  const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+  const realRunner = gitflow.systemGitRunner;
+  vi.spyOn(gitflow, "systemGitRunner").mockImplementation(async (args, cwd, env, opts) => {
+    if (armed && args[0] === "reset" && cwd.includes("lanes")) {
+      armed = false;
+      notifyGate();
+      await gate; // held after the claim commit, before the lane is reset
+    }
+    return realRunner(args, cwd, env, opts);
+  });
+  await setup({ name: "g", goal: "rewind crash", version: 1, edges: [{ from: "a", to: "b", label: "b" }],
+    nodes: [
+      node("a", "WRITE out.txt|original; SUBMIT", ["out.txt"]),
+      node("b", "ASK before?; WRITE out.txt|modified; ASK pause?; SUBMIT", ["out.txt"]),
+    ] });
+  expect((await post("/api/graphs/g/run")).status).toBe(200);
+  const openQuestion = async (text: string) => (await view("g"))?.inbox.find((i) => i.kind === "question" && !i.resolved && i.node === "b" && i.text.includes(text));
+  const firstAsk = await until("b asks before", async () => openQuestion("before?"));
+  expect((await post("/api/graphs/g/nodes/b/answer", { taskId: firstAsk.taskId, text: "go" })).status).toBe(200);
+  await until("b asks pause", async () => openQuestion("pause?"));
+  expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+  armed = true;
+  const pending = post("/api/graphs/g/nodes/b/rewind").catch((e) => e);
+  await Promise.race([gateHit, sleep(10_000).then(() => { throw new Error("rewind never reached its reset"); })]);
+  // Simulate a crash between the claim commit and the final commit: close the engine mid-rewind.
+  await engine!.close();
+  engine = undefined;
+  app = undefined;
+  releaseGate();
+  await pending;
+  // Restart on the same data dir: startup reconcile must clear the stale claim.
+  const { models } = nodeModels();
+  engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
+  app = createApp({ projectDir: dir, engine, defaultModel: { provider: "faux", modelId: "faux-1" } });
+  const rewound = await post("/api/graphs/g/nodes/b/rewind");
+  expect(rewound.status).toBe(200);
+  expect(rewound.body.live.nodes.b.status).toBe("waiting");
+}, 120_000);
+
+it("a rewind that loses its final commit says what really happened to the tree", async () => {
+  let armed = false;
+  let notifyGate!: () => void;
+  let releaseGate!: () => void;
+  const gateHit = new Promise<void>((resolve) => { notifyGate = resolve; });
+  const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+  const realRunner = gitflow.systemGitRunner;
+  vi.spyOn(gitflow, "systemGitRunner").mockImplementation(async (args, cwd, env, opts) => {
+    if (armed && args[0] === "reset" && cwd.includes("lanes")) {
+      armed = false;
+      notifyGate();
+      await gate;
+    }
+    return realRunner(args, cwd, env, opts);
+  });
+  await setup({ name: "g", goal: "rewind lost commit", version: 1, edges: [{ from: "a", to: "b", label: "b" }],
+    nodes: [
+      node("a", "WRITE out.txt|original; SUBMIT", ["out.txt"]),
+      node("b", "ASK before?; ASK pause?; SUBMIT", ["out.txt"]),
+    ] });
+  expect((await post("/api/graphs/g/run")).status).toBe(200);
+  const openQuestion = async (text: string) => (await view("g"))?.inbox.find((i) => i.kind === "question" && !i.resolved && i.node === "b" && i.text.includes(text));
+  const firstAsk = await until("b asks before", async () => openQuestion("before?"));
+  expect((await post("/api/graphs/g/nodes/b/answer", { taskId: firstAsk.taskId, text: "go" })).status).toBe(200);
+  await until("b asks pause", async () => openQuestion("pause?"));
+  expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+  const rec = (await view("g"))!.nodes.b as any;
+  // b changed no files, so the pause checkpoint is the attempt-start checkpoint: nothing to restore.
+  expect(rec.checkpointLastSha).toBe(rec.checkpointStartSha);
+  armed = true;
+  const rewindPromise = post("/api/graphs/g/nodes/b/rewind");
+  await Promise.race([gateHit, sleep(10_000).then(() => { throw new Error("rewind never reached its reset"); })]);
+  // Delete b under the in-flight rewind: the guarded final commit loses.
+  const graphPath = join(dir, ".graph", "g", "graph.json");
+  const graph = JSON.parse(readFileSync(graphPath, "utf8"));
+  graph.nodes = graph.nodes.filter((n: { id: string }) => n.id !== "b");
+  graph.edges = [];
+  writeFileSync(graphPath, JSON.stringify(graph));
+  await engine!.run.syncGraph("g");
+  releaseGate();
+  const lost = await rewindPromise;
+  expect(lost.status).toBe(409);
+  expect(lost.body.errors[0]).toMatch(/no later checkpoint exists to restore/);
+  expect(lost.body.errors[0]).not.toMatch(/pre-rewind tree was restored/);
+}, 90_000);
+
 it("refuses to rewind a host node", async () => {
   await setup({ name: "g", goal: "host rewind", version: 1, edges: [],
     nodes: [node("a", "ASK wait?; WRITE out.txt|H; SUBMIT", ["out.txt"], { isolation: "host" })] });

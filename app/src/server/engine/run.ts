@@ -4982,62 +4982,85 @@ Do the work now.`;
         return { ok: false, error: `node "${node}" changed while rewind was starting; nothing was rewound. Pause the run and try again.` };
       }
       rewindingInFlight.add(flightKey);
-      const unclaim = (): void => { rewindingInFlight.delete(flightKey); };
-      const rewound = await rewindLane({ laneDir: rec.workspaceDir, sha: startSha, runner: gitRunner });
-      if (!rewound.ok) {
-        unclaim();
-        // Roll the claim back so the node resumes exactly as it was before the attempt.
+      // Clear this attempt's claim; guarded so a concurrent change is never clobbered. A rollback
+      // also restores the pre-claim seq/notify key (the node resumes exactly as before the attempt).
+      const endClaim = async (rollback: boolean): Promise<void> => {
         await harness.commit(async (tx) => {
           const r = (await runDoc(tx, name)).nodes[node];
           if (!r || r.seq !== claimSeq || !r.rewinding) return;
-          r.seq = seq0; r.notifyKey = rec.notifyKey; r.rewinding = false;
+          if (rollback) { r.seq = seq0; r.notifyKey = rec.notifyKey; }
+          r.rewinding = false;
         }, ctx).catch(() => {});
+      };
+      let laneReset = false;
+      try {
+        const rewound = await rewindLane({ laneDir: rec.workspaceDir, sha: startSha, runner: gitRunner });
+        if (!rewound.ok) {
+          // Nothing was touched in the lane: roll the claim back so the node resumes as it was.
+          await endClaim(true);
+          unmarkSuperseded();
+          await wakeRun(name).catch(() => {});
+          return { ok: false, error: rewound.error };
+        }
+        laneReset = true;
+        const folded = rec.conversationId !== null ? await foldedArchivedUsage(name, node, rec.conversationId) : null;
+        const committed = await harness.commit(async (tx) => {
+          const d = await runDoc(tx, name);
+          const r = d.nodes[node];
+          if (!r || r.seq !== claimSeq || r.status !== status0 || !r.rewinding) return false;
+          // Fresh-retry handling: the conversation is discarded (usage folded), the node waits
+          // retry-ready, and the next start is a first message carrying the rewind note. The
+          // attempt is NOT advanced here — Retry (or Run) composes with the restored tree.
+          r.status = "waiting";
+          r.rewinding = false;
+          r.route = null;
+          r.routeReason = null;
+          r.loopPending = false;
+          r.submitted = false;
+          r.conversationId = null;
+          if (folded) { r.usageArchived = folded; r.usage = folded; }
+          r.freshNext = true;
+          r.resumeAt = null;
+          r.resumes = 0;
+          r.lastModelError = null;
+          r.commandTaskId = null;
+          r.failure = null;
+          r.finishedAt = null;
+          r.nextNotes = `Rewound to checkpoint before attempt ${Math.max(1, rec.attempt)}; files restored.`;
+          r.resumeNote = null;
+          r.mergeConflict = null;
+          r.checkpointLastSha = rewound.sha;
+          for (const item of d.inbox) if (item.node === node && !item.resolved) item.resolved = true;
+          return true;
+        }, ctx);
+        if (!committed) {
+          // The lane was already reset, so "nothing was rewound" would lie. Put the pre-rewind tree
+          // back when a later checkpoint holds it, clear the (now dead) claim and say what happened.
+          let restore: "restored" | "failed" | "unavailable" = "unavailable";
+          if (rec.checkpointLastSha && rec.checkpointLastSha !== startSha) {
+            const back = await rewindLane({ laneDir: rec.workspaceDir, sha: rec.checkpointLastSha, runner: gitRunner }).catch(() => ({ ok: false as const }));
+            restore = back.ok ? "restored" : "failed";
+          }
+          await endClaim(false);
+          unmarkSuperseded();
+          await wakeRun(name).catch(() => {});
+          const tree = restore === "restored" ? "the pre-rewind tree was restored"
+            : restore === "failed" ? "restoring the pre-rewind tree FAILED"
+            : "the lane now holds the attempt-start checkpoint (no later checkpoint exists to restore)";
+          return { ok: false, error: `node "${node}" changed while rewinding; the lane was already reset, ${tree}, and the rewind was not recorded. Pause the run and try again.` };
+        }
+        await wakeRun(name).catch(() => {}); // a Run started during the git ops is parked on this claim
+        return { ok: true };
+      } catch (e) {
+        // A throw must not leave the node claimed forever: roll back if the lane is untouched,
+        // otherwise just drop the (dead) claim and let the next start re-checkpoint.
+        await endClaim(!laneReset);
         unmarkSuperseded();
         await wakeRun(name).catch(() => {});
-        return { ok: false, error: rewound.error };
+        throw e;
+      } finally {
+        rewindingInFlight.delete(flightKey);
       }
-      const folded = rec.conversationId !== null ? await foldedArchivedUsage(name, node, rec.conversationId) : null;
-      const committed = await harness.commit(async (tx) => {
-        const d = await runDoc(tx, name);
-        const r = d.nodes[node];
-        if (!r || r.seq !== claimSeq || r.status !== status0 || !r.rewinding) return false;
-        // Fresh-retry handling: the conversation is discarded (usage folded), the node waits
-        // retry-ready, and the next start is a first message carrying the rewind note. The
-        // attempt is NOT advanced here — Retry (or Run) composes with the restored tree.
-        r.status = "waiting";
-        r.rewinding = false;
-        r.route = null;
-        r.routeReason = null;
-        r.loopPending = false;
-        r.submitted = false;
-        r.conversationId = null;
-        if (folded) { r.usageArchived = folded; r.usage = folded; }
-        r.freshNext = true;
-        r.resumeAt = null;
-        r.resumes = 0;
-        r.lastModelError = null;
-        r.commandTaskId = null;
-        r.failure = null;
-        r.finishedAt = null;
-        r.nextNotes = `Rewound to checkpoint before attempt ${Math.max(1, rec.attempt)}; files restored.`;
-        r.resumeNote = null;
-        r.mergeConflict = null;
-        r.checkpointLastSha = rewound.sha;
-        for (const item of d.inbox) if (item.node === node && !item.resolved) item.resolved = true;
-        return true;
-      }, ctx);
-      unclaim();
-      if (!committed) {
-        // The lane was already reset, so "nothing was rewound" would lie: put the pre-rewind
-        // tree back (the attempt's last checkpoint) and say what happened.
-        if (rec.checkpointLastSha && rec.checkpointLastSha !== startSha)
-          await rewindLane({ laneDir: rec.workspaceDir, sha: rec.checkpointLastSha, runner: gitRunner }).catch(() => {});
-        unmarkSuperseded();
-        await wakeRun(name).catch(() => {});
-        return { ok: false, error: `node "${node}" changed while rewinding; the lane was already reset, so the pre-rewind tree was restored and the rewind was not recorded. Pause the run and try again.` };
-      }
-      await wakeRun(name).catch(() => {}); // a Run started during the git ops is parked on this claim
-      return { ok: true };
     },
 
     async nodeConversation(name, node) {
@@ -5410,6 +5433,15 @@ Do the work now.`;
             await handBack(name, item.id, "The server restarted before the Architect resolved this.").catch(() => {});
           }
           if (doc) {
+            // A rewind claim only means something while its rewind runs in this process. After a crash
+            // (or a lost final commit) nothing is in flight, so a persisted claim must not block the
+            // node forever: clear it so the scheduler (or a later rewind) can start it again.
+            const staleRewinds = Object.entries(doc.nodes)
+              .filter(([id, rec]) => rec.rewinding && !rewindingInFlight.has(`${name}/${id}`)).map(([id]) => id);
+            if (staleRewinds.length) await harness.commit(async (tx) => {
+              const d = await runDoc(tx, name);
+              for (const id of staleRewinds) if (d.nodes[id]?.rewinding) d.nodes[id]!.rewinding = false;
+            }, ctx);
             const raw = await harness.snapshot(RunDoc, name, ctx);
             const obsolete = Object.entries(doc.nodes).filter(([id, rec]) => {
               const old = (raw?.nodes[id] as { pr?: { reviewKey?: string; approvalKey?: string } } | undefined)?.pr;

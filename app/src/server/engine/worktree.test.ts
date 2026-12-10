@@ -255,6 +255,28 @@ describe.skipIf(!info.ok)(`mergeInto${mergeReason ? ` (${mergeReason})` : ""}`, 
     await removeWorktree(repo, a);
   });
 
+  it("does not delete files outside the repo through a branch-committed symlink", async () => {
+    await write(repo, "link/secret.txt", "repo secret\n");
+    await git(repo, "add", "-A");
+    await git(repo, "commit", "-qm", "add link");
+    const sha = (await git(repo, "rev-parse", "HEAD")).stdout.trim();
+    const victim = join(root, "victim");
+    await mkdir(victim, { recursive: true });
+    await writeFile(join(victim, "secret.txt"), "victim\n", "utf8");
+    const a = join(root, "symlink-branch");
+    await addWorktree(repo, a, sha);
+    await rm(join(a, "link"), { recursive: true, force: true });
+    await symlink(victim, join(a, "link"));
+    await git(a, "add", "-A");
+    await git(a, "commit", "-qm", "replace link with symlink");
+    const branch = (await git(a, "rev-parse", "HEAD")).stdout.trim();
+    const result = await mergeInto(repo, sha, branch);
+    expect(result.changed).toContain("link");
+    expect(await readFile(join(victim, "secret.txt"), "utf8")).toBe("victim\n");
+    expect(await readlink(join(repo, "link"))).toBe(victim);
+    await removeWorktree(repo, a);
+  });
+
   it("writes deletions from the branch into the target", async () => {
     await write(repo, "to-delete.txt", "bye\n");
     await git(repo, "add", "-A");

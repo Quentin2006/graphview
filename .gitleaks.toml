@@ -1,0 +1,12 @@
+title = "Graphview gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Known false positives in test fixtures (fake values only)"
+regexes = [
+  '''numeric/boolean''',
+  '''sk-test-SECRET-0123456789''',
+  '''sk-test1234567890abcdef''',
+]

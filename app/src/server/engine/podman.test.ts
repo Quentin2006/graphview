@@ -336,6 +336,16 @@ describe("ensureImage", () => {
     expect(fromFile).toEqual({ ok: true, tag: result.tag, hash: result.hash, rebuilt: false });
   });
 
+  it("bundled Dockerfile selects the Node tarball by build architecture", async () => {
+    const text = await readFile(new URL("../../../docker/Dockerfile", import.meta.url).pathname, "utf8");
+    expect(text).toContain("ARG TARGETARCH\n");
+    expect(text).toContain("dpkg --print-architecture");
+    expect(text).toContain("amd64) node_arch=x64");
+    expect(text).toContain("arm64) node_arch=arm64");
+    expect(text).toContain("Unsupported architecture");
+    expect(text).not.toContain("linux-x64.tar.xz");
+  });
+
   it("falls back to the bundled Dockerfile", async () => {
     const root = await temp();
     const bundled = join(root, "Dockerfile");

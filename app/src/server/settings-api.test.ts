@@ -176,16 +176,16 @@ describe("isolation settings and Podman status", () => {
 
   it("serves, updates, resets and validates the global run settings", async () => {
     expect((await call<RunSettings>("GET", "/settings/run")).body).toEqual(defaultRunSettings());
-    const put = await call<RunSettings>("PUT", "/settings/run", { maxAttempts: 4, parallelCap: 3, mergeNeedsApproval: false, publishedPorts: [3000, 5173] });
+    const put = await call<RunSettings>("PUT", "/settings/run", { maxAttempts: 4, parallelCap: 3, loopBudget: 7, mergeNeedsApproval: false, publishedPorts: [3000, 5173] });
     expect(put.status).toBe(200);
-    expect(put.body).toMatchObject({ maxAttempts: 4, parallelCap: 3, mergeNeedsApproval: false, publishedPorts: [3000, 5173], raiseAfter: 3 });
+    expect(put.body).toMatchObject({ maxAttempts: 4, parallelCap: 3, loopBudget: 7, mergeNeedsApproval: false, publishedPorts: [3000, 5173], raiseAfter: 3 });
     // The accessor every engine limit reads sees the change at once.
-    expect(runSettings()).toMatchObject({ maxAttempts: 4, parallelCap: 3, publishedPorts: [3000, 5173] });
-    expect((await call<SettingsView>("GET", "/settings")).body.run).toMatchObject({ maxAttempts: 4 });
+    expect(runSettings()).toMatchObject({ maxAttempts: 4, parallelCap: 3, loopBudget: 7, publishedPorts: [3000, 5173] });
+    expect((await call<SettingsView>("GET", "/settings")).body.run).toMatchObject({ maxAttempts: 4, loopBudget: 7 });
     // PUT /settings takes the same patch under `run`; null resets one key.
-    const viaSettings = await call<SettingsView>("PUT", "/settings", { run: { maxAttempts: null, raiseAfter: 5 } });
-    expect(viaSettings.body.run).toMatchObject({ maxAttempts: 10, raiseAfter: 5, parallelCap: 3 });
-    for (const bad of [{ maxAttempts: 0 }, { maxAttempts: 1.5 }, { parallelCap: 1000 }, { raiseAfter: "3" }, { mergeNeedsApproval: "yes" },
+    const viaSettings = await call<SettingsView>("PUT", "/settings", { run: { maxAttempts: null, raiseAfter: 5, loopBudget: null } });
+    expect(viaSettings.body.run).toMatchObject({ maxAttempts: 10, raiseAfter: 5, loopBudget: 10, parallelCap: 3 });
+    for (const bad of [{ maxAttempts: 0 }, { maxAttempts: 1.5 }, { parallelCap: 1000 }, { raiseAfter: "3" }, { loopBudget: 0 }, { loopBudget: 101 }, { loopBudget: 1.5 }, { loopBudget: "7" }, { mergeNeedsApproval: "yes" },
       { publishedPorts: [80] }, { publishedPorts: [3000, 3000] }, { resumeDelaysMs: [] }, { resumeDelaysMs: [-1] }, { nope: 1 }]) {
       const res = await call("PUT", "/settings/run", bad);
       expect(res.status, JSON.stringify(bad)).toBe(400);

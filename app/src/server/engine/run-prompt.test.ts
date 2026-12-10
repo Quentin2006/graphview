@@ -1,0 +1,74 @@
+// Unit tests for the plan context in a node's first message (C1 / BUG-2).
+import { describe, expect, it } from "vitest";
+import { nodeFirstMessage } from "./run.ts";
+import type { Graph, GraphNode } from "../../shared/types.ts";
+
+const node = (id: string, title = id, extra: Partial<GraphNode> = {}): GraphNode => ({
+  id, title, prompt: "", input: { files: [] }, output: { files: [], summary: true }, ...extra,
+});
+
+const graph = (nodes: GraphNode[], edges: Graph["edges"] = [], goal = "Ship the example plan"): Graph => ({
+  name: "plan-demo", goal, version: 1, nodes, edges,
+});
+
+describe("nodeFirstMessage plan context", () => {
+  it("includes the goal, role, neighbors and edge labels", () => {
+    const build = node("build", "Build");
+    const g = graph(
+      [node("plan", "Plan"), build, node("review", "Review")],
+      [
+        { from: "plan", to: "build", label: "plan contract" },
+        { from: "build", to: "review", label: "build output" },
+      ],
+    );
+    const msg = nodeFirstMessage(g, build, [], 1);
+    expect(msg).toContain("# Graph plan\nGoal: Ship the example plan");
+    expect(msg).toContain('Role: agent — "Build"');
+    expect(msg).toContain('Upstream: plan "Plan" (label: plan contract)');
+    expect(msg).toContain('Downstream: review "Review" (label: build output)');
+    // The existing sections are unchanged and follow the plan block.
+    expect(msg).toContain("# Your input contract");
+    expect(msg).toContain("# Upstream handoffs");
+    expect(msg).toContain("# Your output contract");
+  });
+
+  it("shows the node's kind and omits an empty goal without an empty heading", () => {
+    const solo = node("solo", "Solo", { kind: "condition" });
+    const msg = nodeFirstMessage(graph([solo], [], "  "), solo, [], 1);
+    expect(msg).toContain('# Graph plan\nRole: condition — "Solo"\n');
+    expect(msg).not.toContain("Goal:");
+    expect(msg).not.toContain("Upstream:");
+    expect(msg).not.toContain("Downstream:");
+  });
+
+  it("shows route names on condition edges into and out of the node", () => {
+    const check = node("check", "Check", {
+      kind: "condition",
+      condition: { routes: [{ name: "pass", description: "ok" }, { name: "fail", description: "bad" }], default: "fail" },
+    });
+    const g = graph(
+      [node("test", "Test"), check, node("fix", "Fix")],
+      [
+        { from: "test", to: "check", label: "test report" },
+        { from: "check", to: "fix", label: "fix handoff", route: "fail" },
+      ],
+    );
+    expect(nodeFirstMessage(g, check, [], 1)).toContain(
+      'Downstream: fix "Fix" (route: fail; label: fix handoff)',
+    );
+    const fix = g.nodes[2]!;
+    expect(nodeFirstMessage(g, fix, [], 1)).toContain(
+      'Upstream: check "Check" (route: fail; label: fix handoff)',
+    );
+  });
+
+  it("handles a graph with no edges and no goal", () => {
+    const only = node("only", "Only", { kind: "milestone" });
+    const msg = nodeFirstMessage(graph([only], [], ""), only, [], 2);
+    expect(msg).toContain('# Graph plan\nRole: milestone — "Only"');
+    expect(msg).not.toMatch(/# Graph plan\n\n/);
+    expect(msg).not.toContain("Goal:");
+    expect(msg).not.toContain("Upstream:");
+    expect(msg).not.toContain("Downstream:");
+  });
+});

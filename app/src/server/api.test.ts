@@ -84,6 +84,135 @@ describe("API", () => {
     expect(entry.pin).toBe(false);
   });
 
+  it("PUT title renames via meta.json and preserves pin/snooze/other fields", async () => {
+    writeFileSync(join(dir, ".graph/recipe-app-v1/meta.json"),
+      JSON.stringify({ title: "Old", pin: true, snoozeUntil: "2027-01-02T09:00:00.000Z", custom: 1 }) + "\n");
+    const putTitle = (name: string, body: unknown) => app.request(`/api/graphs/${name}/title`, {
+      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+    const res = await putTitle("recipe-app-v1", { title: "  New Name  " });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, title: "New Name" });
+    const entry = (await (await get("/api/graphs")).json()).find((g: any) => g.name === "recipe-app-v1");
+    expect(entry).toMatchObject({ title: "New Name", pin: true, snoozeUntil: "2027-01-02T09:00:00.000Z" });
+    expect(JSON.parse(readFileSync(join(dir, ".graph/recipe-app-v1/meta.json"), "utf8")))
+      .toMatchObject({ title: "New Name", pin: true, snoozeUntil: "2027-01-02T09:00:00.000Z", custom: 1 });
+    // Folder name is unchanged.
+    expect(existsSync(join(dir, ".graph/recipe-app-v1/graph.json"))).toBe(true);
+
+    expect((await putTitle("recipe-app-v1", { title: "   " })).status).toBe(400);
+    expect((await putTitle("recipe-app-v1", {})).status).toBe(400);
+    expect((await putTitle("recipe-app-v1", { title: "x".repeat(121) })).status).toBe(400);
+    expect((await putTitle("recipe-app-v1", { title: 42 })).status).toBe(400);
+    expect((await putTitle("nope", { title: "X" })).status).toBe(404);
+    expect((await putTitle("..%2Fetc", { title: "X" })).status).toBe(400);
+    // Refused renames wrote nothing.
+    expect((await (await get("/api/graphs")).json()).find((g: any) => g.name === "recipe-app-v1")?.title).toBe("New Name");
+  });
+
+  it("POST duplicate copies graph.json only, unique-ifies names and suffixes the title", async () => {
+    writeFileSync(join(dir, ".graph/recipe-app-v1/meta.json"), JSON.stringify({ title: "My Recipe", pin: true }) + "\n");
+    const dup = (name: string, body: unknown = {}) => app.request(`/api/graphs/${name}/duplicate`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+    const source = JSON.parse(readFileSync(join(dir, ".graph/recipe-app-v1/graph.json"), "utf8"));
+
+    const first = await dup("recipe-app-v1");
+    expect(first.status).toBe(201);
+    expect(await first.json()).toEqual({ name: "recipe-app-v1-copy", title: "My Recipe copy", source: "recipe-app-v1" });
+    const copyGraph = JSON.parse(readFileSync(join(dir, ".graph/recipe-app-v1-copy/graph.json"), "utf8"));
+    expect(copyGraph.name).toBe("recipe-app-v1-copy");
+    expect(copyGraph.nodes.map((n: any) => n.id)).toEqual(source.nodes.map((n: any) => n.id));
+    expect(copyGraph.edges).toEqual(source.edges);
+    // Fresh meta: title only (no pin/custom carry-over, no Architect/run state files).
+    expect(JSON.parse(readFileSync(join(dir, ".graph/recipe-app-v1-copy/meta.json"), "utf8"))).toEqual({ title: "My Recipe copy" });
+    expect(readdirSync(join(dir, ".graph/recipe-app-v1-copy")).sort()).toEqual(["graph.json", "meta.json"]);
+    expect((await (await get("/api/graphs")).json()).find((g: any) => g.name === "recipe-app-v1-copy"))
+      .toMatchObject({ title: "My Recipe copy", pin: false });
+
+    // Second copy: suffix increments.
+    const second = await dup("recipe-app-v1");
+    expect(second.status).toBe(201);
+    expect((await second.json()).name).toBe("recipe-app-v1-copy-2");
+
+    // Explicit newName: title is its humanization; a taken name unique-ifies instead of overwriting.
+    const named = await dup("recipe-app-v1", { newName: "my-copy" });
+    expect(named.status).toBe(201);
+    expect(await named.json()).toMatchObject({ name: "my-copy", title: "My copy" });
+    const namedAgain = await dup("recipe-app-v1", { newName: "my-copy" });
+    expect(namedAgain.status).toBe(201);
+    expect((await namedAgain.json()).name).toBe("my-copy-2");
+
+    expect((await dup("recipe-app-v1", { newName: "bad name!" })).status).toBe(400);
+    expect((await dup("recipe-app-v1", { newName: "library" })).status).toBe(400);
+    expect((await dup("recipe-app-v1", { newName: 42 })).status).toBe(400);
+    expect((await dup("nope")).status).toBe(404);
+    expect((await dup("..%2Fetc")).status).toBe(400);
+  });
+
+  it("POST duplicate rejects an invalid source graph with 400 and writes nothing", async () => {
+    const g = JSON.parse(readFileSync(join(dir, ".graph/recipe-app-v1/graph.json"), "utf8"));
+    g.name = "broken-dup";
+    g.edges = [{ from: "nope", to: g.nodes[0].id, label: "x" }];
+    mkdirSync(join(dir, ".graph/broken-dup"), { recursive: true });
+    writeFileSync(join(dir, ".graph/broken-dup/graph.json"), JSON.stringify(g));
+    const res = await app.request("/api/graphs/broken-dup/duplicate", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({}),
+    });
+    expect(res.status).toBe(400);
+    expect((await res.json()).errors.join()).toMatch(/unknown node/);
+    expect(existsSync(join(dir, ".graph/broken-dup-copy"))).toBe(false);
+  });
+
+  it("POST /run/stop reuses pauseRun under the keyed lock (503 without engine, 404 unknown, 409 not running)", async () => {
+    // No engine on the default test app.
+    expect((await app.request("/api/graphs/recipe-app-v1/run/stop", { method: "POST" })).status).toBe(503);
+    const calls: string[] = [];
+    let running = true;
+    const fake = {
+      run: {
+        pauseRun: async (name: string) => { calls.push(name); return running ? { ok: true } : { ok: false, error: "the graph is not running" }; },
+      },
+    };
+    app = createApp({ projectDir: dir, engine: fake as any });
+    const stopped = await app.request("/api/graphs/recipe-app-v1/run/stop", { method: "POST" });
+    expect(stopped.status).toBe(200);
+    expect(await stopped.json()).toEqual({ ok: true, status: "paused" });
+    expect(calls).toEqual(["recipe-app-v1"]);
+    expect((await app.request("/api/graphs/nope/run/stop", { method: "POST" })).status).toBe(404);
+    expect((await app.request("/api/graphs/..%2Fetc/run/stop", { method: "POST" })).status).toBe(400);
+    running = false;
+    const refused = await app.request("/api/graphs/recipe-app-v1/run/stop", { method: "POST" });
+    expect(refused.status).toBe(409);
+    expect((await refused.json()).errors).toEqual(["the graph is not running"]);
+  });
+
+  it("POST /graphs/sample writes a sample graph + meta without a model", async () => {
+    const res = await app.request("/api/graphs/sample", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({}),
+    });
+    expect(res.status).toBe(201);
+    const body = await res.json();
+    expect(body).toMatchObject({ title: "Sample tour", sample: true });
+    expect(body.name).toMatch(/^sample-tour/);
+    const graph = JSON.parse(readFileSync(join(dir, `.graph/${body.name}/graph.json`), "utf8"));
+    expect(graph.name).toBe(body.name);
+    expect(graph.nodes.map((n: any) => n.id)).toEqual(["outline", "draft", "review"]);
+    expect(JSON.parse(readFileSync(join(dir, `.graph/${body.name}/meta.json`), "utf8")))
+      .toEqual({ title: "Sample tour", sample: true });
+    const entry = (await (await get("/api/graphs")).json()).find((g: any) => g.name === body.name);
+    expect(entry).toMatchObject({ sample: true });
+    expect((await (await get(`/api/graphs/${body.name}`)).json()).sample).toBe(true);
+    const dupe = await app.request("/api/graphs/sample", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: body.name }),
+    });
+    expect(dupe.status).toBe(409);
+    const bad = await app.request("/api/graphs/sample", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: "bad name!" }),
+    });
+    expect(bad.status).toBe(400);
+  });
+
   it("round-trips an edit to a graph", async () => {
     const { graph } = await (await get("/api/graphs/recipe-app-v1")).json();
     graph.nodes.find((n: any) => n.id === "apitest").prompt = "EDITED prompt";

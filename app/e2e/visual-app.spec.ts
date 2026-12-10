@@ -33,7 +33,7 @@ test("@visual sidebar and settings captures 01–07", async ({ page, api, create
   await page.getByRole("button", { name: "Settings", exact: true }).last().click();
   const dialog = page.getByRole("dialog", { name: "Settings" });
   await expect(dialog).toBeVisible();
-  await expect(page.getByRole("tab", { name: "Accounts", exact: true })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("tab", { name: "Models", exact: true })).toHaveAttribute("aria-selected", "true");
   await shot("04-accounts");
 
   await page.getByRole("tab", { name: "Run limits", exact: true }).click();

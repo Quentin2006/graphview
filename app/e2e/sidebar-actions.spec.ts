@@ -19,13 +19,18 @@ test("Finish moves a row to Finished and Reopen restores its prior paused state"
   await park(api, name);
   await page.reload();
   await page.locator(".trow").filter({ hasText: name }).first().hover();
-  await page.getByRole("button", { name: `Finish graph ${name}` }).click();
+  await page.getByRole("button", { name: `More actions for ${name}` }).click();
+  await page.getByRole("menuitem", { name: `Finish graph ${name}` }).click();
   // Clean finishes execute from a 5s Undo toast instead of a confirm box.
   await expect.poll(async () => (await view(api, name)).status, { timeout: 15_000 }).toBe("finished");
   await page.getByRole("button", { name: "Settled" }).click(); // finished graphs live behind the Settled shelf
-  await expect(page.getByRole("button", { name: `Reopen graph ${name}` })).toBeVisible();
-  await page.getByRole("button", { name: `Reopen graph ${name}` }).click();
-  await expect(page.getByRole("button", { name: `Finish graph ${name}` })).toBeVisible();
+  await page.locator(".trow").filter({ hasText: name }).first().hover();
+  await page.getByRole("button", { name: `More actions for ${name}` }).click();
+  await expect(page.getByRole("menuitem", { name: `Reopen graph ${name}` })).toBeVisible();
+  await page.getByRole("menuitem", { name: `Reopen graph ${name}` }).click();
+  await page.locator(".trow").filter({ hasText: name }).first().hover();
+  await page.getByRole("button", { name: `More actions for ${name}` }).click();
+  await expect(page.getByRole("menuitem", { name: `Finish graph ${name}` })).toBeVisible();
   expect((await view(api, name)).status).toBe("paused");
 });
 
@@ -40,7 +45,8 @@ test("Reset a paused run clears only its node state", async ({ page, createGraph
   await page.reload();
   await page.getByRole("button", { name: "Settled" }).click();
   await page.locator(".trow").filter({ hasText: first }).first().hover();
-  await page.getByRole("button", { name: `Reset run for graph ${first}` }).click();
+  await page.getByRole("button", { name: `More actions for ${first}` }).click();
+  await page.getByRole("menuitem", { name: `Reset run for graph ${first}` }).click();
   await page.waitForTimeout(400); // confirm grace guard eats sub-350ms clicks (double-click protection)
   await page.getByRole("button", { name: "Reset", exact: true }).click();
   await expect.poll(() => view(api, first), { timeout: 15_000 }).toBeNull();
@@ -64,7 +70,8 @@ test("Force tooltips distinguish finishing from resetting when the guard offers 
   await writeFile(join(recovered, "recovered.md"), "Recovered fixture work\n");
   await page.reload();
   await page.locator(".trow").filter({ hasText: finishName }).first().hover();
-  await page.getByRole("button", { name: `Finish graph ${finishName}` }).click();
+  await page.getByRole("button", { name: `More actions for ${finishName}` }).click();
+  await page.getByRole("menuitem", { name: `Finish graph ${finishName}` }).click();
   // Unsaved work: the delayed finish executes after the Undo toast, is refused, and surfaces the Force confirm box.
   const force = page.getByRole("button", { name: "Force", exact: true });
   await expect(force).toBeVisible({ timeout: 15_000 });
@@ -73,7 +80,8 @@ test("Force tooltips distinguish finishing from resetting when the guard offers 
   await page.getByRole("button", { name: "Keep", exact: true }).click();
   await page.getByRole("button", { name: "Settled" }).click();
   await page.locator(".trow").filter({ hasText: resetName }).first().hover();
-  await page.getByRole("button", { name: `Reset run for graph ${resetName}` }).click();
+  await page.getByRole("button", { name: `More actions for ${resetName}` }).click();
+  await page.getByRole("menuitem", { name: `Reset run for graph ${resetName}` }).click();
   await page.waitForTimeout(400); // confirm grace guard
   await page.getByRole("button", { name: "Reset", exact: true }).click();
   await expect(force).toHaveAttribute("title", "Skip the unsaved-work check and reset the run anyway (unmerged work is lost)");

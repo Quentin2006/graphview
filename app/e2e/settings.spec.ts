@@ -1,6 +1,6 @@
 import { test, expect } from "./support/test.ts";
 
-const tabs = ["Accounts", "Models", "Run limits", "Runtime & Git", "Skills", "Endpoints", "Appearance"];
+const tabs = ["Models", "Run limits", "Runtime & Git", "Skills", "Automations", "Appearance"];
 
 test("settings tabs, Copilot access, run validation and durable preferences", async ({ page, api }) => {
   const openSettings = async () => {
@@ -11,7 +11,7 @@ test("settings tabs, Copilot access, run validation and durable preferences", as
   const dialog = await openSettings();
   for (const label of tabs) await expect(dialog.getByRole("tab", { name: label, exact: true })).toBeVisible();
 
-  await dialog.getByRole("tab", { name: "Accounts", exact: true }).click();
+  await dialog.getByRole("tab", { name: "Models", exact: true }).click();
   const copilot = dialog.locator(".set-card").filter({ hasText: "GitHub Copilot" });
   await expect(copilot.getByText("Unknown", { exact: true })).toBeVisible();
   await expect(copilot.getByRole("button", { name: "Sign in to GitHub Copilot", exact: true })).toBeEnabled();

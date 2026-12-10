@@ -21,7 +21,8 @@ test("@visual advanced workflow screens 15–22", async ({ page, createGraph, ap
 
   await load(qaMergeAll, "15-fork-join");
   await expect(page.getByText("merge all", { exact: true }).first()).toBeVisible();
-  await expect(page.getByRole("group", { name: /^Edge from/, includeHidden: true })).toHaveCount(5);
+  // Edges are intentionally not focusable (edgesFocusable=false); load() already counts .react-flow__edge.
+  await expect(page.locator(".react-flow__edge")).toHaveCount(5);
   await capture("15-fork-join");
 
   await load(qaPick, "16-user-choice");
@@ -36,7 +37,7 @@ test("@visual advanced workflow screens 15–22", async ({ page, createGraph, ap
 
   await load(qaLoop, "18-skill-proposal");
   await expect(page.locator(".node")).toHaveCount(5);
-  await expect(page.getByRole("group", { name: /^Edge from/, includeHidden: true })).toHaveCount(5);
+  await expect(page.locator(".react-flow__edge")).toHaveCount(5);
   await architectSend("Propose a fixture skill");
   await expect(page.getByRole("heading", { name: "Skill proposal: fixture-review" })).toBeVisible();
   await capture("18-skill-proposal");
@@ -50,8 +51,7 @@ test("@visual advanced workflow screens 15–22", async ({ page, createGraph, ap
   // Proposal arrival auto-enters Proposed mode; the card button now reads Back to current graph.
   await expect(page.getByRole("button", { name: "Back to current graph" })).toBeVisible();
   await expect(page.locator(".node")).toHaveCount(6);
-  await expect(page.getByRole("group", { name: /^Edge from/, includeHidden: true })).toHaveCount(6);
-  await expect(page.getByRole("group", { name: "Edge from finish to proposal-note", includeHidden: true })).toHaveCount(1);
+  await expect(page.locator(".react-flow__edge")).toHaveCount(6);
   await capture("19-v2-diff");
 
   await page.evaluate(() => {

@@ -14,8 +14,10 @@ aside.panel {
 /* Panel/tab swaps fade in: panels toggle via hidden/display:none, which restarts
    this animation on show. Opacity only, so no layout shift. */
 .panelcol > aside.panel { animation: fade-in 100ms ease; }
-.panel #node-panel-chat, .panel #node-panel-container,
-.panel #node-panel-preview, .panel #node-panel-diff { animation: fade-in 100ms ease; }
+.panel #node-panel-run, .panel #node-panel-output { animation: fade-in 100ms ease; }
+/* Output segmented control + container disclosure row inside the scrolling column. */
+.panel .node-output-seg { width: fit-content; max-width: 100%; margin-bottom: 12px; }
+.panel details.node-container-fold { margin: 0; padding: 0; border-top: 0; }
 .panel .col { width: 100%; max-width: 720px; margin: 0 auto; }
 /* The New graph draft has no canvas or resizer: it is the whole main area. */
 aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
@@ -33,10 +35,8 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
 .panel .ph .back { margin-left: -6px; flex: none; }
 .panel .ph .back svg.ic { width: 15px; height: 15px; }
 
-/* node header: model row, with the picker as a quiet text button */
-.panel .phmodel { display: flex; align-items: center; gap: 6px; min-width: 0; margin: 0 0 2px -6px; }
-.panel .phmodel .phlabel { flex: none; padding-left: 6px; font-size: 12px; color: var(--muted); }
-.panel .phmodel button.mp-trigger { flex: 0 1 auto; min-width: 0; max-width: 100%; }
+/* node header: model picker inline in the one meta line */
+.panel .kindrow button.mp-trigger { flex: 0 1 auto; min-width: 0; max-width: 100%; }
 .panel .phmodel-err { margin: 2px 0 4px; font-size: 11.5px; line-height: 1.4; color: var(--you); overflow-wrap: anywhere; }
 .panel .dock .phmodel-err { margin: 0; }
 
@@ -210,23 +210,29 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
 .panel .empty-new h3 { margin: 0; font-size: 15px; font-weight: 600; }
 .panel .empty-new p { margin: 0; max-width: 32ch; font-size: 12.5px; line-height: 1.55; color: var(--muted); }
 
+/* --- New graph: template radio cards (description always visible) --------- */
+.panel .tpl-cards { display: flex; flex-direction: column; gap: 6px; }
+.panel .tpl-card {
+  display: flex; flex-direction: column; gap: 1px; padding: 8px 12px; cursor: pointer;
+  background: var(--surface); border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
+  transition: border-color var(--t), background var(--t);
+}
+.panel .tpl-card:hover { background: var(--bg-hover); }
+.panel .tpl-card:has(input:checked) { border-color: var(--accent); background: var(--bg-active); }
+.panel .tpl-card:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 1px; }
+.panel .tpl-card:has(input:disabled) { opacity: .55; cursor: default; }
+.panel .tpl-title { font-size: 13px; font-weight: 600; }
+.panel .tpl-desc { font-size: 12px; line-height: 1.45; color: var(--muted); overflow-wrap: anywhere; }
+
 /* --- Narrow / wide safety (panel is resizable 320-900px) ---------------- */
 .panel .msg.ai .md pre, .panel .card .md pre, .panel .msg.ai .md .md-code, .panel .card .md .md-code { max-width: 100%; }
 .panel .errors { overflow-wrap: anywhere; min-width: 0; }
 
-/* --- Isolation badge in the node header ------------------------------- */
-.panel .kindrow .iso-badge {
-  flex: none; padding: 0 6px; font: 11px/16px var(--font-mono); border-radius: var(--radius-xs);
-  color: var(--muted); background: rgba(255, 255, 255, 0.08);
-}
-:root[data-theme="light"] .panel .kindrow .iso-badge { background: rgba(0, 0, 0, 0.06); }
-.panel .kindrow .iso-badge.host { color: var(--attention); background: color-mix(in srgb, var(--attention) 12%, transparent); }
-
-/* --- Node kind details in the header ------------------------------------ */
+/* --- Node header meta line (kind · isolation · model · …) -------------- */
 .panel .kindrow { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-height: 20px; font-size: 12px; color: var(--muted); }
+.panel .kindrow .metapart::before { content: "·"; }
 .panel .kindrow .kindname { color: var(--text); font-weight: 500; }
 .panel .kindrow .kindmode, .panel .kindrow .kindws { font: 11.5px/1.5 var(--font-mono); }
-.panel .kindrow .kindattempt { font-variant-numeric: tabular-nums; }
 .panel .kindrow .kindusage { font-variant-numeric: tabular-nums; }
 .panel .kindrow .kindusage.warn { color: var(--attention); }
 .panel .kindrow .kindusage.stop { color: var(--failed); }
@@ -286,9 +292,6 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
 .panel .card .skill-diff .dl-add { color: var(--done); }
 .panel .card .skill-diff .dl-del { color: var(--you); }
 .panel .card .skill-diff .dl-same { color: var(--muted); }
-.panel .ph .nodeskills { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; min-width: 0; margin: 2px 0; }
-.panel .ph .nodeskills-note { font-size: 11.5px; color: var(--muted); }
-
 /* Graph proposal card: counts and a jump to the canvas diff. */
 .panel .card.arch .pdiff-card-note { font-size: 11.5px; color: var(--muted); }
 
@@ -306,6 +309,23 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
 .panel .node-edit .edge-add select, .panel .node-edit .edge-add input.txt { flex: 1 1 96px; min-width: 0; width: auto; }
 .panel .node-edit .edge-fork { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }
 .panel .node-edit .edge-sub { font-size: 12px; font-weight: 600; color: var(--text); margin-top: 4px; }
+/* Editor disclosures: same chevron fold as the header folds, without the negative margins. */
+.panel .node-edit details.adv-fold > summary, .panel .node-edit details.in-fold > summary {
+  display: flex; align-items: center; gap: 8px; list-style: none; cursor: pointer; min-height: 28px;
+  color: var(--muted); font-size: 12px; user-select: none; transition: color var(--t);
+}
+.panel .node-edit details.adv-fold > summary::-webkit-details-marker,
+.panel .node-edit details.in-fold > summary::-webkit-details-marker { display: none; }
+.panel .node-edit details.adv-fold > summary::before, .panel .node-edit details.in-fold > summary::before {
+  content: ""; width: 5px; height: 5px; flex: none; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg); transition: transform var(--t); margin: 0 2px 0 1px;
+}
+.panel .node-edit details.adv-fold[open] > summary::before,
+.panel .node-edit details.in-fold[open] > summary::before { transform: rotate(45deg); }
+.panel .node-edit details.adv-fold > summary:hover, .panel .node-edit details.in-fold > summary:hover { color: var(--text); }
+.panel .node-edit .adv-body { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.panel .node-edit .check-row { flex-direction: row; align-items: center; }
+.panel .node-edit .check-row input.txt { flex: 1; min-width: 0; width: auto; }
 .panel .node-edit .mount-row { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto; gap: 6px; align-items: center; }
 .panel .node-edit .skill-row { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12.5px; color: var(--text); overflow-wrap: anywhere; }
 /* Editor touch target (sticky Cancel/Save footer is .node-edit-foot, F5's wrapper). */
@@ -324,13 +344,13 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
 /* App header: breadcrumb column with muted goal line beneath it. */
 .crumbcol { display: flex; flex-direction: column; min-width: 0; flex: 0 1 auto; }
 .goal-line { display: flex; align-items: baseline; gap: 6px; min-width: 0; font-size: 12px; line-height: 1.4; color: var(--muted); }
-.goal-line .goal-text { min-width: 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.goal-line .goal-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .goal-line .goal-prog { flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; }
 /* App header: Run no-model popover, anchored to the Run button. */
 .run-wrap { position: relative; display: inline-flex; flex: none; }
 .run-pop {
   position: absolute; right: 0; top: calc(100% + 6px); z-index: 60; display: flex; flex-direction: column; gap: 8px;
-  align-items: flex-start; width: max-content; max-width: min(280px, 80vw); padding: 10px 12px; font-size: 12.5px;
+  align-items: flex-start; width: max-content; max-width: min(280px, calc(100vw - 16px)); padding: 10px 12px; font-size: 12.5px;
   color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
   box-shadow: var(--shadow-pop);
 }

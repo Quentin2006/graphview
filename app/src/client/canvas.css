@@ -46,7 +46,7 @@
    fork twig) are inline SVG inside GEdge, so they inherit the line's exact state
    color and dimming; no fixed-color marker definitions are used. */
 
-/* --- Nodes: flat cards, full wrapped titles ----------------------------- */
+/* --- Nodes: flat cards, titles clamped to 2 lines ----------------------- */
 /* One set of state variables drives both the rounded box and the SVG outline
    of shaped kinds, so status / selection / diff states look identical. */
 .node {
@@ -86,9 +86,8 @@
 /* Only the text content is layered above the SVG outline: absolutely
    positioned badges (attention '!', diff tag) must keep their corner offsets. */
 .node:not(.kind-rounded) > .t,
-.node:not(.kind-rounded) > .s,
 .node:not(.kind-rounded) > .detail { position: relative; z-index: 1; }
-.node .t, .node .s, .node .detail { position: relative; z-index: 1; }
+.node .t, .node .detail { position: relative; z-index: 1; }
 /* Insets match shapeTextInset() in shapes.ts, so wrapped text and the bottom
    status line stay clear of slanted sides and the swallowtail. */
 .node.kind-hexagon { --card-inset: 32px; }
@@ -100,24 +99,21 @@
 .node:not(.kind-rounded).diff-removed .shape .ring { opacity: 1; }
 .node .t { display: flex; align-items: flex-start; gap: 8px; min-width: 0; font-size: 13px; font-weight: 500; line-height: 17px; }
 .node .t .dot { margin-top: 5px; }
-.node .tt { min-width: 0; white-space: normal; overflow-wrap: anywhere; word-break: normal; }
-.node .s { padding-left: 15px; font-size: 11px; color: var(--muted); line-height: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.node.waiting .s { color: var(--muted); }
+.node .tt { min-width: 0; white-space: normal; overflow-wrap: anywhere; word-break: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 
 /* skipped: a route not taken — muted grey and faded, never a failure */
 .node.skipped { opacity: var(--skip-opacity); --card-dash: 4 3; --card-style: dashed; }
 .node.skipped:hover { opacity: 0.75; }
-.node.skipped .s { color: var(--muted); }
 
 /* failed: red border and a faint red tint */
 .node.failed { --card-border: color-mix(in srgb, var(--failed) 60%, var(--line)); --card-bg: color-mix(in srgb, var(--failed) 8%, var(--surface)); }
 .node.failed:hover { --card-border: var(--failed); }
-.node.failed .s { color: var(--failed); }
+.node.failed .meta { color: var(--failed); }
 
 /* needs you: amber border, faint tint and a small '!' badge */
 .node.attention { --card-border: color-mix(in srgb, var(--attention) 70%, var(--line)); --card-bg: color-mix(in srgb, var(--attention) 7%, var(--surface)); }
 .node.attention:hover { --card-border: var(--attention); }
-.node.attention .s { color: var(--attention); }
+.node.attention .meta { color: var(--attention); }
 .node .bang {
   position: absolute; top: -9px; right: -9px; z-index: 1;
   width: 18px; height: 18px; border-radius: 50%;
@@ -139,7 +135,8 @@
 @keyframes node-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .4; } }
 @media (prefers-reduced-motion: reduce) { .dot.running { animation: none; } }
 
-/* --- Edge labels: plain labels always, dimmed; special labels stand out -
+/* --- Edge labels: route and loop labels always; plain/fork file labels only
+   when revealed (selected/hovered endpoint or zoom >= 1.2, Canvas showLabel).
    Screen-space, so size counter-scales by --rf-zoom (set in Canvas onMove):
    11/zoom clamped to 9-13px (zoom 0.85 floor -> ~13px, 1 -> 11px, >=1.3 -> 9px). */
 .elabel {
@@ -190,10 +187,10 @@
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 /* branch workspace id: quiet, tinted like the node's border so nested branches read at a glance */
-.node .detail.mono.ws { color: color-mix(in srgb, var(--branch, var(--accent)) 65%, var(--muted)); }
-.node .kindname { color: var(--accent-text); }
-.node .attempt { color: var(--muted); }
-.node .s > * + *::before { content: " · "; color: var(--line); }
+.node .detail.mono.ws, .node .meta .ws { color: color-mix(in srgb, var(--branch, var(--accent)) 65%, var(--muted)); }
+.node .meta > * + *::before { content: " · "; color: var(--line); }
+.node .budget-warn { color: var(--attention); }
+.node .budget-stop { color: var(--failed); }
 
 /* Isolation and PR state indicators stay small and quiet on the status line. */
 .node .iso-tag {
@@ -228,6 +225,8 @@
 .segmented button:hover { color: var(--text); background: var(--bg-hover); }
 .segmented button.active { color: var(--text); background: var(--bg-active); }
 .diff-legend {
+  /* Counts live on the proposal card only (critic-17); proper removal is the Canvas.tsx diff-bar JSX. */
+  display: none;
   padding: 3px 8px; font: 11px/16px var(--font-mono); color: var(--muted);
   background: var(--surface); border: 1px solid var(--line-soft); border-radius: var(--radius-xs);
 }
@@ -256,7 +255,7 @@
   --card-border: var(--attention);
   --card-bg: color-mix(in srgb, var(--attention) 7%, var(--surface));
 }
-.node:is(.held, .needs-user) .s { color: var(--attention); }
+.node:is(.held, .needs-user) .meta { color: var(--attention); }
 .node .detail.mono.route-choice { color: var(--accent-text); }
 .elabel.loop { border: 1px solid var(--line); color: var(--attention); }
 .reset-layout {

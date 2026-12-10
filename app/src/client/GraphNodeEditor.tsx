@@ -231,6 +231,12 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
 
   const others = graph.nodes.filter((n) => n.id !== node.id);
   const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+  const incomingCount = incident.filter((e) => e.to === node.id && e.from !== node.id).length;
+  /** Advanced disclosure starts open iff a runtime field is already non-default at mount. */
+  const [advOpen, setAdvOpen] = useState(() =>
+    draft.isolation === "host" || !!draft.model?.trim()
+    || (Array.isArray(draft.skills) && draft.skills.length > 0)
+    || (Array.isArray(draft.mounts) && draft.mounts.length > 0));
   const usedIn = new Set(incident.filter((e) => e.to === node.id).map((e) => e.from));
   const usedOut = new Set(incident.filter((e) => e.from === node.id).map((e) => e.to));
   /** Declared route names of `src` (the draft node when it is the source, else the graph node). */
@@ -385,30 +391,19 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
           onChange={(e) => editDraft((d) => ({ ...d, title: e.target.value }))} /></label>
         {kind !== "milestone" && <label className="f">Prompt<textarea rows={6} aria-invalid={promptInvalid || undefined} value={draft.prompt ?? ""}
           onChange={(e) => editDraft((d) => ({ ...d, prompt: e.target.value }))} /></label>}
-        <label className="f">Input files<span className="hint">One per line</span><textarea rows={3} aria-invalid={inputInvalid || undefined}
-          value={(Array.isArray(draft.input?.files) ? draft.input.files : []).join("\n")}
-          onChange={(e) => editDraft((d) => ({ ...d, input: { ...d.input, files: e.target.value.split("\n") } }))} /></label>
-        {kind === "condition" || kind === "milestone"
-          ? <label className="f">Output files<textarea disabled aria-invalid={outputInvalid || undefined} value="" />
-              <span className="hint">{kind === "condition" ? "conditions produce a route, not files" : "milestone produces no files"}</span></label>
-          : <label className="f">Output files<textarea rows={3} aria-invalid={outputInvalid || undefined}
-              value={(Array.isArray(draft.output?.files) ? draft.output.files : []).join("\n")}
-              onChange={(e) => editDraft((d) => ({ ...d, output: { ...d.output, files: e.target.value.split("\n") } }))} /></label>}
-        {kind === "agent" && <label className="f">Output check<input className="txt" value={draft.output?.check ?? ""}
-          placeholder="Optional check command"
-          onChange={(e) => editDraft((d) => ({ ...d, output: { ...d.output, check: e.target.value } }))} /></label>}
-        {kind !== "milestone" && <div className="f"><span>Model</span>
-          <ModelPicker compact allowAuto autoLabel="Auto (use my default model)" value={draft.model ?? null} models={models}
-            label="Node model" placeholder="Auto (use my default model)" disabled={locked}
-            onChange={(r) => editDraft((d) => { const nd = { ...d }; if (r) nd.model = r; else delete nd.model; return nd; })} />
-        </div>}
-        {kind === "agent" && <label className="f">Isolation
-          <select value={draft.isolation ?? "container"}
-            onChange={(e) => editDraft((d) => { const nd = { ...d }; if (e.target.value === "host") nd.isolation = "host"; else delete nd.isolation; return nd; })}>
-            <option value="container">Container</option><option value="host">Host</option>
-          </select>
-          {draft.isolation === "host" && <span className="warn host-warn">Runs on the real machine with the host command gate instead of a container.</span>}
-        </label>}
+        <div className="f"><span className="edge-sub">Files</span><span className="hint">Summary always required</span>
+          <label className="f">In<span className="hint">One per line</span><textarea rows={3} aria-invalid={inputInvalid || undefined}
+            value={(Array.isArray(draft.input?.files) ? draft.input.files : []).join("\n")}
+            onChange={(e) => editDraft((d) => ({ ...d, input: { ...d.input, files: e.target.value.split("\n") } }))} /></label>
+          {kind === "condition" || kind === "milestone"
+            ? <div className="f"><span>Out</span><span className="hint">{kind === "condition" ? "No file output — routes elsewhere" : "Marker only — no files"}</span></div>
+            : <label className="f">Out<span className="hint">One per line</span><textarea rows={3} aria-invalid={outputInvalid || undefined}
+                value={(Array.isArray(draft.output?.files) ? draft.output.files : []).join("\n")}
+                onChange={(e) => editDraft((d) => ({ ...d, output: { ...d.output, files: e.target.value.split("\n") } }))} /></label>}
+          {kind === "agent" && <label className="f check-row">then check:<input className="txt" value={draft.output?.check ?? ""}
+            placeholder="Optional check command"
+            onChange={(e) => editDraft((d) => ({ ...d, output: { ...d.output, check: e.target.value } }))} /></label>}
+        </div>
         {kind === "condition" && <div className="f"><span>Routes</span>
           {routes.map((r, i) => (
             <div className="route-row" key={i}>
@@ -475,7 +470,22 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
               onChange={(e) => editDraft((d) => ({ ...d, join: { ...d.join!, criteria: e.target.value } }))} /></label>}
           </>}
         </>}
-        {(kind === "agent" || kind === "join") && <div className="f"><span>Skills</span>
+        {kind !== "milestone" && <details className="adv-fold" open={advOpen} onToggle={(e) => setAdvOpen(e.currentTarget.open)}>
+          <summary>Advanced</summary>
+          <div className="adv-body">
+          <div className="f"><span>Model</span>
+            <ModelPicker compact allowAuto autoLabel="Auto (use my default model)" value={draft.model ?? null} models={models}
+              label="Node model" placeholder="Auto (use my default model)" disabled={locked}
+              onChange={(r) => editDraft((d) => { const nd = { ...d }; if (r) nd.model = r; else delete nd.model; return nd; })} />
+          </div>
+          {kind === "agent" && <label className="f">Isolation
+            <select value={draft.isolation ?? "container"}
+              onChange={(e) => editDraft((d) => { const nd = { ...d }; if (e.target.value === "host") nd.isolation = "host"; else delete nd.isolation; return nd; })}>
+              <option value="container">Container</option><option value="host">Host</option>
+            </select>
+            {draft.isolation === "host" && <span className="warn host-warn">Runs on the real machine with the host command gate instead of a container.</span>}
+          </label>}
+        {(kind === "agent" || kind === "join") && (offeredSkills.length > 0 || orphanSkills.length > 0) && <div className="f"><span>Skills</span>
           {offeredSkills.map((s) => (
             <label className="skill-row" key={s.name}>
               <input type="checkbox" checked={selectedSkills.includes(s.name)}
@@ -501,11 +511,10 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
               {skillsLoaded && <span className="hint">(not in this project's available skills)</span>}
             </label>
           ))}
-          {!offeredSkills.length && !orphanSkills.length && <span className="hint">{skillsLoaded ? "No skills available for this project." : "Loading skills…"}</span>}
           <span className="hint">Default skills also apply. Architect-only skills cannot be put on a node.</span>
         </div>}
         {(kind === "agent" || kind === "join") && <div className="f"><span>Mounts</span>
-          <span className="hint">Host paths bind-mounted into the container at the same path. Why is required (a sentence).</span>
+          <span className="hint">Folders on this machine, mounted at the same path. Reason required:</span>
           {draft.isolation === "host" && <span className="warn">Note: mounts only apply in containers — this node runs on the host, so these mounts have no effect.</span>}
           {mounts.map((m, i) => (
             <div className="mount-row" key={i}>
@@ -523,12 +532,15 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
           {mounts.some((m) => m?.mode === "rw") && <span className="warn">A writable (rw) mount lets this node modify that host path.</span>}
           <div><button type="button" className="sm" onClick={() => editDraft((d) => ({ ...d, mounts: [...mounts, { path: "", mode: "ro", why: "" }] }))}>Add mount</button></div>
         </div>}
+          </div>
+        </details>}
         <div className="f edges"><span>Edges</span>
           {(incident.some((e) => e.fork) || newFork) && <div className="hint">Fork needs a sibling fork edge and a join to merge back.</div>}
-          <div className="edge-sub">Incoming</div>
-          {incident.some((e) => e.to === node.id && e.from !== node.id)
-            ? incident.map((e, i) => (e.to === node.id && e.from !== node.id ? edgeRow(e, i, "in") : null))
-            : <span className="hint">None</span>}
+          {incomingCount > 0
+            ? <details className="in-fold"><summary>← {incomingCount} incoming</summary>
+                {incident.map((e, i) => (e.to === node.id && e.from !== node.id ? edgeRow(e, i, "in") : null))}
+              </details>
+            : <><div className="edge-sub">Incoming</div><span className="hint">None</span></>}
           <div className="edge-sub">Outgoing</div>
           {incident.some((e) => e.from === node.id && e.to !== node.id)
             ? incident.map((e, i) => (e.from === node.id && e.to !== node.id ? edgeRow(e, i, "out") : null))

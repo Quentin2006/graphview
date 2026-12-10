@@ -309,6 +309,8 @@ header .runstat.running::before { background: var(--running); }
 header .runstat.done::before { background: var(--done); }
 header .runstat.attention::before { background: var(--attention); }
 header .waiting-note { display: inline-flex; align-items: center; gap: 6px; flex: none; color: var(--attention); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* Export buttons never wrap to two lines (they leave the header entirely at <=640px). */
+header .header-export { white-space: nowrap; }
 
 /* --- Buttons: ghost by default, only .primary is filled ------------------ */
 button {
@@ -390,10 +392,7 @@ textarea::placeholder, input.txt::placeholder { color: var(--muted); opacity: .8
 button.sb-toggle { position: relative; width: 28px; height: 28px; flex: none; }
 button.sb-toggle svg.ic { width: 15px; height: 15px; }
 .sidebar.collapsed button.sb-toggle { width: 32px; height: 32px; }
-.sidebar.collapsed button.sb-toggle .t-logo svg.ic { color: var(--muted); }
-.sb-toggle .t-panel { display: none; }
-.sidebar.collapsed .sb-toggle:hover .t-logo, .sidebar.collapsed .sb-toggle:focus-visible .t-logo { display: none; }
-.sidebar.collapsed .sb-toggle:hover .t-panel, .sidebar.collapsed .sb-toggle:focus-visible .t-panel { display: inline-flex; }
+.sb-toggle .t-expand { font-size: 20px; line-height: 1; color: var(--muted); }
 .raildot { position: absolute; top: 3px; right: 3px; width: 8px; height: 8px; border-radius: 50%; border: 2px solid var(--panel); box-sizing: content-box; }
 .raildot.failed { background: var(--failed); }
 .raildot.attention { background: var(--attention); }
@@ -474,8 +473,9 @@ button.sb-scope .chev svg.ic { width: 7px; height: 7px; }
 .foot-row { display: flex; align-items: center; gap: 4px; }
 button.foot-btn { flex: 1; justify-content: flex-start; gap: 8px; padding: 4px 8px; background: transparent; border-color: transparent; color: var(--muted); font-size: 13px; }
 button.foot-btn:hover:not(:disabled) { background: var(--bg-active); color: var(--text); }
+button.bell { color: var(--muted); position: relative; }
 button.bell.on { color: var(--text); }
-button.bell.blocked { color: var(--attention); }
+button.bell .bell-dot { position: absolute; top: 3px; right: 3px; width: 6px; height: 6px; border-radius: 50%; background: var(--attention); }
 .foot-note { padding: 4px 8px 2px; color: var(--muted); font-size: 12px; line-height: 1.4; }
 
 /* collapsed icon rail: same quiet buttons */
@@ -498,8 +498,12 @@ button.shelf .schev { display: inline-flex; transform: rotate(-90deg); transitio
 button.shelf .schev.open { transform: rotate(0deg); }
 button.shelf .schev svg.ic { width: 11px; height: 11px; }
 
-/* "Pinned" shelf header: plain .sb-head row (always expanded, above the main list). */
-.pinned-head { margin-top: 2px; }
+/* Library row: Library shelf button + "+ New graph" text button at the right end. */
+.sb-librow { flex: none; display: flex; align-items: center; gap: 4px; padding: 0 8px 2px; }
+.sb-librow button.shelf { flex: 1; width: auto; margin-right: 0; }
+button.sb-newgraph { flex: none; white-space: nowrap; }
+/* Divider under the pinned block at the top of the main list. */
+.pinned-divider { height: 1px; margin: 5px 6px; background: var(--line-soft); }
 /* Pressed row actions (pin / snooze toggles) stay visibly on. */
 button.iconbtn[aria-pressed="true"] { color: var(--accent-text); }
 /* Delayed-finish undo toast (above the footer while a finish is pending). */
@@ -523,17 +527,19 @@ button.iconbtn[aria-pressed="true"] { color: var(--accent-text); }
 .trow .tstat.attention { color: var(--arch); }
 .trow .tstat.running { color: var(--running); }
 .trow .tstat.done { color: var(--done); }
-.trow .tstat.draft { color: var(--muted); }
 .trow .tstat.waiting { color: var(--waiting); }
+/* Pin glyph before the title of pinned rows in the main/search lists. */
+.trow .tpin { display: inline-flex; margin-right: 2px; color: var(--muted); vertical-align: -2px; }
+.trow .tpin svg.ic { width: 12px; height: 12px; }
 /* Row actions overlay the right edge (no layout width when hidden) so the
    status icon sits flush right and titles use the full row width; the status
    icon / "!" badge fade out while the actions are shown. */
 .trow .graph-acts { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); display: inline-flex; align-items: center; gap: 2px; opacity: 0; pointer-events: none; transition: opacity var(--t); }
-.trow:hover .graph-acts, .trow:focus-within .graph-acts { opacity: 1; pointer-events: auto; }
-.trow .graph-acts .del { flex: none; }
+.trow:hover .graph-acts, .trow:focus-within .graph-acts, .trow .graph-acts.open { opacity: 1; pointer-events: auto; }
+.trow .graph-acts .row-menu-btn { width: 28px; height: 28px; min-height: 28px; flex: none; font-size: 16px; line-height: 1; }
 .trow:hover .tstat, .trow:focus-within .tstat { opacity: 0; }
 .trow:hover .bang.hide-on-hover, .trow:focus-within .bang.hide-on-hover { display: none; }
-/* Relative last-activity time in the right slot; the row actions overlay it on hover/focus. */
+/* Snoozed wake time in the right slot; the row actions overlay it on hover/focus. */
 .trow .trel { flex: none; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .trow:hover .trel, .trow:focus-within .trel { display: none; }
 .trow.confirm { cursor: default; background: var(--bg-hover); }
@@ -599,15 +605,56 @@ button.donetoggle .chev svg.ic { width: 12px; height: 12px; }
 .pal-sub { flex: none; font-size: 12px; color: var(--muted); white-space: nowrap; }
 .pal-empty { padding: 10px; color: var(--muted); font-size: 12px; }
 .pal-foot { flex: none; padding: 7px 12px; border-top: 1px solid var(--line-soft); color: var(--muted); font-size: 11px; }
+.pal mark { background: color-mix(in srgb, var(--accent) 35%, transparent); color: inherit; border-radius: 2px; }
 @media (max-width: 620px) {
   .pal-backdrop { padding: 8px; }
   .pal-dialog { width: 100%; }
 }
 
+/* --- First-run connect-a-model sheet -------------------------------------- */
+.connect-backdrop {
+  position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center; padding: 24px;
+  background: var(--scrim); animation: fade-in var(--dur-pop) var(--ease-out);
+}
+.connect-dialog {
+  position: relative; width: min(520px, 100%); max-height: calc(100dvh - 48px); overflow-y: auto;
+  display: flex; flex-direction: column; gap: 4px; padding: 20px 22px 16px;
+  background: var(--surface); color: var(--text); border: 1px solid var(--line);
+  border-radius: var(--radius-lg); box-shadow: var(--shadow-pop); outline: none;
+  animation: pop-in var(--dur-pop) var(--ease-out);
+}
+.connect-dialog h2 { margin: 0; font-size: 17px; font-weight: 600; }
+.connect-sub { margin: 2px 0 10px; font-size: 12.5px; color: var(--muted); }
+button.connect-x { position: absolute; top: 10px; right: 10px; }
+.connect-row {
+  display: flex; align-items: center; gap: 12px; padding: 9px 0;
+  border-bottom: 1px solid var(--line-soft);
+}
+.connect-row:last-of-type { border-bottom: 0; }
+.connect-row-text { flex: 1; min-width: 0; }
+.connect-row-title { font-weight: 600; font-size: 13.5px; }
+.connect-row-benefit { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.connect-row-actions { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 3px; }
+button.connect-keylink {
+  min-height: 0; padding: 0; border: 0; background: none; color: var(--accent-text);
+  font-size: 12px; text-decoration: underline; cursor: pointer;
+}
+button.connect-keylink:hover:not(:disabled) { background: none; text-decoration: none; }
+.connect-foot { margin: 12px 0 0; font-size: 12px; color: var(--muted); }
+
+/* --- Sample-graph banner + landing actions -------------------------------- */
+.sample-banner {
+  flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+  padding: 7px 16px; font-size: 12.5px; color: var(--text);
+  background: var(--surface); border-bottom: 1px solid var(--line-soft);
+}
+.sample-banner span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.empty-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0.01ms !important; }
   #inbox.sidebar, button.shelf .schev, button.donetoggle .chev, .resizer::before { transition: none; }
-  .pal-backdrop, .pal-dialog, .set-backdrop, .set-dialog, .project-menu, .mp-pop,
+  .pal-backdrop, .pal-dialog, .set-backdrop, .set-dialog, .connect-backdrop, .connect-dialog, .project-menu, .mp-pop,
   .panelcol > aside.panel, .panel #node-panel-chat, .panel #node-panel-container,
   .panel #node-panel-preview, .panel #node-panel-diff { animation: none; }
 }

@@ -3,7 +3,8 @@ import { test, expect } from "./support/test.ts";
 async function confirmDelete(page: import("@playwright/test").Page, title: string): Promise<void> {
   // Row actions are hover-gated; hover the row first (as a real mouse would) so they receive events.
   await page.locator(".trow").filter({ hasText: title }).first().hover();
-  await page.getByRole("button", { name: `Delete graph ${title}` }).click();
+  await page.getByRole("button", { name: `More actions for ${title}` }).click();
+  await page.getByRole("menuitem", { name: "Delete graph" }).click();
   const confirmation = page.getByText(`Delete “${title}”?`, { exact: false });
   await expect(confirmation).toBeVisible();
   await page.waitForTimeout(400); // confirm grace guard eats sub-350ms clicks (double-click protection)
@@ -56,7 +57,8 @@ test("delete a completed graph and refuse deletion while a graph is running", as
     return result.live?.status;
   }, (status) => status === "paused", "graph should pause before deletion");
   await page.reload();
-  await expect(page.getByRole("button", { name: `Delete graph ${runningName}` })).toBeVisible();
+  await page.locator(".trow").filter({ hasText: runningName }).first().hover();
+  await expect(page.getByRole("button", { name: `More actions for ${runningName}` })).toBeVisible();
   await confirmDelete(page, runningName);
   await expect(sidebar.getByText(runningName, { exact: true })).toHaveCount(0);
   await expect.poll(async () => (await api.request(`/api/projects/${encodeURIComponent(projectId!)}/graphs/${encodeURIComponent(runningName)}`)).status, { timeout: 15_000 }).toBe(404);

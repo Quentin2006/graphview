@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Graph, GraphNode } from "../shared/types.ts";
 import type { NodeUsage } from "../shared/runstate.ts";
 import { nodeKind, analyzeWorkspaces } from "../shared/validate.ts";
-import { askOptionsFor, attemptLabel, branchTint, conditionChoice, conditionRouteEdges, conditionRoutesLabel, edgeStroke, formatTokenCount, hasExtraCardLine, joinModeLabel, kindCardDetail, kindGlyph, kindLabel, loopPassLabel, milestoneSpecLabel, outputTail, parseCommitRequest, pickByLabel, pickQuestionOptions, questionOptions, routeEdgeState, routeEdgeStyle, shortHash, usageAmountLabel, usageLabel, usageTitle } from "./kinds.ts";
+import { askOptionsFor, attemptLabel, branchTint, conditionChoice, conditionRouteEdges, conditionRoutesLabel, edgeStroke, formatTokenCount, hasExtraCardLine, joinModeLabel, kindCardDetail, kindGlyph, kindLabel, loopPassLabel, milestoneSpecLabel, outputTail, parseCommitRequest, pickByLabel, pickQuestionOptions, questionOptions, routeEdgeState, routeEdgeStyle, shortFileLabel, shortHash, usageAmountLabel, usageLabel, usageTitle } from "./kinds.ts";
 import { displayStatus, finishedCount, isFinishedStatus, ST } from "./status.ts";
 
 const n = (extra: Partial<GraphNode> = {}): GraphNode => ({
@@ -127,6 +127,19 @@ describe("kind helpers", () => {
     expect(displayStatus("needs-user", true)).toBe("needs-user");
     expect(displayStatus("running", true)).toBe("attention");
     expect(isFinishedStatus("held")).toBe(false);
+  });
+
+  it("shortens file labels: strips trailing /** and middle-truncates long paths", () => {
+    expect(shortFileLabel("src/a/b.ts")).toBe("src/a/b.ts");
+    expect(shortFileLabel("src/foo/**")).toBe("src/foo");
+    expect(shortFileLabel("a/**")).toBe("a");
+    const long = shortFileLabel("src/very/long/path/to/some/file.ts");
+    expect(long).toHaveLength(28);
+    expect(long).toContain("…");
+    expect(long.startsWith("src/very/long")).toBe(true);
+    expect(long.endsWith("file.ts")).toBe(true); // tail (filename) survives truncation
+    expect(shortFileLabel("a/very/long/path/that/is/longer/**")).not.toContain("**");
+    expect(shortFileLabel("")).toBe("");
   });
 
   it("fork edges use accent stroke; dashed is independent", () => {

@@ -3,8 +3,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { Graph, GraphNode } from "../shared/types.ts";
 import { projectApi } from "./api.ts";
+import { diffGraph } from "../shared/graphdiff.ts";
 import { ArchitectPanel, NodePanel } from "./Panels.tsx";
-import { FieldList } from "./ProposalDiff.tsx";
+import { FieldList, ProposalDiff } from "./ProposalDiff.tsx";
 
 const node: GraphNode = {
   id: "gate", title: "Check results", kind: "condition", prompt: "Check the work",
@@ -52,7 +53,86 @@ describe("node and Architect controls", () => {
     expect(running).not.toContain(">Edit</button>");
   });
 
-  it("omits an unparseable proposal creation date instead of showing Invalid Date", () => {
+  it("shows Run/Output deep tabs and the not-run-yet line before a node runs", () => {
+    const html = renderToStaticMarkup(createElement(NodePanel, {
+      client, graph, node, status: "waiting", live: null, inbox: [], onAction: noop, onBack: noop,
+    }));
+    expect(html).toContain(">Run</button>");
+    expect(html).toContain(">Output</button>");
+    expect(html).not.toContain("Transcript");
+    expect(html).not.toContain("Runtime");
+    expect(html).toContain("agent session and container start when it runs.");
+    expect(html).not.toContain("The node has not started yet.");
+  });
+
+  it("renders exactly the Run/Output deep tabs in waiting, failed and running states (no second variant)", () => {
+    const states = [
+      { status: "waiting" as const, live: null },
+      { status: "failed" as const, live: { status: "failed" as const, conversationId: 1, failure: "boom" } },
+      { status: "running" as const, live: { status: "running" as const, conversationId: 42 } },
+      { status: "done" as const, live: { status: "done" as const, conversationId: 1, summary: "ok" } },
+    ];
+    for (const s of states) {
+      const html = renderToStaticMarkup(createElement(NodePanel, {
+        client, graph, node, status: s.status, live: s.live, inbox: [], onAction: noop, onBack: noop,
+      }));
+      expect(html.match(/role="tab"/g) ?? []).toHaveLength(2);
+      expect(html.indexOf(">Run</button>")).toBeGreaterThan(-1);
+      expect(html.indexOf(">Output</button>")).toBeGreaterThan(html.indexOf(">Run</button>"));
+      expect(html).not.toContain(">Transcript<");
+      expect(html).not.toContain(">Runtime<");
+      expect(html).not.toContain(">Preview</button>");
+      expect(html).not.toContain(">Diff</button>");
+      expect(html).not.toMatch(/role="tab"[^>]*disabled/);
+    }
+  });
+
+  it("collapses the header to one meta line, merges Spec, and hides dead Rewind/worktree/attempt furniture", () => {
+    const agent: GraphNode = {
+      id: "build", title: "Build it", prompt: "Do the work",
+      input: { files: ["in.md"] }, output: { files: ["out.md"], summary: true },
+    };
+    const html = renderToStaticMarkup(createElement(NodePanel, {
+      client, graph: { ...graph, nodes: [agent] }, node: agent, status: "waiting",
+      live: { status: "waiting" as const, conversationId: 1, attempt: 3, workspaceDir: "/project" }, inbox: [], onAction: noop, onBack: noop,
+    }));
+    expect(html.match(/class="kindrow"/g) ?? []).toHaveLength(1);
+    expect(html).toContain("Agent");
+    expect(html).toContain("In container");
+    expect(html).toContain("Auto");
+    expect(html).not.toContain('class="phmodel"');
+    expect(html).not.toContain("kindattempt");
+    expect(html).toContain("attempt 3"); // Run-tab status line, not the header
+    expect(html).not.toContain("/project"); // no worktree row without a lane
+    expect(html).not.toContain("Copy worktree path");
+    expect(html).toContain("<summary>Spec</summary>");
+    expect(html).toContain("Do the work");
+    expect(html).toContain("in.md");
+    expect(html).toContain("out.md");
+    expect(html).not.toContain("Contracts");
+    expect(html).not.toContain("<li>summary</li>");
+    expect(html).not.toContain("(none)");
+    expect(html).not.toMatch(/goal in/);
+    expect(html).not.toContain("Rewind to checkpoint"); // no checkpoint/lane: never dead furniture
+
+    const empty = renderToStaticMarkup(createElement(NodePanel, {
+      client, graph, node, status: "waiting", live: null, inbox: [], onAction: noop, onBack: noop,
+    }));
+    expect(empty).toContain("No inputs");
+    expect(empty).toContain("No outputs");
+    expect(empty).not.toContain("Goal and requirements");
+
+    const rewound = renderToStaticMarkup(createElement(NodePanel, {
+      client, graph, node, status: "waiting",
+      live: {
+        status: "waiting", isolation: "container", lane: "gv-1-gate", attempt: 1, checkpointStartSha: "abc123",
+      } as never,
+      inbox: [], onAction: noop, onBack: noop,
+    }));
+    expect(rewound).toContain("Rewind to checkpoint");
+  });
+
+  it("card line carries the only counts (no totals/timestamp), the plan diagram, and an unarmed Discard", () => {
     const proposed: Graph = {
       ...graph, nodes: [{ ...node, mounts: [{ path: "/tmp/x", mode: "rw", why: "needs write access" }] }],
     };
@@ -62,7 +142,34 @@ describe("node and Architect controls", () => {
     }));
     expect(html).not.toContain("Invalid Date");
     expect(html).not.toContain("created");
+    expect(html).toContain("Proposal v1 — 1 changed</h4>");
+    expect(html).not.toContain("1 nodes · 0 edges");
+    expect(html).toContain("Proposed plan diagram");
+    expect(html).toContain(">Discard</button>");
+    expect(html).not.toContain("Click again to discard");
     expect(html).toContain("⚠ 1 host-access warning");
+  });
+
+  it("per-node diff panel has no plan diagram or counts, hides Graph without graph/edge changes, and lists added fields plainly", () => {
+    const unchanged = renderToStaticMarkup(createElement(ProposalDiff, {
+      current: graph, proposalGraph: graph, diff: diffGraph(graph, graph), nodeId: "gate", onBack: noop,
+    }));
+    expect(unchanged).not.toContain("Proposed plan diagram");
+    expect(unchanged).not.toContain("Plan diagram");
+    expect(unchanged).not.toContain("pdiff-graph");
+    expect(unchanged).not.toContain("pdiff-counts");
+
+    const addedNode: GraphNode = { ...node, id: "new", title: "New node", model: "m1" };
+    const proposed: Graph = { ...graph, nodes: [...graph.nodes, addedNode], edges: [{ from: "gate", to: "new", label: "go" }] };
+    const html = renderToStaticMarkup(createElement(ProposalDiff, {
+      current: graph, proposalGraph: proposed, diff: diffGraph(graph, proposed), nodeId: "new", onBack: noop,
+    }));
+    expect(html).not.toContain("Proposed plan diagram");
+    expect(html).not.toContain("<h4>Title</h4>");
+    expect(html).not.toContain("pdiff-value");
+    expect(html).toContain("+ m1");
+    expect(html).toContain("Edge changes");
+    expect(html).toContain("gate→new");
   });
 
   it("renders a check-only output change and an added node's output check in the diff panel", () => {

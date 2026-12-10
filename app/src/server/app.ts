@@ -107,6 +107,22 @@ const draftGraph = (name: string, goal: string, model?: string): Graph => ({
   name, goal, version: 0, ...(model ? { defaultModel: model } : {}), nodes: [], edges: [],
 });
 
+/** Built-in first-run sample: a tiny linear graph written directly (no model, no Architect). */
+const sampleGraph = (name: string): Graph => ({
+  name,
+  goal: "Sample: write a short guide (outline, then draft, then review)",
+  version: 1,
+  nodes: [
+    { id: "outline", title: "Outline", prompt: "Outline the guide.", input: { files: [] }, output: { files: ["docs/outline.md"], summary: true } },
+    { id: "draft", title: "Draft guide", prompt: "Write the full guide from the outline.", input: { files: ["docs/outline.md"] }, output: { files: ["docs/guide.md"], summary: true } },
+    { id: "review", title: "Review", prompt: "Review the guide against the goal.", kind: "milestone", input: { files: [] }, output: { files: [], summary: true } },
+  ],
+  edges: [
+    { from: "outline", to: "draft", label: "docs/outline.md" },
+    { from: "draft", to: "review", label: "docs/guide.md" },
+  ],
+});
+
 /** The graph routes of one project, relative to its mount point (/graphs, /graphs/:name/...). */
 function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultModel, resolveArchitectModel, models, settings, skills, library, automations }: ProjectContext): Hono {
     // One write per graph at a time: an approve, PUT or run cannot land between another's checks and write.
@@ -207,9 +223,8 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       title: typeof meta.title === "string" ? meta.title.trim() || undefined : undefined,
       pin: meta.pin === true,
       snoozeUntil: typeof meta.snoozeUntil === "string" && !Number.isNaN(Date.parse(meta.snoozeUntil)) ? meta.snoozeUntil : null,
+      sample: meta.sample === true,
     });
-    const readTitle = async (name: string) => metaFields(await readMeta(name)).title;
-
     /** graph.json loaded for display: removed fields dropped, `legacy` set for graphs that use removed features. */
     const readLoaded = async (name: string) => {
       const raw = await readJson<unknown>(join(projectDir, ".graph", name, "graph.json"));
@@ -228,9 +243,10 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         let title: string | undefined;
         let pin = false;
         let snoozeUntil: string | null = null;
+        let sample = false;
         try {
           if (!NAME_RE.test(name)) throw new Error("directory name is not a valid graph name");
-          ({ title, pin, snoozeUntil } = metaFields(await readMeta(name)));
+          ({ title, pin, snoozeUntil, sample } = metaFields(await readMeta(name)));
           const loaded = await readLoaded(name);
           const graph = loaded?.graph ?? null;
           const meta = await readArchitect(projectDir, name);
@@ -239,7 +255,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
           const live = await liveOf(name);
           if (!graph) {
             if (!meta) continue; // not a graph folder
-            list.push({ name, title, pin, snoozeUntil, goal: meta.goal, version: 0, status: "draft", counts: { waiting: 0 }, needYou: 1 + skillProposals.length,
+            list.push({ name, title, pin, snoozeUntil, ...(sample ? { sample: true } : {}), goal: meta.goal, version: 0, status: "draft", counts: { waiting: 0 }, needYou: 1 + skillProposals.length,
               model: meta.model, draft: true, lastActivity: await lastActivity(name, proposal?.createdAt) });
             continue;
           }
@@ -249,7 +265,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
           const open = live?.inbox.filter(needsUser) ?? [];
           const recentActions = (live?.actions ?? []).slice(-10).map((a) => ({ id: a.id, tool: a.tool, title: a.title, reasoning: a.reasoning }));
           list.push({
-            name, title, pin, snoozeUntil, goal: graph.goal, version: graph.version, status: live?.status ?? "draft",
+            name, title, pin, snoozeUntil, ...(sample ? { sample: true } : {}), goal: graph.goal, version: graph.version, status: live?.status ?? "draft",
             counts: Object.keys(counts).length ? counts : { waiting: graph.nodes.length },
             // A raise the Architect is still handling does not need the user yet.
             needYou: open.length + (proposal ? 1 : 0) + skillProposals.length,
@@ -349,7 +365,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       const name = c.req.param("name");
       if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
       try {
-        const title = await readTitle(name);
+        const { title, sample } = metaFields(await readMeta(name));
         const loaded = await readLoaded(name);
         const graph = loaded?.graph ?? null;
         const meta = await readArchitect(projectDir, name);
@@ -357,11 +373,12 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         const skillProposals = await skills.listSkillProposals(projectDir, name).catch(() => []);
         if (!graph) {
           if (!meta) return c.json({ errors: ["no such graph"] }, 404);
-          return c.json({ graph: draftGraph(name, meta.goal, meta.model), title, live: null, proposal, skillProposals, draft: true, architect: true, architectModel: meta.model });
+          return c.json({ graph: draftGraph(name, meta.goal, meta.model), title, live: null, proposal, skillProposals, draft: true, architect: true, architectModel: meta.model, ...(sample ? { sample: true } : {}) });
         }
         return c.json({
           graph, title, live: await liveOf(name), proposal, skillProposals, draft: false, architect: meta !== null,
           architectModel: meta?.model ?? graph.defaultModel ?? "",
+          ...(sample ? { sample: true } : {}),
           // Set when the graph uses removed features: shown read-only, never started or resumed.
           ...(loaded?.legacy ? { legacy: loaded.legacy } : {}),
         });
@@ -459,6 +476,79 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         if (outcome !== "taken") return outcome;
       }
       return c.json({ errors: ["could not find a free graph name; pass one"] }, 409);
+    });
+
+    // First-run sample: writes the built-in sample graph directly (no model or Architect needed).
+    // Body { name? }: explicit names 409 when taken; the default name is made unique.
+    api.post("/graphs/sample", async (c) => {
+      let body: unknown = {};
+      try { body = await c.req.json(); } catch { /* empty body: use the default name */ }
+      const rawName = (body as { name?: unknown } | null)?.name;
+      const explicit = rawName !== undefined && rawName !== null && !(typeof rawName === "string" && rawName.trim() === "");
+      if (explicit && (typeof rawName !== "string" || !NAME_RE.test(rawName))) {
+        return c.json({ errors: ["name must be a simple identifier (letters, digits, - _)"] }, 400);
+      }
+      if (explicit && rawName === "library") {
+        return c.json({ errors: ['name "library" is reserved for the graph library'] }, 400);
+      }
+      const name = explicit ? rawName as string : uniqueName("sample-tour", await graphNames());
+      const title = "Sample tour";
+      return keyed(name, async () => {
+        const graphDir = join(projectDir, ".graph", name);
+        if (await readArchitect(projectDir, name).catch(() => null) || await readJson<Graph>(join(graphDir, "graph.json")).catch(() => null)) {
+          return c.json({ errors: [`graph "${name}" already exists`] }, 409);
+        }
+        const checked = validateGraph(sampleGraph(name));
+        if (!checked.ok) return c.json({ errors: checked.errors }, 500);
+        try {
+          await mkdir(graphDir, { recursive: true });
+          await writeAtomic(join(graphDir, "graph.json"), JSON.stringify(checked.graph ?? sampleGraph(name), null, 2) + "\n");
+          await writeAtomic(metaPath(name), JSON.stringify({ title, sample: true }, null, 2) + "\n");
+        } catch (e) {
+          await rm(graphDir, { recursive: true, force: true }).catch(() => {});
+          return c.json({ errors: [`could not save the sample graph: ${(e as Error).message}`] }, 500);
+        }
+        return c.json({ name, title, sample: true }, 201);
+      });
+    });
+
+    // Duplicate a graph: copy graph.json only (no Architect conversation or run state) as a fresh draft.
+    // Body { newName? }: without it the name is `<name>-copy` (unique-ified) and the title gains " copy";
+    // with it, the title is the humanized new name. An invalid source graph is a 400 before anything is written.
+    api.post("/graphs/:name/duplicate", async (c) => {
+      const name = c.req.param("name");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      let body: unknown = {};
+      try { body = await c.req.json(); } catch { /* empty body: generated name */ }
+      const rawNew = (body as { newName?: unknown } | null)?.newName;
+      const explicit = typeof rawNew === "string" && rawNew.trim() !== "";
+      if (rawNew !== undefined && rawNew !== null && !explicit && !(typeof rawNew === "string"))
+        return c.json({ errors: ["newName must be a string"] }, 400);
+      if (explicit && !NAME_RE.test(rawNew.trim())) return c.json({ errors: ["newName must be a simple identifier (letters, digits, - _)"] }, 400);
+      if (explicit && rawNew.trim() === "library") return c.json({ errors: ['newName "library" is reserved for the graph library'] }, 400);
+      const wantedName = explicit ? rawNew.trim() : undefined;
+      return keyed(name, async () => {
+        let source: Graph | null;
+        try { source = await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")); }
+        catch (e) { return c.json({ errors: [`graph files are unreadable: ${(e as Error).message}`] }, 422); }
+        if (!source) return c.json({ errors: ["no such graph"] }, 404);
+        const wanted = wantedName ?? (sanitizeName(`${name}-copy`) || `${name}-copy`);
+        const newName = uniqueName(wanted, await graphNames());
+        const checked = validateGraph({ ...source, name: newName });
+        if (!checked.ok) return c.json({ errors: checked.errors }, 400);
+        const title = explicit ? humanizeGraphId(newName)
+          : `${metaFields(await readMeta(name)).title ?? humanizeGraphId(name)} copy`;
+        const destDir = join(projectDir, ".graph", newName);
+        try {
+          await mkdir(destDir, { recursive: true });
+          await writeAtomic(join(destDir, "graph.json"), JSON.stringify(checked.graph, null, 2) + "\n");
+          await writeAtomic(metaPath(newName), JSON.stringify({ title }, null, 2) + "\n");
+        } catch (e) {
+          await rm(destDir, { recursive: true, force: true }).catch(() => {});
+          return c.json({ errors: [`could not save the duplicated graph: ${(e as Error).message}`] }, 500);
+        }
+        return c.json({ name: newName, title, source: name }, 201);
+      });
     });
 
     // Switch the Architect of a graph to another model. Pi Durable can reconfigure a conversation's model in place,
@@ -913,6 +1003,29 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       });
     });
 
+    // Rename a graph: writes the title in meta.json (the folder name never changes), preserving every other meta field.
+    api.put("/graphs/:name/title", async (c) => {
+      const name = c.req.param("name");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      let body: unknown;
+      try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
+      if (typeof body !== "object" || body === null || Array.isArray(body)) return c.json({ errors: ["body must be a JSON object"] }, 400);
+      const raw = (body as { title?: unknown }).title;
+      if (typeof raw !== "string" || raw.trim() === "") return c.json({ errors: ["title must be a non-empty string"] }, 400);
+      const title = raw.trim();
+      if (title.length > 120) return c.json({ errors: ["title is too long (max 120 characters)"] }, 400);
+      return keyed(name, async () => {
+        const known = existsSync(join(projectDir, ".graph", name, "graph.json"))
+          || (await readArchitect(projectDir, name).catch(() => null)) !== null;
+        if (!known) return c.json({ errors: ["no such graph"] }, 404);
+        const meta = await readMeta(name);
+        meta.title = title;
+        await mkdir(join(projectDir, ".graph", name), { recursive: true });
+        await writeMeta(name, meta);
+        return c.json({ ok: true, title });
+      });
+    });
+
     api.get("/graphs/:name/containers", async (c) => {
       const name = c.req.param("name");
       if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
@@ -1028,6 +1141,21 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         const paused = await engine.run.pauseRun(name);
         if (!paused.ok) return c.json({ errors: [paused.error] }, 409);
         return c.json({ ok: true });
+      });
+    });
+
+    // Stop a run: RunApi has no distinct stop primitive, so this reuses pauseRun — which already aborts
+    // the running node conversations AND the scheduler run task and checkpoints lanes, leaving status
+    // "paused" (completed nodes kept). Resume (POST /run) recreates the run task and continues where it stopped.
+    api.post("/graphs/:name/run/stop", async (c) => {
+      const name = c.req.param("name");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      return keyed(name, async () => {
+        if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+        if (!(await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")))) return c.json({ errors: ["no such graph"] }, 404);
+        const stopped = await engine.run.pauseRun(name);
+        if (!stopped.ok) return c.json({ errors: [stopped.error] }, 409);
+        return c.json({ ok: true, status: "paused" });
       });
     });
 

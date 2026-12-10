@@ -148,6 +148,20 @@ export function classifyModelFailure(reason: string | undefined, detail: string 
   return transient.some((re) => re.test(text) || re.test(lower)) ? (detail || reason || "model error") : null;
 }
 
+/**
+ * Conservative auth-failure match (401/403 status or a credential word tied to invalid/missing/rejected):
+ * retrying can never fix a bad API key, so these fail terminally instead of consuming attempts.
+ */
+export function isAuthModelFailure(reason: string | undefined, detail: string | undefined): boolean {
+  const lower = `${reason ?? ""} ${detail ?? ""}`.toLowerCase();
+  return [
+    /\b401\b/, /\b403\b/, /unauthori[sz]ed/,
+    /invalid (?:api[_ -]?key|authentication|credentials?)/, /invalid_credential/,
+    /(?:api[_ -]?key|authentication|credentials?) (?:is )?(?:invalid|missing|expired|rejected|incorrect)/,
+    /authentication (?:failed|error)/,
+  ].some((re) => re.test(lower));
+}
+
 // ---- durable shapes -----------------------------------------------------------------
 
 export const AskAnswer = defineSignal({ name: "gv.answer", version: 1, schema: obj({ text: str() }) });
@@ -4032,7 +4046,14 @@ Do the work now.`;
         r.resumeNote = `[Graphview] The previous model call failed (${transient}). Your work so far is intact: continue exactly where you left off and finish with ${finishTool(r.kind)}.`;
       } else {
         r.resumeAt = null;
-        recordFailure(d, id, `Model error: ${transient ?? (err.detail || err.reason)}`);
+        const why = `Model error: ${transient ?? (err.detail || err.reason)}`;
+        if (isAuthModelFailure(err.reason, err.detail)) {
+          // Auth failures never heal by retrying: terminal failNode (no attempt++), with the Settings hint.
+          const authWhy = `${why} — Check your API key in Settings`;
+          r.submitted = false;
+          r.failure = authWhy;
+          failNode(d, id, authWhy);
+        } else recordFailure(d, id, why);
       }
     }, ctx);
     await fireLifecycleHook("node_failed", name, id);

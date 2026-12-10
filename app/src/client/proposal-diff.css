@@ -35,7 +35,7 @@
   margin: 0; padding: 6px 8px; background: var(--bg); border: 1px solid var(--line-soft);
   border-radius: var(--radius-sm); overflow-x: auto; font: 11.5px/1.55 var(--font-mono);
 }
-.panel .pdiff-lines code { padding: 0; background: none; font: inherit; white-space: pre; }
+.panel .pdiff-lines code { padding: 0; background: none; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
 .panel .pdiff-lines .dl-add { color: var(--add); }
 .panel .pdiff-lines .dl-del { color: var(--del); }
 .panel .pdiff-lines .dl-same { color: var(--muted); }

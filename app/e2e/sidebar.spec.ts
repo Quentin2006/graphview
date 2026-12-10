@@ -68,14 +68,10 @@ test("sidebar searches titles and IDs across projects, shows empty state, and so
   await search.fill("no-such-graph-xyz");
   await expect(page.getByRole("status")).toHaveText("No matching graphs");
   await search.fill("qa-");
-  const rows = results.locator(".trow .tname");
+  const rows = results.locator(".trow .ttitle");
   await expect(rows).toHaveCount(3);
-  // Flat search results prefix the project name; compare the graph titles themselves.
-  const titles = await rows.evaluateAll((els) => els.map((el) => {
-    const copy = el.cloneNode(true) as HTMLElement;
-    copy.querySelectorAll(".tproj").forEach((n) => n.remove());
-    return (copy.textContent ?? "").trim();
-  }));
+  // .ttitle carries the graph title alone (badge/project prefix live in sibling spans).
+  const titles = await rows.evaluateAll((els) => els.map((el) => (el.textContent ?? "").trim()));
   expect(titles).toEqual(["qa-alpha", "qa-zulu", "Qa pick"]); // sorted by title within each project
 });
 

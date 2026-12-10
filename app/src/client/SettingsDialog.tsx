@@ -11,7 +11,7 @@ import {
 import type { AutomationRecord, AutomationSchedule } from "../shared/automations.ts";
 import { checkAutomation } from "../shared/automations.ts";
 import { HOST_REVIEWS, PR_BACKENDS, RUN_NUMBER_SPECS, runSettingProblem, type RunSettings } from "../shared/settings.ts";
-import { RUN_GROUPS, parseRunInput, runFieldInfo } from "./runSettings.ts";
+import { RUN_ADVANCED_GROUPS, RUN_GROUPS, humanizeBytes, humanizeResumeDelays, parseRunInput, runFieldInfo } from "./runSettings.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { refreshLines } from "./modelRefreshText.ts";
 import { api, projectApi, type GraphSummary, type ProjectSummary } from "./api.ts";
@@ -22,8 +22,10 @@ import { SKILL_NAME_RE } from "../shared/skills.ts";
 import { globalSkills, projectSkills, skillsErrText, type ProjectSkillsApi } from "./skillsApi.ts";
 import "./settings.css";
 
-type Tab = "accounts" | "models" | "run" | "containers" | "skills" | "automations" | "endpoints" | "appearance";
-export type SettingsTab = Tab;
+type Tab = "models" | "run" | "containers" | "skills" | "automations" | "appearance";
+/** Legacy "accounts"/"endpoints" deep links stay accepted (untouched callers still pass them)
+ *  and normalize to the Models tab below; they are not rail tabs any more. */
+export type SettingsTab = Tab | "accounts" | "endpoints";
 
 /** IME composition flag for single-line inputs across the dialog: Enter while composing
  *  confirms the candidate and must never submit a form / save a field. Tracked at the
@@ -58,14 +60,30 @@ function ScopeCaption({ text }: { text: string }) {
   return <div className="set-scope">{text}</div>;
 }
 
-export function SettingsDialog({ onClose, projectId, initialTab = "accounts", invoker = null }: {
+export function SettingsDialog({ onClose, projectId, initialTab = "models", invoker = null, focusAccount = null, scrollToId = null, onViewPrefChange }: {
   onClose: () => void; projectId?: string | null;
-  /** Tab shown on open (the dialog mounts fresh per open). */
-  initialTab?: Tab;
+  /** Tab shown on open (the dialog mounts fresh per open). Legacy "accounts"/"endpoints"
+   *  open the Models tab scrolled to the Connect / Local & custom servers section. */
+  initialTab?: SettingsTab;
   /** Element to return focus to on close (the button that opened Settings), when known. */
   invoker?: HTMLElement | null;
+  /** Provider card to scroll to on Accounts (first-run connect sheet); `key` pre-opens its API-key form. */
+  focusAccount?: { id: string; key?: boolean } | null;
+  /** Canvas view-pref writes from Appearance (minimap / edge labels): App owns the live state. */
+  onViewPrefChange?: (kind: "minimap" | "edgelabels", value: "auto" | "on" | "off") => void;
+  /** Element id to scroll into view after open (palette deep links beyond legacy accounts/endpoints). */
+  scrollToId?: string | null;
 }) {
-  const [tab, setTab] = useState<Tab>(initialTab);
+  const [tab, setTab] = useState<Tab>(initialTab === "accounts" || initialTab === "endpoints" ? "models" : initialTab);
+  // Legacy deep link: land on the matching Models-tab section (Connect / endpoints).
+  useEffect(() => {
+    const id = scrollToId ?? (initialTab === "accounts" ? "settings-models-connect" : initialTab === "endpoints" ? "settings-models-endpoints" : null);
+    if (!id) return;
+    const scroll = () => { try { document.getElementById(id)?.scrollIntoView({ block: "start" }); } catch { /* jsdom/headless: no scroll */ } };
+    scroll();
+    const t = setTimeout(scroll, 350); // after tab content renders
+    return () => clearTimeout(t);
+  }, [initialTab, scrollToId]);
   const [tabQuery, setTabQuery] = useState("");
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [projectName, setProjectName] = useState<string | null>(null);
@@ -95,7 +113,7 @@ export function SettingsDialog({ onClose, projectId, initialTab = "accounts", in
     return () => window.removeEventListener("focus", onFocus);
   }, [reloadSettings]);
 
-  /** Accounts or endpoints changed: the model list and "ready" flag may differ now. */
+  /** A provider or endpoint changed: the model list and "ready" flag may differ now. */
   const changed = useCallback(() => {
     void reloadSettings();
     void reloadModels();
@@ -145,17 +163,14 @@ export function SettingsDialog({ onClose, projectId, initialTab = "accounts", in
   }, []);
 
   const tabs: { id: Tab; label: string; keywords?: string }[] = [
-    { id: "accounts", label: "Accounts", keywords: "webhook notifications credentials providers sign in api key" },
-    { id: "models", label: "Models", keywords: "model architect default title refresh picks" },
+    { id: "models", label: "Models", keywords: "accounts endpoints custom api base url credentials providers sign in api key webhook notifications model architect default title refresh picks" },
     { id: "run", label: "Run limits", keywords: "limits attempts host gate tokens budget token timeout parallel check resume" },
     { id: "containers", label: "Runtime & Git", keywords: "runtime git pr backend github podman containers pr pull request" },
     { id: "skills", label: "Skills", keywords: "skills instructions global project markdown" },
     // Automations belong to one project: only offered when the dialog has a project context.
     ...(projectId ? [{ id: "automations" as Tab, label: "Automations", keywords: "automations schedule cron run graph template" }] : []),
-    { id: "endpoints", label: "Endpoints", keywords: "endpoints custom api base url models provider" },
-    { id: "appearance", label: "Appearance", keywords: "appearance theme color dark light omarchy browser" },
+    { id: "appearance", label: "Appearance", keywords: "appearance theme color dark light omarchy browser minimap edge labels" },
   ];
-  const notReady = settings !== null && !settings.ready;
   const visibleTabs = tabQuery.trim()
     ? tabs.filter((t) => {
         const q = tabQuery.trim().toLowerCase();
@@ -198,15 +213,9 @@ export function SettingsDialog({ onClose, projectId, initialTab = "accounts", in
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" /></svg>
           </button>
           {loadError && <div className="errors">{loadError}</div>}
-          {notReady && tab === "accounts" && (
-            <div className="set-warn">
-              <b>No model connected.</b> Add one below: sign in to a provider, or add a custom endpoint.
-            </div>
-          )}
-          {tab === "accounts" && <AccountsTab onChanged={changed} />}
+          {tab === "models" && <ModelsTab settings={settings} models={models} onSettings={setSettings} onChanged={changed} focusAccount={focusAccount} endpoints={settings?.customEndpoints ?? []} endpointsLoaded={settings !== null} onReloadModels={reloadModels} />}
           {/* WebhookCard stays mounted (hidden) off-tab, like RunTab, so a typed URL survives tab switches. */}
-          <div hidden={tab !== "accounts"}><WebhookCard /></div>
-          {tab === "models" && <ModelsTab settings={settings} models={models} onSettings={setSettings} onGoAccounts={() => setTab("accounts")} onReloadModels={reloadModels} />}
+          <div hidden={tab !== "models"}><WebhookCard /></div>
           {settings?.run ? <div hidden={tab !== "run"}>
             <RunTab run={settings.run} hostReview={settings.hostReview ?? "ask"} onSettings={setSettings} onSaved={(_key, next) => setSettings((prev) => prev
               ? { ...prev, run: next } : prev)} />
@@ -214,8 +223,7 @@ export function SettingsDialog({ onClose, projectId, initialTab = "accounts", in
           {tab === "containers" && <ContainersTab settings={settings} onSettings={setSettings} />}
           {tab === "skills" && <SkillsTab currentProject={projectId ?? null} />}
           {projectId && <div hidden={tab !== "automations"}><AutomationsTab projectId={projectId} projectName={projectName} /></div>}
-          {tab === "endpoints" && <EndpointsTab endpoints={settings?.customEndpoints ?? []} loaded={settings !== null} onChanged={changed} />}
-          {tab === "appearance" && <AppearanceTab />}
+          {tab === "appearance" && <AppearanceTab onViewPrefChange={onViewPrefChange} />}
         </div>
       </div>
     </div>
@@ -230,8 +238,29 @@ function titleCase(name: string): string {
   return name.replace(/[-_.]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
-function AppearanceTab() {
+function AppearanceTab({ onViewPrefChange }: {
+  onViewPrefChange?: (kind: "minimap" | "edgelabels", value: "auto" | "on" | "off") => void;
+}) {
   const { pref, resolved, omarchy, setPref } = useTheme();
+  // Canvas view prefs: this-browser localStorage only (like the theme pref), mirrored into App live.
+  const [minimap, setMinimap] = useState<"auto" | "on" | "off">(() => {
+    try { const v = localStorage.getItem("graphview:minimap"); return v === "on" || v === "off" ? v : "auto"; }
+    catch { return "auto"; }
+  });
+  const [edgeLabels, setEdgeLabels] = useState<"on" | "off">(() => {
+    try { return localStorage.getItem("graphview:edgelabels") === "off" ? "off" : "on"; }
+    catch { return "on"; }
+  });
+  const pickMinimap = (v: "auto" | "on" | "off") => {
+    setMinimap(v);
+    try { localStorage.setItem("graphview:minimap", v); } catch { /* storage unavailable */ }
+    onViewPrefChange?.("minimap", v);
+  };
+  const pickEdgeLabels = (v: "on" | "off") => {
+    setEdgeLabels(v);
+    try { localStorage.setItem("graphview:edgelabels", v); } catch { /* storage unavailable */ }
+    onViewPrefChange?.("edgelabels", v);
+  };
   const btnRefs = useRef<Array<HTMLButtonElement | null>>([]);
   // Radiogroup pattern: arrows move focus to the next radio AND activate it (roving tabindex).
   const move = (e: React.KeyboardEvent<HTMLButtonElement>) => {
@@ -259,7 +288,7 @@ function AppearanceTab() {
             omarchy.status === "ok" && omarchy.name
               ? `Following: ${titleCase(omarchy.name)} (${resolved === "dark" ? "Dark" : "Light"})`
               : omarchy.status === "unavailable"
-                ? `Omarchy theme not found: ${omarchy.reason ?? "unknown reason"}. Using System for now.`
+                ? `Omarchy theme not found: ${omarchy.reason ?? "unknown reason"}. Using System for now (fallback).`
                 : "Looking for your Omarchy theme…"
           }</div>}
         </div>
@@ -270,6 +299,34 @@ function AppearanceTab() {
                 ref={(el) => { btnRefs.current[i] = el; }}
                 tabIndex={pref === p ? 0 : -1} className={pref === p ? "on" : undefined}
                 onClick={() => setPref(p)} onKeyDown={move}>{THEME_LABEL[p]}</button>
+            ))}
+          </div>
+        </div>
+      </div>
+      <div className="set-row">
+        <div className="set-row-label">
+          <div className="set-row-name">Minimap</div>
+          <div className="set-help">Auto shows the minimap only on graphs with more than 6 nodes.</div>
+        </div>
+        <div className="set-row-ctl">
+          <div className="set-segment" role="group" aria-label="Minimap">
+            {(["auto", "on", "off"] as const).map((v) => (
+              <button key={v} type="button" aria-pressed={minimap === v} className={minimap === v ? "on" : undefined}
+                onClick={() => pickMinimap(v)}>{v === "auto" ? "Auto" : v === "on" ? "On" : "Off"}</button>
+            ))}
+          </div>
+        </div>
+      </div>
+      <div className="set-row">
+        <div className="set-row-label">
+          <div className="set-row-name">Edge labels</div>
+          <div className="set-help">Labels on graph edges: routes, loops and files.</div>
+        </div>
+        <div className="set-row-ctl">
+          <div className="set-segment" role="group" aria-label="Edge labels">
+            {(["on", "off"] as const).map((v) => (
+              <button key={v} type="button" aria-pressed={edgeLabels === v} className={edgeLabels === v ? "on" : undefined}
+                onClick={() => pickEdgeLabels(v)}>{v === "on" ? "On" : "Off"}</button>
             ))}
           </div>
         </div>
@@ -298,7 +355,7 @@ const ACCOUNTS: AccountDef[] = [
   { id: "github-copilot", title: "GitHub Copilot", blurb: "Copilot subscription sign-in.", oauth: true, key: false },
 ];
 
-function AccountsTab({ onChanged }: { onChanged: () => void }) {
+function AccountsTab({ onChanged, focusAccount = null }: { onChanged: () => void; focusAccount?: { id: string; key?: boolean } | null }) {
   const [providers, setProviders] = useState<ProviderStatus[] | null>(null);
   const [error, setError] = useState("");
   const reload = useCallback(async () => {
@@ -310,13 +367,12 @@ function AccountsTab({ onChanged }: { onChanged: () => void }) {
 
   return (
     <section className="set-sec">
-      <h3>Accounts</h3>
-      <ScopeCaption text="Server · all projects" />
       <p className="set-help">Connect at least one provider. Credentials stay on this machine. Hidden after saving.</p>
       {error && <div className="errors">{error}</div>}
       {!providers && !error && <div className="set-note">Loading…</div>}
       {providers && ACCOUNTS.map((def, i) => (
-        <AccountCard key={def.id} def={def} providers={providers} onChanged={done} primary={i === 0} />
+        <AccountCard key={def.id} def={def} providers={providers} onChanged={done} primary={i === 0}
+          highlighted={focusAccount?.id === def.id} autoKey={focusAccount?.id === def.id && !!focusAccount?.key} />
       ))}
     </section>
   );
@@ -356,7 +412,7 @@ function WebhookCard() {
     finally { setBusy(false); }
   };
   return (
-    <div className={`set-card${configured ? " ok" : ""}`}>
+    <div id="settings-webhook" className={`set-card${configured ? " ok" : ""}`} style={{ scrollMarginTop: 12 }}>
       <div className="set-card-head">
         <div className="set-card-title">Notifications webhook</div>
         {configured !== null && <span className={`pill${configured ? " ok" : ""}`}>{configured ? "Webhook configured" : "Not configured"}</span>}
@@ -378,9 +434,11 @@ function WebhookCard() {
   );
 }
 
-function AccountCard({ def, providers, onChanged, primary = false }: { def: AccountDef; providers: ProviderStatus[]; onChanged: () => void; /** First card: its .primary buttons stay filled; later cards render them as outline. */ primary?: boolean }) {
+function AccountCard({ def, providers, onChanged, primary = false, highlighted = false, autoKey = false }: { def: AccountDef; providers: ProviderStatus[]; onChanged: () => void; /** First card: its .primary buttons stay filled; later cards render them as outline. */ primary?: boolean; /** Connect-sheet deep link: scroll this card into view on mount. */ highlighted?: boolean; /** Connect-sheet deep link: start with the API-key form open. */ autoKey?: boolean }) {
   const [login, setLogin] = useState(false);
-  const [keyOpen, setKeyOpen] = useState(false);
+  const [keyOpen, setKeyOpen] = useState(autoKey);
+  const cardRef = useRef<HTMLDivElement>(null);
+  useEffect(() => { if (highlighted) cardRef.current?.scrollIntoView({ block: "center" }); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -440,7 +498,7 @@ function AccountCard({ def, providers, onChanged, primary = false }: { def: Acco
   };
 
   return (
-    <div className={`set-card acct${configured ? " ok" : ""}${primary ? " primary" : ""}`}>
+    <div ref={cardRef} id={`acct-${def.id}`} className={`set-card acct${configured ? " ok" : ""}${primary ? " primary" : ""}`}>
       <div className="set-card-head">
         <div className="set-card-title">{def.title}</div>
         {(oauthStatus || keyStatus)
@@ -673,8 +731,8 @@ function PromptForm({ sid, prompt, hasUrl, onSent }: {
 
 interface RoleDef { role: ModelRole; label: string; help: string; autoLabel: string }
 const ROLES: RoleDef[] = [
-  { role: "architectModel", label: "Architect model", help: "Default for new Architect chats.", autoLabel: "Auto" },
   { role: "defaultNodeModel", label: "Default agent model", help: "Default for nodes without their own.", autoLabel: "Auto" },
+  { role: "architectModel", label: "Architect model", help: "Default for new Architect chats.", autoLabel: "Auto" },
   { role: "titleModel", label: "Title model", help: "Names new graphs.", autoLabel: "Same as Default agent model" },
 ];
 
@@ -691,8 +749,9 @@ function relativeTime(timestamp: string): string {
   return `${days} day${days === 1 ? "" : "s"} ago`;
 }
 
-function ModelsTab({ settings, models, onSettings, onGoAccounts, onReloadModels }: {
-  settings: SettingsView | null; models: ModelOption[]; onSettings: (s: SettingsView) => void; onGoAccounts: () => void; onReloadModels: () => Promise<void>;
+function ModelsTab({ settings, models, onSettings, onChanged, focusAccount = null, endpoints, endpointsLoaded, onReloadModels }: {
+  settings: SettingsView | null; models: ModelOption[]; onSettings: (s: SettingsView) => void; onChanged: () => void;
+  focusAccount?: { id: string; key?: boolean } | null; endpoints: CustomEndpoint[]; endpointsLoaded: boolean; onReloadModels: () => Promise<void>;
 }) {
   const [status, setStatus] = useState<Partial<Record<ModelRole, "saving" | "saved" | "failed">>>({});
   const [errors, setErrors] = useState<Partial<Record<ModelRole, string>>>({});
@@ -730,43 +789,69 @@ function ModelsTab({ settings, models, onSettings, onGoAccounts, onReloadModels 
     finally { setRefreshing(false); }
   };
 
+  const scrollToEndpoints = () => {
+    try { document.getElementById("settings-models-endpoints")?.scrollIntoView(); } catch { /* jsdom/headless: no scroll */ }
+  };
+  const renderRole = (r: RoleDef) => {
+    if (!settings) return null;
+    const st = status[r.role];
+    const eff = nameOf(settings.effective[r.role]);
+    return (
+      <div className="set-row" key={r.role}>
+        <div className="set-row-label">
+          <div className="set-row-name">{r.label}</div>
+          <div className="set-help">{r.help}</div>
+          {settings[r.role] === null && eff && <div className="set-help">Currently: {eff}</div>}
+        </div>
+        <div className="set-row-ctl">
+          <ModelPicker value={settings[r.role]} models={models} allowAuto autoLabel={r.autoLabel} label={r.label}
+            onChange={(ref) => void change(r.role, ref)} />
+          <span className={`set-saved${st ? ` ${st}` : ""}`} role="status" aria-live="polite">
+            {st === "saving" ? "Saving…" : st === "saved" ? "Saved" : st === "failed" ? "Failed" : ""}
+          </span>
+        </div>
+        {errors[r.role] && <div className="errors set-row-err">{errors[r.role]}</div>}
+      </div>
+    );
+  };
+
   return (
     <section className="set-sec">
-      <div className="set-actions">
-        <h3>Models</h3>
-        <button type="button" className="sm" disabled={refreshing} onClick={() => void refresh()}>{refreshing ? "Refreshing…" : "Refresh models"}</button>
-      </div>
+      <h3>Models</h3>
       <ScopeCaption text="Server · all projects" />
-      <div className="set-help">{settings?.modelsRefreshedAt ? `Last refreshed: ${relativeTime(settings.modelsRefreshedAt)}` : "Never refreshed"}</div>
-      {refreshResult && <div role="status" aria-live="polite">{refreshLines(refreshResult, (ref) => nameOf(ref) ?? ref).map((line, i) =>
-        <div key={i} className={line.includes(": failed — ") ? "errors" : "set-help"}>{line}</div>)}</div>}
-      {refreshError && <div className="errors" role="alert">{refreshError}</div>}
-      <p className="set-help">Changes are saved immediately. Leave a role on automatic to let Graphview choose from what you have connected.</p>
-      {!settings && <div className="set-note">Loading…</div>}
       {settings && models.length === 0 && (
-        <div className="set-note">No models yet. <button type="button" className="set-link" onClick={onGoAccounts}>Sign in on the Accounts tab</button> first.</div>
+        <div className="set-warn">
+          No model connected yet — connect one provider below. You only need one.{" "}
+          <button type="button" className="set-link" onClick={scrollToEndpoints}>or use a custom endpoint ↓</button>
+        </div>
       )}
-      {settings && ROLES.map((r) => {
-        const st = status[r.role];
-        const eff = nameOf(settings.effective[r.role]);
-        return (
-          <div className="set-row" key={r.role}>
-            <div className="set-row-label">
-              <div className="set-row-name">{r.label}</div>
-              <div className="set-help">{r.help}</div>
-              {settings[r.role] === null && eff && <div className="set-help">Currently: {eff}</div>}
-            </div>
-            <div className="set-row-ctl">
-              <ModelPicker value={settings[r.role]} models={models} allowAuto autoLabel={r.autoLabel} label={r.label}
-                onChange={(ref) => void change(r.role, ref)} />
-              <span className={`set-saved${st ? ` ${st}` : ""}`} role="status" aria-live="polite">
-                {st === "saving" ? "Saving…" : st === "saved" ? "Saved" : st === "failed" ? "Failed" : ""}
-              </span>
-            </div>
-            {errors[r.role] && <div className="errors set-row-err">{errors[r.role]}</div>}
-          </div>
-        );
-      })}
+      <div id="settings-models-connect" className="set-model-subsec">
+        <h4>Connect a provider</h4>
+        <AccountsTab onChanged={onChanged} focusAccount={focusAccount} />
+      </div>
+      <div className="set-model-subsec">
+        <div className="set-actions">
+          <h4>Model for each job</h4>
+          {models.length > 0 && <button type="button" className="set-link" disabled={refreshing} onClick={() => void refresh()}>{refreshing ? "Refreshing…" : "Refresh models"}</button>}
+        </div>
+        {models.length > 0 && <div className="set-help">{settings?.modelsRefreshedAt ? `Last refreshed: ${relativeTime(settings.modelsRefreshedAt)}` : "Never refreshed"}</div>}
+        {refreshResult && <div role="status" aria-live="polite">{refreshLines(refreshResult, (ref) => nameOf(ref) ?? ref).map((line, i) =>
+          <div key={i} className={line.includes(": failed — ") ? "errors" : "set-help"}>{line}</div>)}</div>}
+        {refreshError && <div className="errors" role="alert">{refreshError}</div>}
+        <p className="set-help">Changes are saved immediately. Leave a role on automatic to let Graphview choose from what you have connected.</p>
+        {!settings && <div className="set-note">Loading…</div>}
+        {settings && models.length === 0 && (
+          <p className="set-help">After you connect a provider, Graphview picks a model for each job automatically. Picking one yourself is optional.</p>
+        )}
+        {settings && models.length > 0 && ROLES.slice(0, 2).map(renderRole)}
+        {settings && models.length > 0 && (
+          <details className="set-run-advanced"><summary>Advanced</summary>{renderRole(ROLES[2]!)}</details>
+        )}
+      </div>
+      <div id="settings-models-endpoints" className="set-model-subsec">
+        <h4>Local & custom servers</h4>
+        <EndpointsSection endpoints={endpoints} loaded={endpointsLoaded} onChanged={onChanged} />
+      </div>
     </section>
   );
 }
@@ -808,29 +893,45 @@ function RunTab({ run, hostReview, onSettings, onSaved }: {
   const tokStop = effToken("tokenStopAt");
   const tokenCrossWarning = tokWarn > 0 && tokStop > 0 && tokWarn > tokStop
     ? "Warn is above Stop — the graph will stop before warning." : undefined;
+  const hostReviewId = useId();
+  const hostReviewHelpId = `${hostReviewId}-help`;
+  // Advanced disclosure open state, persisted like the sidebar shelves (Sidebar.tsx).
+  const [advancedOpen, setAdvancedOpen] = useState(() => {
+    try { return localStorage.getItem("graphview:run-advanced-open") === "1"; } catch { return false; }
+  });
+  const renderGroup = ({ title, help, keys }: (typeof RUN_GROUPS)[number]) => <section key={title} className="set-run-group" style={{ scrollMarginTop: 12 }}
+    id={title === "Budgets" ? "settings-token-budgets" : title === "Scheduling & approval" ? "settings-max-attempts" : undefined}>
+    <h4>{title}</h4>
+    <p className="set-help">{help}</p>
+    {keys.map((key) => <RunField key={key} setting={key} value={run[key]} onSaved={onSaved} onDraft={onDraft}
+      warning={(key === "tokenWarnAt" || key === "tokenStopAt") ? tokenCrossWarning : undefined} />)}
+  </section>;
   return <section className="set-sec">
     <h3>Run limits</h3>
     <ScopeCaption text="Server · all graphs" />
     <p className="set-help">These settings apply to all graphs.</p>
-    <div className="set-row">
+    <div className="set-row" id="settings-host-gate" style={{ scrollMarginTop: 12 }}>
       <div className="set-row-label">
-        <div className="set-row-name">Host gate review</div>
-        <div className="set-help">Risky host commands and check commands wait for you (Ask), or a reviewer model decides first (Auto-review). If the reviewer times out or errors, the decision still comes to you.</div>
+        <label className="set-row-name" htmlFor={hostReviewId}>Host gate review</label>
+        <div className="set-help" id={hostReviewHelpId}>Risky host commands and check commands wait for you (Ask), or a reviewer model decides first (Auto-review). If the reviewer times out or errors, the decision still comes to you.</div>
       </div>
       <div className="set-row-ctl">
-        <select aria-label="Host gate review" value={hostReview}
+        <select id={hostReviewId} aria-describedby={hostReviewHelpId} value={hostReview}
           disabled={reviewSaving} onChange={(e) => void saveHostReview(e.target.value as HostReview)}>
           {HOST_REVIEWS.map((v) => <option key={v} value={v}>{v === "ask" ? "Ask me (default)" : "Auto-review"}</option>)}
         </select>
       </div>
       {reviewError && <div className="errors set-row-err" role="alert">{reviewError}</div>}
     </div>
-    {RUN_GROUPS.map(({ title, help, keys }) => <section key={title} className="set-run-group">
-      <h4>{title}</h4>
-      <p className="set-help">{help}</p>
-      {keys.map((key) => <RunField key={key} setting={key} value={run[key]} onSaved={onSaved} onDraft={onDraft}
-        warning={(key === "tokenWarnAt" || key === "tokenStopAt") ? tokenCrossWarning : undefined} />)}
-    </section>)}
+    {RUN_GROUPS.map(renderGroup)}
+    <details className="set-run-advanced" open={advancedOpen} onToggle={(e) => {
+      const open = e.currentTarget.open;
+      setAdvancedOpen(open);
+      try { localStorage.setItem("graphview:run-advanced-open", open ? "1" : "0"); } catch { /* storage unavailable */ }
+    }}>
+      <summary>Advanced limits</summary>
+      {RUN_ADVANCED_GROUPS.map(renderGroup)}
+    </details>
   </section>;
 }
 
@@ -846,8 +947,10 @@ function RunField({ setting, value, onSaved, onDraft, warning }: {
   onDraft?: (key: RunKey, draft: string | null) => void; warning?: string;
 }) {
   const id = useId();
-  const shown = Array.isArray(value) ? value.join(", ") : String(value);
   const [draft, setDraft] = useState<string | null>(null);
+  // Token budgets render empty at stored 0 so the "Off" placeholder shows (storage stays 0).
+  const shown = Array.isArray(value) ? value.join(", ")
+    : (setting === "tokenWarnAt" || setting === "tokenStopAt") && value === 0 && draft === null ? "" : String(value);
   const setDraftBoth = (v: string | null) => { setDraft(v); onDraft?.(setting, v); };
   const [error, setError] = useState("");
   const [status, setStatus] = useState<"" | "saving" | "saved">("");
@@ -885,6 +988,11 @@ function RunField({ setting, value, onSaved, onDraft, warning }: {
   const modified = !!numSpec && typeof value === "number" && value !== numSpec.default;
   const showHelp = !rangeOnly || modified;
   const describedBy = [showHelp ? `${id}-help` : "", error ? `${id}-error` : "", warning ? `${id}-warn` : ""].filter(Boolean).join(" ");
+  // Display-only humanized hints, computed from the stored value (inputs keep the stored format).
+  const hint = setting === "resumeDelaysMs" && Array.isArray(value) && value.length ? humanizeResumeDelays(value)
+    : setting === "uploadMaxBytes" && typeof value === "number" ? humanizeBytes(value)
+    : setting === "checkTimeoutSec" && typeof value === "number" && value >= 60 && value % 60 === 0 ? `(${value / 60} min)`
+    : undefined;
   return <div className="set-row">
     <div className="set-row-label">
       <label className="set-row-name" htmlFor={id}>{label}</label>
@@ -897,7 +1005,8 @@ function RunField({ setting, value, onSaved, onDraft, warning }: {
       {typeof value === "boolean" ? <input id={id} type="checkbox" checked={value} aria-describedby={describedBy} aria-invalid={!!error}
         disabled={status === "saving"} onChange={(e) => void save(e.currentTarget.checked)} />
         : <input id={id} className="txt" inputMode={setting in RUN_NUMBER_SPECS ? "numeric" : "text"}
-          value={draft ?? shown} spellCheck={false} aria-describedby={describedBy} aria-invalid={!!error}
+          value={draft ?? shown} placeholder={(setting === "tokenWarnAt" || setting === "tokenStopAt") ? "Off" : undefined}
+          spellCheck={false} aria-describedby={describedBy} aria-invalid={!!error}
           readOnly={status === "saving"}
           onChange={(e) => { setDraftBoth(e.currentTarget.value); setError(""); setStatus(""); }}
           onFocus={() => { focusedRef.current = true; }}
@@ -905,6 +1014,7 @@ function RunField({ setting, value, onSaved, onDraft, warning }: {
           onKeyDown={(e) => { if (e.key === "Enter" && !imeActive(e)) e.currentTarget.blur(); }} />}
       <span className={`set-saved ${status}`} role="status">{status === "saving" ? "Saving…" : status === "saved" ? "Saved" : ""}</span>
     </div>
+    {hint && <div className="set-help set-row-err">{hint}</div>}
     {error && <div id={`${id}-error`} className="errors set-row-err" role="alert">{error}</div>}
     {warning && <div id={`${id}-warn`} className="set-warn set-row-err">{warning}</div>}
   </div>;
@@ -995,7 +1105,7 @@ function ContainersTab({ settings, onSettings }: {
       <PodmanCard />
       {!settings && <div className="set-note">Loading settings…</div>}
       {settings && <>
-        <div className="set-row">
+        <div className="set-row" id="settings-pr-backend" style={{ scrollMarginTop: 12 }}>
           <div className="set-row-label">
             <div className="set-row-name">PR backend</div>
             <div className="set-help">Auto uses GitHub PRs when the project has a GitHub remote and <code>gh</code> is signed in; otherwise it records PRs locally.</div>
@@ -1021,7 +1131,7 @@ const API_LABEL: Record<EndpointApi, string> = {
   "anthropic-messages": "Anthropic Messages",
 };
 
-function EndpointsTab({ endpoints, loaded, onChanged }: { endpoints: CustomEndpoint[]; loaded: boolean; onChanged: () => void }) {
+function EndpointsSection({ endpoints, loaded, onChanged }: { endpoints: CustomEndpoint[]; loaded: boolean; onChanged: () => void }) {
   const [editing, setEditing] = useState<CustomEndpoint | "new" | null>(null);
   const [confirm, setConfirm] = useState<string | null>(null);
   const [results, setResults] = useState<Record<string, { ok: boolean; message: string } | "testing">>({});
@@ -1046,10 +1156,8 @@ function EndpointsTab({ endpoints, loaded, onChanged }: { endpoints: CustomEndpo
   }
   return (
     <section className="set-sec">
-      <h3>Custom endpoints</h3>
-      <ScopeCaption text="Server · all projects" />
       <p className="set-help">
-        Connect any server that speaks a supported chat API. For OpenCode Go or Zen, use the Accounts tab instead.
+        Connect any server that speaks a supported chat API. For OpenCode Go or Zen, use Connect a provider above instead.
       </p>
       {error && <div className="errors">{humanizeSettingsError(error)}</div>}
       {!loaded && <div className="set-note">Loading…</div>}
@@ -1168,7 +1276,7 @@ function EndpointForm({ initial, onChanged, onClose }: { initial: CustomEndpoint
       <h3>{initial ? `Edit ${initial.name}` : "Add endpoint"}</h3>
       <p className="set-help">
         Examples: LM Studio (<code>http://localhost:1234/v1</code>), Ollama (<code>http://localhost:11434/v1</code>),
-        or any OpenAI-compatible URL. OpenCode Go and Zen are built in; go to the Accounts tab for them.
+        or any OpenAI-compatible URL. OpenCode Go and Zen are built in; use Connect a provider above for them.
       </p>
       <label className="set-field">
         <span>Name</span>

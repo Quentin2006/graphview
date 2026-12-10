@@ -9,6 +9,7 @@ import { loadGraph, validateGraph } from "../shared/validate.ts";
 import type { Graph } from "../shared/types.ts";
 import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runstate.ts";
 import { readJson, writeAtomic } from "./fsutil.ts";
+import { createSseSender } from "./sse.ts";
 import {
   applyProposal, createArchitectForGraph, deleteGraphState, discardProposal, listArchitects, maxAttachments, readArchitect, readProposal,
   sendArchitectMessage, writeArchitect,
@@ -801,17 +802,22 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         const cleanup = async () => {
           if (done) return;
           done = true;
+          sender.close();
           if (heartbeat !== undefined) clearInterval(heartbeat);
           await stop().catch(() => {});
           await stream.close().catch(() => {});
         };
+        const sender = createSseSender({
+          write: (m) => stream.writeSSE(m),
+          onError: () => void cleanup(),
+        });
         stop = await engine.watch(meta.conversationId, (e) => {
-          void stream.writeSSE({ event: e.type, data: JSON.stringify(e) }).catch(() => void cleanup());
+          sender.send(e.type, JSON.stringify(e));
           if (stream.aborted) void cleanup();
         });
         heartbeat = setInterval(() => {
           if (signal.aborted || stream.aborted || stream.closed) return void cleanup();
-          void stream.writeSSE({ event: "heartbeat", data: new Date().toISOString() }).catch(() => void cleanup());
+          sender.send("heartbeat", new Date().toISOString());
         }, 15_000);
         try { await closed; } finally { await cleanup(); }
       });
@@ -964,20 +970,28 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
           stream.onAbort(() => resolve());
           signal.addEventListener("abort", () => resolve(), { once: true });
         });
-        const emit = (event: string, data: unknown) => { void stream.writeSSE({ event, data: JSON.stringify(data) }).catch(() => {}); };
-        let stop = await attach(emit);
+        let stop: () => Promise<void> = () => Promise.resolve();
         let done = false;
         let heartbeat: ReturnType<typeof setInterval> | undefined;
         const cleanup = async () => {
           if (done) return;
           done = true;
+          sender.close();
           if (heartbeat !== undefined) clearInterval(heartbeat);
           await stop().catch(() => {});
           await stream.close().catch(() => {});
         };
+        // Serialized + bounded: a slow client coalesces `state` to its newest
+        // snapshot instead of accumulating one queued payload per publication.
+        const sender = createSseSender({
+          write: (m) => stream.writeSSE(m),
+          onError: () => void cleanup(),
+        });
+        const emit = (event: string, data: unknown) => { sender.send(event, JSON.stringify(data)); };
+        stop = await attach(emit);
         heartbeat = setInterval(() => {
           if (signal.aborted || stream.aborted || stream.closed) return void cleanup();
-          void stream.writeSSE({ event: "heartbeat", data: new Date().toISOString() }).catch(() => void cleanup());
+          sender.send("heartbeat", new Date().toISOString());
         }, 15_000);
         try { await closed; } finally { await cleanup(); }
       });

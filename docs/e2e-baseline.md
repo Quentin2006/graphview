@@ -74,8 +74,8 @@ the notes where they matter.
 | 31 | Export bundle (palette) | PASS | `34-export-bundle.png` — downloaded `create-graph-exactly-one-export.json` |
 | 32 | Import graph bundle (Library) | PASS | `36-import-bundle.png` — imported copy opened as a new graph row ("…2", 1 node) |
 | 33 | Finish/Delete confirmation popover rendering | **FAIL** | `46-finished.png`, `54-deleted.png` — popover squeezed into a ~30px column inside the sidebar; body text wraps one character per line. Buttons remain clickable but the unmerged-work explanation is unreadable. → ticket 1 |
-| 34 | Export HTML (palette) | BLOCKED | Not separately driven; same palette path as Export bundle (#31 PASS). Deterministic coverage: `visual-*.spec.ts` exports in the 53-pass run |
-| 35 | Container panel (processes/ports/mounts/browser) | BLOCKED | Live graph used a host-isolation node (no container tab, correctly absent). Podman itself verified PASS (#18). Container-backed panel covered deterministically: `visual-graph.spec.ts`, `visual-extra.spec.ts` in the 53-pass run |
+| 34 | Export HTML (palette) | BLOCKED (uncovered) | Not separately driven live; same palette path as Export bundle (#31 PASS). No deterministic coverage either: `grep -in "export\|download\|bundle" app/e2e/*.spec.ts` returns nothing. Export HTML exists only in `app/src/client/App.tsx` (`exportHtml`, palette action "Export HTML") with no test |
+| 35 | Container panel (processes/ports/mounts/browser) | BLOCKED (uncovered) | Live graph used a host-isolation node (no container tab, correctly absent). Podman itself verified PASS (#18). Uncovered live and deterministically: neither `visual-graph.spec.ts` nor `visual-extra.spec.ts` touches containers; the only container capture, `visual-app.spec.ts:45` ("06-containers"), is the Settings → Runtime & Git tab, not the processes/ports/mounts/browser panel. Only helper unit tests exist (`app/src/client/container.test.ts`) |
 | 36 | Phone-width layout (390×844) | PASS | `24-phone-layout.png` — no horizontal overflow (`scrollWidth == clientWidth`), landing graph opens Canvas/Architect on phone |
 | 37 | Console/page errors | PASS with notes | No page errors in any pass. Console errors seen: one `409 (Conflict)` during the finish attempts (pass 6), and model-refresh failures at server start for anthropic/opencode-go/opencode/freellmapi/strata (server log) — see ticket 2 |
 
@@ -102,8 +102,9 @@ the notes where they matter.
 
 ## What was NOT covered live
 
-- Pause/resume/stop *during* a run, `ask_user` answer, held Allow/Deny, failed-node
-  Retry/Rewind, and the container panel need a slower/failing or
-  container-backed live run; all are covered by the deterministic 53-pass suite
-  cited per-row. A follow-up live pass with a deliberately long-running
-  container node would close these directly.
+- Pause/resume/stop *during* a run, `ask_user` answer, held Allow/Deny, and
+  failed-node Retry/Rewind need a slower/failing live run; they are covered by
+  the deterministic 53-pass suite cited per-row. The container panel and
+  Export HTML (#34, #35) are covered by neither a live pass nor the
+  deterministic suite and remain uncovered. A follow-up live pass with a
+  deliberately long-running container node would close these directly.

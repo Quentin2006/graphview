@@ -1957,8 +1957,13 @@ export function App() {
     <button className="primary sm" onClick={retryLists}>Retry</button>);
   else if (!client || !projectId) content = empty("No project", "Add a project folder from the sidebar.");
   else if (!name) {
+    // A failed list load must not leave the main pane loading forever: `graphsError` is the
+    // persistent per-project failure (the sidebar already surfaces it).
+    const listError = projectId ? graphsError[projectId] : undefined;
     content = activeGraphs === undefined && !error
-      ? empty("Loading graphs…", "")
+      ? listError
+        ? empty("Could not load graphs", listError, <button className="primary sm" onClick={retryLists}>Retry</button>)
+        : empty("Loading graphs…", "")
       : !activeGraphs?.length
         ? empty("Start your first graph", "Describe a goal and Graphview will plan and build it step by step.", landingActions)
         : empty("No graph open", "Pick a graph from the sidebar, or start a new one.", newGraphButton);

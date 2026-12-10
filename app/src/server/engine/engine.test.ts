@@ -254,7 +254,7 @@ describe("deleting a graph", () => {
 
     const res = await del("g");
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ ok: true });
+    expect(res.body).toEqual({ ok: true, trashId: expect.any(String) });
     expect(existsSync(join(dir, ".graph/g"))).toBe(false);
     expect(existsSync(graphsDir)).toBe(false);
     expect(await readArchitect(dir, "g")).toBeNull();

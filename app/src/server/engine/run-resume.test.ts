@@ -259,6 +259,54 @@ describe("node conversation resume", () => {
     expect((await post("/api/graphs/g/nodes/a/retry")).status).toBe(200);
     expect((await post("/api/graphs/g/nodes/a/retry", { fresh: true })).status).toBe(200);
   });
+
+  it("run-from-here re-runs the node and its downstream only (upstream untouched)", async () => {
+    const graph = graphOf([
+      agent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]),
+      agent("b", "WRITE b.txt|B; SUBMIT", ["b.txt"]),
+      agent("c", "WRITE c.txt|C; SUBMIT", ["c.txt"]),
+    ]);
+    graph.edges = [{ from: "a", to: "b", label: "a.txt" }, { from: "b", to: "c", label: "b.txt" }];
+    await setup(graph);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    for (const id of ["a", "b", "c"]) expect(done.nodes[id]).toMatchObject({ status: "done", attempt: 1 });
+    const firstRunCalls = flaky.state();
+    const res = await post("/api/graphs/g/nodes/b/run-from-here", {});
+    expect(res.status).toBe(200);
+    expect(res.body.reset).toEqual(["b", "c"]);
+    const again = await waitDone("g");
+    // A untouched; B re-ran as a retry (attempt 2, fresh conversation); C as invalidated downstream (attempt back to 1).
+    expect(again.nodes.a).toMatchObject({ status: "done", attempt: 1, conversationId: done.nodes.a.conversationId });
+    expect(again.nodes.b).toMatchObject({ status: "done", attempt: 2 });
+    expect(again.nodes.b.conversationId).not.toBe(done.nodes.b.conversationId);
+    expect(again.nodes.c).toMatchObject({ status: "done", attempt: 1 });
+    expect(again.nodes.c.conversationId).not.toBe(done.nodes.c.conversationId);
+    // Symmetric directives: re-running B+C costs exactly 2/3 of the first run's model calls — A never ran again.
+    expect((flaky.state() - firstRunCalls) * 3).toBe(firstRunCalls * 2);
+    expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("A");
+    expect(readFileSync(join(dir, "c.txt"), "utf8")).toBe("C");
+  }, 60_000);
+
+  it("run-from-here: 404 for unknown graph/node and 409 while the graph is running", async () => {
+    await setup(graphOf([agent("a", "BASH sleep 3; WRITE result.txt|ok; SUBMIT", ["result.txt"])]));
+    expect((await post("/api/graphs/g/nodes/nope/run-from-here", {})).status).toBe(404);
+    expect((await post("/api/graphs/nope/nodes/a/run-from-here", {})).status).toBe(404);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("run-from-here node running", async () => (await view("g"))?.nodes.a?.status === "running" ? true : null);
+    expect((await post("/api/graphs/g/nodes/a/run-from-here", {})).status).toBe(409);
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+  });
+
+  it("run-from-here on a never-run graph behaves like Run", async () => {
+    await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])]));
+    const res = await post("/api/graphs/g/nodes/a/run-from-here", {});
+    expect(res.status).toBe(200);
+    expect(res.body.reset).toEqual([]);
+    const done = await waitDone("g");
+    expect(done.nodes.a).toMatchObject({ status: "done", attempt: 1 });
+  }, 60_000);
+
   it("a transient milestone review error resumes in the visible conversation and delivers only once", async () => {
     const up = { ...agent("up", "WRITE a.txt|A; SUBMIT", ["a.txt"]), isolation: "host" as const };
     const m: GraphNode = { ...agent("m", "APPROVE", []), kind: "milestone" };

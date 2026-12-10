@@ -4,7 +4,7 @@ import { NODE_W } from "./layout.ts";
 import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runstate.ts";
 import { isHeldStatus, ST, type RunNodeStatus } from "./status.ts";
 import { graphTitle } from "../shared/graphTitle.ts";
-import { backEdges } from "../shared/validate.ts";
+import { backEdges, validateGraph } from "../shared/validate.ts";
 import { openGraphState, startDraftState } from "./draft.ts";
 import { api, ApiError, humanError, isNetworkError, projectApi, type GraphData, type GraphSummary, type ProjectSummary } from "./api.ts";
 import { Canvas, type CanvasMode, type Selection } from "./Canvas.tsx";
@@ -24,7 +24,8 @@ import { Icon, Sidebar, type ActivityRow, type NotifyState } from "./Sidebar.tsx
 import { Palette, type PaletteAction } from "./Palette.tsx";
 import { usageAmountLabel, usageTitle } from "./kinds.ts";
 import { isNeverRunGraph, searchGraphs, splitFlatGraphs } from "./sidebarOrder.ts";
-import type { LibrarySummary } from "../shared/library.ts";
+import type { LibrarySummary, PartEntry } from "../shared/library.ts";
+import type { Graph } from "../shared/types.ts";
 
 const LS_CURRENT = "graphview:current";
 const LS_PANEL_W = "graphview:panel-w";
@@ -153,7 +154,8 @@ function Workspace({ canvas, panel, phoneView }: { canvas: ReactNode; panel: Rea
   );
 }
 
-interface PartDetail { entries: string[]; exits: Array<{ node: string; route?: string }>; nodes: number }
+interface PartDetail { entries: string[]; exits: Array<{ node: string; route?: string }>; nodes: number; titles: Record<string, string> }
+interface TemplateDetail { titles: string[]; count: number }
 
 /** Tab trap for a modal dialog (Settings/Palette pattern): cycle its visible controls, never out to the page behind. */
 function trapTab(e: KeyboardEvent<HTMLDivElement>, root: HTMLElement | null) {
@@ -170,18 +172,40 @@ function trapTab(e: KeyboardEvent<HTMLDivElement>, root: HTMLElement | null) {
   els[next]?.focus({ preventScroll: true });
 }
 
-/** Library front door: templates (with "Use template") and read-only parts, for the current project. */
-function LibraryDialog({ projectId, projectName, hasGraphs, onClose, onUseTemplate }: {
+/** Library front door: templates, parts to insert, save-as-template and bundle import, for the current project. */
+function LibraryDialog({ projectId, hasGraphs, onClose, onUseTemplate, insertDisabledReason, onInsertPart, currentGraph, currentGraphTitle, onOpenGraph, onAnnounce }: {
   projectId: string | null; projectName?: string;
   /** Parts stay hidden until the user has at least one graph (first-run streamlining). */
   hasGraphs: boolean;
   onClose: () => void; onUseTemplate: (projectId: string, templateName: string) => void;
+  /** Why "Insert into this graph" is unavailable (no graph open / running / legacy), "" when insertable. */
+  insertDisabledReason?: string;
+  /** Splice a full part entry into the open graph and PUT it; resolves to validation errors ([] = inserted). */
+  onInsertPart?: (part: PartEntry, projectId: string) => Promise<string[]>;
+  /** Open saved graph for "Save current graph as template" (null when none or drafting). */
+  currentGraph?: Graph | null;
+  currentGraphTitle?: string;
+  /** Open an imported graph by name in this project. */
+  onOpenGraph?: (projectId: string, name: string) => void;
+  onAnnounce?: (msg: string) => void;
 }) {
   const [templates, setTemplates] = useState<LibrarySummary[]>([]);
   const [parts, setParts] = useState<LibrarySummary[]>([]);
   const [partDetails, setPartDetails] = useState<Record<string, PartDetail>>({});
+  const [templateDetails, setTemplateDetails] = useState<Record<string, TemplateDetail>>({});
   const [loading, setLoading] = useState(!!projectId);
   const [error, setError] = useState("");
+  const [inserting, setInserting] = useState<string | null>(null);
+  const [partErrors, setPartErrors] = useState<Record<string, string[]>>({});
+  const [showSaveTemplate, setShowSaveTemplate] = useState(false);
+  const [tplName, setTplName] = useState("");
+  const [tplDesc, setTplDesc] = useState("");
+  const [tplErrors, setTplErrors] = useState<string[]>([]);
+  const [savingTpl, setSavingTpl] = useState(false);
+  const [savedNote, setSavedNote] = useState("");
+  const [importError, setImportError] = useState("");
+  const [importing, setImporting] = useState(false);
+  const importRef = useRef<HTMLInputElement>(null);
   const downOnBackdrop = useRef(false);
   const dialogRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -207,23 +231,108 @@ function LibraryDialog({ projectId, projectName, hasGraphs, onClose, onUseTempla
         const [t, p] = await Promise.all([projectApi(projectId).listTemplates(), listParts()]);
         if (dead) return;
         setTemplates(t.items); setParts(p);
-        // Summaries carry no entries/exits: fetch each full part for its one-line summary.
-        const details = await Promise.allSettled(p.map((s) =>
-          fetch(`${base}/library/part/${encodeURIComponent(s.name)}`).then((r) => (r.ok ? r.json() : Promise.reject(new Error(r.statusText))))));
+        // Summaries carry no entries/exits or graph nodes: fetch each full entry for its one-line summary.
+        const getEntry = (kind: "part" | "template", name: string) =>
+          fetch(`${base}/library/${kind}/${encodeURIComponent(name)}`).then((r) => (r.ok ? r.json() : Promise.reject(new Error(r.statusText))));
+        const [details, tplResults] = await Promise.all([
+          Promise.allSettled(p.map((s) => getEntry("part", s.name))),
+          Promise.allSettled(t.items.map((s) => getEntry("template", s.name))),
+        ]);
         if (dead) return;
         const byName: Record<string, PartDetail> = {};
         details.forEach((d, i) => {
           if (d.status !== "fulfilled") return;
-          const e = d.value as { entries?: string[]; exits?: PartDetail["exits"]; nodes?: unknown[] };
-          byName[p[i]!.name] = { entries: Array.isArray(e.entries) ? e.entries : [], exits: Array.isArray(e.exits) ? e.exits : [], nodes: Array.isArray(e.nodes) ? e.nodes.length : 0 };
+          const e = d.value as { entries?: string[]; exits?: PartDetail["exits"]; nodes?: Array<{ id?: unknown; title?: unknown }> };
+          const titles: Record<string, string> = {};
+          if (Array.isArray(e.nodes)) for (const n of e.nodes) if (typeof n?.id === "string") titles[n.id] = typeof n.title === "string" && n.title.trim() ? n.title : n.id;
+          byName[p[i]!.name] = { entries: Array.isArray(e.entries) ? e.entries : [], exits: Array.isArray(e.exits) ? e.exits : [], nodes: Array.isArray(e.nodes) ? e.nodes.length : 0, titles };
         });
         setPartDetails(byName);
+        const tplByName: Record<string, TemplateDetail> = {};
+        tplResults.forEach((d, i) => {
+          if (d.status !== "fulfilled") return;
+          const nodes = (d.value as { graph?: { nodes?: Array<{ id?: unknown; title?: unknown }> } })?.graph?.nodes;
+          if (!Array.isArray(nodes)) return;
+          tplByName[t.items[i]!.name] = {
+            titles: nodes.map((n) => (typeof n.title === "string" && n.title.trim() ? n.title : typeof n.id === "string" ? n.id : "")).filter(Boolean),
+            count: nodes.length,
+          };
+        });
+        setTemplateDetails(tplByName);
       } catch (e) { if (!dead) setError(humanError(e)); }
       finally { if (!dead) setLoading(false); }
     })();
     return () => { dead = true; };
   }, [projectId]);
   const scope = (s: LibrarySummary) => `${s.scope}${s.source === "builtin" ? " · built-in" : ""}`;
+  const prettyId = (titles: Record<string, string> | undefined, id: string) =>
+    titles?.[id] || id.replace(/[-_]+/g, " ").replace(/^./, (c) => c.toUpperCase());
+  const librarySlug = (s: string) =>
+    s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "").replace(/-{2,}/g, "-").slice(0, 64).replace(/-+$/, "");
+  const templatePreview = (t: LibrarySummary): string => {
+    const extra = t as LibrarySummary & { nodeTitles?: string[]; steps?: number; count?: number; nodes?: Array<{ title?: string }> };
+    const loaded = templateDetails[t.name];
+    const titles = (Array.isArray(extra.nodeTitles) ? extra.nodeTitles : undefined) ?? loaded?.titles
+      ?? extra.nodes?.map((n) => n.title ?? "").filter(Boolean) ?? [];
+    const count = loaded?.count ?? extra.count ?? extra.steps ?? extra.nodes?.length ?? titles.length;
+    if (titles.length) return count > 4 ? `${titles.slice(0, 4).join(" → ")} … (${count} steps)` : titles.join(" → ");
+    return count > 0 ? `${count} step${count === 1 ? "" : "s"}` : "";
+  };
+  const insertReason = insertDisabledReason?.trim() ? insertDisabledReason : (!onInsertPart ? "Insert is unavailable here." : "");
+  const insertPart = async (s: LibrarySummary) => {
+    if (!projectId || !onInsertPart || inserting !== null) return;
+    setInserting(s.name);
+    setPartErrors((prev) => ({ ...prev, [s.name]: [] }));
+    try {
+      const entry = await projectApi(projectId).getPart(s.name) as PartEntry;
+      const errs = await onInsertPart(entry, projectId);
+      if (errs.length) { setPartErrors((prev) => ({ ...prev, [s.name]: errs })); return; }
+      onClose(); // App announced the insert; the dialog closes on success only.
+    } catch (e) {
+      setPartErrors((prev) => ({ ...prev, [s.name]: e instanceof ApiError ? e.errors.map(humanError) : [humanError(e)] }));
+    } finally { setInserting(null); }
+  };
+  const openSaveTemplate = () => {
+    setTplName(librarySlug(currentGraphTitle?.trim() || currentGraph?.name || "") || "template");
+    setTplDesc(""); setTplErrors([]); setSavedNote(""); setShowSaveTemplate(true);
+  };
+  const saveAsTemplate = async () => {
+    if (!projectId || !currentGraph || savingTpl) return;
+    const name = librarySlug(tplName.trim()) || "template";
+    const titleText = currentGraphTitle?.trim() || name.replace(/[-_]+/g, " ").replace(/^./, (c) => c.toUpperCase());
+    setTplErrors([]); setSavingTpl(true);
+    try {
+      await projectApi(projectId).saveTemplate({
+        kind: "template", name, title: titleText, description: tplDesc.trim(), version: 1, graph: currentGraph,
+      });
+      setShowSaveTemplate(false);
+      setSavedNote(`Saved "${titleText}" as a template.`);
+      onAnnounce?.(`Saved ${titleText} as a template`);
+      const t = await projectApi(projectId).listTemplates().catch(() => null);
+      if (t) setTemplates(t.items);
+    } catch (e) {
+      setTplErrors(e instanceof ApiError ? e.errors.map(humanError) : [humanError(e)]);
+    } finally { setSavingTpl(false); }
+  };
+  const onImportFile = async (input: HTMLInputElement) => {
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file || !projectId || importing) return;
+    setImportError(""); setImporting(true);
+    try {
+      let parsed: unknown;
+      try { parsed = JSON.parse(await file.text()); } catch { throw new Error("That file isn't valid JSON."); }
+      const graphRaw = (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) && "graph" in parsed)
+        ? (parsed as { graph?: unknown }).graph : parsed;
+      if (typeof graphRaw !== "object" || graphRaw === null || Array.isArray(graphRaw)) throw new Error("That file doesn't contain a graph.");
+      const result = await projectApi(projectId).importGraph(graphRaw as Graph);
+      if (onOpenGraph) onOpenGraph(projectId, result.name);
+      else { onAnnounce?.(`Imported graph ${result.title}`); onClose(); }
+    } catch (e) {
+      setImportError(e instanceof ApiError ? e.errors.join("; ") : humanError(e));
+    } finally { setImporting(false); }
+  };
   return (
     <div className="set-backdrop"
       onMouseDown={(e) => { downOnBackdrop.current = e.target === e.currentTarget; }}
@@ -233,35 +342,69 @@ function LibraryDialog({ projectId, projectName, hasGraphs, onClose, onUseTempla
           <button type="button" className="iconbtn set-x" aria-label="Close library" title="Close" autoFocus onClick={onClose}>×</button>
           <section className="set-sec">
             <h3>Library</h3>
-            {projectName && <div className="set-help">Templates and parts for {projectName} (project &gt; global &gt; built-in).</div>}
+            <div className="set-help">Project entries live in this project; global/built-in are available everywhere.</div>
             {!projectId && <div className="set-note">Add a project folder from the sidebar to browse the library.</div>}
             {error && <div className="errors">{error}</div>}
             {loading && <div className="set-note">Loading…</div>}
             {!loading && projectId && <>
               <h4>Templates</h4>
+              <div className="set-help">A whole graph to start from.</div>
               {templates.map((t) => (
                 <div className="set-card" key={t.id}>
                   <div className="set-card-head"><div className="set-card-title">{t.title}</div><span className="pill">{scope(t)}</span></div>
                   <div className="set-help">{t.description}</div>
-                  <div className="set-actions"><button type="button" className="sm primary" onClick={() => onUseTemplate(projectId, t.name)}>Use template</button></div>
+                  {templatePreview(t) && <div className="set-help">{templatePreview(t)}</div>}
+                  <div className="set-actions"><button type="button" className="sm primary" onClick={() => onUseTemplate(projectId, t.name)}>Start new graph from this template</button></div>
                 </div>
               ))}
               {!templates.length && <div className="set-note">No templates yet.</div>}
               {hasGraphs && <>
               <h4>Parts</h4>
+              <div className="set-help">A reusable chunk to insert into the current graph.</div>
               {parts.map((s) => {
                 const d = partDetails[s.name];
+                const errs = partErrors[s.name] ?? [];
                 return (
                   <div className="set-card" key={s.id}>
                     <div className="set-card-head"><div className="set-card-title">{s.title}</div><span className="pill">{scope(s)}</span></div>
                     <div className="set-help">{s.description}</div>
-                    {d && <div className="set-help">Entries: {d.entries.join(", ") || "—"} · Exits: {d.exits.map((x) => (x.route ? `${x.node} (${x.route})` : x.node)).join(", ") || "—"} · {d.nodes} nodes</div>}
+                    {d && <div className="set-help">Starts at {d.entries.map((id) => prettyId(d.titles, id)).join(", ") || "—"} → ends at {d.exits.map((x) => (x.route ? `${prettyId(d.titles, x.node)} (${x.route})` : prettyId(d.titles, x.node))).join(", ") || "—"} · {d.nodes} step{d.nodes === 1 ? "" : "s"}</div>}
+                    <div className="set-actions"><button type="button" className="sm primary" disabled={!!insertReason || inserting !== null} onClick={() => void insertPart(s)}>{inserting === s.name ? "Inserting…" : "Insert into this graph"}</button></div>
+                    {insertReason && <div className="set-help">{insertReason}</div>}
+                    {errs.length > 0 && <div className="errors">{errs.join("; ")}</div>}
                   </div>
                 );
               })}
               {!parts.length && <div className="set-note">No parts yet.</div>}
               </>}
             </>}
+            <div className="set-actions set-footer">
+              <button type="button" className="sm" disabled={!projectId || !currentGraph} onClick={openSaveTemplate}>Save current graph as template…</button>
+              <input ref={importRef} type="file" accept=".json,application/json" style={{ display: "none" }} aria-label="Import graph bundle file" onChange={(e) => { void onImportFile(e.currentTarget); }} />
+              <button type="button" className="sm" disabled={!projectId || importing} onClick={() => importRef.current?.click()}>{importing ? "Importing…" : "Import graph bundle…"}</button>
+              {!currentGraph && <span className="set-help">Open a saved graph to save it as a template.</span>}
+            </div>
+            {savedNote && <div className="set-note">{savedNote}</div>}
+            {importError && <div className="errors">{importError}</div>}
+            {showSaveTemplate && currentGraph && (
+              <div className="set-card">
+                <div className="set-card-head"><div className="set-card-title">Save as template</div></div>
+                <div className="set-help">Name and a one-line description for this project’s library.</div>
+                <div className="set-row">
+                  <div className="set-row-label"><div className="set-row-name">Name</div></div>
+                  <div className="set-row-ctl"><input aria-label="Template name" value={tplName} onChange={(e) => setTplName(e.target.value)} /></div>
+                </div>
+                <div className="set-row">
+                  <div className="set-row-label"><div className="set-row-name">Description</div></div>
+                  <div className="set-row-ctl"><input aria-label="Template description" value={tplDesc} onChange={(e) => setTplDesc(e.target.value)} /></div>
+                </div>
+                {tplErrors.length > 0 && <div className="errors">{tplErrors.join("; ")}</div>}
+                <div className="set-actions">
+                  <button type="button" className="sm primary" disabled={savingTpl || !tplName.trim() || !tplDesc.trim()} onClick={() => void saveAsTemplate()}>{savingTpl ? "Saving…" : "Save template"}</button>
+                  <button type="button" className="sm" disabled={savingTpl} onClick={() => setShowSaveTemplate(false)}>Cancel</button>
+                </div>
+              </div>
+            )}
           </section>
         </div>
       </div>
@@ -490,6 +633,8 @@ export function App() {
   const [stopArmed, setStopArmed] = useState(false);
   const runBtnRef = useRef<HTMLButtonElement>(null);
   const runWrapRef = useRef<HTMLSpanElement>(null);
+  /** Sidebar registers its delayed-finish requester here; the header Finish… button reuses that 5s undo toast. */
+  const sidebarFinishRef = useRef<((req: { projectId: string; name: string; title: string }) => void) | null>(null);
   useEffect(() => {
     if (!runHintOpen) return;
     const onDown = (e: Event) => { if (!runWrapRef.current?.contains(e.target as Node)) setRunHintOpen(false); };
@@ -511,6 +656,10 @@ export function App() {
     if (!settingsOpen) focusGoalOrInvoker(); // still in Settings: closeSettings returns focus instead
   }, [connectOpen, models.length, noModel, settingsOpen, focusGoalOrInvoker]);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  /** Missing-project banner dismissed for this session only (not persisted). */
+  const [missingDismissed, setMissingDismissed] = useState(false);
+  /** Bumped by the header crumb to ask the Sidebar to open its Projects popover. */
+  const [openProjectsNonce, setOpenProjectsNonce] = useState(0);
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   /** Template preselected for the next New-graph draft (Library "Use template"); cleared by every plain startDraft. */
@@ -612,9 +761,23 @@ export function App() {
     else if (e.key === "ArrowLeft") { e.preventDefault(); sbTouched.current = true; setSbPref(clampSb(sbWidth - step)); }
   };
   // Single polite live region for screen-reader announcements (deduped within 1s below).
+  // An optional action also shows a dismissible toast with a button (delete Undo); other callers are unaffected.
   const [announcement, setAnnouncement] = useState("");
   const announceRef = useRef({ text: "", time: 0, seq: 0 });
-  const announce = useCallback((msg: string) => {
+  const [toast, setToast] = useState<{ msg: string; action: { label: string; run: () => void | Promise<void> } } | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dismissToast = useCallback(() => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = null;
+    setToast(null);
+  }, []);
+  useEffect(() => () => { if (toastTimerRef.current) clearTimeout(toastTimerRef.current); }, []);
+  const announce = useCallback((msg: string, action?: { label: string; run: () => void | Promise<void> }) => {
+    if (action) {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      setToast({ msg, action });
+      toastTimerRef.current = setTimeout(() => setToast(null), 10_000);
+    }
     const now = Date.now();
     const last = announceRef.current;
     if (msg === last.text && now - last.time < 1000) return;
@@ -1438,6 +1601,21 @@ export function App() {
       await refresh();
     } catch (e) { return humanError(e); }
   };
+  const paletteRetryNode = async (): Promise<void | string> => {
+    if (legacy || !client || !name || sel.type !== "node") return "No failed node selected";
+    const nodeId = sel.id;
+    const r = await paletteFresh();
+    if ("error" in r) return r.error;
+    const freshTitle = r.fresh.graph.nodes.find((n) => n.id === nodeId)?.title;
+    if (!freshTitle) return "That node no longer exists";
+    if (r.fresh.live?.nodes[nodeId]?.status !== "failed") return "That node is not failed";
+    if (noModel) return "No model connected. Add one in Settings → Models.";
+    try {
+      await client.retryNode(name, nodeId);
+      await refresh();
+      announce(`Retrying ${freshTitle}`);
+    } catch (e) { return humanError(e); }
+  };
 
   // ⌘K palette actions, from handlers/data already in App (run actions revalidate above).
   const paletteActions: PaletteAction[] = [];
@@ -1482,23 +1660,35 @@ export function App() {
     paletteActions.push({ id: "export-bundle", label: "Export bundle", run: exportBundle });
   }
   if (!draft && client && name && graph && !legacy) {
-    if (graph.nodes.length && (effLive?.status === "running" || !noModel)) paletteActions.push({
-      id: "run-toggle",
-      label: effLive?.status === "running" ? "Pause run" : effLive ? "Resume run" : "Run graph",
-      run: () => paletteToggleRun(),
-    });
-    if (effLive?.status === "running") paletteActions.push({
-      id: "stop-run", label: "Stop run", hint: "Completed nodes are kept",
-      run: () => paletteStopRun(),
-    });
     const curSummary = mergedGraphs[projectId!]?.find((g) => g.name === name);
     // No run doc yet (status "draft" / version 0): Finish would 409, so do not offer it.
     const curNeverRun = curSummary ? isNeverRunGraph(curSummary) : !!data?.draft || graph.version === 0;
-    if (curSummary?.status === "finished") {
-      paletteActions.push({ id: "reopen", label: "Reopen graph", run: () => paletteReopen() });
+    const palFinished = effLive?.status === "finished" || curSummary?.status === "finished";
+    const palStatus = effLive?.status;
+    // One verb per transition: finished graphs offer Reopen below, never a straight Resume.
+    if (!palFinished && graph.nodes.length && (palStatus === "running" || !noModel)) paletteActions.push({
+      id: "run-toggle",
+      label: palStatus === "running" ? "Pause run"
+        : palStatus === "paused" || palStatus === "attention" ? "Resume run"
+        : effLive && palStatus !== "draft" ? "Resume run" : "Run graph",
+      keywords: "run resume restart pause",
+      run: () => paletteToggleRun(),
+    });
+    if (palStatus === "running") paletteActions.push({
+      id: "stop-run", label: "Stop run", hint: "Completed nodes are kept", keywords: "stop halt run",
+      run: () => paletteStopRun(),
+    });
+    if (palFinished) {
+      paletteActions.push({ id: "reopen", label: "Reopen run", hint: "back to paused/attention", keywords: "reopen rewind restart resume", run: () => paletteReopen() });
     } else if (!curNeverRun) {
-      paletteActions.push({ id: "finish", label: "Finish graph", run: () => paletteFinish() });
+      paletteActions.push({ id: "finish", label: "Finish graph", keywords: "finish complete stop", run: () => paletteFinish() });
     }
+    const selNode = sel.type === "node" ? graph.nodes.find((n) => n.id === sel.id) : undefined;
+    if (selNode && statuses[selNode.id] === "failed") paletteActions.push({
+      id: "retry-node", label: `Retry node ${selNode.title}`, keywords: "retry fresh restart node rewind",
+      run: () => paletteRetryNode(),
+    });
+    // No palette Reset: its confirm+force flow lives only in the sidebar row (Sidebar renderConfirmBox).
   }
 
   // Ctrl/Cmd+K toggles the palette; Ctrl/Cmd+1-9 (and ⌘0 for the 10th) opens the nth
@@ -1644,6 +1834,8 @@ export function App() {
     projects.filter((p) => !p.missing).forEach((p) => void refreshProjectGraphs(p.id));
   };
   const retryGraphLoad = () => { setError(""); setLoadError(""); setGraphLoadRetry((c) => c + 1); };
+  /** Header crumb: open the Projects popover (same intent as the sidebar Projects button). */
+  const openProjectsPopover = () => { setDrawerOpen(true); setOpenProjectsNonce((n) => n + 1); };
 
   const sidebar = (
     <Sidebar drawer={isMobile} drawerOpen={drawerVisible(isMobile, drawerOpen)} onClose={() => setDrawerOpen(false)}
@@ -1657,9 +1849,11 @@ export function App() {
       collapsed={isMobile ? false : collapsed} onToggleCollapsed={toggleCollapsed} railAlert={railAlert}
       onOpenSettings={(invoker) => { setDrawerOpen(false); openSettings("models", invoker); }}
       onAnnounce={announce}
+      finishRequestRef={sidebarFinishRef}
       onOpenPalette={() => setPaletteOpen(true)}
       onOpenLibrary={() => setLibraryOpen(true)}
       onOpenShortcuts={() => setShortcutsOpen(true)}
+      openProjectsNonce={openProjectsNonce}
       notify={{ state: notifyState, hint: notifyHintShown, onToggle: () => void toggleNotify() }} />
   );
 
@@ -1673,6 +1867,16 @@ export function App() {
 
   const errorBar = (
     <>
+      {!missingDismissed && projects.filter((p) => p.missing).map((p) => (
+        <div className="missing-banner" role="alert" key={p.id}>
+          <span>{p.name} isn't at {p.path} — Move it back to that folder and reload.</span>
+          <button type="button" className="sm" onClick={() => void (async () => {
+            try { await api.removeProject(p.id); projectRemoved(p.id); }
+            catch (e) { setError(humanError(e)); }
+          })()}>Remove from Graphview</button>
+          <button type="button" className="iconbtn" aria-label={`Dismiss missing project ${p.name}`} title="Dismiss" onClick={() => setMissingDismissed(true)}>×</button>
+        </div>
+      ))}
       {offline && <div className="errors" role="alert">You're offline — changes will not send.</div>}
       {error && (
         <div className="errors" style={{ margin: 12 }} role="alert">{error}
@@ -1715,7 +1919,7 @@ export function App() {
         <header>
           {menuButton}
           <div className="crumb">
-            <span className="proj" title="project">{dName}</span>
+            <button type="button" className="proj crumb-proj-btn" title="Projects" onClick={openProjectsPopover}>{dName}</button>
             <span className="sep">/</span>
             <b>New graph</b>
           </div>
@@ -1748,6 +1952,13 @@ export function App() {
       : undefined);
   else {
     const isRunning = effLive?.status === "running";
+    // One verb per transition: finished -> Reopen (previous status), paused/attention -> Resume.
+    const isFinishedRun = effLive?.status === "finished";
+    const hasLiveRun = !!effLive && effLive.status !== "draft";
+    const primaryRunLabel = isRunning ? "Pause" : isFinishedRun ? "Reopen run" : hasLiveRun ? "Resume run" : "Run graph";
+    const primaryRunAria = isRunning ? "Pause run" : isFinishedRun ? "Reopen run" : hasLiveRun ? "Resume run" : "Run graph";
+    const firstFailed = failedRows[0];
+    const attentionPillText = effLive?.status === "attention" && firstFailed ? `${failedRows.length} failed — ${firstFailed.title}` : null;
     // Header goal line: progress from live statuses; first ready = waiting node whose
     // forward inputs (loop/back edges excluded) are all done, or a root.
     const doneCount = graph.nodes.filter((n) => statuses[n.id] === "done").length;
@@ -1755,7 +1966,7 @@ export function App() {
     const firstReady = graph.nodes.find((n) => statuses[n.id] === "waiting"
       && graph.edges.filter((e) => e.to === n.id && !loopEdges.includes(e)).every((e) => statuses[e.from] === "done"));
     const goalProgress = `${doneCount}/${graph.nodes.length} run${firstReady ? ` · starts with ${firstReady.title}` : ""}`;
-    const runNoModel = !isRunning && noModel && !legacy && !offline && graph.nodes.length > 0;
+    const runNoModel = !isRunning && !isFinishedRun && noModel && !legacy && !offline && graph.nodes.length > 0;
     const showRunHint = runHintOpen && runNoModel;
     // Live state, falling back to the initial snapshot (data.live) before the SSE stream connects.
     const graphRunning = (effLive ?? data.live)?.status === "running";
@@ -1807,7 +2018,7 @@ export function App() {
           {menuButton}
           <div className="crumbcol">
             <div className="crumb">
-              <span className="proj" title="project">{projectName}</span>
+              <button type="button" className="proj crumb-proj-btn" title="Projects" onClick={openProjectsPopover}>{projectName}</button>
               <span className="sep">/</span>
               <b title={graph.goal || title}>{title}</b>
             </div>
@@ -1819,14 +2030,28 @@ export function App() {
             )}
           </div>
           <span className="spacer" />
-          <span className={"runstat " + (effLive?.status ?? "idle")} title="nodes run in the project folder; review with git diff">
-            {effLive ? effLive.status : "not run yet"}
-            {effLive?.usage && usageAmountLabel(effLive.usage) && (
-              <span title={usageTitle(effLive.usage)}
-                style={effLive.budget === "warn" ? { color: "var(--attention)" } : effLive.budget === "stop" ? { color: "var(--failed)" } : undefined}>
-                · {usageAmountLabel(effLive.usage)}
-              </span>)}
-          </span>
+          {attentionPillText && firstFailed ? (
+            <button type="button" className={"runstat " + effLive!.status} title="nodes run in the project folder; review with git diff"
+              style={{ background: "none", border: "none", padding: 0, font: "inherit", cursor: "pointer" }}
+              aria-label={`Open failed node ${firstFailed.title}`}
+              onClick={() => select({ type: "node", id: firstFailed.key })}>
+              {attentionPillText}
+              {effLive?.usage && usageAmountLabel(effLive.usage) && (
+                <span title={usageTitle(effLive.usage)}
+                  style={effLive.budget === "warn" ? { color: "var(--attention)" } : effLive.budget === "stop" ? { color: "var(--failed)" } : undefined}>
+                  · {usageAmountLabel(effLive.usage)}
+                </span>)}
+            </button>
+          ) : (
+            <span className={"runstat " + (effLive?.status ?? "idle")} title="nodes run in the project folder; review with git diff">
+              {effLive ? effLive.status : "not run yet"}
+              {effLive?.usage && usageAmountLabel(effLive.usage) && (
+                <span title={usageTitle(effLive.usage)}
+                  style={effLive.budget === "warn" ? { color: "var(--attention)" } : effLive.budget === "stop" ? { color: "var(--failed)" } : undefined}>
+                  · {usageAmountLabel(effLive.usage)}
+                </span>)}
+            </span>
+          )}
           {isMobile && (
             <div className="segmented phone-switch" role="group" aria-label="Phone view">
               <button type="button" className={phoneView === "canvas" ? "active" : ""} aria-pressed={phoneView === "canvas"}
@@ -1838,14 +2063,26 @@ export function App() {
           {/* Exports live in the palette (>) actions — header keeps only the primary run action. */}
           {isRunning && <button className="sm" aria-label="Stop run" title="Stop the run (completed nodes are kept; Resume continues)"
             onClick={() => void stopRun()}>{stopArmed ? "Stop run? Completed nodes are kept" : "Stop"}</button>}
+          {isRunning && <button className="sm" aria-label="Finish run" title="Finish the graph (stop its containers) — Undo available for a few seconds"
+            onClick={() => {
+              // The undo toast lives in the sidebar body: make sure it is visible before queueing the finish.
+              if (isMobile) setDrawerOpen(true);
+              else if (collapsed) { collapsedTouched.current = true; setCollapsed(false); }
+              if (sidebarFinishRef.current) sidebarFinishRef.current({ projectId, name, title });
+              else void paletteFinish().then((m) => { if (m) setError(m); });
+            }}>Finish…</button>}
           <span className="run-wrap" ref={runWrapRef}>
             <button ref={runBtnRef} className={"sm run-btn" + (isRunning ? "" : " primary")}
-              aria-label={isRunning ? "Pause run" : effLive ? "Resume run" : "Run graph"}
+              aria-label={primaryRunAria}
               aria-haspopup={runNoModel ? "dialog" : undefined} aria-expanded={runNoModel ? runHintOpen : undefined}
-              onClick={() => { if (runNoModel) { setRunHintOpen((v) => !v); return; } void toggleRun(); }}
+              onClick={() => {
+                if (runNoModel) { setRunHintOpen((v) => !v); return; }
+                if (isFinishedRun) { void paletteReopen().then((m) => { if (m) setError(m); }); return; }
+                void toggleRun();
+              }}
               disabled={offline || !!legacy || !graph.nodes.length}
               title={offline ? "Offline" : legacy ?? undefined}>
-              {isRunning ? <><Icon.Pause /><span className="run-label">Pause</span></> : <><Icon.Play /><span className="run-label">{effLive ? "Resume run" : "Run graph"}</span></>}
+              {isRunning ? <><Icon.Pause /><span className="run-label">Pause</span></> : isFinishedRun ? <><Icon.Reopen /><span className="run-label">Reopen run</span></> : <><Icon.Play /><span className="run-label">{primaryRunLabel}</span></>}
             </button>
             {showRunHint && (
               <div className="run-pop" role="dialog" aria-label="No model connected">
@@ -1885,6 +2122,13 @@ export function App() {
     <>
       <h1 className="sr-only">Graphview{title ? ` — ${title}` : ""}</h1>
       <div className="sr-only" aria-live="polite" aria-atomic="true">{announcement}</div>
+      {toast && (
+        <div className="finish-toast" role="status" style={{ position: "fixed", left: 16, bottom: 16, zIndex: 60, maxWidth: 360, margin: 0 }}>
+          <span>{toast.msg}</span>
+          <button type="button" className="sm" onClick={() => { const run = toast.action.run; dismissToast(); void run(); }}>{toast.action.label}</button>
+          <button type="button" className="iconbtn" aria-label="Dismiss" title="Dismiss" onClick={dismissToast}>×</button>
+        </div>
+      )}
       <div className={"sb-wrap" + (sbResizing ? " sb-resizing" : "")} style={{ "--sb-w": `${sbWidth}px` } as CSSProperties}>{sidebar}</div>
       {sbHandle}
       {drawerVisible(isMobile, drawerOpen) && (
@@ -1911,7 +2155,36 @@ export function App() {
           projectName={projects.find((p) => p.id === (draft?.projectId ?? projectId))?.name}
           hasGraphs={hasAnyGraph}
           onClose={() => setLibraryOpen(false)}
-          onUseTemplate={useLibraryTemplate} />
+          onUseTemplate={useLibraryTemplate}
+          insertDisabledReason={
+            draft ? "Open a saved graph to insert a part."
+            : !graph || !name ? "Open a graph to insert this part."
+            : legacy ? "This legacy graph can't be edited."
+            : effLive?.status === "running" ? "Pause the run to insert a part."
+            : ""}
+          onInsertPart={async (part) => {
+            if (!client || !name || !graph) return ["Open a graph to insert this part."];
+            const taken = new Set(graph.nodes.map((n) => n.id));
+            const remap = new Map<string, string>();
+            const nodes = part.nodes.map((n) => {
+              let id = `${part.name}-${n.id}`;
+              for (let i = 2; taken.has(id); i++) id = `${part.name}-${n.id}-${i}`;
+              taken.add(id); remap.set(n.id, id);
+              return { ...structuredClone(n), id };
+            });
+            const edges = part.edges.map((e) => ({ ...e, from: remap.get(e.from) ?? e.from, to: remap.get(e.to) ?? e.to }));
+            const checked = validateGraph({ ...graph, nodes: [...graph.nodes, ...nodes], edges: [...graph.edges, ...edges] });
+            if (!checked.ok) return checked.errors;
+            try { await client.putGraph(graph.name, checked.graph); }
+            catch (e) { return e instanceof ApiError ? e.errors.map(humanError) : [humanError(e)]; }
+            await refresh();
+            announce(`Inserted "${part.title}" into ${title || graph.name}`);
+            return [];
+          }}
+          currentGraph={!draft && graph && name && graph.name === name ? graph : null}
+          currentGraphTitle={title || name || undefined}
+          onOpenGraph={(pid, graphName) => { setLibraryOpen(false); openGraph(pid, graphName); }}
+          onAnnounce={announce} />
       )}
       {shortcutsOpen && <ShortcutsDialog onClose={() => setShortcutsOpen(false)} />}
       {paletteOpen && (

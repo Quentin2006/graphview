@@ -209,6 +209,34 @@ describe("buildPaletteSections", () => {
     expect(secs[0]!.items.some((i) => i.action!.id === "set-x")).toBe(false);
   });
 
+  it("run-lifecycle synonyms: resume / rewind / fresh find the App-supplied verbs in > mode", () => {
+    const lifecycle = [
+      action("run-toggle", "Resume run", { keywords: "run resume restart pause" }),
+      action("reopen", "Reopen run", { hint: "back to paused/attention", keywords: "reopen rewind restart resume" }),
+      action("retry-node", "Retry node Build the parser", { keywords: "retry fresh restart node rewind" }),
+    ];
+    const titles = (q: string) =>
+      buildPaletteSections(build({ query: q, actionMode: true, actions: lifecycle }))[0]!.items.map((i) => i.title);
+    expect(titles("resume")).toContain("Resume run");
+    expect(titles("rewind")).toContain("Reopen run");
+    expect(titles("fresh")).toContain("Retry node Build the parser");
+    expect(titles("retry")).toContain("Retry node Build the parser");
+  });
+
+  it("empty query keeps only New graph / run-toggle / Settings (Reopen/Retry stay out)", () => {
+    const secs = buildPaletteSections(build({
+      query: "",
+      actions: [
+        action("new-graph", "New graph"),
+        action("run-toggle", "Resume run", { keywords: "run resume restart pause" }),
+        action("reopen", "Reopen run", { hint: "back to paused/attention", keywords: "reopen rewind restart resume" }),
+        action("retry-node", "Retry node Build the parser", { keywords: "retry fresh restart node rewind" }),
+        action("settings", "Settings"),
+      ],
+    }));
+    expect(section(secs, "actions")!.items.map((i) => i.title)).toEqual(["New graph", "Resume run", "Settings"]);
+  });
+
   it("plain actions are capped at 3; graph status meta uses dot-words", () => {
     const secs = buildPaletteSections(build({
       query: "alpha",

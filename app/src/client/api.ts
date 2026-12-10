@@ -3,6 +3,7 @@ import type { LiveRunState } from "../shared/runstate.ts";
 import type { ProjectSummary } from "../shared/projects.ts";
 import type { BrowseEntry, BrowseResult } from "../shared/browse.ts";
 import type { SkillProposal } from "../shared/skills.ts";
+import type { PartEntry, TemplateEntry } from "../shared/library.ts";
 import { projectSkills } from "./skillsApi.ts";
 import { projectLibrary } from "./libraryApi.ts";
 
@@ -168,7 +169,10 @@ function makeProjectApi(projectId: string) {
     /** Set (or with null clear) one node's model. 409 for running/done nodes. */
     setNodeModel: (name: string, node: string, model: string | null) =>
       post(`${nodePath(name, node)}/model`, { model }).then((r) => json<{ ok: true; graph: Graph }>(r)),
-    deleteGraph: (name: string) => fetch(graphPath(name), { method: "DELETE" }).then((r) => json<{ ok: true }>(r)),
+    deleteGraph: (name: string) => fetch(graphPath(name), { method: "DELETE" }).then((r) => json<{ ok: true; trashId: string | null }>(r)),
+    /** Undo a delete: restore the trashed design folder (engine/run state is not restored). */
+    restoreGraph: (name: string, trashId: string) =>
+      post(`${graphPath(name)}/restore`, { trashId }).then((r) => json<{ ok: true }>(r)),
     /** Rename a graph (meta.json title; folder name unchanged). Title trimmed/non-empty/≤120 server-side. */
     renameGraph: (name: string, title: string) =>
       fetch(`${graphPath(name)}/title`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ title }) })
@@ -228,6 +232,9 @@ function makeProjectApi(projectId: string) {
     /** Retry a failed node. By default the existing conversation resumes; `fresh` starts a new one. */
     retryNode: (name: string, node: string, opts?: { fresh?: boolean }) =>
       post(`${nodePath(name, node)}/retry`, opts?.fresh ? { fresh: true } : undefined).then((r) => json<{ ok: true }>(r)),
+    /** Re-run this node and everything downstream of it (upstream results kept), starting the run. 404 unknown graph/node, 409 while running. */
+    runFromHere: (name: string, node: string) =>
+      post(`${nodePath(name, node)}/run-from-here`, {}).then((r) => json<{ ok: true; reset: string[] }>(r)),
     /** Rewind a container lane's files to the node's current-attempt checkpoint; returns the updated view.
      *  409 while the node or graph is running, and for host nodes (no checkpoint). */
     rewindNode: (name: string, node: string) =>
@@ -253,6 +260,17 @@ function makeProjectApi(projectId: string) {
     rejectSkillProposal: skills.rejectProposal,
     /** Library templates usable in this project (merged project > global > builtin), summaries only. */
     listTemplates: library.listTemplates,
+    /** One full library part entry (GET /library/part/:name) for the insert splice. */
+    getPart: (name: string) =>
+      fetch(`${base}/library/part/${encodeURIComponent(name)}`).then((r) => json<PartEntry>(r)),
+    /** Save a template into this project's library (PUT /library/template/:name). */
+    saveTemplate: (entry: TemplateEntry) =>
+      fetch(`${base}/library/template/${encodeURIComponent(entry.name)}`, {
+        method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(entry),
+      }).then((r) => json<TemplateEntry>(r)),
+    /** Import a graph bundle as a fresh graph; the server validates and unique-ifies the name. */
+    importGraph: (graph: Graph) =>
+      post(`${graphsPath}/import`, { graph }).then((r) => json<{ name: string; title: string }>(r)),
   };
 }
 

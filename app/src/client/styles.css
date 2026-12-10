@@ -663,3 +663,46 @@ button.connect-keylink:hover:not(:disabled) { background: none; text-decoration:
   button:disabled { color: GrayText; border: 1px solid GrayText; opacity: 1; }
   .trow.active { outline: 2px solid Highlight; }
 }
+
+/* --- Projects fixes (ui-simpl-24): popover rows, picker dialog, rail, crumb, banner --- */
+.project-menu .pm-main { align-items: flex-start; }
+.project-menu .pm-main .pm-text { flex: 1; min-width: 0; display: flex; flex-direction: column; text-align: left; }
+.project-menu .pm-main .pname { flex: none; }
+.project-menu .pm-main .ppath { font-size: 11px; color: var(--muted); line-height: 1.35; overflow-wrap: anywhere; }
+.project-menu .pm-main .pcap { font-size: 11px; color: var(--muted); }
+.project-menu .pm-main .pmissing { font-size: 11px; color: var(--you); }
+.trow .tname .tproj-cap { display: block; font-size: 11px; line-height: 1.25; }
+header .crumb button.proj {
+  background: transparent; border-color: transparent; padding: 0; min-height: 0;
+  font: inherit; color: var(--muted); cursor: pointer;
+}
+header .crumb button.proj:hover:not(:disabled) { background: transparent; color: var(--text); text-decoration: underline; }
+.missing-banner {
+  flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+  padding: 7px 16px; font-size: 12.5px; color: var(--text);
+  background: color-mix(in srgb, var(--attention) 14%, var(--surface)); border-bottom: 1px solid var(--line-soft);
+}
+.missing-banner span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.rail-popwrap { display: contents; }
+.rail-pop { position: fixed; left: 56px; top: 48px; width: min(280px, calc(100vw - 64px)); z-index: 1000; }
+.rail-pop .project-menu { position: absolute; top: 0; left: 0; right: 0; }
+.set-dialog.picker-dialog { flex-direction: column; width: min(560px, 100%); }
+.picker-form { flex: 1; min-height: 0; margin: 0; border: 0; border-radius: 0; background: transparent; }
+.picker-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+.picker-title { margin: 0; font-size: 15px; font-weight: 600; color: var(--text); }
+.picker-sub { margin-top: 2px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.picker-trail { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; }
+.picker-segwrap { display: inline-flex; align-items: center; gap: 2px; }
+.picker-sep { color: var(--muted); }
+button.picker-seg {
+  min-height: 22px; padding: 0 5px; background: transparent; border-color: transparent;
+  color: var(--muted); font-size: 12px;
+}
+button.picker-seg:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
+.picker-summary { font-size: 12px; color: var(--muted); }
+.picker .picker-dirs { flex: 1 1 auto; min-height: 120px; max-height: none; }
+.picker-foot {
+  position: sticky; bottom: 0; display: flex; flex-direction: column; gap: 6px;
+  background: var(--surface); padding-top: 2px;
+}
+.picker-path { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }

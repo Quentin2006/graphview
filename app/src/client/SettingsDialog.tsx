@@ -442,6 +442,7 @@ function AccountCard({ def, providers, onChanged, primary = false, highlighted =
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [warning, setWarning] = useState("");
   /** Two-click arm for destructive credential removal ("oauth" | "key"), auto-disarming after 3 s. */
   const [arm, setArm] = useState<string | null>(null);
   useEffect(() => {
@@ -485,8 +486,9 @@ function AccountCard({ def, providers, onChanged, primary = false, highlighted =
   const saveKey = async (e: FormEvent) => {
     e.preventDefault();
     if (imeComposing || !key.trim() || busy) return;
-    setBusy(true); setError("");
-    try { await putProviderKey(keyId, key.trim()); setKey(""); setKeyOpen(false); onChanged(); }
+    setBusy(true); setError(""); setWarning("");
+    // On rejection the server 400s and nothing is stored: the catch keeps the form open with the typed key intact.
+    try { const r = await putProviderKey(keyId, key.trim()); setKey(""); setKeyOpen(false); setWarning(r.warning ?? ""); onChanged(); }
     catch (er) { setError(settingsErrText(er)); }
     finally { setBusy(false); }
   };
@@ -511,14 +513,14 @@ function AccountCard({ def, providers, onChanged, primary = false, highlighted =
           {canOAuth && (
             <button type="button" className={`sm${!configured ? " primary" : ""}`} disabled={busy}
               aria-label={oauthOn ? `Sign in to ${def.title} again` : `Sign in to ${def.title}`}
-              onClick={() => { setLogin(true); setKeyOpen(false); setError(""); }}>
+              onClick={() => { setLogin(true); setKeyOpen(false); setError(""); setWarning(""); }}>
               {oauthOn ? "Sign in again" : "Sign in"}
             </button>
           )}
           {canKey && !keyOpen && (
             <button type="button" className={`sm${!configured && !canOAuth ? " primary" : ""}`} disabled={busy}
               aria-label={keyOn ? `Replace API key for ${def.title}` : `Set API key for ${def.title}`}
-              onClick={() => { setKeyOpen(true); setError(""); }}>
+              onClick={() => { setKeyOpen(true); setError(""); setWarning(""); }}>
               {keyOn ? "Replace API key" : "Set API key"}
             </button>
           )}
@@ -551,6 +553,7 @@ function AccountCard({ def, providers, onChanged, primary = false, highlighted =
           onClose={(ok) => { setLogin(false); if (ok) onChanged(); }} />
       )}
       {error && <div className="errors">{error}</div>}
+      {warning && <div className="set-help">{warning}</div>}
     </div>
   );
 }

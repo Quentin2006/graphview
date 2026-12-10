@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "./app.ts";
@@ -162,6 +162,44 @@ describe("API", () => {
     expect(res.status).toBe(400);
     expect((await res.json()).errors.join()).toMatch(/unknown node/);
     expect(existsSync(join(dir, ".graph/broken-dup-copy"))).toBe(false);
+  });
+
+  it("POST /graphs/import validates, unique-ifies the name and writes graph.json + meta title only", async () => {
+    const graph = JSON.parse(readFileSync(join(dir, ".graph/recipe-app-v1/graph.json"), "utf8"));
+    const postImport = (body: unknown) => app.request("/api/graphs/import", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+
+    const first = await postImport({ graph });
+    expect(first.status).toBe(201);
+    const firstBody = await first.json();
+    expect(firstBody.name).toBe("recipe-app-v1-2"); // name taken by the fixture graph
+    expect(typeof firstBody.title).toBe("string");
+    const stored = JSON.parse(readFileSync(join(dir, `.graph/${firstBody.name}/graph.json`), "utf8"));
+    expect(stored.name).toBe(firstBody.name);
+    expect(stored.nodes.map((n: any) => n.id)).toEqual(graph.nodes.map((n: any) => n.id));
+    expect(JSON.parse(readFileSync(join(dir, `.graph/${firstBody.name}/meta.json`), "utf8"))).toEqual({ title: firstBody.title });
+    expect(readdirSync(join(dir, `.graph/${firstBody.name}`)).sort()).toEqual(["graph.json", "meta.json"]);
+
+    // Same bundle again: the name unique-ifies instead of overwriting.
+    const second = await postImport({ graph });
+    expect(second.status).toBe(201);
+    expect((await second.json()).name).toBe("recipe-app-v1-3");
+
+    // Bare graph object is accepted too.
+    const bare = await postImport({ ...graph, name: "Bare Import!" });
+    expect(bare.status).toBe(201);
+    expect((await bare.json()).name).toBe("bare-import");
+
+    // Invalid graph: 400 with the validation errors, nothing written.
+    const badGraph = { ...graph, name: "nope-import", edges: [{ from: "nope", to: graph.nodes[0].id, label: "x" }] };
+    const bad = await postImport({ graph: badGraph });
+    expect(bad.status).toBe(400);
+    expect((await bad.json()).errors.join()).toMatch(/unknown node/);
+    expect(existsSync(join(dir, ".graph/nope-import"))).toBe(false);
+
+    expect((await postImport({})).status).toBe(400);
+    expect((await postImport({ graph: "nope" })).status).toBe(400);
   });
 
   it("POST /run/stop reuses pauseRun under the keyed lock (503 without engine, 404 unknown, 409 not running)", async () => {
@@ -516,19 +554,23 @@ describe("API", () => {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name, goal: "Build it" }),
     });
 
-    it("removes a designed graph from the list and from disk, and nothing else", async () => {
+    it("moves a designed graph to the trash (gone from the list, design preserved), and nothing else", async () => {
       const readme = join(dir, "README.md");
       writeFileSync(readme, "keep me\n");
       const other = readFileSync(join(dir, ".graph/add-dark-mode/graph.json"), "utf8");
+      const original = readFileSync(join(dir, ".graph/recipe-app-v1/graph.json"), "utf8");
       const res = await del("recipe-app-v1");
       expect(res.status).toBe(200);
-      expect(await res.json()).toEqual({ ok: true });
+      const body = await res.json();
+      expect(body.ok).toBe(true);
+      expect(body.trashId).toMatch(/^recipe-app-v1-/);
       expect(await names()).toEqual(["add-dark-mode"]);
       expect(existsSync(join(dir, ".graph/recipe-app-v1"))).toBe(false);
+      expect(readFileSync(join(dir, ".graph/.trash", body.trashId, "graph.json"), "utf8")).toBe(original);
       expect((await get("/api/graphs/recipe-app-v1")).status).toBe(404);
       expect(readFileSync(join(dir, ".graph/add-dark-mode/graph.json"), "utf8")).toBe(other);
       expect(readFileSync(readme, "utf8")).toBe("keep me\n");
-      expect(readdirSync(join(dir, ".graph"))).toEqual(["add-dark-mode"]);
+      expect(readdirSync(join(dir, ".graph")).sort()).toEqual([".trash", "add-dark-mode"]);
     });
 
     it("returns 400 for a bad name and 404 for an unknown graph", async () => {
@@ -573,6 +615,46 @@ describe("API", () => {
       expect(again).toMatchObject({ draft: true, live: null });
       expect((await (await get("/api/graphs")).json()).find((g: any) => g.name === "fresh")).toMatchObject({ status: "draft", draft: true });
       expect(await (await app.request("/api/graphs/fresh")).json()).toMatchObject({ architect: true });
+    });
+
+    const restore = (name: string, trashId: string) => app.request(`/api/graphs/${name}/restore`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ trashId }),
+    });
+
+    it("restore round-trips a deleted graph's design, listed again as a draft", async () => {
+      const original = readFileSync(join(dir, ".graph/recipe-app-v1/graph.json"), "utf8");
+      const { trashId } = await (await del("recipe-app-v1")).json();
+      expect(existsSync(join(dir, ".graph/.trash", trashId, "graph.json"))).toBe(true);
+      const res = await restore("recipe-app-v1", trashId);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ ok: true });
+      expect(await names()).toEqual(["add-dark-mode", "recipe-app-v1"]);
+      expect(readFileSync(join(dir, ".graph/recipe-app-v1/graph.json"), "utf8")).toBe(original);
+      expect(existsSync(join(dir, ".graph/.trash", trashId))).toBe(false);
+      const entry = (await (await get("/api/graphs")).json()).find((g: any) => g.name === "recipe-app-v1");
+      expect(entry).toMatchObject({ status: "draft" });
+      expect((await get("/api/graphs/recipe-app-v1")).status).toBe(200);
+    });
+
+    it("restore 404s for an absent trash entry, 400s for a bad trashId, and 409s when the name was recreated", async () => {
+      expect((await restore("recipe-app-v1", "recipe-app-v1-nope")).status).toBe(404);
+      expect((await restore("recipe-app-v1", "../recipe-app-v1-x")).status).toBe(400);
+      const { trashId } = await (await del("recipe-app-v1")).json();
+      mkdirSync(join(dir, ".graph/recipe-app-v1"), { recursive: true });
+      writeFileSync(join(dir, ".graph/recipe-app-v1/graph.json"), "{}\n");
+      expect((await restore("recipe-app-v1", trashId)).status).toBe(409);
+      expect(existsSync(join(dir, ".graph/.trash", trashId, "graph.json"))).toBe(true); // trash entry untouched
+    });
+
+    it("purges trash entries older than 30 days on delete, keeping the fresh one", async () => {
+      const oldDir = join(dir, ".graph/.trash/old-graph-2000-01-01T00-00-00-000Z");
+      mkdirSync(oldDir, { recursive: true });
+      writeFileSync(join(oldDir, "graph.json"), "{}\n");
+      const old = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000);
+      utimesSync(oldDir, old, old);
+      expect((await del("recipe-app-v1")).status).toBe(200);
+      expect(existsSync(oldDir)).toBe(false);
+      expect(readdirSync(join(dir, ".graph/.trash"))).toHaveLength(1);
     });
   });
 });

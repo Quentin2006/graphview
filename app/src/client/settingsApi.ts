@@ -65,7 +65,7 @@ export const getPodmanStatus = (refresh = false, signal?: AbortSignal) =>
   send("GET", `/api/podman/status${refresh ? "?refresh=1" : ""}`, undefined, signal).then((r) => json<PodmanStatus>(r));
 export const getProviders = (signal?: AbortSignal) => send("GET", "/api/providers", undefined, signal).then((r) => json<ProviderStatus[]>(r));
 export const putProviderKey = (id: string, key: string) =>
-  send("PUT", `/api/providers/${enc(id)}/key`, { key }).then((r) => json<ProviderStatus>(r));
+  send("PUT", `/api/providers/${enc(id)}/key`, { key }).then((r) => json<ProviderStatus & { warning?: string }>(r));
 export const deleteProviderCredential = (id: string) =>
   send("DELETE", `/api/providers/${enc(id)}/credential`).then((r) => json<ProviderStatus>(r));
 

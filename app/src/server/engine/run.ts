@@ -941,6 +941,8 @@ export interface RunApi {
   decideHeld(name: string, node: string, taskId: number, allow: boolean): Promise<boolean>;
   /** Re-run a node: by default continue its conversation; `fresh: true` starts a new one. */
   retryNode(name: string, node: string, opts?: { fresh?: boolean }): Promise<{ ok: true } | { ok: false; error: string }>;
+  /** Re-run a node and its transitive downstream over forward edges (upstream untouched), then start the run. Target attempt+1 like retry (only if it had attempts); downstream attempt resets to 0 and conversations are discarded (usage folded). No run record yet: behaves like startRun. Refused while the graph is running; `unknown` for a missing graph/node. Previous lane outputs remain on disk until overwritten. */
+  runFromNode(name: string, node: string): Promise<{ ok: true; reset: string[] } | { ok: false; error: string; unknown?: boolean }>;
   /** Rewind a container lane's files to its current-attempt start checkpoint and discard its conversation (fresh-retry style), leaving the node waiting and retry-ready. Refused for a done node (downstream may have built on it), while the graph or a lane-mate is running. */
   rewindNode(name: string, node: string): Promise<{ ok: true } | { ok: false; error: string }>;
   nodeConversation(name: string, node: string): Promise<number | null>;
@@ -4823,6 +4825,72 @@ Do the work now.`;
       }, ctx);
       if (doc.status !== "paused") await wakeRun(name);
       return { ok: true };
+    },
+
+    async runFromNode(name, node) {
+      const unrunnable = await unrunnableReason(name);
+      if (unrunnable) return { ok: false, error: unrunnable };
+      const graph = await readGraph(name);
+      if (!graph) return { ok: false, error: `no such graph "${name}"`, unknown: true };
+      if (!nodeOf(graph, node)) return { ok: false, error: `no such node "${node}"`, unknown: true };
+      const doc = await readRun(name);
+      // Never run: a normal start runs upstream first anyway, so run-from-here is just Run.
+      if (!doc) {
+        const started = await api.startRun(name);
+        return started.ok ? { ok: true, reset: [] } : { ok: false, error: started.error };
+      }
+      if (doc.status === "running") return { ok: false, error: "the graph is running — pause it before running from here" };
+      if (doc.status === "finished") return { ok: false, error: `node "${node}" cannot be run from here now` };
+      // Transitive downstream closure over forward edges (back edges are loops, not downstream).
+      const forward = withoutBackEdges(graph);
+      const reset = [node];
+      const seen = new Set(reset);
+      for (let i = 0; i < reset.length; i++)
+        for (const e of forward.edges) if (e.from === reset[i] && !seen.has(e.to)) { seen.add(e.to); reset.push(e.to); }
+      // Each reset node's conversation is discarded (usage folded first, like a fresh retry) so it
+      // starts with a clean first message built from its (possibly new) upstream handoffs.
+      const folds = new Map<string, NodeUsage>();
+      for (const id of reset) {
+        const conv = doc.nodes[id]?.conversationId;
+        if (conv !== null && conv !== undefined) folds.set(id, await foldedArchivedUsage(name, id, conv));
+      }
+      const statuses = Object.fromEntries(Object.entries(doc.nodes).map(([id, r]) => [id, r.status]));
+      await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        for (const id of reset) {
+          const r = d.nodes[id];
+          if (!r) continue;
+          r.status = "waiting";
+          r.route = null; r.routeReason = null; r.loopPending = false; r.submitted = false;
+          r.seq = (r.seq ?? 0) + 1;
+          r.notifyKey = `node.${id}.${r.seq}`;
+          r.conversationId = null;
+          const folded = folds.get(id);
+          if (folded) { r.usageArchived = folded; r.usage = folded; }
+          r.freshNext = true;
+          r.resumeAt = null; r.resumes = 0; r.lastModelError = null;
+          // Target mirrors retryNode (attempt+1, only if it had attempts); downstream nodes are
+          // invalidated by the upstream re-run, so their attempt count restarts at 0.
+          r.attempt = id === node ? (r.attempt > 0 ? r.attempt + 1 : 0) : 0;
+          r.checkpointStartSha = null; r.checkpointLastSha = null;
+          r.commandTaskId = null; r.failure = null; r.finishedAt = null;
+          r.summary = null; r.outputFiles = null;
+          r.nextNotes = null; r.resumeNote = null;
+          r.inputsMerged = false; r.mergeConflict = null;
+          r.reviewSnapshot = null;
+          delete d.joins[id];
+          for (const item of d.inbox) if (item.node === id && !item.resolved) item.resolved = true;
+        }
+        // Routes reopened by resetting a condition in the closure (retryNode does the same).
+        for (const id of reopenSkipped(graph, reset, statuses)) {
+          if (d.nodes[id]) d.nodes[id].status = "waiting";
+          if (!seen.has(id)) { seen.add(id); reset.push(id); }
+        }
+        if (d.status === "attention" || d.status === "done") d.status = "running";
+      }, ctx);
+      const started = await api.startRun(name);
+      if (!started.ok) return { ok: false, error: started.error };
+      return { ok: true, reset };
     },
 
     async rewindNode(name, node) {

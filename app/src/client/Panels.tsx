@@ -1135,7 +1135,10 @@ export function NodePanel({ client, graph, node, status, live, graphPr, inbox, o
   usePersistDraftText(answerDraftKey, answer); // cleared by the empty text on a successful answer
   const [errors, setErrors] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
-  const { models, error: modelsError } = useModels();
+  const { models, loading: modelsLoading, error: modelsError } = useModels();
+  // Same no-model source as the header Run guard (cached models list, once loaded without error).
+  const noModel = !modelsLoading && !modelsError && models.length === 0;
+  const [retryBlocked, setRetryBlocked] = useState(false);
   const [modelBusy, setModelBusy] = useState(false);
   const [modelError, setModelError] = useState("");
   const isCondition = nodeKind(node) === "condition";
@@ -1158,7 +1161,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, inbox, o
   const [nodeTab, setNodeTab] = useState<NodePanelTab>("run");
   const [outputSeg, setOutputSeg] = useState<"preview" | "changes">("preview");
   const [containerOpen, setContainerOpen] = useState(false);
-  useEffect(() => { setEditing(false); setRewindArm(false); setDeleteArmed(false); setNodeTab("run"); setOutputSeg("preview"); setContainerOpen(false); }, [node.id]);
+  useEffect(() => { setEditing(false); setRewindArm(false); setDeleteArmed(false); setRetryBlocked(false); setNodeTab("run"); setOutputSeg("preview"); setContainerOpen(false); }, [node.id]);
   const panelRef = useRef<HTMLElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const deepTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -1248,10 +1251,16 @@ export function NodePanel({ client, graph, node, status, live, graphPr, inbox, o
 
   const act = async (fn: () => Promise<unknown>) => {
     if (readOnly || busy) return;
-    setBusy(true); setErrors([]);
+    setBusy(true); setErrors([]); setRetryBlocked(false);
     try { await fn(); setAnswer(""); onAction(); }
     catch (e) { setErrors(e instanceof ApiError ? e.errors.map(humanError) : [humanError(e)]); }
     finally { setBusy(false); }
+  };
+  // Retry / Start fresh POSTs need a connected model, like the header Run button.
+  const retryNode = (opts?: { fresh?: boolean }) => {
+    if (noModel) { setRetryBlocked(true); setErrors([]); return; }
+    setRetryBlocked(false);
+    void act(() => client.retryNode(graph.name, node.id, opts));
   };
   // Two-click inline confirm: the first click arms the button ("Confirm rewind?") for 3 s.
   const rewind = () => {
@@ -1347,7 +1356,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, inbox, o
       <div className="chead"><I.Alert /><h4>{status === "needs-user" ? "Needs your help" : "Held"}</h4></div>
       <div className="cbody">{details ? <Markdown text={details} /> : statusNote(status)}</div>
       {raised && <div className="cactions"><button className="sm" disabled={busy}
-        onClick={() => void act(() => client.retryNode(graph.name, node.id))}>Retry</button></div>}
+        onClick={() => retryNode()}>Retry</button></div>}
     </div>;
   } else if (question) {
     const sendAnswer = (value: string) => { if (value.trim()) void act(() => client.answer(graph.name, node.id, question.taskId!, value.trim())); };
@@ -1380,9 +1389,9 @@ export function NodePanel({ client, graph, node, status, live, graphPr, inbox, o
       {errorLine && <div className="cbody">{errorLine}</div>}
       <div className="cactions">
         <button className="primary sm" disabled={busy}
-          onClick={() => void act(() => client.retryNode(graph.name, node.id))}>{retry.primary}</button>
+          onClick={() => retryNode()}>{retry.primary}</button>
         {retry.secondary && <button className="sm" disabled={busy} title={FRESH_RETRY_TITLE}
-          onClick={() => void act(() => client.retryNode(graph.name, node.id, { fresh: true }))}>{retry.secondary}</button>}
+          onClick={() => retryNode({ fresh: true })}>{retry.secondary}</button>}
       </div>
     </div>;
   } else if (status === "skipped") {
@@ -1449,6 +1458,9 @@ export function NodePanel({ client, graph, node, status, live, graphPr, inbox, o
             title="Restore this node's lane files to the checkpoint from the start of this attempt and discard its conversation"
             onClick={rewind}>{rewindArm ? "Confirm rewind?" : "Rewind to checkpoint"}</button>}
           {!graphRunning && <>
+            {!runLocked && <button className="sm" disabled={busy}
+              title="Re-run this node and everything downstream of it; upstream results are kept"
+              onClick={() => void act(() => client.runFromHere(graph.name, node.id))}>Run from here</button>}
             <button className="sm" disabled={busy}
               title="Copy this node with no edges (v1) — reconnect it in the editor"
               onClick={duplicateNode}>Duplicate node</button>
@@ -1538,9 +1550,11 @@ export function NodePanel({ client, graph, node, status, live, graphPr, inbox, o
         {composer}
         {!readOnly && status === "running" && <div className="cactions">
           <button className="sm" disabled={busy} title="Restart in a new conversation. Uncommitted lane changes are saved in a recoverable stash."
-            onClick={() => void act(() => client.retryNode(graph.name, node.id, { fresh: true }))}>Start fresh</button>
+            onClick={() => retryNode({ fresh: true })}>Start fresh</button>
         </div>}
         <Errors errors={errors} />
+        {retryBlocked && <div className="errors" role="alert">Connect a model to retry —{" "}
+          <button type="button" className="sm" onClick={(e) => onOpenSettings?.("models", e.currentTarget)}>Open Settings</button></div>}
       </div></div>}
     </aside>
   );

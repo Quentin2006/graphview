@@ -1393,13 +1393,17 @@ export function createRunEngine(opts: RunEngineOptions): {
     return cleared;
   }
 
-  /** Abort a node's previous conversation and wait until its tools have stopped before reusing the node. */
-  async function abortConversation(rec: NodeRunRec): Promise<void> {
+  /** Abort a node's previous conversation and wait until its tools have stopped before reusing the node.
+   *  `keepRoots` is for the steer path, which continues the same conversation after the abort. */
+  async function abortConversation(rec: NodeRunRec, opts?: { keepRoots?: boolean }): Promise<void> {
     if (rec.conversationId === null) return;
     const id = rec.conversationId;
     await abortRegisteredChildren(id).catch(() => {});
     const conv = await harness.conversation(id as never, ctx).catch(() => undefined);
-    if (!conv) return;
+    if (!conv) {
+      if (!opts?.keepRoots) setNodeFileRoots(id, undefined);
+      return;
+    }
     requestedNodeAborts.add(id);
     try {
       await conv.abort(ctx).catch(() => {});
@@ -1412,6 +1416,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       }
     } finally {
       requestedNodeAborts.delete(id);
+      if (!opts?.keepRoots) setNodeFileRoots(id, undefined);
     }
   }
 
@@ -3458,19 +3463,20 @@ export function createRunEngine(opts: RunEngineOptions): {
         idx.graph = name;
         idx.node = nodeId;
       }, ctx);
-      // File-tool roots need the final conversation id; set them for both container and host lanes.
-      if (!legacyHostTests()) {
-        const graphNow = await readGraph(name);
-        const nodeNow = graphNow && nodeOf(graphNow, nodeId);
-        const unsafe = unsafeMounts(nodeNow?.mounts);
-        if (unsafe) throw new Error(`refusing to use mounts: ${unsafe}`);
-        setNodeFileRoots(convId, {
-          readRoots: [(await readRun(name))?.nodes[nodeId]?.workspaceDir ?? projectDir,
-            ...(nodeNow?.mounts ?? []).map((m) => expandMountPath(m.path))],
-          writeRoots: [(await readRun(name))?.nodes[nodeId]?.workspaceDir ?? projectDir,
-            ...(nodeNow?.mounts ?? []).filter((m) => m.mode === "rw").map((m) => expandMountPath(m.path))],
-        });
-      }
+    }
+    // File-tool roots need the final conversation id; set them for both container and host lanes,
+    // on every start (a conversation can be reused after pause/resume or reopen).
+    if (convId !== null && !legacyHostTests()) {
+      const graphNow = await readGraph(name);
+      const nodeNow = graphNow && nodeOf(graphNow, nodeId);
+      const unsafe = unsafeMounts(nodeNow?.mounts);
+      if (unsafe) throw new Error(`refusing to use mounts: ${unsafe}`);
+      setNodeFileRoots(convId, {
+        readRoots: [(await readRun(name))?.nodes[nodeId]?.workspaceDir ?? projectDir,
+          ...(nodeNow?.mounts ?? []).map((m) => expandMountPath(m.path))],
+        writeRoots: [(await readRun(name))?.nodes[nodeId]?.workspaceDir ?? projectDir,
+          ...(nodeNow?.mounts ?? []).filter((m) => m.mode === "rw").map((m) => expandMountPath(m.path))],
+      });
     }
 
     // A reused conversation already has its first message and any merge/commit work in the transcript: continue it,
@@ -3487,7 +3493,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     if ((created || !rec.conversationStarted) && opts.firstMessage && rec.nextNotes && !firstMessage.includes(rec.nextNotes)) firstMessage += `\n\n${rec.nextNotes}`;
     if (rec.loopNote) firstMessage += `\n\n${rec.loopNote}\n\n# Fresh upstream handoffs\n${handoffs.handoffs.join("\n") || "(none)"}`;
     const conv = await harness.conversation(convId as never, ctx);
-    if (!conv) return;
+    if (!conv) { if (convId !== null) setNodeFileRoots(convId, undefined); return; }
     // node_start: startConversation is the single choke point every kind's conversation passes through
     // (milestone excluded inside fireLifecycleHook). Deduped per seq there, so continuations don't re-fire.
     await fireLifecycleHook("node_start", name, nodeId);
@@ -5263,7 +5269,8 @@ Do the work now.`;
         }
         try {
           // (c) Abort the current generation/tool round; the kept steer survives in pi.inbox.
-          await abortConversation(rec);
+          // The same conversation continues below, so keep its file roots.
+          await abortConversation(rec, { keepRoots: true });
           // (d) Still running on the same conversation under the new seq? Otherwise the node ended meanwhile: drop it.
           const after = (await readRun(name))?.nodes[node];
           if (!after || after.status !== "running" || after.conversationId !== rec.conversationId || after.seq !== newSeq) {
@@ -5439,6 +5446,8 @@ Do the work now.`;
         d.lanes = {};
         if (!cleanup.ok) d.notes = [...d.notes, cleanup.error];
       }, ctx);
+      // The run's conversations are no longer live: release their file roots (a reopen re-sets them on start).
+      for (const rec of Object.values(current?.nodes ?? doc.nodes)) if (rec.conversationId !== null) setNodeFileRoots(rec.conversationId, undefined);
       return { ok: true, previousStatus: previous, ...(!cleanup.ok ? { warning: cleanup.error } : {}) };
     },
 

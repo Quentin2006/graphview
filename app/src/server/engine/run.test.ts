@@ -510,6 +510,15 @@ setTimeout(() => process.exit(0), 500);
     expect(classify('bash -c "npm test"').lock).toBe(true); // unwrapped LOCK
     expect(classify("rm x ../y").block).toMatch(/outside the project/); // raw OUTSIDE_WRITE
     expect(classify('bash -c "cp a /tmp/b"').block).toMatch(/outside the project/); // unwrapped OUTSIDE_WRITE
+    expect(classify('cp a "/tmp/b"').block).toMatch(/outside the project/); // quoted absolute path
+    expect(classify("cp a '/tmp/b'").block).toMatch(/outside the project/);
+    expect(classify('mkdir "/tmp/b"').block).toMatch(/outside the project/);
+    expect(classify('mv x "../y"').block).toMatch(/outside the project/); // quoted ../
+    expect(classify("mv x '../y'").block).toMatch(/outside the project/);
+    expect(classify('bash -c \'cp a "/tmp/b"\'').block).toMatch(/outside the project/); // unwrapped quoted
+    expect(classify('cp --target-directory=/tmp/b a').block).toMatch(/outside the project/); // =-glued flag value
+    expect(classify('cp a "local/b"').block).toBeUndefined(); // quoted relative path stays allowed
+    expect(classify('touch "notes.txt"').block).toBeUndefined();
     await setup({ name: "g", goal: "wrapped hold", version: 1, 
       nodes: [node("a", "A", "WRITE src/a.ts|ok; BASH bash -c 'rm -rf x'; SUBMIT", ["src/a.ts"])], edges: [] });
     expect((await post("/api/graphs/g/run")).status).toBe(200);

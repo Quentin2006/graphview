@@ -726,9 +726,14 @@ export function clearProvenance(r: NodeRunRec): void {
   r.outputFp = null;
   r.materialization = null;
   r.cacheState = null;
+  clearInvalidation(r);
+  r.materializedAt = null;
+}
+
+/** Why a kept result can no longer be reused. Cleared whenever the node runs again. */
+export function clearInvalidation(r: NodeRunRec): void {
   r.invalidated = false;
   r.staleReasons = [];
-  r.materializedAt = null;
 }
 
 export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, projectDir = ""): RunDocState | undefined {
@@ -1353,7 +1358,11 @@ export function createRunEngine(opts: RunEngineOptions): {
       r.quotaParked = false;
       r.resumeNote = null;
       // A failed attempt leaves no reusable result: drop its pending fingerprints with the resume state.
+      // A conversation that continues keeps its spec fp: the next attempt resumes it under the spec it was
+      // created with, and fingerprinting it again under a newer graph would misattribute its output.
+      const keptSpecFp = r.conversationId !== null && !r.freshNext ? r.specFp ?? null : null;
       clearProvenance(r);
+      r.specFp = keptSpecFp;
       resolveFailItems(d, nodeId);
     } else failNode(d, nodeId, why);
   }
@@ -1487,8 +1496,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       rec.materialization = materialization;
       rec.cacheState = "executed";
       rec.materializedAt = null;
-      rec.invalidated = false;
-      rec.staleReasons = [];
+      clearInvalidation(rec);
     }
     resolveFailItems(doc, nodeId);
     if (rec.kind === "join") doc.pendingJoins = doc.pendingJoins.filter((id) => id !== nodeId);
@@ -3675,21 +3683,20 @@ export function createRunEngine(opts: RunEngineOptions): {
       const rec = doc?.nodes[nodeId];
       if (!doc || !rec || rec.seq !== seq || rec.status !== "running") return;
       // A resumed conversation keeps the spec it was created with (instructions and skills are resolved
-      // once, at creation). Recomputing here would fingerprint a graph this conversation never saw.
-      if (rec.conversationId !== null && rec.conversationStarted && !rec.freshNext && rec.specFp) return;
-      const spec = await fingerprintSpec(doc, graph, node, rec);
-      const input = spec.ok ? await fingerprintInputs(doc, graph, node, spec.fp) : null;
+      // once, at creation). Recomputing here would fingerprint a graph this conversation never saw; with
+      // no stored spec fp it stays uncacheable rather than being fingerprinted under a newer graph.
+      const continuing = rec.conversationId !== null && rec.conversationStarted && !rec.freshNext;
+      const spec = continuing ? null : await fingerprintSpec(doc, graph, node, rec);
+      const input = spec?.ok ? await fingerprintInputs(doc, graph, node, spec.fp) : null;
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         const r = d.nodes[nodeId];
         if (!r || r.seq !== seq || r.status !== "running") return;
+        // It runs again now, so the previous pass's invalidation no longer describes it.
+        clearProvenance(r);
         r.fpVersion = FP_VERSION;
-        r.specFp = spec.ok ? spec.fp : null;
-        r.inputFp = input?.ok ? input.fp : null;
-        r.outputFp = null;
-        r.materialization = null;
-        r.cacheState = null;
-        r.materializedAt = null;
+        r.specFp = continuing ? rec.specFp ?? null : spec?.ok ? spec.fp : null;
+        r.inputFp = continuing ? rec.inputFp ?? null : input?.ok ? input.fp : null;
       }, ctx);
     } catch (e) {
       console.warn(`[graphview] graph "${name}": fingerprinting node "${nodeId}" at start failed: ${(e as Error).message}`);

@@ -7,9 +7,12 @@ import { join } from "node:path";
 import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
-import { classifyModelFailure, classifyModelFailureKind, clearProviderCooldowns, isAuthModelFailure, isQuotaModelFailure, jitteredDelayMs, MAX_PROVIDER_COOLDOWN_MS, MAX_QUOTA_PARK_MS, MAX_QUOTA_RESUMES, MIN_RETRY_AFTER_MS, parseRetryAfterMs, quotaCooldownMs, quotaParkLimitExceeded, resumeWaitMs } from "./run.ts";
+import { classifyModelFailure, classifyModelFailureKind, clearProviderCooldowns, isAuthModelFailure, isQuotaModelFailure, jitteredDelayMs, MAX_PROVIDER_COOLDOWN_MS, MAX_QUOTA_PARK_MS, MAX_QUOTA_RESUMES, MIN_RETRY_AFTER_MS, parseRetryAfterMs, quotaCooldownMs, quotaParkLimitExceeded, resumeWaitMs, RunDoc } from "./run.ts";
 import { setRunSettings } from "./settings.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
@@ -130,6 +133,17 @@ const post = (path: string, body?: unknown) => json(path, {
   method: "POST", headers: { "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
 });
 const view = async (name: string) => (await json(`/api/graphs/${name}`)).body.live as LiveRunState | null;
+/** Mutate a graph's stored run doc directly (the engine does not own it while the run is paused). */
+async function withRunDoc(name: string, edit: (doc: any) => void): Promise<void> {
+  const storage = await openNodeSqliteStorage(join(dataDir, "graphview.sqlite"));
+  const harness = await Harness.open(storage, { models: flaky.models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+  try {
+    await harness.commit(async (tx) => edit(await tx.doc(RunDoc, name, name)), BACKGROUND_CONTEXT);
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT);
+    await storage.close(BACKGROUND_CONTEXT).catch(() => undefined);
+  }
+}
 const waitDone = (name: string, ms = 30_000) => until(`run ${name} to finish`, async () => {
   const v = await view(name);
   return v && (v.status === "done" || v.status === "attention") ? v : null;
@@ -472,6 +486,53 @@ describe("node conversation resume", () => {
     const done = await waitDone("g");
     expect(done.nodes.a.status).toBe("done");
     expect(done.nodes.a.specFp).toBe(started.nodes.a.specFp);
+  }, 60_000);
+
+  it("an automatic retry that continues the conversation keeps its spec fingerprint", async () => {
+    // The node writes and then ends its turn without submitting: recordFailure retries it in the SAME conversation.
+    await setup(graphOf([agent("a", "BASH sleep 1; WRITE result.txt|ok", ["result.txt"])]));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const started = await until("node started with a spec fingerprint", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.status === "running" && v.nodes.a.specFp ? v : null;
+    });
+    const firstFp = started.nodes.a.specFp;
+    // Edit the graph while the first attempt still runs: the conversation keeps the prompt it was created with,
+    // so re-fingerprinting the retry would record a graph that conversation never saw.
+    const graphPath = join(dir, ".graph", "g", "graph.json");
+    const graphJson = JSON.parse(readFileSync(graphPath, "utf8"));
+    graphJson.nodes[0].prompt = "DIRECTIVE: BASH sleep 1; WRITE result.txt|ok; ASK parked?; SUBMIT";
+    writeFileSync(graphPath, JSON.stringify(graphJson, null, 2));
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("needs-user");
+    expect(done.nodes.a.specFp).toBe(firstFp);
+  }, 60_000);
+
+  it("a start clears an invalidated node's stale reasons through clearProvenance", async () => {
+    await setup(graphOf([agent("a", "BASH sleep 2; WRITE result.txt|ok; SUBMIT", ["result.txt"])]));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("node started", async () => (await view("g"))?.nodes.a?.status === "running" ? true : null);
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+    // Seed while no engine owns the doc: an invalidated record from a downstream re-run.
+    await engine!.close();
+    await withRunDoc("g", (doc) => {
+      doc.nodes.a.invalidated = true;
+      doc.nodes.a.staleReasons = ["upstream"];
+      doc.nodes.a.materialization = { fpVersion: 1, specFp: "old", inputFp: "old", outputFp: "old", commit: "c", tree: "t", outputBlobs: [], attempt: 1, route: null, routeReason: null, containerFp: null, recordedAt: "now" };
+    });
+    engine = await createEngine({ projectDir: dir, dataDir, models: flaky.models, onPropose: async () => ({ ok: true, text: "stub" }) });
+    app = createApp({ projectDir: dir, engine, defaultModel: flaky.model });
+    expect((await view("g"))?.nodes.a?.staleReasons).toEqual(["upstream"]);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const started = await until("node started again", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.status === "running" ? v : null;
+    });
+    // The view must not keep the previous pass's invalidation while the node runs.
+    expect(started.nodes.a.staleReasons).toBeUndefined();
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("done");
+    expect(done.nodes.a.staleReasons).toBeUndefined();
   }, 60_000);
 
   it("Retry clears the previous attempt's fingerprints", async () => {

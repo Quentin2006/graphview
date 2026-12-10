@@ -90,9 +90,9 @@ the base only after the user approves in the inbox (approve defaults to true for
 this model). The milestone `scope` option is dropped or ignored; document how old graphs behave.
 
 E. **Container image.** `.graph/Dockerfile` in the project if present, else bundled
-`app/docker/Dockerfile`, based on `debian:stable-slim` with git, curl, ca-certificates,
+`app/docker/Dockerfile`, based on `debian:stable-slim` pinned by `@sha256:` digest with git, curl, ca-certificates,
 build-essential, python3, python3-pip, python3-venv, Node LTS + npm, ripgrep, jq, iproute2 (for
-`ss`), procps. The bundled image is multi-arch: the Node tarball follows the build architecture (amd64 → x64, arm64 → arm64, via `TARGETARCH` with a `dpkg` fallback). Images tagged by content hash, built lazily with `podman build`, cached. The image
+`ss`), procps. The bundled image is multi-arch: the Node tarball follows the build architecture (amd64 → x64, arm64 → arm64, via `TARGETARCH` with a `dpkg` fallback) and is verified against `SHASUMS256.txt` (`sha256sum -c`) before extraction. Images tagged by content hash, built lazily with `podman build`, cached. The image
 is rebuilt when a merged commit changes `.graph/Dockerfile`, and a lane's container is recreated
 at its next node start (the clone persists; running processes are lost). Nothing is automatic
 about Dockerfile edits: a node that finds a needed tool may add it to `.graph/Dockerfile` itself,
@@ -735,7 +735,7 @@ Existing style: project router under `/api/projects/:pid/...`, `NAME_RE` validat
 
 | Route | Request | Response |
 | --- | --- | --- |
-| `POST /api/projects/:pid/graphs/:name/finish` | none | `{ ok: true, previousStatus: string }` or `{ errors }` (404 no graph, 409 if not finishable) |
+| `POST /api/projects/:pid/graphs/:name/finish` | `{ force?: boolean }` (400 if `force` is present and not a boolean; same for `POST .../run/reset`) | `{ ok: true, previousStatus: string }` or `{ errors }` (400 bad `force`, 404 no graph, 409 if not finishable) |
 | `POST /api/projects/:pid/graphs/:name/reopen` | none | `{ ok: true, status: string }` or `{ errors }` (409 unless `finished`) |
 | `GET /api/projects/:pid/graphs/:name/containers` | none | `{ containers: LaneInspection[] }`; `[]` when graph has no lanes; 404 no graph |
 | `GET /api/projects/:pid/graphs/:name/containers/:lane` | none | `{ container: LaneInspection }` or 404 |
@@ -805,12 +805,12 @@ Update the `propose_graph` example object to show optional `isolation`, `review`
 ## 10. Container image file (`app/docker/Dockerfile`)
 
 ```
-FROM debian:stable-slim
+FROM debian:stable-slim@sha256:a64d9dbf633e2a2503afac76be521dc25d9b5765150b30d31a3914d4ae969cab
 RUN apt-get update && apt-get install -y --no-install-recommends \
       git curl ca-certificates build-essential python3 python3-pip python3-venv \
       ripgrep jq iproute2 procps \
     && rm -rf /var/lib/apt/lists/*
-# Node LTS + npm: install from nodejs.org tarball (curl is present) or NodeSource; pin LTS major.
+# Node LTS + npm: install from nodejs.org tarball, verified against SHASUMS256.txt before extraction; pin LTS major.
 ```
 No `sudo` required (root inside maps to host user). No host env baked in. `.graph/Dockerfile`,
 when present, replaces this file entirely for that project; agents are responsible for their own

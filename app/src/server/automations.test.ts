@@ -443,6 +443,19 @@ describe("AutomationService firing", () => {
     expect(fake.started).toEqual(["nightly-2"]);
   });
 
+  it("template: a symlinked .graph dir is refused, nothing written outside the project", async () => {
+    const fake = fakeFor();
+    const svc = makeService();
+    const outside = mkdtempSync(join(tmpdir(), "gv-automations-outside-"));
+    symlinkSync(outside, join(projectDir, ".graph"), "dir");
+    const rec = await svc.create(graphInput({ target: { kind: "template", name: "nightly" } }));
+    const done = await svc.runNow(rec.id);
+    expect(done.lastOutcome?.kind).toBe("error");
+    expect(done.lastOutcome?.message).toMatch(/\.graph.*symlink/);
+    expect(readdirSync(outside)).toEqual([]);
+    expect(fake.started).toEqual([]);
+  });
+
   it("template: a non-ENOENT readdir failure fails closed with no write and no start", async () => {
     const fake = fakeFor();
     const svc = makeService();

@@ -204,6 +204,22 @@ const PROTECTED_MOUNT_DIRS = [
   "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys", "/var", "/home", "/root",
 ] as const;
 
+// Whole subtrees that hold credentials, keys or process/kernel data: mounting any part exposes them,
+// even read-only (a container can read and exfiltrate a mounted file). Shared with the server's
+// authoritative mirror in server/engine/podman.ts, which applies them to the resolved path.
+export const PROTECTED_MOUNT_SUBTREES = [
+  "/proc", "/sys", "/root",
+  "/etc/ssh", "/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/sudoers.d", "/etc/ssl/private",
+] as const;
+
+// Home-relative credential stores. ~/.config covers Graphview's own credentials.json by default.
+export const PROTECTED_HOME_SUBTREES = [
+  ".ssh", ".aws", ".gnupg", ".kube", ".config", ".docker", ".netrc", ".git-credentials",
+  ".local/share/keyrings", ".password-store",
+] as const;
+
+const insideOrEqual = (root: string, p: string): boolean => p === root || p.startsWith(root + "/");
+
 /**
  * Why a host mount path is unsafe, or null. Unlike pathProblem() this accepts absolute and "~" paths:
  * mounts are host paths deliberately bind-mounted into containers at the same absolute path.
@@ -217,13 +233,38 @@ export function mountProblem(
   if (path.includes("\0")) return "contains a NUL character";
   if (!path.startsWith("/") && !path.startsWith("~")) return "must be absolute or start with ~";
   if (path.split(/[\\/]/).includes("..")) return 'contains a ".." segment';
-  const expanded = path === "~" || path.startsWith("~/") ? home.replace(/\/+$/, "") + path.slice(1) : path;
-  const normalized = expanded.replace(/\/+$/, "") || "/";
-  if (normalized === "/" || normalized === "~" || normalized === home.replace(/\/+$/, "")) return "is the home directory or filesystem root";
+  const homeRoot = normalizePath(home);
+  const expanded = path === "~" ? homeRoot
+    : path.startsWith("~/") || path.startsWith("~\\") ? homeRoot + "/" + path.slice(2)
+    : path;
+  // Lexical only (no fs in the browser): collapse "//", "." and trailing slashes. The server's
+  // canonicalMountPath resolves symlinks before applying the same rules.
+  const normalized = normalizePath(expanded) || "/";
+  if (normalized === "/" || normalized === "~" || normalized === homeRoot) return "is the home directory or filesystem root";
   for (const dir of PROTECTED_MOUNT_DIRS) {
     if (normalized === dir) return `is the protected system directory "${dir}"`;
     // A parent of a protected directory would expose it (e.g. mounting "/" or "/us").
     if (dir.startsWith(normalized + "/")) return `is a parent of the protected system directory "${dir}"`;
+  }
+  // Children of a protected directory are usually fine (/etc/hosts, /var/log/app), but a subtree
+  // that holds secrets or kernel data must not be mounted at any depth.
+  for (const dir of PROTECTED_MOUNT_SUBTREES) {
+    if (insideOrEqual(dir, normalized)) return `is inside the protected directory "${dir}"`;
+    // A parent of it would expose the same subtree (e.g. "/etc/ssl" exposes "/etc/ssl/private").
+    if (dir.startsWith(normalized + "/")) return `is a parent of the protected directory "${dir}"`;
+  }
+  for (const seg of PROTECTED_HOME_SUBTREES) {
+    const dir = `${homeRoot}/${seg}`;
+    if (insideOrEqual(dir, normalized)) return `is inside the protected home directory "~/${seg}"`;
+    if (dir.startsWith(normalized + "/")) return `is a parent of the protected home directory "~/${seg}"`;
+  }
+  // GRAPHVIEW_CONFIG_DIR may point the credentials outside ~/.config (tests, custom installs).
+  // Both the directory itself and any parent of it would expose the credentials.
+  const configDir = typeof process !== "undefined" ? process.env.GRAPHVIEW_CONFIG_DIR : undefined;
+  if (configDir) {
+    const cfg = normalizePath(configDir);
+    if (insideOrEqual(cfg, normalized) || cfg.startsWith(normalized + "/"))
+      return "is Graphview's config directory or a parent of it";
   }
   return null;
 }

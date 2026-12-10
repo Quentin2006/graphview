@@ -1,5 +1,5 @@
 // Condition / route-end-to-end tests: deterministic faux agents that submit a route, in a temp folder.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,6 +9,7 @@ import { createEngine, type Engine } from "./engine.ts";
 import { runSettings, setRunSettings } from "./settings.ts";
 import { startWorker, stopWorker } from "../testing/worker.ts";
 import { nodeModels } from "../testing/nodemodels.ts";
+import { agent as laneAgent, deliveryFixture, edge as laneEdge, graphOf } from "../testing/delivery.ts";
 import type { Graph, GraphNode, ConditionSpec } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
 
@@ -152,6 +153,26 @@ describe("condition routing", { timeout: 90_000 }, () => {
     expect(v.nodes.check).toMatchObject({ status: "done", route: "fail" });
     expect(v.nodes.pass.status).toBe("skipped");
     expect(v.nodes.final.status).toBe("skipped");
+  });
+
+  it("publishes the lane to the graph branch when the chosen route ends the path", async () => {
+    const run = deliveryFixture(graphOf([
+      laneAgent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]),
+      laneAgent("c", "ROUTE stop|path ends", [], {
+        kind: "condition",
+        condition: { routes: [{ name: "go", description: "continue" }, { name: "stop", description: "stop here" }] },
+      }),
+      laneAgent("b", "WRITE b.txt|B; SUBMIT", ["b.txt"]),
+    ], [laneEdge("a", "c"), { ...laneEdge("c", "b"), route: "go" }]));
+    try {
+      await run.open();
+      await run.start();
+      const v = await run.done();
+      expect(v.nodes.c).toMatchObject({ status: "done", route: "stop" });
+      expect(v.nodes.b.status).toBe("skipped");
+      expect(run.git(["show", "gv/delivery/l/a:a.txt"])).toBe("A");
+      expect(run.git(["show", `${run.branch}:a.txt`])).toBe("A");
+    } finally { await run.dispose(); vi.unstubAllEnvs(); }
   });
 
   it("merges if/else paths into one node that runs once", async () => {

@@ -4912,6 +4912,14 @@ Do the work now.`;
         const conv = doc.nodes[id]?.conversationId;
         if (conv !== null && conv !== undefined) folds.set(id, await foldedArchivedUsage(name, id, conv));
       }
+      // Stop each discarded conversation (parked tools, subagent/host-review children, active
+      // checks) before the reset commit points the record at a new one, exactly like retryNode.
+      for (const id of reset) {
+        const rec = doc.nodes[id];
+        if (!rec || rec.conversationId === null) continue;
+        markSuperseded(name, id, rec.seq);
+        await abortConversation(rec);
+      }
       const statuses = Object.fromEntries(Object.entries(doc.nodes).map(([id, r]) => [id, r.status]));
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);

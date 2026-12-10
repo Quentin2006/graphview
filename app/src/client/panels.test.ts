@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import type { Graph, GraphNode } from "../shared/types.ts";
 import { projectApi } from "./api.ts";
 import { diffGraph } from "../shared/graphdiff.ts";
-import { ArchitectPanel, NodePanel } from "./Panels.tsx";
+import { ArchitectPanel, NodePanel, panelStreamUrl } from "./Panels.tsx";
 import { FieldList, ProposalDiff } from "./ProposalDiff.tsx";
 
 const node: GraphNode = {
@@ -193,5 +193,16 @@ describe("node and Architect controls", () => {
     }));
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*>Apply<\/button>/);
     expect(html).not.toContain("<textarea");
+  });
+
+  it("releases the SSE connection of a kept-mounted panel while it is hidden", () => {
+    const nodeStream = "http://example.com/api/graphs/g/nodes/n/stream";
+    const architectStream = "http://example.com/api/graphs/g/architect/stream";
+    expect(panelStreamUrl(nodeStream, true)).toBe("");
+    expect(panelStreamUrl(architectStream, true)).toBe("");
+    // Visible panels keep their stream, and a panel with no stream stays empty.
+    expect(panelStreamUrl(nodeStream, false)).toBe(nodeStream);
+    expect(panelStreamUrl(architectStream, false)).toBe(architectStream);
+    expect(panelStreamUrl("", false)).toBe("");
   });
 });

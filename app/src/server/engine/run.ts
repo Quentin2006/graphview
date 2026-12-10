@@ -138,10 +138,9 @@ export function clearProviderCooldowns(cooldowns: Record<string, string>, keys: 
   return Object.fromEntries(Object.entries(cooldowns).filter(([k]) => !drop.has(k)));
 }
 
-/** True when an attempt has parked on quota too many times consecutively or too long in total. */
-export function quotaParkLimitExceeded(quotaResumes: number, quotaSinceMs: number | null, nowMs: number): boolean {
-  if (quotaResumes >= MAX_QUOTA_RESUMES) return true;
-  return quotaSinceMs !== null && Number.isFinite(quotaSinceMs) && nowMs - quotaSinceMs >= MAX_QUOTA_PARK_MS;
+/** True when an attempt has parked on quota too many times or too long in total (parked time only, never work time). */
+export function quotaParkLimitExceeded(quotaResumes: number, quotaParkedMs: number): boolean {
+  return quotaResumes >= MAX_QUOTA_RESUMES || quotaParkedMs >= MAX_QUOTA_PARK_MS;
 }
 
 const FATAL_MODEL_FAILURE = [
@@ -207,7 +206,12 @@ export function quotaCooldownMs(quotaResumes: number, text?: string, rand: () =>
   const delays = resumeDelays();
   const last = delays[delays.length - 1] ?? 60_000;
   const base = Math.min(MAX_PROVIDER_COOLDOWN_MS, last * 2 ** Math.min(3, Math.max(0, quotaResumes)));
-  return jitteredDelayMs(base, rand);
+  return Math.max(MIN_RETRY_AFTER_MS, jitteredDelayMs(base, rand));
+}
+
+/** Delay before a transient resume, floored so a zero Retry-After or a configured 0 ms delay never tight-loops. */
+export function resumeWaitMs(resumes: number, retryAfterMs: number | null = null, rand: () => number = Math.random): number {
+  return Math.max(MIN_RETRY_AFTER_MS, retryAfterMs ?? jitteredDelayMs(resumeDelay(resumes), rand));
 }
 
 export type ModelFailureClassification =
@@ -377,8 +381,8 @@ export type NodeRunRec = {
   resumes: number;
   /** Consecutive quota/rate-limit cooldowns in this attempt; escalates the wait, never spends an attempt. */
   quotaResumes: number;
-  /** ISO time of the first quota park in this consecutive run; bounds total parked time. Null when not parking. */
-  quotaSince: string | null;
+  /** Total time parked on quota in this attempt; bounds how long a dead provider can hold the run. */
+  quotaParkedMs: number;
   /** True while the pending resume is a quota cooldown (not a short transient resume). */
   quotaParked: boolean;
   /** ISO due time of a pending automatic resume; null while none is pending. */
@@ -646,7 +650,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     commandTaskId: r.commandTaskId ?? null,
     resumes: r.resumes ?? 0,
     quotaResumes: r.quotaResumes ?? 0,
-    quotaSince: r.quotaSince ?? null,
+    quotaParkedMs: r.quotaParkedMs ?? 0,
     quotaParked: r.quotaParked ?? false,
     resumeAt: r.resumeAt ?? null,
     lastModelError: r.lastModelError ?? null,
@@ -1246,7 +1250,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       r.freshNext = r.conversationId === null || /context (?:window|length)|maximum context length|prompt is too long/i.test(why);
       r.resumes = 0;
       r.quotaResumes = 0;
-      r.quotaSince = null;
+      r.quotaParkedMs = 0;
       r.quotaParked = false;
       r.resumeNote = null;
       resolveFailItems(d, nodeId);
@@ -4144,7 +4148,19 @@ Do the work now.`;
       // A pending resume survived a restart; its timer is re-armed by the pass below.
       return true;
     }
-    if (!err) return false;
+    if (!err) {
+      // A clean settle breaks the consecutive quota run: the next failure gets a fresh park budget.
+      if ((rec.quotaResumes ?? 0) > 0 || (rec.quotaParkedMs ?? 0) > 0)
+        await harness.commit(async (tx) => {
+          const d = await runDoc(tx, name);
+          const r = d.nodes[id];
+          if (!r || r.notifyKey !== rec.notifyKey) return;
+          r.quotaResumes = 0;
+          r.quotaParkedMs = 0;
+          r.quotaParked = false;
+        }, ctx);
+      return false;
+    }
     // Resolve the model this conversation used, for the per-provider cooldown key.
     const modelKey = rec.conversationModel ?? undefined;
     await harness.commit(async (tx) => {
@@ -4154,13 +4170,13 @@ Do the work now.`;
       if (failure?.kind === "quota") {
         const key = r.conversationModel ?? modelKey ?? "unknown";
         const now = Date.now();
-        const sinceMs = r.quotaSince ? Date.parse(r.quotaSince) : null;
-        if (quotaParkLimitExceeded(r.quotaResumes ?? 0, sinceMs, now)) {
+        const parkedMs = r.quotaParkedMs ?? 0;
+        const delay = quotaCooldownMs(r.quotaResumes ?? 0, `${err.reason} ${err.detail}`);
+        if (quotaParkLimitExceeded(r.quotaResumes ?? 0, parkedMs + delay)) {
           // Bounded parking: fall back to the normal failure path instead of hanging the run forever.
-          const parkedSec = sinceMs !== null && Number.isFinite(sinceMs) ? Math.round((now - sinceMs) / 1000) : 0;
-          const why = `Model error: quota/rate limit still exhausted after ${r.quotaResumes ?? 0} cooldown park(s) totalling ~${parkedSec}s — stopped parking (${failure.text}). Check the provider quota/balance, then Retry.`;
+          const why = `Model error: quota/rate limit still exhausted after ${r.quotaResumes ?? 0} cooldown park(s) totalling ~${Math.round(parkedMs / 1000)}s — stopped parking (${failure.text}). Check the provider quota/balance, then Retry.`;
           r.quotaParked = false;
-          r.quotaSince = null;
+          r.quotaParkedMs = 0;
           r.submitted = false;
           const cooldowns = { ...d.providerCooldowns };
           delete cooldowns[key];
@@ -4168,10 +4184,9 @@ Do the work now.`;
           recordFailure(d, id, why);
         } else {
           // Circuit breaker: park until the provider cools down. No attempt, no resume budget spent.
-          const delay = quotaCooldownMs(r.quotaResumes ?? 0, `${err.reason} ${err.detail}`);
           const until = new Date(now + delay).toISOString();
           r.quotaResumes = (r.quotaResumes ?? 0) + 1;
-          if (!r.quotaSince) r.quotaSince = new Date(now).toISOString();
+          r.quotaParkedMs = parkedMs + delay;
           r.quotaParked = true;
           r.resumeAt = until;
           r.lastModelError = failure.text;
@@ -4180,8 +4195,7 @@ Do the work now.`;
           r.resumeNote = `[Graphview] The previous model call hit a quota/rate limit (${failure.text}). Your work so far is intact: continue exactly where you left off and finish with ${finishTool(r.kind)}.`;
         }
       } else if (transient && r.resumes < maxResumes()) {
-        const retryAfter = parseRetryAfterMs(`${err.reason} ${err.detail}`);
-        const delay = retryAfter !== null ? retryAfter : jitteredDelayMs(resumeDelay(r.resumes));
+        const delay = resumeWaitMs(r.resumes, parseRetryAfterMs(`${err.reason} ${err.detail}`));
         r.resumes = r.resumes + 1;
         r.quotaParked = false;
         r.resumeAt = new Date(Date.now() + delay).toISOString();
@@ -4210,10 +4224,23 @@ Do the work now.`;
    * Submit a due resume into the SAME conversation with a fresh requestId/notify key, so the run task waits on its
    * new SubmissionSettled signal. Everything else about the node (attempt, conversationId) stays put.
    */
+  const capWakeTimers = new Map<string, NodeJS.Timeout>();
+  /** A due resume skipped because every slot is busy is retried shortly (its own settle may not wake us). */
+  function armCapWake(name: string): void {
+    if (capWakeTimers.has(name)) return;
+    const timer = setTimeout(() => { capWakeTimers.delete(name); void wakeRun(name).catch(() => {}); }, 1_000);
+    timer.unref();
+    capWakeTimers.set(name, timer);
+  }
+
   const submitResumes = async (name: string, runTaskId: number): Promise<void> => {
     const doc = await readRun(name);
     if (!doc) return;
     const now = Date.now();
+    const cap = runSettings().parallelCap;
+    // A resume is a real model call: only submit while a slot is free. Nodes with a pending
+    // resume (parked or due) hold no slot; each submission below takes one.
+    let active = Object.values(doc.nodes).filter((r) => r.status === "running" && !r.resumeAt).length;
     for (const [id, r] of Object.entries(doc.nodes)) {
       if (r.status !== "running" || !r.resumeAt || Date.parse(r.resumeAt) > now || !LLM_KINDS.has(r.kind)) continue;
       // A later quota hit on this provider/model may have extended the cooldown past this resume.
@@ -4226,6 +4253,7 @@ Do the work now.`;
         await armResumes(name).catch(() => {});
         continue;
       }
+      if (active >= cap) { armCapWake(name); continue; }
       const graph = await readGraph(name);
       const node = graph && nodeOf(graph, id);
       const conv = r.conversationId !== null
@@ -4264,6 +4292,7 @@ Do the work now.`;
         d.nodes[id].submitted = true;
         d.nodes[id].resumeNote = null;
       }, ctx);
+      active += 1;
     }
   };
 
@@ -4565,7 +4594,7 @@ Do the work now.`;
       attempt: 0, maxAttempts: runSettings().maxAttempts, exitCode: null, commandTaskId: null,
       route: null, routeReason: null, loopPasses: {}, loopPending: false, loopNote: null, loopCompactionId: null, checkFailures: 0,
 
-      resumes: 0, quotaResumes: 0, quotaSince: null, quotaParked: false, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
+      resumes: 0, quotaResumes: 0, quotaParkedMs: 0, quotaParked: false, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
       isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
       lane: null, branch: null, inputsMerged: false, mergeConflict: null, usage: null, usageArchived: emptyNodeUsage(), reviewSnapshot: null, rejectedReview: null, milestoneResolver: null,
       checkpointStartSha: null, checkpointLastSha: null, terminalHook: null,
@@ -4577,6 +4606,8 @@ Do the work now.`;
       const doc = await runDoc(tx, name);
       const graph = await readGraph(name);
       doc.status = "running";
+      // Expired cooldowns are history; keep only ones still in force.
+      doc.providerCooldowns = Object.fromEntries(Object.entries(doc.providerCooldowns ?? {}).filter(([, v]) => Date.parse(v) > Date.now()));
       for (const node of graph?.nodes ?? []) {
         if (!doc.nodes[node.id]) doc.nodes[node.id] = newNodeRec(node);
       }
@@ -4798,6 +4829,8 @@ Do the work now.`;
           d.nodes[id].resumeNote = `[Graphview] The run was paused and has resumed. Continue where you left off, keep your existing work intact and finish with ${finishTool(r.kind)}.`;
         }
         d.inbox = d.inbox.map((i) => (running.some(([id]) => id === i.node) && !i.resolved && i.kind !== "raise" ? { ...i, resolved: true } : i));
+        // A pause stops every model call: the breaker's cooldowns are stale and must not block the next Run.
+        d.providerCooldowns = {};
       }, ctx);
       for (const [, r] of running) await abortConversation(r);
       // Tools are stopped and the tree is stable: checkpoint each paused lane's work so far.
@@ -4990,7 +5023,7 @@ Do the work now.`;
         r.resumeAt = null;
         r.resumes = 0;
         r.quotaResumes = 0;
-        r.quotaSince = null;
+        r.quotaParkedMs = 0;
         r.quotaParked = false;
         r.lastModelError = null;
         // A manual Retry grants one more attempt beyond the automatic budget.
@@ -5057,7 +5090,7 @@ Do the work now.`;
           const folded = folds.get(id);
           if (folded) { r.usageArchived = folded; r.usage = folded; }
           r.freshNext = true;
-          r.resumeAt = null; r.resumes = 0; r.quotaResumes = 0; r.quotaSince = null; r.quotaParked = false; r.lastModelError = null;
+          r.resumeAt = null; r.resumes = 0; r.quotaResumes = 0; r.quotaParkedMs = 0; r.quotaParked = false; r.lastModelError = null;
           // Target mirrors retryNode (attempt+1, only if it had attempts); downstream nodes are
           // invalidated by the upstream re-run, so their attempt count restarts at 0.
           r.attempt = id === node ? (r.attempt > 0 ? r.attempt + 1 : 0) : 0;

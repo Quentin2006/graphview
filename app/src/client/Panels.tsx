@@ -1400,6 +1400,9 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
     </div>;
   } else if (status === "skipped") {
     composer = <SkippedNote />;
+  } else if (status === "waiting" && live?.model && providerCooldowns?.[live.model] && Date.parse(providerCooldowns[live.model]!) > Date.now()) {
+    // A waiting node may be blocked only by its provider's cooldown: show why instead of nothing.
+    composer = <ResumeNotice live={live} providerCooldowns={providerCooldowns} />;
   } else if (status === "running") {
     composer = <>
       {(live?.resumeAt || (live?.model && providerCooldowns?.[live.model] && Date.parse(providerCooldowns[live.model]!) > Date.now())) && live && <ResumeNotice live={live} providerCooldowns={providerCooldowns} />}

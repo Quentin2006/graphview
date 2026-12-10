@@ -9,7 +9,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
-import { classifyModelFailure, classifyModelFailureKind, clearProviderCooldowns, isAuthModelFailure, isQuotaModelFailure, jitteredDelayMs, MAX_PROVIDER_COOLDOWN_MS, MAX_QUOTA_PARK_MS, MAX_QUOTA_RESUMES, MIN_RETRY_AFTER_MS, parseRetryAfterMs, quotaCooldownMs, quotaParkLimitExceeded } from "./run.ts";
+import { classifyModelFailure, classifyModelFailureKind, clearProviderCooldowns, isAuthModelFailure, isQuotaModelFailure, jitteredDelayMs, MAX_PROVIDER_COOLDOWN_MS, MAX_QUOTA_PARK_MS, MAX_QUOTA_RESUMES, MIN_RETRY_AFTER_MS, parseRetryAfterMs, quotaCooldownMs, quotaParkLimitExceeded, resumeWaitMs } from "./run.ts";
 import { setRunSettings } from "./settings.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
@@ -197,23 +197,31 @@ describe("classifyModelFailure", () => {
     expect(jitteredDelayMs(0, () => 1)).toBe(0);
     // Retry-After wins verbatim over the escalating base.
     expect(quotaCooldownMs(3, "HTTP 429 Retry-After: 7", () => 1)).toBe(7000);
-    // Test delays are [10,10,10,10,10]: base is the last delay, doubling per consecutive quota failure.
-    expect(quotaCooldownMs(0, "insufficient quota", () => 0)).toBe(10);
-    expect(quotaCooldownMs(1, "insufficient quota", () => 0)).toBe(20);
-    expect(quotaCooldownMs(9, "insufficient quota", () => 0)).toBe(80);
+    // Test delays are [10,10,10,10,10]: base is the last delay, doubling per consecutive quota failure,
+    // never below the minimum (a tiny or configured-zero delay must not tight-loop).
+    expect(quotaCooldownMs(0, "insufficient quota", () => 0)).toBe(MIN_RETRY_AFTER_MS);
+    expect(quotaCooldownMs(1, "insufficient quota", () => 0)).toBe(MIN_RETRY_AFTER_MS);
+    expect(quotaCooldownMs(9, "insufficient quota", () => 0)).toBe(MIN_RETRY_AFTER_MS);
     for (let i = 0; i < 50; i++) {
       const d = quotaCooldownMs(2, "quota exceeded");
-      expect(d).toBeGreaterThanOrEqual(40);
-      expect(d).toBeLessThanOrEqual(50);
+      expect(d).toBeGreaterThanOrEqual(MIN_RETRY_AFTER_MS);
+      expect(d).toBeLessThanOrEqual(MIN_RETRY_AFTER_MS + 10);
     }
+    // A user-configured zero delay is floored too, for both the quota and the transient path.
+    process.env.GV_RESUME_DELAYS_MS = "[0]";
+    expect(quotaCooldownMs(0, "insufficient quota", () => 0)).toBe(MIN_RETRY_AFTER_MS);
+    expect(resumeWaitMs(0, null, () => 0)).toBe(MIN_RETRY_AFTER_MS);
+    expect(resumeWaitMs(0, 0)).toBe(MIN_RETRY_AFTER_MS);
+    expect(resumeWaitMs(0, 5_000)).toBe(5_000);
   });
-  it("quota parking is bounded in consecutive parks and total parked time", () => {
-    const now = 1_000_000_000;
-    expect(quotaParkLimitExceeded(0, null, now)).toBe(false);
-    expect(quotaParkLimitExceeded(MAX_QUOTA_RESUMES - 1, now, now)).toBe(false);
-    expect(quotaParkLimitExceeded(MAX_QUOTA_RESUMES, now, now)).toBe(true);
-    expect(quotaParkLimitExceeded(1, now - MAX_QUOTA_PARK_MS, now)).toBe(true);
-    expect(quotaParkLimitExceeded(1, now - MAX_QUOTA_PARK_MS + 1, now)).toBe(false);
+  it("quota parking is bounded in parks and parked time, never in time spent working", () => {
+    expect(quotaParkLimitExceeded(0, 0)).toBe(false);
+    expect(quotaParkLimitExceeded(MAX_QUOTA_RESUMES - 1, 0)).toBe(false);
+    expect(quotaParkLimitExceeded(MAX_QUOTA_RESUMES, 0)).toBe(true);
+    expect(quotaParkLimitExceeded(1, MAX_QUOTA_PARK_MS)).toBe(true);
+    expect(quotaParkLimitExceeded(1, MAX_QUOTA_PARK_MS - 1)).toBe(false);
+    // Only parked time accumulates: a node that parked briefly and then worked for hours is not over the bound.
+    expect(quotaParkLimitExceeded(1, 60_000)).toBe(false);
     expect(MAX_QUOTA_RESUMES).toBeGreaterThan(0);
     expect(MAX_QUOTA_PARK_MS).toBeGreaterThan(0);
   });
@@ -372,6 +380,31 @@ describe("node conversation resume", () => {
     expect(done.nodes.b).toMatchObject({ status: "done", attempt: 1 });
   }, 60_000);
 
+  it("a due quota resume waits for a free slot instead of running beside the healthy node (cap 1)", async () => {
+    const a = agent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]);
+    const b = { ...agent("b", "ASK waiting; WRITE b.txt|B; SUBMIT", ["b.txt"]), model: "other-faux/faux-1" };
+    await setup(graphOf([a, b], 1), 1, false, "HTTP 429 insufficient_quota Retry-After: 1", /WRITE a\.txt/);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    // B holds the only slot (parked on a question) while A's cooldown runs out.
+    const asked = await until("B parked on a question while A cools down", async () => {
+      const v = await view("g");
+      const q = v?.inbox.find((i) => i.node === "b" && i.kind === "question" && !i.resolved);
+      return q && v?.nodes.a?.resumeAt && v.nodes.b?.status === "running" ? { v, q } : null;
+    });
+    await until("A's cooldown is due", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.resumeAt && Date.parse(v.nodes.a.resumeAt) <= Date.now() ? true : null;
+    });
+    await sleep(500); // a submit that ignored the cap would have finished A by now
+    const mid = (await view("g"))!;
+    expect(mid.nodes.b.status).toBe("running");
+    expect(mid.nodes.a.status).not.toBe("done");
+    expect(await engine!.run.answerQuestion("g", "b", asked.q.taskId!, "go")).toBe(true);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("done");
+    expect(done.nodes.b.status).toBe("done");
+  }, 60_000);
+
   it("manual Retry clears a stale provider cooldown and a parked node can be retried", async () => {
     await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 1, false, "HTTP 429 insufficient_quota Retry-After: 30");
     expect((await post("/api/graphs/g/run")).status).toBe(200);
@@ -382,6 +415,23 @@ describe("node conversation resume", () => {
     expect(Object.keys(parked.providerCooldowns ?? {})).toEqual([`${flaky.model.provider}/${flaky.model.modelId}`]);
     expect((await post("/api/graphs/g/nodes/a/retry")).status).toBe(200);
     // The 30s cooldown is gone: the node retries now and finishes well before it would have expired.
+    const done = await waitDone("g", 20_000);
+    expect(done.nodes.a.status).toBe("done");
+    expect(done.providerCooldowns ?? {}).toEqual({});
+  }, 60_000);
+
+  it("pause drops provider cooldowns so Run continues before the parked cooldown expires", async () => {
+    await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 1, false, "HTTP 429 insufficient_quota Retry-After: 30");
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const parked = await until("node parked on long cooldown", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.status === "running" && v.nodes.a.quotaParked && v.nodes.a.resumeAt && Date.parse(v.nodes.a.resumeAt) > Date.now() + 10_000 ? v : null;
+    });
+    expect(Object.keys(parked.providerCooldowns ?? {})).toEqual([`${flaky.model.provider}/${flaky.model.modelId}`]);
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+    expect((await view("g"))!.providerCooldowns ?? {}).toEqual({});
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    // The 30s cooldown is gone: the run continues now instead of waiting it out.
     const done = await waitDone("g", 20_000);
     expect(done.nodes.a.status).toBe("done");
     expect(done.providerCooldowns ?? {}).toEqual({});

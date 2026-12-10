@@ -536,7 +536,8 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
   const effRightEdge = Math.max(rightEdge, ...rects.map((r) => r.x + r.w), 0);
   const minimapShown = minimapPref === "on" || (minimapPref === "auto" && shown.nodes.length > 6);
   const fitPadding = narrow ? 16 : { top: loops.length ? 32 : 24, bottom: minimapShown ? 140 : 24, left: 24,
-    right: (minimapShown ? 190 : 24) + (loops.length ? 48 + (loops.length - 1) * 44 + 80 : 0) };
+    // 226 = minimap width 170 + its margin-right 56 (canvas.css), so fitted content clears it.
+    right: (minimapShown ? 226 : 24) + (loops.length ? 48 + (loops.length - 1) * 44 + 80 : 0) };
   // Seam: RF 13 Controls has no aria-hidden passthrough (buttons carry their own
   // aria-labels; the inner SVGs are decorative) and MiniMap types aria-* props it
   // never spreads onto its svg. Hide the mounted decorative SVGs imperatively;

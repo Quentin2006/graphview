@@ -6,8 +6,9 @@ import { isHeldStatus, ST, type RunNodeStatus } from "./status.ts";
 import { graphTitle } from "../shared/graphTitle.ts";
 import { backEdges, validateGraph } from "../shared/validate.ts";
 import { openGraphState, startDraftState } from "./draft.ts";
+import { createDraftPersist, type DraftPersist } from "./draftPersist.ts";
 import { api, ApiError, humanError, isNetworkError, projectApi, type GraphData, type GraphSummary, type ProjectSummary } from "./api.ts";
-import { Canvas, type CanvasMode, type Selection } from "./Canvas.tsx";
+import { Canvas, type CanvasMode, type FitPadding, type Selection } from "./Canvas.tsx";
 import { buildPlanDiagramHtml } from "./PlanDiagram.tsx";
 import { graphAccessFlags } from "./proposalDiff.ts";
 import { diffGraph } from "../shared/graphdiff.ts";
@@ -23,7 +24,7 @@ import { useModels } from "./settingsApi.ts";
 import { Icon, Sidebar, type ActivityRow, type NotifyState } from "./Sidebar.tsx";
 import { Palette, type PaletteAction } from "./Palette.tsx";
 import { usageAmountLabel, usageTitle } from "./kinds.ts";
-import { isNeverRunGraph, searchGraphs, splitFlatGraphs } from "./sidebarOrder.ts";
+import { isNeverRunGraph, pruneProjectLists, searchGraphs, splitFlatGraphs } from "./sidebarOrder.ts";
 import type { LibrarySummary, PartEntry } from "../shared/library.ts";
 import type { Graph } from "../shared/types.ts";
 
@@ -204,6 +205,7 @@ function LibraryDialog({ projectId, hasGraphs, onClose, onUseTemplate, insertDis
   const [savingTpl, setSavingTpl] = useState(false);
   const [savedNote, setSavedNote] = useState("");
   const [importError, setImportError] = useState("");
+  const [importUrl, setImportUrl] = useState("");
   const [importing, setImporting] = useState(false);
   const importRef = useRef<HTMLInputElement>(null);
   const downOnBackdrop = useRef(false);
@@ -333,6 +335,18 @@ function LibraryDialog({ projectId, hasGraphs, onClose, onUseTemplate, insertDis
       setImportError(e instanceof ApiError ? e.errors.join("; ") : humanError(e));
     } finally { setImporting(false); }
   };
+  const onImportUrl = async () => {
+    const url = importUrl.trim();
+    if (!projectId || importing || !url) return;
+    setImportError(""); setImporting(true);
+    try {
+      const result = await projectApi(projectId).importGraphFromUrl(url);
+      if (onOpenGraph) onOpenGraph(projectId, result.name);
+      else { onAnnounce?.(`Imported graph ${result.title}`); onClose(); }
+    } catch (e) {
+      setImportError(e instanceof ApiError ? e.errors.join("; ") : humanError(e));
+    } finally { setImporting(false); }
+  };
   return (
     <div className="set-backdrop"
       onMouseDown={(e) => { downOnBackdrop.current = e.target === e.currentTarget; }}
@@ -382,6 +396,10 @@ function LibraryDialog({ projectId, hasGraphs, onClose, onUseTemplate, insertDis
               <button type="button" className="sm" disabled={!projectId || !currentGraph} onClick={openSaveTemplate}>Save current graph as template…</button>
               <input ref={importRef} type="file" accept=".json,application/json" style={{ display: "none" }} aria-label="Import graph bundle file" onChange={(e) => { void onImportFile(e.currentTarget); }} />
               <button type="button" className="sm" disabled={!projectId || importing} onClick={() => importRef.current?.click()}>{importing ? "Importing…" : "Import graph bundle…"}</button>
+              <input aria-label="Import graph from URL" placeholder="https://example.com/graph.json" value={importUrl} disabled={!projectId || importing}
+                onChange={(e) => setImportUrl(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter") void onImportUrl(); }} />
+              <button type="button" className="sm" disabled={!projectId || importing || !importUrl.trim()} onClick={() => void onImportUrl()}>{importing ? "Importing…" : "Import from URL"}</button>
               {!currentGraph && <span className="set-help">Open a saved graph to save it as a template.</span>}
             </div>
             {savedNote && <div className="set-note">{savedNote}</div>}
@@ -581,13 +599,14 @@ export function App() {
   const [sel, setSel] = useState<Selection>({ type: "architect" });
   /** Right-panel tab; selection changes drive it, tab clicks only move this (the canvas selection stays). */
   const [panelTab, setPanelTab] = useState<PanelTab>("chat");
-  const [referencedIds, setReferencedIds] = useState<string[]>([]);
+  // The graph a ref set belongs to travels with it, so a debounced write can never save graph A's ids under graph B's key.
+  const [{ key: refsKey, ids: referencedIds }, setRefsState] = useState<{ key: string | null; ids: string[] }>({ key: null, ids: [] });
   const toggleRef = (id: string) => {
     // Belt-and-braces vs Canvas: proposed-only ids are filtered from chips/canvas, so never strand them in referencedIds.
     if (!data?.graph.nodes.some((n) => n.id === id)) return;
-    setReferencedIds((prev) => prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]);
+    setRefsState((prev) => ({ ...prev, ids: prev.ids.includes(id) ? prev.ids.filter((x) => x !== id) : [...prev.ids, id] }));
   };
-  const setRefs = useCallback((ids: string[]) => setReferencedIds(ids), []);
+  const setRefs = useCallback((ids: string[]) => setRefsState((prev) => ({ ...prev, ids })), []);
   const [error, setError] = useState("");
   /** Persistent graph-detail load failure (Retry-able empty state); unlike `error` it does not auto-expire. */
   const [loadError, setLoadError] = useState("");
@@ -672,6 +691,8 @@ export function App() {
   const [seenProposalKey, setSeenProposalKey] = useState<string | null>(null);
   /** RF instance captured inside ReactFlowProvider (FlowCapture); null until the canvas mounts. */
   const flowRef = useRef<FlowInstance | null>(null);
+  /** Canvas's minimap/loop-aware fit padding (kept current by Canvas); fallback only until it first renders. */
+  const fitPaddingRef = useRef<FitPadding>(0.12);
   /** Node to pan to on entering Proposed mode (warning jump); cleared once panned. */
   const pendingPanRef = useRef<string | null>(null);
   const prevCanvasModeRef = useRef<CanvasMode>("current");
@@ -959,6 +980,19 @@ export function App() {
     return () => { clearInterval(timer); document.removeEventListener("visibilitychange", poll); };
   }, [pollKey, refreshProjectGraphs, refreshProjects, refresh]);
 
+  // A missing folder (or a project removed in another tab) leaves the poll key, so its
+  // graph list is never refreshed again: drop it, or its last needYou/failed counts stay
+  // lit in the tab title and rail alert forever. Deleting the request token also drops
+  // any response still in flight for that project.
+  useEffect(() => {
+    const keep = new Set(pollKey ? pollKey.split("|") : []);
+    setGraphsByProject((m) => {
+      const next = pruneProjectLists(m, keep);
+      if (next !== m) for (const id of Object.keys(m)) if (!keep.has(id)) graphRequests.current.delete(id);
+      return next;
+    });
+  }, [pollKey]);
+
   // A folder moved/added while away shows up on return, even when no project poll is running.
   // stale SSE: also recreate the (CLOSED) EventSource — one attempt per focus, no loop.
   useEffect(() => {
@@ -1069,27 +1103,29 @@ export function App() {
 
   // Referenced ids belong to one graph: restore this graph's saved set on switch
   // (pruned to its nodes by the effect below), persist changes debounced, empty clears.
-  // The restored-for ref guards the persist effect from writing the previous graph's
-  // ids under the new graph's key in the switch commit.
+  // The graph key is stored with the ids, so a pending write always targets the graph it came from.
   const refsRestoredFor = useRef<string | null>(null);
   useEffect(() => {
     if (!curKey) {
-      if (refsRestoredFor.current !== null) { refsRestoredFor.current = null; setReferencedIds([]); }
+      if (refsRestoredFor.current !== null) { refsRestoredFor.current = null; setRefsState({ key: null, ids: [] }); }
       return;
     }
     if (refsRestoredFor.current === curKey) return;
     refsRestoredFor.current = curKey;
-    setReferencedIds(lsDraftJson(draftKey("refs", curKey), [] as string[],
-      (v): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string")));
+    setRefsState({ key: curKey, ids: lsDraftJson(draftKey("refs", curKey), [] as string[],
+      (v): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string")) });
   }, [curKey]);
+  const refsPersist = useRef<DraftPersist | null>(null);
+  if (!refsPersist.current) refsPersist.current = createDraftPersist(lsSet);
   useEffect(() => {
-    if (!curKey || refsRestoredFor.current !== curKey) return;
-    if (!referencedIds.length) { lsDraftRemove(draftKey("refs", curKey)); return; }
+    if (!refsKey) return;
+    if (!referencedIds.length) { refsPersist.current!.cancel(); lsDraftRemove(draftKey("refs", refsKey)); return; }
     const payload = JSON.stringify(referencedIds);
-    if (payload.length > DRAFT_CAP) return; // skip persist: oversized drafts stay out of localStorage
-    const t = window.setTimeout(() => lsSet(draftKey("refs", curKey), payload), 300);
-    return () => window.clearTimeout(t);
-  }, [curKey, referencedIds]);
+    if (payload.length > DRAFT_CAP) { refsPersist.current!.cancel(); return; } // skip persist: oversized drafts stay out of localStorage
+    refsPersist.current!.schedule(draftKey("refs", refsKey), payload);
+  }, [refsKey, referencedIds]);
+  // Switching graphs or leaving the page inside the debounce window writes the pending refs instead of dropping them.
+  useEffect(() => () => refsPersist.current!.flush(), [refsKey]);
   // Selected node per graph: restore once this graph's data is in, persist on change
   // (an explicit architect selection clears it). Same restored-for guard as above.
   const selRestoredFor = useRef<string | null>(null);
@@ -1116,9 +1152,9 @@ export function App() {
     // panel routing below can open ProposalDiff for it. Fall back only when it is in neither graph.
     if (sel.type === "node" && !data.graph.nodes.some((n) => n.id === sel.id)
       && !data.proposal?.graph.nodes.some((n) => n.id === sel.id)) { setSel({ type: "architect" }); setPanelTab("chat"); }
-    setReferencedIds((prev) => {
-      const next = prev.filter((id) => data.graph.nodes.some((n) => n.id === id));
-      return next.length === prev.length ? prev : next;
+    setRefsState((prev) => {
+      const next = prev.ids.filter((id) => data.graph.nodes.some((n) => n.id === id));
+      return next.length === prev.ids.length ? prev : { ...prev, ids: next };
     });
   }, [data, sel]);
 
@@ -1355,7 +1391,7 @@ export function App() {
       }
       return;
     }
-    if (entered) flowRef.current?.fitView({ padding: 0.12, duration: 0 });
+    if (entered) flowRef.current?.fitView({ padding: fitPaddingRef.current, maxZoom: 1, duration: 0 });
   }, [canvasMode, sel, data]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // While SSE is stale, `live` is frozen: read statuses/panels/run state from the polled snapshot (data.live, restocked by the poll above).
@@ -1999,8 +2035,8 @@ export function App() {
             skillProposals={data.skillProposals ?? []}
             hasArchitect={data.architect !== false} architectModel={data.architectModel || graph.defaultModel}
             referencedNodes={referencedIds.flatMap((id) => { const n = graph.nodes.find((x) => x.id === id); return n ? [{ id: n.id, title: n.title }] : []; })}
-            onRemoveReferenced={(id) => setReferencedIds((prev) => prev.filter((x) => x !== id))}
-            onClearReferenced={() => setReferencedIds([])}
+            onRemoveReferenced={(id) => setRefsState((prev) => ({ ...prev, ids: prev.ids.filter((x) => x !== id) }))}
+            onClearReferenced={() => setRefsState((prev) => ({ ...prev, ids: [] }))}
             onRefresh={() => void refresh()}
             onOpenSettings={(tab, invoker) => openSettings(tab, invoker)}
             inProposed={canvasMode === "proposed"}
@@ -2109,7 +2145,7 @@ export function App() {
               referencedIds={referencedIds.filter((id) => graph.nodes.some((n) => n.id === id))} onToggleRef={toggleRef}
               onSetRefs={setRefs} graphKey={curKey ?? undefined}
               live={effLive} attention={attention} legacy={legacy}
-              minimapPref={minimapPref} showEdgeLabels={edgeLabelPref === "on"} sidebarCollapsed={collapsed}
+              minimapPref={minimapPref} showEdgeLabels={edgeLabelPref === "on"} sidebarCollapsed={collapsed} sharedFitPaddingRef={fitPaddingRef}
               diff={proposal && graphDiff ? { current: graph, proposalGraph: proposal.graph, diff: graphDiff } : null}
               mode={proposal ? canvasMode : "current"} onModeChange={setCanvasMode} />
           </ReactFlowProvider>}

@@ -126,6 +126,21 @@ export function splitFlatGraphs(projects: ProjectSummary[], lists: Record<string
 }
 
 /**
+ * Drop graph lists of projects that no longer exist (missing folder or removed
+ * elsewhere). Nothing polls them again, so their last summary would keep stale
+ * "needs you"/failed counts lit in the tab title and rail alert.
+ * Returns the same object when every list is kept.
+ */
+export function pruneProjectLists(
+  lists: Record<string, GraphSummary[] | undefined>,
+  keep: Iterable<string>,
+): Record<string, GraphSummary[] | undefined> {
+  const ids = new Set(keep);
+  const entries = Object.entries(lists).filter(([id]) => ids.has(id));
+  return entries.length === Object.keys(lists).length ? lists : Object.fromEntries(entries);
+}
+
+/**
  * Tiny relative time for a graph row's right slot ("now", "5m", "2h", "3d").
  * `iso` is GraphSummary.lastActivity (graph.json mtime-ish); format only.
  * Empty/invalid input gives ""; future times clamp to "now".

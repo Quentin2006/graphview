@@ -9,6 +9,7 @@ import { loadGraph, validateGraph } from "../shared/validate.ts";
 import type { Graph } from "../shared/types.ts";
 import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runstate.ts";
 import { readJson, writeAtomic } from "./fsutil.ts";
+import { createSseSender } from "./sse.ts";
 import {
   applyProposal, createArchitectForGraph, deleteGraphState, discardProposal, listArchitects, maxAttachments, readArchitect, readProposal,
   sendArchitectMessage, writeArchitect,
@@ -19,11 +20,12 @@ import type { Engine } from "./engine/engine.ts";
 import type { Projects } from "./projects.ts";
 import { projectId } from "./engine/paths.ts";
 import { browseDir } from "./browse.ts";
+import { withGraphLock } from "./graphlock.ts";
 import type { ProjectSummary } from "../shared/projects.ts";
 import type { Models } from "@earendil-works/pi-ai";
 import { formatModel, parseModel, type ModelRef, type SettingsService } from "./engine/settings.ts";
 import { humanizeGraphId } from "../shared/graphTitle.ts";
-import { generateGraphTitle, sanitizeName, uniqueName } from "./engine/titles.ts";
+import { generateGraphTitle, isReservedGraphName, sanitizeName, uniqueName, unreservedSlug } from "./engine/titles.ts";
 import { createSettingsApi, type SettingsApiDeps } from "./settings-api.ts";
 import { SkillStore } from "./skills.ts";
 import { createGlobalSkillsApi, mountProjectSkills } from "./skills-api.ts";
@@ -37,6 +39,7 @@ import { decideHost, originAllowed, type RemoteConfig } from "./remote.ts";
 import { setIsolationSettingsProvider } from "./engine/run.ts";
 import { systemGitRunner } from "./engine/gitflow.ts";
 import { analyzeLanes } from "../shared/lanes.ts";
+import { fetchGraphFromUrl } from "./url-import.ts";
 import { defaultOmarchyThemeDir, readOmarchyTheme } from "./omarchy.ts";
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
@@ -67,6 +70,8 @@ interface ProjectContext {
   library: LibraryStore;
   /** Scheduled graph runs; shared by every project router, scoped by `projectId` per record. Absent: routes answer 503. */
   automations?: AutomationService | null;
+  /** Fetch used by import-from-URL; tests inject a stub. Default: global fetch. */
+  importFetch?: typeof fetch;
 }
 
 export interface AppOptions {
@@ -92,6 +97,8 @@ export interface AppOptions {
   remote?: RemoteConfig;
   /** Active Omarchy theme directory; defaults to the standard active-theme path. */
   omarchyThemeDir?: string;
+  /** Fetch used by import-from-URL; tests inject a stub. Default: global fetch. */
+  importFetch?: typeof fetch;
 }
 
 /** A steering message to a node is at most this long. */
@@ -124,14 +131,10 @@ const sampleGraph = (name: string): Graph => ({
 });
 
 /** The graph routes of one project, relative to its mount point (/graphs, /graphs/:name/...). */
-function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultModel, resolveArchitectModel, models, settings, skills, library, automations }: ProjectContext): Hono {
+function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultModel, resolveArchitectModel, models, settings, skills, library, automations, importFetch }: ProjectContext): Hono {
     // One write per graph at a time: an approve, PUT or run cannot land between another's checks and write.
-    const pendingOps = new Map<string, Promise<unknown>>();
-    const keyed = <T>(name: string, fn: () => Promise<T>): Promise<T> => {
-      const run = (pendingOps.get(name) ?? Promise.resolve()).catch(() => {}).then(fn);
-      pendingOps.set(name, run);
-      return run.finally(() => { if (pendingOps.get(name) === run) pendingOps.delete(name); });
-    };
+    // Shared with the Architect's edit_graph (graphlock.ts), which runs in the engine outside this router.
+    const keyed = <T>(name: string, fn: () => Promise<T>): Promise<T> => withGraphLock(projectDir, name, fn);
     // Name allocation and the destination write are one critical section: uniqueName() reads the
     // name list, so two requests locked on different source names could otherwise choose the same
     // destination and silently overwrite one graph.
@@ -145,10 +148,11 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
     const graphNames = async (): Promise<string[]> => {
       const names = new Set<string>();
       try {
-        for (const d of await readdir(join(projectDir, ".graph"), { withFileTypes: true })) if (d.isDirectory() && d.name !== ".trash") names.add(d.name);
+        for (const d of await readdir(join(projectDir, ".graph"), { withFileTypes: true })) if (d.isDirectory()) names.add(d.name);
       } catch {}
       for (const [name] of await listArchitects(projectDir)) names.add(name);
-      return [...names].sort();
+      // Reserved entries (.graph/skills, .graph/library, ...) are project data, not graphs.
+      return [...names].filter((n) => !isReservedGraphName(n)).sort();
     };
 
     /** The live run view is read fresh; there is no poll cache. A broken run must not silently look like a draft. */
@@ -405,8 +409,8 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       if (!generate && (typeof rawName !== "string" || !NAME_RE.test(rawName))) {
         return c.json({ errors: ["name must be a simple identifier (letters, digits, - _)"] }, 400);
       }
-      if (!generate && rawName === "library") {
-        return c.json({ errors: ['name "library" is reserved for the graph library'] }, 400);
+      if (!generate && isReservedGraphName(String(rawName))) {
+        return c.json({ errors: [`name "${String(rawName)}" is reserved for Graphview project data`] }, 400);
       }
       if (typeof goal !== "string" || goal.trim() === "") return c.json({ errors: ["goal must be a non-empty string"] }, 400);
       let template: string | undefined;
@@ -450,7 +454,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       const explicitName = generate ? undefined : rawName as string;
       const title = explicitName ? humanizeGraphId(explicitName)
         : await generateGraphTitle(goalText, { models, titleModel, signal: c.req.raw.signal });
-      const slug = sanitizeName(title) === "library" ? "library-graph" : sanitizeName(title);
+      const slug = unreservedSlug(sanitizeName(title));
       for (let attempt = 0; attempt < 5; attempt++) {
         const name = explicitName ?? uniqueName(slug, await graphNames());
         const outcome = await keyed(name, async () => {
@@ -497,8 +501,8 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       if (explicit && (typeof rawName !== "string" || !NAME_RE.test(rawName))) {
         return c.json({ errors: ["name must be a simple identifier (letters, digits, - _)"] }, 400);
       }
-      if (explicit && rawName === "library") {
-        return c.json({ errors: ['name "library" is reserved for the graph library'] }, 400);
+      if (explicit && isReservedGraphName(rawName as string)) {
+        return c.json({ errors: [`name "${String(rawName)}" is reserved for Graphview project data`] }, 400);
       }
       const name = explicit ? rawName as string : uniqueName("sample-tour", await graphNames());
       const title = "Sample tour";
@@ -534,7 +538,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       if (rawNew !== undefined && rawNew !== null && !explicit && !(typeof rawNew === "string"))
         return c.json({ errors: ["newName must be a string"] }, 400);
       if (explicit && !NAME_RE.test(rawNew.trim())) return c.json({ errors: ["newName must be a simple identifier (letters, digits, - _)"] }, 400);
-      if (explicit && rawNew.trim() === "library") return c.json({ errors: ['newName "library" is reserved for the graph library'] }, 400);
+      if (explicit && isReservedGraphName(rawNew.trim())) return c.json({ errors: [`newName "${rawNew.trim()}" is reserved for Graphview project data`] }, 400);
       const wantedName = explicit ? rawNew.trim() : undefined;
       return keyed(name, async () => {
         let source: Graph | null;
@@ -569,19 +573,14 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
     // Import a graph bundle: validate the supplied graph, sanitize + unique-ify its name (like
     // duplicate), and write a fresh graph.json + meta {title} only. Body { graph } (a bare graph
     // object is also accepted). An invalid graph is a 400 before anything is written.
-    api.post("/graphs/import", async (c) => {
-      let body: unknown;
-      try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
-      const raw = (typeof body === "object" && body !== null && !Array.isArray(body) && "graph" in body)
-        ? (body as { graph?: unknown }).graph : body;
+    const importRecord = (c: Context, raw: unknown) => {
       if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
         return c.json({ errors: ["graph must be an object"] }, 400);
       }
       const rec = raw as Record<string, unknown>;
       const fromName = typeof rec.name === "string" ? rec.name : "";
       const fromGoal = typeof rec.goal === "string" ? rec.goal : "";
-      let wanted = sanitizeName(fromName) || sanitizeName(fromGoal) || "imported-graph";
-      if (wanted === "library") wanted = "library-graph";
+      let wanted = unreservedSlug(sanitizeName(fromName) || sanitizeName(fromGoal) || "imported-graph");
       return allocate(async () => {
         const newName = uniqueName(wanted, await graphNames());
         const checked = validateGraph({ ...rec, name: newName });
@@ -601,6 +600,28 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         }
         return c.json({ name: newName, title }, 201);
       });
+    };
+    api.post("/graphs/import", async (c) => {
+      let body: unknown;
+      try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
+      const raw = (typeof body === "object" && body !== null && !Array.isArray(body) && "graph" in body)
+        ? (body as { graph?: unknown }).graph : body;
+      return importRecord(c, raw);
+    });
+
+    // Import from URL: fetch a graph JSON under the strict policy in url-import.ts
+    // (https only, timeout, size cap, private-host rejection, re-validated redirects),
+    // then validate it exactly like a direct import before anything is written. Body { url }.
+    api.post("/graphs/import/url", async (c) => {
+      let body: unknown;
+      try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
+      const url = (typeof body === "object" && body !== null && !Array.isArray(body)) ? (body as { url?: unknown }).url : undefined;
+      if (typeof url !== "string") return c.json({ errors: ["url must be a string"] }, 400);
+      const fetched = await fetchGraphFromUrl(url, importFetch ?? fetch);
+      if (!fetched.ok) return c.json({ errors: fetched.errors }, fetched.status);
+      const raw = (typeof fetched.value === "object" && fetched.value !== null && !Array.isArray(fetched.value) && "graph" in fetched.value)
+        ? (fetched.value as { graph?: unknown }).graph : fetched.value;
+      return importRecord(c, raw);
     });
 
     // Switch the Architect of a graph to another model. Pi Durable can reconfigure a conversation's model in place,
@@ -819,17 +840,22 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         const cleanup = async () => {
           if (done) return;
           done = true;
+          sender.close();
           if (heartbeat !== undefined) clearInterval(heartbeat);
           await stop().catch(() => {});
           await stream.close().catch(() => {});
         };
+        const sender = createSseSender({
+          write: (m) => stream.writeSSE(m),
+          onError: () => void cleanup(),
+        });
         stop = await engine.watch(meta.conversationId, (e) => {
-          void stream.writeSSE({ event: e.type, data: JSON.stringify(e) }).catch(() => void cleanup());
+          sender.send(e.type, JSON.stringify(e));
           if (stream.aborted) void cleanup();
         });
         heartbeat = setInterval(() => {
           if (signal.aborted || stream.aborted || stream.closed) return void cleanup();
-          void stream.writeSSE({ event: "heartbeat", data: new Date().toISOString() }).catch(() => void cleanup());
+          sender.send("heartbeat", new Date().toISOString());
         }, 15_000);
         try { await closed; } finally { await cleanup(); }
       });
@@ -861,6 +887,8 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
 
     /** Design folders of deleted graphs live in `.graph/.trash/<name>-<ts>`; entries older than 30 days (by mtime) are purged on delete/restore. */
     const TRASH_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+    /** The part of a trash id after `<graph name>-`: the ISO timestamp we generate, plus `-2` per collision. */
+    const TRASH_TS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z(?:-2)*$/;
     const trashDir = () => join(projectDir, ".graph", ".trash");
     const purgeTrash = async () => {
       const entries = await readdir(trashDir(), { withFileTypes: true }).catch(() => null);
@@ -878,6 +906,8 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
     api.delete("/graphs/:name", async (c) => {
       const name = c.req.param("name");
       if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      // Never move a reserved entry (.graph/skills, .graph/library, ...) to the trash.
+      if (isReservedGraphName(name)) return c.json({ errors: [`name "${name}" is reserved for Graphview project data`] }, 400);
       return keyed(name, async () => {
         const designDir = join(projectDir, ".graph", name);
         let hasGraph: boolean;
@@ -913,10 +943,14 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
     api.post("/graphs/:name/restore", async (c) => {
       const name = c.req.param("name");
       if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      if (isReservedGraphName(name)) return c.json({ errors: [`name "${name}" is reserved for Graphview project data`] }, 400);
       let body: unknown;
       try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
       const trashId = (body as { trashId?: unknown } | null)?.trashId;
-      if (typeof trashId !== "string" || !trashId.startsWith(`${name}-`) || basename(trashId) !== trashId) {
+      // Graph names may contain hyphens, so the prefix alone does not prove ownership: graph "a" would
+      // accept "a-b-<ts>", the trash of graph "a-b". The remainder must be the timestamp we generate.
+      const rest = typeof trashId === "string" && trashId.startsWith(`${name}-`) ? trashId.slice(name.length + 1) : "";
+      if (typeof trashId !== "string" || basename(trashId) !== trashId || !TRASH_TS_RE.test(rest)) {
         return c.json({ errors: ["bad trashId"] }, 400);
       }
       return keyed(name, async () => {
@@ -982,20 +1016,28 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
           stream.onAbort(() => resolve());
           signal.addEventListener("abort", () => resolve(), { once: true });
         });
-        const emit = (event: string, data: unknown) => { void stream.writeSSE({ event, data: JSON.stringify(data) }).catch(() => {}); };
-        let stop = await attach(emit);
+        let stop: () => Promise<void> = () => Promise.resolve();
         let done = false;
         let heartbeat: ReturnType<typeof setInterval> | undefined;
         const cleanup = async () => {
           if (done) return;
           done = true;
+          sender.close();
           if (heartbeat !== undefined) clearInterval(heartbeat);
           await stop().catch(() => {});
           await stream.close().catch(() => {});
         };
+        // Serialized + bounded: a slow client coalesces `state` to its newest
+        // snapshot instead of accumulating one queued payload per publication.
+        const sender = createSseSender({
+          write: (m) => stream.writeSSE(m),
+          onError: () => void cleanup(),
+        });
+        const emit = (event: string, data: unknown) => { sender.send(event, JSON.stringify(data)); };
+        stop = await attach(emit);
         heartbeat = setInterval(() => {
           if (signal.aborted || stream.aborted || stream.closed) return void cleanup();
-          void stream.writeSSE({ event: "heartbeat", data: new Date().toISOString() }).catch(() => void cleanup());
+          sender.send("heartbeat", new Date().toISOString());
         }, 15_000);
         try { await closed; } finally { await cleanup(); }
       });
@@ -1391,7 +1433,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
   return api;
 }
 
-export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, skills = new SkillStore(), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] } }: AppOptions): GraphviewApp {
+export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, skills = new SkillStore(), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch }: AppOptions): GraphviewApp {
   const app = new Hono() as GraphviewApp;
 
   // Local-only by default: refuse requests addressed to any other host name (DNS rebinding).
@@ -1421,7 +1463,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   const resolveArchitectModel = settings ? () => settings.settings.resolveArchitectModel() : undefined;
   const models = settings?.models;
   const runtimeSettings = settings?.settings;
-  const defaultApi = buildGraphApi({ projectId: projectId(projectDir), projectDir, engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, library, automations });
+  const defaultApi = buildGraphApi({ projectId: projectId(projectDir), projectDir, engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, library, automations, importFetch });
 
   // Without a registry (tests), the single project is the one given.
   const registry: Pick<Projects, "list" | "add" | "remove"> & { get(id: string): Promise<{ summary: ProjectSummary; projectDir: string; engine: Engine | null } | null> } = projects ?? (() => {
@@ -1528,7 +1570,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
     } else {
       let entry = subApps.get(pid);
       if (!entry || entry.engine !== handle.engine || entry.dir !== handle.projectDir) {
-        entry = { engine: handle.engine, dir: handle.projectDir, app: buildGraphApi({ projectId: pid, projectDir: handle.projectDir, engine: handle.engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, library, automations }) };
+        entry = { engine: handle.engine, dir: handle.projectDir, app: buildGraphApi({ projectId: pid, projectDir: handle.projectDir, engine: handle.engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, library, automations, importFetch }) };
         subApps.set(pid, entry);
       }
       sub = entry.app;

@@ -14,7 +14,7 @@ export default defineConfig({
   },
   test: {
     root: ".",
-    include: ["src/**/*.test.ts"],
+    include: ["src/**/*.test.ts", "scripts/**/*.test.ts"],
     exclude: ["e2e/**", "**/e2e/**", "node_modules/**", "dist/**"],
     setupFiles: ["src/server/testing/setup.ts"],
     coverage: {

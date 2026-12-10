@@ -1,1 +1,16 @@
-{"summary":{"testsPassed":2,"testsFailed":0,"testsSkipped":1,"totalTests":3}}
+{
+  "numFailedTests": 0,
+  "numPassedTests": 2,
+  "numPendingTests": 1,
+  "numTotalTests": 3,
+  "testResults": [
+    {
+      "name": "/workspace/app/src/server/example.test.ts",
+      "assertionResults": [
+        { "fullName": "first", "status": "passed" },
+        { "fullName": "second", "status": "passed" },
+        { "fullName": "third", "status": "skipped" }
+      ]
+    }
+  ]
+}

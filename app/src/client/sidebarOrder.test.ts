@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { graphTitle, humanizeGraphId } from "../shared/graphTitle.ts";
 import type { GraphSummary, ProjectSummary } from "./api.ts";
-import { firstSearchResult, graphRank, graphStatusKind, isFinishedGraph, isNeverRunGraph, isSnoozedActive, partitionGraphs, relativeTime, searchGraphs, sortGraphs, splitFlatGraphs, splitGraphs } from "./sidebarOrder.ts";
+import { firstSearchResult, graphRank, graphStatusKind, isFinishedGraph, isNeverRunGraph, isSnoozedActive, partitionGraphs, pruneProjectLists, relativeTime, searchGraphs, sortGraphs, splitFlatGraphs, splitGraphs } from "./sidebarOrder.ts";
 
 const g = (name: string, status = "draft", extra: Partial<GraphSummary> = {}): GraphSummary => ({
   name, status, goal: "", version: 1, counts: {}, needYou: 0, ...extra,
@@ -171,6 +171,24 @@ describe("pin / snooze partition", () => {
     expect(flat.settled).toBe(flat.finished);
     // Legacy unfinished still holds every non-settled graph, urgency-sorted.
     expect(flat.unfinished.map((e) => e.graph.name)).toEqual(["main-a", "pin-a", "snooze-b"]);
+  });
+});
+
+describe("pruning graph lists of gone projects", () => {
+  it("drops a missing or removed project's list so its stale attention counts stop", () => {
+    const stale = g("needs-you", "attention", { needYou: 2, counts: { failed: 1 } });
+    const live = g("running", "running");
+    const lists = { live: [live], gone: [stale] };
+    expect(pruneProjectLists(lists, ["live"])).toEqual({ live: [live] });
+  });
+
+  it("keeps the same object when every project still exists", () => {
+    const lists = { a: [g("a")], b: [g("b")] };
+    expect(pruneProjectLists(lists, ["a", "b"])).toBe(lists);
+  });
+
+  it("prunes everything when no project is available", () => {
+    expect(pruneProjectLists({ a: [g("a")] }, [])).toEqual({});
   });
 });
 

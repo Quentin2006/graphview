@@ -8,7 +8,7 @@ import { backEdges, validateGraph } from "../shared/validate.ts";
 import { openGraphState, startDraftState } from "./draft.ts";
 import { createDraftPersist, type DraftPersist } from "./draftPersist.ts";
 import { api, ApiError, humanError, isNetworkError, projectApi, type GraphData, type GraphSummary, type ProjectSummary } from "./api.ts";
-import { Canvas, type CanvasMode, type Selection } from "./Canvas.tsx";
+import { Canvas, type CanvasMode, type FitPadding, type Selection } from "./Canvas.tsx";
 import { buildPlanDiagramHtml } from "./PlanDiagram.tsx";
 import { graphAccessFlags } from "./proposalDiff.ts";
 import { diffGraph } from "../shared/graphdiff.ts";
@@ -674,6 +674,8 @@ export function App() {
   const [seenProposalKey, setSeenProposalKey] = useState<string | null>(null);
   /** RF instance captured inside ReactFlowProvider (FlowCapture); null until the canvas mounts. */
   const flowRef = useRef<FlowInstance | null>(null);
+  /** Canvas's minimap/loop-aware fit padding (kept current by Canvas); fallback only until it first renders. */
+  const fitPaddingRef = useRef<FitPadding>(0.12);
   /** Node to pan to on entering Proposed mode (warning jump); cleared once panned. */
   const pendingPanRef = useRef<string | null>(null);
   const prevCanvasModeRef = useRef<CanvasMode>("current");
@@ -1372,7 +1374,7 @@ export function App() {
       }
       return;
     }
-    if (entered) flowRef.current?.fitView({ padding: 0.12, duration: 0 });
+    if (entered) flowRef.current?.fitView({ padding: fitPaddingRef.current, maxZoom: 1, duration: 0 });
   }, [canvasMode, sel, data]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // While SSE is stale, `live` is frozen: read statuses/panels/run state from the polled snapshot (data.live, restocked by the poll above).
@@ -2126,7 +2128,7 @@ export function App() {
               referencedIds={referencedIds.filter((id) => graph.nodes.some((n) => n.id === id))} onToggleRef={toggleRef}
               onSetRefs={setRefs} graphKey={curKey ?? undefined}
               live={effLive} attention={attention} legacy={legacy}
-              minimapPref={minimapPref} showEdgeLabels={edgeLabelPref === "on"} sidebarCollapsed={collapsed}
+              minimapPref={minimapPref} showEdgeLabels={edgeLabelPref === "on"} sidebarCollapsed={collapsed} sharedFitPaddingRef={fitPaddingRef}
               diff={proposal && graphDiff ? { current: graph, proposalGraph: proposal.graph, diff: graphDiff } : null}
               mode={proposal ? canvasMode : "current"} onModeChange={setCanvasMode} />
           </ReactFlowProvider>}

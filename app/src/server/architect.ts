@@ -376,17 +376,17 @@ async function discardProposalLocked(projectDir: string, name: string, engine: E
  * Forget a graph's runtime side: engine data (Architect turn, run state, node sessions) and the state folder
  * (architect.json, proposal.json). Only ever removes <dataDir>/graphs/<name>; callers validate `name` first.
  */
-export function deleteGraphState(projectDir: string, name: string, engine: Engine | null): Promise<void> {
-  return withProposalLock(projectDir, name, () => deleteGraphStateLocked(projectDir, name, engine));
-}
-
-async function deleteGraphStateLocked(projectDir: string, name: string, engine: Engine | null): Promise<void> {
+export async function deleteGraphState(projectDir: string, name: string, engine: Engine | null): Promise<void> {
   const meta = await readArchitect(projectDir, name).catch(() => null);
+  // Forget the engine side outside the proposal lock: aborting the Architect conversation waits for a
+  // propose tool call that may itself be queued on this lock, which would deadlock.
   if (engine) await engine.forgetGraph(name, meta && typeof meta.conversationId === "number" ? meta.conversationId : null);
-  const root = join(projectDataDir(projectDir), "graphs");
-  const dir = stateGraphDir(projectDir, name);
-  if (dirname(dir) !== root || basename(dir) !== name) throw new Error("refusing to delete outside the graph state folder");
-  await rm(dir, { recursive: true, force: true });
+  await withProposalLock(projectDir, name, async () => {
+    const root = join(projectDataDir(projectDir), "graphs");
+    const dir = stateGraphDir(projectDir, name);
+    if (dirname(dir) !== root || basename(dir) !== name) throw new Error("refusing to delete outside the graph state folder");
+    await rm(dir, { recursive: true, force: true });
+  });
 }
 
 /**

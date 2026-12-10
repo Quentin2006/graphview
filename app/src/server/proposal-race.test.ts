@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applyProposal, createProposeHandler, discardProposal, readProposal, writeArchitect } from "./architect.ts";
+import { applyProposal, createProposeHandler, deleteGraphState, discardProposal, readArchitect, readProposal, writeArchitect } from "./architect.ts";
+import type { Engine } from "./engine/engine.ts";
 import { validGraph } from "./testing/faux.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -73,5 +74,26 @@ describe("proposal writes serialized with apply/discard", () => {
     expect(await readProposal(dir, "g")).toBeNull();
     // graph.json untouched: neither proposal was applied
     expect(JSON.parse(readFileSync(join(dir, ".graph", "g", "graph.json"), "utf8"))).toEqual(validGraph("g"));
+  });
+
+  it("delete does not deadlock when aborting the Architect waits for a propose queued on the lock", async () => {
+    const proposed: { ok: boolean }[] = [];
+    // Aborting the conversation waits for the pending propose tool call, which needs the proposal lock.
+    const engine = {
+      forgetGraph: async () => {
+        proposed.push(await createProposeHandler(dir)(7, { ...validGraph("g"), goal: "during delete" }));
+      },
+    } as unknown as Engine;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("deleteGraphState deadlocked on the proposal lock")), 1000);
+    });
+    try {
+      await expect(Promise.race([deleteGraphState(dir, "g", engine), timeout])).resolves.toBeUndefined();
+    } finally {
+      clearTimeout(timer);
+    }
+    expect(proposed[0]?.ok).toBe(true);
+    expect(await readArchitect(dir, "g")).toBeNull();
   });
 });

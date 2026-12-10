@@ -1,8 +1,8 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { createRegistry, Harness, UsageDoc } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { agent, deliveryFixture, edge, graphOf, milestone, until } from "../testing/delivery.ts";
 import { directiveModels } from "./directive-model.ts";
@@ -596,6 +596,22 @@ it("startup sweeps orphaned resolver dirs but keeps a parked one a live run refe
   expect(existsSync(join(parked, ".git"))).toBe(true);
 });
 
+it("startup sweep fails closed: an unreadable .graph deletes no resolver dir", async () => {
+  fixture = deliveryFixture(parkedResolverGraph());
+  await parkResolver();
+  const orphan = join(fixture.dataDir, "milestone-resolver-orphan");
+  mkdirSync(join(orphan, "tree"), { recursive: true });
+  const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+  utimesSync(orphan, old, old);
+  await fixture.post("/run/pause");
+  await fixture.close();
+  // Without the graph list every resolver dir looks orphaned: a read error must sweep nothing.
+  renameSync(join(fixture.repo, ".graph"), join(fixture.repo, ".graph-real"));
+  writeFileSync(join(fixture.repo, ".graph"), "not a directory");
+  await fixture.open();
+  expect(existsSync(orphan)).toBe(true);
+});
+
 it("Forget removes a parked milestone resolver worktree", async () => {
   fixture = deliveryFixture(parkedResolverGraph());
   const dir = await parkResolver();
@@ -605,13 +621,13 @@ it("Forget removes a parked milestone resolver worktree", async () => {
   expect(fixture.git(["worktree", "list", "--porcelain"])).not.toContain(dir);
 });
 
-it("a loop reset clears a parked resolver's state and removes its worktree", async () => {
+it("a loop reset clears a parked resolver's state, folds its usage and removes its worktree", async () => {
   fixture = deliveryFixture(loopResolverGraph());
   mkdirSync(fixture.dataDir, { recursive: true });
   const parentDir = join(fixture.dataDir, "milestone-resolver-seeded");
   const dir = join(parentDir, "tree");
   fixture.git(["worktree", "add", "-q", "--detach", dir, "HEAD"]);
-  await seedParkedLoop(dir);
+  const conversationId = await seedParkedLoop(dir);
   await fixture.open();
   expect(await fixture.engine.run.retryNode("delivery", "gate")).toEqual({ ok: true });
   expect(existsSync(join(dir, ".git"))).toBe(false);
@@ -620,7 +636,82 @@ it("a loop reset clears a parked resolver's state and removes its worktree", asy
   const run = await fixture.view();
   expect(run.nodes.m.workspaceDir).toBe(fixture.repo);
   expect(run.nodes.m.conversationId).toBeNull();
+  expect(conversationId).toBeGreaterThan(0);
+  // archived 5 + the conversation's 10: the discarded conversation still counts in graph totals.
+  expect(run.nodes.m.usage?.totalTokens).toBe(15);
 });
+
+it("a loop reset aborts the parked resolver's conversation before removing its worktree", async () => {
+  fixture = deliveryFixture(loopParkedResolverGraph());
+  await fixture.open();
+  await fixture.start();
+  await fixture.inbox("m", "question");
+  const parked = await fixture.view();
+  const conversationId = parked.nodes.m.conversationId!;
+  const dir = parked.nodes.m.workspaceDir!;
+  expect(dir).toContain("milestone-resolver-");
+  // Not paused: reopening a paused run aborts waiting conversations by itself, which would hide the reset's abort.
+  await fixture.close();
+  await seedLoopPendingGate();
+  await fixture.open();
+  expect(await fixture.engine.run.retryNode("delivery", "gate")).toEqual({ ok: true });
+  expect(existsSync(join(dir, ".git"))).toBe(false);
+  await fixture.close();
+  // The parked ask task must be terminal: an un-aborted conversation would leave it waiting.
+  const tasks = await storedTasks(conversationId);
+  expect(tasks.length).toBeGreaterThan(0);
+  expect(tasks.map((t) => t.state.status)).not.toContain("waiting");
+});
+
+/** Like parkedResolverGraph, but m feeds a gate that loops back, so a loop reset can reach the resolver. */
+const loopParkedResolverGraph = () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.prompt = "DIRECTIVE: ASK resolver ready?; WRITE same.txt|RESOLVED; SUBMIT; VERDICT approve|Resolved and reviewed";
+  return graphOf([
+    agent("a", "WRITE same.txt|from-a; SUBMIT", ["same.txt"]),
+    agent("b", "WRITE same.txt|from-b; SUBMIT", ["same.txt"]),
+    m,
+    {
+      id: "gate", title: "Gate", prompt: "Role: gate", kind: "condition", input: { files: [] },
+      output: { files: [], summary: true }, condition: { routes: [
+        { name: "again", description: "revise" }, { name: "pass", description: "finish" },
+      ] },
+    },
+    agent("publish", "WRITE published.txt|p; SUBMIT", ["published.txt"]),
+  ], [edge("a", "m"), edge("b", "m"), edge("m", "gate"),
+    { from: "gate", to: "m", label: "", route: "again" },
+    { from: "gate", to: "publish", label: "", route: "pass" }]);
+};
+
+/** Seed a held gate mid-loop while no engine owns the storage: retrying it resets the loop body. */
+async function seedLoopPendingGate(): Promise<void> {
+  const { models } = directiveModels();
+  const storage = await openNodeSqliteStorage(join(fixture.dataDir, "graphview.sqlite"));
+  const harness = await Harness.open(storage, { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+  try {
+    await harness.commit(async (tx) => {
+      const doc = await tx.doc(RunDoc, "delivery", "delivery") as any;
+      doc.nodes.gate = { kind: "condition", status: "held", seq: 1, route: "again", routeReason: "revise", loopPending: true, loopPasses: { m: 1 } };
+    }, BACKGROUND_CONTEXT);
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT);
+    await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+  }
+}
+
+/** Every stored task of a conversation, read while no engine owns the storage. */
+async function storedTasks(conversationId: number): Promise<readonly any[]> {
+  const { models } = directiveModels();
+  const storage = await openNodeSqliteStorage(join(fixture.dataDir, "graphview.sqlite"));
+  const harness = await Harness.open(storage, { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+  try {
+    return await harness.commit(async (tx) => (await tx.scanTasks({ conversationId: conversationId as never }, 100)).items, BACKGROUND_CONTEXT);
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT);
+    await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+  }
+}
 
 /** A loop whose body is build -> m -> gate, with gate routing back to build. */
 const loopResolverGraph = () => graphOf([
@@ -638,23 +729,28 @@ const loopResolverGraph = () => graphOf([
   { from: "gate", to: "publish", label: "", route: "pass" }]);
 
 /** Seed a paused run whose gate raised loop-exhausted and whose loop body holds a parked resolver,
- *  while no engine owns the storage. Retrying the gate resets the loop. */
-async function seedParkedLoop(dir: string): Promise<void> {
+ *  while no engine owns the storage. Retrying the gate resets the loop. Returns the resolver conversation. */
+async function seedParkedLoop(dir: string): Promise<number> {
   const { models } = directiveModels();
   const storage = await openNodeSqliteStorage(join(fixture.dataDir, "graphview.sqlite"));
   const harness = await Harness.open(storage, { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
   try {
-    await harness.commit(async (tx) => {
+    return await harness.commit(async (tx) => {
+      const conversation = await tx.createConversation({ ownership: { kind: "ownerless" } });
+      const usage = await tx.doc(UsageDoc, conversation.id);
+      usage.models = { "faux/model": { input: 3, output: 7, cacheRead: 0, cacheWrite: 0, totalTokens: 10, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
       const doc = await tx.doc(RunDoc, "delivery", "delivery") as any;
       doc.status = "paused";
       doc.nodes = {
         build: { status: "done", seq: 1 },
         m: {
-          kind: "milestone", status: "waiting", seq: 1, conversationId: 7, workspaceDir: dir,
+          kind: "milestone", status: "waiting", seq: 1, conversationId: conversation.id, workspaceDir: dir,
+          usageArchived: { input: 2, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 5, costTotal: 0, byModel: {}, known: true },
           milestoneResolver: { dir, parentDir: dirname(dir), files: ["same.txt"], head: "HEAD", target: "main" },
         },
         gate: { kind: "condition", status: "held", seq: 1, route: "again", routeReason: "revise", loopPending: true, loopPasses: { build: 1 } },
       };
+      return conversation.id as number;
     }, BACKGROUND_CONTEXT);
   } finally {
     await harness.close(BACKGROUND_CONTEXT);

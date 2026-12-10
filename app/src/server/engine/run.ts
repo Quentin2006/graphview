@@ -1396,7 +1396,7 @@ export function createRunEngine(opts: RunEngineOptions): {
   }
 
   /** Abort a node's previous conversation and wait until its tools have stopped before reusing the node. */
-  async function abortConversation(rec: NodeRunRec): Promise<void> {
+  async function abortConversation(rec: Pick<NodeRunRec, "conversationId">): Promise<void> {
     if (rec.conversationId === null) return;
     const id = rec.conversationId;
     await abortRegisteredChildren(id).catch(() => {});
@@ -1987,8 +1987,9 @@ export function createRunEngine(opts: RunEngineOptions): {
     const referenced = new Set<string>();
     let entries: string[] = [];
     try { entries = await readdir(dataDir); } catch { return; }
-    let graphs: string[] = [];
-    try { graphs = (await readdir(join(projectDir, ".graph"), { withFileTypes: true })).filter((e) => e.isDirectory()).map((e) => e.name); } catch {}
+    let graphs: string[];
+    // Without the graph list a referenced dir could look orphaned: any read error sweeps nothing.
+    try { graphs = (await readdir(join(projectDir, ".graph"), { withFileTypes: true })).filter((e) => e.isDirectory()).map((e) => e.name); } catch { return; }
     for (const name of graphs) {
       let run;
       // An unreadable run doc may be the only reference to a live dir: fail closed, sweep nothing.
@@ -3999,10 +4000,22 @@ Do the work now.`;
     });
   }
 
-  /** Reset a loop body. Parked resolvers it clears are returned: their worktrees are removed only after the
-   *  commit that persists the cleared state, so a rolled-back commit never leaves a live state on a dead cwd. */
-  function resetLoop(d: RunDocState, graph: Graph, condition: string, backs: GraphEdge[]): Array<NonNullable<NodeRunRec["milestoneResolver"]>> {
-    const cleared: Array<NonNullable<NodeRunRec["milestoneResolver"]>> = [];
+  /** A parked resolver a loop reset dropped: its worktree, and the conversation/seq it was parked with. */
+  type ClearedResolver = {
+    node: string;
+    /** The parked attempt's seq (superseded by the reset). */
+    parkedSeq: number;
+    /** The reset record's seq: the fold applies only while the record is still this one. */
+    seq: number;
+    conversationId: number | null;
+    resolver: NonNullable<NodeRunRec["milestoneResolver"]>;
+  };
+
+  /** Reset a loop body. Parked resolvers it clears are returned: their conversations are stopped, their usage
+   *  folded and their worktrees removed only after the commit that persists the cleared state, so a rolled-back
+   *  commit never leaves a live state on a dead cwd. */
+  function resetLoop(d: RunDocState, graph: Graph, condition: string, backs: GraphEdge[]): ClearedResolver[] {
+    const cleared: ClearedResolver[] = [];
     const source = d.nodes[condition];
     const reason = source.routeReason;
     const body = new Set(backs.flatMap((edge) => [...loopBody(graph, edge)]));
@@ -4012,6 +4025,7 @@ Do the work now.`;
       if (!r) continue;
       if (body.has(id)) r.loopNote = `# Loop feedback from ${condition}\n${reason}\n\n` +
         `Your previous summary: ${r.summary ?? "(none)"}\nYour previous outputs: ${r.outputFiles?.join(", ") || "(none)"}`;
+      const parkedSeq = r.seq;
       r.seq += 1;
       r.notifyKey = `node.${id}.${r.seq}`;
       r.status = "waiting";
@@ -4028,7 +4042,7 @@ Do the work now.`;
       r.mergeConflict = null;
       if (r.milestoneResolver) {
         // The conversation and workspace point into the worktree being removed: drop them with it.
-        cleared.push(plain(r.milestoneResolver));
+        cleared.push({ node: id, parkedSeq, seq: r.seq, conversationId: r.conversationId, resolver: plain(r.milestoneResolver) });
         r.milestoneResolver = null;
         r.workspaceDir = projectDir;
         r.conversationId = null;
@@ -4044,13 +4058,33 @@ Do the work now.`;
     return cleared;
   }
 
+  /** After a loop reset dropped a parked resolver: supersede and stop its conversation, fold its usage into
+   *  the archive (else it drops out of graph totals on the next refresh), then remove its worktree. */
+  async function discardClearedResolver(name: string, c: ClearedResolver): Promise<void> {
+    try {
+      if (c.conversationId === null) return;
+      markSuperseded(name, c.node, c.parkedSeq);
+      await abortConversation({ conversationId: c.conversationId }).catch(() => {});
+      // Snapshot after the abort: the stopped run's usage is committed by then.
+      const folded = await foldedArchivedUsage(name, c.node, c.conversationId);
+      await harness.commit(async (tx) => {
+        const r = (await runDoc(tx, name)).nodes[c.node];
+        // Only while the reset record still owns the dropped state: never fold twice, never over a new conversation.
+        if (!r || r.seq !== c.seq || r.conversationId !== null || r.milestoneResolver) return;
+        r.usageArchived = folded;
+        r.usage = folded;
+      }, ctx).catch(() => {});
+    } catch { /* the worktree still goes: a failed fold must not leak it */ }
+    finally { await removeMilestoneResolverWorktree(c.resolver); }
+  }
+
   async function finalizeRoute(name: string, graph: Graph, id: string, rec: NodeRunRec): Promise<void> {
     const matching = graph.edges.filter((e) => e.from === id && e.route === rec.route);
     const backs = backEdges(graph).filter((e) => matching.includes(e));
     // Publish any engine-merged incoming tips before a forward route can start its child. A route
     // with no matching edge ends the path, so its lane (carrying upstream work) is terminal: force it in.
     const accepted = !backs.length ? await publishLaneHead(name, id, rec, !matching.length) : null;
-    let clearedResolvers: Array<NonNullable<NodeRunRec["milestoneResolver"]>> = [];
+    let clearedResolvers: ClearedResolver[] = [];
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
       const r = d.nodes[id];
@@ -4074,7 +4108,7 @@ Do the work now.`;
         } else clearedResolvers = resetLoop(d, graph, id, backs);
       }
     }, ctx);
-    for (const s of clearedResolvers) await removeMilestoneResolverWorktree(s);
+    for (const c of clearedResolvers) await discardClearedResolver(name, c);
     await fireLifecycleHook("node_done", name, id); // no-op unless that commit actually marked it done
   }
 
@@ -4979,14 +5013,14 @@ Do the work now.`;
       if (graph && rec.loopPending && !opts?.fresh) {
         const backs = backEdges(graph).filter((e) => e.from === node && e.route === rec.route);
         if (backs.length) {
-          let clearedResolvers: Array<NonNullable<NodeRunRec["milestoneResolver"]>> = [];
+          let clearedResolvers: ClearedResolver[] = [];
           await harness.commit(async (tx) => {
             const d = await runDoc(tx, name);
             if (!d.nodes[node].loopPending || d.nodes[node].seq !== rec.seq) return;
             clearedResolvers = resetLoop(d, graph, node, backs);
             if (d.status !== "paused") d.status = "running";
           }, ctx);
-          for (const s of clearedResolvers) await removeMilestoneResolverWorktree(s);
+          for (const c of clearedResolvers) await discardClearedResolver(name, c);
           if (doc.status !== "paused") await wakeRun(name);
           return { ok: true };
         }
@@ -5591,9 +5625,11 @@ Do the work now.`;
     },
 
     async reconcile() {
+      // Sweep before listing: the sweep fails closed on a .graph read error, and must run even when
+      // the listing below cannot.
+      await sweepMilestoneResolvers().catch(() => {});
       let dirs: Array<{ name: string; isDirectory: () => boolean }> = [];
       try { dirs = await readdir(join(projectDir, ".graph"), { withFileTypes: true }); } catch { return; }
-      await sweepMilestoneResolvers().catch(() => {});
       // Startup: reap this server's orphaned containers, then reattach the live ones by label.
       if (!legacyHostTests()) {
         await this.reapContainers();

@@ -10,6 +10,8 @@
 { "name": string, "goal": string, "version": integer, "defaultModel": string?, "nodes": Node[], "edges": Edge[] }
 ```
 
+A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate.ts` ships at [`docs/schemas/graph.schema.json`](schemas/graph.schema.json). Paste `"$schema": "../../docs/schemas/graph.schema.json"` (relative to `.graph/<name>/graph.json`) at the top of a hand-edited `graph.json` for editor autocomplete; the app ignores the extra field — `checkShape` rejects unknown fields only inside mounts, conditions and routes, and there is no egress/network field on nodes or edges. Graph-wide rules (cycles, fork/join closure, upstream-produced inputs, overlapping parallel outputs, route/edge matching) are not expressible in JSON Schema and remain `validateGraph`'s job.
+
 ### Nodes (base fields)
 
 | Field | Type | Required | Notes |
@@ -261,6 +263,7 @@ deliberately by being run — do not run graphs from projects whose hooks you ha
 
 ```jsonc
 {
+  "$schema": "../docs/schemas/hooks.schema.json",
   "events": {
     "node_start":  [{ "command": "your-script-or-command" }],
     "node_done":   [{ "command": "..." }, { "url": "http://127.0.0.1:9000/hook", "timeoutMs": 5000 }],
@@ -269,6 +272,8 @@ deliberately by being run — do not run graphs from projects whose hooks you ha
   }
 }
 ```
+
+The matching JSON Schema (draft 2020-12, mirroring `parseConfig` in `app/src/server/engine/hooks.ts`) is at [`docs/schemas/hooks.schema.json`](schemas/hooks.schema.json); the `$schema` line above gives editor autocomplete and is ignored by the loader.
 
 A handler is `{ "command": string }` (shell; wins if both keys are present) or `{ "url": string }` (HTTP POST,
 `content-type: application/json`). `timeoutMs` defaults to 10 000 and is capped at 60 000. Handlers for one event run

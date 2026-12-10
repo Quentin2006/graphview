@@ -386,6 +386,13 @@ describe("ensureImage", () => {
     expect(extract).toBeGreaterThan(verify);
   });
 
+  it("bundled Dockerfile removes Debian's PEP 668 marker so pip can install packages", async () => {
+    const text = await readFile(new URL("../../../docker/Dockerfile", import.meta.url).pathname, "utf8");
+    expect(text).toContain("python3-pip");
+    // Without this, `pip install <pkg>` exits 1 with "externally-managed-environment".
+    expect(text).toMatch(/rm -f \/usr\/lib\/python3\*\/EXTERNALLY-MANAGED/);
+  });
+
   it("falls back to the bundled Dockerfile", async () => {
     const root = await temp();
     const bundled = join(root, "Dockerfile");

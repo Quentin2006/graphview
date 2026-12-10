@@ -92,7 +92,8 @@ this model). The milestone `scope` option is dropped or ignored; document how ol
 E. **Container image.** `.graph/Dockerfile` in the project if present, else bundled
 `app/docker/Dockerfile`, based on `debian:stable-slim` pinned by `@sha256:` digest with git, curl, ca-certificates,
 build-essential, python3, python3-pip, python3-venv, Node LTS + npm, ripgrep, jq, iproute2 (for
-`ss`), procps. The bundled image is multi-arch: the Node tarball follows the build architecture (amd64 → x64, arm64 → arm64, via `TARGETARCH` with a `dpkg` fallback) and is verified against `SHASUMS256.txt` (`sha256sum -c`) before extraction. Images tagged by content hash, built lazily with `podman build`, cached. The image
+`ss`), procps. Debian's PEP 668 marker (`EXTERNALLY-MANAGED`) is removed so plain `pip install`
+works in a lane; `python3-venv` remains available for isolated environments. The bundled image is multi-arch: the Node tarball follows the build architecture (amd64 → x64, arm64 → arm64, via `TARGETARCH` with a `dpkg` fallback) and is verified against `SHASUMS256.txt` (`sha256sum -c`) before extraction. Images tagged by content hash, built lazily with `podman build`, cached. The image
 is rebuilt when a merged commit changes `.graph/Dockerfile`, and a lane's container is recreated
 at its next node start (the clone persists; running processes are lost). Nothing is automatic
 about Dockerfile edits: a node that finds a needed tool may add it to `.graph/Dockerfile` itself,
@@ -810,6 +811,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       git curl ca-certificates build-essential python3 python3-pip python3-venv \
       ripgrep jq iproute2 procps \
     && rm -rf /var/lib/apt/lists/*
+RUN rm -f /usr/lib/python3*/EXTERNALLY-MANAGED   # PEP 668: let pip install without a venv
 # Node LTS + npm: install from nodejs.org tarball, verified against SHASUMS256.txt before extraction; pin LTS major.
 ```
 No `sudo` required (root inside maps to host user). No host env baked in. `.graph/Dockerfile`,

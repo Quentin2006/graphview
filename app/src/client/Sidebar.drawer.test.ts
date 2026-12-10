@@ -82,4 +82,24 @@ describe("phone drawer focus management (Q-100)", () => {
     expect(bg.inert).toBe(false);
     expect(document.activeElement).toBe(opener);
   });
+
+  it("keeps focus in the drawer search field when App re-renders with a fresh onClose", async () => {
+    root = createRoot(container!.querySelector("#react-root")!);
+    await act(async () => { root!.render(createElement(Sidebar, props(true))); });
+    const search = container!.querySelector<HTMLInputElement>('input[aria-label="Search graphs across all projects"]')!;
+    await act(async () => { search.focus(); });
+    expect(document.activeElement).toBe(search);
+
+    // App passes onClose as a new inline arrow on every render. A re-render (here: the
+    // controlled query updating) must not re-run the drawer effect and pull focus back
+    // to the close button, or typing loses focus after one character.
+    await act(async () => { root!.render(createElement(Sidebar, { ...props(true), query: "a" })); });
+    expect(document.activeElement).toBe(search);
+
+    await act(async () => {
+      search.value = "ab";
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(document.activeElement).toBe(search);
+  });
 });

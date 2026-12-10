@@ -1061,6 +1061,10 @@ export function Sidebar(p: SidebarProps) {
   const drawerSwipeX = useRef<number | null>(null);
   const drawerRef = useRef<HTMLElement>(null);
   const drawerCloseRef = useRef<HTMLButtonElement>(null);
+  // App passes onClose as a fresh inline arrow each render; a ref keeps the drawer
+  // effect from re-running (and stealing focus) on every re-render while open.
+  const onCloseRef = useRef(p.onClose);
+  onCloseRef.current = p.onClose;
   // Phone drawer: while open, focus its close button, make the page behind the
   // scrim inert, and keep Tab inside; on close, restore focus to the opener
   // (the menu button). Esc closes it (unless a modal above it — its Esc wins).
@@ -1077,7 +1081,7 @@ export function Sidebar(p: SidebarProps) {
       if (e.key === "Escape") {
         if (document.querySelector(".set-dialog")) return;
         e.preventDefault();
-        p.onClose?.();
+        onCloseRef.current?.();
         return;
       }
       if (e.key !== "Tab" || !drawer.contains(document.activeElement)) return;
@@ -1100,7 +1104,7 @@ export function Sidebar(p: SidebarProps) {
         opener.focus({ preventScroll: true });
       }
     };
-  }, [p.drawer, p.drawerOpen, p.onClose]);
+  }, [p.drawer, p.drawerOpen]);
 
   const draftProject = p.current?.projectId ?? usable[0]?.id ?? null;
   const alertTip = p.railAlert === "failed" ? "Something failed in one of your graphs"

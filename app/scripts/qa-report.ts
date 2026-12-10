@@ -89,18 +89,24 @@ function fixtureResult(name: string): Result {
   return { verdict: checked.failures.length ? 'fail' : 'pass', counts: checked.counts, failures: checked.failures };
 }
 function selfTest(): void {
-  const fixtures: Array<[string, 'pass' | 'fail']> = [
-    ['vitest-pass', 'pass'], ['vitest-empty', 'fail'], ['vitest-missing', 'fail'], ['vitest-skipped', 'fail'],
-    ['vitest-podman-skips', 'pass'], ['vitest-other-skip', 'fail'],
-    ['playwright-pass', 'pass'], ['playwright-empty', 'fail'], ['playwright-missing', 'fail'], ['playwright-skipped', 'fail'],
+  // Expect a finding id, not just a verdict, so a schema error cannot pass as an expected failure.
+  const fixtures: Array<[string, string]> = [
+    ['vitest-pass', 'pass'], ['vitest-empty', 'vitest.empty'], ['vitest-missing', 'throws'], ['vitest-skipped', 'vitest.skipped'],
+    ['vitest-failed', 'vitest.failed'], ['vitest-podman-skips', 'pass'], ['vitest-other-skip', 'vitest.skipped'],
+    ['playwright-pass', 'pass'], ['playwright-empty', 'playwright.empty'], ['playwright-missing', 'throws'],
+    ['playwright-skipped', 'playwright.skipped'], ['playwright-failed', 'playwright.failed'],
   ];
   let mismatch = false;
   for (const [name, expected] of fixtures) {
-    let actual: string;
-    try { actual = fixtureResult(name).verdict; }
-    catch { actual = 'fail'; }
-    const okay = actual === expected;
-    process.stdout.write(`${okay ? 'PASS' : 'FAIL'} ${name}: expected ${expected}, got ${actual}\n`);
+    let actual: string[] | 'throws';
+    try {
+      const result = fixtureResult(name);
+      actual = result.verdict === 'pass' ? ['pass'] : result.failures.map((finding) => finding.id);
+    } catch { actual = 'throws'; }
+    const okay = typeof actual === 'string'
+      ? expected === 'throws'
+      : expected === 'pass' ? actual.length === 1 && actual[0] === 'pass' : actual.includes(expected);
+    process.stdout.write(`${okay ? 'PASS' : 'FAIL'} ${name}: expected ${expected}, got ${typeof actual === 'string' ? actual : actual.join(',') || '(none)'}\n`);
     mismatch ||= !okay;
   }
   if (mismatch) process.exitCode = 1;

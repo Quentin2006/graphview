@@ -3,6 +3,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       git curl ca-certificates build-essential python3 python3-pip python3-venv \
       ripgrep jq iproute2 procps \
     && rm -rf /var/lib/apt/lists/*
+# Debian marks its Python as externally managed (PEP 668), so pip refuses to install
+# anything. A lane container is disposable, so drop the marker and let pip work;
+# python3-venv stays installed for code that wants an isolated environment.
+RUN rm -f /usr/lib/python3*/EXTERNALLY-MANAGED
 # Node LTS (22.x) + npm from nodejs.org; no host environment is baked in.
 ARG NODE_VERSION=22.20.0
 ARG TARGETARCH

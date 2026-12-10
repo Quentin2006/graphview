@@ -1,1 +1,7 @@
-{"summary":{"testsPassed":0,"testsFailed":0,"testsSkipped":0,"totalTests":0}}
+{
+  "numFailedTests": 0,
+  "numPassedTests": 0,
+  "numPendingTests": 0,
+  "numTotalTests": 0,
+  "testResults": []
+}

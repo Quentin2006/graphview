@@ -84,7 +84,11 @@ async function readSkillFile(root: SkillRoot, name: string): Promise<SkillInput 
     } else {
       const [realBase, realDir, realFile] = await Promise.all([realpath(root.base), realpath(dir), realpath(file)]);
       // A project .agents root is repository content: follow links only within the project.
-      if (root.confine && (!isInside(root.confine, realBase) || !isInside(realBase, realDir) || !isInside(realDir, realFile))) return null;
+      // Compare real paths: the project dir itself may be reached through a symlink.
+      if (root.confine) {
+        const realConfine = await realpath(root.confine);
+        if (!isInside(realConfine, realBase) || !isInside(realConfine, realDir) || !isInside(realConfine, realFile)) return null;
+      }
     }
     const text = await readFile(file, "utf8");
     const parsed = parseSkillMd(text, root.source === "agents");

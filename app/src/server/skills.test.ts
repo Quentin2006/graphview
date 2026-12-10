@@ -224,11 +224,31 @@ describe(".agents/skills", () => {
       symlinkSync(join(outside, "leak", "SKILL.md"), join(projectDir, ".agents", "skills", "file-leak", "SKILL.md"));
       expect(await store.get("file-leak", projectDir)).toBeUndefined();
 
-      // Links that stay inside the project still work.
+      // Links that stay inside the project still work, for skill folders and SKILL.md files.
       makeAgentsSkill(join(projectDir, ".agents", "skills"), "inside-target", formatSkillMd(input("inside", { content: "inside body" })));
       symlinkSync(join(projectDir, ".agents", "skills", "inside-target"), join(projectDir, ".agents", "skills", "inside"), "dir");
       expect((await store.get("inside", projectDir))?.content).toBe("inside body");
+
+      mkdirSync(join(projectDir, ".agents", "skills", "file-inside"));
+      symlinkSync(join(projectDir, ".agents", "skills", "inside-target", "SKILL.md"), join(projectDir, ".agents", "skills", "file-inside", "SKILL.md"));
+      expect((await store.get("file-inside", projectDir))?.content).toBe("inside body");
+
+      // The .agents/skills root itself is a symlink out of the project.
+      rmSync(join(projectDir, ".agents", "skills"), { recursive: true, force: true });
+      makeAgentsSkill(outside, "root-leak", formatSkillMd(input("root-leak", { content: "ROOT-OUTSIDE-CONTENT" })));
+      symlinkSync(outside, join(projectDir, ".agents", "skills"), "dir");
+      expect(await store.get("root-leak", projectDir)).toBeUndefined();
     } finally { rmSync(outside, { recursive: true, force: true }); }
+  });
+
+  it("reads project .agents skills when the project path is a symlink", async () => {
+    const holder = mkdtempSync(join(tmpdir(), "graphview-skills-link-"));
+    try {
+      makeAgentsSkill(join(projectDir, ".agents", "skills"), "linked-project", formatSkillMd(input("linked-project", { content: "project link body" })));
+      const projectLink = join(holder, "project");
+      symlinkSync(projectDir, projectLink, "dir");
+      expect((await store.get("linked-project", projectLink))?.content).toBe("project link body");
+    } finally { rmSync(holder, { recursive: true, force: true }); }
   });
 
   it("accepts long folded descriptions and extra frontmatter keys from .agents skills", async () => {

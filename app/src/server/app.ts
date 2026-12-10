@@ -132,6 +132,15 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       pendingOps.set(name, run);
       return run.finally(() => { if (pendingOps.get(name) === run) pendingOps.delete(name); });
     };
+    // Name allocation and the destination write are one critical section: uniqueName() reads the
+    // name list, so two requests locked on different source names could otherwise choose the same
+    // destination and silently overwrite one graph.
+    let allocating: Promise<unknown> = Promise.resolve();
+    const allocate = <T>(fn: () => Promise<T>): Promise<T> => {
+      const run = allocating.catch(() => {}).then(fn);
+      allocating = run;
+      return run;
+    };
 
     const graphNames = async (): Promise<string[]> => {
       const names = new Set<string>();
@@ -532,22 +541,28 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         try { source = await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")); }
         catch (e) { return c.json({ errors: [`graph files are unreadable: ${(e as Error).message}`] }, 422); }
         if (!source) return c.json({ errors: ["no such graph"] }, 404);
-        const wanted = wantedName ?? (sanitizeName(`${name}-copy`) || `${name}-copy`);
-        const newName = uniqueName(wanted, await graphNames());
-        const checked = validateGraph({ ...source, name: newName });
-        if (!checked.ok) return c.json({ errors: checked.errors }, 400);
-        const title = explicit ? humanizeGraphId(newName)
-          : `${metaFields(await readMeta(name)).title ?? humanizeGraphId(name)} copy`;
-        const destDir = join(projectDir, ".graph", newName);
-        try {
-          await mkdir(destDir, { recursive: true });
-          await writeAtomic(join(destDir, "graph.json"), JSON.stringify(checked.graph, null, 2) + "\n");
-          await writeAtomic(metaPath(newName), JSON.stringify({ title }, null, 2) + "\n");
-        } catch (e) {
-          await rm(destDir, { recursive: true, force: true }).catch(() => {});
-          return c.json({ errors: [`could not save the duplicated graph: ${(e as Error).message}`] }, 500);
-        }
-        return c.json({ name: newName, title, source: name }, 201);
+        const src = source;
+        return allocate(async () => {
+          const wanted = wantedName ?? (sanitizeName(`${name}-copy`) || `${name}-copy`);
+          const newName = uniqueName(wanted, await graphNames());
+          const checked = validateGraph({ ...src, name: newName });
+          if (!checked.ok) return c.json({ errors: checked.errors }, 400);
+          const title = explicit ? humanizeGraphId(newName)
+            : `${metaFields(await readMeta(name)).title ?? humanizeGraphId(name)} copy`;
+          const destDir = join(projectDir, ".graph", newName);
+          let created = false;
+          try {
+            await mkdir(join(projectDir, ".graph"), { recursive: true });
+            await mkdir(destDir); // non-recursive: an existing destination is an error, never an overwrite
+            created = true;
+            await writeAtomic(join(destDir, "graph.json"), JSON.stringify(checked.graph, null, 2) + "\n");
+            await writeAtomic(metaPath(newName), JSON.stringify({ title }, null, 2) + "\n");
+          } catch (e) {
+            if (created) await rm(destDir, { recursive: true, force: true }).catch(() => {});
+            return c.json({ errors: [`could not save the duplicated graph: ${(e as Error).message}`] }, 500);
+          }
+          return c.json({ name: newName, title, source: name }, 201);
+        });
       });
     });
 
@@ -567,18 +582,21 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       const fromGoal = typeof rec.goal === "string" ? rec.goal : "";
       let wanted = sanitizeName(fromName) || sanitizeName(fromGoal) || "imported-graph";
       if (wanted === "library") wanted = "library-graph";
-      return keyed(wanted, async () => {
+      return allocate(async () => {
         const newName = uniqueName(wanted, await graphNames());
         const checked = validateGraph({ ...rec, name: newName });
         if (!checked.ok) return c.json({ errors: checked.errors }, 400);
         const title = humanizeGraphId(newName);
         const destDir = join(projectDir, ".graph", newName);
+        let created = false;
         try {
-          await mkdir(destDir, { recursive: true });
+          await mkdir(join(projectDir, ".graph"), { recursive: true });
+          await mkdir(destDir); // non-recursive: an existing destination is an error, never an overwrite
+          created = true;
           await writeAtomic(join(destDir, "graph.json"), JSON.stringify(checked.graph, null, 2) + "\n");
           await writeAtomic(metaPath(newName), JSON.stringify({ title }, null, 2) + "\n");
         } catch (e) {
-          await rm(destDir, { recursive: true, force: true }).catch(() => {});
+          if (created) await rm(destDir, { recursive: true, force: true }).catch(() => {});
           return c.json({ errors: [`could not save the imported graph: ${(e as Error).message}`] }, 500);
         }
         return c.json({ name: newName, title }, 201);

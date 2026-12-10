@@ -278,6 +278,23 @@ async function ensureParentDir(targetDir: string, path: string): Promise<void> {
   await mkdir(join(targetDir, ...parts.slice(0, -1)), { recursive: true });
 }
 
+/**
+ * Remove `path` only when every ancestor is a real directory inside targetDir.
+ * A symlinked ancestor (e.g. written earlier in this merge) would otherwise
+ * resolve the removal onto files outside the repo, so skip it: the entry it
+ * replaced is already gone from inside the repo.
+ */
+async function rmInside(targetDir: string, path: string): Promise<void> {
+  const parts = path.split("/");
+  if (parts.some((p) => !p || p === "." || p === "..")) return;
+  for (let i = 1; i < parts.length; i++) {
+    let stat;
+    try { stat = await lstat(join(targetDir, ...parts.slice(0, i))); } catch { return; }
+    if (!stat.isDirectory()) return;
+  }
+  await rm(join(targetDir, ...parts), { recursive: true, force: true });
+}
+
 /** Read a blob from a tree as bytes (needed for binary-safe file writes). */
 async function readBlob(dir: string, treeish: string, path: string, env: NodeJS.ProcessEnv, timeoutMs: number = DEFAULT_TIMEOUT_MS): Promise<Buffer> {
   const result = await execFileAsync("git", [...SANITISED_ARGS, "cat-file", "blob", `${treeish}:${path}`], {
@@ -360,7 +377,7 @@ export async function mergeInto(
           continue;
         }
         // A file may be replacing a directory (or vice versa): clear the old entry first.
-        await rm(dest, { recursive: true, force: true }).catch(() => {});
+        await rmInside(targetDir, path).catch(() => {});
         await ensureParentDir(targetDir, path);
         if (mode === "120000") {
           await symlink(data.toString("utf8"), dest);
@@ -370,12 +387,7 @@ export async function mergeInto(
         }
       } else {
         // A path listed as conflicted but absent from the merge tree was deleted.
-        try {
-          await rm(dest, { recursive: true, force: true });
-        } catch (e) {
-          if ((e as NodeJS.ErrnoException).code !== "ENOTDIR") throw e;
-          // already gone
-        }
+        await rmInside(targetDir, path);
       }
       changed.push(path);
     }
@@ -385,7 +397,7 @@ export async function mergeInto(
       if (entries.includes(path)) continue; // still present in the merged tree
       if (entries.some((p) => p.startsWith(path + "/"))) continue; // replaced by a directory
       if (!changedEntries.includes(path)) continue; // not part of the branch's changes
-      await rm(join(targetDir, path), { recursive: true, force: true });
+      await rmInside(targetDir, path);
       if (!changed.includes(path)) changed.push(path);
     }
   } finally {

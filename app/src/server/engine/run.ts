@@ -18,11 +18,12 @@ import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
 import { backEdges, effectiveIsolation, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
 import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeUsage, NodeStatus } from "../../shared/runstate.ts";
+import type { NodeOrigin, RunLineage } from "../../shared/lineage.ts";
 import type { CredentialStore, Models } from "@earendil-works/pi-ai";
 import { createHash, randomUUID } from "node:crypto";
 import { STEER_PREFIX, USER_WITH_IMAGES, buildItems, type EntryLike } from "./items.ts";
 import { formatModel, parseModel, type ModelRef } from "./settings.ts";
-import { readJson } from "../fsutil.ts";
+import { readJson, canonical } from "../fsutil.ts";
 import { redactSecrets } from "../export.ts";
 import type { SkillStore } from "../skills.ts";
 import {
@@ -36,7 +37,7 @@ import { addWorktree, gitInfo, removeWorktree, snapshot } from "./worktree.ts";
 import { reopenSkipped, routeNames, routeInstructions, routingPass } from "./condition.ts";
 import {
   attachLaneClone, commitAll, createCheckpointCommit, deleteGraphBranches, fetchToHost,
-  mergeInLane, mergeIntoTarget, rewindLane, stashLane, syncRemoteBranch, systemGitRunner, type GitRunner,
+  mergeInLane, mergeIntoTarget, preserveRef, pruneRunRefs, rewindLane, stashLane, syncRemoteBranch, systemGitRunner, type GitRunner,
 } from "./gitflow.ts";
 import { detectUnsavedWork, type UnsavedItem } from "./finish-guard.ts";
 import { ensureLaneDeps } from "./deps-cache.ts";
@@ -333,6 +334,11 @@ export type NodeRunRec = {
   checkpointLastSha: string | null;
   /** Last terminal lifecycle hook fired for this node (persisted dedupe across restarts); null/absent = none. */
   terminalHook?: { seq: number; event: string } | null;
+  /** Accepted tree preserved under refs/graphview/runs/... and the definition hash it was accepted for. */
+  acceptedSha: string | null;
+  defHash: string | null;
+  /** Seeded continued/grafted result; null when the node ran for itself. */
+  origin: NodeOrigin | null;
 };
 
 
@@ -400,6 +406,10 @@ export const askOptionIds = (options?: Array<string | AskOption>): string[] =>
 
 export type RunDocState = {
   runTaskId: number | null;
+  /** Identity of this run, minted once with the run task; null on a doc that never started (the view shows "legacy"). */
+  runId: string | null;
+  /** Where this run was continued from; absent for a run started on its own. */
+  lineage?: RunLineage;
   status: GraphStatus;
   /** Increments with every sleep the run task commits; a retry pokes the current key. */
   pokeSeq: number;
@@ -435,11 +445,14 @@ export type RunDocState = {
 
 export const RunDoc = defineDocFamily<RunDocState, string>({
   kind: "gv.run", version: 1, scope: "session", family: true,
-  initial: () => ({ runTaskId: null, status: "paused" as const, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false }),
+  initial: () => ({ runTaskId: null, runId: null, status: "paused" as const, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false }),
   checkpointWhen: () => false,
 });
 
 const NODE_KINDS = new Set<NodeKind>(["agent", "join", "milestone", "condition"]);
+
+/** Content hash of a node definition (canonical JSON): the identity a preserved result was accepted for. */
+export const nodeDefHash = (node: GraphNode): string => createHash("sha256").update(canonical(node)).digest("hex");
 
 // ---- token usage (mirrored from pi-durable's per-conversation UsageDoc) --------------------------------------
 
@@ -575,6 +588,9 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     checkpointLastSha: r.checkpointLastSha ?? null,
     terminalHook: r.terminalHook && typeof r.terminalHook === "object" && typeof r.terminalHook.seq === "number"
       ? { seq: r.terminalHook.seq, event: String(r.terminalHook.event ?? "") } : null,
+    acceptedSha: typeof r.acceptedSha === "string" ? r.acceptedSha : null,
+    defHash: typeof r.defHash === "string" ? r.defHash : null,
+    origin: r.origin && (r.origin.kind === "continued" || r.origin.kind === "grafted") && typeof r.origin.sha === "string" ? r.origin : null,
     route: kind === "condition" ? r.route ?? null : null,
   };
 }
@@ -583,6 +599,9 @@ export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, pr
   if (!doc) return undefined;
   return {
     runTaskId: doc.runTaskId ?? null,
+    runId: doc.runId ?? null,
+    ...(doc.lineage && typeof doc.lineage === "object" && doc.lineage.parent && typeof doc.lineage.parent.graph === "string" && typeof doc.lineage.parent.runId === "string"
+      ? { lineage: doc.lineage } : {}),
     status: doc.status ?? "paused",
     pokeSeq: doc.pokeSeq ?? 0,
     nodes: Object.fromEntries(Object.entries(doc.nodes ?? {}).map(([id, r]) => [id, normalizeNodeRec(r, id, projectDir)])),
@@ -2117,12 +2136,40 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (!rec.lane || !rec.branch) return { ok: true as const };
     const fetched = await fetchToHost({ hostRepo: projectDir, laneDir: rec.workspaceDir, branch: rec.branch, runner: gitRunner });
     if (!fetched.ok) return fetched;
+    await captureAccepted(name, nodeId, fetched.sha);
     const graph = await readGraph(name);
     if (force || (graph && !graph.edges.some((e) => e.from === nodeId))) {
       const merged = await mergeGraphHead(name, fetched.sha);
       if (!merged.ok) return { ...merged, error: [merged.error, ...merged.conflicted].join("\n"), conflict: true };
     }
     return { ok: true as const };
+  }
+
+  /**
+   * Capture the accepted tree under refs/graphview/runs/<graph>/<runId>/<node> and record acceptedSha +
+   * defHash. Best-effort like checkpoints: a failure is a run note, never a failed submit. The ref sits
+   * outside the cleanup prefixes, so it survives Finish; legacy runs (no runId) capture nothing.
+   */
+  async function captureAccepted(name: string, nodeId: string, sha: string): Promise<void> {
+    const doc = await readRun(name);
+    if (!doc?.runId) return;
+    const node = (await readGraph(name))?.nodes.find((n) => n.id === nodeId);
+    if (!node) return;
+    const hash = nodeDefHash(node);
+    const preserved = await preserveRef({ hostRepo: projectDir, graph: name, runId: doc.runId, node: nodeId, sha, runner: gitRunner })
+      .catch(() => null);
+    const error = preserved && !preserved.ok ? preserved.error : preserved ? null : "git runner error";
+    await harness.commit(async (tx) => {
+      const d = await runDoc(tx, name);
+      const r = d.nodes[nodeId];
+      if (!r) return;
+      r.defHash = hash;
+      if (preserved?.ok) r.acceptedSha = sha;
+      else if (error) {
+        const note = `Could not preserve the accepted tree of node "${nodeId}" (${sha.slice(0, 12)}): ${error}`;
+        if (!d.notes.includes(note)) d.notes = [...d.notes, note];
+      }
+    }, ctx);
   }
 
   const mergeGraphHead = (name: string, head: string) => serialize(`graph:${name}`, () =>
@@ -4581,7 +4628,7 @@ Do the work now.`;
       resumes: 0, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
       isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
       lane: null, branch: null, inputsMerged: false, mergeConflict: null, usage: null, usageArchived: emptyNodeUsage(), reviewSnapshot: null, rejectedReview: null, milestoneResolver: null,
-      checkpointStartSha: null, checkpointLastSha: null, terminalHook: null,
+      checkpointStartSha: null, checkpointLastSha: null, terminalHook: null, acceptedSha: null, defHash: null, origin: null,
     };
   }
 
@@ -4589,6 +4636,7 @@ Do the work now.`;
     await harness.commit(async (tx) => {
       const doc = await runDoc(tx, name);
       const graph = await readGraph(name);
+      doc.runId ??= randomUUID();
       doc.status = "running";
       for (const node of graph?.nodes ?? []) {
         if (!doc.nodes[node.id]) doc.nodes[node.id] = newNodeRec(node);
@@ -4655,6 +4703,8 @@ Do the work now.`;
       : graphUsage && budgetSettings.tokenWarnAt > 0 && graphUsage.totalTokens > budgetSettings.tokenWarnAt ? "warn" as const : undefined;
     return {
       status: doc.status,
+      runId: doc.runId ?? "legacy",
+      ...(doc.lineage ? { lineage: doc.lineage } : {}),
       nodes: Object.fromEntries(Object.entries(doc.nodes).map(([id, r]) => {
         const j = doc.joins[id];
         const usage = recUsageView(r);
@@ -4689,6 +4739,7 @@ Do the work now.`;
           ...(r.lane ? { lane: r.lane } : {}),
           ...(r.checkpointStartSha ? { checkpointStartSha: r.checkpointStartSha } : {}),
           ...(r.checkpointLastSha ? { checkpointLastSha: r.checkpointLastSha } : {}),
+          ...(r.origin ? { origin: r.origin } : {}),
           ...(usage ? { usage } : {}),
           ...(usage && budgetSettings.tokenWarnAt > 0 && usage.totalTokens > budgetSettings.tokenWarnAt ? { budget: "warn" as const } : {}),
         }];
@@ -5404,6 +5455,8 @@ Do the work now.`;
       else await removeGraphLanes(dataDir, projectDir, name);
       await removeGraphWorktrees(name, doc?.forks ?? {}, projectDir, worktreeRoot);
       await deleteGraphBranches({ hostRepo: projectDir, graph: name, runner: gitRunner });
+      const pruned = await pruneRunRefs({ hostRepo: projectDir, graph: name, runner: gitRunner }).catch(() => null);
+      if (pruned && !pruned.ok) console.warn(`[graphview] graph "${name}": could not prune preserved run refs: ${pruned.error}`);
       for (const [key, handle] of [...laneHandles]) {
         if (laneKeyGraph(key) === name) { await handle.remove().catch(() => {}); laneHandles.delete(key); }
       }

@@ -125,6 +125,22 @@ it("loops in a real lane, compacts before re-prompting, and takes the forward ro
   expect(events.indexOf("build:loop")).toBeGreaterThan(events.indexOf("compact"));
 });
 
+it("takes a forward edge that shares a looping route instead of dropping it", async () => {
+  const events: string[] = [];
+  setRunSettings({ loopBudget: 2, parallelCap: 2 });
+  // gate -again-> build is a back edge; gate -again-> publish is a forward edge on the same route.
+  const graph: Graph = { ...loop, name: "fanout", edges: [
+    { label: "", from: "build", to: "review" }, { label: "", from: "review", to: "gate" },
+    { label: "", from: "gate", to: "build", route: "again" }, { label: "", from: "gate", to: "publish", route: "again" },
+  ] };
+  const { run, view } = await setup(graph, runModel(events, true));
+  expect((await run.startRun(graph.name)).ok).toBe(true);
+  // The loop keeps going to the budget, but the forward branch must have run from the first pass.
+  await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
+    gate: { status: "held", loopPasses: { build: 2 } }, publish: { status: "done" },
+  } }), { timeout: 3_000 });
+});
+
 it("holds at loopBudget (ignoring raiseAfter) and raises again on the next pass after Retry", async () => {
   const events: string[] = [];
   // raiseAfter: 1 must not hold at pass 1; loopBudget: 2 holds at pass 2 and again at pass 3 after Retry.

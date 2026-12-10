@@ -292,7 +292,7 @@ export type NodeRunRec = {
   route: string | null;
   routeReason: string | null;
   loopPasses: Record<string, number>;
-  /** A raised back edge is counted but its reset waits for Retry. */
+  /** A taken back edge's reset is deferred: while held it waits for Retry; while done it waits for the forward branch to start. */
   loopPending: boolean;
   /** Last pass handoff and durable compaction task for a node awaiting a loop re-prompt. */
   loopNote: string | null;
@@ -3960,46 +3960,77 @@ Do the work now.`;
     });
   }
 
-  function resetLoop(d: RunDocState, graph: Graph, condition: string, backs: GraphEdge[]): void {
+  /** Reset one node for a new loop pass: the body's next attempt starts from its loop note. */
+  function resetLoopNode(d: RunDocState, id: string, condition: string, reason: string | null, inBody: boolean): void {
+    const r = d.nodes[id];
+    if (!r) return;
+    if (inBody) r.loopNote = `# Loop feedback from ${condition}\n${reason}\n\n` +
+      `Your previous summary: ${r.summary ?? "(none)"}\nYour previous outputs: ${r.outputFiles?.join(", ") || "(none)"}`;
+    r.seq += 1;
+    r.notifyKey = `node.${id}.${r.seq}`;
+    r.status = "waiting";
+    r.submitted = false;
+    r.finishedAt = null;
+    r.failure = null;
+    r.summary = null;
+    r.outputFiles = null;
+    r.route = null;
+    r.routeReason = null;
+    r.loopPending = false;
+    r.loopCompactionId = null;
+    r.inputsMerged = false;
+    r.mergeConflict = null;
+    r.milestoneResolver = null;
+    r.resumes = 0;
+    r.resumeAt = null;
+    r.lastModelError = null;
+    r.nextNotes = null;
+    r.resumeNote = null;
+    resolveFailItems(d, id);
+  }
+
+  /** `keep` holds nodes back from the reset (a condition whose forward branch still needs its route live). */
+  function resetLoop(d: RunDocState, graph: Graph, condition: string, backs: GraphEdge[], keep: ReadonlySet<string> = new Set()): void {
     const source = d.nodes[condition];
     const reason = source.routeReason;
     const body = new Set(backs.flatMap((edge) => [...loopBody(graph, edge)]));
     const statuses = Object.fromEntries(Object.entries(d.nodes).map(([id, r]) => [id, r.status]));
     for (const id of [...body, ...reopenSkipped(graph, body, statuses)]) {
-      const r = d.nodes[id];
-      if (!r) continue;
-      if (body.has(id)) r.loopNote = `# Loop feedback from ${condition}\n${reason}\n\n` +
-        `Your previous summary: ${r.summary ?? "(none)"}\nYour previous outputs: ${r.outputFiles?.join(", ") || "(none)"}`;
-      r.seq += 1;
-      r.notifyKey = `node.${id}.${r.seq}`;
-      r.status = "waiting";
-      r.submitted = false;
-      r.finishedAt = null;
-      r.failure = null;
-      r.summary = null;
-      r.outputFiles = null;
-      r.route = null;
-      r.routeReason = null;
-      r.loopPending = false;
-      r.loopCompactionId = null;
-      r.inputsMerged = false;
-      r.mergeConflict = null;
-      r.milestoneResolver = null;
-      r.resumes = 0;
-      r.resumeAt = null;
-      r.lastModelError = null;
-      r.nextNotes = null;
-      r.resumeNote = null;
-      resolveFailItems(d, id);
+      if (keep.has(id)) continue;
+      resetLoopNode(d, id, condition, reason, body.has(id));
+    }
+  }
+
+  /**
+   * A route that fans out to a loop and a forward edge keeps the condition done (route live) so the
+   * forward targets can start; once they have, the condition's own loop reset finishes here.
+   */
+  async function finishDeferredLoops(name: string, graph: Graph, context: Context): Promise<void> {
+    const doc = await readRun(name, context);
+    if (!doc) return;
+    const forward = withoutBackEdges(graph);
+    for (const [id, rec] of Object.entries(doc.nodes)) {
+      if (!rec.loopPending || rec.status !== "done" || rec.route === null) continue;
+      const targets = forward.edges.filter((e) => e.from === id && e.route === rec.route).map((e) => e.to);
+      if (!targets.length || targets.some((t) => (doc.nodes[t]?.status ?? "waiting") === "waiting")) continue;
+      if (!backEdges(graph).some((e) => e.from === id && e.route === rec.route)) continue;
+      await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const r = d.nodes[id];
+        if (!r || !r.loopPending || r.status !== "done") return;
+        resetLoopNode(d, id, id, r.routeReason, true);
+      }, context);
     }
   }
 
   async function finalizeRoute(name: string, graph: Graph, id: string, rec: NodeRunRec): Promise<void> {
     const matching = graph.edges.filter((e) => e.from === id && e.route === rec.route);
     const backs = backEdges(graph).filter((e) => matching.includes(e));
+    const forwards = matching.filter((e) => !backs.includes(e));
     // Publish any engine-merged incoming tips before a forward route can start its child. A route
     // with no matching edge ends the path, so its lane (carrying upstream work) is terminal: force it in.
-    const accepted = !backs.length ? await publishLaneHead(name, id, rec, !matching.length) : null;
+    // A route that also fans out forward needs the same publish even when a back edge matches.
+    const accepted = !backs.length || forwards.length ? await publishLaneHead(name, id, rec, !matching.length) : null;
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
       const r = d.nodes[id];
@@ -4020,6 +4051,12 @@ Do the work now.`;
         if (raised.length) {
           r.loopPending = true;
           raise(d, id, "loop-exhausted", `Loop back to ${raised.join(", ")}. ${r.routeReason ?? ""}`);
+        } else if (forwards.length) {
+          // The forward targets start only while this condition is done with the route live, so
+          // reset the loop body now and leave this condition's reset to finishDeferredLoops.
+          markDone(d, id, r.routeReason ?? "", []);
+          resetLoop(d, graph, id, backs, new Set([id]));
+          r.loopPending = true;
         } else resetLoop(d, graph, id, backs);
       }
     }, ctx);
@@ -4419,6 +4456,7 @@ Do the work now.`;
         await cleanupDoneJoins(name, graph, context);
         const spaces = spacesFor(graph, name);
         const pendingForks = await prepareForks(name, graph, spaces, (await readRun(name, context)) ?? doc, context);
+        await finishDeferredLoops(name, graph, context);
         const afterFails = (await readRun(name, context)) ?? doc;
         const statusOf = (id: string): NodeStatus => afterFails.nodes[id]?.status ?? "waiting";
         // Route edges and skipped nodes: settle dead paths in this same pass, including whole skip chains.
@@ -4924,7 +4962,7 @@ Do the work now.`;
         if (!saved.ok) freshNote = saved.error;
         else if (saved.sha) freshNote = `Start fresh saved uncommitted work in a recoverable stash ${saved.sha} in ${rec.workspaceDir}.`;
       }
-      if (graph && rec.loopPending && !opts?.fresh) {
+      if (graph && rec.loopPending && !opts?.fresh && rec.status !== "done") {
         const backs = backEdges(graph).filter((e) => e.from === node && e.route === rec.route);
         if (backs.length) {
           await harness.commit(async (tx) => {

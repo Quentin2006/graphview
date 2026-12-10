@@ -63,74 +63,82 @@ async function openInRoot(root: string, segmentsIn: string[], opts: Required<Pic
     : opts.mode === "modify" ? O_RDWR | O_NOFOLLOW
     : O_RDONLY | O_NOFOLLOW;
   let segs = segmentsIn.filter((s) => s !== "" && s !== ".");
-  for (let restart = 0; restart <= MAX_SYMLINK_RESTARTS; restart++) {
-    let dirFh: FileHandle;
-    try {
-      dirFh = await open(root, O_RDONLY | O_DIRECTORY);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === "ENOENT" || (e as NodeJS.ErrnoException).code === "ENOTDIR") throw missing();
-      throw e;
-    }
-    const dirSegs: string[] = [];
-    let handedOff = false;
-    try {
-      for (let i = 0; i < segs.length; i++) {
-        const name = segs[i]!;
-        if (name === "..") throw escape();
-        const last = i === segs.length - 1;
-        const child = fdChild(dirFh, name, join(root, ...dirSegs));
-        let lst;
-        try {
-          lst = await lstat(child);
-        } catch (e) {
-          const code = (e as NodeJS.ErrnoException).code;
-          if (code !== "ENOENT" && code !== "ENOTDIR") throw e;
-          if (last && opts.mode === "write") {
-            // create below through the pinned parent fd
-          } else if (!last && opts.createDirs && opts.mode === "write") {
-            try { await mkdir(child); }
-            catch (me) { if ((me as NodeJS.ErrnoException).code !== "EEXIST") throw me; }
+  // Pin the root once: a symlink restart re-walks from this fd, never by re-opening the path.
+  let rootFh: FileHandle;
+  try {
+    rootFh = await open(root, O_RDONLY | O_DIRECTORY);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT" || (e as NodeJS.ErrnoException).code === "ENOTDIR") throw missing();
+    throw e;
+  }
+  let rootHandedOff = false;
+  try {
+    for (let restart = 0; restart <= MAX_SYMLINK_RESTARTS; restart++) {
+      if (segs.length === 0) {
+        // The path is the root (or resolved to it): hand back the pinned root dir handle.
+        rootHandedOff = true;
+        return { fh: rootFh, rel: "." };
+      }
+      let dirFh = rootFh;
+      let owned = false; // dirFh is a child of this walk: close it unless it is handed off
+      const dirSegs: string[] = [];
+      try {
+        for (let i = 0; i < segs.length; i++) {
+          const name = segs[i]!;
+          if (name === "..") throw escape();
+          const last = i === segs.length - 1;
+          const child = fdChild(dirFh, name, join(root, ...dirSegs));
+          let lst;
+          try {
+            lst = await lstat(child);
+          } catch (e) {
+            const code = (e as NodeJS.ErrnoException).code;
+            if (code !== "ENOENT" && code !== "ENOTDIR") throw e;
+            if (last && opts.mode === "write") {
+              // create below through the pinned parent fd
+            } else if (!last && opts.createDirs && opts.mode === "write") {
+              try { await mkdir(child); }
+              catch (me) { if ((me as NodeJS.ErrnoException).code !== "EEXIST") throw me; }
+              const next = await openDir(child);
+              if (next === RESTART) break;
+              if (owned) await dirFh.close();
+              dirFh = next; owned = true; dirSegs.push(name); continue;
+            } else throw missing();
+          }
+          if (lst?.isSymbolicLink()) {
+            let target: string;
+            try { target = await readlink(child); }
+            catch { break; } // swapped mid-check: restart the walk and re-resolve
+            segs = resolveSymlinkTarget(root, dirSegs, segs.slice(i + 1), target, escape);
+            break; // restart with the resolved segments
+          }
+          if (!last) {
+            if (lst && !lst.isDirectory()) throw missing();
             const next = await openDir(child);
             if (next === RESTART) break;
-            await dirFh.close(); dirFh = next; dirSegs.push(name); continue;
-          } else throw missing();
+            if (owned) await dirFh.close();
+            dirFh = next; owned = true; dirSegs.push(name); continue;
+          }
+          // Final component: open it once, nofollow, through the pinned parent fd.
+          try {
+            const fh = await open(child, flags, 0o666);
+            if (owned) { await dirFh.close(); owned = false; }
+            return { fh, rel: join(...dirSegs, name) };
+          } catch (e) {
+            if ((e as NodeJS.ErrnoException).code === "ELOOP") break; // swapped to a symlink: restart and re-resolve
+            if (opts.mode === "write" && (e as NodeJS.ErrnoException).code === "EISDIR") throw new ConfineError(opts.missingMessage ?? "path is a directory");
+            throw e;
+          }
         }
-        if (lst?.isSymbolicLink()) {
-          let target: string;
-          try { target = await readlink(child); }
-          catch { break; } // swapped mid-check: restart the walk and re-resolve
-          segs = resolveSymlinkTarget(root, dirSegs, segs.slice(i + 1), target, escape);
-          break; // restart with the resolved segments
-        }
-        if (!last) {
-          if (lst && !lst.isDirectory()) throw missing();
-          const next = await openDir(child);
-          if (next === RESTART) break;
-          await dirFh.close(); dirFh = next!; dirSegs.push(name); continue;
-        }
-        // Final component: open it once, nofollow, through the pinned parent fd.
-        try {
-          const fh = await open(child, flags, 0o666);
-          handedOff = true;
-          await dirFh.close();
-          return { fh, rel: join(...dirSegs, name) };
-        } catch (e) {
-          if ((e as NodeJS.ErrnoException).code === "ELOOP") break; // swapped to a symlink: restart and re-resolve
-          if (opts.mode === "write" && (e as NodeJS.ErrnoException).code === "EISDIR") throw new ConfineError(opts.missingMessage ?? "path is a directory");
-          throw e;
-        }
+        // loop broke: a symlink restart (or a racy swap) rebuilt `segs`; walk again from the pinned root
+      } finally {
+        if (owned) await dirFh.close().catch(() => {});
       }
-      if (segs.length === 0 || dirSegs.length === segs.length) {
-        // The path is the root (or resolved to it): hand back the pinned root dir handle.
-        handedOff = true;
-        return { fh: dirFh, rel: dirSegs.join(sep) || "." };
-      }
-      // loop broke: a symlink restart (or a racy swap) rebuilt `segs`; walk again
-    } finally {
-      if (!handedOff) await dirFh.close().catch(() => {});
     }
+    throw new ConfineError("too many levels of symbolic links");
+  } finally {
+    if (!rootHandedOff) await rootFh.close().catch(() => {});
   }
-  throw escape();
 }
 
 const RESTART = Symbol("restart");

@@ -115,6 +115,31 @@ describe("Architect tool confinement", () => {
     }
   }, 30_000);
 
+  // Regression (Q-165 review): a restart after an in-root symlink must not hand back the
+  // pre-symlink directory handle just because the resolved and walked segment counts match.
+  it("follows an in-root symlink to a sibling file and keeps trailing segments", async () => {
+    const ws = mkdtempSync(join(tmpdir(), "graphview-confined-symlink-"));
+    mkdirSync(join(ws, "a"));
+    writeFileSync(join(ws, "b.txt"), "B\n");
+    writeFileSync(join(ws, "README.md"), "root-file\n");
+    symlinkSync("../b.txt", join(ws, "a", "link"));
+    symlinkSync("..", join(ws, "a", "up"));
+    expect(await readFileTool(ws, "a/link")).toContain("B");
+    expect(await readFileTool(ws, "a/up/README.md")).toContain("root-file");
+  });
+
+  // Regression (Q-165 review): a symlink loop is a loop (ELOOP), not an escape from the root.
+  it("reports a symlink loop as a loop, not an escape", async () => {
+    const ws = mkdtempSync(join(tmpdir(), "graphview-confined-loop-"));
+    mkdirSync(join(ws, "a"));
+    symlinkSync("loop2", join(ws, "a", "loop1"));
+    symlinkSync("loop1", join(ws, "a", "loop2"));
+    const p = readFileTool(ws, "a/loop1");
+    await expect(p).rejects.toBeInstanceOf(ConfineError);
+    await expect(p).rejects.toThrow(/too many levels/);
+    await expect(p).rejects.not.toThrow(/outside the project/);
+  });
+
   it("rejects glob escapes in list_files and search", async () => {
     await rejects(() => listFilesTool(dir, "../*"), /\.\./);
     await rejects(() => listFilesTool(dir, "/etc/*"), /relative/);

@@ -1029,6 +1029,32 @@ describe("isolation and mounts", () => {
     expect(errs(withField({ mounts: {} as any })).join()).toMatch(/mounts must be an array/);
   });
 
+  it("canonicalises equivalent mount spellings before the protected, duplicate and mode checks", () => {
+    vi.stubEnv("HOME", "/home/user");
+    try {
+      for (const [path, reason] of [
+        ["/etc/.", /protected system directory/],
+        ["/etc/./", /protected system directory/],
+        ["//etc", /protected system directory/],
+        ["/usr/.", /protected system directory/],
+        ["/home/user/.", /home directory or filesystem root/],
+        ["//home/user", /home directory or filesystem root/],
+        ["/home/user/./.ssh", /protected home directory/],
+        ["/.", /home directory or filesystem root/],
+        ["/etc/ssl/.", /parent of the protected/],
+        ["~/./.ssh/.", /protected home directory/],
+      ] as Array<[string, RegExp]>) {
+        expect(mountProblem(path), path).toMatch(reason);
+      }
+      expect(errs(withField({ mounts: [mount("/tmp/x"), mount("/tmp/./x")] })).join()).toMatch(/duplicate mount path/);
+      expect(errs(withField({ mounts: [mount("/tmp/x", "rw"), mount("/tmp/./x/y", "ro")] })).join()).toMatch(/different modes/);
+      expect(errs(withField({ mounts: [mount("~/x", "rw"), mount("/home/user/x", "ro")] })).join()).toMatch(/duplicate mount path/);
+      expect(errs(withField({ mounts: [mount("~/x", "rw"), mount("/home/user/./x/y", "ro")] })).join()).toMatch(/different modes/);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("rejects mounts on the wrong kinds", () => {
     for (const [patch, re] of [
       [{ kind: "milestone", mounts: [mount("/tmp/x")] }, /mounts are only allowed on agent and join nodes/],

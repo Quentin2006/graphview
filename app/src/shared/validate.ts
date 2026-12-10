@@ -220,6 +220,22 @@ export const PROTECTED_HOME_SUBTREES = [
 
 const insideOrEqual = (root: string, p: string): boolean => p === root || p.startsWith(root + "/");
 
+const mountHome = (home?: string): string =>
+  normalizePath(home ?? (typeof process !== "undefined" ? process.env.HOME ?? "/root" : "/root")) || "/";
+
+/**
+ * Lexical canonical form of a mount path: expand a leading `~`, collapse `//`, `.` segments and
+ * trailing slashes. No fs in the browser, so this is purely lexical; the server's
+ * canonicalMountPath additionally resolves symlinks before applying the same rules.
+ */
+function canonicalMount(path: string, homeRoot: string): string {
+  const expanded = path === "~" ? homeRoot
+    : path.startsWith("~/") || path.startsWith("~\\") ? homeRoot + "/" + path.slice(2)
+    : path;
+  const segs = normalizePath(expanded).split("/").filter((s) => s !== "" && s !== ".");
+  return expanded.startsWith("/") ? "/" + segs.join("/") : segs.join("/");
+}
+
 /**
  * Why a host mount path is unsafe, or null. Unlike pathProblem() this accepts absolute and "~" paths:
  * mounts are host paths deliberately bind-mounted into containers at the same absolute path.
@@ -227,20 +243,15 @@ const insideOrEqual = (root: string, p: string): boolean => p === root || p.star
 export function mountProblem(
   path: string,
   // `process` does not exist in the browser, where validateGraph also runs.
-  home: string = typeof process !== "undefined" ? process.env.HOME ?? "/root" : "/root",
+  home: string = mountHome(),
 ): string | null {
   if (typeof path !== "string" || path.trim() === "") return "is empty";
   if (path.includes("\0")) return "contains a NUL character";
   if (!path.startsWith("/") && !path.startsWith("~")) return "must be absolute or start with ~";
   if (path.split(/[\\/]/).includes("..")) return 'contains a ".." segment';
-  const homeRoot = normalizePath(home);
-  const expanded = path === "~" ? homeRoot
-    : path.startsWith("~/") || path.startsWith("~\\") ? homeRoot + "/" + path.slice(2)
-    : path;
-  // Lexical only (no fs in the browser): collapse "//", "." and trailing slashes. The server's
-  // canonicalMountPath resolves symlinks before applying the same rules.
-  const normalized = normalizePath(expanded) || "/";
-  if (normalized === "/" || normalized === "~" || normalized === homeRoot) return "is the home directory or filesystem root";
+  const homeRoot = mountHome(home);
+  const normalized = canonicalMount(path, homeRoot);
+  if (normalized === "/" || normalized === homeRoot) return "is the home directory or filesystem root";
   for (const dir of PROTECTED_MOUNT_DIRS) {
     if (normalized === dir) return `is the protected system directory "${dir}"`;
     // A parent of a protected directory would expose it (e.g. mounting "/" or "/us").
@@ -262,7 +273,7 @@ export function mountProblem(
   // Both the directory itself and any parent of it would expose the credentials.
   const configDir = typeof process !== "undefined" ? process.env.GRAPHVIEW_CONFIG_DIR : undefined;
   if (configDir) {
-    const cfg = normalizePath(configDir);
+    const cfg = canonicalMount(configDir, homeRoot);
     if (insideOrEqual(cfg, normalized) || cfg.startsWith(normalized + "/"))
       return "is Graphview's config directory or a parent of it";
   }
@@ -276,6 +287,7 @@ function checkMounts(value: unknown, w: string, errors: string[]): void {
     return;
   }
   if (value.length > 10) errors.push(`${w}: mounts must have at most 10 entries`);
+  const home = mountHome();
   const byPath = new Map<string, NodeMount>();
   for (const [i, raw] of value.entries()) {
     const at = `${w}: mounts[${i}]`;
@@ -287,8 +299,9 @@ function checkMounts(value: unknown, w: string, errors: string[]): void {
       errors.push(`${at}.why must be a non-empty sentence (at least 8 characters with a space)`);
     for (const k of Object.keys(raw)) if (k !== "path" && k !== "mode" && k !== "why") errors.push(`${at}: unknown field "${k}" in mount`);
     if (typeof raw.path === "string" && !problem) {
-      if (byPath.has(raw.path)) errors.push(`${w}: duplicate mount path "${raw.path}"`);
-      else byPath.set(raw.path, raw as unknown as NodeMount);
+      const canonical = canonicalMount(raw.path, home);
+      if (byPath.has(canonical)) errors.push(`${w}: duplicate mount path "${canonical}"`);
+      else byPath.set(canonical, raw as unknown as NodeMount);
     }
   }
   // A parent mount may only widen access if every descendant mount is at least as permissive.

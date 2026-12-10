@@ -27,7 +27,13 @@ export const formatModel = (m: ModelRef) => `${m.provider}/${m.modelId}`;
 export function parseModel(s: string): ModelRef {
   const i = s.indexOf("/");
   if (i <= 0 || i === s.length - 1) throw new Error(`model "${s}" must look like provider/modelId`);
-  return { provider: s.slice(0, i), modelId: s.slice(i + 1) };
+  const provider = s.slice(0, i).trim();
+  const modelId = s.slice(i + 1).trim();
+  // Whitespace inside a part is never valid: it makes the provider unknown and hides a bad ref.
+  if (!provider || !modelId || /\s/.test(provider) || /\s/.test(modelId)) {
+    throw new Error(`model "${s}" must look like provider/modelId without spaces`);
+  }
+  return { provider, modelId };
 }
 
 /** Bad input to the settings service; `errors` go to the client as {errors}. */

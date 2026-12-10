@@ -232,6 +232,21 @@ describe("PUT /settings", () => {
     }
     expect((await call("GET", "/settings")).body.architectModel).toBe("my-gateway/other"); // unchanged by failures
   });
+
+  it("trims a model ref's parts and rejects whitespace inside them", async () => {
+    await call("POST", "/endpoints", endpointBody({ keyless: true }));
+    const ok = await call<SettingsView>("PUT", "/settings", { architectModel: "my-gateway / other" });
+    expect(ok.status).toBe(200);
+    expect(ok.body.architectModel).toBe("my-gateway/other");
+    expect(ok.body.effective.architectModel).toBe("my-gateway/other");
+
+    for (const bad of ["my gateway/other", "my-gateway/ot her"]) {
+      const r = await call("PUT", "/settings", { architectModel: bad });
+      expect(r.status, bad).toBe(400);
+      expect(r.body.errors[0]).toContain("spaces");
+    }
+    expect((await call("GET", "/settings")).body.architectModel).toBe("my-gateway/other"); // unchanged by failures
+  });
 });
 
 describe("provider credentials", () => {

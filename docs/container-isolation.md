@@ -499,10 +499,6 @@ export function ensureGraphBranch(args: {
 }): Promise<{ ok: true; branch: string; head: string; created: boolean; dirty: boolean }
           | { ok: false; error: string }>;
 
-export function createLaneClone(args: {
-  hostRepo: string; laneDir: string; branch: string; runner?: GitRunner;
-}): Promise<{ ok: true; dir: string } | { ok: false; error: string }>;
-
 export function attachLaneClone(args: {
   hostRepo: string; laneDir: string; branch: string; from: string; runner: GitRunner; reattach?: boolean;
 }): Promise<{ ok: true } | { ok: false; error: string }>;
@@ -522,17 +518,6 @@ export function mergeIntoTarget(args: {
   | { ok: false; conflicted: string[]; error: string }
 >;
 
-export function createForkBranch(args: {
-  hostRepo: string; graph: string; root: string; from: string; runner?: GitRunner;
-}): Promise<{ ok: true; branch: string; sha: string } | { ok: false; error: string }>;
-
-export function mergeForkBranches(args: {
-  hostRepo: string; target: string; branches: string[]; runner?: GitRunner;
-}): Promise<
-  { ok: true; merged: string[]; sha: string }
-  | { ok: false; merged: string[]; conflicted: string[]; error: string }
->;
-
 export function deleteGraphBranches(args: {
   hostRepo: string; graph: string; runner?: GitRunner;
 }): Promise<{ ok: true; deleted: string[] } | { ok: false; error: string }>;
@@ -541,18 +526,15 @@ export function deleteGraphBranches(args: {
 Semantics:
 
 * `ensureGraphBranch`: see §2.3; `created: false` on reuse, `dirty` from `git status --porcelain`.
-* `createLaneClone`: `git clone --no-local <hostRepo> <laneDir>` (so `origin` is the host repo
-  path and no hardlinks to the host objects), `git -C <laneDir> checkout -B <branch> origin/<branch>`
-  (fallback `git fetch origin <branch>` then `git checkout -B <branch> FETCH_HEAD`), configure
-  `user.name/email` locally from the host identity, `git remote set-url --push origin DISABLED`
-  and a `pre-push` hook that exits 1 (defense in depth: the container never sees the host repo,
-  but agents must not be able to push). Idempotent: if `<laneDir>/.git` exists, fetch and reset
-  to the branch instead of re-cloning; never delete uncommitted work.
 * `attachLaneClone`: create (or reattach to) the lane clone on its lane branch
-  (`gv/<graph>/l/<lane>`, or `gv/<graph>/f/<root>` inside a fork) starting from `from`. Called at
-  the start of each node; sequential nodes share the clone and branch. A multi-parent node's
-  parents are merged into the lane clone before its conversation starts (`mergeInLane`; conflicts
-  are deferred to that node). There is no per-node branch.
+  (`gv/<graph>/l/<lane>`, or `gv/<graph>/f/<root>` inside a fork) starting from `from`. The first
+  clone is `git clone --no-local <hostRepo> <laneDir>` (so `origin` is the host repo path and no
+  hardlinks to the host objects); then push is disabled (`git remote set-url --push origin
+  DISABLED` plus a `pre-push` hook that exits 1) and `user.name/email` are set locally from the
+  host identity. Idempotent: an existing clone is scrubbed and reused, never re-cloned over
+  uncommitted work. Called at the start of each node; sequential nodes share the clone and branch.
+  A multi-parent node's parents are merged into the lane clone before its conversation starts
+  (`mergeInLane`; conflicts are deferred to that node). There is no per-node branch.
 * `commitAll`: `git add -A` in the lane clone, `git diff --cached --quiet` ⇒ `nothing: true` and
   no commit; else `commit -m "<message>"` with the host identity, returns sha and changed paths.
 * `fetchToHost`: from the host repo, `git fetch <laneDir> <branch>` (lane clone as a path remote);
@@ -565,9 +547,9 @@ Semantics:
   to resolve). A pending `MERGE_HEAD` is detected on the next attempt and resumed, not restarted.
   On success, fetch back into each lane clone is the engine's job (via `fetchToHost` in reverse:
   `git -C laneDir fetch origin <target>`).
-* `createForkBranch`: `git branch <gv/<graph>/f/<root>> <from-sha>` on host, idempotent.
-* `mergeForkBranches`: sequentially `mergeIntoTarget` per branch; stop at first conflict,
-  return the list already merged plus conflicted paths.
+* `mergeInLane`: `git fetch origin <head>` in the lane clone, then `git merge --no-edit
+  FETCH_HEAD`, leaving the working tree and `MERGE_HEAD` for the resolver on conflict. Fork-branch
+  heads are merged this way into the join lane; there is no host-side fork merge.
 * `deleteGraphBranches`: delete all local refs matching `refs/heads/gv/<graph>` (including `/l/`
   and `/f/` subbranches) and `refs/graphview/<graph>/*`; invoked by Finish after containers are gone.
   Never deletes the base branch or the user's branches.
@@ -620,7 +602,7 @@ default host isolation (`GV_TEST_HOST_ISOLATION=1`) or inject a fake container r
 the existing `run-*.test.ts` suites keep passing. Production default is container.
 
 For container nodes:
-1. Ensure `ensureGraphBranch`, `createLaneClone`, `analyzeLanes` ran (once per graph/run, results
+1. Ensure `ensureGraphBranch`, `attachLaneClone`, `analyzeLanes` ran (once per graph/run, results
    recorded in `RunDoc` durable fields: `lanes: Record<string, LaneRecord>`, `baseBranch`,
    `baseCommit`, `prBackend`, `notes`).
 2. `attachLaneClone` on the lane branch, then merge any parent lane heads into the clone (`mergeInLane`).
@@ -675,8 +657,11 @@ the node is marked done, and republishing an already-fetched lane head is idempo
 (`defineTool({ name: "submit_review", parameters: obj({ decision: str(), reason: str() }) })`,
 installed only in a host-review conversation): a fresh reviewer conversation judges one risky host
 command/check from its text and transcript and records `decision: "allow" | "deny"` plus a reason.
-It runs only for host-isolation nodes when `hostReview` is `"auto"`; a deny (or no verdict) falls
-through to the user's held gate, never auto-allow. It never reviews node output, diffs or PRs.
+It runs when `hostReview` is `"auto"` for a risky host command in a host-isolation node and for a
+risky `output.check` command of any node, including milestone checks. An `allow` verdict lets the
+command proceed; a `deny` is final (the command does not run and never reaches the user's gate);
+only no verdict (timeout/error) falls through to the user's held gate, never auto-allow. It never
+reviews node output, diffs or PRs.
 
 ### 6.4 Command nodes (removed)
 
@@ -690,9 +675,9 @@ flagged legacy by `loadGraph` and shown read-only.
 Container joins get their own lane (`forkRoot`'s parent target for merge-all join), a clone and a
 container. Existing `pickBy` semantics are preserved: `pick_branch` tool, ask_user options for
 `pickBy: "user"`, criteria for `pickBy: "agent"`. Instead of applying worktree snapshots with
-`mergeInto`, the engine merges fork branches on the **host** with `mergeForkBranches`, fetches the
-result into the join lane clone, and reports conflicts to the resolver agent (its own container,
-own clone). Conflict resolution is committed to the join lane and published like any lane head
+`mergeInto`, the engine merges each fork-branch head into the join lane clone with `mergeInLane`,
+and reports conflicts to the resolver agent (its own container, own clone). Conflict resolution is
+committed to the join lane and published like any lane head
 (§6.3); §6.3's terminal merge (or the join's own branch merge) carries it onward. There is no
 join-node PR or review step. `JoinState` stays durable; only the
 underlying merge mechanism changes.

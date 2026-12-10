@@ -33,4 +33,25 @@ describe("container-isolation spec vs the code", () => {
     expect(runstate).toContain("GraphPrInfo");
     expect(settings).toContain("hostReview");
   });
+
+  it("matches the gitflow and host-gate APIs it names", () => {
+    const gitflow = read("./engine/gitflow.ts");
+    const run = read("./engine/run.ts");
+    // Removed gitflow APIs must not come back into the code or the doc.
+    for (const gone of ["createLaneClone", "createForkBranch", "mergeForkBranches"]) {
+      expect(gitflow).not.toContain(`function ${gone}`);
+      expect(doc).not.toContain(gone);
+    }
+    // Every gitflow function the doc names exists in gitflow.ts.
+    for (const name of ["attachLaneClone", "mergeInLane", "mergeIntoTarget", "deleteGraphBranches"]) {
+      expect(doc).toContain(name);
+      expect(gitflow).toContain(`function ${name}`);
+    }
+    // A deny is final; only a missing verdict falls through to the user gate, and checks
+    // (including milestone checks) take the same gate.
+    expect(run).toMatch(/decision === "deny"\)\s*\{\s*return/);
+    expect(doc).not.toMatch(/deny \(or no verdict\)/i);
+    expect(doc).toMatch(/milestone checks/i);
+    expect(doc).toMatch(/deny[^.]*\bis final\b/i);
+  });
 });

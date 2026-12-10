@@ -1629,7 +1629,7 @@ function SkillForm({ scope, initial, client, projectName, onDone, onClose }: {
     ? "Use lowercase letters, digits and hyphens; start with a letter or digit (max 64 characters)."
     : "";
   const descError = description.length > 300 ? "Description must be at most 300 characters." : "";
-  const canSave = !!initial || (!!name && !nameError && !!description.trim() && !descError);
+  const canSave = !!name.trim() && !nameError && !!description.trim() && !descError;
 
   const save = async (e: FormEvent) => {
     e.preventDefault();

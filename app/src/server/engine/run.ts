@@ -4589,7 +4589,17 @@ Do the work now.`;
       const stale = graph ? Object.keys(doc?.nodes ?? {}).filter((id) => !graph.nodes.some((n) => n.id === id)) : [];
       if (stale.length) await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
-        for (const id of stale) delete d.nodes[id];
+        // Same removal as syncGraph: dropping the record alone would leave inbox items and
+        // joins/pendingJoins pointing at a node that no longer exists.
+        for (const id of stale) {
+          const rec = d.nodes[id];
+          if (rec?.conversationId != null) await tx.retireDoc(NodeIndex, String(rec.conversationId));
+          delete d.nodes[id];
+          delete d.joins[id];
+          delete d.forks[id];
+          d.pendingJoins = d.pendingJoins.filter((j) => j !== id);
+          for (const item of d.inbox) if (item.node === id) item.resolved = true;
+        }
       }, ctx);
       await createRunTask(name);
       return { ok: true };

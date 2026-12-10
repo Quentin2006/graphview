@@ -1,6 +1,7 @@
 // The Architect's control of the running graph: raises become hidden background turns, edit_graph changes the live
 // graph, and every run-control action lands in the action log.
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
@@ -12,6 +13,7 @@ import { createApp } from "../app.ts";
 import { createEditGraphHandler, writeArchitect } from "../architect.ts";
 import { agent, deliveryFixture, edge, graphOf, until } from "../testing/delivery.ts";
 import { directiveModels } from "./directive-model.ts";
+import { projectDataDir } from "./paths.ts";
 import { SYSTEM_TURN } from "./items.ts";
 
 let fixture: ReturnType<typeof deliveryFixture> | undefined;
@@ -164,6 +166,29 @@ it("edit_graph applies a valid edit live: cancels a deleted running node, schedu
   expect((await response.json() as { actions: ArchitectAction[] }).actions.map((a) => a.id)).toEqual([run.actions![0]!.id]);
   expect(live.map((a) => a.id)).toEqual([run.actions![0]!.id]);
   stop();
+});
+
+it("applying a proposal reconciles the run: added nodes start, removed nodes lose records and inbox items", { timeout: 30_000 }, async () => {
+  const graph = graphOf([agent("a", "ASK keep going"), fine()]);
+  const t = await setup(graph);
+  await t.fixture.start();
+  await t.fixture.inbox("a", "question");
+  const raw = readFileSync(join(t.fixture.repo, ".graph", graph.name, "graph.json"), "utf8");
+  const proposalDir = join(projectDataDir(t.fixture.repo), "graphs", graph.name);
+  mkdirSync(proposalDir, { recursive: true });
+  writeFileSync(join(proposalDir, "proposal.json"), JSON.stringify({
+    graph: { ...(JSON.parse(raw) as Graph), version: 2, nodes: [fine(), agent("d", "WRITE d.txt|new; SUBMIT", ["d.txt"])], edges: [] },
+    diff: [], createdAt: new Date().toISOString(),
+    base: { version: 1, sha256: createHash("sha256").update(raw).digest("hex") },
+  }, null, 2) + "\n");
+  expect((await t.fixture.post("/proposal/approve", {})).status).toBe(200);
+  const run = await until("d done and a gone after apply", async () => {
+    const v = await t.fixture.view();
+    return v.nodes.d?.status === "done" && !v.nodes.a ? v : undefined;
+  });
+  expect(Object.keys(run.nodes).sort()).toEqual(["d", "ok"]);
+  expect(run.inbox.filter((i) => i.node === "a" && !i.resolved)).toEqual([]);
+  expect((await t.fixture.done()).status).toBe("done");
 });
 
 it("edit_graph validates like propose_graph and refuses a graph with no applied graph.json", async () => {

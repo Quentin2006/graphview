@@ -1,10 +1,17 @@
 import { createServer } from "node:http";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { fsyncSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { publishScreenshot, waitForServer } from "./screenshot-lib.ts";
+
+// Wrap the two calls the cross-device fallback makes so the test can force the
+// first rename to fail with EXDEV and observe the fsync, whatever the filesystem.
+vi.mock(import("node:fs"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return { ...actual, renameSync: vi.fn(actual.renameSync), fsyncSync: vi.fn(actual.fsyncSync) };
+});
 
 const alive = { exitCode: null as number | null };
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -82,6 +89,28 @@ describe("publishScreenshot", () => {
       rmSync(src, { recursive: true, force: true });
       rmSync(dst, { recursive: true, force: true });
     }
+  });
+
+  it("copies, fsyncs and renames into place when the first rename crosses filesystems", () => {
+    const dir = mkdtempSync(join(tmpdir(), "graphview-shot-lib-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const temp = join(dir, "shot.png");
+    const out = join(dir, "screenshot.png");
+    writeFileSync(temp, "png");
+
+    vi.mocked(renameSync).mockClear();
+    vi.mocked(fsyncSync).mockClear();
+    vi.mocked(renameSync).mockImplementationOnce(() => {
+      throw Object.assign(new Error("EXDEV: cross-device link"), { code: "EXDEV" });
+    });
+
+    publishScreenshot(temp, out);
+
+    expect(fsyncSync).toHaveBeenCalledTimes(1);
+    expect(renameSync).toHaveBeenCalledTimes(2);
+    expect(renameSync).toHaveBeenLastCalledWith(expect.stringContaining(".screenshot.png."), out);
+    expect(readFileSync(out, "utf8")).toBe("png");
+    expect(readdirSync(dir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
   });
 
   it("throws when Chrome wrote no screenshot", () => {

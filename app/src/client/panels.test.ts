@@ -62,6 +62,23 @@ describe("node and Architect controls", () => {
     expect(legacy).not.toContain("<textarea");
   });
 
+  it("shows the provider cooldown notice for a waiting node blocked by the breaker", () => {
+    const html = renderToStaticMarkup(createElement(NodePanel, {
+      client, graph, node, status: "waiting",
+      live: { status: "waiting", conversationId: 1, model: "p/model-x" },
+      providerCooldowns: { "p/model-x": new Date(Date.now() + 60_000).toISOString() },
+      inbox: [], onAction: noop, onBack: noop,
+    }));
+    expect(html).toContain("p/model-x cooling down");
+    expect(html).toContain("this node can start in");
+    const noCooldown = renderToStaticMarkup(createElement(NodePanel, {
+      client, graph, node, status: "waiting",
+      live: { status: "waiting", conversationId: 1, model: "p/model-x" },
+      inbox: [], onAction: noop, onBack: noop,
+    }));
+    expect(noCooldown).not.toContain("cooling down");
+  });
+
   it("shows the Edit affordance for a waiting node, not when read-only or running", () => {
     const waiting = renderToStaticMarkup(createElement(NodePanel, {
       client, graph, node, status: "waiting", live: null, inbox: [], onAction: noop, onBack: noop,

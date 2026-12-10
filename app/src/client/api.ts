@@ -277,6 +277,9 @@ function makeProjectApi(projectId: string) {
     /** Import a graph bundle as a fresh graph; the server validates and unique-ifies the name. */
     importGraph: (graph: Graph) =>
       post(`${graphsPath}/import`, { graph }).then((r) => json<{ name: string; title: string }>(r)),
+    /** Import a graph JSON from an https URL; the server fetches it under a strict policy, then validates it. */
+    importGraphFromUrl: (url: string) =>
+      post(`${graphsPath}/import/url`, { url }).then((r) => json<{ name: string; title: string }>(r)),
   };
 }
 

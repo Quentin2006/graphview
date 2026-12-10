@@ -630,6 +630,35 @@ describe("applyProposal validation", () => {
     expect(existsSync(proposalPathFor("g"))).toBe(true);
   });
 
+  it("refuses a corrupt proposal.json with a 400 instead of throwing", async () => {
+    const raw = seed(validGraph("g"));
+    writeFileSync(proposalPathFor("g"), "{ not json");
+    const app = createApp({ projectDir: dir });
+    const res = await post(app, "/api/graphs/g/proposal/approve", {});
+    expect(res.status).toBe(400);
+    expect(res.body.errors.join("\n")).toMatch(/proposal is invalid/);
+    expect(readFileSync(join(dir, ".graph", "g", "graph.json"), "utf8")).toBe(raw);
+    expect(existsSync(proposalPathFor("g"))).toBe(true);
+  });
+
+  it("discard deletes a corrupt proposal.json", async () => {
+    seed(validGraph("g"));
+    writeFileSync(proposalPathFor("g"), "{ not json");
+    const app = createApp({ projectDir: dir });
+    const res = await post(app, "/api/graphs/g/proposal/discard", {});
+    expect(res.status).toBe(200);
+    expect(existsSync(proposalPathFor("g"))).toBe(false);
+  });
+
+  it("run refuses a corrupt proposal.json with a 409 instead of throwing", async () => {
+    seed(validGraph("g"));
+    writeFileSync(proposalPathFor("g"), "{ not json");
+    const app = createApp({ projectDir: dir, engine: {} as unknown as Engine });
+    const res = await post(app, "/api/graphs/g/run", {});
+    expect(res.status).toBe(409);
+    expect(res.body.errors.join("\n")).toMatch(/unreadable/);
+  });
+
   it("still applies a valid hand-written proposal", async () => {
     seed({ ...validGraph("g"), goal: "Changed goal" });
     const out = await applyProposal(dir, "g", null, () => {});

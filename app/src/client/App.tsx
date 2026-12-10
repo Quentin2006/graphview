@@ -8,7 +8,7 @@ import { backEdges, validateGraph } from "../shared/validate.ts";
 import { openGraphState, startDraftState } from "./draft.ts";
 import { createDraftPersist, type DraftPersist } from "./draftPersist.ts";
 import { api, ApiError, humanError, isNetworkError, projectApi, type GraphData, type GraphSummary, type ProjectSummary } from "./api.ts";
-import { Canvas, type CanvasMode, type Selection } from "./Canvas.tsx";
+import { Canvas, type CanvasMode, type FitPadding, type Selection } from "./Canvas.tsx";
 import { buildPlanDiagramHtml } from "./PlanDiagram.tsx";
 import { graphAccessFlags } from "./proposalDiff.ts";
 import { diffGraph } from "../shared/graphdiff.ts";
@@ -21,6 +21,7 @@ import { ArchitectPanel, NewGraphPanel, NodePanel, PanelTabs, type PanelTab } fr
 import { drawerVisible, phoneViewAfterSelect, useIsMobile, type PhoneView } from "./mobile.ts";
 import { escapeHeld } from "./escapeOwnership.ts";
 import { SettingsDialog, type SettingsTab } from "./SettingsDialog.tsx";
+import { useEscapeClose } from "./modalEscape.ts";
 import { useModels } from "./settingsApi.ts";
 import { Icon, Sidebar, type ActivityRow, type NotifyState } from "./Sidebar.tsx";
 import { Palette, type PaletteAction } from "./Palette.tsx";
@@ -206,6 +207,7 @@ function LibraryDialog({ projectId, hasGraphs, onClose, onUseTemplate, insertDis
   const [savingTpl, setSavingTpl] = useState(false);
   const [savedNote, setSavedNote] = useState("");
   const [importError, setImportError] = useState("");
+  const [importUrl, setImportUrl] = useState("");
   const [importing, setImporting] = useState(false);
   const importRef = useRef<HTMLInputElement>(null);
   const downOnBackdrop = useRef(false);
@@ -335,6 +337,18 @@ function LibraryDialog({ projectId, hasGraphs, onClose, onUseTemplate, insertDis
       setImportError(e instanceof ApiError ? e.errors.join("; ") : humanError(e));
     } finally { setImporting(false); }
   };
+  const onImportUrl = async () => {
+    const url = importUrl.trim();
+    if (!projectId || importing || !url) return;
+    setImportError(""); setImporting(true);
+    try {
+      const result = await projectApi(projectId).importGraphFromUrl(url);
+      if (onOpenGraph) onOpenGraph(projectId, result.name);
+      else { onAnnounce?.(`Imported graph ${result.title}`); onClose(); }
+    } catch (e) {
+      setImportError(e instanceof ApiError ? e.errors.join("; ") : humanError(e));
+    } finally { setImporting(false); }
+  };
   return (
     <div className="set-backdrop"
       onMouseDown={(e) => { downOnBackdrop.current = e.target === e.currentTarget; }}
@@ -384,6 +398,10 @@ function LibraryDialog({ projectId, hasGraphs, onClose, onUseTemplate, insertDis
               <button type="button" className="sm" disabled={!projectId || !currentGraph} onClick={openSaveTemplate}>Save current graph as template…</button>
               <input ref={importRef} type="file" accept=".json,application/json" style={{ display: "none" }} aria-label="Import graph bundle file" onChange={(e) => { void onImportFile(e.currentTarget); }} />
               <button type="button" className="sm" disabled={!projectId || importing} onClick={() => importRef.current?.click()}>{importing ? "Importing…" : "Import graph bundle…"}</button>
+              <input aria-label="Import graph from URL" placeholder="https://example.com/graph.json" value={importUrl} disabled={!projectId || importing}
+                onChange={(e) => setImportUrl(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter") void onImportUrl(); }} />
+              <button type="button" className="sm" disabled={!projectId || importing || !importUrl.trim()} onClick={() => void onImportUrl()}>{importing ? "Importing…" : "Import from URL"}</button>
               {!currentGraph && <span className="set-help">Open a saved graph to save it as a template.</span>}
             </div>
             {savedNote && <div className="set-note">{savedNote}</div>}
@@ -506,13 +524,7 @@ function ConnectModelSheet({ onClose, onProvider, onCustom }: {
 }) {
   const downOnBackdrop = useRef(false);
   const dialogRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); onClose(); }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  useEscapeClose(onClose);
   const onTab = (e: KeyboardEvent<HTMLDivElement>) => trapTab(e, dialogRef.current);
   return (
     <div className="connect-backdrop"
@@ -620,7 +632,7 @@ export function App() {
     if (target && document.contains(target)) target.focus({ preventScroll: true });
   }, []);
   const openConnect = (invoker: HTMLElement | null) => { connectInvoker.current = invoker; setConnectOpen(true); };
-  const closeConnect = () => { setConnectOpen(false); focusGoalOrInvoker(); };
+  const closeConnect = () => { setConnectOpen(false); if (!settingsOpen) focusGoalOrInvoker(); };
   const openProviderFromSheet = (id: string, withKey: boolean, invoker: HTMLElement | null) => {
     openSettings("models", invoker);
     setSettingsFocusAccount({ id, key: withKey }); // after the clear in openSettings (same batch, later wins)
@@ -675,6 +687,8 @@ export function App() {
   const [seenProposalKey, setSeenProposalKey] = useState<string | null>(null);
   /** RF instance captured inside ReactFlowProvider (FlowCapture); null until the canvas mounts. */
   const flowRef = useRef<FlowInstance | null>(null);
+  /** Canvas's minimap/loop-aware fit padding (kept current by Canvas); fallback only until it first renders. */
+  const fitPaddingRef = useRef<FitPadding>(0.12);
   /** Node to pan to on entering Proposed mode (warning jump); cleared once panned. */
   const pendingPanRef = useRef<string | null>(null);
   const prevCanvasModeRef = useRef<CanvasMode>("current");
@@ -1374,7 +1388,7 @@ export function App() {
       }
       return;
     }
-    if (entered) flowRef.current?.fitView({ padding: 0.12, duration: 0 });
+    if (entered) flowRef.current?.fitView({ padding: fitPaddingRef.current, maxZoom: 1, duration: 0 });
   }, [canvasMode, sel, data]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // While SSE is stale, `live` is frozen: read statuses/panels/run state from the polled snapshot (data.live, restocked by the poll above).
@@ -2008,7 +2022,7 @@ export function App() {
           {nodeForPanel && (
             <NodePanel key={projectId + graph.name + nodeForPanel.id} client={client} graph={graph} node={nodeForPanel} readOnly={!!legacy} graphRunning={graphRunning} status={statuses[nodeForPanel.id]!}
               graphKey={curKey ?? undefined} hidden={activeTab !== "node"}
-              live={effLive?.nodes[nodeForPanel.id] ?? null} graphPr={effLive?.graphPr} inbox={inbox.filter((i) => i.node === nodeForPanel.id)}
+              live={effLive?.nodes[nodeForPanel.id] ?? null} graphPr={effLive?.graphPr} providerCooldowns={effLive?.providerCooldowns} inbox={inbox.filter((i) => i.node === nodeForPanel.id)}
               onAction={() => void refresh()} onBack={() => select({ type: "architect" })} onDismissToCanvas={() => setPhoneView("canvas")} onAnnounce={announce} onRunGraph={() => void toggleRun()}
               onOpenSettings={(tab, invoker) => openSettings(tab, invoker)} />
           )}
@@ -2128,7 +2142,7 @@ export function App() {
               referencedIds={referencedIds.filter((id) => graph.nodes.some((n) => n.id === id))} onToggleRef={toggleRef}
               onSetRefs={setRefs} graphKey={curKey ?? undefined}
               live={effLive} attention={attention} legacy={legacy}
-              minimapPref={minimapPref} showEdgeLabels={edgeLabelPref === "on"} sidebarCollapsed={collapsed}
+              minimapPref={minimapPref} showEdgeLabels={edgeLabelPref === "on"} sidebarCollapsed={collapsed} sharedFitPaddingRef={fitPaddingRef}
               diff={proposal && graphDiff ? { current: graph, proposalGraph: proposal.graph, diff: graphDiff } : null}
               mode={proposal ? canvasMode : "current"} onModeChange={setCanvasMode} />
           </ReactFlowProvider>}

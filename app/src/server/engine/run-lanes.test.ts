@@ -546,6 +546,58 @@ it("a Run started during rewind's git ops aborts the rewind without discarding t
   expect(doneB.nodes.b.conversationId).toBe(convAtPause);
 }, 90_000);
 
+it("a Run started during rewind's lane reset gets the lane restored, not silently rewound", async () => {
+  let armed = false;
+  let gateUsed = false;
+  let notifyGate!: () => void;
+  let releaseGate!: () => void;
+  const gateHit = new Promise<void>((resolve) => { notifyGate = resolve; });
+  const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+  const realRunner = gitflow.systemGitRunner;
+  vi.spyOn(gitflow, "systemGitRunner").mockImplementation(async (args, cwd, env, opts) => {
+    if (armed && !gateUsed && args[0] === "reset" && args.includes("--hard") && cwd.includes("lanes")) {
+      gateUsed = true;
+      notifyGate();
+      await gate; // held after the lane has been reset, before the record commit
+    }
+    return realRunner(args, cwd, env, opts);
+  });
+  await setup({ name: "g", goal: "rewind reset race", version: 1, edges: [{ from: "a", to: "b", label: "b" }],
+    nodes: [
+      node("a", "WRITE out.txt|original; SUBMIT", ["out.txt"]),
+      node("b", "ASK before?; WRITE out.txt|modified; ASK pause?; SUBMIT", ["out.txt"]),
+    ] });
+  expect((await post("/api/graphs/g/run")).status).toBe(200);
+  const openQuestion = async (text: string) => (await view("g"))?.inbox.find((i) => i.kind === "question" && !i.resolved && i.node === "b" && i.text.includes(text));
+  const firstAsk = await until("b asks before", async () => openQuestion("before?"));
+  expect((await post("/api/graphs/g/nodes/b/answer", { taskId: firstAsk.taskId, text: "go" })).status).toBe(200);
+  await until("b asks pause", async () => openQuestion("pause?"));
+  expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+  const laneDir = (await view("g"))!.nodes.b.workspaceDir!;
+  const convAtPause = (await view("g"))!.nodes.b.conversationId;
+  // An untracked file written after the pause: a plain rewind would clean it away.
+  writeFileSync(join(laneDir, "sentinel.txt"), "sentinel");
+  armed = true;
+  const rewindPromise = post("/api/graphs/g/nodes/b/rewind");
+  await Promise.race([gateHit, sleep(10_000).then(() => { throw new Error("rewind never reached its lane reset"); })]);
+  expect(await engine!.run.startRun("g")).toEqual({ ok: true });
+  await until("b started after resume", async () => {
+    const v = await view("g");
+    return v && (v.nodes.b?.status === "running" || v.nodes.b?.status === "done" ||
+      v.inbox.some((i) => i.kind === "question" && !i.resolved && i.node === "b")) ? v : null;
+  });
+  releaseGate();
+  const rewound = await rewindPromise;
+  expect(rewound.status).toBe(409);
+  expect(rewound.body.errors[0]).toMatch(/changed while rewinding/);
+  expect(rewound.body.errors[0]).toMatch(/restored/);
+  // The lane was reset under the live Run, then put back: the pre-rewind tree survives.
+  expect(readFileSync(join(laneDir, "sentinel.txt"), "utf8")).toBe("sentinel");
+  // The Run's conversation was not discarded by the aborted rewind.
+  const v = await view("g");
+  expect(v!.nodes.b.conversationId).toBe(convAtPause);
+}, 90_000);
+
 it("refuses to rewind a host node", async () => {
   await setup({ name: "g", goal: "host rewind", version: 1, edges: [],
     nodes: [node("a", "ASK wait?; WRITE out.txt|H; SUBMIT", ["out.txt"], { isolation: "host" })] });

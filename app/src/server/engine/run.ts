@@ -5476,9 +5476,14 @@ Do the work now.`;
         await wakeRun(name).catch(() => {});
         return { ok: false, error: `node "${node}" changed while rewind was starting; nothing was rewound. Pause the run and try again.` };
       }
+      const folded = rec.conversationId !== null ? await foldedArchivedUsage(name, node, rec.conversationId) : null;
+      // Capture the lane exactly as it is now: the reset below is irreversible and the final commit
+      // can still lose to a Run started underneath it, so an aborted rewind must be able to put it back.
+      const rollback = await createCheckpointCommit({ laneDir: rec.workspaceDir, message: `graphview checkpoint: ${node} rewind rollback`, runner: gitRunner });
+      if (!rollback.ok) { unmarkSuperseded(); await wakeRun(name).catch(() => {}); return { ok: false, error: rollback.error }; }
+      const headBefore = (await gitRunner(["rev-parse", "HEAD"], rec.workspaceDir)).stdout.trim();
       const rewound = await rewindLane({ laneDir: rec.workspaceDir, sha: startSha, runner: gitRunner });
       if (!rewound.ok) { unmarkSuperseded(); await wakeRun(name).catch(() => {}); return { ok: false, error: rewound.error }; }
-      const folded = rec.conversationId !== null ? await foldedArchivedUsage(name, node, rec.conversationId) : null;
       const committed = await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         const r = d.nodes[node];
@@ -5512,9 +5517,15 @@ Do the work now.`;
         return true;
       }, ctx);
       if (!committed) {
+        // The lane was already reset: restore it before reporting, so the live Run keeps its tree.
+        const restored = await rewindLane({ laneDir: rec.workspaceDir, sha: rollback.sha, runner: gitRunner });
+        if (restored.ok && headBefore && headBefore !== rollback.sha)
+          await gitRunner(["reset", "--mixed", headBefore], rec.workspaceDir);
         unmarkSuperseded();
         await wakeRun(name).catch(() => {});
-        return { ok: false, error: `node "${node}" changed while rewinding; the rewind was not recorded.` };
+        return { ok: false, error: restored.ok
+          ? `node "${node}" changed while rewinding; the files were restored and the rewind was not recorded.`
+          : `node "${node}" changed while rewinding; the rewind was not recorded and the files could not be restored: ${restored.error}` };
       }
       return { ok: true };
     },

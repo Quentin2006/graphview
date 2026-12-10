@@ -89,8 +89,8 @@ describe("SkillsTab", () => {
 
     // Project B answers first (the global list is shared, so settle A's request too)…
     await act(async () => {
-      respond("/api/skills", [skill("global-skill", "global")]);
-      respond("/api/skills", [skill("global-skill", "global")]);
+      respond("/api/global/skills", [skill("global-skill", "global")]);
+      respond("/api/global/skills", [skill("global-skill", "global")]);
       respond("/api/projects/project-b/skills/project", [skill("b-skill", "project")]);
       await flush();
     });
@@ -112,7 +112,7 @@ describe("SkillsTab", () => {
     await act(async () => { root!.render(createElement(SkillsTab, { currentProject: "project-a" })); });
     respond("/api/projects", projects);
     await act(async () => {
-      respond("/api/skills", [skill("global-skill", "global")]);
+      respond("/api/global/skills", [skill("global-skill", "global")]);
       respond("/api/projects/project-a/skills/project", [skill("a-skill", "project")]);
       await flush();
     });
@@ -129,7 +129,7 @@ describe("SkillsTab", () => {
     expect(container!.textContent).toContain("Loading…");
 
     await act(async () => {
-      respond("/api/skills", [skill("global-skill", "global")]);
+      respond("/api/global/skills", [skill("global-skill", "global")]);
       respond("/api/projects/project-b/skills/project", [skill("b-skill", "project")]);
       await flush();
     });
@@ -141,7 +141,7 @@ describe("SkillsTab", () => {
     await act(async () => { root!.render(createElement(SkillsTab, { currentProject: "project-a" })); });
     respond("/api/projects", projects);
     await act(async () => {
-      respond("/api/skills", [skill("global-skill", "global")]);
+      respond("/api/global/skills", [skill("global-skill", "global")]);
       respond("/api/projects/project-a/skills/project", [skill("a-skill", "project")]);
       await flush();
     });
@@ -153,7 +153,7 @@ describe("SkillsTab", () => {
     });
 
     await act(async () => {
-      fail("/api/skills", "skills are down");
+      fail("/api/global/skills", "skills are down");
       await flush();
     });
 
@@ -168,7 +168,7 @@ describe("SkillsTab", () => {
     await act(async () => { root!.render(createElement(SkillsTab, { currentProject: "project-a" })); });
     respond("/api/projects", projects);
     await act(async () => {
-      respond("/api/skills", [skill("global-skill", "global")]);
+      respond("/api/global/skills", [skill("global-skill", "global")]);
       respond("/api/projects/project-a/skills/project", [skill("a-skill", "project")]);
       await flush();
     });
@@ -186,7 +186,7 @@ describe("SkillsTab", () => {
       select.dispatchEvent(new Event("change", { bubbles: true }));
     });
     await act(async () => {
-      respond("/api/skills", [skill("global-skill", "global")]);
+      respond("/api/global/skills", [skill("global-skill", "global")]);
       respond("/api/projects/project-b/skills/project", [skill("b-skill", "project")]);
       await flush();
     });
@@ -200,6 +200,6 @@ describe("SkillsTab", () => {
 
     expect(container!.textContent).toContain("b-skill");
     expect(container!.textContent).not.toContain("Loading…");
-    expect(requests("/api/skills")).toHaveLength(0);
+    expect(requests("/api/global/skills")).toHaveLength(0);
   });
 });

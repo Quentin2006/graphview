@@ -55,6 +55,21 @@ describe("runSettings()", () => {
     await expect(svc.update({ run: { maxAttempts: 0 } })).rejects.toThrow(/maxAttempts/);
     expect(runSettings().maxAttempts).toBe(10);
   });
+
+  it("stores workers, tolerates a bad stored list and refuses an injection-shaped dest", async () => {
+    const worker = { id: "nas", label: "NAS", dest: "user@nas", enabled: true, maxLanes: 2 };
+    const svc = service();
+    expect(svc.workers()).toEqual([]);
+    await svc.update({ workers: [worker] });
+    expect(svc.workers()).toEqual([worker]);
+    expect(service().workers()).toEqual([worker]); // persisted
+    await expect(svc.update({ workers: [{ ...worker, dest: "-oProxyCommand=x" }] })).rejects.toThrow(/dest/);
+    expect(svc.workers()).toEqual([worker]); // unchanged
+    await svc.update({ workers: [] });
+    expect(JSON.parse(readFileSync(svc.path, "utf8")).workers).toBeUndefined(); // an empty list is not stored
+    writeFileSync(svc.path, JSON.stringify({ workers: [worker, { id: "BAD" }], customEndpoints: [] }));
+    expect(service().workers()).toEqual([]); // a bad list is dropped whole, with a warning
+  });
 });
 
 describe("limits are read when used", () => {

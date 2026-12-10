@@ -2,7 +2,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ConfineError, listFilesTool, readFileTool, resolveInside, searchTool } from "./confined.ts";
+import { ConfineError, listFilesTool, nodeEditFile, nodeReadFile, readFileTool, resolveInside, searchTool, setNodeFileRoots } from "./confined.ts";
 
 let dir: string;
 
@@ -55,6 +55,48 @@ describe("Architect tool confinement", () => {
     expect(Date.now() - t0).toBeLessThan(5000);
     // The worker was terminated; later searches still work.
     expect(await searchTool(dir, "answer")).toContain("src/app.ts:1");
+  });
+
+  it("returns a directory listing (names, kinds, sizes) instead of an error on read of a directory", async () => {
+    const out = await readFileTool(dir, "src");
+    expect(out).toContain("is a directory");
+    expect(out).toContain("app.ts");
+    expect(out).toMatch(/app\.ts.*\(\d+ B\)/);
+    expect(await readFileTool(dir, ".")).toContain("README.md");
+
+    setNodeFileRoots(990001, { readRoots: [dir], writeRoots: [dir] });
+    try {
+      expect(await nodeReadFile(990001, "src")).toContain("app.ts");
+      await expect(nodeReadFile(990001, "src/APP.ts")).rejects.toThrow(/Did you mean "src\/app\.ts"/);
+    } finally { setNodeFileRoots(990001, undefined); }
+  });
+
+  it("suggests the nearest existing path for a missing file (case-insensitive and typo)", async () => {
+    await expect(readFileTool(dir, "SRC/APP.TS")).rejects.toThrow(/Did you mean "src\/app\.ts"/);
+    await expect(readFileTool(dir, "src/ap.ts")).rejects.toThrow(/Did you mean "src\/app\.ts"/);
+    await expect(readFileTool(dir, "readm.md")).rejects.toThrow(/Did you mean "README\.md"/);
+    await expect(readFileTool(dir, "nope/nowhere/at-all.xyz")).rejects.toThrow(/does not exist/);
+  });
+
+  it("edit failures carry a re-anchor hint: whitespace-only diff, closest region, and duplicate lines", async () => {
+    const rel = "edit-target.txt";
+    writeFileSync(join(dir, rel), "alpha\nbeta\n  gamma   delta\nomega\nbeta\n");
+    setNodeFileRoots(990002, { readRoots: [dir], writeRoots: [dir] });
+    try {
+      // Whitespace-only difference -> explicit hint naming the line, with the exact text.
+      await expect(nodeEditFile(990002, rel, "gamma delta", "x")).rejects.toThrow(/differs only in whitespace at line 3/);
+      await expect(nodeEditFile(990002, rel, "gamma delta", "x")).rejects.toThrow(/gamma {3}delta/);
+      // Unknown text -> closest matching region with line numbers.
+      const msg = await nodeEditFile(990002, rel, "beta\ngamma deltaX", "x").catch((e: Error) => e.message);
+      expect(msg).toContain("not found");
+      expect(msg).toMatch(/lines 2-3/);
+      expect(msg).toContain("gamma");
+      // Duplicate oldText -> occurrence line numbers.
+      await expect(nodeEditFile(990002, rel, "beta", "x")).rejects.toThrow(/lines 2 and 5/);
+      // Success path unchanged.
+      expect(await nodeEditFile(990002, rel, "omega", "OMEGA")).toBe(`Edited ${rel}`);
+      expect(await readFileTool(dir, rel)).toContain("OMEGA");
+    } finally { setNodeFileRoots(990002, undefined); }
   });
 
   it("rejects glob escapes in list_files and search", async () => {

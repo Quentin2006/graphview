@@ -19,6 +19,7 @@ import {
 } from "./notifications.ts";
 import { ArchitectPanel, NewGraphPanel, NodePanel, PanelTabs, type PanelTab } from "./Panels.tsx";
 import { drawerVisible, phoneViewAfterSelect, useIsMobile, type PhoneView } from "./mobile.ts";
+import { escapeHeld } from "./escapeOwnership.ts";
 import { SettingsDialog, type SettingsTab } from "./SettingsDialog.tsx";
 import { useModels } from "./settingsApi.ts";
 import { Icon, Sidebar, type ActivityRow, type NotifyState } from "./Sidebar.tsx";
@@ -1163,7 +1164,8 @@ export function App() {
       const t = e.target as HTMLElement | null;
       // Esc with a node selected (and not typing): back to the Architect.
       if (e.key === "Escape") {
-        if (e.defaultPrevented || selRef.current.type !== "node") return;
+        // An open menu/popover owns Escape first, even when its listener registered later.
+        if (e.defaultPrevented || escapeHeld() || selRef.current.type !== "node") return;
         if (t?.isContentEditable || t?.closest?.("input, textarea, select")) return;
         e.preventDefault();
         selectRef.current({ type: "architect" });

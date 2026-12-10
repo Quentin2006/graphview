@@ -1,5 +1,5 @@
 import picomatch from "picomatch";
-import type { Graph, GraphEdge, GraphNode, Isolation, NodeKind, NodeMount } from "./types.ts";
+import type { Graph, GraphEdge, GraphNode, Isolation, NodeKind, NodeMount, SubgraphExit } from "./types.ts";
 import { SKILL_NAME_RE } from "./skills.ts";
 
 export type { ConditionRoute, ConditionSpec, NodeKind } from "./types.ts";
@@ -302,7 +302,7 @@ function checkMounts(value: unknown, w: string, errors: string[]): void {
 }
 
 // ---- shape ---------------------------------------------------------------
-const KIND_FIELDS = ["join", "condition"] as const;
+const KIND_FIELDS = ["join", "condition", "subgraph"] as const;
 
 /** Node fields that no longer exist. New proposals using them are rejected; old graph.json files are cleaned by loadGraph. */
 export const REMOVED_NODE_FIELDS = ["command", "timeoutSec", "maxAttempts", "review", "milestone"] as const;
@@ -347,17 +347,18 @@ export function checkShape(g: unknown, errors: string[]): g is Graph {
       // kind and per-kind fields
       let kind: NodeKind = "agent";
       if (n.kind !== undefined) {
-        if (n.kind !== "agent" && n.kind !== "join" && n.kind !== "milestone" && n.kind !== "condition")
-          errors.push(`${w}: kind must be one of "agent", "condition", "join", "milestone"${n.kind === "command" ? " (command nodes were removed)" : ""}`);
+        if (n.kind !== "agent" && n.kind !== "join" && n.kind !== "milestone" && n.kind !== "condition" && n.kind !== "subgraph")
+          errors.push(`${w}: kind must be one of "agent", "condition", "join", "milestone", "subgraph"${n.kind === "command" ? " (command nodes were removed)" : ""}`);
         else kind = n.kind;
       }
       // Fields that belong to exactly one kind are errors on every other kind.
-      const owner: Record<string, NodeKind> = { join: "join", condition: "condition" };
+      const owner: Record<string, NodeKind> = { join: "join", condition: "condition", subgraph: "subgraph" };
       for (const f of KIND_FIELDS) {
         if (n[f] === undefined) continue;
         if (kind !== owner[f]) errors.push(`${w}: "${f}" is only allowed on ${owner[f]} nodes (kind is "${kind}")`);
       }
       if (n.model !== undefined && kind === "milestone") errors.push(`${w}: model is not allowed on milestone nodes`);
+      if (n.model !== undefined && kind === "subgraph") errors.push(`${w}: model is not allowed on subgraph nodes`);
       if (n.isolation !== undefined && kind !== "agent")
         errors.push(`${w}: isolation is only allowed on agent nodes (kind is "${kind}")`);
       if (n.mounts !== undefined && kind !== "agent" && kind !== "join")
@@ -405,6 +406,7 @@ export function checkShape(g: unknown, errors: string[]): g is Graph {
         if (n.output.summary !== true) errors.push(`${w}: output.summary must be true`);
         if (n.output.check != null && typeof n.output.check !== "string") errors.push(`${w}: output.check must be a string or null`);
         if (n.output.check != null && kind === "condition") errors.push(`${w}: output.check is not allowed on condition nodes`);
+        if (n.output.check != null && kind === "subgraph") errors.push(`${w}: output.check is not allowed on subgraph nodes`);
         if (kind === "condition" && !noOutputs) errors.push(`${w}: condition output.files must be []`);
       }
       if (kind === "condition") {
@@ -438,6 +440,20 @@ export function checkShape(g: unknown, errors: string[]): g is Graph {
           for (const k of Object.keys(c)) if (k !== "routes" && k !== "default") errors.push(`${w}: unknown field "${k}" in condition`);
         }
       }
+      if (kind === "subgraph") {
+        const s = n.subgraph;
+        if (s === undefined) errors.push(`${w}: subgraph is required on subgraph nodes`);
+        else if (!isObj(s)) errors.push(`${w}: subgraph must be an object`);
+        else {
+          if (!isObj(s.graph)) errors.push(`${w}: subgraph.graph must be a graph object`);
+          if (!Array.isArray(s.exits) || s.exits.length === 0) errors.push(`${w}: subgraph.exits must be a non-empty array`);
+          else s.exits.forEach((x: unknown, i: number) => {
+            if (!isObj(x) || typeof x.node !== "string" || (x.route !== undefined && typeof x.route !== "string"))
+              errors.push(`${w}: subgraph.exits[${i}] must be { node, route? } with string node`);
+            else for (const k of Object.keys(x)) if (k !== "node" && k !== "route") errors.push(`${w}: subgraph.exits[${i}]: unknown field "${k}"`);
+          });
+        }
+      }
     });
   if (!Array.isArray(g.edges)) errors.push("edges must be an array");
   else
@@ -466,7 +482,7 @@ function branchMembers(spaces: Record<string, string>, g: Graph): Array<[string,
 }
 
 // ---- graph rules ---------------------------------------------------------
-export function validateGraph(input: unknown): ValidationResult {
+function validateGraphBase(input: unknown): ValidationResult {
   const errors: string[] = [];
   if (!checkShape(input, errors)) return { ok: false, errors };
   const g = input;
@@ -528,6 +544,10 @@ export function validateGraph(input: unknown): ValidationResult {
   const parents = new Map<string, string[]>(g.nodes.map((n) => [n.id, []]));
   for (const e of fwd) parents.get(e.to)!.push(e.from);
   const byId = new Map<string, GraphNode>(g.nodes.map((n) => [n.id, n]));
+  for (const e of back) {
+    if (nodeKind(byId.get(e.from)!) === "subgraph" || nodeKind(byId.get(e.to)!) === "subgraph")
+      errors.push(`edge ${e.from} → ${e.to}: a back edge may not start or end on a subgraph node`);
+  }
   const ancestors = new Map<string, Set<string>>();
   const anc = (id: string): Set<string> => {
     let s = ancestors.get(id);
@@ -551,8 +571,8 @@ export function validateGraph(input: unknown): ValidationResult {
 
   for (const c of conditions) {
     const ps = parents.get(c.id)!;
-    if (!ps.some((id) => ["agent", "condition"].includes(nodeKind(byId.get(id)!))))
-      errors.push(`node "${c.id}": a condition needs an incoming edge from an agent or another condition`);
+    if (!ps.some((id) => ["agent", "condition", "subgraph"].includes(nodeKind(byId.get(id)!))))
+      errors.push(`node "${c.id}": a condition needs an incoming edge from an agent, another condition or a subgraph`);
     const names = routeNamesOf(c);
     for (const e of edgesFrom.get(c.id)!) {
       if (e.fork === true) errors.push(`edge ${e.from} → ${e.to}: an edge leaving a condition may not be a fork edge`);
@@ -593,8 +613,12 @@ export function validateGraph(input: unknown): ValidationResult {
       errors.push(`fork edge ${e.from} → ${e.to}: a fork edge may not target a ${k} node`);
     if (k === "condition")
       errors.push(`fork edge ${e.from} → ${e.to}: a fork edge may not target a condition node`);
+    if (k === "subgraph")
+      errors.push(`fork edge ${e.from} → ${e.to}: a fork edge may not target a subgraph node`);
   }
   for (const [source, es] of forkEdgesFrom) {
+    if (nodeKind(byId.get(source)!) === "subgraph")
+      errors.push(`fork group from node "${source}": a fork edge may not leave a subgraph node`);
     if (es.length < 2)
       errors.push(`fork group from node "${source}" needs at least 2 fork edges; it has ${es.length}`);
     // All fork edges leaving S form one group; snapshot is S's workspace.
@@ -773,6 +797,194 @@ export function validateGraph(input: unknown): ValidationResult {
   }
 
   return errors.length ? { ok: false, errors } : { ok: true, graph: g };
+}
+
+// ---- subgraphs -----------------------------------------------------------
+export const MAX_SUBGRAPH_DEPTH = 3;
+export const MAX_FLATTENED_NODES = 150;
+/** Serialized child size cap, bytes (same limit as a library entry). */
+export const SUBGRAPH_MAX_BYTES = 256 * 1024;
+
+export interface SubgraphInfo {
+  /** Qualified id prefix of every node in this child ("<design id>--"). */
+  prefix: string;
+  /** 1 for a subgraph directly in the root graph. */
+  depth: number;
+  /** Qualified ids of the child's exit ports. */
+  exits: string[];
+}
+
+export interface FlattenedGraph {
+  graph: Graph;
+  /** Qualified subgraph design id -> metadata (depth, prefix, exit ports). */
+  subgraphs: Record<string, SubgraphInfo>;
+}
+
+/**
+ * Expand every subgraph node inline, qualifying child ids with "<subgraph id>--".
+ * The result has no subgraph nodes: parent edges are wired to every entry and every
+ * exit to each original target, preserving labels and routes. Returns the metadata
+ * map used by the run doc and the view rollup.
+ */
+export function flattenGraph(g: Graph): FlattenedGraph {
+  const subgraphs: Record<string, SubgraphInfo> = {};
+
+  // Flatten one level; per design node id, the qualified ids where incoming edges
+  // attach (inPorts) and outgoing edges leave (outPorts).
+  const flattenInto = (graph: Graph, prefix: string, depth: number): {
+    graph: Graph;
+    inPorts: Map<string, string[]>;
+    outPorts: Map<string, string[]>;
+  } => {
+    const nodes: GraphNode[] = [];
+    const internal: GraphEdge[] = [];
+    const inPorts = new Map<string, string[]>();
+    const outPorts = new Map<string, string[]>();
+    for (const n of graph.nodes) {
+      const id = prefix + n.id;
+      const spec = nodeKind(n) === "subgraph" ? n.subgraph : undefined;
+      if (!spec) {
+        nodes.push({ ...n, id });
+        inPorts.set(n.id, [id]);
+        outPorts.set(n.id, [id]);
+        continue;
+      }
+      const child = flattenInto(spec.graph, id + "--", depth + 1);
+      if (spec.graph.defaultModel !== undefined)
+        for (const cn of child.graph.nodes) cn.model ??= spec.graph.defaultModel;
+      nodes.push(...child.graph.nodes);
+      internal.push(...child.graph.edges);
+      const entries = spec.graph.nodes
+        .filter((cn) => !spec.graph.edges.some((e) => e.to === cn.id))
+        .flatMap((cn) => child.inPorts.get(cn.id) ?? []);
+      const exits = [...new Set(spec.exits.flatMap((x) => child.outPorts.get(x.node) ?? []))];
+      subgraphs[id] = { prefix: id + "--", depth: depth + 1, exits };
+      inPorts.set(n.id, entries);
+      outPorts.set(n.id, exits);
+    }
+    const edges: GraphEdge[] = [...internal];
+    for (const e of graph.edges)
+      for (const from of outPorts.get(e.from) ?? [])
+        for (const to of inPorts.get(e.to) ?? [])
+          edges.push({ ...e, from, to });
+    return { graph: { ...graph, nodes, edges }, inPorts, outPorts };
+  };
+
+  const flat = flattenInto(g, "", 0);
+  return { graph: flat.graph, subgraphs };
+}
+
+const byteLength = (s: string): number => new TextEncoder().encode(s).length;
+
+/** Contract bridge between a subgraph node and its child: entries get declared/internal inputs, exits produce the declared outputs. */
+function bridgeErrors(n: GraphNode, child: Graph, entries: string[], exits: SubgraphExit[]): string[] {
+  const errors: string[] = [];
+  const byId = new Map<string, GraphNode>(child.nodes.map((cn) => [cn.id, cn]));
+  // Internal ancestors on the forward DAG (a back edge must not make a loop cover itself).
+  const dag = withoutBackEdges(child);
+  const parents = new Map<string, string[]>(child.nodes.map((cn) => [cn.id, []]));
+  for (const e of dag.edges) parents.get(e.to)?.push(e.from);
+  const cache = new Map<string, Set<string>>();
+  const anc = (id: string): Set<string> => {
+    let s = cache.get(id);
+    if (s) return s;
+    s = new Set();
+    cache.set(id, s);
+    for (const p of parents.get(id) ?? []) { s.add(p); for (const a of anc(p)) s.add(a); }
+    return s;
+  };
+  for (const id of entries) {
+    const entry = byId.get(id);
+    if (!entry) continue;
+    const upstream = [...anc(id)].flatMap((a) => byId.get(a)?.output.files ?? []);
+    for (const f of entry.input.files) {
+      if (n.input.files.some((x) => covers(x, f))) continue;
+      if (upstream.some((o) => covers(o, f))) continue;
+      errors.push(`entry "${id}" needs input "${f}" but subgraph.input.files does not declare it and no internal upstream node produces it`);
+    }
+  }
+  const exitNodes: GraphNode[] = [];
+  const seenExits = new Set<string>();
+  for (const x of exits) {
+    const xn = byId.get(x.node);
+    if (xn && !seenExits.has(x.node)) { seenExits.add(x.node); exitNodes.push(xn); }
+  }
+  const exitOutputs = [...new Set(exitNodes.flatMap((x) => x.output.files))];
+  for (const x of exitNodes)
+    for (const o of x.output.files)
+      if (!n.output.files.some((f) => covers(f, o)))
+        errors.push(`exit "${x.id}" writes "${o}" but subgraph.output.files does not cover it`);
+  for (const f of n.output.files)
+    if (!exitOutputs.some((o) => covers(o, f)))
+      errors.push(`subgraph.output.files declares "${f}" but no exit writes it`);
+  return errors;
+}
+
+/** Recursively validate every child graph (shape, part structure, contract bridge, depth/size caps). */
+function validateSubgraphs(g: Graph, depth: number, path: string[]): string[] {
+  const errors: string[] = [];
+  for (const n of g.nodes) {
+    if (nodeKind(n) !== "subgraph") continue;
+    const here = [...path, n.id];
+    const label = `subgraph "${here.join(" › ")}"`;
+    const spec = n.subgraph;
+    if (!spec || !isObj(spec.graph) || !Array.isArray(spec.exits)) continue; // shape already reported
+    if (depth + 1 > MAX_SUBGRAPH_DEPTH) {
+      errors.push(`${label}: subgraphs may be nested at most ${MAX_SUBGRAPH_DEPTH} levels deep`);
+      continue;
+    }
+    const child = spec.graph;
+    const shape: string[] = [];
+    checkShape(child, shape);
+    if (shape.length) { errors.push(...shape.map((e) => `${label}: ${e}`)); continue; }
+    if (byteLength(JSON.stringify(child)) > SUBGRAPH_MAX_BYTES)
+      errors.push(`${label}: the child graph must be at most ${SUBGRAPH_MAX_BYTES / 1024} KB serialized`);
+    const entries = child.nodes.filter((cn) => !child.edges.some((e) => e.to === cn.id)).map((cn) => cn.id);
+    const part = validatePart(child.nodes, child.edges, entries, spec.exits);
+    if (!part.ok) errors.push(...part.errors.map((e) => `${label}: ${e}`));
+    errors.push(...bridgeErrors(n, child, entries, spec.exits).map((e) => `${label}: ${e}`));
+    errors.push(...validateSubgraphs(child, depth + 1, here));
+  }
+  return errors;
+}
+
+/** Caps and uniqueness of the fully flattened graph. */
+function flattenedProblems(flat: FlattenedGraph): string[] {
+  const errors: string[] = [];
+  const ids = flat.graph.nodes.map((n) => n.id);
+  if (ids.length > MAX_FLATTENED_NODES)
+    errors.push(`a graph with subgraphs may expand to at most ${MAX_FLATTENED_NODES} nodes; this one has ${ids.length}`);
+  const seen = new Set<string>();
+  for (const id of ids) {
+    if (!NODE_ID_RE.test(id))
+      errors.push(`qualified node id "${id}" must match ^[a-z0-9][a-z0-9-]{0,62}$ (at most 63 characters)`);
+    if (seen.has(id)) errors.push(`qualified node id "${id}" appears twice after flattening; rename a node so ids do not collide`);
+    seen.add(id);
+  }
+  return errors;
+}
+
+/** Turn "sub--leaf" back into "sub › leaf" in a flattened validation error. */
+function remapSubgraphError(message: string, subgraphs: Record<string, SubgraphInfo>): string {
+  let out = message;
+  for (const [id, info] of Object.entries(subgraphs).sort((a, b) => b[1].prefix.length - a[1].prefix.length))
+    out = out.split(info.prefix).join(`${id.split("--").join(" › ")} › `);
+  return out;
+}
+
+export function validateGraph(input: unknown): ValidationResult {
+  const base = validateGraphBase(input);
+  if (!base.ok) return base;
+  const g = base.graph;
+  if (!g.nodes.some((n) => nodeKind(n) === "subgraph")) return base;
+  const errors = validateSubgraphs(g, 0, []);
+  if (errors.length) return { ok: false, errors };
+  const flat = flattenGraph(g);
+  const caps = flattenedProblems(flat);
+  if (caps.length) return { ok: false, errors: caps };
+  const final = validateGraphBase(flat.graph);
+  if (final.ok) return final;
+  return { ok: false, errors: final.errors.map((e) => remapSubgraphError(e, flat.subgraphs)) };
 }
 
 export type PartValidationResult = { ok: boolean; errors: string[] };

@@ -4065,6 +4065,12 @@ Do the work now.`;
   const startByKind = async (name: string, nodeId: string, kind: NodeKind, runTaskId: number, context = ctx): Promise<void> => {
     const rec = (await readRun(name, context))?.nodes[nodeId];
     if (!rec || rec.status !== "running" || rec.submitted || isSuperseded(name, nodeId, rec.seq)) return;
+    // Temporary guard until the engine flattens subgraphs (PR2): fail the node loudly instead of running it as an agent.
+    if (kind === "subgraph") {
+      await failUnimplemented(name, nodeId, "subgraph nodes are not supported by this server yet; upgrade Graphview to run this graph");
+      await wakeRun(name);
+      return;
+    }
     await compactLoopNode(name, nodeId, rec, context);
     if (isSuperseded(name, nodeId, rec.seq)) return;
     if (kind !== "milestone") {

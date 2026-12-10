@@ -342,7 +342,7 @@ describe("node kinds and fork edges", () => {
 
   it("rejects the removed command kind and every removed node field in new proposals", () => {
     const g = base([withKind(node("c", [], []), { kind: "command" } as any)], []);
-    expect(errs(g).join("\n")).toMatch(/kind must be one of "agent", "condition", "join", "milestone" \(command nodes were removed\)/);
+    expect(errs(g).join("\n")).toMatch(/kind must be one of "agent", "condition", "join", "milestone", "subgraph" \(command nodes were removed\)/);
     for (const [field, value] of [["command", "echo x"], ["timeoutSec", 5], ["maxAttempts", 2], ["review", false], ["milestone", {}], ["milestone", { approve: true }]] as const) {
       const n = withKind(node("n", [], ["n.md"]), { [field]: value } as any);
       expect(errs(base([n], [])).join("\n"), field).toMatch(new RegExp(`"${field}" was removed`));
@@ -802,7 +802,7 @@ describe("condition nodes", () => {
   it("requires an incoming agent or condition edge and accepts multiple inputs", () => {
     const none = exampleA();
     none.edges = none.edges.filter((e) => e.to !== "check");
-    expect(errs(none).join("\n")).toMatch(/node "check": a condition needs an incoming edge from an agent or another condition/);
+    expect(errs(none).join("\n")).toMatch(/node "check": a condition needs an incoming edge/);
     const two = exampleA();
     two.edges.push(mkEdge("reviewer2", "check"));
     two.nodes.push(node("reviewer2", [], ["r.md"]));
@@ -811,10 +811,10 @@ describe("condition nodes", () => {
   it("accepts a condition parent but not a sole join or milestone parent", () => {
     const g = exampleB();
     g.nodes[0] = mkJoin("reviewer", [], { mode: "merge-all" });
-    expect(errs(g).join("\n")).toMatch(/a condition needs an incoming edge from an agent or another condition/);
+    expect(errs(g).join("\n")).toMatch(/a condition needs an incoming edge/);
     const h = exampleB();
     h.nodes[0] = mkMile("reviewer");
-    expect(errs(h).join("\n")).toMatch(/a condition needs an incoming edge from an agent or another condition/);
+    expect(errs(h).join("\n")).toMatch(/a condition needs an incoming edge/);
     const i = exampleB();
     i.nodes.splice(1, 0, { ...condN("upstream", { routes: [{ name: "a", description: "d" }, { name: "b", description: "d" }] }), model: "provider/model" });
     i.edges.splice(0, 1, mkEdge("reviewer", "upstream"), route("upstream", "verdict", "a"));
@@ -1191,5 +1191,139 @@ describe("loadGraph", () => {
     expect(loadGraph(null).legacy).toBeUndefined();
     expect(loadGraph({ nodes: "nope" }).legacy).toBeUndefined();
     expect(loadGraph({ nodes: [null, 3, { id: "x", condition: { routes: "nope" } }] }).legacy).toBeUndefined();
+  });
+});
+
+// ---- subgraph nodes ----------------------------------------------------------
+describe("subgraph nodes", () => {
+  const child = (nodes: GraphNode[], edges: [string, string][] = []): Graph => base(nodes, edges);
+  const sg = (id: string, graph: Graph, exits: string[], over: Partial<GraphNode> = {}): GraphNode => ({
+    id, title: id, prompt: "", input: { files: [] }, output: { files: [], summary: true },
+    kind: "subgraph", subgraph: { graph, exits: exits.map((node) => ({ node })) }, ...over,
+  });
+
+  it("accepts a parent → child → parent chain with a covered contract", () => {
+    const g = base([
+      node("start", [], ["start.md"]),
+      sg("sub", child([node("leaf", ["start.md"], ["sub.md"])]), ["leaf"],
+        { input: { files: ["start.md"] }, output: { files: ["sub.md"], summary: true } }),
+      node("after", ["sub.md"], ["after.md"]),
+    ], [["start", "sub"], ["sub", "after"]]);
+    expect(errs(g)).toEqual([]);
+  });
+
+  it("requires subgraph on subgraph nodes and forbids it elsewhere", () => {
+    expect(errs(base([withKind(node("n", [], ["n.md"]), { kind: "subgraph" })], [])).join("\n")).toMatch(/subgraph is required/);
+    const c = child([node("leaf", [], ["x.md"])]);
+    expect(errs(base([withKind(node("n", [], ["n.md"]), { subgraph: { graph: c, exits: [{ node: "leaf" }] } })], [])).join("\n"))
+      .toMatch(/"subgraph" is only allowed on subgraph nodes/);
+  });
+
+  it("rejects fields that need a runtime node", () => {
+    const c = child([node("leaf", [], ["x.md"])]);
+    const cases: Array<[Partial<GraphNode>, RegExp]> = [
+      [{ model: "m" }, /model is not allowed on subgraph/],
+      [{ isolation: "host" }, /isolation is only allowed on agent/],
+      [{ mounts: [{ path: "/tmp/example-data", mode: "ro", why: "needs the example data" }] }, /mounts are only allowed/],
+      [{ skills: ["example-skill"] }, /skills are only allowed/],
+      [{ join: { mode: "merge-all" } }, /"join" is only allowed on join/],
+      [{ condition: { routes: [] } } as any, /"condition" is only allowed on condition/],
+      [{ output: { files: ["x.md"], summary: true, check: "true" } }, /output.check is not allowed on subgraph/],
+    ];
+    for (const [patch, re] of cases) {
+      expect(errs(base([sg("sub", c, ["leaf"], patch)], [])).join("\n"), JSON.stringify(patch)).toMatch(re);
+    }
+  });
+
+  it("reuses validatePart on the child (milestone, bad exit, unreachable)", () => {
+    expect(errs(base([sg("sub", child([mileN("m", [])]), ["m"])], [])).join("\n"))
+      .toMatch(/subgraph "sub": node "m": milestone nodes are not allowed in a part/);
+    const c = child([node("a", [], ["a.md"]), node("b", ["a.md"], ["b.md"])], [["a", "b"]]);
+    expect(errs(base([sg("sub", c, ["ghost"], { output: { files: ["b.md"], summary: true } })], [])).join("\n"))
+      .toMatch(/subgraph "sub": exit "ghost" does not name a node in the part/);
+  });
+
+  it("checks the contract bridge in both directions", () => {
+    const needsInput = child([node("leaf", ["needed.md"], ["x.md"])]);
+    expect(errs(base([sg("sub", needsInput, ["leaf"], { output: { files: ["x.md"], summary: true } })], [])).join("\n"))
+      .toMatch(/entry "leaf" needs input "needed.md"/);
+
+    const writes = child([node("leaf", [], ["x.md"])]);
+    expect(errs(base([sg("sub", writes, ["leaf"])], [])).join("\n"))
+      .toMatch(/exit "leaf" writes "x.md" but subgraph.output.files does not cover it/);
+
+    expect(errs(base([sg("sub", writes, ["leaf"], { output: { files: ["x.md", "y.md"], summary: true } })], [])).join("\n"))
+      .toMatch(/subgraph.output.files declares "y.md" but no exit writes it/);
+  });
+
+  it("rejects fork edges at a subgraph node and back edges ending on one", () => {
+    const c = child([node("leaf", [], ["x.md"])]);
+    const sub = sg("sub", c, ["leaf"], { output: { files: ["x.md"], summary: true } });
+    const forked = mkGraph(
+      [node("a", [], ["a.md"]), sub, node("b", ["a.md"], ["b.md"]), mkJoin("j", ["x.md", "b.md"])],
+      [mkEdge("a", "sub", true), mkEdge("a", "b", true), mkEdge("sub", "j"), mkEdge("b", "j")],
+    );
+    expect(errs(forked).join("\n")).toMatch(/a fork edge may not target a subgraph node|branch root/);
+
+    const leaving = mkGraph(
+      [node("a", [], ["a.md"]), sg("sub", c, ["leaf"], { input: { files: ["a.md"] }, output: { files: ["x.md"], summary: true } }),
+        node("b1", ["x.md"], ["b1.md"]), node("b2", ["x.md"], ["b2.md"]), mkJoin("j", ["b1.md", "b2.md"])],
+      [mkEdge("a", "sub"), mkEdge("sub", "b1", true), mkEdge("sub", "b2", true), mkEdge("b1", "j"), mkEdge("b2", "j")],
+    );
+    expect(errs(leaving).join("\n")).toMatch(/a fork edge may not leave a subgraph node/);
+
+    const cond = condN("c", { routes: [{ name: "again", description: "d" }, { name: "done", description: "d" }] }, ["x.md"]);
+    const looped = mkGraph(
+      [node("a", [], ["a.md"]), sg("sub", child([node("leaf", [], ["x.md"])]), ["leaf"],
+        { input: { files: ["a.md"] }, output: { files: ["x.md"], summary: true } }),
+        cond, node("sink", [], ["sink.md"])],
+      [mkEdge("a", "sub"), mkEdge("sub", "c"), route("c", "sub", "again"), route("c", "sink", "done")],
+    );
+    expect(errs(looped).join("\n")).toMatch(/a back edge may not start or end on a subgraph node/);
+  });
+
+  it("allows a condition to take an incoming edge from a subgraph, but not a route edge out of one", () => {
+    const c = child([node("leaf", [], ["x.md"])]);
+    const ok = mkGraph(
+      [node("a", [], ["a.md"]), sg("sub", c, ["leaf"], { input: { files: ["a.md"] }, output: { files: ["x.md"], summary: true } }),
+        condN("c", { routes: [{ name: "one", description: "d" }, { name: "two", description: "d" }] }, ["x.md"]),
+        node("s1", [], ["s1.md"]), node("s2", [], ["s2.md"])],
+      [mkEdge("a", "sub"), mkEdge("sub", "c"), route("c", "s1", "one"), route("c", "s2", "two")],
+    );
+    expect(errs(ok)).toEqual([]);
+
+    const routed: Graph = {
+      name: "t", goal: "g", version: 1,
+      nodes: [sg("sub", c, ["leaf"], { output: { files: ["x.md"], summary: true } }), node("q", ["x.md"], ["q.md"])],
+      edges: [{ from: "sub", to: "q", label: "x", route: "r" }],
+    };
+    expect(errs(routed).join("\n")).toMatch(/route is only allowed on edges leaving a condition node/);
+  });
+
+  it("caps nesting depth at 3", () => {
+    let g: Graph = base([node("leaf", [], ["d.md"])], []);
+    let exit = "leaf";
+    for (let i = 0; i < 4; i++) {
+      g = base([sg(`s${i}`, g, [exit], { output: { files: ["d.md"], summary: true } })], []);
+      exit = `s${i}`;
+    }
+    expect(errs(g).join("\n")).toMatch(/at most 3 levels deep/);
+  });
+
+  it("caps expanded nodes, qualified id length and rejects flattened-id collisions", () => {
+    const chainNodes = Array.from({ length: 151 }, (_, i) => node(`n${i}`, i ? [`f${i - 1}.md`] : [], [`f${i}.md`]));
+    const chainEdges = Array.from({ length: 150 }, (_, i) => [`n${i}`, `n${i + 1}`] as [string, string]);
+    const big = base([sg("sub", child(chainNodes, chainEdges), ["n150"], { output: { files: ["f150.md"], summary: true } })], []);
+    expect(errs(big).join("\n")).toMatch(/at most 150 nodes/);
+
+    const long = "a".repeat(60);
+    const longId = base([sg("sub", child([node(long, [], ["x.md"])]), [long], { output: { files: ["x.md"], summary: true } })], []);
+    expect(errs(longId).join("\n")).toMatch(/at most 63 characters/);
+
+    const collide = base([
+      node("sub--leaf", [], ["y.md"]),
+      sg("sub", child([node("leaf", [], ["x.md"])]), ["leaf"], { output: { files: ["x.md"], summary: true } }),
+    ], []);
+    expect(errs(collide).join("\n")).toMatch(/appears twice after flattening/);
   });
 });

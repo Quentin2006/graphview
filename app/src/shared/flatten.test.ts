@@ -1,0 +1,84 @@
+import { describe, expect, it } from "vitest";
+import { flattenGraph, validateGraph } from "./validate.ts";
+import type { Graph, GraphEdge, GraphNode } from "./types.ts";
+
+const node = (id: string, input: string[] = [], output: string[] = []): GraphNode => ({
+  id, title: id, prompt: "p", input: { files: input }, output: { files: output, summary: true },
+});
+const ed = (from: string, to: string, over: Partial<GraphEdge> = {}): GraphEdge => ({ from, to, label: "x", ...over });
+const graph = (nodes: GraphNode[], edges: GraphEdge[] = []): Graph => ({ name: "t", goal: "g", version: 1, nodes, edges });
+const sg = (id: string, child: Graph, exits: string[], over: Partial<GraphNode> = {}): GraphNode => ({
+  id, title: id, prompt: "", input: { files: [] }, output: { files: [], summary: true },
+  kind: "subgraph", subgraph: { graph: child, exits: exits.map((n) => ({ node: n })) }, ...over,
+});
+
+describe("flattenGraph", () => {
+  it("is the identity when there are no subgraphs", () => {
+    const g = graph([node("a", [], ["a.md"]), node("b", ["a.md"], ["b.md"])], [ed("a", "b")]);
+    const flat = flattenGraph(g);
+    expect(flat.graph).toEqual(g);
+    expect(flat.subgraphs).toEqual({});
+  });
+
+  it("wires parent edges to every entry and every exit to each original target, keeping labels", () => {
+    const child = graph(
+      [node("e1", [], ["e1.md"]), node("e2", [], ["e2.md"]), node("x1", ["e1.md"], ["x1.md"]), node("x2", ["e2.md"], ["x2.md"])],
+      [ed("e1", "x1"), ed("e2", "x2")],
+    );
+    const parent = graph(
+      [node("p", [], ["in.md"]), sg("sub", child, ["x1", "x2"]), node("q", ["x1.md", "x2.md"], ["q.md"])],
+      [ed("p", "sub", { label: "in" }), ed("sub", "q", { label: "out" })],
+    );
+    const flat = flattenGraph(parent);
+    expect(flat.graph.nodes.map((n) => n.id).sort()).toEqual(["p", "q", "sub--e1", "sub--e2", "sub--x1", "sub--x2"]);
+    const pairs = flat.graph.edges.map((e) => `${e.from}->${e.to}:${e.label}`).sort();
+    expect(pairs).toEqual([
+      "p->sub--e1:in", "p->sub--e2:in",
+      "sub--e1->sub--x1:x", "sub--e2->sub--x2:x",
+      "sub--x1->q:out", "sub--x2->q:out",
+    ]);
+    expect(flat.subgraphs.sub).toMatchObject({ prefix: "sub--", depth: 1, exits: ["sub--x1", "sub--x2"] });
+  });
+
+  it("keeps a route on the rewired edges", () => {
+    const cond: GraphNode = {
+      ...node("gate"), kind: "condition", prompt: "",
+      output: { files: [], summary: true },
+      condition: { routes: [{ name: "r", description: "d" }, { name: "s", description: "d" }] },
+    };
+    const parent = graph([cond, sg("sub", graph([node("leaf", [], ["x.md"])]), ["leaf"], { output: { files: ["x.md"], summary: true } })],
+      [ed("gate", "sub", { route: "r" })]);
+    const flat = flattenGraph(parent);
+    expect(flat.graph.edges).toEqual([{ from: "gate", to: "sub--leaf", label: "x", route: "r" }]);
+  });
+
+  it("qualifies nested ids and records each level's prefix and depth", () => {
+    const inner = graph([node("leaf", [], ["l.md"])]);
+    const mid = graph([sg("inner", inner, ["leaf"], { output: { files: ["l.md"], summary: true } })]);
+    const root = graph([sg("sub", mid, ["inner"], { output: { files: ["l.md"], summary: true } })]);
+    const flat = flattenGraph(root);
+    expect(flat.graph.nodes.map((n) => n.id)).toEqual(["sub--inner--leaf"]);
+    expect(flat.subgraphs.sub).toMatchObject({ prefix: "sub--", depth: 1, exits: ["sub--inner--leaf"] });
+    expect(flat.subgraphs["sub--inner"]).toMatchObject({ prefix: "sub--inner--", depth: 2, exits: ["sub--inner--leaf"] });
+  });
+
+  it("materialises the child's defaultModel on nodes without one", () => {
+    const child: Graph = { ...graph([node("leaf", [], ["x.md"])]), defaultModel: "child-model" };
+    const flat = flattenGraph(graph([sg("sub", child, ["leaf"])]));
+    expect(flat.graph.nodes[0]!.model).toBe("child-model");
+  });
+
+  it("remaps flattened validation errors back to the subgraph path", () => {
+    const child = graph(
+      [node("e", [], ["e.md"]), node("b", ["c.md"], ["b.md"]), node("c", [], ["c.md"]), node("x", ["b.md", "c.md"], ["x.md"])],
+      [ed("e", "b"), ed("b", "x"), ed("c", "x")],
+    );
+    const parent = graph([sg("sub", child, ["x"], { output: { files: ["x.md"], summary: true } })]);
+    const r = validateGraph(parent);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.errors.join("\n")).toMatch(/node "sub › b": input "c.md" is not produced by any upstream node/);
+      expect(r.errors.join("\n")).not.toMatch(/sub--/);
+    }
+  });
+});

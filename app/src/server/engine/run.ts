@@ -772,7 +772,28 @@ export function nodeFirstMessage(graph: Graph, node: GraphNode, upstreamSummarie
   const skippedNote = skippedUpstream.length
     ? `\n\n# Skipped upstream nodes\nThe following upstream nodes were skipped because their route did not run: ${skippedUpstream.join(", ")}. Their declared files may be missing. Continue without them and do not fail just because they are absent.`
     : "";
+  const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+  const neighbor = (edge: GraphEdge, otherId: string): string => {
+    const other = byId.get(otherId);
+    const name = `${otherId}${other && other.title !== otherId ? ` "${other.title}"` : ""}`;
+    const meta = [
+      edge.route?.trim() ? `route: ${edge.route.trim()}` : "",
+      edge.label?.trim() ? `label: ${edge.label.trim()}` : "",
+    ].filter(Boolean);
+    return meta.length ? `${name} (${meta.join("; ")})` : name;
+  };
+  const upstream = graph.edges.filter((e) => e.to === node.id).map((e) => neighbor(e, e.from));
+  const downstream = graph.edges.filter((e) => e.from === node.id).map((e) => neighbor(e, e.to));
+  const plan = [
+    graph.goal?.trim() ? `Goal: ${graph.goal.trim()}` : "",
+    `Role: ${nodeKind(node)} — "${node.title}"`,
+    upstream.length ? `Upstream: ${upstream.join(", ")}` : "",
+    downstream.length ? `Downstream: ${downstream.join(", ")}` : "",
+  ].filter(Boolean).join("\n");
   return `Node "${node.id}" — ${node.title} — of graph "${graph.name}". This is run ${attempt}.${skippedNote}
+
+# Graph plan
+${plan}
 
 # Your input contract
 ${node.input.files.length ? node.input.files.map((f) => `- ${f}`).join("\n") : "- (none: work from the repository and your instructions)"}
@@ -3931,12 +3952,12 @@ Do the work now.`;
       } else if (!backs.length) {
         markDone(d, id, r.routeReason ?? "", []);
       } else {
-        const limit = runSettings().raiseAfter;
+        const limit = runSettings().loopBudget;
         const raised: string[] = [];
         for (const edge of backs) {
           const count = (r.loopPasses[edge.to] ?? 0) + 1;
           r.loopPasses[edge.to] = count;
-          if (count % limit === 0) raised.push(`${edge.to}: pass ${count}`);
+          if (count >= limit) raised.push(`${edge.to}: pass ${count}`);
         }
         if (raised.length) {
           r.loopPending = true;

@@ -410,7 +410,7 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
   // ---- run control (Architect actions on the running graph) -----------------------------
   const KIND_MEANING: Record<string, string> = {
     "check-failed": "the node's output check failed repeatedly (it ran the raiseAfter limit)",
-    "loop-exhausted": "a condition looped back the raiseAfter limit number of times",
+    "loop-exhausted": "a condition looped back the loopBudget limit number of times",
     "max-attempts": "the node used all its attempts",
     "node-failed": "the node failed for good",
     conflict: "a merge conflict outside a join",

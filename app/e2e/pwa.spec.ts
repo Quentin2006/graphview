@@ -1,4 +1,4 @@
-import { test, expect } from "./support/test.ts";
+import { test, expect, type TestFixtures } from "./support/test.ts";
 import { qaQuestion } from "./support/graphs.ts";
 
 const controllerURL = (page: import("@playwright/test").Page) =>
@@ -42,7 +42,7 @@ test("the cached shell opens offline", async ({ page, context, server }) => {
   }
 });
 
-test("a notification deep link opens its node and item, then strips the query", async ({ page, api, createGraph, waitFor, server }) => {
+async function startQuestionRun({ api, createGraph, waitFor }: Pick<TestFixtures, "api" | "createGraph" | "waitFor">) {
   const name = await createGraph(qaQuestion, "pwa-deep-link");
   const project = (await api.json<Array<{ id: string }>>("/api/projects"))[0]!;
   const start = await api.request(`/api/projects/${project.id}/graphs/${name}/run`, { method: "POST" });
@@ -51,8 +51,23 @@ test("a notification deep link opens its node and item, then strips the query", 
     const state = await api.json<{ live: { inbox?: Array<{ id: string; node: string; resolved?: boolean }> } }>(`/api/projects/${project.id}/graphs/${name}`);
     return state.live?.inbox?.find((x) => !x.resolved && x.node === "asker");
   }, Boolean, "question node should create an inbox item");
+  return { name, project, item: item! };
+}
 
-  await page.goto(`${server.baseURL}/?project=${project.id}&graph=${name}&node=asker&item=${item!.id}`);
+test("a notification deep link opens its node, then strips the query", async ({ page, api, createGraph, waitFor, server }) => {
+  const { name, project } = await startQuestionRun({ api, createGraph, waitFor });
+
+  await page.goto(`${server.baseURL}/?project=${project.id}&graph=${name}&node=asker`);
+  await expect(page.getByRole("heading", { name: "asker" })).toBeVisible();
+  const url = new URL(page.url());
+  expect(url.searchParams.get("node")).toBeNull();
+  expect(url.searchParams.get("graph")).toBeNull();
+});
+
+test("a notification deep link focuses the node of its inbox item", async ({ page, api, createGraph, waitFor, server }) => {
+  const { name, project, item } = await startQuestionRun({ api, createGraph, waitFor });
+
+  await page.goto(`${server.baseURL}/?project=${project.id}&graph=${name}&item=${item.id}`);
   await expect(page.getByRole("heading", { name: "asker" })).toBeVisible();
   await expect(page.getByRole("button", { name: "blue", exact: true })).toBeVisible();
   const url = new URL(page.url());

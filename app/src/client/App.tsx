@@ -1844,7 +1844,10 @@ export function App() {
     if (!pf || pf.key !== curKey || !data || (data.live && !effLive)) return;
     pendingFocus.current = null;
     const byId = (id?: string) => (id ? data.graph.nodes.find((n) => n.id === id) : undefined);
-    const itemNode = pf.item ? effLive?.inbox.find((i) => i.id === pf.item)?.node : undefined;
+    // The SSE inbox can lag the polled snapshot (or be absent while it connects), so fall back to data.live.
+    const itemNode = pf.item
+      ? (effLive?.inbox.find((i) => i.id === pf.item) ?? data.live?.inbox.find((i) => i.id === pf.item))?.node
+      : undefined;
     const named = byId(itemNode) ?? byId(pf.node);
     // A stale link opens the graph home (Architect) instead of some unrelated attention item.
     const target = named ?? (pf.node || pf.item

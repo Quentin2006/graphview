@@ -1587,8 +1587,12 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
       c.header("Cache-Control", "no-cache");
       await next();
     });
-    app.use("*", serveStatic({ root: staticDir }));
-    app.get("*", serveStatic({ path: join(staticDir, "index.html") }));
+    // The SPA fallback is for client routes only: unmatched /api paths must 404 as JSON, not serve the app shell.
+    const isApi = (path: string) => path === "/api" || path.startsWith("/api/");
+    const files = serveStatic({ root: staticDir });
+    const index = serveStatic({ path: join(staticDir, "index.html") });
+    app.use("*", async (c, next) => (isApi(c.req.path) ? next() : files(c, next)));
+    app.get("*", async (c, next) => (isApi(c.req.path) ? c.json({ errors: ["not found"] }, 404) : index(c, next)));
   }
   return app;
 }

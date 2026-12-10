@@ -202,6 +202,35 @@ describe("API", () => {
     expect((await postImport({ graph: "nope" })).status).toBe(400);
   });
 
+  it("concurrent duplicate and import requests allocate distinct names instead of overwriting", async () => {
+    const stored = (name: string) => JSON.parse(readFileSync(join(dir, `.graph/${name}/graph.json`), "utf8"));
+    const dup = (name: string, newName: string) => app.request(`/api/graphs/${name}/duplicate`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ newName }),
+    });
+
+    // Two sources, one explicit destination name: they must not both write the same folder.
+    const [a, b] = await Promise.all([dup("add-dark-mode", "collide-0"), dup("recipe-app-v1", "collide-0")]);
+    expect([a.status, b.status]).toEqual([201, 201]);
+    const names = [(await a.json()).name, (await b.json()).name];
+    expect(new Set(names).size).toBe(2);
+    const copied = names.map((n) => stored(n).nodes.map((node: any) => node.id).join());
+    expect(copied).toEqual(expect.arrayContaining([
+      stored("add-dark-mode").nodes.map((node: any) => node.id).join(),
+      stored("recipe-app-v1").nodes.map((node: any) => node.id).join(),
+    ]));
+
+    // Two imports of the same bundle: same shape, the second must unique-ify, not overwrite.
+    const graph = stored("recipe-app-v1");
+    const postImport = () => app.request("/api/graphs/import", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ graph }),
+    });
+    const [i1, i2] = await Promise.all([postImport(), postImport()]);
+    expect([i1.status, i2.status]).toEqual([201, 201]);
+    const imported = [(await i1.json()).name, (await i2.json()).name];
+    expect(new Set(imported).size).toBe(2);
+    for (const name of imported) expect(stored(name).nodes.map((node: any) => node.id)).toEqual(graph.nodes.map((node: any) => node.id));
+  });
+
   it("POST /run/stop reuses pauseRun under the keyed lock (503 without engine, 404 unknown, 409 not running)", async () => {
     // No engine on the default test app.
     expect((await app.request("/api/graphs/recipe-app-v1/run/stop", { method: "POST" })).status).toBe(503);

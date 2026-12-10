@@ -11,7 +11,7 @@ import {
 import type { AutomationRecord, AutomationSchedule } from "../shared/automations.ts";
 import { checkAutomation } from "../shared/automations.ts";
 import { HOST_REVIEWS, PR_BACKENDS, RUN_NUMBER_SPECS, runSettingProblem, type RunSettings } from "../shared/settings.ts";
-import { RUN_ADVANCED_GROUPS, RUN_GROUPS, humanizeBytes, humanizeResumeDelays, parseRunInput, runFieldInfo } from "./runSettings.ts";
+import { RUN_ADVANCED_GROUPS, RUN_GROUPS, humanizeBytes, humanizeResumeDelays, mergeSavedRunSetting, parseRunInput, runFieldInfo } from "./runSettings.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { refreshLines } from "./modelRefreshText.ts";
 import { api, projectApi, type GraphSummary, type ProjectSummary } from "./api.ts";
@@ -217,8 +217,8 @@ export function SettingsDialog({ onClose, projectId, initialTab = "models", invo
           {/* WebhookCard stays mounted (hidden) off-tab, like RunTab, so a typed URL survives tab switches. */}
           <div hidden={tab !== "models"}><WebhookCard /></div>
           {settings?.run ? <div hidden={tab !== "run"}>
-            <RunTab run={settings.run} hostReview={settings.hostReview ?? "ask"} onSettings={setSettings} onSaved={(_key, next) => setSettings((prev) => prev
-              ? { ...prev, run: next } : prev)} />
+            <RunTab run={settings.run} hostReview={settings.hostReview ?? "ask"} onSettings={setSettings} onSaved={(key, next) => setSettings((prev) => prev?.run
+              ? { ...prev, run: mergeSavedRunSetting(prev.run, key, next) } : prev)} />
           </div> : tab === "run" && <div className="set-note">{settings ? "Run settings are unavailable." : "Loading settings…"}</div>}
           {tab === "containers" && <ContainersTab settings={settings} onSettings={setSettings} />}
           {tab === "skills" && <SkillsTab currentProject={projectId ?? null} />}

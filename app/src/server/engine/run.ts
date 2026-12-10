@@ -1551,15 +1551,41 @@ export function createRunEngine(opts: RunEngineOptions): {
     catch (e) { return (e as NodeJS.ErrnoException).code !== "ESRCH"; } // EPERM still means it exists
   };
 
+  /** What a node's shell needs to run commands, never what the server holds: provider keys and the
+   *  rest of the process environment stay out. Session/desktop, SSH agent, proxy/CA and project
+   *  (GV_/GRAPHVIEW_) variables pass through.
+   *  The Architect's run_command is the one shell that keeps full inheritance (documented in README). */
+  const nodeShellEnv = (source: NodeJS.ProcessEnv = process.env): Record<string, string> => {
+    const keep = [
+      "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_MESSAGES",
+      "TERM", "TMPDIR", "TZ", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
+      // Session/desktop plumbing (Wayland, Hyprland, X11, DBus) and the SSH agent are not provider secrets.
+      "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "HYPRLAND_INSTANCE_SIGNATURE", "DBUS_SESSION_BUS_ADDRESS",
+      "XDG_SESSION_TYPE", "XDG_SESSION_DESKTOP", "XDG_CURRENT_DESKTOP", "SSH_AUTH_SOCK",
+      // Proxy and CA settings a host node may need to reach the network or a corporate proxy.
+      "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+      "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+      // Windows shells need these to find bash and system tools.
+      "SYSTEMROOT", "SystemRoot", "COMSPEC", "PATHEXT", "WINDIR", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP",
+    ];
+    // shortcut: a fixed allowlist; a project that needs another variable exports it in its own command.
+    const env: Record<string, string> = {};
+    for (const key of keep) if (source[key] !== undefined) env[key] = source[key]!;
+    for (const [key, value] of Object.entries(source))
+      if ((key.startsWith("GV_") || key.startsWith("GRAPHVIEW_")) && value !== undefined) env[key] = value;
+    env.PATH ??= "/usr/bin:/bin";
+    return env;
+  };
+
   /** Run bash in its own process group; abort/timeout kills the whole group, TERM then KILL. */
   const runShell = (command: string, timeoutMs: number, signal?: AbortSignal, cwd = projectDir,
-    loginOutput?: (chunk: string) => void): Promise<{
+    loginOutput?: (chunk: string) => void, env: NodeJS.ProcessEnv = nodeShellEnv()): Promise<{
     ok: boolean; out: string; code: number; pid: number | undefined; groupAlive: boolean; killed: boolean; timedOut: boolean;
   }> =>
     new Promise((resolve) => {
       // A hard server crash cannot run close(): this detached group may survive until manually stopped.
       const child = spawn("bash", [loginOutput ? "-lc" : "-c", command], {
-        cwd, detached: true, stdio: ["ignore", "pipe", "pipe"],
+        cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"],
       });
       const pid = child.pid;
       let resolveExited!: () => void;
@@ -2901,7 +2927,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       const env = api.env;
       if (!env) return text("no shell environment", true);
       const result = await env.exec(command, {
-        cwd: env.cwd, env: {}, inheritEnv: true,
+        cwd: env.cwd, env: nodeShellEnv(), inheritEnv: false,
         timeout: timeoutSec ?? 600,
         onOutput: (chunk: string, _c: Context, _info: { stream: string }) => { void Promise.resolve(api.output(chunk)).catch(() => {}); },
       }, context);
@@ -5902,6 +5928,7 @@ Do the work now.`;
 
   return {
     nodeExtension, hostReviewExtension, runTask, api,
-    runArchitectShell: (command, timeoutMs, signal, onOutput) => runShell(command, timeoutMs, signal, projectDir, onOutput),
+    // The Architect's run_command is documented to inherit the server environment.
+    runArchitectShell: (command, timeoutMs, signal, onOutput) => runShell(command, timeoutMs, signal, projectDir, onOutput, process.env),
   };
 }

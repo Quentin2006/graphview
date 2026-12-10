@@ -183,6 +183,8 @@ describe("loadGraph extension flag", () => {
     expect(loadGraph(g("ext:demo:worker", null)).legacy).toMatch(/not pinned/);
     expect(loadGraph(g(), { extensions: [{ id: "other", digest: "abc" }] }).legacy).toMatch(/not installed or enabled/);
     expect(loadGraph(g(), { extensions: [{ id: "demo", digest: "different" }] }).legacy).toMatch(/changed since this graph was applied/);
+    // Fail closed: a pinned extension whose installed copy has no digest cannot be verified.
+    expect(loadGraph(g(), { extensions: [{ id: "demo" }] }).legacy).toMatch(/has no digest, so this graph's pin cannot be verified/);
     expect(loadGraph(g(), { extensions: [{ id: "demo", digest: "abc" }] }).legacy).toBeUndefined();
     // Fail closed: no availability list means no extension is available to the run.
     expect(loadGraph(g()).legacy).toMatch(/not installed or enabled/);

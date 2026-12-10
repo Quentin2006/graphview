@@ -1205,8 +1205,8 @@ export interface LoadGraphOptions {
  * Turn a parsed graph.json into a Graph without validating it. Fields that were silently dropped from the
  * model (parallelCap, maxAttempts, review, milestone.approve/scope) are removed. Graphs that use command
  * nodes, timeoutSec, exitCodes or match are flagged `legacy` with a reason: they are shown read-only and
- * must never be started or resumed. An ext: kind whose extension is not pinned, not available, or whose
- * digest changed is flagged the same way. The input is not modified.
+ * must never be started or resumed. An ext: kind whose extension is not pinned, not available, has no
+ * digest to verify, or whose digest changed is flagged the same way. The input is not modified.
  */
 export function loadGraph(raw: unknown, opts: LoadGraphOptions = {}): LoadedGraph {
   const graph = structuredClone(raw) as Graph;
@@ -1252,7 +1252,9 @@ export function loadGraph(raw: unknown, opts: LoadGraphOptions = {}): LoadedGrap
     const pin = pins.get(parsed.extId);
     if (pin === undefined) extProblems.push(`extension "${parsed.extId}" is not pinned by this graph (node "${id}")`);
     else if (!available.has(parsed.extId)) extProblems.push(`extension "${parsed.extId}" is not installed or enabled (node "${id}")`);
-    else if (available.get(parsed.extId) !== undefined && available.get(parsed.extId) !== pin)
+    else if (available.get(parsed.extId) === undefined)
+      extProblems.push(`extension "${parsed.extId}" has no digest, so this graph's pin cannot be verified (node "${id}")`);
+    else if (available.get(parsed.extId) !== pin)
       extProblems.push(`extension "${parsed.extId}" changed since this graph was applied (node "${id}")`);
   }
   if (!extProblems.length) return legacy ? { graph, legacy } : { graph };

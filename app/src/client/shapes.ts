@@ -1,6 +1,6 @@
 /** Pure geometry for the per-kind node outlines and edge shapes. No React and no DOM here. */
-import type { Graph, GraphEdge, GraphNode } from "../shared/types.ts";
-import { nodeKind, type NodeKind } from "../shared/validate.ts";
+import type { Graph, GraphEdge, GraphNode, NodeKind, NodeKindId } from "../shared/types.ts";
+import { nodeKind } from "../shared/validate.ts";
 
 /** Visual shape of an edge, decided from the graph (never from a color token). */
 export type EdgeShape = "plain" | "fork" | "route" | "loop" | "join" | "milestone";
@@ -91,9 +91,9 @@ const SHAPES: Record<NodeKind, NodeShape> = {
   milestone: "flag",
 };
 
-export function nodeShape(kind: NodeKind | GraphNode): NodeShape {
+export function nodeShape(kind: NodeKindId | GraphNode): NodeShape {
   const k = typeof kind === "string" ? kind : nodeKind(kind);
-  return SHAPES[k] ?? "square"; // a removed legacy kind (e.g. "command") is drawn square
+  return SHAPES[k as NodeKind] ?? "square"; // a removed legacy or extension kind is drawn square
 }
 
 /**

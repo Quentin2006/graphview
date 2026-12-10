@@ -1,6 +1,6 @@
 // Pure formatting for the Architect's read-only `inspect_run` tool. No engine, database or file access here:
 // the caller gathers the graph, the run snapshot and (for a node) the transcript items and hands them over.
-import type { Graph, GraphNode, NodeKind } from "../../shared/types.ts";
+import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveInboxItem, LiveNode, LiveRunState } from "../../shared/runstate.ts";
 import type { ArchItem } from "./items.ts";
 import { runSettings } from "./settings.ts";
@@ -21,7 +21,7 @@ export function capReport(report: string): string {
 const val = (v: unknown): string | undefined =>
   typeof v === "string" && v.trim() ? v : typeof v === "number" && Number.isFinite(v) ? String(v) : undefined;
 
-const kindOf = (node: GraphNode): NodeKind => node.kind ?? "agent";
+const kindOf = (node: GraphNode): string => node.kind ?? "agent";
 
 /** Status line of a node: the run may not have started it yet, in which case graph order still tells us it is waiting. */
 function statusOf(live: LiveNode | undefined): string {

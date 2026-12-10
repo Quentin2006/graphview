@@ -105,6 +105,23 @@ test("Delete confirm text spans the sidebar width, not a squeezed column (Q-201)
   await expect(page.locator(".trow").filter({ hasText: name }).first()).toBeVisible();
 });
 
+test("Enter on the focused Keep button closes the confirm immediately (Q-183)", async ({ page, createGraph }) => {
+  const name = await createGraph(qaQuestion, "sidebar-keep-enter");
+  await page.reload();
+  // Freeze Date.now before the confirm opens: the 350ms pointer guard then always
+  // sees a fresh box, so a swallowed Enter fails deterministically instead of
+  // depending on how fast the test reaches the key press.
+  await page.clock.setFixedTime(new Date("2026-01-01T00:00:00Z"));
+  await page.locator(".trow").filter({ hasText: name }).first().hover();
+  await page.getByRole("button", { name: `More actions for ${name}` }).click();
+  await page.getByRole("menuitem", { name: `Delete graph ${name}` }).click();
+  const keep = page.getByRole("button", { name: "Keep graph", exact: true });
+  await expect(keep).toBeFocused();
+  await keep.press("Enter");
+  await expect(keep).toHaveCount(0);
+  await expect(page.locator(".trow").filter({ hasText: name }).first()).toBeVisible();
+});
+
 test("a parked question marks its row with the needYou bang and tooltip", async ({ page, createGraph, api }) => {
   const name = await createGraph(qaQuestion, "sidebar-need-you");
   await post(api, name, "run");

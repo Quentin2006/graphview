@@ -368,7 +368,8 @@ function GraphRow({ g, project, showProject, projectCaption = false, pinMarker =
   const restoreRowRef = useRef(false);
   // Double-click guard: the confirm replaces the row under the cursor, so the
   // second click of a double-click would land on a confirm button. Ignore
-  // clicks on the fresh confirm box for 350ms; keyboard activation is unaffected.
+  // pointer clicks on the fresh confirm box for 350ms; keyboard activation
+  // (Enter/Space on the focused button) dispatches a click with detail 0.
   const confirmOpenedAt = useRef(0);
   // Long-press (600ms touch) toggles the pin; the trailing click must not open the graph.
   const lpTimer = useRef<number | null>(null);
@@ -559,7 +560,8 @@ function GraphRow({ g, project, showProject, projectCaption = false, pinMarker =
       <div className="trow confirm" onClick={(e) => e.stopPropagation()}>
         <div className="confirmbox" ref={confirmRef}
           onClickCapture={(e) => {
-            if (Date.now() - confirmOpenedAt.current < 350) { e.preventDefault(); e.stopPropagation(); }
+            // detail is the click count: 0 for keyboard/programmatic activation, >0 for pointer clicks.
+            if (e.detail > 0 && Date.now() - confirmOpenedAt.current < 350) { e.preventDefault(); e.stopPropagation(); }
           }}
           onKeyDown={(e) => trapConfirmTab(e, confirmRef.current)}>
           <span title={g.name}>{question}</span>

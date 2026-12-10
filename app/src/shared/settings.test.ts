@@ -6,7 +6,8 @@ import {
 describe("run settings defaults and bounds", () => {
   it("has the contract's defaults", () => {
     const d = defaultRunSettings();
-    expect(d).toMatchObject({ maxAttempts: 10, raiseAfter: 3, parallelCap: 2, checkTimeoutSec: 600, mergeNeedsApproval: true });
+    expect(d).toMatchObject({ maxAttempts: 10, raiseAfter: 3, loopBudget: 10, parallelCap: 2, checkTimeoutSec: 600, mergeNeedsApproval: true });
+    expect(RUN_NUMBER_SPECS.loopBudget).toEqual({ default: 10, min: 1, max: 100, label: "Stop a loop after N passes" });
     expect(d.resumeDelaysMs).toEqual([10000, 30000, 60000, 120000, 300000]);
     expect(d.publishedPorts).toEqual([3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888]);
     // every limit constant that shaped a run is a setting

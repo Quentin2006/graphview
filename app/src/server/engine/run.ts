@@ -3853,12 +3853,12 @@ Do the work now.`;
       } else if (!backs.length) {
         markDone(d, id, r.routeReason ?? "", []);
       } else {
-        const limit = runSettings().raiseAfter;
+        const limit = runSettings().loopBudget;
         const raised: string[] = [];
         for (const edge of backs) {
           const count = (r.loopPasses[edge.to] ?? 0) + 1;
           r.loopPasses[edge.to] = count;
-          if (count % limit === 0) raised.push(`${edge.to}: pass ${count}`);
+          if (count >= limit) raised.push(`${edge.to}: pass ${count}`);
         }
         if (raised.length) {
           r.loopPending = true;

@@ -1,5 +1,7 @@
 # Graphview
 
+[![Run this graph](https://img.shields.io/badge/Run%20this%20graph-see%20quickstart-blue)](https://github.com/Quentin2006/graphview#setup) — there is no hosted one-click runner; the badge links to the install/quickstart below.
+
 Graphview is a local harness for turning a goal into a graph of short-lived agent sessions. You chat with an Architect, it proposes a graph, you apply it, and the nodes run in dependency order — a few at a time. Agent sessions have **no turn limit**: they run until they finish (call `submit_output`) or you pause them. Runs, questions and held commands survive crashes and restarts.
 
 It is standalone: it never reads `~/.pi`, and keeps its own credentials, settings and run database.
@@ -86,6 +88,8 @@ The old v1 — with per-node worktrees, the app's own git workflow, checkpoints,
 ```sh
 cd app && npm install && npm run build && npm start
 ```
+
+To run an existing graph, open the Library (sidebar) and use **Import graph bundle…** for a local JSON file, or **Import from URL** with an `https://` URL to a graph JSON file. The server fetches it (10-second timeout, 1 MB cap, private/loopback addresses refused), validates it like any import, and saves it as a new graph — nothing is written if validation fails.
 
 Then open http://127.0.0.1:4317 and sign in under **Settings -> Accounts** (Anthropic or OpenAI subscription, an OpenAI API key, one of the built-in OpenCode Go or OpenCode Zen cards, or a custom endpoint). OpenCode Go and Zen are API-key only: paste the key from opencode.ai on its card, or set `OPENCODE_API_KEY` in the environment when you start Graphview. You can also sign in from the terminal: `npm run login -- <provider>`, where `<provider>` is `anthropic`, `openai-codex` (the OpenAI subscription), `openai`, `opencode-go` or `opencode` (an API key).
 

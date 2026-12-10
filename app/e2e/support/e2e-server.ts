@@ -11,6 +11,8 @@ import { createEngine } from "../../src/server/engine/engine.ts";
 import { directiveModels } from "../../src/server/engine/directive-model.ts";
 import { createProjects } from "../../src/server/projects.ts";
 import { SkillStore } from "../../src/server/skills.ts";
+import { LibraryStore } from "../../src/server/library.ts";
+import { AutomationService } from "../../src/server/automations.ts";
 import { FileCredentialStore } from "../../src/server/engine/credentials.ts";
 import { FileModelsStore } from "../../src/server/engine/models-cache.ts";
 import { SettingsService } from "../../src/server/engine/settings.ts";
@@ -58,9 +60,20 @@ const engine = await createEngine({
   conversationOfGraph: async (name) => (await readArchitect(projectDir, name))?.conversationId ?? null,
 });
 const projects = createProjects({ defaultProjectDir: projectDir, models, settings, defaultEngine: engine, skills });
-const app = createApp({ projectDir, staticDir: fileURLToPath(new URL("../../dist", import.meta.url)), engine, defaultModel: model, projects, skills, settings: { models, store, settings, modelsStore } });
+const library = new LibraryStore();
+// Mirror index.ts: without an AutomationService the automation routes answer 503 and the
+// Automations tab cannot be exercised in e2e at all (Q-59).
+const automations = new AutomationService({
+  engineFor: async (pid) => {
+    const h = await projects.get(pid);
+    return h ? { projectDir: h.projectDir, run: h.engine.run } : null;
+  },
+  library,
+});
+await automations.start().catch((e: unknown) => console.warn(`[graphview] automations could not start: ${(e as Error).message}`));
+const app = createApp({ projectDir, staticDir: fileURLToPath(new URL("../../dist", import.meta.url)), engine, defaultModel: model, projects, skills, library, automations, settings: { models, store, settings, modelsStore } });
 const server = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: Number(process.env.PORT ?? 0) }, (info) => console.log(`GRAPHVIEW_READY ${JSON.stringify({ url: `http://127.0.0.1:${info.port}`, port: info.port })}`));
-for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, () => { server.close(); void projects.close().finally(() => process.exit(0)); });
+for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, () => { server.close(); automations.close(); void projects.close().finally(() => process.exit(0)); });
 
 const tool = (name: string, args: Record<string, unknown>) => fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" });
 const writer = (id: string, title: string, file: string, content: string, inputs: string[] = []): GraphNode => ({

@@ -9,7 +9,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
-import { classifyModelFailure, classifyModelFailureKind, isAuthModelFailure, isQuotaModelFailure, jitteredDelayMs, MAX_PROVIDER_COOLDOWN_MS, parseRetryAfterMs, quotaCooldownMs } from "./run.ts";
+import { classifyModelFailure, classifyModelFailureKind, clearProviderCooldowns, isAuthModelFailure, isQuotaModelFailure, jitteredDelayMs, MAX_PROVIDER_COOLDOWN_MS, MAX_QUOTA_PARK_MS, MAX_QUOTA_RESUMES, MIN_RETRY_AFTER_MS, parseRetryAfterMs, quotaCooldownMs, quotaParkLimitExceeded } from "./run.ts";
 import { setRunSettings } from "./settings.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
@@ -164,8 +164,13 @@ describe("classifyModelFailure", () => {
     }
     // A bare 429 is a short transient on the normal resume path.
     expect(classifyModelFailureKind("model_error", "HTTP 429 rate limit exceeded")).toEqual({ kind: "transient", text: "HTTP 429 rate limit exceeded" });
-    // Auth/context stay fatal even when quota words appear alongside.
-    for (const s of ["401 insufficient quota", "maximum context length exceeded (quota)", "invalid request: insufficient credits"]) {
+    // Quota/credit exhaustion wins over the fatal check (providers wrap it in 401/403/invalid-request).
+    for (const s of ["401 insufficient quota", "403 insufficient_quota", "invalid request: insufficient credits"]) {
+      expect(classifyModelFailureKind("model_error", s)?.kind, s).toBe("quota");
+      expect(isQuotaModelFailure("model_error", s), s).toBe(true);
+    }
+    // Pure auth/context/model errors stay fatal.
+    for (const s of ["401 Unauthorized: invalid API key", "maximum context length exceeded", "invalid request: prompt too long", "model not found"]) {
       expect(classifyModelFailureKind("model_error", s), s).toBeNull();
       expect(isQuotaModelFailure("model_error", s), s).toBe(false);
     }
@@ -177,6 +182,11 @@ describe("classifyModelFailure", () => {
     const now = Date.parse("Wed, 21 Oct 2015 07:28:00 GMT");
     expect(parseRetryAfterMs(`Retry-After: ${new Date(now + 90_000).toUTCString()}`, now)).toBe(90_000);
     expect(parseRetryAfterMs("Retry-After: 999999")).toBe(MAX_PROVIDER_COOLDOWN_MS);
+    // Zero or past Retry-After clamps to the minimum instead of tight-looping / scheduling in the past.
+    expect(parseRetryAfterMs("Retry-After: 0")).toBe(MIN_RETRY_AFTER_MS);
+    expect(parseRetryAfterMs("retry_after=0s")).toBe(MIN_RETRY_AFTER_MS);
+    expect(parseRetryAfterMs(`Retry-After: ${new Date(now - 90_000).toUTCString()}`, now)).toBe(MIN_RETRY_AFTER_MS);
+    expect(quotaCooldownMs(0, "HTTP 429 Retry-After: 0", () => 0)).toBe(MIN_RETRY_AFTER_MS);
     expect(parseRetryAfterMs("no retry hint here")).toBeNull();
     expect(parseRetryAfterMs(undefined)).toBeNull();
   });
@@ -196,6 +206,22 @@ describe("classifyModelFailure", () => {
       expect(d).toBeGreaterThanOrEqual(40);
       expect(d).toBeLessThanOrEqual(50);
     }
+  });
+  it("quota parking is bounded in consecutive parks and total parked time", () => {
+    const now = 1_000_000_000;
+    expect(quotaParkLimitExceeded(0, null, now)).toBe(false);
+    expect(quotaParkLimitExceeded(MAX_QUOTA_RESUMES - 1, now, now)).toBe(false);
+    expect(quotaParkLimitExceeded(MAX_QUOTA_RESUMES, now, now)).toBe(true);
+    expect(quotaParkLimitExceeded(1, now - MAX_QUOTA_PARK_MS, now)).toBe(true);
+    expect(quotaParkLimitExceeded(1, now - MAX_QUOTA_PARK_MS + 1, now)).toBe(false);
+    expect(MAX_QUOTA_RESUMES).toBeGreaterThan(0);
+    expect(MAX_QUOTA_PARK_MS).toBeGreaterThan(0);
+  });
+  it("clearProviderCooldowns removes only the given providers", () => {
+    const cooldowns = { "p/a": "x", "q/b": "y" };
+    expect(clearProviderCooldowns(cooldowns, ["p/a"])).toEqual({ "q/b": "y" });
+    expect(clearProviderCooldowns(cooldowns, [null, undefined, ""])).toEqual(cooldowns);
+    expect(clearProviderCooldowns(cooldowns, ["p/a", "q/b"])).toEqual({});
   });
   it("isAuthModelFailure matches only conservative auth patterns", () => {
     for (const s of [
@@ -259,14 +285,14 @@ describe("node conversation resume", () => {
   }, 60_000);
 
   it("quota errors park without burning attempts or resumes, then succeed in the same conversation", async () => {
-    // 12 quota failures would exhaust attempts (5) and resumes (5) under the old path.
-    await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 12, false, "insufficient_quota: quota exceeded");
+    // 3 quota failures (below the park bound) would exhaust attempts (5) and resumes (5) under the old path.
+    await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 3, false, "insufficient_quota: quota exceeded");
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const done = await waitDone("g", 60_000);
     expect(done.nodes.a.status).toBe("done");
     expect(done.nodes.a.attempt).toBe(1);
     expect(done.nodes.a.resumes ?? 0).toBe(0);
-    expect(done.nodes.a.quotaResumes).toBe(12);
+    expect(done.nodes.a.quotaResumes).toBe(3);
     expect(readFileSync(join(dir, "result.txt"), "utf8")).toBe("ok");
   }, 60_000);
 
@@ -316,6 +342,49 @@ describe("node conversation resume", () => {
     const done = await waitDone("g");
     expect(done.nodes.a).toMatchObject({ status: "done", attempt: 1 });
     expect(done.nodes.b).toMatchObject({ status: "done", attempt: 1 });
+  }, 60_000);
+
+  it("quota parking stops at the bound and falls back to the normal failure path", async () => {
+    await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 100, false, "insufficient_quota: quota exceeded");
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const failed = await until("quota-bound failure", async () => {
+      const v = await view("g");
+      return v && ["needs-user", "failed"].includes(v.nodes.a?.status ?? "") ? v : null;
+    }, 60_000);
+    expect(JSON.stringify(failed)).toMatch(/stopped parking/);
+    // Parking never silently succeeds, and the bound message survives to the user.
+    expect(failed.nodes.a.status).not.toBe("done");
+  }, 60_000);
+
+  it("a quota-parked node releases its parallel slot to a healthy provider (cap 1)", async () => {
+    const a = agent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]);
+    const b = { ...agent("b", "WRITE b.txt|B; SUBMIT", ["b.txt"]), model: "other-faux/faux-1" };
+    await setup(graphOf([a, b], 1), 1, false, "HTTP 429 insufficient_quota Retry-After: 3", /WRITE a\.txt/);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    // With cap 1, B can only finish now if parked A no longer holds the slot.
+    const both = await until("B done while A parked occupying no slot", async () => {
+      const v = await view("g");
+      return v?.nodes.b?.status === "done" && v.nodes.a?.status === "running" && v.nodes.a.quotaParked && v.nodes.a.resumeAt && Date.parse(v.nodes.a.resumeAt) > Date.now() ? v : null;
+    }, 30_000);
+    expect(both.nodes.a.attempt).toBe(1);
+    const done = await waitDone("g");
+    expect(done.nodes.a).toMatchObject({ status: "done", attempt: 1 });
+    expect(done.nodes.b).toMatchObject({ status: "done", attempt: 1 });
+  }, 60_000);
+
+  it("manual Retry clears a stale provider cooldown and a parked node can be retried", async () => {
+    await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 1, false, "HTTP 429 insufficient_quota Retry-After: 30");
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const parked = await until("node parked on long cooldown", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.status === "running" && v.nodes.a.quotaParked && v.nodes.a.resumeAt && Date.parse(v.nodes.a.resumeAt) > Date.now() + 10_000 ? v : null;
+    });
+    expect(Object.keys(parked.providerCooldowns ?? {})).toEqual([`${flaky.model.provider}/${flaky.model.modelId}`]);
+    expect((await post("/api/graphs/g/nodes/a/retry")).status).toBe(200);
+    // The 30s cooldown is gone: the node retries now and finishes well before it would have expired.
+    const done = await waitDone("g", 20_000);
+    expect(done.nodes.a.status).toBe("done");
+    expect(done.providerCooldowns ?? {}).toEqual({});
   }, 60_000);
 
   it("pause then Run continues the same conversation", async () => {

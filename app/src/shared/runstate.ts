@@ -75,6 +75,10 @@ export interface LiveNode {
   resumes?: number;
   /** Quota/rate-limit cooldowns used in the current attempt (never spends an attempt). */
   quotaResumes?: number;
+  /** True while this node's pending resume is a quota cooldown, not a short transient resume. */
+  quotaParked?: boolean;
+  /** Model ref ("provider/model") this node's conversation runs on; drives cooldown display. */
+  model?: string;
   /** Maximum automatic resumes per attempt. */
   maxResumes?: number;
   /** ISO time of a pending automatic resume; present only while waiting. */

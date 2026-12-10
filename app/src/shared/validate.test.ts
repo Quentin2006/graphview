@@ -1220,7 +1220,9 @@ describe("fanout and reduce", () => {
   it("requires every exit output to be instance-specific and every body node to reach the reduce", () => {
     expect(errs(fanoutGraph({ body: { output: { files: ["reports/all.md"], summary: true } } })).join("\n")).toMatch(/must contain \{\{index\}\} or \{\{key\}\}/);
     const out = fanoutGraph({ extraNodes: [node("stray", ["items.json"], ["stray.md"])], extraEdges: [mkEdge("review", "stray")] });
-    expect(errs(out).join("\n")).toMatch(/may only lead to its reduce join/);
+    const s = errs(out).join("\n");
+    expect(s).toMatch(/body exit "stray" does not feed the reduce join/);
+    expect(s).toMatch(/stray\.md" must contain \{\{index\}\} or \{\{key\}\}/);
   });
 
   it("links every body exit to exactly one reduce join", () => {
@@ -1250,10 +1252,6 @@ describe("fanout and reduce", () => {
     const outside = fanoutGraph();
     outside.nodes.find((n) => n.id === "report")!.prompt = "{{index}}";
     expect(errs(outside).join("\n")).toMatch(/only allowed in a fanout body/);
-    // Every string field is checked, not just title/prompt/input/output files.
-    const goal = fanoutGraph();
-    goal.goal = "{{key}}";
-    expect(errs(goal).join("\n")).toMatch(/only allowed in a fanout body/);
     const label = fanoutGraph();
     label.edges[0]!.label = "{{index}}";
     expect(errs(label).join("\n")).toMatch(/only allowed in a fanout body/);
@@ -1261,6 +1259,46 @@ describe("fanout and reduce", () => {
     listFile.nodes[0]!.output.files = ["*.json"]; // produced, so only the placeholder is wrong
     listFile.nodes[1]!.fanout = { listFile: "{{index}}.json" };
     expect(errs(listFile).join("\n")).toMatch(/only allowed in a fanout body/);
+  });
+
+  it("rejects spaced placeholder spellings nothing substitutes", () => {
+    const outside = fanoutGraph();
+    outside.nodes.find((n) => n.id === "report")!.prompt = "template {{ index }} here";
+    expect(errs(outside).join("\n")).toMatch(/\{\{ index \}\}" is not substituted; write \{\{index\}\}/);
+    const inBody = fanoutGraph({ body: { prompt: "write {{ key }}" } });
+    expect(errs(inBody).join("\n")).toMatch(/\{\{ key \}\}" is not substituted; write \{\{key\}\}/);
+    const item = fanoutGraph({ body: { prompt: "use {{ item }}" } });
+    expect(errs(item).join("\n")).toMatch(/\{\{item\}\}" is never substituted/);
+    // A body exit output relying on the spaced form does not make instances distinct.
+    const exit = fanoutGraph({ body: { output: { files: ["reports/{{ index }}.md"], summary: true } } });
+    expect(errs(exit).join("\n")).toMatch(/is not substituted/);
+  });
+
+  it("allows placeholders where an instance templates: body output.check, reduce input.files and the goal", () => {
+    const g = fanoutGraph({
+      body: { output: { files: ["reports/{{index}}.md"], summary: true, check: "test -f reports/{{index}}.md" } },
+      reduce: { input: { files: ["reports/{{index}}.md"] } },
+    });
+    g.goal = "one report per item (reports/{{key}}.md)";
+    expect(errs(g)).toEqual([]);
+    // A reduce's output.check is not per-instance, so it stays rejected.
+    const reduceCheck = fanoutGraph({ reduce: { output: { files: ["reduced.md"], summary: true, check: "test -f {{index}}.md" } } });
+    expect(errs(reduceCheck).join("\n")).toMatch(/only allowed in a fanout body/);
+  });
+
+  it("applies the body rules to side nodes and rejects parents from outside", () => {
+    const side = fanoutGraph({
+      extraNodes: [{ ...node("side", [], ["side.md"]), isolation: "host", mounts: [{ path: "/tmp/x", mode: "rw", why: "writes the shared cache there" }] }],
+      extraEdges: [mkEdge("review", "side")],
+    });
+    const s = errs(side).join("\n");
+    expect(s).toMatch(/must be container-isolated/);
+    expect(s).toMatch(/may not have rw mounts/);
+    const extraParent = fanoutGraph({
+      extraNodes: [{ ...node("other", [], ["other.md"]), isolation: "host" }],
+      extraEdges: [mkEdge("other", "review")],
+    });
+    expect(errs(extraParent).join("\n")).toMatch(/may only be entered from the fanout or another body node/);
   });
 
   it("rejects a loop inside a fanout body", () => {
@@ -1279,6 +1317,29 @@ describe("fanout and reduce", () => {
     expect(r.ok).toBe(false);
     expect(r.errors.join("\n")).toMatch(/fanout nodes are not allowed in a part/);
     expect(r.errors.join("\n")).toMatch(/reduce joins are not allowed in a part/);
+  });
+
+  it("keeps a reduce join in its body's lane and picks the fork join for the group", () => {
+    const g = mkGraph([
+      node("start", [], ["start.md"]),
+      node("left", [], ["items.json"]),
+      node("right", [], ["right.md"]),
+      fanoutN("f"),
+      node("review", [], ["reports/{{index}}.md"]),
+      reduceN("r", [], ["reduced.md"]),
+      joinN("j", [], { mode: "merge-all" }, []),
+    ], [
+      mkEdge("start", "left", true), mkEdge("start", "right", true),
+      mkEdge("left", "f"), mkEdge("f", "review"), mkEdge("review", "r"),
+      mkEdge("r", "j"), mkEdge("right", "j"),
+    ]);
+    expect(errs(g)).toEqual([]);
+    const a = analyzeWorkspaces(g);
+    expect(a.workspaceOf.review).toBe("start/left");
+    expect(a.workspaceOf.r).toBe("start/left");
+    expect(a.groups).toHaveLength(1);
+    expect(a.groups[0]!.join).toBe("j");
+    expect(a.groups[0]!.branches.map((b) => b.root).sort()).toEqual(["left", "right"]);
   });
 });
 

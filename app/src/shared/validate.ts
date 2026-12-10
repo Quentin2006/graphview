@@ -483,23 +483,32 @@ function branchMembers(spaces: Record<string, string>, g: Graph): Array<[string,
 }
 
 // ---- fanout groups --------------------------------------------------------
-/** Does a path/title/prompt use a placeholder a fanout instance substitutes? */
-function hasFanoutPlaceholder(s: string): boolean {
-  return /\{\{\s*(index|key)\s*\}\}/.test(s);
+/** Any placeholder spelling, spaced or not: "{{index}}" and "{{ index }}". */
+const PLACEHOLDER_RE = /\{\{\s*([a-z]+)\s*\}\}/g;
+
+/** Placeholder names in a string, with the exact spelling used. */
+function placeholders(s: string): Array<{ raw: string; name: string }> {
+  return [...s.matchAll(PLACEHOLDER_RE)].map((m) => ({ raw: m[0], name: m[1]! }));
 }
 
-/** Every location in the graph whose text contains "{{item}}" (never substituted). */
+/** Does a path/title/prompt use a placeholder a fanout instance substitutes? */
+function hasFanoutPlaceholder(s: string): boolean {
+  return placeholders(s).some((p) => p.name === "index" || p.name === "key");
+}
+
+/** Every location in the graph whose text contains "{{item}}" in any spelling (never substituted). */
 function itemTemplateUses(v: unknown, at = "graph", out: string[] = []): string[] {
-  if (typeof v === "string") { if (v.includes("{{item}}")) out.push(at); }
+  if (typeof v === "string") { if (placeholders(v).some((p) => p.name === "item")) out.push(at); }
   else if (Array.isArray(v)) v.forEach((x, i) => itemTemplateUses(x, `${at}[${i}]`, out));
   else if (isObj(v)) for (const [k, x] of Object.entries(v)) itemTemplateUses(x, `${at}.${k}`, out);
   return out;
 }
 
-/** Every location in the graph whose text uses a fanout placeholder. */
-function fanoutPlaceholderUses(v: unknown, at = "graph", out: string[] = []): string[] {
-  if (typeof v === "string") { if (hasFanoutPlaceholder(v)) out.push(at); }
-  else if (Array.isArray(v)) v.forEach((x, i) => fanoutPlaceholderUses(x, `${at}[${i}]`, out));
+/** Every index/key placeholder in the graph, with its location and exact spelling. */
+function fanoutPlaceholderUses(v: unknown, at = "graph", out: Array<{ at: string; raw: string; name: string }> = []): Array<{ at: string; raw: string; name: string }> {
+  if (typeof v === "string") {
+    for (const p of placeholders(v)) if (p.name === "index" || p.name === "key") out.push({ at, ...p });
+  } else if (Array.isArray(v)) v.forEach((x, i) => fanoutPlaceholderUses(x, `${at}[${i}]`, out));
   else if (isObj(v)) for (const [k, x] of Object.entries(v)) fanoutPlaceholderUses(x, `${at}.${k}`, out);
   return out;
 }
@@ -540,30 +549,19 @@ function checkFanoutGroups(g: Graph, parents: Map<string, string[]>, byId: Map<s
 
     const entry = outs.length === 1 ? outs[0]!.to : undefined;
     if (!entry || reduceIds.has(entry)) continue;
-    // Everything reachable from the entry before a reduce join.
-    const down = new Set<string>();
+    // The body is everything reachable from the entry before a reduce join: the isolation,
+    // mount and kind rules apply to side nodes too, not only nodes on a path to the reduce.
+    const body = new Set<string>();
     const stack = [entry];
     while (stack.length) {
       const id = stack.pop()!;
-      if (down.has(id) || reduceIds.has(id)) continue;
-      down.add(id);
+      if (body.has(id) || reduceIds.has(id)) continue;
+      body.add(id);
       for (const e of outEdges.get(id) ?? []) stack.push(e.to);
     }
     const targets = new Set<string>();
-    for (const id of down) for (const e of outEdges.get(id) ?? [])
-      if (!down.has(e.to) && reduceIds.has(e.to)) targets.add(e.to);
-    // The body is the part of `down` that lies on a path to a reduce join.
-    const rev = new Map<string, string[]>(g.nodes.map((n) => [n.id, []]));
-    for (const e of g.edges) if (!isBack.has(e)) rev.get(e.to)?.push(e.from);
-    const up = new Set<string>();
-    const stack2 = [...targets];
-    while (stack2.length) {
-      const id = stack2.pop()!;
-      if (up.has(id)) continue;
-      up.add(id);
-      for (const p of rev.get(id) ?? []) stack2.push(p);
-    }
-    const body = new Set([...down].filter((id) => up.has(id)));
+    for (const id of body) for (const e of outEdges.get(id) ?? [])
+      if (!body.has(e.to) && reduceIds.has(e.to)) targets.add(e.to);
     for (const id of body) {
       const n = byId.get(id)!;
       if (nodeKind(n) !== "agent") errors.push(`node "${id}": a fanout body may only contain agent nodes (kind is "${nodeKind(n)}")`);
@@ -571,6 +569,10 @@ function checkFanoutGroups(g: Graph, parents: Map<string, string[]>, byId: Map<s
       if ((n.mounts ?? []).some((m) => m.mode === "rw")) errors.push(`node "${id}": fanout body nodes may not have rw mounts`);
       allBody.add(id);
     }
+    // The fanout is the only way into the body; anything else entering it runs outside the instances.
+    for (const id of body) for (const p of parents.get(id) ?? [])
+      if (!body.has(p) && p !== f.id)
+        errors.push(`node "${id}": a fanout body node may only be entered from the fanout or another body node (parent "${p}")`);
     for (const e of isBack) if (body.has(e.from) || body.has(e.to)) errors.push(`edge ${e.from} → ${e.to}: a fanout body may not contain a loop`);
 
     for (const id of body) for (const e of outEdges.get(id) ?? []) {
@@ -594,19 +596,28 @@ function checkFanoutGroups(g: Graph, parents: Map<string, string[]>, byId: Map<s
   }
   for (const r of reduces) if (!reduceOwner.has(r.id)) errors.push(`node "${r.id}": a reduce join must be fed by exactly one fanout group`);
 
-  // Placeholders outside a body's substitutable fields would never be substituted. Walk every
+  // Placeholders outside a context an instance templates would never be substituted. Walk every
   // string in the graph, not just the fields the engine happens to template today.
   const substitutable = new Set<string>();
+  substitutable.add("graph.goal"); // user-facing prose, not templated
   g.nodes.forEach((n, i) => {
+    // A reduce sits in the body's lane and declares the per-instance files it consumes.
+    if (nodeKind(n) === "join" && n.join?.mode === "reduce")
+      n.input.files.forEach((_, j) => substitutable.add(`graph.nodes[${i}].input.files[${j}]`));
     if (!allBody.has(n.id)) return;
     substitutable.add(`graph.nodes[${i}].title`);
     substitutable.add(`graph.nodes[${i}].prompt`);
     n.input.files.forEach((_, j) => substitutable.add(`graph.nodes[${i}].input.files[${j}]`));
     n.output.files.forEach((_, j) => substitutable.add(`graph.nodes[${i}].output.files[${j}]`));
+    if (n.output.check != null) substitutable.add(`graph.nodes[${i}].output.check`);
   });
-  for (const at of fanoutPlaceholderUses(g))
-    if (!substitutable.has(at))
-      errors.push(`"{{index}}" and "{{key}}" are only allowed in a fanout body's title, prompt, input.files and output.files (${at})`);
+  for (const u of fanoutPlaceholderUses(g)) {
+    // Only the canonical spelling is substituted; "{{ index }}" would land verbatim.
+    if (u.raw !== `{{${u.name}}}`)
+      errors.push(`"${u.raw}" is not substituted; write {{${u.name}}} with no spaces (${u.at})`);
+    else if (!substitutable.has(u.at))
+      errors.push(`"{{index}}" and "{{key}}" are only allowed in a fanout body's title, prompt, input.files, output.files and output.check, a reduce's input.files, or the graph goal (${u.at})`);
+  }
 }
 
 // ---- graph rules ---------------------------------------------------------
@@ -1222,7 +1233,8 @@ export function analyzeWorkspaces(full: Graph): WorkspaceAnalysis {
       const prefix = workspaceOf[src] === "main" ? src : workspaceOf[src];
       workspaceOf[id] = `${prefix}/${id}`;
       parentWs.set(workspaceOf[id], workspaceOf[src]);
-    } else if (nodeKind(byId.get(id)!) === "join") {
+    } else if (nodeKind(byId.get(id)!) === "join" && byId.get(id)!.join?.mode !== "reduce") {
+      // A reduce join stays in its body's lane, like validateGraph; a fork join returns to the branch parent's.
       workspaceOf[id] = parentWs.get(workspaceOf[parents.get(id)![0]!]) ?? "main";
     } else if (parents.get(id)!.length) workspaceOf[id] = workspaceOf[parents.get(id)![0]!];
     for (const t of out.get(id)!) {
@@ -1246,6 +1258,7 @@ export function analyzeWorkspaces(full: Graph): WorkspaceAnalysis {
     const branchWs = new Set(roots.map((r) => workspaceOf[r]));
     const join = g.nodes.find((n) =>
       nodeKind(n) === "join" &&
+      n.join?.mode !== "reduce" &&
       parents.get(n.id)!.length > 0 &&
       parents.get(n.id)!.every((p) => branchWs.has(workspaceOf[p]))
     )!;

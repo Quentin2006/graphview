@@ -73,7 +73,7 @@ Splits a producer's list into one instance of its body per item. Spec:
 ```
 - `listFile` is the project-relative file the producer writes: a JSON array of strings or objects. The producer must declare it in `output.files`.
 - `keyBy` names the item field used as each instance's `{{key}}` (slugified); without it the item index is the key.
-- Body instances substitute `{{index}}` and `{{key}}` in the body node's `title`, `prompt`, `input.files` and `output.files`. Anywhere else in the graph those placeholders are rejected. `{{item}}` is never substituted: item content arrives as data in the first message.
+- Body instances substitute `{{index}}` and `{{key}}` in the body node's `title`, `prompt`, `input.files`, `output.files` and `output.check`, a reduce join's `input.files`, and the graph `goal`. Use the exact spelling with no spaces (`{{ index }}` is rejected); anywhere else in the graph those placeholders are rejected. `{{item}}` (in any spelling) is never substituted: item content arrives as data in the first message.
 
 Structure (v1): a fanout has exactly one plain incoming edge from its producer and one plain outgoing edge to its body entry. The body contains only agent nodes, all container-isolated with no read-write mounts, no loops, and exactly one exit set feeding a single reduce join. Every body exit output must contain `{{index}}` or `{{key}}` so instances do not overwrite each other. Fanout and reduce nodes are not allowed in a library part, and the engine currently refuses to start a graph that uses them.
 

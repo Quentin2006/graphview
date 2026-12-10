@@ -42,6 +42,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   delete process.env.GV_TEST_ABORT_NODE;
   await engine?.close().catch(() => {});
   engine = undefined;
@@ -302,6 +303,17 @@ fs.appendFileSync(process.env.GV_CHECK_LOG, 'BSTART ' + process.pid + ' ' + n + 
   it("runs cd sub && test -f x in the project subfolder", async () => {
     await setup({ name: "g", goal: "compound cwd", version: 1, 
       nodes: [node("a", "A", "WRITE sub/x|ok; SUBMIT", ["sub/x"], "cd sub && test -f x")], edges: [] });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("done");
+  }, 120_000);
+
+  it("node bash and check shells do not inherit the server's provider keys", async () => {
+    await setup({ name: "g", goal: "scrubbed env", version: 1, edges: [], nodes: [
+      node("a", "A", "BASH printenv OPENCODE_API_KEY > env.txt || true; SUBMIT", ["env.txt"],
+        `test -z "$OPENCODE_API_KEY" && test ! -s env.txt`),
+    ] });
+    vi.stubEnv("OPENCODE_API_KEY", "sk-test-must-not-leak");
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const done = await waitDone("g");
     expect(done.nodes.a.status).toBe("done");

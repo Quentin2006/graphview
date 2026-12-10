@@ -1119,6 +1119,19 @@ export function createRunEngine(opts: RunEngineOptions): {
     return doc;
   }
 
+  /** Drop nodes no longer in graph.json: records, join/fork state and their unresolved inbox items. */
+  async function removeNodes(tx: RunTx, d: RunDocState, ids: string[]): Promise<void> {
+    for (const id of ids) {
+      const rec = d.nodes[id];
+      if (rec?.conversationId != null) await tx.retireDoc(NodeIndex, String(rec.conversationId));
+      delete d.nodes[id];
+      delete d.joins[id];
+      delete d.forks[id];
+      d.pendingJoins = d.pendingJoins.filter((j) => j !== id);
+      for (const item of d.inbox) if (item.node === id) item.resolved = true;
+    }
+  }
+
   const pushInbox = (state: RunDocState, item: InboxRec): void => {
     if (state.inbox.some((i) => i.id === item.id)) return; // replay-safe dedupe
     state.inbox = [...state.inbox, item];
@@ -4604,8 +4617,7 @@ Do the work now.`;
       const graph = await readGraph(name);
       const stale = graph ? Object.keys(doc?.nodes ?? {}).filter((id) => !graph.nodes.some((n) => n.id === id)) : [];
       if (stale.length) await harness.commit(async (tx) => {
-        const d = await runDoc(tx, name);
-        for (const id of stale) delete d.nodes[id];
+        await removeNodes(tx, await runDoc(tx, name), stale);
       }, ctx);
       await createRunTask(name);
       return { ok: true };
@@ -5159,15 +5171,7 @@ Do the work now.`;
       }
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
-        for (const id of removed) {
-          const rec = d.nodes[id];
-          if (rec?.conversationId != null) await tx.retireDoc(NodeIndex, String(rec.conversationId));
-          delete d.nodes[id];
-          delete d.joins[id];
-          delete d.forks[id];
-          d.pendingJoins = d.pendingJoins.filter((j) => j !== id);
-          for (const item of d.inbox) if (item.node === id) item.resolved = true;
-        }
+        await removeNodes(tx, d, removed);
         for (const node of graph.nodes) {
           const rec = d.nodes[node.id];
           if (!rec) { d.nodes[node.id] = newNodeRec(node); continue; }
@@ -5433,8 +5437,7 @@ Do the work now.`;
           if (doc && graph) {
             const stale = Object.keys(doc.nodes).filter((id) => !graph.nodes.some((n) => n.id === id));
             if (stale.length) await harness.commit(async (tx) => {
-              const x = await runDoc(tx, name);
-              for (const id of stale) delete x.nodes[id];
+              await removeNodes(tx, await runDoc(tx, name), stale);
             }, ctx);
           }
           if (!doc || doc.status !== "running" || !graph || await unrunnableReason(name)) {

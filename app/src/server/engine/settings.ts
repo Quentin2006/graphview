@@ -382,11 +382,19 @@ export class SettingsService {
     const ep = checked.value;
     const next: Settings = { ...this.#data, customEndpoints: this.#data.customEndpoints.map((e) => (e.id === id ? ep : e)) };
     this.#clearRefs(next, id, new Set(ep.models.map((m) => m.id)));
-    if (key) await this.#putKey(id, key);
-    else if (patch.apiKey === null) await this.#store.delete(id);
+    // Settings first: a failed #write must not leave a changed/deleted credential behind an unchanged endpoint.
+    // A failed credential write rolls the settings back instead.
     const prev = this.#data;
     this.#data = next;
     try { this.#write(); } catch (e) { this.#data = prev; throw e; }
+    try {
+      if (key) await this.#putKey(id, key);
+      else if (patch.apiKey === null) await this.#store.delete(id);
+    } catch (e) {
+      this.#data = prev;
+      try { this.#write(); } catch { /* best effort: the credential error is the one to surface */ }
+      throw e;
+    }
     registerEndpoint(this.#models, ep);
     return structuredClone(ep);
   }

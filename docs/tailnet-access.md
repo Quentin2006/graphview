@@ -42,7 +42,7 @@ currently gets 403, not the app. No reset was needed.
    phone URL and starts the server in tailnet mode (`GRAPHVIEW_TAILSCALE=1`).
    Ctrl+C stops it. `make serve-off` turns phone access off again. The server still binds
    `127.0.0.1` and only answers the ts.net host for your own Tailscale login
-   (`124484154+Quentin2006@users.noreply.github.com`). Requests from other tailnet users, including
+   (`me@example.com`; set the real login in local configuration). Requests from other tailnet users, including
    shared-in users, get 403.
 3. On the iPhone, connect the Tailscale app, then open
    `https://myhost.tailnet.ts.net/`.

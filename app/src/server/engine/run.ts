@@ -2,8 +2,8 @@
 // the inbox are session document families of the same SQLite file, so a restart resumes the schedule.
 // Agents share durable lane clones along sequential paths. Only milestones deliver the graph to its base.
 import { spawn } from "node:child_process";
-import { existsSync, lstatSync, realpathSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { constants, existsSync, lstatSync, realpathSync } from "node:fs";
+import { lstat, mkdir, mkdtemp, open, readFile, readlink, readdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { withoutAbortSignal, type Context } from "@earendil-works/chord/context";
 import { arr, bool, num, obj, opt, str, union } from "@earendil-works/pi-schema";
@@ -1156,9 +1156,11 @@ export function createRunEngine(opts: RunEngineOptions): {
    * Stable fingerprint of a workspace tree: HEAD tree + diff vs HEAD + untracked file
    * contents. A checkpoint commit sha alone is timestamped (stash create) and misses
    * untracked files, so it cannot prove "nothing changed" between two failed checks.
-   * Null when dir is not a git worktree — then no-progress tracking simply stays off.
-   * shortcut: untracked files >64MB are hashed by size+path only; raise the cap if a
-   * node legitimately edits huge untracked files between failed checks.
+   * Null when dir is not a git worktree or any git command fails — an unknown digest
+   * must never look like "no progress", so callers stay on the conservative path.
+   * shortcut: untracked contents are capped at 64MB per file and 64MB in total;
+   * beyond the cap a file contributes only its size, so raise the caps if a node
+   * legitimately edits huge untracked files between failed checks.
    */
   async function workspaceMarker(dir: string): Promise<string | null> {
     try {
@@ -1168,24 +1170,49 @@ export function createRunEngine(opts: RunEngineOptions): {
       const h = createHash("sha256");
       h.update(head.stdout.trim());
       const diff = await gitRunner(["diff", "HEAD", "--binary"], dir, undefined, opts);
-      if (diff.ok) h.update(diff.stdout);
+      if (!diff.ok) return null;
+      h.update(diff.stdout);
       const status = await gitRunner(["status", "--porcelain", "-z", "--untracked-files=all"], dir, undefined, opts);
-      if (status.ok) {
-        const fields = status.stdout.split("\0");
-        for (let i = 0; i < fields.length; i++) {
-          const entry = fields[i];
-          if (!entry || entry.length < 4) continue;
-          const xy = entry.slice(0, 2);
-          const path = entry.slice(3);
-          h.update(xy); h.update(path);
-          if (xy[0] === "R" || xy[0] === "C") i++; // rename/copy entries carry a second path field
-          if (xy === "??") {
-            try {
-              const content = await readFile(join(dir, path));
-              h.update(content.length > 64 * 1024 * 1024 ? `big:${content.length}` : content);
-            } catch { h.update("unreadable"); }
+      if (!status.ok) return null;
+      const MAX_PER_FILE = 64 * 1024 * 1024;
+      let budget = 64 * 1024 * 1024;
+      const fields = status.stdout.split("\0");
+      for (let i = 0; i < fields.length; i++) {
+        const entry = fields[i];
+        if (!entry || entry.length < 4) continue;
+        const xy = entry.slice(0, 2);
+        const path = entry.slice(3);
+        h.update(xy); h.update(path);
+        if (xy[0] === "R" || xy[0] === "C") i++; // rename/copy entries carry a second path field
+        if (xy !== "??") continue;
+        try {
+          const abs = join(dir, path);
+          const st = await lstat(abs);
+          // Never open non-regular entries: a FIFO would block and /dev/zero-style
+          // targets would run away; symlinks contribute only their target text.
+          if (st.isSymbolicLink()) h.update(`link:${await readlink(abs).catch(() => "?")}`);
+          else if (!st.isFile()) h.update(`special:${st.size}`);
+          else {
+            h.update(`file:${st.size}:`);
+            const want = Math.min(st.size, MAX_PER_FILE, budget);
+            if (want > 0) {
+              const flags = constants.O_RDONLY | ((constants as any).O_NOFOLLOW ?? 0) | ((constants as any).O_NONBLOCK ?? 0);
+              const fh = await open(abs, flags);
+              try {
+                const buf = Buffer.alloc(Math.min(1024 * 1024, want));
+                let off = 0;
+                while (off < want) {
+                  const { bytesRead } = await fh.read(buf, 0, Math.min(buf.length, want - off), off);
+                  if (!bytesRead) break;
+                  h.update(buf.subarray(0, bytesRead));
+                  off += bytesRead;
+                }
+                budget -= off;
+              } finally { await fh.close().catch(() => undefined); }
+            }
+            if (st.size > want) h.update(`truncated:${st.size}`);
           }
-        }
+        } catch { h.update("unreadable"); }
       }
       return h.digest("hex");
     } catch { return null; }
@@ -1196,11 +1223,9 @@ export function createRunEngine(opts: RunEngineOptions): {
     const before = (await readRun(name))?.nodes[nodeId];
     let marker: string | null = null;
     if (before && before.status === "running" && before.seq === seq) {
-      // Refresh the lane checkpoint so checkpointLastSha reflects the submitted tree.
-      if (checkpointable(before)) await checkpointLane(name, nodeId, "submit").catch(() => null);
-      const fresh = (await readRun(name))?.nodes[nodeId];
-      marker = await workspaceMarker(before.milestoneResolver?.dir ?? before.workspaceDir)
-        ?? fresh?.checkpointLastSha ?? before.checkpointLastSha ?? null;
+      // No checkpoint-sha fallback: stash-create shas are timestamped and can be stale,
+      // so an unknown marker stays null and takes the conservative (never-escalate) path.
+      marker = await workspaceMarker(before.milestoneResolver?.dir ?? before.workspaceDir);
     }
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
@@ -1208,9 +1233,15 @@ export function createRunEngine(opts: RunEngineOptions): {
       if (r?.status !== "running" || r.seq !== seq || isSuperseded(name, nodeId, seq)) return;
       r.checkFailures += 1;
       const noProgress = marker !== null && r.lastCheckFailSha !== null && marker === r.lastCheckFailSha;
-      if (marker !== null) r.lastCheckFailSha = marker;
-      if (noProgress) r.noProgressChecks = (r.noProgressChecks ?? 0) + 1;
-      else if (marker !== null) r.noProgressChecks = 0;
+      if (marker === null) {
+        // Unknown workspace: drop the stale baseline and counter so the next known
+        // marker starts fresh instead of comparing across the gap.
+        r.lastCheckFailSha = null;
+        r.noProgressChecks = 0;
+      } else {
+        r.lastCheckFailSha = marker;
+        r.noProgressChecks = noProgress ? (r.noProgressChecks ?? 0) + 1 : 0;
+      }
       const escalate = noProgress && r.noProgressChecks >= 2;
       const detail = escalate
         ? `${why}\nNo progress: the last ${r.noProgressChecks} check failures made no file changes (workspace unchanged since the previous failed check).`

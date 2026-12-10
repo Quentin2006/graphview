@@ -10,9 +10,11 @@ No MCP code ships in this PR.
 like every other dependency in the project. The package declares Node >= 18;
 the project already requires >= 22.19.
 
-Its dependencies dedupe against what the app already has: `hono@4.13.22` and
-`@hono/node-server@2.1.11` are shared, and `zod@4.6.7` is the single copy pulled
-in by `pi-ai` as well.
+Its dependencies stay deduped in the app's tree: `hono@4.13.22` and
+`@hono/node-server@2.1.11` are shared single copies. `zod@4.6.7` is the single
+copy, required by the SDK itself (`^3.25 || ^4.0`); the zod peers of
+`@anthropic-ai/sdk` and `openai` are optional and do not pull it in, and `pi-ai`
+has no zod dependency.
 
 Import paths settled for the next PRs (the package uses a wildcard export, so
 these are stable deep imports):

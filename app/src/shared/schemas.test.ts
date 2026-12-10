@@ -109,11 +109,11 @@ describe("JSON schemas vs code", () => {
 
   it("graph schema lists exactly the node kinds in validate.ts/types.ts", () => {
     const kinds = graphSchema.$defs.node.properties.kind.enum;
-    expect(kinds).toEqual(["agent", "condition", "join", "milestone"]);
+    expect(kinds).toEqual(["agent", "condition", "join", "milestone", "fanout"]);
     const validate = src("./validate.ts");
     for (const k of kinds) expect(validate).toContain(`"${k}"`);
     expect(src("./types.ts")).toContain(`export type NodeKind = ${kinds.map((k: string) => `"${k}"`).join(" | ")}`);
-    expect(src("./validate.ts")).toContain('kind must be one of "agent", "condition", "join", "milestone"');
+    expect(src("./validate.ts")).toContain('kind must be one of "agent", "condition", "join", "milestone", "fanout"');
   });
 
   it("hooks schema lists exactly the events in hooks.ts", () => {
@@ -163,6 +163,25 @@ describe("JSON schemas vs code", () => {
     };
     expect(schemaErrs(graphSchema, condCheckNull)).toEqual([]);
     expect(validateGraph(condCheckNull).ok).toBe(true);
+  });
+
+  it("accepts fanout and reduce shapes and rejects their forbidden fields", () => {
+    const g = {
+      name: "t", goal: "g", version: 1,
+      nodes: [
+        node({ id: "up" }),
+        node({ id: "f", kind: "fanout", prompt: "", output: { files: [], summary: true }, fanout: { listFile: "items.json" } }),
+        node({ id: "r", kind: "join", prompt: "", output: { files: [], summary: true }, join: { mode: "reduce" } }),
+      ],
+      edges: [],
+    };
+    expect(schemaErrs(graphSchema, g)).toEqual([]);
+    const badFanout = structuredClone(g);
+    (badFanout.nodes[1] as any).output.check = "echo x"; // forbidden on fanout
+    expect(schemaErrs(graphSchema, badFanout).join("\n")).toMatch(/expected null|forbidden/);
+    const badReduce = structuredClone(g);
+    (badReduce.nodes[2] as any).join = { mode: "reduce", criteria: "x" }; // forbidden on reduce
+    expect(schemaErrs(graphSchema, badReduce).join("\n")).toMatch(/matches forbidden schema/);
   });
 
   it("accepts one node of every kind structurally", () => {

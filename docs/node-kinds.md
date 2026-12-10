@@ -18,15 +18,16 @@ A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate
 |---|---|---|---|
 | `id` | string | yes | `^[a-z0-9][a-z0-9-]{0,62}$`; unique across the graph |
 | `title` | string | yes | Human label shown on canvas |
-| `prompt` | string | yes | System-instruction snippet injected at start; must be a string, non-empty after trim for `agent` nodes, may be `""` for `join`/`milestone`/`condition` nodes |
+| `prompt` | string | yes | System-instruction snippet injected at start; must be a string, non-empty after trim for `agent` nodes, may be `""` for `join`/`milestone`/`condition`/`fanout` nodes |
 | `input.files` | `string[]` | no | Read-only file globs at start; glob must match ≥1 file |
 | `output.files` | `string[]` | no | Output contract globs; declared `check` commands see them pre-submission |
 | `output.summary` | boolean | **yes** | Must be `true` |
 | `output.check` | string \| null | no | Shell command run before `submit_output` accepts result |
-| `kind` | `"agent"\|"condition"\|"join"\|"milestone"` | no | Default `"agent"` when omitted |
+| `kind` | `"agent"\|"condition"\|"join"\|"milestone"\|"fanout"` | no | Default `"agent"` when omitted |
 | `model` | string | no | Per-node model override; falls back to graph then engine default |
 | `join` | JoinSpec | cond. yes | Required on join nodes |
 | `condition` | ConditionSpec | cond. yes | Required on condition nodes |
+| `fanout` | FanoutSpec | cond. yes | Required on fanout nodes |
 | `skills` | `string[]` | no | Extra skill slugs for this node's conversation |
 | `isolation` | `"host"\|"container"` | no | Default `"container"` |
 | `mounts` | `NodeMount[]` | no | Host-path binds for container mode |
@@ -55,13 +56,26 @@ Invariants: `output.files` must be `[]`. Every outgoing edge from a condition ca
 
 Merges parallel fork branches. Spec:
 ```jsonc
-"join": { "mode": "merge-all" | "pick-one", "pickBy"?: "agent" | "user", "criteria"?: string }
+"join": { "mode": "merge-all" | "pick-one" | "reduce", "pickBy"?: "agent" | "user", "criteria"?: string }
 ```
 - `merge-all`: auto-merges all fork branches via git, then lets the join's lane agent reconcile conflicts. `pickBy` is forbidden here.
 - `pick-one`: shows each branch's changed-file stat. `pickBy` is required: with `pickBy: "agent"` the agent picks the best branch by `criteria`; with `pickBy: "user"` it asks the user.
-- `criteria` is a required non-empty string when `pickBy: "agent"`, and forbidden when `pickBy: "user"`.
+- `reduce`: the join of a fanout group. It waits for every instance of the body, then lets its lane agent combine them into one result. `pickBy` and `criteria` are forbidden.
+- `criteria` is a required non-empty string when `pickBy: "agent"`, and forbidden when `pickBy: "user"` or `mode: "reduce"`.
 
-Waits silently until all parents are settled. If conflicts remain after merge, enters a resolver conversation. Runs `output.check` if declared, then `submit_output(files, summary)`. Forked branches get their own lane rooted at the fork source commit; the join lane roots at the merged parent.
+Waits silently until all parents are settled. If conflicts remain after merge, enters a resolver conversation. Runs `output.check` if declared, then `submit_output(files, summary)`. Forked branches get their own lane rooted at the fork source commit; the join lane roots at the merged parent. A reduce join stays in its fanout body's lane instead.
+
+#### Fanout node
+
+Splits a producer's list into one instance of its body per item. Spec:
+```jsonc
+"fanout": { "listFile": string, "keyBy"?: string }
+```
+- `listFile` is the project-relative file the producer writes: a JSON array of strings or objects. The producer must declare it in `output.files`.
+- `keyBy` names the item field used as each instance's `{{key}}` (slugified); without it the item index is the key.
+- Body instances substitute `{{index}}` and `{{key}}` in the body node's `title`, `prompt`, `input.files` and `output.files`. Anywhere else in the graph those placeholders are rejected. `{{item}}` is never substituted: item content arrives as data in the first message.
+
+Structure (v1): a fanout has exactly one plain incoming edge from its producer and one plain outgoing edge to its body entry. The body contains only agent nodes, all container-isolated with no read-write mounts, no loops, and exactly one exit set feeding a single reduce join. Every body exit output must contain `{{index}}` or `{{key}}` so instances do not overwrite each other. Fanout and reduce nodes are not allowed in a library part, and the engine currently refuses to start a graph that uses them.
 
 #### Milestone node (= review agent)
 
@@ -93,10 +107,11 @@ Reviews the completed graph branch against the base, then opens/updates the grap
 |---|---|---|---|---|
 | `agent` (default) | Yes | Read-write lane | `submit_output(files, summary)` | Normal lifecycle |
 | `condition` | Yes | Read-only default | `submit_route(route, reason)` | Pure routing; no files |
-| `join` | Yes (if conflict/pick) | Read-write merged | `submit_output(files, summary)` | Git merge; resolver |
+| `join` | Yes (if conflict/pick) | Read-write merged | `submit_output(files, summary)` | Git merge; resolver; reduce for fanout |
 | `milestone` | Yes | Read-only diff | `submit_output([], summary, verdict)` | Opens graph PR; raises on drift |
+| `fanout` | No | None | (structural) | Splits a list file into body instances |
 
-Canvas: agents = rounded rect, conditions = hexagon, joins = funnel, milestones = flag. Engine paints `route` labels on condition edges and branch twigs on fork edges.
+Canvas: agents = rounded rect, conditions = hexagon, joins = funnel, milestones = flag, fanouts = square. Engine paints `route` labels on condition edges and branch twigs on fork edges.
 
 ---
 
@@ -244,6 +259,7 @@ Legacy notes appear in canvas metadata panel; run button disabled for legacy gra
 |---|---|
 | Linear pipeline | Chain of agent nodes, plain edges |
 | Parallel work | Fork from agent → multiple agents → join |
+| Per-item work | Agent (writes a list) → fanout → body agents → reduce join |
 | Branch selection | Agent → condition (routes) → branching agents |
 | Iteration / feedback | Condition route back to ancestor inside same fork scope |
 | Final review + PR | Milestone on main tree after all leaf nodes |

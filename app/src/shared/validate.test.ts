@@ -1250,6 +1250,17 @@ describe("fanout and reduce", () => {
     const outside = fanoutGraph();
     outside.nodes.find((n) => n.id === "report")!.prompt = "{{index}}";
     expect(errs(outside).join("\n")).toMatch(/only allowed in a fanout body/);
+    // Every string field is checked, not just title/prompt/input/output files.
+    const goal = fanoutGraph();
+    goal.goal = "{{key}}";
+    expect(errs(goal).join("\n")).toMatch(/only allowed in a fanout body/);
+    const label = fanoutGraph();
+    label.edges[0]!.label = "{{index}}";
+    expect(errs(label).join("\n")).toMatch(/only allowed in a fanout body/);
+    const listFile = fanoutGraph();
+    listFile.nodes[0]!.output.files = ["*.json"]; // produced, so only the placeholder is wrong
+    listFile.nodes[1]!.fanout = { listFile: "{{index}}.json" };
+    expect(errs(listFile).join("\n")).toMatch(/only allowed in a fanout body/);
   });
 
   it("rejects a loop inside a fanout body", () => {

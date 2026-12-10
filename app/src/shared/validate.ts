@@ -488,16 +488,19 @@ function hasFanoutPlaceholder(s: string): boolean {
   return /\{\{\s*(index|key)\s*\}\}/.test(s);
 }
 
-/** The fields of a node where {{index}} / {{key}} are substituted. */
-function templateStrings(n: GraphNode): string[] {
-  return [n.title, n.prompt, ...n.input.files, ...n.output.files];
-}
-
 /** Every location in the graph whose text contains "{{item}}" (never substituted). */
 function itemTemplateUses(v: unknown, at = "graph", out: string[] = []): string[] {
   if (typeof v === "string") { if (v.includes("{{item}}")) out.push(at); }
   else if (Array.isArray(v)) v.forEach((x, i) => itemTemplateUses(x, `${at}[${i}]`, out));
   else if (isObj(v)) for (const [k, x] of Object.entries(v)) itemTemplateUses(x, `${at}.${k}`, out);
+  return out;
+}
+
+/** Every location in the graph whose text uses a fanout placeholder. */
+function fanoutPlaceholderUses(v: unknown, at = "graph", out: string[] = []): string[] {
+  if (typeof v === "string") { if (hasFanoutPlaceholder(v)) out.push(at); }
+  else if (Array.isArray(v)) v.forEach((x, i) => fanoutPlaceholderUses(x, `${at}[${i}]`, out));
+  else if (isObj(v)) for (const [k, x] of Object.entries(v)) fanoutPlaceholderUses(x, `${at}.${k}`, out);
   return out;
 }
 
@@ -591,12 +594,19 @@ function checkFanoutGroups(g: Graph, parents: Map<string, string[]>, byId: Map<s
   }
   for (const r of reduces) if (!reduceOwner.has(r.id)) errors.push(`node "${r.id}": a reduce join must be fed by exactly one fanout group`);
 
-  // Placeholders outside a body would never be substituted.
-  for (const n of g.nodes) {
-    if (allBody.has(n.id)) continue;
-    for (const s of templateStrings(n)) if (hasFanoutPlaceholder(s))
-      errors.push(`node "${n.id}": "{{index}}" and "{{key}}" are only allowed in a fanout body`);
-  }
+  // Placeholders outside a body's substitutable fields would never be substituted. Walk every
+  // string in the graph, not just the fields the engine happens to template today.
+  const substitutable = new Set<string>();
+  g.nodes.forEach((n, i) => {
+    if (!allBody.has(n.id)) return;
+    substitutable.add(`graph.nodes[${i}].title`);
+    substitutable.add(`graph.nodes[${i}].prompt`);
+    n.input.files.forEach((_, j) => substitutable.add(`graph.nodes[${i}].input.files[${j}]`));
+    n.output.files.forEach((_, j) => substitutable.add(`graph.nodes[${i}].output.files[${j}]`));
+  });
+  for (const at of fanoutPlaceholderUses(g))
+    if (!substitutable.has(at))
+      errors.push(`"{{index}}" and "{{key}}" are only allowed in a fanout body's title, prompt, input.files and output.files (${at})`);
 }
 
 // ---- graph rules ---------------------------------------------------------

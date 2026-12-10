@@ -1101,6 +1101,11 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (!raw) return undefined;
     const loaded = loadGraph(raw);
     if (loaded.legacy) return loaded.legacy;
+    // Fan-out/reduce have no engine wiring yet: running one would treat the fanout as an
+    // ordinary node and merge the reduce join's branches, silently doing the wrong thing.
+    const nodes = Array.isArray(loaded.graph.nodes) ? loaded.graph.nodes : [];
+    if (nodes.some((n) => n && (nodeKind(n) === "fanout" || (nodeKind(n) === "join" && n.join?.mode === "reduce"))))
+      return "This graph uses fan-out or reduce nodes, which the engine does not support yet.";
     return undefined;
   };
   const nodeOf = (g: Graph, id: string) => g.nodes.find((n) => n.id === id);

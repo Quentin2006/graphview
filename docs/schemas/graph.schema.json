@@ -25,9 +25,10 @@
         "input": { "$ref": "#/$defs/input" },
         "output": { "$ref": "#/$defs/output" },
         "model": { "type": "string" },
-        "kind": { "enum": ["agent", "condition", "join", "milestone"] },
+        "kind": { "enum": ["agent", "condition", "join", "milestone", "fanout"] },
         "join": { "$ref": "#/$defs/joinSpec" },
         "condition": { "$ref": "#/$defs/conditionSpec" },
+        "fanout": { "$ref": "#/$defs/fanoutSpec" },
         "skills": {
           "type": "array",
           "maxItems": 20,
@@ -50,7 +51,7 @@
               "prompt": { "type": "string", "pattern": "\\S" },
               "output": { "type": "object", "required": ["files", "summary"], "properties": { "files": { "type": "array", "minItems": 1 } } }
             },
-            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }] }
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["fanout"] }] }
           }
         },
         {
@@ -65,14 +66,14 @@
                 ]
               }
             },
-            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["skills"] }] }
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["fanout"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["skills"] }] }
           }
         },
         {
           "if": { "properties": { "kind": { "const": "join" } }, "required": ["kind"] },
           "then": {
             "description": "join is optional here, matching validate.ts: when omitted the runtime defaults to {\"mode\":\"merge-all\"}. When present it must satisfy joinSpec.",
-            "not": { "anyOf": [{ "required": ["condition"] }, { "required": ["isolation"] }] }
+            "not": { "anyOf": [{ "required": ["condition"] }, { "required": ["fanout"] }, { "required": ["isolation"] }] }
           }
         },
         {
@@ -80,6 +81,21 @@
           "then": {
             "properties": {
               "output": { "type": "object", "required": ["files", "summary"], "properties": { "files": { "const": [] } } }
+            },
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["fanout"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["skills"] }] }
+          }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "fanout" } }, "required": ["kind"] },
+          "then": {
+            "required": ["fanout"],
+            "properties": {
+              "output": {
+                "allOf": [
+                  { "type": "object", "required": ["files", "summary"], "properties": { "files": { "const": [] } } },
+                  { "properties": { "check": { "type": "null", "description": "Validator forbids a non-null check on fanout nodes (check != null); absent or null is allowed." } } }
+                ]
+              }
             },
             "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["skills"] }] }
           }
@@ -105,7 +121,7 @@
       "type": "object",
       "required": ["mode"],
       "properties": {
-        "mode": { "enum": ["merge-all", "pick-one"] },
+        "mode": { "enum": ["merge-all", "pick-one", "reduce"] },
         "pickBy": { "enum": ["agent", "user"] },
         "criteria": { "type": "string" }
       },
@@ -119,6 +135,10 @@
           "then": { "not": { "required": ["pickBy"] } }
         },
         {
+          "if": { "properties": { "mode": { "const": "reduce" } }, "required": ["mode"] },
+          "then": { "not": { "anyOf": [{ "required": ["pickBy"] }, { "required": ["criteria"] }] } }
+        },
+        {
           "if": { "properties": { "pickBy": { "const": "agent" } }, "required": ["pickBy"] },
           "then": { "required": ["criteria"], "properties": { "criteria": { "type": "string", "pattern": "\\S" } } }
         },
@@ -128,6 +148,16 @@
         }
       ],
       "description": "Unknown fields inside join are ignored by the validator (unlike mounts/condition/routes)."
+    },
+    "fanoutSpec": {
+      "type": "object",
+      "required": ["listFile"],
+      "additionalProperties": false,
+      "properties": {
+        "listFile": { "type": "string", "minLength": 1, "description": "Project-relative file the producer writes: a JSON array of strings or objects. Must be produced by the fanout's producer (validator rule)." },
+        "keyBy": { "type": "string", "minLength": 1, "description": "Field of each item used as its instance key (slugified). Without it the index is the key." }
+      },
+      "description": "A fanout splits its producer's list file into one branch instance per item; its body feeds a reduce join. Unknown fields are rejected by the validator."
     },
     "conditionSpec": {
       "type": "object",

@@ -232,6 +232,29 @@ describe("fork workspaces and retries", () => {
     expect(await view("g")).toBeNull(); // nothing started
   });
 
+  it("refuses to start a fanout or reduce graph until the engine supports it", async () => {
+    await setup({
+      name: "g", goal: "fanout", version: 1,
+      nodes: [
+        agent("up", "SUBMIT", ["items.json"]),
+        { id: "f", title: "f", prompt: "", kind: "fanout", fanout: { listFile: "items.json" }, input: { files: [] }, output: { files: [], summary: true } },
+        agent("body", "SUBMIT", ["reports/{{index}}.md"]),
+        { id: "r", title: "r", prompt: "", kind: "join", join: { mode: "reduce" }, input: { files: [] }, output: { files: ["reduced.md"], summary: true } },
+      ],
+      edges: [
+        { from: "up", to: "f", label: "items" },
+        { from: "f", to: "body", label: "each" },
+        { from: "body", to: "r", label: "all" },
+      ],
+    }, false);
+    // The flag cannot make it runnable while the engine wiring is missing.
+    setRunSettings({ ...runSettings(), fanOutEnabled: true });
+    const r = await post("/api/graphs/g/run");
+    expect(r.status).toBe(409);
+    expect(r.body.errors[0]).toMatch(/fan-out or reduce/);
+    expect(await view("g")).toBeNull(); // nothing started
+  });
+
   it("a node conversation has no turn limit: more than 40 tool rounds complete", async () => {
     const actions = Array.from({ length: 45 }, (_, i) => `WRITE many/f${i}.txt|v${i}`);
     await setup({

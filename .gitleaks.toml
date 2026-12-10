@@ -10,6 +10,3 @@ regexes = [
   '''sk-test-SECRET-0123456789''',
   '''sk-test1234567890abcdef''',
 ]
-paths = [
-  '''app/\.scratch/''',
-]

@@ -28,6 +28,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -42,19 +44,24 @@ jobs:
         run: npm run build
 
   coverage:
-    name: Vitest coverage (Node ${{ matrix.node }})
+    name: Vitest coverage (Node ${{ matrix.node }}, shard ${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         node: ['22.19.0', '24']
+        shard: [1, 2, 3]
+    env:
+      QA_VITEST_SHARD: ${{ matrix.shard }}/3
     defaults:
       run:
         working-directory: app
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -69,23 +76,66 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: coverage-node-${{ matrix.node }}
+          name: coverage-node-${{ matrix.node }}-shard-${{ matrix.shard }}
           path: |
             app/qa-output/**
             app/coverage/**
           if-no-files-found: warn
           retention-days: 7
 
+  coverage-merge:
+    name: Merge coverage (Node ${{ matrix.node }})
+    needs: coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22.19.0', '24']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Download shard coverage artifacts
+        uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        with:
+          pattern: coverage-node-${{ matrix.node }}-shard-*
+          path: merged-input
+      - name: Merge shard coverage
+        run: |
+          shopt -s globstar nullglob
+          files=(merged-input/*/app/coverage/coverage-final.json)
+          echo "found ${#files[@]} shard coverage files"
+          [[ ${#files[@]} -eq 3 ]] || { echo "expected exactly 3 shard coverage files" >&2; exit 1; }
+          mkdir -p coverage-merged
+          node app/scripts/merge-coverage.mjs coverage-merged/coverage-final.json "${files[@]}"
+      - name: Upload merged coverage
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: coverage-merged-node-${{ matrix.node }}
+          path: coverage-merged/**
+          if-no-files-found: error
+          retention-days: 7
+
   chromium:
-    name: Chromium functional suite
+    name: Chromium functional suite (shard ${{ matrix.shard }}/2)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    env:
+      QA_PLAYWRIGHT_SHARD: ${{ matrix.shard }}/2
     defaults:
       run:
         working-directory: app
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -94,17 +144,26 @@ jobs:
           cache-dependency-path: app/package-lock.json
       - name: Install clean dependencies
         run: npm ci
+      - name: Cache Playwright browsers
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-1.58.2-${{ hashFiles('app/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-playwright-1.58.2-
       - name: Install Chromium and OS dependencies
         run: npx playwright install --with-deps chromium
       - name: Build app
         run: npm run build
       - name: Run fail-closed Chromium suite
+        env:
+          QA_SKIP_BROWSER_INSTALL: "1"
         run: bash scripts/qa-run.sh chromium
       - name: Upload functional reports and traces
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: chromium-evidence
+          name: chromium-evidence-shard-${{ matrix.shard }}
           path: |
             app/qa-output/**
             app/test-results/**
@@ -122,6 +181,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -130,11 +191,20 @@ jobs:
           cache-dependency-path: app/package-lock.json
       - name: Install clean dependencies
         run: npm ci
+      - name: Cache Playwright browsers
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-1.58.2-${{ hashFiles('app/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-playwright-1.58.2-
       - name: Install Chromium and OS dependencies
         run: npx playwright install --with-deps chromium
       - name: Build app
         run: npm run build
       - name: Run fail-closed visual suite
+        env:
+          QA_SKIP_BROWSER_INSTALL: "1"
         run: bash scripts/qa-run.sh visual
       - name: Upload screenshots, reports and traces
         if: always()

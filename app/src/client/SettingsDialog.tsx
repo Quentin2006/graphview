@@ -6,7 +6,7 @@ import type {
 } from "./settingsApi.ts";
 import {
   answerLogin, cancelLogin, createAutomation, createEndpoint, deleteAutomation, deleteEndpoint, deleteProviderCredential, getLogin, getPodmanStatus, getProviders, getSettings, getWebhookStatus,
-  listAutomationTemplates, listAutomations, probeEndpoint, putProviderKey, putRunSettings, putSettings, putWebhookUrl, refreshModels, runAutomationNow, setAutomationEnabled, settingsErrText, startLogin, testEndpoint, updateAutomation, updateEndpoint, useModels,
+  endpointProbeInput, listAutomationTemplates, listAutomations, probeEndpoint, putProviderKey, putRunSettings, putSettings, putWebhookUrl, refreshModels, runAutomationNow, setAutomationEnabled, settingsErrText, startLogin, testEndpoint, updateAutomation, updateEndpoint, useModels,
 } from "./settingsApi.ts";
 import type { AutomationRecord, AutomationSchedule } from "../shared/automations.ts";
 import { checkAutomation } from "../shared/automations.ts";
@@ -1233,6 +1233,7 @@ type ModelDraft = EndpointModel & { detectedImages?: boolean };
 
 function EndpointForm({ initial, onChanged, onClose }: { initial: CustomEndpoint | null; onChanged: () => void; onClose: () => void }) {
   const [id, setId] = useState<string | null>(initial?.id ?? null); // set once the endpoint exists on the server
+  const [saved, setSaved] = useState(initial ? { baseUrl: initial.baseUrl, api: initial.api } : null); // last persisted values; refreshed by persist()
   const [name, setName] = useState(initial?.name ?? "");
   const [baseUrl, setBaseUrl] = useState(initial?.baseUrl ?? "");
   const [api, setApi] = useState<EndpointApi>(initial?.api ?? "openai-completions");
@@ -1258,7 +1259,7 @@ function EndpointForm({ initial, onChanged, onClose }: { initial: CustomEndpoint
     } else {
       ep = await createEndpoint({ ...body, ...(keyMode === "set" && key.trim() ? { apiKey: key.trim() } : {}) });
     }
-    setId(ep.id); setHasKey(ep.hasKey);
+    setId(ep.id); setSaved({ baseUrl: ep.baseUrl, api: ep.api }); setHasKey(ep.hasKey);
     setKey(""); setKeyMode(ep.hasKey ? "keep" : "set");
     onChanged();
     return ep.id;
@@ -1286,11 +1287,11 @@ function EndpointForm({ initial, onChanged, onClose }: { initial: CustomEndpoint
     if (!baseUrl.trim()) { setError("Enter the base URL first."); return; }
     setBusy("fetch"); setError(""); setInfo(""); setResult(null);
     try {
-      const r = await probeEndpoint({
-        baseUrl: baseUrl.trim(), api,
-        ...(keyMode === "set" && key.trim() ? { apiKey: key.trim() } : {}),
-        ...(id && (keyMode === "keep" || (keyMode === "set" && !key.trim())) ? { endpointId: id } : {}),
-      });
+      const r = await probeEndpoint(endpointProbeInput({
+        id, saved, baseUrl, api,
+        apiKey: keyMode === "set" && key.trim() ? key.trim() : undefined,
+        useStoredKey: keyMode === "keep" || (keyMode === "set" && !key.trim()),
+      }));
       const have = new Set(models.map((m) => m.id.trim()));
       const added = r.models.filter((m) => !have.has(m));
       setModels((cur) => [...cur.filter((m) => m.id.trim()), ...added.map((m) => ({ id: m, ...(r.details?.[m]?.images !== undefined ? { images: r.details[m].images, detectedImages: true } : {}) }))]);

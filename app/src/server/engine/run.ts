@@ -4004,6 +4004,8 @@ Do the work now.`;
   /**
    * A route that fans out to a loop and a forward edge keeps the condition done (route live) so the
    * forward targets can start; once they have, the condition's own loop reset finishes here.
+   * Only a forward target that can still start holds the reset: a removed edge or node (graph edit
+   * mid-run) must not strand the condition done with loopPending forever.
    */
   async function finishDeferredLoops(name: string, graph: Graph, context: Context): Promise<void> {
     const doc = await readRun(name, context);
@@ -4012,8 +4014,7 @@ Do the work now.`;
     for (const [id, rec] of Object.entries(doc.nodes)) {
       if (!rec.loopPending || rec.status !== "done" || rec.route === null) continue;
       const targets = forward.edges.filter((e) => e.from === id && e.route === rec.route).map((e) => e.to);
-      if (!targets.length || targets.some((t) => (doc.nodes[t]?.status ?? "waiting") === "waiting")) continue;
-      if (!backEdges(graph).some((e) => e.from === id && e.route === rec.route)) continue;
+      if (targets.some((t) => doc.nodes[t]?.status === "waiting")) continue;
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         const r = d.nodes[id];
@@ -4031,6 +4032,9 @@ Do the work now.`;
     // with no matching edge ends the path, so its lane (carrying upstream work) is terminal: force it in.
     // A route that also fans out forward needs the same publish even when a back edge matches.
     const accepted = !backs.length || forwards.length ? await publishLaneHead(name, id, rec, !matching.length) : null;
+    // The deferred path marks the condition done only to let its forward targets start, then resets it:
+    // that is not a terminal completion, so it must not fire the node_done hook.
+    let deferred = false;
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
       const r = d.nodes[id];
@@ -4057,10 +4061,11 @@ Do the work now.`;
           markDone(d, id, r.routeReason ?? "", []);
           resetLoop(d, graph, id, backs, new Set([id]));
           r.loopPending = true;
+          deferred = true;
         } else resetLoop(d, graph, id, backs);
       }
     }, ctx);
-    await fireLifecycleHook("node_done", name, id); // no-op unless that commit actually marked it done
+    if (!deferred) await fireLifecycleHook("node_done", name, id); // no-op unless that commit actually marked it done
   }
 
   /** Compact the old conversation once, before admitting the new input. A short transcript may need no cut. */

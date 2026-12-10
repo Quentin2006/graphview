@@ -141,6 +141,63 @@ it("takes a forward edge that shares a looping route instead of dropping it", as
   } }), { timeout: 3_000 });
 });
 
+it("resets a deferred loop when a graph edit removes its forward target", async () => {
+  const events: string[] = [];
+  setRunSettings({ loopBudget: 2, parallelCap: 2 });
+  // park holds a slot on a question, so publish (blocked by park) stays waiting while gate is deferred.
+  const graph: Graph = { ...loop, name: "edited", nodes: [...loop.nodes, agent("park")], edges: [
+    { label: "", from: "build", to: "review" }, { label: "", from: "review", to: "gate" },
+    { label: "", from: "gate", to: "build", route: "again" }, { label: "", from: "gate", to: "publish", route: "again" },
+    { label: "", from: "park", to: "publish" },
+  ] };
+  const base = runModel(events, true);
+  const fixture = await setup(graph, ({ messages }) => {
+    const sys = getSystemMessageText(messages.find((m) => m.role === "system")! as any);
+    if (/Role: park/.test(sys)) return call("ask_user", { question: "hold" });
+    return base({ messages });
+  }, false);
+  const { run, view, projectDir } = fixture;
+  expect((await run.startRun(graph.name)).ok).toBe(true);
+  // Deferred: gate is done with its route live, publish cannot start (park is still asking).
+  await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
+    gate: { status: "done", route: "again", loopPasses: { build: 1 } }, publish: { status: "waiting" },
+  } }), { timeout: 10_000 });
+  // A graph edit drops the forward target mid-run: the deferred reset must still complete.
+  const saved = JSON.parse(readFileSync(join(projectDir, ".graph", graph.name, "graph.json"), "utf8"));
+  writeFileSync(join(projectDir, ".graph", graph.name, "graph.json"), JSON.stringify({
+    ...saved,
+    nodes: saved.nodes.filter((n: GraphNode) => n.id !== "publish"),
+    edges: saved.edges.filter((e: { from: string; to: string }) => e.from !== "publish" && e.to !== "publish"),
+  }));
+  await run.syncGraph(graph.name);
+  // Gate leaves done and loops to the budget instead of staying done with a pending reset forever.
+  await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
+    gate: { status: "held", loopPasses: { build: 2 } },
+  } }), { timeout: 15_000 });
+  expect((await view())!.nodes.publish).toBeUndefined();
+  expect((await view())!.inbox.filter((i) => !i.resolved && i.kind === "raise")).toMatchObject([{ reason: "loop-exhausted", node: "gate" }]);
+});
+
+it("does not fire the node_done hook for a deferred loop reset", async () => {
+  const events: string[] = [];
+  setRunSettings({ loopBudget: 2, parallelCap: 2 });
+  const graph: Graph = { ...loop, name: "hooked", edges: [
+    { label: "", from: "build", to: "review" }, { label: "", from: "review", to: "gate" },
+    { label: "", from: "gate", to: "build", route: "again" }, { label: "", from: "gate", to: "publish", route: "again" },
+  ] };
+  const { run, view, projectDir } = await setup(graph, runModel(events, true));
+  writeFileSync(join(projectDir, ".graph", "hooks.json"),
+    JSON.stringify({ events: { node_done: [{ command: "cat >> node-done.log; echo >> node-done.log" }] } }));
+  expect((await run.startRun(graph.name)).ok).toBe(true);
+  await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
+    gate: { status: "held", loopPasses: { build: 2 } }, publish: { status: "done" },
+  } }), { timeout: 10_000 });
+  const payloads = readFileSync(join(projectDir, "node-done.log"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  // The deferred markDone is not a terminal completion: no node_done for gate, while real ones still fire.
+  expect(payloads.filter((p) => p.node === "gate")).toEqual([]);
+  expect(payloads.filter((p) => p.node === "build").length).toBeGreaterThan(0);
+});
+
 it("holds at loopBudget (ignoring raiseAfter) and raises again on the next pass after Retry", async () => {
   const events: string[] = [];
   // raiseAfter: 1 must not hold at pass 1; loopBudget: 2 holds at pass 2 and again at pass 3 after Retry.

@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { canonical, readJson, writeAtomic } from "./fsutil.ts";
+import { withGraphLock } from "./graphlock.ts";
 import { runSettings } from "./engine/settings.ts";
 import { validateGraph } from "../shared/validate.ts";
 import { diffGraph, diffSummaryLines } from "../shared/graphdiff.ts";
@@ -222,15 +223,21 @@ export function createEditGraphHandler(projectDir: string, log: (msg: string) =>
     }
     const checked = await checkCandidate(projectDir, graphName, raw, current, current.defaultModel ?? "", deps, "edit_graph");
     if (!checked.ok) return checked;
-    // checkCandidate forced version = (stale read)+1 above; re-read at write time and bump exactly once from disk,
-    // so a concurrent writer's bump is not lost (PUT /graphs CAS must see this write).
-    const onDisk = await readJson<Graph>(graphJsonPath(projectDir, graphName)).catch(() => null);
-    const baseVersion = [onDisk?.version, current.version].find((v): v is number => Number.isInteger(v) && (v as number) >= 1) ?? 1;
-    const graph = { ...checked.graph, version: baseVersion + 1 };
-    const diff = diffGraphs(current, graph);
-    await writeAtomic(graphJsonPath(projectDir, graphName), JSON.stringify(graph, null, 2) + "\n");
-    log(`graph "${graphName}" edited by the Architect: v${graph.version}`);
-    return { ok: true, text: `graph edited (v${graph.version}, ${graph.nodes.length} nodes, ${graph.edges.length} edges)`, graph, diff };
+    // Final read+CAS+write under the shared per-graph lock (the same one PUT/Apply take in app.ts): the body
+    // was built from `current`, so if the file moved since that read, writing it would silently drop the
+    // other writer's changes. Refuse instead and let the Architect re-read and call edit_graph again.
+    const versionOf = (g: Graph | null) => (g && Number.isInteger(g.version) && g.version >= 1 ? g.version : 1);
+    return withGraphLock(projectDir, graphName, async (): Promise<EditGraphResult> => {
+      const onDisk = await readJson<Graph>(graphJsonPath(projectDir, graphName)).catch(() => null);
+      if (!onDisk || versionOf(onDisk) !== versionOf(current)) {
+        return { ok: false, text: `graph "${graphName}" changed since you read it (you read v${versionOf(current)}, it is now v${onDisk ? versionOf(onDisk) : "missing"}): your edit was not applied. Re-read .graph/${graphName}/graph.json and call edit_graph again with the complete updated graph.` };
+      }
+      const graph = { ...checked.graph, version: versionOf(current) + 1 };
+      const diff = diffGraphs(onDisk, graph);
+      await writeAtomic(graphJsonPath(projectDir, graphName), JSON.stringify(graph, null, 2) + "\n");
+      log(`graph "${graphName}" edited by the Architect: v${graph.version}`);
+      return { ok: true, text: `graph edited (v${graph.version}, ${graph.nodes.length} nodes, ${graph.edges.length} edges)`, graph, diff };
+    });
   };
 }
 

@@ -12,7 +12,7 @@ export type NodeIsolation = "container" | "host";
 export interface LaneInfo {
   /** Stable id from app/src/shared/lanes.ts. */
   id: string;
-  /** Absolute clone directory under <graphview data>/lanes/<project hash>/<graph>/<lane>. */
+  /** Absolute clone directory: ~/.local/share/graphview/<project id>/lanes/<project id>/<graph>/<lane>. */
   dir: string;
   /** "host" when this lane's current node opted out of containers. */
   isolation: NodeIsolation;

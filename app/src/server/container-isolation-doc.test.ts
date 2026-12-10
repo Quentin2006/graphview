@@ -1,0 +1,70 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+
+// Q-10: docs/container-isolation.md must describe the lane/graph-PR model in the code,
+// not the removed per-node PR + reviewer-rounds model.
+const doc = readFileSync(new URL("../../../docs/container-isolation.md", import.meta.url), "utf8");
+const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), "utf8");
+
+describe("container-isolation spec vs the code", () => {
+  it("does not describe the removed per-node PR/review types and settings", () => {
+    expect(doc).not.toMatch(/\b(NodePrRecord|ReviewRound|reviewRounds|reviewModel|reviewRequested|postReview)\b/);
+    expect(doc).not.toMatch(/review\?: boolean/);
+    expect(doc).not.toContain("gh pr review");
+    expect(doc).not.toMatch(/Per-node commit \+ PR/);
+  });
+
+  it("describes the current model: lane branches, one graph PR, host-gate submit_review", () => {
+    expect(doc).toContain("no per-node PR");
+    expect(doc).toContain("GraphPrInfo");
+    expect(doc).toContain("gv/<graph>/l/<lane>");
+    expect(doc).toContain("host-gate");
+    expect(doc).toContain("GraphNode` has no `review` field");
+  });
+
+  it("matches the shared sources it cites", () => {
+    const runstate = read("../shared/runstate.ts");
+    const types = read("../shared/types.ts");
+    const settings = read("../shared/settings.ts");
+    // The removed model really is gone from the code the doc must match.
+    for (const src of [runstate, types, settings])
+      expect(src).not.toMatch(/\b(NodePrRecord|ReviewRound|reviewRounds|reviewModel|reviewRequested)\b/);
+    expect(types).not.toMatch(/\breview\?:/);
+    expect(runstate).toContain("GraphPrInfo");
+    expect(settings).toContain("hostReview");
+  });
+
+  it("matches the GitHub API signatures it documents", () => {
+    const github = read("./engine/github.ts");
+    const pushBranchArgs = (src: string) => {
+      const match = src.match(/pushBranch\(args: \{([\s\S]*?)\}\)/);
+      if (!match) throw new Error("pushBranch args not found");
+      return match[1];
+    };
+    const documented = pushBranchArgs(doc);
+    // Every parameter the code takes, with its optionality and type, is in the doc.
+    for (const [, name, optional, type] of pushBranchArgs(github).matchAll(/(\w+)(\?)?: (\w+)/g))
+      expect(documented).toContain(`${name}${optional ?? ""}: ${type}`);
+  });
+
+  it("matches the gitflow and host-gate APIs it names", () => {
+    const gitflow = read("./engine/gitflow.ts");
+    const run = read("./engine/run.ts");
+    // Removed gitflow APIs must not come back into the code or the doc.
+    for (const gone of ["createLaneClone", "createForkBranch", "mergeForkBranches"]) {
+      expect(gitflow).not.toContain(`function ${gone}`);
+      expect(doc).not.toContain(gone);
+    }
+    // Every gitflow function the doc names exists in gitflow.ts.
+    for (const name of ["attachLaneClone", "mergeInLane", "mergeIntoTarget", "deleteGraphBranches"]) {
+      expect(doc).toContain(name);
+      expect(gitflow).toContain(`function ${name}`);
+    }
+    // A deny is final; only a missing verdict falls through to the user gate, and checks
+    // (including milestone checks) take the same gate.
+    expect(run).toMatch(/decision === "deny"\)\s*\{\s*return/);
+    expect(doc).not.toMatch(/deny \(or no verdict\)/i);
+    expect(doc).toMatch(/milestone checks/i);
+    expect(doc).toMatch(/deny[^.]*\bis final\b/i);
+  });
+});

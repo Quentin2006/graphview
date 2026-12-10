@@ -1258,7 +1258,14 @@ export function createRunEngine(opts: RunEngineOptions): {
     pushInbox(state, { ...item, kind: "held", resolved: false });
 
   /** Gate signal key for a held inbox id: `held-check-7` → `held-check.7`, `held-check-host-7` → `held-check-host.7` (legacy `held-7` → `held.7`), so decideHeld resolves the gate the item was created for. */
-  const heldSignalKey = (id: string): string => id.replace(/-(\d+)$/, ".$1");
+  const heldSignalKey = (id: string): string => {
+    const m = /-(\d+)(?:-([0-9a-f]+))?$/.exec(id);
+    return m ? `${id.slice(0, m.index)}.${m[1]}${m[2] ? `.${m[2]}` : ""}` : id;
+  };
+
+  /** Bind a held check gate to the exact command shown on its card: a wake re-reads graph.json, so an
+   *  edited check must park again (new key, new card) instead of reusing an allowance for another command. */
+  const checkGateSuffix = (command: string): string => createHash("sha256").update(command).digest("hex").slice(0, 32);
 
   /** Terminal failures still go to the shared inbox. A failed condition has no live route. */
   function failNode(state: RunDocState, nodeId: string, why: string): void {
@@ -2416,7 +2423,8 @@ export function createRunEngine(opts: RunEngineOptions): {
         const cls = classify(node.output.check);
         if (cls.block) return holdCheck(`Check command blocked: ${cls.block} (${node.output.check})`);
         if (cls.hold) {
-          const key = `held-check.${api.taskId}`;
+          const suffix = checkGateSuffix(node.output.check);
+          const key = `held-check.${api.taskId}.${suffix}`;
           const state = await api.readSignal(GateDecision, key, context);
           if (state?.kind === "value" && !state.value.allow) return holdCheck(`The user denied the check command: ${node.output.check}`);
           if (state === undefined) {
@@ -2442,7 +2450,7 @@ export function createRunEngine(opts: RunEngineOptions): {
               await api.commit(async (tx) => {
                 const doc = await runDoc(tx, name);
                 pushInbox(doc, {
-                  id: `held-check-${api.taskId}`, kind: "held", node: where.node,
+                  id: `held-check-${api.taskId}-${suffix}`, kind: "held", node: where.node,
                   conversationId: Number(api.conversationId), taskId: Number(api.taskId),
                   text: node.output.check!, reason: "risky check command", resolved: false,
                 });
@@ -2477,7 +2485,8 @@ export function createRunEngine(opts: RunEngineOptions): {
               // Same fail-closed fallback as the milestone check, but its OWN gate: an Allow of the
               // risky-check gate above (user or auto-reviewer) never counts as consent to run
               // candidate code on the host — this fallback is always presented separately.
-              const key = `held-check-host.${api.taskId}`;
+              const suffix = checkGateSuffix(node.output.check);
+              const key = `held-check-host.${api.taskId}.${suffix}`;
               const gate = await api.readSignal(GateDecision, key, context);
               if (gate?.kind === "value" && !gate.value.allow)
                 return failCheck(`Milestone check container unavailable (${result.containerUnavailable}) and the user denied running it on the host: ${node.output.check}`);
@@ -2485,7 +2494,7 @@ export function createRunEngine(opts: RunEngineOptions): {
                 await api.commit(async (tx) => {
                   const doc = await runDoc(tx, name);
                   pushInbox(doc, {
-                    id: `held-check-host-${api.taskId}`, kind: "held", node: where.node,
+                    id: `held-check-host-${api.taskId}-${suffix}`, kind: "held", node: where.node,
                     conversationId: Number(api.conversationId), taskId: Number(api.taskId),
                     text: node.output.check!, reason: "run milestone check on host (container unavailable)", resolved: false,
                   });
@@ -2591,7 +2600,8 @@ export function createRunEngine(opts: RunEngineOptions): {
               // Fail closed: candidate code must not run on the host because Podman/a container
               // happened to be unavailable. The host fallback has its OWN gate: a risky-check
               // Allow above (user or auto-reviewer) never counts as consent for the host run.
-              const key = `held-check-host.${api.taskId}`;
+              const suffix = checkGateSuffix(node.output.check);
+              const key = `held-check-host.${api.taskId}.${suffix}`;
               const state = await api.readSignal(GateDecision, key, context);
               if (state?.kind === "value" && !state.value.allow)
                 return failCheck(`Milestone check container unavailable (${result.containerUnavailable}) and the user denied running it on the host: ${node.output.check}`);
@@ -2599,7 +2609,7 @@ export function createRunEngine(opts: RunEngineOptions): {
                 await api.commit(async (tx) => {
                   const doc = await runDoc(tx, name);
                   pushInbox(doc, {
-                    id: `held-check-host-${api.taskId}`, kind: "held", node: where.node,
+                    id: `held-check-host-${api.taskId}-${suffix}`, kind: "held", node: where.node,
                     conversationId: Number(api.conversationId), taskId: Number(api.taskId),
                     text: node.output.check!, reason: "run milestone check on host (container unavailable)", resolved: false,
                   });

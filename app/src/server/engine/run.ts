@@ -5394,6 +5394,8 @@ Do the work now.`;
           if (!r) continue;
           r.status = "waiting";
           r.route = null; r.routeReason = null; r.loopPending = false; r.submitted = false;
+          // Fresh budget and handoff, like resetLoop: stale raise counts would trip the next pass.
+          r.loopPasses = {}; r.checkFailures = 0; r.loopNote = null; r.loopCompactionId = null;
           r.seq = (r.seq ?? 0) + 1;
           r.notifyKey = `node.${id}.${r.seq}`;
           reuseConversation(r, null);

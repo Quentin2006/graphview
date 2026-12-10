@@ -824,11 +824,13 @@ function safeFile(root: string, rel: string): boolean {
   const p = normalizePath(rel);
   if (pathProblem(p, "output")) return false;
   const base = resolve(root);
+  // A root that already ends in the separator ("/", "C:\\") must not get a second one: "//" matches nothing.
+  const under = (x: string) => x === base || x.startsWith(base.endsWith(sep) ? base : base + sep);
   const full = resolve(base, p);
-  if (full !== base && !full.startsWith(base + sep)) return false;
+  if (!under(full)) return false;
   try {
     const real = realpathSync(full);
-    if (real !== base && !real.startsWith(base + sep)) return false;
+    if (!under(real)) return false;
     return lstatSync(full).isFile();
   } catch { return false; }
 }

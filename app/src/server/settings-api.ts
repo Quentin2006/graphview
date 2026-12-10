@@ -499,35 +499,55 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
   api.post("/endpoints/probe", async (c) => {
     const b = await body(c);
     if (!b) return bad(c, "body must be a JSON object");
-    const url = checkBaseUrl(b.baseUrl);
-    if (!url.ok) return bad(c, url.errors);
+    // With endpointId, only that custom endpoint's stored key may be reused, and only against its
+    // stored baseUrl/api — never an arbitrary credential-store key sent to a caller-supplied URL.
+    let baseUrl: string;
     let api2: EndpointApi = "openai-completions";
-    if (b.api !== undefined) {
-      if (typeof b.api !== "string" || !(ENDPOINT_APIS as readonly string[]).includes(b.api)) return bad(c, `api must be one of ${ENDPOINT_APIS.join(", ")}`);
-      api2 = b.api as EndpointApi;
+    let storedKey: string | undefined;
+    if (b.endpointId !== undefined) {
+      if (typeof b.endpointId !== "string") return bad(c, "endpointId must be a string");
+      const ep = settings.endpoint(b.endpointId);
+      if (!ep) return bad(c, `no such endpoint "${b.endpointId}"`, 404);
+      baseUrl = ep.baseUrl;
+      api2 = ep.api;
+      if (b.baseUrl !== undefined) {
+        const url = checkBaseUrl(b.baseUrl);
+        if (!url.ok) return bad(c, url.errors);
+        if (url.value !== ep.baseUrl)
+          return bad(c, "baseUrl does not match the endpoint named by endpointId; save the endpoint first or probe without endpointId");
+      }
+      if (b.api !== undefined && b.api !== ep.api)
+        return bad(c, "api does not match the endpoint named by endpointId; save the endpoint first or probe without endpointId");
+      const cred = await store.read(ep.id).catch(() => undefined);
+      if (cred?.type === "api_key" && cred.key) storedKey = cred.key;
+    } else {
+      const url = checkBaseUrl(b.baseUrl);
+      if (!url.ok) return bad(c, url.errors);
+      baseUrl = url.value;
+      if (b.api !== undefined) {
+        if (typeof b.api !== "string" || !(ENDPOINT_APIS as readonly string[]).includes(b.api)) return bad(c, `api must be one of ${ENDPOINT_APIS.join(", ")}`);
+        api2 = b.api as EndpointApi;
+      }
     }
     let key: string | undefined;
     if (b.apiKey !== undefined && b.apiKey !== null && b.apiKey !== "") key = checkApiKey(b.apiKey);
-    else if (typeof b.endpointId === "string") {
-      const cred = await store.read(b.endpointId).catch(() => undefined);
-      if (cred?.type === "api_key" && cred.key) key = cred.key;
-    }
+    else key = storedKey;
     const headers = endpointListHeaders(api2, key);
     let res: Response;
     try {
-      res = await doFetch(`${url.value}/models`, { headers, signal: AbortSignal.timeout(probeTimeout), redirect: "manual" });
+      res = await doFetch(`${baseUrl}/models`, { headers, signal: AbortSignal.timeout(probeTimeout), redirect: "manual" });
     } catch (e) {
       const timedOut = e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError");
-      return bad(c, timedOut ? `no answer from ${url.value} within ${Math.round(probeTimeout / 1000)}s` : `cannot reach ${url.value}`, 502);
+      return bad(c, timedOut ? `no answer from ${baseUrl} within ${Math.round(probeTimeout / 1000)}s` : `cannot reach ${baseUrl}`, 502);
     }
-    if (!res.ok) return bad(c, `${url.value}/models answered ${res.status}${res.status === 401 || res.status === 403 ? " (check the API key)" : ""}`, 502);
+    if (!res.ok) return bad(c, `${baseUrl}/models answered ${res.status}${res.status === 401 || res.status === 403 ? " (check the API key)" : ""}`, 502);
     let text: string;
     try { text = await res.text(); } catch { return bad(c, "the server closed the connection", 502); }
     if (text.length > PROBE_MAX_BYTES) return bad(c, "the model list is too large", 502);
     let json: unknown;
-    try { json = JSON.parse(text); } catch { return bad(c, `${url.value}/models did not return JSON`, 502); }
+    try { json = JSON.parse(text); } catch { return bad(c, `${baseUrl}/models did not return JSON`, 502); }
     const result = parseEndpointModelList(json);
-    if (!result) return bad(c, `${url.value}/models did not return a model list`, 502);
+    if (!result) return bad(c, `${baseUrl}/models did not return a model list`, 502);
     return c.json(result);
   });
 

@@ -13,7 +13,8 @@ export const ROW_GAP = 44;
 /** dagre's order phase recurses once per rank and overflows the stack around 1800 nodes. */
 export const MAX_DAGRE_NODES = 1500;
 
-const BASE_INSET = 12; // .node horizontal padding
+const BASE_INSET = 12; // .node horizontal padding (--card-inset default)
+const MAX_TITLE_LINES = 2; // .node .tt is clamped with -webkit-line-clamp: 2
 const CHARS_PER_LINE = 28; // ~12.5px font in the title column of a 240px card
 const CHAR_W = 240 / CHARS_PER_LINE;
 const LINE_H = 17;
@@ -22,9 +23,9 @@ const DETAIL_H = 15; // one truncated mono line for kind details
 
 /** Approximate rendered height of a card whose title wraps; shaped cards have less usable width. */
 export function estimateNodeHeight(title: string, detail: boolean | number = false, node?: GraphNode): number {
-  // Always count the card padding; shaped cards additionally reserve room for
-  // their slanted sides / notch (see shapes.ts shapeTextInset).
-  const inset = BASE_INSET + (node ? shapeTextInset(nodeShape(node)) : 0);
+  // canvas.css sets --card-inset to the shape inset itself for shaped kinds,
+  // and leaves it at the 12px default otherwise.
+  const inset = (node ? shapeTextInset(nodeShape(node)) : 0) || BASE_INSET;
   const chars = Math.max(12, Math.floor((NODE_W - 2 * inset - 2) / CHAR_W));
   let lines = 0;
   for (const part of title.split("\n")) {
@@ -39,6 +40,8 @@ export function estimateNodeHeight(title: string, detail: boolean | number = fal
     }
     lines += n;
   }
+  // The title is visually clamped, so extra estimated lines reserve no space.
+  lines = Math.min(lines, MAX_TITLE_LINES);
   return Math.max(NODE_H, Math.max(1, lines) * LINE_H + CHROME_H) + Number(detail) * DETAIL_H;
 }
 

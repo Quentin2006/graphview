@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { agent, deliveryFixture, edge, graphOf, milestone, until } from "../testing/delivery.ts";
 import { setRunSettings } from "./settings.ts";
@@ -231,6 +231,25 @@ it("runs a dependency-using milestone check on the host fallback with seeded nod
   const run = await fixture.done();
   expect(run.nodes.m.status).toBe("done");
   expect(fixture.git(["show", "main:a.txt"])).toBe("visible diff");
+});
+
+it("seeds dependencies at the canonical project path when PROJECT_DIR is a symlink", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  const m = milestone("m");
+  // The worktree's node_modules link must name the path the container mounts (the real one).
+  m.output.check = `test "$(readlink node_modules)" = "$GV_EXPECT_DEPS" && node -e "require('pkg')"`;
+  fixture = deliveryFixture(withReview(m));
+  installPkg(fixture);
+  vi.stubEnv("GV_EXPECT_DEPS", realpathSync(join(fixture.repo, "node_modules")));
+  const alias = join(fixture.root, "repo-alias");
+  symlinkSync(fixture.repo, alias, "dir");
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  await fixture.open({ projectDir: alias });
+  await fixture.start();
+  const held = await fixture.inbox("m", "held");
+  await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
 });
 
 it("runs the milestone check on the host only after Allow when no check container is available", async () => {

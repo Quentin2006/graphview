@@ -1116,6 +1116,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     raise(state, nodeId, "node-failed", why);
     const rec = state.nodes[nodeId];
     rec.status = "failed";
+    rec.stopped = false;
     rec.finishedAt = new Date().toISOString();
   }
 
@@ -1134,6 +1135,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (r.attempt >= r.maxAttempts) {
       raise(d, nodeId, "max-attempts", `Attempt ${r.attempt} reached the limit (${r.maxAttempts}). ${why}`);
       r.status = "needs-user";
+      r.stopped = false;
       r.finishedAt = new Date().toISOString();
     } else if (retryableKinds.has(r.kind)) {
       r.attempt += 1;
@@ -1141,6 +1143,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       r.checkpointStartSha = null;
       r.checkpointLastSha = null;
       r.status = "waiting";
+      r.stopped = false;
       r.failure = why;
       r.nextNotes = repairNotes(why, r.kind);
       r.submitted = false;
@@ -1162,6 +1165,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       if (forceHold || r.checkFailures % runSettings().raiseAfter === 0) raise(d, nodeId, "check-failed", why);
       else if (r.conversationId !== null) {
         r.status = "waiting";
+        r.stopped = false;
         r.submitted = false;
         r.failure = why;
       }
@@ -1179,6 +1183,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     const rec = doc.nodes[nodeId];
     if (!rec) return;
     rec.status = "done";
+    rec.stopped = false;
     rec.summary = summary;
     rec.outputFiles = files;
     rec.finishedAt = new Date().toISOString();
@@ -2245,6 +2250,7 @@ export function createRunEngine(opts: RunEngineOptions): {
               r.workspaceDir = projectDir;
               r.reviewSnapshot = null;
               r.status = "waiting";
+              r.stopped = false;
               r.submitted = false;
               r.failure = staleNote;
               if (!d.notes.includes(staleNote)) d.notes.push(staleNote);
@@ -2278,6 +2284,7 @@ export function createRunEngine(opts: RunEngineOptions): {
             r.workspaceDir = projectDir;
             r.reviewSnapshot = null;
             r.status = "waiting";
+            r.stopped = false;
             r.submitted = false;
             r.failure = `Milestone merge resolved; restarting to review ${graphBranchOf(name)}.`;
           }, ctx);
@@ -3492,6 +3499,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         const d = await runDoc(tx, name);
         if (d.nodes[nodeId]?.status === "running") {
           d.nodes[nodeId].status = "waiting";
+          d.nodes[nodeId].stopped = false;
           d.nodes[nodeId].submitted = false;
           d.nodes[nodeId].resumeAt = null;
           // A deferred join keeps an existing conversation: no transcript is thrown away.
@@ -3803,6 +3811,7 @@ Do the work now.`;
       r.seq += 1;
       r.notifyKey = `node.${id}.${r.seq}`;
       r.status = "waiting";
+      r.stopped = false;
       r.submitted = false;
       r.finishedAt = null;
       r.failure = null;
@@ -4263,6 +4272,7 @@ Do the work now.`;
               const r = d.nodes[id];
               if (r && r.status === "waiting") {
                 r.status = "skipped";
+                r.stopped = false;
                 r.finishedAt = new Date().toISOString();
                 r.summary = "skipped: upstream route was not taken";
               }
@@ -4578,6 +4588,12 @@ Do the work now.`;
         const d = await runDoc(tx, name);
         for (const id of stale) delete d.nodes[id];
       }, ctx);
+      // Resume run: clear user-stopped nodes so the new scheduler restarts them. Not in createRunTask:
+      // wakeRun (used by stopNode itself) recreates the scheduler and must not un-stop a node.
+      await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        for (const r of Object.values(d.nodes)) if (r.status === "waiting") r.stopped = false;
+      }, ctx);
       await createRunTask(name);
       return { ok: true };
     },
@@ -4866,6 +4882,7 @@ Do the work now.`;
             const child = d.nodes[e.to];
             if (e.from !== node || child?.kind !== "condition" || child.status === "running" || child.loopPending) continue;
             child.status = "waiting";
+            child.stopped = false;
             child.route = null;
             child.routeReason = null;
             child.summary = null;
@@ -4881,7 +4898,7 @@ Do the work now.`;
             roots.push(e.to);
           }
           const statuses = Object.fromEntries(Object.entries(d.nodes).map(([id, entry]) => [id, entry.status]));
-          for (const id of reopenSkipped(graph, roots, statuses)) d.nodes[id].status = "waiting";
+          for (const id of reopenSkipped(graph, roots, statuses)) { const reopened = d.nodes[id]; if (reopened) { reopened.status = "waiting"; reopened.stopped = false; } }
         }
         r.status = "waiting";
         r.stopped = false;
@@ -4979,7 +4996,7 @@ Do the work now.`;
         }
         // Routes reopened by resetting a condition in the closure (retryNode does the same).
         for (const id of reopenSkipped(graph, reset, statuses)) {
-          if (d.nodes[id]) d.nodes[id].status = "waiting";
+          if (d.nodes[id]) { d.nodes[id].status = "waiting"; d.nodes[id].stopped = false; }
           if (!seen.has(id)) { seen.add(id); reset.push(id); }
         }
         if (d.status === "attention" || d.status === "done") d.status = "running";

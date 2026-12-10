@@ -8,7 +8,8 @@ MODE="${1:-all}"
 case "$MODE" in typecheck|coverage|build|chromium|visual|all) ;; *) echo "usage: $0 [all|typecheck|coverage|build|chromium|visual]" >&2; exit 2;; esac
 [[ $# -le 1 ]] || { echo "single suite only" >&2; exit 2; }
 # Optional CI sharding: QA_VITEST_SHARD=i/n, QA_PLAYWRIGHT_SHARD=i/n (invalid values fail the suite).
-vitest_args=(); [[ -n "${QA_VITEST_SHARD:-}" ]] && vitest_args=(--shard="$QA_VITEST_SHARD")
+# Sharded coverage caps workers at 2: a shard concentrates heavy spawn-bound test files, and at full parallelism the podman spawn-probe test exceeds Vitest's 5s default timeout under CI load (see bugqueue ticket).
+vitest_args=(); [[ -n "${QA_VITEST_SHARD:-}" ]] && vitest_args=(--shard="$QA_VITEST_SHARD" --maxWorkers=2)
 playwright_args=(); [[ -n "${QA_PLAYWRIGHT_SHARD:-}" ]] && playwright_args=(--shard="$QA_PLAYWRIGHT_SHARD")
 
 fail=0

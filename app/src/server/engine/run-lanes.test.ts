@@ -213,6 +213,17 @@ describe("lane engine", () => {
     setNodeFileRoots(42, undefined);
   }, 90_000);
 
+  it("refuses to start a graph whose graph.json declares an unsafe mount", async () => {
+    await setup({ name: "g", goal: "unsafe mount", version: 1, edges: [], nodes: [
+      node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"], {
+        mounts: [{ path: "/etc/shadow", mode: "ro", why: "needs to read the shadow file" }],
+      }),
+    ] });
+    const started = await post("/api/graphs/g/run");
+    expect(started.status).toBe(409);
+    expect(started.body.errors.join(" ")).toMatch(/unsafe mount/);
+  }, 90_000);
+
   it("Podman missing blocks a container run with setup instructions, not a host-only graph", async () => {
     process.env.GV_TEST_HOST_ISOLATION = "0";
     process.env.GV_TEST_FAKE_PODMAN = "missing";

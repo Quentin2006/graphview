@@ -21,7 +21,7 @@ export interface TestFixtures {
   openGraph(name: string): Promise<void>;
   architectSend(text: string): Promise<void>;
   architectApply(): Promise<void>;
-  waitFor<T>(read: () => Promise<T> | T, predicate: (value: T) => boolean, message?: string): Promise<T>;
+  waitFor<T>(read: () => Promise<T> | T, predicate: (value: NoInfer<T>) => boolean, message?: string): Promise<T>;
   restartServer(): Promise<void>;
 }
 
@@ -83,7 +83,7 @@ export const test = base.extend<TestFixtures>({
     await page.getByRole("button", { name: "Apply", exact: true }).click();
     await expect(page.getByText("Proposal applied — review git diff and commit it yourself.")).toBeVisible();
   },
-  waitFor: async ({}, use) => use(async <T,>(read: () => Promise<T> | T, predicate: (value: T) => boolean, message = "Condition not met before timeout") => {
+  waitFor: async ({}, use) => use(async <T,>(read: () => Promise<T> | T, predicate: (value: NoInfer<T>) => boolean, message = "Condition not met before timeout") => {
     let last: T;
     const deadline = Date.now() + 20_000;
     do { last = await read(); if (predicate(last)) return last; await new Promise((resolve) => setTimeout(resolve, 100)); } while (Date.now() < deadline);
@@ -95,4 +95,4 @@ export const test = base.extend<TestFixtures>({
   }),
 });
 
-export { Browser, Page };
+export type { Browser, Page };

@@ -24,6 +24,7 @@ import { filterMentions, insertMention, mentionQueryAt, splitMentions, type Ment
 import { ContainerView, PrChip } from "./ContainerView.tsx";
 import { HtmlPreview } from "./HtmlPreview.tsx";
 import { containerShortName, effectiveIsolation } from "./container.ts";
+import { createDraftPersist, type DraftPersist } from "./draftPersist.ts";
 
 const errText = (e: unknown): string => humanError(e);
 
@@ -59,14 +60,17 @@ function lsDraftText(key: string): string {
 }
 /** Persist a composer text debounced; an empty text clears the saved draft immediately. */
 function usePersistDraftText(key: string, value: string) {
+  const persist = useRef<DraftPersist | null>(null);
+  if (!persist.current) persist.current = createDraftPersist((k, v) => {
+    try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* storage unavailable */ }
+  });
   useEffect(() => {
-    if (!value) { lsDraftRemove(key); return; }
-    if (value.length > DRAFT_CAP) return; // skip persist: oversized drafts stay out of localStorage
-    const t = window.setTimeout(() => {
-      try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* storage unavailable */ }
-    }, 300);
-    return () => window.clearTimeout(t);
+    if (!value) { persist.current!.cancel(); lsDraftRemove(key); return; }
+    if (value.length > DRAFT_CAP) { persist.current!.cancel(); return; } // skip persist: oversized drafts stay out of localStorage
+    persist.current!.schedule(key, value);
   }, [key, value]);
+  // The panel is remounted by key on graph/node switches: write the pending edit instead of dropping it.
+  useEffect(() => () => persist.current!.flush(), [key]);
 }
 
 /** "anthropic/claude-sonnet-4-5" -> its display name from the model list, else the part after the slash. */
@@ -681,7 +685,7 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
         </div>
         {!proposal && graph.nodes.length > 0 && <div className="meta">{graph.nodes.length} nodes</div>}
       </div>
-      <div id="convo" ref={scroll.ref} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}>
+      <div className="convo" ref={scroll.ref} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}>
         <div className="col">
           {items.length === 0 && !actions?.length && queue.visible.length === 0 && <div className="msg sys">{readOnly ? "No Architect history." : busy ? "The Architect is reading the project…" : "Send a message to plan your graph."}</div>}
           <Conversation items={items} actions={actions} raises={raises} locals={queue.visible} uploadUrl={client.uploadUrl} skillNames={skillNames} />
@@ -865,7 +869,7 @@ export function NewGraphPanel({ client, onCreated, onCreatedAndDraft, onOpenSett
             : <Chip color="var(--done)" label="ready" />}
         </div>
       </div>
-      <div id="convo" ref={convo}>
+      <div className="convo" ref={convo}>
         <div className="col">
           {pending === null
             ? <div className="empty-new">
@@ -1499,7 +1503,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, inbox, o
             }}>{t.label}{t.id === "run" && needsUser && nodeTab !== "run" && <span className="bang" title="Needs you" aria-label="Needs you">!</span>}</button>
         ))}
       </div>}
-      <div id="convo" ref={scroll.ref} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}><div className="col">
+      <div className="convo" ref={scroll.ref} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}><div className="col">
         {/* While editing the editor owns the whole body: no conversation, results or dock beneath it. */}
         <div id="node-panel-run" role="tabpanel" aria-labelledby="node-tab-run" hidden={nodeTab !== "run"}>
           {editing ? <GraphNodeEditor client={client} graph={graph} node={node} models={models} locked={runLocked || !!graphRunning} graphKey={draftGk}

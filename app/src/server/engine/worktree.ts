@@ -189,7 +189,7 @@ export async function addWorktree(repoDir: string, path: string, commit: string,
 }
 
 /** Recursively find node_modules directories up to depth 3, skipping .git and not descending into node_modules. */
-async function findNodeModules(dir: string, depth: number, base: string, found: string[]): Promise<void> {
+export async function findNodeModules(dir: string, depth: number, base: string, found: string[]): Promise<void> {
   if (depth > 3) return;
   let entries: Dirent[];
   try {

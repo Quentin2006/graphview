@@ -534,7 +534,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         if (!source) return c.json({ errors: ["no such graph"] }, 404);
         const wanted = wantedName ?? (sanitizeName(`${name}-copy`) || `${name}-copy`);
         const newName = uniqueName(wanted, await graphNames());
-        const checked = validateGraph({ ...source, name: newName });
+        const checked = validateGraph({ ...loadGraph(source).graph, name: newName });
         if (!checked.ok) return c.json({ errors: checked.errors }, 400);
         const title = explicit ? humanizeGraphId(newName)
           : `${metaFields(await readMeta(name)).title ?? humanizeGraphId(name)} copy`;
@@ -569,7 +569,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       if (wanted === "library") wanted = "library-graph";
       return keyed(wanted, async () => {
         const newName = uniqueName(wanted, await graphNames());
-        const checked = validateGraph({ ...rec, name: newName });
+        const checked = validateGraph({ ...loadGraph(rec).graph, name: newName });
         if (!checked.ok) return c.json({ errors: checked.errors }, 400);
         const title = humanizeGraphId(newName);
         const destDir = join(projectDir, ".graph", newName);

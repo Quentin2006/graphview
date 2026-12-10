@@ -356,9 +356,11 @@ describe("node kinds and fork edges", () => {
   it("rejects every global Run setting on a graph and on a node", () => {
     for (const k of [...RUN_SETTINGS_KEYS, "resumeDelays"]) {
       const onGraph = { ...base([node("a", [], ["a.md"])], []), [k]: 1 };
-      expect(errs(onGraph).join("\n"), `graph.${k}`).toContain(k);
+      // parallelCap already has its own removal error on a graph; every other key must hit the run-setting error.
+      expect(errs(onGraph).join("\n"), `graph.${k}`).toMatch(k === "parallelCap" ? /parallelCap was removed/ : /is a global Run setting/);
       const onNode = base([withKind(node("a", [], ["a.md"]), { [k]: 1 } as any)], []);
-      expect(errs(onNode).join("\n"), `node.${k}`).toContain(k);
+      // maxAttempts already has its own removal error on a node.
+      expect(errs(onNode).join("\n"), `node.${k}`).toMatch(k === "maxAttempts" ? /"maxAttempts" was removed/ : /is a global Run setting/);
     }
     // the aliases/keys that used to be accepted keep a clean graph valid
     expect(errs(base([node("a", [], ["a.md"])], []))).toEqual([]);

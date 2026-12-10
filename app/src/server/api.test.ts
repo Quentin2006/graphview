@@ -202,6 +202,31 @@ describe("API", () => {
     expect((await postImport({ graph: "nope" })).status).toBe(400);
   });
 
+  it("POST duplicate and import tolerate stored graphs that still carry global Run settings", async () => {
+    const g = JSON.parse(readFileSync(join(dir, ".graph/recipe-app-v1/graph.json"), "utf8"));
+    g.name = "old-graph";
+    g.checkTimeoutSec = 30;
+    g.nodes[0].raiseAfter = 3;
+    mkdirSync(join(dir, ".graph/old-graph"), { recursive: true });
+    writeFileSync(join(dir, ".graph/old-graph/graph.json"), JSON.stringify(g));
+
+    const dup = await app.request("/api/graphs/old-graph/duplicate", {
+      method: "POST", headers: { "content-type": "application/json" }, body: "{}",
+    });
+    expect(dup.status).toBe(201);
+    const copy = JSON.parse(readFileSync(join(dir, ".graph/old-graph-copy/graph.json"), "utf8"));
+    expect(copy.checkTimeoutSec).toBeUndefined();
+    expect(copy.nodes[0].raiseAfter).toBeUndefined();
+
+    const imp = await app.request("/api/graphs/import", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ graph: g }),
+    });
+    expect(imp.status).toBe(201);
+    const imported = JSON.parse(readFileSync(join(dir, `.graph/${(await imp.json()).name}/graph.json`), "utf8"));
+    expect(imported.checkTimeoutSec).toBeUndefined();
+    expect(imported.nodes[0].raiseAfter).toBeUndefined();
+  });
+
   it("POST /run/stop reuses pauseRun under the keyed lock (503 without engine, 404 unknown, 409 not running)", async () => {
     // No engine on the default test app.
     expect((await app.request("/api/graphs/recipe-app-v1/run/stop", { method: "POST" })).status).toBe(503);

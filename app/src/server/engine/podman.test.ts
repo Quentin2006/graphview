@@ -336,6 +336,30 @@ describe("ensureImage", () => {
     expect(fromFile).toEqual({ ok: true, tag: result.tag, hash: result.hash, rebuilt: false });
   });
 
+  it("bundled Dockerfile selects the Node tarball by build architecture", async () => {
+    const text = await readFile(new URL("../../../docker/Dockerfile", import.meta.url).pathname, "utf8");
+    expect(text).toContain("ARG TARGETARCH\n");
+    expect(text).toContain("dpkg --print-architecture");
+    expect(text).toContain("amd64) node_arch=x64");
+    expect(text).toContain("arm64) node_arch=arm64");
+    expect(text).toContain("Unsupported architecture");
+    expect(text).not.toContain("linux-x64.tar.xz");
+  });
+
+  it("bundled Dockerfile pins the base image by digest and verifies the Node tarball before extracting it", async () => {
+    const text = await readFile(new URL("../../../docker/Dockerfile", import.meta.url).pathname, "utf8");
+    expect(text).toMatch(/^FROM debian:stable-slim@sha256:[0-9a-f]{64}$/m);
+    expect(text).not.toMatch(/^FROM debian:stable-slim\s*$/m);
+    const download = text.indexOf("node-v${NODE_VERSION}-linux-${node_arch}.tar.xz");
+    const sums = text.indexOf("SHASUMS256.txt");
+    const verify = text.indexOf("sha256sum -c");
+    const extract = text.indexOf("tar -xJf");
+    expect(download).toBeGreaterThan(-1);
+    expect(sums).toBeGreaterThan(download);
+    expect(verify).toBeGreaterThan(sums);
+    expect(extract).toBeGreaterThan(verify);
+  });
+
   it("falls back to the bundled Dockerfile", async () => {
     const root = await temp();
     const bundled = join(root, "Dockerfile");

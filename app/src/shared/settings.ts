@@ -97,6 +97,7 @@ export interface NumberSpec { default: number; min: number; max: number; unit?: 
 export const RUN_NUMBER_SPECS = {
   maxAttempts: { default: 10, min: 1, max: 100, label: "Max attempts per node" },
   raiseAfter: { default: 3, min: 1, max: 50, label: "Raise to the Architect after N failures" },
+  loopBudget: { default: 10, min: 1, max: 100, label: "Stop a loop after N passes" },
   parallelCap: { default: 2, min: 1, max: 16, label: "Nodes running at once" },
   checkTimeoutSec: { default: 600, min: 1, max: 3600, unit: "seconds", label: "Check command: timeout" },
   // file tools (confined read/list/search)

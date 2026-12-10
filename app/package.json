@@ -16,7 +16,10 @@
     "pree2e": "vite build",
     "e2e": "playwright test --config=e2e/playwright.config.ts",
     "login": "node scripts/login.ts",
-    "screenshot": "npm run build && node scripts/screenshot.ts"
+    "screenshot": "npm run build && node scripts/screenshot.ts",
+    "bench": "node bench/bench.ts",
+    "bench:list": "node bench/bench.ts --list",
+    "bench:smoke": "node bench/bench.ts --faux --case smoke-linear"
   },
   "dependencies": {
     "@dagrejs/dagre": "3.1.4",

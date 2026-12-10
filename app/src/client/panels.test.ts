@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import type { Graph, GraphNode } from "../shared/types.ts";
 import { projectApi } from "./api.ts";
 import { diffGraph } from "../shared/graphdiff.ts";
-import { ArchitectPanel, NodePanel, panelStreamUrl } from "./Panels.tsx";
+import { ArchitectPanel, NewGraphPanel, NodePanel, panelStreamUrl } from "./Panels.tsx";
 import { FieldList, ProposalDiff } from "./ProposalDiff.tsx";
 
 const node: GraphNode = {
@@ -193,6 +193,25 @@ describe("node and Architect controls", () => {
     }));
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*>Apply<\/button>/);
     expect(html).not.toContain("<textarea");
+  });
+
+  it("keeps no duplicate id when the Architect, Node and New graph panels are all mounted", () => {
+    // App keeps the Architect and Node panels mounted together (one hidden), so
+    // their scrolling regions must not share an id.
+    const architect = renderToStaticMarkup(createElement(ArchitectPanel, {
+      client, graph, hasArchitect: true, readOnly: true, proposal: null,
+      onApprove: async () => {}, onDiscard: async () => {}, onRefresh: noop,
+    }));
+    const nodePanel = renderToStaticMarkup(createElement(NodePanel, {
+      client, graph, node, status: "waiting", live: null, inbox: [], onAction: noop, onBack: noop,
+    }));
+    const newGraph = renderToStaticMarkup(createElement(NewGraphPanel, { client, onCreated: noop }));
+    for (const html of [architect, nodePanel, newGraph]) {
+      expect(html).toContain('class="convo"');
+      expect(html).not.toContain('id="convo"');
+    }
+    const ids = [architect, nodePanel, newGraph].join("").match(/ id="[^"]+"/g) ?? [];
+    expect(ids).toHaveLength(new Set(ids).size);
   });
 
   it("releases the SSE connection of a kept-mounted panel while it is hidden", () => {

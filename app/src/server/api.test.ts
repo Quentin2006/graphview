@@ -150,6 +150,42 @@ describe("API", () => {
     expect((await dup("..%2Fetc")).status).toBe(400);
   });
 
+  it("reserved .graph entries (skills, library, Dockerfile) cannot be created, listed or deleted as graphs", async () => {
+    const skillFile = join(dir, ".graph/skills/my-skill/SKILL.md");
+    mkdirSync(join(dir, ".graph/skills/my-skill"), { recursive: true });
+    writeFileSync(skillFile, "---\nname: my-skill\ndescription: Mine\n---\nBody\n");
+    const post = (p: string, body: unknown) => app.request(p, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+
+    for (const [path, body] of [
+      ["/api/graphs/sample", { name: "skills" }],
+      ["/api/graphs/sample", { name: "Dockerfile" }],
+      ["/api/graphs", { name: "skills", goal: "x" }],
+      ["/api/graphs/recipe-app-v1/duplicate", { newName: "skills" }],
+    ] as const) {
+      const res = await post(path, body);
+      expect(res.status).toBe(400);
+      expect((await res.json()).errors.join(" ")).toMatch(/reserved/);
+    }
+    expect(existsSync(join(dir, ".graph/skills/graph.json"))).toBe(false);
+    expect(existsSync(skillFile)).toBe(true);
+
+    // Generated names are diverted instead of rejected or colliding.
+    const graph = JSON.parse(readFileSync(join(dir, ".graph/recipe-app-v1/graph.json"), "utf8"));
+    const imported = await post("/api/graphs/import", { graph: { ...graph, name: "skills" } });
+    expect(imported.status).toBe(201);
+    expect((await imported.json()).name).toBe("skills-graph");
+    expect(existsSync(join(dir, ".graph/skills-graph/graph.json"))).toBe(true);
+    expect(existsSync(join(dir, ".graph/skills/graph.json"))).toBe(false);
+
+    // The skills store is not a graph, and deleting it as one must not trash it.
+    expect((await (await get("/api/graphs")).json()).map((g: any) => g.name)).not.toContain("skills");
+    expect((await app.request("/api/graphs/skills", { method: "DELETE" })).status).toBe(400);
+    expect(existsSync(skillFile)).toBe(true);
+    expect(existsSync(join(dir, ".graph/.trash"))).toBe(false);
+  });
+
   it("POST duplicate rejects an invalid source graph with 400 and writes nothing", async () => {
     const g = JSON.parse(readFileSync(join(dir, ".graph/recipe-app-v1/graph.json"), "utf8"));
     g.name = "broken-dup";
@@ -200,6 +236,38 @@ describe("API", () => {
 
     expect((await postImport({})).status).toBe(400);
     expect((await postImport({ graph: "nope" })).status).toBe(400);
+  });
+
+  it("POST /graphs/import/url fetches, validates and writes only valid graphs", async () => {
+    const good = JSON.parse(readFileSync(join(dir, ".graph/recipe-app-v1/graph.json"), "utf8"));
+    good.name = "from-url-graph";
+    const bad = { ...good, name: "bad-url-graph", edges: [{ from: "nope", to: good.nodes[0].id, label: "x" }] };
+    const stub = async (input: unknown) => {
+      const url = String(input);
+      if (url.includes("good")) return new Response(JSON.stringify({ graph: good }), { status: 200, headers: { "content-type": "application/json" } });
+      if (url.includes("bad")) return new Response(JSON.stringify(bad), { status: 200 });
+      return new Response("nope", { status: 200 });
+    };
+    const urlApp = createApp({ projectDir: dir, importFetch: stub as typeof fetch });
+    const post = (body: unknown) => urlApp.request("/api/graphs/import/url", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+
+    const okRes = await post({ url: "https://example.com/good.json" });
+    expect(okRes.status).toBe(201);
+    expect((await okRes.json()).name).toBe("from-url-graph");
+    expect(existsSync(join(dir, ".graph/from-url-graph/graph.json"))).toBe(true);
+
+    const badRes = await post({ url: "https://example.com/bad.json" });
+    expect(badRes.status).toBe(400);
+    expect((await badRes.json()).errors.join()).toMatch(/unknown node/);
+    expect(existsSync(join(dir, ".graph/bad-url-graph"))).toBe(false);
+
+    expect((await post({ url: "https://example.com/other.json" })).status).toBe(502); // non-JSON
+    expect((await post({ url: "http://example.com/good.json" })).status).toBe(400); // https only
+    expect((await post({ url: "https://127.0.0.1/good.json" })).status).toBe(400); // private literal
+    expect((await post({})).status).toBe(400);
+    expect((await post({ url: 42 })).status).toBe(400);
   });
 
   it("concurrent duplicate and import requests allocate distinct names instead of overwriting", async () => {
@@ -666,13 +734,30 @@ describe("API", () => {
     });
 
     it("restore 404s for an absent trash entry, 400s for a bad trashId, and 409s when the name was recreated", async () => {
-      expect((await restore("recipe-app-v1", "recipe-app-v1-nope")).status).toBe(404);
+      expect((await restore("recipe-app-v1", "recipe-app-v1-nope")).status).toBe(400); // not a timestamp we generate
+      expect((await restore("recipe-app-v1", "recipe-app-v1-2000-01-01T00-00-00-000Z")).status).toBe(404);
       expect((await restore("recipe-app-v1", "../recipe-app-v1-x")).status).toBe(400);
       const { trashId } = await (await del("recipe-app-v1")).json();
       mkdirSync(join(dir, ".graph/recipe-app-v1"), { recursive: true });
       writeFileSync(join(dir, ".graph/recipe-app-v1/graph.json"), "{}\n");
       expect((await restore("recipe-app-v1", trashId)).status).toBe(409);
       expect(existsSync(join(dir, ".graph/.trash", trashId, "graph.json"))).toBe(true); // trash entry untouched
+    });
+
+    it("restore rejects another graph's trash id that shares a prefix (a-b under a)", async () => {
+      mkdirSync(join(dir, ".graph/a-b"), { recursive: true });
+      writeFileSync(join(dir, ".graph/a-b/graph.json"), JSON.stringify({ name: "a-b" }) + "\n");
+      const { trashId } = await (await del("a-b")).json();
+      expect(trashId).toMatch(/^a-b-/);
+
+      const res = await restore("a", trashId);
+      expect(res.status).toBe(400);
+      expect(existsSync(join(dir, ".graph/a"))).toBe(false);
+      expect(existsSync(join(dir, ".graph/.trash", trashId, "graph.json"))).toBe(true); // trash entry untouched
+
+      // The real owner can still restore it.
+      expect((await restore("a-b", trashId)).status).toBe(200);
+      expect(existsSync(join(dir, ".graph/a-b/graph.json"))).toBe(true);
     });
 
     it("purges trash entries older than 30 days on delete, keeping the fresh one", async () => {

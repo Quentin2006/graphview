@@ -44,7 +44,7 @@ test.describe("Git delivery", () => {
       const graph = {
         ...qaMilestone,
         nodes: qaMilestone.nodes.map((node) => node.id === "finish" ? {
-          ...node, prompt: `DIRECTIVE: WRITE ${output}|Review ${mode}; SUBMIT`, output: { files: [output], summary: true },
+          ...node, prompt: `DIRECTIVE: WRITE ${output}|Review ${mode}; SUBMIT`, output: { files: [output], summary: true as const },
         } : node),
         edges: [{ from: "seed", to: "finish", label: "seed.md" }, { from: "finish", to: "review-gate", label: output }],
       };

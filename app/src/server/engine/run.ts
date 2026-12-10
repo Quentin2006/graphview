@@ -2,8 +2,8 @@
 // the inbox are session document families of the same SQLite file, so a restart resumes the schedule.
 // Agents share durable lane clones along sequential paths. Only milestones deliver the graph to its base.
 import { spawn } from "node:child_process";
-import { existsSync, lstatSync, realpathSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { constants, existsSync, lstatSync, realpathSync } from "node:fs";
+import { lstat, mkdir, mkdtemp, open, readFile, readlink, readdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { withoutAbortSignal, type Context } from "@earendil-works/chord/context";
 import { arr, bool, num, obj, opt, str, union } from "@earendil-works/pi-schema";
@@ -15,11 +15,11 @@ import { createEditTool, createReadTool, createWriteTool } from "@earendil-works
 import picomatch from "picomatch";
 import { runSettings } from "./settings.ts";
 import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
-import { backEdges, effectiveIsolation, loadGraph, loopBody, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
+import { backEdges, effectiveIsolation, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
 import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeUsage, NodeStatus } from "../../shared/runstate.ts";
 import type { CredentialStore, Models } from "@earendil-works/pi-ai";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { STEER_PREFIX, USER_WITH_IMAGES, buildItems, type EntryLike } from "./items.ts";
 import { formatModel, parseModel, type ModelRef } from "./settings.ts";
 import { readJson } from "../fsutil.ts";
@@ -31,7 +31,7 @@ import {
   type ForkDoc, type GraphSetup, type WorkspaceMap,
 } from "./workspaces.ts";
 import { branchRoots, branchChanges, emptyJoinState, groupForJoin, joinInstructions, joinSummary, mergeBranch, pickerFirstMessage, resolverFirstMessage, type JoinState } from "./join.ts";
-import { graphPrInstructions, graphPrMessage, reviewSnapshot, type ReviewSnapshot } from "./milestone.ts";
+import { graphPrBody, graphPrInstructions, graphPrMessage, reviewSnapshot, type ReviewSnapshot } from "./milestone.ts";
 import { addWorktree, gitInfo, removeWorktree, snapshot } from "./worktree.ts";
 import { reopenSkipped, routeNames, routeInstructions, routingPass } from "./condition.ts";
 import {
@@ -39,6 +39,7 @@ import {
   mergeInLane, mergeIntoTarget, rewindLane, stashLane, syncRemoteBranch, systemGitRunner, type GitRunner,
 } from "./gitflow.ts";
 import { detectUnsavedWork, type UnsavedItem } from "./finish-guard.ts";
+import { ensureLaneDeps } from "./deps-cache.ts";
 import {
   createPr, detectGitHub, findGraphPr, mergePr, pushBranch, systemGhRunner, waitForMergeability, type GraphPullRequest, type GhRunner,
 } from "./github.ts";
@@ -297,6 +298,10 @@ export type NodeRunRec = {
   loopNote: string | null;
   loopCompactionId: number | null;
   checkFailures: number;
+  /** Workspace marker at the previous failed check; null until the first check failure (or on old docs). */
+  lastCheckFailSha: string | null;
+  /** Consecutive check failures with no file changes since the previous failed check. */
+  noProgressChecks: number;
   /** Continuation message queued for the next submission into the same conversation. */
   resumeNote: string | null;
   /** Start the next submission in a brand-new conversation (context overflow, missing/changed model, fresh Retry). */
@@ -554,6 +559,8 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     loopNote: r.loopNote ?? null,
     loopCompactionId: r.loopCompactionId ?? null,
     checkFailures: r.checkFailures ?? 0,
+    lastCheckFailSha: r.lastCheckFailSha ?? null,
+    noProgressChecks: r.noProgressChecks ?? 0,
     isolation: r.isolation ?? "host",
     lane: r.lane ?? null,
     branch: r.branch ?? null,
@@ -827,7 +834,7 @@ function safeFile(root: string, rel: string): boolean {
 }
 
 /** Walk the project without following symlinks; only ordinary files are candidates for glob outputs. */
-async function projectFiles(root: string, limit = 20_000): Promise<string[]> {
+async function projectFiles(root: string, limit = runSettings().walkMaxFiles): Promise<string[]> {
   const out: string[] = [];
   const walk = async (dir: string): Promise<void> => {
     for (const e of await readdir(dir, { withFileTypes: true })) {
@@ -1172,6 +1179,8 @@ export function createRunEngine(opts: RunEngineOptions): {
       // The next attempt checkpoints afresh at its start; the old attempt's points are spent.
       r.checkpointStartSha = null;
       r.checkpointLastSha = null;
+      r.lastCheckFailSha = null;
+      r.noProgressChecks = 0;
       r.status = "waiting";
       r.failure = why;
       r.nextNotes = repairNotes(why, r.kind);
@@ -1183,15 +1192,104 @@ export function createRunEngine(opts: RunEngineOptions): {
     } else failNode(d, nodeId, why);
   }
 
+  /**
+   * Stable fingerprint of a workspace tree: HEAD tree + diff vs HEAD + untracked file
+   * contents. A checkpoint commit sha alone is timestamped (stash create) and misses
+   * untracked files, so it cannot prove "nothing changed" between two failed checks.
+   * Null when dir is not a git worktree or any git command fails — an unknown digest
+   * must never look like "no progress", so callers stay on the conservative path.
+   * shortcut: untracked contents are capped at 64MB per file and 64MB in total;
+   * beyond the cap a file contributes only its size, so raise the caps if a node
+   * legitimately edits huge untracked files between failed checks.
+   */
+  async function workspaceMarker(dir: string): Promise<string | null> {
+    try {
+      const opts = resolve(dir) !== resolve(projectDir) ? { lane: true as const } : undefined;
+      const head = await gitRunner(["rev-parse", "--verify", "HEAD^{tree}"], dir, undefined, opts);
+      if (!head.ok || !head.stdout.trim()) return null;
+      const h = createHash("sha256");
+      h.update(head.stdout.trim());
+      const diff = await gitRunner(["diff", "HEAD", "--binary"], dir, undefined, opts);
+      if (!diff.ok) return null;
+      h.update(diff.stdout);
+      const status = await gitRunner(["status", "--porcelain", "-z", "--untracked-files=all"], dir, undefined, opts);
+      if (!status.ok) return null;
+      const MAX_PER_FILE = 64 * 1024 * 1024;
+      let budget = 64 * 1024 * 1024;
+      const fields = status.stdout.split("\0");
+      for (let i = 0; i < fields.length; i++) {
+        const entry = fields[i];
+        if (!entry || entry.length < 4) continue;
+        const xy = entry.slice(0, 2);
+        const path = entry.slice(3);
+        h.update(xy); h.update(path);
+        if (xy[0] === "R" || xy[0] === "C") i++; // rename/copy entries carry a second path field
+        if (xy !== "??") continue;
+        try {
+          const abs = join(dir, path);
+          const st = await lstat(abs);
+          // Never open non-regular entries: a FIFO would block and /dev/zero-style
+          // targets would run away; symlinks contribute only their target text.
+          if (st.isSymbolicLink()) h.update(`link:${await readlink(abs).catch(() => "?")}`);
+          else if (!st.isFile()) h.update(`special:${st.size}`);
+          else {
+            h.update(`file:${st.size}:`);
+            const want = Math.min(st.size, MAX_PER_FILE, budget);
+            if (want > 0) {
+              const flags = constants.O_RDONLY | ((constants as any).O_NOFOLLOW ?? 0) | ((constants as any).O_NONBLOCK ?? 0);
+              const fh = await open(abs, flags);
+              try {
+                const buf = Buffer.alloc(Math.min(1024 * 1024, want));
+                let off = 0;
+                while (off < want) {
+                  const { bytesRead } = await fh.read(buf, 0, Math.min(buf.length, want - off), off);
+                  if (!bytesRead) break;
+                  h.update(buf.subarray(0, bytesRead));
+                  off += bytesRead;
+                }
+                budget -= off;
+              } finally { await fh.close().catch(() => undefined); }
+            }
+            if (st.size > want) h.update(`truncated:${st.size}`);
+          }
+        } catch { h.update("unreadable"); }
+      }
+      return h.digest("hex");
+    } catch { return null; }
+  }
+
   /** Count check failures independently. The next submission is a continuation of the same attempt. */
   async function recordCheckFailure(name: string, nodeId: string, seq: number, why: string, forceHold = false): Promise<void> {
+    const before = (await readRun(name))?.nodes[nodeId];
+    let marker: string | null = null;
+    if (before && before.status === "running" && before.seq === seq) {
+      // No checkpoint-sha fallback: stash-create shas are timestamped and can be stale,
+      // so an unknown marker stays null and takes the conservative (never-escalate) path.
+      marker = await workspaceMarker(before.milestoneResolver?.dir ?? before.workspaceDir);
+    }
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
       const r = d.nodes[nodeId];
       if (r?.status !== "running" || r.seq !== seq || isSuperseded(name, nodeId, seq)) return;
       r.checkFailures += 1;
-      r.nextNotes = `The output check failed. Repair the problem and call submit_output again.\n${why}`;
-      if (forceHold || r.checkFailures % runSettings().raiseAfter === 0) raise(d, nodeId, "check-failed", why);
+      const noProgress = marker !== null && r.lastCheckFailSha !== null && marker === r.lastCheckFailSha;
+      if (marker === null) {
+        // Unknown workspace: drop the stale baseline and counter so the next known
+        // marker starts fresh instead of comparing across the gap.
+        r.lastCheckFailSha = null;
+        r.noProgressChecks = 0;
+      } else {
+        r.lastCheckFailSha = marker;
+        r.noProgressChecks = noProgress ? (r.noProgressChecks ?? 0) + 1 : 0;
+      }
+      const escalate = noProgress && r.noProgressChecks >= 2;
+      const detail = escalate
+        ? `${why}\nNo progress: the last ${r.noProgressChecks} check failures made no file changes (workspace unchanged since the previous failed check).`
+        : why;
+      r.nextNotes = noProgress && !escalate
+        ? `The output check failed and your last submission made no file changes. Edit the project files to repair the problem, then call submit_output again.\n${why}`
+        : `The output check failed. Repair the problem and call submit_output again.\n${why}`;
+      if (forceHold || escalate || r.checkFailures % runSettings().raiseAfter === 0) raise(d, nodeId, "check-failed", detail);
       else if (r.conversationId !== null) {
         r.status = "waiting";
         r.submitted = false;
@@ -1215,6 +1313,8 @@ export function createRunEngine(opts: RunEngineOptions): {
     rec.outputFiles = files;
     rec.finishedAt = new Date().toISOString();
     rec.resumeNote = null;
+    rec.lastCheckFailSha = null;
+    rec.noProgressChecks = 0;
     resolveFailItems(doc, nodeId);
     if (rec.kind === "join") doc.pendingJoins = doc.pendingJoins.filter((id) => id !== nodeId);
   };
@@ -1428,12 +1528,39 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   // ---- lanes, containers and engine-owned git ----------------------------------------
 
+  /** Why these declared mounts must not be used (shared validator rules), or undefined. */
+  function unsafeMounts(mounts: readonly NodeMount[] | undefined): string | undefined {
+    for (const m of mounts ?? []) {
+      const problem = mountProblem(m.path);
+      if (problem) return `mount "${m.path}" ${problem}`;
+    }
+    return undefined;
+  }
+  /** "~", "~/x" and "~\\x" all resolve under HOME, matching canonicalMountPath. */
+  function expandMountPath(path: string): string {
+    if (path === "~") return process.env.HOME ?? "";
+    if (path.startsWith("~/") || path.startsWith("~\\")) return join(process.env.HOME ?? "", path.slice(2));
+    return path;
+  }
+  /** The first unsafe mount of any node in the graph, or undefined. */
+  function unsafeGraphMount(graph: Graph): string | undefined {
+    for (const n of graph.nodes) {
+      const unsafe = unsafeMounts(n.mounts);
+      if (unsafe) return `node "${n.id}": ${unsafe}`;
+    }
+    return undefined;
+  }
+
   /**
    * Union of the declared mounts of every node in a lane, canonicalised + authorised as one set
    * (see resolveCanonicalMounts): the same resolved path declared both ro and rw across nodes is
-   * an error, never a silent widening. Throws; ensureLaneRunning's callers surface the message.
+   * an error, never a silent widening. The shared validator runs first, so a graph.json that
+   * bypassed the editor still cannot mount credentials. Throws; ensureLaneRunning's callers
+   * surface the message.
    */
   function laneMounts(graph: Graph, laneId: string): NodeMount[] {
+    const unsafe = unsafeGraphMount(graph);
+    if (unsafe) throw new Error(`refusing to mount: ${unsafe}`);
     const raw: NodeMount[] = [];
     for (const n of graph.nodes) {
       const lane = analyzeLanesCache(graph).laneOf[n.id];
@@ -1723,9 +1850,10 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   /**
    * Commit the lane worktree as a checkpoint (`graphview checkpoint: <node> attempt <n> <kind>`)
-   * and record it on the node record. Uses createCheckpointCommit (git stash create): a commit
-   * object only — index, worktree and HEAD are untouched, so a checkpoint never disturbs
-   * staged/unstaged lane state (restart-resume contract); a clean boundary records HEAD.
+   * and record it on the node record. Uses createCheckpointCommit (temporary index +
+   * commit-tree, capturing untracked files too): a commit object only — the real index,
+   * worktree and HEAD are untouched, so a checkpoint never disturbs staged/unstaged lane
+   * state (restart-resume contract); a clean boundary records HEAD.
    * A start checkpoint is only taken when the
    * current attempt has none yet: pause/check-failure continuations keep the attempt's original
    * start. Failures are notes in the log only — a checkpoint must never fail the node's boundary.
@@ -1828,6 +1956,12 @@ export function createRunEngine(opts: RunEngineOptions): {
       r.inputsMerged = true;
       r.mergeConflict = null;
     }, ctx);
+    // Host lanes only: prepare dependencies from the shared cache (or one npm ci) now that
+    // inputs are merged. Container lanes keep installing inside their container — the cache
+    // is not mounted there (see docs/container-isolation.md). Best-effort: never blocks.
+    if (isolation !== "container") {
+      await ensureLaneDeps({ laneDir: dir, dataDir }).catch(() => undefined);
+    }
     // Lane prepared, inputs merged, before any conversation: checkpoint the attempt's start
     // (the deferred-conflict returns above skip this — a conflicted tree is never committed).
     await checkpointLane(name, nodeId, "start");
@@ -2398,7 +2532,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         }
         if (refs.github && !prNumber) {
           const pr = await createPr({ hostRepo: projectDir, base: refs.base, head: refs.head,
-            title: `${name}: graph PR`, body: summary, runner: ghRunner });
+            title: `${name}: graph PR`, body: graphPrBody(summary, graph), runner: ghRunner });
           if (!pr.ok) return hold("base-moved", pr.error);
           prNumber = pr.number;
           prUrl = pr.url;
@@ -3328,11 +3462,13 @@ export function createRunEngine(opts: RunEngineOptions): {
       if (!legacyHostTests()) {
         const graphNow = await readGraph(name);
         const nodeNow = graphNow && nodeOf(graphNow, nodeId);
+        const unsafe = unsafeMounts(nodeNow?.mounts);
+        if (unsafe) throw new Error(`refusing to use mounts: ${unsafe}`);
         setNodeFileRoots(convId, {
           readRoots: [(await readRun(name))?.nodes[nodeId]?.workspaceDir ?? projectDir,
-            ...(nodeNow?.mounts ?? []).map((m) => m.path.startsWith("~") ? join(process.env.HOME ?? "", m.path.slice(2)) : m.path)],
+            ...(nodeNow?.mounts ?? []).map((m) => expandMountPath(m.path))],
           writeRoots: [(await readRun(name))?.nodes[nodeId]?.workspaceDir ?? projectDir,
-            ...(nodeNow?.mounts ?? []).filter((m) => m.mode === "rw").map((m) => m.path.startsWith("~") ? join(process.env.HOME ?? "", m.path.slice(2)) : m.path)],
+            ...(nodeNow?.mounts ?? []).filter((m) => m.mode === "rw").map((m) => expandMountPath(m.path))],
         });
       }
     }
@@ -4440,6 +4576,7 @@ Do the work now.`;
       kind: nodeKind(node), workspace: "main", workspaceDir: projectDir,
       attempt: 0, maxAttempts: runSettings().maxAttempts, exitCode: null, commandTaskId: null,
       route: null, routeReason: null, loopPasses: {}, loopPending: false, loopNote: null, loopCompactionId: null, checkFailures: 0,
+      lastCheckFailSha: null, noProgressChecks: 0,
 
       resumes: 0, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
       isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
@@ -4538,6 +4675,8 @@ Do the work now.`;
           ...(r.routeReason ? { routeReason: r.routeReason } : {}),
           ...(Object.keys(r.loopPasses).length ? { loopPasses: r.loopPasses } : {}),
           ...(r.checkFailures ? { checkFailures: r.checkFailures } : {}),
+          ...(r.lastCheckFailSha ? { lastCheckFailSha: r.lastCheckFailSha } : {}),
+          ...(r.noProgressChecks ? { noProgressChecks: r.noProgressChecks } : {}),
           ...(j?.picked ? { picked: j.picked } : {}),
           ...(j?.merged.length ? { mergedBranches: j.merged } : {}),
           ...(j?.conflicts.length ? { conflicts: j.conflicts } : {}),
@@ -4577,6 +4716,8 @@ Do the work now.`;
       if (unrunnable) return { ok: false, error: unrunnable };
       const graphForGit = await readGraph(name);
       if (graphForGit) {
+        const unsafe = unsafeGraphMount(graphForGit);
+        if (unsafe) return { ok: false, error: `This graph declares an unsafe mount (${unsafe}); fix it in the graph before running.` };
         if (legacyHostTests()) {
           // Historical test mode: plain folders without git, no containers, no setup.
           const git = await legacyRequireGit(graphForGit, projectDir);
@@ -4870,6 +5011,8 @@ Do the work now.`;
           // A new attempt checkpoints afresh at its start (a held continuation does not).
           r.checkpointStartSha = null;
           r.checkpointLastSha = null;
+          r.lastCheckFailSha = null;
+          r.noProgressChecks = 0;
         }
         r.commandTaskId = null;
         r.failure = null;
@@ -4939,6 +5082,7 @@ Do the work now.`;
           // invalidated by the upstream re-run, so their attempt count restarts at 0.
           r.attempt = id === node ? (r.attempt > 0 ? r.attempt + 1 : 0) : 0;
           r.checkpointStartSha = null; r.checkpointLastSha = null;
+          r.lastCheckFailSha = null; r.noProgressChecks = 0;
           r.commandTaskId = null; r.failure = null; r.finishedAt = null;
           r.summary = null; r.outputFiles = null;
           r.nextNotes = null; r.resumeNote = null;
@@ -5039,6 +5183,8 @@ Do the work now.`;
         r.resumeNote = null;
         r.mergeConflict = null;
         r.checkpointLastSha = rewound.sha;
+        r.lastCheckFailSha = null;
+        r.noProgressChecks = 0;
         for (const item of d.inbox) if (item.node === node && !item.resolved) item.resolved = true;
         return true;
       }, ctx);
@@ -5462,25 +5608,31 @@ Do the work now.`;
           let recovered = false;
           for (const [id, rec] of Object.entries((await readRun(name))?.nodes ?? {})) {
             if (rec.status !== "running") continue;
-            if (graph && rec.isolation === "container" && rec.lane) {
-              // Don't touch the clone even if starting the container fails; the next exec retries recovery.
-              await ensureLaneRunning(name, graph, rec.lane, rec.workspaceDir).catch(() => {});
-              if (rec.conversationId !== null) {
-                const mounts = nodeOf(graph, id)?.mounts ?? [];
-                const expand = (path: string) => path.startsWith("~") ? join(process.env.HOME ?? "", path.slice(2)) : path;
-                setNodeFileRoots(rec.conversationId, {
-                  readRoots: [rec.workspaceDir, ...mounts.map((m) => expand(m.path))],
-                  writeRoots: [rec.workspaceDir, ...mounts.filter((m) => m.mode === "rw").map((m) => expand(m.path))],
-                });
+            try {
+              if (graph && rec.isolation === "container" && rec.lane) {
+                // Don't touch the clone even if starting the container fails; the next exec retries recovery.
+                await ensureLaneRunning(name, graph, rec.lane, rec.workspaceDir).catch(() => {});
+                if (rec.conversationId !== null) {
+                  const mounts = nodeOf(graph, id)?.mounts ?? [];
+                  const unsafe = unsafeMounts(mounts);
+                  if (unsafe) throw new Error(`refusing to use mounts: ${unsafe}`);
+                  setNodeFileRoots(rec.conversationId, {
+                    readRoots: [rec.workspaceDir, ...mounts.map((m) => expandMountPath(m.path))],
+                    writeRoots: [rec.workspaceDir, ...mounts.filter((m) => m.mode === "rw").map((m) => expandMountPath(m.path))],
+                  });
+                }
               }
-            }
-            if (!rec.submitted && !rec.resumeAt) {
-              await startSafely(name, id, rec.kind, doc.runTaskId ?? 0);
-              recovered = true;
-            } else if (rec.submitted && !rec.resumeAt && await healStuckSteer(name, id, rec)) {
-              // Interrupt crash window (seq bumped, no live run, steer kept): heal and restart.
-              await startSafely(name, id, rec.kind, doc.runTaskId ?? 0);
-              recovered = true;
+              if (!rec.submitted && !rec.resumeAt) {
+                await startSafely(name, id, rec.kind, doc.runTaskId ?? 0);
+                recovered = true;
+              } else if (rec.submitted && !rec.resumeAt && await healStuckSteer(name, id, rec)) {
+                // Interrupt crash window (seq bumped, no live run, steer kept): heal and restart.
+                await startSafely(name, id, rec.kind, doc.runTaskId ?? 0);
+                recovered = true;
+              }
+            } catch (e) {
+              // One bad node must not abort reconcile for the others (same rule as startSafely).
+              console.warn(`[graphview] graph "${name}": reconcile of node "${id}" failed: ${(e as Error).message ?? String(e)}`);
             }
           }
           await lockFor(name).reconcile(ctx);

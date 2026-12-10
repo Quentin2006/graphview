@@ -536,6 +536,17 @@ setTimeout(() => process.exit(0), 500);
     expect(classify('mkdir //tmp/x').block).toMatch(/outside the project/);
     expect(classify('mv x ..').block).toMatch(/outside the project/); // parent directory, no trailing slash
     expect(classify('mv x ".."').block).toMatch(/outside the project/);
+    // mv consumes its source, so an outside source is flagged too (cp only reads its source).
+    expect(classify('mv /tmp/a ./b').block).toMatch(/outside the project/);
+    expect(classify('mv /tmp/a b').block).toMatch(/outside the project/);
+    expect(classify('mv -t ./dir /tmp/a').block).toMatch(/outside the project/);
+    expect(classify('mv a b').block).toBeUndefined();
+    expect(classify('cp /tmp/a b').block).toBeUndefined();
+    // Known limitation (see the shortcut comment): cwd changes are not tracked, so relative
+    // paths after cd/env -C are judged against the project root. Update these when a cd
+    // tracker lands; they document the gap rather than bless it.
+    expect(classify('cd /tmp && rm x').block).toBeUndefined();
+    expect(classify('env -C /tmp rm x').block).toBeUndefined();
     expect(classify('cp -tfoo/bar a').block).toBeUndefined(); // -t with a relative attached directory
     expect(classify('mkdir my-project/src').block).toBeUndefined(); // path component ending in t is not a -t flag
     expect(classify('touch my-first/file').block).toBeUndefined(); // path component ending in t is not a -t flag
@@ -572,6 +583,18 @@ setTimeout(() => process.exit(0), 500);
     expect(classify("sudo -u root rm /tmp/x").block).toMatch(/outside the project/); // option value is not the command
     expect(classify("nice -n 10 rm /tmp/x").block).toMatch(/outside the project/);
     expect(classify("env FOO=bar rm /tmp/x").block).toMatch(/outside the project/); // env assignment
+    // Leading assignments and more launcher wrappers still reach the real command.
+    expect(classify("FOO=bar rm -r /tmp/x").block).toMatch(/outside the project/); // bare assignment prefix
+    expect(classify("FOO=bar timeout 5 rm -r /tmp/x").block).toMatch(/outside the project/);
+    expect(classify("timeout 5 rm /tmp/x").block).toMatch(/outside the project/);
+    expect(classify("timeout -s KILL 5 rm /tmp/x").block).toMatch(/outside the project/); // option value is not the duration
+    expect(classify("setsid rm /tmp/x").block).toMatch(/outside the project/);
+    expect(classify("stdbuf -o0 rm /tmp/x").block).toMatch(/outside the project/);
+    expect(classify("stdbuf -o 0 rm /tmp/x").block).toMatch(/outside the project/); // separate option value
+    expect(classify("busybox rm /tmp/x").block).toMatch(/outside the project/); // applet is the command
+    expect(classify("env FOO=bar timeout 5 nice -n 10 rm /tmp/x").block).toMatch(/outside the project/); // nested
+    expect(classify("FOO=bar rm x").block).toBeUndefined(); // relative target stays allowed
+    expect(classify("timeout 5 rm x").block).toBeUndefined();
     expect(classify("sudo rm x").block).toBeUndefined(); // relative target stays allowed
     // Compound commands and command substitution are still commands.
     expect(classify("{ rm /tmp/x; }").block).toMatch(/outside the project/);

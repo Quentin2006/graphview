@@ -690,8 +690,10 @@ export class LockManager {
 // Best effort, not an sandbox: scripts, `node -e` and npm lifecycle scripts can still run git.
 // Both the raw command and the inside of `bash -c "…"` / `eval "…"` are checked.
 // shortcut: shell introspection stops at unknown variables ($DIR), aliases, functions,
-// `find -exec`, xargs arguments fed on stdin and script indirection; upgrade to a sandbox
-// when those bypasses must be closed.
+// `find -exec`, xargs arguments fed on stdin, script indirection and cwd changes: relative
+// paths are judged against the project root, so `cd /tmp && rm x` and `env -C /tmp rm x` are
+// not resolved (a safe cd tracker needs the absolute project root, which classify lacks);
+// upgrade to a sandbox when those bypasses must be closed.
 
 const GIT_BLOCK = /\bgit(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*\s+(commit|push|reset|checkout|switch|branch|merge|rebase|restore|clean|worktree|update-ref)\b/i;
 const HOLD = /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b|curl[^|;&]*\|\s*(sudo\s+)?(ba)?sh\b|wget[^|;&]*\|\s*(ba)?sh\b|\bnpm\s+publish\b/;
@@ -912,15 +914,27 @@ function longFlagValue(args: string[], long: string): string | undefined {
 
 // Commands that run another command: descend into what they wrap. Options that take a
 // separate value are skipped so the wrapped command is not mistaken for an option value.
-const WRAPPERS = new Set(["sudo", "env", "time", "nice", "nohup", "xargs", "command", "builtin", "exec"]);
+const WRAPPERS = new Set(["sudo", "doas", "pkexec", "env", "time", "nice", "nohup", "xargs", "command", "builtin", "exec", "timeout", "setsid", "stdbuf", "busybox", "ionice", "chrt", "taskset", "flock", "strace"]);
 const WRAPPER_VALUE_FLAGS: Record<string, Set<string>> = {
   sudo: new Set(["-a", "-C", "-c", "-D", "-g", "-h", "-p", "-R", "-r", "-T", "-t", "-u", "-U", "--chdir", "--close-from", "--command-timeout", "--group", "--host", "--login-class", "--prompt", "--role", "--type", "--other-user", "--user"]),
+  doas: new Set(["-u", "-C"]),
+  pkexec: new Set(["--user"]),
   env: new Set(["-u", "-C", "-S", "--unset", "--chdir", "--split-string"]),
   time: new Set(["-f", "-o", "--format", "--output"]),
   nice: new Set(["-n", "--adjustment"]),
   xargs: new Set(["-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--arg-file", "--delimiter", "--eof", "--max-args", "--max-chars", "--max-lines", "--max-procs", "--process-slot-var", "--replace"]),
   exec: new Set(["-a"]),
+  timeout: new Set(["-s", "-k", "--signal", "--kill-after"]),
+  stdbuf: new Set(["-i", "-o", "-e", "--input", "--output", "--error"]),
+  ionice: new Set(["-c", "-n", "-p", "--class", "--classdata", "--pid"]),
+  chrt: new Set(["-T", "-P", "-p"]),
+  taskset: new Set(["-p"]),
+  flock: new Set(["-w", "-E", "-c", "--timeout", "--conflict-exit-code", "--command"]),
+  strace: new Set(["-o", "-e", "-p", "-s", "-u", "-E", "-I", "-b", "-a", "-X", "--output", "--trace", "--attach", "--string-limit", "--user", "--inject", "--signal"]),
 };
+// Positional arguments a wrapper takes before the wrapped command: timeout DURATION,
+// taskset MASK, chrt PRIORITY, flock LOCKFILE.
+const WRAPPER_POSITIONALS: Record<string, number> = { timeout: 1, taskset: 1, chrt: 1, flock: 1 };
 
 // tar letters that consume the next argument; only f (archive) and C (directory) matter here.
 const TAR_VALUE = new Set(["b", "C", "f", "F", "g", "H", "I", "K", "L", "N", "T", "V", "X"]);
@@ -963,6 +977,7 @@ function tarWritesOutside(args: string[]): boolean {
 function segmentWritesOutside(words: string[]): boolean {
   let i = 0;
   while (i < words.length) {
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]!)) { i++; continue; } // VAR=value prefix
     const wrapper = words[i]!.split("/").pop()!;
     if (!WRAPPERS.has(wrapper)) break;
     i++;
@@ -973,7 +988,7 @@ function segmentWritesOutside(words: string[]): boolean {
       if (opt === "--") break;
       if (!opt.includes("=") && valueFlags?.has(opt)) i++; // separate option value
     }
-    while (i < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]!)) i++; // env VAR=value
+    i += WRAPPER_POSITIONALS[wrapper] ?? 0; // timeout's DURATION, taskset's MASK, ...
   }
   const name = (words[i] ?? "").split("/").pop()!;
   const args = words.slice(i + 1);
@@ -985,11 +1000,15 @@ function segmentWritesOutside(words: string[]): boolean {
       return anyOutside(operands(args).slice(1)); // mode/owner comes first
     case "truncate":
       return anyOutside(operands(args, ["-s", "--size"]));
-    case "cp": case "mv": case "ln": case "install": {
+    case "cp": case "ln": case "install": {
       const dir = flagValue(args, "target-directory", "t");
       if (dir !== undefined) return outsidePath(dir);
       const ops = operands(args);
       return ops.length > 0 && outsidePath(ops[ops.length - 1]!); // destination is the last operand
+    }
+    case "mv": { // mv consumes its sources, so an outside source is deleted too
+      const dir = flagValue(args, "target-directory", "t");
+      return anyOutside(operands(args)) || (dir !== undefined && outsidePath(dir));
     }
     case "rsync": {
       const dir = longFlagValue(args, "target-directory"); // rsync -t means times, not target-directory

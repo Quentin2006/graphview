@@ -41,6 +41,15 @@ export function edgeShapeStyle(shape: EdgeShape): { path: EdgePathKind; startCap
 /** Dedicated side channel for the nth loop edge: clear of the rightmost card. */
 export const loopChannelX = (rightEdge: number, index: number): number => rightEdge + 48 + index * 44;
 
+/** fitView padding: every fit (narrow included) reserves the last loop channel + 80 label clearance on the right. */
+export function canvasFitPadding(narrow: boolean, minimapShown: boolean, loopCount: number):
+  number | { top: number; bottom: number; left: number; right: number } {
+  const loopRight = loopCount ? loopChannelX(0, loopCount - 1) + 80 : 0;
+  if (narrow) return loopRight ? { top: 16, left: 16, bottom: 16, right: 16 + loopRight } : 16;
+  return { top: loopCount ? 32 : 24, bottom: minimapShown ? 140 : 24, left: 24,
+    right: (minimapShown ? 190 : 24) + loopRight };
+}
+
 const n2 = (v: number) => Number(v.toFixed(2));
 
 /**

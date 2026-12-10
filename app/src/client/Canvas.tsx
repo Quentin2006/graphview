@@ -9,7 +9,7 @@ import type { GraphPrInfo, LiveInboxItem, LiveNode } from "../shared/runstate.ts
 import { backEdges, nodeKind } from "../shared/validate.ts";
 import type { GraphDiff } from "../shared/graphdiff.ts";
 import { NODE_W, edgeLabelAnchor, estimateNodeHeight, layoutGraph } from "./layout.ts";
-import { edgeShape, edgeShapeStyle, loopChannelX, loopEdgePath, nodeShape, shapePath, type EdgeShape, type NodeShape } from "./shapes.ts";
+import { canvasFitPadding, edgeShape, edgeShapeStyle, loopChannelX, loopEdgePath, nodeShape, shapePath, type EdgeShape, type NodeShape } from "./shapes.ts";
 import { ST, displayStatus, heldByArchitect, isHeldStatus, statusShort, type DisplayStatus, type RunNodeStatus } from "./status.ts";
 import { attemptLabel, branchTint, conditionChoice, edgeStroke, loopPassLabel, kindGlyph, kindLabel, routeEdgeState, routeEdgeStyle, safeWorkspaces, shortFileLabel, usageTitle, type LiveConditionFields } from "./kinds.ts";
 import { diffBackEdges, diffLegend, edgeDiffStatus, mergeForDiff, nodeDecoration, type DiffStatus } from "./proposalDiff.ts";
@@ -545,8 +545,7 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
   const rects = nodes.map((n) => ({ x: n.position.x, y: n.position.y, w: NODE_W, h: n.initialHeight ?? 56 }));
   const effRightEdge = Math.max(rightEdge, ...rects.map((r) => r.x + r.w), 0);
   const minimapShown = minimapPref === "on" || (minimapPref === "auto" && shown.nodes.length > 6);
-  const fitPadding = narrow ? 16 : { top: loops.length ? 32 : 24, bottom: minimapShown ? 140 : 24, left: 24,
-    right: (minimapShown ? 190 : 24) + (loops.length ? 48 + (loops.length - 1) * 44 + 80 : 0) };
+  const fitPadding = canvasFitPadding(narrow, minimapShown, loops.length);
   // Seam: RF 13 Controls has no aria-hidden passthrough (buttons carry their own
   // aria-labels; the inner SVGs are decorative) and MiniMap types aria-* props it
   // never spreads onto its svg. Hide the mounted decorative SVGs imperatively;
@@ -677,7 +676,7 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
         onNodeMouseLeave={(_e, n) => setHoverId((cur) => cur === n.id ? null : cur)}
         onPaneClick={() => { onSelect({ type: "architect" }); canvasRef.current?.focus({ preventScroll: true }); }}>
         <Background variant={BackgroundVariant.Dots} gap={22} size={1} color="var(--dot)" />
-        <Controls showInteractive={false} position="bottom-right" fitViewOptions={{ duration: camDuration }} />
+        <Controls showInteractive={false} position="bottom-right" fitViewOptions={{ duration: camDuration, padding: fitPadding }} />
         {minimapShown && <MiniMap position="bottom-right" pannable zoomable />}
       </ReactFlow>
     </div>

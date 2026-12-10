@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Graph, GraphNode } from "../shared/types.ts";
-import { edgeShape, edgeShapeStyle, loopChannelX, loopEdgePath, nodeShape, shapeHalfWidth, shapePath, shapeTextInset, type EdgeShape, type NodeShape } from "./shapes.ts";
+import { canvasFitPadding, edgeShape, edgeShapeStyle, loopChannelX, loopEdgePath, nodeShape, shapeHalfWidth, shapePath, shapeTextInset, type EdgeShape, type NodeShape } from "./shapes.ts";
 
 const n = (extra: Partial<GraphNode> = {}): GraphNode => ({
   id: "x", title: "X", prompt: "", input: { files: [] }, output: { files: [], summary: true }, ...extra,
@@ -134,6 +134,17 @@ describe("edge shapes", () => {
     // Entry is horizontal from the right, never the target's top handle.
     expect(path.endsWith("L 240,130")).toBe(true);
     expect(path).not.toContain("V 130");
+  });
+
+  it("reserves loop-channel padding on narrow fits too (Q-103)", () => {
+    expect(canvasFitPadding(true, false, 0)).toBe(16);
+    const one = canvasFitPadding(true, false, 1);
+    expect(one).toMatchObject({ top: 16, left: 16, bottom: 16 });
+    expect(typeof one === "object" && one.right).toBe(16 + loopChannelX(500, 0) - 500 + 80);
+    const three = canvasFitPadding(true, false, 3);
+    expect(typeof three === "object" && three.right).toBe(16 + loopChannelX(500, 2) - 500 + 80);
+    // Desktop unchanged, narrow stays 16 on the other sides.
+    expect(canvasFitPadding(false, true, 2)).toEqual({ top: 32, bottom: 140, left: 24, right: 190 + 48 + 44 + 80 });
   });
 
   it("assigns distinct path geometry and caps to every shape", () => {

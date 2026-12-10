@@ -588,20 +588,24 @@ describe("exec timeout and abort", () => {
     expect(exec.indexOf("-w")).toBeLessThan(exec.indexOf("ctr"));
   });
 
+  // The runner may take its full timeoutMs plus its SIGTERM/SIGKILL grace (podman.ts) before
+  // settling; Vitest's 5s default would kill this test first under CI load (Q-173). Derive both
+  // bounds from timeoutMs so they cannot drift below it again.
+  const spawnProbeTimeoutMs = 10_000;
   it("uses the production runner's execFile/spawn path with a killable timeout and 64 KB tail", async () => {
     // systemPodmanRunner is a spawn-based runner: verify it stays killable and bounded.
     const controller = new AbortController();
     const chunks: string[] = [];
     const started = Date.now();
     const result = await systemPodmanRunner(["version", "--format", "{{.Client.Version}}"], {
-      signal: controller.signal, timeoutMs: 10_000, onOutput: (c) => chunks.push(c),
+      signal: controller.signal, timeoutMs: spawnProbeTimeoutMs, onOutput: (c) => chunks.push(c),
     });
     expect(typeof result.ok).toBe("boolean");
     expect(typeof result.code).toBe("number");
-    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(Date.now() - started).toBeLessThan(spawnProbeTimeoutMs + 5_000);
     expect(chunks.join("").length).toBeLessThanOrEqual(64 * 1024);
     // Missing podman is fine in unit tests; detection reports setup instructions instead.
-  });
+  }, spawnProbeTimeoutMs + 10_000);
 });
 
 // Real Podman integration: explicitly gated, never required by the default unit suite.

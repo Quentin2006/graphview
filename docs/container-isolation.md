@@ -38,7 +38,8 @@ The sections below are the specification. Where the implementation deliberately 
 ## Dependency cache (host lanes, E1 / BUG-6)
 
 Host-isolation lanes no longer each pay a full install. When a host lane is prepared
-(`prepareNodeLane` in `run.ts`, after inputs are merged) and has no `node_modules`,
+(`prepareNodeLane` in `run.ts`, after inputs are merged) and has no complete
+`node_modules` (a tree stamped with a marker naming the current hash — see Hit),
 the engine calls `ensureLaneDeps` (`app/src/server/engine/deps-cache.ts`):
 
 * Key: `sha256` over every directory with both `package.json` and
@@ -46,20 +47,38 @@ the engine calls `ensureLaneDeps` (`app/src/server/engine/deps-cache.ts`):
   `app/` — a lone lockfile with no matching `package.json` participates in nothing);
   entries live in `<dataDir>/deps/<hash>/` with a `.complete` marker naming the hash.
   Changing a lockfile (or `package.json`) is a different key, so stale entries are
-  simply never read again.
+  simply never read again. The key also mixes in the Node version, since native
+  deps differ across it. A cache entry is trusted only when its marker names its
+  own hash and every expected tree is present.
 * Hit: `node_modules` trees are **copied** from the entry into the lane, each via a
-  beside-the-destination temp dir renamed into place, so an interrupted copy never
-  leaves a partial tree behind. Copies, not the legacy fork path's symlinks
+  temp dir under `<dataDir>/deps/.lane-tmp/` (outside the lane, so a leftover can
+  never be picked up by `git add -A`) renamed into place, so an interrupted copy
+  never leaves a partial tree behind. All copies use `verbatimSymlinks: true`:
+  relative links inside `node_modules` (`.bin/*`, workspace links) stay relative
+  and resolve inside the destination tree — without it, `fs.cp` rewrites them to
+  absolute paths into the source lane/cache entry, which break when that source
+  is removed or pruned. Copies, not the legacy fork path's symlinks
   (`linkDeps`): lane commits use plain `git add -A`, which would record an outside
   symlink as a change, and a shared symlink would let one lane's install mutate the
   others. A lane tree counts as ready only with the completion marker stamped after
-  a full install/copy into it.
+  a full install/copy into it, naming the current hash.
 * Miss: `npm ci` runs once per governing manifest dir (e.g. in `app/`) under a
   cross-process file lock (`<hash>.lock`, so concurrent lanes cannot corrupt or
-  duplicate the entry — readers copy under it too, and prune skips locked entries);
-  the result is staged in a sibling temp dir and atomically renamed into place.
-  Failures are best-effort — prep never blocks on them and the agent can install
-  itself. Other managers/trees are left to the agent.
+  duplicate the entry — readers copy under it too, and prune skips locked entries).
+  The install runs in a staging dir sibling to the manifest dir (only
+  `package.json`/`package-lock.json`/`.npmrc` are copied in) and its
+  `node_modules` is swapped into the lane only after the install succeeds, so a
+  failed install — `npm ci` wipes its target's `node_modules` first — leaves the
+  lane's existing deps intact. The installed trees are then copied to a cache
+  publish staging dir (`<hash>.tmp-…`), stamped with the `.complete` marker, and
+  atomically renamed into `<dataDir>/deps/<hash>/`. Failures are best-effort —
+  prep never blocks on them and the agent can install itself. Other
+  managers/trees are left to the agent.
+* Sweep: every `ensureLaneDeps` call — including the "present" fast path for an
+  already-ready lane — first sweeps temp dirs older than an hour left by
+  hard-killed runs (cache publish stagings, lane-copy temps in
+  `<dataDir>/deps/.lane-tmp/`, and legacy lane-local / install-staging dirs).
+  Younger dirs, and publish stagings whose hash lock is held, are left alone.
 * Bound: after each publish, oldest entries are pruned down to 3 (skipping any in
   use). Delete `<dataDir>/deps` any time to reset manually.
 

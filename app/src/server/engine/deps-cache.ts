@@ -6,7 +6,7 @@
 // and a shared symlink would let one lane's install mutate every other lane.
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { cp, lstat, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, cp, lstat, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { acquireFileLock } from "./filelock.ts";
@@ -152,7 +152,10 @@ async function copyDeps(
     await mkdir(tmpParent, { recursive: true });
     const tmp = join(tmpParent, `.gv-tmp-${basename(dest)}-${randomUUID()}`);
     try {
-      await cp(join(fromDir, rel), tmp, { recursive: true });
+      // verbatimSymlinks: keep relative links (.bin/*, workspace links) relative —
+      // otherwise fs.cp rewrites them absolute into the source tree, and the copy
+      // breaks when that source lane/cache entry goes away.
+      await cp(join(fromDir, rel), tmp, { recursive: true, verbatimSymlinks: true });
       await rm(join(tmp, TREE_MARKER), { force: true });
       await writeFile(join(tmp, TREE_MARKER), hash);
       try {
@@ -160,7 +163,7 @@ async function copyDeps(
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "EXDEV") throw e;
         await rm(join(tmp, TREE_MARKER), { force: true });
-        await cp(tmp, dest, { recursive: true });
+        await cp(tmp, dest, { recursive: true, verbatimSymlinks: true });
         await writeFile(join(dest, TREE_MARKER), hash);
       }
     } finally {
@@ -211,8 +214,10 @@ const defaultInstall = async (dir: string): Promise<void> => {
 
 /**
  * Preflight for a host lane with no complete node_modules: copy from the cache on a hit,
- * otherwise `npm ci` once per governing manifest dir (under a cross-process lock) and
- * populate the cache by staging a copy and atomically renaming it into place.
+ * otherwise `npm ci` once per governing manifest dir (under a cross-process lock) into a
+ * sibling staging dir, swapped into the lane only on success so a failed install leaves
+ * any existing lane deps intact, and populate the cache by staging a copy and
+ * atomically renaming it into place.
  * Best-effort by contract: this never throws — failures return "error" so lane prep
  * proceeds and the agent can install itself.
  */
@@ -229,14 +234,14 @@ export async function ensureLaneDeps(args: {
     if (!roots.length) return { status: "none" };
     hash = hashRoots(roots);
     const trees = roots.map((r) => (r.rel ? join(r.rel, "node_modules") : "node_modules"));
-    if (await treesComplete(args.laneDir, trees, hash)) return { status: "present", hash };
-
     const depsDir = join(args.dataDir, "deps");
     const cacheDir = join(depsDir, hash);
     const maxEntries = args.maxEntries ?? DEFAULT_MAX_ENTRIES;
     await mkdir(depsDir, { recursive: true });
-    // Sweep hard-kill leftovers: publish stagings and lane-copy temps in the
-    // cache, plus any legacy lane-local temps a pre-fix run left in the lane.
+    // Sweep hard-kill leftovers on EVERY call — including the "present" fast
+    // path below, or a ready lane would never get its stale temps cleaned:
+    // publish stagings and lane-copy temps in the cache, plus any legacy
+    // lane-local temps / install stagings a hard-killed run left behind.
     await sweepStaleTemps(depsDir, (n) => n.includes(".tmp-"), depsDir, (n) => {
       const h = n.split(".tmp-")[0]!;
       return /^[0-9a-f]{64}$/.test(h) ? h : undefined;
@@ -244,8 +249,13 @@ export async function ensureLaneDeps(args: {
     await sweepStaleTemps(join(depsDir, ".lane-tmp"), (n) => n.startsWith(".gv-tmp-")).catch(() => {});
     for (const root of roots) {
       const scanDir = root.rel ? join(args.laneDir, root.rel) : args.laneDir;
-      await sweepStaleTemps(scanDir, (n) => n.startsWith(".gv-tmp-")).catch(() => {});
+      await sweepStaleTemps(scanDir, (n) => n.startsWith(".gv-tmp-") || n.startsWith(".gv-install-")).catch(() => {});
+      if (!root.rel) {
+        // Root installs stage as siblings of the lane, outside it.
+        await sweepStaleTemps(dirname(args.laneDir), (n) => n.startsWith(".gv-install-")).catch(() => {});
+      }
     }
+    if (await treesComplete(args.laneDir, trees, hash)) return { status: "present", hash };
     // Readers copy under this same per-hash lock, so prune (below) can skip busy entries
     // and a publisher can never rename over an entry mid-copy.
     const release = await acquireFileLock(join(depsDir, `${hash}.lock`), { waitMs: LOCK_WAIT_MS }).catch(
@@ -264,19 +274,44 @@ export async function ensureLaneDeps(args: {
         // Marker is fine but a tree is missing: don't trust it, reinstall below.
       }
       const install = args.install ?? defaultInstall;
+      // Install into a staging dir and swap into the lane only on success:
+      // `npm ci` wipes node_modules first, so installing in place would leave
+      // the lane with nothing (not even its previous deps) on failure. The
+      // staging dir is a sibling of the manifest dir, so `../` file: deps
+      // resolve against the same parent as the real dir; only manifests
+      // (package.json/lock, .npmrc) are copied in. shortcut: workspace member
+      // manifests are not copied, so a workspace install may still fail here —
+      // it then fails as "error" with the lane untouched, as before.
       for (const [i, root] of roots.entries()) {
         if (await treeComplete(join(args.laneDir, trees[i]!), hash)) continue;
         const dir = root.rel ? join(args.laneDir, root.rel) : args.laneDir;
         if (!(await exists(join(dir, "package.json")))) {
           return { status: "error", hash, error: `no package.json in ${dir} for npm ci` };
         }
-        await install(dir);
+        let stageDir = join(dirname(dir), `.gv-install-${basename(dir)}-${randomUUID()}`);
+        try {
+          await mkdir(stageDir, { recursive: true });
+        } catch {
+          stageDir = join(depsDir, ".lane-tmp", `.gv-install-${randomUUID()}`);
+          await mkdir(stageDir, { recursive: true });
+        }
+        try {
+          await copyFile(join(dir, "package.json"), join(stageDir, "package.json"));
+          await copyFile(join(dir, "package-lock.json"), join(stageDir, "package-lock.json"));
+          if (await exists(join(dir, ".npmrc"))) await copyFile(join(dir, ".npmrc"), join(stageDir, ".npmrc"));
+          await install(stageDir);
+          const entries = await readdir(join(stageDir, "node_modules")).catch(() => [] as string[]);
+          if (!entries.length) return { status: "error", hash, error: "install produced no node_modules" };
+          // copyDeps stamps the marker and renames atomically into place.
+          await copyDeps(stageDir, dir, ["node_modules"], hash, join(depsDir, ".lane-tmp"));
+        } finally {
+          await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+        }
       }
       for (const t of trees) {
-        const dir = join(args.laneDir, t);
-        const entries = await readdir(dir).catch(() => [] as string[]);
-        if (!entries.length) return { status: "error", hash, error: "install produced no node_modules" };
-        await writeFile(join(dir, TREE_MARKER), hash);
+        if (!(await treeComplete(join(args.laneDir, t), hash))) {
+          return { status: "error", hash, error: "install did not complete every tree" };
+        }
       }
       staging = join(depsDir, `${hash}.tmp-${randomUUID()}`);
       await copyDeps(args.laneDir, staging, trees, hash);

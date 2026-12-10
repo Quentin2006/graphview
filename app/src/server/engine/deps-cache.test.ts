@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, mkdir, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, readlink, readdir, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -150,7 +150,12 @@ describe("ensureLaneDeps", () => {
     const a = await appLane();
     const first = await ensureLaneDeps({ laneDir: a, dataDir: data, install });
     expect(first.status).toBe("installed");
-    expect(seen).toEqual([join(a, "app")]);
+    // Installs run in a sibling staging dir of app/ (swapped in on success), not in place.
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).not.toBe(join(a, "app"));
+    expect(seen[0]!.startsWith(join(a, ".gv-install-app-"))).toBe(true);
+    expect(existsSync(seen[0]!)).toBe(false); // staging cleaned up after the swap
+    expect((await readdir(a)).filter((n) => n.startsWith(".gv-install-"))).toEqual([]);
     expect(await readFile(join(a, "app", "node_modules", "pkg", "index.js"), "utf8")).toBe("deps-for:app-lock\n");
 
     const b = await appLane();
@@ -313,5 +318,79 @@ describe("ensureLaneDeps", () => {
     }
     expect(existsSync(join(data, "deps", hashes[0]!, ".complete"))).toBe(false);
     expect(existsSync(join(data, "deps", hashes[2]!, ".complete"))).toBe(true);
+  });
+
+  it("relative node_modules symlinks stay relative through install, publish, and hit copies", async () => {
+    const data = await dataDir();
+    const installWithLinks = async (dir: string) => {
+      await mkdir(join(dir, "node_modules", "pkg"), { recursive: true });
+      await mkdir(join(dir, "node_modules", ".bin"), { recursive: true });
+      await writeFile(join(dir, "node_modules", "pkg", "cli.js"), "cli\n");
+      await symlink(join("..", "pkg", "cli.js"), join(dir, "node_modules", ".bin", "foo"));
+    };
+    const a = await lane();
+    const miss = await ensureLaneDeps({ laneDir: a, dataDir: data, install: installWithLinks });
+    expect(miss.status).toBe("installed");
+    const linkTarget = join("..", "pkg", "cli.js");
+    expect(await readlink(join(a, "node_modules", ".bin", "foo"))).toBe(linkTarget);
+    // The cache entry must not carry links into lane a either.
+    expect(await readlink(join(data, "deps", miss.hash!, "node_modules", ".bin", "foo"))).toBe(linkTarget);
+
+    const b = await lane();
+    const hit = await ensureLaneDeps({ laneDir: b, dataDir: data, install: installWithLinks });
+    expect(hit.status).toBe("hit");
+    expect(await readlink(join(b, "node_modules", ".bin", "foo"))).toBe(linkTarget);
+    // Removing the source lane's tree must not break lane b's link.
+    await rm(join(a, "node_modules"), { recursive: true, force: true });
+    expect(await readFile(join(b, "node_modules", ".bin", "foo"), "utf8")).toBe("cli\n");
+  });
+
+  it("a failed install (npm ci wipes its dir first) leaves the lane's existing deps intact", async () => {
+    const data = await dataDir();
+    const dir = await lane();
+    await mkdir(join(dir, "node_modules", "pkg"), { recursive: true });
+    await writeFile(join(dir, "node_modules", "pkg", "index.js"), "old-deps\n");
+    // Simulate npm ci: wipe node_modules, write a partial tree, then fail.
+    const failingInstall = async (d: string) => {
+      await mkdir(join(d, "node_modules", "pkg"), { recursive: true });
+      await writeFile(join(d, "node_modules", "pkg", "index.js"), "partial\n");
+      throw new Error("npm ci failed (offline)");
+    };
+    const failed = await ensureLaneDeps({ laneDir: dir, dataDir: data, install: failingInstall });
+    expect(failed.status).toBe("error");
+    expect(await readFile(join(dir, "node_modules", "pkg", "index.js"), "utf8")).toBe("old-deps\n");
+    expect(existsSync(join(data, "deps", failed.hash!, ".complete"))).toBe(false);
+    // No install staging dir left behind beside the lane.
+    const { dirname, basename } = await import("node:path");
+    const siblings = await readdir(dirname(dir));
+    expect(siblings.filter((n) => n.startsWith(`.gv-install-${basename(dir)}-`))).toEqual([]);
+  });
+
+  it("the present fast path still sweeps stale temp dirs", async () => {
+    const data = await dataDir();
+    const counter = { n: 0 };
+    const dir = await lane();
+    const first = await ensureLaneDeps({ laneDir: dir, dataDir: data, install: fakeInstall(counter) });
+    expect(first.status).toBe("installed");
+
+    const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    async function staleDir(path: string, when?: Date) {
+      await mkdir(path, { recursive: true });
+      await writeFile(join(path, "leftover"), "x");
+      if (when) await utimes(path, when, when);
+    }
+    const staleStaging = join(data, "deps", `${first.hash}.tmp-dead`);
+    const freshStaging = join(data, "deps", `${first.hash}.tmp-live`);
+    await staleDir(staleStaging, old);
+    await staleDir(freshStaging);
+    const staleLaneTmp = join(dir, ".gv-tmp-node_modules-dead");
+    await staleDir(staleLaneTmp, old);
+
+    const present = await ensureLaneDeps({ laneDir: dir, dataDir: data, install: fakeInstall(counter) });
+    expect(present).toEqual({ status: "present", hash: first.hash });
+    expect(counter.n).toBe(1); // no reinstall on the fast path
+    expect(existsSync(staleStaging)).toBe(false);
+    expect(existsSync(staleLaneTmp)).toBe(false);
+    expect(existsSync(freshStaging)).toBe(true);
   });
 });

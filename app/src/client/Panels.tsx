@@ -1261,7 +1261,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, inbox, o
   const act = async (fn: () => Promise<unknown>) => {
     if (readOnly || busy) return;
     setBusy(true); setErrors([]); setRetryBlocked(false);
-    try { await fn(); setAnswer(""); onAction(); }
+    try { await fn(); onAction(); }
     catch (e) { setErrors(e instanceof ApiError ? e.errors.map(humanError) : [humanError(e)]); }
     finally { setBusy(false); }
   };
@@ -1368,7 +1368,9 @@ export function NodePanel({ client, graph, node, status, live, graphPr, inbox, o
         onClick={() => retryNode()}>Retry</button></div>}
     </div>;
   } else if (question) {
-    const sendAnswer = (value: string) => { if (value.trim()) void act(() => client.answer(graph.name, node.id, question.taskId!, value.trim())); };
+    const sendAnswer = (value: string) => {
+      if (value.trim()) void act(async () => { await client.answer(graph.name, node.id, question.taskId!, value.trim()); setAnswer(""); });
+    };
     composer = <>
       <div className="card attn">
         <div className="chead"><I.Alert /><h4>{questionOpts.length ? "Pick one" : "Question"}</h4>

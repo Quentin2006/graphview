@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isIP } from "node:net";
 import { Hono, type Context } from "hono";
 import { InMemoryModelsStore, type AuthEvent, type AuthPrompt, type CredentialStore, type ModelsStore } from "@earendil-works/pi-ai";
 import type { MutableModels, Provider } from "@earendil-works/pi-ai/models";
@@ -14,6 +15,62 @@ import { lastRefreshedAt, refreshAllModels } from "./engine/model-refresh.ts";
 import { checkBaseUrl, loginOptions } from "./engine/providers.ts";
 import { SettingsError, checkApiKey, type SettingsService } from "./engine/settings.ts";
 import { readNotifyWebhookUrl, writeNotifyWebhookUrl } from "./engine/credentials.ts";
+
+/** Loopback, private, link-local and unspecified/this-network IPv4 ranges. */
+function isPrivateIpv4(a: number, b: number): boolean {
+  return a === 0 || a === 10 || a === 127
+    || (a === 169 && b === 254)
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168);
+}
+
+/** Expand an IPv6 literal (already normalized by the URL parser, no brackets) to eight 16-bit groups. */
+function ipv6Groups(host: string): number[] | null {
+  const halves = host.split("%")[0].split("::");
+  if (halves.length > 2) return null;
+  const side = (s: string) => (s ? s.split(":") : []);
+  const expandTail = (groups: string[]): string[] | null => {
+    const last = groups[groups.length - 1];
+    if (!last?.includes(".")) return groups;
+    if (isIP(last) !== 4) return null;
+    const [a, b, c, d] = last.split(".").map(Number);
+    return [...groups.slice(0, -1), ((a << 8) | b).toString(16), ((c << 8) | d).toString(16)];
+  };
+  const left = expandTail(side(halves[0]));
+  const right = expandTail(halves.length === 2 ? side(halves[1]) : []);
+  if (!left || !right) return null;
+  const missing = 8 - left.length - right.length;
+  if (halves.length === 2 ? missing < 1 : missing !== 0) return null;
+  const groups = [...left, ...Array<string>(halves.length === 2 ? missing : 0).fill("0"), ...right];
+  const nums = groups.map((g) => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : NaN));
+  return nums.some(Number.isNaN) ? null : nums;
+}
+
+/** Unspecified, loopback, IPv4-mapped/compatible, unique-local (fc00::/7) and link-local (fe80::/10) IPv6. */
+function isPrivateIpv6(g: number[]): boolean {
+  if (g.every((x) => x === 0)) return true;
+  if (g.slice(0, 7).every((x) => x === 0) && g[7] === 1) return true;
+  if (g.slice(0, 5).every((x) => x === 0) && (g[5] === 0 || g[5] === 0xffff)) {
+    return isPrivateIpv4(g[6] >> 8, g[6] & 0xff);
+  }
+  if ((g[0] & 0xfe00) === 0xfc00) return true;
+  if ((g[0] & 0xffc0) === 0xfe80) return true;
+  return false;
+}
+
+function isPrivateHost(host: string): boolean {
+  if (host === "localhost") return true;
+  const family = isIP(host);
+  if (family === 4) {
+    const [a, b] = host.split(".").map(Number);
+    return isPrivateIpv4(a, b);
+  }
+  if (family === 6) {
+    const groups = ipv6Groups(host);
+    return groups !== null && isPrivateIpv6(groups);
+  }
+  return false;
+}
 
 export interface SettingsApiDeps {
   models: MutableModels;
@@ -211,17 +268,12 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
     let parsed: URL;
     try { parsed = new URL(url); } catch { return bad(c, "webhookUrl must be a valid http(s) URL"); }
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return bad(c, "webhookUrl must be a valid http(s) URL");
-    // Reject private/loopback/link-local URL literals (the URL parser normalizes exotic IPv4 forms to dotted quads).
+    // Reject private/loopback/link-local URL literals (IPv4 in any parsed form, and IPv6 ULA,
+    // link-local, unspecified, loopback and IPv4-mapped/compatible addresses).
     // Literal checks only (v1): a public hostname that resolves to a private address at fetch time
     // (DNS rebinding) is a documented residual — the URL is owner-entered on their own server by design.
     const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-    const quad = /^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(host);
-    const privateHost = host === "localhost" || host === "::1"
-      || (quad !== null && (Number(quad[1]) === 127 || Number(quad[1]) === 10
-        || (Number(quad[1]) === 172 && Number(quad[2]) >= 16 && Number(quad[2]) <= 31)
-        || (Number(quad[1]) === 192 && Number(quad[2]) === 168)
-        || (Number(quad[1]) === 169 && Number(quad[2]) === 254)));
-    if (privateHost) return bad(c, "webhookUrl must not point to a private, loopback or link-local address");
+    if (isPrivateHost(host)) return bad(c, "webhookUrl must not point to a private, loopback or link-local address");
     await writeNotifyWebhookUrl(store, url);
     return c.json({ webhookConfigured: true });
   });

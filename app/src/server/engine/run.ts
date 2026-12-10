@@ -48,7 +48,7 @@ import {
   reapStaleContainers, resolveCanonicalMounts, runEphemeralCheck, startLaneContainer, systemPodmanRunner, type BuildRunArgsInput, type CliRunner, type LaneHandle, type LaneInspection,
 } from "./podman.ts";
 import {
-  getNodeFileRoots, nodeEditFile, nodeReadFile, nodeWriteFile, setNodeFileRoots,
+  getNodeFileRoots, nodeEditFile, nodeReadFile, nodeReadFileOrImage, nodeWriteFile, setNodeFileRoots,
 } from "./confined.ts";
 import { projectId } from "./paths.ts";
 import { raise, type RaiseKind } from "./raise.ts";
@@ -2871,7 +2871,14 @@ export function createRunEngine(opts: RunEngineOptions): {
       if (rec?.kind === "condition") setNodeFileRoots(id, { readRoots: [rec.workspaceDir], writeRoots: [] });
       else if (rec?.isolation !== "container") return (nodeReadTool as any).execute(a, api, context);
       try {
-        return text(await nodeReadFile(id, String(a.path), a.offset, a.limit, rec?.workspaceDir));
+        const ref = (await api.agent(context ?? ctx)).model as ModelRef | undefined;
+        const model = ref && opts.models ? opts.models.getModel(ref.provider, ref.modelId) : undefined;
+        const canSee = !!model?.input.includes("image");
+        const r = await nodeReadFileOrImage(id, String(a.path), a.offset, a.limit,
+          canSee ? { canSee: true } : { canSee: false, model: ref ? formatModel(ref) : "(unknown)" }, rec?.workspaceDir);
+        if (r.type === "text") return text(r.text);
+        // The same shape pi-durable's own read tool returns for an image.
+        return { output: [{ type: "image" as const, data: r.image.data, mimeType: r.image.mimeType }] };
       } catch (e) { return text(`error: ${(e as Error).message}`, true); }
     },
   });

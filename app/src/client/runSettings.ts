@@ -28,6 +28,8 @@ export const RUN_ADVANCED_GROUPS: ReadonlyArray<{ title: string; help: string; k
 export const RUN_HIDDEN_KEYS: readonly Key[] = [
   "reportMaxChars", "failureChars", "summaryChars", "detailChars", "transcriptTextChars",
   "reasoningChars", "toolOutputChars", "toolResultChars", "commandChars",
+  // Fan-out ships its editor later; the flag and caps exist now.
+  "fanOutEnabled", "fanoutMaxItems", "fanoutMaxListBytes",
 ];
 
 /** Advanced keys whose shared label prefix (e.g. "Read tool: ") is dropped under their subhead. */
@@ -38,6 +40,7 @@ const DROP_LABEL_PREFIX = new Set<Key>([
 
 export function runFieldInfo(key: Key): { label: string; help: string } {
   if (key === "mergeNeedsApproval") return { label: "Require approval to merge", help: "Merging into the base branch waits for your approval in the inbox." };
+  if (key === "fanOutEnabled") return { label: "Enable fan-out", help: "Fan-out and reduce nodes are experimental; graphs using them stay unrunnable until this is on." };
   if (key === "resumeDelaysMs") return { label: "Resume delays after crash / rate limit", help: "Comma-separated milliseconds. Each entry is one resume after a crash or rate limit." };
   if (key === "publishedPorts") return { label: "Preview ports published from containers", help: "Comma-separated, distinct ports. Leave empty to publish none." };
   const spec: NumberSpec = RUN_NUMBER_SPECS[key];

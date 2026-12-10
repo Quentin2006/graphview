@@ -99,6 +99,9 @@ export const RUN_NUMBER_SPECS = {
   raiseAfter: { default: 3, min: 1, max: 50, label: "Raise to the Architect after N failures" },
   loopBudget: { default: 10, min: 1, max: 100, label: "Stop a loop after N passes" },
   parallelCap: { default: 2, min: 1, max: 16, label: "Nodes running at once" },
+  // fan-out (one fanout node expands its list into that many branch instances)
+  fanoutMaxItems: { default: 32, min: 1, max: 200, label: "Fan-out: max items per list" },
+  fanoutMaxListBytes: { default: 256 * 1024, min: 1_024, max: 16 * 1024 * 1024, unit: "bytes", label: "Fan-out: max list file size" },
   checkTimeoutSec: { default: 600, min: 1, max: 3600, unit: "seconds", label: "Check command: timeout" },
   // file tools (confined read/list/search)
   readMaxBytes: { default: 50_000, min: 1_000, max: 5_000_000, unit: "bytes", label: "Read tool: max bytes per call" },
@@ -145,18 +148,21 @@ export const PUBLISHED_PORTS_BOUNDS = { maxCount: 50, min: 1024, max: 65535 } as
 export type RunSettings = { [K in RunNumberKey]: number } & {
   /** A merge into the base branch waits for the user in the inbox. */
   mergeNeedsApproval: boolean;
+  /** Fan-out and reduce nodes are experimental: off keeps such graphs unrunnable. */
+  fanOutEnabled: boolean;
   /** Delay before each automatic resume after a crash or rate limit; its length is the number of resumes. */
   resumeDelaysMs: number[];
   /** Container ports published to the host (127.0.0.1, random host port). */
   publishedPorts: number[];
 };
 
-export const RUN_SETTINGS_KEYS: readonly (keyof RunSettings)[] = [...RUN_NUMBER_KEYS, "mergeNeedsApproval", "resumeDelaysMs", "publishedPorts"];
+export const RUN_SETTINGS_KEYS: readonly (keyof RunSettings)[] = [...RUN_NUMBER_KEYS, "mergeNeedsApproval", "fanOutEnabled", "resumeDelaysMs", "publishedPorts"];
 
 export function defaultRunSettings(): RunSettings {
   const out: Record<string, unknown> = {};
   for (const k of RUN_NUMBER_KEYS) out[k] = RUN_NUMBER_SPECS[k].default;
   out.mergeNeedsApproval = true;
+  out.fanOutEnabled = false;
   out.resumeDelaysMs = [...DEFAULT_RESUME_DELAYS_MS];
   out.publishedPorts = [...DEFAULT_PUBLISHED_PORTS];
   return out as unknown as RunSettings;
@@ -164,7 +170,7 @@ export function defaultRunSettings(): RunSettings {
 
 /** Why `value` is not a valid value of run setting `key`, or null. */
 export function runSettingProblem(key: keyof RunSettings, value: unknown): string | null {
-  if (key === "mergeNeedsApproval") return typeof value === "boolean" ? null : `${key} must be true or false`;
+  if (key === "mergeNeedsApproval" || key === "fanOutEnabled") return typeof value === "boolean" ? null : `${key} must be true or false`;
   if (key === "resumeDelaysMs") {
     const b = RESUME_DELAYS_BOUNDS;
     if (!Array.isArray(value) || value.length < b.minCount || value.length > b.maxCount || value.some((n) => !Number.isInteger(n) || n < b.min || n > b.max))

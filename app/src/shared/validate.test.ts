@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
-import { analyzeWorkspaces, backEdges, conditionOf, covers, effectiveIsolation, loadGraph, loopBody, mountProblem, nodeKind, overlaps, routeEdges, validateGraph } from "./validate.ts";
+import { analyzeWorkspaces, backEdges, conditionOf, covers, effectiveIsolation, loadGraph, loopBody, mountProblem, nodeKind, overlaps, routeEdges, validateGraph, validatePart } from "./validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeMount } from "./types.ts";
 
 const node = (id: string, input: string[], output: string[]): GraphNode => ({
@@ -342,7 +342,7 @@ describe("node kinds and fork edges", () => {
 
   it("rejects the removed command kind and every removed node field in new proposals", () => {
     const g = base([withKind(node("c", [], []), { kind: "command" } as any)], []);
-    expect(errs(g).join("\n")).toMatch(/kind must be one of "agent", "condition", "join", "milestone" \(command nodes were removed\)/);
+    expect(errs(g).join("\n")).toMatch(/kind must be one of "agent", "condition", "join", "milestone", "fanout" \(command nodes were removed\)/);
     for (const [field, value] of [["command", "echo x"], ["timeoutSec", 5], ["maxAttempts", 2], ["review", false], ["milestone", {}], ["milestone", { approve: true }]] as const) {
       const n = withKind(node("n", [], ["n.md"]), { [field]: value } as any);
       expect(errs(base([n], [])).join("\n"), field).toMatch(new RegExp(`"${field}" was removed`));
@@ -1137,6 +1137,137 @@ describe("loops", () => {
     const g = loopGraph();
     g.edges[3] = { ...route("verdict", "write", "rework"), fork: true };
     expect(errs(g).join("\n")).toMatch(/an edge leaving a condition may not be a fork edge|may not be a fork edge/);
+  });
+});
+
+// ---- fanout / reduce ------------------------------------------------------
+const fanoutN = (id: string, listFile = "items.json", patch: Partial<GraphNode> = {}): GraphNode => ({
+  ...node(id, [], []), prompt: "", kind: "fanout", fanout: { listFile }, ...patch,
+});
+const reduceN = (id: string, input: string[] = [], output: string[] = [], join: any = { mode: "reduce" }): GraphNode =>
+  ({ ...node(id, input, output), prompt: "", kind: "join", join });
+/** scan → fanout → review → reduce → report. */
+const fanoutGraph = (patch: { body?: Partial<GraphNode>; reduce?: Partial<GraphNode>; extraNodes?: GraphNode[]; extraEdges?: GraphEdge[] } = {}): Graph => mkGraph([
+  node("scan", [], ["items.json"]),
+  fanoutN("f"),
+  { ...node("review", ["items.json"], ["reports/{{index}}.md"]), ...patch.body },
+  { ...reduceN("r", [], ["reduced.md"]), ...patch.reduce },
+  node("report", ["reduced.md"], ["report.md"]),
+  ...(patch.extraNodes ?? []),
+], [
+  mkEdge("scan", "f"), mkEdge("f", "review"), mkEdge("review", "r"), mkEdge("r", "report"),
+  ...(patch.extraEdges ?? []),
+]);
+
+describe("fanout and reduce", () => {
+  it("accepts a fanout body with one exit feeding its reduce join", () => {
+    expect(errs(fanoutGraph())).toEqual([]);
+  });
+
+  it("accepts a ro mount on a body node and a reduce check", () => {
+    const g = fanoutGraph({
+      body: { mounts: [{ path: "/tmp/x", mode: "ro", why: "reads the shared reference data" }] },
+      reduce: { output: { files: ["reduced.md"], summary: true, check: "echo x" } },
+    });
+    expect(errs(g)).toEqual([]);
+  });
+
+  it("exempts placeholder inputs from upstream provenance", () => {
+    const g = fanoutGraph({ body: { input: { files: ["{{index}}.md"] } } });
+    expect(errs(g)).toEqual([]);
+  });
+
+  it("validates the fanout spec shape and the fields it forbids", () => {
+    const cases: Array<[(g: Graph) => void, RegExp]> = [
+      [(g) => { delete (g.nodes[1] as any).fanout; }, /fanout is required on fanout nodes/],
+      [(g) => { g.nodes[1]!.output.files = ["x.md"]; }, /fanout output.files must be \[\]/],
+      [(g) => { g.nodes[1]!.model = "m"; }, /model is not allowed on fanout nodes/],
+      [(g) => { g.nodes[1]!.output.check = "echo x"; }, /output.check is not allowed on fanout nodes/],
+      [(g) => { g.nodes[1]!.isolation = "host"; }, /isolation is only allowed on agent nodes/],
+      [(g) => { g.nodes[1]!.mounts = [{ path: "/tmp/x", mode: "ro", why: "needs the file for verification" }]; }, /mounts are only allowed on agent and join nodes/],
+      [(g) => { g.nodes[1]!.skills = ["review"]; }, /skills are only allowed on agent and join nodes/],
+    ];
+    for (const [mutate, re] of cases) {
+      const g = fanoutGraph();
+      mutate(g);
+      expect(errs(g).join("\n"), String(re)).toMatch(re);
+    }
+    expect(errs(base([{ ...node("a", [], ["a.md"]), fanout: { listFile: "x.json" } }], [])).join("\n")).toMatch(/"fanout" is only allowed on fanout nodes/);
+  });
+
+  it("requires a plain producer edge, a plain entry edge and a produced list file", () => {
+    const forkIn = fanoutGraph();
+    forkIn.edges[0] = { ...forkIn.edges[0]!, fork: true };
+    expect(errs(forkIn).join("\n")).toMatch(/incoming edge must be a plain edge/);
+    const twoIn = fanoutGraph({ extraNodes: [node("other", [], ["other.md"])], extraEdges: [mkEdge("other", "f")] });
+    expect(errs(twoIn).join("\n")).toMatch(/exactly one incoming edge/);
+    const twoOut = fanoutGraph({ extraNodes: [node("other", [], ["other.md"])], extraEdges: [mkEdge("f", "other")] });
+    expect(errs(twoOut).join("\n")).toMatch(/exactly one outgoing edge/);
+    const notProduced = fanoutGraph();
+    notProduced.nodes[0]!.output.files = ["other.json"];
+    expect(errs(notProduced).join("\n")).toMatch(/not produced by its producer/);
+    const notAgent = fanoutGraph();
+    notAgent.nodes[0] = joinN("scan", [], { mode: "merge-all" }, ["items.json"]);
+    expect(errs(notAgent).join("\n")).toMatch(/producer must be an agent node/);
+  });
+
+  it("keeps the body agents-only, container-isolated and free of rw mounts", () => {
+    expect(errs(fanoutGraph({ body: { kind: "milestone", output: { files: [], summary: true } } })).join("\n")).toMatch(/body may only contain agent nodes/);
+    expect(errs(fanoutGraph({ body: { isolation: "host" } })).join("\n")).toMatch(/must be container-isolated/);
+    expect(errs(fanoutGraph({ body: { mounts: [{ path: "/tmp/x", mode: "rw", why: "writes the shared cache there" }] } })).join("\n")).toMatch(/may not have rw mounts/);
+  });
+
+  it("requires every exit output to be instance-specific and every body node to reach the reduce", () => {
+    expect(errs(fanoutGraph({ body: { output: { files: ["reports/all.md"], summary: true } } })).join("\n")).toMatch(/must contain \{\{index\}\} or \{\{key\}\}/);
+    const out = fanoutGraph({ extraNodes: [node("stray", ["items.json"], ["stray.md"])], extraEdges: [mkEdge("review", "stray")] });
+    expect(errs(out).join("\n")).toMatch(/may only lead to its reduce join/);
+  });
+
+  it("links every body exit to exactly one reduce join", () => {
+    const noReduce = fanoutGraph();
+    noReduce.nodes = noReduce.nodes.filter((n) => n.id !== "r" && n.id !== "report");
+    noReduce.edges = noReduce.edges.filter((e) => e.from !== "r" && e.to !== "r");
+    expect(errs(noReduce).join("\n")).toMatch(/must feed exactly one reduce join/);
+    const extraParent = fanoutGraph({ extraNodes: [node("other", [], ["other.md"])], extraEdges: [mkEdge("other", "r")] });
+    expect(errs(extraParent).join("\n")).toMatch(/parent "other" is not an exit of the fanout body/);
+    const noFanout = mkGraph([node("a", [], ["a.md"]), reduceN("r", ["a.md"])], [mkEdge("a", "r")]);
+    expect(errs(noFanout).join("\n")).toMatch(/reduce join must be fed by exactly one fanout group/);
+    const twoReduces = fanoutGraph({ extraNodes: [reduceN("r2", [], ["r2.md"])], extraEdges: [mkEdge("review", "r2")] });
+    expect(errs(twoReduces).join("\n")).toMatch(/must feed exactly one reduce join/);
+  });
+
+  it("forbids pickBy and criteria on a reduce", () => {
+    expect(errs(fanoutGraph({ reduce: { join: { mode: "reduce", pickBy: "user" } } })).join("\n")).toMatch(/forbidden when join.mode is "reduce"/);
+    expect(errs(fanoutGraph({ reduce: { join: { mode: "reduce", criteria: "x" } } })).join("\n")).toMatch(/forbidden when join.mode is "reduce"/);
+  });
+
+  it("rejects {{item}} everywhere and {{index}}/{{key}} outside a body", () => {
+    const inBody = fanoutGraph({ body: { prompt: "use {{item}}" } });
+    expect(errs(inBody).join("\n")).toMatch(/\{\{item\}\}" is never substituted/);
+    const noFanout = base([node("a", [], ["a.md"])], []);
+    noFanout.nodes[0]!.prompt = "{{item}}";
+    expect(errs(noFanout).join("\n")).toMatch(/never substituted/);
+    const outside = fanoutGraph();
+    outside.nodes.find((n) => n.id === "report")!.prompt = "{{index}}";
+    expect(errs(outside).join("\n")).toMatch(/only allowed in a fanout body/);
+  });
+
+  it("rejects a loop inside a fanout body", () => {
+    const g = fanoutGraph({
+      extraNodes: [
+        condN("gate", { routes: [{ name: "again", description: "d" }, { name: "done", description: "d" }] }),
+        node("end", ["report.md"], ["end.md"]),
+      ],
+      extraEdges: [mkEdge("report", "gate"), route("gate", "review", "again"), route("gate", "end", "done")],
+    });
+    expect(errs(g).join("\n")).toMatch(/fanout body may not contain a loop/);
+  });
+
+  it("rejects fanout and reduce in a library part", () => {
+    const r = validatePart([fanoutN("f"), reduceN("r")], [], ["f"], [{ node: "r" }]);
+    expect(r.ok).toBe(false);
+    expect(r.errors.join("\n")).toMatch(/fanout nodes are not allowed in a part/);
+    expect(r.errors.join("\n")).toMatch(/reduce joins are not allowed in a part/);
   });
 });
 

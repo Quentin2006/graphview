@@ -7,6 +7,7 @@ describe("run settings defaults and bounds", () => {
   it("has the contract's defaults", () => {
     const d = defaultRunSettings();
     expect(d).toMatchObject({ maxAttempts: 10, raiseAfter: 3, loopBudget: 10, parallelCap: 2, checkTimeoutSec: 600, mergeNeedsApproval: true });
+    expect(d).toMatchObject({ fanOutEnabled: false, fanoutMaxItems: 32, fanoutMaxListBytes: 256 * 1024 });
     expect(RUN_NUMBER_SPECS.loopBudget).toEqual({ default: 10, min: 1, max: 100, label: "Stop a loop after N passes" });
     expect(d.resumeDelaysMs).toEqual([10000, 30000, 60000, 120000, 300000]);
     expect(d.publishedPorts).toEqual([3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888]);
@@ -38,6 +39,8 @@ describe("run settings defaults and bounds", () => {
   it("checks the boolean and list settings", () => {
     expect(runSettingProblem("mergeNeedsApproval", false)).toBeNull();
     expect(runSettingProblem("mergeNeedsApproval", 0)).not.toBeNull();
+    expect(runSettingProblem("fanOutEnabled", true)).toBeNull();
+    expect(runSettingProblem("fanOutEnabled", "yes")).not.toBeNull();
     expect(runSettingProblem("resumeDelaysMs", [0, 5])).toBeNull();
     expect(runSettingProblem("resumeDelaysMs", [])).not.toBeNull();
     expect(runSettingProblem("resumeDelaysMs", [1.5])).not.toBeNull();

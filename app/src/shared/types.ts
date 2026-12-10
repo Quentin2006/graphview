@@ -8,7 +8,7 @@ export interface InputContract {
 }
 
 export interface OutputContract {
-  /** File paths / globs this node writes. May be [] for join, condition and milestone nodes. */
+  /** File paths / globs this node writes. May be [] for join, condition, milestone and fanout nodes. */
   files: string[];
   /** Every node also hands over a written summary. */
   summary: true;
@@ -16,7 +16,7 @@ export interface OutputContract {
   check?: string | null;
 }
 
-export type NodeKind = "agent" | "condition" | "join" | "milestone";
+export type NodeKind = "agent" | "condition" | "join" | "milestone" | "fanout";
 
 /** One way out of a condition node. Route names are unique within the node. */
 export interface ConditionRoute {
@@ -35,11 +35,22 @@ export interface ConditionSpec {
 }
 
 export interface JoinSpec {
-  mode: "merge-all" | "pick-one";
-  /** Required for pick-one, forbidden for merge-all. */
+  mode: "merge-all" | "pick-one" | "reduce";
+  /** Required for pick-one, forbidden for merge-all and reduce. */
   pickBy?: "agent" | "user";
   /** Required when pickBy is "agent". */
   criteria?: string;
+}
+
+/**
+ * A fan-out splits a producer's list file into one ordinary branch instance per item.
+ * The body entry and the reduce join are wired by edges, not by id fields here.
+ */
+export interface FanoutSpec {
+  /** Project-relative file the producer writes: a JSON array of strings or objects. */
+  listFile: string;
+  /** Field of each item used as its instance key (slugified). Without it the index is the key. */
+  keyBy?: string;
 }
 
 /**
@@ -75,6 +86,8 @@ export interface GraphNode {
   kind?: NodeKind;
   /** Required on join nodes, forbidden elsewhere. */
   join?: JoinSpec;
+  /** Required on fanout nodes, forbidden elsewhere. */
+  fanout?: FanoutSpec;
   /** Required on condition nodes, forbidden elsewhere. */
   condition?: ConditionSpec;
   /** Extra skills for this node, on top of the default skills. Agent, condition and join nodes; at most 20 distinct names. */

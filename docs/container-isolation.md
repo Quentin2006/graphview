@@ -113,7 +113,8 @@ Uncommitted changes in the user's checkout are left out and a warning note is re
 The user's own checkout is never touched. The graph is split into **lanes**: maximal chains of
 nodes; a new lane starts at every divergence (a node with several children, or a node with several
 parents). Plain parallel siblings (not forks) get separate lanes. Each lane has its own directory
-under the engine data dir: `<graphview data>/lanes/<project hash>/<graph>/<lane>`. That directory
+under the per-project engine data dir (`~/.local/share/graphview/<project id>/`, i.e. `<dataDir>` below):
+`<dataDir>/lanes/<project hash>/<graph>/<lane>`. That directory
 is a git clone of the host repo (origin = host repo path), created by the engine on the host and
 checked out at the lane's base. It is bind-mounted into the lane container at the **same absolute
 path**, so file tools and prompts need no path translation. The container never sees the host

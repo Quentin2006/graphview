@@ -1,6 +1,6 @@
 # Browser smoke harness
 
-`test.ts` is the Playwright fixture entry point. It launches the built production UI against an isolated real server and per-test data; no application API requests are intercepted. Use imports from `./support/test.ts` (or `./test.ts` within support).
+`test.ts` is the Playwright fixture entry point. It launches the built production UI against an isolated real server and per-test data; application API requests go to that real server unless a test explicitly stubs one (for example `/api/omarchy-theme` in `appearance.spec.ts`). Use imports from `./support/test.ts` (or `./test.ts` within support).
 
 ## Exports
 

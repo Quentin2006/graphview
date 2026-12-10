@@ -836,6 +836,8 @@ type OutPort = { id: string; route?: string };
  */
 export function flattenGraph(g: Graph): FlattenedGraph {
   const subgraphs: Record<string, SubgraphInfo> = {};
+  // Nothing to expand: the caps only apply to expansion, so a plain graph is returned as is.
+  if (!g.nodes.some((n) => nodeKind(n) === "subgraph")) return { graph: g, subgraphs, problems: [] };
   const budget = { nodes: 0, edges: 0 };
   const exhausted = () => budget.nodes > MAX_FLATTENED_NODES || budget.edges > MAX_FLATTENED_EDGES;
 

@@ -29,6 +29,13 @@ describe("flattenGraph", () => {
     expect(flat.subgraphs).toEqual({});
   });
 
+  it("does not cap a plain graph larger than the expansion limits", () => {
+    const nodes = Array.from({ length: 200 }, (_, i) => node(`n${i}`));
+    const edges = nodes.slice(1).map((n, i) => ed(nodes[i]!.id, n.id));
+    const g = graph(nodes, edges);
+    expect(flattenGraph(g)).toEqual({ graph: g, subgraphs: {}, problems: [] });
+  });
+
   it("wires parent edges to every entry and every exit to each original target, keeping labels", () => {
     const child = graph(
       [node("e1", [], ["e1.md"]), node("e2", [], ["e2.md"]), node("x1", ["e1.md"], ["x1.md"]), node("x2", ["e2.md"], ["x2.md"])],

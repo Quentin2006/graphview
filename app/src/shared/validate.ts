@@ -1,6 +1,7 @@
 import picomatch from "picomatch";
 import type { Graph, GraphEdge, GraphNode, Isolation, NodeKind, NodeMount } from "./types.ts";
 import { SKILL_NAME_RE } from "./skills.ts";
+import { RUN_SETTINGS_KEYS } from "./settings.ts";
 
 export type { ConditionRoute, ConditionSpec, NodeKind } from "./types.ts";
 export type ValidationResult = { ok: true; graph: Graph } | { ok: false; errors: string[] };
@@ -267,6 +268,19 @@ const KIND_FIELDS = ["join", "condition"] as const;
 export const REMOVED_NODE_FIELDS = ["command", "timeoutSec", "maxAttempts", "review", "milestone"] as const;
 const REMOVED_HINT = "limits and command execution are not part of the graph (limits live in the global Run settings)";
 
+/**
+ * Names that only belong to the global Run settings. None may appear on a graph or a node; the engine
+ * ignores them there and reads runSettings() instead. `resumeDelays` is the old name of `resumeDelaysMs`.
+ */
+export const GLOBAL_ONLY_FIELDS: readonly string[] = [...RUN_SETTINGS_KEYS, "resumeDelays"];
+
+/** Reject global Run-setting fields on `o`. `handled` names fields with a more specific error already. */
+function checkNoRunSettings(o: Record<string, unknown>, where: string, errors: string[], handled: readonly string[] = []): void {
+  for (const k of GLOBAL_ONLY_FIELDS)
+    if (!handled.includes(k) && o[k] !== undefined)
+      errors.push(`${where}: "${k}" is a global Run setting and cannot be set here (set it in Settings → Run)`);
+}
+
 export function checkShape(g: unknown, errors: string[]): g is Graph {
   if (!isObj(g)) {
     errors.push("graph must be an object");
@@ -278,6 +292,7 @@ export function checkShape(g: unknown, errors: string[]): g is Graph {
   if (!Number.isInteger(g.version) || (g.version as number) < 1) errors.push("version must be a positive integer");
   if (g.defaultModel !== undefined && typeof g.defaultModel !== "string") errors.push("defaultModel must be a string");
   if (g.parallelCap !== undefined) errors.push(`parallelCap was removed: ${REMOVED_HINT}`);
+  checkNoRunSettings(g, "graph", errors, ["parallelCap"]);
   if (!Array.isArray(g.nodes)) errors.push("nodes must be an array");
   else
     g.nodes.forEach((n: unknown, i: number) => {
@@ -295,6 +310,7 @@ export function checkShape(g: unknown, errors: string[]): g is Graph {
           errors.push(f === "milestone"
             ? `${w}: "milestone" was removed: a milestone has no options (it reviews the whole graph branch and opens the graph PR)`
             : `${w}: "${f}" was removed: ${REMOVED_HINT}`);
+      checkNoRunSettings(n, w, errors, REMOVED_NODE_FIELDS);
 
       // isolation and mounts
       if (n.isolation !== undefined) {
@@ -1073,7 +1089,7 @@ export interface LoadedGraph {
 
 /**
  * Turn a parsed graph.json into a Graph without validating it. Fields that were silently dropped from the
- * model (parallelCap, maxAttempts, review, milestone.approve/scope) are removed. Graphs that use command
+ * model (global Run settings, review, milestone.approve/scope) are removed. Graphs that use command
  * nodes, timeoutSec, exitCodes or match are flagged `legacy` with a reason: they are shown read-only and
  * must never be started or resumed. The input is not modified.
  */
@@ -1081,12 +1097,12 @@ export function loadGraph(raw: unknown): LoadedGraph {
   const graph = structuredClone(raw) as Graph;
   if (!isObj(graph)) return { graph };
   const g = graph as unknown as Record<string, unknown>;
-  delete g.parallelCap;
+  for (const k of GLOBAL_ONLY_FIELDS) delete g[k];
   const found: string[] = [];
   for (const n of Array.isArray(g.nodes) ? g.nodes : []) {
     if (!isObj(n)) continue;
     const id = typeof n.id === "string" ? n.id : "?";
-    delete n.maxAttempts;
+    for (const k of GLOBAL_ONLY_FIELDS) delete n[k];
     delete n.review;
     if (isObj(n.milestone)) {
       delete n.milestone.approve;

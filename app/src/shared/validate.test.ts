@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { analyzeWorkspaces, backEdges, conditionOf, covers, effectiveIsolation, loadGraph, loopBody, mountProblem, nodeKind, overlaps, routeEdges, validateGraph } from "./validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeMount } from "./types.ts";
+import { RUN_SETTINGS_KEYS } from "./settings.ts";
 
 const node = (id: string, input: string[], output: string[]): GraphNode => ({
   id, title: id, prompt: "p", input: { files: input }, output: { files: output, summary: true },
@@ -350,6 +351,17 @@ describe("node kinds and fork edges", () => {
     const m = withKind(node("m", [], []), { kind: "milestone", milestone: { scope: "graph" } } as any);
     expect(errs(base([m], [])).join("\n")).toMatch(/"milestone" was removed/);
     expect(errs({ ...base([node("a", [], ["a.md"])], []), parallelCap: 2 }).join("\n")).toMatch(/parallelCap was removed/);
+  });
+
+  it("rejects every global Run setting on a graph and on a node", () => {
+    for (const k of [...RUN_SETTINGS_KEYS, "resumeDelays"]) {
+      const onGraph = { ...base([node("a", [], ["a.md"])], []), [k]: 1 };
+      expect(errs(onGraph).join("\n"), `graph.${k}`).toContain(k);
+      const onNode = base([withKind(node("a", [], ["a.md"]), { [k]: 1 } as any)], []);
+      expect(errs(onNode).join("\n"), `node.${k}`).toContain(k);
+    }
+    // the aliases/keys that used to be accepted keep a clean graph valid
+    expect(errs(base([node("a", [], ["a.md"])], []))).toEqual([]);
   });
 
   it("enforces pick-one pickBy and agent criteria", () => {
@@ -1148,6 +1160,15 @@ describe("loadGraph", () => {
   it("keeps a graph that has the removed fields invalid as a NEW proposal but loadable", () => {
     const raw = { ...base([{ ...node("a", [], ["a.md"]), maxAttempts: 3 } as GraphNode], []), parallelCap: 2 };
     expect(errs(raw).join("\n")).toMatch(/parallelCap was removed[\s\S]*"maxAttempts" was removed/);
+    expect(errs(loadGraph(raw).graph)).toEqual([]);
+  });
+
+  it("drops global Run-setting fields on load so a graph saved before the fix still opens", () => {
+    const raw = { ...base([{ ...node("a", [], ["a.md"]), raiseAfter: 3 } as any], []), checkTimeoutSec: 30 };
+    expect(errs(raw).length).toBeGreaterThan(0); // invalid as a new proposal
+    const g = loadGraph(raw).graph as any;
+    expect(g.checkTimeoutSec).toBeUndefined();
+    expect(g.nodes[0].raiseAfter).toBeUndefined();
     expect(errs(loadGraph(raw).graph)).toEqual([]);
   });
 

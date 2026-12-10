@@ -50,7 +50,7 @@ export interface Settings {
   defaultNodeModel?: string;
   titleModel?: string;
   customEndpoints: EndpointConfig[];
-  /** Per-node PR backend; old settings.json files default to "auto". */
+  /** PR backend for the single graph PR; old settings.json files default to "auto". */
   prBackend?: PrBackend;
   /** Host-gate review mode; old settings.json files default to "ask". */
   hostReview?: HostReview;

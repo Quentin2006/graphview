@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Install — Graphview</title>
+<meta name="description" content="How to install and run Graphview locally: Node >= 22.19, a git repository, and rootless Podman for container-isolated nodes.">
+<script type="module" src="../src/style.js"></script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to main content</a>
+<header class="site"><div class="wrap">
+<nav class="site" aria-label="Main">
+<span class="brand">Graphview</span>
+<ul>
+<li><a href="../">Home</a></li>
+<li><a href="../docs/">Docs</a></li>
+<li><a href="../install/" aria-current="page">Install</a></li>
+<li><a href="../changelog/">Changelog</a></li>
+<li><a href="../demo/">Live demo</a></li>
+<li><a href="https://github.com/Quentin2006/graphview">GitHub</a></li>
+</ul>
+</nav>
+</div></header>
+<main id="main"><div class="wrap">
+<h1>Install</h1>
+<section aria-labelledby="req">
+<h2 id="req">Requirements</h2>
+<ul>
+<li><strong>Node &gt;= 22.19</strong> and npm.</li>
+<li><strong>A git repository</strong> to work in. Every graph needs one because each lane is a clone; a non-git project is blocked at run start with instructions to run <code>git init</code>.</li>
+<li><strong>Podman (rootless)</strong> for container-isolated nodes. Host-only graphs can run without it. There is no Docker support. Per-platform install commands are listed in the <a href="https://github.com/Quentin2006/graphview/blob/main/README.md#containers-branches-and-review">README’s Containers section</a>.</li>
+</ul>
+</section>
+<section aria-labelledby="setup">
+<h2 id="setup">Setup</h2>
+<p>Clone the repo, then build and start the app from its <code>app/</code> directory:</p>
+<pre><code>cd app &amp;&amp; npm install &amp;&amp; npm run build &amp;&amp; npm start</code></pre>
+<p>Then open <code>http://127.0.0.1:4317</code> and sign in under <strong>Settings&nbsp;→&nbsp;Accounts</strong> (Anthropic or OpenAI subscription, an OpenAI API key, an OpenCode Go or OpenCode Zen card, or a custom endpoint). You can also sign in from the terminal with <code>npm run login -- &lt;provider&gt;</code>.</p>
+<p>The server listens on <code>127.0.0.1:4317</code> only (<code>PORT</code> changes the port). The default project is <code>PROJECT_DIR</code> (an absolute path) or the directory you start it in; more projects can be added from the sidebar.</p>
+</section>
+<section aria-labelledby="phone">
+<h2 id="phone">Phone access (optional)</h2>
+<p>Graphview can also be opened from a phone through <code>tailscale serve</code> — off by default, and only enabled by the tailnet script:</p>
+<pre><code>make run    # from the repo root</code></pre>
+<p>This builds the app, proxies it through Tailscale, prints the phone URL, and starts the server in tailnet mode. See <a href="https://github.com/Quentin2006/graphview/blob/main/docs/tailnet-access.md">docs/tailnet-access.md</a> for who is allowed and how to turn it off.</p>
+</section>
+<p>Details on the files Graphview keeps (credentials, settings, projects, run data) are in the <a href="https://github.com/Quentin2006/graphview/blob/main/README.md#setup">README’s Setup section</a>.</p>
+</div></main>
+<footer class="site"><div class="wrap">
+<p>Graphview is MIT-licensed. Source: <a href="https://github.com/Quentin2006/graphview">github.com/Quentin2006/graphview</a>.</p>
+</div></footer>
+</body>
+</html>

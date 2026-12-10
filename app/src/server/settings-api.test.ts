@@ -452,6 +452,9 @@ describe("POST /endpoints/probe", () => {
     await call("POST", "/endpoints", endpointBody({ id: "stored", baseUrl: gw.baseUrl, apiKey: SECRET }));
     await call("POST", "/endpoints/probe", { baseUrl: gw.baseUrl, endpointId: "stored" });
     expect(gw.requests[0]!.auth).toBe(`Bearer ${SECRET}`);
+    const byIdAlone = await call("POST", "/endpoints/probe", { endpointId: "stored" });
+    expect(byIdAlone.status).toBe(200);
+    expect(gw.requests[1]!.auth).toBe(`Bearer ${SECRET}`);
   });
 
   it("never sends a non-endpoint credential to a caller-supplied baseUrl", async () => {

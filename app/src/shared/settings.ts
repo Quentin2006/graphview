@@ -336,7 +336,7 @@ export interface LoginState {
 export interface LoginAnswer { promptId: string; text: string }
 
 /** POST /endpoints/probe. `endpointId` must name a custom endpoint: it reuses that endpoint's stored key (when no apiKey is given) and probes its stored baseUrl/api; a body baseUrl/api, when given, must match the stored ones. */
-export interface ProbeInput { baseUrl: string; apiKey?: string; api?: EndpointApi; endpointId?: string }
+export interface ProbeInput { baseUrl?: string; apiKey?: string; api?: EndpointApi; endpointId?: string }
 export interface DetectedCapabilitiesView { images?: boolean; contextWindow?: number; maxTokens?: number; reasoning?: boolean; name?: string }
 export interface ProbeResult { models: string[]; details?: Record<string, DetectedCapabilitiesView> }
 

@@ -543,8 +543,12 @@ button.iconbtn[aria-pressed="true"] { color: var(--accent-text); }
 .trow .trel { flex: none; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .trow:hover .trel, .trow:focus-within .trel { display: none; }
 .trow.confirm { cursor: default; background: var(--bg-hover); }
-.trow .confirmbox { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; }
-.trow .confirmbox span { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 12px; }
+/* Q-201: question/details take a full-width line, buttons wrap below. Side-by-side
+   in the 256px sidebar the text got only the ~30px left after the buttons. */
+.trow .confirmbox { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.trow .confirmbox span { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; font-size: 12px; }
+.trow .confirmbox .unsaved { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; }
+.trow .confirmbox button { flex: none; }
 .sb-scroll .errors { margin: 4px 4px 6px; }
 .pconfirm { margin: 2px 4px 6px; padding: 8px; border-left: 2px solid var(--you); background: var(--surface); border-radius: var(--radius-sm); font-size: 12px; display: flex; flex-direction: column; gap: 6px; }
 .pconfirm .row { display: flex; gap: 6px; justify-content: flex-end; }

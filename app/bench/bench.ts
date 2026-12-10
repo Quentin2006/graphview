@@ -35,11 +35,36 @@ export function parseArgs(argv: string[]): Args {
   return args;
 }
 
-/** Reject if `p` does not settle within `ms`. Bounds awaits the runner controls (server start/close). */
-export async function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+/**
+ * Reject if the operation does not settle within `ms`.
+ * Abortable form `(signal) => promise`: on timeout the signal is aborted and we
+ * wait (bounded by `graceMs`) for the operation to actually settle — i.e. kill
+ * and reap its child and clean its temp root — before throwing, so a timed-out
+ * start/close cannot leak a process or directory behind the race. A plain
+ * promise cannot be cancelled, so it keeps the old race-only behaviour.
+ */
+export async function withTimeout<T>(
+  op: Promise<T> | ((signal: AbortSignal) => Promise<T>),
+  ms: number,
+  label: string,
+  graceMs = 10_000,
+): Promise<T> {
+  const controller = new AbortController();
+  const abortable = typeof op === "function";
+  const p: Promise<T> = Promise.resolve(abortable ? (op as (s: AbortSignal) => Promise<T>)(controller.signal) : (op as Promise<T>));
+  p.catch(() => {}); // never unhandled, even if we abandon it after the grace wait
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms); });
-  try { return await Promise.race([p, timeout]); } finally { clearTimeout(timer); }
+  let timedOut = false;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => { timedOut = true; controller.abort(); reject(new Error(`${label} timed out after ${ms}ms`)); }, ms);
+  });
+  try {
+    return await Promise.race([p, timeout]);
+  } catch (e) {
+    if (!timedOut) throw e;
+    if (abortable) await Promise.race([p.catch(() => undefined), sleep(graceMs)]);
+    throw new Error(`${label} timed out after ${ms}ms`);
+  } finally { clearTimeout(timer); }
 }
 
 /** fetch + JSON with a hard timeout, so a hanging request cannot outlive the case deadline. */
@@ -142,10 +167,11 @@ async function main(): Promise<number> {
     console.log(`${loaded.length} cases, ${errors.length} validation errors`);
     return errors.length ? 1 : 0;
   }
+  if (args.faux && args.server) throw new Error("--faux cannot be combined with --server URL: --faux spawns its own isolated faux server and runs faux cases only. Drop --faux to run against --server (all cases, real models), or drop --server for a faux-only run.");
   if (args.model && !args.server) throw new Error("--model needs --server URL (the model must be configured on that server); use --faux for offline runs");
   if (args.model && !/^[^/\s]+\/\S+$/.test(args.model)) throw new Error(`--model must be "provider/modelId", got "${args.model}"`);
 
-  const selected = selectCases(loaded, { wanted: args.cases, server: args.server, model: args.model });
+  const selected = selectCases(loaded, { wanted: args.cases, server: args.server, model: args.model, faux: args.faux });
   const mode = args.server ? `server ${args.server}${args.model ? ` model ${args.model}` : ""}` : "faux (isolated server per case)";
 
   const results: CaseResult[] = [];
@@ -167,7 +193,7 @@ async function main(): Promise<number> {
       let projectDir: string | null = null;
       if (!base) {
         const { startIsolatedServer } = await import("../e2e/support/server.ts");
-        server = await withTimeout(startIsolatedServer({}), 45_000, "starting isolated server");
+        server = await withTimeout((signal) => startIsolatedServer({ signal }), 45_000, "starting isolated server");
         base = server.baseURL;
         projectDir = server.projectDir;
       }
@@ -177,7 +203,9 @@ async function main(): Promise<number> {
     } catch (e) {
       result = { id: c.id, title: c.title, status: "fail", durationMs: Date.now() - caseStarted, tokens: null, reasons: [(e as Error).message] };
     } finally {
-      if (server) await withTimeout(server.close(), 15_000, "closing isolated server").catch(() => {});
+      // close() removes the owned temp root in its own finally; on timeout the
+      // abort escalates the child kill to SIGKILL and withTimeout waits for it.
+      if (server) await withTimeout((signal) => server!.close(signal), 15_000, "closing isolated server", 15_000).catch(() => {});
     }
     results.push(result);
     console.log(`  ${result.status} (${(result.durationMs / 1000).toFixed(1)}s)${result.reasons.length ? `: ${result.reasons.join("; ")}` : ""}`);

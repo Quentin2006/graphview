@@ -295,22 +295,31 @@ export function loadCases(opts: { includeRepo?: boolean; repoGraphsDir?: string 
 }
 
 /**
- * Pick the cases to run. Without --server/--model only faux cases run — including when
- * specific cases are requested via --case, so a real (model-backed) case can never be
- * run accidentally against the faux provider.
+ * Pick the cases to run. Without --server/--model (or with --faux) only faux cases
+ * run — including when specific cases are requested via --case, so a real
+ * (model-backed) case can never be run accidentally against the faux provider.
+ * --faux combined with --server is rejected rather than silently ignored.
  */
-export function selectCases<T extends LoadedCase>(loaded: T[], opts: { wanted?: string[]; server?: string; model?: string }): T[] {
+export function selectCases<T extends LoadedCase>(loaded: T[], opts: { wanted?: string[]; server?: string; model?: string; faux?: boolean }): T[] {
+  if (opts.faux && opts.server) {
+    throw new Error("--faux cannot be combined with --server URL: --faux spawns its own isolated faux server and runs faux cases only. Drop --faux to run against --server (all cases, real models), or drop --server for a faux-only run.");
+  }
   let selected: T[];
   if (opts.wanted?.length) {
     const unknown = opts.wanted.filter((id) => !loaded.some((e) => e.case.id === id));
     if (unknown.length) throw new Error(`unknown case id(s): ${unknown.join(", ")} (see --list)`);
     selected = loaded.filter((e) => opts.wanted!.includes(e.case.id));
-  } else if (!opts.server) {
+  } else if (!opts.server || opts.faux) {
     selected = loaded.filter((e) => e.case.faux);
   } else {
     selected = [...loaded];
   }
   const real = selected.filter((e) => !e.case.faux);
+  if (opts.faux && real.length) {
+    throw new Error(
+      `--faux runs faux cases only; case(s) ${real.map((e) => e.case.id).join(", ")} need a real model: pass --server URL (with optional --model provider/id) without --faux.`,
+    );
+  }
   if (real.length && !opts.server && !opts.model) {
     throw new Error(
       `case(s) ${real.map((e) => e.case.id).join(", ")} need a real model: pass --server URL (with optional --model provider/id). Refusing to run them against the faux provider.`,

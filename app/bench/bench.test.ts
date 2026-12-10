@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
-import { fetchJson, withTimeout } from "./bench.ts";
+import { fetchJson, parseArgs, withTimeout } from "./bench.ts";
+import { startIsolatedServer } from "../e2e/support/server.ts";
 import { loadCases, resolveGraph, selectCases, validateBenchCase, type BenchCase, type LoadedCase } from "./cases.ts";
 import { renderScoreboard, scoreCase, type Observed } from "./score.ts";
 import type { Graph } from "../src/shared/types.ts";
@@ -61,6 +62,14 @@ describe("selectCases", () => {
     expect(selectCases(loaded, {})).toEqual([loaded[0]]);
   });
 
+  it("--faux forces faux-only selection and rejects --faux with --server", () => {
+    expect(selectCases(loaded, { faux: true }).map((e) => e.case.id)).toEqual(["faux-one"]);
+    expect(selectCases(loaded, { faux: true, wanted: ["faux-one"] }).map((e) => e.case.id)).toEqual(["faux-one"]);
+    expect(() => selectCases(loaded, { faux: true, wanted: ["real-one"] })).toThrow(/--faux runs faux cases only.*real-one/);
+    expect(() => selectCases(loaded, { faux: true, server: "http://x" })).toThrow(/--faux cannot be combined with --server/);
+    expect(() => selectCases(loaded, { faux: true, server: "http://x", wanted: ["faux-one"] })).toThrow(/cannot be combined/);
+  });
+
   it("allows real cases with --server or --model, and rejects unknown ids", () => {
     expect(selectCases(loaded, { wanted: ["real-one"], server: "http://x" }).map((e) => e.case.id)).toEqual(["real-one"]);
     expect(selectCases(loaded, { wanted: ["real-one"], model: "p/m" }).map((e) => e.case.id)).toEqual(["real-one"]);
@@ -84,6 +93,36 @@ describe("fetch timeouts", () => {
   it("withTimeout rejects a promise that never settles", async () => {
     await expect(withTimeout(new Promise(() => {}), 100, "thing")).rejects.toThrow("thing timed out after 100ms");
   });
+
+  it("withTimeout aborts an abortable operation and waits for its cleanup to settle", async () => {
+    let aborted = false;
+    let cleaned = false;
+    await expect(withTimeout((signal) => new Promise<never>((_, reject) => {
+      signal.addEventListener("abort", () => {
+        aborted = true;
+        setTimeout(() => { cleaned = true; reject(new Error("aborted")); }, 20);
+      }, { once: true });
+    }), 100, "thing", 2_000)).rejects.toThrow("thing timed out after 100ms");
+    expect(aborted).toBe(true);
+    expect(cleaned).toBe(true);
+  });
+
+  it("aborting a slow isolated-server start kills it and leaves no temp root behind", async () => {
+    const before = new Set((await readdir(tmpdir())).filter((n) => n.startsWith("graphview-e2e-")));
+    await expect(withTimeout((signal) => startIsolatedServer({ signal }), 50, "starting isolated server"))
+      .rejects.toThrow("starting isolated server timed out after 50ms");
+    const after = (await readdir(tmpdir())).filter((n) => n.startsWith("graphview-e2e-") && !before.has(n));
+    expect(after).toEqual([]);
+  }, 60_000);
+
+  it("CLI rejects --faux combined with --server instead of running every case", async () => {
+    const appDir = join(import.meta.dirname, "..");
+    const err = await execFileP(process.execPath, ["bench/bench.ts", "--faux", "--server", "http://127.0.0.1:9"], { cwd: appDir, timeout: 30_000 })
+      .then(() => null, (e: unknown) => e as { stderr?: string; code?: number });
+    expect(err).not.toBeNull();
+    expect((err as { stderr?: string }).stderr ?? "").toContain("--faux cannot be combined with --server");
+    expect(parseArgs(["--faux", "--server", "http://x"])).toMatchObject({ faux: true, server: "http://x" });
+  }, 60_000);
 });
 
 describe("validateBenchCase", () => {

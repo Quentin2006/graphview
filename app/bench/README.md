@@ -24,6 +24,8 @@ npm run bench -- --server http://127.0.0.1:4317 --model anthropic/claude-sonnet-
   case can never satisfy another's checks — with the deterministic DIRECTIVE faux provider.
   Only cases marked `faux` run; no credentials, no network model calls. Selecting a real
   case with `--case` without `--server`/`--model` is refused, not silently run as faux.
+  `--faux` combined with `--server` is also refused (rather than silently ignored, which
+  would have run every case including the expensive repo graphs against that server).
 - `--server URL`: uses an already-running server (this is how real models run — the model must
   be configured there). `--model provider/id` sets `defaultModel` on each imported graph.
   Without `--server`, `--model` is refused rather than silently ignored. Every request the

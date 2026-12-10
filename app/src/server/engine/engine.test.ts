@@ -192,6 +192,30 @@ describe("Architect proposals", () => {
     expect(existsSync(stateFile(dataDir, "g", "proposal.json"))).toBe(true); // still pending
   });
 
+  it("the watch starts with the whole transcript, not only its newest window", async () => {
+    expect((await createGraph("g")).status).toBe(201);
+    await pendingProposal("g");
+    const meta = (await readArchitect(dir, "g"))!;
+    // Push the transcript past the default window (newest 50 entries).
+    let count = (await conversationItems("g")).length;
+    for (let i = 0; count < 70 && i < 20; i++) {
+      const before = count;
+      await engine.sendMessage(meta.conversationId, `more ${i}`);
+      count = await until(`turn ${i} to land`, async () => {
+        const now = (await conversationItems("g")).length;
+        return now > before + 2 ? now : 0;
+      });
+    }
+    expect(count).toBeGreaterThan(50);
+
+    const snapshot = await new Promise<any>((resolve) => {
+      void engine.watch(meta.conversationId, (e) => { if (e.type === "snapshot") resolve(e); });
+    });
+    // The first thing the Architect was told is still there: it is older than the newest window.
+    const users = snapshot.items.filter((i: any) => i.kind === "user").map((i: any) => i.text);
+    expect(users[0]).toBe("Build the thing");
+  }, 120_000);
+
   it("drops the watcher when the SSE client disconnects", async () => {
     expect((await createGraph("g")).status).toBe(201);
     await pendingProposal("g");

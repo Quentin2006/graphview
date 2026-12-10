@@ -3,7 +3,7 @@ import { bodyLimit } from "hono/body-limit";
 import { streamSSE } from "hono/streaming";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { basename, join, resolve } from "node:path";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readdir, rename, rm, stat, utimes } from "node:fs/promises";
 import { loadGraph, validateGraph } from "../shared/validate.ts";
 import type { Graph } from "../shared/types.ts";
@@ -11,7 +11,7 @@ import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runs
 import { readJson, writeAtomic } from "./fsutil.ts";
 import { createSseSender } from "./sse.ts";
 import {
-  applyProposal, createArchitectForGraph, deleteGraphState, discardProposal, listArchitects, maxAttachments, readArchitect, readProposal,
+  applyProposal, createArchitectForGraph, deleteGraphState, discardProposal, listArchitects, maxAttachments, readArchitect, readProposal, readProposalChecked,
   sendArchitectMessage, writeArchitect,
 } from "./architect.ts";
 import { maxUploadBytes, missingUpload, readUpload, saveUpload, UPLOAD_ID_RE, UploadError } from "./uploads.ts";
@@ -36,9 +36,11 @@ import { AutomationError, type AutomationService } from "./automations.ts";
 import { OMARCHY_THEME_PATH } from "../shared/omarchy.ts";
 import { detectPodman, PODMAN_SETUP } from "./engine/podman.ts";
 import { decideHost, originAllowed, type RemoteConfig } from "./remote.ts";
+import { hostRiskyNodeIds, projectIdOfPath, requiredScope, scopeAllows, type TokenPrincipal, type TokenStore } from "./api-tokens.ts";
 import { setIsolationSettingsProvider } from "./engine/run.ts";
 import { systemGitRunner } from "./engine/gitflow.ts";
 import { analyzeLanes } from "../shared/lanes.ts";
+import { fetchGraphFromUrl } from "./url-import.ts";
 import { defaultOmarchyThemeDir, readOmarchyTheme } from "./omarchy.ts";
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
@@ -47,10 +49,17 @@ const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 const DEFAULT_BODY_LIMIT = 1024 * 1024;
 /** Headroom on top of the image limit for the multipart request itself. */
 const UPLOAD_BODY_SLACK = 2 * 1024 * 1024;
-const UPLOAD_POST_PATH = /^\/api(?:\/projects\/[^/]+)?\/uploads\/?$/;
+const UPLOAD_POST_PATH = /^\/api(?:\/v1)?(?:\/projects\/[^/]+)?\/uploads\/?$/;
 /** Set by the project-scoped forwarder so a sub-app can build absolute upload URLs. */
 const API_BASE_HEADER = "x-graphview-api-base";
-const API_BASE_RE = /^\/api\/projects\/[0-9a-f]{16}$/;
+const API_BASE_RE = /^\/api(?:\/v1)?\/projects\/[0-9a-f]{16}$/;
+/** The package version reported by GET /api/v1/health. */
+const PKG_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version?: unknown };
+    return typeof pkg.version === "string" ? pkg.version : "0.0.0";
+  } catch { return "0.0.0"; }
+})();
 
 interface ProjectContext {
   projectId: string;
@@ -69,6 +78,8 @@ interface ProjectContext {
   library: LibraryStore;
   /** Scheduled graph runs; shared by every project router, scoped by `projectId` per record. Absent: routes answer 503. */
   automations?: AutomationService | null;
+  /** Fetch used by import-from-URL; tests inject a stub. Default: global fetch. */
+  importFetch?: typeof fetch;
 }
 
 export interface AppOptions {
@@ -92,8 +103,12 @@ export interface AppOptions {
   automations?: AutomationService;
   /** Tailnet access config (remote.ts). Omitted or disabled: local-only, exactly as before. */
   remote?: RemoteConfig;
+  /** API tokens for /api/v1 (api-tokens.ts). Omitted: only the local bypass exists. */
+  tokens?: TokenStore;
   /** Active Omarchy theme directory; defaults to the standard active-theme path. */
   omarchyThemeDir?: string;
+  /** Fetch used by import-from-URL; tests inject a stub. Default: global fetch. */
+  importFetch?: typeof fetch;
 }
 
 /** A steering message to a node is at most this long. */
@@ -103,7 +118,9 @@ const MAX_REFERENCED_NODES = 20;
 /** Character cap of a lane diff response (the chat diff budget in engine/diff.ts); past it, `truncated` is set. */
 const MAX_LANE_DIFF_CHARS = 40_000;
 
-export type GraphviewApp = Hono & { close(): Promise<void> };
+type AppEnv = { Variables: { apiToken: TokenPrincipal | null } };
+
+export type GraphviewApp = Hono<AppEnv> & { close(): Promise<void> };
 
 const draftGraph = (name: string, goal: string, model?: string): Graph => ({
   name, goal, version: 0, ...(model ? { defaultModel: model } : {}), nodes: [], edges: [],
@@ -126,7 +143,7 @@ const sampleGraph = (name: string): Graph => ({
 });
 
 /** The graph routes of one project, relative to its mount point (/graphs, /graphs/:name/...). */
-function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultModel, resolveArchitectModel, models, settings, skills, library, automations }: ProjectContext): Hono {
+function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultModel, resolveArchitectModel, models, settings, skills, library, automations, importFetch }: ProjectContext): Hono {
     // One write per graph at a time: an approve, PUT or run cannot land between another's checks and write.
     // Shared with the Architect's edit_graph (graphlock.ts), which runs in the engine outside this router.
     const keyed = <T>(name: string, fn: () => Promise<T>): Promise<T> => withGraphLock(projectDir, name, fn);
@@ -568,11 +585,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
     // Import a graph bundle: validate the supplied graph, sanitize + unique-ify its name (like
     // duplicate), and write a fresh graph.json + meta {title} only. Body { graph } (a bare graph
     // object is also accepted). An invalid graph is a 400 before anything is written.
-    api.post("/graphs/import", async (c) => {
-      let body: unknown;
-      try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
-      const raw = (typeof body === "object" && body !== null && !Array.isArray(body) && "graph" in body)
-        ? (body as { graph?: unknown }).graph : body;
+    const importRecord = (c: Context, raw: unknown) => {
       if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
         return c.json({ errors: ["graph must be an object"] }, 400);
       }
@@ -599,6 +612,28 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         }
         return c.json({ name: newName, title }, 201);
       });
+    };
+    api.post("/graphs/import", async (c) => {
+      let body: unknown;
+      try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
+      const raw = (typeof body === "object" && body !== null && !Array.isArray(body) && "graph" in body)
+        ? (body as { graph?: unknown }).graph : body;
+      return importRecord(c, raw);
+    });
+
+    // Import from URL: fetch a graph JSON under the strict policy in url-import.ts
+    // (https only, timeout, size cap, private-host rejection, re-validated redirects),
+    // then validate it exactly like a direct import before anything is written. Body { url }.
+    api.post("/graphs/import/url", async (c) => {
+      let body: unknown;
+      try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
+      const url = (typeof body === "object" && body !== null && !Array.isArray(body)) ? (body as { url?: unknown }).url : undefined;
+      if (typeof url !== "string") return c.json({ errors: ["url must be a string"] }, 400);
+      const fetched = await fetchGraphFromUrl(url, importFetch ?? fetch);
+      if (!fetched.ok) return c.json({ errors: fetched.errors }, fetched.status);
+      const raw = (typeof fetched.value === "object" && fetched.value !== null && !Array.isArray(fetched.value) && "graph" in fetched.value)
+        ? (fetched.value as { graph?: unknown }).graph : fetched.value;
+      return importRecord(c, raw);
     });
 
     // Switch the Architect of a graph to another model. Pi Durable can reconfigure a conversation's model in place,
@@ -744,10 +779,11 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
     // Embedded HTML preview: a node's output file (entry page or its assets) at /graphs/:name/files/<relpath>.
     // Root resolution (confinement per root, extension allowlist, size cap and headers live in preview.ts):
     //   ?node=<id> present (Panels always sends it for the entry file): ONLY that node's workspaceDir
-    //     (its lane dir when workspaceDir is absent), plus projectDir iff that node's effective isolation
-    //     is "host" (live record wins; the graph node's isolation is the fallback). An unknown node gets
-    //     no roots (404) — so a container node can never read another node's lane, or the project root
-    //     (other graphs' graph.json, library entries, configs) through its preview URL.
+    //     (its lane dir when workspaceDir is absent or still the project default), plus projectDir iff
+    //     that node's effective isolation is "host" (live record wins; the graph node's isolation is the
+    //     fallback). An unknown node gets no roots (404) — so a container node can never read another
+    //     node's lane, or the project root (other graphs' graph.json, library entries, configs)
+    //     through its preview URL.
     //   No ?node= (relative assets inherit the entry path but not its query): asset extensions
     //     (css/js/img/font — isPreviewAsset) resolve under every live node's workspaceDir and lane dir
     //     plus projectDir; entry-type files (.html/.htm/.json/.txt/.md) resolve ONLY via a host-node
@@ -771,9 +807,13 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       const roots: string[] = [];
       if (asked) {
         const rec = live?.nodes[asked];
-        const wsDir = rec?.workspaceDir ?? (rec?.lane ? live?.lanes?.[rec.lane]?.dir : undefined);
+        const isolation = rec?.isolation ?? graphNodeById(asked)?.isolation;
+        const laneDir = rec?.lane ? live?.lanes?.[rec.lane]?.dir : undefined;
+        // workspaceDir defaults to the project dir for never-started nodes: a container may only read
+        // its own lane, never the project root through ?node=.
+        const wsDir = rec?.workspaceDir && resolve(rec.workspaceDir) !== resolve(projectDir) ? rec.workspaceDir : laneDir;
         if (wsDir) roots.push(wsDir);
-        if ((rec?.isolation ?? graphNodeById(asked)?.isolation) === "host") roots.push(projectDir);
+        if (isolation === "host") roots.push(projectDir);
       } else if (isPreviewAsset(relpath)) {
         if (live) {
           for (const n of Object.values(live.nodes)) if (n.workspaceDir) roots.push(n.workspaceDir);
@@ -1026,7 +1066,9 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       return keyed(name, async () => {
         if (!engine) return (await legacyRefusal(c, name)) ?? c.json({ errors: ["the engine is not running"] }, 503);
         if (!(await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")))) return c.json({ errors: ["no such graph"] }, 404);
-        if (await readProposal(projectDir, name)) return c.json({ errors: ["there is a pending proposal — apply or discard it first"] }, 409);
+        const { proposal, error } = await readProposalChecked(projectDir, name);
+        if (error) return c.json({ errors: [`the pending proposal is unreadable (${error}) — discard it first`] }, 409);
+        if (proposal) return c.json({ errors: ["there is a pending proposal — apply or discard it first"] }, 409);
         const before = await engine.run.runView(name).catch(() => null);
         const started = await engine.run.startRun(name);
         if (!started.ok) return c.json({ errors: [started.error] }, 409);
@@ -1384,7 +1426,14 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       return openStream(c, async (emit) => {
         // "action": every Architect run-control action as it happens (the client turns it into a desktop notification).
         const stopActions = engine.run.watchActions(name, (action) => emit("action", action));
-        const stopRun = await engine.run.watchRun(name, (run) => emit("state", run));
+        let stopRun: () => Promise<void>;
+        try {
+          stopRun = await engine.run.watchRun(name, (run) => emit("state", run));
+        } catch (e) {
+          // watchActions registered first: stop it, or the listener (and the SSE stream it holds) leaks on every reconnect.
+          stopActions();
+          throw e;
+        }
         return async () => { stopActions(); await stopRun(); };
       });
     });
@@ -1410,8 +1459,60 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
   return api;
 }
 
-export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, skills = new SkillStore(), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] } }: AppOptions): GraphviewApp {
-  const app = new Hono() as GraphviewApp;
+type V1Status = 400 | 401 | 403 | 404 | 409 | 500 | 503;
+
+const v1Error = (c: Context<AppEnv>, status: V1Status, code: string, message: string, details?: unknown) =>
+  c.json({ error: { code, message, ...(details !== undefined ? { details } : {}) } }, status);
+
+const v1ErrorCode = (status: number): string => {
+  switch (status) {
+    case 400: case 413: case 415: case 422: return "validation";
+    case 401: return "unauthorized";
+    case 403: return "forbidden";
+    case 404: return "not_found";
+    case 409: return "conflict";
+    case 503: return "engine_unavailable";
+    default: return status >= 500 ? "error" : "request_failed";
+  }
+};
+
+const LOCAL_PRINCIPAL: TokenPrincipal = { id: "local", name: "local", scopes: ["read", "run", "admin"], projects: null };
+
+/**
+ * /api/v1 auth: a bearer token when present (always checked, never downgraded), else the local-only
+ * bypass. GRAPHVIEW_REQUIRE_API_TOKEN=1 removes that bypass. Scope and project allowlist are checked here.
+ */
+async function authorizeV1(c: Context<AppEnv>, tokens: TokenStore | undefined, remote: RemoteConfig): Promise<TokenPrincipal | Response> {
+  const decision = decideHost(remote, c.req.header("host"), c.req.header("tailscale-user-login"), c.req.header("x-forwarded-host"));
+  const local = decision.kind === "local";
+  const header = c.req.header("authorization");
+  if (header === undefined) {
+    if (local && process.env.GRAPHVIEW_REQUIRE_API_TOKEN !== "1") return LOCAL_PRINCIPAL;
+    return v1Error(c, 401, "unauthorized", "missing API token");
+  }
+  const bearer = /^Bearer\s+(.+)$/i.exec(header)?.[1]?.trim();
+  if (!bearer) return v1Error(c, 401, "unauthorized", "expected an Authorization: Bearer token");
+  const principal = tokens ? await tokens.verify(bearer) : null;
+  if (!principal) return v1Error(c, 401, "unauthorized", "invalid, expired or revoked API token");
+  const needed = requiredScope(c.req.method, c.req.path);
+  if (!scopeAllows(principal.scopes, needed)) return v1Error(c, 403, "forbidden", `this token needs the "${needed}" scope`);
+  const pid = projectIdOfPath(c.req.path);
+  if (pid !== null && principal.projects !== null && !principal.projects.includes(pid)) return v1Error(c, 403, "forbidden", "this token is not allowed for this project");
+  return principal;
+}
+
+/** Rewrites the legacy `{errors:[...]}` body of a forwarded v1 response into the v1 error envelope. */
+async function mapV1Error(c: Context<AppEnv>): Promise<void> {
+  const res = c.res;
+  if (!(res.headers.get("content-type") ?? "").includes("application/json")) return;
+  const body = await res.clone().json().catch(() => undefined) as { errors?: unknown } | undefined;
+  if (!body || !Array.isArray(body.errors) || body.errors.length === 0) return;
+  const message = String(body.errors[0]);
+  c.res = c.json({ error: { code: v1ErrorCode(res.status), message, ...(body.errors.length > 1 ? { details: body.errors.slice(1) } : {}) } }, res.status as V1Status);
+}
+
+export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, skills = new SkillStore(), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, tokens }: AppOptions): GraphviewApp {
+  const app = new Hono<AppEnv>() as GraphviewApp;
 
   // Local-only by default: refuse requests addressed to any other host name (DNS rebinding).
   // With tailnet access on, an allowed remote host is accepted only for an allowed Tailscale identity.
@@ -1430,6 +1531,15 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
     }
     await next();
   });
+  // /api/v1 is authenticated (except the public health check) and speaks the v1 error envelope.
+  app.use("/api/v1/*", async (c, next) => {
+    if (c.req.method === "GET" && c.req.path === "/api/v1/health") return next();
+    const principal = await authorizeV1(c, tokens, remote);
+    if (principal instanceof Response) return principal;
+    c.set("apiToken", principal);
+    await next();
+  });
+  app.use("/api/v1/*", async (c, next) => { await next(); await mapV1Error(c); });
   // 1 MB everywhere, except the uploads POST (images up to 8 MB; the extra headroom is for the request itself).
   const jsonLimit = bodyLimit({ maxSize: DEFAULT_BODY_LIMIT, onError: (c) => c.json({ errors: ["request body too large (max 1 MB)"] }, 413) });
   // The upload limit is a run setting the user can change at any time, so the limiter is built per request.
@@ -1440,7 +1550,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   const resolveArchitectModel = settings ? () => settings.settings.resolveArchitectModel() : undefined;
   const models = settings?.models;
   const runtimeSettings = settings?.settings;
-  const defaultApi = buildGraphApi({ projectId: projectId(projectDir), projectDir, engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, library, automations });
+  const defaultApi = buildGraphApi({ projectId: projectId(projectDir), projectDir, engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, library, automations, importFetch });
 
   // Without a registry (tests), the single project is the one given.
   const registry: Pick<Projects, "list" | "add" | "remove"> & { get(id: string): Promise<{ summary: ProjectSummary; projectDir: string; engine: Engine | null } | null> } = projects ?? (() => {
@@ -1530,37 +1640,72 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
     return c.json({ ok: true });
   });
 
-  // Every graph route again, under /api/projects/:pid/...; forwarded with the prefix stripped.
-  app.all("/api/projects/:pid/*", async (c) => {
-    const pid = c.req.param("pid");
-    const summary = (await registry.list()).find((p) => p.id === pid);
-    if (!summary) return c.json({ errors: ["no such project"] }, 404);
-    if (summary.missing) return c.json({ errors: ["the project directory is missing"] }, 409);
-    let handle;
-    try { handle = await registry.get(pid); } catch (e) {
-      return c.json({ errors: [`could not start the project's engine: ${(e as Error).message}`] }, 500);
-    }
-    if (!handle) return c.json({ errors: ["the project directory is missing"] }, 409);
-    let sub: Hono;
-    if (handle.summary.isDefault) {
-      sub = defaultApi; // shares the default project's write locks with the legacy routes
-    } else {
-      let entry = subApps.get(pid);
-      if (!entry || entry.engine !== handle.engine || entry.dir !== handle.projectDir) {
-        entry = { engine: handle.engine, dir: handle.projectDir, app: buildGraphApi({ projectId: pid, projectDir: handle.projectDir, engine: handle.engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, library, automations }) };
-        subApps.set(pid, entry);
+  // Host-executing v1 POSTs, matched against the same decoded, dot-segment-normalised path Hono routes on.
+  // retry/run-from-here get the same conditional gate as run: admin + allow-host only when the graph is host-risky.
+  const RUN_START_RE = /^\/graphs\/([^/]+)\/(?:run|nodes\/[^/]+\/(?:run-from-here|retry))$/;
+  // Routes that execute host work regardless of the graph: approving a held action, the Architect's
+  // unsandboxed run_command, and an automation's startRun.
+  const OTHER_HOST_EXEC_RE = /^\/graphs\/[^/]+\/(?:nodes\/[^/]+\/held|architect\/messages)$|^\/automations\/[^/]+\/run-now$/;
+
+  // Every graph route again, under <prefix>/:pid/...; forwarded with the prefix stripped.
+  // The same forwarder serves the legacy /api/projects mount and the versioned /api/v1/projects alias.
+  const forwardProjectApi = (apiPrefix: string) => {
+    app.all(`${apiPrefix}/:pid/*`, async (c) => {
+      const pid = c.req.param("pid");
+      const summary = (await registry.list()).find((p) => p.id === pid);
+      if (!summary) return c.json({ errors: ["no such project"] }, 404);
+      if (summary.missing) return c.json({ errors: ["the project directory is missing"] }, 409);
+      let handle;
+      try { handle = await registry.get(pid); } catch (e) {
+        return c.json({ errors: [`could not start the project's engine: ${(e as Error).message}`] }, 500);
       }
-      sub = entry.app;
-    }
-    const url = new URL(c.req.url);
-    const prefix = `/api/projects/${pid}`;
-    url.pathname = url.pathname.slice(prefix.length) || "/";
-    const method = c.req.method;
-    const body = method === "GET" || method === "HEAD" ? undefined : await c.req.arrayBuffer();
-    const headers = new Headers(c.req.raw.headers);
-    headers.set(API_BASE_HEADER, prefix);
-    return sub.fetch(new Request(url, { method, headers, body, signal: c.req.raw.signal }));
-  });
+      if (!handle) return c.json({ errors: ["the project directory is missing"] }, 409);
+      let sub: Hono;
+      if (handle.summary.isDefault) {
+        sub = defaultApi; // shares the default project's write locks with the legacy routes
+      } else {
+        let entry = subApps.get(pid);
+        if (!entry || entry.engine !== handle.engine || entry.dir !== handle.projectDir) {
+          entry = { engine: handle.engine, dir: handle.projectDir, app: buildGraphApi({ projectId: pid, projectDir: handle.projectDir, engine: handle.engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, library, automations, importFetch }) };
+          subApps.set(pid, entry);
+        }
+        sub = entry.app;
+      }
+      const base = `${apiPrefix}/${pid}`;
+      const url = new URL(c.req.url);
+      url.pathname = url.pathname.slice(base.length) || "/";
+      // v1 only: starting a graph that can execute on the host needs admin and an explicit opt-in
+      // (the CLI's --allow-host sends x-graphview-allow-host: 1, or the server sets GRAPHVIEW_HEADLESS_ALLOW_HOST=1).
+      // c.req.path is what Hono routed on (percent-decoded, dot segments resolved); url.pathname is not.
+      if (apiPrefix.startsWith("/api/v1") && c.req.method === "POST") {
+        const path = c.req.path.slice(base.length) || "/";
+        const admin = c.get("apiToken")?.scopes.includes("admin") ?? false;
+        const start = RUN_START_RE.exec(path);
+        if (start) {
+          const name = start[1]!;
+          if (NAME_RE.test(name)) {
+            const graph = await readJson<Graph>(join(handle.projectDir, ".graph", name, "graph.json")).catch(() => null);
+            const risky = graph ? hostRiskyNodeIds(graph) : [];
+            if (risky.length > 0) {
+              const allowHost = c.req.header("x-graphview-allow-host") === "1" || process.env.GRAPHVIEW_HEADLESS_ALLOW_HOST === "1";
+              if (!admin || !allowHost) return v1Error(c, 403, "forbidden", `starting this graph can run on the host (nodes: ${risky.join(", ")}); an admin token and an explicit allow-host opt-in are required`, { nodes: risky });
+            }
+          }
+        } else if (!admin && OTHER_HOST_EXEC_RE.test(path)) {
+          return v1Error(c, 403, "forbidden", "this route can execute on the host; an admin token is required");
+        }
+      }
+      const method = c.req.method;
+      const body = method === "GET" || method === "HEAD" ? undefined : await c.req.arrayBuffer();
+      const headers = new Headers(c.req.raw.headers);
+      headers.set(API_BASE_HEADER, base);
+      return sub.fetch(new Request(url, { method, headers, body, signal: c.req.raw.signal }));
+    });
+  };
+  forwardProjectApi("/api/projects");
+  forwardProjectApi("/api/v1/projects");
+
+  app.get("/api/v1/health", (c) => c.json({ status: "ok", apiVersion: 1, pkgVersion: PKG_VERSION }));
 
   // Providers, models and settings (only when the server was given a settings service).
   if (settingsApi) app.route("/api", settingsApi);

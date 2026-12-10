@@ -1,8 +1,9 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { rename, symlink, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ConfineError, listFilesTool, readFileTool, resolveInside, searchTool } from "./confined.ts";
+import { ConfineError, listFilesTool, nodeWriteFile, readFileTool, resolveInside, searchTool, setNodeFileRoots } from "./confined.ts";
 
 let dir: string;
 
@@ -56,6 +57,63 @@ describe("Architect tool confinement", () => {
     // The worker was terminated; later searches still work.
     expect(await searchTool(dir, "answer")).toContain("src/app.ts:1");
   });
+
+  // Regression (Q-165): a directory swapped for an outside symlink between the confinement
+  // check and the open must never redirect the read/write. The assertion is the invariant
+  // (never OUTSIDE), so it holds regardless of how the races interleave.
+  it("never reads or writes outside when a subdir is swapped for a symlink mid-operation", async () => {
+    const ws = mkdtempSync(join(tmpdir(), "graphview-confined-race-ws-"));
+    const outside = mkdtempSync(join(tmpdir(), "graphview-confined-race-out-"));
+    mkdirSync(join(ws, "sub"));
+    writeFileSync(join(ws, "sub", "secret.txt"), "INSIDE\n");
+    writeFileSync(join(outside, "secret.txt"), "OUTSIDE\n");
+    const sub = join(ws, "sub");
+    const parked = join(ws, "parked-sub");
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    let stop = false;
+    const swapper = (async () => {
+      while (!stop) {
+        try {
+          await sleep(2);
+          await rename(sub, parked);
+          await symlink(outside, sub, "dir");
+          await sleep(2);
+          await unlink(sub);
+          await rename(parked, sub);
+        } catch { /* a reader/write may have raced a step; the inverse steps still run */ }
+      }
+    })();
+    try {
+      // Issue reads continuously (not in synchronized batches) so their check->open windows
+      // land at uncorrelated offsets against the swapper's flips.
+      const reads: string[] = [];
+      const pending: Promise<void>[] = [];
+      const until = Date.now() + 2500;
+      while (Date.now() < until) {
+        pending.push(readFileTool(ws, "sub/secret.txt")
+          .then((t) => { reads.push(t.includes("OUTSIDE") ? "escaped" : t.includes("INSIDE") ? "inside" : "other"); })
+          .catch(() => { reads.push("rejected"); }));
+        await sleep(1);
+      }
+      await Promise.all(pending);
+      expect(reads).not.toContain("escaped");
+      expect(reads).toContain("inside");
+
+      setNodeFileRoots(4242, { readRoots: [ws], writeRoots: [ws] });
+      try {
+        for (let round = 0; round < 4; round++) {
+          await Promise.all(Array.from({ length: 8 }, (_, i) =>
+            nodeWriteFile(4242, "sub/new.txt", `w${round}-${i}`, ws).catch(() => "rejected")));
+        }
+      } finally { setNodeFileRoots(4242, undefined); }
+      expect(existsSync(join(outside, "new.txt"))).toBe(false);
+    } finally {
+      stop = true;
+      await swapper;
+      await unlink(sub).catch(() => {});
+      await rename(parked, sub).catch(() => {});
+    }
+  }, 30_000);
 
   it("rejects glob escapes in list_files and search", async () => {
     await rejects(() => listFilesTool(dir, "../*"), /\.\./);

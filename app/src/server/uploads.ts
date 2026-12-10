@@ -1,8 +1,9 @@
 // Screenshot uploads: <projectDataDir>/uploads/<id>.<ext>, OUTSIDE the repo. Only png, jpeg, webp and gif are
 // accepted, decided by the file's magic bytes (a declared content type that disagrees is ignored).
 import { randomBytes, randomUUID } from "node:crypto";
-import { chmod, mkdir, open, readFile, rename, stat, unlink } from "node:fs/promises";
+import { chmod, mkdir, open, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
+import { openConfinedFile } from "./engine/confined-open.ts";
 import { projectDataDir } from "./engine/paths.ts";
 import { runSettings } from "./engine/settings.ts";
 
@@ -84,12 +85,18 @@ export async function readUpload(projectDir: string, id: string): Promise<Stored
   for (const ext of EXTS) {
     const path = join(dir, `${id}.${ext}`);
     try {
-      const st = await stat(path);
-      if (!st.isFile() || st.size > maxUploadBytes()) continue;
-      const bytes = new Uint8Array(await readFile(path));
-      const mime = sniffImage(bytes);
-      if (!mime || MIME_OF_EXT[ext] !== mime) continue;
-      return { bytes, mime, path };
+      // Pinned confined open: a swapped-in symlink in the uploads dir is never followed outside it.
+      const { fh } = await openConfinedFile([dir], [`${id}.${ext}`]);
+      try {
+        const st = await fh.stat();
+        if (!st.isFile() || st.size > maxUploadBytes()) continue;
+        const buf = Buffer.alloc(st.size);
+        const { bytesRead } = await fh.read(buf, 0, st.size, 0);
+        const bytes = new Uint8Array(buf.subarray(0, bytesRead));
+        const mime = sniffImage(bytes);
+        if (!mime || MIME_OF_EXT[ext] !== mime) continue;
+        return { bytes, mime, path };
+      } finally { await fh.close(); }
     } catch { /* try the next extension */ }
   }
   return null;

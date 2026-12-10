@@ -685,7 +685,7 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
         </div>
         {!proposal && graph.nodes.length > 0 && <div className="meta">{graph.nodes.length} nodes</div>}
       </div>
-      <div id="convo" ref={scroll.ref} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}>
+      <div className="convo" ref={scroll.ref} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}>
         <div className="col">
           {items.length === 0 && !actions?.length && queue.visible.length === 0 && <div className="msg sys">{readOnly ? "No Architect history." : busy ? "The Architect is reading the project…" : "Send a message to plan your graph."}</div>}
           <Conversation items={items} actions={actions} raises={raises} locals={queue.visible} uploadUrl={client.uploadUrl} skillNames={skillNames} />
@@ -869,7 +869,7 @@ export function NewGraphPanel({ client, onCreated, onCreatedAndDraft, onOpenSett
             : <Chip color="var(--done)" label="ready" />}
         </div>
       </div>
-      <div id="convo" ref={convo}>
+      <div className="convo" ref={convo}>
         <div className="col">
           {pending === null
             ? <div className="empty-new">
@@ -1503,7 +1503,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, inbox, o
             }}>{t.label}{t.id === "run" && needsUser && nodeTab !== "run" && <span className="bang" title="Needs you" aria-label="Needs you">!</span>}</button>
         ))}
       </div>}
-      <div id="convo" ref={scroll.ref} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}><div className="col">
+      <div className="convo" ref={scroll.ref} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}><div className="col">
         {/* While editing the editor owns the whole body: no conversation, results or dock beneath it. */}
         <div id="node-panel-run" role="tabpanel" aria-labelledby="node-tab-run" hidden={nodeTab !== "run"}>
           {editing ? <GraphNodeEditor client={client} graph={graph} node={node} models={models} locked={runLocked || !!graphRunning} graphKey={draftGk}

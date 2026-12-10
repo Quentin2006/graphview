@@ -96,6 +96,11 @@ function NoModelError({ onOpenSettings }: { onOpenSettings?: OpenSettings }) {
     <button type="button" className="sm" onClick={(e) => onOpenSettings?.("models", e.currentTarget)}>Add a model in Settings</button></div>;
 }
 
+/** Kept-mounted panels release their SSE socket while hidden: the browser caps connections per origin. */
+export function panelStreamUrl(url: string, hidden: boolean): string {
+  return hidden ? "" : url;
+}
+
 /** Live transcript over SSE: snapshot first, then item/delta/remove/busy. */
 export function useConversationStream(url: string, onSettled: () => void, conversationId?: number | null) {
   const [items, setItems] = useState<ArchItem[]>([]);
@@ -540,7 +545,7 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
   /** The canvas is already showing the proposed diff: the card's review button toggles back to current. */
   inProposed?: boolean;
 }) {
-  const { items, busy, connected } = useConversationStream(hasArchitect ? client.architectStream(graph.name) : "", onRefresh);
+  const { items, busy, connected } = useConversationStream(panelStreamUrl(hasArchitect ? client.architectStream(graph.name) : "", hidden), onRefresh);
   const archDraftKey = draftKey("architect", graphKey ?? graph.name);
   const [text, setText] = useState(() => lsDraftText(archDraftKey));
   usePersistDraftText(archDraftKey, text); // cleared by the empty text set on a successful send
@@ -1147,7 +1152,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, inbox, o
   const legacyCommand = readOnly && isLegacyCommand(node);
   const legacyTimeout = readOnly ? (node as { timeoutSec?: number }).timeoutSec : undefined;
   const hasSession = !!live?.conversationId;
-  const stream = useConversationStream(hasSession ? client.nodeStream(graph.name, node.id) : "", onAction, live?.conversationId);
+  const stream = useConversationStream(panelStreamUrl(hasSession ? client.nodeStream(graph.name, node.id) : "", hidden), onAction, live?.conversationId);
   const sessionKey = `${node.id}:${live?.conversationId ?? ""}`;
   const queue = useLocalQueue(stream.items, sessionKey);
   const scroll = useStickyScroll(stream.items, queue.visible, sessionKey);

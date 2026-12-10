@@ -9,7 +9,7 @@ import type { GraphPrInfo, LiveInboxItem, LiveNode } from "../shared/runstate.ts
 import { backEdges, nodeKind } from "../shared/validate.ts";
 import type { GraphDiff } from "../shared/graphdiff.ts";
 import { NODE_W, edgeLabelAnchor, estimateNodeHeight, layoutGraph } from "./layout.ts";
-import { edgeShape, edgeShapeStyle, loopChannelX, loopEdgePath, nodeShape, shapePath, type EdgeShape, type NodeShape } from "./shapes.ts";
+import { edgeShape, edgeShapeStyle, loopChannelX, loopEdgePath, nodeShape, pathCapAngles, shapePath, type EdgeShape, type NodeShape } from "./shapes.ts";
 import { ST, displayStatus, heldByArchitect, isHeldStatus, statusShort, type DisplayStatus, type RunNodeStatus } from "./status.ts";
 import { attemptLabel, branchTint, conditionChoice, edgeStroke, loopPassLabel, kindGlyph, kindLabel, routeEdgeState, routeEdgeStyle, safeWorkspaces, shortFileLabel, usageTitle, type LiveConditionFields } from "./kinds.ts";
 import { diffBackEdges, diffLegend, edgeDiffStatus, mergeForDiff, nodeDecoration, type DiffStatus } from "./proposalDiff.ts";
@@ -91,18 +91,8 @@ function EdgeCaps({ shape, stroke, sourceX, sourceY, targetX, targetY, path }: {
   shape: EdgeShape; stroke: string; sourceX: number; sourceY: number; targetX: number; targetY: number; path: string;
 }) {
   const caps = edgeShapeStyle(shape);
-  // Direction at each end derived from a tiny sample of the actual path: the path
-  // string starts at the source and ends at the target, so use the adjacent geometry.
-  const endAngle = (() => {
-    const numbers = path.replace(/[^0-9.eE-]/g, " ").trim().split(/\s+/).filter(Boolean).map(Number);
-    const n = numbers.length;
-    if (n < 4) return Math.atan2(targetY - sourceY, targetX - sourceX) * 180 / Math.PI;
-    const dx = numbers[n - 2]! - numbers[n - 4]!;
-    const dy = numbers[n - 1]! - numbers[n - 3]!;
-    return Math.atan2(dy, dx) * 180 / Math.PI;
-  })();
-  const angle = Number.isFinite(endAngle) ? endAngle : Math.atan2(targetY - sourceY, targetX - sourceX) * 180 / Math.PI;
-  const startAngle = Math.atan2(targetY - sourceY, targetX - sourceX) * 180 / Math.PI;
+  // Both cap angles follow the actual path tangents, not the straight handle line.
+  const { startAngle, endAngle: angle } = pathCapAngles(path, sourceX, sourceY, targetX, targetY);
   const capStyle = { stroke, fill: "none", strokeLinecap: "round" as const, strokeLinejoin: "round" as const };
   return (
     <g className="edge-cap" aria-hidden="true" pointerEvents="none">

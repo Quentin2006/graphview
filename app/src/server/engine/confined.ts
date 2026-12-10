@@ -2,7 +2,8 @@
 // The node-file helpers below apply the same realpath approach to container nodes' clones
 // and mounts; the Architect's tools above are deliberately untouched.
 import { execFile } from "node:child_process";
-import { lstat, mkdir, open, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Worker } from "node:worker_threads";
 import picomatch from "picomatch";
@@ -281,6 +282,18 @@ export async function resolveInRoots(roots: readonly string[], p: string, forWri
       }
     }
     real = join(ancestor, ...missing, p.split(/[\\/]/).at(-1)!);
+    // A dangling symlink in the not-yet-existing tail makes realpath fail with ENOENT just like a
+    // missing file, but a later write would follow it outside the roots. Refuse any symlink there
+    // (lstat, unlike realpath, sees a dangling link).
+    let tail = ancestor;
+    for (const seg of [...missing, p.split(/[\\/]/).at(-1)!]) {
+      tail = join(tail, seg);
+      const st = await lstat(tail).catch((e: NodeJS.ErrnoException) => {
+        if (e.code === "ENOENT" || e.code === "ENOTDIR") return undefined;
+        throw new ConfineError(`"${p}" is outside your workspace and writable mounts`);
+      });
+      if (st?.isSymbolicLink()) throw new ConfineError(`"${p}" is a symlink; refused`);
+    }
   }
   for (const rootRaw of roots) {
     const root = await realpath(rootRaw).catch(() => undefined);
@@ -322,12 +335,30 @@ export async function nodeReadFile(conversationId: number, p: string, offset?: n
   return out || "(empty file or offset past the end)\n";
 }
 
+// Write through an O_NOFOLLOW fd: that makes the final-component check atomic with open.
+// Intermediate components are re-resolved after mkdir in nodeWriteFile (and before the write in
+// nodeEditFile), which narrows — but without openat cannot atomically close — the window in
+// which an intermediate dir swapped for a symlink could redirect the write.
+export async function writeNoFollow(abs: string, content: string, p: string): Promise<void> {
+  let fh;
+  try {
+    fh = await open(abs, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW, 0o666);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ELOOP") throw new ConfineError(`"${p}" is a symlink; refused`);
+    throw e;
+  }
+  try { await fh.writeFile(content, "utf8"); } finally { await fh.close(); }
+}
+
 export async function nodeWriteFile(conversationId: number, p: string, content: string, cwd?: string): Promise<string> {
   const roots = nodeRoots.get(conversationId);
   if (!roots) throw new ConfineError("this node has no confined file roots");
   const abs = await resolveInRoots(roots.writeRoots, p, true, cwd);
   await mkdir(dirname(abs), { recursive: true });
-  await writeFile(abs, content, "utf8");
+  // Re-resolve after mkdir: parents now exist, so realpath catches an intermediate dir swapped
+  // for a symlink between the first resolve and mkdir.
+  const abs2 = await resolveInRoots(roots.writeRoots, p, true, cwd);
+  await writeNoFollow(abs2, content, p);
   return `Wrote ${p}`;
 }
 
@@ -344,7 +375,8 @@ export async function nodeEditFile(conversationId: number, p: string, oldText: s
     const lineOf = (idx: number) => text.slice(0, idx).split("\n").length;
     throw new ConfineError(`oldText is not unique in "${p}"; it occurs at lines ${lineOf(at)} and ${lineOf(second)} (add surrounding context to disambiguate)`);
   }
-  await writeFile(abs, text.slice(0, at) + newText + text.slice(at + oldText.length), "utf8");
+  const abs2 = await resolveInRoots(roots.writeRoots, p, true, cwd);
+  await writeNoFollow(abs2, text.slice(0, at) + newText + text.slice(at + oldText.length), p);
   return `Edited ${p}`;
 }
 

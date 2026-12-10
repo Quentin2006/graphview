@@ -181,6 +181,10 @@ export interface LiveRunState {
   usage?: NodeUsage;
   /** Graph token budget: warn past tokenWarnAt, stop past tokenStopAt (both 0 = off). */
   budget?: "warn" | "stop";
+  /** Auto-replan summary; the queued batch and proposal text stay in the run doc. */
+  replan?: { pending: number; active: boolean; plans: number; added: number };
+  /** Node-proposal summary (text is not part of the polled view). */
+  proposalCounts?: { pending: number };
 }
 
 /** Raise items still waiting for the user (not for the Architect). */

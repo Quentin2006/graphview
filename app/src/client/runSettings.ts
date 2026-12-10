@@ -4,6 +4,8 @@ type Key = keyof RunSettings;
 export const RUN_GROUPS: ReadonlyArray<{ title: string; help: string; keys: readonly Key[] }> = [
   { title: "Scheduling & approval", help: "Control concurrency and when runs need attention.",
     keys: ["maxAttempts", "raiseAfter", "loopBudget", "parallelCap", "mergeNeedsApproval", "checkTimeoutSec"] },
+  { title: "Self-extending graphs", help: "Let the Architect replan the remaining graph after a step finishes, and let agent steps propose new steps. Both are off by default; 0 turns a limit off.",
+    keys: ["replanOnDone", "allowNodeProposals", "maxReplansPerRun", "maxAddedNodesPerReplan", "maxAddedNodesPerRun", "maxNodeProposalsPerNode", "maxNodeProposalsPerRun"] },
   { title: "Budgets", help: "Warn or pause a run when its total token use passes a limit. 0 turns a limit off.",
     keys: ["tokenWarnAt", "tokenStopAt"] },
   { title: "Crash recovery & preview ports", help: "Set the automatic resume schedule and which container ports can be reached from the host.",
@@ -38,6 +40,8 @@ const DROP_LABEL_PREFIX = new Set<Key>([
 
 export function runFieldInfo(key: Key): { label: string; help: string } {
   if (key === "mergeNeedsApproval") return { label: "Require approval to merge", help: "Merging into the base branch waits for your approval in the inbox." };
+  if (key === "replanOnDone") return { label: "Replan after each completed step", help: "The Architect may adjust the not-yet-started part of the graph after a step finishes. Off by default." };
+  if (key === "allowNodeProposals") return { label: "Let agent steps propose new steps", help: "A running agent can propose extra steps; the Architect decides whether to adopt them. Off by default." };
   if (key === "resumeDelaysMs") return { label: "Resume delays after crash / rate limit", help: "Comma-separated milliseconds. Each entry is one resume after a crash or rate limit." };
   if (key === "publishedPorts") return { label: "Preview ports published from containers", help: "Comma-separated, distinct ports. Leave empty to publish none." };
   const spec: NumberSpec = RUN_NUMBER_SPECS[key];

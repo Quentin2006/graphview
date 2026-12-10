@@ -431,6 +431,37 @@ export type RunDocState = {
   /** Latched once a token-budget stop has fired for this run doc, so the view stays "stop"
    *  even if the mirrored total later drops (e.g. an archived fold changes). */
   tokenStopLatched?: boolean;
+  /** Coalesced auto-replan batches (optional; older docs have none). */
+  replan?: {
+    /** One entry per completed node batch waiting for an Architect turn. */
+    pending: Array<{ node: string; seq: number }>;
+    /** The batch claimed by the in-flight turn, if any. */
+    active: { id: string; claimedAt: string; attempts: number } | null;
+    /** Node id -> the last completed seq already queued (idempotent enqueue). */
+    handled: Record<string, number>;
+    /** Architect turns claimed, and nodes actually synced into the graph. */
+    plans: number;
+    added: number;
+  };
+  /** Node-authored proposals, capped like the action log (optional; older docs have none). */
+  nodeProposals?: NodeProposalRec[];
+};
+
+/** A node proposal's candidate, built by the server from a whitelist (never a full GraphNode). */
+export type ProposedNode = { title: string; prompt: string; inputFiles: string[]; outputFiles: string[] };
+
+/** One recorded node proposal. Text is node-authored and untrusted; only the Architect adopts it. */
+export type NodeProposalRec = {
+  id: string;
+  fromNode: string;
+  proposerSeq: number;
+  baseVersion: number;
+  createdAt: string;
+  reason: string;
+  after: string[];
+  before?: string;
+  nodes: ProposedNode[];
+  status: "pending" | "consumed" | "rejected" | "superseded" | "expired";
 };
 
 export const RunDoc = defineDocFamily<RunDocState, string>({
@@ -603,6 +634,14 @@ export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, pr
     actions: doc.actions ?? [],
     // Docs that hit a stop before this flag existed carry the note; derive the latch from it.
     tokenStopLatched: doc.tokenStopLatched ?? (doc.notes ?? []).some((n) => n.startsWith("Token budget stop reached:")),
+    replan: doc.replan ? {
+      pending: doc.replan.pending ?? [],
+      active: doc.replan.active ?? null,
+      handled: doc.replan.handled ?? {},
+      plans: doc.replan.plans ?? 0,
+      added: doc.replan.added ?? 0,
+    } : undefined,
+    nodeProposals: doc.nodeProposals ?? [],
   };
 }
 
@@ -4702,6 +4741,10 @@ Do the work now.`;
       ...(doc.actions.length ? { actions: doc.actions } : {}),
       ...(graphUsage ? { usage: graphUsage } : {}),
       ...(graphBudget ? { budget: graphBudget } : {}),
+      ...(doc.replan ? { replan: {
+        pending: doc.replan.pending.length, active: doc.replan.active !== null, plans: doc.replan.plans, added: doc.replan.added,
+      } } : {}),
+      ...(doc.nodeProposals?.length ? { proposalCounts: { pending: doc.nodeProposals.filter((p) => p.status === "pending").length } } : {}),
     };
   };
 

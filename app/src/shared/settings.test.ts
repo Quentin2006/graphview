@@ -38,6 +38,12 @@ describe("run settings defaults and bounds", () => {
   it("checks the boolean and list settings", () => {
     expect(runSettingProblem("mergeNeedsApproval", false)).toBeNull();
     expect(runSettingProblem("mergeNeedsApproval", 0)).not.toBeNull();
+    for (const key of ["replanOnDone", "allowNodeProposals"] as const) {
+      expect(defaultRunSettings()[key], key).toBe(false);
+      expect(runSettingProblem(key, true), key).toBeNull();
+      expect(runSettingProblem(key, false), key).toBeNull();
+      expect(runSettingProblem(key, "true"), key).not.toBeNull();
+    }
     expect(runSettingProblem("resumeDelaysMs", [0, 5])).toBeNull();
     expect(runSettingProblem("resumeDelaysMs", [])).not.toBeNull();
     expect(runSettingProblem("resumeDelaysMs", [1.5])).not.toBeNull();

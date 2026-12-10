@@ -263,6 +263,9 @@ export async function applyProposal(
   await mkdir(graphDir(projectDir, name), { recursive: true });
   await writeAtomic(graphJsonPath(projectDir, name), JSON.stringify(graph, null, 2) + "\n");
   await rm(proposalPath(projectDir, name), { force: true });
+  // Mirror PUT /graphs/:name and edit_graph: reconcile the run with the new node set — added nodes get
+  // records so the scheduler starts them, removed nodes lose theirs (and their inbox items). No-op without a run.
+  await engine?.run?.syncGraph?.(name);
   const meta = await readArchitect(projectDir, name);
   let refs: ApplyResult["refs"];
   if (meta?.attachments?.length) {

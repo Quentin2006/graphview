@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { agent, deliveryFixture, edge, graphOf, milestone, until } from "../testing/delivery.ts";
 import { setRunSettings } from "./settings.ts";
@@ -348,6 +348,70 @@ it("refuses a resolver submit whose check wrote files outside the conflicted set
   // The check's file was not committed with the merge, and the merge was not published.
   expect(fixture.git(["show", "gv/delivery/main:same.txt"])).not.toBe("RESOLVED");
   expect(() => fixture.git(["show", "gv/delivery/main:extra-check.txt"])).toThrow();
+});
+
+const checkedAgent = (plan: string) => agent("a", plan, ["a.txt"], {
+  output: { files: ["a.txt"], summary: true, check: "grep -qx good a.txt" },
+});
+
+it("re-prompts normally when a failed check follow-up actually edits files", async () => {
+  setRunSettings({ raiseAfter: 10, mergeNeedsApproval: false });
+  fixture = deliveryFixture(graphOf([
+    checkedAgent("WRITE a.txt|bad; SUBMIT; WRITE a.txt|bad-again; SUBMIT; WRITE a.txt|good; SUBMIT"),
+  ]));
+  await fixture.open();
+  await fixture.start();
+  const run = await fixture.done();
+  expect(run.status).toBe("done");
+  expect(run.nodes.a).toMatchObject({ status: "done", checkFailures: 2 });
+  expect(run.nodes.a.noProgressChecks ?? 0).toBe(0);
+  expect(run.inbox.filter((i) => i.kind === "raise" && !i.resolved)).toEqual([]);
+  const users = (await fixture.engine.items(run.nodes.a.conversationId!)).items
+    .filter((i) => i.kind === "user").map((i) => String((i as any).text ?? ""));
+  expect(users.some((t) => t.includes("made no file changes"))).toBe(false);
+});
+
+it("escalates after two consecutive check failures with no file changes", async () => {
+  setRunSettings({ raiseAfter: 10, mergeNeedsApproval: false });
+  fixture = deliveryFixture(graphOf([
+    checkedAgent("WRITE a.txt|bad; SUBMIT; SUBMIT; SUBMIT"),
+  ]));
+  await fixture.open();
+  await fixture.start();
+  const run = await fixture.done();
+  expect(run.nodes.a).toMatchObject({ status: "held", checkFailures: 3, noProgressChecks: 2 });
+  expect(run.nodes.a.lastCheckFailSha).toBeTruthy();
+  expect(run.inbox.find((i) => i.kind === "raise")).toMatchObject({
+    reason: "check-failed", text: expect.stringContaining("No progress"),
+  });
+  const users = (await fixture.engine.items(run.nodes.a.conversationId!)).items
+    .filter((i) => i.kind === "user").map((i) => String((i as any).text ?? ""));
+  expect(users.some((t) => t.includes("made no file changes"))).toBe(true);
+});
+
+it("resets the no-progress breaker after a fresh retry starts a new attempt", async () => {
+  setRunSettings({ raiseAfter: 10, mergeNeedsApproval: false });
+  fixture = deliveryFixture(graphOf([
+    checkedAgent("WRITE a.txt|bad; SUBMIT; SUBMIT; SUBMIT; WRITE a.txt|good; SUBMIT"),
+  ]));
+  await fixture.open();
+  await fixture.start();
+  const held = await fixture.inbox("a", "raise");
+  expect(held.reason).toBe("check-failed");
+  // Give the new attempt a plan that succeeds on its second try (the old plan would loop again).
+  fixture.graph.nodes[0].prompt = "DIRECTIVE: WRITE a.txt|bad; SUBMIT; SUBMIT; WRITE a.txt|good; SUBMIT";
+  const saved = JSON.parse(readFileSync(join(fixture.repo, ".graph", "delivery", "graph.json"), "utf8"));
+  saved.nodes[0].prompt = fixture.graph.nodes[0].prompt;
+  writeFileSync(join(fixture.repo, ".graph", "delivery", "graph.json"), JSON.stringify(saved));
+  expect((await fixture.post("/nodes/a/retry", { fresh: true })).status).toBe(200);
+  // New attempt, fresh conversation: the plan replays — first submit records a fresh marker
+  // (no raise), the next no-edit submit is only the first no-progress strike, then the
+  // edited submit passes. Without the reset the first post-retry failure would re-raise.
+  const run = await fixture.done();
+  expect(run.status).toBe("done");
+  expect(run.nodes.a.status).toBe("done");
+  expect(run.nodes.a.noProgressChecks ?? 0).toBe(0);
+  expect(run.inbox.filter((i) => i.kind === "raise" && !i.resolved)).toEqual([]);
 });
 
 it("re-parks a resolver whose graph tip moved after parking, instead of publishing against the stale base", async () => {

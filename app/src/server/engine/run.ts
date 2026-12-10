@@ -19,7 +19,7 @@ import { backEdges, effectiveIsolation, loadGraph, loopBody, nodeKind, normalize
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
 import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeUsage, NodeStatus } from "../../shared/runstate.ts";
 import type { CredentialStore, Models } from "@earendil-works/pi-ai";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { STEER_PREFIX, USER_WITH_IMAGES, buildItems, type EntryLike } from "./items.ts";
 import { formatModel, parseModel, type ModelRef } from "./settings.ts";
 import { readJson } from "../fsutil.ts";
@@ -297,6 +297,10 @@ export type NodeRunRec = {
   loopNote: string | null;
   loopCompactionId: number | null;
   checkFailures: number;
+  /** Workspace marker at the previous failed check; null until the first check failure (or on old docs). */
+  lastCheckFailSha: string | null;
+  /** Consecutive check failures with no file changes since the previous failed check. */
+  noProgressChecks: number;
   /** Continuation message queued for the next submission into the same conversation. */
   resumeNote: string | null;
   /** Start the next submission in a brand-new conversation (context overflow, missing/changed model, fresh Retry). */
@@ -554,6 +558,8 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     loopNote: r.loopNote ?? null,
     loopCompactionId: r.loopCompactionId ?? null,
     checkFailures: r.checkFailures ?? 0,
+    lastCheckFailSha: r.lastCheckFailSha ?? null,
+    noProgressChecks: r.noProgressChecks ?? 0,
     isolation: r.isolation ?? "host",
     lane: r.lane ?? null,
     branch: r.branch ?? null,
@@ -1133,6 +1139,8 @@ export function createRunEngine(opts: RunEngineOptions): {
       // The next attempt checkpoints afresh at its start; the old attempt's points are spent.
       r.checkpointStartSha = null;
       r.checkpointLastSha = null;
+      r.lastCheckFailSha = null;
+      r.noProgressChecks = 0;
       r.status = "waiting";
       r.failure = why;
       r.nextNotes = repairNotes(why, r.kind);
@@ -1144,15 +1152,73 @@ export function createRunEngine(opts: RunEngineOptions): {
     } else failNode(d, nodeId, why);
   }
 
+  /**
+   * Stable fingerprint of a workspace tree: HEAD tree + diff vs HEAD + untracked file
+   * contents. A checkpoint commit sha alone is timestamped (stash create) and misses
+   * untracked files, so it cannot prove "nothing changed" between two failed checks.
+   * Null when dir is not a git worktree — then no-progress tracking simply stays off.
+   * shortcut: untracked files >64MB are hashed by size+path only; raise the cap if a
+   * node legitimately edits huge untracked files between failed checks.
+   */
+  async function workspaceMarker(dir: string): Promise<string | null> {
+    try {
+      const opts = resolve(dir) !== resolve(projectDir) ? { lane: true as const } : undefined;
+      const head = await gitRunner(["rev-parse", "--verify", "HEAD^{tree}"], dir, undefined, opts);
+      if (!head.ok || !head.stdout.trim()) return null;
+      const h = createHash("sha256");
+      h.update(head.stdout.trim());
+      const diff = await gitRunner(["diff", "HEAD", "--binary"], dir, undefined, opts);
+      if (diff.ok) h.update(diff.stdout);
+      const status = await gitRunner(["status", "--porcelain", "-z", "--untracked-files=all"], dir, undefined, opts);
+      if (status.ok) {
+        const fields = status.stdout.split("\0");
+        for (let i = 0; i < fields.length; i++) {
+          const entry = fields[i];
+          if (!entry || entry.length < 4) continue;
+          const xy = entry.slice(0, 2);
+          const path = entry.slice(3);
+          h.update(xy); h.update(path);
+          if (xy[0] === "R" || xy[0] === "C") i++; // rename/copy entries carry a second path field
+          if (xy === "??") {
+            try {
+              const content = await readFile(join(dir, path));
+              h.update(content.length > 64 * 1024 * 1024 ? `big:${content.length}` : content);
+            } catch { h.update("unreadable"); }
+          }
+        }
+      }
+      return h.digest("hex");
+    } catch { return null; }
+  }
+
   /** Count check failures independently. The next submission is a continuation of the same attempt. */
   async function recordCheckFailure(name: string, nodeId: string, seq: number, why: string, forceHold = false): Promise<void> {
+    const before = (await readRun(name))?.nodes[nodeId];
+    let marker: string | null = null;
+    if (before && before.status === "running" && before.seq === seq) {
+      // Refresh the lane checkpoint so checkpointLastSha reflects the submitted tree.
+      if (checkpointable(before)) await checkpointLane(name, nodeId, "submit").catch(() => null);
+      const fresh = (await readRun(name))?.nodes[nodeId];
+      marker = await workspaceMarker(before.milestoneResolver?.dir ?? before.workspaceDir)
+        ?? fresh?.checkpointLastSha ?? before.checkpointLastSha ?? null;
+    }
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
       const r = d.nodes[nodeId];
       if (r?.status !== "running" || r.seq !== seq || isSuperseded(name, nodeId, seq)) return;
       r.checkFailures += 1;
-      r.nextNotes = `The output check failed. Repair the problem and call submit_output again.\n${why}`;
-      if (forceHold || r.checkFailures % runSettings().raiseAfter === 0) raise(d, nodeId, "check-failed", why);
+      const noProgress = marker !== null && r.lastCheckFailSha !== null && marker === r.lastCheckFailSha;
+      if (marker !== null) r.lastCheckFailSha = marker;
+      if (noProgress) r.noProgressChecks = (r.noProgressChecks ?? 0) + 1;
+      else if (marker !== null) r.noProgressChecks = 0;
+      const escalate = noProgress && r.noProgressChecks >= 2;
+      const detail = escalate
+        ? `${why}\nNo progress: the last ${r.noProgressChecks} check failures made no file changes (workspace unchanged since the previous failed check).`
+        : why;
+      r.nextNotes = noProgress && !escalate
+        ? `The output check failed and your last submission made no file changes. Edit the project files to repair the problem, then call submit_output again.\n${why}`
+        : `The output check failed. Repair the problem and call submit_output again.\n${why}`;
+      if (forceHold || escalate || r.checkFailures % runSettings().raiseAfter === 0) raise(d, nodeId, "check-failed", detail);
       else if (r.conversationId !== null) {
         r.status = "waiting";
         r.submitted = false;
@@ -1176,6 +1242,8 @@ export function createRunEngine(opts: RunEngineOptions): {
     rec.outputFiles = files;
     rec.finishedAt = new Date().toISOString();
     rec.resumeNote = null;
+    rec.lastCheckFailSha = null;
+    rec.noProgressChecks = 0;
     resolveFailItems(doc, nodeId);
     if (rec.kind === "join") doc.pendingJoins = doc.pendingJoins.filter((id) => id !== nodeId);
   };
@@ -4390,6 +4458,7 @@ Do the work now.`;
       kind: nodeKind(node), workspace: "main", workspaceDir: projectDir,
       attempt: 0, maxAttempts: runSettings().maxAttempts, exitCode: null, commandTaskId: null,
       route: null, routeReason: null, loopPasses: {}, loopPending: false, loopNote: null, loopCompactionId: null, checkFailures: 0,
+      lastCheckFailSha: null, noProgressChecks: 0,
 
       resumes: 0, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
       isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
@@ -4488,6 +4557,8 @@ Do the work now.`;
           ...(r.routeReason ? { routeReason: r.routeReason } : {}),
           ...(Object.keys(r.loopPasses).length ? { loopPasses: r.loopPasses } : {}),
           ...(r.checkFailures ? { checkFailures: r.checkFailures } : {}),
+          ...(r.lastCheckFailSha ? { lastCheckFailSha: r.lastCheckFailSha } : {}),
+          ...(r.noProgressChecks ? { noProgressChecks: r.noProgressChecks } : {}),
           ...(j?.picked ? { picked: j.picked } : {}),
           ...(j?.merged.length ? { mergedBranches: j.merged } : {}),
           ...(j?.conflicts.length ? { conflicts: j.conflicts } : {}),
@@ -4812,6 +4883,8 @@ Do the work now.`;
           // A new attempt checkpoints afresh at its start (a held continuation does not).
           r.checkpointStartSha = null;
           r.checkpointLastSha = null;
+          r.lastCheckFailSha = null;
+          r.noProgressChecks = 0;
         }
         r.commandTaskId = null;
         r.failure = null;
@@ -4873,6 +4946,7 @@ Do the work now.`;
           // invalidated by the upstream re-run, so their attempt count restarts at 0.
           r.attempt = id === node ? (r.attempt > 0 ? r.attempt + 1 : 0) : 0;
           r.checkpointStartSha = null; r.checkpointLastSha = null;
+          r.lastCheckFailSha = null; r.noProgressChecks = 0;
           r.commandTaskId = null; r.failure = null; r.finishedAt = null;
           r.summary = null; r.outputFiles = null;
           r.nextNotes = null; r.resumeNote = null;
@@ -4973,6 +5047,8 @@ Do the work now.`;
         r.resumeNote = null;
         r.mergeConflict = null;
         r.checkpointLastSha = rewound.sha;
+        r.lastCheckFailSha = null;
+        r.noProgressChecks = 0;
         for (const item of d.inbox) if (item.node === node && !item.resolved) item.resolved = true;
         return true;
       }, ctx);

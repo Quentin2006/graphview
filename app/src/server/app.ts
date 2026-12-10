@@ -1603,6 +1603,10 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
     return c.json({ ok: true });
   });
 
+  // Host-executing v1 POSTs, matched against the same decoded, dot-segment-normalised path Hono routes on.
+  const RUN_START_RE = /^\/graphs\/([^/]+)\/(?:run|nodes\/[^/]+\/run-from-here)$/;
+  const OTHER_HOST_EXEC_RE = /^\/graphs\/[^/]+\/(?:nodes\/[^/]+\/(?:retry|answer|messages|held)|architect\/messages)$|^\/automations\/[^/]+\/run-now$/;
+
   // Every graph route again, under <prefix>/:pid/...; forwarded with the prefix stripped.
   // The same forwarder serves the legacy /api/projects mount and the versioned /api/v1/projects alias.
   const forwardProjectApi = (apiPrefix: string) => {
@@ -1632,17 +1636,23 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
       url.pathname = url.pathname.slice(base.length) || "/";
       // v1 only: starting a graph that can execute on the host needs admin and an explicit opt-in
       // (the CLI's --allow-host sends x-graphview-allow-host: 1, or the server sets GRAPHVIEW_HEADLESS_ALLOW_HOST=1).
+      // c.req.path is what Hono routed on (percent-decoded, dot segments resolved); url.pathname is not.
       if (apiPrefix.startsWith("/api/v1") && c.req.method === "POST") {
-        const start = /^\/graphs\/([^/]+)\/(?:run|nodes\/[^/]+\/run-from-here)$/.exec(url.pathname);
-        const name = start?.[1];
-        if (name !== undefined && NAME_RE.test(name)) {
-          const graph = await readJson<Graph>(join(handle.projectDir, ".graph", name, "graph.json")).catch(() => null);
-          const risky = graph ? hostRiskyNodeIds(graph) : [];
-          if (risky.length > 0) {
-            const admin = c.get("apiToken")?.scopes.includes("admin") ?? false;
-            const allowHost = c.req.header("x-graphview-allow-host") === "1" || process.env.GRAPHVIEW_HEADLESS_ALLOW_HOST === "1";
-            if (!admin || !allowHost) return v1Error(c, 403, "forbidden", `starting this graph can run on the host (nodes: ${risky.join(", ")}); an admin token and an explicit allow-host opt-in are required`, { nodes: risky });
+        const path = c.req.path.slice(base.length) || "/";
+        const admin = c.get("apiToken")?.scopes.includes("admin") ?? false;
+        const start = RUN_START_RE.exec(path);
+        if (start) {
+          const name = start[1]!;
+          if (NAME_RE.test(name)) {
+            const graph = await readJson<Graph>(join(handle.projectDir, ".graph", name, "graph.json")).catch(() => null);
+            const risky = graph ? hostRiskyNodeIds(graph) : [];
+            if (risky.length > 0) {
+              const allowHost = c.req.header("x-graphview-allow-host") === "1" || process.env.GRAPHVIEW_HEADLESS_ALLOW_HOST === "1";
+              if (!admin || !allowHost) return v1Error(c, 403, "forbidden", `starting this graph can run on the host (nodes: ${risky.join(", ")}); an admin token and an explicit allow-host opt-in are required`, { nodes: risky });
+            }
           }
+        } else if (!admin && OTHER_HOST_EXEC_RE.test(path)) {
+          return v1Error(c, 403, "forbidden", "this route can execute on the host; an admin token is required");
         }
       }
       const method = c.req.method;

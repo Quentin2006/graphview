@@ -169,4 +169,38 @@ describe("v1 auth", () => {
     process.env.GRAPHVIEW_HEADLESS_ALLOW_HOST = "1";
     expect((await start(admin, false)).status).toBe(503);
   });
+
+  it("gates encoded run paths the way Hono routes them", async () => {
+    const graphPath = join(dir, ".graph/recipe-app-v1/graph.json");
+    const graph = JSON.parse(readFileSync(graphPath, "utf8")) as { nodes: { id: string; isolation?: string }[] };
+    graph.nodes[0]!.isolation = "host";
+    writeFileSync(graphPath, JSON.stringify(graph));
+    const run = (await store.create({ name: "run", scopes: ["run"] })).token;
+    const admin = (await store.create({ name: "admin", scopes: ["admin"] })).token;
+    const start = (path: string, token: string) => mount().request(`/api/v1/projects/${pid()}${path}`, {
+      method: "POST", headers: { ...bearer(token), "x-graphview-allow-host": "1" },
+    });
+    // Hono routes all of these to POST /graphs/recipe-app-v1/run.
+    for (const path of ["/graphs/recipe-app-v1/%72un", "/graphs/recipe-app%2Dv1/run", "/graphs/x/../recipe-app-v1/run"]) {
+      expect((await start(path, run)).status).toBe(403);
+      expect((await start(path, admin)).status).toBe(503); // gate passed; no engine in this test
+    }
+  });
+
+  it("requires admin for the other host-executing v1 routes", async () => {
+    const run = (await store.create({ name: "run", scopes: ["run"] })).token;
+    const admin = (await store.create({ name: "admin", scopes: ["admin"] })).token;
+    const post = (path: string, token: string) => mount().request(`/api/v1/projects/${pid()}${path}`, { method: "POST", headers: bearer(token) });
+    for (const path of [
+      "/graphs/recipe-app-v1/nodes/a/retry",
+      "/graphs/recipe-app-v1/nodes/a/answer",
+      "/graphs/recipe-app-v1/nodes/a/messages",
+      "/graphs/recipe-app-v1/nodes/a/held",
+      "/graphs/recipe-app-v1/architect/messages",
+      "/automations/auto-1/run-now",
+    ]) {
+      expect((await post(path, run)).status).toBe(403);
+      expect((await post(path, admin)).status).not.toBe(403);
+    }
+  });
 });

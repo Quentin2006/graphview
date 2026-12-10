@@ -58,6 +58,6 @@ test("preview and apply v2 proposal diff with added node and edge", async ({ pag
   const saved = await api.json<{ graph: Graph }>(graphPath);
   expect(saved.graph.nodes.map((node) => node.id)).toEqual([...original.graph.nodes.map((node) => node.id), "publish"]);
   expect(saved.graph.edges).toHaveLength(original.graph.edges.length + 1);
-  expect(saved.graph.edges.at(-1)).toMatchObject(addedEdge);
+  expect(saved.graph.edges.at(-1)).toMatchObject({ ...addedEdge });
   expect(await readFile(join(stateDir, "proposal.json")).then(() => true, () => false)).toBe(false);
 });

@@ -31,6 +31,14 @@ This proves that `tailscale serve` forwards the `Host: myhost.tailnet.ts.net`
 header unchanged, so the server's host check is effective. Anyone on the tailnet
 currently gets 403, not the app. No reset was needed.
 
+Note the converse: because the proxy forwards `Host` unchanged, a tailnet client
+can spoof `Host: 127.0.0.1`. The server therefore never treats a request carrying
+a `Tailscale-User-Login` header as local, whatever its `Host` says — such requests
+must name an allowed remote host and an allowed user. Only requests with no
+identity header and a local `Host` are local; a missing `Host` is refused when
+remote access is on (with remote access off and no identity header it is treated
+as local, as before).
+
 ## What you must do next (after this graph merges)
 
 1. Stop the currently running Graphview server (the old code).
@@ -42,7 +50,7 @@ currently gets 403, not the app. No reset was needed.
    phone URL and starts the server in tailnet mode (`GRAPHVIEW_TAILSCALE=1`).
    Ctrl+C stops it. `make serve-off` turns phone access off again. The server still binds
    `127.0.0.1` and only answers the ts.net host for your own Tailscale login
-   (`124484154+Quentin2006@users.noreply.github.com`). Requests from other tailnet users, including
+   (`me@example.com`; set the real login in local configuration). Requests from other tailnet users, including
    shared-in users, get 403.
 3. On the iPhone, connect the Tailscale app, then open
    `https://myhost.tailnet.ts.net/`.

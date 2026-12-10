@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import type {
-  CustomEndpoint, EndpointInput, EndpointPatch, HostReview, LoginAnswer, LoginStarted, LoginState, LoginType, ModelOption, ModelsRefreshResult,
+  CustomEndpoint, EndpointApi, EndpointInput, EndpointPatch, HostReview, LoginAnswer, LoginStarted, LoginState, LoginType, ModelOption, ModelsRefreshResult,
   PodmanStatus, PrBackend, ProbeInput, ProbeResult, ProviderStatus, SettingsPatch, SettingsView, TestResult, RunSettings, WebhookStatus,
 } from "../shared/settings.ts";
 import type { AutomationCreateInput, AutomationPatch, AutomationRecord } from "../shared/automations.ts";
@@ -86,6 +86,16 @@ export const deleteEndpoint = (id: string) =>
   send("DELETE", `/api/endpoints/${enc(id)}`).then((r) => json<{ ok: true }>(r));
 export const probeEndpoint = (input: ProbeInput) =>
   send("POST", "/api/endpoints/probe", input).then((r) => json<ProbeResult>(r));
+/** Probe body for the endpoint form: reuse the stored key via endpointId only while baseUrl/api still match the saved endpoint; an unsaved edit probes the typed values without it (the server rejects a mismatched pair). Trailing slashes don't count as an edit. */
+export const endpointProbeInput = (input: {
+  id: string | null; saved: { baseUrl: string; api: EndpointApi } | null;
+  baseUrl: string; api: EndpointApi; apiKey?: string; useStoredKey: boolean;
+}): ProbeInput => {
+  const baseUrl = input.baseUrl.trim();
+  const strip = (u: string) => u.replace(/\/+$/, "");
+  const endpointId = input.useStoredKey && input.id && input.saved && strip(baseUrl) === strip(input.saved.baseUrl) && input.api === input.saved.api ? input.id : undefined;
+  return { baseUrl, api: input.api, ...(input.apiKey ? { apiKey: input.apiKey } : {}), ...(endpointId ? { endpointId } : {}) };
+};
 export const testEndpoint = (id: string, model?: string) =>
   send("POST", `/api/endpoints/${enc(id)}/test`, model ? { model } : {}).then((r) => json<TestResult>(r));
 

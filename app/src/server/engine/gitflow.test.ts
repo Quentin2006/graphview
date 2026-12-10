@@ -1,12 +1,12 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { attachLaneClone, commitAll, deleteGraphBranches, ensureGraphBranch, fetchToHost,
-  mergeInLane, mergeIntoTarget, stashLane, systemGitRunner } from "./gitflow.ts";
+import { attachLaneClone, commitAll, createCheckpointCommit, deleteGraphBranches, ensureGraphBranch, fetchToHost,
+  mergeInLane, mergeIntoTarget, rewindLane, stashLane, systemGitRunner } from "./gitflow.ts";
 
 const run = promisify(execFile);
 const git = (dir: string, ...args: string[]) => run("git", args, { cwd: dir });
@@ -189,6 +189,67 @@ describe("lane delivery", () => {
     await write(b.laneDir, "base.txt", "resolved\n");
     expect(await commitAll({ ...b, message: "resolve conflict" })).toMatchObject({ ok: true });
     expect(await head(b.laneDir, "HEAD^2")).toBe(await head(host, a.branch));
+  });
+});
+
+describe("lane checkpoints", () => {
+  it("captures untracked files so rewind restores them instead of deleting them", async () => {
+    const a = await publish("a", "a.txt", "A\n");
+    // Attempt-start state: an untracked file, a nested untracked file, a tracked
+    // modification, and a tracked deletion — none of it committed.
+    await write(a.laneDir, "untracked.txt", "keep me\n");
+    await write(a.laneDir, "nested/dir/deep.txt", "deep\n");
+    await write(a.laneDir, "base.txt", "modified\n");
+    await rm(join(a.laneDir, "a.txt"));
+    const statusBefore = (await git(a.laneDir, "status", "--porcelain")).stdout;
+    const headBefore = await head(a.laneDir);
+
+    const checkpoint = await createCheckpointCommit({ laneDir: a.laneDir, message: "graphview checkpoint: a attempt 1 start" });
+    expect(checkpoint.ok).toBe(true);
+    if (!checkpoint.ok) return;
+    expect(checkpoint.sha).not.toBe(headBefore);
+    // The checkpoint tree is a faithful snapshot, untracked files included.
+    expect((await git(a.laneDir, "show", `${checkpoint.sha}:untracked.txt`)).stdout).toBe("keep me\n");
+    expect((await git(a.laneDir, "show", `${checkpoint.sha}:nested/dir/deep.txt`)).stdout).toBe("deep\n");
+    expect((await git(a.laneDir, "show", `${checkpoint.sha}:base.txt`)).stdout).toBe("modified\n");
+    await expect(git(a.laneDir, "show", `${checkpoint.sha}:a.txt`)).rejects.toThrow();
+    // Creating the checkpoint touched neither the real index/worktree nor HEAD,
+    // and left no temporary index behind.
+    expect((await git(a.laneDir, "status", "--porcelain")).stdout).toBe(statusBefore);
+    expect(await head(a.laneDir)).toBe(headBefore);
+    const gitDir = (await git(a.laneDir, "rev-parse", "--absolute-git-dir")).stdout.trim();
+    expect((await readdir(gitDir)).filter((f) => f.startsWith("graphview-checkpoint-index"))).toEqual([]);
+
+    // The attempt then overwrites, deletes and adds files.
+    await write(a.laneDir, "untracked.txt", "overwritten by attempt\n");
+    await rm(join(a.laneDir, "nested/dir/deep.txt"));
+    await write(a.laneDir, "a.txt", "resurrected by attempt\n");
+    await write(a.laneDir, "base.txt", "attempt edit\n");
+    await write(a.laneDir, "junk.txt", "attempt junk\n");
+
+    expect(await rewindLane({ laneDir: a.laneDir, sha: checkpoint.sha })).toEqual({ ok: true, sha: checkpoint.sha });
+    // Pre-attempt untracked work is restored, not deleted; attempt work is gone.
+    expect(await read(a.laneDir, "untracked.txt")).toBe("keep me\n");
+    expect(await read(a.laneDir, "nested/dir/deep.txt")).toBe("deep\n");
+    expect(await read(a.laneDir, "base.txt")).toBe("modified\n");
+    expect(existsSync(join(a.laneDir, "a.txt"))).toBe(false);
+    expect(existsSync(join(a.laneDir, "junk.txt"))).toBe(false);
+  });
+
+  it("keeps ignored files out of the checkpoint and lets them survive rewind; clean tree records HEAD", async () => {
+    const a = lane("a");
+    expect(await attachLaneClone(a)).toEqual({ ok: true });
+    const clean = await createCheckpointCommit({ laneDir: a.laneDir, message: "graphview checkpoint: a attempt 1 start" });
+    expect(clean).toEqual({ ok: true, sha: await head(a.laneDir) });
+
+    await write(a.laneDir, ".gitignore", "ignored-dir/\n");
+    await write(a.laneDir, "ignored-dir/keep.txt", "keep\n");
+    const checkpoint = await createCheckpointCommit({ laneDir: a.laneDir, message: "graphview checkpoint: a attempt 1 start" });
+    expect(checkpoint.ok).toBe(true);
+    if (!checkpoint.ok) return;
+    await expect(git(a.laneDir, "show", `${checkpoint.sha}:ignored-dir/keep.txt`)).rejects.toThrow();
+    expect(await rewindLane({ laneDir: a.laneDir, sha: checkpoint.sha })).toMatchObject({ ok: true });
+    expect(await read(a.laneDir, "ignored-dir/keep.txt")).toBe("keep\n");
   });
 });
 

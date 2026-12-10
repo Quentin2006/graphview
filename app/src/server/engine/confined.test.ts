@@ -1,8 +1,26 @@
-import { beforeAll, describe, expect, it } from "vitest";
-import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ConfineError, listFilesTool, readFileTool, resolveInside, searchTool } from "./confined.ts";
+import { ConfineError, listFilesTool, nodeEditFile, nodeWriteFile, readFileTool, resolveInRoots, resolveInside, searchTool, setNodeFileRoots, writeNoFollow } from "./confined.ts";
+
+// Lets a test swap a directory for a symlink in the window between resolveInRoots and mkdir.
+const swapState = vi.hoisted(() => ({ from: null as string | null, to: null as string | null }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const orig = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...orig,
+    mkdir: async (...args: Parameters<typeof orig.mkdir>) => {
+      if (swapState.from && swapState.to) {
+        const { from, to } = swapState;
+        swapState.from = swapState.to = null;
+        await orig.rm(from, { recursive: true, force: true });
+        await orig.symlink(to, from);
+      }
+      return orig.mkdir(...args);
+    },
+  };
+});
 
 let dir: string;
 
@@ -55,6 +73,61 @@ describe("Architect tool confinement", () => {
     expect(Date.now() - t0).toBeLessThan(5000);
     // The worker was terminated; later searches still work.
     expect(await searchTool(dir, "answer")).toContain("src/app.ts:1");
+  });
+
+  it("refuses writes through a dangling symlink (final or intermediate component)", async () => {
+    const base = mkdtempSync(join(tmpdir(), "graphview-confined-write-"));
+    const ws = join(base, "ws"), outside = join(base, "outside");
+    mkdirSync(ws); mkdirSync(outside);
+    symlinkSync(join(outside, "pwned.txt"), join(ws, "evil")); // dangling: target does not exist
+    symlinkSync(join(outside, "newdir"), join(ws, "sub")); // dangling intermediate dir
+    setNodeFileRoots(9901, { readRoots: [ws], writeRoots: [ws] });
+    try {
+      await rejects(() => resolveInRoots([ws], "evil", true, ws), /symlink/);
+      await rejects(() => nodeWriteFile(9901, "evil", "escaped!\n", ws), /symlink/);
+      await rejects(() => resolveInRoots([ws], "sub/evil.txt", true, ws), /symlink/);
+      await rejects(() => nodeWriteFile(9901, "sub/evil.txt", "escaped!\n", ws), /symlink/);
+      await rejects(() => nodeEditFile(9901, "evil", "a", "b", ws), /symlink/);
+    } finally { setNodeFileRoots(9901, undefined); }
+    expect(existsSync(join(outside, "pwned.txt"))).toBe(false);
+    expect(existsSync(join(outside, "newdir"))).toBe(false);
+  });
+
+  it("still writes and edits ordinary files inside the write roots", async () => {
+    const base = mkdtempSync(join(tmpdir(), "graphview-confined-write-"));
+    const ws = join(base, "ws");
+    mkdirSync(ws);
+    setNodeFileRoots(9902, { readRoots: [ws], writeRoots: [ws] });
+    try {
+      await nodeWriteFile(9902, "nested/new.txt", "hello\n", ws);
+      expect(readFileSync(join(ws, "nested/new.txt"), "utf8")).toBe("hello\n");
+      await nodeWriteFile(9902, "nested/new.txt", "again\n", ws);
+      expect(readFileSync(join(ws, "nested/new.txt"), "utf8")).toBe("again\n");
+      await nodeEditFile(9902, "nested/new.txt", "again", "edited", ws);
+      expect(readFileSync(join(ws, "nested/new.txt"), "utf8")).toBe("edited\n");
+    } finally { setNodeFileRoots(9902, undefined); }
+  });
+
+  it("writeNoFollow refuses a symlink final component even when resolve is bypassed", async () => {
+    const base = mkdtempSync(join(tmpdir(), "graphview-confined-write-"));
+    const ws = join(base, "ws"), outside = join(base, "outside");
+    mkdirSync(ws); mkdirSync(outside);
+    writeFileSync(join(outside, "pwned.txt"), "orig\n");
+    symlinkSync(join(outside, "pwned.txt"), join(ws, "link"));
+    await rejects(() => writeNoFollow(join(ws, "link"), "escaped!\n", "link"), /symlink/);
+    expect(readFileSync(join(outside, "pwned.txt"), "utf8")).toBe("orig\n");
+  });
+
+  it("re-resolves after mkdir so an intermediate dir swapped for a symlink cannot redirect the write", async () => {
+    const base = mkdtempSync(join(tmpdir(), "graphview-confined-write-"));
+    const ws = join(base, "ws"), outside = join(base, "outside");
+    mkdirSync(join(ws, "a"), { recursive: true }); mkdirSync(outside);
+    setNodeFileRoots(9903, { readRoots: [ws], writeRoots: [ws] });
+    swapState.from = join(ws, "a"); swapState.to = outside;
+    try {
+      await rejects(() => nodeWriteFile(9903, "a/b/file.txt", "escaped!\n", ws), /outside/);
+    } finally { swapState.from = swapState.to = null; setNodeFileRoots(9903, undefined); }
+    expect(existsSync(join(outside, "b/file.txt"))).toBe(false);
   });
 
   it("rejects glob escapes in list_files and search", async () => {

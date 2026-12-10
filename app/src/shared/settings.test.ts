@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  RUN_NUMBER_KEYS, RUN_NUMBER_SPECS, RUN_SETTINGS_KEYS, checkRunPatch, defaultRunSettings, runSettingProblem,
+  RUN_NUMBER_KEYS, RUN_NUMBER_SPECS, RUN_SETTINGS_KEYS, checkRunPatch, checkWorkers, defaultRunSettings, runSettingProblem,
 } from "./settings.ts";
 
 describe("run settings defaults and bounds", () => {
@@ -57,5 +57,34 @@ describe("run settings defaults and bounds", () => {
   it("does not know reviewRounds or reviewModel any more", () => {
     expect(RUN_SETTINGS_KEYS).not.toContain("reviewRounds" as never);
     expect(RUN_SETTINGS_KEYS).not.toContain("reviewModel" as never);
+  });
+});
+
+describe("worker settings", () => {
+  const w = { id: "nas", label: "NAS", dest: "user@nas", enabled: true, maxLanes: 2 };
+
+  it("accepts a valid list and trims labels", () => {
+    expect(checkWorkers([{ ...w, label: " NAS " }])).toEqual({ ok: true, value: [w] });
+    expect(checkWorkers([])).toEqual({ ok: true, value: [] });
+    expect(checkWorkers([{ ...w, dest: "host.example" }])).toMatchObject({ ok: true });
+  });
+
+  it("rejects bad shapes, injection-shaped dests, duplicate ids and out-of-range capacity", () => {
+    expect(checkWorkers("nope")).toMatchObject({ ok: false });
+    expect(checkWorkers([{ ...w, id: "Bad Id" }])).toMatchObject({ ok: false });
+    expect(checkWorkers([{ ...w, dest: "-oProxyCommand=x" }])).toMatchObject({ ok: false });
+    expect(checkWorkers([{ ...w, dest: "host; rm -rf /" }])).toMatchObject({ ok: false });
+    expect(checkWorkers([{ ...w, label: " " }])).toMatchObject({ ok: false });
+    expect(checkWorkers([{ ...w, enabled: "yes" }])).toMatchObject({ ok: false });
+    expect(checkWorkers([{ ...w, maxLanes: 0 }])).toMatchObject({ ok: false });
+    expect(checkWorkers([{ ...w, maxLanes: 9 }])).toMatchObject({ ok: false });
+    expect(checkWorkers([w, w])).toEqual({ ok: false, errors: ['worker id "nas" is used twice'] });
+  });
+
+  it("workerLossMaxRequeues is a bounded run setting", () => {
+    expect(RUN_NUMBER_SPECS.workerLossMaxRequeues).toMatchObject({ default: 3, min: 0, max: 20 });
+    expect(defaultRunSettings().workerLossMaxRequeues).toBe(3);
+    expect(runSettingProblem("workerLossMaxRequeues", 0)).toBeNull();
+    expect(runSettingProblem("workerLossMaxRequeues", 21)).not.toBeNull();
   });
 });

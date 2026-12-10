@@ -17,7 +17,7 @@ import { runSettings } from "./settings.ts";
 import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
 import { backEdges, effectiveIsolation, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
-import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeUsage, NodeStatus } from "../../shared/runstate.ts";
+import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
 import type { CredentialStore, Models } from "@earendil-works/pi-ai";
 import { createHash, randomUUID } from "node:crypto";
 import { STEER_PREFIX, USER_WITH_IMAGES, buildItems, type EntryLike } from "./items.ts";
@@ -437,6 +437,12 @@ export type NodeRunRec = {
   checkpointLastSha: string | null;
   /** Last terminal lifecycle hook fired for this node (persisted dedupe across restarts); null/absent = none. */
   terminalHook?: { seq: number; event: string } | null;
+  /** ISO of the first start (kept across retries); null until the node first runs. */
+  startedAt: string | null;
+  /** Timing segments, oldest first, capped at MAX_NODE_SEGMENTS. */
+  segments: RunSegment[];
+  /** True once the segment cap dropped older segments. */
+  segmentsTruncated: boolean;
 };
 
 
@@ -535,15 +541,65 @@ export type RunDocState = {
   /** Latched once a token-budget stop has fired for this run doc, so the view stays "stop"
    *  even if the mirrored total later drops (e.g. an archived fold changes). */
   tokenStopLatched?: boolean;
+  /** Identifies this logical run (minted at start, kept across pause/resume/retry); null on old docs. */
+  runId: string | null;
+  /** ISO of the run's first start; null on old docs. */
+  startedAt: string | null;
   /** Per-"provider/model" quota cooldown end (ISO), keyed by model ref; other providers keep running. */
   providerCooldowns: Record<string, string>;
 };
 
 export const RunDoc = defineDocFamily<RunDocState, string>({
   kind: "gv.run", version: 1, scope: "session", family: true,
-  initial: () => ({ runTaskId: null, status: "paused" as const, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false, providerCooldowns: {} }),
+  initial: () => ({ runTaskId: null, status: "paused" as const, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false, runId: null, startedAt: null, providerCooldowns: {} }),
   checkpointWhen: () => false,
 });
+
+/** Retained timing segments per node; a long retry run must not grow the doc without bound. */
+// shortcut: fixed cap, no setting. Raise it if long retry runs must stay fully visible in the Gantt.
+const MAX_NODE_SEGMENTS = 100;
+
+const SEGMENT_END_REASONS = new Set<NonNullable<RunSegment["endReason"]>>(["done", "failed", "needs-user", "paused", "superseded", "interrupted"]);
+
+/** A stored segments list, normalized: malformed entries dropped, unknown end reasons treated as open. */
+export function normalizeSegments(raw: unknown): RunSegment[] {
+  if (!Array.isArray(raw)) return [];
+  const out: RunSegment[] = [];
+  for (const s of raw) {
+    if (!s || typeof s !== "object") continue;
+    const r = s as Record<string, unknown>;
+    if (typeof r.startedAt !== "string" || typeof r.attempt !== "number" || !Number.isFinite(r.attempt)) continue;
+    out.push({
+      attempt: Math.max(1, Math.floor(r.attempt)),
+      startedAt: r.startedAt,
+      ...(typeof r.endedAt === "string" ? { endedAt: r.endedAt } : {}),
+      ...(SEGMENT_END_REASONS.has(r.endReason as never) ? { endReason: r.endReason as RunSegment["endReason"] } : {}),
+      ...(typeof r.conversationId === "number" || r.conversationId === null ? { conversationId: r.conversationId as number | null } : {}),
+    });
+  }
+  return out;
+}
+
+/** The still-open segment, if any. */
+export const openSegment = (rec: Pick<NodeRunRec, "segments">): RunSegment | undefined => rec.segments.find((s) => !s.endedAt);
+
+/** Start timing for the node's current attempt; a no-op while a segment is already open. */
+export function openSegmentFor(rec: NodeRunRec, at = new Date().toISOString()): void {
+  if (openSegment(rec)) return;
+  rec.startedAt ??= at;
+  rec.segments = [...rec.segments, { attempt: Math.max(1, rec.attempt), startedAt: at, conversationId: rec.conversationId }];
+  if (rec.segments.length > MAX_NODE_SEGMENTS) {
+    rec.segments = rec.segments.slice(-MAX_NODE_SEGMENTS);
+    rec.segmentsTruncated = true;
+  }
+}
+
+/** Close the open segment with `endReason`; a skewed `at` before `startedAt` clamps to it (a 0ms bar, never a negative one). */
+export function closeSegment(rec: NodeRunRec, endReason: NonNullable<RunSegment["endReason"]>, at = new Date().toISOString()): void {
+  rec.segments = rec.segments.map((s) => (!s.endedAt
+    ? { ...s, endedAt: at < s.startedAt ? s.startedAt : at, endReason, conversationId: s.conversationId ?? rec.conversationId }
+    : s));
+}
 
 const NODE_KINDS = new Set<NodeKind>(["agent", "join", "milestone", "condition"]);
 
@@ -684,6 +740,9 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     checkpointLastSha: r.checkpointLastSha ?? null,
     terminalHook: r.terminalHook && typeof r.terminalHook === "object" && typeof r.terminalHook.seq === "number"
       ? { seq: r.terminalHook.seq, event: String(r.terminalHook.event ?? "") } : null,
+    startedAt: typeof r.startedAt === "string" ? r.startedAt : null,
+    segments: normalizeSegments(r.segments),
+    segmentsTruncated: r.segmentsTruncated === true,
     route: kind === "condition" ? r.route ?? null : null,
   };
 }
@@ -712,6 +771,8 @@ export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, pr
     actions: doc.actions ?? [],
     // Docs that hit a stop before this flag existed carry the note; derive the latch from it.
     tokenStopLatched: doc.tokenStopLatched ?? (doc.notes ?? []).some((n) => n.startsWith("Token budget stop reached:")),
+    runId: typeof doc.runId === "string" ? doc.runId : null,
+    startedAt: typeof doc.startedAt === "string" ? doc.startedAt : null,
     providerCooldowns: Object.fromEntries(Object.entries(doc.providerCooldowns ?? {}).filter(([, v]) => typeof v === "string")),
   };
 }
@@ -1272,6 +1333,7 @@ export function createRunEngine(opts: RunEngineOptions): {
   function failNode(state: RunDocState, nodeId: string, why: string): void {
     raise(state, nodeId, "node-failed", why);
     const rec = state.nodes[nodeId];
+    closeSegment(rec, "failed");
     rec.status = "failed";
     rec.finishedAt = new Date().toISOString();
   }
@@ -1290,9 +1352,11 @@ export function createRunEngine(opts: RunEngineOptions): {
     r.resumeAt = null;
     if (r.attempt >= r.maxAttempts) {
       raise(d, nodeId, "max-attempts", `Attempt ${r.attempt} reached the limit (${r.maxAttempts}). ${why}`);
+      closeSegment(r, "needs-user");
       r.status = "needs-user";
       r.finishedAt = new Date().toISOString();
     } else if (retryableKinds.has(r.kind)) {
+      closeSegment(r, "failed");
       r.attempt += 1;
       // The next attempt checkpoints afresh at its start; the old attempt's points are spent.
       r.checkpointStartSha = null;
@@ -1429,6 +1493,7 @@ export function createRunEngine(opts: RunEngineOptions): {
   const markDone = (doc: RunDocState, nodeId: string, summary: string, files: string[]): void => {
     const rec = doc.nodes[nodeId];
     if (!rec) return;
+    closeSegment(rec, "done");
     rec.status = "done";
     rec.summary = summary;
     rec.outputFiles = files;
@@ -4773,6 +4838,7 @@ Do the work now.`;
               attempt: Math.max(1, prev.attempt), maxAttempts: runSettings().maxAttempts,
               exitCode: null, commandTaskId: null, route: null, routeReason: null,
             };
+            openSegmentFor(d.nodes[node.id]);
           }, context);
           await startSafely(name, node.id, kind, Number(task.id), context);
           if ((await readRun(name, context))?.nodes[node.id]?.status === "running") slots -= 1;
@@ -4845,6 +4911,7 @@ Do the work now.`;
       isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
       lane: null, branch: null, inputsMerged: false, mergeConflict: null, usage: null, usageArchived: emptyNodeUsage(), reviewSnapshot: null, rejectedReview: null, milestoneResolver: null,
       checkpointStartSha: null, checkpointLastSha: null, terminalHook: null,
+      startedAt: null, segments: [], segmentsTruncated: false,
     };
   }
 
@@ -4852,6 +4919,13 @@ Do the work now.`;
     await harness.commit(async (tx) => {
       const doc = await runDoc(tx, name);
       const graph = await readGraph(name);
+      // A finished run is sealed: the next start is a new logical run with a new id and fresh timing.
+      // wakeRun also calls this to recreate a lost scheduler task mid-run, and must keep the same run.
+      if (doc.runId === null || doc.status === "finished") {
+        doc.runId = randomUUID();
+        doc.startedAt = new Date().toISOString();
+        for (const rec of Object.values(doc.nodes)) { rec.startedAt = null; rec.segments = []; rec.segmentsTruncated = false; }
+      }
       doc.status = "running";
       // Expired cooldowns are history; keep only ones still in force.
       doc.providerCooldowns = Object.fromEntries(Object.entries(doc.providerCooldowns ?? {}).filter(([, v]) => Date.parse(v) > Date.now()));
@@ -4920,12 +4994,17 @@ Do the work now.`;
       : graphUsage && budgetSettings.tokenWarnAt > 0 && graphUsage.totalTokens > budgetSettings.tokenWarnAt ? "warn" as const : undefined;
     return {
       status: doc.status,
+      ...(doc.runId ? { runId: doc.runId } : {}),
+      ...(doc.startedAt ? { startedAt: doc.startedAt } : {}),
       nodes: Object.fromEntries(Object.entries(doc.nodes).map(([id, r]) => {
         const j = doc.joins[id];
         const usage = recUsageView(r);
         return [id, {
           status: r.status,
           conversationId: r.conversationId,
+          ...(r.startedAt ? { startedAt: r.startedAt } : {}),
+          ...(r.segments.length ? { segments: r.segments } : {}),
+          ...(r.segmentsTruncated ? { segmentsTruncated: true } : {}),
           finishedAt: r.finishedAt ?? undefined,
           summary: r.summary ?? undefined,
           outputFiles: r.outputFiles ?? undefined,
@@ -5068,6 +5147,7 @@ Do the work now.`;
         for (const [id, r] of running) {
           const cur = d.nodes[id];
           if (!cur || cur.status !== "running" || cur.seq !== r.seq) continue;
+          closeSegment(cur, "paused");
           cur.status = "waiting";
           if (cur.kind === "milestone") {
             // The parked approval belonged to the aborted submit tool. Review again in a fresh conversation.
@@ -5240,6 +5320,7 @@ Do the work now.`;
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         const r = d.nodes[node];
+        closeSegment(r, "superseded");
         // Manual Retry is the user overriding the breaker: clear this provider's stale cooldown.
         d.providerCooldowns = clearProviderCooldowns(d.providerCooldowns, [rec.conversationModel, retryModelKey]);
         if (graph && ["done", "failed", "needs-user"].includes(rec.status)) {
@@ -5351,6 +5432,7 @@ Do the work now.`;
         for (const id of reset) {
           const r = d.nodes[id];
           if (!r) continue;
+          closeSegment(r, "superseded");
           r.status = "waiting";
           r.route = null; r.routeReason = null; r.loopPending = false; r.submitted = false;
           r.seq = (r.seq ?? 0) + 1;
@@ -5887,6 +5969,16 @@ Do the work now.`;
             continue;
           }
           await armResumes(name);
+          // A restart ended whatever was in flight: close each still-open segment as interrupted and
+          // open a fresh one for the recovered work, so the crash gap is never counted as work time.
+          await harness.commit(async (tx) => {
+            const d = await runDoc(tx, name);
+            for (const r of Object.values(d.nodes)) {
+              if (r.status !== "running" || !openSegment(r)) continue;
+              closeSegment(r, "interrupted");
+              openSegmentFor(r);
+            }
+          }, ctx);
           let recovered = false;
           for (const [id, rec] of Object.entries((await readRun(name))?.nodes ?? {})) {
             if (rec.status !== "running") continue;

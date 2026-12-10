@@ -18,6 +18,23 @@ describe("buildPlanDiagramHtml caps", () => {
     expect(html).not.toContain("Diagram omitted");
   });
 
+  it("uses the blue marker (matching the route stroke) for route edges, grey for plain edges", () => {
+    const html = buildPlanDiagramHtml(graph([n("a"), n("b"), n("c")], [
+      { from: "a", to: "b", label: "", route: "yes" },
+      { from: "b", to: "c", label: "" },
+    ]));
+    const routePath = html.match(/<path class="edge route"[^>]*marker-end="([^"]+)"/);
+    const plainPath = html.match(/<path class="edge " d="[^"]*" marker-end="([^"]+)"/);
+    expect(routePath?.[1]).toBe("url(#ar)");
+    expect(plainPath?.[1]).toBe("url(#a)");
+    // Light fill matches .edge.route stroke; dark-mode CSS recolours the marker to the dark stroke.
+    expect(html).toContain('<marker id="ar"');
+    expect(html).toContain('fill="#4a90d9"');
+    expect(html).toContain(".edge.route{stroke:#4a90d9");
+    expect(html).toContain("#ar path{fill:#5b9bd5}");
+    expect(html).toContain(".edge.route{stroke:#5b9bd5}");
+  });
+
   it("keeps the layout bbox at px size so wide graphs scroll instead of clipping", () => {
     const html = buildPlanDiagramHtml(graph([n("a", "Alpha"), n("b", "Beta")], [{ from: "a", to: "b", label: "" }]));
     // No max-width cap on the stage and no width:100% on the SVG: the wrap + svg stay at bbox px

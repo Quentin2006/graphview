@@ -29,6 +29,7 @@ export default defineConfig({
       ...(firefox ? { grep: /@smoke/ } : {}),
     },
   ],
-  outputDir: "test-results",
+  // Playwright resolves this relative to this config file (app/e2e), but CI uploads app/test-results.
+  outputDir: "../test-results",
   snapshotPathTemplate: "e2e/screenshots/{testFilePath}/{arg}{ext}",
 });

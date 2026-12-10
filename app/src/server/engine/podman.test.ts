@@ -346,6 +346,20 @@ describe("ensureImage", () => {
     expect(text).not.toContain("linux-x64.tar.xz");
   });
 
+  it("bundled Dockerfile pins the base image by digest and verifies the Node tarball before extracting it", async () => {
+    const text = await readFile(new URL("../../../docker/Dockerfile", import.meta.url).pathname, "utf8");
+    expect(text).toMatch(/^FROM debian:stable-slim@sha256:[0-9a-f]{64}$/m);
+    expect(text).not.toMatch(/^FROM debian:stable-slim\s*$/m);
+    const download = text.indexOf("node-v${NODE_VERSION}-linux-${node_arch}.tar.xz");
+    const sums = text.indexOf("SHASUMS256.txt");
+    const verify = text.indexOf("sha256sum -c");
+    const extract = text.indexOf("tar -xJf");
+    expect(download).toBeGreaterThan(-1);
+    expect(sums).toBeGreaterThan(download);
+    expect(verify).toBeGreaterThan(sums);
+    expect(extract).toBeGreaterThan(verify);
+  });
+
   it("falls back to the bundled Dockerfile", async () => {
     const root = await temp();
     const bundled = join(root, "Dockerfile");

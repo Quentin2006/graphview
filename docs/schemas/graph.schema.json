@@ -1,0 +1,177 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "graph.schema.json",
+  "title": "Graphview graph.json",
+  "description": "Shape of .graph/<name>/graph.json. Source of truth: app/src/shared/validate.ts (checkShape) and app/src/shared/types.ts. The validator checks unknown fields only where noted below (mounts, condition, routes); elsewhere extra fields (including \"$schema\") are ignored. Graph-wide rules JSON Schema cannot express -- duplicate ids/edges, dangling edges, cycles, inputs produced upstream, overlapping parallel outputs, fork/join closure, condition routes naming real edges -- are enforced by validateGraph at Apply/run time, not by this schema.",
+  "type": "object",
+  "required": ["name", "goal", "version", "nodes", "edges"],
+  "properties": {
+    "name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$" },
+    "goal": { "type": "string" },
+    "version": { "type": "integer", "minimum": 1 },
+    "defaultModel": { "type": "string" },
+    "parallelCap": false,
+    "nodes": { "type": "array", "items": { "$ref": "#/$defs/node" } },
+    "edges": { "type": "array", "items": { "$ref": "#/$defs/edge" } }
+  },
+  "$defs": {
+    "node": {
+      "type": "object",
+      "required": ["id", "title", "prompt", "input", "output"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,62}$" },
+        "title": { "type": "string", "pattern": "\\S" },
+        "prompt": { "type": "string" },
+        "input": { "$ref": "#/$defs/input" },
+        "output": { "$ref": "#/$defs/output" },
+        "model": { "type": "string" },
+        "kind": { "enum": ["agent", "condition", "join", "milestone"] },
+        "join": { "$ref": "#/$defs/joinSpec" },
+        "condition": { "$ref": "#/$defs/conditionSpec" },
+        "skills": {
+          "type": "array",
+          "maxItems": 20,
+          "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,63}$" },
+          "description": "At most 20 distinct skill names (uniqueness is a validator rule, not expressible here)."
+        },
+        "isolation": { "enum": ["container", "host"] },
+        "mounts": { "type": "array", "maxItems": 10, "items": { "$ref": "#/$defs/mount" } },
+        "command": false,
+        "timeoutSec": false,
+        "maxAttempts": false,
+        "review": false,
+        "milestone": false
+      },
+      "allOf": [
+        {
+          "if": { "anyOf": [{ "not": { "required": ["kind"] } }, { "properties": { "kind": { "const": "agent" } }, "required": ["kind"] }] },
+          "then": {
+            "properties": {
+              "prompt": { "type": "string", "pattern": "\\S" },
+              "output": { "type": "object", "required": ["files", "summary"], "properties": { "files": { "type": "array", "minItems": 1 } } }
+            },
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }] }
+          }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "condition" } }, "required": ["kind"] },
+          "then": {
+            "required": ["condition"],
+            "properties": {
+              "output": {
+                "allOf": [
+                  { "type": "object", "required": ["files", "summary"], "properties": { "files": { "const": [] } } },
+                  { "not": { "required": ["check"] } }
+                ]
+              }
+            },
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["skills"] }] }
+          }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "join" } }, "required": ["kind"] },
+          "then": {
+            "required": ["join"],
+            "not": { "anyOf": [{ "required": ["condition"] }, { "required": ["isolation"] }] }
+          }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "milestone" } }, "required": ["kind"] },
+          "then": {
+            "properties": {
+              "output": { "type": "object", "required": ["files", "summary"], "properties": { "files": { "const": [] } } }
+            },
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["skills"] }] }
+          }
+        }
+      ]
+    },
+    "input": {
+      "type": "object",
+      "required": ["files"],
+      "properties": { "files": { "type": "array", "items": { "type": "string" } } }
+    },
+    "output": {
+      "type": "object",
+      "required": ["files", "summary"],
+      "properties": {
+        "files": { "type": "array", "items": { "type": "string" } },
+        "summary": { "const": true },
+        "check": { "type": ["string", "null"] }
+      },
+      "description": "Validator requires summary to be exactly true. Extra fields are ignored by the validator."
+    },
+    "joinSpec": {
+      "type": "object",
+      "required": ["mode"],
+      "properties": {
+        "mode": { "enum": ["merge-all", "pick-one"] },
+        "pickBy": { "enum": ["agent", "user"] },
+        "criteria": { "type": "string" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "mode": { "const": "pick-one" } }, "required": ["mode"] },
+          "then": { "required": ["pickBy"] }
+        },
+        {
+          "if": { "properties": { "mode": { "const": "merge-all" } }, "required": ["mode"] },
+          "then": { "not": { "required": ["pickBy"] } }
+        },
+        {
+          "if": { "properties": { "pickBy": { "const": "agent" } }, "required": ["pickBy"] },
+          "then": { "required": ["criteria"], "properties": { "criteria": { "type": "string", "pattern": "\\S" } } }
+        },
+        {
+          "if": { "properties": { "pickBy": { "const": "user" } }, "required": ["pickBy"] },
+          "then": { "not": { "required": ["criteria"] } }
+        }
+      ],
+      "description": "Unknown fields inside join are ignored by the validator (unlike mounts/condition/routes)."
+    },
+    "conditionSpec": {
+      "type": "object",
+      "required": ["routes"],
+      "additionalProperties": false,
+      "properties": {
+        "routes": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/route" } },
+        "default": { "type": "string", "description": "Must name one of routes[].name (validator rule; not expressible here)." }
+      }
+    },
+    "route": {
+      "type": "object",
+      "required": ["name", "description"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,31}$" },
+        "description": { "type": "string" }
+      }
+    },
+    "mount": {
+      "type": "object",
+      "required": ["path", "mode", "why"],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^[/~]",
+          "description": "Absolute or ~ path, no \"..\" segment or NUL, not a protected system directory or its parent, not home/root. Those extra checks are validator rules (mountProblem in validate.ts), not expressible here."
+        },
+        "mode": { "enum": ["ro", "rw"] },
+        "why": { "type": "string", "minLength": 8, "pattern": "\\s", "description": "A sentence: at least 8 characters containing a space (validator rule)." }
+      }
+    },
+    "edge": {
+      "type": "object",
+      "required": ["from", "to", "label"],
+      "properties": {
+        "from": { "type": "string" },
+        "to": { "type": "string" },
+        "label": { "type": "string" },
+        "fork": { "type": "boolean" },
+        "route": { "type": "string", "description": "Only on edges leaving a condition node; must name one of that condition's routes (validator rule)." }
+      },
+      "description": "Extra fields on an edge are ignored by the validator. There is no egress/network field on nodes or edges."
+    }
+  }
+}

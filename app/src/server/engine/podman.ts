@@ -349,6 +349,11 @@ export interface LaneInspection {
   processes: Array<Record<string, string>>;
   listening: Array<{ port: number; address: string; process: string; reachable: boolean }>;
   published: Array<{ containerPort: number; hostPort: number | null; hostIp: string }>;
+  /** Worker the lane runs on; absent = local. */
+  workerId?: string;
+  workerLabel?: string;
+  /** True when the worker could not be reached (the rest of the fields are a stub). */
+  offline?: boolean;
 }
 export interface LaneHandle {
   name: string;

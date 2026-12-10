@@ -843,6 +843,8 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
 
     /** Design folders of deleted graphs live in `.graph/.trash/<name>-<ts>`; entries older than 30 days (by mtime) are purged on delete/restore. */
     const TRASH_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+    /** The part of a trash id after `<graph name>-`: the ISO timestamp we generate, plus `-2` per collision. */
+    const TRASH_TS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z(?:-2)*$/;
     const trashDir = () => join(projectDir, ".graph", ".trash");
     const purgeTrash = async () => {
       const entries = await readdir(trashDir(), { withFileTypes: true }).catch(() => null);
@@ -898,7 +900,10 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       let body: unknown;
       try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
       const trashId = (body as { trashId?: unknown } | null)?.trashId;
-      if (typeof trashId !== "string" || !trashId.startsWith(`${name}-`) || basename(trashId) !== trashId) {
+      // Graph names may contain hyphens, so the prefix alone does not prove ownership: graph "a" would
+      // accept "a-b-<ts>", the trash of graph "a-b". The remainder must be the timestamp we generate.
+      const rest = typeof trashId === "string" && trashId.startsWith(`${name}-`) ? trashId.slice(name.length + 1) : "";
+      if (typeof trashId !== "string" || basename(trashId) !== trashId || !TRASH_TS_RE.test(rest)) {
         return c.json({ errors: ["bad trashId"] }, 400);
       }
       return keyed(name, async () => {

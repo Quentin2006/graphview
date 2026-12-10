@@ -999,6 +999,20 @@ describe("isolation and mounts", () => {
     expect(mountProblem("~/project-notes")).toBeNull();
   });
 
+  it.each([
+    "~/.ssh", "~/.ssh/id_ed25519", "~/.aws/credentials", "~/.gnupg", "~/.kube/config",
+    "~/.config/graphview", "~/.config/graphview/credentials.json",
+    "/etc/ssh", "/etc/ssh/ssh_host_ed25519_key", "/etc/shadow", "/root/.ssh", "/proc/self",
+  ])("rejects mounts inside protected secret locations %j", (path) => {
+    expect(mountProblem(path)).toMatch(/protected/);
+    expect(errs(withField({ mounts: [mount(path)] })).join()).toMatch(/protected/);
+  });
+
+  it("rejects Graphview's config dir when it is overridden outside ~/.config", () => {
+    vi.stubEnv("GRAPHVIEW_CONFIG_DIR", "/srv/graphview-config");
+    expect(mountProblem("/srv/graphview-config/credentials.json")).toMatch(/config directory/);
+  });
+
   it("validates mount mode, why, count, duplicates and rw parents", () => {
     expect(errs(withField({ mounts: [mount("/tmp/x", "rwx" as any)] })).join()).toMatch(/mode must be "ro" or "rw"/);
     expect(errs(withField({ mounts: [mount("/tmp/x", "ro", "short")] })).join()).toMatch(/why must be a non-empty sentence/);

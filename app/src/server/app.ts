@@ -1311,6 +1311,32 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       });
     });
 
+    // Stop ONE running node (cooperatively, via the engine's pause machinery); other nodes keep running.
+    api.post("/graphs/:name/nodes/:node/stop", async (c) => {
+      const name = c.req.param("name");
+      const node = c.req.param("node");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      if (!engine) return (await legacyRefusal(c, name)) ?? c.json({ errors: ["the engine is not running"] }, 503);
+      if (typeof engine.run.stopNode !== "function") return c.json({ errors: ["stopping a node is not available"] }, 409);
+      return keyed(name, async () => {
+        const stopped = await engine.run.stopNode(name, node);
+        return stopped.ok ? c.json({ ok: true, live: await engine.run.runView(name) }) : c.json({ errors: [stopped.error] }, stopped.unknown ? 404 : 409);
+      });
+    });
+
+    // Skip a waiting/held node; dead downstream settles as skipped in the engine.
+    api.post("/graphs/:name/nodes/:node/skip", async (c) => {
+      const name = c.req.param("name");
+      const node = c.req.param("node");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      if (!engine) return (await legacyRefusal(c, name)) ?? c.json({ errors: ["the engine is not running"] }, 503);
+      if (typeof engine.run.skipNode !== "function") return c.json({ errors: ["skipping a node is not available"] }, 409);
+      return keyed(name, async () => {
+        const skipped = await engine.run.skipNode(name, node);
+        return skipped.ok ? c.json({ ok: true, skipped: skipped.skipped, live: await engine.run.runView(name) }) : c.json({ errors: [skipped.error] }, skipped.unknown ? 404 : 409);
+      });
+    });
+
     // Run from here: reset the node and its transitive downstream to waiting, then start the run (upstream kept).
     api.post("/graphs/:name/nodes/:node/run-from-here", async (c) => {
       const name = c.req.param("name");

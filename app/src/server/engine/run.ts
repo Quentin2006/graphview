@@ -328,6 +328,8 @@ export type NodeRunRec = {
   checkpointLastSha: string | null;
   /** Last terminal lifecycle hook fired for this node (persisted dedupe across restarts); null/absent = none. */
   terminalHook?: { seq: number; event: string } | null;
+  /** User stopped this one running node: it waits (scheduler must not restart it) until Retry/Resume clears it. */
+  stopped?: boolean;
 };
 
 
@@ -568,6 +570,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     checkpointLastSha: r.checkpointLastSha ?? null,
     terminalHook: r.terminalHook && typeof r.terminalHook === "object" && typeof r.terminalHook.seq === "number"
       ? { seq: r.terminalHook.seq, event: String(r.terminalHook.event ?? "") } : null,
+    stopped: r.stopped ?? false,
     route: kind === "condition" ? r.route ?? null : null,
   };
 }
@@ -935,6 +938,10 @@ export type ActionInput = Omit<ArchitectAction, "id" | "time">;
 export interface RunApi {
   startRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
   pauseRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
+  /** Stop ONE running node cooperatively (pauseRun's per-node path): it waits stopped until retry clears it. */
+  stopNode(name: string, node: string): Promise<{ ok: true } | { ok: false; error: string; unknown?: boolean }>;
+  /** Skip a waiting/held/needs-user node; dead downstream settles as skipped via routingPass. */
+  skipNode(name: string, node: string): Promise<{ ok: true; skipped: string[] } | { ok: false; error: string; unknown?: boolean }>;
   runView(name: string): Promise<LiveRunState | null>;
   watchRun(name: string, listener: (run: LiveRunState | null) => void): Promise<() => Promise<void>>;
   answerQuestion(name: string, node: string, taskId: number, text: string): Promise<boolean>;
@@ -4290,7 +4297,7 @@ Do the work now.`;
           const liveStatus = (id: string): NodeStatus => liveDoc.nodes[id]?.status ?? "waiting";
           if (nodeKind(node) === "milestone" && !milestoneReady(graph, node.id, liveDoc)) continue;
           const previous = liveDoc.nodes[node.id];
-          if (liveDoc.status !== "running" || previous?.status !== "waiting") continue;
+          if (liveDoc.status !== "running" || previous?.status !== "waiting" || previous?.stopped) continue;
           if (previous?.failure && previous.notifyKey && previous.conversationId !== null && !previous.resumeNote) {
             const settled = await runtime.readSignal(SubmissionSettled, previous.notifyKey, context);
             if (settled?.kind !== "value") continue;
@@ -4318,7 +4325,7 @@ Do the work now.`;
             if (d.status !== "running" || prev?.status !== "waiting" || prev.seq !== previous.seq) return;
             d.nodes[node.id] = {
               ...prev,
-              failure: null, status: "running", submitted: false, seq,
+              failure: null, status: "running", submitted: false, stopped: false, seq,
               notifyKey: `node.${node.id}.${seq}`,
               kind, workspace, workspaceDir,
               attempt: Math.max(1, prev.attempt), maxAttempts: runSettings().maxAttempts,
@@ -4342,7 +4349,7 @@ Do the work now.`;
           await runtime.commit(() => ({ status: "sleeping" as const, checkpoint, signals: [poke] }), context);
           return;
         }
-        const hasRunnable = waiting.some((n) => (nodeKind(n) !== "milestone" || !now || milestoneReady(graph, n.id, now)) &&
+        const hasRunnable = waiting.some((n) => !now?.nodes[n.id]?.stopped && (nodeKind(n) !== "milestone" || !now || milestoneReady(graph, n.id, now)) &&
           forward.edges.filter((e) => e.to === n.id).every((e) => ["done", "skipped"].includes(now?.nodes[e.from]?.status ?? "waiting") || deadSources.has(e.from)));
         if (allRunning.length === 0 && !hasRunnable) {
           const allDone = graph.nodes.every((n) => ["done", "skipped"].includes(now?.nodes[n.id]?.status ?? "waiting"));
@@ -4498,6 +4505,7 @@ Do the work now.`;
           ...(r.status !== "running" && r.conversationId !== null ? { resumable: true } : {}),
           ...(r.isolation ? { isolation: r.isolation } : {}),
           ...(r.lane ? { lane: r.lane } : {}),
+          ...(r.stopped ? { stopped: true } : {}),
           ...(r.checkpointStartSha ? { checkpointStartSha: r.checkpointStartSha } : {}),
           ...(r.checkpointLastSha ? { checkpointLastSha: r.checkpointLastSha } : {}),
           ...(usage ? { usage } : {}),
@@ -4611,6 +4619,7 @@ Do the work now.`;
             d.nodes[id].freshNext = true;
           }
           d.nodes[id].submitted = false;
+          d.nodes[id].stopped = false;
           d.nodes[id].resumeAt = null;
           markSuperseded(name, id, r.seq);
           // A fresh requestId/notify key: pi-durable keys a submission once, and the old key already settled on abort.
@@ -4627,6 +4636,91 @@ Do the work now.`;
       // Aborted tool tasks may have died holding the graph's command lock; hand it to the live tasks.
       await lockFor(name).reconcile(ctx);
       return { ok: true };
+    },
+
+    // One-node version of pauseRun's node path: supersede+abort, leave the node waiting+stopped so the
+    // scheduler (still running for other nodes) does not restart it. Retry/Resume clears `stopped`.
+    async stopNode(name, node) {
+      const graph = await readGraph(name);
+      if (!graph) return { ok: false, error: `no such graph "${name}"`, unknown: true };
+      if (!nodeOf(graph, node)) return { ok: false, error: `no such node "${node}"`, unknown: true };
+      const doc = await readRun(name);
+      const rec = doc?.nodes[node];
+      if (!doc || !rec) return { ok: false, error: `node "${node}" has no run yet`, unknown: true };
+      if (rec.status !== "running") return { ok: false, error: `node "${node}" is not running` };
+      markSuperseded(name, node, rec.seq);
+      const committed = await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const r = d.nodes[node];
+        if (!r || r.status !== "running" || r.seq !== rec.seq) return false;
+        r.status = "waiting";
+        r.stopped = true;
+        r.submitted = false;
+        r.resumeAt = null;
+        r.seq = rec.seq + 1;
+        r.notifyKey = `node.${node}.${rec.seq + 1}`;
+        if (r.kind === "milestone") {
+          const folded = recUsageView(r) ?? normalizeNodeUsage(r.usageArchived);
+          r.usageArchived = folded; r.usage = folded; r.conversationId = null; r.freshNext = true;
+        }
+        r.resumeNote = `[Graphview] This node was stopped by the user. When it is resumed, continue where you left off, keep your existing work intact and finish with ${finishTool(r.kind)}.`;
+        d.inbox = d.inbox.map((i) => (i.node === node && !i.resolved && i.kind !== "raise" ? { ...i, resolved: true } : i));
+        return true;
+      }, ctx);
+      if (!committed) return { ok: false, error: `node "${node}" changed while it was being stopped` };
+      await abortConversation(rec);
+      await checkpointLane(name, node, "pause");
+      await recordAction(name, { tool: "stop_node", title: `Stopped node ${node}`, reasoning: "", details: "" });
+      await wakeRun(name).catch(() => {});
+      return { ok: true };
+    },
+
+    async skipNode(name, node) {
+      const graph = await readGraph(name);
+      if (!graph) return { ok: false, error: `no such graph "${name}"`, unknown: true };
+      if (!nodeOf(graph, node)) return { ok: false, error: `no such node "${node}"`, unknown: true };
+      const doc = await readRun(name);
+      const rec = doc?.nodes[node];
+      if (!doc || !rec) return { ok: false, error: `node "${node}" has no run yet`, unknown: true };
+      if (!["waiting", "held", "needs-user"].includes(rec.status))
+        return { ok: false, error: `node "${node}" is ${rec.status} and cannot be skipped` };
+      markSuperseded(name, node, rec.seq);
+      await abortConversation(rec);
+      let skipped: string[] = [node];
+      const committed = await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const r = d.nodes[node];
+        if (!r || !["waiting", "held", "needs-user"].includes(r.status)) return false;
+        const now = new Date().toISOString();
+        r.status = "skipped";
+        r.stopped = false;
+        r.submitted = false;
+        r.resumeAt = null;
+        r.seq = (r.seq ?? 0) + 1;
+        r.notifyKey = `node.${node}.${r.seq}`;
+        r.finishedAt = now;
+        r.summary = "skipped: user skipped this node";
+        r.failure = null;
+        for (const item of d.inbox) if (item.node === node && !item.resolved) item.resolved = true;
+        // Same settle as route skipping: downstream whose incoming are all settled-dead becomes skipped.
+        const statuses = Object.fromEntries(Object.entries(d.nodes).map(([id, e]) => [id, e.status]));
+        const routes = Object.fromEntries(Object.entries(d.nodes).map(([id, e]) => [id, e.route ?? undefined]));
+        for (const id of routingPass(graph, statuses, routes).skip) {
+          const s = d.nodes[id];
+          if (s && s.status === "waiting") {
+            s.status = "skipped"; s.stopped = false; s.finishedAt = now;
+            s.summary = "skipped: upstream node was skipped";
+            for (const item of d.inbox) if (item.node === id && !item.resolved) item.resolved = true;
+            skipped.push(id);
+          }
+        }
+        if (d.status === "attention" || d.status === "done") d.status = "running";
+        return true;
+      }, ctx);
+      if (!committed) return { ok: false, error: `node "${node}" changed while it was being skipped` };
+      await recordAction(name, { tool: "skip_node", title: `Skipped node ${node}`, reasoning: "", details: skipped.length > 1 ? `also skipped: ${skipped.slice(1).join(", ")}` : "" });
+      await wakeRun(name).catch(() => {});
+      return { ok: true, skipped };
     },
 
     async runView(name) { return toView(await readRun(name)); },
@@ -4790,6 +4884,7 @@ Do the work now.`;
           for (const id of reopenSkipped(graph, roots, statuses)) d.nodes[id].status = "waiting";
         }
         r.status = "waiting";
+        r.stopped = false;
         r.route = null;
         r.routeReason = null;
         r.loopPending = false;
@@ -4861,6 +4956,7 @@ Do the work now.`;
           const r = d.nodes[id];
           if (!r) continue;
           r.status = "waiting";
+          r.stopped = false;
           r.route = null; r.routeReason = null; r.loopPending = false; r.submitted = false;
           r.seq = (r.seq ?? 0) + 1;
           r.notifyKey = `node.${id}.${r.seq}`;
@@ -4954,6 +5050,7 @@ Do the work now.`;
         // retry-ready, and the next start is a first message carrying the rewind note. The
         // attempt is NOT advanced here — Retry (or Run) composes with the restored tree.
         r.status = "waiting";
+        r.stopped = false;
         r.route = null;
         r.routeReason = null;
         r.loopPending = false;

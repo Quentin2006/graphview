@@ -38,6 +38,30 @@ describe("node and Architect controls", () => {
     expect(html).not.toContain("<textarea");
   });
 
+  it("per-node control: Stop+steer while running, Skip while waiting/held, Resume when stopped, none when done", () => {
+    const agent: GraphNode = { id: "build", title: "Build it", prompt: "Build", input: { files: [] }, output: { files: ["out.txt"], summary: true } };
+    const g: Graph = { ...graph, nodes: [agent] };
+    const render = (status: "running" | "waiting" | "held" | "done", live: unknown, readOnly = false) =>
+      renderToStaticMarkup(createElement(NodePanel, { client, graph: g, node: agent, status, live: live as never, readOnly, inbox: [], onAction: noop, onBack: noop }));
+    const running = render("running", { status: "running", conversationId: 42 });
+    expect(running).toContain(">Stop node</button>");
+    expect(running).toContain('aria-label="Steer this node"');
+    expect(running).not.toContain(">Skip node</button>");
+    const waiting = render("waiting", { status: "waiting", conversationId: 42 });
+    expect(waiting).toContain(">Skip node</button>");
+    expect(waiting).not.toContain(">Stop node</button>");
+    const stopped = render("waiting", { status: "waiting", conversationId: 42, stopped: true, resumable: true });
+    expect(stopped).toContain("Stopped");
+    expect(stopped).toContain(">Resume node</button>");
+    expect(stopped).not.toContain(">Skip node</button>");
+    const done = render("done", { status: "done", conversationId: 42, summary: "ok" });
+    expect(done).not.toContain(">Stop node</button>");
+    expect(done).not.toContain(">Skip node</button>");
+    const legacy = render("running", { status: "running", conversationId: 42 }, true);
+    expect(legacy).not.toContain(">Stop node</button>");
+    expect(legacy).not.toContain("<textarea");
+  });
+
   it("shows the Edit affordance for a waiting node, not when read-only or running", () => {
     const waiting = renderToStaticMarkup(createElement(NodePanel, {
       client, graph, node, status: "waiting", live: null, inbox: [], onAction: noop, onBack: noop,

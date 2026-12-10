@@ -98,7 +98,8 @@ export interface LiveNode {
   /** Lane checkpoint commit shas (start of current attempt / last boundary). Absent on old runs and host nodes. */
   checkpointStartSha?: string | null;
   checkpointLastSha?: string | null;
-
+  /** True when the user stopped this single node; it stays waiting until Retry/Resume. */
+  stopped?: boolean;
 }
 
 export type LiveInboxKind = "question" | "held" | "failed" | "raise";

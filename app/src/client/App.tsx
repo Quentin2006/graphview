@@ -1838,8 +1838,10 @@ export function App() {
 
   // Open a graph from a notification (or a deep link), then select its node/item once it has loaded.
   const pendingFocus = useRef<{ key: string; node?: string; item?: string } | null>(null);
-  /** Launch-URL node/item, focused the first time its graph has loaded. */
-  const bootFocus = useRef(bootLink && (bootLink.node || bootLink.item) ? { node: bootLink.node, item: bootLink.item } : null);
+  /** Launch-URL node/item and the graph it belongs to, focused the first time that graph has loaded. */
+  const bootFocus = useRef(bootLink && (bootLink.node || bootLink.item)
+    ? { key: bootLink.project && bootLink.graph ? `${bootLink.project}/${bootLink.graph}` : undefined, node: bootLink.node, item: bootLink.item }
+    : null);
   const openFromNotification = useCallback((key: string) => {
     const cut = key.lastIndexOf("/");
     if (cut < 0) return;
@@ -1851,7 +1853,8 @@ export function App() {
   openFromNotificationRef.current = openFromNotification;
   useEffect(() => {
     if (bootFocus.current && curKey && data && !(data.live && !effLive)) {
-      pendingFocus.current = { key: curKey, ...bootFocus.current };
+      // Only the graph named by the link may take its focus; a stale link must not hit a same-id node elsewhere.
+      if (!bootFocus.current.key || bootFocus.current.key === curKey) pendingFocus.current = { ...bootFocus.current, key: curKey };
       bootFocus.current = null;
     }
     const pf = pendingFocus.current;

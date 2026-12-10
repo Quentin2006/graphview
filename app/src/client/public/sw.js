@@ -14,7 +14,17 @@ const SHELL = [
 ];
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(SHELL)));
+  event.waitUntil((async () => {
+    const cache = await caches.open(CACHE);
+    await cache.addAll(SHELL);
+    // The built index references hashed JS/CSS: cache them too, so an offline reload does not
+    // depend on the browser HTTP cache (which may be disabled or evicted).
+    try {
+      const html = await (await fetch("/index.html")).text();
+      const assets = [...new Set([...html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)].map((m) => m[1]))];
+      await Promise.allSettled(assets.map((asset) => cache.add(asset)));
+    } catch { /* no built index (dev): the runtime cache handles assets */ }
+  })());
 });
 
 self.addEventListener("activate", (event) => {

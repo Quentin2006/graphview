@@ -117,7 +117,7 @@ When a back edge is taken:
 - Every node on the path from target to condition (the **loop body**) resets to `waiting`; seq increments.
 - Each body node's conversation is **compacted** (pi-durable), then re-prompted with: last summary/outputs, the condition's `reason` field, fresh upstream handoffs.
 - Each back edge carries a **pass counter** (stored in condition run state); increments each loop fire.
-- Loop counters feed into raising (§4).
+- Loop counters feed into raising (§4): when a back edge's pass count reaches `loopBudget`, the condition is raised once (`loop-exhausted`). The loop budget is separate from `raiseAfter` (the check-failure limit).
 
 ---
 
@@ -128,7 +128,7 @@ When a back edge is taken:
 Any agent, join or milestone may declare `output.check` — a shell command evaluated in the node's workspace before `submit_output` is accepted.
 - Non-zero exit → engine **re-prompts the same node** with check output appended. Same attempt; no new attempt counted.
 - Node tracks a **check-failure counter** separate from loop counter.
-- Counter reaching `raiseAfter` (and every multiple) triggers raising.
+- Counter reaching `raiseAfter` (and every multiple) triggers raising. This limit applies to check failures only; loops use `loopBudget` instead.
 
 ### Raising
 
@@ -137,7 +137,7 @@ Moves the problem to the Architect via inbox; does **not** fail the whole run. O
 | Trigger | Counter | Action |
 |---|---|---|
 | Check failures | check-fail counter | `raise(graph, node, "check-failed", details)` |
-| Loop passes | back-edge pass counter | `raise(graph, node, "loop-exhausted", details)` |
+| Loop passes | back-edge pass counter reaching `loopBudget` (raised exactly once, at that count) | `raise(graph, node, "loop-exhausted", details)` |
 | Max attempts reached | attempt counter | `raise(graph, node, "max-attempts", details)` |
 | Merge conflict outside join | — | `raise(graph, node, "conflict", details)` |
 | Output contract violation | — | `raise(graph, node, "contract", details)` |
@@ -171,6 +171,7 @@ All numeric bounds live in **Run settings** (`settings.json`, global, not per-pr
 |---|---|
 | `maxAttempts` | 10 |
 | `raiseAfter` | 3 |
+| `loopBudget` | 10 |
 | `parallelCap` | 2 |
 | `mergeNeedsApproval` | true |
 | Resume delays | `[10s, 30s, 60s, 120s, 300s]` |
@@ -212,7 +213,7 @@ All run-time constants move to **Settings tab → Run** (`settings.json`, global
 
 ```jsonc
 {
-  "maxAttempts": 10, "raiseAfter": 3, "parallelCap": 2, "mergeNeedsApproval": true,
+  "maxAttempts": 10, "raiseAfter": 3, "loopBudget": 10, "parallelCap": 2, "mergeNeedsApproval": true,
   "resumeDelays": [10000, 30000, 60000, 120000, 300000],
   "publishedPorts": [3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888],
   "fileToolLimits": { "readBytes": 65536, "readLines": 2000, "listMaxFiles": 500,

@@ -30,7 +30,8 @@ describe("run settings form", () => {
   });
   it("uses the restructured labels and drops file-tool prefixes", () => {
     expect(runFieldInfo("maxAttempts").help).toContain("Retry a failed step up to this many times.");
-    expect(runFieldInfo("raiseAfter")).toMatchObject({ label: "Escalate after N failures", help: expect.stringContaining("Counts check failures or loop passes.") });
+    expect(runFieldInfo("raiseAfter")).toMatchObject({ label: "Escalate after N failures", help: expect.stringContaining("Counts check failures.") });
+    expect(runFieldInfo("loopBudget")).toMatchObject({ label: "Stop a loop after N passes", help: expect.stringContaining("1–100") });
     expect(runFieldInfo("parallelCap").help).toContain("Steps running in parallel.");
     expect(runFieldInfo("checkTimeoutSec").label).toBe("Check commands time out after (seconds)");
     expect(runFieldInfo("tokenWarnAt").label).toBe("Warn at (tokens, 0 = off)");

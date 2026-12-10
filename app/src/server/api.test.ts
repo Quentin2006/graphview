@@ -702,13 +702,30 @@ describe("API", () => {
     });
 
     it("restore 404s for an absent trash entry, 400s for a bad trashId, and 409s when the name was recreated", async () => {
-      expect((await restore("recipe-app-v1", "recipe-app-v1-nope")).status).toBe(404);
+      expect((await restore("recipe-app-v1", "recipe-app-v1-nope")).status).toBe(400); // not a timestamp we generate
+      expect((await restore("recipe-app-v1", "recipe-app-v1-2000-01-01T00-00-00-000Z")).status).toBe(404);
       expect((await restore("recipe-app-v1", "../recipe-app-v1-x")).status).toBe(400);
       const { trashId } = await (await del("recipe-app-v1")).json();
       mkdirSync(join(dir, ".graph/recipe-app-v1"), { recursive: true });
       writeFileSync(join(dir, ".graph/recipe-app-v1/graph.json"), "{}\n");
       expect((await restore("recipe-app-v1", trashId)).status).toBe(409);
       expect(existsSync(join(dir, ".graph/.trash", trashId, "graph.json"))).toBe(true); // trash entry untouched
+    });
+
+    it("restore rejects another graph's trash id that shares a prefix (a-b under a)", async () => {
+      mkdirSync(join(dir, ".graph/a-b"), { recursive: true });
+      writeFileSync(join(dir, ".graph/a-b/graph.json"), JSON.stringify({ name: "a-b" }) + "\n");
+      const { trashId } = await (await del("a-b")).json();
+      expect(trashId).toMatch(/^a-b-/);
+
+      const res = await restore("a", trashId);
+      expect(res.status).toBe(400);
+      expect(existsSync(join(dir, ".graph/a"))).toBe(false);
+      expect(existsSync(join(dir, ".graph/.trash", trashId, "graph.json"))).toBe(true); // trash entry untouched
+
+      // The real owner can still restore it.
+      expect((await restore("a-b", trashId)).status).toBe(200);
+      expect(existsSync(join(dir, ".graph/a-b/graph.json"))).toBe(true);
     });
 
     it("purges trash entries older than 30 days on delete, keeping the fresh one", async () => {

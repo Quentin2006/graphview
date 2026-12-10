@@ -492,6 +492,22 @@ setTimeout(() => process.exit(0), 500);
     expect(failed.nodes.a.failure).toMatch(/did not match any file/);
   }, 120_000);
 
+  it("output-glob validation stops walking at walkMaxFiles, not a hardcoded 20,000", async () => {
+    await setup({ name: "g", goal: "walk limit demo", version: 1,
+      nodes: [one(node("a", "A", "SUBMIT", ["many/target-*.ts"])) ], edges: [] });
+    // 120 filler files created before the only glob match, so the match is walked
+    // past a walkMaxFiles of 100 (readdir yields creation order on tmpfs/ext4 linear dirs).
+    mkdirSync(join(dir, "many"), { recursive: true });
+    for (let i = 0; i < 120; i++) writeFileSync(join(dir, "many", `f${i}.txt`), "x");
+    writeFileSync(join(dir, "many", "target-one.ts"), "ok");
+    setRunSettings({ walkMaxFiles: 100 });
+    try {
+      expect((await post("/api/graphs/g/run")).status).toBe(200);
+      const failed = await waitDone("g");
+      expect(failed.nodes.a.failure).toMatch(/did not match any file/);
+    } finally { setRunSettings(undefined); }
+  }, 120_000);
+
   it("fails a node when its check command is blocked by the gate", async () => {
     await setup({ name: "g", goal: "blocked check", version: 1, 
       nodes: [one(node("a", "A", "WRITE src/a.ts|ok; SUBMIT", ["src/a.ts"], "git commit -m evil"))], edges: [] });
@@ -517,6 +533,17 @@ setTimeout(() => process.exit(0), 500);
     expect(blocked).toHaveLength(8);
     expect(blocked.every((i) => /blocked: the user owns git history/.test(i.result ?? ""))).toBe(true);
   }, 120_000);
+
+  it("blocks history-changing git subcommands beyond commit/merge, and still allows read-only ones", () => {
+    for (const cmd of [
+      "git pull origin main", "git pull --rebase", "git cherry-pick HEAD~1", "git revert HEAD",
+      "git tag -d v1", "git gc --prune=now", "git am x.patch", "git apply x.patch", "git stash",
+      "git prune", "git reflog expire --expire=now --all",
+    ]) expect(classify(cmd).block, cmd).toMatch(/git history/);
+    // fetch only moves remote-tracking refs; status/log/diff are read-only.
+    for (const cmd of ["git fetch origin", "git status", "git log --oneline", "git diff"])
+      expect(classify(cmd).block, cmd).toBeUndefined();
+  });
 
   it("checks raw and unwrapped commands for holds and locks, and holds a wrapped rm -rf", async () => {
     expect(classify('bash -c ":"; npm test').lock).toBe(true);

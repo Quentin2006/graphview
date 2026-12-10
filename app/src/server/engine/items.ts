@@ -203,9 +203,36 @@ export interface InboxLike { items?: ReadonlyArray<{ id: number | string; mode: 
  * order after everything else. Limits: notes/notifications queued the same way are not shown, and a queued
  * message that the agent never consumes (run failed) stays queued until the next input places it.
  */
-export function buildItems(entries: readonly EntryLike[], live: any, inbox?: InboxLike | null): ArchItem[] {
-  const items: ArchItem[] = [];
-  const toolAt = new Map<string, { at: number; startedAt?: number }>();
+export interface ItemBuildState {
+  items: ArchItem[];
+  toolAt: Map<string, { at: number; startedAt?: number }>;
+}
+
+/** An empty state for incremental item building: pass it to `buildItems` with each new batch of entries. */
+export const createItemBuildState = (): ItemBuildState => ({ items: [], toolAt: new Map() });
+
+/**
+ * The entries of `batch` not in `seen` yet, added to `seen`. A watch window may append an entry with a lower id than
+ * one already seen (appends are in commit order, and ids have holes), so this is a set, never a high-water mark.
+ */
+export function takeNewEntries(seen: Set<number>, batch: readonly EntryLike[]): EntryLike[] {
+  const fresh: EntryLike[] = [];
+  for (const e of batch) {
+    if (seen.has(e.id)) continue;
+    seen.add(e.id);
+    fresh.push(e);
+  }
+  return fresh;
+}
+
+/**
+ * `state` (optional) carries the items and tool positions of entries already added: new entries append to it instead
+ * of rebuilding the whole transcript. Entries are immutable once committed, so a long-lived watcher can call this
+ * with each new window and pay only for what arrived.
+ */
+export function buildItems(entries: readonly EntryLike[], live: any, inbox?: InboxLike | null, state?: ItemBuildState): ArchItem[] {
+  const items = state?.items ?? [];
+  const toolAt = state?.toolAt ?? new Map<string, { at: number; startedAt?: number }>();
   for (const e of entries) {
     const m = e.model?.[0];
     if (e.kind === SYSTEM_TURN) continue;
@@ -247,28 +274,31 @@ export function buildItems(entries: readonly EntryLike[], live: any, inbox?: Inb
       const found = toolAt.get(m.toolCallId);
       const it = found === undefined ? undefined : items[found.at];
       if (found && it && it.kind === "tool") {
-        it.status = m.isError ? "error" : "done";
+        // A new object, never a mutation: the previous snapshot shares the old one, and diffItems must see the change.
+        const next: ToolItem = { ...it, status: m.isError ? "error" : "done" };
         const text = [textOf(m.content), imageNote(m.content)].filter(Boolean).join("\n");
-        it.result = text.slice(0, MAX_RESULT_CHARS());
+        next.result = text.slice(0, MAX_RESULT_CHARS());
         const out = text.replace(HARNESS_BLOCK, "");
-        if (out) it.output = it.tool === "shell" ? tail(out, MAX_OUTPUT_CHARS()) : head(out, MAX_OUTPUT_CHARS());
-        if (it.tool === "shell") {
+        if (out) next.output = next.tool === "shell" ? tail(out, MAX_OUTPUT_CHARS()) : head(out, MAX_OUTPUT_CHARS());
+        if (next.tool === "shell") {
           const code = exitCodeOf(e.data);
-          if (code !== undefined) it.exitCode = code;
-          else if (!m.isError) it.exitCode = 0;
+          if (code !== undefined) next.exitCode = code;
+          else if (!m.isError) next.exitCode = 0;
         }
-        if (typeof m.durationMs === "number") it.durationMs = Math.round(m.durationMs);
-        else if (typeof m.timestamp === "number" && found.startedAt !== undefined) it.durationMs = Math.max(0, m.timestamp - found.startedAt);
-        if (m.isError) delete it.diff; // the edit did not happen
+        if (typeof m.durationMs === "number") next.durationMs = Math.round(m.durationMs);
+        else if (typeof m.timestamp === "number" && found.startedAt !== undefined) next.durationMs = Math.max(0, m.timestamp - found.startedAt);
+        if (m.isError) delete next.diff; // the edit did not happen
+        items[found.at] = next;
       }
     }
   }
-  // Running tools show their output so far.
+  // Running tools show their output so far. `out` is a copy: the live answer is not part of the durable state.
+  const out = items.slice();
   for (const slot of Array.isArray(live?.tools) ? live.tools : []) {
     const found = toolAt.get(slot?.callId);
-    const it = found === undefined ? undefined : items[found.at];
-    if (it && it.kind === "tool" && it.status === "running" && typeof slot.output === "string" && slot.output) {
-      it.output = it.tool === "shell" ? tail(slot.output, MAX_OUTPUT_CHARS()) : head(slot.output, MAX_OUTPUT_CHARS());
+    const it = found === undefined ? undefined : out[found.at];
+    if (found && it && it.kind === "tool" && it.status === "running" && typeof slot.output === "string" && slot.output) {
+      out[found.at] = { ...it, output: it.tool === "shell" ? tail(slot.output, MAX_OUTPUT_CHARS()) : head(slot.output, MAX_OUTPUT_CHARS()) };
     }
   }
   const msg = live?.generation?.message;
@@ -279,33 +309,36 @@ export function buildItems(entries: readonly EntryLike[], live: any, inbox?: Inb
     let textAt = -1;
     parts.forEach((p, i) => {
       if (p?.type === "text") {
-        if (textAt < 0) textAt = items.length;
+        if (textAt < 0) textAt = out.length;
         liveText += String(p.text ?? "");
       } else if (p?.type === "thinking") {
-        items.push({
+        out.push({
           id: `lr${i}`, kind: "reasoning", text: p.redacted ? "" : head(String(p.thinking ?? ""), MAX_REASONING_CHARS()),
           status: i === parts.length - 1 ? "running" : "done",
         });
       }
     });
-    if (liveText.trim()) items.splice(textAt, 0, { id: "live", kind: "ai", text: liveText });
+    if (liveText.trim()) out.splice(textAt, 0, { id: "live", kind: "ai", text: liveText });
   }
   const fail = live?.runFailure;
-  if (fail && !live?.run) items.push({ id: `fail${fail.taskId}`, kind: "sys", text: `Run stopped: ${fail.reason}${fail.detail ? ` (${fail.detail})` : ""}` });
-  const seen = new Set(items.map((i) => i.id));
-  for (const q of inbox?.items ?? []) {
-    if (q.mode !== "steer" && q.mode !== "followUp") continue;
-    if (q.entry?.kind && q.entry.kind !== USER_WITH_IMAGES) continue; // a note or notification, not a message of the user
-    const text = textOf(q.content).replace(STEER_RE, "");
-    const images = imagesOf(q.entry?.data);
-    if (!text.trim() && !images) continue;
-    const token = userToken(q.entry?.data);
-    const id = token ? `u${token}` : `q${q.id}`;
-    if (seen.has(id)) continue; // the entry exists already: the inbox and the transcript were read a moment apart
-    seen.add(id);
-    items.push({ id, kind: "user", text, ...(images ? { images } : {}), queued: true });
+  if (fail && !live?.run) out.push({ id: `fail${fail.taskId}`, kind: "sys", text: `Run stopped: ${fail.reason}${fail.detail ? ` (${fail.detail})` : ""}` });
+  const queued = inbox?.items ?? [];
+  if (queued.length) {
+    const seen = new Set(out.map((i) => i.id));
+    for (const q of queued) {
+      if (q.mode !== "steer" && q.mode !== "followUp") continue;
+      if (q.entry?.kind && q.entry.kind !== USER_WITH_IMAGES) continue; // a note or notification, not a message of the user
+      const text = textOf(q.content).replace(STEER_RE, "");
+      const images = imagesOf(q.entry?.data);
+      if (!text.trim() && !images) continue;
+      const token = userToken(q.entry?.data);
+      const id = token ? `u${token}` : `q${q.id}`;
+      if (seen.has(id)) continue; // the entry exists already: the inbox and the transcript were read a moment apart
+      seen.add(id);
+      out.push({ id, kind: "user", text, ...(images ? { images } : {}), queued: true });
+    }
   }
-  return items;
+  return out;
 }
 
 /**
@@ -321,7 +354,8 @@ export function diffItems(prev: ArchItem[], next: ArchItem[]): StreamEvent[] {
   for (const n of next) {
     const o = old.get(n.id);
     if (!o) events.push({ type: "item", item: n });
-    else if (JSON.stringify(o) !== JSON.stringify(n)) {
+    // Unchanged items keep their object identity between builds; only compare the content of the ones that changed.
+    else if (o !== n && JSON.stringify(o) !== JSON.stringify(n)) {
       if (o.kind === "ai" && n.kind === "ai" && n.text.startsWith(o.text)) events.push({ type: "delta", id: n.id, text: n.text.slice(o.text.length) });
       else events.push({ type: "item", item: n });
     }

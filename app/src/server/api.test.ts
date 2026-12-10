@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -150,6 +150,42 @@ describe("API", () => {
     expect((await dup("..%2Fetc")).status).toBe(400);
   });
 
+  it("reserved .graph entries (skills, library, Dockerfile) cannot be created, listed or deleted as graphs", async () => {
+    const skillFile = join(dir, ".graph/skills/my-skill/SKILL.md");
+    mkdirSync(join(dir, ".graph/skills/my-skill"), { recursive: true });
+    writeFileSync(skillFile, "---\nname: my-skill\ndescription: Mine\n---\nBody\n");
+    const post = (p: string, body: unknown) => app.request(p, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+
+    for (const [path, body] of [
+      ["/api/graphs/sample", { name: "skills" }],
+      ["/api/graphs/sample", { name: "Dockerfile" }],
+      ["/api/graphs", { name: "skills", goal: "x" }],
+      ["/api/graphs/recipe-app-v1/duplicate", { newName: "skills" }],
+    ] as const) {
+      const res = await post(path, body);
+      expect(res.status).toBe(400);
+      expect((await res.json()).errors.join(" ")).toMatch(/reserved/);
+    }
+    expect(existsSync(join(dir, ".graph/skills/graph.json"))).toBe(false);
+    expect(existsSync(skillFile)).toBe(true);
+
+    // Generated names are diverted instead of rejected or colliding.
+    const graph = JSON.parse(readFileSync(join(dir, ".graph/recipe-app-v1/graph.json"), "utf8"));
+    const imported = await post("/api/graphs/import", { graph: { ...graph, name: "skills" } });
+    expect(imported.status).toBe(201);
+    expect((await imported.json()).name).toBe("skills-graph");
+    expect(existsSync(join(dir, ".graph/skills-graph/graph.json"))).toBe(true);
+    expect(existsSync(join(dir, ".graph/skills/graph.json"))).toBe(false);
+
+    // The skills store is not a graph, and deleting it as one must not trash it.
+    expect((await (await get("/api/graphs")).json()).map((g: any) => g.name)).not.toContain("skills");
+    expect((await app.request("/api/graphs/skills", { method: "DELETE" })).status).toBe(400);
+    expect(existsSync(skillFile)).toBe(true);
+    expect(existsSync(join(dir, ".graph/.trash"))).toBe(false);
+  });
+
   it("POST duplicate rejects an invalid source graph with 400 and writes nothing", async () => {
     const g = JSON.parse(readFileSync(join(dir, ".graph/recipe-app-v1/graph.json"), "utf8"));
     g.name = "broken-dup";
@@ -202,6 +238,67 @@ describe("API", () => {
     expect((await postImport({ graph: "nope" })).status).toBe(400);
   });
 
+  it("POST /graphs/import/url fetches, validates and writes only valid graphs", async () => {
+    const good = JSON.parse(readFileSync(join(dir, ".graph/recipe-app-v1/graph.json"), "utf8"));
+    good.name = "from-url-graph";
+    const bad = { ...good, name: "bad-url-graph", edges: [{ from: "nope", to: good.nodes[0].id, label: "x" }] };
+    const stub = async (input: unknown) => {
+      const url = String(input);
+      if (url.includes("good")) return new Response(JSON.stringify({ graph: good }), { status: 200, headers: { "content-type": "application/json" } });
+      if (url.includes("bad")) return new Response(JSON.stringify(bad), { status: 200 });
+      return new Response("nope", { status: 200 });
+    };
+    const urlApp = createApp({ projectDir: dir, importFetch: stub as typeof fetch });
+    const post = (body: unknown) => urlApp.request("/api/graphs/import/url", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+
+    const okRes = await post({ url: "https://example.com/good.json" });
+    expect(okRes.status).toBe(201);
+    expect((await okRes.json()).name).toBe("from-url-graph");
+    expect(existsSync(join(dir, ".graph/from-url-graph/graph.json"))).toBe(true);
+
+    const badRes = await post({ url: "https://example.com/bad.json" });
+    expect(badRes.status).toBe(400);
+    expect((await badRes.json()).errors.join()).toMatch(/unknown node/);
+    expect(existsSync(join(dir, ".graph/bad-url-graph"))).toBe(false);
+
+    expect((await post({ url: "https://example.com/other.json" })).status).toBe(502); // non-JSON
+    expect((await post({ url: "http://example.com/good.json" })).status).toBe(400); // https only
+    expect((await post({ url: "https://127.0.0.1/good.json" })).status).toBe(400); // private literal
+    expect((await post({})).status).toBe(400);
+    expect((await post({ url: 42 })).status).toBe(400);
+  });
+
+  it("concurrent duplicate and import requests allocate distinct names instead of overwriting", async () => {
+    const stored = (name: string) => JSON.parse(readFileSync(join(dir, `.graph/${name}/graph.json`), "utf8"));
+    const dup = (name: string, newName: string) => app.request(`/api/graphs/${name}/duplicate`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ newName }),
+    });
+
+    // Two sources, one explicit destination name: they must not both write the same folder.
+    const [a, b] = await Promise.all([dup("add-dark-mode", "collide-0"), dup("recipe-app-v1", "collide-0")]);
+    expect([a.status, b.status]).toEqual([201, 201]);
+    const names = [(await a.json()).name, (await b.json()).name];
+    expect(new Set(names).size).toBe(2);
+    const copied = names.map((n) => stored(n).nodes.map((node: any) => node.id).join());
+    expect(copied).toEqual(expect.arrayContaining([
+      stored("add-dark-mode").nodes.map((node: any) => node.id).join(),
+      stored("recipe-app-v1").nodes.map((node: any) => node.id).join(),
+    ]));
+
+    // Two imports of the same bundle: same shape, the second must unique-ify, not overwrite.
+    const graph = stored("recipe-app-v1");
+    const postImport = () => app.request("/api/graphs/import", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ graph }),
+    });
+    const [i1, i2] = await Promise.all([postImport(), postImport()]);
+    expect([i1.status, i2.status]).toEqual([201, 201]);
+    const imported = [(await i1.json()).name, (await i2.json()).name];
+    expect(new Set(imported).size).toBe(2);
+    for (const name of imported) expect(stored(name).nodes.map((node: any) => node.id)).toEqual(graph.nodes.map((node: any) => node.id));
+  });
+
   it("POST /run/stop reuses pauseRun under the keyed lock (503 without engine, 404 unknown, 409 not running)", async () => {
     // No engine on the default test app.
     expect((await app.request("/api/graphs/recipe-app-v1/run/stop", { method: "POST" })).status).toBe(503);
@@ -223,6 +320,23 @@ describe("API", () => {
     const refused = await app.request("/api/graphs/recipe-app-v1/run/stop", { method: "POST" });
     expect(refused.status).toBe(409);
     expect((await refused.json()).errors).toEqual(["the graph is not running"]);
+  });
+
+  it("run/stream stops its watchActions subscription when watchRun throws", async () => {
+    let actionsStopped = false;
+    const fake = {
+      run: {
+        watchActions: () => () => { actionsStopped = true; },
+        watchRun: async () => { throw new Error("watchRun blew up"); },
+      },
+    };
+    app = createApp({ projectDir: dir, engine: fake as any });
+    // The SSE response opens 200; the attach failure surfaces inside the stream, so wait for the cleanup.
+    const res = await app.request("/api/graphs/recipe-app-v1/run/stream");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/event-stream");
+    await vi.waitFor(() => expect(actionsStopped).toBe(true));
+    await res.body?.cancel();
   });
 
   it("POST /graphs/sample writes a sample graph + meta without a model", async () => {
@@ -637,13 +751,30 @@ describe("API", () => {
     });
 
     it("restore 404s for an absent trash entry, 400s for a bad trashId, and 409s when the name was recreated", async () => {
-      expect((await restore("recipe-app-v1", "recipe-app-v1-nope")).status).toBe(404);
+      expect((await restore("recipe-app-v1", "recipe-app-v1-nope")).status).toBe(400); // not a timestamp we generate
+      expect((await restore("recipe-app-v1", "recipe-app-v1-2000-01-01T00-00-00-000Z")).status).toBe(404);
       expect((await restore("recipe-app-v1", "../recipe-app-v1-x")).status).toBe(400);
       const { trashId } = await (await del("recipe-app-v1")).json();
       mkdirSync(join(dir, ".graph/recipe-app-v1"), { recursive: true });
       writeFileSync(join(dir, ".graph/recipe-app-v1/graph.json"), "{}\n");
       expect((await restore("recipe-app-v1", trashId)).status).toBe(409);
       expect(existsSync(join(dir, ".graph/.trash", trashId, "graph.json"))).toBe(true); // trash entry untouched
+    });
+
+    it("restore rejects another graph's trash id that shares a prefix (a-b under a)", async () => {
+      mkdirSync(join(dir, ".graph/a-b"), { recursive: true });
+      writeFileSync(join(dir, ".graph/a-b/graph.json"), JSON.stringify({ name: "a-b" }) + "\n");
+      const { trashId } = await (await del("a-b")).json();
+      expect(trashId).toMatch(/^a-b-/);
+
+      const res = await restore("a", trashId);
+      expect(res.status).toBe(400);
+      expect(existsSync(join(dir, ".graph/a"))).toBe(false);
+      expect(existsSync(join(dir, ".graph/.trash", trashId, "graph.json"))).toBe(true); // trash entry untouched
+
+      // The real owner can still restore it.
+      expect((await restore("a-b", trashId)).status).toBe(200);
+      expect(existsSync(join(dir, ".graph/a-b/graph.json"))).toBe(true);
     });
 
     it("purges trash entries older than 30 days on delete, keeping the fresh one", async () => {

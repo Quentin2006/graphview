@@ -1,4 +1,4 @@
-import dagre from "@dagrejs/dagre";
+import dagre, { type Graph as DagreGraph } from "@dagrejs/dagre";
 import type { Graph, GraphEdge, GraphNode } from "../shared/types.ts";
 import { withoutBackEdges } from "../shared/validate.ts";
 import { hasExtraCardLine } from "./kinds.ts";
@@ -10,7 +10,11 @@ export const NODE_H = 56;
 export const NODE_GAP_X = 40;
 export const ROW_GAP = 44;
 
-const BASE_INSET = 12; // .node horizontal padding
+/** dagre's order phase recurses once per rank and overflows the stack around 1800 nodes. */
+export const MAX_DAGRE_NODES = 1500;
+
+const BASE_INSET = 12; // .node horizontal padding (--card-inset default)
+const MAX_TITLE_LINES = 2; // .node .tt is clamped with -webkit-line-clamp: 2
 const CHARS_PER_LINE = 28; // ~12.5px font in the title column of a 240px card
 const CHAR_W = 240 / CHARS_PER_LINE;
 const LINE_H = 17;
@@ -19,9 +23,9 @@ const DETAIL_H = 15; // one truncated mono line for kind details
 
 /** Approximate rendered height of a card whose title wraps; shaped cards have less usable width. */
 export function estimateNodeHeight(title: string, detail: boolean | number = false, node?: GraphNode): number {
-  // Always count the card padding; shaped cards additionally reserve room for
-  // their slanted sides / notch (see shapes.ts shapeTextInset).
-  const inset = BASE_INSET + (node ? shapeTextInset(nodeShape(node)) : 0);
+  // canvas.css sets --card-inset to the shape inset itself for shaped kinds,
+  // and leaves it at the 12px default otherwise.
+  const inset = (node ? shapeTextInset(nodeShape(node)) : 0) || BASE_INSET;
   const chars = Math.max(12, Math.floor((NODE_W - 2 * inset - 2) / CHAR_W));
   let lines = 0;
   for (const part of title.split("\n")) {
@@ -36,7 +40,24 @@ export function estimateNodeHeight(title: string, detail: boolean | number = fal
     }
     lines += n;
   }
+  // The title is visually clamped, so extra estimated lines reserve no space.
+  lines = Math.min(lines, MAX_TITLE_LINES);
   return Math.max(NODE_H, Math.max(1, lines) * LINE_H + CHROME_H) + Number(detail) * DETAIL_H;
+}
+
+/** Kahn's algorithm: dagre's topsort recurses per rank and overflows on long chains. */
+function topsortIterative(g: DagreGraph): string[] {
+  const indegree = new Map<string, number>();
+  for (const id of g.nodes()) indegree.set(id, g.predecessors(id)?.length ?? 0);
+  const order = g.nodes().filter((id) => indegree.get(id) === 0);
+  for (let i = 0; i < order.length; i++) {
+    for (const next of g.successors(order[i]!) ?? []) {
+      const left = indegree.get(next)! - 1;
+      indegree.set(next, left);
+      if (left === 0) order.push(next);
+    }
+  }
+  return order;
 }
 
 /** Top-to-bottom layout. Both dagre and row depth see only the forward DAG. */
@@ -52,8 +73,11 @@ export function layoutGraph(graph: Graph, detailRows?: ReadonlyMap<string, numbe
   for (const n of graph.nodes) g.setNode(n.id, { width: NODE_W, height: height[n.id]! });
   const edges = forward.filter((e) => g.hasNode(e.from) && g.hasNode(e.to));
   for (const e of edges) g.setEdge(e.from, e.to);
+  // Past the cap keep dagre's rank graph but lay rows out ourselves: dagre's
+  // order phase and its recursive topsort overflow the stack on long chains.
+  const useDagre = g.nodeCount() <= MAX_DAGRE_NODES;
   // An overlay can form a cycle from two individually valid DAGs. Prefer proposed edges (first).
-  if (!dagre.graphlib.alg.isAcyclic(g)) {
+  const dropCyclicEdges = (): void => {
     for (const e of g.edges()) g.removeEdge(e);
     for (const e of edges) {
       const seen = new Set<string>();
@@ -66,10 +90,21 @@ export function layoutGraph(graph: Graph, detailRows?: ReadonlyMap<string, numbe
       }
       if (!seen.has(e.from)) g.setEdge(e.from, e.to);
     }
+  };
+  let order: string[];
+  if (useDagre) {
+    if (!dagre.graphlib.alg.isAcyclic(g)) dropCyclicEdges();
+    dagre.layout(g);
+    order = dagre.graphlib.alg.topsort(g);
+  } else {
+    order = topsortIterative(g);
+    if (order.length < g.nodeCount()) {
+      dropCyclicEdges();
+      order = topsortIterative(g);
+    }
   }
-  dagre.layout(g);
   const depth = new Map<string, number>();
-  for (const id of dagre.graphlib.alg.topsort(g)) {
+  for (const id of order) {
     depth.set(id, Math.max(-1, ...(g.predecessors(id) ?? []).map((p) => depth.get(p)!)) + 1);
   }
   const rows = new Map<number, string[]>();
@@ -77,12 +112,13 @@ export function layoutGraph(graph: Graph, detailRows?: ReadonlyMap<string, numbe
   for (const n of graph.nodes) {
     const d = depth.get(n.id)!;
     rows.set(d, [...(rows.get(d) ?? []), n.id]);
-    pos[n.id] = { x: g.node(n.id).x - NODE_W / 2, y: 0 };
+    pos[n.id] = { x: useDagre ? g.node(n.id).x - NODE_W / 2 : 0, y: 0 };
   }
   // row y = cumulative max height of the rows above + gap, so tall cards never overlap the next row
   let y = 20;
   for (const d of [...rows.keys()].sort((a, b) => a - b)) {
     const ids = rows.get(d)!;
+    if (!useDagre) ids.forEach((id, i) => { pos[id]!.x = 20 + i * (NODE_W + NODE_GAP_X); });
     for (const id of ids) pos[id]!.y = y;
     y += Math.max(...ids.map((id) => height[id]!)) + ROW_GAP;
   }

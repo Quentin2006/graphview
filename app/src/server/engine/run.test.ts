@@ -477,6 +477,22 @@ setTimeout(() => process.exit(0), 500);
     expect(failed.nodes.a.failure).toMatch(/did not match any file/);
   }, 120_000);
 
+  it("output-glob validation stops walking at walkMaxFiles, not a hardcoded 20,000", async () => {
+    await setup({ name: "g", goal: "walk limit demo", version: 1,
+      nodes: [one(node("a", "A", "SUBMIT", ["many/target-*.ts"])) ], edges: [] });
+    // 120 filler files created before the only glob match, so the match is walked
+    // past a walkMaxFiles of 100 (readdir yields creation order on tmpfs/ext4 linear dirs).
+    mkdirSync(join(dir, "many"), { recursive: true });
+    for (let i = 0; i < 120; i++) writeFileSync(join(dir, "many", `f${i}.txt`), "x");
+    writeFileSync(join(dir, "many", "target-one.ts"), "ok");
+    setRunSettings({ walkMaxFiles: 100 });
+    try {
+      expect((await post("/api/graphs/g/run")).status).toBe(200);
+      const failed = await waitDone("g");
+      expect(failed.nodes.a.failure).toMatch(/did not match any file/);
+    } finally { setRunSettings(undefined); }
+  }, 120_000);
+
   it("fails a node when its check command is blocked by the gate", async () => {
     await setup({ name: "g", goal: "blocked check", version: 1, 
       nodes: [one(node("a", "A", "WRITE src/a.ts|ok; SUBMIT", ["src/a.ts"], "git commit -m evil"))], edges: [] });
@@ -503,6 +519,17 @@ setTimeout(() => process.exit(0), 500);
     expect(blocked.every((i) => /blocked: the user owns git history/.test(i.result ?? ""))).toBe(true);
   }, 120_000);
 
+  it("blocks history-changing git subcommands beyond commit/merge, and still allows read-only ones", () => {
+    for (const cmd of [
+      "git pull origin main", "git pull --rebase", "git cherry-pick HEAD~1", "git revert HEAD",
+      "git tag -d v1", "git gc --prune=now", "git am x.patch", "git apply x.patch", "git stash",
+      "git prune", "git reflog expire --expire=now --all",
+    ]) expect(classify(cmd).block, cmd).toMatch(/git history/);
+    // fetch only moves remote-tracking refs; status/log/diff are read-only.
+    for (const cmd of ["git fetch origin", "git status", "git log --oneline", "git diff"])
+      expect(classify(cmd).block, cmd).toBeUndefined();
+  });
+
   it("checks raw and unwrapped commands for holds and locks, and holds a wrapped rm -rf", async () => {
     expect(classify('bash -c ":"; npm test').lock).toBe(true);
     expect(classify('bash -c ":"; rm -rf x').hold).toBe(true);
@@ -510,6 +537,36 @@ setTimeout(() => process.exit(0), 500);
     expect(classify('bash -c "npm test"').lock).toBe(true); // unwrapped LOCK
     expect(classify("rm x ../y").block).toMatch(/outside the project/); // raw OUTSIDE_WRITE
     expect(classify('bash -c "cp a /tmp/b"').block).toMatch(/outside the project/); // unwrapped OUTSIDE_WRITE
+    expect(classify('cp a "/tmp/b"').block).toMatch(/outside the project/); // quoted absolute path
+    expect(classify("cp a '/tmp/b'").block).toMatch(/outside the project/);
+    expect(classify('mkdir "/tmp/b"').block).toMatch(/outside the project/);
+    expect(classify('mv x "../y"').block).toMatch(/outside the project/); // quoted ../
+    expect(classify("mv x '../y'").block).toMatch(/outside the project/);
+    expect(classify('bash -c \'cp a "/tmp/b"\'').block).toMatch(/outside the project/); // unwrapped quoted
+    expect(classify('cp --target-directory=/tmp/b a').block).toMatch(/outside the project/); // =-glued flag value
+    expect(classify('cp --target-directory="/tmp/b" a').block).toMatch(/outside the project/); // =-glued quoted flag value
+    expect(classify("mv x '..'/'y'").block).toMatch(/outside the project/); // closing quote between .. and /
+    expect(classify('mv x ".."/y').block).toMatch(/outside the project/);
+    expect(classify('cp a "local/b"').block).toBeUndefined(); // quoted relative path stays allowed
+    expect(classify('touch "notes.txt"').block).toBeUndefined();
+    expect(classify('cp a "my dir"/out.txt').block).toBeUndefined(); // closing quote before / is not a separator
+    expect(classify('mkdir "src"/components').block).toBeUndefined();
+    expect(classify('rm -rf "$BUILD_DIR"/dist').block).toBeUndefined();
+    expect(classify('touch key=/tmp/x').block).toBeUndefined(); // = in a relative operand filename, not a flag value
+    expect(classify('cp -t/tmp/x a').block).toMatch(/outside the project/); // attached -t directory argument
+    expect(classify('mv -t/tmp/x a').block).toMatch(/outside the project/);
+    expect(classify('ln -t/tmp/x a').block).toMatch(/outside the project/);
+    expect(classify('cp -rt/tmp/x a').block).toMatch(/outside the project/); // bundled short flags ending in -t
+    expect(classify('cp a /"tmp"/b').block).toMatch(/outside the project/); // quoted first path component
+    expect(classify('cp a //tmp/b').block).toMatch(/outside the project/); // redundant leading slash
+    expect(classify('cp a /./tmp/b').block).toMatch(/outside the project/); // redundant ./ after the slash
+    expect(classify('mkdir //tmp/x').block).toMatch(/outside the project/);
+    expect(classify('mv x ..').block).toMatch(/outside the project/); // parent directory, no trailing slash
+    expect(classify('mv x ".."').block).toMatch(/outside the project/);
+    expect(classify('cp -tfoo/bar a').block).toBeUndefined(); // -t with a relative attached directory
+    expect(classify('mkdir my-project/src').block).toBeUndefined(); // path component ending in t is not a -t flag
+    expect(classify('touch my-first/file').block).toBeUndefined(); // path component ending in t is not a -t flag
+    expect(classify('touch ..hidden').block).toBeUndefined(); // filename starting with two dots, not the parent directory
     await setup({ name: "g", goal: "wrapped hold", version: 1, 
       nodes: [node("a", "A", "WRITE src/a.ts|ok; BASH bash -c 'rm -rf x'; SUBMIT", ["src/a.ts"])], edges: [] });
     expect((await post("/api/graphs/g/run")).status).toBe(200);

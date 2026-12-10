@@ -1,18 +1,19 @@
 import "./attachments.css";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import type { FormEvent } from "react";
 import type {
   CustomEndpoint, EndpointApi, EndpointModel, HostReview, LoginState, LoginType, ModelOption, ModelRole, PodmanStatus, PrBackend, ProviderStatus, SettingsView,
 } from "./settingsApi.ts";
 import {
   answerLogin, cancelLogin, createAutomation, createEndpoint, deleteAutomation, deleteEndpoint, deleteProviderCredential, getLogin, getPodmanStatus, getProviders, getSettings, getWebhookStatus,
-  listAutomationTemplates, listAutomations, probeEndpoint, putProviderKey, putRunSettings, putSettings, putWebhookUrl, refreshModels, runAutomationNow, setAutomationEnabled, settingsErrText, startLogin, testEndpoint, updateAutomation, updateEndpoint, useModels,
+  endpointProbeInput, listAutomationTemplates, listAutomations, probeEndpoint, putProviderKey, putRunSettings, putSettings, putWebhookUrl, refreshModels, runAutomationNow, setAutomationEnabled, settingsErrText, startLogin, testEndpoint, updateAutomation, updateEndpoint, useModels,
 } from "./settingsApi.ts";
 import type { AutomationRecord, AutomationSchedule } from "../shared/automations.ts";
 import { checkAutomation } from "../shared/automations.ts";
-import { HOST_REVIEWS, PR_BACKENDS, RUN_NUMBER_SPECS, runSettingProblem, type RunSettings } from "../shared/settings.ts";
-import { RUN_ADVANCED_GROUPS, RUN_GROUPS, humanizeBytes, humanizeResumeDelays, parseRunInput, runFieldInfo } from "./runSettings.ts";
+import { HOST_REVIEWS, MODEL_ROLES, PR_BACKENDS, RUN_NUMBER_SPECS, runSettingProblem, type RunSettings } from "../shared/settings.ts";
+import { RUN_ADVANCED_GROUPS, RUN_GROUPS, humanizeBytes, humanizeResumeDelays, mergeSavedRunSetting, parseRunInput, runFieldInfo } from "./runSettings.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
+import { useEscapeClose } from "./modalEscape.ts";
 import { refreshLines } from "./modelRefreshText.ts";
 import { api, projectApi, type GraphSummary, type ProjectSummary } from "./api.ts";
 import type { LibrarySummary } from "../shared/library.ts";
@@ -119,12 +120,10 @@ export function SettingsDialog({ onClose, projectId, initialTab = "models", invo
     void reloadModels();
   }, [reloadSettings, reloadModels]);
 
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
   const invokerElement = useRef<HTMLElement | null>(null);
+  useEscapeClose(onClose);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented) onCloseRef.current();
       // Focus trap (aria-modal, Palette pattern): Tab cycles through the dialog's
       // visible controls only, wrapping from the last back to the first.
       if (e.key !== "Tab") return;
@@ -213,15 +212,15 @@ export function SettingsDialog({ onClose, projectId, initialTab = "models", invo
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" /></svg>
           </button>
           {loadError && <div className="errors">{loadError}</div>}
-          {tab === "models" && <ModelsTab settings={settings} models={models} onSettings={setSettings} onChanged={changed} focusAccount={focusAccount} endpoints={settings?.customEndpoints ?? []} endpointsLoaded={settings !== null} onReloadModels={reloadModels} />}
-          {/* WebhookCard stays mounted (hidden) off-tab, like RunTab, so a typed URL survives tab switches. */}
+          {/* Tabs with in-progress forms stay mounted (hidden) off-tab so typed work survives tab switches. */}
+          <div hidden={tab !== "models"}><ModelsTab settings={settings} models={models} onSettings={setSettings} onChanged={changed} focusAccount={focusAccount} endpoints={settings?.customEndpoints ?? []} endpointsLoaded={settings !== null} onReloadModels={reloadModels} /></div>
           <div hidden={tab !== "models"}><WebhookCard /></div>
           {settings?.run ? <div hidden={tab !== "run"}>
-            <RunTab run={settings.run} hostReview={settings.hostReview ?? "ask"} onSettings={setSettings} onSaved={(_key, next) => setSettings((prev) => prev
-              ? { ...prev, run: next } : prev)} />
+            <RunTab run={settings.run} hostReview={settings.hostReview ?? "ask"} onSettings={setSettings} onSaved={(key, next) => setSettings((prev) => prev?.run
+              ? { ...prev, run: mergeSavedRunSetting(prev.run, key, next) } : prev)} />
           </div> : tab === "run" && <div className="set-note">{settings ? "Run settings are unavailable." : "Loading settings…"}</div>}
           {tab === "containers" && <ContainersTab settings={settings} onSettings={setSettings} />}
-          {tab === "skills" && <SkillsTab currentProject={projectId ?? null} />}
+          <div hidden={tab !== "skills"}><SkillsTab currentProject={projectId ?? null} /></div>
           {projectId && <div hidden={tab !== "automations"}><AutomationsTab projectId={projectId} projectName={projectName} /></div>}
           {tab === "appearance" && <AppearanceTab onViewPrefChange={onViewPrefChange} />}
         </div>
@@ -752,8 +751,24 @@ function relativeTime(timestamp: string): string {
   return `${days} day${days === 1 ? "" : "s"} ago`;
 }
 
+/** Apply a PUT /settings response without reverting model roles changed after it was sent:
+ *  roles in `stale` (applied locally since this request started) keep `prev`'s value; the
+ *  effective model is kept for every role whose fallback chain includes a stale role
+ *  (architect↔default fall back to each other, title falls back to both — server
+ *  `effective()` in engine/settings.ts). Everything else comes from the response. */
+export function mergeSettingsForRole(prev: SettingsView | null, next: SettingsView, stale: ReadonlySet<ModelRole>): SettingsView {
+  if (!prev || stale.size === 0) return next;
+  const out: SettingsView = { ...next, effective: { ...next.effective } };
+  const chainStale = stale.has("architectModel") || stale.has("defaultNodeModel");
+  for (const r of MODEL_ROLES) {
+    if (stale.has(r)) out[r] = prev[r];
+    if (chainStale || stale.has(r)) out.effective[r] = prev.effective[r];
+  }
+  return out;
+}
+
 function ModelsTab({ settings, models, onSettings, onChanged, focusAccount = null, endpoints, endpointsLoaded, onReloadModels }: {
-  settings: SettingsView | null; models: ModelOption[]; onSettings: (s: SettingsView) => void; onChanged: () => void;
+  settings: SettingsView | null; models: ModelOption[]; onSettings: Dispatch<SetStateAction<SettingsView | null>>; onChanged: () => void;
   focusAccount?: { id: string; key?: boolean } | null; endpoints: CustomEndpoint[]; endpointsLoaded: boolean; onReloadModels: () => Promise<void>;
 }) {
   const [status, setStatus] = useState<Partial<Record<ModelRole, "saving" | "saved" | "failed">>>({});
@@ -763,16 +778,29 @@ function ModelsTab({ settings, models, onSettings, onChanged, focusAccount = nul
   const [refreshError, setRefreshError] = useState("");
   const timers = useRef<Partial<Record<ModelRole, ReturnType<typeof setTimeout>>>>({});
   useEffect(() => () => { Object.values(timers.current).forEach((t) => t && clearTimeout(t)); }, []);
+  // Overlapping saves resolve out of order: per-role sequence drops a response superseded
+  // by a newer change to the SAME role; `appliedAt` marks roles applied since a request
+  // started so its full view cannot revert them (see mergeSettingsForRole).
+  const roleSeq = useRef<Partial<Record<ModelRole, number>>>({});
+  const appliedTick = useRef(0);
+  const appliedAt = useRef<Partial<Record<ModelRole, number>>>({});
 
   const change = async (role: ModelRole, ref: string | null) => {
+    const seq = (roleSeq.current[role] = (roleSeq.current[role] ?? 0) + 1);
+    const startedAt = appliedTick.current;
     clearTimeout(timers.current[role]);
     setStatus((s) => ({ ...s, [role]: "saving" }));
     setErrors((s) => ({ ...s, [role]: undefined }));
     try {
-      onSettings(await putSettings({ [role]: ref }));
+      const view = await putSettings({ [role]: ref });
+      if (roleSeq.current[role] !== seq) return; // superseded by a newer change to this role
+      const stale = new Set(MODEL_ROLES.filter((r) => (appliedAt.current[r] ?? 0) > startedAt));
+      onSettings((prev) => mergeSettingsForRole(prev, view, stale));
+      appliedAt.current[role] = ++appliedTick.current;
       setStatus((s) => ({ ...s, [role]: "saved" }));
       timers.current[role] = setTimeout(() => setStatus((s) => ({ ...s, [role]: undefined })), 2500);
     } catch (e) {
+      if (roleSeq.current[role] !== seq) return;
       setStatus((s) => ({ ...s, [role]: "failed" }));
       setErrors((s) => ({ ...s, [role]: settingsErrText(e) }));
     }
@@ -1204,6 +1232,7 @@ type ModelDraft = EndpointModel & { detectedImages?: boolean };
 
 function EndpointForm({ initial, onChanged, onClose }: { initial: CustomEndpoint | null; onChanged: () => void; onClose: () => void }) {
   const [id, setId] = useState<string | null>(initial?.id ?? null); // set once the endpoint exists on the server
+  const [saved, setSaved] = useState(initial ? { baseUrl: initial.baseUrl, api: initial.api } : null); // last persisted values; refreshed by persist()
   const [name, setName] = useState(initial?.name ?? "");
   const [baseUrl, setBaseUrl] = useState(initial?.baseUrl ?? "");
   const [api, setApi] = useState<EndpointApi>(initial?.api ?? "openai-completions");
@@ -1229,7 +1258,7 @@ function EndpointForm({ initial, onChanged, onClose }: { initial: CustomEndpoint
     } else {
       ep = await createEndpoint({ ...body, ...(keyMode === "set" && key.trim() ? { apiKey: key.trim() } : {}) });
     }
-    setId(ep.id); setHasKey(ep.hasKey);
+    setId(ep.id); setSaved({ baseUrl: ep.baseUrl, api: ep.api }); setHasKey(ep.hasKey);
     setKey(""); setKeyMode(ep.hasKey ? "keep" : "set");
     onChanged();
     return ep.id;
@@ -1257,11 +1286,11 @@ function EndpointForm({ initial, onChanged, onClose }: { initial: CustomEndpoint
     if (!baseUrl.trim()) { setError("Enter the base URL first."); return; }
     setBusy("fetch"); setError(""); setInfo(""); setResult(null);
     try {
-      const r = await probeEndpoint({
-        baseUrl: baseUrl.trim(), api,
-        ...(keyMode === "set" && key.trim() ? { apiKey: key.trim() } : {}),
-        ...(id && (keyMode === "keep" || (keyMode === "set" && !key.trim())) ? { endpointId: id } : {}),
-      });
+      const r = await probeEndpoint(endpointProbeInput({
+        id, saved, baseUrl, api,
+        apiKey: keyMode === "set" && key.trim() ? key.trim() : undefined,
+        useStoredKey: keyMode === "keep" || (keyMode === "set" && !key.trim()),
+      }));
       const have = new Set(models.map((m) => m.id.trim()));
       const added = r.models.filter((m) => !have.has(m));
       setModels((cur) => [...cur.filter((m) => m.id.trim()), ...added.map((m) => ({ id: m, ...(r.details?.[m]?.images !== undefined ? { images: r.details[m].images, detectedImages: true } : {}) }))]);
@@ -1367,7 +1396,7 @@ function EndpointForm({ initial, onChanged, onClose }: { initial: CustomEndpoint
  * Skills are folders of markdown instructions. Globals apply everywhere; project skills replace a global
  * skill of the same name. Both lists are loaded here and refreshed after every change.
  */
-function SkillsTab({ currentProject }: { currentProject: string | null }) {
+export function SkillsTab({ currentProject }: { currentProject: string | null }) {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [project, setProject] = useState(currentProject ?? "");
   const [globals, setGlobals] = useState<Skill[] | null>(null);
@@ -1388,13 +1417,24 @@ function SkillsTab({ currentProject }: { currentProject: string | null }) {
     }).catch((e) => setError(skillsErrText(e)));
   }, []);
 
+  // A reload may only apply its result if it is the newest one AND still belongs to the selected
+  // project: switching projects (or a slow first request) must never overwrite the current list.
+  const projectRef = useRef(project);
+  projectRef.current = project;
+  const reloadSeq = useRef(0);
   const reload = useCallback(async () => {
+    // A remove/reset reload started from the previous project's closure must not touch this project.
+    if (project !== projectRef.current) return;
+    const seq = ++reloadSeq.current;
     if (!project) { setGlobals([]); setLocals([]); setError(""); return; }
+    const mine = () => seq === reloadSeq.current && project === projectRef.current;
     setError("");
+    setGlobals(null); setLocals(null);
     try {
       const [g, l] = await Promise.all([globalSkills.list(), projectSkills(`/api/projects/${encodeURIComponent(project)}`).listProject()]);
+      if (!mine()) return;
       setGlobals(g); setLocals(l);
-    } catch (e) { setError(skillsErrText(e)); }
+    } catch (e) { if (mine()) setError(skillsErrText(e)); }
   }, [project]);
   useEffect(() => { void reload(); }, [reload]);
 
@@ -1464,7 +1504,7 @@ function SkillsTab({ currentProject }: { currentProject: string | null }) {
               <span className="pill">all projects</span>
             </div>
             <div className="set-help">Stored in your Graphview config, available in every project.</div>
-            {globals === null && <div className="set-note">Loading…</div>}
+            {globals === null && (error ? <div className="set-note">Could not load global skills.</div> : <div className="set-note">Loading…</div>)}
             {globals?.length === 0 && <div className="set-note">No global skills yet.</div>}
             {globals?.map((s) => (
               <SkillCard key={s.name} skill={s} scope="global" overrides={false}
@@ -1489,7 +1529,7 @@ function SkillsTab({ currentProject }: { currentProject: string | null }) {
               </label>
             </div>
             <div className="set-help">Only in this project. A project skill with a global name overrides it here.</div>
-            {locals === null && <div className="set-note">Loading…</div>}
+            {locals === null && (error ? <div className="set-note">Could not load project skills.</div> : <div className="set-note">Loading…</div>)}
             {locals?.length === 0 && <div className="set-note">No project skills yet.</div>}
             {locals?.map((s) => (
               <SkillCard key={s.name} skill={s} scope="project" overrides={globalNames.has(s.name)}
@@ -1588,7 +1628,7 @@ function SkillForm({ scope, initial, client, projectName, onDone, onClose }: {
     ? "Use lowercase letters, digits and hyphens; start with a letter or digit (max 64 characters)."
     : "";
   const descError = description.length > 300 ? "Description must be at most 300 characters." : "";
-  const canSave = !!initial || (!!name && !nameError && !!description.trim() && !descError);
+  const canSave = !!name.trim() && !nameError && !!description.trim() && !descError;
 
   const save = async (e: FormEvent) => {
     e.preventDefault();

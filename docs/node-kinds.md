@@ -104,7 +104,7 @@ Canvas: agents = rounded rect, conditions = hexagon, joins = funnel, milestones 
 
 ### Routing pass
 
-At every scheduler tick: edge is **live** when source is `done` and either has no `route` or chosen route matches edge's `route`. A condition whose chosen route has no matching edge ends that path and completes normally (no node starts via that route); nodes reachable only via unchosen routes become `skipped`. Nodes whose every incoming path is dead also become `skipped`.
+At every scheduler tick: edge is **live** when source is `done` and either has no `route` or chosen route matches edge's `route`. A condition whose chosen route has no matching edge ends that path and completes normally (no node starts via that route); its lane — including upstream nodes' commits — is published to the graph branch so the work is not stranded on the lane branch. A failed condition's lane is published the same way. Nodes reachable only via unchosen routes become `skipped`. Nodes whose every incoming path is dead also become `skipped`.
 
 ### Loop rules
 
@@ -160,7 +160,7 @@ If the graph has an Architect, every raise (also `node-failed`, `base-moved`, `m
 While a graph runs, the Architect acts as its operator. A raise wakes it with a hidden system turn; it should:
 
 1. **Fix it itself first.** Inspect the run, then use a run-control tool: `edit_graph` (a complete updated graph, validated like a proposal), `restart_node` (continue, or `fresh: true`), `message_node` (steer a running node), `release_node` (let a held node continue) or `pause_run`/`resume_run`. A node stays held until it is released or restarted.
-2. **Stay within the goal.** Edits must serve the goal and the user's plan. `edit_graph` cannot change the goal; that needs `propose_graph` and the user's Apply.
+2. **Stay within the goal.** Edits must serve the goal and the user's plan. `edit_graph` cannot change the goal; that needs `propose_graph` and the user's Apply. If the user saves the graph while an `edit_graph` is being checked, the edit is refused (nothing is overwritten) and the tool tells the Architect to re-read `graph.json` and call it again.
 3. **Notify the user only when something really goes wrong**, with `notify_user` (a needs-you item plus a desktop notification). A raise still unresolved at the end of its turn is handed to the user automatically.
 
 Every action is logged with its reasoning and shown as a card in the Architect panel; a node held by an open Architect raise reads "held · Architect" on the canvas, and raises the Architect is handling don't count as needs-you.

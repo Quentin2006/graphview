@@ -7,11 +7,13 @@ import { createApp } from "../src/server/app.ts";
 import { createEditGraphHandler, createProposeHandler, readArchitect } from "../src/server/architect.ts";
 import { createEngine } from "../src/server/engine/engine.ts";
 import { createGraphviewModels } from "../src/server/engine/models.ts";
+import { qaLiveSpendBoundProblem } from "./qa-live-guard.ts";
+import { assertQaOutput, qaOutputContent, waitForRunDone } from "./qa-live-verify.ts";
 
 // Exit codes are intentionally distinct for automation.
 const EXIT = { usage: 2, unsafe: 3, provider: 4, smoke: 5, cleanup: 6 } as const;
 const MAX_WALL_MS = 12 * 60_000;
-const MAX_SPEND_USD = 5; // conservative configured-run ceiling; model/provider billing is external.
+// No dollar ceiling exists in the app (see qa-live-guard.ts): the enforced bound is run.tokenStopAt plus this wall clock.
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const configInput = process.env.GV_QA_LIVE_CONFIG_DIR;
 if (!configInput) { console.error("QA live requires GV_QA_LIVE_CONFIG_DIR pointing to a separately provisioned isolated config directory."); process.exit(EXIT.usage); }
@@ -30,9 +32,8 @@ function ensureSafeConfig(input: string): string {
   if (!existsSync(settingsPath) || !existsSync(credsPath)) throw new Error("isolated config must contain settings.json and credentials.json");
   const settings = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
   if (settings.prBackend !== "local") throw new Error('isolated settings must set prBackend to "local"');
-  const run = (settings.run ?? {}) as Record<string, unknown>;
-  const spend = run.maxCostUsd;
-  if (typeof spend === "number" && spend > MAX_SPEND_USD) throw new Error(`configured run spend exceeds QA ceiling ($${MAX_SPEND_USD})`);
+  const spendProblem = qaLiveSpendBoundProblem(settings.run);
+  if (spendProblem) throw new Error(spendProblem);
   return real;
 }
 
@@ -124,22 +125,15 @@ try {
   }
   if (!proposal) throw new Error("Architect proposal deadline exceeded");
   graph = proposal.graph;
-  // Approve/apply, create local PR, start a real run.
+  // Approve/apply, create local PR, start a real run. No pre-existing-output guard:
+  // the scratch project/data dirs are fresh per run and the committed baseline has no
+  // qa-live-output.txt, so lane clones created by the run cannot start with it.
   await apiCheck(app, `/api/graphs/${graphName}/proposal/approve`, "POST", {});
   await apiCheck(app, `/api/graphs/${graphName}/run`, "POST", {});
-  let runSeen = false;
-  while (Date.now() < deadline) {
-    const live = await apiCheck(app, `/api/graphs/${graphName}`);
-    if (live.live) { runSeen = true; break; }
-    await sleep(1000);
-  }
-  if (!runSeen) throw new Error("run did not become live");
-  // Add a benign file during the run, then verify it exists and remove it.
-  const output = join(project, "qa-live-output.txt");
-  writeFileSync(output, "qa live ok\n");
-  if (readFileSync(output, "utf8") !== "qa live ok\n") throw new Error("QA output verification failed");
-  rmSync(output);
-  if (existsSync(output)) throw new Error("QA output cleanup failed");
+  const live = await waitForRunDone(() => apiCheck(app, `/api/graphs/${graphName}`), { deadline, sleep });
+  // Nodes write in lane clones, not the host project tree; verify in the run's lane workspace(s).
+  // (The whole scratch tree is removed in `finally`, so no per-file cleanup is needed.)
+  assertQaOutput(qaOutputContent(live, (p) => (existsSync(p) ? readFileSync(p, "utf8") : null)));
   console.log(`QA live completed: providers=${providerOutcomes.length}, graphNodes=${graph.nodes.length}, editedWhileRunning=${editWhileBusy}`);
 } catch (e) {
   console.error(`QA live failed: ${e instanceof Error ? e.message : "unknown failure"}`);

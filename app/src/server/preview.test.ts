@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { createApp } from "./app.ts";
 import type { Engine } from "./engine/engine.ts";
 import { projectId } from "./engine/paths.ts";
+import { normalizeNodeRec } from "./engine/run.ts";
 import { PREVIEW_CSP, PREVIEW_MAX_BYTES, readPreviewFile } from "./preview.ts";
 
 let dir: string;
@@ -252,6 +253,26 @@ describe("preview route (lane workspace roots)", () => {
     expect((await app.request(`${base()}/index.html`)).status).toBe(404);
     expect((await app.request(`${base()}/.graph/g/graph.json`)).status).toBe(404);
     expect((await app.request(`${base()}/notes.txt`)).status).toBe(404);
+  });
+
+  it("does not serve the project root for a waiting container node whose workspaceDir is the default", async () => {
+    writeFileSync(join(dir, "projonly.html"), "<p>project only</p>");
+    writeFileSync(join(dir, ".graph", "g", "graph.json"), JSON.stringify({ name: "g", nodes: [{ id: "n1", isolation: "container" }] }));
+    // Exactly what toView produces for a never-started node: normalizeNodeRec defaults workspaceDir
+    // to the project dir. The container must still only read its own lane.
+    const engine = {
+      run: {
+        runView: async () => ({
+          status: "running",
+          nodes: { n1: normalizeNodeRec({ status: "waiting", isolation: "container" }, "n1", dir) },
+          inbox: [],
+          lanes: {},
+        }),
+      },
+    } as unknown as Engine;
+    const app = createApp({ projectDir: dir, engine });
+    expect((await app.request(`${base()}/projonly.html?node=n1`)).status).toBe(404);
+    expect((await app.request(`${base()}/.graph/g/graph.json?node=n1`)).status).toBe(404);
   });
 
   it("serves project files for a host node, with and without ?node=", async () => {

@@ -9,7 +9,7 @@ import type { GraphPrInfo, LiveInboxItem, LiveNode } from "../shared/runstate.ts
 import { backEdges, nodeKind } from "../shared/validate.ts";
 import type { GraphDiff } from "../shared/graphdiff.ts";
 import { NODE_W, edgeLabelAnchor, estimateNodeHeight, layoutGraph } from "./layout.ts";
-import { edgeShape, edgeShapeStyle, loopChannelX, loopEdgePath, nodeShape, shapePath, type EdgeShape, type NodeShape } from "./shapes.ts";
+import { edgeShape, edgeShapeStyle, loopChannelX, loopEdgePath, nodeShape, pathCapAngles, shapePath, type EdgeShape, type NodeShape } from "./shapes.ts";
 import { ST, displayStatus, heldByArchitect, isHeldStatus, statusShort, type DisplayStatus, type RunNodeStatus } from "./status.ts";
 import { attemptLabel, branchTint, conditionChoice, edgeStroke, loopPassLabel, kindGlyph, kindLabel, routeEdgeState, routeEdgeStyle, safeWorkspaces, shortFileLabel, usageTitle, type LiveConditionFields } from "./kinds.ts";
 import { diffBackEdges, diffLegend, edgeDiffStatus, mergeForDiff, nodeDecoration, type DiffStatus } from "./proposalDiff.ts";
@@ -91,18 +91,8 @@ function EdgeCaps({ shape, stroke, sourceX, sourceY, targetX, targetY, path }: {
   shape: EdgeShape; stroke: string; sourceX: number; sourceY: number; targetX: number; targetY: number; path: string;
 }) {
   const caps = edgeShapeStyle(shape);
-  // Direction at each end derived from a tiny sample of the actual path: the path
-  // string starts at the source and ends at the target, so use the adjacent geometry.
-  const endAngle = (() => {
-    const numbers = path.replace(/[^0-9.eE-]/g, " ").trim().split(/\s+/).filter(Boolean).map(Number);
-    const n = numbers.length;
-    if (n < 4) return Math.atan2(targetY - sourceY, targetX - sourceX) * 180 / Math.PI;
-    const dx = numbers[n - 2]! - numbers[n - 4]!;
-    const dy = numbers[n - 1]! - numbers[n - 3]!;
-    return Math.atan2(dy, dx) * 180 / Math.PI;
-  })();
-  const angle = Number.isFinite(endAngle) ? endAngle : Math.atan2(targetY - sourceY, targetX - sourceX) * 180 / Math.PI;
-  const startAngle = Math.atan2(targetY - sourceY, targetX - sourceX) * 180 / Math.PI;
+  // Both cap angles follow the actual path tangents, not the straight handle line.
+  const { startAngle, endAngle: angle } = pathCapAngles(path, sourceX, sourceY, targetX, targetY);
   const capStyle = { stroke, fill: "none", strokeLinecap: "round" as const, strokeLinejoin: "round" as const };
   return (
     <g className="edge-cap" aria-hidden="true" pointerEvents="none">
@@ -193,6 +183,8 @@ const nodeTypes = { g: GNode };
 const edgeTypes = { g: GEdge };
 export type Selection = { type: "architect" } | { type: "node"; id: string };
 export type CanvasMode = "current" | "proposed";
+/** Minimap/loop-aware fit padding (see fitPadding in Canvas); shared with App's proposed-mode fit. */
+export type FitPadding = number | { top: number; bottom: number; left: number; right: number };
 
 type XY = { x: number; y: number };
 const POS_PREFIX = "graphview:pos:";
@@ -213,7 +205,7 @@ function loadOverrides(key: string, ids: ReadonlySet<string>): Record<string, XY
 }
 
 /** Read-only canvas: the graph is the Architect's design; status colors come from the live run. */
-export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [], onToggleRef, onSetRefs, graphKey, live, attention, legacy, diff, mode = "current", onModeChange, minimapPref = "auto", showEdgeLabels = true, sidebarCollapsed }: {
+export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [], onToggleRef, onSetRefs, graphKey, live, attention, legacy, diff, mode = "current", onModeChange, minimapPref = "auto", showEdgeLabels = true, sidebarCollapsed, sharedFitPaddingRef }: {
   graph: Graph; statuses: Statuses; selection: Selection; onSelect: (s: Selection) => void;
   referencedIds?: string[]; onToggleRef?: (id: string) => void;
   /** Bulk-replace the referenced set (selection-box result). Absent: no lasso/selectable. */
@@ -235,6 +227,8 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
   showEdgeLabels?: boolean;
   /** Desktop sidebar state: a toggle refits the view (the canvas width changed). */
   sidebarCollapsed?: boolean;
+  /** App-owned ref kept current with fitPadding, so fits outside the canvas (proposed mode) clear the minimap/loops too. */
+  sharedFitPaddingRef?: { current: FitPadding };
 }) {
   const current = diff?.current;
   const proposed = diff?.proposalGraph;
@@ -546,7 +540,8 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
   const effRightEdge = Math.max(rightEdge, ...rects.map((r) => r.x + r.w), 0);
   const minimapShown = minimapPref === "on" || (minimapPref === "auto" && shown.nodes.length > 6);
   const fitPadding = narrow ? 16 : { top: loops.length ? 32 : 24, bottom: minimapShown ? 140 : 24, left: 24,
-    right: (minimapShown ? 190 : 24) + (loops.length ? 48 + (loops.length - 1) * 44 + 80 : 0) };
+    // 226 = minimap width 170 + its margin-right 56 (canvas.css), so fitted content clears it.
+    right: (minimapShown ? 226 : 24) + (loops.length ? 48 + (loops.length - 1) * 44 + 80 : 0) };
   // Seam: RF 13 Controls has no aria-hidden passthrough (buttons carry their own
   // aria-labels; the inner SVGs are decorative) and MiniMap types aria-* props it
   // never spreads onto its svg. Hide the mounted decorative SVGs imperatively;
@@ -563,6 +558,7 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
   // neither effect re-runs on every render's fresh padding object.
   const fitPaddingRef = useRef(fitPadding);
   fitPaddingRef.current = fitPadding;
+  if (sharedFitPaddingRef) sharedFitPaddingRef.current = fitPadding;
   const refit = useCallback(() => {
     rfRef.current?.fitView({ padding: fitPaddingRef.current, maxZoom: 1, duration: 0 });
   }, []);
@@ -677,7 +673,7 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
         onNodeMouseLeave={(_e, n) => setHoverId((cur) => cur === n.id ? null : cur)}
         onPaneClick={() => { onSelect({ type: "architect" }); canvasRef.current?.focus({ preventScroll: true }); }}>
         <Background variant={BackgroundVariant.Dots} gap={22} size={1} color="var(--dot)" />
-        <Controls showInteractive={false} position="bottom-right" fitViewOptions={{ duration: camDuration }} />
+        <Controls showInteractive={false} position="bottom-right" fitViewOptions={{ padding: fitPadding, maxZoom: 1, duration: camDuration }} />
         {minimapShown && <MiniMap position="bottom-right" pannable zoomable />}
       </ReactFlow>
     </div>

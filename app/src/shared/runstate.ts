@@ -24,6 +24,10 @@ export interface LaneInfo {
   imageHash?: string;
   /** sha256 of the run config (image, mounts, env file, ports) the container was created with. */
   fingerprint?: string;
+  /** Worker this lane runs on; absent = local (this machine). */
+  workerId?: string;
+  /** Placement epoch: bumped on every re-placement so a stale worker's writes are rejected. */
+  epoch?: number;
 }
 
 /** One model's token/cost totals. `costTotal` is the catalog cost (pi-ai `cost.total`). */
@@ -101,6 +105,9 @@ export interface LiveNode {
   isolation?: NodeIsolation;
   /** Lane id and container used by this node (container nodes). */
   lane?: string;
+  /** Worker this node's lane runs on and its display label; absent = local. */
+  workerId?: string;
+  workerLabel?: string;
   /** Mirrored token usage (archived conversations folded in). Absent on old runs / never-started nodes. */
   usage?: NodeUsage;
   /** "warn" when this node's totalTokens passed the tokenWarnAt run setting. Stop is graph-level only. */

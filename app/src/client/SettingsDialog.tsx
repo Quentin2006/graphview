@@ -1367,7 +1367,7 @@ function EndpointForm({ initial, onChanged, onClose }: { initial: CustomEndpoint
  * Skills are folders of markdown instructions. Globals apply everywhere; project skills replace a global
  * skill of the same name. Both lists are loaded here and refreshed after every change.
  */
-function SkillsTab({ currentProject }: { currentProject: string | null }) {
+export function SkillsTab({ currentProject }: { currentProject: string | null }) {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [project, setProject] = useState(currentProject ?? "");
   const [globals, setGlobals] = useState<Skill[] | null>(null);
@@ -1388,13 +1388,24 @@ function SkillsTab({ currentProject }: { currentProject: string | null }) {
     }).catch((e) => setError(skillsErrText(e)));
   }, []);
 
+  // A reload may only apply its result if it is the newest one AND still belongs to the selected
+  // project: switching projects (or a slow first request) must never overwrite the current list.
+  const projectRef = useRef(project);
+  projectRef.current = project;
+  const reloadSeq = useRef(0);
   const reload = useCallback(async () => {
+    // A remove/reset reload started from the previous project's closure must not touch this project.
+    if (project !== projectRef.current) return;
+    const seq = ++reloadSeq.current;
     if (!project) { setGlobals([]); setLocals([]); setError(""); return; }
+    const mine = () => seq === reloadSeq.current && project === projectRef.current;
     setError("");
+    setGlobals(null); setLocals(null);
     try {
       const [g, l] = await Promise.all([globalSkills.list(), projectSkills(`/api/projects/${encodeURIComponent(project)}`).listProject()]);
+      if (!mine()) return;
       setGlobals(g); setLocals(l);
-    } catch (e) { setError(skillsErrText(e)); }
+    } catch (e) { if (mine()) setError(skillsErrText(e)); }
   }, [project]);
   useEffect(() => { void reload(); }, [reload]);
 
@@ -1464,7 +1475,7 @@ function SkillsTab({ currentProject }: { currentProject: string | null }) {
               <span className="pill">all projects</span>
             </div>
             <div className="set-help">Stored in your Graphview config, available in every project.</div>
-            {globals === null && <div className="set-note">Loading…</div>}
+            {globals === null && (error ? <div className="set-note">Could not load global skills.</div> : <div className="set-note">Loading…</div>)}
             {globals?.length === 0 && <div className="set-note">No global skills yet.</div>}
             {globals?.map((s) => (
               <SkillCard key={s.name} skill={s} scope="global" overrides={false}
@@ -1489,7 +1500,7 @@ function SkillsTab({ currentProject }: { currentProject: string | null }) {
               </label>
             </div>
             <div className="set-help">Only in this project. A project skill with a global name overrides it here.</div>
-            {locals === null && <div className="set-note">Loading…</div>}
+            {locals === null && (error ? <div className="set-note">Could not load project skills.</div> : <div className="set-note">Loading…</div>)}
             {locals?.length === 0 && <div className="set-note">No project skills yet.</div>}
             {locals?.map((s) => (
               <SkillCard key={s.name} skill={s} scope="project" overrides={globalNames.has(s.name)}

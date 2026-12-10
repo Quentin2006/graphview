@@ -101,7 +101,7 @@ export interface WorkerConfig {
 
 /** Worker ids and the ssh destination: no leading dash, no spaces, no shell metacharacters. */
 export const WORKER_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
-export const WORKER_DEST_RE = /^(?:[A-Za-z0-9_.-]+@)?[A-Za-z0-9_.-]+$/;
+export const WORKER_DEST_RE = /^(?!-)(?:[A-Za-z0-9_.-]+@)?(?!-)[A-Za-z0-9_.-]+$/;
 export const WORKER_MAX_LANES = { min: 1, max: 8 } as const;
 
 /** Why `value` is not a valid worker entry, or null. */

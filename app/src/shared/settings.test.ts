@@ -67,12 +67,17 @@ describe("worker settings", () => {
     expect(checkWorkers([{ ...w, label: " NAS " }])).toEqual({ ok: true, value: [w] });
     expect(checkWorkers([])).toEqual({ ok: true, value: [] });
     expect(checkWorkers([{ ...w, dest: "host.example" }])).toMatchObject({ ok: true });
+    expect(checkWorkers([{ ...w, dest: "user@host" }])).toMatchObject({ ok: true });
+    expect(checkWorkers([{ ...w, dest: "host.example.com" }])).toMatchObject({ ok: true });
   });
 
   it("rejects bad shapes, injection-shaped dests, duplicate ids and out-of-range capacity", () => {
     expect(checkWorkers("nope")).toMatchObject({ ok: false });
     expect(checkWorkers([{ ...w, id: "Bad Id" }])).toMatchObject({ ok: false });
     expect(checkWorkers([{ ...w, dest: "-oProxyCommand=x" }])).toMatchObject({ ok: false });
+    expect(checkWorkers([{ ...w, dest: "-p" }])).toMatchObject({ ok: false });
+    expect(checkWorkers([{ ...w, dest: "-Ffoo" }])).toMatchObject({ ok: false });
+    expect(checkWorkers([{ ...w, dest: "user@-host" }])).toMatchObject({ ok: false });
     expect(checkWorkers([{ ...w, dest: "host; rm -rf /" }])).toMatchObject({ ok: false });
     expect(checkWorkers([{ ...w, label: " " }])).toMatchObject({ ok: false });
     expect(checkWorkers([{ ...w, enabled: "yes" }])).toMatchObject({ ok: false });

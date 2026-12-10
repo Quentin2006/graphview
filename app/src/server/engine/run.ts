@@ -803,7 +803,8 @@ export class LockManager {
 // (e.g. -t"$DIR"/x), other writers (install/dd/rsync/…) and script indirection;
 // upgrade to shell parsing/a sandbox if those bypasses must be closed.
 
-const GIT_BLOCK = /\bgit(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*\s+(commit|push|reset|checkout|switch|branch|merge|rebase|restore|clean|worktree|update-ref)\b/i;
+// fetch is deliberately allowed: it only updates remote-tracking refs, never the user's branch or worktree.
+const GIT_BLOCK = /\bgit(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*\s+(commit|push|pull|reset|checkout|switch|branch|merge|rebase|restore|clean|worktree|update-ref|cherry-pick|revert|tag|am|apply|stash|gc|prune|reflog)\b/i;
 // The attached -t alternative requires preceding whitespace so a path component
 // ending in "t" (my-project/, my-first/) is not mistaken for a -t flag token.
 const OUTSIDE_WRITE = /\b(rm|mv|cp|mkdir|touch|tee|ln)\b[^;&|]*(?:\s|--[A-Za-z][\w-]*=|-[A-Za-z]=|\s-[A-Za-z]*t)['"]*(\/|\.\.['"]*(?:\/|(?=$|[\s;&|)'"`])))/;
@@ -826,7 +827,7 @@ export interface Classified { block?: string; hold?: boolean; lock?: boolean }
 export function classify(command: string): Classified {
   const inner = unwrap(command);
   if (GIT_BLOCK.test(command) || GIT_BLOCK.test(inner))
-    return { block: "the user owns git history; Graphview never commits, pushes, resets, checks out, branches, cleans or edits worktrees/refs" };
+    return { block: "the user owns git history; Graphview never commits, pushes, pulls, resets, checks out, branches, tags, cleans or edits worktrees/refs" };
   if (OUTSIDE_WRITE.test(command) || OUTSIDE_WRITE.test(inner))
     return { block: "the command writes outside the project folder" };
   // Hold and lock are independent: an approved `npm publish` still waits for the graph's command lock.
@@ -877,7 +878,7 @@ ${container ? `
 - You are root in your OWN container; root maps to the host user, so your files stay owned by them. You may \`apt install\` anything you need (no sudo). Each node has its own clone, dependencies and ports, so no per-graph command lock applies.
 - If a tool is missing, add it to \`.graph/Dockerfile\`: the engine rebuilds the image and recreates the container at the next node (the clone survives, running processes do not). Never put secrets there; use \`.graph/container.env\` (gitignored by Graphview).
 - Git is yours in this clone: branches, commits and merges are allowed (no push). Graphview commits and merges for you after submit_output.
-- Serve web apps on 0.0.0.0 and one of the published container ports: 3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888. Host ports are assigned dynamically and read from inspection.` : `- NEVER run git commit, push, reset, checkout, switch, branch, merge, clean, worktree or update-ref: the user owns git history. Blocked commands return an error.
+- Serve web apps on 0.0.0.0 and one of the published container ports: 3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888. Host ports are assigned dynamically and read from inspection.` : `- NEVER run git commit, push, pull, reset, checkout, switch, branch, merge, tag, cherry-pick, revert, stash, am, apply, gc, prune, reflog, clean, worktree or update-ref: the user owns git history. Blocked commands return an error.
 - Commands that touch shared state (install, test, build, migrate, docker) wait for a lock and run one at a time per graph.`}
 - The user may send you steering messages mid-task (they start with "${STEER_PREFIX.trim()}"): read them, adapt your plan, and still finish with submit_output.
 - Your read tool can open image files (png, jpeg, webp, gif) when your model supports images. Reference screenshots named in your task are under .graph/<graph>/refs/; look at them and compare your result to them when relevant. If you cannot see images, rely on the written description in your task.`;

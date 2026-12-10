@@ -43,6 +43,12 @@ const respond = (url: string, body: unknown) => {
   next.resolve({ ok: true, status: 200, statusText: "OK", json: async () => body });
 };
 
+const fail = (url: string, message: string) => {
+  const next = requests(url).shift();
+  if (!next) throw new Error(`no pending request for ${url}`);
+  next.resolve({ ok: false, status: 500, statusText: "Server Error", json: async () => ({ errors: [message] }) });
+};
+
 const flush = async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); };
 
 beforeEach(() => {
@@ -99,5 +105,101 @@ describe("SkillsTab", () => {
     expect(container!.textContent).toContain("b-skill");
     expect(container!.textContent).not.toContain("a-skill");
     expect(select.value).toBe("project-b");
+  });
+
+  it("clears the previous project's skills as soon as another project is selected", async () => {
+    root = createRoot(container!);
+    await act(async () => { root!.render(createElement(SkillsTab, { currentProject: "project-a" })); });
+    respond("/api/projects", projects);
+    await act(async () => {
+      respond("/api/skills", [skill("global-skill", "global")]);
+      respond("/api/projects/project-a/skills/project", [skill("a-skill", "project")]);
+      await flush();
+    });
+    expect(container!.textContent).toContain("a-skill");
+
+    const select = container!.querySelector('select[aria-label="Project for skills"]') as HTMLSelectElement;
+    await act(async () => {
+      select.value = "project-b";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    // Before B answers, A's list must already be gone and the tab must say it is loading.
+    expect(container!.textContent).not.toContain("a-skill");
+    expect(container!.textContent).toContain("Loading…");
+
+    await act(async () => {
+      respond("/api/skills", [skill("global-skill", "global")]);
+      respond("/api/projects/project-b/skills/project", [skill("b-skill", "project")]);
+      await flush();
+    });
+    expect(container!.textContent).toContain("b-skill");
+  });
+
+  it("shows an error state instead of Loading… when the project's skills fail to load", async () => {
+    root = createRoot(container!);
+    await act(async () => { root!.render(createElement(SkillsTab, { currentProject: "project-a" })); });
+    respond("/api/projects", projects);
+    await act(async () => {
+      respond("/api/skills", [skill("global-skill", "global")]);
+      respond("/api/projects/project-a/skills/project", [skill("a-skill", "project")]);
+      await flush();
+    });
+
+    const select = container!.querySelector('select[aria-label="Project for skills"]') as HTMLSelectElement;
+    await act(async () => {
+      select.value = "project-b";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    await act(async () => {
+      fail("/api/skills", "skills are down");
+      await flush();
+    });
+
+    expect(container!.textContent).toContain("skills are down");
+    expect(container!.textContent).toContain("Could not load global skills.");
+    expect(container!.textContent).toContain("Could not load project skills.");
+    expect(container!.textContent).not.toContain("Loading…");
+  });
+
+  it("ignores a remove-triggered reload from the project that was left", async () => {
+    root = createRoot(container!);
+    await act(async () => { root!.render(createElement(SkillsTab, { currentProject: "project-a" })); });
+    respond("/api/projects", projects);
+    await act(async () => {
+      respond("/api/skills", [skill("global-skill", "global")]);
+      respond("/api/projects/project-a/skills/project", [skill("a-skill", "project")]);
+      await flush();
+    });
+
+    const card = () => [...container!.querySelectorAll(".set-skill-card")].find((c) => c.textContent?.includes("a-skill")) as HTMLElement;
+    await act(async () => {
+      [...card().querySelectorAll("button")].find((b) => b.textContent === "Delete")!.click();
+    });
+    await act(async () => { card().querySelector<HTMLButtonElement>("button.danger")!.click(); });
+
+    // The delete is still in flight when the user switches projects.
+    const select = container!.querySelector('select[aria-label="Project for skills"]') as HTMLSelectElement;
+    await act(async () => {
+      select.value = "project-b";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => {
+      respond("/api/skills", [skill("global-skill", "global")]);
+      respond("/api/projects/project-b/skills/project", [skill("b-skill", "project")]);
+      await flush();
+    });
+    expect(container!.textContent).toContain("b-skill");
+
+    // A's delete finishes and reloads from the old closure: it must not touch B's list.
+    await act(async () => {
+      respond("/api/projects/project-a/skills/a-skill", { ok: true });
+      await flush();
+    });
+
+    expect(container!.textContent).toContain("b-skill");
+    expect(container!.textContent).not.toContain("Loading…");
+    expect(requests("/api/skills")).toHaveLength(0);
   });
 });

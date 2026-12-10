@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Graphview — agent orchestration on a graph</title>
+<meta name="description" content="Graphview turns a goal into a graph of short-lived agent sessions: an Architect proposes the graph, you apply it, and the nodes run in dependency order.">
+<script type="module" src="./src/style.js"></script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to main content</a>
+<header class="site"><div class="wrap">
+<nav class="site" aria-label="Main">
+<span class="brand">Graphview</span>
+<ul>
+<li><a href="./" aria-current="page">Home</a></li>
+<li><a href="./docs/">Docs</a></li>
+<li><a href="./install/">Install</a></li>
+<li><a href="./changelog/">Changelog</a></li>
+<li><a href="./demo/">Live demo</a></li>
+<li><a href="https://github.com/Quentin2006/graphview">GitHub</a></li>
+</ul>
+</nav>
+</div></header>
+<main id="main"><div class="wrap">
+<section class="hero">
+<h1>Agent orchestration on a graph</h1>
+<p class="lede">Graphview is a local harness for turning a goal into a graph of short-lived agent sessions. You chat with an Architect, it proposes a graph, you apply it, and the nodes run in dependency order — a few at a time.</p>
+<div class="cta">
+<a class="button" href="./install/">Install Graphview</a>
+<a class="button secondary" href="./docs/">Read the docs</a>
+</div>
+</section>
+<section aria-labelledby="features">
+<h2 id="features">What it does today</h2>
+<div class="grid">
+<article class="card"><h3>Architect chat</h3><p>Describe a goal in chat. The Architect inspects one project and proposes the complete graph; validation rejects cycles, missing upstream inputs, and conflicting parallel outputs. Apply writes <code>.graph/&lt;name&gt;/graph.json</code> — it never commits. Nothing runs until you apply.</p></article>
+<article class="card"><h3>Node kinds</h3><p>Nodes are <code>agent</code>, <code>condition</code>, <code>join</code>, or <code>milestone</code>. Agents write declared output files; conditions choose a declared route; joins merge fork branches back into their parent workspace; the milestone handles the graph-level merge and approval.</p></article>
+<article class="card"><h3>Fork branches &amp; joins</h3><p>An edge with <code>"fork": true</code> starts its own git branch and lane. A join merges those branches into the parent target — a clean merge finishes with no LLM conversation; conflicts or a failed check start a resolver agent.</p></article>
+<article class="card"><h3>Container isolation</h3><p>Nodes with container isolation — the default for agent nodes — run in their own rootless Podman container and lane clone, where they can use git freely but cannot push. Nodes that opt out with <code>isolation: "host"</code>, plus condition and milestone nodes, do not run in a container; host nodes keep a command gate instead.</p></article>
+<article class="card"><h3>Run control</h3><p>After a run starts, the Architect stays on as operator: it tries to fix raised problems itself — edit the graph, restart or message a node, release a held node, pause or resume — and each action appears as a card in its panel. Only problems it cannot fix reach your “needs you” list.</p></article>
+<article class="card"><h3>Survives restarts</h3><p>Runs, questions, and held commands survive crashes and restarts. Sessions have no turn limit: they run until they finish or you pause them. Failed nodes can be retried manually from the inbox once the cause is addressed.</p></article>
+</div>
+</section>
+<section aria-labelledby="start">
+<h2 id="start">Get started</h2>
+<p>Graphview runs locally: clone the repo, build the app, and open it in your browser. The <a href="./install/">install page</a> lists the requirements and the exact commands from the README.</p>
+</section>
+</div></main>
+<footer class="site"><div class="wrap">
+<p>Graphview is MIT-licensed. Source and documentation live in the <a href="https://github.com/Quentin2006/graphview">graphview repository on GitHub</a>. This site describes only what exists in that repository today; planned features are marked as planned.</p>
+</div></footer>
+</body>
+</html>

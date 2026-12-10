@@ -3448,16 +3448,28 @@ export function createRunEngine(opts: RunEngineOptions): {
       }, ctx);
       convId = Number(conv.id);
       created = true;
+      let kept = false;
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
-        d.nodes[nodeId].conversationId = convId;
-        d.nodes[nodeId].conversationStarted = false;
-        d.nodes[nodeId].conversationModel = typeof model === "string" ? null : formatModel(model);
-        d.nodes[nodeId].freshNext = false;
+        const r = d.nodes[nodeId];
+        // A Pause or a Start-fresh Retry that landed while createConversation was in flight has
+        // already bumped the seq (and cleared the conversation): its record wins over this attempt.
+        if (!r || r.seq !== rec.seq || r.status !== "running") return;
+        r.conversationId = convId;
+        r.conversationStarted = false;
+        r.conversationModel = typeof model === "string" ? null : formatModel(model);
+        r.freshNext = false;
         const idx = await tx.doc(NodeIndex, String(convId), String(convId));
         idx.graph = name;
         idx.node = nodeId;
+        kept = true;
       }, ctx);
+      if (!kept) {
+        // Nobody owns the just-created conversation: stop it instead of submitting into it.
+        const orphan = await harness.conversation(convId as never, ctx).catch(() => undefined);
+        await orphan?.abort(ctx).catch(() => {});
+        return;
+      }
       // File-tool roots need the final conversation id; set them for both container and host lanes.
       if (!legacyHostTests()) {
         const graphNow = await readGraph(name);

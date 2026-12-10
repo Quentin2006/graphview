@@ -1705,9 +1705,10 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   /**
    * Commit the lane worktree as a checkpoint (`graphview checkpoint: <node> attempt <n> <kind>`)
-   * and record it on the node record. Uses createCheckpointCommit (git stash create): a commit
-   * object only — index, worktree and HEAD are untouched, so a checkpoint never disturbs
-   * staged/unstaged lane state (restart-resume contract); a clean boundary records HEAD.
+   * and record it on the node record. Uses createCheckpointCommit (temporary index +
+   * commit-tree, capturing untracked files too): a commit object only — the real index,
+   * worktree and HEAD are untouched, so a checkpoint never disturbs staged/unstaged lane
+   * state (restart-resume contract); a clean boundary records HEAD.
    * A start checkpoint is only taken when the
    * current attempt has none yet: pause/check-failure continuations keep the attempt's original
    * start. Failures are notes in the log only — a checkpoint must never fail the node's boundary.

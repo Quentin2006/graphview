@@ -10,6 +10,9 @@ export const NODE_H = 56;
 export const NODE_GAP_X = 40;
 export const ROW_GAP = 44;
 
+/** dagre's order phase recurses once per rank and overflows the stack around 1800 nodes. */
+export const MAX_DAGRE_NODES = 1500;
+
 const BASE_INSET = 12; // .node horizontal padding
 const CHARS_PER_LINE = 28; // ~12.5px font in the title column of a 240px card
 const CHAR_W = 240 / CHARS_PER_LINE;
@@ -67,7 +70,9 @@ export function layoutGraph(graph: Graph, detailRows?: ReadonlyMap<string, numbe
       if (!seen.has(e.from)) g.setEdge(e.from, e.to);
     }
   }
-  dagre.layout(g);
+  // Past the cap keep dagre's rank graph (depth below is a plain topsort) but lay rows out ourselves.
+  const useDagre = g.nodeCount() <= MAX_DAGRE_NODES;
+  if (useDagre) dagre.layout(g);
   const depth = new Map<string, number>();
   for (const id of dagre.graphlib.alg.topsort(g)) {
     depth.set(id, Math.max(-1, ...(g.predecessors(id) ?? []).map((p) => depth.get(p)!)) + 1);
@@ -77,12 +82,13 @@ export function layoutGraph(graph: Graph, detailRows?: ReadonlyMap<string, numbe
   for (const n of graph.nodes) {
     const d = depth.get(n.id)!;
     rows.set(d, [...(rows.get(d) ?? []), n.id]);
-    pos[n.id] = { x: g.node(n.id).x - NODE_W / 2, y: 0 };
+    pos[n.id] = { x: useDagre ? g.node(n.id).x - NODE_W / 2 : 0, y: 0 };
   }
   // row y = cumulative max height of the rows above + gap, so tall cards never overlap the next row
   let y = 20;
   for (const d of [...rows.keys()].sort((a, b) => a - b)) {
     const ids = rows.get(d)!;
+    if (!useDagre) ids.forEach((id, i) => { pos[id]!.x = 20 + i * (NODE_W + NODE_GAP_X); });
     for (const id of ids) pos[id]!.y = y;
     y += Math.max(...ids.map((id) => height[id]!)) + ROW_GAP;
   }

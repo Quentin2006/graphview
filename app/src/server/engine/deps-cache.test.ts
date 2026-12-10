@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -97,7 +97,7 @@ describe("ensureLaneDeps", () => {
     const ready = await lane();
     await mkdir(join(ready, "node_modules", "pkg"), { recursive: true });
     await writeFile(join(ready, "node_modules", "pkg", "index.js"), "deps-for:lock-v1\n");
-    await writeFile(join(ready, "node_modules", ".gv-deps-complete"), "stamped\n");
+    await writeFile(join(ready, "node_modules", ".gv-deps-complete"), `${(await lockfileHash(ready))!}\n`);
     const present = await ensureLaneDeps({ laneDir: ready, dataDir: data, install: fakeInstall(counter) });
     expect(present.status).toBe("present");
     expect(counter.n).toBe(0);
@@ -235,6 +235,70 @@ describe("ensureLaneDeps", () => {
     const retried = await ensureLaneDeps({ laneDir: dir, dataDir: data, install: fakeInstall(counter) });
     expect(retried.status).toBe("installed");
     expect(counter.n).toBe(1);
+  });
+
+  it("a marker naming a different hash is not present: a rewound lane after a lockfile change reinstalls", async () => {
+    const data = await dataDir();
+    const counter = { n: 0 };
+    const dir = await lane("lock-v1");
+    const first = await ensureLaneDeps({ laneDir: dir, dataDir: data, install: fakeInstall(counter) });
+    expect(first.status).toBe("installed");
+    expect((await readFile(join(dir, "node_modules", ".gv-deps-complete"), "utf8")).trim()).toBe(first.hash);
+
+    // Rewind: lockfile changes but the old tree and its marker stay behind.
+    await writeFile(join(dir, "package-lock.json"), "lock-v2");
+    const second = await ensureLaneDeps({ laneDir: dir, dataDir: data, install: fakeInstall(counter) });
+    expect(second.status).toBe("installed");
+    expect(counter.n).toBe(2);
+    expect(await readFile(join(dir, "node_modules", "pkg", "index.js"), "utf8")).toBe("deps-for:lock-v2\n");
+    expect((await readFile(join(dir, "node_modules", ".gv-deps-complete"), "utf8")).trim()).toBe(second.hash);
+    expect(second.hash).not.toBe(first.hash);
+
+    // A marker with arbitrary legacy content is likewise not trusted: the
+    // matching cache entry is copied over it (no reinstall) and restamped.
+    await writeFile(join(dir, "node_modules", ".gv-deps-complete"), "stamped\n");
+    const third = await ensureLaneDeps({ laneDir: dir, dataDir: data, install: fakeInstall(counter) });
+    expect(third).toEqual({ status: "hit", hash: second.hash });
+    expect(counter.n).toBe(2);
+    expect((await readFile(join(dir, "node_modules", ".gv-deps-complete"), "utf8")).trim()).toBe(second.hash);
+  });
+
+  it("sweeps stale hard-kill temp dirs on the next run and keeps fresh ones", async () => {
+    const data = await dataDir();
+    const counter = { n: 0 };
+    const a = await lane();
+    const first = await ensureLaneDeps({ laneDir: a, dataDir: data, install: fakeInstall(counter) });
+    const depsDir = join(data, "deps");
+    const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    async function staleDir(path: string, when?: Date) {
+      await mkdir(path, { recursive: true });
+      await writeFile(join(path, "leftover"), "x");
+      if (when) await utimes(path, when, when);
+    }
+
+    const staleStaging = join(depsDir, `${first.hash}.tmp-dead`);
+    const freshStaging = join(depsDir, `${first.hash}.tmp-live`);
+    await staleDir(staleStaging, old);
+    await staleDir(freshStaging);
+    const staleLaneTmp = join(depsDir, ".lane-tmp", ".gv-tmp-node_modules-dead");
+    await staleDir(staleLaneTmp, old);
+
+    const b = await lane();
+    const staleLane = join(b, ".gv-tmp-node_modules-dead"); // legacy lane-local temp
+    const freshLane = join(b, ".gv-tmp-node_modules-live");
+    await staleDir(staleLane, old);
+    await staleDir(freshLane);
+
+    const hit = await ensureLaneDeps({ laneDir: b, dataDir: data, install: fakeInstall(counter) });
+    expect(hit.status).toBe("hit");
+    expect(existsSync(staleStaging)).toBe(false);
+    expect(existsSync(staleLaneTmp)).toBe(false);
+    expect(existsSync(staleLane)).toBe(false);
+    expect(existsSync(freshStaging)).toBe(true);
+    expect(existsSync(freshLane)).toBe(true);
+    // Lane copies stage outside the lane: no new temp dirs appear in it.
+    expect((await readdir(b)).filter((n) => n.startsWith(".gv-tmp-"))).toEqual([".gv-tmp-node_modules-live"]);
+    expect(await readdir(join(depsDir, ".lane-tmp"))).toEqual([]);
   });
 
   it("prunes oldest entries past the cap", async () => {

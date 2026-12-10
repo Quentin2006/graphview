@@ -48,6 +48,7 @@ async function installRoots(laneDir: string): Promise<InstallRoot[]> {
 
 function hashRoots(roots: InstallRoot[]): string {
   const h = createHash("sha256");
+  h.update(process.version).update("\0"); // native deps differ across Node versions
   for (const r of roots) h.update(r.rel).update("\0").update(r.lock).update("\0").update(r.pkg).update("\0");
   return h.digest("hex");
 }
@@ -74,30 +75,94 @@ async function nodeModulesIn(dir: string): Promise<string[]> {
   return found.sort();
 }
 
-/** A lane tree is complete only when we stamped it after a full install/copy. */
-const treeComplete = (treeDir: string): Promise<boolean> => exists(join(treeDir, TREE_MARKER));
+/**
+ * A lane tree is complete only when its marker names the expected cache hash —
+ * a marker alone is not enough, or a rewound lane keeps stale node_modules
+ * after a lockfile change.
+ */
+const treeComplete = async (treeDir: string, hash: string): Promise<boolean> =>
+  (await readFile(join(treeDir, TREE_MARKER), "utf8").catch(() => "")).trim() === hash;
 
-async function treesComplete(laneDir: string, trees: string[]): Promise<boolean> {
+async function treesComplete(laneDir: string, trees: string[], hash: string): Promise<boolean> {
   if (!trees.length) return false;
-  for (const t of trees) if (!(await treeComplete(join(laneDir, t)))) return false;
+  for (const t of trees) if (!(await treeComplete(join(laneDir, t), hash))) return false;
   return true;
 }
 
+const STALE_TMP_MS = 60 * 60 * 1000;
+
 /**
- * Copy each tree atomically: fully copy beside the destination, then rename into place,
- * so an interrupted copy can never leave a partial tree that looks present. Incomplete
- * destinations are replaced; the temp dir is always cleaned up.
+ * Sweep temp dirs left by a hard-killed run. Age-bounded so a live (slow) copy
+ * is never pulled out from under its owner; when `lockHash` parses a hash out
+ * of the name, an entry whose lock is held is likewise left alone.
  */
-async function copyDeps(fromDir: string, toDir: string, trees: string[]): Promise<void> {
+async function sweepStaleTemps(
+  dir: string,
+  match: (name: string) => boolean,
+  lockDir?: string,
+  lockHash?: (name: string) => string | undefined,
+): Promise<void> {
+  const cutoff = Date.now() - STALE_TMP_MS;
+  for (const name of await readdir(dir).catch(() => [] as string[])) {
+    if (!match(name)) continue;
+    const path = join(dir, name);
+    const st = await stat(path).catch(() => null);
+    if (!st || st.mtimeMs > cutoff) continue;
+    let release: (() => Promise<void>) | undefined;
+    const hash = lockDir && lockHash ? lockHash(name) : undefined;
+    if (hash) {
+      try {
+        release = await acquireFileLock(join(lockDir!, `${hash}.lock`), { waitMs: 0 });
+      } catch {
+        continue; // publisher still working on it
+      }
+    }
+    try {
+      await rm(path, { recursive: true, force: true });
+    } catch {
+      // best effort
+    } finally {
+      await release?.().catch(() => {});
+    }
+  }
+}
+
+/**
+ * Copy each tree atomically: fully copy to a temp dir, stamp the hash marker,
+ * then rename into place, so an interrupted copy can never leave a partial
+ * tree that looks present. Incomplete destinations are replaced; the temp
+ * dir is always cleaned up on the normal path (sweepStaleTemps handles kills).
+ * `tmpBase` keeps lane copies outside the lane worktree, where a leftover
+ * `.gv-tmp-*` dir could be picked up by `git add -A`. On a cross-device
+ * rename the marker is written only after the copy lands.
+ */
+async function copyDeps(
+  fromDir: string,
+  toDir: string,
+  trees: string[],
+  hash: string,
+  tmpBase?: string,
+): Promise<void> {
   for (const rel of trees) {
     const dest = join(toDir, rel);
-    if (await treeComplete(dest)) continue;
+    if (await treeComplete(dest, hash)) continue;
     if (await exists(dest)) await rm(dest, { recursive: true, force: true });
     await mkdir(dirname(dest), { recursive: true });
-    const tmp = join(dirname(dest), `.gv-tmp-${basename(dest)}-${randomUUID()}`);
+    const tmpParent = tmpBase ?? dirname(dest);
+    await mkdir(tmpParent, { recursive: true });
+    const tmp = join(tmpParent, `.gv-tmp-${basename(dest)}-${randomUUID()}`);
     try {
       await cp(join(fromDir, rel), tmp, { recursive: true });
-      await rename(tmp, dest);
+      await rm(join(tmp, TREE_MARKER), { force: true });
+      await writeFile(join(tmp, TREE_MARKER), hash);
+      try {
+        await rename(tmp, dest);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EXDEV") throw e;
+        await rm(join(tmp, TREE_MARKER), { force: true });
+        await cp(tmp, dest, { recursive: true });
+        await writeFile(join(dest, TREE_MARKER), hash);
+      }
     } finally {
       await rm(tmp, { recursive: true, force: true }).catch(() => {});
     }
@@ -164,12 +229,23 @@ export async function ensureLaneDeps(args: {
     if (!roots.length) return { status: "none" };
     hash = hashRoots(roots);
     const trees = roots.map((r) => (r.rel ? join(r.rel, "node_modules") : "node_modules"));
-    if (await treesComplete(args.laneDir, trees)) return { status: "present", hash };
+    if (await treesComplete(args.laneDir, trees, hash)) return { status: "present", hash };
 
     const depsDir = join(args.dataDir, "deps");
     const cacheDir = join(depsDir, hash);
     const maxEntries = args.maxEntries ?? DEFAULT_MAX_ENTRIES;
     await mkdir(depsDir, { recursive: true });
+    // Sweep hard-kill leftovers: publish stagings and lane-copy temps in the
+    // cache, plus any legacy lane-local temps a pre-fix run left in the lane.
+    await sweepStaleTemps(depsDir, (n) => n.includes(".tmp-"), depsDir, (n) => {
+      const h = n.split(".tmp-")[0]!;
+      return /^[0-9a-f]{64}$/.test(h) ? h : undefined;
+    }).catch(() => {});
+    await sweepStaleTemps(join(depsDir, ".lane-tmp"), (n) => n.startsWith(".gv-tmp-")).catch(() => {});
+    for (const root of roots) {
+      const scanDir = root.rel ? join(args.laneDir, root.rel) : args.laneDir;
+      await sweepStaleTemps(scanDir, (n) => n.startsWith(".gv-tmp-")).catch(() => {});
+    }
     // Readers copy under this same per-hash lock, so prune (below) can skip busy entries
     // and a publisher can never rename over an entry mid-copy.
     const release = await acquireFileLock(join(depsDir, `${hash}.lock`), { waitMs: LOCK_WAIT_MS }).catch(
@@ -177,19 +253,19 @@ export async function ensureLaneDeps(args: {
     );
     if (release instanceof Error) return { status: "error", hash, error: release.message };
     try {
-      if (await treesComplete(args.laneDir, trees)) return { status: "present", hash };
+      if (await treesComplete(args.laneDir, trees, hash)) return { status: "present", hash };
       if (await isComplete(cacheDir, hash)) {
         const cached = await nodeModulesIn(cacheDir);
         if (trees.every((t) => cached.includes(t))) {
-          await copyDeps(cacheDir, args.laneDir, trees);
-          if (await treesComplete(args.laneDir, trees)) return { status: "hit", hash };
+          await copyDeps(cacheDir, args.laneDir, trees, hash, join(depsDir, ".lane-tmp"));
+          if (await treesComplete(args.laneDir, trees, hash)) return { status: "hit", hash };
           return { status: "error", hash, error: "cache copy did not complete" };
         }
         // Marker is fine but a tree is missing: don't trust it, reinstall below.
       }
       const install = args.install ?? defaultInstall;
       for (const [i, root] of roots.entries()) {
-        if (await treeComplete(join(args.laneDir, trees[i]!))) continue;
+        if (await treeComplete(join(args.laneDir, trees[i]!), hash)) continue;
         const dir = root.rel ? join(args.laneDir, root.rel) : args.laneDir;
         if (!(await exists(join(dir, "package.json")))) {
           return { status: "error", hash, error: `no package.json in ${dir} for npm ci` };
@@ -203,7 +279,7 @@ export async function ensureLaneDeps(args: {
         await writeFile(join(dir, TREE_MARKER), hash);
       }
       staging = join(depsDir, `${hash}.tmp-${randomUUID()}`);
-      await copyDeps(args.laneDir, staging, trees);
+      await copyDeps(args.laneDir, staging, trees, hash);
       await writeFile(join(staging, MARKER), hash);
       if ((await exists(cacheDir)) && !(await isComplete(cacheDir, hash))) {
         await rm(cacheDir, { recursive: true, force: true }); // leftover from a crash before the marker

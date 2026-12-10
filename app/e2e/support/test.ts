@@ -81,7 +81,7 @@ export const test = base.extend<TestFixtures>({
   }),
   architectApply: async ({ page }, use) => {
     await page.getByRole("button", { name: "Apply", exact: true }).click();
-    await expect(page.getByText("Applied. Review git diff and commit it yourself.")).toBeVisible();
+    await expect(page.getByText("Proposal applied — review git diff and commit it yourself.")).toBeVisible();
   },
   waitFor: async ({}, use) => use(async <T,>(read: () => Promise<T> | T, predicate: (value: T) => boolean, message = "Condition not met before timeout") => {
     let last: T;

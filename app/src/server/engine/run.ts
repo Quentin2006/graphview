@@ -409,11 +409,14 @@ export type RunDocState = {
   previousStatus: GraphStatus | null;
   /** Action log of the Architect's run-control tools, oldest first (capped). */
   actions: ArchitectAction[];
+  /** Latched once a token-budget stop has fired for this run doc, so the view stays "stop"
+   *  even if the mirrored total later drops (e.g. an archived fold changes). */
+  tokenStopLatched?: boolean;
 };
 
 export const RunDoc = defineDocFamily<RunDocState, string>({
   kind: "gv.run", version: 1, scope: "session", family: true,
-  initial: () => ({ runTaskId: null, status: "paused" as const, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [] }),
+  initial: () => ({ runTaskId: null, status: "paused" as const, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false }),
   checkpointWhen: () => false,
 });
 
@@ -577,6 +580,8 @@ export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, pr
     finishedAt: doc.finishedAt ?? null,
     previousStatus: doc.previousStatus ?? null,
     actions: doc.actions ?? [],
+    // Docs that hit a stop before this flag existed carry the note; derive the latch from it.
+    tokenStopLatched: doc.tokenStopLatched ?? (doc.notes ?? []).some((n) => n.startsWith("Token budget stop reached:")),
   };
 }
 
@@ -4422,6 +4427,7 @@ Do the work now.`;
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
       if (d.status !== "running") return;
+      d.tokenStopLatched = true;
       if (!d.notes.some((n) => n.startsWith("Token budget stop reached:"))) d.notes.push(note);
     }, ctx);
     pendingBudgetPauses.add(name);
@@ -4434,7 +4440,8 @@ Do the work now.`;
     if (!doc || !(doc.runTaskId !== null || Object.keys(doc.nodes).length > 0 || doc.status !== "paused")) return null;
     const budgetSettings = runSettings();
     const graphUsage = graphNodeUsage(doc);
-    const graphBudget = graphUsage && budgetSettings.tokenStopAt > 0 && graphUsage.totalTokens > budgetSettings.tokenStopAt ? "stop" as const
+    // Latched stop (flag, or a pre-flag doc's stop note) never downgrades to warn when the total drops.
+    const graphBudget = doc.tokenStopLatched || (graphUsage && budgetSettings.tokenStopAt > 0 && graphUsage.totalTokens > budgetSettings.tokenStopAt) ? "stop" as const
       : graphUsage && budgetSettings.tokenWarnAt > 0 && graphUsage.totalTokens > budgetSettings.tokenWarnAt ? "warn" as const : undefined;
     return {
       status: doc.status,
@@ -4557,6 +4564,7 @@ Do the work now.`;
         const note = tokenStopNote(total.totalTokens, stopAt);
         await harness.commit(async (tx) => {
           const d = await runDoc(tx, name);
+          d.tokenStopLatched = true;
           if (!d.notes.some((n) => n.startsWith("Token budget stop reached:"))) d.notes.push(note);
         }, ctx).catch(() => {});
       }
@@ -4601,13 +4609,34 @@ Do the work now.`;
     async runView(name) { return toView(await readRun(name)); },
 
     async watchRun(name, listener) {
-      const w = await harness.watchDoc(RunDoc, name, ctx);
-      if (!w) { listener(null); return () => Promise.resolve(); }
-      listener(toView(normalizeRunDoc(w.value as RunDocState, projectDir)));
-      w.start(async (call: { kind: string; value?: RunDocState }) => {
-        if (call.kind === "value" && call.value) listener(toView(normalizeRunDoc(call.value, projectDir)));
-      });
-      return () => w.stop().then(() => {});
+      // No run doc yet (first run not started): watchDoc returns undefined and a
+      // no-op stop would strand the subscriber forever — the doc created later
+      // by startRun would never be observed. Poll runView on a short tick until
+      // the doc exists, then hand off to the real watch.
+      let stopped = false;
+      let timer: ReturnType<typeof setInterval> | undefined;
+      let watch: Awaited<ReturnType<typeof harness.watchDoc<RunDocState, string>>> | undefined;
+      const attach = async (): Promise<boolean> => {
+        const w = await harness.watchDoc(RunDoc, name, ctx);
+        if (!w) return false;
+        if (timer) { clearInterval(timer); timer = undefined; }
+        watch = w;
+        listener(toView(normalizeRunDoc(w.value as RunDocState, projectDir)));
+        w.start(async (call: { kind: string; value?: RunDocState }) => {
+          if (call.kind === "value" && call.value) listener(toView(normalizeRunDoc(call.value, projectDir)));
+        });
+        return true;
+      };
+      if (!(await attach()) && !stopped) {
+        listener(null);
+        timer = setInterval(() => { void attach().catch(() => {}); }, 3000);
+        if (typeof timer === "object" && timer && "unref" in timer) (timer as { unref(): void }).unref();
+      }
+      return async () => {
+        stopped = true;
+        if (timer) clearInterval(timer);
+        if (watch) await watch.stop().then(() => {});
+      };
     },
 
     async answerQuestion(name, node, taskId, answer) {

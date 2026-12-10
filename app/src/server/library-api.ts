@@ -27,7 +27,7 @@ export function createGlobalLibraryApi(store: LibraryStore): Hono {
   api.get("/library", async (c) => {
     const q = c.req.query("kind");
     if (q !== undefined && !isLibraryKind(q)) return c.json({ errors: ['kind must be "template" or "part"'] }, 400);
-    return c.json(await store.listScope("global", undefined, q as LibraryKind | undefined));
+    return c.json(await store.listScopeWithBlocked("global", undefined, q as LibraryKind | undefined));
   });
 
   api.get("/library/:kind/:name", async (c) => {
@@ -79,7 +79,7 @@ export function mountProjectLibrary(api: Hono, { projectDir, store }: ProjectLib
   api.get("/library", async (c) => {
     const q = c.req.query("kind");
     if (q !== undefined && !isLibraryKind(q)) return c.json({ errors: ['kind must be "template" or "part"'] }, 400);
-    return c.json(await store.list(projectDir, q as LibraryKind | undefined));
+    return c.json(await store.listWithBlocked(projectDir, q as LibraryKind | undefined));
   });
 
   api.get("/library/:kind/:name", async (c) => {

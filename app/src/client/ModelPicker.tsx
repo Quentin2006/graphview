@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import type { ModelOption } from "../shared/settings.ts";
@@ -22,6 +22,8 @@ export interface ModelPickerProps {
   placeholder?: string;
   /** Accessible label of the trigger. */
   label?: string;
+  /** Shown as a button in the empty state when there are no models at all (opens Settings). */
+  onAddModel?: (invoker: HTMLElement | null) => void;
 }
 
 const SEARCH_THRESHOLD = 8;
@@ -32,12 +34,16 @@ interface Place { left: number; top?: number; bottom?: number; width: number; ma
 
 export function ModelPicker({
   value, onChange, models, allowAuto = false, autoLabel = "Auto", compact = false, disabled = false,
-  placeholder = "Choose a model", label,
+  placeholder = "Choose a model", label, onAddModel,
 }: ModelPickerProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
   const [place, setPlace] = useState<Place | null>(null);
+  const uid = useId().replace(/:/g, "");
+  const listId = `mp-${uid}-list`;
+  const optId = (i: number) => `mp-${uid}-opt-${i}`;
+  const composingRef = useRef(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const pop = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
@@ -136,18 +142,26 @@ export function ModelPicker({
 
   const choose = (e: Entry) => { onChange(e.ref); close(true); };
 
+  // Listbox keyboard (Palette pattern): focus stays on the search input / list container
+  // while arrows move the active descendant (aria-activedescendant); Enter selects it.
   const onKey = (e: ReactKeyboardEvent) => {
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(true); }
-    else if (e.key === "ArrowDown") { e.preventDefault(); setActive((a) => Math.min(entries.length - 1, a + 1)); }
-    else if (e.key === "ArrowUp") { e.preventDefault(); setActive((a) => Math.max(0, a - 1)); }
+    else if (e.key === "ArrowDown") { e.preventDefault(); if (entries.length) setActive((a) => (a + 1) % entries.length); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); if (entries.length) setActive((a) => (a - 1 + entries.length) % entries.length); }
     else if (e.key === "Home" && !searchable) { e.preventDefault(); setActive(0); }
     else if (e.key === "End" && !searchable) { e.preventDefault(); setActive(Math.max(0, entries.length - 1)); }
-    else if (e.key === "Enter") { e.preventDefault(); const en = entries[active]; if (en) choose(en); }
+    else if (e.key === "Enter") {
+      if (e.repeat || composingRef.current || e.nativeEvent.isComposing) return;
+      e.preventDefault();
+      const en = entries[Math.min(active, Math.max(0, entries.length - 1))];
+      if (en) choose(en);
+    }
     else if (e.key === "Tab") close(false);
   };
 
   const onTriggerKey = (e: ReactKeyboardEvent) => {
-    if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); if (!open) openMenu(); }
+    if (e.key === "Escape" && open) { e.preventDefault(); e.stopPropagation(); close(true); }
+    else if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); if (!open) openMenu(); }
   };
 
   let text: string;
@@ -174,9 +188,15 @@ export function ModelPicker({
         <div ref={pop} className="mp-pop" style={style} onKeyDown={onKey}>
           {searchable && (
             <input ref={search} className="txt mp-search" value={query} placeholder="Search models…" spellCheck={false}
-              aria-label="Search models" onChange={(e) => { setQuery(e.target.value); setActive(0); }} />
+              aria-label="Search models" role="combobox" aria-expanded="true" aria-controls={listId}
+              aria-activedescendant={entries.length ? optId(Math.min(active, entries.length - 1)) : undefined}
+              onChange={(e) => { setQuery(e.target.value); setActive(0); }}
+              onCompositionStart={() => { composingRef.current = true; }}
+              onCompositionEnd={() => { composingRef.current = false; }} />
           )}
-          <div ref={list} className="mp-list" role="listbox" tabIndex={-1} style={{ maxHeight: place ? place.maxHeight - (searchable ? 44 : 0) : undefined }}>
+          <div ref={list} id={listId} className="mp-list" role="listbox" tabIndex={-1}
+            aria-activedescendant={entries.length ? optId(Math.min(active, entries.length - 1)) : undefined}
+            style={{ maxHeight: place ? place.maxHeight - (searchable ? 44 : 0) : undefined }}>
             {unavailable && (
               <div className="mp-note">
                 <b>{value}</b> is not available: its provider is not signed in or no longer lists it.
@@ -186,7 +206,7 @@ export function ModelPicker({
               idx++;
               const i = idx;
               return (
-                <div data-i={i} role="option" aria-selected={value === null}
+                <div data-i={i} id={optId(i)} role="option" aria-selected={value === null}
                   className={`mp-item${i === active ? " active" : ""}${value === null ? " sel" : ""}`}
                   onMouseMove={() => setActive(i)} onClick={() => choose(entries[i]!)}>
                   <span className="mp-name">{autoLabel}</span>
@@ -201,7 +221,7 @@ export function ModelPicker({
                   const i = idx;
                   const m = en.model!;
                   return (
-                    <div key={en.key} data-i={i} role="option" aria-selected={m.ref === value}
+                    <div key={en.key} data-i={i} id={optId(i)} role="option" aria-selected={m.ref === value}
                       className={`mp-item${i === active ? " active" : ""}${m.ref === value ? " sel" : ""}`}
                       title={m.ref} onMouseMove={() => setActive(i)} onClick={() => choose(en)}>
                       <span className="mp-name">{m.name}</span>
@@ -217,7 +237,10 @@ export function ModelPicker({
                 })}
               </div>
             ))}
-            {!entries.length && <div className="mp-empty">{models.length ? "No models match." : "No models yet. Sign in or add an endpoint in Settings."}</div>}
+            {!entries.length && (models.length
+              ? <div className="mp-empty">No models match.</div>
+              : <div className="mp-empty">No models yet.{onAddModel && <>{" "}
+                  <button type="button" className="sm" onClick={(e) => { setOpen(false); onAddModel(e.currentTarget); }}>Add a model in Settings</button></>}</div>)}
           </div>
         </div>,
         document.body,

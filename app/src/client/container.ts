@@ -81,6 +81,39 @@ export function browserHostPort(inspection: LaneInspection | null, containerPort
   return first ? first.hostPort! : null;
 }
 
+/** Exact published host port for one container port, or null (no fallback chain, unlike browserHostPort). */
+export function hostPortForContainerPort(inspection: LaneInspection | null, containerPort: number): number | null {
+  return inspection?.published?.find((p) => p.containerPort === containerPort && p.hostPort !== null)?.hostPort ?? null;
+}
+
+/** The six branches of the Container tab. Pure selector so the state machine is testable without React. */
+export type ContainerTabState = "none" | "host" | "loading" | "missing" | "error" | "up";
+
+/**
+ * Pick the Container tab branch from live-record + fetch-outcome facts.
+ * Precedence: host, then no-lane, then a valid inspection (wins over stale error/missing flags so a
+ * failed background poll keeps the last good data), then not-yet-settled, then the settled outcome.
+ */
+export function containerTabState(input: {
+  isolation?: NodeIsolation;
+  lane?: string | null;
+  inspection?: LaneInspection | null;
+  /** A fetch for this lane has settled (success, 404/empty, or error). */
+  settled?: boolean;
+  /** Last settled outcome was a 404 or an empty 200. */
+  missing?: boolean;
+  /** Last settled outcome was a non-404 failure (already humanized by the caller). */
+  error?: string;
+}): ContainerTabState {
+  if (input.isolation === "host") return "host";
+  if (!input.lane) return "none";
+  if (input.inspection?.name) return "up";
+  if (!input.settled) return "loading";
+  if (input.missing) return "missing";
+  if (input.error) return "error";
+  return "loading";
+}
+
 /** Labels for the process name of a listening socket when `ss` has no user. */
 export function portProcess(port: ListeningPort): string {
   return port.process?.trim() || "unknown process";

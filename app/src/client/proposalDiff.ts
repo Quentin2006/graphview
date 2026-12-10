@@ -78,30 +78,38 @@ export function edgeDiffStatus(key: string, edges: EdgeDiff[]): DiffStatus {
   return edges.find((e) => e.key === key)?.status ?? "unchanged";
 }
 
-/** Short counts legend: "+2 · ~1 · −1" (zeros omitted; empty means no changes). */
+/** Compact counts legend with the same numbers as diffCountsText: node counts as symbols, edge total appended. */
 export function diffLegend(d: GraphDiff): string {
+  if (d.isNew) return d.counts.added ? `+${d.counts.added}` : "";
   const parts: string[] = [];
-  const edgeChanges = d.edges.reduce((acc, e) => {
-    if (e.status !== "unchanged") acc[e.status] = (acc[e.status] ?? 0) + 1;
-    return acc;
-  }, {} as Record<string, number>);
-  const added = d.counts.added + (edgeChanges.added ?? 0);
-  const removed = d.counts.removed + (edgeChanges.removed ?? 0);
-  const changed = d.counts.changed + (edgeChanges.changed ?? 0);
-  if (added) parts.push(`+${added}`);
-  if (changed) parts.push(`~${changed}`);
-  if (removed) parts.push(`−${removed}`);
-  return parts.join(" · ");
+  if (d.counts.added) parts.push(`+${d.counts.added}`);
+  if (d.counts.changed) parts.push(`~${d.counts.changed}`);
+  if (d.counts.removed) parts.push(`−${d.counts.removed}`);
+  const edgeChanges = d.edges.filter((e) => e.status !== "unchanged").length;
+  if (parts.length) {
+    if (edgeChanges) parts.push(`${edgeChanges} edge${edgeChanges === 1 ? "" : "s"} changed`);
+    return parts.join(" · ");
+  }
+  const edgeParts: string[] = [];
+  for (const status of ["added", "changed", "removed"] as const) {
+    const n = d.edges.filter((e) => e.status === status).length;
+    if (n) edgeParts.push(`${n} edge ${status}`);
+  }
+  return edgeParts.join(" · ");
 }
 
-/** Human count summary for the proposal card. */
+/** Human count summary for the proposal card: node changes, plus the edge-change total when both exist. */
 export function diffCountsText(d: GraphDiff): string {
   if (d.isNew) return `new graph · ${d.counts.added} nodes`;
   const parts: string[] = [];
   if (d.counts.added) parts.push(`${d.counts.added} added`);
   if (d.counts.changed) parts.push(`${d.counts.changed} changed`);
   if (d.counts.removed) parts.push(`${d.counts.removed} removed`);
-  if (parts.length) return parts.join(" · ");
+  if (parts.length) {
+    const edgeChanges = d.edges.filter((e) => e.status !== "unchanged").length;
+    if (edgeChanges) parts.push(`${edgeChanges} edge${edgeChanges === 1 ? "" : "s"} changed`);
+    return parts.join(" · ");
+  }
   // Edge-only changes (e.g. a route-only edit) are structural too; node counts above stay node-only.
   const edgeParts: string[] = [];
   for (const status of ["added", "changed", "removed"] as const) {
@@ -156,13 +164,35 @@ export function listItems(v: unknown): string[] {
 /** Field labels for the detail panel. */
 export function fieldLabel(field: string): string {
   const labels: Record<string, string> = {
-    prompt: "Prompt", title: "Title", input: "Input files", output: "Output files", check: "Check",
+    prompt: "Prompt", title: "Title", input: "Input files", output: "Output files", check: "Output check",
     model: "Model", kind: "Kind", skills: "Skills", join: "Join", condition: "Condition routes",
     summary: "Summary",
     goal: "Goal", fork: "Fork", label: "Label", route: "Route",
     isolation: "Isolation", mounts: "Host mounts",
   };
   return labels[field] ?? field;
+}
+
+/**
+ * Expand input/output object changes into subfield changes (files/check/summary) so a
+ * check-only output change renders before → after instead of a files-only list.
+ * shortcut: mirrors GraphNodeEditor's previewFieldChanges (not exported; editor untouched) — dedupe when next touching it.
+ */
+export function expandFieldChanges(changes: FieldChange[]): FieldChange[] {
+  const same = (x: unknown, y: unknown) => JSON.stringify(x) === JSON.stringify(y);
+  return changes.flatMap((c) => {
+    if (c.field !== "output" && c.field !== "input") return [c];
+    const b = (c.before ?? {}) as { files?: string[]; check?: string | null; summary?: unknown };
+    const a = (c.after ?? {}) as { files?: string[]; check?: string | null; summary?: unknown };
+    // Already-expanded files-only changes carry arrays, not objects: no subfields to extract.
+    if (Array.isArray(c.before) || Array.isArray(c.after)) return [c];
+    const out: FieldChange[] = [];
+    if (!same(b.files, a.files)) out.push({ field: c.field, before: b.files, after: a.files });
+    if (c.field === "output" && !same(b.check ?? undefined, a.check ?? undefined))
+      out.push({ field: "check", before: b.check ?? undefined, after: a.check ?? undefined });
+    if (c.field === "output" && !same(b.summary, a.summary)) out.push({ field: "summary", before: b.summary, after: a.summary });
+    return out.length ? out : [c];
+  });
 }
 
 /** Whether a field should render as a line diff rather than compact before/after values. */
@@ -188,7 +218,9 @@ export function mountSeverity(m: MountChange): "warning" | "quiet" {
  * Flatten an access change into prominent UI flags. Host isolation and rw mounts
  * are warnings; returning to container isolation and ro/removed mounts are quiet.
  */
-export function accessFlags(c: AccessChange): AccessFlag[] {
+export function accessFlags(c: AccessChange & { afterIsolation?: GraphNode["isolation"] }): AccessFlag[] {
+  // Mounts land differently on host nodes (no container); callers enrich with the node's after isolation when it did not itself change.
+  const host = (c.isolation?.after ?? c.afterIsolation) === "host";
   const out: AccessFlag[] = [];
   if (c.isolation) {
     const after = c.isolation.after ?? "container";
@@ -206,7 +238,7 @@ export function accessFlags(c: AccessChange): AccessFlag[] {
     out.push({
       id: `${c.id}:mount:${i}`, kind: "mount", severity: mountSeverity(m),
       text: mountText(m),
-      detail: m.status === "added" ? "New host path mounted into this node's container."
+      detail: m.status === "added" ? (host ? "New host path mounted on this machine for this node." : "New host path mounted into this node's container.")
         : m.status === "changed" ? "Changed mount path mode or reason."
           : "Host mount removed from this node.",
     });
@@ -216,5 +248,6 @@ export function accessFlags(c: AccessChange): AccessFlag[] {
 
 /** All access flags of a proposed graph, in proposed-node order then removed nodes. */
 export function graphAccessFlags(diff: GraphDiff): AccessFlag[] {
-  return diffGraphAccess(diff).flatMap(accessFlags);
+  const byId = new Map(diff.nodes.map((n) => [n.id, n.after?.isolation ?? n.before?.isolation]));
+  return diffGraphAccess(diff).flatMap((c) => accessFlags({ ...c, afterIsolation: byId.get(c.id) }));
 }

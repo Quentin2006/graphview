@@ -47,7 +47,8 @@ test("@visual advanced workflow screens 15–22", async ({ page, createGraph, ap
   expect(current.graph.edges).toHaveLength(5);
   await architectSend("Add a small documentation node named proposal-note that writes proposal.md, connected after finish.");
   await expect(page.getByRole("heading", { name: "Proposal v2" })).toBeVisible();
-  await page.getByRole("button", { name: "Review changes" }).click();
+  // Proposal arrival auto-enters Proposed mode; the card button now reads Back to current graph.
+  await expect(page.getByRole("button", { name: "Back to current graph" })).toBeVisible();
   await expect(page.locator(".node")).toHaveCount(6);
   await expect(page.getByRole("group", { name: /^Edge from/, includeHidden: true })).toHaveCount(6);
   await expect(page.getByRole("group", { name: "Edge from finish to proposal-note", includeHidden: true })).toHaveCount(1);

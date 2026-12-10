@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Graph } from "../shared/types.ts";
 import { diffGraph, lineDiff, type EdgeDiff } from "../shared/graphdiff.ts";
-import { accessFlags, collapseUnchanged, compactValue, diffBackEdges, diffCountsText, diffLegend, edgeDiffStatus, fieldLabel, graphAccessFlags, isPromptField, listItems, mergeForDiff, mountSeverity, mountText, nodeDecoration } from "./proposalDiff.ts";
+import { accessFlags, collapseUnchanged, compactValue, diffBackEdges, diffCountsText, diffLegend, edgeDiffStatus, expandFieldChanges, fieldLabel, graphAccessFlags, isPromptField, listItems, mergeForDiff, mountSeverity, mountText, nodeDecoration } from "./proposalDiff.ts";
 
 const node = (id: string, title = id, extra: Record<string, unknown> = {}) => ({
   id, title, prompt: `prompt for ${id}`, input: { files: [] }, output: { files: [], summary: true as const }, ...extra,
@@ -69,8 +69,10 @@ describe("decorations", () => {
     expect(edgeDiffStatus("a→b", edges)).toBe("changed");
     expect(edgeDiffStatus("b→c", edges)).toBe("added");
     expect(edgeDiffStatus("c→a", edges)).toBe("unchanged");
-    expect(diffLegend(d)).toBe("+2 · ~1");
-    expect(diffCountsText(d)).toBe("1 added");
+    expect(diffLegend(d)).toBe("+1 · 2 edges changed");
+    expect(diffCountsText(d)).toBe("1 added · 2 edges changed");
+    expect(diffCountsText(diffGraph(graph([node("a")], [{ from: "a", to: "a", label: "x" }]),
+      graph([node("a", "A")], [{ from: "a", to: "a", label: "y" }])))).toBe("1 changed · 1 edge changed");
     const changed = diffGraph(graph([node("a")]), graph([node("a", "A")]));
     expect(diffCountsText(changed)).toBe("1 changed");
     expect(diffCountsText(diffGraph(graph([node("a")]), graph([])))).toBe("1 removed");
@@ -79,8 +81,28 @@ describe("decorations", () => {
     const routeOnly = diffGraph(graph([node("a"), node("b")], [{ from: "a", to: "b", label: "x", route: "pass" }]),
       graph([node("a"), node("b")], [{ from: "a", to: "b", label: "x", route: "fail" }]));
     expect(diffCountsText(routeOnly)).toBe("1 edge changed");
-    expect(diffLegend(routeOnly)).toBe("~1");
+    expect(diffLegend(routeOnly)).toBe("1 edge changed");
     expect(diffLegend(diffGraph(before, before))).toBe("");
+  });
+});
+
+describe("expandFieldChanges", () => {
+  it("expands a check-only output change into a check subfield", () => {
+    const before = { files: ["a.md"], summary: true };
+    const out = expandFieldChanges([{ field: "output", before, after: { ...before, check: "echo ok" } }]);
+    expect(out).toEqual([{ field: "check", before: undefined, after: "echo ok" }]);
+    expect(fieldLabel("check")).toBe("Output check");
+  });
+
+  it("expands files/summary and keeps added-node output check", () => {
+    const out = expandFieldChanges([{ field: "output", before: undefined, after: { files: ["b.md"], summary: false, check: "make test" } }]);
+    expect(out.map((c) => c.field)).toEqual(["output", "check", "summary"]);
+    expect(out.find((c) => c.field === "check")?.after).toBe("make test");
+  });
+
+  it("leaves non-io fields and already-expanded files changes alone", () => {
+    expect(expandFieldChanges([{ field: "title", before: "a", after: "b" }])).toEqual([{ field: "title", before: "a", after: "b" }]);
+    expect(expandFieldChanges([{ field: "output", before: ["a.md"], after: ["b.md"] }])).toEqual([{ field: "output", before: ["a.md"], after: ["b.md"] }]);
   });
 });
 
@@ -164,6 +186,23 @@ describe("proposal access changes", () => {
     const removed = diffGraph(graph([node("a", "a", { mounts: [{ path: "/gone", mode: "rw", why: "old thing" }] })]), graph([node("a")]));
     expect(graphAccessFlags(removed)[0]!.severity).toBe("warning");
     expect(accessFlags({ id: "x", mounts: [] })).toEqual([]);
+  });
+
+  it("words added mounts for host nodes vs container nodes", () => {
+    const mount = { path: "/srv/data", mode: "rw" as const, why: "writes there" };
+    const hostDiff = diffGraph(
+      graph([node("a", "a", { isolation: "host" })]),
+      graph([node("a", "a", { isolation: "host", mounts: [mount] })]),
+    );
+    expect(graphAccessFlags(hostDiff)[0]!.detail).toContain("mounted on this machine for this node");
+    const containerDiff = diffGraph(graph([node("a")]), graph([node("a", "a", { mounts: [mount] })]));
+    expect(graphAccessFlags(containerDiff)[0]!.detail).toContain("mounted into this node's container");
+    const newlyHost = diffGraph(
+      graph([node("a")]),
+      graph([node("a", "a", { isolation: "host", mounts: [mount] })]),
+    );
+    const mountFlag = graphAccessFlags(newlyHost).find((f) => f.kind === "mount");
+    expect(mountFlag!.detail).toContain("on this machine");
   });
 
   it("formats mount text and severity", () => {

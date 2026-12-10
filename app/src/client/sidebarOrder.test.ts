@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { graphTitle, humanizeGraphId } from "../shared/graphTitle.ts";
 import type { GraphSummary, ProjectSummary } from "./api.ts";
-import { graphRank, graphStatusKind, isFinishedGraph, isSnoozedActive, partitionGraphs, relativeTime, searchGraphs, sortGraphs, splitFlatGraphs, splitGraphs } from "./sidebarOrder.ts";
+import { firstSearchResult, graphRank, graphStatusKind, isFinishedGraph, isNeverRunGraph, isSnoozedActive, partitionGraphs, relativeTime, searchGraphs, sortGraphs, splitFlatGraphs, splitGraphs } from "./sidebarOrder.ts";
 
 const g = (name: string, status = "draft", extra: Partial<GraphSummary> = {}): GraphSummary => ({
   name, status, goal: "", version: 1, counts: {}, needYou: 0, ...extra,
@@ -252,5 +252,44 @@ describe("sidebar search", () => {
   it("returns no results for a blank query or no matches", () => {
     expect(searchGraphs(projects, lists, " ")).toEqual([]);
     expect(searchGraphs(projects, lists, "nothing here")).toEqual([]);
+  });
+
+  it("matches by project name, returning that project's graphs", () => {
+    const names = searchGraphs(projects, lists, "project b").map((e) => `${e.project.id}/${e.graph.name}`);
+    expect(names.sort()).toEqual(["b/legacy_api-setup", "b/setup"]);
+    expect(searchGraphs(projects, lists, "project a").map((e) => e.graph.name)).toEqual(["setup"]);
+  });
+
+  it("matches by goal", () => {
+    const goalGraph = g("plain-id", "draft", { goal: "Rotate the staging keys weekly" });
+    const lists2 = { a: [goalGraph], b: [] };
+    expect(searchGraphs(projects, lists2, "staging keys")).toEqual([{ project: a, graph: goalGraph }]);
+  });
+
+  it("folds accents on both the needle and the haystacks", () => {
+    const cafe = g("plain", "draft", { title: "Café menu", goal: "Zürich rollout" });
+    const lists2 = { a: [cafe], b: [] };
+    expect(searchGraphs(projects, lists2, "cafe")).toEqual([{ project: a, graph: cafe }]);
+    expect(searchGraphs(projects, lists2, "CAFÉ")).toEqual([{ project: a, graph: cafe }]);
+    expect(searchGraphs(projects, lists2, "zurich")).toEqual([{ project: a, graph: cafe }]);
+    expect(searchGraphs(projects, lists2, "menu")).toEqual([{ project: a, graph: cafe }]);
+  });
+
+  it("firstSearchResult is the Enter target: first entry or null", () => {
+    const hit = searchGraphs(projects, lists, "api");
+    expect(firstSearchResult(hit)).toEqual(hit[0]);
+    expect(firstSearchResult([])).toBeNull();
+    expect(firstSearchResult(searchGraphs(projects, lists, "nothing here"))).toBeNull();
+  });
+});
+
+describe("never-run graphs (no run doc to Finish)", () => {
+  it("covers meta drafts (version 0) and never-started graphs (status draft), not started ones", () => {
+    expect(isNeverRunGraph(g("a", "draft", { version: 0, draft: true }))).toBe(true);
+    expect(isNeverRunGraph(g("a", "draft", { version: 3 }))).toBe(true);
+    expect(isNeverRunGraph(g("a", "paused", { version: 0 }))).toBe(true);
+    expect(isNeverRunGraph(g("a", "paused", { version: 2 }))).toBe(false);
+    expect(isNeverRunGraph(g("a", "running", { version: 2 }))).toBe(false);
+    expect(isNeverRunGraph(g("a", "finished", { version: 2 }))).toBe(false);
   });
 });

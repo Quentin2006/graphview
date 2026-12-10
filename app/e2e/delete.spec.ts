@@ -6,6 +6,7 @@ async function confirmDelete(page: import("@playwright/test").Page, title: strin
   await page.getByRole("button", { name: `Delete graph ${title}` }).click();
   const confirmation = page.getByText(`Delete “${title}”?`, { exact: true });
   await expect(confirmation).toBeVisible();
+  await page.waitForTimeout(400); // confirm grace guard eats sub-350ms clicks (double-click protection)
   await confirmation.locator("..") // confirmbox parent
     .getByRole("button", { name: "Delete", exact: true }).click();
 }

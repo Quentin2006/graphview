@@ -399,14 +399,14 @@ describe("validatePart", () => {
 describe("library API", () => {
   it("serves global CRUD, project overrides and the reserved graph name through Hono", async () => {
     const app = createApp({ projectDir, library: store });
-    expect(await call(app, "GET", "/library")).toEqual({ status: 200, body: [] });
+    expect(await call(app, "GET", "/library")).toEqual({ status: 200, body: { items: [], blocked: [] } });
     const put = await call(app, "PUT", "/library/templates/http-one", {
       title: "HTTP one", description: "Saved over HTTP", version: 1, graph: templateEntry("http-one").graph,
     });
     expect(put.status).toBe(200);
     expect(put.body).toMatchObject({ kind: "template", name: "http-one", id: "template:http-one", scope: "global", source: "graphview" });
     expect((await call(app, "GET", "/library/templates/http-one")).body).toMatchObject({ title: "HTTP one" });
-    expect((await call(app, "GET", "/library?kind=part")).body).toEqual([]);
+    expect((await call(app, "GET", "/library?kind=part")).body).toEqual({ items: [], blocked: [] });
     expect((await call(app, "PUT", "/library/widgets/x", templateEntry("x"))).status).toBe(400);
     expect((await call(app, "PUT", "/library/templates/Bad", templateEntry("Bad"))).status).toBe(400);
 
@@ -417,7 +417,7 @@ describe("library API", () => {
     });
     expect(local.body).toMatchObject({ scope: "project", overridesGlobal: true });
     expect((await call(app, "GET", `${base}/library/templates/http-one`)).body).toMatchObject({ title: "Local one" });
-    expect((await call(app, "GET", `${base}/library`)).body.map((s: any) => s.id)).toEqual(["template:http-one"]);
+    expect((await call(app, "GET", `${base}/library`)).body.items.map((s: any) => s.id)).toEqual(["template:http-one"]);
 
     expect((await call(app, "DELETE", `${base}/library/templates/http-one`)).status).toBe(200);
     expect((await call(app, "GET", `${base}/library/templates/http-one`)).body).toMatchObject({ title: "HTTP one" });
@@ -427,6 +427,45 @@ describe("library API", () => {
     const reserved = await call(app, "POST", "/graphs", { name: "library", goal: "x" });
     expect(reserved.status).toBe(400);
     expect(reserved.body.errors.join(" ")).toMatch(/reserved/);
+  });
+
+  it("exposes blocked ids on the global and project list routes", async () => {
+    const app = createApp({ projectDir, library: store });
+    const gdir = join(configDir, "library", "templates");
+    mkdirSync(gdir, { recursive: true });
+    writeFileSync(join(gdir, "gtbad.json"), "{not json\n");
+    writeFileSync(join(gdir, "shadowed.json"), "{not json\n");
+    const pdir = join(projectDir, ".graph", "library", "templates");
+    mkdirSync(pdir, { recursive: true });
+    writeFileSync(join(pdir, "ptbad.json"), "{not json\n");
+    await store.save("template", templateEntry("shadowed", { title: "Project shadowed" }), { scope: "project", projectDir });
+
+    const globalList = await call(app, "GET", "/library?kind=template");
+    expect(globalList.status).toBe(200);
+    expect(globalList.body.items).toEqual([]);
+    expect(globalList.body.blocked).toEqual(["template:gtbad", "template:shadowed"]);
+
+    const pid = (await (await app.request("/api/projects")).json())[0].id;
+    const base = `/projects/${pid}`;
+    const projectList = await call(app, "GET", `${base}/library?kind=template`);
+    expect(projectList.body.items.map((s: any) => s.id)).toEqual(["template:shadowed"]);
+    // The valid project entry wins over the bad global one, so "shadowed" is not blocked here.
+    expect(projectList.body.blocked).toEqual(["template:gtbad", "template:ptbad"]);
+    expect((await call(app, "GET", `${base}/library?kind=part`)).body).toEqual({ items: [], blocked: [] });
+  });
+
+  it("answers 400 (not 500) when creating a graph from a malformed template", async () => {
+    const app = createApp({ projectDir, library: store });
+    const dir = join(projectDir, ".graph", "library", "templates");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "broken.json"), "{not json\n");
+    const res = await call(app, "POST", "/graphs", { goal: "x", template: "broken" });
+    expect(res.status).toBe(400);
+    expect(res.body.errors.join(" ")).toMatch(/template "broken" is unreadable:/);
+    expect(res.body.errors.join(" ")).toMatch(/invalid JSON/);
+    const missing = await call(app, "POST", "/graphs", { goal: "x", template: "no-such" });
+    expect(missing.status).toBe(400);
+    expect(missing.body.errors.join(" ")).toMatch(/no template named "no-such"/);
   });
 
   it("stamps a user origin on HTTP PUTs, ignoring a forged client origin", async () => {

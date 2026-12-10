@@ -213,3 +213,8 @@
 @media (max-width: 759px) and (prefers-reduced-motion: reduce) {
   #inbox.sidebar, .drawer-backdrop { transition: none; animation: none; }
 }
+
+/* ≤640px: header exports move to the palette actions (App adds them there). */
+@media (max-width: 640px) {
+  header .header-export { display: none; }
+}

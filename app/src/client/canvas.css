@@ -102,7 +102,7 @@
 .node .t .dot { margin-top: 5px; }
 .node .tt { min-width: 0; white-space: normal; overflow-wrap: anywhere; word-break: normal; }
 .node .s { padding-left: 15px; font-size: 11px; color: var(--muted); line-height: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.node.waiting { opacity: 0.8; }
+.node.waiting .s { color: var(--muted); }
 
 /* skipped: a route not taken — muted grey and faded, never a failure */
 .node.skipped { opacity: var(--skip-opacity); --card-dash: 4 3; --card-style: dashed; }
@@ -148,7 +148,7 @@
   background: var(--bg);
 }
 .elabel.hot { color: var(--muted); }
-.elabel.plain { opacity: 0.55; }
+.elabel.plain { opacity: 1; color: color-mix(in srgb, var(--muted) 72%, var(--bg)); }
 /* route edges show their route name; chosen routes are accented, untaken routes dimmed */
 .elabel.route { color: color-mix(in srgb, var(--accent-text) 75%, var(--muted)); }
 .elabel.route.chosen { color: var(--accent-text); }
@@ -161,7 +161,7 @@
   box-shadow: none;
 }
 .react-flow__controls-button {
-  width: 28px; height: 28px; min-height: 0; padding: 0; display: flex; align-items: center; justify-content: center;
+  width: 36px; height: 36px; min-height: 0; padding: 0; display: flex; align-items: center; justify-content: center;
   background: transparent; color: var(--muted); border: 0; border-radius: 0;
   border-bottom: 1px solid var(--line-soft);
 }

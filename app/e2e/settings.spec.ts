@@ -33,7 +33,8 @@ test("settings tabs, Copilot access, run validation and durable preferences", as
   await field.press("Enter");
   await expect(dialog.getByRole("alert").first()).toBeVisible();
   await expect.poll(async () => (await api.json<{ maxAttempts: number }>("/api/settings/run")).maxAttempts).toBe(Number(validValue));
-  await expect(field).toHaveValue(badValue);
+  // Invalid values revert to the last persisted value (alert stays).
+  await expect(field).toHaveValue(validValue);
 
   await dialog.getByRole("button", { name: "Containers", exact: true }).click();
   const body = dialog.locator(".set-body");

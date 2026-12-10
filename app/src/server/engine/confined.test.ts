@@ -1,8 +1,8 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ConfineError, listFilesTool, readFileTool, resolveInside, searchTool } from "./confined.ts";
+import { ConfineError, listFilesTool, nodeEditFile, nodeWriteFile, readFileTool, resolveInRoots, resolveInside, searchTool, setNodeFileRoots } from "./confined.ts";
 
 let dir: string;
 
@@ -55,6 +55,39 @@ describe("Architect tool confinement", () => {
     expect(Date.now() - t0).toBeLessThan(5000);
     // The worker was terminated; later searches still work.
     expect(await searchTool(dir, "answer")).toContain("src/app.ts:1");
+  });
+
+  it("refuses writes through a dangling symlink (final or intermediate component)", async () => {
+    const base = mkdtempSync(join(tmpdir(), "graphview-confined-write-"));
+    const ws = join(base, "ws"), outside = join(base, "outside");
+    mkdirSync(ws); mkdirSync(outside);
+    symlinkSync(join(outside, "pwned.txt"), join(ws, "evil")); // dangling: target does not exist
+    symlinkSync(join(outside, "newdir"), join(ws, "sub")); // dangling intermediate dir
+    setNodeFileRoots(9901, { readRoots: [ws], writeRoots: [ws] });
+    try {
+      await rejects(() => resolveInRoots([ws], "evil", true, ws), /symlink/);
+      await rejects(() => nodeWriteFile(9901, "evil", "escaped!\n", ws), /symlink/);
+      await rejects(() => resolveInRoots([ws], "sub/evil.txt", true, ws), /symlink/);
+      await rejects(() => nodeWriteFile(9901, "sub/evil.txt", "escaped!\n", ws), /symlink/);
+      await rejects(() => nodeEditFile(9901, "evil", "a", "b", ws), /symlink/);
+    } finally { setNodeFileRoots(9901, undefined); }
+    expect(existsSync(join(outside, "pwned.txt"))).toBe(false);
+    expect(existsSync(join(outside, "newdir"))).toBe(false);
+  });
+
+  it("still writes and edits ordinary files inside the write roots", async () => {
+    const base = mkdtempSync(join(tmpdir(), "graphview-confined-write-"));
+    const ws = join(base, "ws");
+    mkdirSync(ws);
+    setNodeFileRoots(9902, { readRoots: [ws], writeRoots: [ws] });
+    try {
+      await nodeWriteFile(9902, "nested/new.txt", "hello\n", ws);
+      expect(readFileSync(join(ws, "nested/new.txt"), "utf8")).toBe("hello\n");
+      await nodeWriteFile(9902, "nested/new.txt", "again\n", ws);
+      expect(readFileSync(join(ws, "nested/new.txt"), "utf8")).toBe("again\n");
+      await nodeEditFile(9902, "nested/new.txt", "again", "edited", ws);
+      expect(readFileSync(join(ws, "nested/new.txt"), "utf8")).toBe("edited\n");
+    } finally { setNodeFileRoots(9902, undefined); }
   });
 
   it("rejects glob escapes in list_files and search", async () => {

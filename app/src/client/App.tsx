@@ -204,6 +204,7 @@ function LibraryDialog({ projectId, hasGraphs, onClose, onUseTemplate, insertDis
   const [savingTpl, setSavingTpl] = useState(false);
   const [savedNote, setSavedNote] = useState("");
   const [importError, setImportError] = useState("");
+  const [importUrl, setImportUrl] = useState("");
   const [importing, setImporting] = useState(false);
   const importRef = useRef<HTMLInputElement>(null);
   const downOnBackdrop = useRef(false);
@@ -333,6 +334,18 @@ function LibraryDialog({ projectId, hasGraphs, onClose, onUseTemplate, insertDis
       setImportError(e instanceof ApiError ? e.errors.join("; ") : humanError(e));
     } finally { setImporting(false); }
   };
+  const onImportUrl = async () => {
+    const url = importUrl.trim();
+    if (!projectId || importing || !url) return;
+    setImportError(""); setImporting(true);
+    try {
+      const result = await projectApi(projectId).importGraphFromUrl(url);
+      if (onOpenGraph) onOpenGraph(projectId, result.name);
+      else { onAnnounce?.(`Imported graph ${result.title}`); onClose(); }
+    } catch (e) {
+      setImportError(e instanceof ApiError ? e.errors.join("; ") : humanError(e));
+    } finally { setImporting(false); }
+  };
   return (
     <div className="set-backdrop"
       onMouseDown={(e) => { downOnBackdrop.current = e.target === e.currentTarget; }}
@@ -382,6 +395,10 @@ function LibraryDialog({ projectId, hasGraphs, onClose, onUseTemplate, insertDis
               <button type="button" className="sm" disabled={!projectId || !currentGraph} onClick={openSaveTemplate}>Save current graph as template…</button>
               <input ref={importRef} type="file" accept=".json,application/json" style={{ display: "none" }} aria-label="Import graph bundle file" onChange={(e) => { void onImportFile(e.currentTarget); }} />
               <button type="button" className="sm" disabled={!projectId || importing} onClick={() => importRef.current?.click()}>{importing ? "Importing…" : "Import graph bundle…"}</button>
+              <input aria-label="Import graph from URL" placeholder="https://example.com/graph.json" value={importUrl} disabled={!projectId || importing}
+                onChange={(e) => setImportUrl(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter") void onImportUrl(); }} />
+              <button type="button" className="sm" disabled={!projectId || importing || !importUrl.trim()} onClick={() => void onImportUrl()}>{importing ? "Importing…" : "Import from URL"}</button>
               {!currentGraph && <span className="set-help">Open a saved graph to save it as a template.</span>}
             </div>
             {savedNote && <div className="set-note">{savedNote}</div>}

@@ -37,6 +37,7 @@ import { decideHost, originAllowed, type RemoteConfig } from "./remote.ts";
 import { setIsolationSettingsProvider } from "./engine/run.ts";
 import { systemGitRunner } from "./engine/gitflow.ts";
 import { analyzeLanes } from "../shared/lanes.ts";
+import { fetchGraphFromUrl } from "./url-import.ts";
 import { defaultOmarchyThemeDir, readOmarchyTheme } from "./omarchy.ts";
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
@@ -67,6 +68,8 @@ interface ProjectContext {
   library: LibraryStore;
   /** Scheduled graph runs; shared by every project router, scoped by `projectId` per record. Absent: routes answer 503. */
   automations?: AutomationService | null;
+  /** Fetch used by import-from-URL; tests inject a stub. Default: global fetch. */
+  importFetch?: typeof fetch;
 }
 
 export interface AppOptions {
@@ -92,6 +95,8 @@ export interface AppOptions {
   remote?: RemoteConfig;
   /** Active Omarchy theme directory; defaults to the standard active-theme path. */
   omarchyThemeDir?: string;
+  /** Fetch used by import-from-URL; tests inject a stub. Default: global fetch. */
+  importFetch?: typeof fetch;
 }
 
 /** A steering message to a node is at most this long. */
@@ -124,7 +129,7 @@ const sampleGraph = (name: string): Graph => ({
 });
 
 /** The graph routes of one project, relative to its mount point (/graphs, /graphs/:name/...). */
-function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultModel, resolveArchitectModel, models, settings, skills, library, automations }: ProjectContext): Hono {
+function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultModel, resolveArchitectModel, models, settings, skills, library, automations, importFetch }: ProjectContext): Hono {
     // One write per graph at a time: an approve, PUT or run cannot land between another's checks and write.
     const pendingOps = new Map<string, Promise<unknown>>();
     const keyed = <T>(name: string, fn: () => Promise<T>): Promise<T> => {
@@ -554,11 +559,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
     // Import a graph bundle: validate the supplied graph, sanitize + unique-ify its name (like
     // duplicate), and write a fresh graph.json + meta {title} only. Body { graph } (a bare graph
     // object is also accepted). An invalid graph is a 400 before anything is written.
-    api.post("/graphs/import", async (c) => {
-      let body: unknown;
-      try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
-      const raw = (typeof body === "object" && body !== null && !Array.isArray(body) && "graph" in body)
-        ? (body as { graph?: unknown }).graph : body;
+    const importRecord = (c: Context, raw: unknown) => {
       if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
         return c.json({ errors: ["graph must be an object"] }, 400);
       }
@@ -583,6 +584,28 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         }
         return c.json({ name: newName, title }, 201);
       });
+    };
+    api.post("/graphs/import", async (c) => {
+      let body: unknown;
+      try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
+      const raw = (typeof body === "object" && body !== null && !Array.isArray(body) && "graph" in body)
+        ? (body as { graph?: unknown }).graph : body;
+      return importRecord(c, raw);
+    });
+
+    // Import from URL: fetch a graph JSON under the strict policy in url-import.ts
+    // (https only, timeout, size cap, private-host rejection, re-validated redirects),
+    // then validate it exactly like a direct import before anything is written. Body { url }.
+    api.post("/graphs/import/url", async (c) => {
+      let body: unknown;
+      try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
+      const url = (typeof body === "object" && body !== null && !Array.isArray(body)) ? (body as { url?: unknown }).url : undefined;
+      if (typeof url !== "string") return c.json({ errors: ["url must be a string"] }, 400);
+      const fetched = await fetchGraphFromUrl(url, importFetch ?? fetch);
+      if (!fetched.ok) return c.json({ errors: fetched.errors }, fetched.status);
+      const raw = (typeof fetched.value === "object" && fetched.value !== null && !Array.isArray(fetched.value) && "graph" in fetched.value)
+        ? (fetched.value as { graph?: unknown }).graph : fetched.value;
+      return importRecord(c, raw);
     });
 
     // Switch the Architect of a graph to another model. Pi Durable can reconfigure a conversation's model in place,
@@ -1371,7 +1394,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
   return api;
 }
 
-export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, skills = new SkillStore(), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] } }: AppOptions): GraphviewApp {
+export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, skills = new SkillStore(), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch }: AppOptions): GraphviewApp {
   const app = new Hono() as GraphviewApp;
 
   // Local-only by default: refuse requests addressed to any other host name (DNS rebinding).
@@ -1401,7 +1424,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   const resolveArchitectModel = settings ? () => settings.settings.resolveArchitectModel() : undefined;
   const models = settings?.models;
   const runtimeSettings = settings?.settings;
-  const defaultApi = buildGraphApi({ projectId: projectId(projectDir), projectDir, engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, library, automations });
+  const defaultApi = buildGraphApi({ projectId: projectId(projectDir), projectDir, engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, library, automations, importFetch });
 
   // Without a registry (tests), the single project is the one given.
   const registry: Pick<Projects, "list" | "add" | "remove"> & { get(id: string): Promise<{ summary: ProjectSummary; projectDir: string; engine: Engine | null } | null> } = projects ?? (() => {
@@ -1508,7 +1531,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
     } else {
       let entry = subApps.get(pid);
       if (!entry || entry.engine !== handle.engine || entry.dir !== handle.projectDir) {
-        entry = { engine: handle.engine, dir: handle.projectDir, app: buildGraphApi({ projectId: pid, projectDir: handle.projectDir, engine: handle.engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, library, automations }) };
+        entry = { engine: handle.engine, dir: handle.projectDir, app: buildGraphApi({ projectId: pid, projectDir: handle.projectDir, engine: handle.engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, library, automations, importFetch }) };
         subApps.set(pid, entry);
       }
       sub = entry.app;

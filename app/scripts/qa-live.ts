@@ -7,6 +7,7 @@ import { createApp } from "../src/server/app.ts";
 import { createEditGraphHandler, createProposeHandler, readArchitect } from "../src/server/architect.ts";
 import { createEngine } from "../src/server/engine/engine.ts";
 import { createGraphviewModels } from "../src/server/engine/models.ts";
+import { assertQaOutput, QA_OUTPUT_FILE, waitForRunDone } from "./qa-live-verify.ts";
 
 // Exit codes are intentionally distinct for automation.
 const EXIT = { usage: 2, unsafe: 3, provider: 4, smoke: 5, cleanup: 6 } as const;
@@ -124,20 +125,14 @@ try {
   }
   if (!proposal) throw new Error("Architect proposal deadline exceeded");
   graph = proposal.graph;
-  // Approve/apply, create local PR, start a real run.
+  // Approve/apply, create local PR, start a real run. The expected output must not pre-exist:
+  // only the run may create it, so its presence/content below proves the run produced it.
+  const output = join(project, QA_OUTPUT_FILE);
+  if (existsSync(output)) throw new Error(`${QA_OUTPUT_FILE} already exists before the run; refusing to verify a pre-existing file`);
   await apiCheck(app, `/api/graphs/${graphName}/proposal/approve`, "POST", {});
   await apiCheck(app, `/api/graphs/${graphName}/run`, "POST", {});
-  let runSeen = false;
-  while (Date.now() < deadline) {
-    const live = await apiCheck(app, `/api/graphs/${graphName}`);
-    if (live.live) { runSeen = true; break; }
-    await sleep(1000);
-  }
-  if (!runSeen) throw new Error("run did not become live");
-  // Add a benign file during the run, then verify it exists and remove it.
-  const output = join(project, "qa-live-output.txt");
-  writeFileSync(output, "qa live ok\n");
-  if (readFileSync(output, "utf8") !== "qa live ok\n") throw new Error("QA output verification failed");
+  await waitForRunDone(() => apiCheck(app, `/api/graphs/${graphName}`), { deadline, sleep });
+  assertQaOutput(existsSync(output) ? readFileSync(output, "utf8") : null);
   rmSync(output);
   if (existsSync(output)) throw new Error("QA output cleanup failed");
   console.log(`QA live completed: providers=${providerOutcomes.length}, graphNodes=${graph.nodes.length}, editedWhileRunning=${editWhileBusy}`);

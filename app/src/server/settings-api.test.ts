@@ -497,6 +497,26 @@ describe("POST /endpoints/probe", () => {
     expect(gw.requests).toHaveLength(0);
   });
 
+  it("rejects an oversized body without buffering it all", async () => {
+    const chunk = new Uint8Array(1_000_000).fill(97);
+    // 10 MB of chunks, no content-length: the reader must stop once the 5 MB cap is crossed.
+    for (const headers of [{ "content-type": "application/json" }, { "content-type": "application/json", "content-length": "10000000" }] as Record<string, string>[]) {
+      let pulls = 0;
+      let cancelled = false;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(ctrl) { pulls++; if (pulls > 10) ctrl.close(); else ctrl.enqueue(chunk.slice()); },
+        cancel() { cancelled = true; },
+      });
+      const doFetch = vi.fn<typeof fetch>().mockResolvedValue(new Response(stream, { headers }));
+      mount({ fetch: doFetch });
+      const r = await call("POST", "/endpoints/probe", { baseUrl: "https://example.com/v1" });
+      expect(r.status).toBe(502);
+      expect(r.body.errors[0]).toBe("the model list is too large");
+      expect(cancelled).toBe(true);
+      expect(pulls).toBeLessThan(11);
+    }
+  });
+
   it("maps failures to 502 with a message that has no secret", async () => {
     const denied = await fakeGateway((_req, res) => { res.statusCode = 401; res.end("nope"); });
     const r1 = await call("POST", "/endpoints/probe", { baseUrl: denied.baseUrl, apiKey: SECRET });

@@ -339,9 +339,20 @@ function Composer({ value, onChange, onSend, onDispatch, onSendAlt, placeholder,
     }
     return false;
   };
+  // Effective upload limits from Settings -> Run limits; the hook's defaults apply until they load (or on failure).
+  const [runLimits, setRunLimits] = useState<{ maxAttachments?: number; maxBytes?: number }>({});
+  useEffect(() => {
+    if (!attachments) return;
+    const ac = new AbortController();
+    getSettings(ac.signal)
+      .then((s) => setRunLimits({ maxAttachments: s.run?.maxAttachments, maxBytes: s.run?.uploadMaxBytes }))
+      .catch(() => { /* keep the defaults; the server still enforces its settings */ });
+    return () => ac.abort();
+  }, [attachments]);
   const att = useAttachments({
     upload: upload ?? (() => Promise.reject(new Error("uploads are not available here"))),
     blockedReason: attachments ? blockedReason : "Attachments are not available here",
+    ...runLimits,
   });
   const drop = useDropZone(att.addFiles);
   const { setMessage } = att;

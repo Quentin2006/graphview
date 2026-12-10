@@ -19,7 +19,7 @@ import { raisedMarkers, statusNote, weaveActions, type Block, type StepsBlock } 
 import { ModelPicker } from "./ModelPicker.tsx";
 import { GraphNodeEditor } from "./GraphNodeEditor.tsx";
 import { getSettings, useModels, type ModelOption } from "./settingsApi.ts";
-import { FRESH_RETRY_TITLE, lastModelErrorLine, resumeNotice, retryLabels } from "./resume.ts";
+import { FRESH_RETRY_TITLE, lastModelErrorLine, providerCooldownLines, resumeNotice, retryLabels } from "./resume.ts";
 import { filterMentions, insertMention, mentionQueryAt, splitMentions, type MentionQuery } from "./mentions.ts";
 import { ContainerView, PrChip } from "./ContainerView.tsx";
 import { HtmlPreview } from "./HtmlPreview.tsx";
@@ -945,13 +945,15 @@ function useNow(active: boolean): number {
 }
 
 /** Amber notice above the steering composer while the node reconnects to the model. */
-function ResumeNotice({ live }: { live: LiveNode }) {
-  const now = useNow(!!live.resumeAt);
-  const text = resumeNotice(live, now);
+function ResumeNotice({ live, providerCooldowns }: { live: LiveNode; providerCooldowns?: Record<string, string> }) {
+  const cooldownUntil = live.model ? providerCooldowns?.[live.model] : undefined;
+  const now = useNow(!!live.resumeAt || (!!cooldownUntil && Date.parse(cooldownUntil) > Date.now()));
+  const text = resumeNotice(live, now, providerCooldowns);
   if (!text) return null;
+  const lines = providerCooldownLines(providerCooldowns, now);
   return <div className="card attn resume">
-    <div className="chead"><I.Alert /><h4>Reconnecting to the model</h4></div>
-    <div className="cbody">{text}</div>
+    <div className="chead"><I.Alert /><h4>{live.quotaParked ? "Waiting for provider quota" : "Reconnecting to the model"}</h4></div>
+    <div className="cbody">{text}{lines.length ? <><br />{lines.join(" · ")}</> : null}</div>
   </div>;
 }
 
@@ -1116,13 +1118,15 @@ const NODE_TABS: { id: NodePanelTab; label: string }[] = [
  * Node chat. The header shows the node's model: editable (auto = graph default) for waiting/failed nodes,
  * read-only (node.model ?? graph.defaultModel) otherwise. A change calls client.setNodeModel, then `onAction`.
  */
-export function NodePanel({ client, graph, node, status, live, graphPr, inbox, onAction, onBack, onDismissToCanvas, onAnnounce, onRunGraph, onOpenSettings, readOnly = false, graphRunning, graphKey, hidden = false }: {
+export function NodePanel({ client, graph, node, status, live, graphPr, providerCooldowns, inbox, onAction, onBack, onDismissToCanvas, onAnnounce, onRunGraph, onOpenSettings, readOnly = false, graphRunning, graphKey, hidden = false }: {
   client: ProjectApi;
   graph: Graph; node: GraphNode; status: RunNodeStatus; live: (LiveNode & LiveConditionFields) | null;
   readOnly?: boolean;
   /** The whole graph is running: hide Edit (an already-open editor still relies on the server 409 backstop). */
   graphRunning?: boolean;
   graphPr?: GraphPrInfo;
+  /** Active per-provider quota cooldown ends (ISO), keyed by model ref. */
+  providerCooldowns?: Record<string, string>;
   inbox: LiveInboxItem[]; onAction: () => void; onBack: () => void;
   /** Phone sheet swipe-down target (back to the canvas); absent falls back to onBack. */
   onDismissToCanvas?: () => void;
@@ -1407,9 +1411,12 @@ export function NodePanel({ client, graph, node, status, live, graphPr, inbox, o
     </div>;
   } else if (status === "skipped") {
     composer = <SkippedNote />;
+  } else if (status === "waiting" && live?.model && providerCooldowns?.[live.model] && Date.parse(providerCooldowns[live.model]!) > Date.now()) {
+    // A waiting node may be blocked only by its provider's cooldown: show why instead of nothing.
+    composer = <ResumeNotice live={live} providerCooldowns={providerCooldowns} />;
   } else if (status === "running") {
     composer = <>
-      {live?.resumeAt && <ResumeNotice live={live} />}
+      {(live?.resumeAt || (live?.model && providerCooldowns?.[live.model] && Date.parse(providerCooldowns[live.model]!) > Date.now())) && live && <ResumeNotice live={live} providerCooldowns={providerCooldowns} />}
       <Composer value={steer} onChange={setSteer} ariaLabel="Steer this node"
         onSend={() => sendSteer(steerMode)}
         onSendAlt={() => sendSteer(steerMode === "queue" ? "interrupt" : "queue")}

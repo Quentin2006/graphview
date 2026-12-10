@@ -14,17 +14,18 @@ test("folder browser adds a project, opens its graph in scope, then removes only
   await page.getByRole("button", { name: "Projects", exact: true }).click();
   const menu = page.getByRole("menu", { name: "Projects" });
   await menu.getByRole("menuitem", { name: "Add project" }).click();
-  // The initial asynchronous browse populates the path input; wait for that listing
-  // before typing, otherwise its response can replace the path we just entered.
-  await expect(page.getByRole("button", { name: "Add this folder: home", exact: true })).toBeEnabled();
+  // The initial asynchronous browse populates the path input (now the default project's
+  // parent); wait for that listing before typing, otherwise its response can replace
+  // the path we just entered.
   const pathInput = page.getByRole("textbox", { name: "Folder path" });
+  await expect.poll(async () => pathInput.inputValue()).not.toBe("");
   await pathInput.fill(server.projectDir);
   await pathInput.press("Enter");
-  await expect(page.getByRole("button", { name: "Add this folder: project", exact: true })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Add project", exact: true })).toBeEnabled();
   const folder = page.locator("button.dir").filter({ hasText: "scratch-project" });
   await expect(folder).toBeVisible();
   await folder.click();
-  await page.getByRole("button", { name: "Add this folder: scratch-project" }).click();
+  await page.getByRole("button", { name: "Add project", exact: true }).click();
   await expect.poll(async () => (await api.json<Array<{ path: string }>>("/api/projects")).some((p) => p.path === scratchPath)).toBe(true);
   const added = (await api.json<Array<{ id: string; path: string }>>("/api/projects")).find((p) => p.path === scratchPath)!;
   expect(added.id).not.toBe(original.id);

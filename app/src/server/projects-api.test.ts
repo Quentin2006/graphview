@@ -141,7 +141,7 @@ describe("projects API", () => {
 
     const del = await app.request(`${base}/graphs/alpha`, json("DELETE"));
     expect(del.status).toBe(200);
-    expect(await del.json()).toEqual({ ok: true });
+    expect(await del.json()).toEqual({ ok: true, trashId: expect.any(String) });
     expect(await names(base)).toEqual([]);
     expect((await app.request(`${base}/graphs/alpha`, json("DELETE"))).status).toBe(404);
     expect(engines.get(otherDir)?.forgotten).toEqual(["alpha"]);
@@ -196,6 +196,20 @@ describe("projects API", () => {
     const big = await app.request(`${base}/graphs`, json("POST", { name: "x", goal: "g".repeat(2 * 1024 * 1024) }));
     expect(big.status).toBe(413);
     expect(await names(base)).toEqual([]);
+  });
+
+  it("reports /api/fs/info: git, graph count, and already-added", async () => {
+    mkdirSync(join(thirdDir, ".git"), { recursive: true });
+    mkdirSync(join(thirdDir, ".graph", "one"), { recursive: true });
+    writeFileSync(join(thirdDir, ".graph", "one", "graph.json"), "{}");
+    mkdirSync(join(thirdDir, ".graph", "empty"), { recursive: true });
+    const info = async (path: string) =>
+      (await (await app.request(`/api/fs/info?path=${encodeURIComponent(path)}`)).json()) as
+        { exists: boolean; isGit: boolean; graphCount: number; added: boolean };
+    expect(await info(thirdDir)).toEqual({ exists: true, isGit: true, graphCount: 1, added: false });
+    expect(await info(otherDir)).toEqual({ exists: true, isGit: false, graphCount: 0, added: true });
+    expect(await info(join(thirdDir, "nope"))).toEqual({ exists: false, isGit: false, graphCount: 0, added: false });
+    expect((await app.request("/api/fs/info?path=relative")).status).toBe(400);
   });
 
   it("serves a single project when no registry is passed", async () => {

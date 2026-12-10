@@ -274,6 +274,41 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
 
   api.get("/providers", async (c) => c.json(await Promise.all(providerList().map(statusOf))));
 
+  // Candidate-key check before storing: the same models-list URL/headers the refresh paths use
+  // (live-models-others.ts for anthropic/openai/endpoints, live-models.ts for OpenCode). Validation
+  // runs before persisting, so an auth rejection leaves any previous credential exactly as it was.
+  // 401/403 is the definitive-rejection pattern (cf. isAuthModelFailure in engine/run.ts); anything
+  // else (network throw, timeout, 5xx, …) is "unreachable" — the key is saved unverified.
+  const checkCandidateKey = async (p: Provider, key: string): Promise<"ok" | "auth" | "unreachable" | "skip"> => {
+    let url: string;
+    let headers: Record<string, string>;
+    const ep = settings.endpoint(p.id);
+    if (ep) {
+      if (ep.keyless) return "skip"; // fixture/local keyless endpoints: never gate the save on a probe
+      url = `${ep.baseUrl}/models`;
+      headers = endpointListHeaders(ep.api, key);
+    } else if (p.id === "anthropic") {
+      url = "https://api.anthropic.com/v1/models?limit=1000";
+      headers = { "x-api-key": key, "anthropic-version": "2023-06-01" };
+    } else if (p.id === "openai") {
+      url = "https://api.openai.com/v1/models";
+      headers = { authorization: `Bearer ${key}` };
+    } else if (p.id === "opencode-go") {
+      url = "https://opencode.ai/zen/go/v1/models";
+      headers = { authorization: `Bearer ${key}` };
+    } else if (p.id === "opencode") {
+      url = "https://opencode.ai/zen/v1/models";
+      headers = { authorization: `Bearer ${key}` };
+    } else return "skip";
+    try {
+      const res = await doFetch(url, { headers, signal: AbortSignal.timeout(probeTimeout), redirect: "manual" });
+      if (res.ok) return "ok";
+      return res.status === 401 || res.status === 403 ? "auth" : "unreachable";
+    } catch {
+      return "unreachable"; // never logged: error text can carry request fragments
+    }
+  };
+
   api.put("/providers/:id/key", async (c) => {
     const p = providerOr404(c);
     if (!p) return bad(c, "no such provider", 404);
@@ -281,10 +316,14 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
     if (!b) return bad(c, "body must be a JSON object like {\"key\": \"...\"}");
     if (!p.auth.apiKey) return bad(c, `${p.name} has no API-key sign-in; use the login route`);
     const key = checkApiKey(b.key);
+    const verdict = await checkCandidateKey(p, key);
+    if (verdict === "auth") return bad(c, `That API key was rejected (${p.name}) — check it and try again`);
     await store.modify(p.id, async () => ({ type: "api_key", key }));
     const status = await statusOf(p);
     refreshProvider(p.id);
-    return c.json(status);
+    return c.json(verdict === "unreachable"
+      ? { ...status, warning: "Saved, but couldn't verify the key (provider unreachable)" }
+      : status);
   });
 
   api.delete("/providers/:id/credential", async (c) => {

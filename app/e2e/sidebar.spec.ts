@@ -84,7 +84,7 @@ test("New graph with several projects starts a draft in the picked project, not 
   // With more than one usable project the header button opens the Projects popover.
   const sidebar = page.getByRole("navigation", { name: "Projects and activity" });
   await sidebar.getByRole("button", { name: "New graph", exact: true }).click();
-  const menu = page.getByRole("menu", { name: "Projects" });
+  const menu = page.getByRole("menu", { name: "New graph in" });
   await expect(menu).toBeVisible();
   // Picking a project in "new graph" intent starts a draft there (was: silently switched scope).
   await menu.getByRole("menuitem", { name: "second-project" }).click();
@@ -95,6 +95,6 @@ test("New graph with several projects starts a draft in the picked project, not 
   // a project only switches scope, with no draft panel.
   await page.reload();
   await page.getByRole("button", { name: "Projects", exact: true }).click();
-  await menu.getByRole("menuitem", { name: "second-project" }).click();
+  await page.getByRole("menu", { name: "Projects" }).getByRole("menuitem", { name: "second-project" }).click();
   await expect(page.locator("h2").filter({ hasText: "New graph" })).toHaveCount(0);
 });

@@ -268,6 +268,42 @@ describe("provider credentials", () => {
     expect((await call("PUT", "/providers/openai/key", { nokey: 1 })).status).toBe(400);
     expect((await call("PUT", "/providers/openai-codex/key", { key: "abc" })).status).toBe(400); // OAuth only
   });
+
+  it("PUT key rejected by the provider (401) is a 400 and keeps the previous credential", async () => {
+    const OLD = "sk-old-SECRET-0123456789";
+    await built.store.modify("openai", async () => ({ type: "api_key", key: OLD }));
+    const seen: { url: string; auth: string | null }[] = [];
+    mount({
+      fetch: vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        seen.push({ url: String(input), auth: new Headers(init?.headers).get("authorization") });
+        return new Response(JSON.stringify({ error: { message: "bad key" } }), { status: 401, headers: { "content-type": "application/json" } });
+      }) as typeof fetch,
+    });
+    const r = await call("PUT", "/providers/openai/key", { key: SECRET });
+    expect(r.status).toBe(400);
+    expect(r.body.errors[0]).toContain("rejected");
+    expect(r.text).not.toContain(SECRET);
+    expect(seen).toEqual([{ url: "https://api.openai.com/v1/models", auth: `Bearer ${SECRET}` }]);
+    expect(await built.store.read("openai")).toMatchObject({ type: "api_key", key: OLD }); // previous key untouched
+  });
+
+  it("PUT key persists with a warning when the provider is unreachable", async () => {
+    mount({ fetch: vi.fn(async () => { throw new Error("network forbidden"); }) as typeof fetch });
+    const r = await call<ProviderStatus & { warning?: string }>("PUT", "/providers/openai/key", { key: SECRET });
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ id: "openai", configured: true, authType: "api_key", source: "stored credential" });
+    expect(r.body.warning).toContain("couldn't verify");
+    expect(r.text).not.toContain(SECRET);
+    expect(await built.store.read("openai")).toMatchObject({ type: "api_key", key: SECRET });
+  });
+
+  it("PUT key accepted by the provider saves without a warning", async () => {
+    mount({ fetch: vi.fn(async () => Response.json({ data: [] })) as typeof fetch });
+    const r = await call<ProviderStatus & { warning?: string }>("PUT", "/providers/openai/key", { key: SECRET });
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ id: "openai", configured: true, authType: "api_key" });
+    expect(r.body.warning).toBeUndefined();
+  });
 });
 
 describe("notify webhook settings", () => {

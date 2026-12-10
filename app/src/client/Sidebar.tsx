@@ -131,10 +131,12 @@ export interface SidebarProps {
   railAlert: "failed" | "attention" | null;
   /** Receives the clicked Settings button so the dialog can return focus to it. */
   onOpenSettings: (invoker: HTMLElement) => void;
-  /** App polite live-region announcer (pin/snooze outcomes). */
-  onAnnounce?: (msg: string) => void;
+  /** App polite live-region announcer (pin/snooze outcomes); optional toast action renders an Undo-style button. */
+  onAnnounce?: (msg: string, action?: { label: string; run: () => void | Promise<void> }) => void;
   /** Open the ⌘K palette (keyboard only now; no sidebar chip). */
   onOpenPalette?: () => void;
+  /** App registers the delayed-finish requester here so the header Finish button reuses the same 5s undo toast. */
+  finishRequestRef?: { current: ((req: { projectId: string; name: string; title: string }) => void) | null };
   /** Open the Library (templates + parts) dialog. */
   onOpenLibrary?: () => void;
   /** Open the keyboard-shortcuts dialog (? button in the footer/rail). */
@@ -146,11 +148,20 @@ export interface SidebarProps {
   loadingLists?: boolean;
   /** Retry loading projects + graph lists (sidebar Retry button). */
   onRetryLoad?: () => void;
+  /** Bump (from App's header crumb) to open the Projects popover; nonce so repeat clicks reopen. */
+  openProjectsNonce?: number;
 }
 
 const baseName = (p: string) => p.split("/").filter(Boolean).pop() ?? "/";
+const normPath = (s: string) => (s.length > 1 ? s.replace(/\/+$/, "") : s);
+const parentOf = (s: string) => { const m = normPath(s); const i = m.lastIndexOf("/"); return i <= 0 ? "/" : m.slice(0, i); };
 
-function AddProject({ onAdded, onCancel }: { onAdded: (p: ProjectSummary) => void; onCancel: () => void }) {
+interface FsInfo { exists: boolean; isGit: boolean; graphCount: number; added: boolean }
+
+/** Add-project picker as a centered modal dialog (not squeezed into the popover). */
+function AddProject({ onAdded, onCancel, initialDir }: {
+  onAdded: (p: ProjectSummary) => void; onCancel: () => void; initialDir?: string;
+}) {
   const [listing, setListing] = useState<BrowseResult | null>(null);
   const [input, setInput] = useState("");
   const [hidden, setHidden] = useState(false);
@@ -158,6 +169,8 @@ function AddProject({ onAdded, onCancel }: { onAdded: (p: ProjectSummary) => voi
   const [browseError, setBrowseError] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [trail, setTrail] = useState<string[]>([]);
+  const [info, setInfo] = useState<FsInfo | null>(null);
   const seq = useRef(0);
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -168,67 +181,117 @@ function AddProject({ onAdded, onCancel }: { onAdded: (p: ProjectSummary) => voi
       const r = await api.browse(target, showHidden);
       if (id !== seq.current) return; // a newer navigation superseded this one
       setListing(r); setInput(r.path);
+      setTrail((prev) => {
+        if (!prev.length) return [r.path];
+        const at = prev.indexOf(r.path);
+        if (at >= 0) return prev.slice(0, at + 1);
+        if (parentOf(prev[prev.length - 1]!) === r.path) return prev.slice(0, -1);
+        return [...prev, r.path];
+      });
       if (listRef.current) listRef.current.scrollTop = 0;
     } catch (e) {
       if (id !== seq.current) return;
-      setBrowseError(errText(e)); // keep the last good listing
+      // Bogus path: clear the stale listing so Add cannot add the wrong folder.
+      setBrowseError(errText(e)); setListing(null); setInfo(null);
     } finally {
       if (id === seq.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void go(undefined, false);
+    void go(initialDir, false);
     return () => { seq.current++; };
-  }, [go]);
+  }, [go, initialDir]);
 
+  const listingPath = listing?.path;
+  useEffect(() => {
+    if (!listingPath) { setInfo(null); return; }
+    let dead = false;
+    fetch(`/api/fs/info?path=${encodeURIComponent(listingPath)}`)
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(r.statusText))))
+      .then((d: FsInfo) => { if (!dead) setInfo(d); })
+      .catch(() => { if (!dead) setInfo(null); });
+    return () => { dead = true; };
+  }, [listingPath]);
+
+  const canAdd = !!listing && !loading && normPath(input.trim()) === normPath(listing.path);
   const add = async () => {
-    if (busy || !listing) return;
+    if (busy || !canAdd || !listing) return;
     setBusy(true); setError("");
     try { onAdded(await api.addProject(listing.path)); }
     catch (e) { setError(errText(e)); }
     finally { setBusy(false); }
   };
-  const name = listing ? baseName(listing.path) : "";
+  const summary = info ? [
+    info.isGit ? "git repo" : null,
+    `${info.graphCount} ${info.graphCount === 1 ? "graph" : "graphs"}`,
+    info.added ? "already added" : "not added yet",
+  ].filter(Boolean).join(" · ") : "";
   return (
-    <form className="newg picker" onSubmit={(e) => { e.preventDefault(); void add(); }}
-      onKeyDown={(e) => { if (e.key === "Escape") onCancel(); }}>
-      <label>Add project</label>
-      <input className="txt" autoFocus value={input} placeholder="/absolute/path/to/folder" spellCheck={false}
-        aria-label="Folder path"
-        onChange={(e) => setInput(e.target.value)}
-        onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); if (input.trim()) void go(input.trim(), hidden); } }} />
-      <div className="ptools">
-        <button type="button" className="sm" disabled={!listing?.parent} title="Parent folder"
-          onClick={() => listing?.parent && void go(listing.parent, hidden)}><Icon.Up /> Up</button>
-        <button type="button" className="sm" title="Home folder" onClick={() => void go(undefined, hidden)}><Icon.Home /> Home</button>
-        <label className="chk">
-          <input type="checkbox" checked={hidden}
-            onChange={(e) => { setHidden(e.target.checked); void go(listing?.path, e.target.checked); }} />
-          Show hidden
-        </label>
+    <div className="set-backdrop picker-backdrop" onClick={(e) => { if (e.target === e.currentTarget) onCancel(); }}>
+      <div className="set-dialog picker-dialog" role="dialog" aria-modal="true" aria-label="Add project">
+        <form className="newg picker picker-form" onSubmit={(e) => { e.preventDefault(); void add(); }}
+          onKeyDown={(e) => { if (e.key === "Escape") onCancel(); }}>
+          <div className="picker-head">
+            <div>
+              <h3 className="picker-title">Add project</h3>
+              <div className="picker-sub">Pick a git folder — its graphs live in {listing ? `${normPath(listing.path)}/.graph/` : "<folder>/.graph/"}.</div>
+            </div>
+            <button type="button" className="iconbtn" aria-label="Close add project" title="Close" onClick={onCancel}><Icon.X /></button>
+          </div>
+          <input className="txt" autoFocus value={input} placeholder="/absolute/path/to/folder" spellCheck={false}
+            aria-label="Folder path"
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); if (input.trim()) void go(input.trim(), hidden); } }} />
+          <div className="ptools">
+            <button type="button" className="sm" disabled={!listing?.parent} title="Parent folder"
+              onClick={() => listing?.parent && void go(listing.parent, hidden)}><Icon.Up /> Up</button>
+            <button type="button" className="sm" title="Home folder" onClick={() => void go(undefined, hidden)}><Icon.Home /> Home</button>
+            <label className="chk">
+              <input type="checkbox" checked={hidden}
+                onChange={(e) => { setHidden(e.target.checked); void go(listing?.path, e.target.checked); }} />
+              Show hidden
+            </label>
+          </div>
+          {!!trail.length && (
+            <nav className="picker-trail" aria-label="Visited folders">
+              {trail.map((seg, i) => (
+                <span key={seg} className="picker-segwrap">
+                  {i > 0 && <span aria-hidden="true" className="picker-sep">›</span>}
+                  <button type="button" className="picker-seg" title={seg}
+                    aria-current={i === trail.length - 1 ? "true" : undefined}
+                    onClick={() => void go(seg, hidden)}>{baseName(seg)}</button>
+                </span>
+              ))}
+            </nav>
+          )}
+          {summary && <div className="picker-summary">{summary}</div>}
+          <div className="dirs picker-dirs" ref={listRef} aria-busy={loading}>
+            {!listing && loading && <div className="sb-note">Loading…</div>}
+            {listing && listing.entries.length === 0 && <div className="sb-note">No sub-folders</div>}
+            {listing?.entries.map((d) => (
+              <button type="button" key={d.path} className="dir" title={d.path} onClick={() => void go(d.path, hidden)}>
+                <Icon.Folder />
+                <span className="dname">{d.name}</span>
+                {d.isProject && <span className="tag" title="Contains .git or .graph">git</span>}
+              </button>
+            ))}
+          </div>
+          <div className="picker-foot">
+            {listing && loading && <div className="pstat">Loading…</div>}
+            {browseError && <div className="errors">{browseError}</div>}
+            <div className="picker-path" title={listing?.path ?? input}>{listing?.path ?? input}</div>
+            <div className="row">
+              <button type="button" className="sm" onClick={onCancel}>Cancel</button>
+              <button type="submit" className="primary sm" disabled={busy || !canAdd} title={listing?.path}>
+                {busy ? "Adding…" : "Add project"}
+              </button>
+            </div>
+            {error && <div className="errors">{error}</div>}
+          </div>
+        </form>
       </div>
-      <div className="dirs" ref={listRef} aria-busy={loading}>
-        {!listing && loading && <div className="sb-note">Loading…</div>}
-        {listing && listing.entries.length === 0 && <div className="sb-note">No sub-folders</div>}
-        {listing?.entries.map((d) => (
-          <button type="button" key={d.path} className="dir" title={d.path} onClick={() => void go(d.path, hidden)}>
-            <Icon.Folder />
-            <span className="dname">{d.name}</span>
-            {d.isProject && <span className="tag" title="Contains .git or .graph">git</span>}
-          </button>
-        ))}
-      </div>
-      {listing && loading && <div className="pstat">Loading…</div>}
-      {browseError && <div className="errors">{browseError}</div>}
-      <div className="row">
-        <button type="button" className="sm" onClick={onCancel}>Cancel</button>
-        <button type="submit" className="primary sm" disabled={busy || !listing} title={listing?.path}>
-          {busy ? "Adding…" : listing ? `Add this folder: ${name}` : "Add this folder"}
-        </button>
-      </div>
-      {error && <div className="errors">{error}</div>}
-    </form>
+    </div>
   );
 }
 
@@ -264,12 +327,12 @@ type GraphActions = Pick<SidebarProps, "current" | "onOpen" | "onGraphDeleted" |
   onMetaChanged?: (projectId: string, name: string, patch: { pin?: boolean; snoozeUntil?: string | null }) => void;
   /** Delayed-finish toast (Sidebar-owned): the row hands over {projectId,name}; Undo simply never runs it. */
   onFinishRequest?: (req: { projectId: string; name: string; title: string }) => void;
-  /** App polite live-region announcer (pin/snooze outcomes). */
-  onAnnounce?: (msg: string) => void;
+  /** App polite live-region announcer (pin/snooze outcomes); optional toast action renders an Undo-style button. */
+  onAnnounce?: (msg: string, action?: { label: string; run: () => void | Promise<void> }) => void;
 };
 
-function GraphRow({ g, project, showProject, pinMarker = false, numKey, current, onOpen, onGraphDeleted, onGraphStatusChanged, onMetaChanged, onFinishRequest, onAnnounce }: GraphActions & {
-  g: GraphSummary; project: ProjectSummary; showProject?: boolean; pinMarker?: boolean;
+function GraphRow({ g, project, showProject, projectCaption = false, pinMarker = false, numKey, current, onOpen, onGraphDeleted, onGraphStatusChanged, onMetaChanged, onFinishRequest, onAnnounce }: GraphActions & {
+  g: GraphSummary; project: ProjectSummary; showProject?: boolean; projectCaption?: boolean; pinMarker?: boolean;
   /** ⌘1–9/⌘0 jump digit ("1".."9","0") for the first ten visible rows; rendered tiny and muted. */
   numKey?: string;
 }) {
@@ -297,6 +360,8 @@ function GraphRow({ g, project, showProject, pinMarker = false, numKey, current,
   const rel = snoozed && g.snoozeUntil ? wakeLabel(g.snoozeUntil) : "";
   const title = graphTitle(g.name, g.title);
   const kind = graphStatusKind(g);
+  // Paused/attention graphs can resume (and reset); a running graph with a needs-you item is still running.
+  const resumable = !neverRun && !settled && (g.status === "paused" || g.status === "attention" || (kind === "attention" && g.status !== "running"));
   const rowRef = useRef<HTMLDivElement>(null);
   const confirmRef = useRef<HTMLDivElement>(null);
   const wasConfirmingRef = useRef(false);
@@ -380,8 +445,18 @@ function GraphRow({ g, project, showProject, pinMarker = false, numKey, current,
     } finally { setBusy(false); }
   };
   const del = () => run(async () => {
-    await client.deleteGraph(g.name);
+    const r = await client.deleteGraph(g.name);
     onGraphDeleted(project.id, g.name);
+    // Trash undo (App-owned toast, survives this row unmounting): restores the trashed design as a
+    // draft — restoreGraph does not bring back the run history the delete already removed.
+    const trashId = r?.trashId;
+    if (trashId) onAnnounce?.(`Deleted "${title}"`, { label: "Undo", run: async () => {
+      try {
+        await client.restoreGraph(g.name, trashId);
+        onGraphStatusChanged(project.id, g.name, "draft");
+        onAnnounce?.("Graph restored");
+      } catch (e) { onAnnounce?.(`Couldn't restore "${title}": ${errText(e)}`); }
+    } });
   }, true);
   const finish = (force?: boolean) => run(async () => {
     await client.finishGraph(g.name, { force });
@@ -395,6 +470,14 @@ function GraphRow({ g, project, showProject, pinMarker = false, numKey, current,
     const { status } = await client.reopenGraph(g.name);
     restoreRowRef.current = true;
     onGraphStatusChanged(project.id, g.name, status);
+  }, false);
+  const pauseRun = () => run(async () => {
+    await client.pause(g.name);
+    onGraphStatusChanged(project.id, g.name, "paused");
+  }, false);
+  const resumeRun = () => run(async () => {
+    await client.run(g.name);
+    onGraphStatusChanged(project.id, g.name, "running");
   }, false);
   const updateMeta = async (patch: { pin?: boolean; snoozeUntil?: string | null }) => {
     // Focus sits on the ⋯ button (or a menu item): closing/disabling it drops
@@ -466,7 +549,7 @@ function GraphRow({ g, project, showProject, pinMarker = false, numKey, current,
       ? <>Finish “{title}”? Its containers will be stopped.</>
       : isReset
         ? <>Reset run for “{title}”? All lane clones and gv branches will be deleted (graph.json kept).</>
-        : <>Delete “{title}”?<br />This can't be undone.</>;
+        : <>Delete “{title}”?<br />Its run history will be removed.</>;
     const label = isFinish ? "Finish" : isReset ? "Reset" : "Delete graph";
     const btnClass = isFinish || isReset ? "primary" : "danger";
     // Delete has no unsaved-work guard on the server, so only finish and reset can be forced.
@@ -527,7 +610,7 @@ function GraphRow({ g, project, showProject, pinMarker = false, numKey, current,
         }}>
         <span className="tname">
           {numKey && <span className="gnum" aria-hidden="true" style={{ fontSize: 10, color: "var(--muted)", marginRight: 5 }}>{numKey}</span>}
-          {showProject && <span className="tproj">{project.name} · </span>}
+          {showProject && !projectCaption && <span className="tproj">{project.name} · </span>}
           {pinMarker && g.pin && <span className="tpin" title="Pinned" aria-label="Pinned"><Icon.Pin /></span>}
           {renaming
             ? <input className="txt" autoFocus value={draftTitle} aria-label={`Rename graph ${title}`} spellCheck={false}
@@ -541,6 +624,7 @@ function GraphRow({ g, project, showProject, pinMarker = false, numKey, current,
                 }}
                 onBlur={() => finishRenameInput(true)} />
             : <span className="ttitle">{title}</span>}
+          {projectCaption && !renaming && <span className="tproj tproj-cap">{project.name}</span>}
         </span>
         {!g.legacy && g.needYou > 0 && kind !== "attention" && <span className="bang hide-on-hover" title={`${g.needYou} need you`} aria-label={`${g.needYou} need you`}>!</span>}
         {rel && <span className="trel" title={g.snoozeUntil ?? undefined}>{rel}</span>}
@@ -563,6 +647,22 @@ function GraphRow({ g, project, showProject, pinMarker = false, numKey, current,
             </>
           ) : (
             <>
+              {g.status === "running" && (
+                <button type="button" role="menuitem" className="pm-main" aria-label={`Pause graph ${title}`} disabled={busy}
+                  onClick={() => { closeMenus(); void pauseRun(); }}>Pause run</button>
+              )}
+              {resumable && (
+                <>
+                  <button type="button" role="menuitem" className="pm-main" aria-label={`Resume graph ${title}`} disabled={busy}
+                    onClick={() => { closeMenus(); void resumeRun(); }}>Resume run</button>
+                  <button type="button" role="menuitem" className="pm-main" title="Reset run (delete lanes/branches, keep graph.json)" aria-label={`Reset run for graph ${title}`} disabled={busy}
+                    onClick={() => { closeMenus(); setError(""); setConfirming("reset"); }}>Reset run…</button>
+                </>
+              )}
+              {neverRun && (
+                <button type="button" role="menuitem" className="pm-main" aria-label={`Run graph ${title}`} disabled={busy}
+                  onClick={() => { closeMenus(); void resumeRun(); }}>Run graph</button>
+              )}
               {!neverRun && (
                 <button type="button" role="menuitem" className="pm-main" title="Finish graph (stop its containers)" aria-label={`Finish graph ${title}`} disabled={busy}
                   onClick={() => {
@@ -633,48 +733,63 @@ function RemoveProject({ project, onCancel, onRemoved }: {
 }
 
 /** Popover listing every project: switch to one, remove one, or add a new one (T3 project-scope control). */
-function ProjectMenu({ projects, currentProjectId, onSelect, onProjectAdded, onProjectRemoved }: {
+function ProjectMenu({ projects, currentProjectId, onSelect, onProjectAdded, onProjectRemoved, heading = "Projects", graphCounts, startDir }: {
   projects: ProjectSummary[];
   currentProjectId: string | null;
   onSelect: (projectId: string) => void;
   onProjectAdded: (p: ProjectSummary) => void;
   onProjectRemoved: (id: string) => void;
+  /** "Projects" normally; "New graph in…" when opened from New graph with >1 project. */
+  heading?: string;
+  /** Per-project graph counts, only for the new-graph intent (from already-loaded lists). */
+  graphCounts?: Record<string, number | undefined>;
+  /** Picker start folder: the default project's parent. */
+  startDir?: string;
 }) {
   const [adding, setAdding] = useState(false);
   const [removing, setRemoving] = useState<ProjectSummary | null>(null);
   return (
-    <div className="project-menu" role="menu" aria-label="Projects">
-      <div className="pm-head">Projects</div>
-      {projects.map((project) => (
-        <div key={project.id}>
-          <div className={"pm-item" + (project.id === currentProjectId ? " active" : "") + (project.missing ? " missing" : "")}>
-            <button type="button" role="menuitem" className="pm-main" disabled={project.missing}
-              title={project.path + (project.missing ? " (folder is missing)" : "")}
-              onClick={() => onSelect(project.id)}>
-              <Icon.Folder />
-              <span className="pname">{project.name}</span>
-              {project.id === currentProjectId && <Icon.Check />}
-            </button>
-            {!project.isDefault && (
-              <button type="button" className="iconbtn danger" title="Remove project" aria-label={`Remove project ${project.name}`}
-                onClick={() => setRemoving(project)}><Icon.Trash /></button>
-            )}
-          </div>
-          {removing?.id === project.id && (
-            <RemoveProject project={project} onCancel={() => setRemoving(null)} onRemoved={onProjectRemoved} />
-          )}
-        </div>
-      ))}
-      {!projects.length && <div className="sb-note">No projects</div>}
-      <div className="pm-sep" role="separator" />
-      <button type="button" role="menuitem" className="pm-add" aria-expanded={adding} onClick={() => setAdding((a) => !a)}>
-        <Icon.FolderPlus /> Add project
-      </button>
+    <>
+      <div className="project-menu" role="menu" aria-label={heading}>
+        <div className="pm-head">{heading}</div>
+        {projects.map((project) => {
+          const count = graphCounts?.[project.id];
+          return (
+            <div key={project.id}>
+              <div className={"pm-item" + (project.id === currentProjectId ? " active" : "") + (project.missing ? " missing" : "")}>
+                <button type="button" role="menuitem" className="pm-main" disabled={project.missing}
+                  title={project.path + (project.missing ? " (folder is missing)" : "")}
+                  onClick={() => onSelect(project.id)}>
+                  <Icon.Folder />
+                  <span className="pm-text">
+                    <span className="pname">{project.name}</span>
+                    <span className="ppath">{project.path}{count !== undefined ? ` · ${count} ${count === 1 ? "graph" : "graphs"}` : ""}</span>
+                    {project.isDefault && <span className="pcap">Started with Graphview</span>}
+                    {project.missing && <span className="pmissing">(missing folder)</span>}
+                  </span>
+                </button>
+                {!project.isDefault && (
+                  <button type="button" className="iconbtn danger" title="Remove project" aria-label={`Remove project ${project.name}`}
+                    onClick={() => setRemoving(project)}><Icon.Trash /></button>
+                )}
+              </div>
+              {removing?.id === project.id && (
+                <RemoveProject project={project} onCancel={() => setRemoving(null)} onRemoved={onProjectRemoved} />
+              )}
+            </div>
+          );
+        })}
+        {!projects.length && <div className="sb-note">No projects</div>}
+        <div className="pm-sep" role="separator" />
+        <button type="button" role="menuitem" className="pm-add" aria-expanded={adding} onClick={() => setAdding((a) => !a)}>
+          <Icon.FolderPlus /> Add project
+        </button>
+      </div>
       {adding && (
-        <AddProject onCancel={() => setAdding(false)}
+        <AddProject initialDir={startDir} onCancel={() => setAdding(false)}
           onAdded={(proj) => { setAdding(false); onProjectAdded(proj); }} />
       )}
-    </div>
+    </>
   );
 }
 
@@ -744,6 +859,14 @@ export function Sidebar(p: SidebarProps) {
   const searching = !!query.trim();
   const searchInput = useRef<HTMLInputElement>(null);
   const topRef = useRef<HTMLDivElement>(null);
+  const railPopRef = useRef<HTMLSpanElement>(null);
+  /** Last Projects-open nonce from App (header crumb); a change opens the popover. */
+  const openNonceSeen = useRef(p.openProjectsNonce ?? 0);
+  useEffect(() => {
+    if ((p.openProjectsNonce ?? 0) === openNonceSeen.current) return;
+    openNonceSeen.current = p.openProjectsNonce ?? 0;
+    setMenuNew(false); setMenuOpen(true);
+  }, [p.openProjectsNonce]);
   const clearSearch = () => { p.onQueryChange(""); searchInput.current?.focus(); };
   // Pin/snooze edits apply locally right away; App's poll (every few seconds) then
   // brings the same values from the server, at which point the override is dropped.
@@ -829,6 +952,12 @@ export function Sidebar(p: SidebarProps) {
     }, 5000);
   }, [executeFinish]);
   useEffect(() => () => { if (pendingTimerRef.current) clearTimeout(pendingTimerRef.current); }, []);
+  // Header Finish (App) reuses this same delayed requester/toast instead of finishing immediately.
+  useEffect(() => {
+    if (!p.finishRequestRef) return;
+    p.finishRequestRef.current = requestFinish;
+    return () => { p.finishRequestRef!.current = null; };
+  }, [p.finishRequestRef, requestFinish]);
   // The finish-error banner is transient: auto-dismiss after 6s (or via its × button below).
   useEffect(() => {
     if (!finishError) return;
@@ -889,7 +1018,7 @@ export function Sidebar(p: SidebarProps) {
   // ⌘1–9/⌘0 jump digits for the first ten visible rows (visible order below, as in App).
   const numKeyOf = (i: number) => (i < 9 ? String(i + 1) : i === 9 ? "0" : undefined);
   const graphRow = ({ project, graph: g }: FlatGraphEntry, numKey?: string) => (
-    <GraphRow key={`${project.id}/${g.name}`} g={g} project={project} pinMarker numKey={numKey} showProject={dupTitles.has(graphTitle(g.name, g.title))} {...graphActions} />
+    <GraphRow key={`${project.id}/${g.name}`} g={g} project={project} pinMarker numKey={numKey} projectCaption={p.projects.length > 1} showProject={dupTitles.has(graphTitle(g.name, g.title))} {...graphActions} />
   );
 
   const usable = p.projects.filter((x) => !x.missing);
@@ -901,14 +1030,31 @@ export function Sidebar(p: SidebarProps) {
   const newGraphTitle = (usable.length === 1 ? `New graph in ${usable[0].name}`
     : usable.length === 0 ? "New graph (add a project first)" : "New graph (pick a project)") + " (⌘N)";
 
-  // Close the projects popover when clicking anywhere outside it.
+  // Projects popover (shared by the expanded header button and the collapsed rail):
+  // intent heading + graph counts only when opened from New graph with >1 project.
+  const projectMenu = (
+    <ProjectMenu projects={p.projects} currentProjectId={p.current?.projectId ?? null}
+      heading={menuNew && usable.length > 1 ? "New graph in…" : "Projects"}
+      graphCounts={menuNew ? Object.fromEntries(p.projects.map((pr) => [pr.id, p.graphsByProject[pr.id]?.length])) : undefined}
+      startDir={(() => { const d = p.projects.find((x) => x.isDefault); return d ? parentOf(d.path) : undefined; })()}
+      onSelect={(id) => { setMenuOpen(false); if (menuNew) p.onNewGraph(id); else p.onOpen(id, null); setMenuNew(false); }}
+      onProjectAdded={p.onProjectAdded}
+      onProjectRemoved={p.onProjectRemoved} />
+  );
+
+  // Close the projects popover when clicking anywhere outside it (header row or rail popover).
   useEffect(() => {
     if (!menuOpen) return;
     const onDown = (e: globalThis.PointerEvent) => {
-      if (!topRef.current?.contains(e.target as Node)) setMenuOpen(false);
+      const t = e.target as Node;
+      if (!topRef.current?.contains(t) && !railPopRef.current?.contains(t)) setMenuOpen(false);
+    };
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented && !document.querySelector(".picker-dialog")) setMenuOpen(false);
     };
     document.addEventListener("pointerdown", onDown);
-    return () => document.removeEventListener("pointerdown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => { document.removeEventListener("pointerdown", onDown); window.removeEventListener("keydown", onKey); };
   }, [menuOpen]);
 
   // Phone drawer: swipe left on the open drawer closes it.
@@ -950,6 +1096,12 @@ export function Sidebar(p: SidebarProps) {
         <div className="sb-rail">
           <button type="button" className="iconbtn rail-btn" title="New graph (⌘N)" aria-label="New graph"
             disabled={!draftProject} onClick={() => draftProject && p.onNewGraph(draftProject)}><Icon.SquarePen /></button>
+          <span className="rail-popwrap" ref={railPopRef}>
+            <button type="button" className="iconbtn rail-btn" title="Projects" aria-label="Projects"
+              aria-expanded={menuOpen} aria-haspopup="menu"
+              onClick={() => { setMenuNew(false); setMenuOpen((v) => !v); }}><Icon.Folder /></button>
+            {menuOpen && <div className="rail-pop">{projectMenu}</div>}
+          </span>
           <button type="button" className="iconbtn rail-btn" title="Library — templates and parts" aria-label="Library"
             onClick={() => p.onOpenLibrary?.()}><Icon.Library /></button>
           <div className="rail-spacer" />
@@ -981,12 +1133,7 @@ export function Sidebar(p: SidebarProps) {
             <Icon.Folder />
             <span className="chev"><Icon.ChevronDown /></span>
           </button>
-          {menuOpen && (
-            <ProjectMenu projects={p.projects} currentProjectId={p.current?.projectId ?? null}
-              onSelect={(id) => { setMenuOpen(false); if (menuNew) p.onNewGraph(id); else p.onOpen(id, null); setMenuNew(false); }}
-              onProjectAdded={p.onProjectAdded}
-              onProjectRemoved={p.onProjectRemoved} />
-          )}
+          {menuOpen && !collapsed && projectMenu}
         </div>
         <div className="sb-librow">
           <button type="button" className="shelf" title="Library — templates and parts" aria-label="Library"

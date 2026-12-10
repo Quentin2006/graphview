@@ -4,7 +4,7 @@ import { streamSSE } from "hono/streaming";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { basename, join, resolve } from "node:path";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, rm, stat } from "node:fs/promises";
+import { mkdir, readdir, rename, rm, stat, utimes } from "node:fs/promises";
 import { loadGraph, validateGraph } from "../shared/validate.ts";
 import type { Graph } from "../shared/types.ts";
 import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runstate.ts";
@@ -136,7 +136,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
     const graphNames = async (): Promise<string[]> => {
       const names = new Set<string>();
       try {
-        for (const d of await readdir(join(projectDir, ".graph"), { withFileTypes: true })) if (d.isDirectory()) names.add(d.name);
+        for (const d of await readdir(join(projectDir, ".graph"), { withFileTypes: true })) if (d.isDirectory() && d.name !== ".trash") names.add(d.name);
       } catch {}
       for (const [name] of await listArchitects(projectDir)) names.add(name);
       return [...names].sort();
@@ -551,6 +551,40 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       });
     });
 
+    // Import a graph bundle: validate the supplied graph, sanitize + unique-ify its name (like
+    // duplicate), and write a fresh graph.json + meta {title} only. Body { graph } (a bare graph
+    // object is also accepted). An invalid graph is a 400 before anything is written.
+    api.post("/graphs/import", async (c) => {
+      let body: unknown;
+      try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
+      const raw = (typeof body === "object" && body !== null && !Array.isArray(body) && "graph" in body)
+        ? (body as { graph?: unknown }).graph : body;
+      if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+        return c.json({ errors: ["graph must be an object"] }, 400);
+      }
+      const rec = raw as Record<string, unknown>;
+      const fromName = typeof rec.name === "string" ? rec.name : "";
+      const fromGoal = typeof rec.goal === "string" ? rec.goal : "";
+      let wanted = sanitizeName(fromName) || sanitizeName(fromGoal) || "imported-graph";
+      if (wanted === "library") wanted = "library-graph";
+      return keyed(wanted, async () => {
+        const newName = uniqueName(wanted, await graphNames());
+        const checked = validateGraph({ ...rec, name: newName });
+        if (!checked.ok) return c.json({ errors: checked.errors }, 400);
+        const title = humanizeGraphId(newName);
+        const destDir = join(projectDir, ".graph", newName);
+        try {
+          await mkdir(destDir, { recursive: true });
+          await writeAtomic(join(destDir, "graph.json"), JSON.stringify(checked.graph, null, 2) + "\n");
+          await writeAtomic(metaPath(newName), JSON.stringify({ title }, null, 2) + "\n");
+        } catch (e) {
+          await rm(destDir, { recursive: true, force: true }).catch(() => {});
+          return c.json({ errors: [`could not save the imported graph: ${(e as Error).message}`] }, 500);
+        }
+        return c.json({ name: newName, title }, 201);
+      });
+    });
+
     // Switch the Architect of a graph to another model. Pi Durable can reconfigure a conversation's model in place,
     // so the transcript is kept (no recap or new conversation needed).
     api.post("/graphs/:name/architect/model", async (c) => {
@@ -807,7 +841,22 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       });
     });
 
-    // Delete a graph: its design folder, its runtime state and its engine-side data. Nothing else in the project.
+    /** Design folders of deleted graphs live in `.graph/.trash/<name>-<ts>`; entries older than 30 days (by mtime) are purged on delete/restore. */
+    const TRASH_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+    const trashDir = () => join(projectDir, ".graph", ".trash");
+    const purgeTrash = async () => {
+      const entries = await readdir(trashDir(), { withFileTypes: true }).catch(() => null);
+      if (!entries) return;
+      const cutoff = Date.now() - TRASH_MAX_AGE_MS;
+      for (const e of entries) {
+        if (!e.isDirectory()) continue;
+        const p = join(trashDir(), e.name);
+        try { if ((await stat(p)).mtimeMs < cutoff) await rm(p, { recursive: true, force: true }); } catch { /* best effort */ }
+      }
+    };
+
+    // Delete a graph: engine/Architect state first (a failure leaves the design intact and retryable),
+    // then the design folder moves to the trash instead of being removed. Nothing else in the project.
     api.delete("/graphs/:name", async (c) => {
       const name = c.req.param("name");
       if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
@@ -821,12 +870,46 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         if ((await liveOf(name))?.status === "running") {
           return c.json({ errors: ["the graph is running — pause the run first, then delete it"] }, 409);
         }
+        await purgeTrash().catch(() => {}); // before the move: the new entry's folder mtime may predate the cutoff
+        let trashId: string | null = null;
         try {
           await deleteGraphState(projectDir, name, engine); // engine first: a failure leaves the graph intact and retryable
-          await rm(designDir, { recursive: true, force: true });
+          if (existsSync(designDir)) {
+            await mkdir(trashDir(), { recursive: true });
+            trashId = `${name}-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+            while (existsSync(join(trashDir(), trashId))) trashId += "-2";
+            const dest = join(trashDir(), trashId);
+            await rename(designDir, dest);
+            const now = new Date();
+            await utimes(dest, now, now).catch(() => {}); // trash age counts from deletion, not the design's last edit
+          }
         } catch (e) {
           return c.json({ errors: [`could not delete the graph: ${(e as Error).message}`] }, 500);
         }
+        return c.json({ ok: true, trashId });
+      });
+    });
+
+    // Undo a delete: move the trashed design folder back. Engine/Architect state was forgotten at delete
+    // time, so this restores the design only — the graph reappears as a not-running draft.
+    api.post("/graphs/:name/restore", async (c) => {
+      const name = c.req.param("name");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      let body: unknown;
+      try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
+      const trashId = (body as { trashId?: unknown } | null)?.trashId;
+      if (typeof trashId !== "string" || !trashId.startsWith(`${name}-`) || basename(trashId) !== trashId) {
+        return c.json({ errors: ["bad trashId"] }, 400);
+      }
+      return keyed(name, async () => {
+        const designDir = join(projectDir, ".graph", name);
+        const src = join(trashDir(), trashId);
+        if (!existsSync(src)) return c.json({ errors: ["no such trashed graph"] }, 404);
+        if (existsSync(designDir)) return c.json({ errors: ["a graph with this name already exists"] }, 409);
+        try { await rename(src, designDir); } catch (e) {
+          return c.json({ errors: [`could not restore the graph: ${(e as Error).message}`] }, 500);
+        }
+        await purgeTrash().catch(() => {});
         return c.json({ ok: true });
       });
     });
@@ -1228,6 +1311,19 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       });
     });
 
+    // Run from here: reset the node and its transitive downstream to waiting, then start the run (upstream kept).
+    api.post("/graphs/:name/nodes/:node/run-from-here", async (c) => {
+      const name = c.req.param("name");
+      const node = c.req.param("node");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      if (!engine) return (await legacyRefusal(c, name)) ?? c.json({ errors: ["the engine is not running"] }, 503);
+      if (typeof engine.run.runFromNode !== "function") return c.json({ errors: ["run from here is not available for this node"] }, 409);
+      return keyed(name, async () => {
+        const ran = await engine.run.runFromNode(name, node);
+        return ran.ok ? c.json({ ok: true, reset: ran.reset }) : c.json({ errors: [ran.error] }, ran.unknown ? 404 : 409);
+      });
+    });
+
     // Rewind a container lane's files to the node's current-attempt checkpoint; the node waits retry-ready.
     api.post("/graphs/:name/nodes/:node/rewind", async (c) => {
       const name = c.req.param("name");
@@ -1344,6 +1440,29 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   app.get("/api/fs/dirs", async (c) => {
     const out = await browseDir(c.req.query("path"), { showHidden: c.req.query("hidden") === "1" });
     return out.ok ? c.json(out.result) : c.json({ errors: [out.error] }, out.status);
+  });
+
+  // Current-folder summary for the picker: git? graphs? already a project?
+  app.get("/api/fs/info", async (c) => {
+    const raw = c.req.query("path");
+    if (!raw || !raw.startsWith("/")) return c.json({ errors: ["path must be absolute"] }, 400);
+    const dir = resolve(raw);
+    let isDirectory = false;
+    try { isDirectory = (await stat(dir)).isDirectory(); } catch { /* missing */ }
+    if (!isDirectory) {
+      let exists = false;
+      try { await stat(dir); exists = true; } catch { /* missing */ }
+      return c.json({ exists, isGit: false, graphCount: 0, added: false });
+    }
+    let graphCount = 0;
+    try {
+      const graphDir = join(dir, ".graph");
+      const children = await readdir(graphDir, { withFileTypes: true });
+      graphCount = children.filter((d) => d.isDirectory() && existsSync(join(graphDir, d.name, "graph.json"))).length;
+    } catch { graphCount = 0; }
+    const id = projectId(dir);
+    const added = (await registry.list()).some((p) => p.id === id || resolve(p.path) === dir);
+    return c.json({ exists: true, isGit: existsSync(join(dir, ".git")), graphCount, added });
   });
 
   // Active Omarchy theme, read from disk on every request (no caching, no request-controlled paths).

@@ -73,7 +73,7 @@ export interface EndpointPatch {
   apiKey?: string | null;
 }
 
-/** Which backend opens, reviews and merges per-node and graph PRs. */
+/** Which backend opens and merges the single graph PR (there are no per-node PRs). */
 export type PrBackend = "auto" | "github" | "local";
 export const PR_BACKENDS: readonly PrBackend[] = ["auto", "github", "local"];
 

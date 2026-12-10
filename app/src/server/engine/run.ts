@@ -689,14 +689,11 @@ export class LockManager {
 // ---- command classification ------------------------------------------------------------
 // Best effort, not an sandbox: scripts, `node -e` and npm lifecycle scripts can still run git.
 // Both the raw command and the inside of `bash -c "…"` / `eval "…"` are checked.
-// shortcut: OUTSIDE_WRITE misses $VAR and ~/ outside paths, quoted attached flags
-// (e.g. -t"$DIR"/x), other writers (install/dd/rsync/…) and script indirection;
-// upgrade to shell parsing/a sandbox if those bypasses must be closed.
+// shortcut: shell introspection stops at unknown variables ($DIR), aliases, functions,
+// `find -exec`, wrapper commands (sudo/env) and script indirection; upgrade to a sandbox
+// when those bypasses must be closed.
 
 const GIT_BLOCK = /\bgit(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*\s+(commit|push|reset|checkout|switch|branch|merge|rebase|restore|clean|worktree|update-ref)\b/i;
-// The attached -t alternative requires preceding whitespace so a path component
-// ending in "t" (my-project/, my-first/) is not mistaken for a -t flag token.
-const OUTSIDE_WRITE = /\b(rm|mv|cp|mkdir|touch|tee|ln)\b[^;&|]*(?:\s|--[A-Za-z][\w-]*=|-[A-Za-z]=|\s-[A-Za-z]*t)['"]*(\/|\.\.['"]*(?:\/|(?=$|[\s;&|)'"`])))/;
 const HOLD = /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b|curl[^|;&]*\|\s*(sudo\s+)?(ba)?sh\b|wget[^|;&]*\|\s*(ba)?sh\b|\bnpm\s+publish\b/;
 const LOCK = /\b(npm|pnpm|yarn|bun)\s+(install|ci|publish|test|run\s+build|run\s+test)\b|\bnpx\s+(?:--yes\s+)?prisma\s+(migrate|db)\b|\bdocker(\s+compose)?\s+/;
 const SHELL_WRAP = /(?:^|[\s;&|`(])(?:(?:bash|sh|zsh|dash)\s+-c|eval)\s+(['"])([\s\S]*?)\1/i;
@@ -711,13 +708,172 @@ function unwrap(command: string): string {
   return s;
 }
 
+type Token = { kind: "word" | "op"; value: string };
+
+/** Words and operators of one shell command; quotes are removed and redirections stay separate. */
+function shellTokens(command: string): Token[] {
+  const tokens: Token[] = [];
+  let word = "";
+  let hasWord = false;
+  const push = () => { if (hasWord) { tokens.push({ kind: "word", value: word }); word = ""; hasWord = false; } };
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i]!;
+    if (c === "'" || c === '"') {
+      hasWord = true;
+      for (i++; i < command.length && command[i] !== c; i++) {
+        if (c === '"' && command[i] === "\\" && i + 1 < command.length) i++;
+        word += command[i]!;
+      }
+      continue;
+    }
+    if (c === "\\" && i + 1 < command.length) { hasWord = true; word += command[++i]!; continue; }
+    if (c === "\n") { push(); tokens.push({ kind: "op", value: ";" }); continue; } // newline ends a command
+    if (/\s/.test(c)) { push(); continue; }
+    if (!";|&()<>".includes(c)) { hasWord = true; word += c; continue; }
+    // 2> / 2>> : the digits are a file descriptor, not an argument.
+    if (hasWord && /^\d+$/.test(word)) { word = ""; hasWord = false; } else push();
+    const next = command[i + 1];
+    let op = c;
+    if (c === "&" && next === ">") op = command[i + 2] === ">" ? "&>>" : "&>";
+    else if (c === "&" && next === "&") op = "&&";
+    else if (c === "&" && next === "|") op = "|&";
+    else if (c === "|" && next === "|") op = "||";
+    else if (c === "|" && next === "&") op = "|&";
+    else if (c === ">" && next === ">") op = ">>";
+    else if (c === ">" && next === "|") op = ">|";
+    else if (c === ">" && next === "&") op = ">&";
+    else if (c === "<" && next === "<") op = command[i + 2] === "-" ? "<<-" : command[i + 2] === "<" ? "<<<" : "<<";
+    else if (c === "<" && next === "&") op = "<&";
+    else if (c === "<" && next === ">") op = "<>";
+    i += op.length - 1;
+    tokens.push({ kind: "op", value: op });
+  }
+  push();
+  return tokens;
+}
+
+const SEPARATOR = new Set([";", ";;", "&&", "||", "|", "|&", "&", "(", ")"]);
+const OUTPUT_REDIRECT = new Set([">", ">>", ">|", "&>", "&>>", ">&", "<>"]);
+
+/** A path that cannot be inside the project: absolute, parent-relative, home or $HOME. */
+function outsidePath(word: string): boolean {
+  if (/^~(?:\/|$)/.test(word) || /^~[^/]/.test(word)) return true; // ~ and ~user are home directories
+  if (/^\$(?:HOME|\{HOME\})(?:\/|$)/.test(word)) return true;
+  if (word.startsWith("/")) return word !== "/dev/null" && word !== "/dev/stdout" && word !== "/dev/stderr";
+  return word === ".." || word.startsWith("../");
+}
+
+/** Non-flag operands, skipping the separate values of flags listed in valueFlags. */
+function operands(args: string[], valueFlags: string[] = []): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--") { out.push(...args.slice(i + 1)); break; }
+    if (!a.startsWith("-") || a === "-") { out.push(a); continue; }
+    const eq = a.indexOf("=");
+    if (valueFlags.includes(eq < 0 ? a : a.slice(0, eq)) && eq < 0) i++;
+  }
+  return out;
+}
+
+/** The value of a flag, attached (`-t/x`, `--dir=/x`) or separate (`-t /x`). */
+function flagValue(args: string[], long: string, short: string): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === `--${long}`) return args[i + 1];
+    if (a.startsWith(`--${long}=`)) return a.slice(long.length + 3);
+    if (a === `-${short}`) return args[i + 1];
+    if (a.startsWith("-") && !a.startsWith("--")) {
+      const j = a.indexOf(short);
+      if (j > 0) return a.slice(j + 1) || args[i + 1];
+    }
+  }
+  return undefined;
+}
+
+function hasFlag(args: string[], long: string, short: string): boolean {
+  return args.some((a) => a === `--${long}` || a.startsWith(`--${long}=`) ||
+    (a.startsWith("-") && !a.startsWith("--") && a.slice(1).includes(short)));
+}
+
+/** Whether this simple command writes to a target outside the project. */
+function segmentWritesOutside(words: string[]): boolean {
+  let i = 0;
+  while (i < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]!)) i++; // leading VAR=value assignments
+  const name = (words[i] ?? "").split("/").pop()!;
+  const args = words.slice(i + 1);
+  const anyOutside = (paths: string[]) => paths.some(outsidePath);
+  switch (name) {
+    case "rm": case "rmdir": case "mkdir": case "touch": case "tee": case "shred": case "unlink":
+      return anyOutside(operands(args));
+    case "chmod": case "chown":
+      return anyOutside(operands(args).slice(1)); // mode/owner comes first
+    case "truncate":
+      return anyOutside(operands(args, ["-s", "--size"]));
+    case "cp": case "mv": case "ln": case "install": case "rsync": {
+      const dir = flagValue(args, "target-directory", "t");
+      if (dir !== undefined) return outsidePath(dir);
+      const ops = operands(args);
+      return ops.length > 0 && outsidePath(ops[ops.length - 1]!); // destination is the last operand
+    }
+    case "dd": {
+      const of = args.find((a) => a.startsWith("of="));
+      return of ? outsidePath(of.slice(3)) : false;
+    }
+    case "sed": {
+      if (!hasFlag(args, "in-place", "i")) return false;
+      return anyOutside(operands(args).slice(1)); // first operand is the script
+    }
+    case "tar": {
+      const short = args.filter((a) => a.startsWith("-") && !a.startsWith("--")).map((a) => a.slice(1)).join("");
+      const long = args.filter((a) => a.startsWith("--"));
+      if (short.includes("x") || long.some((a) => a === "--extract" || a.startsWith("--extract=") || a === "--get")) {
+        const dir = flagValue(args, "directory", "C");
+        if (dir !== undefined) return outsidePath(dir);
+      }
+      if (short.includes("c") || long.some((a) => a === "--create" || a.startsWith("--create="))) {
+        const file = flagValue(args, "file", "f");
+        if (file !== undefined) return outsidePath(file);
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
+/** Whether any simple command or redirection in the line targets a path outside the project. */
+function outsideWrite(command: string): boolean {
+  const tokens = shellTokens(command);
+  let words: string[] = [];
+  let redirects: string[] = [];
+  const flush = (): boolean => {
+    const outside = redirects.some(outsidePath) || segmentWritesOutside(words);
+    words = [];
+    redirects = [];
+    return outside;
+  };
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i]!;
+    if (t.kind === "word") { words.push(t.value); continue; }
+    if (SEPARATOR.has(t.value)) { if (flush()) return true; continue; }
+    const target = tokens[i + 1];
+    if (target?.kind === "word") {
+      i++;
+      const fdDup = (t.value === ">&" || t.value === "<&") && (/^\d+$/.test(target.value) || target.value === "-");
+      if (OUTPUT_REDIRECT.has(t.value) && !fdDup) redirects.push(target.value);
+    }
+  }
+  return flush();
+}
+
 export interface Classified { block?: string; hold?: boolean; lock?: boolean }
 
 export function classify(command: string): Classified {
   const inner = unwrap(command);
   if (GIT_BLOCK.test(command) || GIT_BLOCK.test(inner))
     return { block: "the user owns git history; Graphview never commits, pushes, resets, checks out, branches, cleans or edits worktrees/refs" };
-  if (OUTSIDE_WRITE.test(command) || OUTSIDE_WRITE.test(inner))
+  if (outsideWrite(command) || outsideWrite(inner))
     return { block: "the command writes outside the project folder" };
   // Hold and lock are independent: an approved `npm publish` still waits for the graph's command lock.
   return {
@@ -2677,7 +2833,7 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   const bashTool = defineTool({
     name: "bash",
-    description: "Run a shell command in the project folder. Git history commands and writes outside the project are blocked; risky commands wait for Allow/Deny; install/test/build commands wait for a per-graph lock.",
+    description: "Run a shell command in the project folder. Git history commands and writes outside the project (absolute, parent-relative, ~ or $HOME targets, including redirections) are blocked by a best-effort shell check, not a sandbox; risky commands wait for Allow/Deny; install/test/build commands wait for a per-graph lock.",
     parameters: obj({ command: str(), timeout: opt(num({ description: "Timeout in seconds" })) }),
     replay: "safe",
     outputLimits: { retain: "tail" },

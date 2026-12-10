@@ -540,6 +540,26 @@ setTimeout(() => process.exit(0), 500);
     expect(classify('mkdir my-project/src').block).toBeUndefined(); // path component ending in t is not a -t flag
     expect(classify('touch my-first/file').block).toBeUndefined(); // path component ending in t is not a -t flag
     expect(classify('touch ..hidden').block).toBeUndefined(); // filename starting with two dots, not the parent directory
+    // Writes that are not rm/cp/mv/... followed by a literal path.
+    expect(classify("echo hi > /tmp/out").block).toMatch(/outside the project/); // redirection target
+    expect(classify("echo hi >> ../out").block).toMatch(/outside the project/);
+    expect(classify("echo hi 2> /tmp/err").block).toMatch(/outside the project/); // fd redirection
+    expect(classify("echo hi &> /tmp/out").block).toMatch(/outside the project/);
+    expect(classify("echo hi > out.txt").block).toBeUndefined(); // relative redirection stays allowed
+    expect(classify("echo hi > /dev/null 2>&1").block).toBeUndefined(); // /dev/null and fd dup are not writes
+    expect(classify("dd if=/dev/zero of=/tmp/x").block).toMatch(/outside the project/);
+    expect(classify("sed -i s/a/b/ /etc/passwd").block).toMatch(/outside the project/);
+    expect(classify("sed s/a/b/ /etc/passwd").block).toBeUndefined(); // no -i: reads only
+    expect(classify("chmod 777 /etc/hosts").block).toMatch(/outside the project/);
+    expect(classify("truncate -s 0 /etc/hosts").block).toMatch(/outside the project/);
+    expect(classify("install x /usr/local/bin/y").block).toMatch(/outside the project/);
+    expect(classify("tar -xf a.tgz -C /").block).toMatch(/outside the project/);
+    expect(classify("tar -xf a.tgz").block).toBeUndefined();
+    expect(classify("cp a $HOME/b").block).toMatch(/outside the project/); // variable prefix
+    expect(classify("mv a ~/b").block).toMatch(/outside the project/); // tilde prefix
+    expect(classify("cp /etc/hosts ./h").block).toBeUndefined(); // absolute source, project destination
+    expect(classify("cat /etc/hosts").block).toBeUndefined(); // reads are not writes
+    expect(classify("echo ok\nrm /tmp/x").block).toMatch(/outside the project/); // newline separates commands
     await setup({ name: "g", goal: "wrapped hold", version: 1, 
       nodes: [node("a", "A", "WRITE src/a.ts|ok; BASH bash -c 'rm -rf x'; SUBMIT", ["src/a.ts"])], edges: [] });
     expect((await post("/api/graphs/g/run")).status).toBe(200);

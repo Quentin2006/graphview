@@ -12,6 +12,7 @@ import { createGraphviewModels } from "./engine/models.ts";
 import { initializeModelsRefreshedAt, refreshAllModels } from "./engine/model-refresh.ts";
 import { createProjects } from "./projects.ts";
 import { loadRemoteConfig, phoneUrl } from "./remote.ts";
+import { TokenStore } from "./api-tokens.ts";
 
 const appDir = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 // The default project: PROJECT_DIR if set, otherwise the directory Graphview was started in.
@@ -55,6 +56,9 @@ const port = Number(process.env.PORT ?? 4317);
 // Tailnet access is off unless GRAPHVIEW_TAILSCALE=1 (see remote.ts). The socket stays on 127.0.0.1 either way:
 // `tailscale serve` is what reaches it.
 const remote = await loadRemoteConfig();
+// shortcut: GRAPHVIEW_TOKEN is an in-memory all-scopes bootstrap for CI. It is never written to disk and dies
+// with the process; real tokens live in ~/.config/graphview/api-tokens.json (0600).
+const tokens = new TokenStore({ envToken: process.env.GRAPHVIEW_TOKEN });
 const app = createApp({
   projectDir,
   staticDir: process.env.NODE_ENV === "production" ? join(appDir, "dist") : undefined,
@@ -66,6 +70,7 @@ const app = createApp({
   automations,
   settings: { models, store, settings, modelsStore },
   remote,
+  tokens,
 });
 
 // 127.0.0.1 only: no login, never exposed to the network.

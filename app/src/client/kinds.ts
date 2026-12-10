@@ -11,6 +11,7 @@ const KIND_LABELS: Record<NodeKind, string> = {
   join: "Join",
   milestone: "Milestone",
   condition: "Condition",
+  subgraph: "Subgraph",
 };
 
 /** Human label for a node's effective kind. */

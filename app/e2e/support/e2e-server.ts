@@ -1,5 +1,5 @@
 import { serve } from "@hono/node-server";
-import { getSystemMessageText, type Message, type Model } from "@earendil-works/pi-ai";
+import { getSystemMessageText, type Api, type JsonObject, type Message, type Model } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { readFile } from "node:fs/promises";
@@ -28,13 +28,13 @@ const model = scripted.model;
 const faux = scripted.models.getProviders()[0]!;
 const models = createModels({ modelsStore });
 models.setProvider(faux);
-let fixtureModels: readonly Model[] = [];
+let fixtureModels: readonly Model<Api>[] = [];
 models.setProvider({
-  id: "fixture", name: "Fixture Provider", auth: faux.auth,
+  ...faux, id: "fixture", name: "Fixture Provider",
   getModels: () => fixtureModels,
   async refreshModels({ stored, allowNetwork, publish }) {
     if (!allowNetwork) {
-      await publish({ update: () => { fixtureModels = (stored?.models ?? []) as Model[]; } });
+      await publish({ update: () => { fixtureModels = (stored?.models ?? []) as Model<Api>[]; } });
       return;
     }
     const state = JSON.parse(await readFile(join(configDir(), "fixture-catalog.json"), "utf8")) as CatalogState;
@@ -62,7 +62,7 @@ const app = createApp({ projectDir, staticDir: fileURLToPath(new URL("../../dist
 const server = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: Number(process.env.PORT ?? 0) }, (info) => console.log(`GRAPHVIEW_READY ${JSON.stringify({ url: `http://127.0.0.1:${info.port}`, port: info.port })}`));
 for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, () => { server.close(); void projects.close().finally(() => process.exit(0)); });
 
-const tool = (name: string, args: Record<string, unknown>) => fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" });
+const tool = (name: string, args: Record<string, unknown>) => fauxAssistantMessage(fauxToolCall(name, args as JsonObject), { stopReason: "toolUse" });
 const writer = (id: string, title: string, file: string, content: string, inputs: string[] = []): GraphNode => ({
   id, title, prompt: `DIRECTIVE: WRITE ${file}|${content}; SUBMIT`, input: { files: inputs }, output: { files: [file], summary: true },
 });

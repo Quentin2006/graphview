@@ -104,7 +104,7 @@ Canvas: agents = rounded rect, conditions = hexagon, joins = funnel, milestones 
 
 ### Routing pass
 
-At every scheduler tick: edge is **live** when source is `done` and either has no `route` or chosen route matches edge's `route`. A condition whose chosen route has no matching edge ends that path and completes normally (no node starts via that route); nodes reachable only via unchosen routes become `skipped`. Nodes whose every incoming path is dead also become `skipped`.
+At every scheduler tick: edge is **live** when source is `done` and either has no `route` or chosen route matches edge's `route`. A condition whose chosen route has no matching edge ends that path and completes normally (no node starts via that route); its lane — including upstream nodes' commits — is published to the graph branch so the work is not stranded on the lane branch. A failed condition's lane is published the same way. Nodes reachable only via unchosen routes become `skipped`. Nodes whose every incoming path is dead also become `skipped`.
 
 ### Loop rules
 

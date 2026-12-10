@@ -53,6 +53,11 @@ export function runFieldInfo(key: Key): { label: string; help: string } {
   return { label: dropped.charAt(0).toUpperCase() + dropped.slice(1), help: range };
 }
 
+/** Apply a PUT response without reverting fields saved by a request that overlapped it. */
+export function mergeSavedRunSetting(prev: RunSettings, key: Key, saved: RunSettings): RunSettings {
+  return { ...prev, [key]: saved[key] };
+}
+
 /** "10s, 30s, 1m, 2m, 5m" for the default resume delays (display only; storage stays ms csv). */
 export function humanizeResumeDelays(ms: readonly number[]): string {
   return ms.map((n) => n === 0 ? "0s" : n % 60_000 === 0 ? `${n / 60_000}m` : n % 1_000 === 0 ? `${n / 1_000}s` : `${n}ms`).join(", ");

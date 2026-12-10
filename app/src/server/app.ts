@@ -1604,8 +1604,11 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   });
 
   // Host-executing v1 POSTs, matched against the same decoded, dot-segment-normalised path Hono routes on.
-  const RUN_START_RE = /^\/graphs\/([^/]+)\/(?:run|nodes\/[^/]+\/run-from-here)$/;
-  const OTHER_HOST_EXEC_RE = /^\/graphs\/[^/]+\/(?:nodes\/[^/]+\/(?:retry|answer|messages|held)|architect\/messages)$|^\/automations\/[^/]+\/run-now$/;
+  // retry/run-from-here get the same conditional gate as run: admin + allow-host only when the graph is host-risky.
+  const RUN_START_RE = /^\/graphs\/([^/]+)\/(?:run|nodes\/[^/]+\/(?:run-from-here|retry))$/;
+  // Routes that execute host work regardless of the graph: approving a held action, the Architect's
+  // unsandboxed run_command, and an automation's startRun.
+  const OTHER_HOST_EXEC_RE = /^\/graphs\/[^/]+\/(?:nodes\/[^/]+\/held|architect\/messages)$|^\/automations\/[^/]+\/run-now$/;
 
   // Every graph route again, under <prefix>/:pid/...; forwarded with the prefix stripped.
   // The same forwarder serves the legacy /api/projects mount and the versioned /api/v1/projects alias.

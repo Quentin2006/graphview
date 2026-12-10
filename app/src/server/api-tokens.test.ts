@@ -187,20 +187,57 @@ describe("v1 auth", () => {
     }
   });
 
-  it("requires admin for the other host-executing v1 routes", async () => {
+  it("keeps run scope for the steering routes that start no execution", async () => {
+    const run = (await store.create({ name: "run", scopes: ["run"] })).token;
+    const post = (path: string) => mount().request(`/api/v1/projects/${pid()}${path}`, { method: "POST", headers: bearer(run) });
+    // answer/messages are run-scope per the design; they reach the route and stop at the missing engine.
+    for (const path of ["/graphs/recipe-app-v1/nodes/spec/answer", "/graphs/recipe-app-v1/nodes/spec/messages"]) {
+      expect((await post(path)).status).toBe(503);
+    }
+  });
+
+  it("requires admin for the v1 routes that execute host work regardless of the graph", async () => {
     const run = (await store.create({ name: "run", scopes: ["run"] })).token;
     const admin = (await store.create({ name: "admin", scopes: ["admin"] })).token;
     const post = (path: string, token: string) => mount().request(`/api/v1/projects/${pid()}${path}`, { method: "POST", headers: bearer(token) });
     for (const path of [
-      "/graphs/recipe-app-v1/nodes/a/retry",
-      "/graphs/recipe-app-v1/nodes/a/answer",
-      "/graphs/recipe-app-v1/nodes/a/messages",
-      "/graphs/recipe-app-v1/nodes/a/held",
+      "/graphs/recipe-app-v1/nodes/spec/held",
       "/graphs/recipe-app-v1/architect/messages",
       "/automations/auto-1/run-now",
     ]) {
       expect((await post(path, run)).status).toBe(403);
       expect((await post(path, admin)).status).not.toBe(403);
     }
+  });
+
+  it("requires admin to create or update automations, which the scheduler runs without a request", async () => {
+    const run = (await store.create({ name: "run", scopes: ["run"] })).token;
+    const admin = (await store.create({ name: "admin", scopes: ["admin"] })).token;
+    const send = (token: string, method: string, path: string) => mount().request(`/api/v1/projects/${pid()}${path}`, {
+      method, headers: { ...bearer(token), "content-type": "application/json" }, body: "{}",
+    });
+    for (const [method, path] of [["POST", "/automations"], ["PUT", "/automations/auto-1"]]) {
+      expect((await send(run, method!, path!)).status).toBe(403);
+      expect((await send(admin, method!, path!)).status).not.toBe(403);
+    }
+  });
+
+  it("gives retry the same conditional host gate as run", async () => {
+    const graphPath = join(dir, ".graph/recipe-app-v1/graph.json");
+    const graph = JSON.parse(readFileSync(graphPath, "utf8")) as { nodes: { id: string; isolation?: string; mounts?: unknown[]; output?: { check?: string } }[] };
+    // Container-only graph (the fixture has shell checks): a run token may retry.
+    for (const node of graph.nodes) { delete node.isolation; delete node.mounts; if (node.output) delete node.output.check; }
+    writeFileSync(graphPath, JSON.stringify(graph));
+    const run = (await store.create({ name: "run", scopes: ["run"] })).token;
+    const admin = (await store.create({ name: "admin", scopes: ["admin"] })).token;
+    const retry = (token: string, allow = false) => mount().request(`/api/v1/projects/${pid()}/graphs/recipe-app-v1/nodes/spec/retry`, {
+      method: "POST", headers: { ...bearer(token), ...(allow ? { "x-graphview-allow-host": "1" } : {}) },
+    });
+    expect((await retry(run)).status).toBe(503); // gate passed; no engine in this test
+    graph.nodes[0]!.isolation = "host";
+    writeFileSync(graphPath, JSON.stringify(graph));
+    expect((await retry(run)).status).toBe(403);
+    expect((await retry(admin)).status).toBe(403);
+    expect((await retry(admin, true)).status).toBe(503);
   });
 });

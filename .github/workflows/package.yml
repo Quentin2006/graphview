@@ -1,12 +1,17 @@
 name: Package verification
 
 on:
+  pull_request:
   workflow_dispatch:
   push:
     branches: [main]
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   package:
@@ -67,6 +72,7 @@ jobs:
           test -s "$RUNNER_TEMP/package-response.html"
           grep -qi '<html' "$RUNNER_TEMP/package-response.html"
       - name: Upload package and SHA-256 checksum
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: graphview-${{ github.sha }}

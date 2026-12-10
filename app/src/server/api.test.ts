@@ -150,6 +150,42 @@ describe("API", () => {
     expect((await dup("..%2Fetc")).status).toBe(400);
   });
 
+  it("reserved .graph entries (skills, library, Dockerfile) cannot be created, listed or deleted as graphs", async () => {
+    const skillFile = join(dir, ".graph/skills/my-skill/SKILL.md");
+    mkdirSync(join(dir, ".graph/skills/my-skill"), { recursive: true });
+    writeFileSync(skillFile, "---\nname: my-skill\ndescription: Mine\n---\nBody\n");
+    const post = (p: string, body: unknown) => app.request(p, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+
+    for (const [path, body] of [
+      ["/api/graphs/sample", { name: "skills" }],
+      ["/api/graphs/sample", { name: "Dockerfile" }],
+      ["/api/graphs", { name: "skills", goal: "x" }],
+      ["/api/graphs/recipe-app-v1/duplicate", { newName: "skills" }],
+    ] as const) {
+      const res = await post(path, body);
+      expect(res.status).toBe(400);
+      expect((await res.json()).errors.join(" ")).toMatch(/reserved/);
+    }
+    expect(existsSync(join(dir, ".graph/skills/graph.json"))).toBe(false);
+    expect(existsSync(skillFile)).toBe(true);
+
+    // Generated names are diverted instead of rejected or colliding.
+    const graph = JSON.parse(readFileSync(join(dir, ".graph/recipe-app-v1/graph.json"), "utf8"));
+    const imported = await post("/api/graphs/import", { graph: { ...graph, name: "skills" } });
+    expect(imported.status).toBe(201);
+    expect((await imported.json()).name).toBe("skills-graph");
+    expect(existsSync(join(dir, ".graph/skills-graph/graph.json"))).toBe(true);
+    expect(existsSync(join(dir, ".graph/skills/graph.json"))).toBe(false);
+
+    // The skills store is not a graph, and deleting it as one must not trash it.
+    expect((await (await get("/api/graphs")).json()).map((g: any) => g.name)).not.toContain("skills");
+    expect((await app.request("/api/graphs/skills", { method: "DELETE" })).status).toBe(400);
+    expect(existsSync(skillFile)).toBe(true);
+    expect(existsSync(join(dir, ".graph/.trash"))).toBe(false);
+  });
+
   it("POST duplicate rejects an invalid source graph with 400 and writes nothing", async () => {
     const g = JSON.parse(readFileSync(join(dir, ".graph/recipe-app-v1/graph.json"), "utf8"));
     g.name = "broken-dup";

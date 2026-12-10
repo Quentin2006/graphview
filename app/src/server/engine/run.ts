@@ -3,7 +3,7 @@
 // Agents share durable lane clones along sequential paths. Only milestones deliver the graph to its base.
 import { spawn } from "node:child_process";
 import { constants, existsSync, lstatSync, realpathSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, readFile, readlink, readdir, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, open, readFile, readlink, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { withoutAbortSignal, type Context } from "@earendil-works/chord/context";
 import { arr, bool, num, obj, opt, str, union } from "@earendil-works/pi-schema";
@@ -79,6 +79,8 @@ const LOOP_COMPACTION_IDLE_TIMEOUT_MS = 5 * 60_000;
 const LOOP_COMPACTION_TASK_TIMEOUT_MS = 10 * 60_000;
 /** A raise escalates to the user when the Architect's background turn has not settled within this long (in-memory timer; reconcile() hands architect raises back after a restart). */
 const ARCHITECT_TURN_TIMEOUT_MS = 30 * 60_000;
+/** Resolver dirs younger than this are left alone by the startup sweep: the park may still be recording them. */
+const MILESTONE_RESOLVER_STALE_MS = 60 * 60_000;
 
 /** Race a promise against a timeout, resolving null on timeout; the timer is always cleared, other rejections propagate. */
 async function raceTimeout<T>(promise: Promise<T>, ms: number, unref = false): Promise<T | null> {
@@ -1987,11 +1989,19 @@ export function createRunEngine(opts: RunEngineOptions): {
     try { entries = await readdir(dataDir); } catch { return; }
     let graphs: string[] = [];
     try { graphs = (await readdir(join(projectDir, ".graph"), { withFileTypes: true })).filter((e) => e.isDirectory()).map((e) => e.name); } catch {}
-    for (const name of graphs) for (const rec of Object.values((await readRun(name).catch(() => undefined))?.nodes ?? {}))
-      if (rec.milestoneResolver) referenced.add(rec.milestoneResolver.parentDir);
+    for (const name of graphs) {
+      let run;
+      // An unreadable run doc may be the only reference to a live dir: fail closed, sweep nothing.
+      try { run = await readRun(name); } catch { return; }
+      for (const rec of Object.values(run?.nodes ?? {})) if (rec.milestoneResolver) referenced.add(rec.milestoneResolver.parentDir);
+    }
+    // A just-created dir may not be recorded on its run doc yet (park in progress): only sweep old ones.
+    const cutoff = Date.now() - MILESTONE_RESOLVER_STALE_MS;
     for (const entry of entries.filter((e) => e.startsWith("milestone-resolver-"))) {
       const parentDir = join(dataDir, entry);
       if (referenced.has(parentDir)) continue;
+      const st = await stat(parentDir).catch(() => null);
+      if (!st || st.mtimeMs > cutoff) continue;
       await removeWorktree(projectDir, join(parentDir, "tree")).catch(() => {});
       await rm(parentDir, { recursive: true, force: true }).catch(() => {});
     }
@@ -3989,7 +3999,10 @@ Do the work now.`;
     });
   }
 
-  function resetLoop(d: RunDocState, graph: Graph, condition: string, backs: GraphEdge[]): void {
+  /** Reset a loop body. Parked resolvers it clears are returned: their worktrees are removed only after the
+   *  commit that persists the cleared state, so a rolled-back commit never leaves a live state on a dead cwd. */
+  function resetLoop(d: RunDocState, graph: Graph, condition: string, backs: GraphEdge[]): Array<NonNullable<NodeRunRec["milestoneResolver"]>> {
+    const cleared: Array<NonNullable<NodeRunRec["milestoneResolver"]>> = [];
     const source = d.nodes[condition];
     const reason = source.routeReason;
     const body = new Set(backs.flatMap((edge) => [...loopBody(graph, edge)]));
@@ -4013,7 +4026,14 @@ Do the work now.`;
       r.loopCompactionId = null;
       r.inputsMerged = false;
       r.mergeConflict = null;
-      r.milestoneResolver = null;
+      if (r.milestoneResolver) {
+        // The conversation and workspace point into the worktree being removed: drop them with it.
+        cleared.push(plain(r.milestoneResolver));
+        r.milestoneResolver = null;
+        r.workspaceDir = projectDir;
+        r.conversationId = null;
+        r.freshNext = true;
+      }
       r.resumes = 0;
       r.resumeAt = null;
       r.lastModelError = null;
@@ -4021,6 +4041,7 @@ Do the work now.`;
       r.resumeNote = null;
       resolveFailItems(d, id);
     }
+    return cleared;
   }
 
   async function finalizeRoute(name: string, graph: Graph, id: string, rec: NodeRunRec): Promise<void> {
@@ -4029,6 +4050,7 @@ Do the work now.`;
     // Publish any engine-merged incoming tips before a forward route can start its child. A route
     // with no matching edge ends the path, so its lane (carrying upstream work) is terminal: force it in.
     const accepted = !backs.length ? await publishLaneHead(name, id, rec, !matching.length) : null;
+    let clearedResolvers: Array<NonNullable<NodeRunRec["milestoneResolver"]>> = [];
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
       const r = d.nodes[id];
@@ -4049,9 +4071,10 @@ Do the work now.`;
         if (raised.length) {
           r.loopPending = true;
           raise(d, id, "loop-exhausted", `Loop back to ${raised.join(", ")}. ${r.routeReason ?? ""}`);
-        } else resetLoop(d, graph, id, backs);
+        } else clearedResolvers = resetLoop(d, graph, id, backs);
       }
     }, ctx);
+    for (const s of clearedResolvers) await removeMilestoneResolverWorktree(s);
     await fireLifecycleHook("node_done", name, id); // no-op unless that commit actually marked it done
   }
 
@@ -4956,16 +4979,14 @@ Do the work now.`;
       if (graph && rec.loopPending && !opts?.fresh) {
         const backs = backEdges(graph).filter((e) => e.from === node && e.route === rec.route);
         if (backs.length) {
-          const parkedBefore = Object.values(doc.nodes).flatMap((r) => (r.milestoneResolver ? [r.milestoneResolver] : []));
+          let clearedResolvers: Array<NonNullable<NodeRunRec["milestoneResolver"]>> = [];
           await harness.commit(async (tx) => {
             const d = await runDoc(tx, name);
             if (!d.nodes[node].loopPending || d.nodes[node].seq !== rec.seq) return;
-            resetLoop(d, graph, node, backs);
+            clearedResolvers = resetLoop(d, graph, node, backs);
             if (d.status !== "paused") d.status = "running";
           }, ctx);
-          // resetLoop clears milestoneResolver: its worktree must not outlive the state that finds it.
-          const parkedAfter = new Set(Object.values((await readRun(name))?.nodes ?? {}).map((r) => r.milestoneResolver?.parentDir));
-          for (const s of parkedBefore) if (!parkedAfter.has(s.parentDir)) await removeMilestoneResolverWorktree(s);
+          for (const s of clearedResolvers) await removeMilestoneResolverWorktree(s);
           if (doc.status !== "paused") await wakeRun(name);
           return { ok: true };
         }

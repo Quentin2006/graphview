@@ -1,7 +1,12 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { agent, deliveryFixture, edge, graphOf, milestone, until } from "../testing/delivery.ts";
+import { directiveModels } from "./directive-model.ts";
+import { RunDoc } from "./run.ts";
 import { setRunSettings } from "./settings.ts";
 import { systemGitRunner, type GitRunner } from "./gitflow.ts";
 import type { CliRunner } from "./podman.ts";
@@ -578,9 +583,81 @@ it("startup sweeps orphaned resolver dirs but keeps a parked one a live run refe
   const parked = await parkResolver();
   const orphan = join(fixture.dataDir, "milestone-resolver-orphan");
   mkdirSync(join(orphan, "tree"), { recursive: true });
+  const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+  utimesSync(orphan, old, old);
+  const fresh = join(fixture.dataDir, "milestone-resolver-fresh");
+  mkdirSync(join(fresh, "tree"), { recursive: true });
   await fixture.post("/run/pause");
   await fixture.close();
   await fixture.open();
   expect(existsSync(orphan)).toBe(false);
+  // A just-created dir may still be mid-park: the safety window keeps it.
+  expect(existsSync(fresh)).toBe(true);
   expect(existsSync(join(parked, ".git"))).toBe(true);
 });
+
+it("Forget removes a parked milestone resolver worktree", async () => {
+  fixture = deliveryFixture(parkedResolverGraph());
+  const dir = await parkResolver();
+  await fixture.engine.run.forgetGraph("delivery");
+  expect(existsSync(dir)).toBe(false);
+  expect(existsSync(dirname(dir))).toBe(false);
+  expect(fixture.git(["worktree", "list", "--porcelain"])).not.toContain(dir);
+});
+
+it("a loop reset clears a parked resolver's state and removes its worktree", async () => {
+  fixture = deliveryFixture(loopResolverGraph());
+  mkdirSync(fixture.dataDir, { recursive: true });
+  const parentDir = join(fixture.dataDir, "milestone-resolver-seeded");
+  const dir = join(parentDir, "tree");
+  fixture.git(["worktree", "add", "-q", "--detach", dir, "HEAD"]);
+  await seedParkedLoop(dir);
+  await fixture.open();
+  expect(await fixture.engine.run.retryNode("delivery", "gate")).toEqual({ ok: true });
+  expect(existsSync(join(dir, ".git"))).toBe(false);
+  expect(existsSync(parentDir)).toBe(false);
+  expect(fixture.git(["worktree", "list", "--porcelain"])).not.toContain(dir);
+  const run = await fixture.view();
+  expect(run.nodes.m.workspaceDir).toBe(fixture.repo);
+  expect(run.nodes.m.conversationId).toBeNull();
+});
+
+/** A loop whose body is build -> m -> gate, with gate routing back to build. */
+const loopResolverGraph = () => graphOf([
+  agent("build", "WRITE build.txt|b; SUBMIT", ["build.txt"]),
+  milestone("m"),
+  {
+    id: "gate", title: "Gate", prompt: "Role: gate", kind: "condition", input: { files: [] },
+    output: { files: [], summary: true }, condition: { routes: [
+      { name: "again", description: "revise" }, { name: "pass", description: "finish" },
+    ] },
+  },
+  agent("publish", "WRITE published.txt|p; SUBMIT", ["published.txt"]),
+], [edge("build", "m"), edge("m", "gate"),
+  { from: "gate", to: "build", label: "", route: "again" },
+  { from: "gate", to: "publish", label: "", route: "pass" }]);
+
+/** Seed a paused run whose gate raised loop-exhausted and whose loop body holds a parked resolver,
+ *  while no engine owns the storage. Retrying the gate resets the loop. */
+async function seedParkedLoop(dir: string): Promise<void> {
+  const { models } = directiveModels();
+  const storage = await openNodeSqliteStorage(join(fixture.dataDir, "graphview.sqlite"));
+  const harness = await Harness.open(storage, { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+  try {
+    await harness.commit(async (tx) => {
+      const doc = await tx.doc(RunDoc, "delivery", "delivery") as any;
+      doc.status = "paused";
+      doc.nodes = {
+        build: { status: "done", seq: 1 },
+        m: {
+          kind: "milestone", status: "waiting", seq: 1, conversationId: 7, workspaceDir: dir,
+          milestoneResolver: { dir, parentDir: dirname(dir), files: ["same.txt"], head: "HEAD", target: "main" },
+        },
+        gate: { kind: "condition", status: "held", seq: 1, route: "again", routeReason: "revise", loopPending: true, loopPasses: { build: 1 } },
+      };
+    }, BACKGROUND_CONTEXT);
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT);
+    await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+  }
+}

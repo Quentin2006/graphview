@@ -256,6 +256,7 @@ button.panel-tab {
   color: var(--muted); font-size: 12px; font-weight: 500; border-radius: var(--radius-sm);
 }
 button.panel-tab:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
+button.panel-tab:disabled { opacity: 1; color: var(--muted); }
 button.panel-tab[aria-selected="true"] { background: var(--bg-active); color: var(--text); }
 @media (max-width: 759px) {
   /* mobile.css hides/shows aside.panel as a direct child of main; the column takes that role here. */
@@ -272,7 +273,7 @@ header {
 }
 header .crumb { flex: 0 1 auto; display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 6px; min-width: 0; font-size: 13px; line-height: 1.35; overflow-wrap: anywhere; }
 header .crumb .proj { color: var(--muted); }
-header .crumb .sep { color: var(--muted); opacity: .6; }
+header .crumb .sep { color: var(--muted); }
 header .crumb b { font-weight: 600; }
 header .spacer { flex: 1; }
 header .runstat { display: inline-flex; align-items: center; gap: 6px; flex: none; color: var(--muted); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }

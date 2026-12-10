@@ -143,13 +143,36 @@ export function relativeTime(iso: string | undefined, now: number = Date.now()):
   return `${Math.floor(h / 24)}d`;
 }
 
+/** Accent-folded lowercase for search: NFD-normalize and strip combining marks, so "cafe" matches "café" (and vice versa). */
+export function foldSearchText(s: string): string {
+  return s.normalize("NFD").replace(/\p{Mn}/gu, "").toLowerCase();
+}
+
+/**
+ * Whether a summary shows no run exists yet: server lists never-run graphs as
+ * status "draft" (meta-only drafts are also version 0), while any started run
+ * reports running/paused/done/attention/finished. Finish 409s without a run doc.
+ */
+export function isNeverRunGraph(g: Pick<GraphSummary, "status" | "draft" | "version">): boolean {
+  return g.status === "draft" || g.draft === true || g.version === 0;
+}
+
 export function searchGraphs(projects: ProjectSummary[], lists: Record<string, GraphSummary[] | undefined>, query: string) {
-  const needle = query.trim().toLowerCase();
+  const needle = foldSearchText(query.trim());
   if (!needle) return [];
   return projects.flatMap((project) => {
     if (project.missing) return [];
+    const inProject = foldSearchText(project.name).includes(needle);
     const matches = (lists[project.id] ?? []).filter((g) =>
-      g.name.toLowerCase().includes(needle) || graphTitle(g.name, g.title).toLowerCase().includes(needle));
+      inProject
+      || foldSearchText(g.name).includes(needle)
+      || foldSearchText(graphTitle(g.name, g.title)).includes(needle)
+      || foldSearchText(g.goal ?? "").includes(needle));
     return sortGraphs(matches).map((graph) => ({ project, graph }));
   });
+}
+
+/** The entry Enter opens in sidebar search: the first result, or null when there are none. */
+export function firstSearchResult<T>(results: readonly T[]): T | null {
+  return results[0] ?? null;
 }

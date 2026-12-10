@@ -41,8 +41,9 @@ test("Reset a paused run clears only its node state", async ({ page, createGraph
   await page.getByRole("button", { name: "Settled" }).click();
   await page.locator(".trow").filter({ hasText: first }).first().hover();
   await page.getByRole("button", { name: `Reset run for graph ${first}` }).click();
+  await page.waitForTimeout(400); // confirm grace guard eats sub-350ms clicks (double-click protection)
   await page.getByRole("button", { name: "Reset", exact: true }).click();
-  await expect.poll(() => view(api, first)).toBeNull();
+  await expect.poll(() => view(api, first), { timeout: 15_000 }).toBeNull();
   expect((await view(api, second)).nodes).toEqual(before.nodes);
   expect(before.nodes).toHaveProperty("asker");
 });
@@ -72,6 +73,7 @@ test("Force tooltips distinguish finishing from resetting when the guard offers 
   await page.getByRole("button", { name: "Settled" }).click();
   await page.locator(".trow").filter({ hasText: resetName }).first().hover();
   await page.getByRole("button", { name: `Reset run for graph ${resetName}` }).click();
+  await page.waitForTimeout(400); // confirm grace guard
   await page.getByRole("button", { name: "Reset", exact: true }).click();
   await expect(force).toHaveAttribute("title", "Skip the unsaved-work check and reset the run anyway (unmerged work is lost)");
 });

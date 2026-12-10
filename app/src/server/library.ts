@@ -353,14 +353,20 @@ export class LibraryStore {
     return summary;
   }
 
-  /** Summaries of one scope (no graph/nodes payload). Bad entries are skipped (and block lower roots). */
-  async listScope(scope: LibraryScope, projectDir?: string, kind?: LibraryKind): Promise<LibrarySummary[]> {
-    const { entries } = await this.collect(scope, kind, projectDir);
-    return Promise.all(entries.map(async ({ entry, source }) => this.withOverridesBuiltin(librarySummary(entry, scope, source))));
+  /** Summaries of one scope plus the ids blocked by a bad entry (sorted). Bad entries are skipped (and block lower roots). */
+  async listScopeWithBlocked(scope: LibraryScope, projectDir?: string, kind?: LibraryKind): Promise<{ items: LibrarySummary[]; blocked: string[] }> {
+    const { entries, blocked } = await this.collect(scope, kind, projectDir);
+    const items = await Promise.all(entries.map(async ({ entry, source }) => this.withOverridesBuiltin(librarySummary(entry, scope, source))));
+    return { items, blocked: [...blocked].sort() };
   }
 
-  /** Effective summaries (project > global > builtin), first-wins per kind by name, sorted by id. */
-  async list(projectDir?: string, kind?: LibraryKind): Promise<LibrarySummary[]> {
+  async listScope(scope: LibraryScope, projectDir?: string, kind?: LibraryKind): Promise<LibrarySummary[]> {
+    return (await this.listScopeWithBlocked(scope, projectDir, kind)).items;
+  }
+
+  /** Effective summaries (project > global > builtin) plus blocked ids: a bad entry at the winning
+   *  scope blocks its id; a valid project entry over a bad global one is not blocked. */
+  async listWithBlocked(projectDir?: string, kind?: LibraryKind): Promise<{ items: LibrarySummary[]; blocked: string[] }> {
     const globals = await this.collect("global", kind);
     const locals = projectDir === undefined ? { entries: [], blocked: new Set<string>() } : await this.collect("project", kind, projectDir);
     const globalIds = new Set(globals.entries.map(({ entry }) => libraryId(entry.kind, entry.name)));
@@ -370,11 +376,22 @@ export class LibraryStore {
       const id = libraryId(entry.kind, entry.name);
       if (!locals.blocked.has(id)) byId.set(id, librarySummary(entry, "global", source));
     }
+    const localIds = new Set<string>();
     for (const { entry, source } of locals.entries) {
       const id = libraryId(entry.kind, entry.name);
+      localIds.add(id);
       byId.set(id, librarySummary(entry, "project", source, { overridesGlobal: globalIds.has(id) }));
     }
-    return Promise.all([...byId.values()].sort((a, b) => a.id.localeCompare(b.id)).map((s) => this.withOverridesBuiltin(s)));
+    const blocked = new Set(locals.blocked);
+    for (const id of globals.blocked) if (!localIds.has(id)) blocked.add(id);
+    for (const id of byId.keys()) blocked.delete(id);
+    const items = await Promise.all([...byId.values()].sort((a, b) => a.id.localeCompare(b.id)).map((s) => this.withOverridesBuiltin(s)));
+    return { items, blocked: [...blocked].sort() };
+  }
+
+  /** Effective summaries (project > global > builtin), first-wins per kind by name, sorted by id. */
+  async list(projectDir?: string, kind?: LibraryKind): Promise<LibrarySummary[]> {
+    return (await this.listWithBlocked(projectDir, kind)).items;
   }
 
   /** One effective entry: project first, then global (managed, then built-in). A bad hit in a scope throws. */

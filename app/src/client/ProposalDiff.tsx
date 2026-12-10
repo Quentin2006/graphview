@@ -4,7 +4,7 @@ import type { Graph } from "../shared/types.ts";
 import { diffGraphAccess, lineDiff, type EdgeDiff, type FieldChange, type GraphDiff, type NodeDiff } from "../shared/graphdiff.ts";
 import { kindLabel } from "./kinds.ts";
 import { PlanDiagram } from "./PlanDiagram.tsx";
-import { accessFlags, collapseUnchanged, compactValue, diffCountsText, fieldLabel, isPromptField, listItems, type AccessFlag, type CollapsedLine } from "./proposalDiff.ts";
+import { accessFlags, collapseUnchanged, compactValue, diffCountsText, expandFieldChanges, fieldLabel, isPromptField, listItems, type AccessFlag, type CollapsedLine } from "./proposalDiff.ts";
 
 const Back = () => <svg className="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3 5 8l5 5" /></svg>;
 
@@ -60,7 +60,7 @@ function ValueChange({ change, status }: { change: FieldChange; status: NodeDiff
 }
 
 export function FieldList({ changes, status }: { changes: FieldChange[]; status: NodeDiff["status"] }) {
-  return <>{changes.map((c, i) => isPromptField(c)
+  return <>{expandFieldChanges(changes).map((c, i) => isPromptField(c)
     ? <LineChange key={c.field + i} change={c} added={status === "added"} removed={status === "removed"} />
     : <ValueChange key={c.field + i} change={c} status={status} />)}</>;
 }
@@ -115,7 +115,7 @@ export function ProposalDiff({ current, proposalGraph, diff, nodeId, onBack }: {
   const accessChange = diff.nodes
     .filter((n) => n.id === nodeId && n.status !== "unchanged")
     .flatMap((n) => diffGraphAccess({ ...diff, nodes: [n] }));
-  const flags = accessChange.flatMap(accessFlags);
+  const flags = accessChange.flatMap((c) => accessFlags({ ...c, afterIsolation: node?.isolation }));
   return (
     <aside className="panel proposal-diff">
       <div className="ph">

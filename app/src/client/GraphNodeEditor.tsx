@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Graph, GraphEdge, GraphNode, JoinSpec } from "../shared/types.ts";
 import type { SkillSummary } from "../shared/skills.ts";
 import { nodeKind, validateGraph } from "../shared/validate.ts";
-import { diffGraph, diffGraphAccess, type GraphDiff } from "../shared/graphdiff.ts";
+import { diffGraph, diffGraphAccess, type FieldChange, type GraphDiff } from "../shared/graphdiff.ts";
 import { ApiError, type ProjectApi } from "./api.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
 import type { ModelOption } from "./settingsApi.ts";
@@ -12,15 +12,65 @@ import "./proposal-diff.css";
 
 const lines = (xs: string[]): string[] => xs.map((s) => s.trim()).filter(Boolean);
 
-/** Draft as it will be sent: blank file lines dropped, kind-forced fields applied. */
-function cleanDraft(draft: GraphNode): GraphNode {
+/* Editor draft persistence: `graphview:draft:editor:<graphKey>:<nodeId>`, JSON {draft, incident}.
+   Restored drafts re-run cleanDraft + validateGraph on save exactly as a fresh edit does. */
+const EDITOR_DRAFT_CAP = 100_000;
+const editorDraftKey = (graphKey: string, nodeId: string) => `graphview:draft:editor:${graphKey}:${nodeId}`;
+function lsEditorRemove(key: string) { try { localStorage.removeItem(key); } catch { /* storage unavailable */ } }
+const isPlainObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** Read and shape-check a saved editor draft; invalid JSON/shape is pruned and yields null. */
+function readEditorDraft(key: string, node: GraphNode, origIncident: GraphEdge[]): { draft: GraphNode; incident: GraphEdge[] } | null {
+  let raw: string | null = null;
+  try { raw = localStorage.getItem(key); } catch { return null; }
+  if (raw === null) return null;
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { lsEditorRemove(key); return null; }
+  if (!isPlainObj(parsed) || !isPlainObj(parsed.draft) || parsed.draft.id !== node.id) { lsEditorRemove(key); return null; }
+  const draft: GraphNode = { ...structuredClone(node), ...(parsed.draft as Partial<GraphNode>), id: node.id };
+  const d = draft as unknown as Record<string, unknown>;
+  // Fields the form renders directly must keep the node's shapes when the saved ones are garbled.
+  if (!isPlainObj(d.input) || !Array.isArray((d.input as Record<string, unknown>).files)) d.input = structuredClone(node.input);
+  if (!isPlainObj(d.output) || !Array.isArray((d.output as Record<string, unknown>).files)) d.output = structuredClone(node.output);
+  if (d.condition !== undefined && !isPlainObj(d.condition)) delete d.condition;
+  if (isPlainObj(d.condition) && !Array.isArray((d.condition as Record<string, unknown>).routes)) delete d.condition;
+  if (d.join !== undefined && !isPlainObj(d.join)) delete d.join;
+  const incident = Array.isArray(parsed.incident)
+    ? parsed.incident.filter(
+        (e): e is Record<string, unknown> => isPlainObj(e) && typeof e.from === "string" && typeof e.to === "string")
+      .map((e) => ({
+        from: e.from as string, to: e.to as string,
+        label: typeof e.label === "string" ? e.label : "",
+        ...(e.fork === true ? { fork: true } : {}),
+        ...(typeof e.route === "string" && e.route ? { route: e.route } : {}),
+      }))
+    : origIncident;
+  return { draft, incident };
+}
+
+/**
+ * Draft as it will be sent: blank file lines dropped, kind-forced fields applied (per validate.ts).
+ * Fields the form does not render but the validator allows for the kind are restored verbatim from
+ * `orig` (milestone prompt: any string on non-agent; output.check on milestone/join: only condition
+ * forbids it; output.summary: never rendered). Fields the validator forbids for the kind (skills/
+ * mounts on milestone/condition, check on condition, model/isolation off their kinds) stay dropped —
+ * the review diff shows those removals.
+ */
+function cleanDraft(draft: GraphNode, orig?: GraphNode): GraphNode {
   const d = structuredClone(draft);
   const kind = nodeKind(d);
   if (typeof d.title === "string") d.title = d.title.trim();
   if (typeof d.prompt === "string") d.prompt = d.prompt.trim();
   d.input = { ...d.input, files: lines(Array.isArray(d.input?.files) ? d.input.files : []) };
   d.output = { ...d.output, files: kind === "condition" || kind === "milestone" ? [] : lines(Array.isArray(d.output?.files) ? d.output.files : []) };
-  if (kind === "milestone") { d.prompt = ""; delete d.model; }
+  if (kind === "milestone") delete d.model;
+  if (orig?.output) {
+    if ("summary" in orig.output) d.output.summary = orig.output.summary;
+    if (kind === "milestone" && typeof orig.prompt === "string") d.prompt = orig.prompt;
+    if (kind === "milestone" || kind === "join") {
+      if ("check" in orig.output) d.output.check = orig.output.check; else delete d.output.check;
+    }
+  }
   if (kind === "condition") {
     delete d.output.check;
     if (d.condition) d.condition = {
@@ -53,24 +103,87 @@ function cleanDraft(draft: GraphNode): GraphNode {
 }
 
 /**
+ * Expand input/output object changes into subfield changes for the review FieldList: its list
+ * rendering drops a check-only output change (or shows only the before object), so files/check/
+ * summary each become a change with correct before → after. A null check reads as absent.
+ */
+function previewFieldChanges(changes: FieldChange[]): FieldChange[] {
+  const same = (x: unknown, y: unknown) => JSON.stringify(x) === JSON.stringify(y);
+  return changes.flatMap((c) => {
+    if (c.field !== "output" && c.field !== "input") return [c];
+    const b = (c.before ?? {}) as { files?: string[]; check?: string | null; summary?: unknown };
+    const a = (c.after ?? {}) as { files?: string[]; check?: string | null; summary?: unknown };
+    const out: FieldChange[] = [];
+    if (!same(b.files, a.files)) out.push({ field: c.field, before: b.files, after: a.files });
+    if (c.field === "output" && !same(b.check ?? undefined, a.check ?? undefined))
+      out.push({ field: "check", before: b.check ?? undefined, after: a.check ?? undefined });
+    if (c.field === "output" && !same(b.summary, a.summary)) out.push({ field: "summary", before: b.summary, after: a.summary });
+    return out.length ? out : [c];
+  });
+}
+
+/**
  * MVP human editor for one node: edits a local clone, validates the whole graph locally on save,
  * then PUTs it via `client.putGraph`. `onSaved` must refetch (the PUT response's live state is the
  * pre-write view). Edges incident to this node are edited here (see `incident` below); skills and
  * mounts too, on agent/join nodes only. Save is two-step: validate + diff preview, then confirm.
  */
-export function GraphNodeEditor({ client, graph, node, models, locked = false, onSaved, onCancel }: {
+export function GraphNodeEditor({ client, graph, node, models, locked = false, onSaved, onCancel, graphKey }: {
   client: ProjectApi; graph: Graph; node: GraphNode; models: ModelOption[];
   /** The run started while editing: fields and Save are disabled (the server also 409s). */
   locked?: boolean;
   onSaved: () => void; onCancel: () => void;
+  /** `<projectId>/<graphName>` for draft persistence; falls back to the graph name. */
+  graphKey?: string;
 }) {
-  const [draft, setDraft] = useState<GraphNode>(() => structuredClone(node));
   // Every edge touching this node (original order); all other edges are preserved untouched.
-  const [incident, setIncident] = useState<GraphEdge[]>(() =>
-    graph.edges.filter((e) => e.from === node.id || e.to === node.id).map((e) => ({ ...e })));
+  const origIncident = graph.edges.filter((e) => e.from === node.id || e.to === node.id).map((e) => ({ ...e }));
+  const editDraftKey = editorDraftKey(graphKey ?? graph.name, node.id);
+  const [initial] = useState(() => readEditorDraft(editDraftKey, node, origIncident) ?? { draft: structuredClone(node), incident: origIncident });
+  const [draft, setDraft] = useState<GraphNode>(initial.draft);
+  const [incident, setIncident] = useState<GraphEdge[]>(initial.incident);
+  const pristineRef = useRef(JSON.stringify({ draft: structuredClone(node), incident: origIncident }));
+  // Persist edits debounced (skipped past the cap); back to pristine clears the saved draft.
+  useEffect(() => {
+    const payload = JSON.stringify({ draft, incident });
+    if (payload === pristineRef.current) { lsEditorRemove(editDraftKey); return; }
+    if (payload.length > EDITOR_DRAFT_CAP) return;
+    const t = window.setTimeout(() => {
+      try { localStorage.setItem(editDraftKey, payload); } catch { /* storage unavailable */ }
+    }, 300);
+    return () => window.clearTimeout(t);
+  }, [editDraftKey, draft, incident]);
+  const clearDraft = () => lsEditorRemove(editDraftKey);
+  /** Discarding the edit (Cancel button or Esc) also discards its persisted draft. */
+  const cancel = () => { clearDraft(); onCancel(); };
+  // Live graph updates replace the graph/node props while this editor stays mounted.
+  // With no edits yet (draft still pristine, incl. no restored LS draft), resync to the
+  // new prop instead of editing the stale snapshot forever; dirty drafts are kept
+  // (the Confirm-time version check below recomputes their preview).
+  const prevPropsRef = useRef({ graph, node });
+  useEffect(() => {
+    const prev = prevPropsRef.current;
+    if (prev.graph === graph && prev.node === node) return;
+    prevPropsRef.current = { graph, node };
+    if (JSON.stringify({ draft, incident }) !== pristineRef.current) return;
+    const freshNode = graph.nodes.find((n) => n.id === node.id) ?? node;
+    const freshIncident = graph.edges.filter((e) => e.from === node.id || e.to === node.id).map((e) => ({ ...e }));
+    const freshDraft = structuredClone(freshNode);
+    pristineRef.current = JSON.stringify({ draft: freshDraft, incident: freshIncident });
+    setDraft(freshDraft);
+    setIncident(freshIncident);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [graph, node]);
   const [errors, setErrors] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
-  const [preview, setPreview] = useState<{ diff: GraphDiff; draftGraph: Graph } | null>(null);
+  /** `version` is the graph version the snapshot was diffed against; a mismatch at Confirm recomputes. */
+  const [preview, setPreview] = useState<{ diff: GraphDiff; draftGraph: Graph; version: number } | null>(null);
+  const composingRef = useRef(false);
+  const errorRef = useRef<HTMLUListElement>(null);
+  const previewRef = useRef<HTMLElement>(null);
+  // Failed save: bring the (sticky-footer) error summary into view; successful Save: the review.
+  useEffect(() => { if (errors.length) errorRef.current?.scrollIntoView?.({ block: "nearest", behavior: "smooth" }); }, [errors]);
+  useEffect(() => { if (preview) previewRef.current?.scrollIntoView?.({ block: "start", behavior: "smooth" }); }, [preview]);
   // Add-edge row (direction via select — the minimal choice).
   const [newDir, setNewDir] = useState<"in" | "out">("out");
   const [newCounterpart, setNewCounterpart] = useState("");
@@ -92,6 +205,11 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
     return () => { dead = true; };
   }, [client]);
   const kind = nodeKind(draft);
+  const errText = errors.join(" ").toLowerCase();
+  const titleInvalid = errText.includes("title");
+  const promptInvalid = errText.includes("prompt");
+  const inputInvalid = errText.includes("input");
+  const outputInvalid = errText.includes("output");
   const selectedSkills = Array.isArray(draft.skills) ? draft.skills : [];
   const offeredSkills = allSkills.filter((s) => !s.architect);
   const offeredNames = new Set(offeredSkills.map((s) => s.name));
@@ -164,7 +282,7 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
 
   /** Draft graph as sent: non-incident edges preserved in order, then the edited incident edges. */
   const buildGraph = (): Graph => {
-    const cleaned = cleanDraft(draft);
+    const cleaned = cleanDraft(draft, node);
     const nodes = new Map(graph.nodes.map((n) => [n.id, n]));
     nodes.set(cleaned.id, cleaned);
     const toEdge = (e: GraphEdge): GraphEdge => {
@@ -187,18 +305,27 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
 
   const save = async () => {
     if (locked || saving) return;
+    // Friendly blank-field errors instead of the validator's "prompt must be a string" (prompt is
+    // only validator-required on agent nodes; title on every kind).
+    const localErrors: string[] = [];
+    if (typeof draft.title !== "string" || !draft.title.trim()) localErrors.push("Title can't be blank");
+    if (kind === "agent" && (typeof draft.prompt !== "string" || !draft.prompt.trim())) localErrors.push("Prompt can't be blank");
+    if (localErrors.length) { setErrors(localErrors); setPreview(null); return; }
     const draftGraph = buildGraph();
     const result = validateGraph(draftGraph);
     if (!result.ok) { setErrors(result.errors); setPreview(null); return; }
     setErrors([]);
-    setPreview({ draftGraph, diff: diffGraph(graph, draftGraph) });
+    setPreview({ draftGraph, diff: diffGraph(graph, draftGraph), version: graph.version });
   };
 
   const confirmSave = async () => {
     if (locked || saving || !preview) return;
+    // External change since the preview: recompute against the current graph instead
+    // of PUTting the stale snapshot (the server CAS 409 still backstops the race).
+    if (preview.version !== graph.version) { setPreview(null); void save(); return; }
     setSaving(true); setErrors([]);
-    try { await client.putGraph(graph.name, preview.draftGraph); onSaved(); }
-    catch (e) { setErrors(e instanceof ApiError ? e.errors : [String(e)]); setPreview(null); }
+    try { await client.putGraph(graph.name, preview.draftGraph); clearDraft(); onSaved(); }
+    catch (e) { setErrors(e instanceof ApiError ? e.errors : [String(e)]); /* stay in Review on failure: preview snapshot + scroll preserved for retry */ }
     finally { setSaving(false); }
   };
 
@@ -222,38 +349,48 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
           onChange={(ev) => editEdge(i, { label: ev.target.value })} />
         <label className="edge-fork"><input type="checkbox" checked={e.fork ?? false} disabled={isCond}
           onChange={(ev) => editEdge(i, { fork: ev.target.checked ? true : undefined })} />Fork</label>
-        <select aria-label="Route" disabled={!isCond} value={e.route ?? ""}
-          onChange={(ev) => editEdge(i, { route: ev.target.value || undefined })}>
-          <option value="">(no route)</option>
-          {srcRoutes.map((r) => <option key={r} value={r}>{r}</option>)}
-          {e.route && !srcRoutes.includes(e.route) ? <option value={e.route}>{e.route}</option> : null}
-        </select>
-        <button type="button" className="sm" onClick={() => { invalidate(); setIncident((es) => es.filter((_, j) => j !== i)); }}>Delete</button>
+        {isCond && (
+          <select aria-label="Route" value={e.route ?? ""}
+            onChange={(ev) => editEdge(i, { route: ev.target.value || undefined })}>
+            <option value="">(no route)</option>
+            {srcRoutes.map((r) => <option key={r} value={r}>{r}</option>)}
+            {e.route && !srcRoutes.includes(e.route) ? <option value={e.route}>{e.route}</option> : null}
+          </select>
+        )}
+        <button type="button" className="sm" aria-label={`Delete edge to ${byId.get(e.to)?.title ?? e.to}`} onClick={() => { invalidate(); setIncident((es) => es.filter((_, j) => j !== i)); }}>Delete</button>
       </div>
     );
   };
 
   const previewNode = preview?.diff.nodes.find((n) => n.id === node.id);
+  const previewChanges = previewNode ? previewFieldChanges(previewNode.changes) : [];
   const previewFlags = preview ? diffGraphAccess(preview.diff).flatMap(accessFlags) : [];
 
   return (
-    <form className="node-edit" onSubmit={(e) => { e.preventDefault(); void save(); }}>
-      {errors.length > 0 && <ul className="errors">{errors.map((err, i) => <li key={i}>{err}</li>)}</ul>}
+    <form className="node-edit" onSubmit={(e) => { e.preventDefault(); if (!composingRef.current) void save(); }}
+      onCompositionStart={() => { composingRef.current = true; }}
+      onCompositionEnd={() => { composingRef.current = false; }}
+      onKeyDown={(e) => {
+        if (e.key !== "Escape" || saving || e.defaultPrevented) return;
+        // A popup/modal above the editor (model picker, mention list, lightbox, palette, settings) owns Escape first.
+        if (document.querySelector(".mp-pop,.mention-pop,.lb-back,.pal-backdrop,.set-backdrop")) return;
+        e.preventDefault(); e.stopPropagation();
+        cancel();
+      }}>
       {locked && <div className="node-edit-lock" role="alert">Graph is running — pause it to edit.</div>}
       <fieldset disabled={locked}>
-        <label className="f">ID<input className="txt" disabled value={draft.id} /></label>
-        <label className="f">Kind<input className="txt" disabled value={kind} /></label>
-        <label className="f">Title<input className="txt" value={draft.title ?? ""}
+        <div className="hint">{draft.id} · {kind}</div>
+        <label className="f">Title<input className="txt" aria-invalid={titleInvalid || undefined} value={draft.title ?? ""}
           onChange={(e) => editDraft((d) => ({ ...d, title: e.target.value }))} /></label>
-        {kind !== "milestone" && <label className="f">Prompt<textarea rows={6} value={draft.prompt ?? ""}
+        {kind !== "milestone" && <label className="f">Prompt<textarea rows={6} aria-invalid={promptInvalid || undefined} value={draft.prompt ?? ""}
           onChange={(e) => editDraft((d) => ({ ...d, prompt: e.target.value }))} /></label>}
-        <label className="f">Input files<span className="hint">One per line</span><textarea rows={3}
+        <label className="f">Input files<span className="hint">One per line</span><textarea rows={3} aria-invalid={inputInvalid || undefined}
           value={(Array.isArray(draft.input?.files) ? draft.input.files : []).join("\n")}
           onChange={(e) => editDraft((d) => ({ ...d, input: { ...d.input, files: e.target.value.split("\n") } }))} /></label>
         {kind === "condition" || kind === "milestone"
-          ? <label className="f">Output files<textarea disabled value="" />
+          ? <label className="f">Output files<textarea disabled aria-invalid={outputInvalid || undefined} value="" />
               <span className="hint">{kind === "condition" ? "conditions produce a route, not files" : "milestone produces no files"}</span></label>
-          : <label className="f">Output files<span className="hint">One per line</span><textarea rows={3}
+          : <label className="f">Output files<textarea rows={3} aria-invalid={outputInvalid || undefined}
               value={(Array.isArray(draft.output?.files) ? draft.output.files : []).join("\n")}
               onChange={(e) => editDraft((d) => ({ ...d, output: { ...d.output, files: e.target.value.split("\n") } }))} /></label>}
         {kind === "agent" && <label className="f">Output check<input className="txt" value={draft.output?.check ?? ""}
@@ -269,7 +406,7 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
             onChange={(e) => editDraft((d) => { const nd = { ...d }; if (e.target.value === "host") nd.isolation = "host"; else delete nd.isolation; return nd; })}>
             <option value="container">Container</option><option value="host">Host</option>
           </select>
-          {draft.isolation === "host" && <span className="warn">Runs on the real machine with the host command gate instead of a container.</span>}
+          {draft.isolation === "host" && <span className="warn host-warn">Runs on the real machine with the host command gate instead of a container.</span>}
         </label>}
         {kind === "condition" && <div className="f"><span>Routes</span>
           {routes.map((r, i) => (
@@ -368,6 +505,7 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
         </div>}
         {(kind === "agent" || kind === "join") && <div className="f"><span>Mounts</span>
           <span className="hint">Host paths bind-mounted into the container at the same path. Why is required (a sentence).</span>
+          {draft.isolation === "host" && <span className="warn">Note: mounts only apply in containers — this node runs on the host, so these mounts have no effect.</span>}
           {mounts.map((m, i) => (
             <div className="mount-row" key={i}>
               <input className="txt" aria-label={`Mount ${i + 1} path`} placeholder="/absolute/path" value={m?.path ?? ""}
@@ -385,6 +523,7 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
           <div><button type="button" className="sm" onClick={() => editDraft((d) => ({ ...d, mounts: [...mounts, { path: "", mode: "ro", why: "" }] }))}>Add mount</button></div>
         </div>}
         <div className="f edges"><span>Edges</span>
+          {(incident.some((e) => e.fork) || newFork) && <div className="hint">Fork needs a sibling fork edge and a join to merge back.</div>}
           <div className="edge-sub">Incoming</div>
           {incident.some((e) => e.to === node.id && e.from !== node.id)
             ? incident.map((e, i) => (e.to === node.id && e.from !== node.id ? edgeRow(e, i, "in") : null))
@@ -407,35 +546,41 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
               onChange={(e) => { invalidate(); setNewLabel(e.target.value); }} />
             <label className="edge-fork"><input type="checkbox" checked={newFork} disabled={addIsCond}
               onChange={(e) => { invalidate(); setNewFork(e.target.checked); }} />Fork</label>
-            <select aria-label="New edge route" disabled={!addIsCond} value={newRoute}
-              onChange={(e) => { invalidate(); setNewRoute(e.target.value); }}>
-              <option value="">(no route)</option>
-              {addRoutes.map((r) => <option key={r} value={r}>{r}</option>)}
-            </select>
+            {addIsCond && (
+              <select aria-label="New edge route" value={newRoute}
+                onChange={(e) => { invalidate(); setNewRoute(e.target.value); }}>
+                <option value="">(no route)</option>
+                {addRoutes.map((r) => <option key={r} value={r}>{r}</option>)}
+              </select>
+            )}
             <button type="button" className="sm" disabled={!newCounterpart || usedForNew.has(newCounterpart)} onClick={addEdge}>Add edge</button>
           </div>
         </div>
       </fieldset>
       {preview && (
-        <section className="pdiff-graph" aria-label="Save preview">
+        <section className="pdiff-graph" ref={previewRef} aria-label="Save preview">
           <h3>Review changes</h3>
           <div className="pdiff-counts">{diffCountsText(preview.diff)}</div>
           <AccessList flags={previewFlags} />
-          {previewNode && previewNode.changes.length > 0
-            ? <FieldList changes={previewNode.changes} status={previewNode.status} />
+          {previewNode && previewChanges.length > 0
+            ? <FieldList changes={previewChanges} status={previewNode.status} />
             : <div className="pdiff-none">No field changes for this node.</div>}
           <h4>Edge changes</h4>
           <EdgeChanges edges={preview.diff.edges} />
         </section>
       )}
-      <div className="cactions">
-        {preview ? <>
-          <button type="button" className="sm" disabled={saving} onClick={() => setPreview(null)}>Back</button>
-          <button type="button" className="primary sm" disabled={locked || saving} onClick={() => void confirmSave()}>{saving ? "Saving…" : "Confirm save"}</button>
-        </> : <>
-          <button type="button" className="sm" disabled={saving} onClick={onCancel}>Cancel</button>
-          <button type="submit" className="primary sm" disabled={locked || saving}>{saving ? "Saving…" : "Save"}</button>
-        </>}
+      <div className="node-edit-foot">
+        {errors.length > 0 && <ul className="errors" ref={errorRef} tabIndex={-1}>{errors.map((err, i) => <li key={i}>{err}</li>)}</ul>}
+        <div className="cactions">
+          {preview ? <>
+            <button type="button" className="sm" disabled={saving} onClick={() => setPreview(null)}>Back</button>
+            <button type="button" className="sm" disabled={saving} onClick={cancel}>Cancel</button>
+            <button type="button" className="primary sm" disabled={locked || saving} onClick={() => void confirmSave()}>{saving ? "Saving…" : "Confirm save"}</button>
+          </> : <>
+            <button type="button" className="sm" disabled={saving} onClick={cancel}>Cancel</button>
+            <button type="submit" className="primary sm" disabled={locked || saving}>{saving ? "Saving…" : "Save"}</button>
+          </>}
+        </div>
       </div>
     </form>
   );

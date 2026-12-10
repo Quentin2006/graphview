@@ -4,27 +4,33 @@ import type { GraphNode } from "../shared/types.ts";
 import type { GraphPrInfo, LiveNode } from "../shared/runstate.ts";
 import type { LaneInspection } from "./container.ts";
 import {
-  browserHostPort, browserUrl, containerShortName, effectiveIsolation, isolationLabel,
-  listenAddress, mountLabel, portProcess, prHref, prId, PR_STATE_LABEL, processCell, processColumns,
+  browserHostPort, browserUrl, containerShortName, containerTabState, effectiveIsolation, hostPortForContainerPort,
+  isolationLabel, listenAddress, mountLabel, portProcess, prHref, prId, PR_STATE_LABEL, processCell, processColumns,
   shortImage, unreachableHint,
 } from "./container.ts";
-import { inspectContainer, projectIdOf } from "./containerApi.ts";
-import { ApiError } from "./api.ts";
-
-const errText = (e: unknown): string => e instanceof ApiError ? e.errors.join("; ") : String(e);
+import { inspectContainer, inspectContainers, projectIdOf } from "./containerApi.ts";
+import { ApiError, humanError } from "./api.ts";
 
 /** Poll cadence for a visible container panel (spec: ~2 s; stopped when hidden). */
 export const CONTAINER_POLL_MS = 2000;
+/** Slower confirmation cadence after a first 404; polling stops after the second consecutive 404. */
+export const CONTAINER_MISSING_POLL_MS = 10000;
 
 /** Container, mounts, isolation and PR details for a node in the right-hand panel. */
-export function ContainerView({ client, graph, node, live, visible, graphPr: pr }: {
+export function ContainerView({ client, graph, node, live, visible, graphPr: pr, bare = false }: {
   client: Pick<import("./api.ts").ProjectApi, "uploadUrl">;
   graph: string; node: GraphNode; live: LiveNode | null; visible: boolean; graphPr?: GraphPrInfo;
+  /** In the Container tab the tab already says "Container": drop the duplicated title. */
+  bare?: boolean;
 }) {
   const lane = live?.lane;
-  const isolation = effectiveIsolation(node);
+  // The live record is authoritative for a run node; the node config covers never-run nodes.
+  const isolation = live?.isolation ?? effectiveIsolation(node);
   const [inspection, setInspection] = useState<LaneInspection | null>(null);
   const [error, setError] = useState("");
+  const [settled, setSettled] = useState(false);
+  const [missingCount, setMissingCount] = useState(0);
+  const [lastName, setLastName] = useState("");
   const [loading, setLoading] = useState(false);
   /** Selected *container* port. Host ports always come from the latest inspection. */
   const [browserPort, setBrowserPort] = useState<number | null>(null);
@@ -38,17 +44,35 @@ export function ContainerView({ client, graph, node, live, visible, graphPr: pr 
   const selectedPort = useRef<number | null>(null);
 
   const projectId = projectIdOf(client);
+  const tabState = containerTabState({ isolation, lane, inspection, settled, missing: missingCount > 0, error });
   const refresh = useCallback(async () => {
-    if (!lane) return;
-    inFlight.current?.abort();
+    // One fetch at a time: a poll tick during a slow fetch is skipped, not an abort-restart.
+    if (inFlight.current && !inFlight.current.signal.aborted) return;
     const ctl = new AbortController();
     inFlight.current = ctl;
     setLoading(true);
+    const markMissing = () => {
+      setInspection(null);
+      setSettled(true);
+      setError("");
+      setMissingCount((c) => c + 1);
+    };
     try {
+      if (!lane) {
+        // No lane to inspect yet: one list fetch to check the server, then settle back to "none".
+        // The lane itself arrives via the live record when the node runs.
+        if (isolation !== "host") await inspectContainers(projectId, graph, ctl.signal).catch(() => undefined);
+        return;
+      }
+      if (isolation === "host") return;
       const next = await inspectContainer(projectId, graph, lane, ctl.signal);
       if (ctl.signal.aborted) return;
+      if (!next?.name) { markMissing(); return; } // empty 200 is the same reality as a 404
       setInspection(next);
+      setLastName(next.name);
+      setSettled(true);
       setError("");
+      setMissingCount(0);
       // Re-point the iframe when the current mapping moves. Host ports are never remembered.
       if (selectedPort.current !== null) {
         const fresh = browserHostPort(next, selectedPort.current);
@@ -58,15 +82,33 @@ export function ContainerView({ client, graph, node, live, visible, graphPr: pr 
         previousHostPort.current = fresh;
       }
     } catch (e) {
-      if (!ctl.signal.aborted) setError(errText(e));
+      if (ctl.signal.aborted) return;
+      if (e instanceof ApiError && e.status === 404) {
+        // Expected when a lane exists but its container is gone: data, not an error to display raw.
+        markMissing();
+      } else {
+        setSettled(true);
+        setError(humanError(e));
+        setMissingCount(0);
+      }
     } finally {
       if (!ctl.signal.aborted) setLoading(false);
+      if (inFlight.current === ctl) inFlight.current = null;
     }
-  }, [projectId, graph, lane]);
+  }, [projectId, graph, lane, isolation]);
+  /** Manual refresh: from terminal "missing" the count resets so polling re-enables. */
+  const manualRefresh = useCallback(() => {
+    if (tabState === "missing") setMissingCount(0);
+    void refresh();
+  }, [tabState, refresh]);
 
   useEffect(() => {
     setInspection(null);
     setError("");
+    setSettled(false);
+    setMissingCount(0);
+    setLastName("");
+    setLoading(false);
     setBrowserPort(null);
     selectedPort.current = null;
     previousHostPort.current = null;
@@ -76,12 +118,22 @@ export function ContainerView({ client, graph, node, live, visible, graphPr: pr 
     setFullscreen(false);
   }, [lane, node.id]);
 
+  const pollStopped = missingCount >= 2;
+  const pollMs = missingCount > 0 ? CONTAINER_MISSING_POLL_MS : CONTAINER_POLL_MS;
+
+  // First fetch for this lane (and on re-show); host nodes never poll the container endpoint.
   useEffect(() => {
-    if (!visible || !lane) return;
+    if (!visible || !lane || isolation === "host") return;
     void refresh();
-    const timer = window.setInterval(() => void refresh(), CONTAINER_POLL_MS);
-    return () => { window.clearInterval(timer); inFlight.current?.abort(); };
-  }, [visible, lane, refresh]);
+    return () => { inFlight.current?.abort(); };
+  }, [visible, lane, isolation, refresh]);
+
+  // Cadence ticks only (no immediate fetch): 2 s normally, 10 s after a first 404, stopped after the second.
+  useEffect(() => {
+    if (!visible || !lane || isolation === "host" || pollStopped) return;
+    const timer = window.setInterval(() => void refresh(), pollMs);
+    return () => window.clearInterval(timer);
+  }, [visible, lane, isolation, pollStopped, pollMs, refresh]);
 
   useEffect(() => {
     if (!notice) return;
@@ -108,21 +160,39 @@ export function ContainerView({ client, graph, node, live, visible, graphPr: pr 
   return <div className="ct">
     <div className="ct-head">
       <span className={"ct-badge " + (isolation === "host" ? "host" : "container")}>{isolationLabel(isolation)}</span>
-      <span className="ct-title">Container</span>
+      {!bare && isolation !== "host" && <span className="ct-title">Container</span>}
       {lane && <span className="ct-lane mono" title={`Lane ${lane}`}>{lane}</span>}
-      <button className="ct-mini" title="Refresh container" aria-label="Refresh container" disabled={!lane || loading} onClick={() => void refresh()}>↻</button>
+      {isolation !== "host" && (
+        <button className="ct-mini" aria-label="Refresh container" disabled={loading}
+          title={tabState === "none" ? "Container starts when the node runs" : "Refresh container"}
+          onClick={manualRefresh}>
+          {loading ? <span className="spin sm" aria-hidden="true" /> : "↻"}
+        </button>)}
     </div>
 
-    {isolation === "host" ? (
-      <div className="ct-empty">This node runs on the host (no lane container).</div>
-    ) : !lane ? (
+    {tabState === "host" ? (
+      <>
+        <div className="ct-title">Runs on this computer</div>
+        <div className="ct-empty">This node runs on the host (no lane container).</div>
+      </>
+    ) : tabState === "none" ? (
       <div className="ct-empty">No lane container yet; it starts when the node runs.</div>
+    ) : tabState === "missing" ? (
+      <div className="ct-empty" role="status">
+        No container right now — it starts when the node runs.
+        <span> Last known container: <span className="mono">{lastName || lane}</span></span>
+      </div>
+    ) : tabState === "error" ? (
+      <div className="ct-error" role="alert">
+        Couldn't check the container{error ? `: ${error}` : "."}{" "}
+        <button className="ct-open" onClick={manualRefresh} disabled={loading}>Retry</button>
+      </div>
     ) : (
       <>
         <dl className="ct-facts">
           <dt>Name</dt><dd className="mono" title={inspection?.name ?? lane}>{inspection?.name ?? lane}</dd>
           <dt>Image</dt><dd className="mono" title={inspection?.image}>{inspection ? shortImage(inspection.image) : "…"}</dd>
-          <dt>State</dt><dd><span className={"ct-state " + (inspection?.status ?? "unknown")}>{inspection?.status ?? "loading"}</span></dd>
+          <dt>State</dt><dd><span className={"ct-state " + (inspection?.status ?? "unknown")}>{inspection?.status ?? "Checking…"}</span></dd>
           <dt>Node</dt><dd className="mono">{inspection?.node ?? (live?.lane ? node.id : "—")}</dd>
         </dl>
         {error && <div className="ct-error" role="alert">{error}</div>}
@@ -131,13 +201,17 @@ export function ContainerView({ client, graph, node, live, visible, graphPr: pr 
           <div className="ct-subhead">Listening ports <span className="ct-count">{listeners.length}</span></div>
           {listeners.length === 0 && <div className="ct-empty">No listening TCP ports yet.</div>}
           <ul className="ct-ports">
-            {listeners.map((p) => <li key={p.port + p.address}>
-              <span className="ct-port mono">{p.port}</span>
-              <span className="ct-proc mono" title={`${listenAddress(p)} · ${portProcess(p)}`}>{portProcess(p)}</span>
-              {p.reachable
-                ? <button className="ct-open" onClick={() => openPort(p.port)}>Open</button>
-                : <span className="ct-no" title={unreachableHint(p)}>not reachable</span>}
-            </li>)}
+            {listeners.map((p) => {
+              const hostPort = hostPortForContainerPort(inspection, p.port);
+              return <li key={p.port + p.address}>
+                <span className="ct-port mono">{p.port}</span>
+                {hostPort !== null && <span className="ct-proc mono" title={`localhost:${hostPort} → ${p.port}`}>{`localhost:${hostPort} → ${p.port}`}</span>}
+                <span className="ct-proc mono" title={`${listenAddress(p)} · ${portProcess(p)}`}>{portProcess(p)}</span>
+                {p.reachable
+                  ? <button className="ct-open" onClick={() => openPort(p.port)}>Open</button>
+                  : <span className="ct-no" title={unreachableHint(p)}>not reachable</span>}
+              </li>;
+            })}
           </ul>
           <div className="ct-hint">Serve on a published port to make it reachable. Configure ports in Settings → Run.</div>
         </div>
@@ -153,7 +227,7 @@ export function ContainerView({ client, graph, node, live, visible, graphPr: pr 
             </table></div>}
         </details>
 
-        {browserPort !== null && latestPort !== null && (
+        {browserPort !== null && latestPort !== null ? (
           <div className={"ct-browser" + (fullscreen ? " expanded" : "")}>
             <div className="ct-browserbar">
               <button className="ct-mini" title="Back to ports" aria-label="Back to ports" onClick={() => { setBrowserPort(null); setNotice(""); setFullscreen(false); }}>← Ports</button>
@@ -165,9 +239,11 @@ export function ContainerView({ client, graph, node, live, visible, graphPr: pr 
               <button className="ct-mini" title={fullscreen ? "Shrink browser" : "Expand browser"} aria-label={fullscreen ? "Shrink browser" : "Expand browser"} onClick={() => setFullscreen((v) => !v)}>{fullscreen ? "⤡" : "⤢"}</button>
             </div>
             {notice && <div className="ct-notice" role="status">{notice}</div>}
-            <iframe key={`${latestPort}-${browserKey}`} className="ct-iframe" src={url} title={`Browser for ${containerShortName(inspection?.name ?? lane)}`} sandbox="allow-forms allow-scripts allow-same-origin allow-popups" />
+            <iframe key={`${latestPort!}-${browserKey}`} className="ct-iframe" src={url} title={`Browser for ${containerShortName(inspection?.name ?? lane ?? "lane")}`} sandbox="allow-forms allow-scripts allow-same-origin allow-popups" />
           </div>
-        )}
+        ) : tabState === "up" && listeners.length === 0 ? (
+          <div className="ct-empty">No published ports yet — serve on a port in Settings → Run to open it here.</div>
+        ) : null}
       </>
     )}
 

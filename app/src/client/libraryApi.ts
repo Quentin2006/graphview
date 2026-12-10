@@ -36,16 +36,22 @@ const send = (method: string, path: string, body?: unknown, signal?: AbortSignal
 
 const enc = encodeURIComponent;
 
+/** A library list response: effective summaries plus the ids blocked by a malformed entry (sorted). */
+export interface LibraryListResult {
+  items: LibrarySummary[];
+  blocked: string[];
+}
+
 /** Functions bound to a project API base (see api.ts). */
 export interface ProjectLibraryApi {
-  /** Templates usable in this project (merged project > global > builtin), summaries only. */
-  listTemplates: (signal?: AbortSignal) => Promise<LibrarySummary[]>;
+  /** Templates usable in this project (merged project > global > builtin), summaries only, plus blocked ids. */
+  listTemplates: (signal?: AbortSignal) => Promise<LibraryListResult>;
 }
 
 /** Build the library calls for one project, given its API base (e.g. `/api/projects/:pid`). */
 export function projectLibrary(base: string): ProjectLibraryApi {
   return {
-    listTemplates: (signal) => send("GET", `${base}/library?kind=template`, undefined, signal).then((r) => json<LibrarySummary[]>(r)),
+    listTemplates: (signal) => send("GET", `${base}/library?kind=template`, undefined, signal).then((r) => json<LibraryListResult>(r)),
   };
 }
 

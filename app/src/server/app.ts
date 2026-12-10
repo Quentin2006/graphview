@@ -27,7 +27,7 @@ import { generateGraphTitle, sanitizeName, uniqueName } from "./engine/titles.ts
 import { createSettingsApi, type SettingsApiDeps } from "./settings-api.ts";
 import { SkillStore } from "./skills.ts";
 import { createGlobalSkillsApi, mountProjectSkills } from "./skills-api.ts";
-import { LibraryStore } from "./library.ts";
+import { LibraryError, LibraryStore } from "./library.ts";
 import { createGlobalLibraryApi, mountProjectLibrary } from "./library-api.ts";
 import { buildExportBundle } from "./export.ts";
 import { AutomationError, type AutomationService } from "./automations.ts";
@@ -387,7 +387,14 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       if (rawTemplate !== undefined && rawTemplate !== null) {
         if (typeof rawTemplate !== "string" || rawTemplate.trim() === "") return c.json({ errors: ["template must be the name of a library template"] }, 400);
         template = rawTemplate.trim();
-        if (!(await library.get("template", template, projectDir))) return c.json({ errors: [`no template named "${template}"`] }, 400);
+        let known: Awaited<ReturnType<LibraryStore["get"]>>;
+        try {
+          known = await library.get("template", template, projectDir);
+        } catch (e) {
+          if (e instanceof LibraryError) return c.json({ errors: [`template "${template}" is unreadable: ${e.errors.join("; ")}`] }, 400);
+          throw e;
+        }
+        if (!known) return c.json({ errors: [`no template named "${template}"`] }, 400);
       }
       if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
       let model = defaultModel;

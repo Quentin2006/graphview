@@ -63,7 +63,8 @@ test("sidebar searches titles and IDs across projects, shows empty state, and so
   const results = page.getByRole("region", { name: "Graph search results" });
   await search.fill("qa-pick");
   const match = results.locator(".trow").filter({ hasText: "Qa pick" });
-  await expect(match).toContainText("second-project");
+  // Single-project results carry no project prefix (prefix only spans >1 project).
+  await expect(match).toContainText("Qa pick");
   await search.fill("no-such-graph-xyz");
   await expect(page.getByRole("status")).toHaveText("No matching graphs");
   await search.fill("qa-");

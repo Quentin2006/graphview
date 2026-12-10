@@ -184,6 +184,8 @@ export type CanvasMode = "current" | "proposed";
 
 type XY = { x: number; y: number };
 const POS_PREFIX = "graphview:pos:";
+/** A lasso rect must grow past this (px from its start) before release replaces the refs. */
+const BOX_DRAG_MIN = 5;
 
 /** Stored drag positions for one graph, pruned to ids that graph still has. */
 function loadOverrides(key: string, ids: ReadonlySet<string>): Record<string, XY> {
@@ -271,6 +273,58 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
   // React Flow 13 drops the handle bounds when a controlled node is replaced without its
   // measurements. Carry them forward so status and selection updates don't erase edges.
   const [measurements, setMeasurements] = useState<Record<string, NonNullable<Node["measured"]>>>({});
+  // Live node-drag preview: positions from dragging:true changes, rAF-throttled into state
+  // (controlled nodes are rebuilt from props each render, which would fight RF's internal drag).
+  const [dragPos, setDragPos] = useState<Record<string, XY>>({});
+  const pendingDrag = useRef<Record<string, XY>>({});
+  const dragRaf = useRef<number | null>(null);
+  useEffect(() => () => { if (dragRaf.current !== null) cancelAnimationFrame(dragRaf.current); }, []);
+  useEffect(() => { if (!dragEnabled) { pendingDrag.current = {}; setDragPos({}); } }, [dragEnabled]);
+  // Selection box (lasso) stash. Root cause of the lost selection: in controlled mode RF emits
+  // select changes via onNodesChange and expects the parent to apply them; ignoring them left
+  // RF's store (what onSelectionChange reads) at the old props selection forever, so the stash
+  // stayed empty and release committed []. The select changes are a diff against the props
+  // selection at drag start, so each changeset is applied to that base to get the rect contents.
+  // Nothing commits to the referenced set until release (onSelectionEnd, or the window mouseup
+  // fallback for releases outside the canvas); a release that never grew past the threshold
+  // restores the pre-drag refs instead of wiping them.
+  const referencedIdsRef = useRef(referencedIds);
+  referencedIdsRef.current = referencedIds;
+  const selIdRef = useRef(selId);
+  selIdRef.current = selId;
+  const boxSelecting = useRef(false);
+  const boxIds = useRef<string[] | null>(null);
+  const boxBase = useRef<string[]>([]);
+  const boxPreRefs = useRef<string[]>([]);
+  const boxStart = useRef<{ x: number; y: number } | null>(null);
+  const boxFar = useRef(false);
+  const endBoxSelection = useCallback((x?: number, y?: number) => {
+    if (!boxSelecting.current) return;
+    const start = boxStart.current;
+    if (x !== undefined && y !== undefined && start && Math.hypot(x - start.x, y - start.y) > BOX_DRAG_MIN) boxFar.current = true;
+    boxSelecting.current = false;
+    boxStart.current = null;
+    let ids = boxIds.current;
+    boxIds.current = null;
+    const far = boxFar.current;
+    boxFar.current = false;
+    if (ids === null) {
+      // No select changes ever arrived (empty rect): a far drag means "nothing in rect".
+      if (!far) return;
+      ids = [];
+    }
+    onSetRefs?.(far ? ids : boxPreRefs.current);
+  }, [onSetRefs]);
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      const start = boxStart.current;
+      if (boxSelecting.current && start && Math.hypot(e.clientX - start.x, e.clientY - start.y) > BOX_DRAG_MIN) boxFar.current = true;
+    };
+    const onUp = (e: MouseEvent) => endBoxSelection(e.clientX, e.clientY);
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => { window.removeEventListener("mousemove", onMove); window.removeEventListener("mouseup", onUp); };
+  }, [endBoxSelection]);
   const onNodesChange = (changes: NodeChangeset<Node<NodeData>>) => {
     const dimensions = changes.getByType("dimensions");
     if (dimensions.length) {
@@ -286,11 +340,36 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
         return changed ? next : previous;
       });
     }
-    // Capture positions only on drag end (dragging:false); intermediate moves stay
-    // in React Flow's store, so a status re-render mid-drag cannot fight the drag.
+    // Lasso stash only (never setRefs here): apply each select changeset to the pre-drag base.
+    if (boxSelecting.current) {
+      const selects = changes.getByType("select");
+      if (selects.length) {
+        const set = new Set(boxBase.current);
+        for (const c of selects) { if (c.selected) set.add(c.id); else set.delete(c.id); }
+        boxIds.current = [...set].filter((id) => shownIds.has(id));
+      }
+    }
     if (!dragEnabled) return;
-    const finals = changes.getByType("position").filter((c) => c.dragging === false);
+    const positions = changes.getByType("position");
+    if (!positions.length) return;
+    const live = positions.filter((c) => c.dragging === true);
+    if (live.length) {
+      for (const c of live) {
+        const p = c.position ?? c.positionAbsolute;
+        if (p && shownIds.has(c.id)) pendingDrag.current[c.id] = { x: p.x, y: p.y };
+      }
+      if (dragRaf.current === null) {
+        dragRaf.current = requestAnimationFrame(() => {
+          dragRaf.current = null;
+          setDragPos({ ...pendingDrag.current });
+        });
+      }
+    }
+    const finals = positions.filter((c) => c.dragging === false);
     if (!finals.length) return;
+    if (dragRaf.current !== null) { cancelAnimationFrame(dragRaf.current); dragRaf.current = null; }
+    pendingDrag.current = {};
+    setDragPos({});
     setOverrides((previous) => {
       const next = { ...previous };
       for (const c of finals) {
@@ -302,22 +381,24 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
   };
   // Selection box only: clicks also change React Flow's internal selection, and
   // those must not replace the referenced set (plain click selects, meta-click toggles).
-  const boxSelecting = useRef(false);
-  const boxIds = useRef<string[] | null>(null);
+  // Stash-only fallback source (the store lags the props in controlled mode, so the select
+  // changes above are authoritative); the commit happens on release in endBoxSelection.
   const onSelectionChange = useCallback(({ nodes: selectedNodes }: { nodes: Node<NodeData>[] }) => {
-    if (!boxSelecting.current || !onSetRefs) return;
-    const ids = selectedNodes.map((n) => n.id);
-    const prev = boxIds.current;
-    boxIds.current = ids;
-    if (prev && prev.join("\u0000") === ids.join("\u0000")) return;
-    onSetRefs(ids);
-  }, [onSetRefs]);
-  const onSelectionStart = useCallback(() => { boxSelecting.current = true; boxIds.current = []; }, []);
-  const onSelectionEnd = useCallback(() => {
-    boxSelecting.current = false;
-    if (boxIds.current) onSetRefs?.(boxIds.current);
+    if (!boxSelecting.current || boxIds.current !== null) return;
+    boxIds.current = selectedNodes.map((n) => n.id).filter((id) => id !== selIdRef.current || boxBase.current.includes(id));
+  }, []);
+  const onSelectionStart = useCallback((event: { clientX: number; clientY: number }) => {
+    boxSelecting.current = true;
     boxIds.current = null;
-  }, [onSetRefs]);
+    boxPreRefs.current = [...referencedIdsRef.current];
+    boxBase.current = selIdRef.current && !referencedIdsRef.current.includes(selIdRef.current)
+      ? [...referencedIdsRef.current, selIdRef.current] : [...referencedIdsRef.current];
+    boxStart.current = { x: event.clientX, y: event.clientY };
+    boxFar.current = false;
+  }, []);
+  const onSelectionEnd = useCallback((event?: { clientX: number; clientY: number }) => {
+    endBoxSelection(event?.clientX, event?.clientY);
+  }, [endBoxSelection]);
   const architectHeld = heldByArchitect(live?.inbox);
   const nodes: Node<NodeData>[] = shown.nodes.map((n: GraphNode) => {
     const workspace = workspaces?.workspaceOf[n.id] ?? "main";
@@ -325,7 +406,7 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
     const choiceText = choice ? `Chosen: ${choice.route}${choice.reason ? ` — ${choice.reason}` : ""}` : "";
     const deco = inDiff ? decorations?.get(n.id) : undefined;
     return {
-      id: n.id, type: "g", position: effectiveOverrides[n.id] ?? positions[n.id]!,
+      id: n.id, type: "g", position: dragPos[n.id] ?? effectiveOverrides[n.id] ?? positions[n.id]!,
       selected: selId === n.id || refSet.has(n.id),
       data: {
         title: n.title, status: inDiff ? "waiting" : displayStatus(status(n.id), attention?.[n.id]),
@@ -395,7 +476,7 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
         onPaneClick={() => onSelect({ type: "architect" })}>
         <Background variant={BackgroundVariant.Dots} gap={22} size={1} color="var(--dot)" />
         <Controls showInteractive={false} position="bottom-right" />
-        <MiniMap position="bottom-right" pannable zoomable />
+        {shown.nodes.length > 6 && <MiniMap position="bottom-right" pannable zoomable />}
       </ReactFlow>
     </div>
   );

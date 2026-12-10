@@ -27,7 +27,7 @@ test("@smoke New graph form creates an Architect proposal; Apply then Run verifi
   expect(proposal!.graph.edges).toEqual([{ from: "prepare", to: "finish", label: "prepare.md" }]);
   await expect(page.getByRole("button", { name: "Apply", exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Apply", exact: true }).click();
-  await expect(page.getByText("Applied. Review git diff and commit it yourself.")).toBeVisible();
+  await expect(page.getByText("Proposal applied — review git diff and commit it yourself.")).toBeVisible();
 
   const applied = await api.json<{ graph: { nodes: Array<{ id: string }>; edges: Array<{ from: string; to: string; label: string }> } }>(`/api/graphs/${encodeURIComponent(name)}`);
   expect(applied.graph.nodes.map((node) => node.id)).toEqual(["prepare", "finish"]);

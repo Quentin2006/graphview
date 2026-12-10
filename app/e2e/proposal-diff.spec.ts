@@ -25,6 +25,9 @@ test("preview and apply v2 proposal diff with added node and edge", async ({ pag
   const stateDir = join(server.root, "data", projectId, "graphs", name);
   await expect(page.getByRole("heading", { name: "Proposal v2" })).toBeVisible();
   await expect(page.getByText("5 nodes · 4 edges")).toBeVisible();
+  // Already auto-entered Proposed mode on proposal arrival; the button now toggles back.
+  await expect(page.getByRole("button", { name: "Back to current graph" })).toBeVisible();
+  await page.getByRole("button", { name: "Back to current graph" }).click();
   await page.getByRole("button", { name: "Review changes" }).click();
   await expect(page.getByRole("button", { name: "Proposed changes", pressed: true })).toBeVisible();
   await expect(page.getByText("+ new", { exact: true })).toBeVisible();
@@ -50,7 +53,7 @@ test("preview and apply v2 proposal diff with added node and edge", async ({ pag
 
   await page.getByRole("button", { name: "Back to Architect" }).click();
   await page.getByRole("button", { name: "Apply", exact: true }).click();
-  await expect(page.getByText("Applied. Review git diff and commit it yourself.")).toBeVisible();
+  await expect(page.getByText("Proposal applied — review git diff and commit it yourself.")).toBeVisible();
   await waitFor(async () => (await api.json<{ graph: Graph }>(graphPath)).graph.version, (version) => version === 2);
   const saved = await api.json<{ graph: Graph }>(graphPath);
   expect(saved.graph.nodes.map((node) => node.id)).toEqual([...original.graph.nodes.map((node) => node.id), "publish"]);

@@ -300,6 +300,18 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
 .panel .node-edit .edge-sub { font-size: 12px; font-weight: 600; color: var(--text); margin-top: 4px; }
 .panel .node-edit .mount-row { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto; gap: 6px; align-items: center; }
 .panel .node-edit .skill-row { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12.5px; color: var(--text); overflow-wrap: anywhere; }
+/* Editor touch target (sticky Cancel/Save footer is .node-edit-foot, F5's wrapper). */
+.panel .node-edit button.mp-trigger { min-height: 40px; }
+/* No-model line replacing the Architect composer. */
+.panel .no-model-line {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px;
+  font-size: 12.5px; color: var(--attention); background: var(--surface);
+  border: 1px solid var(--line-soft); border-left: 2px solid var(--attention); border-radius: var(--radius-sm);
+}
+.panel .node-edit .host-warn { display: block; padding: 6px 8px; border-left: 2px solid var(--attention); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--attention) 12%, var(--bg)); }
+.panel .node-edit-foot { position: sticky; bottom: 0; z-index: 2; display: flex; flex-direction: column; gap: 8px; padding: 8px 0 2px; background: var(--bg); }
+.panel .node-edit-foot .errors { margin: 0; }
+.panel .node-edit [aria-invalid="true"] { border-color: var(--failed); }
 
 /* Count pill on sidebar proposal activity rows (scoped via the panel sheet). */
 #inbox .activity .act { position: relative; }

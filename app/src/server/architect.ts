@@ -234,7 +234,7 @@ export interface ApplyResult {
 }
 
 export type ApplyOutcome =
-  | { ok: false; status: 409; error: string }
+  | { ok: false; status: 400 | 409; error: string }
   | { ok: true; result: ApplyResult };
 
 /**
@@ -250,7 +250,16 @@ export async function applyProposal(
   if (base.sha256 !== (proposal.base?.sha256 ?? null)) {
     return { ok: false, status: 409, error: "graph changed since this proposal — ask the Architect to re-propose" };
   }
-  const graph = proposal.graph;
+  // A hand-edited/corrupt proposal.json must not persist silently: re-validate here (after the sha check,
+  // before any write) and refuse, leaving the proposal in place for discard/retry and graph.json untouched.
+  if (proposal.graph?.name !== name) {
+    return { ok: false, status: 400, error: `proposal is invalid:\n- graph name must be "${name}", not "${String(proposal.graph?.name)}"` };
+  }
+  const checked = validateGraph(proposal.graph);
+  if (!checked.ok) {
+    return { ok: false, status: 400, error: `proposal is invalid:\n- ${checked.errors.join("\n- ")}` };
+  }
+  const graph = checked.graph;
   await mkdir(graphDir(projectDir, name), { recursive: true });
   await writeAtomic(graphJsonPath(projectDir, name), JSON.stringify(graph, null, 2) + "\n");
   await rm(proposalPath(projectDir, name), { force: true });

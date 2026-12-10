@@ -18,6 +18,27 @@ describe("buildPlanDiagramHtml caps", () => {
     expect(html).not.toContain("Diagram omitted");
   });
 
+  it("keeps the layout bbox at px size so wide graphs scroll instead of clipping", () => {
+    const html = buildPlanDiagramHtml(graph([n("a", "Alpha"), n("b", "Beta")], [{ from: "a", to: "b", label: "" }]));
+    // No max-width cap on the stage and no width:100% on the SVG: the wrap + svg stay at bbox px
+    // and the body's overflow:auto scrolls them inside the panel iframe.
+    expect(html).toContain(".wrap{position:relative}");
+    expect(html).not.toContain("max-width:100%");
+    expect(html).toContain("svg{position:absolute;left:0;top:0;overflow:visible}");
+    expect(html).toContain("body{font:12px/1.45 system-ui,sans-serif;background:#fff;color:#1c1e21;overflow:auto}");
+    const viewBox = html.match(/<svg width="([\d.]+)" height="([\d.]+)" viewBox="0 0 ([\d.]+) ([\d.]+)"/);
+    const wrap = html.match(/class="wrap" style="width:([\d.]+)px;height:([\d.]+)px"/);
+    expect(viewBox).toBeTruthy();
+    expect(wrap).toBeTruthy();
+    // SVG width/height/viewBox and the wrap all span the same layout bbox (covers a 240px card).
+    expect(viewBox![1]).toBe(wrap![1]);
+    expect(viewBox![3]).toBe(wrap![1]);
+    expect(viewBox![2]).toBe(wrap![2]);
+    expect(viewBox![4]).toBe(wrap![2]);
+    expect(Number(viewBox![1])).toBeGreaterThanOrEqual(240);
+    expect(Number(viewBox![2])).toBeGreaterThanOrEqual(56);
+  });
+
   it("omits the diagram past 80 nodes, listing titles without SVG", () => {
     const nodes = Array.from({ length: 81 }, (_, i) => n(`n${i}`, `Node ${i}`));
     const html = buildPlanDiagramHtml(graph(nodes));

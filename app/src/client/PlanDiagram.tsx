@@ -47,7 +47,7 @@ export function buildPlanDiagramHtml(graph: Graph, opts?: { title?: string; goal
       .edge{stroke:#8a8f96}.edge.fork,.edge.loop{stroke:#e08a3c}.edge.route{stroke:#5b9bd5}
       .elabel{fill:#c9cdd2}}
     .wrap{position:relative}
-    svg{position:absolute;inset:0;overflow:visible}
+    svg{position:absolute;left:0;top:0;overflow:visible}
     .card{position:absolute;padding:7px 10px;background:#f7f8f9;border:1px solid #d4d7da;border-radius:8px;overflow:hidden}
     .ttl{font-weight:600;white-space:pre-wrap;overflow-wrap:anywhere}
     .kind{margin-top:2px;font-size:10.5px;color:#6b7076;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -170,6 +170,7 @@ export function buildPlanDiagramHtml(graph: Graph, opts?: { title?: string; goal
   }
   const cards = cardParts.join("");
 
+  // Stage keeps layout px width (no max-width cap): wide graphs scroll instead of clipping cards.
   return doc(`<div class="wrap" style="width:${num(width)}px;height:${num(totalH)}px">`
     + `<svg width="${num(width)}" height="${num(totalH)}" viewBox="0 0 ${num(width)} ${num(totalH)}" aria-hidden="true">`
     + `<defs><marker id="a" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L7,3 L0,6 Z" fill="#9aa0a6"/></marker>`

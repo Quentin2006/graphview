@@ -3,6 +3,7 @@ import { fixtureOptions } from "./support/catalog.ts";
 
 test("model role pickers preserve exact catalog refs and custom endpoints complete create/edit/delete", async ({ page, api }) => {
   await api.json("/api/models/refresh", { method: "POST" });
+  await expect.poll(async () => ((await api.json<any[]>("/api/models")) ?? []).some((m) => m.ref === "fixture/text-small")).toBe(true);
   const settingsButton = page.getByRole("button", { name: "Settings" });
   await settingsButton.click();
   const dialog = page.getByRole("dialog", { name: "Settings" });
@@ -16,7 +17,8 @@ test("model role pickers preserve exact catalog refs and custom endpoints comple
   for (const role of roles) {
     const picker = dialog.getByRole("button", { name: role.label });
     await picker.click();
-    await page.getByRole("option", { name: new RegExp(role.name) }).click();
+    await page.locator('[role="option"]').filter({ hasText: role.name }).first().waitFor({ state: "visible", timeout: 15_000 });
+    await page.locator('[role="option"]').filter({ hasText: role.name }).first().click();
     await expect(picker).toContainText(role.name);
   }
 

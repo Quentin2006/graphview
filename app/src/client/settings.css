@@ -20,7 +20,8 @@ button.set-tab {
 button.set-tab:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
 button.set-tab.on { background: var(--bg-active); color: var(--text); }
 .set-body { position: relative; flex: 1; min-width: 0; overflow-y: auto; padding: 18px 22px 22px; }
-button.set-x { position: absolute; top: 10px; right: 10px; }
+/* Sticky so Close stays reachable while the dialog body scrolls. */
+button.set-x { position: sticky; top: 10px; z-index: 5; display: flex; margin: -8px 0 6px auto; background: var(--surface); }
 
 @media (max-width: 620px) {
   .set-backdrop { padding: 8px; }
@@ -129,6 +130,7 @@ button.mp-trigger.compact { min-height: 26px; padding: 2px 8px; font-size: 12px;
 button.mp-trigger.compact:hover:not(:disabled) { background: var(--bg-active); color: var(--text); }
 button.mp-trigger.compact.open { background: var(--bg-active); color: var(--text); border-color: transparent; }
 button.mp-trigger.compact.unavailable { color: var(--attention); border-color: transparent; }
+button.mp-trigger:disabled { opacity: 1; color: var(--muted); }
 .mp-text { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mp-sub { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11.5px; }
 .mp-caret { flex: 0 0 auto; margin-left: auto; color: var(--muted); }

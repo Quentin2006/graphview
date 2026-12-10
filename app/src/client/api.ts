@@ -85,6 +85,33 @@ export class ApiError extends Error {
   }
 }
 
+const stripErrPrefix = (s: string): string => s.replace(/^(?:Error|TypeError|ReferenceError|RangeError|SyntaxError):\s*/g, "").trim();
+
+/** True for fetch network failures (offline, server down/restarting) and aborted requests. */
+export function isNetworkError(e: unknown): boolean {
+  if (e instanceof TypeError) return true;
+  const name = (e as { name?: unknown })?.name;
+  if (name === "AbortError") return true;
+  const msg = e instanceof Error ? e.message : String(e);
+  return /failed to fetch|networkerror|load failed|fetch.*aborted/i.test(msg);
+}
+
+/**
+ * Humanized one-line error for display: server {errors} -> first error text;
+ * fetch TypeError/abort -> "Couldn't reach the server"; leading Error:/TypeError: stripped.
+ * Accepts ApiError/SettingsApiError-shaped values ({errors:[...]}) duck-typed.
+ */
+export function humanError(e: unknown): string {
+  const errs = (e as { errors?: unknown })?.errors;
+  if (Array.isArray(errs) && errs.length) {
+    const first = stripErrPrefix(String(errs[0]));
+    if (first) return first;
+  }
+  if (isNetworkError(e)) return "Couldn't reach the server";
+  if (e instanceof Error) return stripErrPrefix(e.message) || "Something went wrong";
+  return stripErrPrefix(String(e)) || "Something went wrong";
+}
+
 const post = (path: string, body?: unknown) =>
   fetch(path, {
     method: "POST",

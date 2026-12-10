@@ -4,10 +4,10 @@ import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runs
 import { isHeldStatus, ST, type RunNodeStatus } from "./status.ts";
 import { graphTitle } from "../shared/graphTitle.ts";
 import { openGraphState, startDraftState } from "./draft.ts";
-import { api, ApiError, projectApi, type GraphData, type GraphSummary, type ProjectSummary } from "./api.ts";
+import { api, ApiError, humanError, isNetworkError, projectApi, type GraphData, type GraphSummary, type ProjectSummary } from "./api.ts";
 import { Canvas, type CanvasMode, type Selection } from "./Canvas.tsx";
 import { buildPlanDiagramHtml } from "./PlanDiagram.tsx";
-import { diffCountsText } from "./proposalDiff.ts";
+import { diffCountsText, graphAccessFlags } from "./proposalDiff.ts";
 import { diffGraph } from "../shared/graphdiff.ts";
 import { ProposalDiff } from "./ProposalDiff.tsx";
 import {
@@ -16,11 +16,12 @@ import {
 } from "./notifications.ts";
 import { ArchitectPanel, NewGraphPanel, NodePanel, PanelTabs, type PanelTab } from "./Panels.tsx";
 import { drawerVisible, phoneViewAfterSelect, useIsMobile, type PhoneView } from "./mobile.ts";
-import { SettingsDialog } from "./SettingsDialog.tsx";
+import { SettingsDialog, type SettingsTab } from "./SettingsDialog.tsx";
+import { useModels } from "./settingsApi.ts";
 import { Icon, Sidebar, type ActivityRow, type NotifyState } from "./Sidebar.tsx";
 import { Palette, type PaletteAction } from "./Palette.tsx";
 import { usageAmountLabel, usageTitle } from "./kinds.ts";
-import { searchGraphs, splitFlatGraphs } from "./sidebarOrder.ts";
+import { isNeverRunGraph, searchGraphs, splitFlatGraphs } from "./sidebarOrder.ts";
 
 const LS_CURRENT = "graphview:current";
 const LS_PANEL_W = "graphview:panel-w";
@@ -35,6 +36,25 @@ function lsSet(key: string, value: string) {
 }
 function lsJson<T>(key: string, fallback: T): T {
   try { const v = lsGet(key); return v ? (JSON.parse(v) as T) : fallback; } catch { return fallback; }
+}
+
+/* Per-graph draft persistence: keys `graphview:draft:<kind>:<graphKey>[:<nodeId>]`. */
+const DRAFT_CAP = 100_000;
+const draftKey = (kind: string, graphKey: string, nodeId?: string) =>
+  `graphview:draft:${kind}:${graphKey}${nodeId ? `:${nodeId}` : ""}`;
+function lsDraftRemove(key: string) {
+  try { localStorage.removeItem(key); } catch { /* storage unavailable */ }
+}
+/** JSON draft read: invalid JSON or a wrong shape is pruned and yields the fallback. */
+function lsDraftJson<T>(key: string, fallback: T, valid: (v: unknown) => v is T): T {
+  const raw = lsGet(key);
+  if (raw === null) return fallback;
+  try {
+    const v: unknown = JSON.parse(raw);
+    if (valid(v)) return v;
+  } catch { /* prune below */ }
+  lsDraftRemove(key);
+  return fallback;
 }
 
 interface Current { projectId: string; name: string | null }
@@ -152,7 +172,26 @@ export function App() {
   };
   const setRefs = useCallback((ids: string[]) => setReferencedIds(ids), []);
   const [error, setError] = useState("");
+  /** Persistent graph-detail load failure (Retry-able empty state); unlike `error` it does not auto-expire. */
+  const [loadError, setLoadError] = useState("");
+  /** Graph-detail fetch still pending after 8s. */
+  const [loadStalled, setLoadStalled] = useState(false);
+  /** Bumped by Retry / same-row re-click to re-run the graph loader effect. */
+  const [graphLoadRetry, setGraphLoadRetry] = useState(0);
+  const [offline, setOffline] = useState(() => typeof navigator !== "undefined" && !navigator.onLine);
+  /** Per-project graph-list load failures (cleared on the next successful list). */
+  const [graphsError, setGraphsError] = useState<Record<string, string>>({});
+  const [projectsError, setProjectsError] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("accounts");
+  const [settingsInvoker, setSettingsInvoker] = useState<HTMLElement | null>(null);
+  const openSettings = (tab: SettingsTab = "accounts", invoker: HTMLElement | null = null) => {
+    setSettingsTab(tab); setSettingsInvoker(invoker); setSettingsOpen(true);
+  };
+  // Single no-model source for the whole app: the (cached) models list, once loaded.
+  const { models, loading: modelsLoading, error: modelsError } = useModels();
+  // A failed models fetch is not "no model" (panels show a models error note instead of falling back silently).
+  const noModel = !modelsLoading && !modelsError && models.length === 0;
   const [paletteOpen, setPaletteOpen] = useState(false);
   /** Canvas view when a proposal is pending. */
   const [canvasMode, setCanvasMode] = useState<CanvasMode>("current");
@@ -208,6 +247,14 @@ export function App() {
   const curKey = projectId && name ? `${projectId}/${name}` : null;
   const curKeyRef = useRef(curKey);
   curKeyRef.current = curKey;
+  const dataRef = useRef(data);
+  dataRef.current = data;
+  const loadErrorRef = useRef(loadError);
+  loadErrorRef.current = loadError;
+  /** Previous graph kept for stale-while-error: if a switch fails to load, revert to it instead of blanking. */
+  const prevSnapshotRef = useRef<{ key: string; projectId: string; name: string; data: GraphData; live: LiveRunState | null } | null>(null);
+  /** Consecutive successful lists missing the open graph (zombie guard), keyed by graph. */
+  const zombieMisses = useRef<{ key: string | null; count: number; list: GraphSummary[] | undefined }>({ key: null, count: 0, list: undefined });
   const notifyActive = notifyOn && notifyPerm === "granted";
   const notifyActiveRef = useRef(notifyActive);
   notifyActiveRef.current = notifyActive;
@@ -217,23 +264,55 @@ export function App() {
   const liveStaleRef = useRef(liveStale);
   liveStaleRef.current = liveStale;
 
-  // Projects + restore the last selection.
-  useEffect(() => {
+  // Projects + restore the last selection. Also the sidebar Retry path (loadProjects).
+  const loadProjects = useCallback(async () => {
     projectsLastFetch.current = Date.now();
-    api.projects().then((list) => {
+    try {
+      const list = await api.projects();
+      setProjectsError("");
       setProjects(list);
       const saved = lsJson<Current | null>(LS_CURRENT, null);
       const savedProject = saved ? list.find((p) => p.id === saved.projectId && !p.missing) : undefined;
       const pick = savedProject ?? list.find((p) => p.isDefault && !p.missing) ?? list.find((p) => !p.missing) ?? list[0];
       // A saved graph that no longer exists is handled by the 404 path of the graph loader.
-      if (pick) setCurrent({ projectId: pick.id, name: savedProject && saved && typeof saved.name === "string" ? saved.name : null });
+      if (pick) setCurrent((cur) => (cur && list.some((p) => p.id === cur.projectId) ? cur : { projectId: pick.id, name: savedProject && saved && typeof saved.name === "string" ? saved.name : null }));
       else setError("no projects available");
       setProjectsLoaded(true);
-    }).catch((e) => setError(String(e)));
+    } catch (e) { const msg = humanError(e); setProjectsError(msg); setError(msg); }
+  }, []);
+  useEffect(() => { void loadProjects(); }, [loadProjects]);
+
+  // Header error strip is transient: auto-expire after 6s (persistent load failures live in loadError).
+  useEffect(() => {
+    if (!error) return;
+    const t = window.setTimeout(() => setError(""), 6000);
+    return () => window.clearTimeout(t);
+  }, [error]);
+
+  // Offline/online: banner + Run disabled while offline; on reconnect clear strips and retry a failed graph load.
+  useEffect(() => {
+    const on = () => {
+      setOffline(false); setError("");
+      if (loadErrorRef.current) { setLoadError(""); setGraphLoadRetry((c) => c + 1); }
+    };
+    const off = () => setOffline(true);
+    window.addEventListener("online", on);
+    window.addEventListener("offline", off);
+    return () => { window.removeEventListener("online", on); window.removeEventListener("offline", off); };
   }, []);
 
   useEffect(() => { if (current) lsSet(LS_CURRENT, JSON.stringify(current)); }, [current]);
   useEffect(() => { lsSet(LS_SIDEBAR, collapsed ? "1" : "0"); }, [collapsed]);
+
+  // Global drop guard: a file dropped outside a composer must not navigate the tab.
+  // This window bubble listener runs after the target handlers (composer dropzones
+  // preventDefault and take the drop first), so attaching still works by construction.
+  useEffect(() => {
+    const pd = (e: DragEvent) => e.preventDefault();
+    window.addEventListener("dragover", pd);
+    window.addEventListener("drop", pd);
+    return () => { window.removeEventListener("dragover", pd); window.removeEventListener("drop", pd); };
+  }, []);
 
   // Ctrl/Cmd+B toggles the sidebar. Only contenteditable would give it another meaning (bold).
   // Skipped while the settings modal is open (⌘K/⌘1-9 already guard on it).
@@ -263,23 +342,30 @@ export function App() {
     graphRequests.current.set(id, request);
     try {
       const list = await projectApi(id).graphs();
-      if (graphRequests.current.get(id) === request) setGraphsByProject((m) => ({ ...m, [id]: list }));
-    } catch { /* keep the previous list; the next poll retries */ }
+      if (graphRequests.current.get(id) === request) {
+        setGraphsByProject((m) => ({ ...m, [id]: list }));
+        setGraphsError((m) => { if (!m[id]) return m; const n = { ...m }; delete n[id]; return n; });
+      }
+    } catch (e) {
+      // Keep the previous list; surface the failure (sidebar Retry) until a later poll succeeds.
+      if (graphRequests.current.get(id) === request) setGraphsError((m) => ({ ...m, [id]: humanError(e) }));
+    }
   }, []);
 
   // Re-fetch projects so externally moved/added folders appear; failures keep the previous list.
   // A response is dropped if an optimistic add/remove (or a newer fetch) bumped the sequence while it was in flight.
-  const refreshProjects = useCallback(async () => {
+  const refreshProjects = useCallback(async (force = false) => {
     const now = Date.now();
-    if (now - projectsLastFetch.current < 4000) return;
+    if (!force && now - projectsLastFetch.current < 4000) return;
     projectsLastFetch.current = now;
     const seq = ++projectsSeq.current;
     try {
       const list = await api.projects();
       if (seq !== projectsSeq.current) return;
+      setProjectsError("");
       setProjects(list);
       setProjectsLoaded(true);
-    } catch { /* keep the previous list; the next poll/focus retries */ }
+    } catch (e) { /* keep the previous list; the next poll/focus retries */ setProjectsError(humanError(e)); }
   }, []);
 
   const refresh = useCallback(async () => {
@@ -287,9 +373,14 @@ export function App() {
     const key = curKeyRef.current;
     try {
       const d = await client.graph(name);
-      if (key === curKeyRef.current) setData(d);
+      if (key === curKeyRef.current) { setData(d); setLoadError(""); }
     }
-    catch (e) { setError(String(e)); }
+    catch (e) {
+      if (key !== curKeyRef.current) return;
+      const msg = humanError(e);
+      setError(msg);
+      if (!dataRef.current) setLoadError(msg);
+    }
   }, [client, name]);
 
   // The sidebar is one flat list across every project, so all of them are polled.
@@ -332,41 +423,144 @@ export function App() {
     setCurrent({ projectId, name: activeGraphs[0]!.name });
   }, [draft, projectId, name, activeGraphs]);
 
+  // Zombie graph: the OPEN graph was deleted externally. Only a successfully loaded list
+  // (activeGraphs !== undefined) can eject it, only once its data actually loaded, and only
+  // after two consecutive successful lists miss it (a just-created graph's first poll can
+  // legitimately still carry the pre-create list). Reset like graphDeleted: empty state,
+  // selection back to Architect, node panel closed via the chat tab.
+  useEffect(() => {
+    if (draft || !projectId || !name || !activeGraphs) return;
+    const key = `${projectId}/${name}`;
+    if (zombieMisses.current.key !== key) zombieMisses.current = { key, count: 0, list: undefined };
+    if (zombieMisses.current.list === activeGraphs) return; // same list already counted
+    zombieMisses.current.list = activeGraphs;
+    if (activeGraphs.some((g) => g.name === name)) { zombieMisses.current.count = 0; return; }
+    if (!data || data.graph.name !== name) return;
+    zombieMisses.current.count++;
+    if (zombieMisses.current.count < 2) return;
+    zombieMisses.current.count = 0;
+    setCurrent({ projectId, name: null });
+    setData(null); setLive(null); setLiveStale(false);
+    setSel({ type: "architect" }); setPanelTab("chat"); setLoadError("");
+  }, [draft, projectId, name, activeGraphs, data]);
+
   useEffect(() => {
     if (!name || !client) return;
     const ctl = new AbortController();
+    const failingKey = projectId ? `${projectId}/${name}` : null;
+    // Reloading the snapshot's own graph (e.g. reverting to it): the snapshot is spent.
+    if (prevSnapshotRef.current && prevSnapshotRef.current.key === failingKey) prevSnapshotRef.current = null;
+    const snap = prevSnapshotRef.current;
     setLive(null);
     setLiveStale(false);
-    client.graph(name, ctl.signal).then(setData).catch((e) => {
+    setLoadStalled(false);
+    const stall = window.setTimeout(() => setLoadStalled(true), 8000);
+    client.graph(name, ctl.signal).then((d) => {
+      window.clearTimeout(stall);
+      setLoadStalled(false);
+      setLoadError("");
+      prevSnapshotRef.current = null;
+      setData(d);
+    }).catch((e) => {
+      window.clearTimeout(stall);
+      setLoadStalled(false);
       if (ctl.signal.aborted) return;
       if (e instanceof ApiError && e.status === 404 && projectId) {
-        // Deleted elsewhere: drop it from the (possibly stale) list so the first-graph effect cannot reopen it.
+        // Deleted elsewhere: drop it from the (possibly stale) list so the first-graph effect cannot reopen it,
+        // and blank like graphDeleted (no zombie canvas/panel for a graph that no longer exists).
         setGraphsByProject((m) => ({ ...m, [projectId]: m[projectId]?.filter((g) => g.name !== name) }));
         setCurrent({ projectId, name: null });
+        setData(null); setLive(null); setSel({ type: "architect" }); setPanelTab("chat"); setLoadError("");
         void refreshProjectGraphs(projectId);
-      } else setError(String(e));
+      } else {
+        const msg = e instanceof ApiError ? humanError(e)
+          : isNetworkError(e) ? "Couldn't load — the server may be restarting. Retry." : humanError(e);
+        setLoadError(msg); setError(msg);
+        // Stale-while-error: retain the previous graph instead of blanking (only when one was loaded).
+        // Reverting `current` keeps sidebar and canvas in agreement; re-clicking the failed row retries it.
+        if (snap && snap.key !== failingKey) {
+          prevSnapshotRef.current = null;
+          setData(snap.data); setLive(snap.live);
+          setCurrent({ projectId: snap.projectId, name: snap.name });
+        }
+      }
     });
-    return () => ctl.abort();
-  }, [client, name, projectId, refreshProjectGraphs]);
+    return () => { ctl.abort(); window.clearTimeout(stall); };
+  }, [client, name, projectId, refreshProjectGraphs, graphLoadRetry]);
 
   useEffect(() => {
-    if (!name || !client || !data?.live) return;
+    // Subscribe even for draft graphs (data.live null): gating on existing live state
+    // misses the very first run transition (no stream -> no event -> never subscribes).
+    if (!name || !client || !data) return;
     const es = new EventSource(client.runStream(name));
+    let lastEvent = Date.now();
+    // Snapshot-after-subscribe: events may have fired between the graph snapshot fetch and this subscribe.
+    void refresh();
     es.addEventListener("state", (e) => {
+      lastEvent = Date.now();
       try {
         setLive(JSON.parse((e as MessageEvent).data) as LiveRunState | null);
         setLiveStale(false);
       } catch { /* malformed frame: ignore, keep previous live */ }
     });
     es.addEventListener("error", () => setLiveStale(true));
-    return () => es.close();
-  }, [client, name, Boolean(data?.live), esRetry]);
+    // Silence fallback: no state event for >10s while subscribed -> stale + force a graph refresh
+    // on each 10s tick until the next event (the poll's liveStale path then also restocks data.live).
+    const silence = window.setInterval(() => {
+      if (Date.now() - lastEvent > 10_000) { setLiveStale(true); void refresh(); }
+    }, 10_000);
+    return () => { window.clearInterval(silence); es.close(); };
+  }, [client, name, Boolean(data), esRetry]);
 
-  // Referenced ids belong to one graph: clear on switch, and prune ids deleted from it.
-  useEffect(() => { setReferencedIds([]); }, [curKey]);
+  // Referenced ids belong to one graph: restore this graph's saved set on switch
+  // (pruned to its nodes by the effect below), persist changes debounced, empty clears.
+  // The restored-for ref guards the persist effect from writing the previous graph's
+  // ids under the new graph's key in the switch commit.
+  const refsRestoredFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (!curKey) {
+      if (refsRestoredFor.current !== null) { refsRestoredFor.current = null; setReferencedIds([]); }
+      return;
+    }
+    if (refsRestoredFor.current === curKey) return;
+    refsRestoredFor.current = curKey;
+    setReferencedIds(lsDraftJson(draftKey("refs", curKey), [] as string[],
+      (v): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string")));
+  }, [curKey]);
+  useEffect(() => {
+    if (!curKey || refsRestoredFor.current !== curKey) return;
+    if (!referencedIds.length) { lsDraftRemove(draftKey("refs", curKey)); return; }
+    const payload = JSON.stringify(referencedIds);
+    if (payload.length > DRAFT_CAP) return; // skip persist: oversized drafts stay out of localStorage
+    const t = window.setTimeout(() => lsSet(draftKey("refs", curKey), payload), 300);
+    return () => window.clearTimeout(t);
+  }, [curKey, referencedIds]);
+  // Selected node per graph: restore once this graph's data is in, persist on change
+  // (an explicit architect selection clears it). Same restored-for guard as above.
+  const selRestoredFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (!curKey) { selRestoredFor.current = null; return; }
+    if (!data || !name || data.graph.name !== name || selRestoredFor.current === curKey) return;
+    selRestoredFor.current = curKey;
+    const saved = lsDraftJson(draftKey("selected", curKey), null as { id: string } | null,
+      (v): v is { id: string } => typeof v === "object" && v !== null && typeof (v as { id?: unknown }).id === "string");
+    if (saved && data.graph.nodes.some((n) => n.id === saved.id)) {
+      setSel({ type: "node", id: saved.id });
+      setPanelTab("node");
+    }
+  }, [curKey, data, name]);
+  useEffect(() => {
+    if (!curKey || selRestoredFor.current !== curKey || !data || !name || data.graph.name !== name) return;
+    if (sel.type === "node" && data.graph.nodes.some((n) => n.id === sel.id))
+      lsSet(draftKey("selected", curKey), JSON.stringify({ id: sel.id }));
+    else if (sel.type === "architect") lsDraftRemove(draftKey("selected", curKey));
+  }, [curKey, data, name, sel]);
   useEffect(() => {
     if (!data) return;
-    if (sel.type === "node" && !data.graph.nodes.some((n) => n.id === sel.id)) { setSel({ type: "architect" }); setPanelTab("chat"); }
+    // A proposal-added node is not in the current graph: keep the selection so the proposed-mode
+    // panel routing below can open ProposalDiff for it. Fall back only when it is in neither graph.
+    if (sel.type === "node" && !data.graph.nodes.some((n) => n.id === sel.id)
+      && !data.proposal?.graph.nodes.some((n) => n.id === sel.id)) { setSel({ type: "architect" }); setPanelTab("chat"); }
     setReferencedIds((prev) => {
       const next = prev.filter((id) => data.graph.nodes.some((n) => n.id === id));
       return next.length === prev.length ? prev : next;
@@ -378,8 +572,43 @@ export function App() {
     setPanelTab(s.type === "node" ? "node" : "chat");
     setPhoneView((v) => phoneViewAfterSelect(v, s.type === "node"));
   };
+
+  // Canvas keyboard: RF nodes are DOM-focusable (tabIndex=0 by default), but RF's own
+  // key handler only selects internally / nudges a selected draggable node. Bridge to
+  // App selection here: Enter/Space on a focused node selects it; arrows that RF did
+  // not consume (it preventDefaults when nudging) move focus to the nearest node that way.
+  const selectRef = useRef(select);
+  selectRef.current = select;
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || settingsOpen || paletteOpen) return;
+      const t = e.target as HTMLElement | null;
+      const nodeEl = t?.closest?.(".react-flow__node") as HTMLElement | null;
+      if (!nodeEl || t?.closest("input, textarea, select, button, [contenteditable]")) return;
+      const id = nodeEl.dataset.id;
+      if (!id) return;
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); selectRef.current({ type: "node", id }); return; }
+      if (!e.key.startsWith("Arrow") || e.defaultPrevented) return;
+      const cur = nodeEl.getBoundingClientRect();
+      const cx = cur.left + cur.width / 2, cy = cur.top + cur.height / 2;
+      const dir = e.key === "ArrowRight" ? [1, 0] : e.key === "ArrowLeft" ? [-1, 0] : e.key === "ArrowDown" ? [0, 1] : [0, -1];
+      let best: HTMLElement | null = null, bestScore = Infinity;
+      for (const el of document.querySelectorAll<HTMLElement>(".react-flow__node")) {
+        if (el === nodeEl) continue;
+        const r = el.getBoundingClientRect();
+        const dx = r.left + r.width / 2 - cx, dy = r.top + r.height / 2 - cy;
+        const primary = dx * dir[0]! + dy * dir[1]!;
+        if (primary <= 4) continue;
+        const score = primary + Math.abs(dx * dir[1]! - dy * dir[0]!) * 2;
+        if (score < bestScore) { bestScore = score; best = el; }
+      }
+      if (best) { e.preventDefault(); best.focus(); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [settingsOpen, paletteOpen]);
   const applyReset = useCallback((r: ReturnType<typeof startDraftState>["reset"]) => {
-    setData(r.data); setLive(r.live); setLiveStale(false); setSel(r.selection); setError(r.error);
+    setData(r.data); setLive(r.live); setLiveStale(false); setSel(r.selection); setError(r.error); setLoadError("");
     setCanvasMode(r.canvasMode); setSeenProposalKey(r.seenProposalKey);
     setPanelTab(r.selection.type === "node" ? "node" : "chat");
   }, []);
@@ -388,12 +617,23 @@ export function App() {
     setDrawerOpen(false);
     setPhoneView("canvas");
     const next = openGraphState(current, pid, graphName);
-    setCurrent(next.current);
-    if (next.reset) applyReset(next.reset);
+    if (next.reset) {
+      // Stash the loaded graph so a failed switch can retain it (stale-while-error in the loader).
+      if (data && curKey && projectId && name && data.graph.name === name)
+        prevSnapshotRef.current = { key: curKey, projectId, name, data, live };
+      setCurrent(next.current);
+      applyReset(next.reset);
+    } else if (loadError) {
+      // Re-clicking the already-open (failed) graph's row retries its load, error cleared first.
+      setCurrent(next.current);
+      setError(""); setLoadError("");
+      setGraphLoadRetry((c) => c + 1);
+    }
   };
   const startDraft = useCallback((pid: string) => {
     const next = startDraftState(current, draft, pid);
     setDraft(next.draft);
+    prevSnapshotRef.current = null;
     setCurrent(next.current);
     applyReset(next.reset);
   }, [current, draft, applyReset]);
@@ -450,7 +690,7 @@ export function App() {
     if (pid === projectId && graphName === name) {
       const next = rest[0]?.name ?? null;
       setCurrent({ projectId: pid, name: next });
-      setData(null); setLive(null); setSel({ type: "architect" }); setPanelTab("chat");
+      setData(null); setLive(null); setLiveStale(false); setSel({ type: "architect" }); setPanelTab("chat"); setLoadError("");
     }
     void refreshProjectGraphs(pid);
   };
@@ -488,27 +728,13 @@ export function App() {
   // sidebar's force-after-refusal confirm flow is not replicated in the palette).
   const toggleRun = async () => {
     if (legacy || !client || !name) return;
+    if (effLive?.status !== "running" && noModel) { setError("No model connected. Add one in Settings → Accounts."); return; }
     try {
       if (effLive?.status === "running") await client.pause(name); else await client.run(name);
       await refresh();
-    } catch (e) { setError(e instanceof ApiError ? e.errors.join("; ") : String(e)); }
+    } catch (e) { setError(humanError(e)); }
   };
-  const finishCurrent = async () => {
-    if (!client || !name || !projectId) return;
-    try {
-      await client.finishGraph(name);
-      graphStatusChanged(projectId, name, "finished");
-      await refresh();
-    } catch (e) { setError(e instanceof ApiError ? e.errors.join("; ") : String(e)); }
-  };
-  const reopenCurrent = async () => {
-    if (!client || !name || !projectId) return;
-    try {
-      const { status } = await client.reopenGraph(name);
-      graphStatusChanged(projectId, name, status);
-      await refresh();
-    } catch (e) { setError(e instanceof ApiError ? e.errors.join("; ") : String(e)); }
-  };
+  // (Finish/reopen for the palette live beside it below, revalidating before they POST.)
   // Run export bundle (graph + node status/transcripts, JSON) from the server; the anchor's
   // navigation downloads it under the Content-Disposition filename. Same-origin GET, no auth headers.
   const exportBundle = () => {
@@ -533,7 +759,7 @@ export function App() {
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (e) {
-      setError(`Export HTML failed: ${(e as Error).message}`);
+      setError(`Export HTML failed: ${humanError(e)}`);
     }
   };
   const statuses: Record<string, RunNodeStatus> = graph
@@ -568,9 +794,10 @@ export function App() {
     }
   }
   const skillCount = data?.skillProposals?.length ?? 0;
+  const proposalWarnings = graphDiff ? graphAccessFlags(graphDiff).filter((f) => f.severity === "warning").length : 0;
   const proposalRows: ActivityRow[] = graph && proposal ? [{
     key: "proposal", group: "proposal", title: "Architect proposal",
-    text: `v${proposal.graph.version} · ${graphDiff ? diffCountsText(graphDiff) : `${proposal.graph.nodes.length} nodes`}: review it`, badge: (proposal ? 1 : 0) + skillCount,
+    text: `v${proposal.graph.version} · ${graphDiff ? diffCountsText(graphDiff) : `${proposal.graph.nodes.length} nodes`}${proposalWarnings ? ` · ⚠ ${proposalWarnings}` : ""}: review it`, badge: (proposal ? 1 : 0) + skillCount,
     selected: sel.type === "architect", onClick: () => { select({ type: "architect" }); if (graphDiff) setCanvasMode("proposed"); },
   }] : [];
   if (skillCount) proposalRows.push({
@@ -603,46 +830,124 @@ export function App() {
     return out;
   }, [graphsByProject, live, liveStale, data, curKey]);
 
-  // ⌘K palette actions, from handlers/data already in App (no new fetches).
+  // Palette items are render-time snapshots and can go stale while the palette is open,
+  // so palette activations revalidate against the server before acting. Returning a
+  // string keeps the palette open with that inline error instead of closing.
+  const paletteOpenGraph = async (pid: string, graphName: string): Promise<void | string> => {
+    try { await projectApi(pid).graph(graphName); }
+    catch (e) {
+      void refreshProjectGraphs(pid);
+      return e instanceof ApiError && e.status === 404 ? "That graph no longer exists" : "Could not open that graph. Try again.";
+    }
+    openGraph(pid, graphName);
+  };
+  const paletteSelectNode = (id: string): void | string => {
+    if (!graph?.nodes.some((n) => n.id === id)) return "That node no longer exists";
+    select({ type: "node", id });
+  };
+  /** Fresh snapshot of the open graph for palette run actions; null (with message) when it cannot be read. */
+  const paletteFresh = async (): Promise<{ fresh: GraphData } | { error: string }> => {
+    if (!client || !name) return { error: "No graph is open" };
+    try {
+      const fresh = await client.graph(name);
+      if (fresh.graph.name === name && curKeyRef.current === `${projectId}/${name}`) setData(fresh);
+      return { fresh };
+    } catch (e) {
+      return { error: e instanceof ApiError && e.status === 404 ? "That graph no longer exists" : "Could not refresh the run. Try again." };
+    }
+  };
+  const paletteToggleRun = async (): Promise<void | string> => {
+    if (legacy || !client || !name) return "Run is not available here";
+    const r = await paletteFresh();
+    if ("error" in r) return r.error;
+    const st = r.fresh.live?.status;
+    if (st === "finished") {
+      if (projectId) graphStatusChanged(projectId, name, "finished");
+      return "Graph finished — reopen it first";
+    }
+    if (st !== "running" && noModel) return "No model connected. Add one in Settings → Accounts.";
+    try {
+      if (st === "running") await client.pause(name); else await client.run(name);
+      await refresh();
+    } catch (e) { return humanError(e); }
+  };
+  const paletteFinish = async (): Promise<void | string> => {
+    if (!client || !name || !projectId) return "No graph is open";
+    const r = await paletteFresh();
+    if ("error" in r) return r.error;
+    if (r.fresh.live?.status === "finished") {
+      graphStatusChanged(projectId, name, "finished");
+      return "Graph finished — reopen it first";
+    }
+    try {
+      await client.finishGraph(name);
+      graphStatusChanged(projectId, name, "finished");
+      await refresh();
+    } catch (e) { return humanError(e); }
+  };
+  const paletteReopen = async (): Promise<void | string> => {
+    if (!client || !name || !projectId) return "No graph is open";
+    const r = await paletteFresh();
+    if ("error" in r) return r.error;
+    if (r.fresh.live?.status !== "finished") {
+      void refreshProjectGraphs(projectId);
+      return "That graph is not finished";
+    }
+    try {
+      const { status } = await client.reopenGraph(name);
+      graphStatusChanged(projectId, name, status);
+      await refresh();
+    } catch (e) { return humanError(e); }
+  };
+
+  // ⌘K palette actions, from handlers/data already in App (run actions revalidate above).
   const paletteActions: PaletteAction[] = [];
   const newGraphPid = projectId ?? projects.find((p) => !p.missing)?.id;
   if (newGraphPid) paletteActions.push({
     id: "new-graph", label: "New graph", hint: projects.find((p) => p.id === newGraphPid)?.name,
     run: () => { setDrawerOpen(false); startDraft(newGraphPid); },
   });
-  paletteActions.push({ id: "settings", label: "Settings", run: () => setSettingsOpen(true) });
+  paletteActions.push({ id: "settings", label: "Settings", run: () => openSettings() });
+  // Exports live in the palette too: on narrow screens they leave the header (mobile.css).
+  if (!draft && client && name && graph) {
+    paletteActions.push({ id: "export-html", label: "Export HTML", run: exportHtml });
+    paletteActions.push({ id: "export-bundle", label: "Export bundle", run: exportBundle });
+  }
   if (!draft && client && name && graph && !legacy) {
-    if (graph.nodes.length) paletteActions.push({
+    if (graph.nodes.length && (effLive?.status === "running" || !noModel)) paletteActions.push({
       id: "run-toggle",
       label: effLive?.status === "running" ? "Pause run" : effLive ? "Resume run" : "Run graph",
-      run: () => void toggleRun(),
+      run: () => paletteToggleRun(),
     });
     const curSummary = mergedGraphs[projectId!]?.find((g) => g.name === name);
+    // No run doc yet (status "draft" / version 0): Finish would 409, so do not offer it.
+    const curNeverRun = curSummary ? isNeverRunGraph(curSummary) : !!data?.draft || graph.version === 0;
     if (curSummary?.status === "finished") {
-      paletteActions.push({ id: "reopen", label: "Reopen graph", run: () => void reopenCurrent() });
-    } else {
-      paletteActions.push({ id: "finish", label: "Finish graph", run: () => void finishCurrent() });
+      paletteActions.push({ id: "reopen", label: "Reopen graph", run: () => paletteReopen() });
+    } else if (!curNeverRun) {
+      paletteActions.push({ id: "finish", label: "Finish graph", run: () => paletteFinish() });
     }
   }
 
-  // Ctrl/Cmd+K toggles the palette; Ctrl/Cmd+1-9 opens the nth graph in visible sidebar
-  // order (search results while searching, else pinned->main->snoozed->settled as shown).
-  // Stricter guard than Ctrl/Cmd+B/N (contenteditable-only, kept as-is there): form
-  // fields keep their meaning here. Keys pressed inside sandboxed iframe previews
-  // never reach this listener — unfixable from the parent.
+  // Ctrl/Cmd+K toggles the palette; Ctrl/Cmd+1-9 (and ⌘0 for the 10th) opens the nth
+  // graph in visible sidebar order (search results while searching, else
+  // pinned->main->snoozed->settled as shown); while the palette is open it also closes it.
+  // Guard is contenteditable-only, like Ctrl/Cmd+B/N above: inputs/textareas/selects
+  // (composers included) let the palette open. Keys pressed inside sandboxed iframe
+  // previews never reach this listener — unfixable from the parent.
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
       const t = e.target as HTMLElement | null;
-      const inForm = !!t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable);
+      const inEditable = t?.isContentEditable === true;
       if (e.key.toLowerCase() === "k") {
-        // Toggle-off first: with the palette open its input has focus, so the form guard must not block closing.
+        // Toggle-off first: with the palette open its input has focus, so the guard must not block closing.
         if (paletteOpen) { e.preventDefault(); setPaletteOpen(false); return; }
-        if (settingsOpen || inForm) return;
+        if (settingsOpen || inEditable) return;
         e.preventDefault();
         setPaletteOpen(true);
-      } else if (/^[1-9]$/.test(e.key)) {
-        if (paletteOpen || settingsOpen || inForm) return;
+      } else if (/^[0-9]$/.test(e.key)) {
+        if (settingsOpen || inEditable) return;
         let visible = searchGraphs(projects, mergedGraphs, query);
         if (!query.trim()) {
           // Mirror the rendered shelf order: pinned -> main -> snoozed (if shown) -> settled (if shown).
@@ -653,9 +958,11 @@ export function App() {
             ...(lsGet("graphview:settled-shown") === "1" ? flat.finished : []),
           ];
         }
-        const entry = visible[Number(e.key) - 1];
+        const n = e.key === "0" ? 10 : Number(e.key);
+        const entry = visible[n - 1];
         if (!entry) return;
         e.preventDefault();
+        if (paletteOpen) setPaletteOpen(false);
         openGraph(entry.project.id, entry.graph.name);
       }
     };
@@ -725,14 +1032,25 @@ export function App() {
     ? "Notifications are blocked in the browser." : "");
 
   // On a phone the drawer always shows the full list: the desktop rail (collapsed) state does not apply.
+  const graphsLoadError = (!projectsLoaded && projectsError) || Object.values(graphsError).find(Boolean) || "";
+  const retryLists = () => {
+    setProjectsError(""); setGraphsError({});
+    void loadProjects();
+    projects.filter((p) => !p.missing).forEach((p) => void refreshProjectGraphs(p.id));
+  };
+  const retryGraphLoad = () => { setError(""); setLoadError(""); setGraphLoadRetry((c) => c + 1); };
+
   const sidebar = (
     <Sidebar drawer={isMobile} drawerOpen={drawerVisible(isMobile, drawerOpen)} onClose={() => setDrawerOpen(false)}
+      loadError={graphsLoadError || undefined}
+      loadingLists={!projectsLoaded || projects.some((p) => !p.missing && mergedGraphs[p.id] === undefined)}
+      onRetryLoad={retryLists}
       projects={projects} graphsByProject={mergedGraphs} current={current} query={query} onQueryChange={setQuery}
       onOpen={openGraph} onProjectAdded={projectAdded} onProjectRemoved={projectRemoved}
       onGraphDeleted={graphDeleted} onNewGraph={(pid) => { setDrawerOpen(false); startDraft(pid); }} onGraphStatusChanged={graphStatusChanged}
       activity={graph && !draft ? { graph: curKey ?? graph.name, title, rows: activityRows, done: doneRows } : null}
       collapsed={isMobile ? false : collapsed} onToggleCollapsed={() => setCollapsed((c) => !c)} railAlert={railAlert}
-      onOpenSettings={() => { setDrawerOpen(false); setSettingsOpen(true); }}
+      onOpenSettings={(invoker) => { setDrawerOpen(false); openSettings("accounts", invoker); }}
       notify={{ state: notifyState, hint: notifyHintShown, onToggle: () => void toggleNotify() }} />
   );
 
@@ -744,8 +1062,15 @@ export function App() {
       onDoubleClick={() => setSbPref(SB_DEFAULT)} />
   );
 
-  const errorBar = error && (
-    <div className="errors" style={{ margin: 12, cursor: "pointer" }} title="Click to dismiss" onClick={() => setError("")}>{error}</div>
+  const errorBar = (
+    <>
+      {offline && <div className="errors" role="alert">You're offline — changes will not send.</div>}
+      {error && (
+        <div className="errors" style={{ margin: 12 }} role="alert">{error}
+          <button type="button" className="iconbtn" aria-label="Dismiss error" title="Dismiss" onClick={() => setError("")}>×</button>
+        </div>
+      )}
+    </>
   );
   const empty = (title: string, hint: string, action?: ReactNode) => (
     <div className="maincol">
@@ -783,26 +1108,30 @@ export function App() {
         <main>
           <NewGraphPanel key={draft.projectId + draft.n} full client={dClient}
             onCreated={(created) => graphCreated(draft.projectId, created)}
-            onCreatedAndDraft={() => graphCreatedAndDraft(draft.projectId)} />
+            onCreatedAndDraft={() => graphCreatedAndDraft(draft.projectId)}
+            onOpenSettings={(tab, invoker) => openSettings(tab, invoker)} />
         </main>
       </div>
     );
   }
+  else if (!projectsLoaded && projectsError) content = empty("Could not load projects", projectsError,
+    <button className="primary sm" onClick={retryLists}>Retry</button>);
   else if (!client || !projectId) content = empty("No project", "Add a project folder from the sidebar.");
   else if (!name) {
     content = activeGraphs === undefined && !error
       ? empty("Loading graphs…", "")
       : empty("No graph open", activeGraphs?.length ? "Pick a graph from the sidebar, or start a new one." : "Start your first graph.",
         newGraphButton);
-  } else if (!data || !graph) content = empty(error ? "Could not load" : "Loading…", title,
-    error ? newGraphButton : undefined);
+  } else if (!data || !graph) content = empty(loadError ? "Could not load" : loadStalled ? "Still loading…" : "Loading…",
+    loadError || (loadStalled ? "The server may be restarting." : title),
+    (loadError || loadStalled)
+      ? <div><button className="primary sm" onClick={retryGraphLoad}>Retry</button>{newGraphButton}</div>
+      : undefined);
   else {
-    const running = Object.values(statuses).filter((s) => s === "running").length;
     const isRunning = effLive?.status === "running";
     // Live state, falling back to the initial snapshot (data.live) before the SSE stream connects.
     const graphRunning = (effLive ?? data.live)?.status === "running";
     const projectName = projects.find((p) => p.id === projectId)?.name ?? projectId;
-    const waiting = legacy ? 0 : countRunAttention(effLive) + (proposal ? 1 : 0) + skillCount;
 
     const nodeForPanel = sel.type === "node" ? nodeById(sel.id) : undefined;
     const activeTab: PanelTab = panelTab === "node" && nodeForPanel ? "node" : "chat";
@@ -816,23 +1145,29 @@ export function App() {
       panel = (
         <div className="panelcol">
           <PanelTabs tab={activeTab} hasNode={!!nodeForPanel} onChange={setPanelTab} />
-          {activeTab === "node" && nodeForPanel ? (
+          {/* Both panels stay mounted (hidden when inactive) so composer/editor drafts
+              and streams survive tab switches; LS drafts (#1) back this up across remounts. */}
+          {nodeForPanel && (
             <NodePanel key={projectId + graph.name + nodeForPanel.id} client={client} graph={graph} node={nodeForPanel} readOnly={!!legacy} graphRunning={graphRunning} status={statuses[nodeForPanel.id]!}
+              graphKey={curKey ?? undefined} hidden={activeTab !== "node"}
               live={effLive?.nodes[nodeForPanel.id] ?? null} graphPr={effLive?.graphPr} inbox={inbox.filter((i) => i.node === nodeForPanel.id)}
-              onAction={() => void refresh()} onBack={() => select({ type: "architect" })} />
-          ) : (
-            <ArchitectPanel key={projectId + graph.name} client={client} graph={graph} readOnly={!!legacy} proposal={proposal ?? null}
-              actions={effLive?.actions ?? []} raises={inbox.filter((i) => i.kind === "raise" && i.to === "architect")}
-              skillProposals={data.skillProposals ?? []}
-              hasArchitect={data.architect !== false} architectModel={data.architectModel || graph.defaultModel}
-              referencedNodes={referencedIds.flatMap((id) => { const n = graph.nodes.find((x) => x.id === id); return n ? [{ id: n.id, title: n.title }] : []; })}
-              onRemoveReferenced={(id) => setReferencedIds((prev) => prev.filter((x) => x !== id))}
-              onClearReferenced={() => setReferencedIds([])}
-              onRefresh={() => void refresh()}
-              onReview={graphDiff ? () => setCanvasMode("proposed") : undefined}
-              onApprove={async () => { await client.approve(graph.name); setCanvasMode("current"); setSeenProposalKey(null); await refresh(); }}
-              onDiscard={async () => { await client.discard(graph.name); setCanvasMode("current"); setSeenProposalKey(null); await refresh(); }} />
+              onAction={() => void refresh()} onBack={() => select({ type: "architect" })}
+              onOpenSettings={(tab, invoker) => openSettings(tab, invoker)} />
           )}
+          <ArchitectPanel key={projectId + graph.name} client={client} graph={graph} readOnly={!!legacy} proposal={proposal ?? null}
+            graphKey={curKey ?? undefined} hidden={activeTab !== "chat"}
+            actions={effLive?.actions ?? []} raises={inbox.filter((i) => i.kind === "raise" && i.to === "architect")}
+            skillProposals={data.skillProposals ?? []}
+            hasArchitect={data.architect !== false} architectModel={data.architectModel || graph.defaultModel}
+            referencedNodes={referencedIds.flatMap((id) => { const n = graph.nodes.find((x) => x.id === id); return n ? [{ id: n.id, title: n.title }] : []; })}
+            onRemoveReferenced={(id) => setReferencedIds((prev) => prev.filter((x) => x !== id))}
+            onClearReferenced={() => setReferencedIds([])}
+            onRefresh={() => void refresh()}
+            onOpenSettings={(tab, invoker) => openSettings(tab, invoker)}
+            inProposed={canvasMode === "proposed"}
+            onReview={graphDiff ? () => setCanvasMode(canvasMode === "proposed" ? "current" : "proposed") : undefined}
+            onApprove={async () => { await client.approve(graph.name); setCanvasMode("current"); setSeenProposalKey(null); await refresh(); }}
+            onDiscard={async () => { await client.discard(graph.name); setCanvasMode("current"); setSeenProposalKey(null); await refresh(); }} />
         </div>
       );
     }
@@ -848,14 +1183,13 @@ export function App() {
           </div>
           <span className="spacer" />
           <span className={"runstat " + (effLive?.status ?? "idle")} title="nodes run in the project folder; review with git diff">
-            {effLive ? `${effLive.status} · ${running} running` : "not run yet"}
+            {effLive ? effLive.status : "not run yet"}
             {effLive?.usage && usageAmountLabel(effLive.usage) && (
               <span title={usageTitle(effLive.usage)}
                 style={effLive.budget === "warn" ? { color: "var(--attention)" } : effLive.budget === "stop" ? { color: "var(--failed)" } : undefined}>
                 · {usageAmountLabel(effLive.usage)}
               </span>)}
           </span>
-          {waiting > 0 && <span className="waiting-note"><span className="bang">!</span>{waiting} waiting on you</span>}
           {isMobile && (
             <div className="segmented phone-switch" role="group" aria-label="Phone view">
               <button type="button" className={phoneView === "canvas" ? "active" : ""} aria-pressed={phoneView === "canvas"}
@@ -864,9 +1198,11 @@ export function App() {
                 onClick={() => setPhoneView("panel")}>{activeTab === "node" ? "Node" : "Chat"}</button>
             </div>
           )}
-          <button className="sm" title="Download this graph as a standalone HTML plan" onClick={exportHtml}>Export HTML</button>
-          <button className="sm" title="Download this run as a JSON bundle (graph, node status and transcripts; secrets redacted best-effort)" onClick={exportBundle}>Export bundle</button>
-          <button className={"sm run-btn" + (isRunning ? "" : " primary")} onClick={() => void toggleRun()} disabled={!!legacy || !graph.nodes.length}>
+          <button className="sm header-export" title="Download this graph as a standalone HTML plan" onClick={exportHtml}>Export HTML</button>
+          <button className="sm header-export" title="Download this run as a JSON bundle (graph, node status and transcripts; secrets redacted best-effort)" onClick={exportBundle}>Export bundle</button>
+          <button className={"sm run-btn" + (isRunning ? "" : " primary")} onClick={() => void toggleRun()}
+            disabled={offline || !!legacy || !graph.nodes.length || (!isRunning && noModel)}
+            title={offline ? "Offline" : legacy ?? (!graph.nodes.length ? undefined : !isRunning && noModel ? "No model configured — open Settings" : undefined)}>
             {isRunning ? <><Icon.Pause /> Pause</> : <><Icon.Play /> {effLive ? "Resume run" : "Run graph"}</>}
           </button>
         </header>
@@ -896,14 +1232,14 @@ export function App() {
       {notifierReady && (
         <Notifier key={pollKey} snapshots={snapshots} onOpen={(k) => openFromNotificationRef.current(k)} />
       )}
-      {settingsOpen && <SettingsDialog projectId={projectId} onClose={() => setSettingsOpen(false)} />}
+      {settingsOpen && <SettingsDialog projectId={projectId} initialTab={settingsTab} invoker={settingsInvoker} onClose={() => setSettingsOpen(false)} />}
       {paletteOpen && (
         <Palette onClose={() => setPaletteOpen(false)}
           projects={projects} graphsByProject={mergedGraphs}
           nodes={draft ? [] : (graph?.nodes ?? [])}
           actions={paletteActions}
-          onOpenGraph={(pid, g) => { setPaletteOpen(false); openGraph(pid, g); }}
-          onSelectNode={(id) => { setPaletteOpen(false); select({ type: "node", id }); }} />
+          onOpenGraph={paletteOpenGraph}
+          onSelectNode={paletteSelectNode} />
       )}
     </>
   );

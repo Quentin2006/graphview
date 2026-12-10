@@ -4,7 +4,7 @@ import type {
   PodmanStatus, PrBackend, ProbeInput, ProbeResult, ProviderStatus, SettingsPatch, SettingsView, TestResult, RunSettings, WebhookStatus,
 } from "../shared/settings.ts";
 import type { AutomationCreateInput, AutomationPatch, AutomationRecord } from "../shared/automations.ts";
-import type { LibrarySummary } from "../shared/library.ts";
+import type { LibraryListResult } from "./libraryApi.ts";
 
 export type { AutomationCreateInput, AutomationPatch, AutomationRecord } from "../shared/automations.ts";
 
@@ -59,7 +59,7 @@ export const getWebhookStatus = (signal?: AbortSignal) => send("GET", "/api/sett
 export const putWebhookUrl = (webhookUrl: string | null) =>
   send("PUT", "/api/settings/webhook", { webhookUrl }).then((r) => json<WebhookStatus>(r));
 export const getModels = (signal?: AbortSignal) => send("GET", "/api/models", undefined, signal).then((r) => json<ModelOption[]>(r));
-export const refreshModels = (providers?: string[]) => send("POST", "/api/models/refresh", { providers }).then((r) => json<ModelsRefreshResult>(r));
+export const refreshModels = (providers?: string[]) => send("POST", "/api/models/refresh", { providers }).then((r) => json<ModelsRefreshResult>(r)).then(async (result) => { markModelsStale(); await load(true).catch(() => {}); return result; });
 /** Cached Podman detection; `refresh` forces a recheck (the dialog's Re-check button). */
 export const getPodmanStatus = (refresh = false, signal?: AbortSignal) =>
   send("GET", `/api/podman/status${refresh ? "?refresh=1" : ""}`, undefined, signal).then((r) => json<PodmanStatus>(r));
@@ -112,14 +112,15 @@ export const deleteAutomation = (projectId: string, id: string) =>
 export const runAutomationNow = (projectId: string, id: string) =>
   send("POST", `${automationBase(projectId)}/${enc(id)}/run-now`).then((r) => json<AutomationRecord>(r));
 
-/** Template names usable as an automation target in this project (GET /library?kind=template). */
+/** Template names usable as an automation target in this project (GET /library?kind=template), plus blocked ids. */
 export const listAutomationTemplates = (projectId: string, signal?: AbortSignal) =>
-  send("GET", `/api/projects/${enc(projectId)}/library?kind=template`, undefined, signal).then((r) => json<LibrarySummary[]>(r));
+  send("GET", `/api/projects/${enc(projectId)}/library?kind=template`, undefined, signal).then((r) => json<LibraryListResult>(r));
 
 /* --- useModels: GET /models loaded once, cached module-level ---------------- */
 
 let cache: ModelOption[] | null = null;
 let cacheError = "";
+let cacheStale = false;
 let inflight: Promise<void> | null = null;
 const listeners = new Set<() => void>();
 const notify = () => listeners.forEach((l) => l());
@@ -128,7 +129,7 @@ function load(force: boolean): Promise<void> {
   if (inflight) return force ? inflight.then(() => load(true)) : inflight;
   if (cache && !force) return Promise.resolve();
   inflight = getModels()
-    .then((m) => { cache = m; cacheError = ""; })
+    .then((m) => { cache = m; cacheError = ""; cacheStale = false; })
     .catch((e) => { cacheError = settingsErrText(e); })
     .finally(() => { inflight = null; notify(); });
   notify();
@@ -137,6 +138,9 @@ function load(force: boolean): Promise<void> {
 
 /** Drop the cached model list and reload it (call after accounts or endpoints change). */
 export function reloadModels(): Promise<void> { return load(true); }
+
+/** Mark the module cache stale (a refresh happened elsewhere); next useModels subscribes reloads. */
+export function markModelsStale() { cacheStale = true; }
 
 export interface UseModels {
   models: ModelOption[];
@@ -151,7 +155,9 @@ export function useModels(): UseModels {
   useEffect(() => {
     const l = () => setTick((n) => n + 1);
     listeners.add(l);
-    void load(false);
+    // Reload if a refresh happened since the cache was populated (e.g. POST
+    // /models/refresh from elsewhere): otherwise pickers serve the stale list.
+    void load(cacheStale).catch(() => {});
     return () => { listeners.delete(l); };
   }, []);
   const refresh = useCallback(() => load(true), []);

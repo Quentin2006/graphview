@@ -12,7 +12,8 @@ import { applyProposal, createProposeHandler, readArchitect } from "./architect.
 import { createEngine, type Engine } from "./engine/engine.ts";
 import { ConfineError, readFileOrImage, readImageTool } from "./engine/confined.ts";
 import { buildItems } from "./engine/items.ts";
-import { projectId } from "./engine/paths.ts";
+import { createHash } from "node:crypto";
+import { projectDataDir, projectId } from "./engine/paths.ts";
 import { architectPrompt } from "./engine/prompt.ts";
 import { checkEndpointModels, endpointModels } from "./engine/providers.ts";
 import { nodePrompt } from "./engine/run.ts";
@@ -585,6 +586,57 @@ describe("Apply saves the reference screenshots", () => {
     const folder = uploadsDir(dir);
     for (const f of readdirSync(folder)) if (f.startsWith(id)) writeFileSync(join(folder, f), "gone");
   };
+});
+
+// ---------------------------------------------------------------------------- apply validation
+
+describe("applyProposal validation", () => {
+  const proposalPathFor = (name: string) => join(projectDataDir(dir), "graphs", name, "proposal.json");
+
+  /** graph.json (validGraph "g") on disk plus a hand-written proposal.json based on its exact bytes. */
+  const seed = (proposalGraph: unknown): string => {
+    mkdirSync(join(dir, ".graph", "g"), { recursive: true });
+    const raw = `${JSON.stringify(validGraph("g"), null, 2)}\n`;
+    writeFileSync(join(dir, ".graph", "g", "graph.json"), raw);
+    const proposal = {
+      graph: proposalGraph, diff: [], createdAt: new Date().toISOString(),
+      base: { version: 1, sha256: createHash("sha256").update(raw).digest("hex") },
+    };
+    mkdirSync(join(projectDataDir(dir), "graphs", "g"), { recursive: true });
+    writeFileSync(proposalPathFor("g"), `${JSON.stringify(proposal, null, 2)}\n`);
+    return raw;
+  };
+
+  it("refuses a hand-edited proposal with a route on a non-condition edge (400, graph unchanged, proposal kept)", async () => {
+    const bad = { ...validGraph("g"), edges: [{ from: "a", to: "b", label: "src/a.ts", route: "pass" }] };
+    const raw = seed(bad);
+    const app = createApp({ projectDir: dir });
+    const res = await post(app, "/api/graphs/g/proposal/approve", {});
+    expect(res.status).toBe(400);
+    expect(res.body.errors.join("\n")).toMatch(/proposal is invalid/);
+    expect(res.body.errors.join("\n")).toMatch(/route is only allowed on edges leaving a condition/);
+    expect(readFileSync(join(dir, ".graph", "g", "graph.json"), "utf8")).toBe(raw);
+    expect(existsSync(proposalPathFor("g"))).toBe(true);
+  });
+
+  it("refuses a proposal whose graph name does not match the graph", async () => {
+    const raw = seed({ ...validGraph("g"), name: "other" });
+    const out = await applyProposal(dir, "g", null, () => {});
+    expect(out).toMatchObject({ ok: false, status: 400 });
+    if (out.ok) return;
+    expect(out.error).toMatch(/graph name must be "g", not "other"/);
+    expect(readFileSync(join(dir, ".graph", "g", "graph.json"), "utf8")).toBe(raw);
+    expect(existsSync(proposalPathFor("g"))).toBe(true);
+  });
+
+  it("still applies a valid hand-written proposal", async () => {
+    seed({ ...validGraph("g"), goal: "Changed goal" });
+    const out = await applyProposal(dir, "g", null, () => {});
+    expect(out.ok).toBe(true);
+    const applied = JSON.parse(readFileSync(join(dir, ".graph", "g", "graph.json"), "utf8"));
+    expect(applied.goal).toBe("Changed goal");
+    expect(existsSync(proposalPathFor("g"))).toBe(false);
+  });
 });
 
 // ---------------------------------------------------------------------------- prompts

@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import type { NodeMount } from "../shared/types.ts";
 import type { GraphPrInfo } from "../shared/runstate.ts";
 import {
-  browserHostPort, browserUrl, containerShortName, effectiveIsolation, isolationLabel,
-  listenAddress, mountLabel, portProcess, prHref, prId, PR_STATE_LABEL,
+  browserHostPort, browserUrl, containerShortName, containerTabState, effectiveIsolation, hostPortForContainerPort,
+  isolationLabel, listenAddress, mountLabel, portProcess, prHref, prId, PR_STATE_LABEL,
   processCell, processColumns, shortImage, unreachableHint,
   type LaneInspection,
 } from "./container.ts";
@@ -77,6 +77,32 @@ describe("container helpers", () => {
     expect(isolationLabel(undefined)).toBe("Container");
     expect(isolationLabel("host")).toBe("Host");
     expect(mountLabel(m)).toBe("~/data (ro) — Read the fixture data");
+  });
+
+  it("picks the container tab branch from isolation, lane and fetch outcome", () => {
+    expect(containerTabState({ isolation: "host", lane: "l1", inspection: inspection() })).toBe("host");
+    expect(containerTabState({ isolation: "container", lane: null })).toBe("none");
+    expect(containerTabState({ isolation: "container", lane: "l1" })).toBe("loading");
+    expect(containerTabState({ isolation: "container", lane: "l1", settled: true, missing: true })).toBe("missing");
+    expect(containerTabState({ isolation: "container", lane: "l1", settled: true, error: "Couldn't reach the server" })).toBe("error");
+    expect(containerTabState({ isolation: "container", lane: "l1", settled: true, inspection: inspection() })).toBe("up");
+    // A valid inspection wins over stale flags so a failed background poll keeps the last good data.
+    expect(containerTabState({ isolation: "container", lane: "l1", settled: true, missing: true, error: "x", inspection: inspection() })).toBe("up");
+    // An empty/invalid inspection is not "up".
+    expect(containerTabState({ isolation: "container", lane: "l1", settled: true, missing: true, inspection: { ...inspection(), name: "" } })).toBe("missing");
+  });
+
+  it("resolves the exact published host port for a container port", () => {
+    const i = inspection({
+      published: [
+        { containerPort: 3000, hostPort: null, hostIp: "127.0.0.1" },
+        { containerPort: 5173, hostPort: 41001, hostIp: "127.0.0.1" },
+      ],
+    });
+    expect(hostPortForContainerPort(i, 5173)).toBe(41001);
+    expect(hostPortForContainerPort(i, 3000)).toBeNull();
+    expect(hostPortForContainerPort(i, 9000)).toBeNull();
+    expect(hostPortForContainerPort(null, 5173)).toBeNull();
   });
 
   it("formats PR records", () => {

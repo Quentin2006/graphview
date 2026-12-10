@@ -3,7 +3,7 @@
 // Agents share durable lane clones along sequential paths. Only milestones deliver the graph to its base.
 import { spawn } from "node:child_process";
 import { constants, existsSync, lstatSync, realpathSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, readFile, readlink, readdir, rm, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, open, readFile, readlink, readdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { withoutAbortSignal, type Context } from "@earendil-works/chord/context";
 import { arr, bool, num, obj, opt, str, union } from "@earendil-works/pi-schema";
@@ -1883,6 +1883,45 @@ export function createRunEngine(opts: RunEngineOptions): {
     return sha;
   }
 
+  /**
+   * Applied reference screenshots live in the project at .graph/<graph>/refs/, but lane nodes run in
+   * a clone under the data dir whose file tools are confined to that clone — so copy the project's
+   * refs (regular files only, missing destinations only) into the lane at the same relative path.
+   * The copied path is added to the clone's .git/info/exclude so engine commits never record the
+   * screenshots as node work. Best-effort: a failed copy must never block the node (its prompt's
+   * written description remains the fallback).
+   */
+  async function copyGraphRefsToLane(name: string, dir: string): Promise<void> {
+    try {
+      const srcDir = join(projectDir, ".graph", name, "refs");
+      const files = (await readdir(srcDir, { withFileTypes: true }).catch(() => []))
+        .filter((e) => e.isFile() && !e.name.includes("/") && !e.name.includes("\\"));
+      if (!files.length) return;
+      const destDir = join(dir, ".graph", name, "refs");
+      // Never write through a symlinked .graph/<graph>/refs out of the lane.
+      for (const p of [join(dir, ".graph"), join(dir, ".graph", name), destDir]) {
+        if ((await lstat(p).catch(() => null))?.isSymbolicLink()) return;
+      }
+      await mkdir(destDir, { recursive: true });
+      for (const f of files) {
+        const dest = join(destDir, f.name);
+        if (await lstat(dest).catch(() => null)) continue; // committed/earlier copy wins
+        await copyFile(join(srcDir, f.name), dest);
+      }
+      const gitEntry = lstat(join(dir, ".git")).catch(() => null);
+      if ((await gitEntry)?.isDirectory()) {
+        const excludePath = join(dir, ".git", "info", "exclude");
+        const entry = `.graph/${name}/refs/`;
+        const cur = await readFile(excludePath, "utf8").catch(() => "");
+        if (!cur.split(/\r?\n/).includes(entry)) {
+          await writeFile(excludePath, `${cur && !cur.endsWith("\n") ? "\n" : ""}${entry}\n`, "utf8").catch(() => {});
+        }
+      }
+    } catch (e) {
+      console.warn(`[graphview] graph "${name}": copying reference screenshots into lane "${dir}" failed: ${(e as Error).message}`);
+    }
+  }
+
   async function prepareNodeLane(name: string, nodeId: string, graph: Graph, node: GraphNode): Promise<{ ok: true; conflict?: boolean } | { ok: false; error: string; conflict?: boolean }> {
     if (legacyHostTests()) return { ok: true };
     const doc = (await readRun(name))!;
@@ -1898,6 +1937,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     const branch = rec.branch ?? previousOwner?.branch ?? (graph.edges.some((e) => e.fork && e.to === nodeId) ? `gv/${name}/f/${nodeId}` : `gv/${name}/l/${lane}`);
     const attached = await attachLaneClone({ hostRepo: projectDir, laneDir: dir, branch, from: base, runner: gitRunner, reattach: Boolean(rec.branch || previousOwner?.branch) });
     if (!attached.ok) return attached;
+    await copyGraphRefsToLane(name, dir);
 
     const prior = doc.lanes[lane];
     try {

@@ -213,6 +213,29 @@ describe("lane engine", () => {
     setNodeFileRoots(42, undefined);
   }, 90_000);
 
+  it("applied reference screenshots are copied into the lane clone (readable, but never committed as node work)", async () => {
+    const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+    await setup({ name: "g", goal: "refs in lane", version: 1, edges: [], nodes: [
+      node("a", "ASK ready?; WRITE out.txt|done; SUBMIT", ["out.txt"]),
+    ] });
+    // As Apply leaves them: in the project working tree, uncommitted on the graph branch.
+    mkdirSync(join(dir, ".graph", "g", "refs"), { recursive: true });
+    writeFileSync(join(dir, ".graph", "g", "refs", "shot-1.png"), PNG);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("node asks", async () => (await view("g"))?.inbox.find((i) => i.kind === "question" && i.node === "a"));
+    const laneDir = (await view("g"))!.nodes.a.workspaceDir!;
+    const laneShot = join(laneDir, ".graph", "g", "refs", "shot-1.png");
+    expect(readFileSync(laneShot).equals(PNG)).toBe(true);
+    // The cited relative path resolves inside the lane's confined read roots.
+    await expect(resolveInRoots([laneDir], ".graph/g/refs/shot-1.png", false, laneDir)).resolves.toBe(laneShot);
+    expect(git(["status", "--porcelain"], laneDir)).not.toContain("refs");
+    const ask = (await view("g"))!.inbox.find((i) => i.kind === "question" && i.node === "a")!;
+    await post(`/api/graphs/g/nodes/a/answer`, { taskId: ask.taskId, text: "go" });
+    expect((await waitDone("g")).nodes.a.status).toBe("done");
+    expect(git(["ls-tree", "--name-only", "-r", "gv/g/main"])).not.toContain(".graph/g/refs/shot-1.png");
+    expect(git(["status", "--porcelain"], laneDir)).not.toContain("refs");
+  }, 90_000);
+
   it("refuses to start a graph whose graph.json declares an unsafe mount", async () => {
     await setup({ name: "g", goal: "unsafe mount", version: 1, edges: [], nodes: [
       node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"], {

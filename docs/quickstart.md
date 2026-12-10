@@ -86,7 +86,10 @@ validator at Apply/run time. See [node-kinds.md](node-kinds.md) §1 and §8.
 In your project repo:
 
 - `.graph/<name>/graph.json` — the applied graph. `.graph/<name>/refs/` —
-  screenshots attached while designing (only written on Apply).
+  screenshots attached while designing (only written on Apply). At run
+  start the engine copies them into each lane clone at the same relative
+  path (excluded from lane commits) so confined node agents can read them
+  even when they were never committed to the graph branch.
 - `.graph/hooks.json` — optional lifecycle hooks (trusted project code;
   [node-kinds.md](node-kinds.md) §8, schema in `docs/schemas/hooks.schema.json`).
 - `.graph/Dockerfile`, `.graph/container.env` — optional container image

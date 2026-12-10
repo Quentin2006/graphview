@@ -76,7 +76,8 @@ export type PreviewOutcome =
   | { ok: true; bytes: Buffer; mime: string }
   | { ok: false; status: 400 | 403 | 404 | 413; error: string };
 
-const inside = (root: string, p: string) => p === root || p.startsWith(root + sep);
+// A root that already ends in the separator ("/", "C:\\") must not get a second one: "//" matches nothing.
+const inside = (root: string, p: string) => p === root || p.startsWith(root.endsWith(sep) ? root : root + sep);
 
 /** Headers for ALL served preview files: strict CSP, nosniff, never cached. */
 export function previewHeaders(mime: string, size: number): Record<string, string> {

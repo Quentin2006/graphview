@@ -23,7 +23,8 @@ function limits() {
 export type SearchLimits = ReturnType<typeof limits>;
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", "build", ".next", ".venv", "__pycache__", "target", "coverage"]);
 
-const inside = (root: string, p: string) => p === root || p.startsWith(root + sep);
+// A root that already ends in the separator ("/", "C:\\") must not get a second one: "//" matches nothing.
+const inside = (root: string, p: string) => p === root || p.startsWith(root.endsWith(sep) ? root : root + sep);
 
 /**
  * Resolve a user-supplied relative path to a real path inside the project. Rejects absolute paths, `..` segments,

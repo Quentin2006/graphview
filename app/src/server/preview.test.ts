@@ -3,11 +3,11 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { createApp } from "./app.ts";
 import type { Engine } from "./engine/engine.ts";
 import { projectId } from "./engine/paths.ts";
-import { PREVIEW_CSP, PREVIEW_MAX_BYTES } from "./preview.ts";
+import { PREVIEW_CSP, PREVIEW_MAX_BYTES, readPreviewFile } from "./preview.ts";
 
 let dir: string;
 let outside: string;
@@ -44,6 +44,12 @@ beforeEach(() => {
   writeFileSync(join(laneDir2, "only-b.html"), "<p>lane B only</p>");
 });
 describe("preview route (project dir roots, no engine)", () => {
+  it('serves from a "/" root (regression: root + sep was "//", so nothing was inside)', async () => {
+    const outcome = await readPreviewFile(["/"], relative("/", join(dir, "index.html")));
+    expect(outcome.ok).toBe(true);
+    if (outcome.ok) expect(outcome.bytes.toString()).toContain("project page");
+  });
+
   it("serves the entry html 200 with the right mime and the strict headers", async () => {
     const app = createApp({ projectDir: dir });
     const res = await app.request(`${base()}/index.html`);

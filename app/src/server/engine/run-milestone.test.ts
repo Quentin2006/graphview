@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { agent, deliveryFixture, edge, graphOf, milestone, until } from "../testing/delivery.ts";
 import { setRunSettings } from "./settings.ts";
@@ -10,6 +10,15 @@ let fixture: ReturnType<typeof deliveryFixture>;
 afterEach(async () => { await fixture?.dispose(); vi.unstubAllEnvs(); });
 
 const withReview = (review = milestone("m")) => graphOf([agent("a", "WRITE a.txt|visible diff; SUBMIT", ["a.txt"]), review], [edge("a", "m")]);
+
+/** Install a fake dependency in the host checkout (gitignored, as a real install would be). */
+const installPkg = (f: typeof fixture) => {
+  mkdirSync(join(f.repo, "node_modules", "pkg"), { recursive: true });
+  writeFileSync(join(f.repo, "node_modules", "pkg", "index.js"), "module.exports = { value: 'pkg-loaded' };\n");
+  writeFileSync(join(f.repo, ".gitignore"), "node_modules\n");
+  f.git(["add", ".gitignore"]);
+  f.git(["commit", "-qm", "ignore deps"]);
+};
 
 /** The next open held gate for node m after `firstId` was decided; throws fast if the run ends instead. */
 const parkedAgain = (firstId: string) => until("re-parked gate for edited check", async () => {
@@ -209,6 +218,58 @@ it("runs the milestone check in an ephemeral networkless container, not on the h
   expect(fixture.podman.calls).toContainEqual(["rm", "-f", exec![0]]);
 });
 
+it("seeds the milestone check worktree with host node_modules, mounted read-only into the container", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.output.check = "node -e \"require('pkg')\"";
+  fixture = deliveryFixture(withReview(m));
+  installPkg(fixture);
+  await fixture.open();
+  await fixture.start();
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  const exec = fixture.podman.execs.find((e) => e.join(" ").includes("require('pkg')"))!;
+  const runCall = fixture.podman.calls.find((c) => c[0] === "run" && c.includes(exec[0]))!;
+  const deps = join(fixture.repo, "node_modules");
+  expect(runCall.join(" ")).toContain(`-v ${deps}:${deps}:ro`);
+});
+
+it("runs a dependency-using milestone check on the host fallback with seeded node_modules", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.output.check = "node -e \"if (require('pkg').value !== 'pkg-loaded') process.exit(1)\"";
+  fixture = deliveryFixture(withReview(m));
+  installPkg(fixture);
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  await fixture.open();
+  await fixture.start();
+  const held = await fixture.inbox("m", "held");
+  expect(held.id).toMatch(/^held-check-host-/);
+  await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  expect(fixture.git(["show", "main:a.txt"])).toBe("visible diff");
+});
+
+it("seeds dependencies at the canonical project path when PROJECT_DIR is a symlink", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  const m = milestone("m");
+  // The worktree's node_modules link must name the path the container mounts (the real one).
+  m.output.check = `test "$(readlink node_modules)" = "$GV_EXPECT_DEPS" && node -e "require('pkg')"`;
+  fixture = deliveryFixture(withReview(m));
+  installPkg(fixture);
+  vi.stubEnv("GV_EXPECT_DEPS", realpathSync(join(fixture.repo, "node_modules")));
+  const alias = join(fixture.root, "repo-alias");
+  symlinkSync(fixture.repo, alias, "dir");
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  await fixture.open({ projectDir: alias });
+  await fixture.start();
+  const held = await fixture.inbox("m", "held");
+  await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+});
+
 it("runs the milestone check on the host only after Allow when no check container is available", async () => {
   setRunSettings({ raiseAfter: 1, mergeNeedsApproval: false });
   const m = milestone("m");
@@ -368,6 +429,30 @@ it("runs the resolver check on the host in the resolver dir only after the held-
   // The check only reads (echo to stdout): nothing check-written rides along in the merge commit.
   expect(() => fixture.git(["show", "main:resolver-check-ran.txt"])).toThrow();
   expect(fixture.podman.execs.some((e) => e.join(" ").includes("resolver-host-ran"))).toBe(false);
+});
+
+it("never publishes the seeded node_modules symlink when the resolver check waits for the held-check-host Allow", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  fixture = deliveryFixture(conflictGraph("grep -qx RESOLVED same.txt && node -e \"require('pkg')\""));
+  installPkg(fixture);
+  // Match the real root .gitignore (`node_modules/`): the trailing slash does not match a symlink,
+  // so a surviving seed is exactly what `git add -A` would publish.
+  writeFileSync(join(fixture.repo, ".gitignore"), "node_modules/\n");
+  fixture.git(["commit", "-qam", "ignore deps as a directory"]);
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  await fixture.open();
+  await fixture.start();
+  const first = await fixture.inbox("m", "held");
+  expect(first.id).toMatch(/^held-check-host-/);
+  await fixture.engine.run.decideHeld("delivery", "m", first.taskId!, true);
+  // The resolver committed and reparked for review: the gate wait must not leave the seed behind.
+  const second = await fixture.inbox("m", "held", first.id);
+  expect(() => fixture.git(["show", "gv/delivery/main:node_modules"])).toThrow();
+  await fixture.engine.run.decideHeld("delivery", "m", second.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  expect(fixture.git(["show", "main:same.txt"])).toBe("RESOLVED");
+  expect(() => fixture.git(["show", "main:node_modules"])).toThrow();
 });
 
 it("fails the resolver submit without running its check on the host when the container-unavailable fallback is denied", async () => {

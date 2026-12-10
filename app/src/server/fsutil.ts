@@ -1,6 +1,36 @@
 import { randomBytes } from "node:crypto";
+import { constants } from "node:fs";
 import { basename, dirname } from "node:path";
-import { open, readFile, rename, unlink } from "node:fs/promises";
+import { open, readFile, realpath, rename, unlink, type FileHandle } from "node:fs/promises";
+
+// Directory fd paths: opening "<fd>/child" resolves child relative to the pinned directory inode.
+const FD_DIR = process.platform === "linux" ? "/proc/self/fd" : "/dev/fd";
+
+/**
+ * Open `rel` beneath `root` without a realpath-then-open window. The root and every intermediate
+ * directory are pinned as fds opened with O_NOFOLLOW, and the final component is opened relative
+ * to the pinned parent fd, so swapping a directory for a symlink after a check cannot redirect the
+ * open outside the root. `rel` is an already-resolved path (no "..", not absolute). Throws ELOOP
+ * when a component is a symlink.
+ */
+export async function openBeneath(rootRaw: string, rel: string, flags: number, mode?: number): Promise<FileHandle> {
+  const root = await realpath(rootRaw);
+  const parts = rel.split(/[\\/]+/).filter((s) => s !== "" && s !== ".");
+  if (parts.includes("..")) throw Object.assign(new Error(`"${rel}" escapes its root`), { code: "EINVAL" });
+  if (!parts.length) return open(root, flags, mode);
+  let dir: FileHandle | undefined;
+  try {
+    dir = await open(root, constants.O_RDONLY | constants.O_DIRECTORY);
+    for (const part of parts.slice(0, -1)) {
+      const next = await open(`${FD_DIR}/${dir.fd}/${part}`, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+      await dir.close();
+      dir = next;
+    }
+    return await open(`${FD_DIR}/${dir.fd}/${parts.at(-1)!}`, flags | constants.O_NOFOLLOW, mode);
+  } finally {
+    await dir?.close();
+  }
+}
 
 export async function readJson<T>(path: string): Promise<T | null> {
   try {

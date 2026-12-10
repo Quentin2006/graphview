@@ -1,10 +1,12 @@
 // Screenshot uploads: <projectDataDir>/uploads/<id>.<ext>, OUTSIDE the repo. Only png, jpeg, webp and gif are
 // accepted, decided by the file's magic bytes (a declared content type that disagrees is ignored).
 import { randomBytes, randomUUID } from "node:crypto";
-import { chmod, mkdir, open, readFile, rename, stat, unlink } from "node:fs/promises";
+import { constants } from "node:fs";
+import { chmod, mkdir, open, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { projectDataDir } from "./engine/paths.ts";
 import { runSettings } from "./engine/settings.ts";
+import { openBeneath } from "./fsutil.ts";
 
 /** Upload limit in bytes: the global run setting `uploadMaxBytes` (default 8 MB), read when used. */
 export const maxUploadBytes = (): number => runSettings().uploadMaxBytes;
@@ -84,12 +86,15 @@ export async function readUpload(projectDir: string, id: string): Promise<Stored
   for (const ext of EXTS) {
     const path = join(dir, `${id}.${ext}`);
     try {
-      const st = await stat(path);
-      if (!st.isFile() || st.size > maxUploadBytes()) continue;
-      const bytes = new Uint8Array(await readFile(path));
-      const mime = sniffImage(bytes);
-      if (!mime || MIME_OF_EXT[ext] !== mime) continue;
-      return { bytes, mime, path };
+      const fh = await openBeneath(dir, `${id}.${ext}`, constants.O_RDONLY);
+      try {
+        const st = await fh.stat();
+        if (!st.isFile() || st.size > maxUploadBytes()) continue;
+        const bytes = new Uint8Array(await fh.readFile());
+        const mime = sniffImage(bytes);
+        if (!mime || MIME_OF_EXT[ext] !== mime) continue;
+        return { bytes, mime, path };
+      } finally { await fh.close(); }
     } catch { /* try the next extension */ }
   }
   return null;

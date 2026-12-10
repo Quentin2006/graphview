@@ -1,12 +1,15 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConfineError, editAnchorHint, listFilesTool, nodeEditFile, nodeReadFile, nodeWriteFile, readFileTool, resolveInRoots, resolveInside, searchTool, setNodeFileRoots, writeNoFollow } from "./confined.ts";
 
 // Lets a test swap a directory for a symlink in the window between resolveInRoots and mkdir.
 const swapState = vi.hoisted(() => ({ from: null as string | null, to: null as string | null }));
+// Lets a test swap a directory for a symlink exactly when the target file is opened: without a
+// pinned-fd open the open follows the new symlink outside the root.
+const openSwap = vi.hoisted(() => ({ match: null as string | null, dir: null as string | null, to: null as string | null, parked: null as string | null }));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const orig = await importOriginal<typeof import("node:fs/promises")>();
   return {
@@ -19,6 +22,15 @@ vi.mock("node:fs/promises", async (importOriginal) => {
         await orig.symlink(to, from);
       }
       return orig.mkdir(...args);
+    },
+    open: async (...args: Parameters<typeof orig.open>) => {
+      if (openSwap.match && openSwap.dir && openSwap.to && openSwap.parked && String(args[0]).endsWith(openSwap.match)) {
+        const { dir, to, parked } = openSwap;
+        openSwap.match = null;
+        await orig.rename(dir, parked);
+        await orig.symlink(to, dir);
+      }
+      return orig.open(...args);
     },
   };
 });
@@ -235,6 +247,28 @@ describe("Architect tool confinement", () => {
       await rejects(() => nodeWriteFile(9903, "a/b/file.txt", "escaped!\n", ws), /outside/);
     } finally { swapState.from = swapState.to = null; setNodeFileRoots(9903, undefined); }
     expect(existsSync(join(outside, "b/file.txt"))).toBe(false);
+  });
+
+  it("cannot be raced into reading outside the root by swapping a directory for a symlink", async () => {
+    const base = mkdtempSync(join(tmpdir(), "graphview-confined-race-"));
+    const ws = join(base, "ws"), outside = join(base, "outside");
+    mkdirSync(join(ws, "sub"), { recursive: true });
+    mkdirSync(outside);
+    writeFileSync(join(ws, "sub", "secret.txt"), "INSIDE\n");
+    writeFileSync(join(outside, "secret.txt"), "OUTSIDE\n");
+    openSwap.match = "/secret.txt";
+    openSwap.dir = join(ws, "sub");
+    openSwap.to = outside;
+    openSwap.parked = join(ws, "sub.parked");
+    try {
+      const out = await readFileTool(ws, "sub/secret.txt");
+      expect(out).toContain("INSIDE");
+      expect(out).not.toContain("OUTSIDE");
+    } finally {
+      openSwap.match = null;
+      rmSync(join(ws, "sub"), { force: true });
+      if (existsSync(join(ws, "sub.parked"))) renameSync(join(ws, "sub.parked"), join(ws, "sub"));
+    }
   });
 
   it("rejects glob escapes in list_files and search", async () => {

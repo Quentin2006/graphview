@@ -682,9 +682,14 @@ export class LockManager {
 // ---- command classification ------------------------------------------------------------
 // Best effort, not an sandbox: scripts, `node -e` and npm lifecycle scripts can still run git.
 // Both the raw command and the inside of `bash -c "…"` / `eval "…"` are checked.
+// shortcut: OUTSIDE_WRITE misses $VAR and ~/ outside paths, quoted attached flags
+// (e.g. -t"$DIR"/x), other writers (install/dd/rsync/…) and script indirection;
+// upgrade to shell parsing/a sandbox if those bypasses must be closed.
 
 const GIT_BLOCK = /\bgit(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*\s+(commit|push|reset|checkout|switch|branch|merge|rebase|restore|clean|worktree|update-ref)\b/i;
-const OUTSIDE_WRITE = /\b(rm|mv|cp|mkdir|touch|tee|ln)\b[^;&|]*\s(\/[A-Za-z0-9_]|\.\.\/)/;
+// The attached -t alternative requires preceding whitespace so a path component
+// ending in "t" (my-project/, my-first/) is not mistaken for a -t flag token.
+const OUTSIDE_WRITE = /\b(rm|mv|cp|mkdir|touch|tee|ln)\b[^;&|]*(?:\s|--[A-Za-z][\w-]*=|-[A-Za-z]=|\s-[A-Za-z]*t)['"]*(\/|\.\.['"]*(?:\/|(?=$|[\s;&|)'"`])))/;
 const HOLD = /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b|curl[^|;&]*\|\s*(sudo\s+)?(ba)?sh\b|wget[^|;&]*\|\s*(ba)?sh\b|\bnpm\s+publish\b/;
 const LOCK = /\b(npm|pnpm|yarn|bun)\s+(install|ci|publish|test|run\s+build|run\s+test)\b|\bnpx\s+(?:--yes\s+)?prisma\s+(migrate|db)\b|\bdocker(\s+compose)?\s+/;
 const SHELL_WRAP = /(?:^|[\s;&|`(])(?:(?:bash|sh|zsh|dash)\s+-c|eval)\s+(['"])([\s\S]*?)\1/i;
@@ -1971,13 +1976,15 @@ export function createRunEngine(opts: RunEngineOptions): {
     return publishLaneHead(name, nodeId, rec);
   }
 
-  /** Always publish HEAD, including commits the agent made before submitting a clean tree. */
-  async function publishLaneHead(name: string, nodeId: string, rec: NodeRunRec) {
+  /** Always publish HEAD, including commits the agent made before submitting a clean tree. `force`
+   *  merges even when the node has outgoing edges: a condition whose chosen route (or failure) leaves
+   *  no live edge never hands its lane to a child, so the lane is terminal and must reach the graph branch. */
+  async function publishLaneHead(name: string, nodeId: string, rec: NodeRunRec, force = false) {
     if (!rec.lane || !rec.branch) return { ok: true as const };
     const fetched = await fetchToHost({ hostRepo: projectDir, laneDir: rec.workspaceDir, branch: rec.branch, runner: gitRunner });
     if (!fetched.ok) return fetched;
     const graph = await readGraph(name);
-    if (graph && !graph.edges.some((e) => e.from === nodeId)) {
+    if (force || (graph && !graph.edges.some((e) => e.from === nodeId))) {
       const merged = await mergeGraphHead(name, fetched.sha);
       if (!merged.ok) return { ...merged, error: [merged.error, ...merged.conflicted].join("\n"), conflict: true };
     }
@@ -3854,8 +3861,9 @@ Do the work now.`;
   async function finalizeRoute(name: string, graph: Graph, id: string, rec: NodeRunRec): Promise<void> {
     const matching = graph.edges.filter((e) => e.from === id && e.route === rec.route);
     const backs = backEdges(graph).filter((e) => matching.includes(e));
-    // Publish any engine-merged incoming tips before a forward route can start its child.
-    const accepted = matching.length && !backs.length ? await publishLaneHead(name, id, rec) : null;
+    // Publish any engine-merged incoming tips before a forward route can start its child. A route
+    // with no matching edge ends the path, so its lane (carrying upstream work) is terminal: force it in.
+    const accepted = !backs.length ? await publishLaneHead(name, id, rec, !matching.length) : null;
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
       const r = d.nodes[id];
@@ -4282,6 +4290,14 @@ Do the work now.`;
         const routes: Record<string, string | undefined> = Object.fromEntries(graph.nodes.map((n) => [n.id, afterFails.nodes[n.id]?.route ?? undefined]));
         // A condition that failed to choose a route has no live outgoing edges; its paths settle as skipped.
         const deadSources = new Set(graph.nodes.filter((n) => nodeKind(n) === "condition" && statusOf(n.id) === "failed").map((n) => n.id));
+        // A failed condition hands its lane to no child either: publish it (best-effort — the node is
+        // already failed, and a conflicted merge stays visible to the Finish guard on the lane branch).
+        for (const id of deadSources) {
+          const rec = afterFails.nodes[id];
+          if (!rec) continue;
+          const published = await publishLaneHead(name, id, rec, true).catch(() => null);
+          if (!published?.ok) console.warn(`[graphview] graph "${name}": publishing the lane of failed condition "${id}" to the graph branch failed; its work stays on the lane branch.`);
+        }
         const routing = routingPass(graph, statuses, routes, deadSources);
         if (routing.skip.length) {
           await runtime.commit(async (tx) => {
@@ -4628,34 +4644,43 @@ Do the work now.`;
         clearTimeout(resumeTimers.get(key));
         resumeTimers.delete(key);
       }
-      const running = Object.entries(doc.nodes).filter(([, r]) => r.status === "running");
+      const running = Object.entries(refreshed?.nodes ?? doc.nodes).filter(([, r]) => r.status === "running");
+      // Test-only: hold the pause window open so a test can land a completion inside it (GV_TEST_CRASH_AT precedent).
+      if (testMode() && process.env.GV_TEST_PAUSE_HOLD_MS) await nap(Number(process.env.GV_TEST_PAUSE_HOLD_MS) || 0);
+      // Only the records this commit actually rewrites are aborted/checkpointed below: a node that
+      // finished (or was superseded) between the snapshot and this commit keeps its result.
+      const paused: Array<[string, NodeRunRec]> = [];
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         d.status = "paused";
+        paused.length = 0;
         for (const [id, r] of running) {
-          d.nodes[id].status = "waiting";
-          if (r.kind === "milestone") {
+          const cur = d.nodes[id];
+          if (!cur || cur.status !== "running" || cur.seq !== r.seq) continue;
+          cur.status = "waiting";
+          if (cur.kind === "milestone") {
             // The parked approval belonged to the aborted submit tool. Review again in a fresh conversation.
             // Fold its just-refreshed mirror into the archive first, so the discarded conversation still counts.
-            const folded = recUsageView(d.nodes[id]) ?? normalizeNodeUsage(d.nodes[id].usageArchived);
-            d.nodes[id].usageArchived = folded;
-            d.nodes[id].usage = folded;
-            d.nodes[id].conversationId = null;
-            d.nodes[id].freshNext = true;
+            const folded = recUsageView(cur) ?? normalizeNodeUsage(cur.usageArchived);
+            cur.usageArchived = folded;
+            cur.usage = folded;
+            cur.conversationId = null;
+            cur.freshNext = true;
           }
-          d.nodes[id].submitted = false;
-          d.nodes[id].resumeAt = null;
-          markSuperseded(name, id, r.seq);
+          cur.submitted = false;
+          cur.resumeAt = null;
+          markSuperseded(name, id, cur.seq);
           // A fresh requestId/notify key: pi-durable keys a submission once, and the old key already settled on abort.
-          d.nodes[id].seq = r.seq + 1;
-          d.nodes[id].notifyKey = `node.${id}.${r.seq + 1}`;
-          d.nodes[id].resumeNote = `[Graphview] The run was paused and has resumed. Continue where you left off, keep your existing work intact and finish with ${finishTool(r.kind)}.`;
+          cur.seq += 1;
+          cur.notifyKey = `node.${id}.${cur.seq}`;
+          cur.resumeNote = `[Graphview] The run was paused and has resumed. Continue where you left off, keep your existing work intact and finish with ${finishTool(cur.kind)}.`;
+          paused.push([id, r]);
         }
-        d.inbox = d.inbox.map((i) => (running.some(([id]) => id === i.node) && !i.resolved && i.kind !== "raise" ? { ...i, resolved: true } : i));
+        d.inbox = d.inbox.map((i) => (paused.some(([id]) => id === i.node) && !i.resolved && i.kind !== "raise" ? { ...i, resolved: true } : i));
       }, ctx);
-      for (const [, r] of running) await abortConversation(r);
+      for (const [, r] of paused) await abortConversation(r);
       // Tools are stopped and the tree is stable: checkpoint each paused lane's work so far.
-      for (const [id] of running) await checkpointLane(name, id, "pause");
+      for (const [id] of paused) await checkpointLane(name, id, "pause");
       if (doc.runTaskId) await harness.abortTask(doc.runTaskId as never, ctx).catch(() => {});
       // Aborted tool tasks may have died holding the graph's command lock; hand it to the live tasks.
       await lockFor(name).reconcile(ctx);

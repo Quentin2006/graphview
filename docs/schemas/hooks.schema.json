@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "hooks.schema.json",
+  "title": "Graphview .graph/hooks.json",
+  "description": "Shape of a project's .graph/hooks.json. Source of truth: app/src/server/engine/hooks.ts (HookEvent, HookHandler, parseConfig). The loader is fail-open and lenient: a missing/malformed file or a missing \"events\" object means no hooks; unknown event names are ignored; a handler with neither a non-empty \"command\" nor a non-empty \"url\" is dropped; extra fields anywhere are ignored (including \"$schema\"); \"command\" wins when both are present; an invalid timeoutMs falls back to 10000 and any value is capped at 60000. This schema describes the form the loader keeps, not every leniency above.",
+  "type": "object",
+  "properties": {
+    "events": {
+      "type": "object",
+      "properties": {
+        "node_start": { "$ref": "#/$defs/handlers" },
+        "node_done": { "$ref": "#/$defs/handlers" },
+        "node_failed": { "$ref": "#/$defs/handlers" },
+        "tool_pre": { "$ref": "#/$defs/handlers" }
+      },
+      "description": "Only these four event names are recognized (HookEvent in hooks.ts). Unknown event names are ignored by the loader."
+    }
+  },
+  "$defs": {
+    "handlers": { "type": "array", "items": { "$ref": "#/$defs/handler" } },
+    "handler": {
+      "type": "object",
+      "anyOf": [{ "required": ["command"] }, { "required": ["url"] }],
+      "properties": {
+        "command": { "type": "string", "minLength": 1, "description": "Shell command run with bash -lc on the host in the project dir, payload JSON on stdin. Wins over url when both are present." },
+        "url": { "type": "string", "minLength": 1, "description": "HTTP POST endpoint receiving the payload as a JSON body." },
+        "timeoutMs": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Per-handler timeout in milliseconds. Default 10000, capped at 60000 by the loader; non-positive or non-finite values fall back to the default."
+        }
+      }
+    }
+  }
+}

@@ -146,7 +146,7 @@ this model). The milestone `scope` option is dropped or ignored; document how ol
 E. **Container image.** `.graph/Dockerfile` in the project if present, else bundled
 `app/docker/Dockerfile`, based on `debian:stable-slim` with git, curl, ca-certificates,
 build-essential, python3, python3-pip, python3-venv, Node LTS + npm, ripgrep, jq, iproute2 (for
-`ss`), procps. Images tagged by content hash, built lazily with `podman build`, cached. The image
+`ss`), procps. The bundled image is multi-arch: the Node tarball follows the build architecture (amd64 → x64, arm64 → arm64, via `TARGETARCH` with a `dpkg` fallback). Images tagged by content hash, built lazily with `podman build`, cached. The image
 is rebuilt when a merged commit changes `.graph/Dockerfile`, and a lane's container is recreated
 at its next node start (the clone persists; running processes are lost). Nothing is automatic
 about Dockerfile edits: a node that finds a needed tool may add it to `.graph/Dockerfile` itself,

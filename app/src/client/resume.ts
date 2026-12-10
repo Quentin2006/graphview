@@ -13,9 +13,37 @@ export function resumeCountdown(resumeAt: string, now: number): string {
   return left === 0 ? "Resuming now…" : `Resuming the same conversation in ${left}s`;
 }
 
-/** Notice shown while a running node waits to reconnect to the model. */
-export function resumeNotice(live: LiveNode, now: number): string | null {
-  if (!live.resumeAt) return null;
+/** Active provider cooldowns as "(provider) cooling down, Ns left" lines, soonest first. */
+export function providerCooldownLines(cooldowns: Record<string, string> | undefined, now: number): string[] {
+  if (!cooldowns) return [];
+  return Object.entries(cooldowns)
+    .map(([provider, until]) => ({ provider, left: resumeSecondsLeft(until, now) }))
+    .filter((c) => c.left > 0)
+    .sort((a, b) => a.left - b.left)
+    .map((c) => `${c.provider} cooling down — ${c.left}s left`);
+}
+
+/**
+ * Notice shown while a running node waits to reconnect to the model. A quota-parked node
+ * gets the cooldown state (provider, remaining time, park count) instead of the misleading
+ * transient-resume counter, which quota parks never spend.
+ */
+export function resumeNotice(live: LiveNode, now: number, providerCooldowns?: Record<string, string>): string | null {
+  if (live.quotaParked && live.resumeAt) {
+    const left = resumeSecondsLeft(live.resumeAt, now);
+    const provider = live.model ?? "Provider";
+    const resumed = left === 0 ? "Resuming now…" : `Resuming in ${left}s`;
+    return `Quota/rate limit: ${live.lastModelError ?? ""}. ${provider} cooling down. ${resumed} (parked ${live.quotaResumes ?? 0}×, no attempt spent).`;
+  }
+  if (!live.resumeAt) {
+    // A waiting node blocked only by its provider's cooldown (no park of its own) still shows why.
+    const until = live.model ? providerCooldowns?.[live.model] : undefined;
+    if (until) {
+      const left = resumeSecondsLeft(until, now);
+      if (left > 0) return `${live.model} cooling down — this node can start in ${left}s.`;
+    }
+    return null;
+  }
   const n = live.resumes ?? 0;
   const max = live.maxResumes ?? 0;
   return `Model call failed: ${live.lastModelError ?? ""}. ${resumeCountdown(live.resumeAt, now)} (try ${n}/${max}).`;

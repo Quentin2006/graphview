@@ -15,7 +15,7 @@ import type { ArchitectAction, LiveRunState } from "../shared/runstate.ts";
 import type { Graph } from "../shared/types.ts";
 import { configDir, projectDataDir } from "./engine/paths.ts";
 import { runSettings } from "./engine/settings.ts";
-import { sanitizeName, uniqueName } from "./engine/titles.ts";
+import { sanitizeName, uniqueName, unreservedSlug } from "./engine/titles.ts";
 import { readJson, writeAtomic } from "./fsutil.ts";
 import type { LibraryStore } from "./library.ts";
 
@@ -499,7 +499,7 @@ export class AutomationService {
       const entry = await this.#library.get("template", rec.target.name, handle.projectDir);
       if (!entry || entry.kind !== "template") return { outcome: outcome("error", `no template named "${rec.target.name}"`), handle };
       const base = sanitizeName(entry.name);
-      const slug = base === "library" || base === "" ? "library-graph" : base;
+      const slug = base === "" ? "library-graph" : unreservedSlug(base);
       const dirNames = async (dir: string): Promise<string[]> => {
         // Fail closed: only a missing dir means "no graphs"; any other readdir error
         // propagates (error outcome, no write) instead of risking a name collision.

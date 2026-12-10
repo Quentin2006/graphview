@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { canonical, readJson, writeAtomic } from "./fsutil.ts";
+import { withGraphLock } from "./graphlock.ts";
 import { runSettings } from "./engine/settings.ts";
 import { validateGraph } from "../shared/validate.ts";
 import { diffGraph, diffSummaryLines } from "../shared/graphdiff.ts";
@@ -63,6 +64,19 @@ const proposalPath = (projectDir: string, name: string) => join(stateGraphDir(pr
 
 export const readArchitect = (projectDir: string, name: string) => readJson<ArchitectMeta>(metaPath(projectDir, name));
 export const readProposal = (projectDir: string, name: string) => readJson<Proposal>(proposalPath(projectDir, name));
+
+/**
+ * The pending proposal for a decision path (apply, discard, run), with a corrupt proposal.json reported
+ * as an error instead of thrown: a hand-edited or truncated file must be a clean refusal or a discard,
+ * never an unhandled 500.
+ */
+export async function readProposalChecked(projectDir: string, name: string): Promise<{ proposal: Proposal | null; error: string | null }> {
+  try {
+    return { proposal: await readProposal(projectDir, name), error: null };
+  } catch (e) {
+    return { proposal: null, error: (e as Error).message };
+  }
+}
 
 export async function writeArchitect(projectDir: string, name: string, meta: ArchitectMeta): Promise<void> {
   await mkdir(stateGraphDir(projectDir, name), { recursive: true, mode: 0o700 });
@@ -222,15 +236,21 @@ export function createEditGraphHandler(projectDir: string, log: (msg: string) =>
     }
     const checked = await checkCandidate(projectDir, graphName, raw, current, current.defaultModel ?? "", deps, "edit_graph");
     if (!checked.ok) return checked;
-    // checkCandidate forced version = (stale read)+1 above; re-read at write time and bump exactly once from disk,
-    // so a concurrent writer's bump is not lost (PUT /graphs CAS must see this write).
-    const onDisk = await readJson<Graph>(graphJsonPath(projectDir, graphName)).catch(() => null);
-    const baseVersion = [onDisk?.version, current.version].find((v): v is number => Number.isInteger(v) && (v as number) >= 1) ?? 1;
-    const graph = { ...checked.graph, version: baseVersion + 1 };
-    const diff = diffGraphs(current, graph);
-    await writeAtomic(graphJsonPath(projectDir, graphName), JSON.stringify(graph, null, 2) + "\n");
-    log(`graph "${graphName}" edited by the Architect: v${graph.version}`);
-    return { ok: true, text: `graph edited (v${graph.version}, ${graph.nodes.length} nodes, ${graph.edges.length} edges)`, graph, diff };
+    // Final read+CAS+write under the shared per-graph lock (the same one PUT/Apply take in app.ts): the body
+    // was built from `current`, so if the file moved since that read, writing it would silently drop the
+    // other writer's changes. Refuse instead and let the Architect re-read and call edit_graph again.
+    const versionOf = (g: Graph | null) => (g && Number.isInteger(g.version) && g.version >= 1 ? g.version : 1);
+    return withGraphLock(projectDir, graphName, async (): Promise<EditGraphResult> => {
+      const onDisk = await readJson<Graph>(graphJsonPath(projectDir, graphName)).catch(() => null);
+      if (!onDisk || versionOf(onDisk) !== versionOf(current)) {
+        return { ok: false, text: `graph "${graphName}" changed since you read it (you read v${versionOf(current)}, it is now v${onDisk ? versionOf(onDisk) : "missing"}): your edit was not applied. Re-read .graph/${graphName}/graph.json and call edit_graph again with the complete updated graph.` };
+      }
+      const graph = { ...checked.graph, version: versionOf(current) + 1 };
+      const diff = diffGraphs(onDisk, graph);
+      await writeAtomic(graphJsonPath(projectDir, graphName), JSON.stringify(graph, null, 2) + "\n");
+      log(`graph "${graphName}" edited by the Architect: v${graph.version}`);
+      return { ok: true, text: `graph edited (v${graph.version}, ${graph.nodes.length} nodes, ${graph.edges.length} edges)`, graph, diff };
+    });
   };
 }
 
@@ -277,7 +297,8 @@ export function applyProposal(
 async function applyProposalLocked(
   projectDir: string, name: string, engine: Engine | null, log: (msg: string) => void = (m) => console.warn(m),
 ): Promise<ApplyOutcome> {
-  const proposal = await readProposal(projectDir, name);
+  const { proposal, error } = await readProposalChecked(projectDir, name);
+  if (error) return { ok: false, status: 400, error: `proposal is invalid: ${error}` };
   if (!proposal) return { ok: false, status: 409, error: "no pending proposal" };
   const base = await proposeBase(projectDir, name);
   if (base.sha256 !== (proposal.base?.sha256 ?? null)) {
@@ -365,12 +386,13 @@ export function discardProposal(projectDir: string, name: string, engine: Engine
 }
 
 async function discardProposalLocked(projectDir: string, name: string, engine: Engine | null): Promise<boolean> {
-  const proposal = await readProposal(projectDir, name);
-  if (!proposal) return false;
+  const { proposal, error } = await readProposalChecked(projectDir, name);
+  // A corrupt proposal is still pending state the user must be able to drop: delete the file too.
+  if (!proposal && !error) return false;
   await rm(proposalPath(projectDir, name), { force: true });
   const meta = await readArchitect(projectDir, name);
   if (meta && engine) {
-    await engine.notify(meta.conversationId, `The user discarded your proposal${proposal.graph ? ` (v${proposal.graph.version})` : ""}. Ask what to change, or propose an updated graph.`).catch(() => {});
+    await engine.notify(meta.conversationId, `The user discarded your proposal${proposal?.graph ? ` (v${proposal.graph.version})` : ""}. Ask what to change, or propose an updated graph.`).catch(() => {});
   }
   return true;
 }

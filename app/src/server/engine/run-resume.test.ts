@@ -454,6 +454,44 @@ describe("node conversation resume", () => {
     expect(items.some((i) => i.kind === "user" && /run was paused and has resumed/i.test(i.text ?? ""))).toBe(true);
   }, 60_000);
 
+  it("pause then Run keeps the spec fingerprint the conversation was started with", async () => {
+    await setup(graphOf([agent("a", "BASH sleep 3; WRITE result.txt|ok; SUBMIT", ["result.txt"])]));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const started = await until("node started with a spec fingerprint", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.status === "running" && v.nodes.a.specFp ? v : null;
+    });
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+    expect((await view("g"))?.nodes.a?.specFp).toBe(started.nodes.a.specFp);
+    // The graph changes while paused, but the conversation (and its resolved instructions) does not.
+    const graphPath = join(dir, ".graph", "g", "graph.json");
+    const graphJson = JSON.parse(readFileSync(graphPath, "utf8"));
+    graphJson.nodes[0].prompt = "DIRECTIVE: WRITE result.txt|changed; SUBMIT";
+    writeFileSync(graphPath, JSON.stringify(graphJson, null, 2));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("done");
+    expect(done.nodes.a.specFp).toBe(started.nodes.a.specFp);
+  }, 60_000);
+
+  it("Retry clears the previous attempt's fingerprints", async () => {
+    await setup(graphOf([agent("a", "BASH sleep 3; WRITE result.txt|ok; SUBMIT", ["result.txt"])]));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const started = await until("node started with a spec fingerprint", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.status === "running" && v.nodes.a.specFp ? v : null;
+    });
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+    expect((await view("g"))?.nodes.a?.specFp).toBe(started.nodes.a.specFp);
+    // The graph stays paused, so the cleared record is observable before the next attempt starts.
+    expect((await post("/api/graphs/g/nodes/a/retry")).status).toBe(200);
+    const retried = (await view("g"))!;
+    expect(retried.nodes.a.status).toBe("waiting");
+    expect(retried.nodes.a.specFp).toBeUndefined();
+    expect(retried.nodes.a.inputFp).toBeUndefined();
+    expect(retried.nodes.a.outputFp).toBeUndefined();
+  }, 60_000);
+
   it("Retry resumes the conversation, Retry with fresh:true creates a new one", async () => {
     await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT; SUBMIT", ["result.txt"], "node bad-check.js")]), 0);
     setRunSettings({ raiseAfter: 1 });

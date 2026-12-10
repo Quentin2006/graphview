@@ -716,6 +716,21 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
   };
 }
 
+/**
+ * Drop every recorded or pending fingerprint. A node that is reset or starts a new attempt must
+ * never inherit the provenance of an earlier one; callers clear it in the same commit.
+ */
+export function clearProvenance(r: NodeRunRec): void {
+  r.specFp = null;
+  r.inputFp = null;
+  r.outputFp = null;
+  r.materialization = null;
+  r.cacheState = null;
+  r.invalidated = false;
+  r.staleReasons = [];
+  r.materializedAt = null;
+}
+
 export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, projectDir = ""): RunDocState | undefined {
   if (!doc) return undefined;
   return {
@@ -1338,14 +1353,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       r.quotaParked = false;
       r.resumeNote = null;
       // A failed attempt leaves no reusable result: drop its pending fingerprints with the resume state.
-      r.specFp = null;
-      r.inputFp = null;
-      r.outputFp = null;
-      r.materialization = null;
-      r.cacheState = null;
-      r.invalidated = false;
-      r.staleReasons = [];
-      r.materializedAt = null;
+      clearProvenance(r);
       resolveFailItems(d, nodeId);
     } else failNode(d, nodeId, why);
   }
@@ -3591,15 +3599,17 @@ export function createRunEngine(opts: RunEngineOptions): {
     return typeof model === "string" ? null : formatModel(model);
   }
 
-  /** Skill bodies (hashed, never stored) and unknown names, resolved like withSkills does for the prompt. */
-  async function fingerprintSkills(node: GraphNode): Promise<{ skills: { name: string; sha256: string }[]; unknownSkills: string[] }> {
+  /** Skill bodies (hashed, never stored), unknown names and Architect-only names, resolved like withSkills does for the prompt. */
+  async function fingerprintSkills(node: GraphNode): Promise<{ skills: { name: string; sha256: string }[]; unknownSkills: string[]; architectSkills: string[] }> {
     const store = opts.skills;
-    if (!store || nodeKind(node) === "milestone" || nodeKind(node) === "condition") return { skills: [], unknownSkills: [] };
+    if (!store || nodeKind(node) === "milestone" || nodeKind(node) === "condition") return { skills: [], unknownSkills: [], architectSkills: [] };
     const defaults = await store.defaults(projectDir);
     const resolved = node.skills?.length ? await store.resolveWithUnknown(node.skills, projectDir) : { skills: [], unknown: [] as string[] };
     const seen = new Set<string>();
     const all = [...defaults, ...resolved.skills].filter((s) => !s.architect && !seen.has(s.name) && !!seen.add(s.name));
-    return { skills: all.map((s) => ({ name: s.name, sha256: textSha(s.content) })), unknownSkills: resolved.unknown };
+    // Architect-only skills are never applied to a node, but load_skill can list and read them, so their names are part of its effective skill set.
+    const architectSkills = (await store.list(projectDir)).filter((s) => s.architect).map((s) => s.name);
+    return { skills: all.map((s) => ({ name: s.name, sha256: textSha(s.content) })), unknownSkills: resolved.unknown, architectSkills };
   }
 
   /** Container context: image identity plus digests of the Dockerfile text and the env file (never their bytes). */
@@ -3664,6 +3674,9 @@ export function createRunEngine(opts: RunEngineOptions): {
       const doc = await readRun(name);
       const rec = doc?.nodes[nodeId];
       if (!doc || !rec || rec.seq !== seq || rec.status !== "running") return;
+      // A resumed conversation keeps the spec it was created with (instructions and skills are resolved
+      // once, at creation). Recomputing here would fingerprint a graph this conversation never saw.
+      if (rec.conversationId !== null && rec.conversationStarted && !rec.freshNext && rec.specFp) return;
       const spec = await fingerprintSpec(doc, graph, node, rec);
       const input = spec.ok ? await fingerprintInputs(doc, graph, node, spec.fp) : null;
       await harness.commit(async (tx) => {
@@ -4352,6 +4365,7 @@ Do the work now.`;
       r.lastModelError = null;
       r.nextNotes = null;
       r.resumeNote = null;
+      clearProvenance(r);
       resolveFailItems(d, id);
     }
   }
@@ -5460,6 +5474,7 @@ Do the work now.`;
             child.inputsMerged = false;
             child.mergeConflict = null;
             resolveFailItems(d, e.to);
+            clearProvenance(child);
             roots.push(e.to);
           }
           const statuses = Object.fromEntries(Object.entries(d.nodes).map(([id, entry]) => [id, entry.status]));
@@ -5473,6 +5488,8 @@ Do the work now.`;
         // A retry is a new submission even in the same conversation.
         r.seq = rec.seq + 1;
         r.notifyKey = `node.${node}.${rec.seq + 1}`;
+        // A retry is a new attempt: the previous attempt's fingerprints never describe it.
+        clearProvenance(r);
         r.conversationId = fresh && r.kind !== "milestone" ? null : conv;
         if (foldedMain && discardConv !== null && r.conversationId === null) {
           r.usageArchived = foldedMain;
@@ -5568,6 +5585,7 @@ Do the work now.`;
           r.commandTaskId = null; r.failure = null; r.finishedAt = null;
           r.summary = null; r.outputFiles = null;
           r.nextNotes = null; r.resumeNote = null;
+          clearProvenance(r);
           r.inputsMerged = false; r.mergeConflict = null;
           r.reviewSnapshot = null;
           delete d.joins[id];
@@ -5664,6 +5682,8 @@ Do the work now.`;
         r.nextNotes = `Rewound to checkpoint before attempt ${Math.max(1, rec.attempt)}; files restored.`;
         r.resumeNote = null;
         r.mergeConflict = null;
+        // The rewound attempt's fingerprints describe work that no longer exists.
+        clearProvenance(r);
         r.checkpointLastSha = rewound.sha;
         r.lastCheckFailSha = null;
         r.noProgressChecks = 0;

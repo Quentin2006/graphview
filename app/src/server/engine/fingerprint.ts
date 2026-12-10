@@ -60,6 +60,8 @@ export interface SpecFpInput {
   model: string | null;
   skills: { name: string; sha256: string }[];
   unknownSkills: string[];
+  /** Architect-only skill names: load_skill can read them, so they shape what a node can do. */
+  architectSkills: string[];
   /** Container context: image identity plus Dockerfile and env-file digests; null for host nodes. */
   container: { image: string; dockerfile: string; envFile: string } | null;
 }
@@ -73,7 +75,8 @@ export function specFingerprint(spec: SpecFpInput): FpResult {
     join: spec.join, condition: spec.condition, isolation: spec.isolation,
     mounts: [...spec.mounts].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : a.mode < b.mode ? -1 : a.mode > b.mode ? 1 : 0),
     model: spec.model, skills: [...spec.skills].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
-    unknownSkills: [...spec.unknownSkills].sort(), container: spec.container,
+    unknownSkills: [...spec.unknownSkills].sort(), architectSkills: [...spec.architectSkills].sort(),
+    container: spec.container,
   });
 }
 

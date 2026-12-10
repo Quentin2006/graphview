@@ -3,7 +3,7 @@ import {
   FP_MAX_BYTES, FP_VERSION, canonical, hashValue, inputFingerprint, outputFingerprint, specFingerprint, textSha,
   type SpecFpInput, type ParentFp,
 } from "./fingerprint.ts";
-import { normalizeNodeRec } from "./run.ts";
+import { clearProvenance, normalizeNodeRec } from "./run.ts";
 
 const fpOf = (r: { ok: true; fp: string } | { ok: false; reason: string }): string => {
   if (!r.ok) throw new Error(`uncacheable: ${r.reason}`);
@@ -13,7 +13,7 @@ const fpOf = (r: { ok: true; fp: string } | { ok: false; reason: string }): stri
 const spec = (over: Partial<SpecFpInput> = {}): SpecFpInput => ({
   kind: "agent", title: "build", prompt: "do it", inputFiles: [], outputFiles: ["out.txt"], check: null,
   join: null, condition: null, isolation: "container", mounts: [], model: "prov/m",
-  skills: [], unknownSkills: [], container: { image: "img", dockerfile: "df", envFile: "env" },
+  skills: [], unknownSkills: [], architectSkills: [], container: { image: "img", dockerfile: "df", envFile: "env" },
   ...over,
 });
 
@@ -52,6 +52,7 @@ describe("specFingerprint", () => {
       ["mounts", { mounts: [{ path: "/tmp/x", mode: "ro" }] }],
       ["model", { model: "prov/other" }],
       ["skills", { skills: [{ name: "review", sha256: "abc" }] }],
+      ["architectSkills", { architectSkills: ["design"] }],
       ["container", { container: { image: "img2", dockerfile: "df", envFile: "env" } }],
     ];
     for (const [what, change] of changes) expect(fpOf(specFingerprint(spec(change))), what).not.toBe(base);
@@ -60,6 +61,12 @@ describe("specFingerprint", () => {
     const a = spec({ mounts: [{ path: "/a", mode: "ro" }, { path: "/b", mode: "rw" }], skills: [{ name: "x", sha256: "1" }, { name: "y", sha256: "2" }] });
     const b = spec({ mounts: [{ path: "/b", mode: "rw" }, { path: "/a", mode: "ro" }], skills: [{ name: "y", sha256: "2" }, { name: "x", sha256: "1" }] });
     expect(fpOf(specFingerprint(a))).toBe(fpOf(specFingerprint(b)));
+  });
+  it("includes Architect-only skill names, order-independently", () => {
+    const base = fpOf(specFingerprint(spec()));
+    expect(fpOf(specFingerprint(spec({ architectSkills: ["design"] })))).not.toBe(base);
+    expect(fpOf(specFingerprint(spec({ architectSkills: ["a", "b"] }))))
+      .toBe(fpOf(specFingerprint(spec({ architectSkills: ["b", "a"] }))));
   });
   it("is uncacheable without a resolved model or with unknown skills", () => {
     expect(specFingerprint(spec({ model: null }))).toEqual({ ok: false, reason: "model-unresolved" });
@@ -119,5 +126,13 @@ describe("record migration", () => {
   });
   it("keeps the fingerprint version pinned: bumping it must be a deliberate migration", () => {
     expect(FP_VERSION).toBe(1);
+  });
+  it("clearProvenance drops every recorded and pending field", () => {
+    const rec = normalizeNodeRec({ status: "waiting" });
+    rec.specFp = "s"; rec.inputFp = "i"; rec.outputFp = "o"; rec.fpVersion = 1;
+    rec.materialization = { fpVersion: 1, specFp: "s", inputFp: "i", outputFp: "o", commit: "c", tree: "t", outputBlobs: [], attempt: 1, route: null, routeReason: null, containerFp: null, recordedAt: "now" };
+    rec.cacheState = "executed"; rec.invalidated = true; rec.staleReasons = ["upstream"]; rec.materializedAt = "now";
+    clearProvenance(rec);
+    expect(rec).toMatchObject({ specFp: null, inputFp: null, outputFp: null, materialization: null, cacheState: null, invalidated: false, staleReasons: [], materializedAt: null });
   });
 });

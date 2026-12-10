@@ -11,7 +11,7 @@ import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runs
 import { readJson, writeAtomic } from "./fsutil.ts";
 import { createSseSender } from "./sse.ts";
 import {
-  applyProposal, createArchitectForGraph, deleteGraphState, discardProposal, listArchitects, maxAttachments, readArchitect, readProposal,
+  applyProposal, createArchitectForGraph, deleteGraphState, discardProposal, listArchitects, maxAttachments, readArchitect, readProposal, readProposalChecked,
   sendArchitectMessage, writeArchitect,
 } from "./architect.ts";
 import { maxUploadBytes, missingUpload, readUpload, saveUpload, UPLOAD_ID_RE, UploadError } from "./uploads.ts";
@@ -1049,7 +1049,9 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       return keyed(name, async () => {
         if (!engine) return (await legacyRefusal(c, name)) ?? c.json({ errors: ["the engine is not running"] }, 503);
         if (!(await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")))) return c.json({ errors: ["no such graph"] }, 404);
-        if (await readProposal(projectDir, name)) return c.json({ errors: ["there is a pending proposal — apply or discard it first"] }, 409);
+        const { proposal, error } = await readProposalChecked(projectDir, name);
+        if (error) return c.json({ errors: [`the pending proposal is unreadable (${error}) — discard it first`] }, 409);
+        if (proposal) return c.json({ errors: ["there is a pending proposal — apply or discard it first"] }, 409);
         const before = await engine.run.runView(name).catch(() => null);
         const started = await engine.run.startRun(name);
         if (!started.ok) return c.json({ errors: [started.error] }, 409);

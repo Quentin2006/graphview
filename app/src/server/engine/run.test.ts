@@ -526,6 +526,18 @@ setTimeout(() => process.exit(0), 500);
     expect(classify('mkdir "src"/components').block).toBeUndefined();
     expect(classify('rm -rf "$BUILD_DIR"/dist').block).toBeUndefined();
     expect(classify('touch key=/tmp/x').block).toBeUndefined(); // = in a relative operand filename, not a flag value
+    expect(classify('cp -t/tmp/x a').block).toMatch(/outside the project/); // attached -t directory argument
+    expect(classify('mv -t/tmp/x a').block).toMatch(/outside the project/);
+    expect(classify('ln -t/tmp/x a').block).toMatch(/outside the project/);
+    expect(classify('cp -rt/tmp/x a').block).toMatch(/outside the project/); // bundled short flags ending in -t
+    expect(classify('cp a /"tmp"/b').block).toMatch(/outside the project/); // quoted first path component
+    expect(classify('cp a //tmp/b').block).toMatch(/outside the project/); // redundant leading slash
+    expect(classify('cp a /./tmp/b').block).toMatch(/outside the project/); // redundant ./ after the slash
+    expect(classify('mkdir //tmp/x').block).toMatch(/outside the project/);
+    expect(classify('mv x ..').block).toMatch(/outside the project/); // parent directory, no trailing slash
+    expect(classify('mv x ".."').block).toMatch(/outside the project/);
+    expect(classify('cp -tfoo/bar a').block).toBeUndefined(); // -t with a relative attached directory
+    expect(classify('touch ..hidden').block).toBeUndefined(); // filename starting with two dots, not the parent directory
     await setup({ name: "g", goal: "wrapped hold", version: 1, 
       nodes: [node("a", "A", "WRITE src/a.ts|ok; BASH bash -c 'rm -rf x'; SUBMIT", ["src/a.ts"])], edges: [] });
     expect((await post("/api/graphs/g/run")).status).toBe(200);

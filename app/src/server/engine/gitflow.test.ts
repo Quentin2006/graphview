@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { attachLaneClone, commitAll, createCheckpointCommit, deleteGraphBranches, ensureGraphBranch, fetchToHost,
-  mergeInLane, mergeIntoTarget, rewindLane, stashLane, systemGitRunner } from "./gitflow.ts";
+  mergeInLane, mergeIntoTarget, rewindLane, stashLane, systemGitRunner, type GitRunner } from "./gitflow.ts";
 
 const run = promisify(execFile);
 const git = (dir: string, ...args: string[]) => run("git", args, { cwd: dir });
@@ -77,6 +77,25 @@ describe("ensureGraphBranch", () => {
     const second = await ensureGraphBranch({ hostRepo: host, graph: "demo" });
     expect(second.ok).toBe(true);
     if (second.ok) expect(second.created).toBe(false);
+  });
+
+  it("treats losing a branch-create race as success", async () => {
+    // Reproduces two Run starts: both see no branch, one creates it first. The loser's
+    // `git branch` fails with "already exists", which must not fail the run.
+    let raced = false;
+    const racingRunner: GitRunner = async (args, cwd, env, opts) => {
+      if (!raced && args[0] === "branch") {
+        raced = true;
+        expect(await systemGitRunner(args, cwd, env, opts)).toMatchObject({ ok: true });
+        return { ok: false, code: 128, stdout: "", stderr: `fatal: a branch named '${args[1]}' already exists` };
+      }
+      return systemGitRunner(args, cwd, env, opts);
+    };
+    const result = await ensureGraphBranch({ hostRepo: host, graph: "demo", runner: racingRunner });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.created).toBe(false);
+    expect(result.head).toBe(await head(host));
   });
 
   it("fails clearly for a non-git directory", async () => {

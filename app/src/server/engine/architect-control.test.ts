@@ -210,6 +210,25 @@ it("starting a run resolves the inbox items of a node removed from graph.json", 
   expect(Object.keys(run.nodes)).not.toContain("bad");
 });
 
+it("startup reconcile resolves the inbox items of a node removed from graph.json while the server was down", { timeout: 30_000 }, async () => {
+  const graph = graphOf([broken(), agent("a", "ASK keep going"), fine()]);
+  const t = await setup(graph);
+  await t.fixture.start();
+  const raise = await t.fixture.inbox("bad", "raise");
+  await t.fixture.inbox("a", "question"); // keeps the run running so it can be paused
+  expect(await t.fixture.engine.run.pauseRun("delivery")).toEqual({ ok: true });
+  const edited = { ...t.graphJson(), nodes: t.graphJson().nodes.filter((n) => n.id !== "bad") };
+  writeFileSync(join(t.fixture.repo, ".graph", graph.name, "graph.json"), JSON.stringify(edited, null, 2) + "\n");
+  await t.fixture.close();
+  await t.fixture.open();
+  const run = await until("bad's raise resolved after reconcile", async () => {
+    const v = await t.fixture.view();
+    return v.inbox.find((i) => i.id === raise.id)?.resolved && !v.nodes.bad ? v : undefined;
+  });
+  expect(run.inbox.filter((i) => i.node === "bad" && !i.resolved)).toEqual([]);
+  expect(Object.keys(run.nodes)).not.toContain("bad");
+});
+
 it("edit_graph validates like propose_graph and refuses a graph with no applied graph.json", async () => {
   const graph = graphOf([fine()]);
   const t = await setup(graph);

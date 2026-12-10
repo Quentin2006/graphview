@@ -44,16 +44,16 @@ jobs:
         run: npm run build
 
   coverage:
-    name: Vitest coverage (Node ${{ matrix.node }}, shard ${{ matrix.shard }}/3)
+    name: Vitest coverage (Node ${{ matrix.node }}, shard ${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         node: ['22.19.0', '24']
-        shard: [1, 2, 3]
+        shard: [1, 2]
     env:
-      QA_VITEST_SHARD: ${{ matrix.shard }}/3
+      QA_VITEST_SHARD: ${{ matrix.shard }}/2
     defaults:
       run:
         working-directory: app
@@ -107,7 +107,7 @@ jobs:
           shopt -s globstar nullglob
           files=(merged-input/*/app/coverage/coverage-final.json)
           echo "found ${#files[@]} shard coverage files"
-          [[ ${#files[@]} -eq 3 ]] || { echo "expected exactly 3 shard coverage files" >&2; exit 1; }
+          [[ ${#files[@]} -eq 2 ]] || { echo "expected exactly 2 shard coverage files" >&2; exit 1; }
           mkdir -p coverage-merged
           node app/scripts/merge-coverage.mjs coverage-merged/coverage-final.json "${files[@]}"
       - name: Upload merged coverage

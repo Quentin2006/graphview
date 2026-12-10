@@ -1,5 +1,5 @@
 // Pure scoring: a case plus what was observed from a run becomes pass/fail with reasons.
-import type { BenchCase } from "./cases.ts";
+import { hasAnyCheck, type BenchCase } from "./cases.ts";
 
 export interface Observed {
   runStatus: string | null;
@@ -24,6 +24,7 @@ export interface CaseResult {
 
 export function scoreCase(c: BenchCase, obs: Observed): CaseResult {
   const reasons: string[] = [];
+  if (!hasAnyCheck(c.checks)) reasons.push("case has no checks configured");
   const wanted = c.checks.runStatus ?? ["done", "finished"];
   if (!obs.runStatus) reasons.push("run never reported a status");
   else if (!wanted.includes(obs.runStatus)) reasons.push(`run status "${obs.runStatus}" not in [${wanted.join(", ")}]`);

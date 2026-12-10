@@ -1,10 +1,12 @@
 import { execFile } from "node:child_process";
+import { createServer } from "node:http";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
-import { loadCases, repoGraphExists, validateBenchCase, type BenchCase } from "./cases.ts";
+import { fetchJson, withTimeout } from "./bench.ts";
+import { loadCases, resolveGraph, selectCases, validateBenchCase, type BenchCase, type LoadedCase } from "./cases.ts";
 import { renderScoreboard, scoreCase, type Observed } from "./score.ts";
 import type { Graph } from "../src/shared/types.ts";
 
@@ -22,19 +24,65 @@ const observed = (patch: Partial<Observed>): Observed => ({
   runStatus: "done", nodes: { a: "done" }, files: ["a.md"], tokens: 42, commandExit: 0, ...patch,
 });
 
+const fixturesDir = join(import.meta.dirname, "fixtures");
+
 describe("case loading", () => {
-  it("loads at least 30 valid cases with unique ids", () => {
-    const loaded = loadCases();
-    expect(loaded.length).toBeGreaterThanOrEqual(30);
+  // Repo (.graph) cases are excluded here: tests must not depend on the author's
+  // mutable live .graph state. Repo-graph resolution is covered by committed fixtures below.
+  it("loads the deterministic + library cases validly with unique ids", () => {
+    const loaded = loadCases({ includeRepo: false });
+    expect(loaded.length).toBeGreaterThanOrEqual(12);
     expect(loaded.flatMap((e) => e.errors)).toEqual([]);
     expect(new Set(loaded.map((e) => e.case.id)).size).toBe(loaded.length);
     expect(loaded.some((e) => e.case.id === "smoke-linear" && e.case.faux)).toBe(true);
   });
 
-  it("every repo case references an existing .graph directory", () => {
-    for (const { case: c } of loadCases()) {
-      if (c.graph.kind === "repo") expect(repoGraphExists(c.graph.name), c.id).toBe(true);
+  it("resolves a repo graph from a committed fixture copy", () => {
+    const g = resolveGraph({ id: "fx", title: "FX", graph: { kind: "repo", name: "sample" }, checks: { runStatus: ["done"] } }, fixturesDir);
+    expect(g.name).toBe("bench-fixture-sample");
+    expect(g.nodes.map((n) => n.id)).toEqual(["a"]);
+  });
+
+  it("rejects a legacy repo graph fixture (command node) instead of returning it", () => {
+    expect(() => resolveGraph({ id: "fx", title: "FX", graph: { kind: "repo", name: "legacy" }, checks: { runStatus: ["done"] } }, fixturesDir))
+      .toThrow(/legacy.*command node "old"/);
+  });
+});
+
+describe("selectCases", () => {
+  const entry = (id: string, faux?: boolean): LoadedCase => ({
+    case: { ...baseCase, id, ...(faux === undefined ? {} : { faux }) }, graph, errors: [],
+  });
+  const loaded = [entry("faux-one", true), entry("real-one")];
+
+  it("refuses real cases via --case without --server/--model", () => {
+    expect(() => selectCases(loaded, { wanted: ["real-one"] })).toThrow(/real-one.*--server/);
+    expect(() => selectCases(loaded, {})).not.toThrow(); // no selection => faux only
+    expect(selectCases(loaded, {})).toEqual([loaded[0]]);
+  });
+
+  it("allows real cases with --server or --model, and rejects unknown ids", () => {
+    expect(selectCases(loaded, { wanted: ["real-one"], server: "http://x" }).map((e) => e.case.id)).toEqual(["real-one"]);
+    expect(selectCases(loaded, { wanted: ["real-one"], model: "p/m" }).map((e) => e.case.id)).toEqual(["real-one"]);
+    expect(() => selectCases(loaded, { wanted: ["nope"], server: "http://x" })).toThrow(/unknown case/);
+  });
+});
+
+describe("fetch timeouts", () => {
+  it("fetchJson aborts a hanging request at the timeout", async () => {
+    const hanging = createServer(() => { /* never respond */ });
+    await new Promise<void>((r) => hanging.listen(0, "127.0.0.1", r));
+    try {
+      const { port } = hanging.address() as { port: number };
+      await expect(fetchJson(`http://127.0.0.1:${port}`, "/api/projects", undefined, 150)).rejects.toThrow(/timed out after 150ms/);
+    } finally {
+      hanging.closeAllConnections();
+      await new Promise<void>((r) => hanging.close(() => r()));
     }
+  });
+
+  it("withTimeout rejects a promise that never settles", async () => {
+    await expect(withTimeout(new Promise(() => {}), 100, "thing")).rejects.toThrow("thing timed out after 100ms");
   });
 });
 
@@ -48,6 +96,12 @@ describe("validateBenchCase", () => {
     expect(validateBenchCase({ ...baseCase, checks: { nodes: { nope: "done" } } }, graph))
       .toContainEqual(expect.stringContaining('unknown node "nope"'));
     expect(validateBenchCase({ ...baseCase, goal: "" }, { ...graph, goal: "" })).toContainEqual(expect.stringContaining("goal is required"));
+  });
+
+  it("rejects empty checks (no check would be evaluated)", () => {
+    for (const checks of [{}, { nodes: {} }, { files: [] }, { runStatus: [] }] as BenchCase["checks"][]) {
+      expect(validateBenchCase({ ...baseCase, checks }, graph).join(" ")).toContain("at least one check");
+    }
   });
 
   it("rejects an invalid graph", () => {
@@ -71,6 +125,12 @@ describe("scoreCase", () => {
     expect(scoreCase(baseCase, observed({ commandExit: 1 })).reasons.join(" ")).toContain("command check exited 1");
   });
 
+  it("fails when the case has no checks at all, even if everything observed looks fine", () => {
+    const result = scoreCase({ ...baseCase, checks: {} }, observed({}));
+    expect(result.status).toBe("fail");
+    expect(result.reasons.join(" ")).toContain("no checks configured");
+  });
+
   it("fails (does not silently pass) when the command check could not run", () => {
     const result = scoreCase(baseCase, observed({ commandExit: null, commandSkipped: true }));
     expect(result.status).toBe("fail");
@@ -91,19 +151,23 @@ describe("renderScoreboard", () => {
 });
 
 describe("faux smoke run (integration)", () => {
-  it("runs smoke-linear end-to-end and writes a scoreboard", async () => {
+  it("runs two faux cases end-to-end (fresh isolated server per case) and writes a scoreboard", async () => {
     const out = await mkdtemp(join(tmpdir(), "graphview-bench-"));
     try {
       const appDir = join(import.meta.dirname, "..");
-      await execFileP(process.execPath, ["bench/bench.ts", "--faux", "--case", "smoke-linear", "--out", out], { cwd: appDir, timeout: 180_000 });
+      await execFileP(process.execPath, ["bench/bench.ts", "--faux", "--case", "smoke-linear,fork-join-two", "--out", out], { cwd: appDir, timeout: 240_000 });
       const scoreboard = await readFile(join(out, "SCOREBOARD.md"), "utf8");
       expect(scoreboard).toContain("smoke-linear | pass");
+      expect(scoreboard).toContain("fork-join-two | pass");
       const files = await import("node:fs").then((fs) => fs.readdirSync(join(out, "results")));
       expect(files).toHaveLength(1);
       const results = JSON.parse(await readFile(join(out, "results", files[0]!), "utf8")) as { cases: Array<{ id: string; status: string }> };
-      expect(results.cases).toEqual([expect.objectContaining({ id: "smoke-linear", status: "pass" })]);
+      expect(results.cases).toEqual([
+        expect.objectContaining({ id: "smoke-linear", status: "pass" }),
+        expect.objectContaining({ id: "fork-join-two", status: "pass" }),
+      ]);
     } finally {
       await rm(out, { recursive: true, force: true });
     }
-  }, 240_000);
+  }, 300_000);
 });

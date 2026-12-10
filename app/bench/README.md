@@ -20,11 +20,14 @@ npm run bench -- --server http://127.0.0.1:4317 --model anthropic/claude-sonnet-
 ```
 
 - `--faux` (default without `--server`): spawns the isolated e2e fixture server
-  (`e2e/support/server.ts`) with a temp project/config/data dir and the deterministic
-  DIRECTIVE faux provider. Only cases marked `faux` run; no credentials, no network model calls.
+  (`e2e/support/server.ts`) — a fresh server and project dir per case, so files from one
+  case can never satisfy another's checks — with the deterministic DIRECTIVE faux provider.
+  Only cases marked `faux` run; no credentials, no network model calls. Selecting a real
+  case with `--case` without `--server`/`--model` is refused, not silently run as faux.
 - `--server URL`: uses an already-running server (this is how real models run — the model must
   be configured there). `--model provider/id` sets `defaultModel` on each imported graph.
-  Without `--server`, `--model` is refused rather than silently ignored.
+  Without `--server`, `--model` is refused rather than silently ignored. Every request the
+  runner makes is timeout-bounded by the per-case deadline.
 - `--out DIR`: where `SCOREBOARD.md` and `results/` go (default: this directory). Generated
   output is git-ignored; run with `--out` to keep a result somewhere durable.
 - Exit code: 0 = every selected case passed, 1 = a case failed, 2 = usage/server error.
@@ -40,7 +43,8 @@ Defined in `cases.ts` (`loadCases()` resolves each graph and validates it with t
 | Library templates (`library/templates/`) | 2 (`library-linear-handoff`, `library-fork-join`) | real model |
 | Repo graphs (`.graph/*/graph.json`) | 21 (`repo-*`) | real model — large and expensive |
 
-Checks per case (`checks` in `cases.ts`): `runStatus` (default `done`/`finished`), `nodes`
+Checks per case (`checks` in `cases.ts`; at least one check is required — an empty `checks`
+object fails validation and scoring): `runStatus` (default `done`/`finished`), `nodes`
 (expected status per node id), `files` (must exist in the project or be recorded node outputs),
 and optional `command` (run with `sh -c` in the workspace that holds the outputs; needs a local
 project dir, so against `--server` it is reported as a failure reason instead of silently passing).
@@ -68,4 +72,7 @@ fail reasons. `results/<timestamp>.json` has the same data structured, for diffi
 ## Tests
 
 `bench.test.ts` covers case loading/validation, scoring, and scoreboard rendering, plus one
-integration test that runs `smoke-linear` end-to-end through the faux server (~10s).
+integration test that runs two faux cases end-to-end through fresh isolated servers.
+Tests exclude the live repo `.graph/*` cases (`loadCases({ includeRepo: false })`) and cover
+repo-graph resolution/legacy rejection against committed copies in `fixtures/` instead, so
+they do not depend on anyone's mutable `.graph` state.

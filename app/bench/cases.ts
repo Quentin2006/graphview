@@ -1,7 +1,7 @@
 // Benchmark case definitions: a goal, a graph reference, and checks.
 // Three graph sources: deterministic inline graphs (DIRECTIVE prompts, runnable offline
 // against the faux provider), library templates, and the repo's own .graph/* graphs.
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadGraph, validateGraph } from "../src/shared/validate.ts";
@@ -34,18 +34,29 @@ const appDir = fileURLToPath(new URL("..", import.meta.url));
 const repoDir = fileURLToPath(new URL("../..", import.meta.url));
 
 /** Resolve a case's graph, normalized the way the server loads it (loadGraph migrates old graphs). */
-export function resolveGraph(c: BenchCase): Graph {
+export function resolveGraph(c: BenchCase, repoGraphsDir: string = join(repoDir, ".graph")): Graph {
   if (c.graph.kind === "inline") return structuredClone(c.graph.graph);
   if (c.graph.kind === "library") {
     const path = join(appDir, "library", "templates", `${c.graph.name}.json`);
     const raw = JSON.parse(readFileSync(path, "utf8")) as { graph: Graph };
     return raw.graph;
   }
-  const path = join(repoDir, ".graph", c.graph.name, "graph.json");
+  const path = join(repoGraphsDir, c.graph.name, "graph.json");
   const raw: unknown = JSON.parse(readFileSync(path, "utf8"));
   const loaded = loadGraph(raw);
-  if (!loaded?.graph) throw new Error(`graph "${c.graph.name}" is legacy and cannot be migrated: ${loaded?.legacy ?? "unreadable"}`);
+  // loadGraph always returns a graph object; un-runnable legacy graphs are flagged via `legacy`.
+  if (loaded.legacy) throw new Error(`graph "${c.graph.name}" is legacy and cannot be run: ${loaded.legacy}`);
   return loaded.graph;
+}
+
+/** True when at least one check would actually be evaluated. */
+export function hasAnyCheck(checks: BenchChecks): boolean {
+  return Boolean(
+    checks.runStatus?.length ||
+    Object.keys(checks.nodes ?? {}).length ||
+    checks.files?.length ||
+    checks.command?.trim(),
+  );
 }
 
 export const CASE_ID_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -55,6 +66,7 @@ export function validateBenchCase(c: BenchCase, graph: Graph): string[] {
   const errors: string[] = [];
   if (!CASE_ID_RE.test(c.id)) errors.push(`case id "${c.id}" must match ${CASE_ID_RE}`);
   if (!c.title.trim()) errors.push(`case "${c.id}": title is required`);
+  if (!hasAnyCheck(c.checks)) errors.push(`case "${c.id}": at least one check is required (checks is empty)`);
   const goal = c.goal ?? graph.goal;
   if (!goal?.trim()) errors.push(`case "${c.id}": goal is required (set case.goal or graph.goal)`);
   const checked = validateGraph(graph);
@@ -265,21 +277,47 @@ const repoCases: BenchCase[] = REPO_GRAPHS.map((name) => ({
   checks: { runStatus: ["done", "finished"] },
 }));
 
+export interface LoadedCase { case: BenchCase; graph: Graph | null; errors: string[] }
+
 /** All cases with their resolved graphs and validation errors (empty when healthy). */
-export function loadCases(): Array<{ case: BenchCase; graph: Graph | null; errors: string[] }> {
+export function loadCases(opts: { includeRepo?: boolean; repoGraphsDir?: string } = {}): LoadedCase[] {
   const seen = new Set<string>();
-  return [...deterministicCases, ...libraryCases, ...repoCases].map((c) => {
+  const all = opts.includeRepo === false ? [...deterministicCases, ...libraryCases] : [...deterministicCases, ...libraryCases, ...repoCases];
+  return all.map((c) => {
     const errors: string[] = [];
     if (seen.has(c.id)) errors.push(`duplicate case id "${c.id}"`);
     seen.add(c.id);
     let graph: Graph | null = null;
-    try { graph = resolveGraph(c); } catch (e) { errors.push(`case "${c.id}": cannot resolve graph: ${(e as Error).message}`); }
+    try { graph = resolveGraph(c, opts.repoGraphsDir); } catch (e) { errors.push(`case "${c.id}": cannot resolve graph: ${(e as Error).message}`); }
     if (graph) errors.push(...validateBenchCase(c, graph));
     return { case: c, graph, errors };
   });
 }
 
+/**
+ * Pick the cases to run. Without --server/--model only faux cases run — including when
+ * specific cases are requested via --case, so a real (model-backed) case can never be
+ * run accidentally against the faux provider.
+ */
+export function selectCases<T extends LoadedCase>(loaded: T[], opts: { wanted?: string[]; server?: string; model?: string }): T[] {
+  let selected: T[];
+  if (opts.wanted?.length) {
+    const unknown = opts.wanted.filter((id) => !loaded.some((e) => e.case.id === id));
+    if (unknown.length) throw new Error(`unknown case id(s): ${unknown.join(", ")} (see --list)`);
+    selected = loaded.filter((e) => opts.wanted!.includes(e.case.id));
+  } else if (!opts.server) {
+    selected = loaded.filter((e) => e.case.faux);
+  } else {
+    selected = [...loaded];
+  }
+  const real = selected.filter((e) => !e.case.faux);
+  if (real.length && !opts.server && !opts.model) {
+    throw new Error(
+      `case(s) ${real.map((e) => e.case.id).join(", ")} need a real model: pass --server URL (with optional --model provider/id). Refusing to run them against the faux provider.`,
+    );
+  }
+  return selected;
+}
+
 export const graphRefLabel = (c: BenchCase): string =>
   c.graph.kind === "inline" ? "inline" : c.graph.kind === "library" ? `library:${c.graph.name}` : `repo:${c.graph.name}`;
-
-export const repoGraphExists = (name: string): boolean => existsSync(join(repoDir, ".graph", name, "graph.json"));

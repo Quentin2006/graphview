@@ -6,9 +6,9 @@
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { graphRefLabel, loadCases, type BenchCase } from "./cases.ts";
+import { graphRefLabel, loadCases, selectCases, type LoadedCase } from "./cases.ts";
 import { renderScoreboard, scoreCase, type CaseResult, type Observed } from "./score.ts";
 
 const execFileP = promisify(execFile);
@@ -18,7 +18,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 interface Args { list: boolean; faux: boolean; cases: string[]; server?: string; model?: string; out: string; }
 
-function parseArgs(argv: string[]): Args {
+export function parseArgs(argv: string[]): Args {
   const args: Args = { list: false, faux: false, cases: [], out: benchDir };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
@@ -35,8 +35,25 @@ function parseArgs(argv: string[]): Args {
   return args;
 }
 
-async function json<T>(base: string, path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${base}${path}`, init);
+/** Reject if `p` does not settle within `ms`. Bounds awaits the runner controls (server start/close). */
+export async function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms); });
+  try { return await Promise.race([p, timeout]); } finally { clearTimeout(timer); }
+}
+
+/** fetch + JSON with a hard timeout, so a hanging request cannot outlive the case deadline. */
+export async function fetchJson<T>(base: string, path: string, init?: RequestInit, timeoutMs = 10_000): Promise<T> {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal = init?.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal;
+  let res: Response;
+  try {
+    res = await fetch(`${base}${path}`, { ...init, signal });
+  } catch (e) {
+    const err = e as Error;
+    if (err.name === "TimeoutError" || err.name === "AbortError") throw new Error(`timed out after ${timeoutMs}ms: ${init?.method ?? "GET"} ${path}`);
+    throw err;
+  }
   const text = await res.text();
   if (!res.ok) throw new Error(`${init?.method ?? "GET"} ${path} failed: ${res.status} ${text.slice(0, 300)}`);
   return JSON.parse(text) as T;
@@ -49,27 +66,29 @@ interface LiveView {
   } | null;
 }
 
-async function runCase(base: string, projectDir: string | null, c: BenchCase, model: string | undefined, timeoutMs: number): Promise<CaseResult> {
+async function runCase(base: string, projectDir: string | null, entry: LoadedCase, model: string | undefined, timeoutMs: number): Promise<CaseResult> {
   const started = Date.now();
-  const loaded = loadCases().find((e) => e.case.id === c.id);
-  const graph = loaded?.graph;
+  const c = entry.case;
+  const graph = entry.graph;
   const fail = (reasons: string[]): CaseResult => ({ id: c.id, title: c.title, status: "fail", durationMs: Date.now() - started, tokens: null, reasons });
-  if (!graph) return fail([`graph did not resolve: ${loaded?.errors.join("; ") ?? "unknown case"}`]);
+  if (!graph) return fail([`graph did not resolve: ${entry.errors.join("; ") || "unknown case"}`]);
+  const deadline = started + timeoutMs;
+  const remaining = () => deadline - Date.now();
+  const bounded = (cap: number) => Math.max(1, Math.min(cap, remaining()));
 
   const name = `bench-${c.id}`;
-  const imported = await json<{ name: string }>(base, "/api/graphs/import", {
+  const imported = await fetchJson<{ name: string }>(base, "/api/graphs/import", {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ graph: { ...graph, name, goal: c.goal ?? graph.goal, ...(model ? { defaultModel: model } : {}) } }),
-  }).catch((e: unknown) => { throw new Error(`import failed: ${(e as Error).message}`); });
-  await json(base, `/api/graphs/${imported.name}/run`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })
+  }, bounded(30_000)).catch((e: unknown) => { throw new Error(`import failed: ${(e as Error).message}`); });
+  await fetchJson(base, `/api/graphs/${imported.name}/run`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }, bounded(30_000))
     .catch((e: unknown) => { throw new Error(`run start failed: ${(e as Error).message}`); });
 
   let view: LiveView | null = null;
-  const deadline = started + timeoutMs;
-  while (Date.now() < deadline) {
-    view = await json<LiveView>(base, `/api/graphs/${imported.name}`).catch(() => null);
+  while (remaining() > 0) {
+    view = await fetchJson<LiveView>(base, `/api/graphs/${imported.name}`, undefined, bounded(10_000)).catch(() => null);
     if (view?.live && TERMINAL.has(view.live.status)) break;
-    await sleep(250);
+    await sleep(Math.min(250, Math.max(0, remaining())));
   }
 
   const nodes = view?.live?.nodes ?? {};
@@ -98,7 +117,9 @@ async function runCase(base: string, projectDir: string | null, c: BenchCase, mo
     else {
       const dirs = [projectDir, ...Object.values(nodes).map((n) => n.workspaceDir).filter((d): d is string => Boolean(d))];
       const cwd = dirs.find((d) => (c.checks.files ?? []).every((f) => existsSync(join(d, f)))) ?? projectDir;
-      obs.commandExit = await execFileP("sh", ["-c", c.checks.command], { cwd, timeout: 30_000 }).then(() => 0, () => 1);
+      obs.commandExit = remaining() > 0
+        ? await execFileP("sh", ["-c", c.checks.command], { cwd, timeout: bounded(30_000) }).then(() => 0, () => 1)
+        : null;
     }
   }
   if (!view?.live && Date.now() >= deadline) obs.runStatus = null;
@@ -124,41 +145,42 @@ async function main(): Promise<number> {
   if (args.model && !args.server) throw new Error("--model needs --server URL (the model must be configured on that server); use --faux for offline runs");
   if (args.model && !/^[^/\s]+\/\S+$/.test(args.model)) throw new Error(`--model must be "provider/modelId", got "${args.model}"`);
 
-  let selected = loaded.map((e) => e.case);
-  if (args.cases.length) {
-    const unknown = args.cases.filter((id) => !selected.some((c) => c.id === id));
-    if (unknown.length) throw new Error(`unknown case id(s): ${unknown.join(", ")} (see --list)`);
-    selected = selected.filter((c) => args.cases.includes(c.id));
-  } else if (!args.server) {
-    selected = selected.filter((c) => c.faux);
-  }
-  const mode = args.server ? `server ${args.server}${args.model ? ` model ${args.model}` : ""}` : "faux (isolated server)";
-
-  let base = args.server;
-  let projectDir: string | null = null;
-  let close: (() => Promise<void>) | undefined;
-  if (!base) {
-    const { startIsolatedServer } = await import("../e2e/support/server.ts");
-    const server = await startIsolatedServer({});
-    base = server.baseURL;
-    projectDir = server.projectDir;
-    close = () => server.close();
-  }
+  const selected = selectCases(loaded, { wanted: args.cases, server: args.server, model: args.model });
+  const mode = args.server ? `server ${args.server}${args.model ? ` model ${args.model}` : ""}` : "faux (isolated server per case)";
 
   const results: CaseResult[] = [];
-  try {
-    await json(base, "/api/projects").catch((e: unknown) => { throw new Error(`server at ${base} is not healthy: ${(e as Error).message}`); });
-    for (const c of selected) {
-      const timeoutMs = c.timeoutMs ?? (args.server ? 600_000 : 60_000);
-      console.log(`running ${c.id} …`);
-      const result = await runCase(base, projectDir, c, args.model, timeoutMs).catch((e: unknown): CaseResult => ({
-        id: c.id, title: c.title, status: "fail", durationMs: 0, tokens: null, reasons: [(e as Error).message],
-      }));
-      results.push(result);
-      console.log(`  ${result.status} (${(result.durationMs / 1000).toFixed(1)}s)${result.reasons.length ? `: ${result.reasons.join("; ")}` : ""}`);
+  if (args.server) {
+    await fetchJson(args.server, "/api/projects", undefined, 10_000)
+      .catch((e: unknown) => { throw new Error(`server at ${args.server} is not healthy: ${(e as Error).message}`); });
+  }
+  for (const entry of selected) {
+    const c = entry.case;
+    const timeoutMs = c.timeoutMs ?? (args.server ? 600_000 : 60_000);
+    console.log(`running ${c.id} …`);
+    const caseStarted = Date.now();
+    let result: CaseResult;
+    let server: Awaited<ReturnType<typeof import("../e2e/support/server.ts").startIsolatedServer>> | undefined;
+    try {
+      // Faux mode: a fresh isolated server (hence a fresh project dir) per case, so files
+      // left by one case can never satisfy another case's file/command checks.
+      let base = args.server;
+      let projectDir: string | null = null;
+      if (!base) {
+        const { startIsolatedServer } = await import("../e2e/support/server.ts");
+        server = await withTimeout(startIsolatedServer({}), 45_000, "starting isolated server");
+        base = server.baseURL;
+        projectDir = server.projectDir;
+      }
+      await fetchJson(base, "/api/projects", undefined, 10_000)
+        .catch((e: unknown) => { throw new Error(`server at ${base} is not healthy: ${(e as Error).message}`); });
+      result = await runCase(base, projectDir, entry, args.model, timeoutMs);
+    } catch (e) {
+      result = { id: c.id, title: c.title, status: "fail", durationMs: Date.now() - caseStarted, tokens: null, reasons: [(e as Error).message] };
+    } finally {
+      if (server) await withTimeout(server.close(), 15_000, "closing isolated server").catch(() => {});
     }
-  } finally {
-    await close?.().catch(() => {});
+    results.push(result);
+    console.log(`  ${result.status} (${(result.durationMs / 1000).toFixed(1)}s)${result.reasons.length ? `: ${result.reasons.join("; ")}` : ""}`);
   }
 
   const startedAt = new Date().toISOString();
@@ -172,4 +194,5 @@ async function main(): Promise<number> {
   return failed ? 1 : 0;
 }
 
-main().then((code) => { process.exitCode = code; }, (e: unknown) => { console.error((e as Error).message); process.exitCode = 2; });
+const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMain) main().then((code) => { process.exitCode = code; }, (e: unknown) => { console.error((e as Error).message); process.exitCode = 2; });

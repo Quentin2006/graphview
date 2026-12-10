@@ -13,6 +13,7 @@ import { checkAutomation } from "../shared/automations.ts";
 import { HOST_REVIEWS, MODEL_ROLES, PR_BACKENDS, RUN_NUMBER_SPECS, runSettingProblem, type RunSettings } from "../shared/settings.ts";
 import { RUN_ADVANCED_GROUPS, RUN_GROUPS, humanizeBytes, humanizeResumeDelays, mergeSavedRunSetting, parseRunInput, runFieldInfo } from "./runSettings.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
+import { useEscapeClose } from "./modalEscape.ts";
 import { refreshLines } from "./modelRefreshText.ts";
 import { api, projectApi, type GraphSummary, type ProjectSummary } from "./api.ts";
 import type { LibrarySummary } from "../shared/library.ts";
@@ -119,12 +120,10 @@ export function SettingsDialog({ onClose, projectId, initialTab = "models", invo
     void reloadModels();
   }, [reloadSettings, reloadModels]);
 
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
   const invokerElement = useRef<HTMLElement | null>(null);
+  useEscapeClose(onClose);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented) onCloseRef.current();
       // Focus trap (aria-modal, Palette pattern): Tab cycles through the dialog's
       // visible controls only, wrapping from the last back to the first.
       if (e.key !== "Tab") return;

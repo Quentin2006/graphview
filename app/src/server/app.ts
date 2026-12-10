@@ -1577,6 +1577,16 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   app.close = async () => { settingsApi?.dispose(); };
 
   if (staticDir && existsSync(staticDir)) {
+    // The service worker and manifest must revalidate on every load; the worker may control the whole origin.
+    app.use("/sw.js", async (c, next) => {
+      c.header("Cache-Control", "no-cache");
+      c.header("Service-Worker-Allowed", "/");
+      await next();
+    });
+    app.use("/manifest.webmanifest", async (c, next) => {
+      c.header("Cache-Control", "no-cache");
+      await next();
+    });
     app.use("*", serveStatic({ root: staticDir }));
     app.get("*", serveStatic({ path: join(staticDir, "index.html") }));
   }

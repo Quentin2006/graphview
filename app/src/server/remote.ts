@@ -95,14 +95,18 @@ export type HostDecision =
  */
 export function decideHost(config: RemoteConfig, host: string | undefined, userLogin: string | undefined, forwardedHost?: string): HostDecision {
   const name = hostName(host);
+  const login = (userLogin ?? "").trim().toLowerCase();
   // A proxy that rewrote Host to a local name but forwards an allowed remote host is still a remote request.
   const forwarded = (forwardedHost ?? "").split(",")[0]!.trim().toLowerCase().replace(/:\d+$/, "");
   const proxiedRemote = forwarded !== "" && config.enabled && config.hosts.includes(forwarded) && (name === "127.0.0.1" || name === "localhost");
-  if (!proxiedRemote && (name === "127.0.0.1" || name === "localhost" || name === "")) return { kind: "local" };
+  // `tailscale serve` forwards the client-supplied Host unchanged, so a local-looking Host proves nothing
+  // once the proxy has added its identity header: any request carrying one is remote and must pass the
+  // allowlist below. A missing Host counts as local only with remote access off and no identity, so
+  // in-process callers that send no Host (Hono `app.request()` in tests) keep working.
+  if (!proxiedRemote && login === "" && (name === "127.0.0.1" || name === "localhost" || (name === "" && !config.enabled))) return { kind: "local" };
   const target = proxiedRemote ? forwarded : name;
   if (!config.enabled || !config.hosts.includes(target)) return { kind: "refuse", status: 403, reason: "forbidden host" };
   if (config.users.length === 0) return { kind: "refuse", status: 403, reason: "remote access: no allowed users configured" };
-  const login = (userLogin ?? "").trim().toLowerCase();
   if (login === "") return { kind: "refuse", status: 403, reason: "remote access: missing Tailscale identity" };
   if (!config.users.includes(login)) return { kind: "refuse", status: 403, reason: "remote access: user not allowed" };
   return { kind: "remote", allowed: true };

@@ -399,7 +399,10 @@ describe("confined image reading", () => {
     expect(await readFileOrImage(dir, "ref/fake.png", undefined, undefined, { canSee: true })).toMatchObject({ type: "text", text: expect.stringContaining("not really a png") });
     writeFileSync(join(dir, "blob.bin"), Buffer.from([1, 2, 0, 3, 4]));
     await expect(readFileOrImage(dir, "blob.bin", undefined, undefined, { canSee: true })).rejects.toThrow(/looks like a binary file/);
-    await expect(readFileOrImage(dir, "ref", undefined, undefined, { canSee: true })).rejects.toThrow(/directory/);
+    const dirRead = await readFileOrImage(dir, "ref", undefined, undefined, { canSee: true });
+    expect(dirRead).toMatchObject({ type: "text", text: expect.stringContaining('"ref" is a directory. Listing:') });
+    expect(dirRead.type === "text" && dirRead.text).toContain("shot.png");
+    expect(dirRead.type === "text" && dirRead.text).toContain("notes.txt");
   });
 
   it("refuses `..`, absolute paths and symlinks out of the project", async () => {

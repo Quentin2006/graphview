@@ -1,0 +1,236 @@
+{
+  "kind": "eval-suite",
+  "name": "swarm-benchmark",
+  "title": "Swarm benchmark",
+  "description": "The default Graphview benchmark: five small orchestration cases (linear, fork-join merge-all, fork-join pick-one, a loop gate and one Architect goal) run across two variants.",
+  "version": 1,
+  "threshold": 0.75,
+  "variants": [
+    { "id": "default", "label": "Graph default" },
+    { "id": "alternate", "label": "Alternate model", "model": "anthropic/claude-sonnet-4-5" }
+  ],
+  "cases": [
+    {
+      "id": "linear-handoff",
+      "title": "Linear handoff",
+      "timeoutSec": 900,
+      "graph": {
+        "name": "eval-linear-handoff",
+        "goal": "Write a short note about eval runs, then polish it.",
+        "version": 1,
+        "nodes": [
+          {
+            "id": "outline",
+            "title": "Outline",
+            "prompt": "Write a three-bullet outline of a short note about running evals to eval-out/linear/outline.md.",
+            "input": { "files": [] },
+            "output": { "files": ["eval-out/linear/outline.md"], "summary": true }
+          },
+          {
+            "id": "draft",
+            "title": "Draft",
+            "prompt": "Expand the outline into a short note (under 200 words) in eval-out/linear/draft.md.",
+            "input": { "files": ["eval-out/linear/outline.md"] },
+            "output": { "files": ["eval-out/linear/draft.md"], "summary": true }
+          },
+          {
+            "id": "polish",
+            "title": "Polish",
+            "prompt": "Polish the note for clarity and write it to eval-out/linear/final.md.",
+            "input": { "files": ["eval-out/linear/draft.md"] },
+            "output": { "files": ["eval-out/linear/final.md"], "summary": true }
+          }
+        ],
+        "edges": [
+          { "from": "outline", "to": "draft", "label": "eval-out/linear/outline.md" },
+          { "from": "draft", "to": "polish", "label": "eval-out/linear/draft.md" }
+        ]
+      },
+      "checks": [
+        { "id": "status", "kind": "status" },
+        { "id": "final", "kind": "output", "files": ["eval-out/linear/final.md"] },
+        { "id": "final-nonempty", "kind": "command", "command": "test -s eval-out/linear/final.md" }
+      ]
+    },
+    {
+      "id": "fork-join-merge",
+      "title": "Fork-join, merge all",
+      "timeoutSec": 900,
+      "graph": {
+        "name": "eval-fork-merge",
+        "goal": "Write one spec, build the API and UI in parallel, then merge both branches.",
+        "version": 1,
+        "nodes": [
+          {
+            "id": "spec",
+            "title": "Spec",
+            "prompt": "Write a short spec for a tiny key-value API and its UI to eval-out/fork-merge/spec.md.",
+            "input": { "files": [] },
+            "output": { "files": ["eval-out/fork-merge/spec.md"], "summary": true }
+          },
+          {
+            "id": "api",
+            "title": "API",
+            "prompt": "Implement the API side of the spec in eval-out/fork-merge/api.ts.",
+            "input": { "files": ["eval-out/fork-merge/spec.md"] },
+            "output": { "files": ["eval-out/fork-merge/api.ts"], "summary": true }
+          },
+          {
+            "id": "ui",
+            "title": "UI",
+            "prompt": "Implement the UI side of the spec in eval-out/fork-merge/ui.ts.",
+            "input": { "files": ["eval-out/fork-merge/spec.md"] },
+            "output": { "files": ["eval-out/fork-merge/ui.ts"], "summary": true }
+          },
+          {
+            "id": "merge",
+            "title": "Merge branches",
+            "prompt": "Merge the API and UI branches, keeping both files consistent with the spec.",
+            "kind": "join",
+            "join": { "mode": "merge-all" },
+            "input": { "files": ["eval-out/fork-merge/api.ts", "eval-out/fork-merge/ui.ts"] },
+            "output": { "files": ["eval-out/fork-merge/api.ts", "eval-out/fork-merge/ui.ts"], "summary": true }
+          }
+        ],
+        "edges": [
+          { "from": "spec", "to": "api", "label": "eval-out/fork-merge/spec.md", "fork": true },
+          { "from": "spec", "to": "ui", "label": "eval-out/fork-merge/spec.md", "fork": true },
+          { "from": "api", "to": "merge", "label": "eval-out/fork-merge/api.ts" },
+          { "from": "ui", "to": "merge", "label": "eval-out/fork-merge/ui.ts" }
+        ]
+      },
+      "checks": [
+        { "id": "status", "kind": "status" },
+        { "id": "merged", "kind": "output", "files": ["eval-out/fork-merge/api.ts", "eval-out/fork-merge/ui.ts"] },
+        { "id": "merged-nonempty", "kind": "command", "command": "test -s eval-out/fork-merge/api.ts && test -s eval-out/fork-merge/ui.ts" }
+      ]
+    },
+    {
+      "id": "fork-join-pick",
+      "title": "Fork-join, pick one",
+      "timeoutSec": 900,
+      "graph": {
+        "name": "eval-fork-pick",
+        "goal": "Draft two candidate results in parallel and keep the one that follows the plan best.",
+        "version": 1,
+        "nodes": [
+          {
+            "id": "planner",
+            "title": "Planner",
+            "prompt": "Write a short plan for answering: why are deterministic checks preferred in evals? Save it to eval-out/fork-pick/plan.md.",
+            "input": { "files": [] },
+            "output": { "files": ["eval-out/fork-pick/plan.md"], "summary": true }
+          },
+          {
+            "id": "option-a",
+            "title": "Option A",
+            "prompt": "Answer the question in a concise paragraph, following the plan, and write it to eval-out/fork-pick/result.md.",
+            "input": { "files": ["eval-out/fork-pick/plan.md"] },
+            "output": { "files": ["eval-out/fork-pick/result.md"], "summary": true }
+          },
+          {
+            "id": "option-b",
+            "title": "Option B",
+            "prompt": "Answer the question in a concise paragraph, following the plan, and write it to eval-out/fork-pick/result.md (take a different angle from a plain restatement).",
+            "input": { "files": ["eval-out/fork-pick/plan.md"] },
+            "output": { "files": ["eval-out/fork-pick/result.md"], "summary": true }
+          },
+          {
+            "id": "pick",
+            "title": "Pick one",
+            "prompt": "Pick the branch whose result follows the plan most closely.",
+            "kind": "join",
+            "join": { "mode": "pick-one", "pickBy": "agent", "criteria": "The result that follows the plan most closely and answers the question clearly." },
+            "input": { "files": ["eval-out/fork-pick/result.md"] },
+            "output": { "files": ["eval-out/fork-pick/result.md"], "summary": true }
+          }
+        ],
+        "edges": [
+          { "from": "planner", "to": "option-a", "label": "eval-out/fork-pick/plan.md", "fork": true },
+          { "from": "planner", "to": "option-b", "label": "eval-out/fork-pick/plan.md", "fork": true },
+          { "from": "option-a", "to": "pick", "label": "eval-out/fork-pick/result.md" },
+          { "from": "option-b", "to": "pick", "label": "eval-out/fork-pick/result.md" }
+        ]
+      },
+      "checks": [
+        { "id": "status", "kind": "status" },
+        { "id": "chosen", "kind": "output", "files": ["eval-out/fork-pick/result.md"] },
+        { "id": "chosen-nonempty", "kind": "command", "command": "test -s eval-out/fork-pick/result.md" }
+      ]
+    },
+    {
+      "id": "loop-gate",
+      "title": "Loop gate repairs a failing check",
+      "timeoutSec": 1200,
+      "graph": {
+        "name": "eval-loop-gate",
+        "goal": "Build a file until its check passes, then finish.",
+        "version": 1,
+        "nodes": [
+          {
+            "id": "plan",
+            "title": "Plan",
+            "prompt": "Write a one-line plan for producing eval-out/loop-gate/build.md with the word ready in it. Save the plan to eval-out/loop-gate/plan.md.",
+            "input": { "files": [] },
+            "output": { "files": ["eval-out/loop-gate/plan.md"], "summary": true }
+          },
+          {
+            "id": "build",
+            "title": "Build",
+            "prompt": "Write eval-out/loop-gate/build.md from the plan. The file must contain the word ready. If the output check fails, read the failure and repair the file.",
+            "input": { "files": ["eval-out/loop-gate/plan.md"] },
+            "output": {
+              "files": ["eval-out/loop-gate/build.md"],
+              "summary": true,
+              "check": "grep -q ready eval-out/loop-gate/build.md"
+            }
+          },
+          {
+            "id": "gate",
+            "title": "Gate",
+            "prompt": "Check eval-out/loop-gate/build.md. Choose pass when it contains the word ready, otherwise choose again.",
+            "kind": "condition",
+            "condition": {
+              "routes": [
+                { "name": "pass", "description": "the build file contains ready" },
+                { "name": "again", "description": "the build file needs another iteration" }
+              ],
+              "default": "pass"
+            },
+            "input": { "files": [] },
+            "output": { "files": [], "summary": true }
+          },
+          {
+            "id": "finish",
+            "title": "Finish",
+            "prompt": "Write a completion note from the accepted build to eval-out/loop-gate/finish.md.",
+            "input": { "files": ["eval-out/loop-gate/build.md"] },
+            "output": { "files": ["eval-out/loop-gate/finish.md"], "summary": true }
+          }
+        ],
+        "edges": [
+          { "from": "plan", "to": "build", "label": "eval-out/loop-gate/plan.md" },
+          { "from": "build", "to": "gate", "label": "eval-out/loop-gate/build.md" },
+          { "from": "gate", "to": "finish", "label": "accepted build", "route": "pass" },
+          { "from": "gate", "to": "build", "label": "needs another iteration", "route": "again" }
+        ]
+      },
+      "checks": [
+        { "id": "status", "kind": "status" },
+        { "id": "finished", "kind": "output", "files": ["eval-out/loop-gate/finish.md"] },
+        { "id": "repaired", "kind": "command", "command": "grep -q ready eval-out/loop-gate/build.md" }
+      ]
+    },
+    {
+      "id": "architect-goal",
+      "title": "Architect goal case",
+      "goal": "Create a two-node graph that writes a short summary of this benchmark to eval-out/architect/REPORT.md and finishes. Node one drafts the summary; node two reviews it. Declare eval-out/architect/REPORT.md as the final output.",
+      "timeoutSec": 1800,
+      "checks": [
+        { "id": "status", "kind": "status" },
+        { "id": "report", "kind": "output", "files": ["eval-out/architect/REPORT.md"] },
+        { "id": "report-nonempty", "kind": "command", "command": "test -s eval-out/architect/REPORT.md" }
+      ]
+    }
+  ]
+}

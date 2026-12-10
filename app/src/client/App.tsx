@@ -24,7 +24,7 @@ import { useModels } from "./settingsApi.ts";
 import { Icon, Sidebar, type ActivityRow, type NotifyState } from "./Sidebar.tsx";
 import { Palette, type PaletteAction } from "./Palette.tsx";
 import { usageAmountLabel, usageTitle } from "./kinds.ts";
-import { isNeverRunGraph, searchGraphs, splitFlatGraphs } from "./sidebarOrder.ts";
+import { isNeverRunGraph, pruneProjectLists, searchGraphs, splitFlatGraphs } from "./sidebarOrder.ts";
 import type { LibrarySummary, PartEntry } from "../shared/library.ts";
 import type { Graph } from "../shared/types.ts";
 
@@ -960,6 +960,19 @@ export function App() {
     document.addEventListener("visibilitychange", poll);
     return () => { clearInterval(timer); document.removeEventListener("visibilitychange", poll); };
   }, [pollKey, refreshProjectGraphs, refreshProjects, refresh]);
+
+  // A missing folder (or a project removed in another tab) leaves the poll key, so its
+  // graph list is never refreshed again: drop it, or its last needYou/failed counts stay
+  // lit in the tab title and rail alert forever. Deleting the request token also drops
+  // any response still in flight for that project.
+  useEffect(() => {
+    const keep = new Set(pollKey ? pollKey.split("|") : []);
+    setGraphsByProject((m) => {
+      const next = pruneProjectLists(m, keep);
+      if (next !== m) for (const id of Object.keys(m)) if (!keep.has(id)) graphRequests.current.delete(id);
+      return next;
+    });
+  }, [pollKey]);
 
   // A folder moved/added while away shows up on return, even when no project poll is running.
   // stale SSE: also recreate the (CLOSED) EventSource — one attempt per focus, no loop.

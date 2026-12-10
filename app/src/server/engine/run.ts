@@ -39,6 +39,7 @@ import {
   mergeInLane, mergeIntoTarget, rewindLane, stashLane, syncRemoteBranch, systemGitRunner, type GitRunner,
 } from "./gitflow.ts";
 import { detectUnsavedWork, type UnsavedItem } from "./finish-guard.ts";
+import { ensureLaneDeps } from "./deps-cache.ts";
 import {
   createPr, detectGitHub, findGraphPr, mergePr, pushBranch, systemGhRunner, waitForMergeability, type GraphPullRequest, type GhRunner,
 } from "./github.ts";
@@ -1789,6 +1790,12 @@ export function createRunEngine(opts: RunEngineOptions): {
       r.inputsMerged = true;
       r.mergeConflict = null;
     }, ctx);
+    // Host lanes only: prepare dependencies from the shared cache (or one npm ci) now that
+    // inputs are merged. Container lanes keep installing inside their container — the cache
+    // is not mounted there (see docs/container-isolation.md). Best-effort: never blocks.
+    if (isolation !== "container") {
+      await ensureLaneDeps({ laneDir: dir, dataDir }).catch(() => undefined);
+    }
     // Lane prepared, inputs merged, before any conversation: checkpoint the attempt's start
     // (the deferred-conflict returns above skip this — a conflicted tree is never committed).
     await checkpointLane(name, nodeId, "start");

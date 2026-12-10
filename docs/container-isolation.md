@@ -35,6 +35,35 @@ The sections below are the specification. Where the implementation deliberately 
   the old commit-tool candidate logic remains only for replaying pre-existing run states.
   `approve: false` still gates the final graph-PR merge through the inbox.
 
+## Dependency cache (host lanes, E1 / BUG-6)
+
+Host-isolation lanes no longer each pay a full install. When a host lane is prepared
+(`prepareNodeLane` in `run.ts`, after inputs are merged) and has no `node_modules`,
+the engine calls `ensureLaneDeps` (`app/src/server/engine/deps-cache.ts`):
+
+* Key: `sha256(package-lock.json + package.json)` of the lane tree; entries live in
+  `<dataDir>/deps/<hash>/` with a `.complete` marker. Changing the lockfile (or
+  `package.json`) is a different key, so stale entries are simply never read again.
+* Hit: `node_modules` trees are **copied** from the entry into the lane. Copies, not
+  the legacy fork path's symlinks (`linkDeps`): lane commits use plain `git add -A`,
+  which would record an outside symlink as a change, and a shared symlink would let
+  one lane's install mutate the others.
+* Miss: `npm ci` runs once in the lane under a cross-process file lock
+  (`<hash>.lock`, so concurrent lanes cannot corrupt or duplicate the entry); the
+  result is staged in a sibling temp dir and atomically renamed into place.
+  Failures are best-effort — prep never blocks on them and the agent can install
+  itself. Only a root `package-lock.json` participates; other managers/trees are
+  left to the agent.
+* Bound: after each publish, oldest entries are pruned down to 3. Delete
+  `<dataDir>/deps` any time to reset manually.
+
+Container lanes are unchanged: the cache is not mounted into containers because
+host-built `node_modules` may contain platform-specific binaries that do not run
+in the image, and a read-only mount would need container-fingerprint/mount changes
+in `podman.ts`. Container agents keep installing in their own clone.
+
+---
+
 ## 0. Scope and the agreed decisions (unchanged)
 
 A. **Isolation.** Every agent, command and join node runs in a rootless Podman container by

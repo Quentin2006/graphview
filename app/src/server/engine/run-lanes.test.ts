@@ -434,7 +434,7 @@ it("refuses to rewind a done node (downstream may have built on it)", async () =
   expect(git(["show", "gv/g/main:out.txt"])).toBe("modified");
 }, 90_000);
 
-it("a Run started during rewind's git ops aborts the rewind without discarding the node", async () => {
+it("a Run started during rewind's git ops does not lose the rewind or corrupt the lane", async () => {
   let armed = false;
   let gateUsed = false;
   let notifyGate!: () => void;
@@ -443,10 +443,10 @@ it("a Run started during rewind's git ops aborts the rewind without discarding t
   const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
   const realRunner = gitflow.systemGitRunner;
   vi.spyOn(gitflow, "systemGitRunner").mockImplementation(async (args, cwd, env, opts) => {
-    if (armed && !gateUsed && args[0] === "config" && args.includes("--get-regexp") && cwd.includes("lanes")) {
+    if (armed && !gateUsed && args[0] === "reset" && cwd.includes("lanes")) {
       gateUsed = true;
       notifyGate();
-      await gate; // held inside rewindLane's config scrub, before any reset
+      await gate; // held on rewindLane's reset --hard, after the claim commit
     }
     return realRunner(args, cwd, env, opts);
   });
@@ -463,33 +463,34 @@ it("a Run started during rewind's git ops aborts the rewind without discarding t
   expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
   const convAtPause = (await view("g"))!.nodes.b.conversationId;
   expect(convAtPause).not.toBeNull();
-  // Start the rewind, hold it inside its first git call, then start the run underneath it.
+  const laneDir = (await view("g"))!.nodes.b.workspaceDir!;
+  expect(readFileSync(join(laneDir, "out.txt"), "utf8")).toBe("modified");
+  // Start the rewind, hold it on its reset, then start the run underneath it.
   armed = true;
   const rewindPromise = post("/api/graphs/g/nodes/b/rewind");
-  await Promise.race([gateHit, sleep(10_000).then(() => { throw new Error("rewind never reached its git ops"); })]);
+  await Promise.race([gateHit, sleep(10_000).then(() => { throw new Error("rewind never reached its reset"); })]);
   // Direct engine call, bypassing the HTTP route's per-graph key: the Architect's run tools reach
   // startRun this way, which is how a Run can start underneath an in-flight rewind.
   expect(await engine!.run.startRun("g")).toEqual({ ok: true });
-  // Wait until the resumed node has actually been started (running, parked on a question, or done).
-  await until("b started after resume", async () => {
-    const v = await view("g");
-    return v && (v.nodes.b?.status === "running" || v.nodes.b?.status === "done" ||
-      v.inbox.some((i) => i.kind === "question" && !i.resolved && i.node === "b")) ? v : null;
-  });
+  await until("graph running under rewind", async () => ((await view("g"))?.status === "running") ? true : null);
+  await sleep(300); // let scheduler passes run: b must stay parked on the rewind claim, not start
+  expect((await view("g"))!.nodes.b.status).toBe("waiting");
   releaseGate();
   const rewound = await rewindPromise;
-  expect(rewound.status).toBe(409);
-  expect(rewound.body.errors[0]).toMatch(/changed while rewinding|changed while rewind was starting/);
-  // The node the Run started was not discarded: its conversation survives and it reaches done.
-  const doneB = await until("b done after resume", async () => {
+  expect(rewound.status).toBe(200);
+  expect(readFileSync(join(laneDir, "out.txt"), "utf8")).toBe("original");
+  expect((await view("g"))!.nodes.b.conversationId).toBeNull();
+  // The run that started underneath now starts b fresh on the rewound tree, and b completes.
+  const doneB = await until("b done after rewind", async () => {
     const v = await view("g");
     const q = v?.inbox.find((i) => i.kind === "question" && !i.resolved && i.node === "b");
     if (q) await post("/api/graphs/g/nodes/b/answer", { taskId: q.taskId, text: "go" });
     if (v?.nodes.b?.status === "done") return v;
-    if (v && v.nodes.b?.status !== "running" && !q) throw new Error(`b stuck: ${JSON.stringify({ b: v.nodes.b, inbox: v.inbox.map((i) => [i.kind, i.node, i.resolved]) })}`);
+    if (v && v.nodes.b?.status === "waiting" && v.status !== "running" && !q) throw new Error(`b stuck: ${JSON.stringify({ b: v.nodes.b, status: v.status })}`);
     return null;
-  });
-  expect(doneB.nodes.b.conversationId).toBe(convAtPause);
+  }, 60_000);
+  expect(doneB.nodes.b.conversationId).not.toBe(convAtPause);
+  expect(git(["show", "gv/g/main:out.txt"])).toBe("modified");
 }, 90_000);
 
 it("refuses to rewind a host node", async () => {

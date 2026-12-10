@@ -328,6 +328,8 @@ export type NodeRunRec = {
   checkpointLastSha: string | null;
   /** Last terminal lifecycle hook fired for this node (persisted dedupe across restarts); null/absent = none. */
   terminalHook?: { seq: number; event: string } | null;
+  /** A rewind claimed this node (seq bumped) and is running its git ops; the scheduler must not start it. */
+  rewinding?: boolean;
 };
 
 
@@ -568,6 +570,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     checkpointLastSha: r.checkpointLastSha ?? null,
     terminalHook: r.terminalHook && typeof r.terminalHook === "object" && typeof r.terminalHook.seq === "number"
       ? { seq: r.terminalHook.seq, event: String(r.terminalHook.event ?? "") } : null,
+    rewinding: r.rewinding ?? false,
     route: kind === "condition" ? r.route ?? null : null,
   };
 }
@@ -1233,6 +1236,9 @@ export function createRunEngine(opts: RunEngineOptions): {
   };
   const isSuperseded = (name: string, nodeId: string, seq: number): boolean =>
     (supersededSeqs.get(`${name}/${nodeId}`) ?? -1) >= seq;
+  // Nodes with a rewind claim whose git ops are in flight in THIS process. The persisted `rewinding`
+  // flag alone would strand the node forever after a crash between claim and final commit.
+  const rewindingInFlight = new Set<string>();
 
   /** Abort every registered subagent/reviewer child spawned by this conversation, then drop its registry entry. */
   async function abortRegisteredChildren(parentConvId: number): Promise<void> {
@@ -4312,6 +4318,7 @@ Do the work now.`;
           if (nodeKind(node) === "milestone" && !milestoneReady(graph, node.id, liveDoc)) continue;
           const previous = liveDoc.nodes[node.id];
           if (liveDoc.status !== "running" || previous?.status !== "waiting") continue;
+          if (previous?.rewinding && rewindingInFlight.has(`${name}/${node.id}`)) continue;
           if (previous?.failure && previous.notifyKey && previous.conversationId !== null && !previous.resumeNote) {
             const settled = await runtime.readSignal(SubmissionSettled, previous.notifyKey, context);
             if (settled?.kind !== "value") continue;
@@ -4339,7 +4346,7 @@ Do the work now.`;
             if (d.status !== "running" || prev?.status !== "waiting" || prev.seq !== previous.seq) return;
             d.nodes[node.id] = {
               ...prev,
-              failure: null, status: "running", submitted: false, seq,
+              failure: null, status: "running", submitted: false, seq, rewinding: false,
               notifyKey: `node.${node.id}.${seq}`,
               kind, workspace, workspaceDir,
               attempt: Math.max(1, prev.attempt), maxAttempts: runSettings().maxAttempts,
@@ -4724,6 +4731,8 @@ Do the work now.`;
       const rec = doc?.nodes[node];
       if (!doc || !rec || (rec.status === "running" && !opts?.fresh) || doc.status === "finished")
         return { ok: false, error: `node "${node}" cannot be retried now` };
+      if (rec.rewinding && rewindingInFlight.has(`${name}/${node}`))
+        return { ok: false, error: `node "${node}" is being rewound — try again when it finishes` };
       if (rec.lane && Object.entries(doc.nodes).some(([id, r]) => id !== node && r.lane === rec.lane && r.status === "running"))
         return { ok: false, error: "Another running node is using this lane." };
       const graph = await readGraph(name);
@@ -4862,6 +4871,8 @@ Do the work now.`;
       }
       if (doc.status === "running") return { ok: false, error: "the graph is running — pause it before running from here" };
       if (doc.status === "finished") return { ok: false, error: `node "${node}" cannot be run from here now` };
+      if (doc.nodes[node]?.rewinding && rewindingInFlight.has(`${name}/${node}`))
+        return { ok: false, error: `node "${node}" is being rewound — try again when it finishes` };
       // Transitive downstream closure over forward edges (back edges are loops, not downstream).
       const forward = withoutBackEdges(graph);
       const reset = [node];
@@ -4938,49 +4949,67 @@ Do the work now.`;
       const startSha = rec.checkpointStartSha;
       if (!startSha)
         return { ok: false, error: `node "${node}" has no checkpoint for its current attempt yet` };
-      // Supersede + abort FIRST (like retryNode), then recheck seq/status before any git work: a Run
-      // started in the meantime (seq bump / running graph / lane-mate running) aborts the rewind
-      // with no lane touched. The final commit rechecks again before recording anything.
+      // Supersede + abort FIRST (like retryNode), then CLAIM the node in a guarded commit BEFORE any
+      // git work: seq bumps to the claim token and `rewinding` makes the scheduler skip the node, so
+      // a Run started during the git ops cannot start work on the lane underneath the reset. Losing
+      // the claim aborts with no lane touched; winning it means the final commit (guarded on the
+      // claim token) cannot lose to that Run.
       const seq0 = rec.seq;
       const status0 = rec.status;
+      const claimSeq = seq0 + 1;
+      const flightKey = `${name}/${node}`;
       // On any abort below, undo the supersede mark: a Run that started underneath us may be
       // reusing this very seq (resumeNote path), and a stale mark would strand it unsubmitted.
       const unmarkSuperseded = (): void => {
-        const key = `${name}/${node}`;
-        if (supersededSeqs.get(key) === seq0) supersededSeqs.delete(key);
+        if (supersededSeqs.get(flightKey) === seq0) supersededSeqs.delete(flightKey);
       };
       markSuperseded(name, node, seq0);
       await abortConversation(rec);
-      const recheck = async (): Promise<boolean> => {
-        const now = await readRun(name);
-        const r = now?.nodes[node];
-        if (!now || !r || r.seq !== seq0 || r.status !== status0) return false;
-        if (now.status === "running") return false;
-        if (r.lane && Object.entries(now.nodes).some(([id, x]) => id !== node && x.lane === r.lane && x.status === "running")) return false;
+      const claimed = await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const r = d.nodes[node];
+        if (!r || r.seq !== seq0 || r.status !== status0 || r.rewinding) return false;
+        if (d.status === "running") return false;
+        if (r.lane && Object.entries(d.nodes).some(([id, x]) => id !== node && x.lane === r.lane && x.status === "running")) return false;
+        r.seq = claimSeq;
+        r.notifyKey = `node.${node}.${claimSeq}`;
+        r.rewinding = true;
         return true;
-      };
-      if (!(await recheck())) {
+      }, ctx);
+      if (!claimed) {
         unmarkSuperseded();
         await wakeRun(name).catch(() => {});
         return { ok: false, error: `node "${node}" changed while rewind was starting; nothing was rewound. Pause the run and try again.` };
       }
+      rewindingInFlight.add(flightKey);
+      const unclaim = (): void => { rewindingInFlight.delete(flightKey); };
       const rewound = await rewindLane({ laneDir: rec.workspaceDir, sha: startSha, runner: gitRunner });
-      if (!rewound.ok) { unmarkSuperseded(); await wakeRun(name).catch(() => {}); return { ok: false, error: rewound.error }; }
+      if (!rewound.ok) {
+        unclaim();
+        // Roll the claim back so the node resumes exactly as it was before the attempt.
+        await harness.commit(async (tx) => {
+          const r = (await runDoc(tx, name)).nodes[node];
+          if (!r || r.seq !== claimSeq || !r.rewinding) return;
+          r.seq = seq0; r.notifyKey = rec.notifyKey; r.rewinding = false;
+        }, ctx).catch(() => {});
+        unmarkSuperseded();
+        await wakeRun(name).catch(() => {});
+        return { ok: false, error: rewound.error };
+      }
       const folded = rec.conversationId !== null ? await foldedArchivedUsage(name, node, rec.conversationId) : null;
       const committed = await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         const r = d.nodes[node];
-        if (!r || r.seq !== seq0 || r.status !== status0) return false;
+        if (!r || r.seq !== claimSeq || r.status !== status0 || !r.rewinding) return false;
         // Fresh-retry handling: the conversation is discarded (usage folded), the node waits
         // retry-ready, and the next start is a first message carrying the rewind note. The
         // attempt is NOT advanced here — Retry (or Run) composes with the restored tree.
         r.status = "waiting";
+        r.rewinding = false;
         r.route = null;
         r.routeReason = null;
         r.loopPending = false;
         r.submitted = false;
-        r.seq = seq0 + 1;
-        r.notifyKey = `node.${node}.${seq0 + 1}`;
         r.conversationId = null;
         if (folded) { r.usageArchived = folded; r.usage = folded; }
         r.freshNext = true;
@@ -4997,11 +5026,17 @@ Do the work now.`;
         for (const item of d.inbox) if (item.node === node && !item.resolved) item.resolved = true;
         return true;
       }, ctx);
+      unclaim();
       if (!committed) {
+        // The lane was already reset, so "nothing was rewound" would lie: put the pre-rewind
+        // tree back (the attempt's last checkpoint) and say what happened.
+        if (rec.checkpointLastSha && rec.checkpointLastSha !== startSha)
+          await rewindLane({ laneDir: rec.workspaceDir, sha: rec.checkpointLastSha, runner: gitRunner }).catch(() => {});
         unmarkSuperseded();
         await wakeRun(name).catch(() => {});
-        return { ok: false, error: `node "${node}" changed while rewinding; the rewind was not recorded.` };
+        return { ok: false, error: `node "${node}" changed while rewinding; the lane was already reset, so the pre-rewind tree was restored and the rewind was not recorded. Pause the run and try again.` };
       }
+      await wakeRun(name).catch(() => {}); // a Run started during the git ops is parked on this claim
       return { ok: true };
     },
 

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { FileCredentialStore } from "./credentials.ts";
-import { listFilesTool, readFileTool, searchTool } from "./confined.ts";
+import { listFilesTool, nodeReadFile, readFileTool, searchTool, setNodeFileRoots } from "./confined.ts";
 import { buildRunArgs } from "./podman.ts";
 import { capReport } from "./inspect.ts";
 import { buildItems } from "./items.ts";
@@ -77,6 +77,31 @@ describe("limits are read when used", () => {
     setRunSettings({ listMaxFiles: 10, walkMaxFiles: 100 });
     setRunSettings(undefined);
     expect(await searchTool(dir, "match")).not.toMatch(/stopped at/);
+  });
+
+  it("honours a readMaxBytes above the old 4 MB window and marks a truncated read window", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gv-run-settings-bigread-"));
+    const line = "x".repeat(99) + "\n"; // 100 bytes per line
+    writeFileSync(join(dir, "big.txt"), line.repeat(50_000)); // exactly 5,000,000 bytes
+    writeFileSync(join(dir, "bigger.txt"), line.repeat(60_000)); // 6,000,000 bytes: past the read window
+    setNodeFileRoots(99127, { readRoots: [dir], writeRoots: [dir] });
+    try {
+      setRunSettings({ readMaxBytes: 5_000_000, readMaxLines: 100_000 });
+      const out = await readFileTool(dir, "big.txt");
+      // Without the fix the window stopped at 4,000,000 bytes: 40,001 numbered lines and no marker at all.
+      expect(out.split("\n").filter((l) => /^\d+\t/.test(l)).length).toBeGreaterThan(40_001);
+      expect(out).toMatch(/… output cut at 5000000 bytes; continue with offset=\d+/);
+      const cont = Number(/continue with offset=(\d+)/.exec(out)![1]);
+      expect(await readFileTool(dir, "big.txt", cont)).toContain("50000\t");
+      // An offset past the window must say the read was truncated, not claim the file is empty/short.
+      const past = await readFileTool(dir, "bigger.txt", 60_000);
+      expect(past).toMatch(/… read truncated at 5000000 of 6000000 bytes/);
+      expect(past).not.toMatch(/empty file or offset past the end/);
+      expect(await nodeReadFile(99127, "bigger.txt", 60_000)).toMatch(/… read truncated at 5000000 of 6000000 bytes/);
+    } finally {
+      setNodeFileRoots(99127, undefined);
+      setRunSettings(undefined);
+    }
   });
 
   it("container ports", () => {

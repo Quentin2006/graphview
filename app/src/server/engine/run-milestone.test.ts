@@ -1,13 +1,31 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { agent, deliveryFixture, edge, graphOf, milestone, until } from "../testing/delivery.ts";
 import { setRunSettings } from "./settings.ts";
+import { systemGitRunner, type GitRunner } from "./gitflow.ts";
+import type { CliRunner } from "./podman.ts";
 
 let fixture: ReturnType<typeof deliveryFixture>;
 afterEach(async () => { await fixture?.dispose(); vi.unstubAllEnvs(); });
 
 const withReview = (review = milestone("m")) => graphOf([agent("a", "WRITE a.txt|visible diff; SUBMIT", ["a.txt"]), review], [edge("a", "m")]);
+
+/** The next open held gate for node m after `firstId` was decided; throws fast if the run ends instead. */
+const parkedAgain = (firstId: string) => until("re-parked gate for edited check", async () => {
+  const v = await fixture.view();
+  const item = v?.inbox.find((i) => i.kind === "held" && !i.resolved && i.node === "m" && i.id !== firstId);
+  if (item) return item;
+  if (v && ["done", "attention"].includes(v.status)) throw new Error(`run ended without re-parking: ${JSON.stringify(v.inbox)}`);
+  return undefined;
+});
+
+/** Rewrite node m's check in graph.json, as edit_graph can while the node is parked. */
+const editCheck = (check: string) => {
+  const saved = JSON.parse(readFileSync(join(fixture.repo, ".graph", "delivery", "graph.json"), "utf8"));
+  saved.nodes.find((n: any) => n.id === "m").output.check = check;
+  writeFileSync(join(fixture.repo, ".graph", "delivery", "graph.json"), JSON.stringify(saved));
+};
 
 it("shows the full graph diff in its visible review conversation, then waits for Allow", async () => {
   fixture = deliveryFixture(withReview());
@@ -223,12 +241,12 @@ it("a risky-check Allow does not count for the host fallback: the fallback parks
   await fixture.open();
   await fixture.start();
   const risky = await fixture.inbox("m", "held");
-  expect(risky.id).toMatch(/^held-check-\d+$/);
+  expect(risky.id).toMatch(/^held-check-\d+-[0-9a-f]+$/);
   expect(risky.reason).toBe("risky check command");
   await fixture.engine.run.decideHeld("delivery", "m", risky.taskId!, true);
   // Container unavailable: the host fallback must park on its OWN gate, not reuse the Allow above.
   const fallback = await fixture.inbox("m", "held", risky.id);
-  expect(fallback.id).toMatch(/^held-check-host-\d+$/);
+  expect(fallback.id).toMatch(/^held-check-host-\d+-[0-9a-f]+$/);
   expect(fallback.reason).toMatch(/container unavailable/);
   // Parked at the fallback gate: the host check has not run yet (no failure raised).
   expect((await fixture.view())?.inbox.some((i) => i.kind === "raise")).toBe(false);
@@ -236,6 +254,50 @@ it("a risky-check Allow does not count for the host fallback: the fallback parks
   const run = await fixture.done();
   expect(run.nodes.m.status).toBe("done");
   expect(fixture.git(["show", "main:a.txt"])).toBe("visible diff");
+});
+
+it("re-parks a risky check whose command changed while its gate was open, instead of reusing the Allow", async () => {
+  setRunSettings({ raiseAfter: 1, mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.output.check = "rm -rf scratch; echo check-c1";
+  fixture = deliveryFixture(withReview(m));
+  await fixture.open();
+  await fixture.start();
+  const first = await fixture.inbox("m", "held");
+  expect(first.text).toBe("rm -rf scratch; echo check-c1");
+  editCheck("rm -rf scratch; echo check-c2");
+  await fixture.engine.run.decideHeld("delivery", "m", first.taskId!, true);
+  // The C1 Allow must not carry over: the edited command parks on its own gate, unrun.
+  const second = await parkedAgain(first.id);
+  expect(second.text).toBe("rm -rf scratch; echo check-c2");
+  expect(fixture.podman.execs.some((e) => e.join(" ").includes("check-c2"))).toBe(false);
+  await fixture.engine.run.decideHeld("delivery", "m", second.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  expect(fixture.podman.execs.some((e) => e.join(" ").includes("echo check-c2"))).toBe(true);
+  expect(fixture.podman.execs.some((e) => e.join(" ").includes("echo check-c1"))).toBe(false);
+});
+
+it("re-parks the milestone host fallback when the check changed after its gate opened", async () => {
+  setRunSettings({ raiseAfter: 1, mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.output.check = "echo host-c1; false";
+  fixture = deliveryFixture(withReview(m));
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  await fixture.open();
+  await fixture.start();
+  const first = await fixture.inbox("m", "held");
+  expect(first.text).toBe("echo host-c1; false");
+  editCheck("echo host-c2; false");
+  await fixture.engine.run.decideHeld("delivery", "m", first.taskId!, true);
+  const second = await parkedAgain(first.id);
+  expect(second.text).toBe("echo host-c2; false");
+  await fixture.engine.run.decideHeld("delivery", "m", second.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m).toMatchObject({ status: "held", checkFailures: 1 });
+  const raise = run.inbox.find((i) => i.kind === "raise");
+  expect(raise).toMatchObject({ reason: "check-failed", text: expect.stringContaining("host-c2") });
+  expect(raise!.text).not.toContain("host-c1");
 });
 
 it("fails the milestone check without running it on the host when the fallback is denied", async () => {
@@ -349,6 +411,151 @@ it("refuses a resolver submit whose check wrote files outside the conflicted set
   expect(fixture.git(["show", "gv/delivery/main:same.txt"])).not.toBe("RESOLVED");
   expect(() => fixture.git(["show", "gv/delivery/main:extra-check.txt"])).toThrow();
 });
+
+const checkedAgent = (plan: string) => agent("a", plan, ["a.txt"], {
+  output: { files: ["a.txt"], summary: true, check: "grep -qx good a.txt" },
+});
+
+it("re-prompts normally when a failed check follow-up actually edits files", async () => {
+  setRunSettings({ raiseAfter: 10, mergeNeedsApproval: false });
+  fixture = deliveryFixture(graphOf([
+    checkedAgent("WRITE a.txt|bad; SUBMIT; WRITE a.txt|bad-again; SUBMIT; WRITE a.txt|good; SUBMIT"),
+  ]));
+  await fixture.open();
+  await fixture.start();
+  const run = await fixture.done();
+  expect(run.status).toBe("done");
+  expect(run.nodes.a).toMatchObject({ status: "done", checkFailures: 2 });
+  expect(run.nodes.a.noProgressChecks ?? 0).toBe(0);
+  expect(run.inbox.filter((i) => i.kind === "raise" && !i.resolved)).toEqual([]);
+  const users = (await fixture.engine.items(run.nodes.a.conversationId!)).items
+    .filter((i) => i.kind === "user").map((i) => String((i as any).text ?? ""));
+  expect(users.some((t) => t.includes("made no file changes"))).toBe(false);
+});
+
+it("escalates after two consecutive check failures with no file changes", async () => {
+  setRunSettings({ raiseAfter: 10, mergeNeedsApproval: false });
+  fixture = deliveryFixture(graphOf([
+    checkedAgent("WRITE a.txt|bad; SUBMIT; SUBMIT; SUBMIT"),
+  ]));
+  await fixture.open();
+  await fixture.start();
+  const run = await fixture.done();
+  expect(run.nodes.a).toMatchObject({ status: "held", checkFailures: 3, noProgressChecks: 2 });
+  expect(run.nodes.a.lastCheckFailSha).toBeTruthy();
+  expect(run.inbox.find((i) => i.kind === "raise")).toMatchObject({
+    reason: "check-failed", text: expect.stringContaining("No progress"),
+  });
+  const users = (await fixture.engine.items(run.nodes.a.conversationId!)).items
+    .filter((i) => i.kind === "user").map((i) => String((i as any).text ?? ""));
+  expect(users.some((t) => t.includes("made no file changes"))).toBe(true);
+});
+
+it("resets the no-progress breaker after a fresh retry starts a new attempt", async () => {
+  setRunSettings({ raiseAfter: 10, mergeNeedsApproval: false });
+  fixture = deliveryFixture(graphOf([
+    checkedAgent("WRITE a.txt|bad; SUBMIT; SUBMIT; SUBMIT; WRITE a.txt|good; SUBMIT"),
+  ]));
+  await fixture.open();
+  await fixture.start();
+  const held = await fixture.inbox("a", "raise");
+  expect(held.reason).toBe("check-failed");
+  // Give the new attempt a plan that succeeds on its second try (the old plan would loop again).
+  fixture.graph.nodes[0].prompt = "DIRECTIVE: WRITE a.txt|bad; SUBMIT; SUBMIT; WRITE a.txt|good; SUBMIT";
+  const saved = JSON.parse(readFileSync(join(fixture.repo, ".graph", "delivery", "graph.json"), "utf8"));
+  saved.nodes[0].prompt = fixture.graph.nodes[0].prompt;
+  writeFileSync(join(fixture.repo, ".graph", "delivery", "graph.json"), JSON.stringify(saved));
+  expect((await fixture.post("/nodes/a/retry", { fresh: true })).status).toBe(200);
+  // New attempt, fresh conversation: the plan replays — first submit records a fresh marker
+  // (no raise), the next no-edit submit is only the first no-progress strike, then the
+  // edited submit passes. Without the reset the first post-retry failure would re-raise.
+  const run = await fixture.done();
+  expect(run.status).toBe("done");
+  expect(run.nodes.a.status).toBe("done");
+  expect(run.nodes.a.noProgressChecks ?? 0).toBe(0);
+  expect(run.inbox.filter((i) => i.kind === "raise" && !i.resolved)).toEqual([]);
+});
+
+it("does not hang or follow non-regular untracked entries when fingerprinting", async () => {
+  setRunSettings({ raiseAfter: 10, mergeNeedsApproval: false });
+  fixture = deliveryFixture(graphOf([
+    checkedAgent("WRITE a.txt|bad; BASH mkfifo pipe1 && ln -s /dev/zero zero-link && ln -s pipe1 pipe-link; SUBMIT; SUBMIT; SUBMIT"),
+  ]));
+  await fixture.open();
+  await fixture.start();
+  const run = await fixture.done();
+  expect(run.nodes.a).toMatchObject({ status: "held", checkFailures: 3, noProgressChecks: 2 });
+});
+
+it("never escalates on an unknown digest when git diff fails", async () => {
+  setRunSettings({ raiseAfter: 10, mergeNeedsApproval: false });
+  const gitRunner: GitRunner = async (args, cwd, env, o) => {
+    if (args[0] === "diff" && args.includes("--binary") && args.includes("HEAD"))
+      return { ok: false, code: 1, stdout: "", stderr: "injected diff failure" };
+    return systemGitRunner(args, cwd, env, o);
+  };
+  fixture = deliveryFixture(graphOf([
+    agent("a", "WRITE tracked.txt|bad; SUBMIT; WRITE tracked.txt|bad-again; SUBMIT; WRITE tracked.txt|bad-third; SUBMIT; WRITE tracked.txt|good; SUBMIT", ["tracked.txt"], {
+      output: { files: ["tracked.txt"], summary: true, check: "grep -qx good tracked.txt" },
+    }),
+  ]));
+  await fixture.open({ gitRunner });
+  await fixture.start();
+  const run = await fixture.done();
+  expect(run.nodes.a).toMatchObject({ status: "done", checkFailures: 3 });
+  expect(run.inbox.filter((i) => i.kind === "raise" && !i.resolved)).toEqual([]);
+  const users = (await fixture.engine.items(run.nodes.a.conversationId!)).items
+    .filter((i) => i.kind === "user").map((i) => String((i as any).text ?? ""));
+  expect(users.some((t) => t.includes("made no file changes"))).toBe(false);
+});
+
+it("clears the no-progress counter when the workspace marker is unknown", async () => {
+  setRunSettings({ raiseAfter: 10, mergeNeedsApproval: false });
+  let treeCalls = 0;
+  const gitRunner: GitRunner = async (args, cwd, env, o) => {
+    // Fail only the third marker lookup (third failed check): marker becomes null there.
+    if (args[0] === "rev-parse" && args.includes("HEAD^{tree}") && ++treeCalls === 3)
+      return { ok: false, code: 1, stdout: "", stderr: "injected rev-parse failure" };
+    return systemGitRunner(args, cwd, env, o);
+  };
+  fixture = deliveryFixture(graphOf([
+    agent("a", "WRITE tracked.txt|bad; SUBMIT; SUBMIT; SUBMIT; SUBMIT; WRITE tracked.txt|good; SUBMIT", ["tracked.txt"], {
+      output: { files: ["tracked.txt"], summary: true, check: "grep -qx good tracked.txt" },
+    }),
+  ]));
+  await fixture.open({ gitRunner });
+  await fixture.start();
+  const run = await fixture.done();
+  expect(run.nodes.a).toMatchObject({ status: "done", checkFailures: 4 });
+  expect(run.inbox.filter((i) => i.kind === "raise" && !i.resolved)).toEqual([]);
+  const users = (await fixture.engine.items(run.nodes.a.conversationId!)).items
+    .filter((i) => i.kind === "user").map((i) => String((i as any).text ?? ""));
+  // Only the second failure is a genuine no-progress strike; the unknown marker clears
+  // the counter, so the fourth failure starts a fresh baseline instead of escalating.
+  expect(users.filter((t) => t.includes("made no file changes"))).toHaveLength(1);
+});
+
+it("escalates on no progress in a container lane (the production default)", async () => {
+  setRunSettings({ raiseAfter: 10, mergeNeedsApproval: false });
+  fixture = deliveryFixture(graphOf([
+    agent("a", "WRITE a.txt|bad; SUBMIT; SUBMIT; SUBMIT", ["a.txt"], {
+      isolation: "container",
+      output: { files: ["a.txt"], summary: true, check: "grep -qx good a.txt" },
+    }),
+  ]));
+  const podmanRunner: CliRunner = async (args, o) => {
+    if (args[0] === "exec" && args.join(" ").includes("grep -qx good"))
+      return { ok: false, code: 1, stdout: "", stderr: "check failed" };
+    return fixture.podman.runner(args, o);
+  };
+  await fixture.open({ podmanRunner });
+  await fixture.start();
+  const run = await fixture.done();
+  expect(run.nodes.a).toMatchObject({ status: "held", checkFailures: 3, noProgressChecks: 2, isolation: "container" });
+  expect(run.inbox.find((i) => i.kind === "raise")).toMatchObject({
+    reason: "check-failed", text: expect.stringContaining("No progress"),
+  });
+}, 30_000);
 
 it("re-parks a resolver whose graph tip moved after parking, instead of publishing against the stale base", async () => {
   setRunSettings({ mergeNeedsApproval: false });

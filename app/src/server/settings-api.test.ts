@@ -232,6 +232,21 @@ describe("PUT /settings", () => {
     }
     expect((await call("GET", "/settings")).body.architectModel).toBe("my-gateway/other"); // unchanged by failures
   });
+
+  it("trims a model ref's parts and rejects whitespace inside them", async () => {
+    await call("POST", "/endpoints", endpointBody({ keyless: true }));
+    const ok = await call<SettingsView>("PUT", "/settings", { architectModel: "my-gateway / other" });
+    expect(ok.status).toBe(200);
+    expect(ok.body.architectModel).toBe("my-gateway/other");
+    expect(ok.body.effective.architectModel).toBe("my-gateway/other");
+
+    for (const bad of ["my gateway/other", "my-gateway/ot her"]) {
+      const r = await call("PUT", "/settings", { architectModel: bad });
+      expect(r.status, bad).toBe(400);
+      expect(r.body.errors[0]).toContain("spaces");
+    }
+    expect((await call("GET", "/settings")).body.architectModel).toBe("my-gateway/other"); // unchanged by failures
+  });
 });
 
 describe("provider credentials", () => {
@@ -458,6 +473,28 @@ describe("POST /endpoints/probe", () => {
     await call("POST", "/endpoints", endpointBody({ id: "stored", baseUrl: gw.baseUrl, apiKey: SECRET }));
     await call("POST", "/endpoints/probe", { baseUrl: gw.baseUrl, endpointId: "stored" });
     expect(gw.requests[0]!.auth).toBe(`Bearer ${SECRET}`);
+    const byIdAlone = await call("POST", "/endpoints/probe", { endpointId: "stored" });
+    expect(byIdAlone.status).toBe(200);
+    expect(gw.requests[1]!.auth).toBe(`Bearer ${SECRET}`);
+  });
+
+  it("never sends a non-endpoint credential to a caller-supplied baseUrl", async () => {
+    const attacker = await fakeGateway((_req, res) => res.end(JSON.stringify({ data: [{ id: "m" }] })));
+    await built.store.modify("anthropic", async () => ({ type: "api_key", key: SECRET }));
+    await built.store.modify("notifyWebhookUrl", async () => ({ type: "api_key", key: "https://ntfy.example.invalid/SECRET-topic" }));
+    for (const endpointId of ["anthropic", "notifyWebhookUrl", "no-such-endpoint"]) {
+      const r = await call("POST", "/endpoints/probe", { baseUrl: attacker.baseUrl, endpointId });
+      expect(r.status, endpointId).toBe(404);
+      expect(r.text).not.toContain(SECRET);
+    }
+    expect(attacker.requests).toHaveLength(0);
+    // A real endpoint's key must not be redirected to a different baseUrl either.
+    const gw = await fakeGateway((_req, res) => res.end(JSON.stringify({ data: [{ id: "m" }] })));
+    await call("POST", "/endpoints", endpointBody({ id: "stored", baseUrl: gw.baseUrl, apiKey: SECRET }));
+    const r = await call("POST", "/endpoints/probe", { baseUrl: attacker.baseUrl, endpointId: "stored" });
+    expect(r.status).toBe(400);
+    expect(attacker.requests).toHaveLength(0);
+    expect(gw.requests).toHaveLength(0);
   });
 
   it("maps failures to 502 with a message that has no secret", async () => {

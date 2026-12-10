@@ -517,8 +517,15 @@ setTimeout(() => process.exit(0), 500);
     expect(classify("mv x '../y'").block).toMatch(/outside the project/);
     expect(classify('bash -c \'cp a "/tmp/b"\'').block).toMatch(/outside the project/); // unwrapped quoted
     expect(classify('cp --target-directory=/tmp/b a').block).toMatch(/outside the project/); // =-glued flag value
+    expect(classify('cp --target-directory="/tmp/b" a').block).toMatch(/outside the project/); // =-glued quoted flag value
+    expect(classify("mv x '..'/'y'").block).toMatch(/outside the project/); // closing quote between .. and /
+    expect(classify('mv x ".."/y').block).toMatch(/outside the project/);
     expect(classify('cp a "local/b"').block).toBeUndefined(); // quoted relative path stays allowed
     expect(classify('touch "notes.txt"').block).toBeUndefined();
+    expect(classify('cp a "my dir"/out.txt').block).toBeUndefined(); // closing quote before / is not a separator
+    expect(classify('mkdir "src"/components').block).toBeUndefined();
+    expect(classify('rm -rf "$BUILD_DIR"/dist').block).toBeUndefined();
+    expect(classify('touch key=/tmp/x').block).toBeUndefined(); // = in a relative operand filename, not a flag value
     await setup({ name: "g", goal: "wrapped hold", version: 1, 
       nodes: [node("a", "A", "WRITE src/a.ts|ok; BASH bash -c 'rm -rf x'; SUBMIT", ["src/a.ts"])], edges: [] });
     expect((await post("/api/graphs/g/run")).status).toBe(200);

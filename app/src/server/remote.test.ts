@@ -75,6 +75,23 @@ describe("remote access: identity check", () => {
     expect(ok.status).toBe(200);
   });
 
+  it("refuses a spoofed local Host carrying a non-allowed Tailscale identity", async () => {
+    app = appWith(remoteOn);
+    // `tailscale serve` forwards the client-supplied Host unchanged, so Host: 127.0.0.1 must not skip the allowlist.
+    const spoofed = await app.request("/api/graphs", { headers: { host: "127.0.0.1:4317", "x-forwarded-host": "127.0.0.1:4317", "tailscale-user-login": OTHER } });
+    expect(spoofed.status).toBe(403);
+    const localhost = await app.request("/api/graphs", { headers: { host: "localhost", "tailscale-user-login": OTHER } });
+    expect(localhost.status).toBe(403);
+  });
+
+  it("does not treat a missing Host as local", () => {
+    expect(decideHost(remoteOn, undefined, OTHER)).toMatchObject({ kind: "refuse", status: 403 });
+    expect(decideHost(remoteOn, "", undefined)).toMatchObject({ kind: "refuse", status: 403 });
+    // And a present identity never falls back to local, whatever the Host.
+    expect(decideHost(remoteOn, "127.0.0.1", OTHER)).toMatchObject({ kind: "refuse", status: 403 });
+    expect(decideHost(remoteOn, "localhost", OTHER, "localhost")).toMatchObject({ kind: "refuse", status: 403 });
+  });
+
   it("refuses unknown hosts", async () => {
     app = appWith(remoteOn);
     const res = await app.request("/api/graphs", { headers: { host: "evil.example", "tailscale-user-login": ME } });

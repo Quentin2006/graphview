@@ -1384,7 +1384,14 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       return openStream(c, async (emit) => {
         // "action": every Architect run-control action as it happens (the client turns it into a desktop notification).
         const stopActions = engine.run.watchActions(name, (action) => emit("action", action));
-        const stopRun = await engine.run.watchRun(name, (run) => emit("state", run));
+        let stopRun: () => Promise<void>;
+        try {
+          stopRun = await engine.run.watchRun(name, (run) => emit("state", run));
+        } catch (e) {
+          // watchActions registered first: stop it, or the listener (and the SSE stream it holds) leaks on every reconnect.
+          stopActions();
+          throw e;
+        }
         return async () => { stopActions(); await stopRun(); };
       });
     });

@@ -997,12 +997,13 @@ describe("isolation and mounts", () => {
   it("accepts absolute and home-relative mount paths that pathProblem rejects", () => {
     expect(mountProblem("/tmp/ok")).toBeNull();
     expect(mountProblem("~/project-notes")).toBeNull();
+    expect(mountProblem("~\\project-notes")).toBeNull();
   });
 
   it.each([
-    "~/.ssh", "~/.ssh/id_ed25519", "~//.ssh", "~//.ssh/id_ed25519", "~/.aws/credentials", "~/.gnupg", "~/.kube/config",
-    "~/.config/graphview", "~/.config/graphview/credentials.json",
-    "/etc/ssh", "/etc//ssh", "/etc/ssh/ssh_host_ed25519_key", "/etc/shadow", "/root/.ssh", "/proc/self",
+    "~/.ssh", "~/.ssh/id_ed25519", "~//.ssh", "~//.ssh/id_ed25519", "~\\.ssh", "~/.aws/credentials", "~/.gnupg", "~/.kube/config",
+    "~/.config/graphview", "~/.config/graphview/credentials.json", "~/.local/share", "~/.local/share/keyrings",
+    "/etc/ssh", "/etc//ssh", "/etc/ssh/ssh_host_ed25519_key", "/etc/shadow", "/etc/ssl", "/root/.ssh", "/proc/self",
   ])("rejects mounts inside protected secret locations %j", (path) => {
     expect(mountProblem(path)).toMatch(/protected/);
     expect(errs(withField({ mounts: [mount(path)] })).join()).toMatch(/protected/);

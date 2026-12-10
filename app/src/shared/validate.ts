@@ -234,7 +234,9 @@ export function mountProblem(
   if (!path.startsWith("/") && !path.startsWith("~")) return "must be absolute or start with ~";
   if (path.split(/[\\/]/).includes("..")) return 'contains a ".." segment';
   const homeRoot = normalizePath(home);
-  const expanded = path === "~" || path.startsWith("~/") ? homeRoot + path.slice(1) : path;
+  const expanded = path === "~" ? homeRoot
+    : path.startsWith("~/") || path.startsWith("~\\") ? homeRoot + "/" + path.slice(2)
+    : path;
   // Lexical only (no fs in the browser): collapse "//", "." and trailing slashes. The server's
   // canonicalMountPath resolves symlinks before applying the same rules.
   const normalized = normalizePath(expanded) || "/";
@@ -248,10 +250,13 @@ export function mountProblem(
   // that holds secrets or kernel data must not be mounted at any depth.
   for (const dir of PROTECTED_MOUNT_SUBTREES) {
     if (insideOrEqual(dir, normalized)) return `is inside the protected directory "${dir}"`;
+    // A parent of it would expose the same subtree (e.g. "/etc/ssl" exposes "/etc/ssl/private").
+    if (dir.startsWith(normalized + "/")) return `is a parent of the protected directory "${dir}"`;
   }
   for (const seg of PROTECTED_HOME_SUBTREES) {
     const dir = `${homeRoot}/${seg}`;
     if (insideOrEqual(dir, normalized)) return `is inside the protected home directory "~/${seg}"`;
+    if (dir.startsWith(normalized + "/")) return `is a parent of the protected home directory "~/${seg}"`;
   }
   // GRAPHVIEW_CONFIG_DIR may point the credentials outside ~/.config (tests, custom installs).
   // Both the directory itself and any parent of it would expose the credentials.

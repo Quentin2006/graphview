@@ -203,11 +203,14 @@ describe("resolveCanonicalMounts", () => {
     expect(resolveCanonicalMounts([m("~/.aws", "rw")], { home }).ok).toBe(false);
     expect(resolveCanonicalMounts([m("~/.config/gh", "rw")], { home }).ok).toBe(false);
     expect(resolveCanonicalMounts([m("~/.config", "ro")], { home }).ok).toBe(false);
+    // A parent of a protected home subtree exposes it too.
+    expect(resolveCanonicalMounts([m("~/.local/share", "ro")], { home }).ok).toBe(false);
+    expect(resolveCanonicalMounts([m("~/.local", "ro")], { home }).ok).toBe(false);
     expect(resolveCanonicalMounts([m("~/.ssh-backup", "rw")], { home }).ok).toBe(true);
   });
 
   it("denies mounts inside protected system subtrees, ro included", async () => {
-    for (const path of ["/etc/ssh", "/etc/ssh/ssh_config", "/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/ssl/private"])
+    for (const path of ["/etc/ssh", "/etc/ssh/ssh_config", "/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/ssl", "/etc/ssl/private"])
       expect(resolveCanonicalMounts([m(path)]).ok, path).toBe(false);
     // Siblings of a protected subtree stay allowed.
     expect(resolveCanonicalMounts([m("/etc/hosts")]).ok).toBe(true);

@@ -278,6 +278,8 @@ export function resolveCanonicalMounts(
     if (parentHit) return refuse(`is a parent of the protected system directory "${parentHit}"`);
     const subtreeHit = protectedSubtrees.find((s) => insideOrEqual(s.dir, resolved));
     if (subtreeHit) return refuse(`is inside the protected directory "${subtreeHit.label}"`);
+    const subtreeParentHit = protectedSubtrees.find((s) => s.dir.startsWith(resolved + sep));
+    if (subtreeParentHit) return refuse(`is a parent of the protected directory "${subtreeParentHit.label}"`);
     if (configRoot && (insideOrEqual(configRoot, resolved) || configRoot.startsWith(resolved + sep)))
       return refuse("is Graphview's config directory or a parent of it");
     const prev = byPath.get(resolved);

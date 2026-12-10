@@ -1418,6 +1418,12 @@ export function createRunEngine(opts: RunEngineOptions): {
     }
     return undefined;
   }
+  /** "~", "~/x" and "~\\x" all resolve under HOME, matching canonicalMountPath. */
+  function expandMountPath(path: string): string {
+    if (path === "~") return process.env.HOME ?? "";
+    if (path.startsWith("~/") || path.startsWith("~\\")) return join(process.env.HOME ?? "", path.slice(2));
+    return path;
+  }
   /** The first unsafe mount of any node in the graph, or undefined. */
   function unsafeGraphMount(graph: Graph): string | undefined {
     for (const n of graph.nodes) {
@@ -3333,9 +3339,9 @@ export function createRunEngine(opts: RunEngineOptions): {
         if (unsafe) throw new Error(`refusing to use mounts: ${unsafe}`);
         setNodeFileRoots(convId, {
           readRoots: [(await readRun(name))?.nodes[nodeId]?.workspaceDir ?? projectDir,
-            ...(nodeNow?.mounts ?? []).map((m) => m.path.startsWith("~") ? join(process.env.HOME ?? "", m.path.slice(2)) : m.path)],
+            ...(nodeNow?.mounts ?? []).map((m) => expandMountPath(m.path))],
           writeRoots: [(await readRun(name))?.nodes[nodeId]?.workspaceDir ?? projectDir,
-            ...(nodeNow?.mounts ?? []).filter((m) => m.mode === "rw").map((m) => m.path.startsWith("~") ? join(process.env.HOME ?? "", m.path.slice(2)) : m.path)],
+            ...(nodeNow?.mounts ?? []).filter((m) => m.mode === "rw").map((m) => expandMountPath(m.path))],
         });
       }
     }
@@ -5460,27 +5466,31 @@ Do the work now.`;
           let recovered = false;
           for (const [id, rec] of Object.entries((await readRun(name))?.nodes ?? {})) {
             if (rec.status !== "running") continue;
-            if (graph && rec.isolation === "container" && rec.lane) {
-              // Don't touch the clone even if starting the container fails; the next exec retries recovery.
-              await ensureLaneRunning(name, graph, rec.lane, rec.workspaceDir).catch(() => {});
-              if (rec.conversationId !== null) {
-                const mounts = nodeOf(graph, id)?.mounts ?? [];
-                const unsafe = unsafeMounts(mounts);
-                if (unsafe) throw new Error(`refusing to use mounts: ${unsafe}`);
-                const expand = (path: string) => path.startsWith("~") ? join(process.env.HOME ?? "", path.slice(2)) : path;
-                setNodeFileRoots(rec.conversationId, {
-                  readRoots: [rec.workspaceDir, ...mounts.map((m) => expand(m.path))],
-                  writeRoots: [rec.workspaceDir, ...mounts.filter((m) => m.mode === "rw").map((m) => expand(m.path))],
-                });
+            try {
+              if (graph && rec.isolation === "container" && rec.lane) {
+                // Don't touch the clone even if starting the container fails; the next exec retries recovery.
+                await ensureLaneRunning(name, graph, rec.lane, rec.workspaceDir).catch(() => {});
+                if (rec.conversationId !== null) {
+                  const mounts = nodeOf(graph, id)?.mounts ?? [];
+                  const unsafe = unsafeMounts(mounts);
+                  if (unsafe) throw new Error(`refusing to use mounts: ${unsafe}`);
+                  setNodeFileRoots(rec.conversationId, {
+                    readRoots: [rec.workspaceDir, ...mounts.map((m) => expandMountPath(m.path))],
+                    writeRoots: [rec.workspaceDir, ...mounts.filter((m) => m.mode === "rw").map((m) => expandMountPath(m.path))],
+                  });
+                }
               }
-            }
-            if (!rec.submitted && !rec.resumeAt) {
-              await startSafely(name, id, rec.kind, doc.runTaskId ?? 0);
-              recovered = true;
-            } else if (rec.submitted && !rec.resumeAt && await healStuckSteer(name, id, rec)) {
-              // Interrupt crash window (seq bumped, no live run, steer kept): heal and restart.
-              await startSafely(name, id, rec.kind, doc.runTaskId ?? 0);
-              recovered = true;
+              if (!rec.submitted && !rec.resumeAt) {
+                await startSafely(name, id, rec.kind, doc.runTaskId ?? 0);
+                recovered = true;
+              } else if (rec.submitted && !rec.resumeAt && await healStuckSteer(name, id, rec)) {
+                // Interrupt crash window (seq bumped, no live run, steer kept): heal and restart.
+                await startSafely(name, id, rec.kind, doc.runTaskId ?? 0);
+                recovered = true;
+              }
+            } catch (e) {
+              // One bad node must not abort reconcile for the others (same rule as startSafely).
+              console.warn(`[graphview] graph "${name}": reconcile of node "${id}" failed: ${(e as Error).message ?? String(e)}`);
             }
           }
           await lockFor(name).reconcile(ctx);

@@ -133,6 +133,38 @@ describe("JSON schemas vs code", () => {
     expect(validateGraph(g).ok).toBe(true);
   });
 
+  it("accepts validator-optional forms: a join without join, and a condition with check: null", () => {
+    // join optional in validate.ts (runtime defaults to merge-all); check:null allowed (only check != null is forbidden on conditions).
+    const joinNoSpec = {
+      name: "t", goal: "g", version: 1,
+      nodes: [
+        node({ id: "a" }),
+        node({ id: "b1", input: { files: ["a.md"] }, output: { files: ["b1.md"], summary: true } }),
+        node({ id: "b2", input: { files: ["a.md"] }, output: { files: ["b2.md"], summary: true } }),
+        node({ id: "j", kind: "join", prompt: "", input: { files: ["b1.md", "b2.md"] }, output: { files: [], summary: true } }),
+      ],
+      edges: [
+        { from: "a", to: "b1", label: "x", fork: true }, { from: "a", to: "b2", label: "x", fork: true },
+        { from: "b1", to: "j", label: "x" }, { from: "b2", to: "j", label: "x" },
+      ],
+    };
+    expect(schemaErrs(graphSchema, joinNoSpec)).toEqual([]);
+    expect(validateGraph(joinNoSpec).ok).toBe(true);
+
+    const condCheckNull = {
+      name: "t", goal: "g", version: 1,
+      nodes: [
+        node({ id: "a" }),
+        node({ id: "gate", kind: "condition", prompt: "", input: { files: [] },
+          output: { files: [], summary: true, check: null },
+          condition: { routes: [{ name: "yes-route", description: "yes" }, { name: "no-route", description: "no" }], default: "yes-route" } }),
+      ],
+      edges: [{ from: "a", to: "gate", label: "x" }],
+    };
+    expect(schemaErrs(graphSchema, condCheckNull)).toEqual([]);
+    expect(validateGraph(condCheckNull).ok).toBe(true);
+  });
+
   it("accepts one node of every kind structurally", () => {
     expect(schemaErrs(graphSchema, allKindsGraph)).toEqual([]);
     // The topology above is only a schema sample; conditions/forks have graph-wide

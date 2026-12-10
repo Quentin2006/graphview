@@ -61,7 +61,7 @@
               "output": {
                 "allOf": [
                   { "type": "object", "required": ["files", "summary"], "properties": { "files": { "const": [] } } },
-                  { "not": { "required": ["check"] } }
+                  { "properties": { "check": { "type": "null", "description": "Validator forbids a non-null check on condition nodes (check != null); absent or null is allowed." } } }
                 ]
               }
             },
@@ -71,7 +71,7 @@
         {
           "if": { "properties": { "kind": { "const": "join" } }, "required": ["kind"] },
           "then": {
-            "required": ["join"],
+            "description": "join is optional here, matching validate.ts: when omitted the runtime defaults to {\"mode\":\"merge-all\"}. When present it must satisfy joinSpec.",
             "not": { "anyOf": [{ "required": ["condition"] }, { "required": ["isolation"] }] }
           }
         },

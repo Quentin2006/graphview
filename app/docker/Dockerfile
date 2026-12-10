@@ -5,7 +5,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 # Node LTS (22.x) + npm from nodejs.org; no host environment is baked in.
 ARG NODE_VERSION=22.20.0
-ARG TARGETARCH=
+ARG TARGETARCH
 # TARGETARCH is set by BuildKit/Podman for cross-builds but may be empty on a plain
 # `podman build`; fall back to dpkg (debian arch names match: amd64, arm64).
 RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \

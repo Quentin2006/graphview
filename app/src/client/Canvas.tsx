@@ -193,6 +193,8 @@ const nodeTypes = { g: GNode };
 const edgeTypes = { g: GEdge };
 export type Selection = { type: "architect" } | { type: "node"; id: string };
 export type CanvasMode = "current" | "proposed";
+/** Minimap/loop-aware fit padding (see fitPadding in Canvas); shared with App's proposed-mode fit. */
+export type FitPadding = number | { top: number; bottom: number; left: number; right: number };
 
 type XY = { x: number; y: number };
 const POS_PREFIX = "graphview:pos:";
@@ -213,7 +215,7 @@ function loadOverrides(key: string, ids: ReadonlySet<string>): Record<string, XY
 }
 
 /** Read-only canvas: the graph is the Architect's design; status colors come from the live run. */
-export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [], onToggleRef, onSetRefs, graphKey, live, attention, legacy, diff, mode = "current", onModeChange, minimapPref = "auto", showEdgeLabels = true, sidebarCollapsed }: {
+export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [], onToggleRef, onSetRefs, graphKey, live, attention, legacy, diff, mode = "current", onModeChange, minimapPref = "auto", showEdgeLabels = true, sidebarCollapsed, sharedFitPaddingRef }: {
   graph: Graph; statuses: Statuses; selection: Selection; onSelect: (s: Selection) => void;
   referencedIds?: string[]; onToggleRef?: (id: string) => void;
   /** Bulk-replace the referenced set (selection-box result). Absent: no lasso/selectable. */
@@ -235,6 +237,8 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
   showEdgeLabels?: boolean;
   /** Desktop sidebar state: a toggle refits the view (the canvas width changed). */
   sidebarCollapsed?: boolean;
+  /** App-owned ref kept current with fitPadding, so fits outside the canvas (proposed mode) clear the minimap/loops too. */
+  sharedFitPaddingRef?: { current: FitPadding };
 }) {
   const current = diff?.current;
   const proposed = diff?.proposalGraph;
@@ -563,6 +567,7 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
   // neither effect re-runs on every render's fresh padding object.
   const fitPaddingRef = useRef(fitPadding);
   fitPaddingRef.current = fitPadding;
+  if (sharedFitPaddingRef) sharedFitPaddingRef.current = fitPadding;
   const refit = useCallback(() => {
     rfRef.current?.fitView({ padding: fitPaddingRef.current, maxZoom: 1, duration: 0 });
   }, []);
@@ -677,7 +682,7 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
         onNodeMouseLeave={(_e, n) => setHoverId((cur) => cur === n.id ? null : cur)}
         onPaneClick={() => { onSelect({ type: "architect" }); canvasRef.current?.focus({ preventScroll: true }); }}>
         <Background variant={BackgroundVariant.Dots} gap={22} size={1} color="var(--dot)" />
-        <Controls showInteractive={false} position="bottom-right" fitViewOptions={{ duration: camDuration }} />
+        <Controls showInteractive={false} position="bottom-right" fitViewOptions={{ padding: fitPadding, maxZoom: 1, duration: camDuration }} />
         {minimapShown && <MiniMap position="bottom-right" pannable zoomable />}
       </ReactFlow>
     </div>

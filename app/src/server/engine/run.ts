@@ -3,7 +3,7 @@
 // Agents share durable lane clones along sequential paths. Only milestones deliver the graph to its base.
 import { spawn } from "node:child_process";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { withoutAbortSignal, type Context } from "@earendil-works/chord/context";
 import { arr, bool, num, obj, opt, str, union } from "@earendil-works/pi-schema";
@@ -32,7 +32,7 @@ import {
 } from "./workspaces.ts";
 import { branchRoots, branchChanges, emptyJoinState, groupForJoin, joinInstructions, joinSummary, mergeBranch, pickerFirstMessage, resolverFirstMessage, type JoinState } from "./join.ts";
 import { graphPrInstructions, graphPrMessage, reviewSnapshot, type ReviewSnapshot } from "./milestone.ts";
-import { addWorktree, gitInfo, linkDeps, removeWorktree, snapshot } from "./worktree.ts";
+import { addWorktree, gitInfo, linkDeps, removeWorktree, snapshot, unlinkDeps } from "./worktree.ts";
 import { reopenSkipped, routeNames, routeInstructions, routingPass } from "./condition.ts";
 import {
   attachLaneClone, commitAll, createCheckpointCommit, deleteGraphBranches, fetchToHost,
@@ -2240,39 +2240,43 @@ export function createRunEngine(opts: RunEngineOptions): {
             // Snapshot before the check: commitResolverTree's `add -A` must never publish files the
             // check itself wrote outside the conflicted set.
             const seeded = await seedCheckDeps(dir);
-            const preCheckStatus = await resolverStatus(dir);
-            let result = await trackCheck(Number(api.conversationId), runCheckInContainer(node.output.check, dir, context.abortSignal,
-              { graph: name, node: where.node, dockerfileRefs: [state.head, state.target] }, seeded.mounts));
-            if (result.containerUnavailable !== undefined) {
-              // Same fail-closed fallback as the milestone check, but its OWN gate: an Allow of the
-              // risky-check gate above (user or auto-reviewer) never counts as consent to run
-              // candidate code on the host — this fallback is always presented separately.
-              const key = `held-check-host.${api.taskId}`;
-              const gate = await api.readSignal(GateDecision, key, context);
-              if (gate?.kind === "value" && !gate.value.allow)
-                return failCheck(`Milestone check container unavailable (${result.containerUnavailable}) and the user denied running it on the host: ${node.output.check}`);
-              if (gate === undefined) {
-                await api.commit(async (tx) => {
-                  const doc = await runDoc(tx, name);
-                  pushInbox(doc, {
-                    id: `held-check-host-${api.taskId}`, kind: "held", node: where.node,
-                    conversationId: Number(api.conversationId), taskId: Number(api.taskId),
-                    text: node.output.check!, reason: "run milestone check on host (container unavailable)", resolved: false,
-                  });
-                }, context);
-                return { kind: "sleep", signals: [GateDecision.key(key)] } as any;
+            try {
+              const preCheckStatus = await resolverStatus(dir);
+              let result = await trackCheck(Number(api.conversationId), runCheckInContainer(node.output.check, dir, context.abortSignal,
+                { graph: name, node: where.node, dockerfileRefs: [state.head, state.target] }, seeded.mounts));
+              if (result.containerUnavailable !== undefined) {
+                // Same fail-closed fallback as the milestone check, but its OWN gate: an Allow of the
+                // risky-check gate above (user or auto-reviewer) never counts as consent to run
+                // candidate code on the host — this fallback is always presented separately.
+                const key = `held-check-host.${api.taskId}`;
+                const gate = await api.readSignal(GateDecision, key, context);
+                if (gate?.kind === "value" && !gate.value.allow)
+                  return failCheck(`Milestone check container unavailable (${result.containerUnavailable}) and the user denied running it on the host: ${node.output.check}`);
+                if (gate === undefined) {
+                  await api.commit(async (tx) => {
+                    const doc = await runDoc(tx, name);
+                    pushInbox(doc, {
+                      id: `held-check-host-${api.taskId}`, kind: "held", node: where.node,
+                      conversationId: Number(api.conversationId), taskId: Number(api.taskId),
+                      text: node.output.check!, reason: "run milestone check on host (container unavailable)", resolved: false,
+                    });
+                  }, context);
+                  return { kind: "sleep", signals: [GateDecision.key(key)] } as any;
+                }
+                result = await trackCheck(Number(api.conversationId), runShell(node.output.check, checkTimeoutMs(), context.abortSignal, dir));
               }
-              result = await trackCheck(Number(api.conversationId), runShell(node.output.check, checkTimeoutMs(), context.abortSignal, dir));
+              const failure = checkFailure(node.output.check, result);
+              if (failure) return failCheck(failure, result.groupAlive);
+              const postCheckStatus = await resolverStatus(dir);
+              const offending = [...postCheckStatus.entries()]
+                .filter(([path, xy]) => preCheckStatus.get(path) !== xy).map(([path]) => path);
+              if (offending.length)
+                return failCheck(`The milestone check changed files outside the conflicted set (${state.files.join(", ")}): ${offending.join(", ")}. The resolved merge was not committed; remove those changes and submit again.`, false);
+            } finally {
+              // Drop the dep symlinks on every path (denied fallback, held-host sleep, failure):
+              // commitResolverTree's `git add -A` must never publish them into the graph branch.
+              await unlinkDeps(dir);
             }
-            // Drop the dep symlinks before the failure/commit steps: `git add -A` must never publish them.
-            for (const rel of seeded.linked) await unlink(join(dir, rel)).catch(() => {});
-            const failure = checkFailure(node.output.check, result);
-            if (failure) return failCheck(failure, result.groupAlive);
-            const postCheckStatus = await resolverStatus(dir);
-            const offending = [...postCheckStatus.entries()]
-              .filter(([path, xy]) => preCheckStatus.get(path) !== xy).map(([path]) => path);
-            if (offending.length)
-              return failCheck(`The milestone check changed files outside the conflicted set (${state.files.join(", ")}): ${offending.join(", ")}. The resolved merge was not committed; remove those changes and submit again.`, false);
           }
           context.abortSignal?.throwIfAborted();
           if (isSuperseded(name, where.node, rec.seq)) return text("This submission is no longer active.", true);

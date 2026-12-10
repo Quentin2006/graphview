@@ -3,7 +3,7 @@
 // the engine itself (never by agents), so they do not go through the node command gate in run.ts.
 import { execFile } from "node:child_process";
 import type { Dirent } from "node:fs";
-import { lstat, mkdtemp, mkdir, readdir, readlink, realpath, rm, symlink } from "node:fs/promises";
+import { lstat, mkdtemp, mkdir, readdir, readlink, realpath, rm, symlink, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve as resolvePath, sep } from "node:path";
 import { promisify } from "node:util";
@@ -240,6 +240,17 @@ export async function linkDeps(fromDir: string, toDir: string): Promise<string[]
     }
   }
   return linked;
+}
+
+/** Remove the dependency symlinks linkDeps seeded into dir, so `git add -A` never records them.
+ *  Discovers them by target (node_modules pointing outside dir), not by this process's history. */
+export async function unlinkDeps(dir: string): Promise<void> {
+  const base = resolvePath(dir);
+  for (const rel of await outsideLinks(dir)) {
+    if (!rel.split(sep).includes("node_modules")) continue;
+    await unlink(join(base, rel)).catch(() => {});
+  }
+  linkedDeps.delete(base);
 }
 
 /** Remove a worktree and prune stale worktree metadata; idempotent when already gone. */

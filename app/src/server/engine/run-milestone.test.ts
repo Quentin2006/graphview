@@ -350,6 +350,30 @@ it("runs the resolver check on the host in the resolver dir only after the held-
   expect(fixture.podman.execs.some((e) => e.join(" ").includes("resolver-host-ran"))).toBe(false);
 });
 
+it("never publishes the seeded node_modules symlink when the resolver check waits for the held-check-host Allow", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  fixture = deliveryFixture(conflictGraph("grep -qx RESOLVED same.txt && node -e \"require('pkg')\""));
+  installPkg(fixture);
+  // Match the real root .gitignore (`node_modules/`): the trailing slash does not match a symlink,
+  // so a surviving seed is exactly what `git add -A` would publish.
+  writeFileSync(join(fixture.repo, ".gitignore"), "node_modules/\n");
+  fixture.git(["commit", "-qam", "ignore deps as a directory"]);
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  await fixture.open();
+  await fixture.start();
+  const first = await fixture.inbox("m", "held");
+  expect(first.id).toMatch(/^held-check-host-/);
+  await fixture.engine.run.decideHeld("delivery", "m", first.taskId!, true);
+  // The resolver committed and reparked for review: the gate wait must not leave the seed behind.
+  const second = await fixture.inbox("m", "held", first.id);
+  expect(() => fixture.git(["show", "gv/delivery/main:node_modules"])).toThrow();
+  await fixture.engine.run.decideHeld("delivery", "m", second.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  expect(fixture.git(["show", "main:same.txt"])).toBe("RESOLVED");
+  expect(() => fixture.git(["show", "main:node_modules"])).toThrow();
+});
+
 it("fails the resolver submit without running its check on the host when the container-unavailable fallback is denied", async () => {
   setRunSettings({ raiseAfter: 1, mergeNeedsApproval: false });
   fixture = deliveryFixture(conflictGraph("echo should-not-run > resolver-check-ran.txt"));

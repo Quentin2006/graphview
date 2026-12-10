@@ -313,13 +313,19 @@ describe("notify webhook settings", () => {
 
     for (const badBody of [{ webhookUrl: "ftp://ntf.sh/x" }, { webhookUrl: "not a url" }, { webhookUrl: "" }, { webhookUrl: 7 }, {}, { webhookUrl: `https://ntf.sh/${"a".repeat(600)}` },
       { webhookUrl: "http://127.0.0.1/x" }, { webhookUrl: "https://10.0.0.5/x" }, { webhookUrl: "http://172.16.0.1/x" },
-      { webhookUrl: "http://192.168.1.1/x" }, { webhookUrl: "http://169.254.1.1/x" }, { webhookUrl: "http://localhost/x" }, { webhookUrl: "http://[::1]/x" }]) {
+      { webhookUrl: "http://192.168.1.1/x" }, { webhookUrl: "http://169.254.1.1/x" }, { webhookUrl: "http://localhost/x" }, { webhookUrl: "http://[::1]/x" },
+      { webhookUrl: "http://0.0.0.0:8080/x" }, { webhookUrl: "http://[::]/x" }, { webhookUrl: "http://[::ffff:127.0.0.1]:8080/x" },
+      { webhookUrl: "http://[::ffff:10.0.0.1]/x" }, { webhookUrl: "http://[fd00::1]:8080/x" }, { webhookUrl: "http://[fe80::1]/x" }]) {
       const r = await call("PUT", "/settings/webhook", badBody);
       expect(r.status, JSON.stringify(badBody)).toBe(400);
       expect(r.body.errors.length).toBeGreaterThan(0);
       expect(r.text).not.toContain("SECRET");
     }
     expect((await call("GET", "/settings/webhook")).body).toEqual({ webhookConfigured: false });
+
+    // A public IPv6 literal is still accepted.
+    expect((await call("PUT", "/settings/webhook", { webhookUrl: "http://[2606:4700:4700::1111]/x" })).status).toBe(200);
+    expect((await call("PUT", "/settings/webhook", { webhookUrl: null })).status).toBe(200);
 
     const put = await call("PUT", "/settings/webhook", { webhookUrl: HOOK });
     expect(put.status).toBe(200);

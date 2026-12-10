@@ -682,9 +682,14 @@ export class LockManager {
 // ---- command classification ------------------------------------------------------------
 // Best effort, not an sandbox: scripts, `node -e` and npm lifecycle scripts can still run git.
 // Both the raw command and the inside of `bash -c "…"` / `eval "…"` are checked.
+// shortcut: OUTSIDE_WRITE misses $VAR and ~/ outside paths, quoted attached flags
+// (e.g. -t"$DIR"/x), other writers (install/dd/rsync/…) and script indirection;
+// upgrade to shell parsing/a sandbox if those bypasses must be closed.
 
 const GIT_BLOCK = /\bgit(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*\s+(commit|push|reset|checkout|switch|branch|merge|rebase|restore|clean|worktree|update-ref)\b/i;
-const OUTSIDE_WRITE = /\b(rm|mv|cp|mkdir|touch|tee|ln)\b[^;&|]*\s(\/[A-Za-z0-9_]|\.\.\/)/;
+// The attached -t alternative requires preceding whitespace so a path component
+// ending in "t" (my-project/, my-first/) is not mistaken for a -t flag token.
+const OUTSIDE_WRITE = /\b(rm|mv|cp|mkdir|touch|tee|ln)\b[^;&|]*(?:\s|--[A-Za-z][\w-]*=|-[A-Za-z]=|\s-[A-Za-z]*t)['"]*(\/|\.\.['"]*(?:\/|(?=$|[\s;&|)'"`])))/;
 const HOLD = /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b|curl[^|;&]*\|\s*(sudo\s+)?(ba)?sh\b|wget[^|;&]*\|\s*(ba)?sh\b|\bnpm\s+publish\b/;
 const LOCK = /\b(npm|pnpm|yarn|bun)\s+(install|ci|publish|test|run\s+build|run\s+test)\b|\bnpx\s+(?:--yes\s+)?prisma\s+(migrate|db)\b|\bdocker(\s+compose)?\s+/;
 const SHELL_WRAP = /(?:^|[\s;&|`(])(?:(?:bash|sh|zsh|dash)\s+-c|eval)\s+(['"])([\s\S]*?)\1/i;
@@ -1112,6 +1117,19 @@ export function createRunEngine(opts: RunEngineOptions): {
         if ((doc.nodes[id] as any)[key] === undefined) (doc.nodes[id] as any)[key] = value;
     }
     return doc;
+  }
+
+  /** Drop nodes no longer in graph.json: records, join/fork state and their unresolved inbox items. */
+  async function removeNodes(tx: RunTx, d: RunDocState, ids: string[]): Promise<void> {
+    for (const id of ids) {
+      const rec = d.nodes[id];
+      if (rec?.conversationId != null) await tx.retireDoc(NodeIndex, String(rec.conversationId));
+      delete d.nodes[id];
+      delete d.joins[id];
+      delete d.forks[id];
+      d.pendingJoins = d.pendingJoins.filter((j) => j !== id);
+      for (const item of d.inbox) if (item.node === id) item.resolved = true;
+    }
   }
 
   const pushInbox = (state: RunDocState, item: InboxRec): void => {
@@ -1958,13 +1976,15 @@ export function createRunEngine(opts: RunEngineOptions): {
     return publishLaneHead(name, nodeId, rec);
   }
 
-  /** Always publish HEAD, including commits the agent made before submitting a clean tree. */
-  async function publishLaneHead(name: string, nodeId: string, rec: NodeRunRec) {
+  /** Always publish HEAD, including commits the agent made before submitting a clean tree. `force`
+   *  merges even when the node has outgoing edges: a condition whose chosen route (or failure) leaves
+   *  no live edge never hands its lane to a child, so the lane is terminal and must reach the graph branch. */
+  async function publishLaneHead(name: string, nodeId: string, rec: NodeRunRec, force = false) {
     if (!rec.lane || !rec.branch) return { ok: true as const };
     const fetched = await fetchToHost({ hostRepo: projectDir, laneDir: rec.workspaceDir, branch: rec.branch, runner: gitRunner });
     if (!fetched.ok) return fetched;
     const graph = await readGraph(name);
-    if (graph && !graph.edges.some((e) => e.from === nodeId)) {
+    if (force || (graph && !graph.edges.some((e) => e.from === nodeId))) {
       const merged = await mergeGraphHead(name, fetched.sha);
       if (!merged.ok) return { ...merged, error: [merged.error, ...merged.conflicted].join("\n"), conflict: true };
     }
@@ -3841,8 +3861,9 @@ Do the work now.`;
   async function finalizeRoute(name: string, graph: Graph, id: string, rec: NodeRunRec): Promise<void> {
     const matching = graph.edges.filter((e) => e.from === id && e.route === rec.route);
     const backs = backEdges(graph).filter((e) => matching.includes(e));
-    // Publish any engine-merged incoming tips before a forward route can start its child.
-    const accepted = matching.length && !backs.length ? await publishLaneHead(name, id, rec) : null;
+    // Publish any engine-merged incoming tips before a forward route can start its child. A route
+    // with no matching edge ends the path, so its lane (carrying upstream work) is terminal: force it in.
+    const accepted = !backs.length ? await publishLaneHead(name, id, rec, !matching.length) : null;
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
       const r = d.nodes[id];
@@ -4269,6 +4290,14 @@ Do the work now.`;
         const routes: Record<string, string | undefined> = Object.fromEntries(graph.nodes.map((n) => [n.id, afterFails.nodes[n.id]?.route ?? undefined]));
         // A condition that failed to choose a route has no live outgoing edges; its paths settle as skipped.
         const deadSources = new Set(graph.nodes.filter((n) => nodeKind(n) === "condition" && statusOf(n.id) === "failed").map((n) => n.id));
+        // A failed condition hands its lane to no child either: publish it (best-effort — the node is
+        // already failed, and a conflicted merge stays visible to the Finish guard on the lane branch).
+        for (const id of deadSources) {
+          const rec = afterFails.nodes[id];
+          if (!rec) continue;
+          const published = await publishLaneHead(name, id, rec, true).catch(() => null);
+          if (!published?.ok) console.warn(`[graphview] graph "${name}": publishing the lane of failed condition "${id}" to the graph branch failed; its work stays on the lane branch.`);
+        }
         const routing = routingPass(graph, statuses, routes, deadSources);
         if (routing.skip.length) {
           await runtime.commit(async (tx) => {
@@ -4588,8 +4617,7 @@ Do the work now.`;
       const graph = await readGraph(name);
       const stale = graph ? Object.keys(doc?.nodes ?? {}).filter((id) => !graph.nodes.some((n) => n.id === id)) : [];
       if (stale.length) await harness.commit(async (tx) => {
-        const d = await runDoc(tx, name);
-        for (const id of stale) delete d.nodes[id];
+        await removeNodes(tx, await runDoc(tx, name), stale);
       }, ctx);
       await createRunTask(name);
       return { ok: true };
@@ -4884,6 +4912,14 @@ Do the work now.`;
         const conv = doc.nodes[id]?.conversationId;
         if (conv !== null && conv !== undefined) folds.set(id, await foldedArchivedUsage(name, id, conv));
       }
+      // Stop each discarded conversation (parked tools, subagent/host-review children, active
+      // checks) before the reset commit points the record at a new one, exactly like retryNode.
+      for (const id of reset) {
+        const rec = doc.nodes[id];
+        if (!rec || rec.conversationId === null) continue;
+        markSuperseded(name, id, rec.seq);
+        await abortConversation(rec);
+      }
       const statuses = Object.fromEntries(Object.entries(doc.nodes).map(([id, r]) => [id, r.status]));
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
@@ -5143,15 +5179,7 @@ Do the work now.`;
       }
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
-        for (const id of removed) {
-          const rec = d.nodes[id];
-          if (rec?.conversationId != null) await tx.retireDoc(NodeIndex, String(rec.conversationId));
-          delete d.nodes[id];
-          delete d.joins[id];
-          delete d.forks[id];
-          d.pendingJoins = d.pendingJoins.filter((j) => j !== id);
-          for (const item of d.inbox) if (item.node === id) item.resolved = true;
-        }
+        await removeNodes(tx, d, removed);
         for (const node of graph.nodes) {
           const rec = d.nodes[node.id];
           if (!rec) { d.nodes[node.id] = newNodeRec(node); continue; }
@@ -5417,8 +5445,7 @@ Do the work now.`;
           if (doc && graph) {
             const stale = Object.keys(doc.nodes).filter((id) => !graph.nodes.some((n) => n.id === id));
             if (stale.length) await harness.commit(async (tx) => {
-              const x = await runDoc(tx, name);
-              for (const id of stale) delete x.nodes[id];
+              await removeNodes(tx, await runDoc(tx, name), stale);
             }, ctx);
           }
           if (!doc || doc.status !== "running" || !graph || await unrunnableReason(name)) {

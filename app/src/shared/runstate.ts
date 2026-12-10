@@ -73,6 +73,8 @@ export interface LiveNode {
   conflicts?: string[];
   /** Transient model-error resumes used in the current attempt. */
   resumes?: number;
+  /** Quota/rate-limit cooldowns used in the current attempt (never spends an attempt). */
+  quotaResumes?: number;
   /** Maximum automatic resumes per attempt. */
   maxResumes?: number;
   /** ISO time of a pending automatic resume; present only while waiting. */
@@ -177,6 +179,8 @@ export interface LiveRunState {
   usage?: NodeUsage;
   /** Graph token budget: warn past tokenWarnAt, stop past tokenStopAt (both 0 = off). */
   budget?: "warn" | "stop";
+  /** Active per-"provider/model" quota cooldown ends (ISO), keyed by model ref. */
+  providerCooldowns?: Record<string, string>;
 }
 
 /** Raise items still waiting for the user (not for the Architect). */

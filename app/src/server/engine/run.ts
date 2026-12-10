@@ -122,30 +122,103 @@ export function testFakeGh(): ReturnType<typeof import("../testing/fakeruntime.t
 }
 export function resetTestFakeGh(): void { fakeGhSingleton = undefined; }
 
+/** Cap for a provider-supplied Retry-After and for the escalating quota cooldown. */
+export const MAX_PROVIDER_COOLDOWN_MS = 3_600_000;
+
+const FATAL_MODEL_FAILURE = [
+  /context (?:window|length) (?:overflow|exceeded)/, /maximum context length/, /prompt is too long/,
+  /token limit/, /input.*too long/, /invalid (?:request|api key|authentication)/,
+  /\b401\b/, /\b403\b/, /unauthorized/, /forbidden/, /permission[_ -]?denied/,
+  /model (?:not found|does not exist|is not available|unknown)/, /unknown model/,
+];
+
+/** Quota/balance exhaustion: waiting out a cooldown may heal it, but burning attempts/resumes cannot. */
+const QUOTA_MODEL_FAILURE = [
+  /insufficient (?:quota|balance|credits?)/, /insufficient_quota/, /quota[_ -]?(?:exceeded|exhausted|limit(?:ed|ing)?)/,
+  /(?:exceeded|exhausted|exhausting)[^.]{0,24}quota/, /quota[^.]{0,24}(?:exceeded|exhausted)/,
+  /billing (?:quota|limit|exceeded|error)/, /credits? (?:exhausted|depleted|insufficient|balance)/,
+  /balance (?:exhausted|insufficient|too low|depleted)/, /out of (?:credits?|quota|balance)/,
+  /usage limit[^.]{0,24}(?:reached|exceeded)/, /rate limit[^.]{0,24}(?:quota|billing|credit)/,
+];
+
+const TRANSIENT_MODEL_FAILURE = [
+  /\btimeout\b|timed?[ -]?out/, /\bETIMEDOUT\b/i, /\bECONN(?:RESET|REFUSED|ABORTED)\b/i,
+  /\bE(?:HOST|AI)_?NOTFOUND\b/i, /\bENOTFOUND\b/i, /\bEAI_AGAIN\b/i, /\bESOCKETTIMEDOUT\b/i,
+  /\bUND_ERR_[A-Z0-9_]+\b/i, /socket hang up/i, /connection (?:reset|refused|closed|lost)/i,
+  /network|connect(?:ion)? (?:error|failed)/i, /\bHTTP\s*(?:408|409|425|429|[5]\d\d)\b/i,
+  /overload/i, /rate limit/i, /throttl/i, /service unavailable/i, /bad gateway/i,
+  /temporar(?:y|ily)/i, /retry(?:able| later)/i,
+];
+
 /**
- * Is this a model/provider error worth retrying in the SAME conversation? Auth, missing models, context overflow and
- * invalid requests are fatal: they need a configuration change or a fresh context. Everything matching a network,
- * timeout, rate-limit, overload or 5xx pattern is transient.
+ * A Retry-After carried in error text, in ms, capped at MAX_PROVIDER_COOLDOWN_MS. Accepts
+ * `Retry-After: 120`, `retry_after=120`, `retry after 120s`, and HTTP-date values; null when absent.
  */
-export function classifyModelFailure(reason: string | undefined, detail: string | undefined): string | null {
+export function parseRetryAfterMs(text: string | undefined, now = Date.now()): number | null {
+  if (!text) return null;
+  const cap = (ms: number) => Math.min(MAX_PROVIDER_COOLDOWN_MS, Math.max(0, Math.floor(ms)));
+  const numeric = /retry[-_ ]?after\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(ms|millis(?:econd)?s?|s|sec(?:ond)?s?|m|min(?:ute)?s?)?/i.exec(text);
+  if (numeric) {
+    const n = Number(numeric[1]);
+    const unit = (numeric[2] ?? "s").toLowerCase();
+    return cap(n * (unit.startsWith("m") && !unit.startsWith("ms") && unit !== "millis" && !unit.startsWith("millis") ? 60_000 : unit.startsWith("ms") || unit.startsWith("millis") ? 1 : 1_000));
+  }
+  const dated = /retry[-_ ]?after\s*[:=]\s*([^\r\n,;]+(?:,[^\r\n;]+)?)/i.exec(text);
+  if (dated) {
+    const at = Date.parse(dated[1]!.trim().replace(/\s+(?:\(|\[).*$/, ""));
+    if (Number.isFinite(at)) return cap(at - now);
+  }
+  return null;
+}
+
+/** Delay plus up to 25% jitter; the rand source is injectable for tests. */
+export function jitteredDelayMs(baseMs: number, rand: () => number = Math.random): number {
+  const base = Math.max(0, Math.floor(baseMs));
+  const r = Math.min(1, Math.max(0, rand()));
+  return base + Math.floor(r * 0.25 * base);
+}
+
+/**
+ * Cooldown for a quota failure: the Retry-After when present, otherwise the last resume
+ * delay doubling per consecutive quota failure (capped), with jitter.
+ */
+export function quotaCooldownMs(quotaResumes: number, text?: string, rand: () => number = Math.random): number {
+  const retryAfter = parseRetryAfterMs(text);
+  if (retryAfter !== null) return retryAfter;
+  const delays = resumeDelays();
+  const last = delays[delays.length - 1] ?? 60_000;
+  const base = Math.min(MAX_PROVIDER_COOLDOWN_MS, last * 2 ** Math.min(3, Math.max(0, quotaResumes)));
+  return jitteredDelayMs(base, rand);
+}
+
+export type ModelFailureClassification =
+  | { kind: "transient"; text: string }
+  | { kind: "quota"; text: string };
+
+/**
+ * Classify a settled model error. Fatal auth/context/model/invalid-request errors return null (terminal, as
+ * before). Quota exhaustion and rate limits carrying a Retry-After are "quota": the node parks for a provider
+ * cooldown without spending an attempt or a resume. Short transients (including a bare 429) keep the resume path.
+ */
+export function classifyModelFailureKind(reason: string | undefined, detail: string | undefined): ModelFailureClassification | null {
   const text = `${reason ?? ""} ${detail ?? ""}`;
   const lower = text.toLowerCase();
-  const fatal = [
-    /context (?:window|length) (?:overflow|exceeded)/, /maximum context length/, /prompt is too long/,
-    /token limit/, /input.*too long/, /invalid (?:request|api key|authentication)/,
-    /\b401\b/, /\b403\b/, /unauthorized/, /forbidden/, /permission[_ -]?denied/,
-    /model (?:not found|does not exist|is not available|unknown)/, /unknown model/, /insufficient (?:quota|balance|credits)/,
-  ];
-  if (fatal.some((re) => re.test(lower))) return null;
-  const transient = [
-    /\btimeout\b|timed?[ -]?out/, /\bETIMEDOUT\b/i, /\bECONN(?:RESET|REFUSED|ABORTED)\b/i,
-    /\bE(?:HOST|AI)_?NOTFOUND\b/i, /\bENOTFOUND\b/i, /\bEAI_AGAIN\b/i, /\bESOCKETTIMEDOUT\b/i,
-    /\bUND_ERR_[A-Z0-9_]+\b/i, /socket hang up/i, /connection (?:reset|refused|closed|lost)/i,
-    /network|connect(?:ion)? (?:error|failed)/i, /\bHTTP\s*(?:408|409|425|429|[5]\d\d)\b/i,
-    /overload/i, /rate limit/i, /throttl/i, /service unavailable/i, /bad gateway/i,
-    /temporar(?:y|ily)/i, /retry(?:able| later)/i,
-  ];
-  return transient.some((re) => re.test(text) || re.test(lower)) ? (detail || reason || "model error") : null;
+  if (FATAL_MODEL_FAILURE.some((re) => re.test(lower))) return null;
+  const shown = detail || reason || "model error";
+  if (QUOTA_MODEL_FAILURE.some((re) => re.test(lower))) return { kind: "quota", text: shown };
+  if (/\b429\b/.test(text) && /rate.?limit|throttl|too many requests/i.test(text) && parseRetryAfterMs(text) !== null)
+    return { kind: "quota", text: shown };
+  return TRANSIENT_MODEL_FAILURE.some((re) => re.test(text) || re.test(lower)) ? { kind: "transient", text: shown } : null;
+}
+
+export function isQuotaModelFailure(reason: string | undefined, detail: string | undefined): boolean {
+  return classifyModelFailureKind(reason, detail)?.kind === "quota";
+}
+
+/** Short-transient text for the resume path, or null for fatal and quota (cooldown) failures. */
+export function classifyModelFailure(reason: string | undefined, detail: string | undefined): string | null {
+  const c = classifyModelFailureKind(reason, detail);
+  return c?.kind === "transient" ? c.text : null;
 }
 
 /**
@@ -281,6 +354,8 @@ export type NodeRunRec = {
   commandTaskId: number | null;
   /** Transient model-error resumes used by the current attempt; reset by recordFailure/retry. */
   resumes: number;
+  /** Consecutive quota/rate-limit cooldowns in this attempt; escalates the wait, never spends an attempt. */
+  quotaResumes: number;
   /** ISO due time of a pending automatic resume; null while none is pending. */
   resumeAt: string | null;
   /** Text of the last transient model error. */
@@ -426,11 +501,13 @@ export type RunDocState = {
   /** Latched once a token-budget stop has fired for this run doc, so the view stays "stop"
    *  even if the mirrored total later drops (e.g. an archived fold changes). */
   tokenStopLatched?: boolean;
+  /** Per-"provider/model" quota cooldown end (ISO), keyed by model ref; other providers keep running. */
+  providerCooldowns: Record<string, string>;
 };
 
 export const RunDoc = defineDocFamily<RunDocState, string>({
   kind: "gv.run", version: 1, scope: "session", family: true,
-  initial: () => ({ runTaskId: null, status: "paused" as const, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false }),
+  initial: () => ({ runTaskId: null, status: "paused" as const, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false, providerCooldowns: {} }),
   checkpointWhen: () => false,
 });
 
@@ -543,6 +620,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     exitCode: r.exitCode ?? null,
     commandTaskId: r.commandTaskId ?? null,
     resumes: r.resumes ?? 0,
+    quotaResumes: r.quotaResumes ?? 0,
     resumeAt: r.resumeAt ?? null,
     lastModelError: r.lastModelError ?? null,
     conversationModel: r.conversationModel ?? null,
@@ -596,6 +674,7 @@ export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, pr
     actions: doc.actions ?? [],
     // Docs that hit a stop before this flag existed carry the note; derive the latch from it.
     tokenStopLatched: doc.tokenStopLatched ?? (doc.notes ?? []).some((n) => n.startsWith("Token budget stop reached:")),
+    providerCooldowns: Object.fromEntries(Object.entries(doc.providerCooldowns ?? {}).filter(([, v]) => typeof v === "string")),
   };
 }
 
@@ -1139,6 +1218,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       r.submitted = false;
       r.freshNext = r.conversationId === null || /context (?:window|length)|maximum context length|prompt is too long/i.test(why);
       r.resumes = 0;
+      r.quotaResumes = 0;
       r.resumeNote = null;
       resolveFailItems(d, nodeId);
     } else failNode(d, nodeId, why);
@@ -4029,18 +4109,33 @@ Do the work now.`;
   const handleSettledSubmission = async (name: string, id: string, rec: NodeRunRec): Promise<boolean> => {
     await refreshNodeUsage(name, id, rec.conversationId);
     const err = await settledModelError(rec);
-    const transient = err ? classifyModelFailure(err.reason, err.detail) : null;
+    const failure = err ? classifyModelFailureKind(err.reason, err.detail) : null;
+    const transient = failure?.kind === "transient" ? failure.text : null;
     if (rec.resumeAt && !err) {
       // A pending resume survived a restart; its timer is re-armed by the pass below.
       return true;
     }
     if (!err) return false;
+    // Resolve the model this conversation used, for the per-provider cooldown key.
+    const modelKey = rec.conversationModel ?? undefined;
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
       const r = d.nodes[id];
       if (!r || r.status !== "running" || r.notifyKey !== rec.notifyKey) return;
-      if (transient && r.resumes < maxResumes()) {
-        const delay = resumeDelay(r.resumes);
+      if (failure?.kind === "quota") {
+        // Circuit breaker: park until the provider cools down. No attempt, no resume budget spent.
+        const delay = quotaCooldownMs(r.quotaResumes ?? 0, `${err.reason} ${err.detail}`);
+        const until = new Date(Date.now() + delay).toISOString();
+        r.quotaResumes = (r.quotaResumes ?? 0) + 1;
+        r.resumeAt = until;
+        r.lastModelError = failure.text;
+        r.submitted = false;
+        const key = r.conversationModel ?? modelKey ?? "unknown";
+        d.providerCooldowns = { ...d.providerCooldowns, [key]: until };
+        r.resumeNote = `[Graphview] The previous model call hit a quota/rate limit (${failure.text}). Your work so far is intact: continue exactly where you left off and finish with ${finishTool(r.kind)}.`;
+      } else if (transient && r.resumes < maxResumes()) {
+        const retryAfter = parseRetryAfterMs(`${err.reason} ${err.detail}`);
+        const delay = retryAfter !== null ? retryAfter : jitteredDelayMs(resumeDelay(r.resumes));
         r.resumes = r.resumes + 1;
         r.resumeAt = new Date(Date.now() + delay).toISOString();
         r.lastModelError = transient;
@@ -4074,6 +4169,16 @@ Do the work now.`;
     const now = Date.now();
     for (const [id, r] of Object.entries(doc.nodes)) {
       if (r.status !== "running" || !r.resumeAt || Date.parse(r.resumeAt) > now || !LLM_KINDS.has(r.kind)) continue;
+      // A later quota hit on this provider/model may have extended the cooldown past this resume.
+      const cooldown = r.conversationModel ? doc.providerCooldowns?.[r.conversationModel] : undefined;
+      if (cooldown && Date.parse(cooldown) > now) {
+        await harness.commit(async (tx) => {
+          const d = await runDoc(tx, name);
+          if (d.nodes[id]?.resumeAt === r.resumeAt) d.nodes[id]!.resumeAt = cooldown;
+        }, ctx).catch(() => {});
+        await armResumes(name).catch(() => {});
+        continue;
+      }
       const graph = await readGraph(name);
       const node = graph && nodeOf(graph, id);
       const conv = r.conversationId !== null
@@ -4135,6 +4240,14 @@ Do the work now.`;
       }, Math.min(ms, 2_147_483_647));
       timer.unref();
       resumeTimers.set(key, timer);
+    }
+    // Waiting nodes blocked only by a provider cooldown have no resumeAt: wake when the earliest cooldown ends.
+    const cooldownKey = `${name}/__cooldown__`;
+    const earliest = Math.min(...Object.values(doc?.providerCooldowns ?? {}).map((v) => Date.parse(v)).filter((t) => t > Date.now()), Number.POSITIVE_INFINITY);
+    if (Number.isFinite(earliest) && !resumeTimers.has(cooldownKey)) {
+      const timer = setTimeout(() => { resumeTimers.delete(cooldownKey); void wakeRun(name).catch(() => {}); }, Math.min(Math.max(1, earliest - Date.now()), 2_147_483_647));
+      timer.unref();
+      resumeTimers.set(cooldownKey, timer);
     }
   }
 
@@ -4291,6 +4404,13 @@ Do the work now.`;
           if (nodeKind(node) === "milestone" && !milestoneReady(graph, node.id, liveDoc)) continue;
           const previous = liveDoc.nodes[node.id];
           if (liveDoc.status !== "running" || previous?.status !== "waiting") continue;
+          // Per-provider circuit breaker: a node on a cooling-down provider/model waits; others start normally.
+          if (LLM_KINDS.has(nodeKind(node)) && Object.keys(liveDoc.providerCooldowns ?? {}).length) {
+            const model = await resolveModelFor(node, graph).catch(() => null);
+            const key = model && typeof model !== "string" ? formatModel(model) : null;
+            const until = key ? liveDoc.providerCooldowns[key] : undefined;
+            if (until && Date.parse(until) > Date.now()) continue;
+          }
           if (previous?.failure && previous.notifyKey && previous.conversationId !== null && !previous.resumeNote) {
             const settled = await runtime.readSignal(SubmissionSettled, previous.notifyKey, context);
             if (settled?.kind !== "value") continue;
@@ -4391,7 +4511,7 @@ Do the work now.`;
       attempt: 0, maxAttempts: runSettings().maxAttempts, exitCode: null, commandTaskId: null,
       route: null, routeReason: null, loopPasses: {}, loopPending: false, loopNote: null, loopCompactionId: null, checkFailures: 0,
 
-      resumes: 0, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
+      resumes: 0, quotaResumes: 0, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
       isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
       lane: null, branch: null, inputsMerged: false, mergeConflict: null, usage: null, usageArchived: emptyNodeUsage(), reviewSnapshot: null, rejectedReview: null, milestoneResolver: null,
       checkpointStartSha: null, checkpointLastSha: null, terminalHook: null,
@@ -4492,6 +4612,7 @@ Do the work now.`;
           ...(j?.merged.length ? { mergedBranches: j.merged } : {}),
           ...(j?.conflicts.length ? { conflicts: j.conflicts } : {}),
           ...(r.resumes ? { resumes: r.resumes } : {}),
+          ...(r.quotaResumes ? { quotaResumes: r.quotaResumes } : {}),
           ...(r.resumes || r.lastModelError ? { maxResumes: maxResumes() } : {}),
           ...(r.resumeAt ? { resumeAt: r.resumeAt } : {}),
           ...(r.lastModelError ? { lastModelError: r.lastModelError } : {}),
@@ -4513,6 +4634,8 @@ Do the work now.`;
       ...(doc.actions.length ? { actions: doc.actions } : {}),
       ...(graphUsage ? { usage: graphUsage } : {}),
       ...(graphBudget ? { budget: graphBudget } : {}),
+      ...(Object.keys(doc.providerCooldowns ?? {}).filter((k) => Date.parse(doc.providerCooldowns[k]!) > Date.now()).length
+        ? { providerCooldowns: Object.fromEntries(Object.entries(doc.providerCooldowns).filter(([, v]) => Date.parse(v) > Date.now())) } : {}),
     };
   };
 
@@ -4805,6 +4928,7 @@ Do the work now.`;
         r.freshNext = fresh;
         r.resumeAt = null;
         r.resumes = 0;
+        r.quotaResumes = 0;
         r.lastModelError = null;
         // A manual Retry grants one more attempt beyond the automatic budget.
         if (!(rec.status === "held" && rec.nextNotes && !opts?.fresh)) {

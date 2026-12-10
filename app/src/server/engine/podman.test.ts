@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   attachLaneContainer,
   buildRunArgs,
@@ -187,21 +187,44 @@ describe("resolveCanonicalMounts", () => {
     expect(resolveCanonicalMounts([m("~/notes")], { home: fakeHome }).ok).toBe(true);
   });
 
-  it("denies rw mounts inside sensitive home dirs (also via symlink), allows ro and near-miss names", async () => {
+  it("denies any mount inside protected home subtrees (ro or rw, also via symlink), allows near-miss names", async () => {
     const root = await realpath(await temp());
     const home = join(root, "home");
     await mkdir(join(home, ".ssh"), { recursive: true });
     const alias = join(root, "ssh-alias");
     await symlink(join(home, ".ssh"), alias);
     for (const path of ["~/.ssh", "~/.ssh/id_ed25519", alias, join(alias, "known_hosts")]) {
-      const r = resolveCanonicalMounts([m(path, "rw")], { home });
-      expect(r.ok, path).toBe(false);
-      if (!r.ok) expect(r.error).toMatch(/sensitive home directory/);
+      for (const mode of ["ro", "rw"] as const) {
+        const r = resolveCanonicalMounts([m(path, mode)], { home });
+        expect(r.ok, `${path} ${mode}`).toBe(false);
+        if (!r.ok) expect(r.error).toMatch(/protected directory/);
+      }
     }
-    expect(resolveCanonicalMounts([m("~/.ssh", "ro")], { home }).ok).toBe(true);
     expect(resolveCanonicalMounts([m("~/.aws", "rw")], { home }).ok).toBe(false);
+    expect(resolveCanonicalMounts([m("~/.config/gh", "rw")], { home }).ok).toBe(false);
+    expect(resolveCanonicalMounts([m("~/.config", "ro")], { home }).ok).toBe(false);
     expect(resolveCanonicalMounts([m("~/.ssh-backup", "rw")], { home }).ok).toBe(true);
-    expect(resolveCanonicalMounts([m("~/.config/gh", "rw")], { home }).ok).toBe(true);
+  });
+
+  it("denies mounts inside protected system subtrees, ro included", async () => {
+    for (const path of ["/etc/ssh", "/etc/ssh/ssh_config", "/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/ssl/private"])
+      expect(resolveCanonicalMounts([m(path)]).ok, path).toBe(false);
+    // Siblings of a protected subtree stay allowed.
+    expect(resolveCanonicalMounts([m("/etc/hosts")]).ok).toBe(true);
+  });
+
+  it("denies Graphview's config directory and its parents", async () => {
+    const root = await realpath(await temp());
+    const cfg = join(root, "srv", "graphview-config");
+    await mkdir(cfg, { recursive: true });
+    vi.stubEnv("GRAPHVIEW_CONFIG_DIR", cfg);
+    try {
+      expect(resolveCanonicalMounts([m(join(cfg, "credentials.json"))]).ok).toBe(false);
+      expect(resolveCanonicalMounts([m(join(root, "srv"))]).ok).toBe(false);
+      expect(resolveCanonicalMounts([m(join(root, "other"))]).ok).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("errors on the same canonical path with different modes and dedupes the same mode", async () => {

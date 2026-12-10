@@ -15,7 +15,7 @@ import { createEditTool, createReadTool, createWriteTool } from "@earendil-works
 import picomatch from "picomatch";
 import { runSettings } from "./settings.ts";
 import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
-import { backEdges, effectiveIsolation, loadGraph, loopBody, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
+import { backEdges, effectiveIsolation, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
 import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeUsage, NodeStatus } from "../../shared/runstate.ts";
 import type { CredentialStore, Models } from "@earendil-works/pi-ai";
@@ -1410,12 +1410,33 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   // ---- lanes, containers and engine-owned git ----------------------------------------
 
+  /** Why these declared mounts must not be used (shared validator rules), or undefined. */
+  function unsafeMounts(mounts: readonly NodeMount[] | undefined): string | undefined {
+    for (const m of mounts ?? []) {
+      const problem = mountProblem(m.path);
+      if (problem) return `mount "${m.path}" ${problem}`;
+    }
+    return undefined;
+  }
+  /** The first unsafe mount of any node in the graph, or undefined. */
+  function unsafeGraphMount(graph: Graph): string | undefined {
+    for (const n of graph.nodes) {
+      const unsafe = unsafeMounts(n.mounts);
+      if (unsafe) return `node "${n.id}": ${unsafe}`;
+    }
+    return undefined;
+  }
+
   /**
    * Union of the declared mounts of every node in a lane, canonicalised + authorised as one set
    * (see resolveCanonicalMounts): the same resolved path declared both ro and rw across nodes is
-   * an error, never a silent widening. Throws; ensureLaneRunning's callers surface the message.
+   * an error, never a silent widening. The shared validator runs first, so a graph.json that
+   * bypassed the editor still cannot mount credentials. Throws; ensureLaneRunning's callers
+   * surface the message.
    */
   function laneMounts(graph: Graph, laneId: string): NodeMount[] {
+    const unsafe = unsafeGraphMount(graph);
+    if (unsafe) throw new Error(`refusing to mount: ${unsafe}`);
     const raw: NodeMount[] = [];
     for (const n of graph.nodes) {
       const lane = analyzeLanesCache(graph).laneOf[n.id];
@@ -3308,6 +3329,8 @@ export function createRunEngine(opts: RunEngineOptions): {
       if (!legacyHostTests()) {
         const graphNow = await readGraph(name);
         const nodeNow = graphNow && nodeOf(graphNow, nodeId);
+        const unsafe = unsafeMounts(nodeNow?.mounts);
+        if (unsafe) throw new Error(`refusing to use mounts: ${unsafe}`);
         setNodeFileRoots(convId, {
           readRoots: [(await readRun(name))?.nodes[nodeId]?.workspaceDir ?? projectDir,
             ...(nodeNow?.mounts ?? []).map((m) => m.path.startsWith("~") ? join(process.env.HOME ?? "", m.path.slice(2)) : m.path)],
@@ -4548,6 +4571,8 @@ Do the work now.`;
       if (unrunnable) return { ok: false, error: unrunnable };
       const graphForGit = await readGraph(name);
       if (graphForGit) {
+        const unsafe = unsafeGraphMount(graphForGit);
+        if (unsafe) return { ok: false, error: `This graph declares an unsafe mount (${unsafe}); fix it in the graph before running.` };
         if (legacyHostTests()) {
           // Historical test mode: plain folders without git, no containers, no setup.
           const git = await legacyRequireGit(graphForGit, projectDir);
@@ -5440,6 +5465,8 @@ Do the work now.`;
               await ensureLaneRunning(name, graph, rec.lane, rec.workspaceDir).catch(() => {});
               if (rec.conversationId !== null) {
                 const mounts = nodeOf(graph, id)?.mounts ?? [];
+                const unsafe = unsafeMounts(mounts);
+                if (unsafe) throw new Error(`refusing to use mounts: ${unsafe}`);
                 const expand = (path: string) => path.startsWith("~") ? join(process.env.HOME ?? "", path.slice(2)) : path;
                 setNodeFileRoots(rec.conversationId, {
                   readRoots: [rec.workspaceDir, ...mounts.map((m) => expand(m.path))],

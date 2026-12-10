@@ -205,14 +205,15 @@ const PROTECTED_MOUNT_DIRS = [
 ] as const;
 
 // Whole subtrees that hold credentials, keys or process/kernel data: mounting any part exposes them,
-// even read-only (a container can read and exfiltrate a mounted file).
-const PROTECTED_MOUNT_SUBTREES = [
+// even read-only (a container can read and exfiltrate a mounted file). Shared with the server's
+// authoritative mirror in server/engine/podman.ts, which applies them to the resolved path.
+export const PROTECTED_MOUNT_SUBTREES = [
   "/proc", "/sys", "/root",
   "/etc/ssh", "/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/sudoers.d", "/etc/ssl/private",
 ] as const;
 
 // Home-relative credential stores. ~/.config covers Graphview's own credentials.json by default.
-const PROTECTED_HOME_SUBTREES = [
+export const PROTECTED_HOME_SUBTREES = [
   ".ssh", ".aws", ".gnupg", ".kube", ".config", ".docker", ".netrc", ".git-credentials",
   ".local/share/keyrings", ".password-store",
 ] as const;
@@ -232,9 +233,11 @@ export function mountProblem(
   if (path.includes("\0")) return "contains a NUL character";
   if (!path.startsWith("/") && !path.startsWith("~")) return "must be absolute or start with ~";
   if (path.split(/[\\/]/).includes("..")) return 'contains a ".." segment';
-  const homeRoot = home.replace(/\/+$/, "");
+  const homeRoot = normalizePath(home);
   const expanded = path === "~" || path.startsWith("~/") ? homeRoot + path.slice(1) : path;
-  const normalized = expanded.replace(/\/+$/, "") || "/";
+  // Lexical only (no fs in the browser): collapse "//", "." and trailing slashes. The server's
+  // canonicalMountPath resolves symlinks before applying the same rules.
+  const normalized = normalizePath(expanded) || "/";
   if (normalized === "/" || normalized === "~" || normalized === homeRoot) return "is the home directory or filesystem root";
   for (const dir of PROTECTED_MOUNT_DIRS) {
     if (normalized === dir) return `is the protected system directory "${dir}"`;
@@ -251,9 +254,13 @@ export function mountProblem(
     if (insideOrEqual(dir, normalized)) return `is inside the protected home directory "~/${seg}"`;
   }
   // GRAPHVIEW_CONFIG_DIR may point the credentials outside ~/.config (tests, custom installs).
+  // Both the directory itself and any parent of it would expose the credentials.
   const configDir = typeof process !== "undefined" ? process.env.GRAPHVIEW_CONFIG_DIR : undefined;
-  if (configDir && insideOrEqual(configDir.replace(/\/+$/, ""), normalized))
-    return "is inside Graphview's config directory";
+  if (configDir) {
+    const cfg = normalizePath(configDir);
+    if (insideOrEqual(cfg, normalized) || cfg.startsWith(normalized + "/"))
+      return "is Graphview's config directory or a parent of it";
+  }
   return null;
 }
 

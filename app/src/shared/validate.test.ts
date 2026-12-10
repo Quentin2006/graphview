@@ -1000,9 +1000,9 @@ describe("isolation and mounts", () => {
   });
 
   it.each([
-    "~/.ssh", "~/.ssh/id_ed25519", "~/.aws/credentials", "~/.gnupg", "~/.kube/config",
+    "~/.ssh", "~/.ssh/id_ed25519", "~//.ssh", "~//.ssh/id_ed25519", "~/.aws/credentials", "~/.gnupg", "~/.kube/config",
     "~/.config/graphview", "~/.config/graphview/credentials.json",
-    "/etc/ssh", "/etc/ssh/ssh_host_ed25519_key", "/etc/shadow", "/root/.ssh", "/proc/self",
+    "/etc/ssh", "/etc//ssh", "/etc/ssh/ssh_host_ed25519_key", "/etc/shadow", "/root/.ssh", "/proc/self",
   ])("rejects mounts inside protected secret locations %j", (path) => {
     expect(mountProblem(path)).toMatch(/protected/);
     expect(errs(withField({ mounts: [mount(path)] })).join()).toMatch(/protected/);
@@ -1011,6 +1011,10 @@ describe("isolation and mounts", () => {
   it("rejects Graphview's config dir when it is overridden outside ~/.config", () => {
     vi.stubEnv("GRAPHVIEW_CONFIG_DIR", "/srv/graphview-config");
     expect(mountProblem("/srv/graphview-config/credentials.json")).toMatch(/config directory/);
+    expect(mountProblem("/srv/graphview-config")).toMatch(/config directory/);
+    // A parent of the config dir would expose it too.
+    expect(mountProblem("/srv")).toMatch(/config directory/);
+    expect(mountProblem("/srv/other")).toBeNull();
   });
 
   it("validates mount mode, why, count, duplicates and rw parents", () => {

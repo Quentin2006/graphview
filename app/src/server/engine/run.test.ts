@@ -537,6 +537,8 @@ setTimeout(() => process.exit(0), 500);
     expect(classify('mv x ..').block).toMatch(/outside the project/); // parent directory, no trailing slash
     expect(classify('mv x ".."').block).toMatch(/outside the project/);
     expect(classify('cp -tfoo/bar a').block).toBeUndefined(); // -t with a relative attached directory
+    expect(classify('mkdir my-project/src').block).toBeUndefined(); // path component ending in t is not a -t flag
+    expect(classify('touch my-first/file').block).toBeUndefined(); // path component ending in t is not a -t flag
     expect(classify('touch ..hidden').block).toBeUndefined(); // filename starting with two dots, not the parent directory
     await setup({ name: "g", goal: "wrapped hold", version: 1, 
       nodes: [node("a", "A", "WRITE src/a.ts|ok; BASH bash -c 'rm -rf x'; SUBMIT", ["src/a.ts"])], edges: [] });

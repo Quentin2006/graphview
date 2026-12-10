@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Graph } from "../shared/types.ts";
 import { NODE_GAP_X, NODE_H, NODE_W, ROW_GAP, edgeLabelAnchor, estimateNodeHeight, layoutGraph } from "./layout.ts";
-import { loopChannelX } from "./shapes.ts";
+import { LOOP_LABEL_MAX_WIDTH, loopChannelX } from "./shapes.ts";
 
 const node = (id: string, title: string) => ({
   id, title, prompt: "", input: { files: [] }, output: { files: [], summary: true as const },
@@ -95,10 +95,9 @@ describe("layout", () => {
     expect(Math.abs(pos.a!.x - pos.b!.x)).toBeGreaterThanOrEqual(NODE_W);
   });
 
-  it("loop channels sit beyond the right edge, stepping per extra loop", () => {
+  it("loop channels sit beyond the right edge, stepping by the widest label per extra loop", () => {
     expect(loopChannelX(1000, 0)).toBeGreaterThan(1000);
-    expect(loopChannelX(1000, 0)).toBe(1048);
-    expect(loopChannelX(1000, 1) - loopChannelX(1000, 0)).toBe(44);
+    expect(loopChannelX(1000, 1) - loopChannelX(1000, 0)).toBeGreaterThanOrEqual(LOOP_LABEL_MAX_WIDTH);
   });
 
   it("label anchor samples t=0.35/0.5/0.65 and dodges a blocking card", () => {

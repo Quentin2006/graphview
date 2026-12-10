@@ -7,4 +7,6 @@ e2e/test-results/
 coverage/
 e2e/screenshots/
 qa-output/
+bench/results/
+bench/SCOREBOARD.md
 *.log

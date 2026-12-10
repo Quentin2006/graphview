@@ -1016,7 +1016,8 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
         if (!(await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")))) return c.json({ errors: ["no such graph"] }, 404);
         const body = await c.req.json<{ force?: boolean }>().catch(() => ({} as { force?: boolean }));
-        const finished = await engine.run.finishGraph(name, body.force);
+        if (body?.force !== undefined && typeof body.force !== "boolean") return c.json({ errors: ["force must be a boolean"] }, 400);
+        const finished = await engine.run.finishGraph(name, body?.force);
         if (!finished.ok) {
           if (finished.unsaved) return c.json({ errors: [finished.error], unsaved: finished.unsaved }, 409);
           return c.json({ errors: [finished.error] }, 409);
@@ -1032,7 +1033,8 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
         if (!(await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")))) return c.json({ errors: ["no such graph"] }, 404);
         const body = await c.req.json<{ force?: boolean }>().catch(() => ({} as { force?: boolean }));
-        const result = await engine.run.resetRun(name, body.force);
+        if (body?.force !== undefined && typeof body.force !== "boolean") return c.json({ errors: ["force must be a boolean"] }, 400);
+        const result = await engine.run.resetRun(name, body?.force);
         if (!result.ok) {
           if (result.unsaved) return c.json({ errors: [result.error], unsaved: result.unsaved }, 409);
           return c.json({ errors: [result.error] }, 409);

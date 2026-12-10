@@ -797,6 +797,37 @@ describe("container and finish routes", () => {
     expect(calls).toContain("reset recipe-app-v1 force=true");
   });
 
+  it("finish and run/reset reject a non-boolean force without calling the engine", async () => {
+    const calls: unknown[] = [];
+    const fake = {
+      createArchitect: async () => 1, sendMessage: async () => {}, hasConversation: async () => true,
+      run: {
+        runView: async () => ({ status: "paused", nodes: {}, inbox: [] }),
+        finishGraph: async (name: string, force?: boolean) => { calls.push(force); return { ok: true, previousStatus: "paused" }; },
+        resetRun: async (name: string, force?: boolean) => { calls.push(force); return { ok: true, previousStatus: "paused" }; },
+      },
+    };
+    app = createApp({ projectDir: dir, engine: fake as any });
+    const post = (path: string, force: unknown) => app.request(path, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ force }),
+    });
+    for (const [path, force] of [
+      ["/api/graphs/recipe-app-v1/finish", "false"],
+      ["/api/graphs/recipe-app-v1/finish", 1],
+      ["/api/graphs/recipe-app-v1/run/reset", "false"],
+      ["/api/graphs/recipe-app-v1/run/reset", 1],
+    ] as const) {
+      const res = await post(path, force);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ errors: ["force must be a boolean"] });
+    }
+    expect(calls).toEqual([]);
+    // A real boolean still reaches the engine (false keeps the unsaved-work guard on).
+    expect((await post("/api/graphs/recipe-app-v1/finish", false)).status).toBe(200);
+    expect((await post("/api/graphs/recipe-app-v1/run/reset", true)).status).toBe(200);
+    expect(calls).toEqual([false, true]);
+  });
+
   it("finish with unsaved work returns 409 with unsaved list", async () => {
     const fake = {
       createArchitect: async () => 1, sendMessage: async () => {}, hasConversation: async () => true,

@@ -1,16 +1,25 @@
 import { describe, expect, it } from "vitest";
 import { flattenGraph, validateGraph } from "./validate.ts";
-import type { Graph, GraphEdge, GraphNode } from "./types.ts";
+import type { Graph, GraphEdge, GraphNode, SubgraphExit } from "./types.ts";
 
 const node = (id: string, input: string[] = [], output: string[] = []): GraphNode => ({
   id, title: id, prompt: "p", input: { files: input }, output: { files: output, summary: true },
 });
 const ed = (from: string, to: string, over: Partial<GraphEdge> = {}): GraphEdge => ({ from, to, label: "x", ...over });
 const graph = (nodes: GraphNode[], edges: GraphEdge[] = []): Graph => ({ name: "t", goal: "g", version: 1, nodes, edges });
-const sg = (id: string, child: Graph, exits: string[], over: Partial<GraphNode> = {}): GraphNode => ({
+const sg = (id: string, child: Graph, exits: Array<string | SubgraphExit>, over: Partial<GraphNode> = {}): GraphNode => ({
   id, title: id, prompt: "", input: { files: [] }, output: { files: [], summary: true },
-  kind: "subgraph", subgraph: { graph: child, exits: exits.map((n) => ({ node: n })) }, ...over,
+  kind: "subgraph", subgraph: { graph: child, exits: exits.map((x) => (typeof x === "string" ? { node: x } : x)) }, ...over,
 });
+const cond = (id: string, routes: string[]): GraphNode => ({
+  ...node(id), kind: "condition", prompt: "", output: { files: [], summary: true },
+  condition: { routes: routes.map((name) => ({ name, description: "d" })) },
+});
+// "a" is the real entry: the only other edge into it is the loop's back edge.
+const loopingChild = (): Graph => graph(
+  [node("a", [], ["a.md"]), cond("c", ["again", "done"])],
+  [ed("a", "c"), ed("c", "a", { route: "again" })],
+);
 
 describe("flattenGraph", () => {
   it("is the identity when there are no subgraphs", () => {
@@ -80,5 +89,25 @@ describe("flattenGraph", () => {
       expect(r.errors.join("\n")).toMatch(/node "sub › b": input "c.md" is not produced by any upstream node/);
       expect(r.errors.join("\n")).not.toMatch(/sub--/);
     }
+  });
+
+  it("keeps a subgraph exit's condition route on the rewired edge", () => {
+    const parent = graph(
+      [sg("sub", loopingChild(), [{ node: "c", route: "done" }]), node("q", [], ["q.md"])],
+      [ed("sub", "q")],
+    );
+    expect(flattenGraph(parent).graph.edges).toContainEqual({ from: "sub--c", to: "q", label: "x", route: "done" });
+    expect(validateGraph(parent)).toMatchObject({ ok: true });
+  });
+
+  it("treats a looping child's real entry as its entry, not its back-edge target", () => {
+    const child = loopingChild();
+    expect(validateGraph(child).ok).toBe(true);
+    const parent = graph(
+      [node("start", [], ["start.md"]), sg("sub", child, [{ node: "c", route: "done" }]), node("q", [], ["q.md"])],
+      [ed("start", "sub"), ed("sub", "q")],
+    );
+    expect(flattenGraph(parent).graph.edges).toContainEqual({ from: "start", to: "sub--a", label: "x" });
+    expect(validateGraph(parent)).toMatchObject({ ok: true });
   });
 });

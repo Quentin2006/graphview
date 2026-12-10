@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
-import { analyzeWorkspaces, backEdges, conditionOf, covers, effectiveIsolation, loadGraph, loopBody, mountProblem, nodeKind, overlaps, routeEdges, validateGraph } from "./validate.ts";
+import { analyzeWorkspaces, backEdges, conditionOf, covers, effectiveIsolation, loadGraph, loopBody, mountProblem, nodeKind, overlaps, routeEdges, SUBGRAPH_MAX_BYTES, validateGraph } from "./validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeMount } from "./types.ts";
 
 const node = (id: string, input: string[], output: string[]): GraphNode => ({
@@ -1325,5 +1325,21 @@ describe("subgraph nodes", () => {
       sg("sub", child([node("leaf", [], ["x.md"])]), ["leaf"], { output: { files: ["x.md"], summary: true } }),
     ], []);
     expect(errs(collide).join("\n")).toMatch(/appears twice after flattening/);
+  });
+
+  it("caps the serialized child size", () => {
+    const huge = child([{ ...node("leaf", [], ["x.md"]), prompt: "x".repeat(SUBGRAPH_MAX_BYTES) }]);
+    const g = base([sg("sub", huge, ["leaf"], { output: { files: ["x.md"], summary: true } })], []);
+    expect(errs(g).join("\n")).toMatch(/at most 256 KB serialized/);
+  });
+
+  it("caps expanded edges while expanding, not after the entry x exit product", () => {
+    const many = (p: string): Graph => child(Array.from({ length: 70 }, (_, i) => node(`${p}${i}`, [], [`${p}${i}.md`])));
+    const a = many("a"), b = many("b");
+    const g = base([
+      sg("sa", a, a.nodes.map((n) => n.id), { output: { files: a.nodes.map((n) => `${n.id}.md`), summary: true } }),
+      sg("sb", b, b.nodes.map((n) => n.id), { output: { files: b.nodes.map((n) => `${n.id}.md`), summary: true } }),
+    ], [["sa", "sb"]]);
+    expect(errs(g).join("\n")).toMatch(/at most 1200 edges/);
   });
 });

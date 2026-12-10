@@ -802,6 +802,8 @@ function validateGraphBase(input: unknown): ValidationResult {
 // ---- subgraphs -----------------------------------------------------------
 export const MAX_SUBGRAPH_DEPTH = 3;
 export const MAX_FLATTENED_NODES = 150;
+/** Edge cap after expansion: the entry x exit wiring can multiply one parent edge. */
+export const MAX_FLATTENED_EDGES = 1200;
 /** Serialized child size cap, bytes (same limit as a library entry). */
 export const SUBGRAPH_MAX_BYTES = 256 * 1024;
 
@@ -818,35 +820,45 @@ export interface FlattenedGraph {
   graph: Graph;
   /** Qualified subgraph design id -> metadata (depth, prefix, exit ports). */
   subgraphs: Record<string, SubgraphInfo>;
+  /** Cap violations found while expanding; expansion stops once a cap is exceeded. */
+  problems: string[];
 }
+
+/** A point where an edge can leave a node: a qualified id, and the condition route it carries. */
+type OutPort = { id: string; route?: string };
 
 /**
  * Expand every subgraph node inline, qualifying child ids with "<subgraph id>--".
  * The result has no subgraph nodes: parent edges are wired to every entry and every
- * exit to each original target, preserving labels and routes. Returns the metadata
- * map used by the run doc and the view rollup.
+ * exit to each original target, preserving labels and routes (including an exit's
+ * condition route). Returns the metadata map used by the run doc and the view rollup.
+ * Node and edge caps are enforced as the graph grows, so a pathological child stops early.
  */
 export function flattenGraph(g: Graph): FlattenedGraph {
   const subgraphs: Record<string, SubgraphInfo> = {};
+  const budget = { nodes: 0, edges: 0 };
+  const exhausted = () => budget.nodes > MAX_FLATTENED_NODES || budget.edges > MAX_FLATTENED_EDGES;
 
   // Flatten one level; per design node id, the qualified ids where incoming edges
   // attach (inPorts) and outgoing edges leave (outPorts).
   const flattenInto = (graph: Graph, prefix: string, depth: number): {
     graph: Graph;
     inPorts: Map<string, string[]>;
-    outPorts: Map<string, string[]>;
+    outPorts: Map<string, OutPort[]>;
   } => {
     const nodes: GraphNode[] = [];
     const internal: GraphEdge[] = [];
     const inPorts = new Map<string, string[]>();
-    const outPorts = new Map<string, string[]>();
+    const outPorts = new Map<string, OutPort[]>();
     for (const n of graph.nodes) {
+      if (exhausted()) break;
       const id = prefix + n.id;
       const spec = nodeKind(n) === "subgraph" ? n.subgraph : undefined;
       if (!spec) {
         nodes.push({ ...n, id });
+        budget.nodes++;
         inPorts.set(n.id, [id]);
-        outPorts.set(n.id, [id]);
+        outPorts.set(n.id, [{ id }]);
         continue;
       }
       const child = flattenInto(spec.graph, id + "--", depth + 1);
@@ -854,24 +866,39 @@ export function flattenGraph(g: Graph): FlattenedGraph {
         for (const cn of child.graph.nodes) cn.model ??= spec.graph.defaultModel;
       nodes.push(...child.graph.nodes);
       internal.push(...child.graph.edges);
+      // A loop's back edge is not a reason to call its target "not an entry".
+      const back = new Set(backEdges(spec.graph));
       const entries = spec.graph.nodes
-        .filter((cn) => !spec.graph.edges.some((e) => e.to === cn.id))
+        .filter((cn) => !spec.graph.edges.some((e) => !back.has(e) && e.to === cn.id))
         .flatMap((cn) => child.inPorts.get(cn.id) ?? []);
-      const exits = [...new Set(spec.exits.flatMap((x) => child.outPorts.get(x.node) ?? []))];
-      subgraphs[id] = { prefix: id + "--", depth: depth + 1, exits };
+      const exits = spec.exits.flatMap((x) =>
+        (child.outPorts.get(x.node) ?? []).map((p) => ({ id: p.id, route: x.route ?? p.route })));
+      subgraphs[id] = { prefix: id + "--", depth: depth + 1, exits: [...new Set(exits.map((p) => p.id))] };
       inPorts.set(n.id, entries);
       outPorts.set(n.id, exits);
     }
     const edges: GraphEdge[] = [...internal];
-    for (const e of graph.edges)
-      for (const from of outPorts.get(e.from) ?? [])
-        for (const to of inPorts.get(e.to) ?? [])
-          edges.push({ ...e, from, to });
+    for (const e of graph.edges) {
+      if (exhausted()) break;
+      for (const from of outPorts.get(e.from) ?? []) {
+        for (const to of inPorts.get(e.to) ?? []) {
+          if (exhausted()) break;
+          budget.edges++;
+          edges.push({ ...e, from: from.id, to, ...(from.route !== undefined ? { route: from.route } : {}) });
+        }
+        if (exhausted()) break;
+      }
+    }
     return { graph: { ...graph, nodes, edges }, inPorts, outPorts };
   };
 
   const flat = flattenInto(g, "", 0);
-  return { graph: flat.graph, subgraphs };
+  const problems: string[] = [];
+  if (budget.nodes > MAX_FLATTENED_NODES)
+    problems.push(`a graph with subgraphs may expand to at most ${MAX_FLATTENED_NODES} nodes; expansion stopped after ${budget.nodes}`);
+  if (budget.edges > MAX_FLATTENED_EDGES)
+    problems.push(`a graph with subgraphs may expand to at most ${MAX_FLATTENED_EDGES} edges; expansion stopped after ${budget.edges}`);
+  return { graph: flat.graph, subgraphs, problems };
 }
 
 const byteLength = (s: string): number => new TextEncoder().encode(s).length;
@@ -939,7 +966,9 @@ function validateSubgraphs(g: Graph, depth: number, path: string[]): string[] {
     if (shape.length) { errors.push(...shape.map((e) => `${label}: ${e}`)); continue; }
     if (byteLength(JSON.stringify(child)) > SUBGRAPH_MAX_BYTES)
       errors.push(`${label}: the child graph must be at most ${SUBGRAPH_MAX_BYTES / 1024} KB serialized`);
-    const entries = child.nodes.filter((cn) => !child.edges.some((e) => e.to === cn.id)).map((cn) => cn.id);
+    // A loop's back edge is not a reason to call its target "not an entry".
+    const back = new Set(backEdges(child));
+    const entries = child.nodes.filter((cn) => !child.edges.some((e) => !back.has(e) && e.to === cn.id)).map((cn) => cn.id);
     const part = validatePart(child.nodes, child.edges, entries, spec.exits);
     if (!part.ok) errors.push(...part.errors.map((e) => `${label}: ${e}`));
     errors.push(...bridgeErrors(n, child, entries, spec.exits).map((e) => `${label}: ${e}`));
@@ -948,12 +977,10 @@ function validateSubgraphs(g: Graph, depth: number, path: string[]): string[] {
   return errors;
 }
 
-/** Caps and uniqueness of the fully flattened graph. */
+/** Uniqueness and id-shape problems of the flattened graph (the expansion caps come from flattenGraph). */
 function flattenedProblems(flat: FlattenedGraph): string[] {
   const errors: string[] = [];
   const ids = flat.graph.nodes.map((n) => n.id);
-  if (ids.length > MAX_FLATTENED_NODES)
-    errors.push(`a graph with subgraphs may expand to at most ${MAX_FLATTENED_NODES} nodes; this one has ${ids.length}`);
   const seen = new Set<string>();
   for (const id of ids) {
     if (!NODE_ID_RE.test(id))
@@ -980,7 +1007,7 @@ export function validateGraph(input: unknown): ValidationResult {
   const errors = validateSubgraphs(g, 0, []);
   if (errors.length) return { ok: false, errors };
   const flat = flattenGraph(g);
-  const caps = flattenedProblems(flat);
+  const caps = [...flat.problems, ...flattenedProblems(flat)];
   if (caps.length) return { ok: false, errors: caps };
   const final = validateGraphBase(flat.graph);
   if (final.ok) return final;

@@ -1,6 +1,6 @@
 // Live run state: durable in the engine's SQLite database, never written to graph.json.
 
-import type { NodeKind } from "./types.ts";
+import type { NodeKind, ServiceKind } from "./types.ts";
 
 export type NodeStatus = "waiting" | "running" | "done" | "failed" | "skipped" | "held" | "needs-user";
 export type GraphStatus = "draft" | "running" | "paused" | "done" | "attention" | "finished";
@@ -24,6 +24,20 @@ export interface LaneInfo {
   imageHash?: string;
   /** sha256 of the run config (image, mounts, env file, ports) the container was created with. */
   fingerprint?: string;
+  /** Per-lane service sidecars. Never contains passwords or ports. */
+  services?: ServiceInfo[];
+}
+
+/** One service sidecar of a lane, recorded on the run. Credentials and ports are never stored. */
+export interface ServiceInfo {
+  kind: ServiceKind;
+  container: string;
+  network: string;
+  volume: string;
+  image: string;
+  status: "starting" | "ready" | "seeded" | "failed";
+  seedHash?: string;
+  error?: string;
 }
 
 /** One model's token/cost totals. `costTotal` is the catalog cost (pi-ai `cost.total`). */

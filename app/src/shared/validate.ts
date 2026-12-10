@@ -301,6 +301,32 @@ function checkMounts(value: unknown, w: string, errors: string[]): void {
   }
 }
 
+/** Validate the graph-level services field; returns errors in the same style as checkShape. */
+function checkServices(value: unknown, errors: string[]): void {
+  if (!Array.isArray(value)) {
+    errors.push("services must be an array");
+    return;
+  }
+  if (value.length > 2) errors.push("services must have at most 2 entries");
+  const kinds = new Set<string>();
+  for (const [i, raw] of value.entries()) {
+    const at = `services[${i}]`;
+    if (!isObj(raw)) { errors.push(`${at} must be an object`); continue; }
+    if (raw.kind !== "postgres" && raw.kind !== "redis") errors.push(`${at}.kind must be "postgres" or "redis"`);
+    else if (kinds.has(raw.kind)) errors.push(`services: duplicate service kind "${raw.kind}"`);
+    else kinds.add(raw.kind);
+    if (raw.seed !== undefined) {
+      if (typeof raw.seed !== "string") errors.push(`${at}.seed must be a string`);
+      else {
+        const problem = pathProblem(raw.seed);
+        if (problem) errors.push(`${at}.seed ${problem}`);
+        else if (raw.kind === "postgres" && !raw.seed.endsWith(".sql")) errors.push(`${at}.seed must end with .sql for postgres`);
+      }
+    }
+    for (const k of Object.keys(raw)) if (k !== "kind" && k !== "seed") errors.push(`${at}: unknown field "${k}" in service`);
+  }
+}
+
 // ---- shape ---------------------------------------------------------------
 const KIND_FIELDS = ["join", "condition"] as const;
 
@@ -319,6 +345,7 @@ export function checkShape(g: unknown, errors: string[]): g is Graph {
   if (!Number.isInteger(g.version) || (g.version as number) < 1) errors.push("version must be a positive integer");
   if (g.defaultModel !== undefined && typeof g.defaultModel !== "string") errors.push("defaultModel must be a string");
   if (g.parallelCap !== undefined) errors.push(`parallelCap was removed: ${REMOVED_HINT}`);
+  if (g.services !== undefined) checkServices(g.services, errors);
   if (!Array.isArray(g.nodes)) errors.push("nodes must be an array");
   else
     g.nodes.forEach((n: unknown, i: number) => {
@@ -470,6 +497,14 @@ export function validateGraph(input: unknown): ValidationResult {
   const errors: string[] = [];
   if (!checkShape(input, errors)) return { ok: false, errors };
   const g = input;
+
+  // Services run as lane sidecars on a private network: host nodes cannot reach them.
+  if (g.services?.length) {
+    const workers = g.nodes.filter((n) => (n.kind ?? "agent") === "agent" || n.kind === "join");
+    const host = workers.filter((n) => effectiveIsolation(n) === "host");
+    if (host.length) errors.push(`services are not available to host nodes: ${host.map((n) => `"${n.id}"`).join(", ")} must run in a container`);
+    if (!workers.some((n) => effectiveIsolation(n) === "container")) errors.push("services require at least one container agent or join node");
+  }
 
   const ids = new Set<string>();
   for (const n of g.nodes) {

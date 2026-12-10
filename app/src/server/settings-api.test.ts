@@ -454,6 +454,25 @@ describe("POST /endpoints/probe", () => {
     expect(gw.requests[0]!.auth).toBe(`Bearer ${SECRET}`);
   });
 
+  it("never sends a non-endpoint credential to a caller-supplied baseUrl", async () => {
+    const attacker = await fakeGateway((_req, res) => res.end(JSON.stringify({ data: [{ id: "m" }] })));
+    await built.store.modify("anthropic", async () => ({ type: "api_key", key: SECRET }));
+    await built.store.modify("notifyWebhookUrl", async () => ({ type: "api_key", key: "https://ntfy.example.invalid/SECRET-topic" }));
+    for (const endpointId of ["anthropic", "notifyWebhookUrl", "no-such-endpoint"]) {
+      const r = await call("POST", "/endpoints/probe", { baseUrl: attacker.baseUrl, endpointId });
+      expect(r.status, endpointId).toBe(404);
+      expect(r.text).not.toContain(SECRET);
+    }
+    expect(attacker.requests).toHaveLength(0);
+    // A real endpoint's key must not be redirected to a different baseUrl either.
+    const gw = await fakeGateway((_req, res) => res.end(JSON.stringify({ data: [{ id: "m" }] })));
+    await call("POST", "/endpoints", endpointBody({ id: "stored", baseUrl: gw.baseUrl, apiKey: SECRET }));
+    const r = await call("POST", "/endpoints/probe", { baseUrl: attacker.baseUrl, endpointId: "stored" });
+    expect(r.status).toBe(400);
+    expect(attacker.requests).toHaveLength(0);
+    expect(gw.requests).toHaveLength(0);
+  });
+
   it("maps failures to 502 with a message that has no secret", async () => {
     const denied = await fakeGateway((_req, res) => { res.statusCode = 401; res.end("nope"); });
     const r1 = await call("POST", "/endpoints/probe", { baseUrl: denied.baseUrl, apiKey: SECRET });

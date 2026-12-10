@@ -25,6 +25,9 @@ own folders, symlinks in these read-only roots are followed. In a project,
 `<project>/.agents/skills` comes from the repository, so its symlinks are followed
 only when they resolve to a path inside that project. Graphview's managed folders
 (`~/.config/graphview/skills` and `.graph/skills`) still refuse symlinks.
+Like `library`, the name `skills` is reserved: a graph cannot be created with
+that name (or `Dockerfile` and the other `.graph/` project-data entries), so a
+graph folder can never shadow or delete the project skill store.
 Set `GRAPHVIEW_AGENTS_SKILLS_DIR` to override the global `.agents` root (an empty
 directory disables it).
 

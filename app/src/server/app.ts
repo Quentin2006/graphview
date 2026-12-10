@@ -24,7 +24,7 @@ import type { ProjectSummary } from "../shared/projects.ts";
 import type { Models } from "@earendil-works/pi-ai";
 import { formatModel, parseModel, type ModelRef, type SettingsService } from "./engine/settings.ts";
 import { humanizeGraphId } from "../shared/graphTitle.ts";
-import { generateGraphTitle, sanitizeName, uniqueName } from "./engine/titles.ts";
+import { generateGraphTitle, isReservedGraphName, sanitizeName, uniqueName, unreservedSlug } from "./engine/titles.ts";
 import { createSettingsApi, type SettingsApiDeps } from "./settings-api.ts";
 import { SkillStore } from "./skills.ts";
 import { createGlobalSkillsApi, mountProjectSkills } from "./skills-api.ts";
@@ -146,10 +146,11 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
     const graphNames = async (): Promise<string[]> => {
       const names = new Set<string>();
       try {
-        for (const d of await readdir(join(projectDir, ".graph"), { withFileTypes: true })) if (d.isDirectory() && d.name !== ".trash") names.add(d.name);
+        for (const d of await readdir(join(projectDir, ".graph"), { withFileTypes: true })) if (d.isDirectory()) names.add(d.name);
       } catch {}
       for (const [name] of await listArchitects(projectDir)) names.add(name);
-      return [...names].sort();
+      // Reserved entries (.graph/skills, .graph/library, ...) are project data, not graphs.
+      return [...names].filter((n) => !isReservedGraphName(n)).sort();
     };
 
     /** The live run view is read fresh; there is no poll cache. A broken run must not silently look like a draft. */
@@ -406,8 +407,8 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       if (!generate && (typeof rawName !== "string" || !NAME_RE.test(rawName))) {
         return c.json({ errors: ["name must be a simple identifier (letters, digits, - _)"] }, 400);
       }
-      if (!generate && rawName === "library") {
-        return c.json({ errors: ['name "library" is reserved for the graph library'] }, 400);
+      if (!generate && isReservedGraphName(String(rawName))) {
+        return c.json({ errors: [`name "${String(rawName)}" is reserved for Graphview project data`] }, 400);
       }
       if (typeof goal !== "string" || goal.trim() === "") return c.json({ errors: ["goal must be a non-empty string"] }, 400);
       let template: string | undefined;
@@ -451,7 +452,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       const explicitName = generate ? undefined : rawName as string;
       const title = explicitName ? humanizeGraphId(explicitName)
         : await generateGraphTitle(goalText, { models, titleModel, signal: c.req.raw.signal });
-      const slug = sanitizeName(title) === "library" ? "library-graph" : sanitizeName(title);
+      const slug = unreservedSlug(sanitizeName(title));
       for (let attempt = 0; attempt < 5; attempt++) {
         const name = explicitName ?? uniqueName(slug, await graphNames());
         const outcome = await keyed(name, async () => {
@@ -498,8 +499,8 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       if (explicit && (typeof rawName !== "string" || !NAME_RE.test(rawName))) {
         return c.json({ errors: ["name must be a simple identifier (letters, digits, - _)"] }, 400);
       }
-      if (explicit && rawName === "library") {
-        return c.json({ errors: ['name "library" is reserved for the graph library'] }, 400);
+      if (explicit && isReservedGraphName(rawName as string)) {
+        return c.json({ errors: [`name "${String(rawName)}" is reserved for Graphview project data`] }, 400);
       }
       const name = explicit ? rawName as string : uniqueName("sample-tour", await graphNames());
       const title = "Sample tour";
@@ -535,7 +536,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       if (rawNew !== undefined && rawNew !== null && !explicit && !(typeof rawNew === "string"))
         return c.json({ errors: ["newName must be a string"] }, 400);
       if (explicit && !NAME_RE.test(rawNew.trim())) return c.json({ errors: ["newName must be a simple identifier (letters, digits, - _)"] }, 400);
-      if (explicit && rawNew.trim() === "library") return c.json({ errors: ['newName "library" is reserved for the graph library'] }, 400);
+      if (explicit && isReservedGraphName(rawNew.trim())) return c.json({ errors: [`newName "${rawNew.trim()}" is reserved for Graphview project data`] }, 400);
       const wantedName = explicit ? rawNew.trim() : undefined;
       return keyed(name, async () => {
         let source: Graph | null;
@@ -581,8 +582,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       const rec = raw as Record<string, unknown>;
       const fromName = typeof rec.name === "string" ? rec.name : "";
       const fromGoal = typeof rec.goal === "string" ? rec.goal : "";
-      let wanted = sanitizeName(fromName) || sanitizeName(fromGoal) || "imported-graph";
-      if (wanted === "library") wanted = "library-graph";
+      let wanted = unreservedSlug(sanitizeName(fromName) || sanitizeName(fromGoal) || "imported-graph");
       return allocate(async () => {
         const newName = uniqueName(wanted, await graphNames());
         const checked = validateGraph({ ...rec, name: newName });
@@ -886,6 +886,8 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
     api.delete("/graphs/:name", async (c) => {
       const name = c.req.param("name");
       if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      // Never move a reserved entry (.graph/skills, .graph/library, ...) to the trash.
+      if (isReservedGraphName(name)) return c.json({ errors: [`name "${name}" is reserved for Graphview project data`] }, 400);
       return keyed(name, async () => {
         const designDir = join(projectDir, ".graph", name);
         let hasGraph: boolean;
@@ -921,6 +923,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
     api.post("/graphs/:name/restore", async (c) => {
       const name = c.req.param("name");
       if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      if (isReservedGraphName(name)) return c.json({ errors: [`name "${name}" is reserved for Graphview project data`] }, 400);
       let body: unknown;
       try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
       const trashId = (body as { trashId?: unknown } | null)?.trashId;

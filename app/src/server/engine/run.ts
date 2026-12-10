@@ -31,7 +31,7 @@ import {
   type ForkDoc, type GraphSetup, type WorkspaceMap,
 } from "./workspaces.ts";
 import { branchRoots, branchChanges, emptyJoinState, groupForJoin, joinInstructions, joinSummary, mergeBranch, pickerFirstMessage, resolverFirstMessage, type JoinState } from "./join.ts";
-import { graphPrInstructions, graphPrMessage, reviewSnapshot, type ReviewSnapshot } from "./milestone.ts";
+import { graphPrBody, graphPrInstructions, graphPrMessage, reviewSnapshot, type ReviewSnapshot } from "./milestone.ts";
 import { addWorktree, gitInfo, removeWorktree, snapshot } from "./worktree.ts";
 import { reopenSkipped, routeNames, routeInstructions, routingPass } from "./condition.ts";
 import {
@@ -2532,7 +2532,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         }
         if (refs.github && !prNumber) {
           const pr = await createPr({ hostRepo: projectDir, base: refs.base, head: refs.head,
-            title: `${name}: graph PR`, body: summary, runner: ghRunner });
+            title: `${name}: graph PR`, body: graphPrBody(summary, graph), runner: ghRunner });
           if (!pr.ok) return hold("base-moved", pr.error);
           prNumber = pr.number;
           prUrl = pr.url;

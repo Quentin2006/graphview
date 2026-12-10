@@ -74,9 +74,9 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
 }
 
 /* --- Conversation: one calm column with generous spacing ---------------- */
-.panel #convo { flex: 1; min-height: 0; min-width: 0; overflow-x: hidden; overflow-y: auto; padding: 20px 16px 8px; }
-.panel #convo .col { display: flex; flex-direction: column; gap: 16px; }
-.panel #convo .col > * { min-width: 0; max-width: 100%; }
+.panel .convo { flex: 1; min-height: 0; min-width: 0; overflow-x: hidden; overflow-y: auto; padding: 20px 16px 8px; }
+.panel .convo .col { display: flex; flex-direction: column; gap: 16px; }
+.panel .convo .col > * { min-width: 0; max-width: 100%; }
 
 .panel .msg { overflow-wrap: anywhere; }
 .panel .msg.user { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; margin-top: 8px; }
@@ -100,7 +100,7 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
 .panel .msg.sys.status { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 4px 8px 8px; }
 
 /* tool/reasoning timeline groups (timeline.css) sit tight above the assistant text they led to */
-.panel #convo .col > .tl { margin-bottom: -8px; }
+.panel .convo .col > .tl { margin-bottom: -8px; }
 
 /* CSS-only spinner */
 .panel .spin {
@@ -202,7 +202,7 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
 /* --- New graph: empty state --------------------------------------------- */
 .panel .empty-new { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 48px 16px 24px; text-align: center; }
 /* Center the empty state in the tall draft area, just above the composer. */
-.panel.full #convo .col { justify-content: center; min-height: 100%; }
+.panel.full .convo .col { justify-content: center; min-height: 100%; }
 .panel.full .empty-new { padding: 24px 16px; }
 .panel .empty-new .hico { display: inline-flex; width: 32px; height: 32px; align-items: center; justify-content: center; margin-bottom: 6px; color: var(--muted);
   border-radius: var(--radius-sm); background: var(--surface); border: 1px solid var(--line-soft); }

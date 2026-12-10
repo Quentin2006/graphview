@@ -9,6 +9,7 @@ import { loadGraph, validateGraph } from "../shared/validate.ts";
 import type { Graph } from "../shared/types.ts";
 import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runstate.ts";
 import { readJson, writeAtomic } from "./fsutil.ts";
+import { createSseSender } from "./sse.ts";
 import {
   applyProposal, createArchitectForGraph, deleteGraphState, discardProposal, listArchitects, maxAttachments, readArchitect, readProposal,
   sendArchitectMessage, writeArchitect,
@@ -131,6 +132,15 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       const run = (pendingOps.get(name) ?? Promise.resolve()).catch(() => {}).then(fn);
       pendingOps.set(name, run);
       return run.finally(() => { if (pendingOps.get(name) === run) pendingOps.delete(name); });
+    };
+    // Name allocation and the destination write are one critical section: uniqueName() reads the
+    // name list, so two requests locked on different source names could otherwise choose the same
+    // destination and silently overwrite one graph.
+    let allocating: Promise<unknown> = Promise.resolve();
+    const allocate = <T>(fn: () => Promise<T>): Promise<T> => {
+      const run = allocating.catch(() => {}).then(fn);
+      allocating = run;
+      return run;
     };
 
     const graphNames = async (): Promise<string[]> => {
@@ -532,22 +542,28 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         try { source = await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")); }
         catch (e) { return c.json({ errors: [`graph files are unreadable: ${(e as Error).message}`] }, 422); }
         if (!source) return c.json({ errors: ["no such graph"] }, 404);
-        const wanted = wantedName ?? (sanitizeName(`${name}-copy`) || `${name}-copy`);
-        const newName = uniqueName(wanted, await graphNames());
-        const checked = validateGraph({ ...source, name: newName });
-        if (!checked.ok) return c.json({ errors: checked.errors }, 400);
-        const title = explicit ? humanizeGraphId(newName)
-          : `${metaFields(await readMeta(name)).title ?? humanizeGraphId(name)} copy`;
-        const destDir = join(projectDir, ".graph", newName);
-        try {
-          await mkdir(destDir, { recursive: true });
-          await writeAtomic(join(destDir, "graph.json"), JSON.stringify(checked.graph, null, 2) + "\n");
-          await writeAtomic(metaPath(newName), JSON.stringify({ title }, null, 2) + "\n");
-        } catch (e) {
-          await rm(destDir, { recursive: true, force: true }).catch(() => {});
-          return c.json({ errors: [`could not save the duplicated graph: ${(e as Error).message}`] }, 500);
-        }
-        return c.json({ name: newName, title, source: name }, 201);
+        const src = source;
+        return allocate(async () => {
+          const wanted = wantedName ?? (sanitizeName(`${name}-copy`) || `${name}-copy`);
+          const newName = uniqueName(wanted, await graphNames());
+          const checked = validateGraph({ ...src, name: newName });
+          if (!checked.ok) return c.json({ errors: checked.errors }, 400);
+          const title = explicit ? humanizeGraphId(newName)
+            : `${metaFields(await readMeta(name)).title ?? humanizeGraphId(name)} copy`;
+          const destDir = join(projectDir, ".graph", newName);
+          let created = false;
+          try {
+            await mkdir(join(projectDir, ".graph"), { recursive: true });
+            await mkdir(destDir); // non-recursive: an existing destination is an error, never an overwrite
+            created = true;
+            await writeAtomic(join(destDir, "graph.json"), JSON.stringify(checked.graph, null, 2) + "\n");
+            await writeAtomic(metaPath(newName), JSON.stringify({ title }, null, 2) + "\n");
+          } catch (e) {
+            if (created) await rm(destDir, { recursive: true, force: true }).catch(() => {});
+            return c.json({ errors: [`could not save the duplicated graph: ${(e as Error).message}`] }, 500);
+          }
+          return c.json({ name: newName, title, source: name }, 201);
+        });
       });
     });
 
@@ -567,18 +583,21 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       const fromGoal = typeof rec.goal === "string" ? rec.goal : "";
       let wanted = sanitizeName(fromName) || sanitizeName(fromGoal) || "imported-graph";
       if (wanted === "library") wanted = "library-graph";
-      return keyed(wanted, async () => {
+      return allocate(async () => {
         const newName = uniqueName(wanted, await graphNames());
         const checked = validateGraph({ ...rec, name: newName });
         if (!checked.ok) return c.json({ errors: checked.errors }, 400);
         const title = humanizeGraphId(newName);
         const destDir = join(projectDir, ".graph", newName);
+        let created = false;
         try {
-          await mkdir(destDir, { recursive: true });
+          await mkdir(join(projectDir, ".graph"), { recursive: true });
+          await mkdir(destDir); // non-recursive: an existing destination is an error, never an overwrite
+          created = true;
           await writeAtomic(join(destDir, "graph.json"), JSON.stringify(checked.graph, null, 2) + "\n");
           await writeAtomic(metaPath(newName), JSON.stringify({ title }, null, 2) + "\n");
         } catch (e) {
-          await rm(destDir, { recursive: true, force: true }).catch(() => {});
+          if (created) await rm(destDir, { recursive: true, force: true }).catch(() => {});
           return c.json({ errors: [`could not save the imported graph: ${(e as Error).message}`] }, 500);
         }
         return c.json({ name: newName, title }, 201);
@@ -801,17 +820,22 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         const cleanup = async () => {
           if (done) return;
           done = true;
+          sender.close();
           if (heartbeat !== undefined) clearInterval(heartbeat);
           await stop().catch(() => {});
           await stream.close().catch(() => {});
         };
+        const sender = createSseSender({
+          write: (m) => stream.writeSSE(m),
+          onError: () => void cleanup(),
+        });
         stop = await engine.watch(meta.conversationId, (e) => {
-          void stream.writeSSE({ event: e.type, data: JSON.stringify(e) }).catch(() => void cleanup());
+          sender.send(e.type, JSON.stringify(e));
           if (stream.aborted) void cleanup();
         });
         heartbeat = setInterval(() => {
           if (signal.aborted || stream.aborted || stream.closed) return void cleanup();
-          void stream.writeSSE({ event: "heartbeat", data: new Date().toISOString() }).catch(() => void cleanup());
+          sender.send("heartbeat", new Date().toISOString());
         }, 15_000);
         try { await closed; } finally { await cleanup(); }
       });
@@ -843,6 +867,8 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
 
     /** Design folders of deleted graphs live in `.graph/.trash/<name>-<ts>`; entries older than 30 days (by mtime) are purged on delete/restore. */
     const TRASH_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+    /** The part of a trash id after `<graph name>-`: the ISO timestamp we generate, plus `-2` per collision. */
+    const TRASH_TS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z(?:-2)*$/;
     const trashDir = () => join(projectDir, ".graph", ".trash");
     const purgeTrash = async () => {
       const entries = await readdir(trashDir(), { withFileTypes: true }).catch(() => null);
@@ -898,7 +924,10 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       let body: unknown;
       try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
       const trashId = (body as { trashId?: unknown } | null)?.trashId;
-      if (typeof trashId !== "string" || !trashId.startsWith(`${name}-`) || basename(trashId) !== trashId) {
+      // Graph names may contain hyphens, so the prefix alone does not prove ownership: graph "a" would
+      // accept "a-b-<ts>", the trash of graph "a-b". The remainder must be the timestamp we generate.
+      const rest = typeof trashId === "string" && trashId.startsWith(`${name}-`) ? trashId.slice(name.length + 1) : "";
+      if (typeof trashId !== "string" || basename(trashId) !== trashId || !TRASH_TS_RE.test(rest)) {
         return c.json({ errors: ["bad trashId"] }, 400);
       }
       return keyed(name, async () => {
@@ -964,20 +993,28 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
           stream.onAbort(() => resolve());
           signal.addEventListener("abort", () => resolve(), { once: true });
         });
-        const emit = (event: string, data: unknown) => { void stream.writeSSE({ event, data: JSON.stringify(data) }).catch(() => {}); };
-        let stop = await attach(emit);
+        let stop: () => Promise<void> = () => Promise.resolve();
         let done = false;
         let heartbeat: ReturnType<typeof setInterval> | undefined;
         const cleanup = async () => {
           if (done) return;
           done = true;
+          sender.close();
           if (heartbeat !== undefined) clearInterval(heartbeat);
           await stop().catch(() => {});
           await stream.close().catch(() => {});
         };
+        // Serialized + bounded: a slow client coalesces `state` to its newest
+        // snapshot instead of accumulating one queued payload per publication.
+        const sender = createSseSender({
+          write: (m) => stream.writeSSE(m),
+          onError: () => void cleanup(),
+        });
+        const emit = (event: string, data: unknown) => { sender.send(event, JSON.stringify(data)); };
+        stop = await attach(emit);
         heartbeat = setInterval(() => {
           if (signal.aborted || stream.aborted || stream.closed) return void cleanup();
-          void stream.writeSSE({ event: "heartbeat", data: new Date().toISOString() }).catch(() => void cleanup());
+          sender.send("heartbeat", new Date().toISOString());
         }, 15_000);
         try { await closed; } finally { await cleanup(); }
       });
@@ -1013,7 +1050,8 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
         if (!(await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")))) return c.json({ errors: ["no such graph"] }, 404);
         const body = await c.req.json<{ force?: boolean }>().catch(() => ({} as { force?: boolean }));
-        const finished = await engine.run.finishGraph(name, body.force);
+        if (body?.force !== undefined && typeof body.force !== "boolean") return c.json({ errors: ["force must be a boolean"] }, 400);
+        const finished = await engine.run.finishGraph(name, body?.force);
         if (!finished.ok) {
           if (finished.unsaved) return c.json({ errors: [finished.error], unsaved: finished.unsaved }, 409);
           return c.json({ errors: [finished.error] }, 409);
@@ -1029,7 +1067,8 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
         if (!(await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")))) return c.json({ errors: ["no such graph"] }, 404);
         const body = await c.req.json<{ force?: boolean }>().catch(() => ({} as { force?: boolean }));
-        const result = await engine.run.resetRun(name, body.force);
+        if (body?.force !== undefined && typeof body.force !== "boolean") return c.json({ errors: ["force must be a boolean"] }, 400);
+        const result = await engine.run.resetRun(name, body?.force);
         if (!result.ok) {
           if (result.unsaved) return c.json({ errors: [result.error], unsaved: result.unsaved }, 409);
           return c.json({ errors: [result.error] }, 409);

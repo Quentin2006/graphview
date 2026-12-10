@@ -1,7 +1,8 @@
 // Engine-owned git operations. Lane clones commit locally and publish only via host-side fetch.
 import { existsSync } from "node:fs";
 import { execFile } from "node:child_process";
-import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
@@ -313,12 +314,16 @@ export async function commitAll(args: {
 }
 
 /**
- * Create a checkpoint commit object from the lane tree WITHOUT touching index,
- * worktree or HEAD (`git stash create`): the sha is a rewind target that
- * preserves staged/unstaged state exactly (restart-resume contract), unlike
- * commitAll which advances the branch. Clean tree records HEAD. The created
- * commit is dangling (unreachable) until a rewind references it — a later
- * `git gc` may prune it; v1 accepts that lifetime bound.
+ * Create a checkpoint commit object from the lane tree WITHOUT touching the
+ * real index, worktree or HEAD: a temporary index (GIT_INDEX_FILE in the git
+ * dir) seeded from HEAD, `git add -A`, then `git write-tree` + `commit-tree`.
+ * The tree therefore captures tracked changes AND untracked (non-ignored)
+ * files, so a later rewindLane restores a faithful snapshot instead of
+ * `clean -fd`-deleting files that predated the attempt. Ignored files stay
+ * out (add -A respects ignore rules), matching clean's keep-ignored rule.
+ * A tree identical to HEAD's records HEAD. The created commit is dangling
+ * (unreachable) until a rewind references it — a later `git gc` may prune
+ * it; v1 accepts that lifetime bound.
  */
 export async function createCheckpointCommit(args: {
   laneDir: string; message: string; runner?: GitRunner;
@@ -331,21 +336,43 @@ export async function createCheckpointCommit(args: {
   if (!name.ok || !name.stdout.trim() || !email.ok || !email.stdout.trim()) {
     return fail("git identity is not configured (set user.name and user.email)");
   }
-  const argv = ["stash", "create", "-m", message];
-  const created = await runner(argv, laneDir, undefined, { lane: true });
-  if (!created.ok) return fail(gitError(argv, laneDir, created));
-  const sha = created.stdout.trim();
-  if (sha) return { ok: true, sha };
   const head = await revParse("HEAD", laneDir, runner, true);
   if (!head) return fail(`Cannot resolve HEAD in ${laneDir}.`);
-  return { ok: true, sha: head };
+  const gitDir = await runner(["rev-parse", "--absolute-git-dir"], laneDir, undefined, { lane: true });
+  if (!gitDir.ok || !gitDir.stdout.trim()) return fail(gitError(["rev-parse", "--absolute-git-dir"], laneDir, gitDir));
+  const indexFile = join(gitDir.stdout.trim(), `graphview-checkpoint-index-${randomUUID()}`);
+  const env = { GIT_INDEX_FILE: indexFile };
+  try {
+    for (const argv of [["read-tree", head], ["add", "-A"]] as const) {
+      const result = await runner([...argv], laneDir, env, { lane: true });
+      if (!result.ok) return fail(gitError([...argv], laneDir, result));
+    }
+    const treeResult = await runner(["write-tree"], laneDir, env, { lane: true });
+    if (!treeResult.ok) return fail(gitError(["write-tree"], laneDir, treeResult));
+    const tree = treeResult.stdout.trim();
+    if (!tree) return fail(`Cannot create checkpoint tree in ${laneDir}.`);
+    const headTree = await runner(["rev-parse", `${head}^{tree}`], laneDir, undefined, { lane: true });
+    if (!headTree.ok) return fail(gitError(["rev-parse", `${head}^{tree}`], laneDir, headTree));
+    if (tree === headTree.stdout.trim()) return { ok: true, sha: head };
+    const argv = ["commit-tree", tree, "-p", head, "-m", message];
+    const created = await runner(argv, laneDir, undefined, { lane: true });
+    if (!created.ok) return fail(gitError(argv, laneDir, created));
+    const sha = created.stdout.trim();
+    if (!sha) return fail(`Cannot create checkpoint commit in ${laneDir}.`);
+    return { ok: true, sha };
+  } finally {
+    await rm(indexFile, { force: true }).catch(() => {});
+    await rm(`${indexFile}.lock`, { force: true }).catch(() => {});
+  }
 }
 
 /**
  * Rewind a lane worktree to a checkpoint commit: reset --hard, then clean -fd.
- * Untracked files are deleted; ignored files (e.g. node_modules installed in the
- * clone) survive, so a retry does not pay a reinstall. Lane-sanitised like every
- * other lane op here (config scrubbed first, lane runner flags).
+ * Files untracked at checkpoint time are in the checkpoint tree, so reset
+ * restores them; untracked files created since are deleted. Ignored files
+ * (e.g. node_modules installed in the clone) survive, so a retry does not
+ * pay a reinstall. Lane-sanitised like every other lane op here (config
+ * scrubbed first, lane runner flags).
  */
 export async function rewindLane(args: {
   laneDir: string; sha: string; runner?: GitRunner;

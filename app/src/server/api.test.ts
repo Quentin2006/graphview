@@ -202,6 +202,35 @@ describe("API", () => {
     expect((await postImport({ graph: "nope" })).status).toBe(400);
   });
 
+  it("concurrent duplicate and import requests allocate distinct names instead of overwriting", async () => {
+    const stored = (name: string) => JSON.parse(readFileSync(join(dir, `.graph/${name}/graph.json`), "utf8"));
+    const dup = (name: string, newName: string) => app.request(`/api/graphs/${name}/duplicate`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ newName }),
+    });
+
+    // Two sources, one explicit destination name: they must not both write the same folder.
+    const [a, b] = await Promise.all([dup("add-dark-mode", "collide-0"), dup("recipe-app-v1", "collide-0")]);
+    expect([a.status, b.status]).toEqual([201, 201]);
+    const names = [(await a.json()).name, (await b.json()).name];
+    expect(new Set(names).size).toBe(2);
+    const copied = names.map((n) => stored(n).nodes.map((node: any) => node.id).join());
+    expect(copied).toEqual(expect.arrayContaining([
+      stored("add-dark-mode").nodes.map((node: any) => node.id).join(),
+      stored("recipe-app-v1").nodes.map((node: any) => node.id).join(),
+    ]));
+
+    // Two imports of the same bundle: same shape, the second must unique-ify, not overwrite.
+    const graph = stored("recipe-app-v1");
+    const postImport = () => app.request("/api/graphs/import", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ graph }),
+    });
+    const [i1, i2] = await Promise.all([postImport(), postImport()]);
+    expect([i1.status, i2.status]).toEqual([201, 201]);
+    const imported = [(await i1.json()).name, (await i2.json()).name];
+    expect(new Set(imported).size).toBe(2);
+    for (const name of imported) expect(stored(name).nodes.map((node: any) => node.id)).toEqual(graph.nodes.map((node: any) => node.id));
+  });
+
   it("POST /run/stop reuses pauseRun under the keyed lock (503 without engine, 404 unknown, 409 not running)", async () => {
     // No engine on the default test app.
     expect((await app.request("/api/graphs/recipe-app-v1/run/stop", { method: "POST" })).status).toBe(503);
@@ -637,13 +666,30 @@ describe("API", () => {
     });
 
     it("restore 404s for an absent trash entry, 400s for a bad trashId, and 409s when the name was recreated", async () => {
-      expect((await restore("recipe-app-v1", "recipe-app-v1-nope")).status).toBe(404);
+      expect((await restore("recipe-app-v1", "recipe-app-v1-nope")).status).toBe(400); // not a timestamp we generate
+      expect((await restore("recipe-app-v1", "recipe-app-v1-2000-01-01T00-00-00-000Z")).status).toBe(404);
       expect((await restore("recipe-app-v1", "../recipe-app-v1-x")).status).toBe(400);
       const { trashId } = await (await del("recipe-app-v1")).json();
       mkdirSync(join(dir, ".graph/recipe-app-v1"), { recursive: true });
       writeFileSync(join(dir, ".graph/recipe-app-v1/graph.json"), "{}\n");
       expect((await restore("recipe-app-v1", trashId)).status).toBe(409);
       expect(existsSync(join(dir, ".graph/.trash", trashId, "graph.json"))).toBe(true); // trash entry untouched
+    });
+
+    it("restore rejects another graph's trash id that shares a prefix (a-b under a)", async () => {
+      mkdirSync(join(dir, ".graph/a-b"), { recursive: true });
+      writeFileSync(join(dir, ".graph/a-b/graph.json"), JSON.stringify({ name: "a-b" }) + "\n");
+      const { trashId } = await (await del("a-b")).json();
+      expect(trashId).toMatch(/^a-b-/);
+
+      const res = await restore("a", trashId);
+      expect(res.status).toBe(400);
+      expect(existsSync(join(dir, ".graph/a"))).toBe(false);
+      expect(existsSync(join(dir, ".graph/.trash", trashId, "graph.json"))).toBe(true); // trash entry untouched
+
+      // The real owner can still restore it.
+      expect((await restore("a-b", trashId)).status).toBe(200);
+      expect(existsSync(join(dir, ".graph/a-b/graph.json"))).toBe(true);
     });
 
     it("purges trash entries older than 30 days on delete, keeping the fresh one", async () => {
@@ -759,6 +805,37 @@ describe("container and finish routes", () => {
     expect(reset.status).toBe(200);
     expect(await reset.json()).toEqual({ ok: true, previousStatus: "done" });
     expect(calls).toContain("reset recipe-app-v1 force=true");
+  });
+
+  it("finish and run/reset reject a non-boolean force without calling the engine", async () => {
+    const calls: unknown[] = [];
+    const fake = {
+      createArchitect: async () => 1, sendMessage: async () => {}, hasConversation: async () => true,
+      run: {
+        runView: async () => ({ status: "paused", nodes: {}, inbox: [] }),
+        finishGraph: async (name: string, force?: boolean) => { calls.push(force); return { ok: true, previousStatus: "paused" }; },
+        resetRun: async (name: string, force?: boolean) => { calls.push(force); return { ok: true, previousStatus: "paused" }; },
+      },
+    };
+    app = createApp({ projectDir: dir, engine: fake as any });
+    const post = (path: string, force: unknown) => app.request(path, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ force }),
+    });
+    for (const [path, force] of [
+      ["/api/graphs/recipe-app-v1/finish", "false"],
+      ["/api/graphs/recipe-app-v1/finish", 1],
+      ["/api/graphs/recipe-app-v1/run/reset", "false"],
+      ["/api/graphs/recipe-app-v1/run/reset", 1],
+    ] as const) {
+      const res = await post(path, force);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ errors: ["force must be a boolean"] });
+    }
+    expect(calls).toEqual([]);
+    // A real boolean still reaches the engine (false keeps the unsaved-work guard on).
+    expect((await post("/api/graphs/recipe-app-v1/finish", false)).status).toBe(200);
+    expect((await post("/api/graphs/recipe-app-v1/run/reset", true)).status).toBe(200);
+    expect(calls).toEqual([false, true]);
   });
 
   it("finish with unsaved work returns 409 with unsaved list", async () => {

@@ -11,10 +11,12 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { ConfineError, listFilesTool, readFileOrImage, searchTool } from "./confined.ts";
 import { acquireFileLock, LockHeldError } from "./filelock.ts";
-import { buildItems, diffItems, SYSTEM_TURN, USER_WITH_IMAGES, type ArchItem, type EntryLike, type StreamEvent } from "./items.ts";
+import { buildItems, createItemBuildState, diffItems, SYSTEM_TURN, takeNewEntries, USER_WITH_IMAGES, type ArchItem, type EntryLike, type StreamEvent } from "./items.ts";
 import { architectPrompt, listAvailableModels } from "./prompt.ts";
 import { projectDataDir } from "./paths.ts";
 import { createRunEngine, type RaiseEvent, type RunApi } from "./run.ts";
+import type { GitRunner } from "./gitflow.ts";
+import type { CliRunner } from "./podman.ts";
 import { capReport, formatNodeDetail, formatRunOverview, formatUnknownNode } from "./inspect.ts";
 import { checkSkillInput, findSkillMentions, SKILL_NAME_RE, type SkillScope } from "../../shared/skills.ts";
 import type { SkillStore } from "../skills.ts";
@@ -27,6 +29,11 @@ import { loadGraph, NODE_ID_RE, ROUTE_NAME_RE } from "../../shared/validate.ts";
 import { formatModel, type ModelRef, type SettingsService } from "./settings.ts";
 
 const ctx = BACKGROUND_CONTEXT;
+
+// Entries a conversation watch keeps in its window: the whole transcript up to this bound, newest entries beyond it.
+// shortcut: no paging path in the UI, so a transcript longer than this shows only its newest entries; page older ones
+// (ConversationTranscript) when the UI grows a "load earlier".
+const WATCH_WINDOW_ENTRIES = 5000;
 
 /** One screenshot of a chat message: its upload id (for the transcript view) and the bytes for the model. */
 export interface ChatImage { id: string; mime: string; data: string }
@@ -56,6 +63,9 @@ export interface EngineOptions {
   conversationOfGraph?(graphName: string): Promise<number | null>;
   /** Called by the edit_graph tool: validate (like propose_graph, goal unchanged) and write graph.json. Without it edit_graph is unavailable. */
   onEditGraph?(graphName: string, graph: unknown): Promise<EditGraphResult>;
+  /** Injected git/podman runners, forwarded to the run engine (tests never touch real Podman). */
+  gitRunner?: GitRunner;
+  podmanRunner?: CliRunner;
 }
 
 export interface Engine {
@@ -512,6 +522,8 @@ Do not write a chat reply for the user unless you need to say something that not
     worktreeRoot: join(dataDir, "worktrees"),
     context: BACKGROUND_CONTEXT,
     models: opts.models,
+    ...(opts.gitRunner ? { gitRunner: opts.gitRunner } : {}),
+    ...(opts.podmanRunner ? { podmanRunner: opts.podmanRunner } : {}),
     ...(opts.settings ? { resolveNodeModel: () => opts.settings!.resolveNodeModel() } : {}),
     // A raise becomes a hidden background turn of the graph's Architect (no Architect: the user handles it).
     ...(opts.conversationOfGraph ? {
@@ -723,15 +735,21 @@ Do not write a chat reply for the user unless you need to say something that not
     },
     async watch(id, listener) {
       const c = await conv(id);
-      const w = await c.watch(ctx);
-      const known = new Map<number, EntryLike>();
-      for (const e of await allEntries(c)) known.set(e.id, e);
+      // A view's window keeps only its newest `max` entries (default 100, dropping to `min` = 50). The UI has no paging
+      // path, so start the window at the beginning of the transcript: `from` is inclusive and the whole transcript is
+      // taken when it has at most `max` entries. Beyond the cap the oldest entries are dropped, as before this change.
+      const cap = WATCH_WINDOW_ENTRIES;
+      const w = await c.watch(ctx, { from: 0 as any, min: cap, max: cap });
+      // Later values repeat the window and append to it. Entries never change once committed, so only ids not seen
+      // before are built, and the item list is never rebuilt from the whole transcript.
+      const state = createItemBuildState();
+      const seen = new Set<number>();
       let prev: ArchItem[] = [];
       let busy = false;
       const rebuild = (view: any): StreamEvent[] => {
-        for (const e of view.entries as EntryLike[]) known.set(e.id, e);
+        const fresh = takeNewEntries(seen, view.entries as EntryLike[]);
         const live = view.docs?.["pi.live"];
-        const next = buildItems([...known.values()].sort((a, b) => a.id - b.id), live, view.docs?.["pi.inbox"] as any);
+        const next = buildItems(fresh, live, view.docs?.["pi.inbox"] as any, state);
         const events = diffItems(prev, next);
         prev = next;
         const nowBusy = live?.run !== undefined;

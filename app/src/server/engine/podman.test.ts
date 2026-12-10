@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   attachLaneContainer,
   buildRunArgs,
@@ -187,21 +187,47 @@ describe("resolveCanonicalMounts", () => {
     expect(resolveCanonicalMounts([m("~/notes")], { home: fakeHome }).ok).toBe(true);
   });
 
-  it("denies rw mounts inside sensitive home dirs (also via symlink), allows ro and near-miss names", async () => {
+  it("denies any mount inside protected home subtrees (ro or rw, also via symlink), allows near-miss names", async () => {
     const root = await realpath(await temp());
     const home = join(root, "home");
     await mkdir(join(home, ".ssh"), { recursive: true });
     const alias = join(root, "ssh-alias");
     await symlink(join(home, ".ssh"), alias);
     for (const path of ["~/.ssh", "~/.ssh/id_ed25519", alias, join(alias, "known_hosts")]) {
-      const r = resolveCanonicalMounts([m(path, "rw")], { home });
-      expect(r.ok, path).toBe(false);
-      if (!r.ok) expect(r.error).toMatch(/sensitive home directory/);
+      for (const mode of ["ro", "rw"] as const) {
+        const r = resolveCanonicalMounts([m(path, mode)], { home });
+        expect(r.ok, `${path} ${mode}`).toBe(false);
+        if (!r.ok) expect(r.error).toMatch(/protected directory/);
+      }
     }
-    expect(resolveCanonicalMounts([m("~/.ssh", "ro")], { home }).ok).toBe(true);
     expect(resolveCanonicalMounts([m("~/.aws", "rw")], { home }).ok).toBe(false);
+    expect(resolveCanonicalMounts([m("~/.config/gh", "rw")], { home }).ok).toBe(false);
+    expect(resolveCanonicalMounts([m("~/.config", "ro")], { home }).ok).toBe(false);
+    // A parent of a protected home subtree exposes it too.
+    expect(resolveCanonicalMounts([m("~/.local/share", "ro")], { home }).ok).toBe(false);
+    expect(resolveCanonicalMounts([m("~/.local", "ro")], { home }).ok).toBe(false);
     expect(resolveCanonicalMounts([m("~/.ssh-backup", "rw")], { home }).ok).toBe(true);
-    expect(resolveCanonicalMounts([m("~/.config/gh", "rw")], { home }).ok).toBe(true);
+  });
+
+  it("denies mounts inside protected system subtrees, ro included", async () => {
+    for (const path of ["/etc/ssh", "/etc/ssh/ssh_config", "/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/ssl", "/etc/ssl/private"])
+      expect(resolveCanonicalMounts([m(path)]).ok, path).toBe(false);
+    // Siblings of a protected subtree stay allowed.
+    expect(resolveCanonicalMounts([m("/etc/hosts")]).ok).toBe(true);
+  });
+
+  it("denies Graphview's config directory and its parents", async () => {
+    const root = await realpath(await temp());
+    const cfg = join(root, "srv", "graphview-config");
+    await mkdir(cfg, { recursive: true });
+    vi.stubEnv("GRAPHVIEW_CONFIG_DIR", cfg);
+    try {
+      expect(resolveCanonicalMounts([m(join(cfg, "credentials.json"))]).ok).toBe(false);
+      expect(resolveCanonicalMounts([m(join(root, "srv"))]).ok).toBe(false);
+      expect(resolveCanonicalMounts([m(join(root, "other"))]).ok).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("errors on the same canonical path with different modes and dedupes the same mode", async () => {
@@ -344,6 +370,27 @@ describe("ensureImage", () => {
     expect(text).toContain("arm64) node_arch=arm64");
     expect(text).toContain("Unsupported architecture");
     expect(text).not.toContain("linux-x64.tar.xz");
+  });
+
+  it("bundled Dockerfile pins the base image by digest and verifies the Node tarball before extracting it", async () => {
+    const text = await readFile(new URL("../../../docker/Dockerfile", import.meta.url).pathname, "utf8");
+    expect(text).toMatch(/^FROM debian:stable-slim@sha256:[0-9a-f]{64}$/m);
+    expect(text).not.toMatch(/^FROM debian:stable-slim\s*$/m);
+    const download = text.indexOf("node-v${NODE_VERSION}-linux-${node_arch}.tar.xz");
+    const sums = text.indexOf("SHASUMS256.txt");
+    const verify = text.indexOf("sha256sum -c");
+    const extract = text.indexOf("tar -xJf");
+    expect(download).toBeGreaterThan(-1);
+    expect(sums).toBeGreaterThan(download);
+    expect(verify).toBeGreaterThan(sums);
+    expect(extract).toBeGreaterThan(verify);
+  });
+
+  it("bundled Dockerfile removes Debian's PEP 668 marker so pip can install packages", async () => {
+    const text = await readFile(new URL("../../../docker/Dockerfile", import.meta.url).pathname, "utf8");
+    expect(text).toContain("python3-pip");
+    // Without this, `pip install <pkg>` exits 1 with "externally-managed-environment".
+    expect(text).toMatch(/rm -f \/usr\/lib\/python3\*\/EXTERNALLY-MANAGED/);
   });
 
   it("falls back to the bundled Dockerfile", async () => {
@@ -574,20 +621,24 @@ describe("exec timeout and abort", () => {
     expect(exec.indexOf("-w")).toBeLessThan(exec.indexOf("ctr"));
   });
 
+  // The runner may take its full timeoutMs plus its SIGTERM/SIGKILL grace (podman.ts) before
+  // settling; Vitest's 5s default would kill this test first under CI load (Q-173). Derive both
+  // bounds from timeoutMs so they cannot drift below it again.
+  const spawnProbeTimeoutMs = 10_000;
   it("uses the production runner's execFile/spawn path with a killable timeout and 64 KB tail", async () => {
     // systemPodmanRunner is a spawn-based runner: verify it stays killable and bounded.
     const controller = new AbortController();
     const chunks: string[] = [];
     const started = Date.now();
     const result = await systemPodmanRunner(["version", "--format", "{{.Client.Version}}"], {
-      signal: controller.signal, timeoutMs: 10_000, onOutput: (c) => chunks.push(c),
+      signal: controller.signal, timeoutMs: spawnProbeTimeoutMs, onOutput: (c) => chunks.push(c),
     });
     expect(typeof result.ok).toBe("boolean");
     expect(typeof result.code).toBe("number");
-    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(Date.now() - started).toBeLessThan(spawnProbeTimeoutMs + 5_000);
     expect(chunks.join("").length).toBeLessThanOrEqual(64 * 1024);
     // Missing podman is fine in unit tests; detection reports setup instructions instead.
-  });
+  }, spawnProbeTimeoutMs + 10_000);
 });
 
 // Real Podman integration: explicitly gated, never required by the default unit suite.

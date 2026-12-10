@@ -1,0 +1,15 @@
+{
+  "numFailedTests": 1,
+  "numPassedTests": 1,
+  "numPendingTests": 0,
+  "numTotalTests": 2,
+  "testResults": [
+    {
+      "name": "/workspace/app/src/server/example.test.ts",
+      "assertionResults": [
+        { "fullName": "passes", "status": "passed" },
+        { "fullName": "fails", "status": "failed" }
+      ]
+    }
+  ]
+}

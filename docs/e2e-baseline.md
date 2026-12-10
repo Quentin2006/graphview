@@ -48,13 +48,13 @@ the notes where they matter.
 | 5 | Run graph | PASS | `28-run-started.png`; run finished, node submitted with summary. Output `hello.txt` (`baseline-ok`) found in the lane clone under the data dir, not merged into the project root (no join/milestone node in this graph) |
 | 6 | Pause run | BLOCKED | Run finished before the pause attempt (~11s live-model run); Pause button not rendered. Deterministic coverage PASS: `architect-control.spec.ts`, `restart.spec.ts` (paused-across-restart) in the 53-pass run |
 | 7 | Resume run | BLOCKED | Same as #6 (no pause occurred). Deterministic coverage PASS: `architect-control.spec.ts`, `restart.spec.ts` |
-| 8 | Stop run (two-click arm) | BLOCKED | Stop button not rendered because run had already finished. Deterministic coverage PASS: `http.spec.ts` run-lifecycle endpoints in the 53-pass run |
+| 8 | Stop run (two-click arm) | BLOCKED (UI uncovered) | Stop button not rendered because run had already finished. No e2e spec exercises stop (`grep -in stop app/e2e/*.spec.ts` returns nothing; `http.spec.ts` never calls `/run/stop`). The endpoint is covered only by unit test `app/src/server/api.test.ts:205` (`POST /run/stop`); the two-click arm UI (`app/src/client/App.tsx:1376`) is covered nowhere |
 | 9 | Node panel opens, shows conversation | PASS | `37-node-panel-finished.png` — input/output contract, thinking + `write`, `submit_output` tool timeline, done summary |
 | 10 | Node panel actions present on done node | PASS (inventory) | `37-node-panel-finished.png` — Edit, Run from here, Duplicate node, Delete node present; Retry/Rewind/answer/allow/deny correctly absent for a done node |
-| 11 | Answer node question (`ask_user`) | BLOCKED | No question was raised by this run. Deterministic coverage PASS: `approval-retry.spec.ts`, `chat.spec.ts`, `sidebar-actions.spec.ts` (parked-question bang) in the 53-pass run |
+| 11 | Answer node question (`ask_user`) | BLOCKED | No question was raised by this run. Deterministic coverage PASS: `node-panel.spec.ts:5` (real UI question/answer lifecycle) in the 53-pass run, plus API answer in `parallel.spec.ts`, `delivery.spec.ts`, `restart.spec.ts`. (`chat.spec.ts` never touches questions; `approval-retry.spec.ts` covers Allow/Deny and Retry only; `sidebar-actions.spec.ts` only parks a question) |
 | 12 | Held command Allow/Deny | BLOCKED | No held command (host node finished cleanly). Deterministic coverage PASS: `approval-retry.spec.ts` in the 53-pass run |
 | 13 | Node Retry | BLOCKED | No Retry control on a done node (Retry is for failed nodes). Deterministic coverage PASS: `approval-retry.spec.ts` in the 53-pass run |
-| 14 | Node Rewind to checkpoint | BLOCKED | Not offered on a done node in this state. Deterministic coverage PASS: `approval-retry.spec.ts`, `restart.spec.ts` checkpoint/resume specs in the 53-pass run |
+| 14 | Node Rewind to checkpoint | BLOCKED (UI uncovered) | Not offered on a done node in this state. No e2e spec exercises rewind (`grep -rn rewind app/e2e` returns nothing; `restart.spec.ts` is crash/pause recovery, `approval-retry.spec.ts` has no rewind). Real deterministic coverage is unit-level only: `app/src/server/engine/run-lanes.test.ts:368` (rewind then retry), `:419` (refuses a done node), `:437` (rewind race). The UI flow is uncovered |
 | 15 | Node Stop / Skip | BLOCKED | No stop/skip control present for this node state (checked panel body text) |
 | 16 | Library dialog (templates/parts) | PASS | `10-library.png` — built-in "Fork and join" template listed with preview |
 | 17 | Settings → Models (providers + model pickers) | PASS | `02-settings-models.png`, `02b-settings-models.png` — providers Configured, Muse Ember selectable |
@@ -102,9 +102,16 @@ the notes where they matter.
 
 ## What was NOT covered live
 
-- Pause/resume/stop *during* a run, `ask_user` answer, held Allow/Deny, and
-  failed-node Retry/Rewind need a slower/failing live run; they are covered by
-  the deterministic 53-pass suite cited per-row. The container panel and
-  Export HTML (#34, #35) are covered by neither a live pass nor the
-  deterministic suite and remain uncovered. A follow-up live pass with a
-  deliberately long-running container node would close these directly.
+- Pause/resume *during* a run, `ask_user` answer, held Allow/Deny, and
+  failed-node Retry need a slower/failing live run; each is covered by the
+  deterministic 53-pass suite cited per-row (`architect-control.spec.ts` /
+  `restart.spec.ts` for pause/resume, `node-panel.spec.ts:5` plus
+  `parallel.spec.ts` / `delivery.spec.ts` / `restart.spec.ts` for answering,
+  `approval-retry.spec.ts` for Allow/Deny and Retry). Stop (#8) is covered
+  only at unit level for the endpoint (`api.test.ts:205`); its two-click arm
+  UI is uncovered. Rewind (#14) is covered only at unit level
+  (`run-lanes.test.ts:368`, `:419`, `:437`); its UI flow is uncovered. The
+  container panel and Export HTML (#34, #35) are covered by neither a live
+  pass nor the deterministic suite and remain uncovered. A follow-up live
+  pass with a deliberately long-running container node would close these
+  directly.

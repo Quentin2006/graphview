@@ -1,9 +1,10 @@
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ensureLaneDeps, lockfileHash } from "./deps-cache.ts";
+import { acquireFileLock } from "./filelock.ts";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -55,6 +56,7 @@ describe("ensureLaneDeps", () => {
     expect(hit).toEqual({ status: "hit", hash: miss.hash });
     expect(counter.n).toBe(1);
     expect(await readFile(join(b, "node_modules", "pkg", "index.js"), "utf8")).toBe("deps-for:lock-v1\n");
+    expect((await readdir(b)).filter((n) => n.startsWith(".gv-tmp-"))).toEqual([]);
   });
 
   it("a lockfile change is a different cache entry", async () => {
@@ -93,10 +95,130 @@ describe("ensureLaneDeps", () => {
     expect(await ensureLaneDeps({ laneDir: bare, dataDir: data, install: fakeInstall(counter) })).toEqual({ status: "none" });
 
     const ready = await lane();
-    await mkdir(join(ready, "node_modules"), { recursive: true });
+    await mkdir(join(ready, "node_modules", "pkg"), { recursive: true });
+    await writeFile(join(ready, "node_modules", "pkg", "index.js"), "deps-for:lock-v1\n");
+    await writeFile(join(ready, "node_modules", ".gv-deps-complete"), "stamped\n");
     const present = await ensureLaneDeps({ laneDir: ready, dataDir: data, install: fakeInstall(counter) });
     expect(present.status).toBe("present");
     expect(counter.n).toBe(0);
+  });
+
+  it("a partial node_modules (no completion marker) is not accepted as present", async () => {
+    const data = await dataDir();
+    const counter = { n: 0 };
+    const dir = await lane();
+    await mkdir(join(dir, "node_modules", "pkg"), { recursive: true });
+    await writeFile(join(dir, "node_modules", "pkg", "index.js"), "partial\n");
+    const r = await ensureLaneDeps({ laneDir: dir, dataDir: data, install: fakeInstall(counter) });
+    expect(r.status).toBe("installed");
+    expect(counter.n).toBe(1);
+    expect(await readFile(join(dir, "node_modules", "pkg", "index.js"), "utf8")).toBe("deps-for:lock-v1\n");
+  });
+
+  it("an incomplete cache entry (no/wrong marker) is not trusted as a hit", async () => {
+    const data = await dataDir();
+    const counter = { n: 0 };
+    const dir = await lane();
+    const hash = (await lockfileHash(dir))!;
+    await mkdir(join(data, "deps", hash, "node_modules", "pkg"), { recursive: true });
+    await writeFile(join(data, "deps", hash, "node_modules", "pkg", "index.js"), "stale\n");
+    await writeFile(join(data, "deps", hash, ".complete"), "not-the-hash");
+    const r = await ensureLaneDeps({ laneDir: dir, dataDir: data, install: fakeInstall(counter) });
+    expect(r.status).toBe("installed");
+    expect(counter.n).toBe(1);
+    expect(await readFile(join(dir, "node_modules", "pkg", "index.js"), "utf8")).toBe("deps-for:lock-v1\n");
+    expect((await readFile(join(data, "deps", hash, ".complete"), "utf8")).trim()).toBe(hash);
+  });
+
+  it("governs from app/ when the root has only an empty lockfile and no package.json", async () => {
+    const data = await dataDir();
+    const counter = { n: 0 };
+    const seen: string[] = [];
+    const install = async (d: string) => {
+      seen.push(d);
+      await fakeInstall(counter)(d);
+    };
+    async function appLane(): Promise<string> {
+      const dir = await mkdtemp(join(tmpdir(), "gv-deps-app-"));
+      roots.push(dir);
+      await writeFile(join(dir, "package-lock.json"), '{"name":"example.invalid","packages":{}}');
+      await mkdir(join(dir, "app"));
+      await writeFile(join(dir, "app", "package-lock.json"), "app-lock");
+      await writeFile(join(dir, "app", "package.json"), '{"name":"example.invalid/app"}');
+      return dir;
+    }
+    const a = await appLane();
+    const first = await ensureLaneDeps({ laneDir: a, dataDir: data, install });
+    expect(first.status).toBe("installed");
+    expect(seen).toEqual([join(a, "app")]);
+    expect(await readFile(join(a, "app", "node_modules", "pkg", "index.js"), "utf8")).toBe("deps-for:app-lock\n");
+
+    const b = await appLane();
+    const second = await ensureLaneDeps({ laneDir: b, dataDir: data, install });
+    expect(second).toEqual({ status: "hit", hash: first.hash });
+    expect(counter.n).toBe(1);
+    expect(await readFile(join(b, "app", "node_modules", "pkg", "index.js"), "utf8")).toBe("deps-for:app-lock\n");
+  });
+
+  it("a lockfile with no matching package.json anywhere is a no-op, never an install", async () => {
+    const data = await dataDir();
+    const counter = { n: 0 };
+    const dir = await mkdtemp(join(tmpdir(), "gv-deps-nopkg-"));
+    roots.push(dir);
+    await writeFile(join(dir, "package-lock.json"), '{"name":"example.invalid","packages":{}}');
+    expect(await lockfileHash(dir)).toBeNull();
+    expect(await ensureLaneDeps({ laneDir: dir, dataDir: data, install: fakeInstall(counter) })).toEqual({ status: "none" });
+    expect(counter.n).toBe(0);
+  });
+
+  it("a failing cache copy degrades to error instead of throwing, leaving no temp dirs", async () => {
+    const data = await dataDir();
+    const counter = { n: 0 };
+    const a = await lane();
+    await ensureLaneDeps({ laneDir: a, dataDir: data, install: fakeInstall(counter) });
+    const b = await lane();
+    await chmod(b, 0o555); // the atomic copy's temp dir cannot be created in the lane
+    let result: Awaited<ReturnType<typeof ensureLaneDeps>> | undefined;
+    try {
+      result = await ensureLaneDeps({ laneDir: b, dataDir: data, install: fakeInstall(counter) });
+    } finally {
+      await chmod(b, 0o755);
+    }
+    expect(result!.status).toBe("error");
+    expect((await readdir(b)).filter((n) => n.startsWith(".gv-tmp-"))).toEqual([]);
+  });
+
+  it("a failed publish cleans up its staging dir", async () => {
+    const data = await dataDir();
+    const dir = await lane();
+    const unreadableInstall = async (d: string) => {
+      await mkdir(join(d, "node_modules", "pkg"), { recursive: true });
+      await writeFile(join(d, "node_modules", "pkg", "index.js"), "secret\n", { mode: 0o000 });
+    };
+    const r = await ensureLaneDeps({ laneDir: dir, dataDir: data, install: unreadableInstall });
+    expect(r.status).toBe("error");
+    const leftovers = (await readdir(join(data, "deps"))).filter((n) => n.includes(".tmp-"));
+    expect(leftovers).toEqual([]);
+  });
+
+  it("prune never removes an entry whose lock is held (in-flight copy)", async () => {
+    const data = await dataDir();
+    const counter = { n: 0 };
+    const a = await lane("lock-1");
+    const first = await ensureLaneDeps({ laneDir: a, dataDir: data, install: fakeInstall(counter), maxEntries: 1 });
+    // Simulate a lane copying from the first entry right now.
+    const release = await acquireFileLock(join(data, "deps", `${first.hash}.lock`), { waitMs: 1_000 });
+    try {
+      const b = await lane("lock-2");
+      const second = await ensureLaneDeps({ laneDir: b, dataDir: data, install: fakeInstall(counter), maxEntries: 1 });
+      expect(second.status).toBe("installed");
+      expect(existsSync(join(data, "deps", first.hash!, ".complete"))).toBe(true);
+    } finally {
+      await release();
+    }
+    const c = await lane("lock-3");
+    await ensureLaneDeps({ laneDir: c, dataDir: data, install: fakeInstall(counter), maxEntries: 1 });
+    expect(existsSync(join(data, "deps", first.hash!, ".complete"))).toBe(false);
   });
 
   it("a failed install reports error, publishes nothing, and a retry can succeed", async () => {

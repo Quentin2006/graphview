@@ -1,18 +1,20 @@
 // Shared dependency cache for host lane clones (E1 / BUG-6).
-// Keyed by sha256(package-lock.json + package.json) under <dataDir>/deps/<hash>/.
+// Keyed by sha256 over every paired package.json+package-lock.json governing the lane
+// (the lane root and its first-level subdirs, e.g. app/) under <dataDir>/deps/<hash>/.
 // Cache hits are COPIES, not the symlinks linkDeps makes for legacy forks: lanes commit
 // with plain `git add -A`, which would record an outside-pointing symlink as a change,
 // and a shared symlink would let one lane's install mutate every other lane.
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { cp, lstat, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { acquireFileLock } from "./filelock.ts";
 import { findNodeModules } from "./worktree.ts";
 
 const execFileAsync = promisify(execFile);
 const MARKER = ".complete";
+const TREE_MARKER = ".gv-deps-complete";
 const DEFAULT_MAX_ENTRIES = 3;
 const LOCK_WAIT_MS = 600_000;
 
@@ -20,16 +22,40 @@ export type DepsResult =
   | { status: "none" | "present" | "hit" | "installed"; hash?: string }
   | { status: "error"; hash?: string; error: string };
 
-/** Cache key for a lane tree, or null when it has no root package-lock.json. */
-export async function lockfileHash(laneDir: string): Promise<string | null> {
-  let lock: Buffer;
-  try {
-    lock = await readFile(join(laneDir, "package-lock.json"));
-  } catch {
-    return null;
+interface InstallRoot {
+  rel: string; // "" for the lane root, else a first-level subdir such as "app"
+  lock: Buffer;
+  pkg: Buffer;
+}
+
+/** Dirs (lane root + first-level subdirs) with BOTH package.json and package-lock.json. */
+async function installRoots(laneDir: string): Promise<InstallRoot[]> {
+  const rels = [""];
+  for (const e of await readdir(laneDir, { withFileTypes: true }).catch(() => [])) {
+    if (e.isDirectory() && !e.name.startsWith(".") && e.name !== "node_modules") rels.push(e.name);
   }
-  const pkg = await readFile(join(laneDir, "package.json")).catch(() => Buffer.alloc(0));
-  return createHash("sha256").update(lock).update("\0").update(pkg).digest("hex");
+  const roots: InstallRoot[] = [];
+  for (const rel of rels.sort()) {
+    const dir = rel ? join(laneDir, rel) : laneDir;
+    const [lock, pkg] = await Promise.all([
+      readFile(join(dir, "package-lock.json")).catch(() => null),
+      readFile(join(dir, "package.json")).catch(() => null),
+    ]);
+    if (lock && pkg) roots.push({ rel, lock, pkg });
+  }
+  return roots;
+}
+
+function hashRoots(roots: InstallRoot[]): string {
+  const h = createHash("sha256");
+  for (const r of roots) h.update(r.rel).update("\0").update(r.lock).update("\0").update(r.pkg).update("\0");
+  return h.digest("hex");
+}
+
+/** Cache key for a lane tree, or null when no paired manifests govern it. */
+export async function lockfileHash(laneDir: string): Promise<string | null> {
+  const roots = await installRoots(laneDir);
+  return roots.length ? hashRoots(roots) : null;
 }
 
 async function exists(path: string): Promise<boolean> {
@@ -48,30 +74,69 @@ async function nodeModulesIn(dir: string): Promise<string[]> {
   return found.sort();
 }
 
-/** Copy every node_modules tree missing in `toDir` from `fromDir`. */
-async function copyDeps(fromDir: string, toDir: string): Promise<void> {
-  for (const rel of await nodeModulesIn(fromDir)) {
+/** A lane tree is complete only when we stamped it after a full install/copy. */
+const treeComplete = (treeDir: string): Promise<boolean> => exists(join(treeDir, TREE_MARKER));
+
+async function treesComplete(laneDir: string, trees: string[]): Promise<boolean> {
+  if (!trees.length) return false;
+  for (const t of trees) if (!(await treeComplete(join(laneDir, t)))) return false;
+  return true;
+}
+
+/**
+ * Copy each tree atomically: fully copy beside the destination, then rename into place,
+ * so an interrupted copy can never leave a partial tree that looks present. Incomplete
+ * destinations are replaced; the temp dir is always cleaned up.
+ */
+async function copyDeps(fromDir: string, toDir: string, trees: string[]): Promise<void> {
+  for (const rel of trees) {
     const dest = join(toDir, rel);
-    if (await exists(dest)) continue;
+    if (await treeComplete(dest)) continue;
+    if (await exists(dest)) await rm(dest, { recursive: true, force: true });
     await mkdir(dirname(dest), { recursive: true });
-    await cp(join(fromDir, rel), dest, { recursive: true });
+    const tmp = join(dirname(dest), `.gv-tmp-${basename(dest)}-${randomUUID()}`);
+    try {
+      await cp(join(fromDir, rel), tmp, { recursive: true });
+      await rename(tmp, dest);
+    } finally {
+      await rm(tmp, { recursive: true, force: true }).catch(() => {});
+    }
   }
 }
 
-const isComplete = (cacheDir: string): Promise<boolean> => exists(join(cacheDir, MARKER));
+/** Complete only when the marker names this entry (guards stale/corrupt leftovers). */
+async function isComplete(cacheDir: string, hash: string): Promise<boolean> {
+  return (await readFile(join(cacheDir, MARKER), "utf8").catch(() => "")).trim() === hash;
+}
 
-/** Drop oldest complete entries past the cap so the cache cannot grow without bound. */
+/**
+ * Drop oldest complete entries past the cap. An entry whose <hash>.lock is held is being
+ * copied from (or published) right now, so it is skipped — never pulled out mid-copy.
+ */
 async function prune(depsDir: string, keep: string, maxEntries: number): Promise<void> {
   const entries: Array<{ name: string; mtimeMs: number }> = [];
   for (const name of await readdir(depsDir).catch(() => [] as string[])) {
     if (!/^[0-9a-f]{64}$/.test(name) || name === keep) continue;
     const dir = join(depsDir, name);
-    if (!(await isComplete(dir))) continue;
+    if (!(await isComplete(dir, name))) continue;
     entries.push({ name, mtimeMs: (await stat(dir).catch(() => null))?.mtimeMs ?? 0 });
   }
   entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
   for (const e of entries.slice(0, Math.max(0, entries.length + 1 - maxEntries))) {
-    await rm(join(depsDir, e.name), { recursive: true, force: true }).catch(() => {});
+    let release: (() => Promise<void>) | undefined;
+    try {
+      release = await acquireFileLock(join(depsDir, `${e.name}.lock`), { waitMs: 0 });
+    } catch {
+      continue; // in use by a lane copying/publishing it
+    }
+    try {
+      const dir = join(depsDir, e.name);
+      if (await isComplete(dir, e.name)) await rm(dir, { recursive: true, force: true });
+    } catch {
+      // best effort
+    } finally {
+      await release().catch(() => {});
+    }
   }
 }
 
@@ -80,10 +145,11 @@ const defaultInstall = async (dir: string): Promise<void> => {
 };
 
 /**
- * Preflight for a host lane with no node_modules: copy from the cache on a hit,
- * otherwise `npm ci` once (under a cross-process lock) and populate the cache by
- * staging a copy and atomically renaming it into place. Best-effort by contract:
- * failures return "error" instead of throwing so the agent can install itself.
+ * Preflight for a host lane with no complete node_modules: copy from the cache on a hit,
+ * otherwise `npm ci` once per governing manifest dir (under a cross-process lock) and
+ * populate the cache by staging a copy and atomically renaming it into place.
+ * Best-effort by contract: this never throws — failures return "error" so lane prep
+ * proceeds and the agent can install itself.
  */
 export async function ensureLaneDeps(args: {
   laneDir: string;
@@ -91,52 +157,73 @@ export async function ensureLaneDeps(args: {
   install?: (dir: string) => Promise<void>;
   maxEntries?: number;
 }): Promise<DepsResult> {
-  const hash = await lockfileHash(args.laneDir).catch(() => null);
-  if (!hash) return { status: "none" };
-  if ((await nodeModulesIn(args.laneDir)).length > 0) return { status: "present", hash };
-
-  const depsDir = join(args.dataDir, "deps");
-  const cacheDir = join(depsDir, hash);
-  const maxEntries = args.maxEntries ?? DEFAULT_MAX_ENTRIES;
-  if (await isComplete(cacheDir)) {
-    await copyDeps(cacheDir, args.laneDir);
-    return { status: "hit", hash };
-  }
-
-  await mkdir(depsDir, { recursive: true });
-  const release = await acquireFileLock(join(depsDir, `${hash}.lock`), { waitMs: LOCK_WAIT_MS }).catch(
-    (e: Error) => e,
-  );
-  if (release instanceof Error) return { status: "error", hash, error: release.message };
+  let hash: string | undefined;
+  let staging: string | undefined;
   try {
-    // Another lane may have populated the cache while we waited for the lock.
-    if (await isComplete(cacheDir)) {
-      await copyDeps(cacheDir, args.laneDir);
-      return { status: "hit", hash };
-    }
-    if ((await nodeModulesIn(args.laneDir)).length === 0) {
-      await (args.install ?? defaultInstall)(args.laneDir);
-    }
-    if ((await nodeModulesIn(args.laneDir)).length === 0) {
-      return { status: "error", hash, error: "install produced no node_modules" };
-    }
-    const staging = join(depsDir, `${hash}.tmp-${randomUUID()}`);
-    await copyDeps(args.laneDir, staging);
-    await writeFile(join(staging, MARKER), hash);
-    if (await exists(cacheDir) && !(await isComplete(cacheDir))) {
-      await rm(cacheDir, { recursive: true, force: true }); // leftover from a crash before the marker
-    }
+    const roots = await installRoots(args.laneDir);
+    if (!roots.length) return { status: "none" };
+    hash = hashRoots(roots);
+    const trees = roots.map((r) => (r.rel ? join(r.rel, "node_modules") : "node_modules"));
+    if (await treesComplete(args.laneDir, trees)) return { status: "present", hash };
+
+    const depsDir = join(args.dataDir, "deps");
+    const cacheDir = join(depsDir, hash);
+    const maxEntries = args.maxEntries ?? DEFAULT_MAX_ENTRIES;
+    await mkdir(depsDir, { recursive: true });
+    // Readers copy under this same per-hash lock, so prune (below) can skip busy entries
+    // and a publisher can never rename over an entry mid-copy.
+    const release = await acquireFileLock(join(depsDir, `${hash}.lock`), { waitMs: LOCK_WAIT_MS }).catch(
+      (e: Error) => e,
+    );
+    if (release instanceof Error) return { status: "error", hash, error: release.message };
     try {
-      await rename(staging, cacheDir);
-    } catch {
-      if (!(await isComplete(cacheDir))) throw new Error(`cannot publish dependency cache entry ${hash}`);
-      await rm(staging, { recursive: true, force: true }); // a concurrent publisher won
+      if (await treesComplete(args.laneDir, trees)) return { status: "present", hash };
+      if (await isComplete(cacheDir, hash)) {
+        const cached = await nodeModulesIn(cacheDir);
+        if (trees.every((t) => cached.includes(t))) {
+          await copyDeps(cacheDir, args.laneDir, trees);
+          if (await treesComplete(args.laneDir, trees)) return { status: "hit", hash };
+          return { status: "error", hash, error: "cache copy did not complete" };
+        }
+        // Marker is fine but a tree is missing: don't trust it, reinstall below.
+      }
+      const install = args.install ?? defaultInstall;
+      for (const [i, root] of roots.entries()) {
+        if (await treeComplete(join(args.laneDir, trees[i]!))) continue;
+        const dir = root.rel ? join(args.laneDir, root.rel) : args.laneDir;
+        if (!(await exists(join(dir, "package.json")))) {
+          return { status: "error", hash, error: `no package.json in ${dir} for npm ci` };
+        }
+        await install(dir);
+      }
+      for (const t of trees) {
+        const dir = join(args.laneDir, t);
+        const entries = await readdir(dir).catch(() => [] as string[]);
+        if (!entries.length) return { status: "error", hash, error: "install produced no node_modules" };
+        await writeFile(join(dir, TREE_MARKER), hash);
+      }
+      staging = join(depsDir, `${hash}.tmp-${randomUUID()}`);
+      await copyDeps(args.laneDir, staging, trees);
+      await writeFile(join(staging, MARKER), hash);
+      if ((await exists(cacheDir)) && !(await isComplete(cacheDir, hash))) {
+        await rm(cacheDir, { recursive: true, force: true }); // leftover from a crash before the marker
+      }
+      try {
+        await rename(staging, cacheDir);
+        staging = undefined;
+      } catch {
+        if (!(await isComplete(cacheDir, hash))) throw new Error(`cannot publish dependency cache entry ${hash}`);
+        // a concurrent publisher won; the finally below removes our staging dir
+      }
+      await prune(depsDir, hash, maxEntries);
+      return { status: "installed", hash };
+    } catch (e) {
+      return { status: "error", hash, error: (e as Error).message };
+    } finally {
+      await release().catch(() => {});
+      if (staging) await rm(staging, { recursive: true, force: true }).catch(() => {});
     }
-    await prune(depsDir, hash, maxEntries);
-    return { status: "installed", hash };
   } catch (e) {
-    return { status: "error", hash, error: (e as Error).message };
-  } finally {
-    await release();
+    return { status: "error", ...(hash ? { hash } : {}), error: (e as Error).message };
   }
 }

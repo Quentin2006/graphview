@@ -160,7 +160,7 @@
     },
     {
       "id": "loop-gate",
-      "title": "Loop gate repairs a failing check",
+      "title": "A failing check repairs the build",
       "timeoutSec": 1200,
       "graph": {
         "name": "eval-loop-gate",
@@ -186,21 +186,6 @@
             }
           },
           {
-            "id": "gate",
-            "title": "Gate",
-            "prompt": "Check eval-out/loop-gate/build.md. Choose pass when it contains the word ready, otherwise choose again.",
-            "kind": "condition",
-            "condition": {
-              "routes": [
-                { "name": "pass", "description": "the build file contains ready" },
-                { "name": "again", "description": "the build file needs another iteration" }
-              ],
-              "default": "pass"
-            },
-            "input": { "files": [] },
-            "output": { "files": [], "summary": true }
-          },
-          {
             "id": "finish",
             "title": "Finish",
             "prompt": "Write a completion note from the accepted build to eval-out/loop-gate/finish.md.",
@@ -210,9 +195,7 @@
         ],
         "edges": [
           { "from": "plan", "to": "build", "label": "eval-out/loop-gate/plan.md" },
-          { "from": "build", "to": "gate", "label": "eval-out/loop-gate/build.md" },
-          { "from": "gate", "to": "finish", "label": "accepted build", "route": "pass" },
-          { "from": "gate", "to": "build", "label": "needs another iteration", "route": "again" }
+          { "from": "build", "to": "finish", "label": "eval-out/loop-gate/build.md" }
         ]
       },
       "checks": [

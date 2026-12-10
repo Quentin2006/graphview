@@ -77,6 +77,31 @@ describe("checkEvalSuite", () => {
     expect(errors).toContain('cases[0].graph: node "a" uses host isolation; eval cases must run in containers');
   });
 
+  it("rejects node kinds the engine resolves to host", () => {
+    const run = (g: unknown) =>
+      checkEvalSuite(suite({ cases: [{ id: "c", title: "C", graph: g, checks: [{ id: "k", kind: "status" }] }] }));
+    const host = 'cases[0].graph: node "m" uses host isolation; eval cases must run in containers';
+    const milestone = {
+      ...graph(),
+      nodes: [{ id: "m", title: "M", kind: "milestone", prompt: "ship", input: { files: [] }, output: { files: [], summary: true } }],
+    };
+    expect(run(milestone)).toContain(host);
+    // A milestone check is still a host command, so it must be rejected too.
+    const checked = { ...milestone, nodes: [{ ...milestone.nodes[0], output: { files: [], summary: true, check: "echo ok" } }] };
+    expect(run(checked)).toContain(host);
+
+    const condition = {
+      ...graph(),
+      nodes: [
+        graph().nodes[0],
+        { id: "gate", title: "Gate", kind: "condition", prompt: "", condition: { routes: [{ name: "ok", description: "fine" }, { name: "bad", description: "not fine" }] }, input: { files: [] }, output: { files: [], summary: true } },
+        { id: "b", title: "B", prompt: "go", input: { files: [] }, output: { files: ["b.md"], summary: true } },
+      ],
+      edges: [{ from: "a", to: "gate", label: "x" }, { from: "gate", to: "b", label: "ok", route: "ok" }],
+    };
+    expect(run(condition)).toContain('cases[0].graph: node "gate" uses host isolation; eval cases must run in containers');
+  });
+
   it("runs every embedded graph through validateGraph", () => {
     const broken = { ...graph(), edges: [{ from: "a", to: "missing", label: "x" }] };
     const errors = checkEvalSuite(suite({ cases: [{ id: "c", title: "C", graph: broken, checks: [{ id: "k", kind: "status" }] }] }));

@@ -4,7 +4,7 @@
 import type { Graph } from "./types.ts";
 import type { GraphStatus, NodeUsage } from "./runstate.ts";
 import { SKILL_MAX_DESCRIPTION, SKILL_NAME_RE } from "./skills.ts";
-import { effectiveIsolation, pathProblem, validateGraph } from "./validate.ts";
+import { effectiveIsolation, nodeKind, pathProblem, validateGraph } from "./validate.ts";
 
 export const EVAL_MAX_CASES = 50;
 export const EVAL_MAX_VARIANTS = 4;
@@ -159,6 +159,21 @@ function checkCheck(raw: unknown, at: string, errors: string[]): void {
   }
 }
 
+/**
+ * Why a graph cannot run inside an eval: one entry per host-resolved node. Mirrors the engine: explicit
+ * host isolation, plus condition and milestone nodes, which the engine always runs on the host.
+ * Goal cases build their graph at run time, so they must re-run this check on the built graph.
+ */
+export function evalGraphIsolationErrors(graph: Graph): string[] {
+  const errors: string[] = [];
+  for (const n of graph.nodes) {
+    const kind = nodeKind(n);
+    if (kind === "condition" || kind === "milestone" || effectiveIsolation(n) === "host")
+      errors.push(`node "${n.id}" uses host isolation; eval cases must run in containers`);
+  }
+  return errors;
+}
+
 function checkCase(raw: unknown, at: string, errors: string[], seenIds: Set<string>): void {
   if (!isObj(raw)) return void errors.push(`${at} must be an object`);
   unknownFields(raw, ["id", "title", "goal", "graph", "timeoutSec", "checks"], at, errors);
@@ -177,10 +192,7 @@ function checkCase(raw: unknown, at: string, errors: string[], seenIds: Set<stri
   if (hasGraph) {
     const result = validateGraph(raw.graph);
     if (!result.ok) for (const e of result.errors) errors.push(`${at}.graph: ${e}`);
-    else
-      for (const n of result.graph.nodes)
-        if (effectiveIsolation(n) === "host")
-          errors.push(`${at}.graph: node "${n.id}" uses host isolation; eval cases must run in containers`);
+    else for (const e of evalGraphIsolationErrors(result.graph)) errors.push(`${at}.graph: ${e}`);
   }
   if (raw.timeoutSec !== undefined) {
     const t = raw.timeoutSec;

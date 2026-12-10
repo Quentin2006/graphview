@@ -8,10 +8,13 @@ const node = (id: string, title: string) => ({
 });
 
 describe("layout", () => {
-  it("long titles produce taller nodes", () => {
+  it("long titles are clamped to the card's two title lines", () => {
     expect(estimateNodeHeight("Short")).toBe(NODE_H);
+    const twoLines = estimateNodeHeight("first line\nsecond line");
+    expect(twoLines).toBeGreaterThan(NODE_H);
     expect(estimateNodeHeight("A very long node title that needs to wrap over several lines of the card".repeat(2)))
-      .toBeGreaterThan(NODE_H + 30);
+      .toBe(twoLines);
+    expect(estimateNodeHeight("x".repeat(400))).toBe(twoLines);
   });
 
   it("cards with a detail line reserve room for it", () => {
@@ -25,10 +28,14 @@ describe("layout", () => {
     expect(pos.a!.y).toBe(20);
   });
 
-  it("shaped cards reserve room for slanted sides when titles wrap", () => {
-    const title = "Review the full authentication flow before merging the release branch";
+  it("shaped cards wrap sooner because their text column is narrower", () => {
+    // 22 chars fits the rounded card's column but not the hexagon's 32px inset.
+    const title = "abcdefghijklmnopqrstuv";
     const shaped = { ...node("c", title), kind: "condition" as const, condition: { routes: [] } };
-    expect(estimateNodeHeight(title, false, shaped)).toBeGreaterThan(estimateNodeHeight(title));
+    expect(estimateNodeHeight(title)).toBe(NODE_H);
+    expect(estimateNodeHeight(title, false, shaped)).toBeGreaterThan(NODE_H);
+    // 20 chars fits the hexagon's 32px inset (17 chars would if 12px were added too).
+    expect(estimateNodeHeight("x".repeat(20), false, shaped)).toBe(NODE_H);
     expect(estimateNodeHeight("Short", false, shaped)).toBe(NODE_H);
   });
 

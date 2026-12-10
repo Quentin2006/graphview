@@ -690,7 +690,7 @@ export class LockManager {
 // Best effort, not an sandbox: scripts, `node -e` and npm lifecycle scripts can still run git.
 // Both the raw command and the inside of `bash -c "…"` / `eval "…"` are checked.
 // shortcut: shell introspection stops at unknown variables ($DIR), aliases, functions,
-// `find -exec`, wrapper commands (sudo/env) and script indirection; upgrade to a sandbox
+// `find -exec`, xargs arguments fed on stdin and script indirection; upgrade to a sandbox
 // when those bypasses must be closed.
 
 const GIT_BLOCK = /\bgit(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*\s+(commit|push|reset|checkout|switch|branch|merge|rebase|restore|clean|worktree|update-ref)\b/i;
@@ -710,24 +710,51 @@ function unwrap(command: string): string {
 
 type Token = { kind: "word" | "op"; value: string };
 
-/** Words and operators of one shell command; quotes are removed and redirections stay separate. */
-function shellTokens(command: string): Token[] {
+/** Shell words and operators, plus the bodies of `$(…)` and backtick substitutions.
+ * Quotes are removed, comments and heredoc bodies are dropped, redirections stay separate. */
+function shellTokens(command: string): { tokens: Token[]; substitutions: string[] } {
   const tokens: Token[] = [];
+  const substitutions: string[] = [];
+  let heredocs: Array<{ delim: string; stripTabs: boolean; expand: boolean }> = [];
   let word = "";
   let hasWord = false;
   const push = () => { if (hasWord) { tokens.push({ kind: "word", value: word }); word = ""; hasWord = false; } };
+  const appendSubstitution = (start: number): number => {
+    const sub = readSubstitution(command, start);
+    if (!sub) return start;
+    substitutions.push(sub.inner);
+    hasWord = true;
+    word += command.slice(start, sub.end + 1);
+    return sub.end;
+  };
   for (let i = 0; i < command.length; i++) {
     const c = command[i]!;
-    if (c === "'" || c === '"') {
+    if (c === "#" && !hasWord) { // comment runs to the end of the line
+      while (i + 1 < command.length && command[i + 1] !== "\n") i++;
+      continue;
+    }
+    if (c === "'") {
       hasWord = true;
-      for (i++; i < command.length && command[i] !== c; i++) {
-        if (c === '"' && command[i] === "\\" && i + 1 < command.length) i++;
-        word += command[i]!;
+      for (i++; i < command.length && command[i] !== "'"; i++) word += command[i]!;
+      continue;
+    }
+    if (c === '"') {
+      hasWord = true;
+      for (i++; i < command.length && command[i] !== '"'; i++) {
+        if (command[i] === "\\" && i + 1 < command.length) { word += command[i]! + command[i + 1]!; i++; continue; }
+        if (command[i] === "`" || (command[i] === "$" && command[i + 1] === "(")) i = appendSubstitution(i);
+        else word += command[i]!;
       }
       continue;
     }
+    if (c === "`" || (c === "$" && command[i + 1] === "(")) { i = appendSubstitution(i); continue; }
     if (c === "\\" && i + 1 < command.length) { hasWord = true; word += command[++i]!; continue; }
-    if (c === "\n") { push(); tokens.push({ kind: "op", value: ";" }); continue; } // newline ends a command
+    if (c === "\n") {
+      push();
+      tokens.push({ kind: "op", value: ";" }); // newline ends a command
+      if (heredocs.length > 0) { i = skipHeredocBodies(command, i, heredocs, substitutions); heredocs = []; }
+      continue;
+    }
     if (/\s/.test(c)) { push(); continue; }
     if (!";|&()<>".includes(c)) { hasWord = true; word += c; continue; }
     // 2> / 2>> : the digits are a file descriptor, not an argument.
@@ -747,12 +774,89 @@ function shellTokens(command: string): Token[] {
     else if (c === "<" && next === ">") op = "<>";
     i += op.length - 1;
     tokens.push({ kind: "op", value: op });
+    if (op === "<<" || op === "<<-") { // the delimiter word names the body that follows
+      let j = i + 1;
+      while (j < command.length && (command[j] === " " || command[j] === "\t")) j++;
+      let delim = "";
+      let quoted = false;
+      while (j < command.length && !/[\s;|&()<>]/.test(command[j]!)) {
+        const d = command[j]!;
+        if (d === "'" || d === '"') {
+          quoted = true;
+          for (j++; j < command.length && command[j] !== d; j++) delim += command[j];
+          if (j < command.length) j++;
+        } else if (d === "\\" && j + 1 < command.length) { quoted = true; delim += command[j + 1]; j += 2; }
+        else { delim += d; j++; }
+      }
+      if (delim) heredocs.push({ delim, stripTabs: op === "<<-", expand: !quoted });
+      i = j - 1;
+    }
   }
   push();
-  return tokens;
+  return { tokens, substitutions };
+}
+
+/** End index of a `$(…)` or backtick substitution starting at `start`, honouring quotes. */
+function readSubstitution(s: string, start: number): { inner: string; end: number } | undefined {
+  if (s[start] === "`") {
+    let inner = "";
+    for (let i = start + 1; i < s.length; i++) {
+      if (s[i] === "\\" && i + 1 < s.length) { inner += s[i]! + s[i + 1]!; i++; continue; }
+      if (s[i] === "`") return { inner, end: i };
+      inner += s[i]!;
+    }
+    return undefined;
+  }
+  if (s[start] !== "$" || s[start + 1] !== "(") return undefined;
+  let depth = 1;
+  let inner = "";
+  for (let i = start + 2; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === "\\" && i + 1 < s.length) { inner += c + s[i + 1]!; i++; continue; }
+    if (c === "'" || c === '"') {
+      inner += c; i++;
+      while (i < s.length && s[i] !== c) {
+        if (c === '"' && s[i] === "\\" && i + 1 < s.length) { inner += s[i]! + s[i + 1]!; i += 2; continue; }
+        inner += s[i]; i++;
+      }
+      if (i < s.length) inner += s[i];
+      continue;
+    }
+    if (c === "(") depth++;
+    else if (c === ")") { depth--; if (depth === 0) return { inner, end: i }; }
+    inner += c;
+  }
+  return undefined;
+}
+
+/** Index of the last line of the heredoc bodies that start after `newline`.
+ * An unquoted delimiter still expands command substitutions in the body, so those are collected. */
+function skipHeredocBodies(command: string, newline: number, heredocs: Array<{ delim: string; stripTabs: boolean; expand: boolean }>, substitutions: string[]): number {
+  let pos = newline + 1;
+  for (const h of heredocs) {
+    let body = "";
+    while (pos <= command.length) {
+      const end = command.indexOf("\n", pos);
+      const lineEnd = end === -1 ? command.length : end;
+      const line = h.stripTabs ? command.slice(pos, lineEnd).replace(/^\t+/, "") : command.slice(pos, lineEnd);
+      if (line === h.delim) { pos = end === -1 ? command.length + 1 : end; break; }
+      body += command.slice(pos, lineEnd) + "\n";
+      if (end === -1) { pos = command.length + 1; break; }
+      pos = end + 1;
+    }
+    if (!h.expand) continue;
+    for (let j = 0; j < body.length; j++) {
+      if (body[j] !== "`" && !(body[j] === "$" && body[j + 1] === "(")) continue;
+      const sub = readSubstitution(body, j);
+      if (sub) { substitutions.push(sub.inner); j = sub.end; }
+    }
+  }
+  return pos - 1;
 }
 
 const SEPARATOR = new Set([";", ";;", "&&", "||", "|", "|&", "&", "(", ")"]);
+// Reserved words and braces delimit compound-command bodies, which are just more commands.
+const RESERVED = new Set(["if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "in", "select", "function", "{", "}", "!", "[[", "]]"]);
 const OUTPUT_REDIRECT = new Set([">", ">>", ">|", "&>", "&>>", ">&", "<>"]);
 
 /** A path that cannot be inside the project: absolute, parent-relative, home or $HOME. */
@@ -796,10 +900,81 @@ function hasFlag(args: string[], long: string, short: string): boolean {
     (a.startsWith("-") && !a.startsWith("--") && a.slice(1).includes(short)));
 }
 
+/** The value of a long flag only (`--dir=/x` or `--dir /x`). */
+function longFlagValue(args: string[], long: string): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === `--${long}`) return args[i + 1];
+    if (a.startsWith(`--${long}=`)) return a.slice(long.length + 3);
+  }
+  return undefined;
+}
+
+// Commands that run another command: descend into what they wrap. Options that take a
+// separate value are skipped so the wrapped command is not mistaken for an option value.
+const WRAPPERS = new Set(["sudo", "env", "time", "nice", "nohup", "xargs", "command", "builtin", "exec"]);
+const WRAPPER_VALUE_FLAGS: Record<string, Set<string>> = {
+  sudo: new Set(["-a", "-C", "-c", "-D", "-g", "-h", "-p", "-R", "-r", "-T", "-t", "-u", "-U", "--chdir", "--close-from", "--command-timeout", "--group", "--host", "--login-class", "--prompt", "--role", "--type", "--other-user", "--user"]),
+  env: new Set(["-u", "-C", "-S", "--unset", "--chdir", "--split-string"]),
+  time: new Set(["-f", "-o", "--format", "--output"]),
+  nice: new Set(["-n", "--adjustment"]),
+  xargs: new Set(["-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--arg-file", "--delimiter", "--eof", "--max-args", "--max-chars", "--max-lines", "--max-procs", "--process-slot-var", "--replace"]),
+  exec: new Set(["-a"]),
+};
+
+// tar letters that consume the next argument; only f (archive) and C (directory) matter here.
+const TAR_VALUE = new Set(["b", "C", "f", "F", "g", "H", "I", "K", "L", "N", "T", "V", "X"]);
+
+/** tar's write targets, including the classic dashless option word (`tar czf …`). */
+function tarWritesOutside(args: string[]): boolean {
+  let create = false;
+  let extract = false;
+  let file: string | undefined;
+  let dir: string | undefined;
+  let classic = true;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--") continue;
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      const opt = eq < 0 ? a : a.slice(0, eq);
+      const inline = eq < 0 ? undefined : a.slice(eq + 1);
+      if (opt === "--extract" || opt === "--get") extract = true;
+      if (opt === "--create") create = true;
+      if (opt === "--file") file = inline ?? args[++i];
+      if (opt === "--directory") dir = inline ?? args[++i];
+      continue;
+    }
+    const bundle = a.startsWith("-") ? a.slice(1) : classic && /^[a-zA-Z]+$/.test(a) ? a : undefined;
+    if (bundle === undefined) continue;
+    classic = false;
+    for (const letter of bundle) {
+      const value = TAR_VALUE.has(letter) ? args[++i] : undefined;
+      if (letter === "c") create = true;
+      if (letter === "x") extract = true;
+      if (letter === "f") file = value;
+      if (letter === "C") dir = value;
+    }
+  }
+  return (extract && dir !== undefined && outsidePath(dir)) || (create && file !== undefined && outsidePath(file));
+}
+
 /** Whether this simple command writes to a target outside the project. */
 function segmentWritesOutside(words: string[]): boolean {
   let i = 0;
-  while (i < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]!)) i++; // leading VAR=value assignments
+  while (i < words.length) {
+    const wrapper = words[i]!.split("/").pop()!;
+    if (!WRAPPERS.has(wrapper)) break;
+    i++;
+    const valueFlags = WRAPPER_VALUE_FLAGS[wrapper];
+    while (i < words.length && words[i]!.startsWith("-") && words[i] !== "-") {
+      const opt = words[i]!;
+      i++;
+      if (opt === "--") break;
+      if (!opt.includes("=") && valueFlags?.has(opt)) i++; // separate option value
+    }
+    while (i < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]!)) i++; // env VAR=value
+  }
   const name = (words[i] ?? "").split("/").pop()!;
   const args = words.slice(i + 1);
   const anyOutside = (paths: string[]) => paths.some(outsidePath);
@@ -810,11 +985,17 @@ function segmentWritesOutside(words: string[]): boolean {
       return anyOutside(operands(args).slice(1)); // mode/owner comes first
     case "truncate":
       return anyOutside(operands(args, ["-s", "--size"]));
-    case "cp": case "mv": case "ln": case "install": case "rsync": {
+    case "cp": case "mv": case "ln": case "install": {
       const dir = flagValue(args, "target-directory", "t");
       if (dir !== undefined) return outsidePath(dir);
       const ops = operands(args);
       return ops.length > 0 && outsidePath(ops[ops.length - 1]!); // destination is the last operand
+    }
+    case "rsync": {
+      const dir = longFlagValue(args, "target-directory"); // rsync -t means times, not target-directory
+      if (dir !== undefined) return outsidePath(dir);
+      const ops = operands(args);
+      return ops.length > 0 && outsidePath(ops[ops.length - 1]!);
     }
     case "dd": {
       const of = args.find((a) => a.startsWith("of="));
@@ -824,27 +1005,16 @@ function segmentWritesOutside(words: string[]): boolean {
       if (!hasFlag(args, "in-place", "i")) return false;
       return anyOutside(operands(args).slice(1)); // first operand is the script
     }
-    case "tar": {
-      const short = args.filter((a) => a.startsWith("-") && !a.startsWith("--")).map((a) => a.slice(1)).join("");
-      const long = args.filter((a) => a.startsWith("--"));
-      if (short.includes("x") || long.some((a) => a === "--extract" || a.startsWith("--extract=") || a === "--get")) {
-        const dir = flagValue(args, "directory", "C");
-        if (dir !== undefined) return outsidePath(dir);
-      }
-      if (short.includes("c") || long.some((a) => a === "--create" || a.startsWith("--create="))) {
-        const file = flagValue(args, "file", "f");
-        if (file !== undefined) return outsidePath(file);
-      }
-      return false;
-    }
+    case "tar":
+      return tarWritesOutside(args);
     default:
       return false;
   }
 }
 
-/** Whether any simple command or redirection in the line targets a path outside the project. */
+/** Whether any simple command, substitution or redirection in the line targets a path outside the project. */
 function outsideWrite(command: string): boolean {
-  const tokens = shellTokens(command);
+  const { tokens, substitutions } = shellTokens(command);
   let words: string[] = [];
   let redirects: string[] = [];
   const flush = (): boolean => {
@@ -855,7 +1025,12 @@ function outsideWrite(command: string): boolean {
   };
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i]!;
-    if (t.kind === "word") { words.push(t.value); continue; }
+    if (t.kind === "word") {
+      // Reserved words only delimit a command at command position; elsewhere they are arguments.
+      if (RESERVED.has(t.value) && words.length === 0 && redirects.length === 0) continue;
+      words.push(t.value);
+      continue;
+    }
     if (SEPARATOR.has(t.value)) { if (flush()) return true; continue; }
     const target = tokens[i + 1];
     if (target?.kind === "word") {
@@ -864,7 +1039,7 @@ function outsideWrite(command: string): boolean {
       if (OUTPUT_REDIRECT.has(t.value) && !fdDup) redirects.push(target.value);
     }
   }
-  return flush();
+  return flush() || substitutions.some(outsideWrite);
 }
 
 export interface Classified { block?: string; hold?: boolean; lock?: boolean }

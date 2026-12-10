@@ -560,6 +560,49 @@ setTimeout(() => process.exit(0), 500);
     expect(classify("cp /etc/hosts ./h").block).toBeUndefined(); // absolute source, project destination
     expect(classify("cat /etc/hosts").block).toBeUndefined(); // reads are not writes
     expect(classify("echo ok\nrm /tmp/x").block).toMatch(/outside the project/); // newline separates commands
+    // Wrapper commands are descended into.
+    expect(classify("sudo rm -rf /tmp/x").block).toMatch(/outside the project/);
+    expect(classify("env rm /tmp/x").block).toMatch(/outside the project/);
+    expect(classify("time rm /tmp/x").block).toMatch(/outside the project/);
+    expect(classify("xargs rm /tmp/x").block).toMatch(/outside the project/);
+    expect(classify("nohup rm /tmp/x").block).toMatch(/outside the project/);
+    expect(classify("command rm /tmp/x").block).toMatch(/outside the project/);
+    expect(classify("builtin rm /tmp/x").block).toMatch(/outside the project/);
+    expect(classify("exec rm /tmp/x").block).toMatch(/outside the project/);
+    expect(classify("sudo -u root rm /tmp/x").block).toMatch(/outside the project/); // option value is not the command
+    expect(classify("nice -n 10 rm /tmp/x").block).toMatch(/outside the project/);
+    expect(classify("env FOO=bar rm /tmp/x").block).toMatch(/outside the project/); // env assignment
+    expect(classify("sudo rm x").block).toBeUndefined(); // relative target stays allowed
+    // Compound commands and command substitution are still commands.
+    expect(classify("{ rm /tmp/x; }").block).toMatch(/outside the project/);
+    expect(classify("if true; then rm /tmp/x; fi").block).toMatch(/outside the project/);
+    expect(classify("while true; do rm /tmp/x; done").block).toMatch(/outside the project/);
+    expect(classify("echo $(rm /tmp/x)").block).toMatch(/outside the project/);
+    expect(classify('echo "$(rm /tmp/x)"').block).toMatch(/outside the project/); // quoted substitution
+    expect(classify("echo `rm /tmp/x`").block).toMatch(/outside the project/); // backticks
+    expect(classify('echo "$(pwd)"').block).toBeUndefined();
+    expect(classify("rm then /tmp/x").block).toMatch(/outside the project/); // reserved word as argument
+    // Comments are stripped and never swallow the next line.
+    expect(classify("echo hi #> /tmp/x").block).toBeUndefined(); // # after whitespace starts a comment
+    expect(classify("echo hi # don't\nrm /tmp/x").block).toMatch(/outside the project/); // apostrophe in comment
+    expect(classify("rm /tmp/x # comment").block).toMatch(/outside the project/);
+    expect(classify("echo '#not a comment' > /tmp/x").block).toMatch(/outside the project/); // # inside quotes
+    // Heredoc bodies are data; only the redirection target counts.
+    expect(classify("cat > notes.md <<EOF\nrm /tmp/x\nEOF").block).toBeUndefined();
+    expect(classify("cat > /tmp/notes.md <<EOF\nrm /tmp/x\nEOF").block).toMatch(/outside the project/);
+    expect(classify("cat <<'EOF'\n$(rm /tmp/x)\nEOF").block).toBeUndefined(); // quoted delimiter: no expansion
+    expect(classify("cat <<EOF\n$(rm /tmp/x)\nEOF").block).toMatch(/outside the project/); // unquoted: expands
+    expect(classify("cat <<-EOF\n\trm /tmp/x\n\tEOF").block).toBeUndefined(); // <<- strips tabs
+    expect(classify("cat <<EOF\nrm /tmp/x\nEOF\nrm /tmp/y").block).toMatch(/outside the project/); // command after body
+    // tar's classic dashless option word.
+    expect(classify("tar czf /tmp/a.tgz .").block).toMatch(/outside the project/);
+    expect(classify("tar xf a.tgz -C /tmp").block).toMatch(/outside the project/);
+    expect(classify("tar czf a.tgz .").block).toBeUndefined();
+    expect(classify("tar xf a.tgz").block).toBeUndefined();
+    // rsync -t is --times, not --target-directory.
+    expect(classify("rsync -at src/ /tmp/dest/").block).toMatch(/outside the project/);
+    expect(classify("rsync -t src/ dest/").block).toBeUndefined();
+    expect(classify("rsync --target-directory=/tmp/x a").block).toMatch(/outside the project/);
     await setup({ name: "g", goal: "wrapped hold", version: 1, 
       nodes: [node("a", "A", "WRITE src/a.ts|ok; BASH bash -c 'rm -rf x'; SUBMIT", ["src/a.ts"])], edges: [] });
     expect((await post("/api/graphs/g/run")).status).toBe(200);

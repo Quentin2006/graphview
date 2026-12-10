@@ -1,5 +1,7 @@
 # Graphview
 
+[![Run this graph](https://img.shields.io/badge/Run%20this%20graph-see%20quickstart-blue)](https://github.com/Quentin2006/graphview#setup) — there is no hosted one-click runner; the badge links to the install/quickstart below.
+
 Graphview is a local harness for turning a goal into a graph of short-lived agent sessions. You chat with an Architect, it proposes a graph, you apply it, and the nodes run in dependency order — a few at a time. Agent sessions have **no turn limit**: they run until they finish (call `submit_output`) or you pause them. Runs, questions and held commands survive crashes and restarts.
 
 It is standalone: it never reads `~/.pi`, and keeps its own credentials, settings and run database.
@@ -21,7 +23,7 @@ It is standalone: it never reads `~/.pi`, and keeps its own credentials, setting
   Full examples and the validator contract are in [docs/node-kinds.md](docs/node-kinds.md).
 - **Joins.** Every fork group ends in exactly one join, which all its branches feed. The engine merges the fork branches on the host into the parent target; a clean merge with no check (or a passing check) finishes **with no LLM conversation**. In `pick-one` mode a picker agent chooses by `criteria`, or asks you with `ask_user` (options are the branch ids) when configured with `pickBy: "user"`, then merges exactly that branch. Conflicts or a failed check start the join's resolver agent, in its own container and clone, with the conflict paths, failure text, branch summaries and changed files.
 - **Milestones and review.** A milestone represents the graph-level merge from `gv/<graph>/main` into the base branch; approval is handled at that graph-level milestone. Do not confuse it with per-node PR/reviewer rounds.
-- **Command gate.** With the default container isolation, agents may use git freely inside their lane clone (the host repo is invisible and pushing is disabled); there is no command classification or per-graph lock: lanes have their own clone, dependencies and ports. Host-isolation nodes (`isolation: "host"`) keep the original gate: git history commands are blocked, dangerous commands need your Allow/Deny, and install/test/build commands take a per-graph lock. Engine-owned git operations never go through the gate.
+- **Command gate.** With the default container isolation, agents may use git freely inside their lane clone (the host repo is invisible and pushing is disabled); there is no command classification or per-graph lock: lanes have their own clone, dependencies and ports. Host-isolation nodes (`isolation: "host"`) keep the original gate: git history commands are blocked, dangerous commands need your Allow/Deny for the exact command shown (if a parked check command is edited in the graph, the new command is presented for Allow/Deny again instead of reusing the earlier decision), and install/test/build commands take a per-graph lock. Engine-owned git operations never go through the gate.
 - **UI.** A chat-first, OpenCode-style interface:
   - **Creating a graph.** Describe the goal in the chat; the graph gets an automatic title. Pick the Architect's model in the composer, or leave it on Auto.
   - **Canvas.** Read-only, with full wrapped node names, red failed nodes and a `!` on nodes that need input. Node cards show kind glyphs, a Host/Container isolation badge and relevant run state; fork edges are accent-tinted, route edges show their route name and are highlighted when chosen, and skipped nodes are faded.
@@ -86,6 +88,8 @@ The old v1 — with per-node worktrees, the app's own git workflow, checkpoints,
 ```sh
 cd app && npm install && npm run build && npm start
 ```
+
+To run an existing graph, open the Library (sidebar) and use **Import graph bundle…** for a local JSON file, or **Import from URL** with an `https://` URL to a graph JSON file. The server fetches it (10-second timeout, 1 MB cap, private/loopback addresses refused), validates it like any import, and saves it as a new graph — nothing is written if validation fails.
 
 Then open http://127.0.0.1:4317 and sign in under **Settings -> Accounts** (Anthropic or OpenAI subscription, an OpenAI API key, one of the built-in OpenCode Go or OpenCode Zen cards, or a custom endpoint). OpenCode Go and Zen are API-key only: paste the key from opencode.ai on its card, or set `OPENCODE_API_KEY` in the environment when you start Graphview. You can also sign in from the terminal: `npm run login -- <provider>`, where `<provider>` is `anthropic`, `openai-codex` (the OpenAI subscription), `openai`, `opencode-go` or `opencode` (an API key).
 

@@ -4,7 +4,7 @@
 import { spawn } from "node:child_process";
 import { constants, existsSync, lstatSync, realpathSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readFile, readlink, readdir, rm, writeFile } from "node:fs/promises";
-import { join, resolve, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { withoutAbortSignal, type Context } from "@earendil-works/chord/context";
 import { arr, bool, num, obj, opt, str, union } from "@earendil-works/pi-schema";
 import {
@@ -4261,12 +4261,16 @@ Do the work now.`;
       const files = filesOut.stdout.split("\0").filter(Boolean);
       if (!files.length) { await cleanup(); return "failed"; }
       const state = { dir, parentDir, files, head, target };
-      await harness.commit(async (tx) => {
+      // A Pause/Retry can land while the merge runs. If this commit no-ops, nothing records the
+      // worktree: remove it instead of reporting "parked" and leaking it on disk.
+      const recorded = await harness.commit(async (tx) => {
         const r = (await runDoc(tx, name)).nodes[nodeId];
-        if (!r || r.seq !== rec.seq || r.status !== "running") return;
+        if (!r || r.seq !== rec.seq || r.status !== "running") return false;
         r.milestoneResolver = plain(state);
         r.workspaceDir = dir;
+        return true;
       }, ctx);
+      if (!recorded) { await cleanup(); return "failed"; }
       await startConversation(name, nodeId, runTaskId, {
         instructions: milestoneResolverInstructions(node, dir),
         firstMessage: milestoneResolverMessage(graph, node, state, rec.attempt),
@@ -5685,6 +5689,9 @@ Do the work now.`;
         }
       }
       const retryModelKey = model && typeof model !== "string" ? formatModel(model) : null;
+      // A parking commit can land between the snapshot above and this commit (the resolver is parked
+      // asynchronously): retry supersedes it, so its worktree must be dropped, not left referenced.
+      const abandonedResolver: Array<{ dir: string; parentDir: string }> = [];
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         const r = d.nodes[node];
@@ -5718,6 +5725,11 @@ Do the work now.`;
         r.routeReason = null;
         r.loopPending = false;
         r.submitted = false;
+        if (r.milestoneResolver) {
+          if (r.workspaceDir === r.milestoneResolver.dir) r.workspaceDir = projectDir;
+          abandonedResolver.push({ dir: r.milestoneResolver.dir, parentDir: r.milestoneResolver.parentDir });
+          r.milestoneResolver = null;
+        }
         // A retry is a new submission even in the same conversation.
         r.seq = rec.seq + 1;
         r.notifyKey = `node.${node}.${rec.seq + 1}`;
@@ -5755,6 +5767,10 @@ Do the work now.`;
           !(rec.rejectedReview && item.kind === "raise" && item.reason === "changes-requested")) item.resolved = true;
         if (d.status === "attention" || d.status === "done") d.status = "running";
       }, ctx);
+      for (const resolver of abandonedResolver) {
+        await removeWorktree(projectDir, resolver.dir).catch(() => {});
+        await rm(resolver.parentDir, { recursive: true, force: true }).catch(() => {});
+      }
       if (doc.status !== "paused") await wakeRun(name);
       return { ok: true };
     },
@@ -6309,6 +6325,11 @@ Do the work now.`;
     async reconcile() {
       let dirs: Array<{ name: string; isDirectory: () => boolean }> = [];
       try { dirs = await readdir(join(projectDir, ".graph"), { withFileTypes: true }); } catch { return; }
+      // Resolver worktree candidates for the orphan sweep at the end, listed BEFORE anything is
+      // reconciled: this pass can itself park a resolver (a milestone restarted by startSafely), and a
+      // directory created during the pass must never be reaped.
+      let resolverDirs: string[] = [];
+      try { resolverDirs = (await readdir(dataDir)).filter((e) => e.startsWith("milestone-resolver-")); } catch { /* no data dir */ }
       // Startup: reap this server's orphaned containers, then reattach the live ones by label.
       if (!legacyHostTests()) {
         await this.reapContainers();
@@ -6322,6 +6343,18 @@ Do the work now.`;
           }
         }
       }
+      const liveResolverDirs = new Set<string>();
+      // Fail closed: a graph whose doc or graph.json could not be read may still own resolver dirs
+      // the snapshot never showed, so one unreadable graph keeps every candidate.
+      let keepAllResolverDirs = false;
+      // Re-read every graph's node records AFTER the pass: startSafely can park a resolver during
+      // reconcile (a restarted milestone), and the snapshot above predates it.
+      const reread = async (name: string): Promise<void> => {
+        try {
+          for (const rec of Object.values((await readRun(name))?.nodes ?? {}))
+            if (rec.milestoneResolver) liveResolverDirs.add(rec.milestoneResolver.parentDir);
+        } catch { keepAllResolverDirs = true; }
+      };
       for (const d of dirs.filter((x) => x.isDirectory())) {
         const name = d.name;
         try {
@@ -6330,6 +6363,7 @@ Do the work now.`;
           // can resume a run whose lanes and branches are already gone.
           if (doc?.cleanup) { await recoverCleanup(name, doc); continue; }
           const graph = await readGraph(name);
+          for (const rec of Object.values(doc?.nodes ?? {})) if (rec.milestoneResolver) liveResolverDirs.add(rec.milestoneResolver.parentDir);
           // The Architect's background turn did not survive the restart: those raises are the user's now.
           for (const item of doc?.inbox ?? []) if (item.kind === "raise" && !item.resolved && item.to === "architect") {
             await handBack(name, item.id, "The server restarted before the Architect resolved this.").catch(() => {});
@@ -6407,9 +6441,21 @@ Do the work now.`;
           }
           await lockFor(name).reconcile(ctx);
           if (recovered) await wakeRun(name);
+          await reread(name);
         } catch (e) {
+          // The read threw before any of this graph's records were seen: fail closed.
+          keepAllResolverDirs = true;
           console.warn(`[graphview] reconcile of graph "${name}" failed: ${(e as Error).message ?? String(e)}`);
         }
+      }
+      // Resolver worktrees are only referenced through a node's milestoneResolver record. A crash
+      // between clearing that record and removing the worktree (or a parked commit that no-oped)
+      // leaves an orphan directory: reap every one no live record points at.
+      for (const entry of keepAllResolverDirs ? [] : resolverDirs) {
+        const parent = join(dataDir, entry);
+        if (liveResolverDirs.has(parent)) continue;
+        await removeWorktree(projectDir, join(parent, "tree")).catch(() => {});
+        await rm(parent, { recursive: true, force: true }).catch(() => {});
       }
     },
   };

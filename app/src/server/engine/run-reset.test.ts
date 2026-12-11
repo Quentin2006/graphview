@@ -155,3 +155,61 @@ describe("resetRun", () => {
     expect(reset.body.errors?.[0]).toContain("no such graph");
   });
 });
+
+// A crash between the irreversible lane/branch cleanup and the status commit must not leave the
+// run looking resumable: the intent recorded before cleanup is finished by reconcile on restart.
+describe("interrupted cleanup", () => {
+  const laneGraph = () => graphOf([agent("a", "WRITE output.txt|A; SUBMIT", ["output.txt"])]);
+
+  it("recovers a finish that crashed after deleting the lanes and branches", async () => {
+    const lane = deliveryFixture(laneGraph());
+    try {
+      await lane.open();
+      await lane.start();
+      const finished = await lane.done();
+      expect(finished.status).toBe("done");
+      expect(lane.git(["branch", "--list", "gv/delivery/*"])).not.toBe("");
+
+      process.env.GV_TEST_CRASH_AT = "after-cleanup";
+      await expect(lane.engine.run.finishGraph("delivery", true)).rejects.toThrow(/test crash/);
+      delete process.env.GV_TEST_CRASH_AT;
+
+      // The crash left the run resumable in the UI while its work was already deleted.
+      expect(lane.git(["branch", "--list", "gv/delivery/*"])).toBe("");
+      expect(existsSync(finished.nodes.a.workspaceDir!)).toBe(false);
+      expect((await lane.view()).status).toBe("done");
+
+      // Restart: reconcile finishes the interrupted cleanup instead of resuming a dead run.
+      await lane.close();
+      await lane.open();
+      await lane.engine.run.reconcile();
+      const recovered = await lane.view();
+      expect(recovered.status).toBe("finished");
+      expect(recovered.finishedAt).toBeTruthy();
+      // The finished graph can still be reopened deliberately (previous status is kept).
+      expect(recovered.previousStatus).toBe("done");
+    } finally { delete process.env.GV_TEST_CRASH_AT; await lane.dispose(); }
+  });
+
+  it("recovers a reset that crashed after deleting the lanes and branches", async () => {
+    const lane = deliveryFixture(laneGraph());
+    try {
+      await lane.open();
+      await lane.start();
+      await lane.done();
+
+      process.env.GV_TEST_CRASH_AT = "after-cleanup";
+      await expect(lane.engine.run.resetRun("delivery", true)).rejects.toThrow(/test crash/);
+      delete process.env.GV_TEST_CRASH_AT;
+
+      // The run doc still exists (so the UI would offer a resume) but its branches are gone.
+      expect(lane.git(["branch", "--list", "gv/delivery/*"])).toBe("");
+      expect(await lane.view()).not.toBeNull();
+
+      await lane.close();
+      await lane.open();
+      await lane.engine.run.reconcile();
+      expect(await lane.view()).toBeNull();
+    } finally { delete process.env.GV_TEST_CRASH_AT; await lane.dispose(); }
+  });
+});

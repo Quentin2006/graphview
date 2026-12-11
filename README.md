@@ -30,7 +30,7 @@ It is standalone: it never reads `~/.pi`, and keeps its own credentials, setting
   - **Chat and node panels.** Markdown messages and a collapsible tool-call timeline (reasoning, shell commands, file edits with diffs, other tools). A node panel shows its live conversation and available answer/allow/deny/Retry controls, isolation details and the container panel (processes, listeners, mounts, iframe browser). A held graph-level merge renders as an approval card. Conditions have an agent conversation; skipped nodes have no active conversation. Both the Architect and nodes with models have a model picker.
   - **Steering.** A message sent while an agent is busy is queued (shown dimmed) for its next turn. The Architect and *running* nodes accept this; a node that is not running does not.
   - **Screenshots.** Paste, drag or attach images in the Architect chat (png, jpeg, webp or gif; by default up to 5 per message, 8 MB each — both limits are in Settings → Run limits) for vision models.
-  - **Navigation.** Projects and graphs in a sidebar with an Activity list (failed first, then running, then a collapsed done list). Finished graphs sort to the very bottom with struck-through titles and offer Finish/Reopen actions. Cmd/Ctrl+B collapses the sidebar. The right panel is resizable.
+  - **Navigation.** Projects and graphs in a sidebar with an Activity list (failed first, then running, then a collapsed done list). Finished graphs sort to the very bottom, dimmed, and their menu offers Reopen/Reset instead of Finish. Cmd/Ctrl+B collapses the sidebar. The right panel is resizable.
   - **Top bar and Settings.** The top bar shows `project / graph name` and run controls. **Settings** covers accounts, models, custom endpoints, appearance, global **Run** controls, and **Containers** (Podman status/setup and PR backend). Model-list refresh documentation refers to a client cache reload unless a server refresh endpoint is explicitly available.
   - **Notifications.** Optional (bell in the sidebar footer): browser notifications and a tab-title badge when a graph needs you, fails or finishes, also from a background tab.
 
@@ -46,9 +46,9 @@ It is standalone: it never reads `~/.pi`, and keeps its own credentials, setting
 
 **Branches and integration.** The graph uses `gv/<graph>/main` as its working target and fork branches as needed. Fork joins integrate branches into the parent target; conflicts are handled through the join workflow. The PR backend setting selects local or GitHub-backed graph integration as supported by the implementation. Review/approval belongs to the graph-level milestone; there are no per-node reviewer rounds or `reviewRounds` setting. Check current [container isolation documentation](docs/container-isolation.md) for verified branch and backend behavior.
 
-**Finish and Reopen.** Use the graph menu to finish or reopen a graph. Finished graphs appear at the bottom of the sidebar with struck-through titles and can be reopened. Confirm the current implementation's cleanup behavior before assuming particular branches or containers are retained or deleted.
+**Finish and Reopen.** Use the graph menu to finish a graph or reopen a finished one. Finish applies to graphs that are not finished; finished graphs appear at the bottom of the sidebar, dimmed, and can be reopened or reset. Confirm the current implementation's cleanup behavior before assuming particular branches or containers are retained or deleted.
 
-**Container panel and browser.** Select a container-backed node to see its name, image, status, current node, `podman top` processes, listening ports with process names and reachability, mounts with `ro`/`rw` badges and reasons, isolation badge, and relevant graph integration details. The panel polls inspection every 2 seconds while visible. An embedded browser iframe opens `http://127.0.0.1:<host port>/` with no proxy: choose a reachable port or enter a path, reload, open in a new tab, or expand to full screen. Host ports are **assigned fresh by the kernel** with `-p 127.0.0.1::<container port>` and are never stored anywhere — inspection re-reads `podman port` on every request, and the iframe re-points if a mapping changes. If a container cannot start because a remembered host port was taken, the engine removes and recreates it from the same image and clone (up to twice), records a note in the run and retries; the browser simply uses the new port.
+**Container panel and browser.** Select a container-backed node to see its name, image, status, current node, `podman top` processes, listening ports with process names and reachability, mounts with `ro`/`rw` badges and reasons, isolation badge, and relevant graph integration details. The panel polls inspection every 2 seconds while visible. An embedded browser iframe opens `http://127.0.0.1:<host port>/` with no proxy: choose a reachable port or enter a path, reload, open in a new tab, or expand to full screen. Host ports are **assigned fresh by the kernel** with `-p 127.0.0.1::<container port>` and are never stored anywhere — inspection re-reads `podman port` on every request, and the iframe re-points if a mapping changes. If a container cannot start because a published host port is in use, the engine removes and recreates it from the same image and clone (up to twice), records a note in the run and retries; the browser simply uses the new port.
 
 Details and verified implementation deviations (including the `gv/<graph>/main` graph branch) are in [docs/container-isolation.md](docs/container-isolation.md).
 
@@ -91,7 +91,7 @@ cd app && npm install && npm run build && npm start
 
 To run an existing graph, open the Library (sidebar) and use **Import graph bundle…** for a local JSON file, or **Import from URL** with an `https://` URL to a graph JSON file. The server fetches it (10-second timeout, 1 MB cap, private/loopback addresses refused), validates it like any import, and saves it as a new graph — nothing is written if validation fails.
 
-Then open http://127.0.0.1:4317 and sign in under **Settings -> Accounts** (Anthropic or OpenAI subscription, an OpenAI API key, one of the built-in OpenCode Go or OpenCode Zen cards, or a custom endpoint). OpenCode Go and Zen are API-key only: paste the key from opencode.ai on its card, or set `OPENCODE_API_KEY` in the environment when you start Graphview. You can also sign in from the terminal: `npm run login -- <provider>`, where `<provider>` is `anthropic`, `openai-codex` (the OpenAI subscription), `openai`, `opencode-go` or `opencode` (an API key).
+Then open http://127.0.0.1:4317 and sign in under **Settings -> Accounts** (Anthropic or OpenAI subscription, an OpenAI API key, a GitHub Copilot subscription, one of the built-in OpenCode Go or OpenCode Zen cards, or a custom endpoint). OpenCode Go and Zen are API-key only: paste the key from opencode.ai on its card, or set `OPENCODE_API_KEY` in the environment when you start Graphview. You can also sign in from the terminal: `npm run login -- <provider>`, where `<provider>` is `anthropic`, `openai-codex` (the OpenAI subscription), `openai`, `opencode-go` or `opencode` (an API key), or `github-copilot` (GitHub Copilot subscription, sign-in via device code).
 
 The server listens on `127.0.0.1:4317` (`PORT` changes the port). The default project is `PROJECT_DIR` (an absolute path) or the directory you start it in; more projects can be added from the sidebar.
 
@@ -110,6 +110,7 @@ Settings -> Appearance offers four schemes: **System** follows your OS light/dar
   - `architectModel`: the Architect's model, as `provider/modelId`.
   - `defaultNodeModel`: the model nodes use unless a graph or node picks another.
   - `titleModel`: the model that names new graphs (falls back to `defaultNodeModel`, then `architectModel`).
+  - `subagentModel`: the model subagents use (falls back to the catalog's Savant, then the parent node's model, then `defaultNodeModel`).
   - `customEndpoints`: custom endpoints (`id`, `name`, `baseUrl`, `api`, `keyless`, and `models[]` with an optional `images` flag).
   - `prBackend`: the per-node PR backend, `auto`, `github` or `local` (default `auto`: GitHub PRs when the project has a GitHub remote and `gh` is signed in, otherwise PRs recorded locally).
   - `hostReview`: how a risky host command escalates, `ask` or `auto` (default `ask`: it waits for you; `auto` asks a reviewer model first).
@@ -122,14 +123,14 @@ Settings -> Appearance offers four schemes: **System** follows your OS light/dar
 
 ### Screenshots
 
-Uploads are stored in the per-project data dir (`~/.local/share/graphview/<project id>/uploads/`), never in your repo. The Architect and the node agents can open image files in the project with their read tool, **when the model supports images** (for a custom endpoint, tick "images" on the model). Screenshots attached while designing are copied to `.graph/<name>/refs/shot-<n>.<ext>` when you Apply, so nodes can look at them; this is the one thing Apply writes besides `graph.json`. A model without vision gets only the written description.
+Uploads are stored in the per-project data dir (`~/.local/share/graphview/<project id>/uploads/`), never in your repo. The Architect and the node agents can open image files in the project with their read tool, **when the model supports images** (for a custom endpoint, tick "images" on the model). Screenshots attached while designing are copied to `.graph/<name>/refs/shot-<n>.<ext>` when you Apply, so nodes can look at them; this is the one thing Apply writes besides `graph.json`. Node agents run in lane clones under the data dir, so that refs folder is added to their read roots and mounted read-only into lane containers at the same project path: cite the absolute path (`<project>/.graph/<name>/refs/shot-<n>.<ext>`) in node prompts. A model without vision gets only the written description.
 
 ## Bootstrap: use Graphview on Graphview
 
 This is how the MVP earns its keep: have it change its own repo.
 
 1. `cd /path/to/graphview && PROJECT_DIR="$PWD" npm --prefix app start` (or `cd app && PROJECT_DIR=.. npm start`).
-2. Open http://127.0.0.1:4317, create a graph and give it one small, concrete goal, e.g. *"Add a `--dry-run` flag to scripts/screenshot.ts and write a test for it"*.
+2. Open http://127.0.0.1:4317, create a graph and give it one small, concrete goal, e.g. *"Add a `--dry-run` flag to app/scripts/screenshot.ts and write a test for it"*.
 3. Talk to the Architect until its proposal looks right; click **Apply**.
 4. Click **Run graph**. Answer questions in the "needs you" list, review PR feedback, approve the graph-PR merge at the milestone, and retry failed nodes after fixing the cause.
 5. Review node outputs and approve the graph-level milestone when you are ready to merge into your base branch.

@@ -23,15 +23,31 @@ A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate
 | `output.files` | `string[]` | no | Output contract globs; declared `check` commands see them pre-submission |
 | `output.summary` | boolean | **yes** | Must be `true` |
 | `output.check` | string \| null | no | Shell command run before `submit_output` accepts result |
-| `kind` | `"agent"\|"condition"\|"join"\|"milestone"` | no | Default `"agent"` when omitted |
+| `kind` | `"agent"\|"condition"\|"join"\|"milestone"\|"subgraph"` | no | Default `"agent"` when omitted |
 | `model` | string | no | Per-node model override; falls back to graph then engine default |
 | `join` | JoinSpec | cond. yes | Required on join nodes |
 | `condition` | ConditionSpec | cond. yes | Required on condition nodes |
 | `skills` | `string[]` | no | Extra skill slugs for this node's conversation |
-| `isolation` | `"host"\|"container"` | no | Default `"container"` |
-| `mounts` | `NodeMount[]` | no | Host-path binds for container mode |
+| `isolation` | `"host"\|"container"` | no | **Agent nodes only**; default `"container"` |
+| `mounts` | `NodeMount[]` | no | **Agent and join nodes only**; host-path binds for container mode; see NodeMount below |
 
 **Removed fields (new proposals rejected):** `command`, `timeoutSec`, `exitCodes`, `match`, `review`, `maxAttempts`, `parallelCap`, `milestone.approve`, `milestone.scope`.
+
+#### Isolation and mounts (agent / join only)
+
+`isolation` is rejected on every kind except `agent`. `mounts` is rejected on every kind except `agent` and `join`. A `NodeMount` is exactly:
+
+```jsonc
+{ "path": string, "mode": "ro" | "rw", "why": string }
+```
+
+- At most **10** mounts per node; no unknown fields in a mount.
+- `path`: non-empty, no NUL, starts with `/` or `~`, no `..` segment. After `~` expansion it must not be `/`, the home directory, a protected system directory (`/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/boot`, `/dev`, `/proc`, `/sys`, `/var`, `/home`, `/root`) or a parent of one, nor inside-or-a-parent-of a credential/kernel subtree (`/proc`, `/sys`, `/root`, `/etc/ssh`, `/etc/shadow`, `/etc/gshadow`, `/etc/sudoers`, `/etc/sudoers.d`, `/etc/ssl/private`), a protected home subtree (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.config`, `~/.docker`, `~/.netrc`, `~/.git-credentials`, `~/.local/share/keyrings`, `~/.password-store`), or Graphview's config directory.
+- `mode`: `"ro"` or `"rw"`.
+- `why`: required — at least 8 trimmed characters containing a space (a sentence explaining the mount).
+- Duplicate `path`s are rejected, and a mount that is a parent of another mount must have the same `mode` as its child.
+
+Enforcement: `checkMounts` / `mountProblem` and the per-kind checks in `app/src/shared/validate.ts`; see also the mount rules in [`docs/container-isolation.md`](container-isolation.md) §1.4.
 
 #### Agent node
 
@@ -176,11 +192,14 @@ All numeric bounds live in **Run settings** (`settings.json`, global, not per-pr
 | `raiseAfter` | 3 |
 | `loopBudget` | 10 |
 | `parallelCap` | 2 |
+| `checkTimeoutSec` | 600 |
 | `mergeNeedsApproval` | true |
-| Resume delays | `[10s, 30s, 60s, 120s, 300s]` |
-| Container ports | `[3000,3001,4000,4173,5000,5173,8000,8080,8888]` |
-| File-tool limits (read bytes/lines, list, search, size) | app defaults |
-| Transcript/inspect lengths & upload limits | app defaults |
+| `resumeDelaysMs` | `[10s, 30s, 60s, 120s, 300s]` |
+| `publishedPorts` | `[3000,3001,4000,4173,5000,5173,8000,8080,8888]` |
+| File-tool limits (read bytes/lines, list, walk, search matches/file size/files) | `readMaxBytes` 50 000, `readMaxLines` 2000, `listMaxFiles` 500, `walkMaxFiles` 20 000, `searchMaxMatches` 100, `searchMaxFileBytes` 1 000 000, `searchMaxFiles` 5000 |
+| Inspect/transcript lengths & upload limits | `reportMaxChars`, `failureChars`, `summaryChars`, `detailChars`, `transcriptTextChars`, `uploadMaxBytes`, … |
+
+The complete list of Run settings with their defaults is in §6.
 
 When `maxAttempts` reached: node stops with `needs-user` status, desktop notification fires, node is raised. Automatic resume after crash/rate-limit stays active.
 
@@ -191,7 +210,7 @@ When `maxAttempts` reached: node stops with `needs-user` status, desktop notific
 ### Lane model
 
 - **Every node commits its work** to its lane branch when finished (`afterNodeAccepted`).
-- **Sequential nodes share a lane branch**: each rebases onto the previous node's latest commit.
+- **Sequential nodes share a lane branch**: each start merges the previous node's latest commit into the lane (any incoming parent head not already contained in the lane is merged in). A conflicted merge stays pending (`MERGE_HEAD`) for that node's own conversation to resolve — it is a merge, not a rebase.
 - **Each divergence gets its own branch/lane**: parallel children and each fork branch root at the fork source's latest commit.
 - **Lanes merge automatically** where they converge at a join. Outside a join, a conflict is **raised**.
 - **Retries and reattachment after restart never reset a lane** or drop its committed or uncommitted work. Node-made commits are delivered like engine-made ones. An explicit Start fresh creates a new conversation and saves uncommitted changes in a recoverable stash.
@@ -216,14 +235,33 @@ All run-time constants move to **Settings tab → Run** (`settings.json`, global
 
 ```jsonc
 {
-  "maxAttempts": 10, "raiseAfter": 3, "loopBudget": 10, "parallelCap": 2, "mergeNeedsApproval": true,
-  "resumeDelays": [10000, 30000, 60000, 120000, 300000],
+  "maxAttempts": 10, "raiseAfter": 3, "loopBudget": 10, "parallelCap": 2, "globalParallelCap": 200, "checkTimeoutSec": 600,
+  "mergeNeedsApproval": true, "replanOnDone": false, "allowNodeProposals": false,
+  "resumeDelaysMs": [10000, 30000, 60000, 120000, 300000],
   "publishedPorts": [3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888],
-  "fileToolLimits": { "readBytes": 65536, "readLines": 2000, "listMaxFiles": 500,
-                      "searchMaxMatches": 200, "maxFileSize": 1048576 },
-  "transcriptLength": 50000, "inspectOutputLength": 10000, "uploadLimitBytes": 10485760
+
+  "readMaxBytes": 50000, "readMaxLines": 2000, "listMaxFiles": 500, "walkMaxFiles": 20000,
+  "searchMaxMatches": 100, "searchMaxFileBytes": 1000000, "searchMaxFiles": 5000,
+
+  "reportMaxChars": 40000, "failureChars": 1500, "summaryChars": 800, "detailChars": 8000,
+  "transcriptTextChars": 1500, "overviewMaxFiles": 20, "detailMaxFiles": 200,
+
+  "reasoningChars": 2000, "toolOutputChars": 6000, "toolResultChars": 4000, "commandChars": 2000,
+  "diffSourceChars": 300000,
+
+  "uploadMaxBytes": 8388608, "maxAttachments": 5,
+  "automationMaxRunsPerDay": 20,
+  "stewardMaxScansPerDay": 4, "stewardTimeoutSec": 900,
+  "subagentTimeoutSec": 120, "subagentMaxSteps": 20, "warmPoolSize": 4,
+  "tokenWarnAt": 0, "tokenStopAt": 0,
+
+  "maxReplansPerRun": 12, "maxAddedNodesPerReplan": 3, "maxAddedNodesPerRun": 10,
+  "maxNodeProposalsPerNode": 2, "maxNodeProposalsPerRun": 10,
+  "workerLossMaxRequeues": 3
 }
 ```
+
+Every key here is a member of `RUN_SETTINGS_KEYS` and every value is its default from `RUN_NUMBER_SPECS`, `DEFAULT_RESUME_DELAYS_MS` or `DEFAULT_PUBLISHED_PORTS` (`app/src/shared/settings.ts`).
 Removed settings: `reviewRounds`, `reviewModel`.
 
 ---
@@ -231,8 +269,8 @@ Removed settings: `reviewRounds`, `reviewModel`.
 ## 7. Legacy Compatibility
 
 Existing `graph.json` files open normally:
-- Fields `parallelCap`, `maxAttempts`, `review`, `milestone.approve`, `milestone.scope` are **silently ignored** on load. In-progress graphs honor stored values from run doc.
-- Graphs containing a `command` node, `timeoutSec`, `exitCodes` or `match` are marked **LEGACY**: displayed read-only with persistent note; **never runnable** under new model.
+- Fields `parallelCap`, `maxAttempts`, `review`, `milestone.approve`, `milestone.scope` are **silently ignored** on load. In-progress graphs read the current global Run settings for `maxAttempts` and `parallelCap`; a run doc's stored per-node `maxAttempts` is only a fallback for old docs that lack it.
+- Graphs containing a `command` node, `timeoutSec`, `exitCodes` or `match` (on a node, edge or route) are marked **LEGACY**: displayed read-only with persistent note; **never runnable** under new model.
 - `propose_graph` rejects every removed field above.
 
 Legacy notes appear in canvas metadata panel; run button disabled for legacy graphs.
@@ -288,7 +326,7 @@ Every payload is a JSON object carrying an `event` field plus:
 
 | Event | Fires | Payload fields |
 |---|---|---|
-| `node_start` | A node's conversation is submitted for the first time at a given seq (the single `startConversation` seam all kinds pass through; **milestones excluded in v1**) | `graph`, `node`, `kind`, `status` (`"running"`), `attempt` |
+| `node_start` | A node's conversation is submitted for the first time at a given seq — once per seq, including after a crash-heal restart (the single `startConversation` seam all kinds pass through; **milestones excluded in v1**) | `graph`, `node`, `kind`, `status` (`"running"`), `attempt` |
 | `node_done` | A node is committed `done` (submit accepted, clean join, route finalised, milestone completed) | above with `status: "done"`, plus `files` (recorded outputs) |
 | `node_failed` | A node is committed terminally `failed` (the `failNode` path only — not retryable attempt failures, check re-prompts, or `needs-user` at max attempts) | above with `status: "failed"`, plus `failure` (the failure text) |
 | `tool_pre` | Before every node tool call executes (after the built-in not-running/classify blocks) | `graph`, `node`, `tool`, `input` (tool arguments), `attempt` |

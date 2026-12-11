@@ -225,7 +225,7 @@ When `maxAttempts` reached: node stops with `needs-user` status, desktop notific
 ### Lane model
 
 - **Every node commits its work** to its lane branch when finished (`afterNodeAccepted`).
-- **Sequential nodes share a lane branch**: each rebases onto the previous node's latest commit.
+- **Sequential nodes share a lane branch**: each start merges the previous node's latest commit into the lane (any incoming parent head not already contained in the lane is merged in). A conflicted merge stays pending (`MERGE_HEAD`) for that node's own conversation to resolve — it is a merge, not a rebase.
 - **Each divergence gets its own branch/lane**: parallel children and each fork branch root at the fork source's latest commit.
 - **Lanes merge automatically** where they converge at a join. Outside a join, a conflict is **raised**.
 - **Retries and reattachment after restart never reset a lane** or drop its committed or uncommitted work. Node-made commits are delivered like engine-made ones. An explicit Start fresh creates a new conversation and saves uncommitted changes in a recoverable stash.

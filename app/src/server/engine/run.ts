@@ -16,6 +16,10 @@ import picomatch from "picomatch";
 import { OutputTail } from "./outputtail.ts";
 import { runSettings } from "./settings.ts";
 import {
+  FP_MAX_OUTPUT_FILES, FP_VERSION, inputFingerprint, outputFingerprint, specFingerprint, textSha,
+  type Materialization, type ParentFp,
+} from "./fingerprint.ts";
+import {
   NodeToolService, askOptionIds, normalizeAskOptions,
   type NodeToolContext, type NodeToolHost, type ToolResult,
 } from "./tools-core.ts";
@@ -456,6 +460,21 @@ export type NodeRunRec = {
   checkpointLastSha: string | null;
   /** Last terminal lifecycle hook fired for this node (persisted dedupe across restarts); null/absent = none. */
   terminalHook?: { seq: number; event: string } | null;
+  // --- incremental re-run provenance (additive; null/empty on legacy records, fpVersion 0) ---
+  specFp?: string | null;
+  inputFp?: string | null;
+  outputFp?: string | null;
+  /** Fingerprint definition version the recorded fps were made with; 0 = never fingerprinted. */
+  fpVersion?: number;
+  /** The accepted result's materialization record; null until a fingerprinted acceptance. */
+  materialization?: Materialization | null;
+  /** "executed" when this result ran, "materialized" when it was reused; null until one of those. */
+  cacheState?: "executed" | "materialized" | null;
+  /** Downstream candidate for re-run: kept record, waiting status. */
+  invalidated?: boolean;
+  /** Reason codes for the invalidation, for the UI and the architect (never paths or text). */
+  staleReasons?: string[];
+  materializedAt?: string | null;
   /** Accepted tree preserved under refs/graphview/runs/... and the definition hash it was accepted for. */
   acceptedSha: string | null;
   defHash: string | null;
@@ -811,6 +830,15 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     checkpointLastSha: r.checkpointLastSha ?? null,
     terminalHook: r.terminalHook && typeof r.terminalHook === "object" && typeof r.terminalHook.seq === "number"
       ? { seq: r.terminalHook.seq, event: String(r.terminalHook.event ?? "") } : null,
+    specFp: r.specFp ?? null,
+    inputFp: r.inputFp ?? null,
+    outputFp: r.outputFp ?? null,
+    fpVersion: r.fpVersion ?? 0,
+    materialization: r.materialization ?? null,
+    cacheState: r.cacheState ?? null,
+    invalidated: r.invalidated ?? false,
+    staleReasons: r.staleReasons ?? [],
+    materializedAt: r.materializedAt ?? null,
     acceptedSha: typeof r.acceptedSha === "string" ? r.acceptedSha : null,
     defHash: typeof r.defHash === "string" ? r.defHash : null,
     origin: r.origin && (r.origin.kind === "continued" || r.origin.kind === "grafted") && typeof r.origin.sha === "string" ? r.origin : null,
@@ -821,6 +849,26 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     segmentsTruncated: r.segmentsTruncated === true,
     route: kind === "condition" ? r.route ?? null : null,
   };
+}
+
+/**
+ * Drop every recorded or pending fingerprint. A node that is reset or starts a new attempt must
+ * never inherit the provenance of an earlier one; callers clear it in the same commit.
+ */
+export function clearProvenance(r: NodeRunRec): void {
+  r.specFp = null;
+  r.inputFp = null;
+  r.outputFp = null;
+  r.materialization = null;
+  r.cacheState = null;
+  clearInvalidation(r);
+  r.materializedAt = null;
+}
+
+/** Why a kept result can no longer be reused. Cleared whenever the node runs again. */
+export function clearInvalidation(r: NodeRunRec): void {
+  r.invalidated = false;
+  r.staleReasons = [];
 }
 
 export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, projectDir = ""): RunDocState | undefined {
@@ -1583,6 +1631,12 @@ export function createRunEngine(opts: RunEngineOptions): {
       r.quotaParkedMs = 0;
       r.quotaParked = false;
       r.resumeNote = null;
+      // A failed attempt leaves no reusable result: drop its pending fingerprints with the resume state.
+      // A conversation that continues keeps its spec fp: the next attempt resumes it under the spec it was
+      // created with, and fingerprinting it again under a newer graph would misattribute its output.
+      const keptSpecFp = r.conversationId !== null && !r.freshNext ? r.specFp ?? null : null;
+      clearProvenance(r);
+      r.specFp = keptSpecFp;
       resolveFailItems(d, nodeId);
     } else failNode(d, nodeId, why);
   }
@@ -1701,8 +1755,8 @@ export function createRunEngine(opts: RunEngineOptions): {
     for (const i of doc.inbox) if (i.node === nodeId && (i.kind === "failed" || i.kind === "raise") && !i.resolved) i.resolved = true;
   };
 
-  /** The completion boundary: status, summary and recorded files land in ONE commit. */
-  const markDone = (doc: RunDocState, nodeId: string, summary: string, files: string[]): void => {
+  /** The completion boundary: status, summary, recorded files and the materialization land in ONE commit. */
+  const markDone = (doc: RunDocState, nodeId: string, summary: string, files: string[], materialization?: Materialization | null): void => {
     const rec = doc.nodes[nodeId];
     if (!rec) return;
     closeSegment(rec, "done");
@@ -1713,6 +1767,14 @@ export function createRunEngine(opts: RunEngineOptions): {
     rec.resumeNote = null;
     rec.lastCheckFailSha = null;
     rec.noProgressChecks = 0;
+    if (materialization) {
+      rec.fpVersion = materialization.fpVersion;
+      rec.outputFp = materialization.outputFp;
+      rec.materialization = materialization;
+      rec.cacheState = "executed";
+      rec.materializedAt = null;
+      clearInvalidation(rec);
+    }
     resolveFailItems(doc, nodeId);
     if (rec.kind === "join") doc.pendingJoins = doc.pendingJoins.filter((id) => id !== nodeId);
   };
@@ -2790,7 +2852,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     readGraph, readRun, runDoc, nodeOf, isSuperseded, spacesFor, graphBranchOf, headRef, tip, contains,
     serialize, checkTimeoutMs, classify, nodeIsolation, legacyHostTests, testMode, nap, plain, isolationSettings,
     normalizeNodeUsage, recUsageView,
-    recordFailure, recordCheckFailure, markDone, pushInbox, pushHeld, fireHeld, fireQuestion, closeSegment,
+    recordFailure, recordCheckFailure, markDone, materializationFor, pushInbox, pushHeld, fireHeld, fireQuestion, closeSegment,
     raiseNode, wakeRun, fireLifecycleHook, reuseConversation, lockFor, activeChecks, trackCheck, requestedNodeAborts,
     execForNode, runShell, runCheckInContainer, runMilestoneCheck, runMilestoneCheckOnHost, checkFailure,
     seedCheckDeps, checkGateSuffix,
@@ -3465,6 +3527,151 @@ export function createRunEngine(opts: RunEngineOptions): {
     return `${instructions}\n\n${section}\n- Use the load_skill tool to list skills or read one in full.`;
   }
 
+  // ---- incremental re-run fingerprints (recording only in this PR; see fingerprint.ts) -------------------
+  // Everything here is best-effort provenance: a failure logs and records nothing, never fails the node.
+
+  /** The model ref a node's spec fingerprint covers; null when it did not resolve (uncacheable). */
+  async function fingerprintModel(node: GraphNode, graph: Graph): Promise<string | null> {
+    const model = await resolveModelFor(node, graph);
+    return typeof model === "string" ? null : formatModel(model);
+  }
+
+  /** Skill bodies (hashed, never stored), unknown names and Architect-only names, resolved like withSkills does for the prompt. */
+  async function fingerprintSkills(node: GraphNode): Promise<{ skills: { name: string; sha256: string }[]; unknownSkills: string[]; architectSkills: string[] }> {
+    const store = opts.skills;
+    if (!store || nodeKind(node) === "milestone" || nodeKind(node) === "condition") return { skills: [], unknownSkills: [], architectSkills: [] };
+    const defaults = await store.defaults(projectDir);
+    const resolved = node.skills?.length ? await store.resolveWithUnknown(node.skills, projectDir) : { skills: [], unknown: [] as string[] };
+    const seen = new Set<string>();
+    const all = [...defaults, ...resolved.skills].filter((s) => !s.architect && !seen.has(s.name) && !!seen.add(s.name));
+    // Architect-only skills are never applied to a node, but load_skill can list and read them, so their names are part of its effective skill set.
+    const architectSkills = (await store.list(projectDir)).filter((s) => s.architect).map((s) => s.name);
+    return { skills: all.map((s) => ({ name: s.name, sha256: textSha(s.content) })), unknownSkills: resolved.unknown, architectSkills };
+  }
+
+  /** Container context: image identity plus digests of the Dockerfile text and the env file (never their bytes). */
+  async function fingerprintContainer(doc: RunDocState, rec: NodeRunRec, node: GraphNode): Promise<{ image: string; dockerfile: string; envFile: string } | null> {
+    if (nodeIsolation(node) !== "container" || !rec.lane) return null;
+    const dir = rec.workspaceDir ?? projectDir;
+    let dockerfile = "";
+    for (const candidate of [join(dir, ".graph", "Dockerfile"), join(projectDir, ".graph", "Dockerfile")]) {
+      try { dockerfile = textSha(await readFile(candidate, "utf8")); break; } catch { /* try the next location */ }
+    }
+    let envFile = "";
+    try { envFile = textSha(await readFile(join(projectDir, ".graph", "container.env"), "utf8")); } catch { /* no env file */ }
+    return { image: doc.lanes[rec.lane]?.imageHash ?? "", dockerfile, envFile };
+  }
+
+  async function fingerprintSpec(doc: RunDocState, graph: Graph, node: GraphNode, rec: NodeRunRec) {
+    return specFingerprint({
+      kind: nodeKind(node), title: node.title, prompt: node.prompt ?? "",
+      inputFiles: node.input.files, outputFiles: node.output.files, check: node.output.check ?? null,
+      join: node.join ? { mode: node.join.mode, pickBy: node.join.pickBy ?? null, criteria: node.join.criteria ?? null } : null,
+      condition: node.condition ? { routes: node.condition.routes.map((r) => ({ name: r.name, description: r.description })), default: node.condition.default ?? null } : null,
+      isolation: nodeIsolation(node),
+      mounts: (node.mounts ?? []).map((m) => ({ path: m.path, mode: m.mode })),
+      model: await fingerprintModel(node, graph),
+      ...(await fingerprintSkills(node)),
+      container: await fingerprintContainer(doc, rec, node),
+    });
+  }
+
+  /** Inputs as the node receives them: its spec plus each parent's pre-merge published head tree, in edge order. */
+  async function fingerprintInputs(doc: RunDocState, graph: Graph, node: GraphNode, specFp: string) {
+    const parents: ParentFp[] = [];
+    for (const edge of withoutBackEdges(graph).edges.filter((e) => e.to === node.id)) {
+      const parent = doc.nodes[edge.from];
+      const status = parent?.status ?? "waiting";
+      const route = edge.route ?? null;
+      if (status === "skipped") {
+        parents.push({ from: edge.from, route, status, treeSha: "skipped", outputFp: null, summarySha: null });
+        continue;
+      }
+      if (status !== "done") return { ok: false as const, reason: "parent-unsettled" };
+      let treeSha: string | null = null;
+      if (parent?.branch) {
+        const out = await gitRunner(["rev-parse", "--verify", `${headRef(parent.branch)}^{tree}`], projectDir);
+        if (out.ok) treeSha = out.stdout.trim();
+      } else if (parent?.workspaceDir) {
+        const out = await gitRunner(["rev-parse", "--verify", "HEAD^{tree}"], parent.workspaceDir, undefined, { lane: true });
+        if (out.ok) treeSha = out.stdout.trim();
+      }
+      if (!treeSha) return { ok: false as const, reason: "parent-tree" };
+      parents.push({ from: edge.from, route, status, treeSha, outputFp: parent?.outputFp ?? null, summarySha: parent?.summary != null ? textSha(parent.summary) : null });
+    }
+    return inputFingerprint({ graph: graph.name, specFp, parents });
+  }
+
+  /**
+   * Record this start's spec/input fingerprints, seq-guarded. Acceptance fields from a previous
+   * attempt are dropped: they never describe this start. Milestones are skipped (never restorable).
+   */
+  async function recordStartFingerprints(name: string, nodeId: string, graph: Graph, node: GraphNode, seq: number): Promise<void> {
+    try {
+      const doc = await readRun(name);
+      const rec = doc?.nodes[nodeId];
+      if (!doc || !rec || rec.seq !== seq || rec.status !== "running") return;
+      // A resumed conversation keeps the spec it was created with (instructions and skills are resolved
+      // once, at creation). Recomputing here would fingerprint a graph this conversation never saw; with
+      // no stored spec fp it stays uncacheable rather than being fingerprinted under a newer graph.
+      const continuing = rec.conversationId !== null && rec.conversationStarted && !rec.freshNext;
+      const spec = continuing ? null : await fingerprintSpec(doc, graph, node, rec);
+      const input = spec?.ok ? await fingerprintInputs(doc, graph, node, spec.fp) : null;
+      await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const r = d.nodes[nodeId];
+        if (!r || r.seq !== seq || r.status !== "running") return;
+        // It runs again now, so the previous pass's invalidation no longer describes it.
+        clearProvenance(r);
+        r.fpVersion = FP_VERSION;
+        r.specFp = continuing ? rec.specFp ?? null : spec?.ok ? spec.fp : null;
+        r.inputFp = continuing ? rec.inputFp ?? null : input?.ok ? input.fp : null;
+      }, ctx);
+    } catch (e) {
+      console.warn(`[graphview] graph "${name}": fingerprinting node "${nodeId}" at start failed: ${(e as Error).message}`);
+    }
+  }
+
+  /**
+   * The materialization record of an accepted result: accepted commit/tree, output blobs, route and the
+   * fingerprints it satisfied. Null when git or a cap makes it unrecordable; never throws.
+   */
+  async function materializationFor(name: string, nodeId: string, part: {
+    summary: string; files: string[]; route?: string | null; routeReason?: string | null; picked?: string | null;
+  }): Promise<Materialization | null> {
+    try {
+      const doc = await readRun(name);
+      const rec = doc?.nodes[nodeId];
+      if (!doc || !rec) return null;
+      const dir = rec.workspaceDir ?? projectDir;
+      const commit = rec.branch ? await tip(headRef(rec.branch)) : await tip("HEAD", dir);
+      if (!commit) return null;
+      const treeOut = await gitRunner(["rev-parse", "--verify", `${commit}^{tree}`], projectDir);
+      if (!treeOut.ok || !treeOut.stdout.trim()) return null;
+      const tree = treeOut.stdout.trim();
+      if (part.files.length > FP_MAX_OUTPUT_FILES) return null;
+      const outputBlobs: { path: string; blobSha: string }[] = [];
+      for (const file of [...part.files].sort()) {
+        const out = await gitRunner(["hash-object", "--", file], dir, undefined, dir !== projectDir ? { lane: true } : undefined);
+        if (!out.ok || !out.stdout.trim()) return null;
+        outputBlobs.push({ path: file, blobSha: out.stdout.trim() });
+      }
+      const route = part.route ?? rec.route ?? null;
+      const routeReason = part.routeReason ?? rec.routeReason ?? null;
+      const output = outputFingerprint({ tree, summary: part.summary, files: outputBlobs, route, routeReason, picked: part.picked ?? null });
+      if (!output.ok) return null;
+      return {
+        fpVersion: FP_VERSION, specFp: rec.specFp ?? null, inputFp: rec.inputFp ?? null, outputFp: output.fp,
+        commit, tree, outputBlobs, attempt: rec.attempt, route, routeReason,
+        containerFp: rec.lane ? doc.lanes[rec.lane]?.fingerprint ?? null : null,
+        recordedAt: new Date().toISOString(),
+      };
+    } catch (e) {
+      console.warn(`[graphview] graph "${name}": recording the materialization of node "${nodeId}" failed: ${(e as Error).message}`);
+      return null;
+    }
+  }
+
   async function startConversation(name: string, nodeId: string, runTaskId: number, opts: {
     instructions?: string;
     extension?: Extension;
@@ -3677,10 +3884,11 @@ export function createRunEngine(opts: RunEngineOptions): {
       }
       return delivered.error;
     }
+    const materialization = await materializationFor(name, node.id, { summary: joinSummary(state), files: validated.files, picked: state.picked ?? null });
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
       d.joins[node.id] = plain(state);
-      markDone(d, node.id, joinSummary(state), validated.files);
+      markDone(d, node.id, joinSummary(state), validated.files, materialization);
     }, ctx);
     await fireLifecycleHook("node_done", name, node.id);
     await wakeRun(name); // no conversation settles, so the scheduler needs an explicit poke
@@ -4153,6 +4361,7 @@ Do the work now.`;
     r.lastModelError = null;
     r.nextNotes = null;
     r.resumeNote = null;
+    clearProvenance(r);
     resolveFailItems(d, id);
   }
 
@@ -4234,6 +4443,9 @@ Do the work now.`;
     // with no matching edge ends the path, so its lane (carrying upstream work) is terminal: force it in.
     // A route that also fans out forward needs the same publish even when a back edge matches.
     const accepted = !backs.length || forwards.length ? await publishLaneHead(name, id, rec, !matching.length) : null;
+    const materialization = !backs.length && accepted?.ok
+      ? await materializationFor(name, id, { summary: rec.routeReason ?? "", files: [], route: rec.route, routeReason: rec.routeReason })
+      : null;
     // The deferred path marks the condition done only to let its forward targets start, then resets it:
     // that is not a terminal completion, so it must not fire the node_done hook.
     let deferred = false;
@@ -4246,7 +4458,7 @@ Do the work now.`;
       if (accepted && !accepted.ok) {
         raiseHeld(d, id, "conflict" in accepted && accepted.conflict ? "conflict" : "node-failed", accepted.error);
       } else if (!backs.length) {
-        markDone(d, id, r.routeReason ?? "", []);
+        markDone(d, id, r.routeReason ?? "", [], materialization);
       } else {
         const limit = runSettings().loopBudget;
         const raised: string[] = [];
@@ -4333,6 +4545,7 @@ Do the work now.`;
           await wakeRun(name);
           return;
         }
+        await recordStartFingerprints(name, nodeId, graph, node, rec.seq);
       }
     }
     if (kind === "condition") await startCondition(name, nodeId, runTaskId);
@@ -5001,7 +5214,10 @@ Do the work now.`;
       resumes: 0, quotaResumes: 0, quotaParkedMs: 0, quotaParked: false, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
       isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
       lane: null, branch: null, inputsMerged: false, mergeConflict: null, usage: null, usageArchived: emptyNodeUsage(), reviewSnapshot: null, rejectedReview: null, milestoneResolver: null,
-      checkpointStartSha: null, checkpointLastSha: null, terminalHook: null, acceptedSha: null, defHash: null, origin: null, startHookSeq: null, workerRequeues: 0,
+      checkpointStartSha: null, checkpointLastSha: null, terminalHook: null, startHookSeq: null, workerRequeues: 0,
+      specFp: null, inputFp: null, outputFp: null, fpVersion: 0, materialization: null,
+      cacheState: null, invalidated: false, staleReasons: [], materializedAt: null,
+      acceptedSha: null, defHash: null, origin: null,
       startedAt: null, segments: [], segmentsTruncated: false,
     };
   }
@@ -5140,6 +5356,8 @@ Do the work now.`;
         ...(r.lastModelError ? { lastModelError: r.lastModelError } : {}), ...(r.status !== "running" && r.conversationId !== null ? { resumable: true } : {}),
         ...(r.isolation ? { isolation: r.isolation } : {}), ...(r.lane ? { lane: r.lane } : {}),
         ...(r.checkpointStartSha ? { checkpointStartSha: r.checkpointStartSha } : {}), ...(r.checkpointLastSha ? { checkpointLastSha: r.checkpointLastSha } : {}),
+        ...(r.specFp ? { specFp: r.specFp } : {}), ...(r.inputFp ? { inputFp: r.inputFp } : {}), ...(r.outputFp ? { outputFp: r.outputFp } : {}),
+        ...(r.cacheState === "materialized" ? { cached: true } : {}), ...(r.staleReasons?.length ? { staleReasons: r.staleReasons } : {}),
         ...(r.origin ? { origin: r.origin } : {}), ...(usage ? { usage } : {}),
         ...(usage && budgetSettings.tokenWarnAt > 0 && usage.totalTokens > budgetSettings.tokenWarnAt ? { budget: "warn" as const } : {}),
       }];
@@ -5641,6 +5859,7 @@ Do the work now.`;
             child.inputsMerged = false;
             child.mergeConflict = null;
             resolveFailItems(d, e.to);
+            clearProvenance(child);
             roots.push(e.to);
           }
           const statuses = Object.fromEntries(Object.entries(d.nodes).map(([id, entry]) => [id, entry.status]));
@@ -5659,6 +5878,8 @@ Do the work now.`;
         // A retry is a new submission even in the same conversation.
         r.seq = rec.seq + 1;
         r.notifyKey = `node.${node}.${rec.seq + 1}`;
+        // A retry is a new attempt: the previous attempt's fingerprints never describe it.
+        clearProvenance(r);
         reuseConversation(r, fresh && r.kind !== "milestone" ? null : conv);
         if (foldedMain && discardConv !== null && r.conversationId === null) {
           r.usageArchived = foldedMain;
@@ -5797,6 +6018,7 @@ Do the work now.`;
           r.commandTaskId = null; r.failure = null; r.finishedAt = null;
           r.summary = null; r.outputFiles = null;
           r.nextNotes = null; r.resumeNote = null;
+          clearProvenance(r);
           r.inputsMerged = false; r.mergeConflict = null;
           r.reviewSnapshot = null;
           delete d.joins[id];
@@ -5899,6 +6121,8 @@ Do the work now.`;
         r.nextNotes = `Rewound to checkpoint before attempt ${Math.max(1, rec.attempt)}; files restored.`;
         r.resumeNote = null;
         r.mergeConflict = null;
+        // The rewound attempt's fingerprints describe work that no longer exists.
+        clearProvenance(r);
         r.checkpointLastSha = rewound.sha;
         r.lastCheckFailSha = null;
         r.noProgressChecks = 0;

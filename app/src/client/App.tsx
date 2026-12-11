@@ -1972,7 +1972,9 @@ export function App() {
   );
 
   let content;
-  if (!projectsLoaded && !error) content = empty("Loading…", "");
+  // The header error strip auto-expires after 6s, so a failed projects load must key off
+  // projectsError (not the transient `error`) or this falls back to "Loading…" forever.
+  if (!projectsLoaded && !projectsError && !error) content = empty("Loading…", "");
   else if (draft && projects.some((p) => p.id === draft.projectId)) {
     const dClient = projectApi(draft.projectId);
     const dName = projects.find((p) => p.id === draft.projectId)?.name ?? draft.projectId;

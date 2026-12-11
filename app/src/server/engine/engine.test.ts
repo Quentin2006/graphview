@@ -330,6 +330,64 @@ describe("Architect proposals", () => {
     await stopSecond(); await stopReplay();
   });
 
+  it("sends a snapshot when the cursor sits exactly at a re-created hub's head", async () => {
+    expect((await createGraph("g")).status).toBe(201);
+    await pendingProposal("g");
+    const meta = (await readArchitect(dir, "g"))!;
+    const first: StreamEvent[] = [];
+    const stopFirst = await engine.watch(meta.conversationId, (e) => first.push(e));
+    const head = Math.max(...first.map((e) => e.seq));
+    await stopFirst(); // the hub is gone; only the seq floor remembers its head
+
+    // Content lands while no hub exists, so nothing stamps a new seq: the cursor stays at the head.
+    await engine.sendMessage(meta.conversationId, "written while nobody watched");
+    await until("the message to land", async () =>
+      (await conversationItems("g")).some((i: any) => i.kind === "user" && i.text === "written while nobody watched"));
+
+    const replayed: StreamEvent[] = [];
+    const stopReplay = await engine.watch(meta.conversationId, (e) => replayed.push(e), `${engine.epoch}:${head}`);
+    // The empty replay must not be taken as "up to date": the client replaces its state from a snapshot.
+    const snap = replayed.find((e) => e.type === "snapshot") as Extract<StreamEvent, { type: "snapshot" }> | undefined;
+    expect(snap).toBeTruthy();
+    expect(snap!.items.some((i: any) => i.kind === "user" && i.text === "written while nobody watched")).toBe(true);
+    await stopReplay();
+  });
+
+  it("buffers live events while a replay is in flight, then delivers them in order", async () => {
+    expect((await createGraph("g")).status).toBe(201);
+    await pendingProposal("g");
+    const meta = (await readArchitect(dir, "g"))!;
+    const seen: StreamEvent[] = [];
+    const stop = await engine.watch(meta.conversationId, (e) => seen.push(e));
+    const snap = seen.find((e) => e.type === "snapshot")!;
+    await engine.sendMessage(meta.conversationId, "one more");
+    await until("an event after the snapshot", () => seen.some((e) => e.seq > snap.seq));
+    // No live events from the earlier turn may interleave: wait for it to finish.
+    await until("the turn to finish", async () => !(await engine.items(meta.conversationId)).busy);
+    const before = Math.max(...seen.map((e) => e.seq));
+
+    const order: number[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    let started = false;
+    const pending = engine.watch(meta.conversationId, async (e) => {
+      order.push(e.seq);
+      if (!started) { started = true; await gate; } // block the replay on its first event
+    }, `${engine.epoch}:${snap.seq}`);
+    await until("the replay to start", () => started);
+
+    // Published while the replay is blocked: it must wait its turn in the backlog.
+    await engine.sendMessage(meta.conversationId, "during the replay");
+    await until("the live event to be published", () => seen.some((e) => e.seq > before));
+    release();
+    const stopReplay = await pending;
+
+    expect(order.filter((seq) => seq <= before).length).toBeGreaterThan(1); // a real replay, not one event
+    expect(order.some((seq) => seq > before)).toBe(true);
+    expect(order).toEqual([...order].sort((a, b) => a - b)); // strict seq order: no interleaving
+    await stop(); await stopReplay();
+  });
+
   it("reserves the last stream slot before the response starts", async () => {
     expect((await createGraph("g")).status).toBe(201);
     await pendingProposal("g");

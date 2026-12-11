@@ -645,6 +645,8 @@ Do not write a chat reply for the user unless you need to say something that not
     prev: ArchItem[];
     busy: boolean;
     seq: number;
+    /** The seq this hub instance started from: a cursor at or below it cannot be bridged by this hub's ring. */
+    base: number;
     ring: ReplayRing;
     subscribers: Set<(e: StreamEvent) => void>;
     stopping: boolean;
@@ -706,6 +708,7 @@ Do not write a chat reply for the user unless you need to say something that not
     if (raced) { await w.stop().catch(() => {}); return raced; }
     const hub: Hub = {
       id, w, state: createItemBuildState(), seen: new Set(), prev: [], busy: false, seq: seqFloor.get(id) ?? 0,
+      base: seqFloor.get(id) ?? 0,
       ring: createReplayRing(), subscribers: new Set(), stopping: false, stopUpstream: async () => {},
     };
     hubs.set(id, hub);
@@ -878,20 +881,43 @@ Do not write a chat reply for the user unless you need to say something that not
       }
       if (reservedHere) releaseSlot(id);
       const cursor = parseLastEventId(lastEventId);
-      const replay = cursor && cursor.epoch === epoch ? replayFrom(hub.ring, hub.seq, cursor.seq) : null;
-      hub.subscribers.add(listener);
+      // A cursor at or below this hub's creation seq cannot be bridged by its ring: the seq floor only
+      // remembers the old head, and content written while no hub existed was never stamped. Replaying
+      // from it (even an empty replay) would silently lose that content, so always send a fresh snapshot.
+      const replay = cursor && cursor.epoch === epoch && cursor.seq > hub.base ? replayFrom(hub.ring, hub.seq, cursor.seq) : null;
+      // Live events published while a replay is being awaited are buffered and delivered after it:
+      // delivering them concurrently would interleave with (and effectively discard) the replay.
+      const backlog: StreamEvent[] = [];
+      let replaying = true;
+      let draining = false;
+      const drainBacklog = async () => {
+        if (draining) return;
+        draining = true;
+        try {
+          while (backlog.length > 0) await listener(backlog.shift()!);
+        } finally {
+          draining = false;
+        }
+      };
+      const deliver = (e: StreamEvent) => {
+        if (replaying || draining || backlog.length > 0) { backlog.push(e); return; }
+        return listener(e);
+      };
+      hub.subscribers.add(deliver);
       if (replay) {
         // Await the listener so a replay burst respects its backpressure instead of overflowing its queue.
         for (const e of replay) await listener(e);
       } else {
-        // No usable cursor (first connect, restart, evicted): from here the client replaces its state.
+        // No usable cursor (first connect, restart, evicted, or a hub re-created under the cursor): from here the client replaces its state.
         resync(hub);
       }
+      replaying = false;
+      await drainBacklog();
       let stopped = false;
       return async () => {
         if (stopped) return;
         stopped = true;
-        await unsubscribe(hub, listener);
+        await unsubscribe(hub, deliver);
       };
     },
     canWatch: (id) => {

@@ -81,6 +81,36 @@ describe("subgraph engine flattening", () => {
     expect(live.nodes.sub.subgraph.counts).toEqual({ done: 1 }); // only sub's own leaf, not the root node
   }, 60_000);
 
+  it("retries a real node whose id equals a nested subgraph's design id", async () => {
+    const bad: GraphNode = { ...agentNode("sub--inner", "SUBMIT"), model: "nope/nope" };
+    const mid = graphOf("mid", [subgraphNode("inner", graphOf("inner", [agentNode("leaf", "SUBMIT")]), ["leaf"])]);
+    await setup(graphOf("collide-retry", [bad, subgraphNode("sub", mid, ["inner"])]));
+    expect((await post("/api/graphs/collide-retry/run")).status).toBe(200);
+    const waiting = await waitStatus("collide-retry", "attention");
+    expect(waiting.nodes["sub--inner"].status).toBe("failed");
+    // The real record wins over the nested subgraph metadata: Retry reaches the root node, not the subtree.
+    writeGraph(graphOf("collide-retry", [agentNode("sub--inner", "SUBMIT"), subgraphNode("sub", mid, ["inner"])]));
+    expect((await post("/api/graphs/collide-retry/nodes/sub--inner/retry")).status).toBe(200);
+    const done = await waitStatus("collide-retry", "done");
+    expect(done.nodes["sub--inner"].status).toBe("done");
+  }, 60_000);
+
+  it("runs from a real node whose id equals a nested subgraph's design id", async () => {
+    setRunSettings({ maxAttempts: 1 });
+    const failing: GraphNode = { ...agentNode("sub--inner", "SUBMIT"), output: { files: [], summary: true, check: "test -f missing.txt" } };
+    const mid = graphOf("mid", [subgraphNode("inner", graphOf("inner", [agentNode("leaf", "SUBMIT")]), ["leaf"])]);
+    await setup(graphOf("collide-fromhere", [failing, subgraphNode("sub", mid, ["inner"])]));
+    expect((await post("/api/graphs/collide-fromhere/run")).status).toBe(200);
+    await waitStatus("collide-fromhere", "attention");
+    writeGraph(graphOf("collide-fromhere", [agentNode("sub--inner", "SUBMIT"), subgraphNode("sub", mid, ["inner"])]));
+    const res = await post("/api/graphs/collide-fromhere/nodes/sub--inner/run-from-here");
+    expect(res.status).toBe(200);
+    // Only the real root node resets; the nested subtree is not downstream of it.
+    expect((await res.json() as any).reset).toEqual(["sub--inner"]);
+    const done = await waitStatus("collide-fromhere", "done");
+    expect(done.nodes["sub--inner"].status).toBe("done");
+  }, 60_000);
+
   it("maps Retry on a subgraph to its failed child records", async () => {
     const bad = { ...agentNode("leaf", "SUBMIT"), model: "nope/nope" };
     await setup(graphOf("retry", [subgraphNode("sub", graphOf("child", [bad]), ["leaf"])]));

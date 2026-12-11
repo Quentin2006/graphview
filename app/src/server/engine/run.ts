@@ -1521,6 +1521,27 @@ export function createRunEngine(opts: RunEngineOptions): {
     }
   }
 
+  /**
+   * Pre-upgrade docs can keep a failed record under a subgraph design id and stale subgraph
+   * metadata: the record shadows the rollup and is never dispatched. Refresh both from the
+   * flattened graph before an id is resolved for an operation.
+   */
+  async function reconcileSubgraphDoc(name: string): Promise<RunDocState | undefined> {
+    const flattened = await readFlattened(name);
+    const doc = await readRun(name);
+    if (!doc || !flattened) return doc;
+    const inGraph = new Set(flattened.graph.nodes.map((n) => n.id));
+    const stale = Object.keys(doc.nodes).filter((id) => !inGraph.has(id));
+    const sameMeta = JSON.stringify(doc.subgraphs ?? {}) === JSON.stringify(flattened.subgraphs);
+    if (!stale.length && sameMeta) return doc;
+    await harness.commit(async (tx) => {
+      const d = await runDoc(tx, name);
+      d.subgraphs = flattened.subgraphs;
+      await removeNodes(tx, d, stale.filter((id) => d.nodes[id]));
+    }, ctx);
+    return readRun(name);
+  }
+
   const pushInbox = (state: RunDocState, item: InboxRec): void => {
     if (state.inbox.some((i) => i.id === item.id)) return; // replay-safe dedupe
     state.inbox = [...state.inbox, item];
@@ -5890,11 +5911,7 @@ Do the work now.`;
       }
       const doc = await readRun(name);
       if (doc?.runTaskId && (await taskState(doc.runTaskId)) === "live") return { ok: true };
-      const graph = await readGraph(name);
-      const stale = graph ? Object.keys(doc?.nodes ?? {}).filter((id) => !graph.nodes.some((n) => n.id === id)) : [];
-      if (stale.length) await harness.commit(async (tx) => {
-        await removeNodes(tx, await runDoc(tx, name), stale);
-      }, ctx);
+      await reconcileSubgraphDoc(name);
       if (!(await createRunTask(name))) return { ok: false, error: FINISHED_START_ERROR };
       return { ok: true };
     },
@@ -6043,8 +6060,9 @@ Do the work now.`;
     async retryNode(name, node, opts) {
       const unrunnable = await unrunnableReason(name);
       if (unrunnable) return { ok: false, error: unrunnable };
-      const doc = await readRun(name);
-      const child = doc?.subgraphs?.[node];
+      const doc = await reconcileSubgraphDoc(name);
+      // A real record wins over subgraph metadata: a root id can equal a nested subgraph's design id.
+      const child = doc?.nodes[node] ? undefined : doc?.subgraphs?.[node];
       if (child) {
         const members = new Set(child.nodes);
         const targets = Object.entries(doc!.nodes).filter(([id, rec]) => members.has(id) && ["failed", "held", "needs-user"].includes(rec.status)).map(([id]) => id);
@@ -6225,8 +6243,9 @@ Do the work now.`;
       if (unrunnable) return { ok: false, error: unrunnable };
       const graph = await readGraph(name);
       if (!graph) return { ok: false, error: `no such graph "${name}"`, unknown: true };
-      const doc = await readRun(name);
-      const child = doc?.subgraphs?.[node];
+      const doc = await reconcileSubgraphDoc(name);
+      // A real record wins over subgraph metadata: a root id can equal a nested subgraph's design id.
+      const child = doc?.nodes[node] ? undefined : doc?.subgraphs?.[node];
       if (!nodeOf(graph, node) && !child) return { ok: false, error: `no such node "${node}"`, unknown: true };
       // Never run: a normal start runs upstream first anyway, so run-from-here is just Run.
       if (!doc) {

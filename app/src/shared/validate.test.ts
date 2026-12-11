@@ -1188,6 +1188,30 @@ describe("loadGraph", () => {
     }
   });
 
+  it("rejects the removed exitCodes and match on nodes and edges", () => {
+    const n = { ...node("a", [], ["a.md"]), exitCodes: [0], match: "x" } as GraphNode;
+    const got = errs(base([n], [])).join("\n");
+    expect(got).toMatch(/node "a": "exitCodes" was removed/);
+    expect(got).toMatch(/node "a": "match" was removed/);
+    const g = base([node("a", [], ["a.md"]), node("b", ["a.md"], ["b.md"])], [["a", "b"]]);
+    Object.assign(g.edges[0]!, { exitCodes: [0], match: "x" });
+    const edge = errs(g).join("\n");
+    expect(edge).toMatch(/edge a → b: "exitCodes" was removed/);
+    expect(edge).toMatch(/edge a → b: "match" was removed/);
+  });
+
+  it("flags node and edge exitCodes and match as legacy, keeping them for display", () => {
+    const n = { ...node("a", [], ["a.md"]), exitCodes: [0], match: "x" } as GraphNode;
+    const g = base([n, node("b", ["a.md"], ["b.md"])], [["a", "b"]]);
+    Object.assign(g.edges[0]!, { exitCodes: [1] });
+    const loaded = loadGraph(g);
+    expect(loaded.legacy).toContain('exitCodes on "a"');
+    expect(loaded.legacy).toContain('match on "a"');
+    expect(loaded.legacy).toContain('exitCodes on edge a → b');
+    expect((loaded.graph.nodes[0] as any).exitCodes).toEqual([0]); // still there for display
+    expect(errs(loaded.graph).length).toBeGreaterThan(0); // never valid under the new model
+  });
+
   it("copes with junk input without throwing", () => {
     expect(loadGraph(null).legacy).toBeUndefined();
     expect(loadGraph({ nodes: "nope" }).legacy).toBeUndefined();

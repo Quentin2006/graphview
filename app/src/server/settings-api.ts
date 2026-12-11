@@ -201,6 +201,7 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
       architectModel: s.architectModel ?? null,
       defaultNodeModel: s.defaultNodeModel ?? null,
       titleModel: s.titleModel ?? null,
+      subagentModel: s.subagentModel ?? null,
       ...settings.isolation(),
       run: settings.run(),
       workers: settings.workers(),
@@ -547,9 +548,37 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
       return bad(c, timedOut ? `no answer from ${baseUrl} within ${Math.round(probeTimeout / 1000)}s` : `cannot reach ${baseUrl}`, 502);
     }
     if (!res.ok) return bad(c, `${baseUrl}/models answered ${res.status}${res.status === 401 || res.status === 403 ? " (check the API key)" : ""}`, 502);
+    // Bound the read itself: a caller-supplied URL must not stream an unbounded body into memory.
+    const declared = Number(res.headers.get("content-length"));
+    if (Number.isFinite(declared) && declared > PROBE_MAX_BYTES) {
+      await res.body?.cancel().catch(() => {});
+      return bad(c, "the model list is too large", 502);
+    }
     let text: string;
-    try { text = await res.text(); } catch { return bad(c, "the server closed the connection", 502); }
-    if (text.length > PROBE_MAX_BYTES) return bad(c, "the model list is too large", 502);
+    if (!res.body) {
+      try { text = await res.text(); } catch { return bad(c, "the server closed the connection", 502); }
+      if (new TextEncoder().encode(text).byteLength > PROBE_MAX_BYTES) return bad(c, "the model list is too large", 502);
+    } else {
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > PROBE_MAX_BYTES) {
+            await reader.cancel().catch(() => {});
+            return bad(c, "the model list is too large", 502);
+          }
+          chunks.push(value);
+        }
+      } catch { return bad(c, "the server closed the connection", 502); } finally { reader.releaseLock(); }
+      const buf = new Uint8Array(total);
+      let off = 0;
+      for (const chunk of chunks) { buf.set(chunk, off); off += chunk.byteLength; }
+      text = new TextDecoder().decode(buf);
+    }
     let json: unknown;
     try { json = JSON.parse(text); } catch { return bad(c, `${baseUrl}/models did not return JSON`, 502); }
     const result = parseEndpointModelList(json);

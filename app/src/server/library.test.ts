@@ -276,6 +276,17 @@ describe("LibraryStore", () => {
     expect((await store.get("part", "step"))?.title).toBe("Global step");
   });
 
+  it("blocks an id whose entry path is a directory, matching get", async () => {
+    await store.save("template", templateEntry("shadow", { title: "Global shadow" }), { scope: "global" });
+    // A directory squatting on the entry file name: neither a file nor a symlink.
+    mkdirSync(join(projectDir, ".graph", "library", "templates", "shadow.json"), { recursive: true });
+    const listed = await store.listWithBlocked(projectDir);
+    // The global entry must not show through, and the id is reported blocked rather than absent.
+    expect(listed.items.map((s) => s.id)).not.toContain("template:shadow");
+    expect(listed.blocked).toContain("template:shadow");
+    await expect(store.get("template", "shadow", projectDir)).rejects.toMatchObject({ status: 409 });
+  });
+
   it("refuses an oversize entry file before parsing it", async () => {
     await store.save("template", templateEntry("big", { title: "Global big" }), { scope: "global" });
     // Invalid JSON too: the size refusal must win, proving the file was never parsed.

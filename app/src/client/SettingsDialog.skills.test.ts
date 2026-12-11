@@ -202,4 +202,43 @@ describe("SkillsTab", () => {
     expect(container!.textContent).not.toContain("Loading…");
     expect(requests("/api/skills")).toHaveLength(0);
   });
+
+  it("disables Save when editing a skill with an empty or over-long description (Q-135)", async () => {
+    root = createRoot(container!);
+    await act(async () => { root!.render(createElement(SkillsTab, { currentProject: "project-a" })); });
+    respond("/api/projects", projects);
+    await act(async () => {
+      respond("/api/skills", []);
+      respond("/api/projects/project-a/skills/project", [skill("a-skill", "project")]);
+      await flush();
+    });
+
+    const card = [...container!.querySelectorAll(".set-skill-card")].find((c) => c.textContent?.includes("a-skill")) as HTMLElement;
+    await act(async () => { [...card.querySelectorAll("button")].find((b) => b.textContent === "Edit")!.click(); });
+
+    const description = container!.querySelector<HTMLInputElement>('input[aria-label="Skill description"]')!;
+    const save = [...container!.querySelectorAll("button")].find((b) => b.textContent === "Save") as HTMLButtonElement;
+    const setValue = async (value: string) => {
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(description), "value")?.set;
+        setter?.call(description, value);
+        description.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+
+    expect(save.disabled).toBe(false);
+
+    await setValue("");
+    expect(save.disabled).toBe(true);
+
+    await setValue("   ");
+    expect(save.disabled).toBe(true);
+
+    await setValue("x".repeat(301));
+    expect(save.disabled).toBe(true);
+    expect(container!.textContent).toContain("Description must be at most 300 characters.");
+
+    await setValue("A valid description");
+    expect(save.disabled).toBe(false);
+  });
 });

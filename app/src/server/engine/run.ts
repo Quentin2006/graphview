@@ -553,6 +553,37 @@ export const RunDoc = defineDocFamily<RunDocState, string>({
   checkpointWhen: () => false,
 });
 
+/** History caps for the durable run doc, matching MAX_ACTIONS: resolved inbox items and notes are history. */
+export const MAX_RESOLVED_INBOX = 200;
+export const MAX_RUN_NOTES = 200;
+
+/**
+ * Bound the history a long run accumulates. Unresolved inbox items are live state and are never dropped;
+ * resolved ones and notes are history, so keep the newest and drop repeats. Mutates in place.
+ */
+export function pruneRunDocHistory(state: Pick<RunDocState, "inbox" | "notes">): void {
+  let resolvedBudget = MAX_RESOLVED_INBOX;
+  const inbox: InboxRec[] = [];
+  for (let i = state.inbox.length - 1; i >= 0; i--) {
+    const item = state.inbox[i]!;
+    if (item.resolved) {
+      if (resolvedBudget === 0) continue;
+      resolvedBudget--;
+    }
+    inbox.push(item);
+  }
+  state.inbox = inbox.reverse();
+  const seen = new Set<string>();
+  const notes: string[] = [];
+  for (let i = state.notes.length - 1; i >= 0 && notes.length < MAX_RUN_NOTES; i--) {
+    const note = state.notes[i]!;
+    if (seen.has(note)) continue;
+    seen.add(note);
+    notes.push(note);
+  }
+  state.notes = notes.reverse();
+}
+
 const NODE_KINDS = new Set<NodeKind>(["agent", "join", "milestone", "condition"]);
 
 // ---- token usage (mirrored from pi-durable's per-conversation UsageDoc) --------------------------------------
@@ -700,7 +731,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
 
 export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, projectDir = ""): RunDocState | undefined {
   if (!doc) return undefined;
-  return {
+  const full: RunDocState = {
     runTaskId: doc.runTaskId ?? null,
     status: doc.status ?? "paused",
     pokeSeq: doc.pokeSeq ?? 0,
@@ -724,6 +755,8 @@ export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, pr
     tokenStopLatched: doc.tokenStopLatched ?? (doc.notes ?? []).some((n) => n.startsWith("Token budget stop reached:")),
     providerCooldowns: Object.fromEntries(Object.entries(doc.providerCooldowns ?? {}).filter(([, v]) => typeof v === "string")),
   };
+  pruneRunDocHistory(full);
+  return full;
 }
 
 /** conversationId → the graph and node it runs (overwritten when a node re-runs in a new conversation). */
@@ -1286,6 +1319,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     const full = normalizeRunDoc(doc, projectDir)!;
     for (const [key, value] of Object.entries(full))
       if ((doc as any)[key] === undefined) (doc as any)[key] = value;
+    pruneRunDocHistory(doc);
     for (const [id, rec] of Object.entries(full.nodes)) {
       if (!doc.nodes[id]) { doc.nodes[id] = rec; continue; }
       for (const key of ["pr", "reviewRounds", "autoCommitSha", "laneTarget", "pendingCommit", "commitRecords", "commits", "commandOutput"])

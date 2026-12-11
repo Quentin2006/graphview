@@ -12,6 +12,7 @@ const KIND_LABELS: Record<NodeKind, string> = {
   milestone: "Milestone",
   condition: "Condition",
   fanout: "Fan-out",
+  subgraph: "Subgraph",
 };
 
 /** Human label for a node's effective kind. */

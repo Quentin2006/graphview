@@ -60,6 +60,13 @@ export function pathCapAngles(path: string, sourceX: number, sourceY: number, ta
 /** Dedicated side channel for the nth loop edge: clear of the rightmost card. */
 export const loopChannelX = (rightEdge: number, index: number): number => rightEdge + 48 + index * 44;
 
+/**
+ * Right-side flow px a fit must reserve past the rightmost card so every loop
+ * channel and its centered label stay on screen: the outermost channel plus 80
+ * for the label. Zero without loops.
+ */
+export const loopReserve = (loops: number): number => loops ? loopChannelX(0, loops - 1) + 80 : 0;
+
 const n2 = (v: number) => Number(v.toFixed(2));
 
 /**
@@ -90,6 +97,7 @@ const SHAPES: Record<NodeKind, NodeShape> = {
   join: "funnel",
   milestone: "flag",
   fanout: "square",
+  subgraph: "square",
 };
 
 export function nodeShape(kind: NodeKind | GraphNode): NodeShape {

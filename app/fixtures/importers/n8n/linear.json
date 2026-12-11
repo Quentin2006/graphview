@@ -1,0 +1,20 @@
+{
+  "name": "Linear review flow",
+  "nodes": [
+    { "name": "Manual Trigger", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+    {
+      "name": "Fetch Pull Request",
+      "type": "n8n-nodes-base.github",
+      "parameters": { "owner": "acme", "repository": "widget", "resource": "pullRequest" }
+    },
+    {
+      "name": "Summarize",
+      "type": "n8n-nodes-base.set",
+      "parameters": { "assignments": { "assignments": [{ "name": "summary", "value": "{{ $json.title }}" }] } }
+    }
+  ],
+  "connections": {
+    "Manual Trigger": { "main": [[{ "node": "Fetch Pull Request", "type": "main", "index": 0 }]] },
+    "Fetch Pull Request": { "main": [[{ "node": "Summarize", "type": "main", "index": 0 }]] }
+  }
+}

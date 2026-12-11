@@ -109,11 +109,11 @@ describe("JSON schemas vs code", () => {
 
   it("graph schema lists exactly the node kinds in validate.ts/types.ts", () => {
     const kinds = graphSchema.$defs.node.properties.kind.enum;
-    expect(kinds).toEqual(["agent", "condition", "join", "milestone", "fanout"]);
+    expect(kinds).toEqual(["agent", "condition", "join", "milestone", "fanout", "subgraph"]);
     const validate = src("./validate.ts");
     for (const k of kinds) expect(validate).toContain(`"${k}"`);
     expect(src("./types.ts")).toContain(`export type NodeKind = ${kinds.map((k: string) => `"${k}"`).join(" | ")}`);
-    expect(src("./validate.ts")).toContain('kind must be one of "agent", "condition", "join", "milestone", "fanout"');
+    expect(src("./validate.ts")).toContain('kind must be one of "agent", "condition", "join", "milestone", "fanout", "subgraph"');
   });
 
   it("hooks schema lists exactly the events in hooks.ts", () => {

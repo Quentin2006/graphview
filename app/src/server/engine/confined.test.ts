@@ -1,8 +1,10 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ConfineError, listFilesTool, nodeEditFile, nodeWriteFile, readFileTool, resolveInRoots, resolveInside, searchTool, setNodeFileRoots, writeNoFollow } from "./confined.ts";
+import { ConfineError, editAnchorHint, listFilesTool, nodeEditFile, nodeReadFile, nodeReadFileOrImage, nodeWriteFile, readFileTool, resolveInRoots, resolveInside, searchTool, setNodeFileRoots, writeNoFollow } from "./confined.ts";
+import { runSettings } from "./settings.ts";
 
 // Lets a test swap a directory for a symlink in the window between resolveInRoots and mkdir.
 const swapState = vi.hoisted(() => ({ from: null as string | null, to: null as string | null }));
@@ -75,6 +77,112 @@ describe("Architect tool confinement", () => {
     expect(await searchTool(dir, "answer")).toContain("src/app.ts:1");
   });
 
+  it("returns a directory listing (names, kinds, sizes) instead of an error on read of a directory", async () => {
+    const out = await readFileTool(dir, "src");
+    expect(out).toContain("is a directory");
+    expect(out).toContain("app.ts");
+    expect(out).toMatch(/app\.ts.*\(\d+ B\)/);
+    expect(await readFileTool(dir, ".")).toContain("README.md");
+
+    setNodeFileRoots(990001, { readRoots: [dir], writeRoots: [dir] });
+    try {
+      expect(await nodeReadFile(990001, "src")).toContain("app.ts");
+      await expect(nodeReadFile(990001, "src/APP.ts")).rejects.toThrow(/Did you mean "src\/app\.ts"/);
+    } finally { setNodeFileRoots(990001, undefined); }
+  });
+
+  it("suggests the nearest existing path for a missing file (case-insensitive and typo)", async () => {
+    await expect(readFileTool(dir, "SRC/APP.TS")).rejects.toThrow(/Did you mean "src\/app\.ts"/);
+    await expect(readFileTool(dir, "src/ap.ts")).rejects.toThrow(/Did you mean "src\/app\.ts"/);
+    await expect(readFileTool(dir, "readm.md")).rejects.toThrow(/Did you mean "README\.md"/);
+    const noHit = await readFileTool(dir, "nope/nowhere/at-all.xyz").catch((e: Error) => e.message);
+    expect(noHit).toBe(`"nope/nowhere/at-all.xyz" does not exist`);
+  });
+
+  it("does not suggest names reached through a symlinked parent escaping the root", async () => {
+    const outside = mkdtempSync(join(tmpdir(), "graphview-outside-"));
+    writeFileSync(join(outside, "secret-outside.txt"), "secret\n");
+    symlinkSync(outside, join(dir, "out-link"));
+    const msg = await readFileTool(dir, "out-link/secret-outsid.txt").catch((e: Error) => e.message);
+    expect(msg).toBe(`"out-link/secret-outsid.txt" does not exist`);
+    expect(msg).not.toContain("secret-outside");
+  });
+
+  it("does not suggest a deleted-but-tracked file", async () => {
+    const repo = mkdtempSync(join(tmpdir(), "graphview-git-"));
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    writeFileSync(join(repo, "deleted-target.txt"), "gone soon\n");
+    writeFileSync(join(repo, "keep.txt"), "keep\n");
+    execFileSync("git", ["add", "deleted-target.txt", "keep.txt"], { cwd: repo });
+    unlinkSync(join(repo, "deleted-target.txt"));
+    const msg = await readFileTool(repo, "deleted-target.tx").catch((e: Error) => e.message);
+    expect(msg).toBe(`"deleted-target.tx" does not exist`);
+  });
+
+  it("truncates a directory listing over 100 entries", async () => {
+    const crowded = join(dir, "crowded");
+    mkdirSync(crowded);
+    for (let i = 0; i < 105; i++) writeFileSync(join(crowded, `f${String(i).padStart(3, "0")}.txt`), "x\n");
+    const out = await readFileTool(dir, "crowded");
+    expect(out).toContain("f000.txt");
+    expect(out).toContain("… and 5 more entries");
+    expect(out).not.toContain("f104.txt");
+  });
+
+  it("editAnchorHint stays fast on a 20k-line file with very long lines", () => {
+    const text = Array.from({ length: 20_000 }, (_, i) => `${"a".repeat(400)}${i}`).join("\n");
+    const t0 = Date.now();
+    const hint = editAnchorHint(text, `${"b".repeat(400)}\n${"b".repeat(400)}`);
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(hint).toContain("closest matching region is lines");
+  });
+
+  it("edit failures carry a re-anchor hint: whitespace-only diff, closest region, and duplicate lines", async () => {
+    const rel = "edit-target.txt";
+    writeFileSync(join(dir, rel), "alpha\nbeta\n  gamma   delta\nomega\nbeta\n");
+    setNodeFileRoots(990002, { readRoots: [dir], writeRoots: [dir] });
+    try {
+      // Whitespace-only difference -> explicit hint naming the line, with the exact text.
+      await expect(nodeEditFile(990002, rel, "gamma delta", "x")).rejects.toThrow(/differs only in whitespace at line 3/);
+      await expect(nodeEditFile(990002, rel, "gamma delta", "x")).rejects.toThrow(/gamma {3}delta/);
+      // Unknown text -> closest matching region with line numbers.
+      const msg = await nodeEditFile(990002, rel, "beta\ngamma deltaX", "x").catch((e: Error) => e.message);
+      expect(msg).toContain("not found");
+      expect(msg).toMatch(/lines 2-3/);
+      expect(msg).toContain("gamma");
+      // Duplicate oldText -> occurrence line numbers.
+      await expect(nodeEditFile(990002, rel, "beta", "x")).rejects.toThrow(/lines 2 and 5/);
+      // Success path unchanged.
+      expect(await nodeEditFile(990002, rel, "omega", "OMEGA")).toBe(`Edited ${rel}`);
+      expect(await readFileTool(dir, rel)).toContain("OMEGA");
+    } finally { setNodeFileRoots(990002, undefined); }
+  });
+
+  it("resolveInRoots suggests from the containing root, else the best-scoring root", async () => {
+    const rootA = mkdtempSync(join(tmpdir(), "graphview-roots-a-"));
+    const rootB = mkdtempSync(join(tmpdir(), "graphview-roots-b-"));
+    mkdirSync(join(rootA, "src"));
+    writeFileSync(join(rootA, "src/app.ts"), "x\n");
+    writeFileSync(join(rootB, "apx.ts"), "x\n"); // exact basename match, but in the wrong root
+    // Target lives under rootA and rootB is listed first: rootA's near match must win.
+    await expect(resolveInRoots([rootB, rootA], join(rootA, "src/apx.ts"))).rejects.toThrow(/Did you mean "src\/app\.ts"/);
+    // Target under neither root: the best basename score wins over first-with-any-hit.
+    const weak = mkdtempSync(join(tmpdir(), "graphview-roots-weak-"));
+    writeFileSync(join(weak, "apz.ts"), "x\n");
+    const outside = mkdtempSync(join(tmpdir(), "graphview-roots-outside-"));
+    await expect(resolveInRoots([weak, rootB], join(outside, "apx.ts"))).rejects.toThrow(/Did you mean "apx\.ts"/);
+  });
+
+  it("editAnchorHint does not claim a whitespace-only diff when long lines differ past 500 chars", () => {
+    const prefix = "a".repeat(600);
+    const text = `head\n${prefix}   real-tail\nfoot`;
+    const hint = editAnchorHint(text, `${prefix} fake-tail`);
+    expect(hint).not.toContain("differs only in whitespace");
+    expect(hint).toContain("closest matching region is lines 2-2");
+    // A genuine whitespace-only diff past char 500 is still claimed.
+    expect(editAnchorHint(text, `${prefix} real-tail`)).toContain("differs only in whitespace at line 2");
+  });
+
   it("refuses writes through a dangling symlink (final or intermediate component)", async () => {
     const base = mkdtempSync(join(tmpdir(), "graphview-confined-write-"));
     const ws = join(base, "ws"), outside = join(base, "outside");
@@ -128,6 +236,41 @@ describe("Architect tool confinement", () => {
       await rejects(() => nodeWriteFile(9903, "a/b/file.txt", "escaped!\n", ws), /outside/);
     } finally { swapState.from = swapState.to = null; setNodeFileRoots(9903, undefined); }
     expect(existsSync(join(outside, "b/file.txt"))).toBe(false);
+  });
+
+  it("returns a roots-confined image to a vision model and text to a blind one", async () => {
+    const base = mkdtempSync(join(tmpdir(), "graphview-confined-read-"));
+    const ws = join(base, "ws");
+    mkdirSync(ws);
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01, 0x02]);
+    writeFileSync(join(ws, "shot.png"), png);
+    writeFileSync(join(ws, "notes.txt"), "hello\n");
+    setNodeFileRoots(9904, { readRoots: [ws], writeRoots: [ws] });
+    try {
+      expect(await nodeReadFileOrImage(9904, "shot.png", undefined, undefined, { canSee: true }, ws))
+        .toMatchObject({ type: "image", image: { rel: "shot.png", mimeType: "image/png", data: png.toString("base64"), size: png.length } });
+      expect(await nodeReadFileOrImage(9904, "shot.png", undefined, undefined, { canSee: false, model: "p/blind" }, ws))
+        .toEqual({ type: "text", text: "shot.png is an image but the model p/blind cannot read images" });
+      expect(await nodeReadFileOrImage(9904, "notes.txt", undefined, undefined, { canSee: true }, ws))
+        .toMatchObject({ type: "text", text: expect.stringContaining("hello") });
+    } finally { setNodeFileRoots(9904, undefined); }
+  });
+
+  it("refuses images outside the roots and over the size limit", async () => {
+    const base = mkdtempSync(join(tmpdir(), "graphview-confined-read-"));
+    const ws = join(base, "ws"), outside = join(base, "outside");
+    mkdirSync(ws); mkdirSync(outside);
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    writeFileSync(join(outside, "secret.png"), png);
+    symlinkSync(join(outside, "secret.png"), join(ws, "link.png"));
+    const big = Buffer.alloc(runSettings().uploadMaxBytes + 1);
+    png.copy(big);
+    writeFileSync(join(ws, "huge.png"), big);
+    setNodeFileRoots(9905, { readRoots: [ws], writeRoots: [ws] });
+    try {
+      await rejects(() => nodeReadFileOrImage(9905, "link.png", undefined, undefined, { canSee: true }, ws), /outside your workspace/);
+      await rejects(() => nodeReadFileOrImage(9905, "huge.png", undefined, undefined, { canSee: true }, ws), /8 MB/);
+    } finally { setNodeFileRoots(9905, undefined); }
   });
 
   it("rejects glob escapes in list_files and search", async () => {

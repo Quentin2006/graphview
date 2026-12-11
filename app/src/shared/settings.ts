@@ -87,6 +87,54 @@ export interface IsolationSettings {
   hostReview: HostReview;
 }
 
+/** One remote worker machine (a dumb per-lane executor reached over ssh). */
+export interface WorkerConfig {
+  /** Stable id, a lowercase slug; keys LaneInfo.workerId and the settings list. */
+  id: string;
+  label: string;
+  /** ssh destination, [user@]host. Validated, passed as one argv element, never starting with "-". */
+  dest: string;
+  enabled: boolean;
+  /** Lanes this worker may run at once (1-8). */
+  maxLanes: number;
+}
+
+/** Worker ids and the ssh destination: no leading dash, no spaces, no shell metacharacters. */
+export const WORKER_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+export const WORKER_DEST_RE = /^(?!-)(?:[A-Za-z0-9_.-]+@)?(?!-)[A-Za-z0-9_.-]+$/;
+export const WORKER_MAX_LANES = { min: 1, max: 8 } as const;
+
+/** Why `value` is not a valid worker entry, or null. */
+export function workerConfigProblem(value: unknown): string | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return "a worker must be an object";
+  const w = value as Record<string, unknown>;
+  if (typeof w.id !== "string" || !WORKER_ID_RE.test(w.id)) return `worker id ${JSON.stringify(w.id ?? "")} must match ${WORKER_ID_RE}`;
+  if (typeof w.dest !== "string" || !WORKER_DEST_RE.test(w.dest)) return `worker ${w.id}: dest ${JSON.stringify(w.dest ?? "")} must look like [user@]host`;
+  if (typeof w.label !== "string" || !w.label.trim()) return `worker ${w.id}: label must be a non-empty string`;
+  if (typeof w.enabled !== "boolean") return `worker ${w.id}: enabled must be true or false`;
+  const n = w.maxLanes;
+  if (typeof n !== "number" || !Number.isInteger(n) || n < WORKER_MAX_LANES.min || n > WORKER_MAX_LANES.max)
+    return `worker ${w.id}: maxLanes must be an integer between ${WORKER_MAX_LANES.min} and ${WORKER_MAX_LANES.max}`;
+  return null;
+}
+
+/** Check a whole workers list: each entry valid, ids unique. Returns the cleaned list or the errors. */
+export function checkWorkers(value: unknown): { ok: true; value: WorkerConfig[] } | { ok: false; errors: string[] } {
+  if (!Array.isArray(value)) return { ok: false, errors: ["workers must be a list"] };
+  const errors: string[] = [];
+  const seen = new Set<string>();
+  const workers: WorkerConfig[] = [];
+  for (const w of value) {
+    const problem = workerConfigProblem(w);
+    if (problem) { errors.push(problem); continue; }
+    const c = w as WorkerConfig;
+    if (seen.has(c.id)) { errors.push(`worker id ${JSON.stringify(c.id)} is used twice`); continue; }
+    seen.add(c.id);
+    workers.push({ id: c.id, label: c.label.trim(), dest: c.dest, enabled: c.enabled, maxLanes: c.maxLanes });
+  }
+  return errors.length ? { ok: false, errors } : { ok: true, value: workers };
+}
+
 // ---- run settings ------------------------------------------------------------------------------------------
 // Every limit that shapes how a run behaves lives here, globally, never on a graph or node.
 
@@ -130,9 +178,20 @@ export const RUN_NUMBER_SPECS = {
   maxAttachments: { default: 5, min: 1, max: 20, label: "Screenshots per Architect message" },
   // automations (per-automation daily fire cap; 0 blocks every fire as skipped-cap)
   automationMaxRunsPerDay: { default: 20, min: 0, max: 1000, label: "Automations: max fires per day per automation" },
+  // repo steward (counts LLM scans, not deterministic scans; 0 = never run the LLM turn)
+  stewardMaxScansPerDay: { default: 4, min: 0, max: 100, label: "Steward: max LLM scans per day per project" },
+  stewardTimeoutSec: { default: 900, min: 60, max: 3600, unit: "seconds", label: "Steward: turn timeout" },
   // token budgets (graph totals across nodes; 0 = off, warn never pauses, stop pauses at settle boundaries)
   tokenWarnAt: { default: 0, min: 0, max: 1_000_000_000, unit: "tokens", label: "Tokens: warn at (whole graph)" },
   tokenStopAt: { default: 0, min: 0, max: 1_000_000_000, unit: "tokens", label: "Tokens: stop graph at (whole graph)" },
+  // self-extending graphs (all guarded by their own boolean toggle; 0 disables a dimension even with the toggle on)
+  maxReplansPerRun: { default: 12, min: 0, max: 100, label: "Auto-replans per run" },
+  maxAddedNodesPerReplan: { default: 3, min: 0, max: 20, label: "Nodes added per replan" },
+  maxAddedNodesPerRun: { default: 10, min: 0, max: 100, label: "Nodes added per run" },
+  maxNodeProposalsPerNode: { default: 2, min: 0, max: 10, label: "Node proposals per node" },
+  maxNodeProposalsPerRun: { default: 10, min: 0, max: 100, label: "Node proposals per run" },
+  // remote workers: how many times a lost worker re-queues its lane before the node goes to the inbox
+  workerLossMaxRequeues: { default: 3, min: 0, max: 20, label: "Workers: re-queue a lost lane at most N times" },
 } as const satisfies Record<string, NumberSpec>;
 
 export type RunNumberKey = keyof typeof RUN_NUMBER_SPECS;
@@ -150,27 +209,36 @@ export type RunSettings = { [K in RunNumberKey]: number } & {
   mergeNeedsApproval: boolean;
   /** Fan-out and reduce nodes are experimental: off keeps such graphs unrunnable. */
   fanOutEnabled: boolean;
+  /** The Architect may replan the remaining graph after a node completes. */
+  replanOnDone: boolean;
+  /** Agent nodes may propose new nodes (the Architect still adopts them). */
+  allowNodeProposals: boolean;
   /** Delay before each automatic resume after a crash or rate limit; its length is the number of resumes. */
   resumeDelaysMs: number[];
   /** Container ports published to the host (127.0.0.1, random host port). */
   publishedPorts: number[];
 };
 
-export const RUN_SETTINGS_KEYS: readonly (keyof RunSettings)[] = [...RUN_NUMBER_KEYS, "mergeNeedsApproval", "fanOutEnabled", "resumeDelaysMs", "publishedPorts"];
+export const RUN_SETTINGS_KEYS: readonly (keyof RunSettings)[] = [...RUN_NUMBER_KEYS, "mergeNeedsApproval", "fanOutEnabled", "replanOnDone", "allowNodeProposals", "resumeDelaysMs", "publishedPorts"];
 
 export function defaultRunSettings(): RunSettings {
   const out: Record<string, unknown> = {};
   for (const k of RUN_NUMBER_KEYS) out[k] = RUN_NUMBER_SPECS[k].default;
   out.mergeNeedsApproval = true;
   out.fanOutEnabled = false;
+  out.replanOnDone = false;
+  out.allowNodeProposals = false;
   out.resumeDelaysMs = [...DEFAULT_RESUME_DELAYS_MS];
   out.publishedPorts = [...DEFAULT_PUBLISHED_PORTS];
   return out as unknown as RunSettings;
 }
 
+/** Run settings whose value is a boolean. */
+export const RUN_BOOLEAN_KEYS: readonly (keyof RunSettings)[] = ["mergeNeedsApproval", "fanOutEnabled", "replanOnDone", "allowNodeProposals"];
+
 /** Why `value` is not a valid value of run setting `key`, or null. */
 export function runSettingProblem(key: keyof RunSettings, value: unknown): string | null {
-  if (key === "mergeNeedsApproval" || key === "fanOutEnabled") return typeof value === "boolean" ? null : `${key} must be true or false`;
+  if ((RUN_BOOLEAN_KEYS as readonly string[]).includes(key)) return typeof value === "boolean" ? null : `${key} must be true or false`;
   if (key === "resumeDelaysMs") {
     const b = RESUME_DELAYS_BOUNDS;
     if (!Array.isArray(value) || value.length < b.minCount || value.length > b.maxCount || value.some((n) => !Number.isInteger(n) || n < b.min || n > b.max))
@@ -237,12 +305,16 @@ export interface SettingsView extends ModelSettings, Partial<IsolationSettings> 
   customEndpoints: CustomEndpoint[];
   /** The global run settings with defaults filled in. */
   run?: RunSettings;
+  /** Configured remote workers (empty/absent = local only). */
+  workers?: WorkerConfig[];
 }
 
 /** Body of PUT /settings. null clears a role, undefined leaves it. */
 export interface SettingsPatch extends Partial<IsolationSettings> {
   /** Partial run settings; null on a key resets it to its default. */
   run?: { [K in keyof RunSettings]?: RunSettings[K] | null };
+  /** The whole workers list (absent leaves it untouched). */
+  workers?: WorkerConfig[];
   architectModel?: ModelRefString | null;
   defaultNodeModel?: ModelRefString | null;
   titleModel?: ModelRefString | null;

@@ -133,6 +133,21 @@ describe("createSseSender", () => {
     expect(written.map((m) => m.data)).toEqual(["a1", delta("a", "1", 2), delta("b", "2", 3), delta("a", "3", 4)]);
   });
 
+  it("drained() resolves only once the queued backlog has been written", async () => {
+    const { write, release } = gatedWriter();
+    const sender = createSseSender({ write });
+    sender.send("action", "a1"); // in flight, blocked
+    sender.send("action", "a2");
+    let drained = false;
+    const wait = sender.drained().then(() => { drained = true; });
+    await tick();
+    expect(drained).toBe(false);
+    release();
+    await wait;
+    expect(drained).toBe(true);
+    await expect(sender.drained()).resolves.toBeUndefined(); // empty queue resolves immediately
+  });
+
   it("sends the reconnection delay once, on the first frame", async () => {
     const written: SseMessage[] = [];
     const sender = createSseSender({ write: async (m) => { written.push(m); }, retry: 3000 });

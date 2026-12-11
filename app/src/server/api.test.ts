@@ -387,6 +387,27 @@ describe("API", () => {
     await res.body?.cancel();
   });
 
+  it("releases a stream subscription that was still starting when its sender overflowed", async () => {
+    let actionsStopped = false;
+    let stopped = false;
+    const fake = {
+      run: {
+        // A burst of non-coalescing frames that overflows the 256-event sender before attach returns its stop.
+        watchActions: (_name: string, cb: (action: unknown) => void) => {
+          for (let i = 0; i < 300; i++) cb({ seq: i });
+          return () => { actionsStopped = true; };
+        },
+        watchRun: async () => async () => { stopped = true; },
+      },
+    };
+    app = createApp({ projectDir: dir, engine: fake as any });
+    const res = await app.request("/api/graphs/recipe-app-v1/run/stream");
+    expect(res.status).toBe(200);
+    await vi.waitFor(() => expect(stopped).toBe(true));
+    expect(actionsStopped).toBe(true);
+    await res.body?.cancel();
+  });
+
   it("POST /graphs/sample writes a sample graph + meta without a model", async () => {
     const res = await app.request("/api/graphs/sample", {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({}),

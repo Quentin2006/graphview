@@ -285,6 +285,51 @@ describe("Architect proposals", () => {
     await stop(); await stopReplay();
   });
 
+  it("awaits a replay listener, so a burst cannot outrun its backpressure", async () => {
+    expect((await createGraph("g")).status).toBe(201);
+    await pendingProposal("g");
+    const meta = (await readArchitect(dir, "g"))!;
+    const seen: StreamEvent[] = [];
+    const stop = await engine.watch(meta.conversationId, (e) => seen.push(e));
+    const snap = seen.find((e) => e.type === "snapshot")!;
+    await engine.sendMessage(meta.conversationId, "one more");
+    await until("an event after the snapshot", () => seen.some((e) => e.seq > snap.seq));
+
+    // No live events may interleave: wait for the turn to finish so only the replay feeds the listener.
+    await until("the turn to finish", async () => !(await engine.items(meta.conversationId)).busy);
+
+    let started = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const pending = engine.watch(meta.conversationId, async () => { started += 1; await gate; }, `${engine.epoch}:${snap.seq}`);
+    await new Promise((r) => setTimeout(r, 20)); // let the replay start
+    expect(started).toBe(1);
+    release();
+    const stopReplay = await pending;
+    await stop(); await stopReplay();
+  });
+
+  it("keeps seq monotonic across hub recreation so a stale cursor cannot skip the new snapshot", async () => {
+    expect((await createGraph("g")).status).toBe(201);
+    await pendingProposal("g");
+    const meta = (await readArchitect(dir, "g"))!;
+    const first: StreamEvent[] = [];
+    const stopFirst = await engine.watch(meta.conversationId, (e) => first.push(e));
+    const snap = first.find((e) => e.type === "snapshot")!;
+    await stopFirst(); // the hub is gone; only the seq floor remembers its head
+
+    const second: StreamEvent[] = [];
+    const stopSecond = await engine.watch(meta.conversationId, (e) => second.push(e));
+    await engine.sendMessage(meta.conversationId, "one more");
+    await until("the re-created hub past the old cursor", () => second.some((e) => e.seq > snap.seq));
+
+    const replayed: StreamEvent[] = [];
+    const stopReplay = await engine.watch(meta.conversationId, (e) => replayed.push(e), `${engine.epoch}:${snap.seq}`);
+    // The cursor predates the new hub: replay must include its reset+snapshot, not only its later events.
+    expect(replayed.some((e) => e.type === "snapshot")).toBe(true);
+    await stopSecond(); await stopReplay();
+  });
+
   it("reserves the last stream slot before the response starts", async () => {
     expect((await createGraph("g")).status).toBe(201);
     await pendingProposal("g");

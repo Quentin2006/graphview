@@ -123,6 +123,8 @@ const MAX_STEER_CHARS = 20_000;
 const MAX_REFERENCED_NODES = 20;
 /** Character cap of a lane diff response (the chat diff budget in engine/diff.ts); past it, `truncated` is set. */
 const MAX_LANE_DIFF_CHARS = 40_000;
+/** Queued SSE events at which a replayed burst pauses until the sender drains (half its 256-event cap). */
+const SSE_REPLAY_HIGH_WATER = 128;
 
 type AppEnv = { Variables: { apiToken: TokenPrincipal | null } };
 
@@ -927,7 +929,11 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         stop = await engine.watch(meta.conversationId, (e) => {
           sender.send(e.type, JSON.stringify(e), `${engine.epoch}:${e.seq}`);
           if (stream.aborted) void cleanup();
+          // A replay burst: pause at the high-water mark until the sender has written its queue.
+          return sender.pending > SSE_REPLAY_HIGH_WATER ? sender.drained() : undefined;
         }, lastEventId);
+        // onError may have run cleanup while the watch was still starting; release the watch now that we have it.
+        if (done) { await stop().catch(() => {}); return; }
         heartbeat = setInterval(() => {
           if (signal.aborted || stream.aborted || stream.closed) return void cleanup();
           sender.send("heartbeat", new Date().toISOString());
@@ -1087,7 +1093,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       });
     });
 
-    const openStream = (c: Context, attach: (emit: (event: string, data: unknown, id?: string) => void) => Promise<() => Promise<void>>) => {
+    const openStream = (c: Context, attach: (emit: (event: string, data: unknown, id?: string) => void | Promise<void>) => Promise<() => Promise<void>>) => {
       c.header("cache-control", "no-cache");
       return streamSSE(c, async (stream) => {
         const signal = c.req.raw.signal;
@@ -1114,8 +1120,14 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
           stallMs: 30_000,
           onError: () => void cleanup(),
         });
-        const emit = (event: string, data: unknown, id?: string) => { sender.send(event, JSON.stringify(data), id); };
+        const emit = (event: string, data: unknown, id?: string) => {
+          sender.send(event, JSON.stringify(data), id);
+          // A replay burst: pause at the high-water mark until the sender has written its queue.
+          return sender.pending > SSE_REPLAY_HIGH_WATER ? sender.drained() : undefined;
+        };
         stop = await attach(emit);
+        // onError may have run cleanup while attach was still starting; release the subscription now that we have it.
+        if (done) { await stop().catch(() => {}); return; }
         heartbeat = setInterval(() => {
           if (signal.aborted || stream.aborted || stream.closed) return void cleanup();
           sender.send("heartbeat", new Date().toISOString());

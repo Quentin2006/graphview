@@ -67,13 +67,21 @@ export function createSseSender({ write, maxQueuedEvents = 256, maxQueuedBytes =
   let queuedBytes = 0;
   let retryPending = retry !== undefined;
   const queue: SseMessage[] = [];
+  const drainWaiters: Array<() => void> = [];
   const sizeOf = (m: SseMessage) => m.event.length + m.data.length;
+
+  /** Resolve `drained()` waiters once the queue is empty (or the sender is closed). */
+  const settleDrains = () => {
+    if (!closed && queue.length > 0) return;
+    for (const resolve of drainWaiters.splice(0)) resolve();
+  };
 
   const fail = () => {
     if (closed) return;
     closed = true;
     queue.length = 0;
     queuedBytes = 0;
+    settleDrains();
     onError?.();
   };
 
@@ -84,6 +92,7 @@ export function createSseSender({ write, maxQueuedEvents = 256, maxQueuedBytes =
       while (!closed && queue.length > 0) {
         const message = queue.shift()!;
         queuedBytes -= sizeOf(message);
+        settleDrains();
         const out = retryPending ? { ...message, retry } : message;
         retryPending = false;
         try { await writeWithStall(out); } catch { fail(); break; }
@@ -169,11 +178,18 @@ export function createSseSender({ write, maxQueuedEvents = 256, maxQueuedBytes =
     return true;
   };
 
-  const close = () => { closed = true; queue.length = 0; queuedBytes = 0; };
+  const close = () => { closed = true; queue.length = 0; queuedBytes = 0; settleDrains(); };
+
+  /** Resolves once the queued backlog has been written: the backpressure signal for a replay burst. */
+  const drained = () => new Promise<void>((resolve) => {
+    if (closed || queue.length === 0) resolve();
+    else drainWaiters.push(resolve);
+  });
 
   return {
     send,
     close,
+    drained,
     get closed() { return closed; },
     get pending() { return queue.length; },
   };

@@ -121,7 +121,8 @@ export interface Engine {
   /**
    * Streams events from the conversation's hub. Without a usable `lastEventId` the listener first gets a
    * `reset` and a `snapshot`; with one from this epoch and still in the replay ring it gets only the missed
-   * events. Throws WatchLimitError past the subscriber cap. Returns a stop function.
+   * events. Throws WatchLimitError past the subscriber cap. Returns a stop function. During replay a
+   * promise returned by the listener is awaited, so it can apply backpressure.
    */
   watch(conversationId: number, listener: (e: StreamEvent) => void, lastEventId?: string): Promise<() => Promise<void>>;
   /**
@@ -633,6 +634,9 @@ Do not write a chat reply for the user unless you need to say something that not
   // Each conversation gets a refcounted hub that owns the watch, the incremental build state and the
   // sequence number. Subscribers only receive stamped events; a reconnecting one replays from the ring.
   const epoch = randomUUID();
+  // A hub's seq must never restart when it is re-created: a client's Last-Event-ID from the old hub would
+  // otherwise alias into the new one and replay past its snapshot. The floor keeps seq monotonic per conversation.
+  const seqFloor = new Map<number, number>();
   interface Hub {
     id: number;
     w: any;
@@ -660,6 +664,7 @@ Do not write a chat reply for the user unless you need to say something that not
   type HubEvent = StreamDiff | { type: "reset" } | { type: "snapshot"; items: ArchItem[]; busy: boolean; epoch: string };
   const publish = (hub: Hub, event: HubEvent) => {
     const stamped = { ...event, seq: ++hub.seq } as StreamEvent;
+    seqFloor.set(hub.id, hub.seq);
     appendToRing(hub.ring, stamped, HUB_RING_EVENTS, HUB_RING_BYTES);
     for (const s of hub.subscribers) s(stamped);
   };
@@ -700,7 +705,7 @@ Do not write a chat reply for the user unless you need to say something that not
     const raced = hubs.get(id); // another request finished starting while we awaited
     if (raced) { await w.stop().catch(() => {}); return raced; }
     const hub: Hub = {
-      id, w, state: createItemBuildState(), seen: new Set(), prev: [], busy: false, seq: 0,
+      id, w, state: createItemBuildState(), seen: new Set(), prev: [], busy: false, seq: seqFloor.get(id) ?? 0,
       ring: createReplayRing(), subscribers: new Set(), stopping: false, stopUpstream: async () => {},
     };
     hubs.set(id, hub);
@@ -876,7 +881,8 @@ Do not write a chat reply for the user unless you need to say something that not
       const replay = cursor && cursor.epoch === epoch ? replayFrom(hub.ring, hub.seq, cursor.seq) : null;
       hub.subscribers.add(listener);
       if (replay) {
-        for (const e of replay) listener(e);
+        // Await the listener so a replay burst respects its backpressure instead of overflowing its queue.
+        for (const e of replay) await listener(e);
       } else {
         // No usable cursor (first connect, restart, evicted): from here the client replaces its state.
         resync(hub);

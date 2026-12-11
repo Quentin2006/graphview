@@ -619,4 +619,17 @@ setTimeout(() => process.exit(0), 500);
     const done = await waitDone("g");
     expect(done.nodes.a.status).toBe("done");
   }, 120_000);
+
+  it("blocks relative writes after a cd or pushd out of the project", () => {
+    for (const cmd of [
+      "cd /etc && mkdir evil", "cd /tmp && cp a b", "cd /tmp && rm -r -f x", "cd ~ && mv a b",
+      "cd .. && touch x", "cd ../sibling && ln -s a b", 'cd "/etc" && mkdir evil',
+      "cd /tmp; rmdir x", "pushd /tmp && mkdir x", "mkdir a && cd /tmp && mkdir b",
+      "cd /tmp && FOO=1 sudo mkdir x", 'bash -c "cd /tmp && mkdir x"',
+    ]) expect(classify(cmd).block, cmd).toMatch(/outside the project/);
+    for (const cmd of [
+      "cd sub && mkdir x", "cd ./sub && cp a b", "cd /tmp && cat passwd", "cd /tmp && ls",
+      "mkdir a && cd /tmp", "cd ..hidden && mkdir x", "echo cd /tmp && echo mkdir x",
+    ]) expect(classify(cmd).block, cmd).toBeUndefined();
+  });
 });

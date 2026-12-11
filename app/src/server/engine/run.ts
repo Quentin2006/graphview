@@ -22,8 +22,12 @@ import {
 import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
 import { backEdges, effectiveIsolation, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
-import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeUsage, NodeStatus } from "../../shared/runstate.ts";
+import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
+import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
+import { pushEventUrl, pushEventActions, type PushEvent } from "../../shared/push.ts";
 import type { NodeOrigin, RunLineage } from "../../shared/lineage.ts";
+
+export { sendNotifyWebhook, drainNotifyWebhooksForTests, clipNotifyText, type NotifyWebhookPayload } from "../push.ts";
 import type { CredentialStore, Models } from "@earendil-works/pi-ai";
 import { createHash, randomUUID } from "node:crypto";
 import { STEER_PREFIX, USER_WITH_IMAGES, buildItems, type EntryLike } from "./items.ts";
@@ -476,6 +480,12 @@ export type NodeRunRec = {
   startHookSeq?: number | null;
   /** Times a lost worker re-queued this node's lane (no attempt spent); capped by workerLossMaxRequeues. */
   workerRequeues: number;
+  /** ISO of the first start (kept across retries); null until the node first runs. */
+  startedAt: string | null;
+  /** Timing segments, oldest first, capped at MAX_NODE_SEGMENTS. */
+  segments: RunSegment[];
+  /** True once the segment cap dropped older segments. */
+  segmentsTruncated: boolean;
 };
 
 
@@ -602,8 +612,12 @@ export type RunDocState = {
   };
   /** Node-authored proposals, capped like the action log (optional; older docs have none). */
   nodeProposals?: NodeProposalRec[];
+  /** ISO of the run's first start; null on old docs. */
+  startedAt: string | null;
   /** Per-"provider/model" quota cooldown end (ISO), keyed by model ref; other providers keep running. */
   providerCooldowns: Record<string, string>;
+  /** Canonical push-event ids already claimed for dispatch (event id → ISO), the PR2 dedupe ledger. */
+  notifiedKeys?: Record<string, string>;
 };
 
 /** A node proposal's candidate, built by the server from a whitelist (never a full GraphNode). */
@@ -628,9 +642,55 @@ const RUN_DOC_SCHEMA = 2;
 
 export const RunDoc = defineDocFamily<RunDocState, string>({
   kind: "gv.run", version: 1, scope: "session", family: true,
-  initial: () => ({ schemaVersion: RUN_DOC_SCHEMA, runTaskId: null, runId: null, status: "paused" as const, cleanup: null, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false, providerCooldowns: {} }),
+  initial: () => ({ schemaVersion: RUN_DOC_SCHEMA, runTaskId: null, runId: null, status: "paused" as const, cleanup: null, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false, startedAt: null, providerCooldowns: {}, notifiedKeys: {} }),
   checkpointWhen: () => false,
 });
+
+/** Retained timing segments per node; a long retry run must not grow the doc without bound. */
+// shortcut: fixed cap, no setting. Raise it if long retry runs must stay fully visible in the Gantt.
+const MAX_NODE_SEGMENTS = 100;
+
+const SEGMENT_END_REASONS = new Set<NonNullable<RunSegment["endReason"]>>(["done", "failed", "needs-user", "paused", "superseded", "interrupted"]);
+
+/** A stored segments list, normalized: malformed entries dropped, unknown end reasons treated as open. */
+export function normalizeSegments(raw: unknown): RunSegment[] {
+  if (!Array.isArray(raw)) return [];
+  const out: RunSegment[] = [];
+  for (const s of raw) {
+    if (!s || typeof s !== "object") continue;
+    const r = s as Record<string, unknown>;
+    if (typeof r.startedAt !== "string" || typeof r.attempt !== "number" || !Number.isFinite(r.attempt)) continue;
+    out.push({
+      attempt: Math.max(1, Math.floor(r.attempt)),
+      startedAt: r.startedAt,
+      ...(typeof r.endedAt === "string" ? { endedAt: r.endedAt } : {}),
+      ...(SEGMENT_END_REASONS.has(r.endReason as never) ? { endReason: r.endReason as RunSegment["endReason"] } : {}),
+      ...(typeof r.conversationId === "number" || r.conversationId === null ? { conversationId: r.conversationId as number | null } : {}),
+    });
+  }
+  return out;
+}
+
+/** The still-open segment, if any. */
+export const openSegment = (rec: Pick<NodeRunRec, "segments">): RunSegment | undefined => (rec.segments ?? []).find((s) => !s.endedAt);
+
+/** Start timing for the node's current attempt; a no-op while a segment is already open. */
+export function openSegmentFor(rec: NodeRunRec, at = new Date().toISOString()): void {
+  if (openSegment(rec)) return;
+  rec.startedAt ??= at;
+  rec.segments = [...(rec.segments ?? []), { attempt: Math.max(1, rec.attempt), startedAt: at, conversationId: rec.conversationId }];
+  if (rec.segments.length > MAX_NODE_SEGMENTS) {
+    rec.segments = rec.segments.slice(-MAX_NODE_SEGMENTS);
+    rec.segmentsTruncated = true;
+  }
+}
+
+/** Close the open segment with `endReason`; a skewed `at` before `startedAt` clamps to it (a 0ms bar, never a negative one). */
+export function closeSegment(rec: NodeRunRec, endReason: NonNullable<RunSegment["endReason"]>, at = new Date().toISOString()): void {
+  rec.segments = (rec.segments ?? []).map((s) => (!s.endedAt
+    ? { ...s, endedAt: at < s.startedAt ? s.startedAt : at, endReason, conversationId: s.conversationId ?? rec.conversationId }
+    : s));
+}
 
 /** History caps for the durable run doc, matching MAX_ACTIONS: resolved inbox items and notes are history. */
 export const MAX_RESOLVED_INBOX = 200;
@@ -819,6 +879,9 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     origin: r.origin && (r.origin.kind === "continued" || r.origin.kind === "grafted") && typeof r.origin.sha === "string" ? r.origin : null,
     startHookSeq: typeof r.startHookSeq === "number" ? r.startHookSeq : null,
     workerRequeues: r.workerRequeues ?? 0,
+    startedAt: typeof r.startedAt === "string" ? r.startedAt : null,
+    segments: normalizeSegments(r.segments),
+    segmentsTruncated: r.segmentsTruncated === true,
     route: kind === "condition" ? r.route ?? null : null,
   };
 }
@@ -884,7 +947,9 @@ export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, pr
       added: doc.replan.added ?? 0,
     } : undefined,
     nodeProposals: doc.nodeProposals ?? [],
+    startedAt: typeof doc.startedAt === "string" ? doc.startedAt : null,
     providerCooldowns: Object.fromEntries(Object.entries(doc.providerCooldowns ?? {}).filter(([, v]) => typeof v === "string")),
+    notifiedKeys: Object.fromEntries(Object.entries(doc.notifiedKeys ?? {}).filter(([, v]) => typeof v === "string")),
   };
   pruneRunDocHistory(full);
   return full;
@@ -1193,45 +1258,8 @@ export async function validateOutputs(root: string, node: GraphNode): Promise<{ 
 // The URL lives only in the credential store (see credentials.ts); presence = enabled, no flag.
 // Fired-and-forgotten from post-commit seams below: 5s timeout, errors swallowed + warned (never the URL).
 
-export interface NotifyWebhookPayload {
-	event: "needs-you" | "node-failed" | "node-done";
-	graph: string;
-	node: string;
-	kind?: NodeKind;
-	status: string;
-	/** Failure/question head only (~200 chars); never a prompt, transcript or secret. */
-	text?: string;
-	at: string;
-}
-
-const clipNotifyText = (s: string): string => {
-	const t = s.trim();
-	return t.length > 200 ? t.slice(0, 200) : t;
-};
-
-/** POST one payload as JSON. Throws on transport failure / non-2xx (callers swallow + warn). Exported for tests. */
-export async function sendNotifyWebhook(url: string, payload: NotifyWebhookPayload, fetchFn: typeof fetch = fetch): Promise<void> {
-	// Failure/question text can carry agent-printed secrets: redact before it leaves the server.
-	// redirect:"error" so a redirecting target cannot bounce the POST (and payload) to another host.
-	const safePayload = payload.text !== undefined ? { ...payload, text: String(redactSecrets(payload.text)) } : payload;
-	const res = await fetchFn(url, {
-		method: "POST",
-		headers: { "content-type": "application/json" },
-		body: JSON.stringify(safePayload),
-		redirect: "error",
-		signal: AbortSignal.timeout(5_000),
-	});
-	try { await res.body?.cancel(); } catch { /* already consumed/closed */ }
-	if (!res.ok) throw new Error(`webhook answered HTTP ${res.status}`);
-}
-
-/** In-flight webhook POSTs, so tests can flush them. Module-level: one engine per process in practice. */
-const pendingNotifyWebhooks = new Set<Promise<void>>();
-
-/** Test seam: resolve once every webhook fired so far has settled. */
-export async function drainNotifyWebhooksForTests(): Promise<void> {
-	while (pendingNotifyWebhooks.size) await Promise.allSettled([...pendingNotifyWebhooks]);
-}
+// NotifyWebhookPayload / sendNotifyWebhook / clipNotifyText / the pending-set drain moved to
+// ../push.ts (design _11 PR2, re-exported above): the canonical notifier owns the webhook leg.
 
 // ---- the run engine ------------------------------------------------------------------
 
@@ -1268,6 +1296,8 @@ export interface RunEngineOptions {
   credentialStore?: Pick<CredentialStore, "read">;
   /** Fetch used for notify webhook POSTs; defaults to the global fetch at call time. Tests inject a stub. */
   webhookFetch?: typeof fetch;
+  /** Canonical-event notifier (design _11 PR2); defaults to a webhook-only file-backed instance. Tests inject. */
+  notifier?: ServerNotifier;
   /** Hook-dedup entries kept per graph; tests lower it to exercise eviction. Defaults to 1000. */
   hookFiredPerGraph?: number;
 }
@@ -1558,8 +1588,16 @@ export function createRunEngine(opts: RunEngineOptions): {
   function failNode(state: RunDocState, nodeId: string, why: string): void {
     raise(state, nodeId, "node-failed", why);
     const rec = state.nodes[nodeId];
+    closeSegment(rec, "failed");
     rec.status = "failed";
     rec.finishedAt = new Date().toISOString();
+  }
+
+  /** A raise parks the node (held, waiting on a person): close its timing there, never leave it open. */
+  function raiseHeld(state: RunDocState, nodeId: string, kind: RaiseKind, details: string): void {
+    const rec = state.nodes[nodeId];
+    if (rec) closeSegment(rec, "needs-user");
+    raise(state, nodeId, kind, details);
   }
 
   const retryableKinds = new Set<NodeKind>(["agent", "join", "condition"]);
@@ -1576,10 +1614,11 @@ export function createRunEngine(opts: RunEngineOptions): {
     r.resumeAt = null;
     r.lastModelError = null;
     if (r.attempt >= r.maxAttempts) {
-      raise(d, nodeId, "max-attempts", `Attempt ${r.attempt} reached the limit (${r.maxAttempts}). ${why}`);
+      raiseHeld(d, nodeId, "max-attempts", `Attempt ${r.attempt} reached the limit (${r.maxAttempts}). ${why}`);
       r.status = "needs-user";
       r.finishedAt = new Date().toISOString();
     } else if (retryableKinds.has(r.kind)) {
+      closeSegment(r, "failed");
       r.attempt += 1;
       // The next attempt checkpoints afresh at its start; the old attempt's points are spent.
       r.checkpointStartSha = null;
@@ -1703,8 +1742,10 @@ export function createRunEngine(opts: RunEngineOptions): {
       r.nextNotes = noProgress && !escalate
         ? `The output check failed and your last submission made no file changes. Edit the project files to repair the problem, then call submit_output again.\n${why}`
         : `The output check failed. Repair the problem and call submit_output again.\n${why}`;
-      if (forceHold || escalate || r.checkFailures % runSettings().raiseAfter === 0) raise(d, nodeId, "check-failed", detail);
+      if (forceHold || escalate || r.checkFailures % runSettings().raiseAfter === 0) raiseHeld(d, nodeId, "check-failed", detail);
       else if (r.conversationId !== null) {
+        // The attempt continues in a new stretch: this one ends at the failed check, not across the wait.
+        closeSegment(r, "failed");
         r.status = "waiting";
         r.submitted = false;
         r.failure = why;
@@ -1722,6 +1763,7 @@ export function createRunEngine(opts: RunEngineOptions): {
   const markDone = (doc: RunDocState, nodeId: string, summary: string, files: string[], materialization?: Materialization | null): void => {
     const rec = doc.nodes[nodeId];
     if (!rec) return;
+    closeSegment(rec, "done");
     rec.status = "done";
     rec.summary = summary;
     rec.outputFiles = files;
@@ -2128,8 +2170,14 @@ export function createRunEngine(opts: RunEngineOptions): {
   // the POST is never awaited by the scheduler, only tracked so tests can drain it.
   const notifyStore = opts.credentialStore ?? new FileCredentialStore();
   const notifyFetch: typeof fetch = opts.webhookFetch ?? ((input, init) => fetch(input, init));
+  const notifier = opts.notifier ?? new ServerNotifier({
+    readWebhookUrl: () => readNotifyWebhookUrl(notifyStore),
+    webhookFetch: notifyFetch,
+  });
   function fireNotifyWebhook(payload: NotifyWebhookPayload): void {
-    const run = (async () => {
+    // Legacy lifecycle fires (node-done/node-failed) keep their exact payloads; canonical
+    // seams go through firePushEvent below.
+    trackServerNotify((async () => {
       const url = await readNotifyWebhookUrl(notifyStore);
       if (!url) return;
       try {
@@ -2139,10 +2187,32 @@ export function createRunEngine(opts: RunEngineOptions): {
         const why = e instanceof Error ? e.message.split(url).join("[webhook]") : "unknown error";
         console.warn(`[graphview] webhook ${payload.event} for ${payload.graph}/${payload.node} failed: ${why}`);
       }
-    })();
-    const tracked = run.finally(() => { pendingNotifyWebhooks.delete(tracked); });
-    pendingNotifyWebhooks.add(tracked);
+    })());
   }
+
+  const notifyProjectId = projectId(projectDir);
+  const pushEvent = (e: Omit<PushEvent, "projectId" | "url" | "at"> & { at?: string }): PushEvent => ({
+    ...e, projectId: notifyProjectId, at: e.at ?? new Date().toISOString(),
+    url: pushEventUrl({ projectId: notifyProjectId, graph: e.graph, node: e.node, itemId: e.itemId }),
+  });
+  /** Post-commit canonical fire, claimed in the run doc's notifiedKeys ledger first so a
+   *  tool replay or restart cannot re-fire the same durable item. Never throws to callers. */
+  async function firePushEvent(event: PushEvent): Promise<void> {
+    await claimThenDispatch(
+      () => harness.commit(async (tx) => {
+        const d = await runDoc(tx, event.graph);
+        d.notifiedKeys ??= {};
+        return claimNotifiedKey(d.notifiedKeys, event.id, event.at);
+      }, ctx),
+      () => notifier.notify(event),
+    );
+  }
+  const fireHeld = (graph: string, node: string, itemId: string, text: string, taskId: number): void => {
+    void firePushEvent(pushEvent({
+      id: itemId, kind: "needs-you", graph, node, itemId, taskId,
+      title: "Graphview: approval needed", body: clipNotifyText(text),
+    })).catch(() => {});
+  };
 
   async function fireLifecycleHook(event: Exclude<HookEvent, "tool_pre">, name: string, nodeId: string): Promise<void> {
     try {
@@ -2212,6 +2282,10 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (handed) await recordAction(name, {
       tool: "notify_user", title: `Needs you: ${handed.node} (${handed.reason})`, reasoning: why, details: handed.text,
     });
+    if (handed) void firePushEvent(pushEvent({
+      id: itemId, kind: "needs-you", graph: name, node: handed.node, itemId,
+      title: "Graphview needs you", body: clipNotifyText(handed.text),
+    })).catch(() => {});
   }
 
   /** Route every raise that nobody handles yet to the Architect's background turn (once per inbox item). */
@@ -2241,6 +2315,10 @@ export function createRunEngine(opts: RunEngineOptions): {
           const live = (await runDoc(tx, name)).inbox.find((i) => i.id === item.id);
           if (live && live.to === "architect") live.to = "user";
         }, ctx);
+        void firePushEvent(pushEvent({
+          id: item.id, kind: "needs-you", graph: name, node: item.node, itemId: item.id,
+          title: "Graphview needs you", body: clipNotifyText(item.text),
+        })).catch(() => {});
         continue;
       }
       void raceTimeout(handle.done.catch(() => {}).then(() => true), ARCHITECT_TURN_TIMEOUT_MS, true)
@@ -2257,6 +2335,8 @@ export function createRunEngine(opts: RunEngineOptions): {
       const rec = d.nodes[nodeId];
       if (rec?.status !== "running" || rec.seq !== seq || isSuperseded(name, nodeId, seq)) return;
       if (rejectedReview) rec.rejectedReview = rejectedReview;
+      // A held node is parked, not working: its timing stops here and a release opens a new segment.
+      closeSegment(rec, "needs-user");
       raise(d, nodeId, kind, details);
     }, ctx);
     await wakeRun(name);
@@ -2785,6 +2865,12 @@ export function createRunEngine(opts: RunEngineOptions): {
             resolved: false,
           });
         }, context);
+        void firePushEvent(pushEvent({
+          id: `ask-${api.taskId}`, kind: "needs-you", graph: where.graph, node: where.node,
+          itemId: `ask-${api.taskId}`, taskId: Number(api.taskId),
+          title: "Graphview: question for you", body: clipNotifyText(String(args.question)),
+          actions: pushEventActions(checked.options),
+        })).catch(() => {});
       }
       return { kind: "sleep", signals: [AskAnswer.key(key)] } as any;
     },
@@ -2900,6 +2986,7 @@ export function createRunEngine(opts: RunEngineOptions): {
                   text: node.output.check!, reason: "risky check command", resolved: false,
                 });
               }, context);
+              fireHeld(name, where.node, `held-check-${api.taskId}-${suffix}`, node.output.check!, Number(api.taskId));
               return { kind: "sleep", signals: [GateDecision.key(key)] } as any;
             }
           }
@@ -2946,6 +3033,7 @@ export function createRunEngine(opts: RunEngineOptions): {
                       text: node.output.check!, reason: "run milestone check on host (container unavailable)", resolved: false,
                     });
                   }, context);
+                  fireHeld(name, where.node, `held-check-host-${api.taskId}-${suffix}`, node.output.check!, Number(api.taskId));
                   return { kind: "sleep", signals: [GateDecision.key(key)] } as any;
                 }
                 result = await trackCheck(Number(api.conversationId), runShell(node.output.check, checkTimeoutMs(), context.abortSignal, dir));
@@ -2986,6 +3074,7 @@ export function createRunEngine(opts: RunEngineOptions): {
               r.milestoneResolver = null;
               r.workspaceDir = projectDir;
               r.reviewSnapshot = null;
+              closeSegment(r, "superseded");
               r.status = "waiting";
               r.submitted = false;
               r.failure = staleNote;
@@ -3019,6 +3108,7 @@ export function createRunEngine(opts: RunEngineOptions): {
             r.milestoneResolver = null;
             r.workspaceDir = projectDir;
             r.reviewSnapshot = null;
+            closeSegment(r, "superseded");
             r.status = "waiting";
             r.submitted = false;
             r.failure = `Milestone merge resolved; restarting to review ${graphBranchOf(name)}.`;
@@ -3066,6 +3156,7 @@ export function createRunEngine(opts: RunEngineOptions): {
                     text: node.output.check!, reason: "run milestone check on host (container unavailable)", resolved: false,
                   });
                 }, context);
+                fireHeld(name, where.node, `held-check-host-${api.taskId}-${suffix}`, node.output.check!, Number(api.taskId));
                 return { kind: "sleep", signals: [GateDecision.key(key)] } as any;
               }
               result = await trackCheck(Number(api.conversationId), runMilestoneCheckOnHost(node.output.check, reviewed.head, context.abortSignal));
@@ -3128,6 +3219,7 @@ export function createRunEngine(opts: RunEngineOptions): {
             pushHeld(doc, { id: `held-merge-${taskId}`, node: where.node, conversationId: Number(api.conversationId), taskId,
               text: `Merge graph PR ${prUrl ?? ""} from ${refs.head} into ${refs.base}?`, reason: "graph PR merge" });
           }, context);
+          fireHeld(name, where.node, `held-merge-${taskId}`, `Merge graph PR ${prUrl ?? ""} from ${refs.head} into ${refs.base}?`, taskId);
           return { kind: "sleep", signals: [GateDecision.key(key)] } as any;
         }
         if (decision !== undefined && (decision.kind !== "value" || !decision.value.allow))
@@ -3298,6 +3390,7 @@ export function createRunEngine(opts: RunEngineOptions): {
                   text: command, reason: "risky command", resolved: false,
                 });
               }, context);
+              fireHeld(heldWhere.graph, heldWhere.node, `held-bash-${api.taskId}`, command, Number(api.taskId));
             }
             return { kind: "sleep", signals: [GateDecision.key(key)] } as any;
           }
@@ -4447,6 +4540,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         if (d.nodes[nodeId]?.status === "running") {
+          closeSegment(d.nodes[nodeId], "paused");
           d.nodes[nodeId].status = "waiting";
           d.nodes[nodeId].submitted = false;
           d.nodes[nodeId].resumeAt = null;
@@ -4761,6 +4855,8 @@ Do the work now.`;
       `Your previous summary: ${r.summary ?? "(none)"}\nYour previous outputs: ${r.outputFiles?.join(", ") || "(none)"}`;
     r.seq += 1;
     r.notifyKey = `node.${id}.${r.seq}`;
+    // The loop starts a new stretch of work for every node it reopens.
+    closeSegment(r, "superseded");
     r.status = "waiting";
     r.submitted = false;
     r.finishedAt = null;
@@ -4874,7 +4970,7 @@ Do the work now.`;
       if (r.status !== "running" || r.seq !== rec.seq || isSuperseded(name, id, rec.seq)) return;
       // A chosen route with no outgoing edge simply ends this path: fall through to markDone below.
       if (accepted && !accepted.ok) {
-        raise(d, id, "conflict" in accepted && accepted.conflict ? "conflict" : "node-failed", accepted.error);
+        raiseHeld(d, id, "conflict" in accepted && accepted.conflict ? "conflict" : "node-failed", accepted.error);
       } else if (!backs.length) {
         markDone(d, id, r.routeReason ?? "", [], materialization);
       } else {
@@ -4887,7 +4983,7 @@ Do the work now.`;
         }
         if (raised.length) {
           r.loopPending = true;
-          raise(d, id, "loop-exhausted", `Loop back to ${raised.join(", ")}. ${r.routeReason ?? ""}`);
+          raiseHeld(d, id, "loop-exhausted", `Loop back to ${raised.join(", ")}. ${r.routeReason ?? ""}`);
         } else if (forwards.length) {
           // The forward targets start only while this condition is done with the route live, so
           // reset the loop body now and leave this condition's reset to finishDeferredLoops.
@@ -5545,6 +5641,7 @@ Do the work now.`;
               lastModelError: null,
               exitCode: null, commandTaskId: null, route: null, routeReason: null,
             };
+            openSegmentFor(d.nodes[node.id]);
           }, context);
           await startSafely(name, node.id, kind, Number(task.id), context);
           // A start can leave the node running, held, failed or (a join) done: refresh the map from
@@ -5572,13 +5669,29 @@ Do the work now.`;
           (forwardIncoming.get(n.id) ?? []).every((e) => ["done", "skipped"].includes(nowStatus(e.from)) || deadSources.has(e.from)));
         if (allRunning.length === 0 && !hasRunnable) {
           const allDone = graph.nodes.every((n) => ["done", "skipped"].includes(now?.nodes[n.id]?.status ?? "waiting"));
+          let terminalPoke: number | null = null;
           await runtime.commit(async (tx) => {
             const d = await runDoc(tx, name);
             // Re-evaluate instead of closing on a snapshot superseded by a wake.
             if (d.pokeSeq !== doc.pokeSeq) return { status: "sleeping" as const, checkpoint, signals: [poke] };
             d.status = allDone ? "done" : "attention";
+            terminalPoke = d.pokeSeq;
             return { status: "terminal" as const, outcome: { status: "completed" as const, result: { graph: name, done: allDone } } };
           }, context);
+          if (terminalPoke !== null) {
+            // Post-commit terminal fire (once per terminal poke, via the notifiedKeys ledger):
+            // finished when allDone; on attention only when no unresolved inbox item explains it
+            // (the item's own needs-you fire, or the Architect's in-flight raise/handBack, covers it).
+            const explained = (now?.inbox ?? []).some((i) => !i.resolved);
+            if (allDone) void firePushEvent(pushEvent({
+              id: `${name}:finished:${terminalPoke}`, kind: "finished", graph: name,
+              title: "Graph finished", body: `${name} is done.`,
+            })).catch(() => {});
+            else if (!explained) void firePushEvent(pushEvent({
+              id: `${name}:attention:${terminalPoke}`, kind: "needs-you", graph: name,
+              title: "Graphview needs you", body: `${name} stopped and needs attention.`,
+            })).catch(() => {});
+          }
           return;
         }
         const signals: any[] = [
@@ -5625,6 +5738,7 @@ Do the work now.`;
       specFp: null, inputFp: null, outputFp: null, fpVersion: 0, materialization: null,
       cacheState: null, invalidated: false, staleReasons: [], materializedAt: null,
       acceptedSha: null, defHash: null, origin: null,
+      startedAt: null, segments: [], segmentsTruncated: false,
     };
   }
 
@@ -5635,7 +5749,11 @@ Do the work now.`;
       // without clearing its finish bookkeeping (only reopenGraph does that).
       if (doc.status === "finished") return false;
       const graph = await readGraph(name);
-      doc.runId ??= randomUUID();
+      // A legacy doc has no runId yet: mint one (and its startedAt) but keep the timing it already recorded.
+      if (doc.runId === null) {
+        doc.runId = randomUUID();
+        doc.startedAt ??= new Date().toISOString();
+      }
       doc.status = "running";
       // Expired cooldowns are history; keep only ones still in force.
       doc.providerCooldowns = Object.fromEntries(Object.entries(doc.providerCooldowns ?? {}).filter(([, v]) => Date.parse(v) > Date.now()));
@@ -5733,7 +5851,8 @@ Do the work now.`;
       : graphUsage && budgetSettings.tokenWarnAt > 0 && graphUsage.totalTokens > budgetSettings.tokenWarnAt ? "warn" as const : undefined;
     return {
       status: doc.status,
-      runId: doc.runId ?? "legacy",
+      ...(doc.runId ? { runId: doc.runId } : {}),
+      ...(doc.startedAt ? { startedAt: doc.startedAt } : {}),
       ...(doc.lineage ? { lineage: doc.lineage } : {}),
       nodes: Object.fromEntries(Object.entries(doc.nodes).map(([id, r]) => {
         const j = doc.joins[id];
@@ -5741,6 +5860,9 @@ Do the work now.`;
         return [id, {
           status: r.status,
           conversationId: r.conversationId,
+          ...(r.startedAt ? { startedAt: r.startedAt } : {}),
+          ...(r.segments.length ? { segments: r.segments } : {}),
+          ...(r.segmentsTruncated ? { segmentsTruncated: true } : {}),
           finishedAt: r.finishedAt ?? undefined,
           summary: r.summary ?? undefined,
           outputFiles: r.outputFiles ?? undefined,
@@ -6030,6 +6152,7 @@ Do the work now.`;
         for (const [id, r] of running) {
           const cur = d.nodes[id];
           if (!cur || cur.status !== "running" || cur.seq !== r.seq) continue;
+          closeSegment(cur, "paused");
           cur.status = "waiting";
           if (cur.kind === "milestone") {
             // The parked approval belonged to the aborted submit tool. Review again in a fresh conversation.
@@ -6223,6 +6346,7 @@ Do the work now.`;
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         const r = d.nodes[node];
+        closeSegment(r, "superseded");
         // Manual Retry is the user overriding the breaker: clear this provider's stale cooldown.
         d.providerCooldowns = clearProviderCooldowns(d.providerCooldowns, [rec.conversationModel, retryModelKey]);
         if (graph && ["done", "failed", "needs-user"].includes(rec.status)) {
@@ -6381,6 +6505,7 @@ Do the work now.`;
         for (const id of reset) {
           const r = d.nodes[id];
           if (!r) continue;
+          closeSegment(r, "superseded");
           r.status = "waiting";
           r.route = null; r.routeReason = null; r.loopPending = false; r.submitted = false;
           // Fresh budget and handoff, like resetLoop: stale raise counts would trip the next pass.
@@ -6691,20 +6816,24 @@ Do the work now.`;
         ?? Object.entries(doc.nodes).find(([, r]) => ["held", "needs-user", "failed"].includes(r.status))?.[0]
         ?? Object.keys(doc.nodes)[0];
       if (!target || !doc.nodes[target]) return { ok: false, error: `no such node "${target ?? node}" in the run` };
-      let fired: NotifyWebhookPayload["status"] = doc.nodes[target].status;
-      let firedKind = doc.nodes[target].kind;
+      const firedKind = doc.nodes[target].kind;
+      let noticeId = "";
+      let noticeStatus: string | undefined;
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         for (const item of d.inbox) if (item.kind === "raise" && !item.resolved && item.node === target && item.to === "architect") item.to = "user";
+        noticeId = `notice-${randomUUID()}`;
+        noticeStatus = d.nodes[target]?.status;
         d.inbox = [...d.inbox, {
-          id: `notice-${randomUUID()}`, kind: "raise", node: target, conversationId: d.nodes[target]?.conversationId ?? 0,
+          id: noticeId, kind: "raise", node: target, conversationId: d.nodes[target]?.conversationId ?? 0,
           taskId: null, reason: "architect-notice", text: message, resolved: false, to: "user",
         }];
-        fired = d.nodes[target]?.status ?? fired;
-        firedKind = d.nodes[target]?.kind ?? firedKind;
       }, ctx);
       // The inbox item landed: this is the needs-you fire point (spawn-and-forget).
-      fireNotifyWebhook({ event: "needs-you", graph: name, node: target, kind: firedKind, status: fired, text: clipNotifyText(message), at: new Date().toISOString() });
+      void firePushEvent(pushEvent({
+        id: noticeId, kind: "needs-you", graph: name, node: target, itemId: noticeId,
+        title: "Graphview needs you", body: clipNotifyText(message), nodeKind: firedKind, status: noticeStatus,
+      })).catch(() => {});
       return { ok: true, node: target };
     },
 
@@ -6767,6 +6896,8 @@ Do the work now.`;
         d.previousStatus = previous;
         d.lanes = {};
         d.cleanup = null;
+        // Finish is terminal for every node: nothing may stay open past it (a held node never reopened).
+        for (const r of Object.values(d.nodes)) closeSegment(r, "interrupted");
         if (!cleanup.ok) d.notes = [...d.notes, cleanup.error];
       }, ctx);
       // The run's conversations are no longer live: release their file roots (a reopen re-sets them on start).
@@ -6811,6 +6942,10 @@ Do the work now.`;
         d.status = status === "running" ? "paused" : status;
         d.finishedAt = null;
         d.previousStatus = null;
+        // A reopened finished run starts as a new logical run: new id and fresh timing.
+        d.runId = randomUUID();
+        d.startedAt = new Date().toISOString();
+        for (const rec of Object.values(d.nodes)) { rec.startedAt = null; rec.segments = []; rec.segmentsTruncated = false; }
       }, ctx);
       return { ok: true, status: status === "running" ? "paused" : status };
     },
@@ -6964,6 +7099,16 @@ Do the work now.`;
             continue;
           }
           await armResumes(name);
+          // A restart ended whatever was in flight: close each still-open segment as interrupted and
+          // open a fresh one for the recovered work, so the crash gap is never counted as work time.
+          await harness.commit(async (tx) => {
+            const d = await runDoc(tx, name);
+            for (const r of Object.values(d.nodes)) {
+              if (r.status !== "running" || !openSegment(r)) continue;
+              closeSegment(r, "interrupted");
+              openSegmentFor(r);
+            }
+          }, ctx);
           let recovered = false;
           for (const [id, rec] of Object.entries((await readRun(name))?.nodes ?? {})) {
             if (rec.status !== "running") continue;

@@ -233,9 +233,8 @@ async function readHandle(fh: FileHandle, cap: number): Promise<Buffer> {
 /** An image file read for the model: base64 data in the shape of pi-ai's ImageContent. */
 export interface ImageRead { rel: string; mimeType: ImageMime; data: string; size: number }
 
-/** The image a project path holds (png/jpeg/webp/gif by magic bytes, max 8 MB), or null when it is not one. Confined like every read. */
-export async function readImageTool(projectDir: string, p: string): Promise<ImageRead | null> {
-  const { fh, rel } = await openArchitect(projectDir, p);
+/** The image an already-open confined handle holds (png/jpeg/webp/gif by magic bytes, max 8 MB), or null when it is not one. Takes ownership of the handle. */
+async function imageFromHandle(fh: FileHandle, rel: string): Promise<ImageRead | null> {
   try {
     const st = await fh.stat();
     if (!st.isFile()) return null;
@@ -252,6 +251,12 @@ export async function readImageTool(projectDir: string, p: string): Promise<Imag
   } finally {
     await fh.close();
   }
+}
+
+/** The image a project path holds (png/jpeg/webp/gif by magic bytes, max 8 MB), or null when it is not one. Confined like every read. */
+export async function readImageTool(projectDir: string, p: string): Promise<ImageRead | null> {
+  const { fh, rel } = await openArchitect(projectDir, p);
+  return imageFromHandle(fh, rel);
 }
 
 /**
@@ -429,6 +434,27 @@ export async function nodeEditFile(conversationId: number, p: string, oldText: s
 }
 
 export type FileOrImage = { type: "text"; text: string } | { type: "image"; image: ImageRead };
+
+/**
+ * The node `read` tool's body: like readFileOrImage, but the path is confined to the node's read roots
+ * (lane clone plus mounts) instead of the project. A non-image falls back to nodeReadFile's text rules.
+ */
+export async function nodeReadFileOrImage(
+  conversationId: number, p: string, offset: number | undefined, limit: number | undefined,
+  vision: { canSee: true } | { canSee: false; model: string }, cwd?: string,
+): Promise<FileOrImage> {
+  const roots = nodeRoots.get(conversationId);
+  if (!roots) throw new ConfineError("this node has no confined file roots");
+  const { root, segments } = await nodeSegments(roots.readRoots, p, false, cwd);
+  const abs = join(root, ...segments);
+  const { fh } = await openConfinedFile([root], segments, nodeOpts(p, false));
+  const image = await imageFromHandle(fh, relative(cwd ?? roots.readRoots[0] ?? ".", abs) || p);
+  if (image) {
+    if (!vision.canSee) return { type: "text", text: `${image.rel} is an image but the model ${vision.model} cannot read images` };
+    return { type: "image", image };
+  }
+  return { type: "text", text: await nodeReadFile(conversationId, p, offset, limit, cwd) };
+}
 
 /**
  * The `read` tool's body: an image file comes back as an image when the model can see images (`vision`), as a plain

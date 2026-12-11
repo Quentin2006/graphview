@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { runSettings } from "./settings.ts";
-import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -497,6 +497,17 @@ describe("runEphemeralCheck", () => {
     expect(calls.at(-1)).toEqual(["rm", "-f", "gv-check-1"]);
   });
 
+  it("mounts seeded deps read-only at their host paths so worktree symlinks resolve inside", async () => {
+    const { runner, calls } = scripted(async () => ok("checked\n"));
+    const result = await runEphemeralCheck({
+      image: "graphview-abc", dir, command: "npm test", timeoutMs: 5_000, runner, name: "gv-check-deps",
+      mounts: [{ path: "/host/project/node_modules", mode: "ro", why: "milestone check dependencies (read-only)" }],
+    });
+    expect(result.ok).toBe(true);
+    const run = calls.find((c) => c[0] === "run")!;
+    expect(run.join(" ")).toContain("-v /host/project/node_modules:/host/project/node_modules:ro");
+  });
+
   it("rms the container after an exec failure, without marking it unavailable", async () => {
     const { runner, calls } = scripted(async () => fail("boom\n", 1));
     const result = await runEphemeralCheck({ image: "i", dir, command: "npm test", timeoutMs: 5_000, runner, name: "gv-check-2" });
@@ -581,6 +592,42 @@ describe("exec timeout and abort", () => {
     const result = await handle!.exec(cmd, { cmd, timeoutMs: 5_000, onOutput: (chunk) => chunks.push(chunk) });
     expect(chunks).toEqual(["partial stdout\n"]);
     expect(result).toEqual({ ok: false, code, killed: false, out: `partial stdout\n${code === 125 ? "Error: no such container\n" : "bash failed to run\n"}` });
+  });
+
+  it("forwards both channels tagged by stream and keeps stderr out of the stdout fallback", async () => {
+    const events: Array<[string, string | undefined]> = [];
+    const runner: CliRunner = async (args, opts) => {
+      if (args[0] === "container") return ok("");
+      opts.onOutput?.("out-1\n", "stdout");
+      opts.onOutput?.("err-1\n", "stderr");
+      return { ok: true, code: 0, stdout: "", stderr: "err-1\n" };
+    };
+    const handle = await attachLaneContainer("ctr", runner);
+    const result = await handle!.exec(["bash", "-lc", "test"], {
+      cmd: ["bash", "-lc", "test"], timeoutMs: 5_000, onOutput: (chunk, stream) => events.push([chunk, stream]),
+    });
+    expect(events).toEqual([["out-1\n", "stdout"], ["err-1\n", "stderr"]]);
+    expect(result.out).toBe("out-1\nerr-1\n");
+  });
+
+  it("streams stdout and stderr from the production runner with their stream tag", async () => {
+    const bin = await temp();
+    const fake = join(bin, "podman");
+    await writeFile(fake, "#!/bin/sh\nprintf 'out-line\\n'\nprintf 'err-line\\n' >&2\n", "utf8");
+    await chmod(fake, 0o755);
+    const seen: Array<[string, string | undefined]> = [];
+    vi.stubEnv("PATH", `${bin}:${process.env.PATH ?? ""}`);
+    try {
+      const result = await systemPodmanRunner(["version"], {
+        timeoutMs: 10_000, onOutput: (chunk, stream) => seen.push([chunk, stream]),
+      });
+      expect(result.ok).toBe(true);
+      const byStream = (s: string) => seen.filter(([, stream]) => stream === s).map(([chunk]) => chunk).join("");
+      expect(byStream("stdout")).toBe("out-line\n");
+      expect(byStream("stderr")).toBe("err-line\n");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("kills on timeout and returns only a 64 KiB tail", async () => {

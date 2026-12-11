@@ -1,0 +1,7 @@
+{
+  "name": "Trigger only",
+  "nodes": [
+    { "name": "Every Hour", "type": "n8n-nodes-base.scheduleTrigger", "parameters": { "rule": { "interval": [{ "field": "hours" }] } } }
+  ],
+  "connections": {}
+}

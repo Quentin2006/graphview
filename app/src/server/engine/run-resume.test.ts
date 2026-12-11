@@ -7,9 +7,12 @@ import { join } from "node:path";
 import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
-import { classifyModelFailure, classifyModelFailureKind, clearProviderCooldowns, isAuthModelFailure, isQuotaModelFailure, jitteredDelayMs, MAX_PROVIDER_COOLDOWN_MS, MAX_QUOTA_PARK_MS, MAX_QUOTA_RESUMES, MIN_RETRY_AFTER_MS, parseRetryAfterMs, quotaCooldownMs, quotaParkLimitExceeded, resumeWaitMs } from "./run.ts";
+import { classifyModelFailure, classifyModelFailureKind, clearProviderCooldowns, isAuthModelFailure, isQuotaModelFailure, jitteredDelayMs, MAX_PROVIDER_COOLDOWN_MS, MAX_QUOTA_PARK_MS, MAX_QUOTA_RESUMES, MIN_RETRY_AFTER_MS, parseRetryAfterMs, quotaCooldownMs, quotaParkLimitExceeded, resumeWaitMs, RunDoc } from "./run.ts";
 import { setRunSettings } from "./settings.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
@@ -92,7 +95,7 @@ afterEach(async () => {
   await engine?.close().catch(() => {});
   engine = undefined;
   app = undefined;
-  for (const k of ["GRAPHVIEW_DATA_DIR", "GV_RESUME_DELAYS_MS", "GV_TEST_HOST_ISOLATION"]) delete process.env[k];
+  for (const k of ["GRAPHVIEW_DATA_DIR", "GV_RESUME_DELAYS_MS", "GV_TEST_HOST_ISOLATION", "GV_TEST_SUBMIT_HOLD_MS"]) delete process.env[k];
 });
 
 const agent = (id: string, directive: string, outputs: string[], check?: string): GraphNode => ({
@@ -130,6 +133,17 @@ const post = (path: string, body?: unknown) => json(path, {
   method: "POST", headers: { "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
 });
 const view = async (name: string) => (await json(`/api/graphs/${name}`)).body.live as LiveRunState | null;
+/** The raw stored node record (submitted/seq are not part of the live view). */
+async function storedNode(name: string, node: string): Promise<any> {
+  const storage = await openNodeSqliteStorage(join(dataDir, "graphview.sqlite"));
+  const harness = await Harness.open(storage, { models: flaky.models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+  try {
+    return (await harness.snapshot(RunDoc, name, BACKGROUND_CONTEXT))?.nodes[node];
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+    await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+  }
+}
 const waitDone = (name: string, ms = 30_000) => until(`run ${name} to finish`, async () => {
   const v = await view(name);
   return v && (v.status === "done" || v.status === "attention") ? v : null;
@@ -293,6 +307,26 @@ describe("node conversation resume", () => {
     expect(failed.nodes.a.status).toBe("failed");
   }, 60_000);
 
+  it("a Pause that lands during a due resume does not mark the paused node submitted", async () => {
+    vi.stubEnv("GV_TEST_SUBMIT_HOLD_MS", "1500");
+    // One transient failure arms a resume; HANG keeps the resumed attempt running through the hold.
+    await setup(graphOf([agent("a", "HANG; WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 1);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    // The resume was admitted: the pre-submit commit cleared resumeAt and the submit is in flight.
+    await until("resume admitted", async () => {
+      const n = (await view("g"))?.nodes.a;
+      return n?.lastModelError && !n.resumeAt ? true : undefined;
+    });
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+    const paused = (await view("g"))!;
+    expect(paused.status).toBe("paused");
+    expect(paused.nodes.a.status).toBe("waiting");
+    await sleep(2_000); // past the hold: the post-submit commit has landed
+    const rec = await storedNode("g", "a");
+    expect(rec.status).toBe("waiting");
+    expect(rec.submitted).toBe(false);
+  }, 60_000);
+
   it("quota errors park without burning attempts or resumes, then succeed in the same conversation", async () => {
     // 3 quota failures (below the park bound) would exhaust attempts (5) and resumes (5) under the old path.
     await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 3, false, "insufficient_quota: quota exceeded");
@@ -452,6 +486,33 @@ describe("node conversation resume", () => {
     expect(done.nodes.a.conversationId).toBe(id);
     const items = (await engine!.items(id)).items as any[];
     expect(items.some((i) => i.kind === "user" && /run was paused and has resumed/i.test(i.text ?? ""))).toBe(true);
+  }, 60_000);
+
+  it("a resumed node whose model is unavailable fails instead of submitting into the abandoned conversation", async () => {
+    await setup(graphOf([agent("a", "BASH sleep 3; WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 0);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const started = await until("node started", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.status === "running" && v.nodes.a.conversationId ? v : null;
+    });
+    const oldId = started.nodes.a.conversationId!;
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+    // The model disappears while the node is paused: resuming must fail the node, not run a turn
+    // in the conversation the resume just abandoned.
+    const graphPath = join(dir, ".graph", "g", "graph.json");
+    const graphJson = JSON.parse(readFileSync(graphPath, "utf8"));
+    graphJson.defaultModel = `${flaky.model.provider}/removed-model`;
+    writeFileSync(graphPath, JSON.stringify(graphJson, null, 2));
+    const userItems = async () => ((await engine!.items(oldId)).items as any[]).filter((i) => i.kind === "user").length;
+    const before = await userItems();
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const failed = await until("node failed on the unavailable model", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.status === "failed" ? v : null;
+    });
+    expect(failed.nodes.a.failure).toMatch(/cannot start.*not available/s);
+    await sleep(250);
+    expect(await userItems()).toBe(before);
   }, 60_000);
 
   it("Retry resumes the conversation, Retry with fresh:true creates a new one", async () => {

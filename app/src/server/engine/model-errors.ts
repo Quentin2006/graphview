@@ -1,5 +1,5 @@
-// Pure text classification of model/provider failures, shared by the run loop and the provider-account pool.
-// No I/O and no engine imports: run.ts re-exports these so existing importers stay unchanged.
+// Pure text classification of model/provider failures for the provider-account pool (design H8).
+// No I/O and no engine imports: the run loop keeps its own newer classifier in run.ts.
 
 /**
  * Is this a model/provider error worth retrying in the SAME conversation? Auth, missing models, context overflow and

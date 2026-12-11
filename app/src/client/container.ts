@@ -26,6 +26,11 @@ export interface LaneInspection {
   processes: ContainerProcess[];
   listening: ListeningPort[];
   published: PublishedPort[];
+  /** Worker the lane runs on; absent = local. */
+  workerId?: string;
+  workerLabel?: string;
+  /** True when the worker could not be reached (the rest of the fields are a stub). */
+  offline?: boolean;
 }
 
 /** Short name for display: gv-abc12345-graph-lane -> lane (the distinguishing part). */

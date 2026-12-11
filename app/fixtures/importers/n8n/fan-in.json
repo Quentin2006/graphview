@@ -1,0 +1,21 @@
+{
+  "name": "Fan in merge",
+  "nodes": [
+    { "name": "Manual Trigger", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+    { "name": "Split Work", "type": "n8n-nodes-base.set", "parameters": { "assignments": { "assignments": [] } } },
+    { "name": "Lint", "type": "n8n-nodes-base.set", "parameters": {} },
+    { "name": "Test", "type": "n8n-nodes-base.set", "parameters": {} },
+    { "name": "Merge Results", "type": "n8n-nodes-base.merge", "parameters": { "mode": "combine" } }
+  ],
+  "connections": {
+    "Manual Trigger": { "main": [[{ "node": "Split Work", "type": "main", "index": 0 }]] },
+    "Split Work": {
+      "main": [[
+        { "node": "Lint", "type": "main", "index": 0 },
+        { "node": "Test", "type": "main", "index": 0 }
+      ]]
+    },
+    "Lint": { "main": [[{ "node": "Merge Results", "type": "main", "index": 0 }]] },
+    "Test": { "main": [[{ "node": "Merge Results", "type": "main", "index": 0 }]] }
+  }
+}

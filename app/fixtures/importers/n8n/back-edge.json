@@ -1,0 +1,13 @@
+{
+  "name": "Back edge",
+  "nodes": [
+    { "name": "First", "type": "n8n-nodes-base.set", "parameters": {} },
+    { "name": "Second", "type": "n8n-nodes-base.set", "parameters": {} },
+    { "name": "Third", "type": "n8n-nodes-base.set", "parameters": {} }
+  ],
+  "connections": {
+    "First": { "main": [[{ "node": "Second", "type": "main", "index": 0 }]] },
+    "Second": { "main": [[{ "node": "Third", "type": "main", "index": 0 }]] },
+    "Third": { "main": [[{ "node": "First", "type": "main", "index": 0 }]] }
+  }
+}

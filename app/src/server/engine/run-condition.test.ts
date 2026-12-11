@@ -99,6 +99,25 @@ function testGraph(route = "pass", spec = PASS_FAIL): Graph {
 }
 
 describe("condition routing", { timeout: 90_000 }, () => {
+  it("loops once on again, replays the looped agent's plan, then passes with loopPasses recorded", async () => {
+    const g: Graph = {
+      name: "cond-loop", goal: "repeat the build once", version: 1,
+      nodes: [
+        agent("build", "WRITE build.md|built; SUBMIT", ["build.md"]),
+        condition("check", { routes: [{ name: "again", description: "repeat" }, { name: "pass", description: "finish" }] }, "SUBMIT_ROUTE again; SUBMIT_ROUTE pass"),
+        agent("publish", "WRITE publish.md|published; SUBMIT", ["publish.md"], ["build.md"]),
+      ],
+      edges: [edge("build", "check"), edge("check", "build", "again"), edge("check", "publish", "pass")],
+    };
+    await setup(g, true);
+    expect(await start("cond-loop")).toBe(200);
+    const v = await waitDone("cond-loop");
+    expect(v.status).toBe("done");
+    expect(v.nodes.check).toMatchObject({ status: "done", route: "pass", loopPasses: { build: 1 } });
+    expect(v.nodes.build.status).toBe("done");
+    expect(v.nodes.publish.status).toBe("done");
+  });
+
   it("route pass takes the pass path, skips the fail path, and the run completes", async () => {
     await setup(testGraph("pass"));
     expect(await start("cond")).toBe(200);
@@ -263,6 +282,24 @@ describe("condition routing", { timeout: 90_000 }, () => {
     expect(second.nodes.test.attempt).toBe(2);
     expect(second.nodes.check.status).toBe("done");
     expect(second.nodes.check.summary).toBe("faux condition decision");
+  });
+
+  it("manual retry aborts a child condition's live conversation before dropping its id", async () => {
+    // A done condition whose conversation is live again (a follow-up turn is running) is reopened by
+    // retrying its parent; the retry must stop that conversation before it drops the id.
+    const g = testGraph("pass");
+    g.nodes[1] = condition("check", PASS_FAIL, "SUBMIT_ROUTE pass; HANG");
+    await setup(g);
+    expect(await start("cond")).toBe(200);
+    const done = await waitDone("cond");
+    const oldId = done.nodes.check.conversationId!;
+    expect((await engine!.sendMessage(oldId, "keep going")).ok).toBe(true);
+    await until("the condition conversation to be busy again", async () => (await engine!.items(oldId)).busy);
+    expect((await engine!.run.retryNode("cond", "test")).ok).toBe(true);
+    await until("the old condition conversation to be aborted", async () => {
+      const items = (await engine!.items(oldId)).items as any[];
+      return items.some((i) => i.kind === "sys" && /Run stopped: aborted/.test(i.text ?? ""));
+    }, 15_000);
   });
 
   it("routes inside a fork branch and joins the surviving branch", async () => {

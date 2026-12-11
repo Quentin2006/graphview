@@ -3,16 +3,20 @@
 // All Podman calls go through the injectable fake runner: no real container is needed.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
 import { setRunSettings } from "./settings.ts";
 import { nodeModels } from "../testing/nodemodels.ts";
-import { resetTestFakePodman, testFakePodman } from "./run.ts";
+import { resetTestFakePodman, RunDoc, testFakePodman } from "./run.ts";
 import * as gitflow from "./gitflow.ts";
 import { dockerfileHash, resetPodmanCache } from "./podman.ts";
+import { projectDataDir } from "./paths.ts";
 import { getNodeFileRoots, setNodeFileRoots, ConfineError, resolveInRoots } from "./confined.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
@@ -37,7 +41,7 @@ function git(args: string[], cwd = dir): string {
   return execFileSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1" } }).trim();
 }
 
-function initRepo(graph: Graph): void {
+function initRepo(graph: Graph | ((dir: string) => Graph)): void {
   dir = mkdtempSync(join(tmpdir(), "gv-lanes-"));
   git(["init", "-b", "main", "-q"]);
   git(["config", "user.name", "Graphview Test"]);
@@ -46,8 +50,9 @@ function initRepo(graph: Graph): void {
   writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "lanes", version: "1.0.0" }));
   git(["add", "-A"]);
   git(["commit", "-qm", "initial"]);
-  mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
-  writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify(graph, null, 2));
+  const g = typeof graph === "function" ? graph(dir) : graph;
+  mkdirSync(join(dir, ".graph", g.name), { recursive: true });
+  writeFileSync(join(dir, ".graph", g.name, "graph.json"), JSON.stringify(g, null, 2));
 }
 
 const node = (id: string, directive: string, outputs: string[], extra: Partial<GraphNode> = {}): GraphNode => ({
@@ -55,17 +60,21 @@ const node = (id: string, directive: string, outputs: string[], extra: Partial<G
   output: { files: outputs, summary: true }, ...extra,
 });
 
-async function setup(graph: Graph) {
+async function setup(graph: Graph | ((dir: string) => Graph), opts: { symlinkedProject?: boolean } = {}) {
   dataDir = mkdtempSync(join(tmpdir(), "gv-lanes-data-"));
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
   process.env.GV_TEST_HOST_ISOLATION = "0";
   process.env.GV_TEST_FAKE_PODMAN = "1";
   resetTestFakePodman();
   resetPodmanCache();
-  initRepo({ ...graph, defaultModel: "faux/faux-1" });
+  initRepo((d) => ({ ...(typeof graph === "function" ? graph(d) : graph), defaultModel: "faux/faux-1" }));
+  // A symlinked project dir: the refs path cited/mounted must still be the canonical one.
+  const projectDir = opts.symlinkedProject
+    ? (() => { const link = join(mkdtempSync(join(tmpdir(), "gv-lanes-link-")), "project"); symlinkSync(dir, link); return link; })()
+    : dir;
   const { models } = nodeModels();
-  engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
-  app = createApp({ projectDir: dir, engine, defaultModel: { provider: "faux", modelId: "faux-1" } });
+  engine = await createEngine({ projectDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
+  app = createApp({ projectDir, engine, defaultModel: { provider: "faux", modelId: "faux-1" } });
   return testFakePodman();
 }
 
@@ -90,6 +99,19 @@ const waitDone = (name: string, timeout = 60_000) => until(`run ${name} done`, a
   return v && ["done", "attention"].includes(v.status) ? v : null;
 }, timeout);
 
+/** Read or rewrite a run doc while no engine owns the data dir. */
+async function withStoredRun<T>(fn: (harness: Harness) => Promise<T>): Promise<T> {
+  const { models } = nodeModels();
+  const storage = await openNodeSqliteStorage(join(projectDataDir(dir), "graphview.sqlite"));
+  const harness = await Harness.open(storage, { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+  try { return await fn(harness); }
+  finally { await harness.close(BACKGROUND_CONTEXT); await storage.close(BACKGROUND_CONTEXT).catch(() => {}); }
+}
+const storedRun = (name: string) => withStoredRun((harness) => harness.snapshot(RunDoc, name, BACKGROUND_CONTEXT));
+const editStoredRun = (name: string, mutate: (doc: any) => void) => withStoredRun(async (harness) => {
+  await harness.commit(async (tx) => { mutate(await tx.doc(RunDoc, name, name)); }, BACKGROUND_CONTEXT);
+});
+
 describe("lane engine", () => {
   it("a chain gets lane clones, a shared lane branch and an auto-commit on gv/<graph>/main", async () => {
     const fake = await setup({ name: "g", goal: "chain", version: 1,  edges: [{ from: "a", to: "b", label: "b" }],
@@ -112,6 +134,18 @@ describe("lane engine", () => {
     expect(branches).toContain("gv/g/main");
     expect(git(["log", "--oneline", "gv/g/main"])).toMatch(/g\/b/);
     expect(git(["log", "--oneline", "gv/g/main"])).toMatch(/g\/a/);
+    // Each accepted node's tree is preserved under refs/graphview/runs/<graph>/<runId>/<node>.
+    expect(done.runId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    for (const id of ["a", "b"]) {
+      const ref = `refs/graphview/runs/g/${done.runId}/${id}`;
+      expect(git(["rev-parse", "--verify", ref])).toMatch(/^[0-9a-f]{40}$/);
+      expect(() => git(["merge-base", "--is-ancestor", ref, "gv/g/main"])).not.toThrow();
+    }
+    // Finish keeps them (they sit outside the cleanup prefixes); deleting the graph prunes them.
+    expect((await post("/api/graphs/g/finish", { force: true })).status).toBe(200);
+    expect(git(["for-each-ref", "--format=%(refname)", "refs/graphview/runs/g"])).toContain(`refs/graphview/runs/g/${done.runId}/a`);
+    await engine!.run.forgetGraph("g");
+    expect(git(["for-each-ref", "--format=%(refname)", "refs/graphview/runs/g"])).toBe("");
   }, 90_000);
 
   it("refills both slots when a node finishes during slow startup of another lane", async () => {
@@ -211,6 +245,112 @@ describe("lane engine", () => {
     await expect(resolveInRoots([root], "../secret", true, root)).rejects.toBeInstanceOf(ConfineError);
     await expect(resolveInRoots([root], "/tmp", false, root)).rejects.toBeInstanceOf(ConfineError);
     setNodeFileRoots(42, undefined);
+  }, 90_000);
+
+  it("makes applied reference screenshots readable from a lane node and mounts them read-only", async () => {
+    const fake = await setup({ name: "g", goal: "refs", version: 1, edges: [], nodes: [
+      node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"]),
+    ] });
+    const refs = join(dir, ".graph", "g", "refs");
+    mkdirSync(refs, { recursive: true });
+    writeFileSync(join(refs, "shot-1.png"), "screenshot bytes");
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    const convId = done.nodes.a.conversationId!;
+    const roots = getNodeFileRoots(convId)!;
+    expect(roots.readRoots).toContain(refs);
+    // The refs folder is read-only: it must never leak into the write roots.
+    expect(roots.writeRoots).not.toContain(refs);
+    expect(roots.writeRoots.some((r) => r === refs || r.startsWith(refs + "/"))).toBe(false);
+    await expect(resolveInRoots(roots.readRoots, join(refs, "shot-1.png"))).resolves.toBe(join(refs, "shot-1.png"));
+    // The lane container bind-mounts the refs folder read-only at the same project path.
+    const run = fake.calls.find((c) => c[0] === "run" && c.some((a) => a.includes(`${refs}:${refs}`)))!;
+    expect(run).toContain(`${refs}:${refs}:ro`);
+  }, 90_000);
+
+  it("gives a condition node the refs folder as a read root, never a write root", async () => {
+    await setup({ name: "g", goal: "condition refs", version: 1,
+      edges: [
+        { from: "c", to: "p", label: "p", route: "pass" },
+        { from: "c", to: "f", label: "f", route: "fail" },
+      ],
+      nodes: [
+        { id: "c", title: "c", kind: "condition",
+          condition: { routes: [{ name: "pass", description: "ok" }, { name: "fail", description: "no" }], default: "fail" },
+          prompt: "DIRECTIVE: SUBMIT_ROUTE pass", input: { files: [] }, output: { files: [], summary: true } },
+        node("p", "WRITE src/p.ts|P; SUBMIT", ["src/p.ts"]),
+        node("f", "WRITE src/f.ts|F; SUBMIT", ["src/f.ts"]),
+      ] });
+    const refs = join(dir, ".graph", "g", "refs");
+    mkdirSync(refs, { recursive: true });
+    writeFileSync(join(refs, "shot-1.png"), "screenshot bytes");
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    const roots = getNodeFileRoots(done.nodes.c.conversationId!)!;
+    expect(roots.readRoots).toContain(refs);
+    expect(roots.writeRoots).not.toContain(refs);
+  }, 90_000);
+
+  it("never follows a symlinked refs folder out of the project", async () => {
+    await setup({ name: "g", goal: "refs escape", version: 1, edges: [], nodes: [
+      node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"]),
+    ] });
+    const secrets = mkdtempSync(join(tmpdir(), "gv-lanes-secrets-"));
+    writeFileSync(join(secrets, "id_rsa"), "PRIVATE KEY");
+    symlinkSync(secrets, join(dir, ".graph", "g", "refs"));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    const roots = getNodeFileRoots(done.nodes.a.conversationId!)!;
+    expect(roots.readRoots).not.toContain(secrets);
+    expect(roots.writeRoots).not.toContain(secrets);
+    await expect(resolveInRoots(roots.readRoots, join(secrets, "id_rsa"))).rejects.toBeInstanceOf(ConfineError);
+  }, 90_000);
+
+  it("never follows a refs symlink to the project root or another project folder", async () => {
+    await setup({ name: "g", goal: "refs escape inside project", version: 1, edges: [], nodes: [
+      node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"]),
+    ] });
+    writeFileSync(join(dir, ".env"), "SECRET=1");
+    symlinkSync(dir, join(dir, ".graph", "g", "refs"));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    const roots = getNodeFileRoots(done.nodes.a.conversationId!)!;
+    // The project root (and anything below it) must not become a read root.
+    expect(roots.readRoots).not.toContain(dir);
+    expect(roots.readRoots.some((r) => r === dir || r.startsWith(dir + "/"))).toBe(false);
+    await expect(resolveInRoots(roots.readRoots, join(dir, ".env"))).rejects.toBeInstanceOf(ConfineError);
+    await expect(resolveInRoots(roots.readRoots, join(dir, ".git", "config"))).rejects.toBeInstanceOf(ConfineError);
+  }, 90_000);
+
+  it("cites and mounts the refs folder at the canonical project path when the project is a symlink", async () => {
+    const fake = await setup({ name: "g", goal: "refs symlink", version: 1, edges: [], nodes: [
+      node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"]),
+    ] }, { symlinkedProject: true });
+    const refs = join(dir, ".graph", "g", "refs");
+    mkdirSync(refs, { recursive: true });
+    writeFileSync(join(refs, "shot-1.png"), "screenshot bytes");
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    const roots = getNodeFileRoots(done.nodes.a.conversationId!)!;
+    expect(roots.readRoots).toContain(refs);
+    expect(roots.readRoots.some((r) => r.includes("gv-lanes-link-"))).toBe(false);
+    const run = fake.calls.find((c) => c[0] === "run" && c.some((a) => a.includes(`${refs}:${refs}`)))!;
+    expect(run).toContain(`${refs}:${refs}:ro`);
+  }, 90_000);
+
+  it("dedupes the refs mount against a node that already declared it rw", async () => {
+    const fake = await setup((d) => ({ name: "g", goal: "refs rw", version: 1, edges: [], nodes: [
+      node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"], { mounts: [{ path: join(d, ".graph", "g", "refs"), mode: "rw", why: "test" }] }),
+    ] }));
+    const refs = join(dir, ".graph", "g", "refs");
+    mkdirSync(refs, { recursive: true });
+    writeFileSync(join(refs, "shot-1.png"), "screenshot bytes");
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    // A ro refs mount appended next to the declared rw one would make the lane refuse to start.
+    expect(done.nodes.a.status).toBe("done");
+    const run = fake.calls.find((c) => c[0] === "run" && c.some((a) => a.includes(`${refs}:${refs}`)))!;
+    expect(run.filter((arg) => arg.includes(`${refs}:${refs}`))).toEqual([`${refs}:${refs}:rw`]);
   }, 90_000);
 
   it("releases a node conversation's file roots when the run is retired", async () => {
@@ -651,6 +791,38 @@ it("rewinds a paused container lane to its attempt-start checkpoint, then retry 
   }, 60_000);
   expect(done.nodes.b.attempt).toBe(2);
   expect(git(["show", "gv/g/main:out.txt"])).toBe("modified");
+}, 90_000);
+
+it("rewind and retry discard a node's stale join merge state", async () => {
+  await setup({ name: "g", goal: "join state", version: 1, edges: [{ from: "a", to: "b", label: "b" }],
+    nodes: [
+      node("a", "WRITE out.txt|original; SUBMIT", ["out.txt"]),
+      node("b", "ASK before?; WRITE out.txt|modified; ASK pause?; SUBMIT", ["out.txt"]),
+    ] });
+  expect((await post("/api/graphs/g/run")).status).toBe(200);
+  const openQuestion = async (text: string) => (await view("g"))?.inbox.find((i) => i.kind === "question" && !i.resolved && i.node === "b" && i.text.includes(text));
+  const firstAsk = await until("b asks before", async () => openQuestion("before?"));
+  expect((await post("/api/graphs/g/nodes/b/answer", { taskId: firstAsk.taskId, text: "go" })).status).toBe(200);
+  await until("b asks pause", async () => openQuestion("pause?"));
+  expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+  const reopen = async () => {
+    engine = await createEngine({ projectDir: dir, models: nodeModels().models, onPropose: async () => ({ ok: true, text: "stub" }) });
+    app = createApp({ projectDir: dir, engine, defaultModel: { provider: "faux", modelId: "faux-1" } });
+  };
+  const seedJoinState = () => editStoredRun("g", (d) => {
+    d.joins.b = { source: "x", merged: [], branchFiles: { x: ["stale.txt"] }, bases: { x: "deadbeef" }, conflicts: [], picked: null, resolverStarted: false };
+  });
+  await engine!.close(); engine = undefined;
+  await seedJoinState();
+  await reopen();
+  expect((await post("/api/graphs/g/nodes/b/rewind")).status).toBe(200);
+  expect((await storedRun("g"))!.joins.b).toBeUndefined();
+  await engine!.close(); engine = undefined;
+  await seedJoinState();
+  await reopen();
+  expect((await post("/api/graphs/g/nodes/b/retry")).status).toBe(200);
+  await engine!.close(); engine = undefined;
+  expect((await storedRun("g"))!.joins.b).toBeUndefined();
 }, 90_000);
 
 it("refuses to rewind a done node (downstream may have built on it)", async () => {

@@ -64,7 +64,12 @@ test("Allow/Deny held command and retry after deterministic check maxAttempts", 
   await page.reload();
   await page.getByRole("navigation", { name: "Projects and activity" }).getByText(denyName, { exact: true }).click();
   await expect(page.locator("header .crumb b")).toHaveText(denyName);
-  await page.getByTestId("rf__node-held").click();
+  // The canvas can re-render right after navigation and swallow the first click, so retry until the
+  // node panel for the held node is actually open before acting on it.
+  await expect(async () => {
+    await page.getByTestId("rf__node-held").click();
+    await expect(page.getByRole("button", { name: "Deny", exact: true })).toBeVisible({ timeout: 2_000 });
+  }).toPass({ timeout: 15_000 });
   await page.getByRole("button", { name: "Deny", exact: true }).click();
   await expect.poll(async () => {
     const state = await denyView();

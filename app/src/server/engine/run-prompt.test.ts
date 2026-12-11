@@ -1,6 +1,6 @@
 // Unit tests for the plan context in a node's first message (C1 / BUG-2).
 import { describe, expect, it } from "vitest";
-import { nodeFirstMessage } from "./run.ts";
+import { milestoneResolverInstructions, nodeFirstMessage } from "./run.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 
 const node = (id: string, title = id, extra: Partial<GraphNode> = {}): GraphNode => ({
@@ -60,6 +60,17 @@ describe("nodeFirstMessage plan context", () => {
     expect(nodeFirstMessage(g, fix, [], 1)).toContain(
       'Upstream: check "Check" (route: fail; label: fix handoff)',
     );
+  });
+
+  it("the milestone resolver prompt cites a granted refs folder and omits it otherwise", () => {
+    const m = node("m", "M", { kind: "milestone" });
+    const granted = milestoneResolverInstructions(m, "/home/user/data/milestone-resolver/tree", "/home/user/project/.graph/g/refs");
+    expect(granted).toContain("/home/user/project/.graph/g/refs/");
+    expect(granted).not.toContain(".graph/<graph>/refs/");
+    const none = milestoneResolverInstructions(m, "/home/user/data/milestone-resolver/tree", undefined);
+    expect(none).not.toContain(".graph/<graph>/refs/");
+    expect(none).not.toContain("read tool can open image files");
+    expect(none).toContain("# Milestone merge resolver rules");
   });
 
   it("handles a graph with no edges and no goal", () => {

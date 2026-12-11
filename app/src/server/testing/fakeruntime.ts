@@ -1,7 +1,7 @@
 // Test-only injectable Podman/git runners. No real container ever starts: the fake
 // records every CLI call and applies the effects the engine cares about (run/exec/port).
 // Production code never imports this module.
-import type { CliResult, CliRunner } from "../engine/podman.ts";
+import type { CliResult, CliRunner, ContainerRuntime } from "../engine/podman.ts";
 import type { GhRunner, GhResult } from "../engine/github.ts";
 import type { GitRunner } from "../engine/gitflow.ts";
 import { systemGitRunner } from "../engine/gitflow.ts";
@@ -26,20 +26,28 @@ export function fakePodman(opts: {
   execFail?: (cmd: string[]) => boolean;
   /** Simulate a machine with no Podman installed. */
   unavailable?: boolean;
+  /** Which CLI dialect to speak (default Podman). Docker differs only in version/image/container verbs. */
+  runtime?: ContainerRuntime;
+  /** Docker only: the fake daemon reports itself rootless (adds "name=rootless" to security options). */
+  rootless?: boolean;
 } = {}): FakePodman {
   const calls: string[][] = [];
   const execs: string[][] = [];
   const containers = new Map<string, { image: string; labels: Record<string, string>; stopped?: boolean }>();
+  const runtime = opts.runtime ?? "podman";
   let runsLeft = opts.portInUseRuns ?? 0;
   const runner: CliRunner = async (args) => {
     calls.push([...args]);
     const ok = (stdout = "", stderr = ""): CliResult => ({ ok: true, code: 0, stdout, stderr });
     const bad = (stderr: string, code = 125): CliResult => ({ ok: false, code, stdout: "", stderr });
     // A missing binary fails every invocation, not just `version`.
-    if (opts.unavailable) return bad("podman: command not found", 127);
+    if (opts.unavailable) return bad(`${runtime}: command not found`, 127);
     switch (args[0]) {
-      case "version": return opts.unavailable ? bad("podman: command not found", 127) : ok("6.2.1\n");
-      case "image": return (opts.imageExists ?? true) ? ok("") : bad("no such image");
+      case "version": return ok(runtime === "docker" ? "29.10.1\n" : "6.2.1\n");
+      case "info": return ok(`${JSON.stringify(opts.rootless ? ["name=seccomp,profile=builtin", "name=rootless"] : ["name=seccomp,profile=builtin", "name=cgroupns"])}\n`);
+      case "image": return (opts.imageExists ?? true)
+        ? ok("")
+        : bad(runtime === "docker" ? "Error response from daemon: No such image" : "no such image", runtime === "docker" ? 1 : 125);
       case "build": return ok("");
       case "run": {
         const name = args[args.indexOf("--name") + 1]!;
@@ -53,12 +61,12 @@ export function fakePodman(opts: {
         });
         return ok(name);
       }
-      case "container": return containers.has(args[2] ?? "") ? ok() : bad("no such container", 1);
+      case "container": return containers.has(args[2] ?? "") ? ok() : bad(runtime === "docker" ? "Error response from daemon: No such container" : "no such container", runtime === "docker" ? 1 : 125);
       case "exec": {
-        // Like real podman: exec options (-w DIR) come before the container name, the command after it.
+        // Like the real CLIs: exec options (-w DIR) come before the container name, the command after it.
         let i = 1;
         while (args[i] === "-w") i += 2;
-        if (args[i]?.startsWith("-")) return bad(`fake podman: unexpected exec option ${args[i]} (options must precede the container name)`, 125);
+        if (args[i]?.startsWith("-")) return bad(`fake ${runtime}: unexpected exec option ${args[i]} (options must precede the container name)`, 125);
         const name = args[i]!;
         const cmd = args.slice(i + 1);
         if (cmd[0]?.startsWith("-")) return bad(`crun: executable file \`${cmd[0]}\` not found in $PATH`, 127);
@@ -72,11 +80,11 @@ export function fakePodman(opts: {
       }
       case "inspect": {
         const container = containers.get(args.at(-1)!);
-        if (!container) return bad("no such container");
+        if (!container) return bad(runtime === "docker" ? "Error response from daemon: No such container" : "no such container", runtime === "docker" ? 1 : 125);
         const status = container.stopped ? "exited" : "running";
         return ok(args[2] === "{{.State.Status}}" ? status : `${JSON.stringify(status)}\n${JSON.stringify(container.image)}\n${JSON.stringify(container.labels)}\n`);
       }
-      case "top": return ok("USER PID PPID ARGS\nroot 1 0 sleep infinity\n");
+      case "top": return ok("USER PID PPID COMMAND\nroot 1 0 sleep infinity\n");
       case "port": return ok("3000/tcp -> 127.0.0.1:49153\n");
       case "start": case "stop": {
         const container = containers.get(args.at(-1)!);

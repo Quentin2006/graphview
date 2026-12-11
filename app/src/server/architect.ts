@@ -65,6 +65,19 @@ const proposalPath = (projectDir: string, name: string) => join(stateGraphDir(pr
 export const readArchitect = (projectDir: string, name: string) => readJson<ArchitectMeta>(metaPath(projectDir, name));
 export const readProposal = (projectDir: string, name: string) => readJson<Proposal>(proposalPath(projectDir, name));
 
+/**
+ * The pending proposal for a decision path (apply, discard, run), with a corrupt proposal.json reported
+ * as an error instead of thrown: a hand-edited or truncated file must be a clean refusal or a discard,
+ * never an unhandled 500.
+ */
+export async function readProposalChecked(projectDir: string, name: string): Promise<{ proposal: Proposal | null; error: string | null }> {
+  try {
+    return { proposal: await readProposal(projectDir, name), error: null };
+  } catch (e) {
+    return { proposal: null, error: (e as Error).message };
+  }
+}
+
 export async function writeArchitect(projectDir: string, name: string, meta: ArchitectMeta): Promise<void> {
   await mkdir(stateGraphDir(projectDir, name), { recursive: true, mode: 0o700 });
   await writeAtomic(metaPath(projectDir, name), JSON.stringify(meta, null, 2) + "\n");
@@ -284,7 +297,8 @@ export function applyProposal(
 async function applyProposalLocked(
   projectDir: string, name: string, engine: Engine | null, log: (msg: string) => void = (m) => console.warn(m),
 ): Promise<ApplyOutcome> {
-  const proposal = await readProposal(projectDir, name);
+  const { proposal, error } = await readProposalChecked(projectDir, name);
+  if (error) return { ok: false, status: 400, error: `proposal is invalid: ${error}` };
   if (!proposal) return { ok: false, status: 409, error: "no pending proposal" };
   const base = await proposeBase(projectDir, name);
   if (base.sha256 !== (proposal.base?.sha256 ?? null)) {
@@ -372,12 +386,13 @@ export function discardProposal(projectDir: string, name: string, engine: Engine
 }
 
 async function discardProposalLocked(projectDir: string, name: string, engine: Engine | null): Promise<boolean> {
-  const proposal = await readProposal(projectDir, name);
-  if (!proposal) return false;
+  const { proposal, error } = await readProposalChecked(projectDir, name);
+  // A corrupt proposal is still pending state the user must be able to drop: delete the file too.
+  if (!proposal && !error) return false;
   await rm(proposalPath(projectDir, name), { force: true });
   const meta = await readArchitect(projectDir, name);
   if (meta && engine) {
-    await engine.notify(meta.conversationId, `The user discarded your proposal${proposal.graph ? ` (v${proposal.graph.version})` : ""}. Ask what to change, or propose an updated graph.`).catch(() => {});
+    await engine.notify(meta.conversationId, `The user discarded your proposal${proposal?.graph ? ` (v${proposal.graph.version})` : ""}. Ask what to change, or propose an updated graph.`).catch(() => {});
   }
   return true;
 }

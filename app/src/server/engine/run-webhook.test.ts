@@ -8,6 +8,9 @@ import { createEngine, type Engine } from "./engine.ts";
 import { nodeModels } from "../testing/nodemodels.ts";
 import { FileCredentialStore, writeNotifyWebhookUrl } from "./credentials.ts";
 import { drainNotifyWebhooksForTests, sendNotifyWebhook } from "./run.ts";
+import { createProposeHandler, writeArchitect } from "../architect.ts";
+import { validGraph } from "../testing/faux.ts";
+import type { PushEvent } from "../../shared/push.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
 
@@ -100,20 +103,30 @@ describe("notify webhook", () => {
     });
     expect(parked.taskId).not.toBeNull();
 
-    // The park itself is not a webhook event in v1; notifyUser (which adds the inbox notice) is.
-    await drainNotifyWebhooksForTests();
-    expect(posts).toHaveLength(0);
-
-    expect(await engine!.run.notifyUser("g", "a", "Please decide now")).toMatchObject({ ok: true, node: "a" });
+    // PR2 (design _11): the park itself fires needs-you through the canonical notifier.
+    await until("park webhook", async () => (posts.length === 1 ? true : null));
     await drainNotifyWebhooksForTests();
     expect(posts).toHaveLength(1);
-    expect(posts[0]!.url).toBe("https://ntf.sh/graphview-test-topic");
-    expect(posts[0]!.init?.method).toBe("POST");
-    expect((posts[0]!.init?.headers as Record<string, string>)["content-type"]).toBe("application/json");
-    const needsYou = JSON.parse(String(posts[0]!.init?.body));
+    const parkedPost = JSON.parse(String(posts[0]!.init?.body));
+    expect(parkedPost).toMatchObject({ event: "needs-you", graph: "g", node: "a", text: "should I continue?" });
+    expect(parkedPost.id).toBe(`ask-${parked.taskId}`);
+    expect(parkedPost.itemId).toBe(`ask-${parked.taskId}`);
+    expect(parkedPost.projectId).toBeTruthy();
+    expect(parkedPost.url).toContain("graph=g");
+
+    expect(await engine!.run.notifyUser("g", "a", "Please decide now")).toMatchObject({ ok: true, node: "a" });
+    await until("notifyUser webhook", async () => (posts.length === 2 ? true : null));
+    await drainNotifyWebhooksForTests();
+    expect(posts).toHaveLength(2);
+    expect(posts[1]!.url).toBe("https://ntf.sh/graphview-test-topic");
+    expect(posts[1]!.init?.method).toBe("POST");
+    expect((posts[1]!.init?.headers as Record<string, string>)["content-type"]).toBe("application/json");
+    const needsYou = JSON.parse(String(posts[1]!.init?.body));
     expect(needsYou).toMatchObject({ event: "needs-you", graph: "g", node: "a", kind: "agent", text: "Please decide now" });
+    expect(needsYou.id).toMatch(/^notice-[0-9a-f-]+$/);
     expect(typeof needsYou.at).toBe("string");
-    expect(needsYou.status).toBeTruthy();
+    // The legacy status field keeps the node's real status (not a constant).
+    expect(needsYou.status).toBe((await view())!.nodes.a!.status);
 
     expect(await engine!.run.answerQuestion("g", "a", parked.taskId!, "yes")).toBe(true);
     const done = await until("run to finish", async () => {
@@ -121,11 +134,28 @@ describe("notify webhook", () => {
       return v && v.nodes.a?.status === "done" ? v : null;
     });
     expect(done.nodes.a.status).toBe("done");
+    await until("graph-finished webhook", async () =>
+      posts.some((p) => JSON.parse(String(p.init?.body)).event === "graph-finished") ? true : null);
     await drainNotifyWebhooksForTests();
+    const finishedPosts = posts.filter((p) => JSON.parse(String(p.init?.body)).event === "graph-finished");
+    expect(finishedPosts).toHaveLength(1);
+    expect(JSON.parse(String(finishedPosts[0]!.init?.body))).toMatchObject({ event: "graph-finished", graph: "g" });
     const donePosts = posts.filter((p) => JSON.parse(String(p.init?.body)).event === "node-done");
     expect(donePosts).toHaveLength(1);
     const donePayload = JSON.parse(String(donePosts[0]!.init?.body));
     expect(donePayload).toMatchObject({ event: "node-done", graph: "g", node: "a", kind: "agent", status: "done" });
     expect(donePayload).not.toHaveProperty("text");
   }, 120_000);
+
+  it("proposal stored fires needs-you via the onNotify stub (design _11 seam 6)", async () => {
+    await writeArchitect(dir, "g", { conversationId: 99, goal: "x", model: "fx/big" });
+    const seen: PushEvent[] = [];
+    const propose = createProposeHandler(dir, () => {}, { onNotify: (e) => { seen.push(e); } });
+    expect((await propose(99, { ...validGraph("g"), goal: "new goal" })).ok).toBe(true);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({ kind: "needs-you", graph: "g", title: "Graphview: proposal waiting" });
+    expect(seen[0]!.id).toMatch(/^g:proposal:/);
+    expect(seen[0]!.url).toContain("graph=g");
+    expect(seen[0]!.projectId).toBeTruthy();
+  });
 });

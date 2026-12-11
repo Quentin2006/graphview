@@ -820,7 +820,29 @@ const cdThenWrite = (command: string): boolean => {
   const m = CD_OUTSIDE.exec(command);
   return !!m && WRITE_CMD.test(command.slice(m.index + m[0].length));
 };
-const HOLD = /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b|curl[^|;&]*\|\s*(sudo\s+)?(ba)?sh\b|wget[^|;&]*\|\s*(ba)?sh\b|\bnpm\s+publish\b/;
+const HOLD = /curl[^|;&]*\|\s*(sudo\s+)?(ba)?sh\b|wget[^|;&]*\|\s*(ba)?sh\b|\bnpm\s+publish\b/;
+// Recursive-force rm is held however the flags are split, ordered or spelled: `rm -rf`, `rm -r -f`,
+// `rm -Rf`, `rm -rfx`, `rm --recursive --force`. Words after `--` are operands, not flags.
+function rmRecursiveForce(command: string): boolean {
+  return command.split(/[;&|\n]/).some((segment) => {
+    const words = segment.trim().split(/\s+/).filter(Boolean);
+    const at = words.findIndex((w) => /^(?:.*\/)?rm$/.test(w));
+    if (at < 0) return false;
+    let recursive = false;
+    let force = false;
+    for (const w of words.slice(at + 1)) {
+      if (w === "--") break;
+      if (w === "--recursive") recursive = true;
+      else if (w === "--force") force = true;
+      else if (/^-[A-Za-z]+$/.test(w)) {
+        if (/[rR]/.test(w)) recursive = true;
+        if (w.includes("f")) force = true;
+      }
+    }
+    return recursive && force;
+  });
+}
+const held = (s: string): boolean => HOLD.test(s) || rmRecursiveForce(s);
 const LOCK = /\b(npm|pnpm|yarn|bun)\s+(install|ci|publish|test|run\s+build|run\s+test)\b|\bnpx\s+(?:--yes\s+)?prisma\s+(migrate|db)\b|\bdocker(\s+compose)?\s+/;
 const SHELL_WRAP = /(?:^|[\s;&|`(])(?:(?:bash|sh|zsh|dash)\s+-c|eval)\s+(['"])([\s\S]*?)\1/i;
 
@@ -844,7 +866,7 @@ export function classify(command: string): Classified {
     return { block: "the command writes outside the project folder" };
   // Hold and lock are independent: an approved `npm publish` still waits for the graph's command lock.
   return {
-    ...(HOLD.test(command) || HOLD.test(inner) ? { hold: true } : {}),
+    ...(held(command) || held(inner) ? { hold: true } : {}),
     ...(LOCK.test(command) || LOCK.test(inner) ? { lock: true } : {}),
   };
 }

@@ -802,15 +802,12 @@ export class LockManager {
 // ---- command classification ------------------------------------------------------------
 // Best effort, not an sandbox: scripts, `node -e` and npm lifecycle scripts can still run git.
 // Both the raw command and the inside of `bash -c "…"` / `eval "…"` are checked.
-// shortcut: OUTSIDE_WRITE misses $VAR and ~/ outside paths, quoted attached flags
-// (e.g. -t"$DIR"/x), other writers (install/dd/rsync/…) and script indirection;
-// upgrade to shell parsing/a sandbox if those bypasses must be closed.
+// shortcut: the outside-write scan is best effort: heredoc bodies and command
+// substitution are not parsed, and paths behind unknown variables ($DIR/x) cannot
+// be judged. Upgrade to a real shell parser or a sandbox if those bypasses must be closed.
 
 // fetch is deliberately allowed: it only updates remote-tracking refs, never the user's branch or worktree.
 const GIT_BLOCK = /\bgit(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*\s+(commit|push|pull|reset|checkout|switch|branch|merge|rebase|restore|clean|worktree|update-ref|cherry-pick|revert|tag|am|apply|stash|gc|prune|reflog)\b/i;
-// The attached -t alternative requires preceding whitespace so a path component
-// ending in "t" (my-project/, my-first/) is not mistaken for a -t flag token.
-const OUTSIDE_WRITE = /\b(rm|mv|cp|mkdir|touch|tee|ln)\b[^;&|]*(?:\s|--[A-Za-z][\w-]*=|-[A-Za-z]=|\s-[A-Za-z]*t)['"]*(\/|\.\.['"]*(?:\/|(?=$|[\s;&|)'"`])))/;
 const HOLD = /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b|curl[^|;&]*\|\s*(sudo\s+)?(ba)?sh\b|wget[^|;&]*\|\s*(ba)?sh\b|\bnpm\s+publish\b/;
 const LOCK = /\b(npm|pnpm|yarn|bun)\s+(install|ci|publish|test|run\s+build|run\s+test)\b|\bnpx\s+(?:--yes\s+)?prisma\s+(migrate|db)\b|\bdocker(\s+compose)?\s+/;
 const SHELL_WRAP = /(?:^|[\s;&|`(])(?:(?:bash|sh|zsh|dash)\s+-c|eval)\s+(['"])([\s\S]*?)\1/i;
@@ -825,13 +822,189 @@ function unwrap(command: string): string {
   return s;
 }
 
+type ShellToken = { word: string } | { op: string };
+
+/** Split a command into words and operators, joining quoted pieces the way the shell does. */
+function shellTokens(command: string): ShellToken[] {
+  const out: ShellToken[] = [];
+  let word = "";
+  let hasWord = false;
+  const endWord = () => {
+    if (!hasWord) return;
+    out.push({ word });
+    word = "";
+    hasWord = false;
+  };
+  const op = (value: string) => { endWord(); out.push({ op: value }); };
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    if (c === "'" || c === '"') {
+      hasWord = true;
+      let j = i + 1;
+      for (; j < command.length && command[j] !== c; j++) {
+        if (c === '"' && command[j] === "\\" && j + 1 < command.length && '"\\$`'.includes(command[j + 1])) word += command[++j];
+        else word += command[j];
+      }
+      i = j;
+      continue;
+    }
+    if (c === "\\") {
+      hasWord = true;
+      if (i + 1 < command.length) word += command[++i];
+      continue;
+    }
+    if (c === " " || c === "\t" || c === "\r") { endWord(); continue; }
+    if (c === ";" || c === "\n") { op(";"); continue; }
+    if (c === "|") {
+      if (command[i + 1] === "|") { op("||"); i++; } else op("|");
+      continue;
+    }
+    if (c === "&") {
+      if (command[i + 1] === "&") { op("&&"); i++; }
+      else if (command[i + 1] === ">") {
+        endWord();
+        if (command[i + 2] === ">") { out.push({ op: "&>>" }); i += 2; }
+        else { out.push({ op: "&>" }); i++; }
+      } else op("&");
+      continue;
+    }
+    if (c === "(" || c === ")" || c === "`") { op(c); continue; }
+    if (c === ">" || c === "<") {
+      if (hasWord && /^\d+$/.test(word)) { word = ""; hasWord = false; } // fd prefix, e.g. 2>
+      endWord();
+      const n = command[i + 1];
+      let value = c;
+      if (c === ">") {
+        if (n === ">") { value = ">>"; i++; }
+        else if (n === "|") { value = ">|"; i++; }
+        else if (n === "&") { value = ">&"; i++; }
+        else if (n === "<") { value = "<>"; i++; }
+      } else if (n === "<") {
+        value = "<<"; i++;
+        if (command[i + 1] === "<") { value = "<<<"; i++; }
+      } else if (n === "&") { value = "<&"; i++; }
+      else if (n === ">") { value = "<>"; i++; }
+      out.push({ op: value });
+      continue;
+    }
+    word += c;
+    hasWord = true;
+  }
+  endWord();
+  return out;
+}
+
+// /dev/null and the standard streams are writes that never touch the filesystem.
+const SAFE_WRITE = /^\/dev\/(?:null|stdout|stderr|tty|fd\/\d+)$|^\/proc\/self\/fd\/\d+$/;
+
+/** True when a write target names a place outside the project. Unknown variables are assumed local. */
+function outsidePath(raw: string): boolean {
+  if (!raw || raw === "-") return false;
+  if (raw.startsWith("~")) return true;
+  if (/^\$(?:HOME\b|\{HOME\})/.test(raw)) return true;
+  if (/^\$[{A-Za-z_]/.test(raw)) return false; // cannot resolve, e.g. $BUILD_DIR/dist
+  if (raw.startsWith("/")) return !SAFE_WRITE.test(raw);
+  let depth = 0;
+  for (const part of raw.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") { if (--depth < 0) return true; }
+    else depth++;
+  }
+  return false;
+}
+
+const ALL_TARGET = new Set(["rm", "rmdir", "mkdir", "touch", "tee", "chmod", "chown", "chgrp", "truncate", "shred", "unlink", "mkfifo", "mknod", "chattr"]);
+const DEST_LAST = new Set(["cp", "mv", "ln", "install", "rsync", "scp"]);
+const WRITE_COMMAND = new Set([...ALL_TARGET, ...DEST_LAST, "dd", "sed", "perl", "tar"]);
+const WRAPPER = new Set(["sudo", "doas", "env", "command", "builtin", "nohup", "time", "exec", "nice", "ionice", "stdbuf", "xargs", "timeout"]);
+
+/** The destination operand of cp/mv/ln/install-style commands (-t wins, else the last operand). */
+function destination(args: string[]): string | undefined {
+  const operands: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") { operands.push(...args.slice(i + 1)); break; }
+    if (a === "-t" || a === "--target-directory") return args[i + 1];
+    if (a.startsWith("--target-directory=")) return a.slice("--target-directory=".length);
+    const attached = /^-[A-Za-z]*t(.+)$/.exec(a);
+    if (attached) return attached[1];
+    if (!a.startsWith("-")) operands.push(a);
+  }
+  return operands.at(-1);
+}
+
+/** True when one simple command writes outside, judged by what each command does with its operands. */
+function commandWritesOutside(words: string[]): boolean {
+  let k = 0;
+  while (k < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[k])) k++;
+  let cmd = words[k];
+  let args = words.slice(k + 1);
+  if (WRAPPER.has(cmd)) {
+    const j = words.findIndex((w, idx) => idx > k && WRITE_COMMAND.has(w));
+    if (j < 0) return false;
+    cmd = words[j];
+    args = words.slice(j + 1);
+  }
+  if (!WRITE_COMMAND.has(cmd)) return false;
+  if (ALL_TARGET.has(cmd)) return args.some((a) => !a.startsWith("-") && outsidePath(a));
+  if (DEST_LAST.has(cmd)) {
+    if (cmd === "install" && args.some((a) => a === "--directory" || /^-[A-Za-z]*d/.test(a)))
+      return args.some((a) => !a.startsWith("-") && outsidePath(a));
+    const dest = destination(args);
+    return dest !== undefined && outsidePath(dest);
+  }
+  if (cmd === "dd") return args.some((a) => a.startsWith("of=") && outsidePath(a.slice(3)));
+  if (cmd === "sed" || cmd === "perl") {
+    const inPlace = args.some((a) => a === "--in-place" || /^-[A-Za-z]*i/.test(a));
+    return inPlace && args.some((a) => !a.startsWith("-") && outsidePath(a));
+  }
+  // tar writes outside through its extraction directory (-C) or, when creating, its archive (-f).
+  const creating = args.some((a) => a === "--create" || /^-[A-Za-z]*c/.test(a));
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if ((a === "-C" || a === "--directory") && outsidePath(args[i + 1] ?? "")) return true;
+    if (/^-[A-Za-z]*C$/.test(a) && outsidePath(args[i + 1] ?? "")) return true;
+    if (a.startsWith("--directory=") && outsidePath(a.slice("--directory=".length))) return true;
+    if (/^-[A-Za-z]*C./.test(a) && outsidePath(a.slice(a.indexOf("C") + 1))) return true;
+    if (!creating) continue;
+    if ((a === "-f" || a === "--file") && outsidePath(args[i + 1] ?? "")) return true;
+    if (/^-[A-Za-z]*f$/.test(a) && outsidePath(args[i + 1] ?? "")) return true;
+    if (a.startsWith("--file=") && outsidePath(a.slice("--file=".length))) return true;
+    if (/^-[A-Za-z]*f./.test(a) && outsidePath(a.slice(a.indexOf("f") + 1))) return true;
+  }
+  return false;
+}
+
+const SEPARATOR = new Set([";", "&&", "||", "|", "&", "(", ")", "`"]);
+const WRITE_REDIRECT = new Set([">", ">>", ">|", "&>", "&>>", "<>"]);
+
+/** True when the command writes to a path outside the project, through operands or redirections. */
+function writesOutside(command: string): boolean {
+  const tokens = shellTokens(command);
+  let words: string[] = [];
+  const done = () => {
+    const hit = words.length > 0 && commandWritesOutside(words);
+    words = [];
+    return hit;
+  };
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if ("word" in t) { words.push(t.word); continue; }
+    if (SEPARATOR.has(t.op)) { if (done()) return true; continue; }
+    const target = tokens[i + 1];
+    if (WRITE_REDIRECT.has(t.op) && target && "word" in target && outsidePath(target.word)) return true;
+    if (target && "word" in target) i++; // the redirection's operand
+  }
+  return done();
+}
+
 export interface Classified { block?: string; hold?: boolean; lock?: boolean }
 
 export function classify(command: string): Classified {
   const inner = unwrap(command);
   if (GIT_BLOCK.test(command) || GIT_BLOCK.test(inner))
     return { block: "the user owns git history; Graphview never commits, pushes, pulls, resets, checks out, branches, tags, cleans or edits worktrees/refs" };
-  if (OUTSIDE_WRITE.test(command) || OUTSIDE_WRITE.test(inner))
+  if (writesOutside(command) || (inner !== command && writesOutside(inner)))
     return { block: "the command writes outside the project folder" };
   // Hold and lock are independent: an approved `npm publish` still waits for the graph's command lock.
   return {

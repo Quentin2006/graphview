@@ -594,4 +594,48 @@ setTimeout(() => process.exit(0), 500);
     const done = await waitDone("g");
     expect(done.nodes.a.status).toBe("done");
   }, 120_000);
+
+  it("blocks outside writes through redirection, extra writers and home paths, and allows outside sources", () => {
+    for (const cmd of [
+      "echo hi > /tmp/out",
+      "echo hi >> ../out",
+      "echo hi >/tmp/out",
+      "echo hi 2> /tmp/err",
+      "echo hi &> /tmp/out",
+      "echo ok\nrm /tmp/x",
+      'echo hi > "$HOME/out"',
+      "dd if=/dev/zero of=/tmp/x",
+      "sed -i s/a/b/ /etc/passwd",
+      "sed -ni 's/a/b/' /etc/passwd",
+      "chmod 777 /etc/hosts",
+      "truncate -s 0 /etc/hosts",
+      "install x /usr/local/bin/y",
+      "tar -xf a.tgz -C /",
+      "tar --directory=/tmp -xf a.tgz",
+      "tar -cf /tmp/x.tar dir",
+      "cp a $HOME/b",
+      "cp a ${HOME}/b",
+      "mv a ~/b",
+      "tee /etc/x",
+      "cp -t /tmp/x a",
+      "sudo rm /tmp/x",
+    ]) expect(classify(cmd).block, cmd).toMatch(/outside the project/);
+    for (const cmd of [
+      "echo hi > /dev/null",
+      "echo hi > /dev/null 2>&1",
+      "echo hi 2>/dev/null",
+      "echo hi > out.txt",
+      "cp /etc/hosts ./h", // the source may be outside; the write lands in the project
+      "cp /tmp/a ./b",
+      "mv /etc/hosts local.txt",
+      "ln -s /etc/passwd link",
+      "dd if=/dev/zero of=out.bin",
+      "sed s/a/b/ /etc/passwd", // read-only without -i
+      "sed -i s/a/b/ notes.txt",
+      "tar -xf a.tgz",
+      "tar -xf a.tgz -C ./sub",
+      "tar -cf out.tar dir",
+      "echo rm /tmp/x", // echo is not a writer
+    ]) expect(classify(cmd).block, cmd).toBeUndefined();
+  });
 });

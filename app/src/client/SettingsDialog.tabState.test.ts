@@ -14,8 +14,8 @@ const endpoint = {
   models: [{ id: "m1" }], hasKey: false,
 };
 const settingsView: SettingsView = {
-  architectModel: null, defaultNodeModel: null, titleModel: null,
-  effective: { architectModel: null, defaultNodeModel: null, titleModel: null },
+  architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null,
+  effective: { architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null },
   modelsRefreshedAt: null, ready: false, customEndpoints: [endpoint],
 };
 const project = { id: "project-a", name: "Project A", path: "/home/user/a", isDefault: true, missing: false };
@@ -54,7 +54,7 @@ beforeEach(() => {
     if (url === "/api/settings/webhook") return json({ webhookConfigured: false });
     if (url === "/api/providers") return json([]);
     if (url === "/api/projects") return json([project]);
-    if (url === "/api/skills") return json([]);
+    if (url === "/api/global/skills") return json([]);
     if (url.endsWith("/skills/project")) return json([]);
     return json({});
   });

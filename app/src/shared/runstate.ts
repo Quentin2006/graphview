@@ -1,6 +1,7 @@
 // Live run state: durable in the engine's SQLite database, never written to graph.json.
 
 import type { NodeKind } from "./types.ts";
+import type { NodeOrigin, RunLineage } from "./lineage.ts";
 
 export type NodeStatus = "waiting" | "running" | "done" | "failed" | "skipped" | "held" | "needs-user";
 export type GraphStatus = "draft" | "running" | "paused" | "done" | "attention" | "finished";
@@ -24,6 +25,10 @@ export interface LaneInfo {
   imageHash?: string;
   /** sha256 of the run config (image, mounts, env file, ports) the container was created with. */
   fingerprint?: string;
+  /** Worker this lane runs on; absent = local (this machine). */
+  workerId?: string;
+  /** Placement epoch: bumped on every re-placement so a stale worker's writes are rejected. */
+  epoch?: number;
 }
 
 /** One model's token/cost totals. `costTotal` is the catalog cost (pi-ai `cost.total`). */
@@ -43,10 +48,28 @@ export type NodeUsage = ModelUsage & {
   known: boolean;
 };
 
+/** One continuous stretch of work on a node. An attempt can span pause → resume, so timing uses segments, not attempts. */
+export type RunSegment = {
+  /** 1-based attempt this segment belongs to. */
+  attempt: number;
+  /** ISO. */
+  startedAt: string;
+  /** ISO; absent while the segment is still open. */
+  endedAt?: string;
+  endReason?: "done" | "failed" | "needs-user" | "paused" | "superseded" | "interrupted";
+  conversationId?: number | null;
+};
+
 export interface LiveNode {
   status: NodeStatus;
   /** The node's Pi conversation, null before it starts. */
   conversationId: number | null;
+  /** ISO of the node's first start (kept across retries); absent on old runs. */
+  startedAt?: string;
+  /** Timing segments, oldest first (capped; the oldest are dropped first). */
+  segments?: RunSegment[];
+  /** True when the segment cap dropped older segments. */
+  segmentsTruncated?: boolean;
   finishedAt?: string;
   summary?: string;
   /** Files the node's declared outputs resolved to, recorded at completion. */
@@ -101,6 +124,9 @@ export interface LiveNode {
   isolation?: NodeIsolation;
   /** Lane id and container used by this node (container nodes). */
   lane?: string;
+  /** Worker this node's lane runs on and its display label; absent = local. */
+  workerId?: string;
+  workerLabel?: string;
   /** Mirrored token usage (archived conversations folded in). Absent on old runs / never-started nodes. */
   usage?: NodeUsage;
   /** "warn" when this node's totalTokens passed the tokenWarnAt run setting. Stop is graph-level only. */
@@ -110,6 +136,8 @@ export interface LiveNode {
   checkpointLastSha?: string | null;
   /** True when the user stopped this single node; it stays waiting until Retry/Resume. */
   stopped?: boolean;
+  /** Set when this node's result was seeded from a continued run or a grafted donor. */
+  origin?: NodeOrigin;
 }
 
 export type LiveInboxKind = "question" | "held" | "failed" | "raise";
@@ -172,9 +200,15 @@ export type GraphPrInfo = {
 
 export interface LiveRunState {
   status: GraphStatus;
+  /** Identifies one logical run (one RunDoc lifetime); absent on old runs. */
+  runId?: string;
+  /** ISO of the run's first start; absent on old runs. */
+  startedAt?: string;
   nodes: Record<string, LiveNode>;
   inbox: LiveInboxItem[];
   graphPr?: GraphPrInfo;
+  /** Identity of this run's lineage: where it was continued from. Absent on legacy runs. */
+  lineage?: RunLineage;
   /** Lanes created for this run, keyed by lane id. Optional on old runs. */
   lanes?: Record<string, LaneInfo>;
   /** Notes added by the engine (uncommitted changes left out, container port recreate, image rebuild, ...). */
@@ -188,6 +222,10 @@ export interface LiveRunState {
   usage?: NodeUsage;
   /** Graph token budget: warn past tokenWarnAt, stop past tokenStopAt (both 0 = off). */
   budget?: "warn" | "stop";
+  /** Auto-replan summary; the queued batch and proposal text stay in the run doc. */
+  replan?: { pending: number; active: boolean; plans: number; added: number };
+  /** Node-proposal summary (text is not part of the polled view). */
+  proposalCounts?: { pending: number };
   /** Active per-"provider/model" quota cooldown ends (ISO), keyed by model ref. */
   providerCooldowns?: Record<string, string>;
 }

@@ -1,0 +1,11 @@
+{
+  "name": "Sticky notes",
+  "nodes": [
+    { "name": "Manual Trigger", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+    { "name": "Work", "type": "n8n-nodes-base.set", "parameters": {} },
+    { "name": "Release Notes", "type": "n8n-nodes-base.stickyNote", "parameters": { "content": "Deploy only after the release notes are approved." } }
+  ],
+  "connections": {
+    "Manual Trigger": { "main": [[{ "node": "Work", "type": "main", "index": 0 }]] }
+  }
+}

@@ -5957,12 +5957,22 @@ Do the work now.`;
       const discardConv = rec.conversationId !== null && finalConv !== rec.conversationId ? rec.conversationId : null;
       const foldedMain = discardConv !== null ? await foldedArchivedUsage(name, node, discardConv) : null;
       const childFolds = new Map<string, NodeUsage>();
+      const resetChildren: Array<[string, NodeRunRec]> = [];
       if (graph && ["done", "failed", "needs-user"].includes(rec.status)) {
         for (const e of withoutBackEdges(graph).edges) {
           const child = doc.nodes[e.to];
-          if (e.from === node && child?.kind === "condition" && child.conversationId !== null)
+          if (e.from !== node || child?.kind !== "condition") continue;
+          if (child.conversationId !== null)
             childFolds.set(e.to, await foldedArchivedUsage(name, e.to, child.conversationId));
+          if (child.status !== "running" && !child.loopPending) resetChildren.push([e.to, child]);
         }
+      }
+      // The commit below reopens these conditions and drops their conversation ids; a conversation
+      // that is still live (a check failure leaves a condition waiting mid-turn) must be stopped first.
+      for (const [id, child] of resetChildren) {
+        if (child.conversationId === null) continue;
+        markSuperseded(name, id, child.seq);
+        await abortConversation(child);
       }
       const retryModelKey = model && typeof model !== "string" ? formatModel(model) : null;
       // A parking commit can land between the snapshot above and this commit (the resolver is parked
@@ -5987,6 +5997,9 @@ Do the work now.`;
             const childFold = childFolds.get(e.to);
             if (childFold) { child.usageArchived = childFold; child.usage = childFold; }
             reuseConversation(child, null);
+            // A new submission: the aborted conversation's seq was superseded above.
+            child.seq += 1;
+            child.notifyKey = `node.${e.to}.${child.seq}`;
             child.submitted = false;
             child.inputsMerged = false;
             child.mergeConflict = null;

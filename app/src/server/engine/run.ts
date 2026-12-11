@@ -511,9 +511,15 @@ export function normalizeAskOptions(raw: unknown): { options?: Array<string | As
 export const askOptionIds = (options?: Array<string | AskOption>): string[] =>
   (options ?? []).map((o) => (typeof o === "string" ? o : o.id));
 
+/** Which irreversible cleanup is in flight, recorded before it starts so a restart can finish it. */
+export type CleanupIntent = { kind: "finish" | "reset" | "forget"; previousStatus: GraphStatus };
+
 export type RunDocState = {
   runTaskId: number | null;
   status: GraphStatus;
+  /** Set before lanes/branches are deleted and cleared once the new status is durable. A run with an
+   *  intent must not be resumed: reconcile completes the cleanup after a crash. */
+  cleanup: CleanupIntent | null;
   /** Increments with every sleep the run task commits; a retry pokes the current key. */
   pokeSeq: number;
   nodes: Record<string, NodeRunRec>;
@@ -581,7 +587,7 @@ export type NodeProposalRec = {
 
 export const RunDoc = defineDocFamily<RunDocState, string>({
   kind: "gv.run", version: 1, scope: "session", family: true,
-  initial: () => ({ runTaskId: null, status: "paused" as const, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false, providerCooldowns: {} }),
+  initial: () => ({ runTaskId: null, status: "paused" as const, cleanup: null, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false, providerCooldowns: {} }),
   checkpointWhen: () => false,
 });
 
@@ -766,6 +772,8 @@ export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, pr
   const full: RunDocState = {
     runTaskId: doc.runTaskId ?? null,
     status: doc.status ?? "paused",
+    cleanup: doc.cleanup && ["finish", "reset", "forget"].includes(doc.cleanup.kind)
+      ? { kind: doc.cleanup.kind, previousStatus: doc.cleanup.previousStatus ?? "paused" } : null,
     pokeSeq: doc.pokeSeq ?? 0,
     nodes: Object.fromEntries(Object.entries(doc.nodes ?? {}).map(([id, r]) => [id, normalizeNodeRec(r, id, projectDir)])),
     inbox: doc.inbox ?? [],
@@ -5308,6 +5316,72 @@ Do the work now.`;
     };
   };
 
+  /** Irreversible run cleanup. Idempotent: a restart re-runs it from the durable intent. */
+  async function cleanupRun(name: string, kind: CleanupIntent["kind"], doc: Pick<RunDocState, "forks"> | undefined) {
+    await removeGraphContainers(name);
+    if (kind === "forget") {
+      if (legacyHostTests()) await removeLegacyWorktrees(name, doc?.forks ?? {}, projectDir, worktreeRoot);
+      else await removeGraphLanes(dataDir, projectDir, name);
+    } else {
+      await removeGraphLanes(dataDir, projectDir, name);
+    }
+    const cleanup = await deleteGraphBranches({ hostRepo: projectDir, graph: name, runner: gitRunner });
+    if (kind === "forget") {
+      for (const [key, handle] of [...laneHandles]) {
+        if (laneKeyGraph(key) === name) { await handle.remove().catch(() => {}); laneHandles.delete(key); }
+      }
+      locks.delete(name);
+    }
+    return cleanup;
+  }
+
+  /** Record the cleanup intent before anything irreversible: a crash after this point is recoverable. */
+  async function beginCleanup(name: string, kind: CleanupIntent["kind"], previousStatus: GraphStatus): Promise<void> {
+    await harness.commit(async (tx) => {
+      const d = await runDoc(tx, name);
+      d.cleanup = { kind, previousStatus };
+    }, ctx);
+  }
+
+  /** Test-only crash window between the irreversible cleanup and the status commit (GV_TEST_CRASH_AT precedent). */
+  const crashAfterCleanup = (): void => {
+    if (testMode() && process.env.GV_TEST_CRASH_AT === "after-cleanup") throw new Error("test crash after cleanup");
+  };
+
+  /** Retire the run state, its node indexes and (if held) the lock, keeping graph.json and the Architect. */
+  async function retireRun(name: string, doc: RunDocState): Promise<void> {
+    for (const rec of Object.values(doc.nodes)) { await abortConversation(rec); }
+    const hasLock = (await harness.snapshot(LockDoc, name, ctx)) !== undefined;
+    await harness.commit(async (tx) => {
+      for (const rec of Object.values(doc.nodes)) {
+        if (rec.conversationId !== null) await tx.retireDoc(NodeIndex, String(rec.conversationId));
+      }
+      await tx.retireDoc(RunDoc, name);
+      if (hasLock) await tx.retireDoc(LockDoc, name);
+    }, ctx);
+  }
+
+  /** Finish a cleanup that a crash interrupted, instead of resuming a run whose lanes are gone. */
+  async function recoverCleanup(name: string, doc: RunDocState): Promise<void> {
+    const intent = doc.cleanup!;
+    const cleanup = await cleanupRun(name, intent.kind, doc);
+    if (intent.kind === "finish") {
+      await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        d.status = "finished";
+        d.finishedAt = new Date().toISOString();
+        d.previousStatus = intent.previousStatus;
+        d.lanes = {};
+        d.cleanup = null;
+        if (!cleanup.ok) d.notes = [...d.notes, cleanup.error];
+      }, ctx);
+      await lockFor(name).reconcile(ctx);
+      return;
+    }
+    const latest = await readRun(name);
+    if (latest) await retireRun(name, latest);
+  }
+
   const api: RunApi = {
     setHarness(h: Harness): void {
       harness = h;
@@ -5317,6 +5391,9 @@ Do the work now.`;
     async startRun(name) {
       const unrunnable = await unrunnableReason(name);
       if (unrunnable) return { ok: false, error: unrunnable };
+      const pendingCleanup = (await readRun(name))?.cleanup;
+      if (pendingCleanup)
+        return { ok: false, error: `the graph is still finishing a ${pendingCleanup.kind} cleanup; restart the server to complete it` };
       // Reopen is the only way out of `finished`: starting would leave finishedAt/previousStatus behind.
       if ((await readRun(name))?.status === "finished") return { ok: false, error: FINISHED_START_ERROR };
       const graphForGit = await readGraph(name);
@@ -6063,30 +6140,20 @@ Do the work now.`;
     },
 
     async forgetGraph(name) {
-      const doc = await readRun(name);
+      let doc = await readRun(name);
       if (doc) {
         // Scheduler first, so it cannot start another node while the sessions are stopped.
         if (doc.runTaskId) await harness.abortTask(doc.runTaskId as never, ctx).catch(() => {});
         for (const rec of Object.values(doc.nodes)) { await abortConversation(rec); }
-        const hasLock = (await harness.snapshot(LockDoc, name, ctx)) !== undefined;
-        await harness.commit(async (tx) => {
-          for (const rec of Object.values(doc.nodes)) {
-            if (rec.conversationId !== null) await tx.retireDoc(NodeIndex, String(rec.conversationId));
-          }
-          await tx.retireDoc(RunDoc, name);
-          if (hasLock) await tx.retireDoc(LockDoc, name);
-        }, ctx);
+        await beginCleanup(name, "forget", doc.status);
+        doc = (await readRun(name)) ?? doc;
       }
-      // Mirror finishGraph's cleanup order: containers (this project's graph labels) first,
-      // then lane dirs, then gv/<graph>/* branches — a recreated graph must not reuse a stale branch tip.
-      await removeGraphContainers(name);
-      if (legacyHostTests()) await removeLegacyWorktrees(name, doc?.forks ?? {}, projectDir, worktreeRoot);
-      else await removeGraphLanes(dataDir, projectDir, name);
-      await deleteGraphBranches({ hostRepo: projectDir, graph: name, runner: gitRunner });
-      for (const [key, handle] of [...laneHandles]) {
-        if (laneKeyGraph(key) === name) { await handle.remove().catch(() => {}); laneHandles.delete(key); }
-      }
-      locks.delete(name);
+      // Intent first, then containers (this project's graph labels), lane dirs and gv/<graph>/*
+      // branches: a crash in between is finished by reconcile, never left as orphaned branches.
+      await cleanupRun(name, "forget", doc);
+      crashAfterCleanup();
+      const latest = await readRun(name);
+      if (latest) await retireRun(name, latest);
       evictGraphCaches(name);
     },
 
@@ -6108,15 +6175,16 @@ Do the work now.`;
       }
       const current = await readRun(name);
       const previous: GraphStatus = current?.status ?? doc.status;
-      await removeGraphContainers(name);
-      await removeGraphLanes(dataDir, projectDir, name);
-      const cleanup = await deleteGraphBranches({ hostRepo: projectDir, graph: name, runner: gitRunner });
+      await beginCleanup(name, "finish", previous);
+      const cleanup = await cleanupRun(name, "finish", current ?? doc);
+      crashAfterCleanup();
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         d.status = "finished";
         d.finishedAt = new Date().toISOString();
         d.previousStatus = previous;
         d.lanes = {};
+        d.cleanup = null;
         if (!cleanup.ok) d.notes = [...d.notes, cleanup.error];
       }, ctx);
       // The run's conversations are no longer live: release their file roots (a reopen re-sets them on start).
@@ -6139,22 +6207,12 @@ Do the work now.`;
         if (!guard.ok) return { ok: false, error: "cannot reset: there is unsaved work", unsaved: guard.unsaved };
       }
       const previous: GraphStatus = doc.status;
-      await removeGraphContainers(name);
-      await removeGraphLanes(dataDir, projectDir, name);
-      const cleanup = await deleteGraphBranches({ hostRepo: projectDir, graph: name, runner: gitRunner });
+      await beginCleanup(name, "reset", previous);
+      const cleanup = await cleanupRun(name, "reset", doc);
+      crashAfterCleanup();
       // Retire RunDoc/NodeIndex/LockDoc but KEEP graph.json and Architect conversation (like forgetGraph).
       const docForRetire = await readRun(name);
-      if (docForRetire) {
-        for (const rec of Object.values(docForRetire.nodes)) { await abortConversation(rec); }
-        const hasLock = (await harness.snapshot(LockDoc, name, ctx)) !== undefined;
-        await harness.commit(async (tx) => {
-          for (const rec of Object.values(docForRetire.nodes)) {
-            if (rec.conversationId !== null) await tx.retireDoc(NodeIndex, String(rec.conversationId));
-          }
-          await tx.retireDoc(RunDoc, name);
-          if (hasLock) await tx.retireDoc(LockDoc, name);
-        }, ctx);
-      }
+      if (docForRetire) await retireRun(name, docForRetire);
       evictGraphCaches(name);
       return { ok: true, previousStatus: previous, ...(!cleanup.ok ? { warning: cleanup.error } : {}) };
     },
@@ -6259,6 +6317,9 @@ Do the work now.`;
         const name = d.name;
         try {
           const doc = await readRun(name);
+          // A crash between the irreversible cleanup and the status commit: finish it before anything
+          // can resume a run whose lanes and branches are already gone.
+          if (doc?.cleanup) { await recoverCleanup(name, doc); continue; }
           const graph = await readGraph(name);
           for (const rec of Object.values(doc?.nodes ?? {})) if (rec.milestoneResolver) liveResolverDirs.add(rec.milestoneResolver.parentDir);
           // The Architect's background turn did not survive the restart: those raises are the user's now.

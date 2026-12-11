@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { runSettings } from "./settings.ts";
 import { chmod, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,26 +10,37 @@ import {
   attachLaneContainer,
   buildRunArgs,
   cachedPodman,
+  cachedRuntime,
   canonicalMountPath,
   containerFingerprint,
+  DOCKER_PROFILE,
+  DOCKER_SETUP,
   detectPodman,
+  detectRuntime,
   dockerfileHash,
+  dockerUnavailableReason,
   ensureImage,
   inspectLane,
   type LaneHandle,
   laneContainerName,
   listGraphviewContainers,
+  makeSystemRunner,
   parseListening,
   parsePortMap,
+  PODMAN_PROFILE,
   reapStaleContainers,
+  remoteDockerHost,
   resetPodmanCache,
   resolveCanonicalMounts,
+  resolveRuntime,
   runEphemeralCheck,
+  runtimeProfile,
   startLaneContainer,
   systemPodmanRunner,
   type CliResult,
   type CliRunner,
 } from "./podman.ts";
+import { fakePodman } from "../testing/fakeruntime.ts";
 
 const run = promisify(execFile);
 const tempDirs: string[] = [];
@@ -75,6 +87,7 @@ describe("buildRunArgs", () => {
       "--label", "graphview.graph=g",
       "--label", "graphview.lane=l",
       "--label", "graphview.project=p",
+      "--label", "graphview.runtime=podman",
       "--label", "graphview.server=s1",
       "--env-file", "/project/.graph/container.env",
       "-v", "/tmp/lane:/tmp/lane:rw",
@@ -117,7 +130,7 @@ describe("buildRunArgs", () => {
 
   it("honors an explicit port list and builds stable lane names", () => {
     expect(buildRunArgs({ name: "n", image: "i", laneDir: "/l", workdir: "/l", mounts: [], labels: {}, publishedPorts: [3000] }))
-      .toEqual(["run", "-d", "--name", "n", "-v", "/l:/l:rw", "-w", "/l", "-p", "127.0.0.1::3000", "--init", "i", "sleep", "infinity"]);
+      .toEqual(["run", "-d", "--name", "n", "--label", "graphview.runtime=podman", "-v", "/l:/l:rw", "-w", "/l", "-p", "127.0.0.1::3000", "--init", "i", "sleep", "infinity"]);
     expect(laneContainerName("abc123", "my graph", "lane/1")).toBe("gv-abc123-my-graph-lane-1");
   });
 });
@@ -325,7 +338,7 @@ describe("ensureImage", () => {
     expect(first.rebuilt).toBe(true);
     expect(calls[0]).toEqual(["image", "exists", first.tag]);
     expect(calls[1]?.[0]).toBe("build");
-    await readFile(join(data, "images", first.hash, "built"), "utf8");
+    await readFile(join(data, "images", "podman", first.hash, "built"), "utf8");
 
     const cached = await ensureImage({ projectDir: project, bundledDockerfile, dataDir: data, runner: async () => ok("") });
     expect(cached).toEqual({ ok: true, tag: first.tag, hash: first.hash, rebuilt: false });
@@ -354,7 +367,7 @@ describe("ensureImage", () => {
     expect(result.hash).toBe(dockerfileHash(threaded));
     expect(result.tag).toBe(`graphview-${dockerfileHash(threaded)}`);
     expect(result.rebuilt).toBe(true);
-    expect(await readFile(join(data, "images", result.hash, "Dockerfile"), "utf8")).toBe(threaded);
+    expect(await readFile(join(data, "images", "podman", result.hash, "Dockerfile"), "utf8")).toBe(threaded);
     expect(calls[1]?.[0]).toBe("build");
 
     await writeFile(join(project, ".graph", "Dockerfile"), threaded, "utf8");
@@ -538,6 +551,242 @@ describe("runEphemeralCheck", () => {
   });
 });
 
+describe("runtimeProfile (Podman vs Docker dialect)", () => {
+  it("spells only the divergent verbs per runtime; Podman's argv is unchanged", () => {
+    const podman = runtimeProfile("podman");
+    expect(podman.detectArgs()).toEqual(["version", "--format", "{{.Client.Version}}"]);
+    expect(podman.imageExistsArgs("graphview-abc")).toEqual(["image", "exists", "graphview-abc"]);
+    expect(podman.containerExistsArgs("ctr")).toEqual(["container", "exists", "ctr"]);
+    expect(podman.topArgs("ctr")).toEqual(["top", "ctr", "-o", "user,pid,ppid,args"]);
+    expect(podman.userArgs).toBeUndefined();
+    expect(podman.extraEnv).toBeUndefined();
+
+    const docker = runtimeProfile("docker");
+    // The Docker client answers with the daemon down, so detection asks the SERVER.
+    expect(docker.detectArgs()).toEqual(["version", "--format", "{{.Server.Version}}"]);
+    expect(docker.imageExistsArgs("graphview-abc")).toEqual(["image", "inspect", "graphview-abc"]);
+    expect(docker.containerExistsArgs("ctr")).toEqual(["container", "inspect", "ctr"]);
+    expect(docker.topArgs("ctr")).toEqual(["top", "ctr", "-o", "user,pid,ppid,args"]);
+  });
+
+  it("adds --user and a writable HOME only for rootful Docker", () => {
+    const rootful = runtimeProfile("docker", { dockerRootless: false });
+    const rootless = runtimeProfile("docker", { dockerRootless: true });
+    const unknown = runtimeProfile("docker");
+    // Docker's --tmpfs is noexec by default; HOME-installed tools need exec, and 1777 stays writable.
+    expect(rootful.userArgs).toEqual(["--user", `${process.getuid!()}:${process.getgid!()}`, "--tmpfs", "/tmp/graphview-home:rw,exec,mode=1777", "-e", "HOME=/tmp/graphview-home"]);
+    expect(rootless.userArgs).toBeUndefined();
+    // Unknown probe result is treated as rootful: --user can only fix ownership.
+    expect(unknown.userArgs).toEqual(rootful.userArgs);
+    expect(runtimeProfile("podman").userArgs).toBeUndefined();
+  });
+
+  it("forwards DOCKER_* only to Docker and only when asked", () => {
+    expect(runtimeProfile("docker", { forwardDockerEnv: true }).extraEnv).toEqual(["DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT"]);
+    expect(DOCKER_PROFILE.extraEnv).toEqual(["DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT"]);
+    expect(runtimeProfile("docker").extraEnv).toBeUndefined();
+    expect(PODMAN_PROFILE.extraEnv).toBeUndefined();
+  });
+
+  it("refuses a remote Docker daemon but accepts a local socket or none", () => {
+    expect(remoteDockerHost({ HOME: "/nonexistent" })).toBeUndefined();
+    expect(remoteDockerHost({ DOCKER_HOST: "unix:///run/user/1000/docker.sock" })).toBeUndefined();
+    expect(remoteDockerHost({ DOCKER_HOST: "tcp://10.0.0.2:2375" })).toBe("tcp://10.0.0.2:2375");
+    expect(remoteDockerHost({ DOCKER_HOST: "ssh://user@host" })).toBe("ssh://user@host");
+    expect(dockerUnavailableReason({ HOME: "/nonexistent" })).toBeUndefined();
+    expect(dockerUnavailableReason({ DOCKER_HOST: "tcp://10.0.0.2:2375" })).toMatch(/remote Docker daemon/);
+  });
+
+  it("refuses a remote daemon reached through a Docker context", async () => {
+    const root = await temp();
+    const configDir = join(root, "docker");
+    const writeContext = async (name: string, host?: string) => {
+      const meta = join(configDir, "contexts", "meta", createHash("sha256").update(name).digest("hex"));
+      await mkdir(meta, { recursive: true });
+      if (host) await writeFile(join(meta, "meta.json"), JSON.stringify({ Name: name, Endpoints: { docker: { Host: host } } }), "utf8");
+    };
+    await writeContext("remote", "ssh://user@host");
+    await writeContext("local", "unix:///run/user/1000/docker.sock");
+    await writeFile(join(configDir, "config.json"), JSON.stringify({ currentContext: "remote" }), "utf8");
+    // The active context (from DOCKER_CONFIG/HOME) is enough to reach a remote daemon.
+    expect(remoteDockerHost({ DOCKER_CONFIG: configDir })).toBe("ssh://user@host");
+    expect(dockerUnavailableReason({ DOCKER_CONFIG: configDir })).toMatch(/remote Docker daemon/);
+    // DOCKER_CONTEXT overrides the configured context; a local one is accepted.
+    expect(remoteDockerHost({ DOCKER_CONFIG: configDir, DOCKER_CONTEXT: "local" })).toBeUndefined();
+    await writeContext("broken");
+    expect(remoteDockerHost({ DOCKER_CONFIG: configDir, DOCKER_CONTEXT: "broken" })).toBe("context:broken");
+    // HOME selects the config dir when DOCKER_CONFIG is unset.
+    expect(remoteDockerHost({ HOME: root })).toBeUndefined();
+  });
+
+  it("ignores a non-string currentContext instead of throwing", async () => {
+    const configDir = join(await temp(), "docker");
+    await mkdir(configDir, { recursive: true });
+    for (const currentContext of [42, { name: "remote" }, null, ["remote"], true]) {
+      await writeFile(join(configDir, "config.json"), JSON.stringify({ currentContext }), "utf8");
+      expect(() => remoteDockerHost({ DOCKER_CONFIG: configDir }), JSON.stringify(currentContext)).not.toThrow();
+      expect(remoteDockerHost({ DOCKER_CONFIG: configDir })).toBeUndefined();
+    }
+  });
+});
+
+describe("detectRuntime", () => {
+  it("caches per runtime and clears both with resetPodmanCache", async () => {
+    const { runner, calls } = fakeRunner([ok("6.2.1\n"), ok("29.10.1\n"), ok('["name=rootless"]\n')]);
+    resetPodmanCache();
+    expect(await detectRuntime("podman", runner)).toMatchObject({ runtime: "podman", available: true, version: "6.2.1" });
+    expect(await detectRuntime("docker", runner)).toMatchObject({ runtime: "docker", available: true, version: "29.10.1", rootless: true });
+    // Both cached: no further calls.
+    await detectRuntime("podman", runner);
+    await detectRuntime("docker", runner);
+    expect(calls).toHaveLength(3);
+    expect(cachedRuntime("podman")?.version).toBe("6.2.1");
+    expect(cachedRuntime("docker")?.rootless).toBe(true);
+    resetPodmanCache();
+    expect(cachedPodman()).toBeUndefined();
+    expect(cachedRuntime("docker")).toBeUndefined();
+  });
+
+  it("classifies Docker's two-step probe: daemon unreachable vs socket permission denied", async () => {
+    resetPodmanCache();
+    const down = fakeRunner([fail("failed to connect to the docker API at unix:///nonexistent.sock: no such file or directory", 1)]);
+    expect(await detectRuntime("docker", down.runner, true)).toMatchObject({ available: false, daemonDown: true });
+    expect(await detectRuntime("docker", down.runner, true)).not.toMatchObject({ permissionDenied: true });
+    const denied = fakeRunner([fail("permission denied while trying to connect to the docker API at unix:///docker.sock", 1)]);
+    // A permission failure is its own class, not also "daemon down".
+    expect(await detectRuntime("docker", denied.runner, true)).toMatchObject({ available: false, permissionDenied: true });
+    expect((await detectRuntime("docker", denied.runner, true)).daemonDown).toBeUndefined();
+    // A missing binary is neither: it is an install problem.
+    const missing = fakeRunner([fail("docker: command not found", 127)]);
+    expect(await detectRuntime("docker", missing.runner, true)).toMatchObject({ available: false });
+    expect((await detectRuntime("docker", missing.runner, true)).daemonDown).toBeUndefined();
+    // Docker's detection asks the server version, never the client one.
+    expect(down.calls[0]).toEqual(["version", "--format", "{{.Server.Version}}"]);
+  });
+
+  it("reports Docker's setup, including the root-equivalence warning", () => {
+    expect(DOCKER_SETUP.commands.arch).toContain("pacman -S docker");
+    expect(DOCKER_SETUP.commands.debian).toContain("apt install docker.io");
+    expect(DOCKER_SETUP.commands.fedora).toContain("dnf install docker");
+    expect(DOCKER_SETUP.commands.macos).toContain("brew install --cask docker");
+    expect(DOCKER_SETUP.daemonHint).toMatch(/daemon/i);
+    expect(DOCKER_SETUP.securityHint).toMatch(/root-equivalent/);
+  });
+});
+
+describe("resolveRuntime", () => {
+  it("auto prefers Podman, and falls back to Docker when Podman is missing", async () => {
+    resetPodmanCache();
+    // Both available: Podman wins.
+    const both = fakePodman();
+    const pref = await resolveRuntime("auto", { runner: both.runner, env: {} });
+    expect(pref.ok && pref.runtime).toBe("podman");
+    resetPodmanCache();
+    // Podman missing, Docker present: auto falls through to Docker.
+    const dockerOnly = fakePodman({ runtime: "docker" });
+    const fallbackRunner: CliRunner = async (args, opts) =>
+      args[0] === "version" && args[2] === "{{.Client.Version}}" ? { ok: false, code: 127, stdout: "", stderr: "podman: command not found" } : dockerOnly.runner(args, opts);
+    const fell = await resolveRuntime("auto", { runner: fallbackRunner, env: {} });
+    expect(fell.ok && fell.runtime).toBe("docker");
+  });
+
+  it("an explicit runtime never silently falls back", async () => {
+    resetPodmanCache();
+    const docker = fakePodman({ runtime: "docker" });
+    const dockerMissing: CliRunner = async (args, opts) =>
+      args[0] === "version" && args[2] === "{{.Server.Version}}" ? { ok: false, code: 1, stdout: "", stderr: "Cannot connect to the Docker daemon" } : docker.runner(args, opts);
+    const explicit = await resolveRuntime("docker", { runner: dockerMissing, env: {} });
+    expect(explicit.ok).toBe(false);
+    if (!explicit.ok) expect(explicit.error).toMatch(/^docker is not available/);
+    resetPodmanCache();
+    // Neither runtime: auto reports both, and a remote Docker daemon is refused before any call.
+    const neither: CliRunner = async () => ({ ok: false, code: 127, stdout: "", stderr: "command not found" });
+    const none = await resolveRuntime("auto", { runner: neither, env: {} });
+    expect(none.ok).toBe(false);
+    if (!none.ok) expect(none.error).toMatch(/neither Podman nor Docker is available: Podman: .*; Docker: /);
+    resetPodmanCache();
+    const remote = await resolveRuntime("docker", { runner: docker.runner, env: { DOCKER_HOST: "ssh://user@host" } });
+    expect(remote.ok).toBe(false);
+    if (!remote.ok) expect(remote.error).toMatch(/remote Docker daemon/);
+  });
+});
+
+describe("fakePodman runtime dialects", () => {
+  it("answers Docker's version, image inspect and container inspect; defaults stay Podman", async () => {
+    const docker = fakePodman({ runtime: "docker" });
+    expect(await docker.runner(["version", "--format", "{{.Server.Version}}"], {})).toMatchObject({ ok: true, stdout: "29.10.1\n" });
+    expect(await docker.runner(["image", "inspect", "x"], {})).toMatchObject({ ok: true });
+    expect(await docker.runner(["container", "inspect", "x"], {})).toMatchObject({ ok: false, code: 1 });
+    const podman = fakePodman();
+    expect(await podman.runner(["version", "--format", "{{.Client.Version}}"], {})).toMatchObject({ ok: true, stdout: "6.2.1\n" });
+    expect(await podman.runner(["container", "exists", "x"], {})).toMatchObject({ ok: false, code: 125 });
+  });
+});
+
+describe("Docker user mapping in run args", () => {
+  const base = { name: "n", image: "i", laneDir: "/l", workdir: "/l", mounts: [], labels: {}, publishedPorts: [] };
+
+  it("Podman emits nothing new; rootful Docker adds --user and HOME", () => {
+    const podman = buildRunArgs({ ...base, profile: runtimeProfile("podman") });
+    expect(podman).toEqual(buildRunArgs(base));
+    const rootful = buildRunArgs({ ...base, profile: runtimeProfile("docker", { dockerRootless: false }) });
+    const uid = process.getuid!();
+    expect(rootful.slice(0, 9)).toEqual(["run", "-d", "--name", "n", "--user", `${uid}:${process.getgid!()}`, "--tmpfs", "/tmp/graphview-home:rw,exec,mode=1777", "-e"]);
+    expect(rootful).toContain("HOME=/tmp/graphview-home");
+    // Rootless Docker: the namespace already maps the host user.
+    expect(buildRunArgs({ ...base, profile: runtimeProfile("docker", { dockerRootless: true }) })).not.toContain("--user");
+  });
+
+  it("the fingerprint differs across runtimes and with the user mapping", () => {
+    // The runtime label is stamped by buildRunArgs, so even a rootless Docker lane (no --user)
+    // mismatches Podman without the caller labelling anything.
+    const podman = containerFingerprint({ ...base, profile: runtimeProfile("podman") });
+    const dockerRootful = containerFingerprint({ ...base, profile: runtimeProfile("docker", { dockerRootless: false }) });
+    const dockerRootless = containerFingerprint({ ...base, profile: runtimeProfile("docker", { dockerRootless: true }) });
+    expect(new Set([podman, dockerRootful, dockerRootless]).size).toBe(3);
+  });
+
+  it("stamps graphview.runtime on the container at start, visible to inspection", async () => {
+    const fake = fakePodman({ runtime: "docker" });
+    const profile = runtimeProfile("docker", { dockerRootless: false });
+    const started = await startLaneContainer({
+      name: "ctr", image: "img", laneDir: "/lane", workdir: "/lane", mounts: [], labels: {},
+      runner: fake.runner, publishedPorts: [], profile,
+    });
+    expect(started.ok).toBe(true);
+    expect((await inspectLane("ctr", fake.runner, profile)).labels["graphview.runtime"]).toBe("docker");
+  });
+});
+
+describe("ensureImage per runtime", () => {
+  it("namespaces the stamp and lock per runtime and uses each runtime's exists verb", async () => {
+    const root = await temp();
+    const bundled = join(root, "Dockerfile");
+    await writeFile(bundled, "FROM debian:stable-slim\n", "utf8");
+    const data = join(root, "data");
+    const podman = fakeRunner([fail("no such image"), ok("built\n")]);
+    const p = await ensureImage({ projectDir: root, bundledDockerfile: bundled, dataDir: data, runner: podman.runner });
+    expect(p.ok).toBe(true);
+    if (!p.ok) return;
+    expect(podman.calls[0]).toEqual(["image", "exists", p.tag]);
+    await readFile(join(data, "images", "podman", p.hash, "built"), "utf8");
+    const docker = fakeRunner([
+      fail("Error response from daemon: No such image", 1), ok("built\n"),
+    ]);
+    const d = await ensureImage({ projectDir: root, bundledDockerfile: bundled, dataDir: data, runner: docker.runner, profile: runtimeProfile("docker", { dockerRootless: true }) });
+    expect(d.ok).toBe(true);
+    if (!d.ok) return;
+    // Same Dockerfile content, its own stamp: the Podman hint never feeds the Docker check.
+    expect(d.hash).toBe(p.hash);
+    expect(docker.calls[0]).toEqual(["image", "inspect", d.tag]);
+    await readFile(join(data, "images", "docker", d.hash, "built"), "utf8");
+    expect(docker.calls.some((c) => c[0] === "build")).toBe(true);
+    // Once Docker's image exists, its own stamp is reused (the per-runtime check is authoritative).
+    const cached = await ensureImage({ projectDir: root, bundledDockerfile: bundled, dataDir: data, runner: async () => ok("[]\n"), profile: runtimeProfile("docker", { dockerRootless: true }) });
+    expect(cached).toEqual({ ok: true, tag: d.tag, hash: d.hash, rebuilt: false });
+  });
+});
+
 describe("inspection parsing", () => {
   it("parses podman top, ss -ltnpH and podman port into inspection JSON with reachability", async () => {
     const top = "PID PPID USER COMM ARGS\n12 1 root node node server.js\n34 1 root bash bash -c sleep\n";
@@ -576,6 +825,23 @@ describe("inspection parsing", () => {
     ]);
     expect(parsePortMap("3000/tcp -> 0.0.0.0:0\n")).toEqual([{ containerPort: 3000, hostPort: null, hostIp: "0.0.0.0" }]);
     expect(parsePortMap("")).toEqual([]);
+  });
+
+  it("reads a Docker lane through the same parser (spike fixture shape)", async () => {
+    const fake = fakePodman({ runtime: "docker" });
+    await fake.runner(["run", "-d", "--name", "ctr", "--label", "graphview.lane=l", "img", "sleep", "infinity"], {});
+    const result = await inspectLane("ctr", fake.runner, runtimeProfile("docker"));
+    expect(result.status).toBe("running");
+    expect(result.labels).toEqual({ "graphview.lane": "l" });
+    // Docker prints USER PID PPID COMMAND; the header-agnostic parser still maps it.
+    expect(result.processes[0]).toMatchObject({ PID: "1", COMMAND: "sleep" });
+    expect(result.published).toEqual([{ containerPort: 3000, hostPort: 49153, hostIp: "127.0.0.1" }]);
+    expect(fake.calls.find((c) => c[0] === "top")).toEqual(["top", "ctr", "-o", "user,pid,ppid,args"]);
+  });
+
+  it("parses a null label map (Podman's no-label inspect output) as {}", async () => {
+    const { runner } = fakeRunner([ok('"running"\n"img"\nnull\n')]);
+    expect((await inspectLane("ctr", runner)).labels).toEqual({});
   });
 });
 

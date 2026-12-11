@@ -107,11 +107,11 @@ describe("settings + models with nothing configured", () => {
     const s = await call<SettingsView>("GET", "/settings");
     expect(s.status).toBe(200);
     expect(s.body).toEqual({
-      architectModel: null, defaultNodeModel: null, titleModel: null,
+      architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null,
       modelsRefreshedAt: null,
       prBackend: "auto", hostReview: "ask", workers: [], run: defaultRunSettings(),
       podmanAvailable: expect.any(Boolean),
-      effective: { architectModel: null, defaultNodeModel: null, titleModel: null }, ready: false, customEndpoints: [],
+      effective: { architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null }, ready: false, customEndpoints: [],
     });
     expect((await call<ModelOption[]>("GET", "/models")).body).toEqual([]);
     const providers = (await call<ProviderStatus[]>("GET", "/providers")).body;
@@ -179,16 +179,16 @@ describe("isolation settings and Podman status", () => {
 
   it("serves, updates, resets and validates the global run settings", async () => {
     expect((await call<RunSettings>("GET", "/settings/run")).body).toEqual(defaultRunSettings());
-    const put = await call<RunSettings>("PUT", "/settings/run", { maxAttempts: 4, parallelCap: 3, loopBudget: 7, mergeNeedsApproval: false, publishedPorts: [3000, 5173] });
+    const put = await call<RunSettings>("PUT", "/settings/run", { maxAttempts: 4, parallelCap: 3, globalParallelCap: 50, loopBudget: 7, mergeNeedsApproval: false, publishedPorts: [3000, 5173] });
     expect(put.status).toBe(200);
-    expect(put.body).toMatchObject({ maxAttempts: 4, parallelCap: 3, loopBudget: 7, mergeNeedsApproval: false, publishedPorts: [3000, 5173], raiseAfter: 3 });
+    expect(put.body).toMatchObject({ maxAttempts: 4, parallelCap: 3, globalParallelCap: 50, loopBudget: 7, mergeNeedsApproval: false, publishedPorts: [3000, 5173], raiseAfter: 3 });
     // The accessor every engine limit reads sees the change at once.
-    expect(runSettings()).toMatchObject({ maxAttempts: 4, parallelCap: 3, loopBudget: 7, publishedPorts: [3000, 5173] });
+    expect(runSettings()).toMatchObject({ maxAttempts: 4, parallelCap: 3, globalParallelCap: 50, loopBudget: 7, publishedPorts: [3000, 5173] });
     expect((await call<SettingsView>("GET", "/settings")).body.run).toMatchObject({ maxAttempts: 4, loopBudget: 7 });
     // PUT /settings takes the same patch under `run`; null resets one key.
     const viaSettings = await call<SettingsView>("PUT", "/settings", { run: { maxAttempts: null, raiseAfter: 5, loopBudget: null } });
     expect(viaSettings.body.run).toMatchObject({ maxAttempts: 10, raiseAfter: 5, loopBudget: 10, parallelCap: 3 });
-    for (const bad of [{ maxAttempts: 0 }, { maxAttempts: 1.5 }, { parallelCap: 1000 }, { raiseAfter: "3" }, { loopBudget: 0 }, { loopBudget: 101 }, { loopBudget: 1.5 }, { loopBudget: "7" }, { mergeNeedsApproval: "yes" },
+    for (const bad of [{ maxAttempts: 0 }, { maxAttempts: 1.5 }, { parallelCap: 1000 }, { globalParallelCap: 0 }, { globalParallelCap: 1001 }, { raiseAfter: "3" }, { loopBudget: 0 }, { loopBudget: 101 }, { loopBudget: 1.5 }, { loopBudget: "7" }, { mergeNeedsApproval: "yes" },
       { publishedPorts: [80] }, { publishedPorts: [3000, 3000] }, { resumeDelaysMs: [] }, { resumeDelaysMs: [-1] }, { nope: 1 }]) {
       const res = await call("PUT", "/settings/run", bad);
       expect(res.status, JSON.stringify(bad)).toBe(400);
@@ -222,13 +222,15 @@ describe("isolation settings and Podman status", () => {
 describe("PUT /settings", () => {
   it("saves roles, null clears, bad input is a 400 with {errors}", async () => {
     await call("POST", "/endpoints", endpointBody({ keyless: true }));
-    const ok = await call<SettingsView>("PUT", "/settings", { architectModel: "my-gateway/other", titleModel: "my-gateway/free-model" });
+    const ok = await call<SettingsView>("PUT", "/settings", { architectModel: "my-gateway/other", titleModel: "my-gateway/free-model", subagentModel: "my-gateway/other" });
     expect(ok.status).toBe(200);
-    expect(ok.body).toMatchObject({ architectModel: "my-gateway/other", titleModel: "my-gateway/free-model", defaultNodeModel: null });
+    expect(ok.body).toMatchObject({ architectModel: "my-gateway/other", titleModel: "my-gateway/free-model", subagentModel: "my-gateway/other", defaultNodeModel: null });
     expect(ok.body.effective.defaultNodeModel).toBe("my-gateway/other"); // node falls back to architect
+    expect(ok.body.effective.subagentModel).toBe("my-gateway/other");
     expect((await call<SettingsView>("PUT", "/settings", { titleModel: null })).body.titleModel).toBeNull();
+    expect((await call<SettingsView>("PUT", "/settings", { subagentModel: null })).body.subagentModel).toBeNull();
 
-    for (const bad of [{ architectModel: "nonsense" }, { architectModel: 7 }, { titleModel: "my-gateway/ghost" }]) {
+    for (const bad of [{ architectModel: "nonsense" }, { architectModel: 7 }, { titleModel: "my-gateway/ghost" }, { subagentModel: "my-gateway/ghost" }]) {
       const r = await call("PUT", "/settings", bad);
       expect(r.status).toBe(400);
       expect(Array.isArray(r.body.errors) && r.body.errors.length).toBeTruthy();

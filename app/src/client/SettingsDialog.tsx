@@ -736,6 +736,7 @@ const ROLES: RoleDef[] = [
   { role: "defaultNodeModel", label: "Default agent model", help: "Default for nodes without their own.", autoLabel: "Auto" },
   { role: "architectModel", label: "Architect model", help: "Default for new Architect chats.", autoLabel: "Auto" },
   { role: "titleModel", label: "Title model", help: "Names new graphs.", autoLabel: "Same as Default agent model" },
+  { role: "subagentModel", label: "Subagent model", help: "Model for subagents a node spawns.", autoLabel: "Savant (auto)" },
 ];
 
 function relativeTime(timestamp: string): string {
@@ -876,7 +877,7 @@ function ModelsTab({ settings, models, onSettings, onChanged, focusAccount = nul
         )}
         {settings && models.length > 0 && ROLES.slice(0, 2).map(renderRole)}
         {settings && models.length > 0 && (
-          <details className="set-run-advanced"><summary>Advanced</summary>{renderRole(ROLES[2]!)}</details>
+          <details className="set-run-advanced"><summary>Advanced</summary>{ROLES.slice(2).map(renderRole)}</details>
         )}
       </div>
       <div id="settings-models-endpoints" className="set-model-subsec">
@@ -1708,7 +1709,7 @@ const automationWhen = (iso: string | null): string => {
 };
 
 /** Scheduled graph runs for the selected project: list, toggle, run now, delete, and a create form. */
-function AutomationsTab({ projectId, projectName }: { projectId: string; projectName?: string | null }) {
+export function AutomationsTab({ projectId, projectName }: { projectId: string; projectName?: string | null }) {
   const [records, setRecords] = useState<AutomationRecord[] | null>(null);
   const [templates, setTemplates] = useState<LibrarySummary[]>([]);
   const [templatesLoaded, setTemplatesLoaded] = useState(false);
@@ -1793,6 +1794,7 @@ function AutomationsTab({ projectId, projectName }: { projectId: string; project
       await deleteAutomation(projectId, rec.id);
       setConfirm(null);
       setRecords((cur) => cur?.filter((r) => r.id !== rec.id) ?? null);
+      if (editingId === rec.id) clearForm(); // the form must not keep saving to a deleted id
     } catch (e) { setError(settingsErrText(e)); }
     finally { setBusyId(null); }
   };

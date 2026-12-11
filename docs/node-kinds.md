@@ -235,7 +235,7 @@ All run-time constants move to **Settings tab → Run** (`settings.json`, global
 
 ```jsonc
 {
-  "maxAttempts": 10, "raiseAfter": 3, "loopBudget": 10, "parallelCap": 2, "checkTimeoutSec": 600,
+  "maxAttempts": 10, "raiseAfter": 3, "loopBudget": 10, "parallelCap": 2, "globalParallelCap": 200, "checkTimeoutSec": 600,
   "mergeNeedsApproval": true, "replanOnDone": false, "allowNodeProposals": false,
   "resumeDelaysMs": [10000, 30000, 60000, 120000, 300000],
   "publishedPorts": [3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888],
@@ -252,6 +252,7 @@ All run-time constants move to **Settings tab → Run** (`settings.json`, global
   "uploadMaxBytes": 8388608, "maxAttachments": 5,
   "automationMaxRunsPerDay": 20,
   "stewardMaxScansPerDay": 4, "stewardTimeoutSec": 900,
+  "subagentTimeoutSec": 120, "subagentMaxSteps": 20, "warmPoolSize": 4,
   "tokenWarnAt": 0, "tokenStopAt": 0,
 
   "maxReplansPerRun": 12, "maxAddedNodesPerReplan": 3, "maxAddedNodesPerRun": 10,
@@ -268,7 +269,7 @@ Removed settings: `reviewRounds`, `reviewModel`.
 ## 7. Legacy Compatibility
 
 Existing `graph.json` files open normally:
-- Fields `parallelCap`, `maxAttempts`, `review`, `milestone.approve`, `milestone.scope` are **silently ignored** on load. In-progress graphs honor stored values from run doc.
+- Fields `parallelCap`, `maxAttempts`, `review`, `milestone.approve`, `milestone.scope` are **silently ignored** on load. In-progress graphs read the current global Run settings for `maxAttempts` and `parallelCap`; a run doc's stored per-node `maxAttempts` is only a fallback for old docs that lack it.
 - Graphs containing a `command` node, `timeoutSec`, `exitCodes` or `match` (on a node, edge or route) are marked **LEGACY**: displayed read-only with persistent note; **never runnable** under new model.
 - `propose_graph` rejects every removed field above.
 

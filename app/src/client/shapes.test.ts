@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Graph, GraphNode } from "../shared/types.ts";
-import { edgeShape, edgeShapeStyle, loopChannelX, loopEdgePath, nodeShape, shapeHalfWidth, shapePath, shapeTextInset, type EdgeShape, type NodeShape } from "./shapes.ts";
+import { edgeShape, edgeShapeStyle, LOOP_CHANNEL_STEP, LOOP_LABEL_MAX_W, loopChannelX, loopEdgePath, nodeShape, shapeHalfWidth, shapePath, shapeTextInset, type EdgeShape, type NodeShape } from "./shapes.ts";
 
 const n = (extra: Partial<GraphNode> = {}): GraphNode => ({
   id: "x", title: "X", prompt: "", input: { files: [] }, output: { files: [], summary: true }, ...extra,
@@ -130,7 +130,11 @@ describe("edge shapes", () => {
     expect([x, y]).toEqual([320, 200]); // label at channel midpoint
     // Channel sits clear of the rightmost card and steps per loop.
     expect(loopChannelX(500, 0)).toBe(548);
-    expect(loopChannelX(500, 2)).toBe(500 + 48 + 88);
+    expect(loopChannelX(500, 2)).toBe(500 + 48 + 2 * LOOP_CHANNEL_STEP);
+    // Labels are centered on their channel and render at most LOOP_LABEL_MAX_W
+    // wide, so adjacent channels must clear a full label width.
+    const [first, second] = [loopChannelX(500, 0), loopChannelX(500, 1)];
+    expect(second - LOOP_LABEL_MAX_W / 2).toBeGreaterThanOrEqual(first + LOOP_LABEL_MAX_W / 2);
     // Entry is horizontal from the right, never the target's top handle.
     expect(path.endsWith("L 240,130")).toBe(true);
     expect(path).not.toContain("V 130");

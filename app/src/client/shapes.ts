@@ -38,8 +38,15 @@ export function edgeShapeStyle(shape: EdgeShape): { path: EdgePathKind; startCap
   }
 }
 
+/** Widest a loop label can render (`.elabel` max-width in canvas.css). Keep the two in sync. */
+export const LOOP_LABEL_MAX_W = 220;
+/** Breathing room between two adjacent loop labels. */
+const LOOP_CHANNEL_GAP = 12;
+/** Center-to-center channel step: at least a full label, so adjacent labels never overlap. */
+export const LOOP_CHANNEL_STEP = LOOP_LABEL_MAX_W + LOOP_CHANNEL_GAP;
+
 /** Dedicated side channel for the nth loop edge: clear of the rightmost card. */
-export const loopChannelX = (rightEdge: number, index: number): number => rightEdge + 48 + index * 44;
+export const loopChannelX = (rightEdge: number, index: number): number => rightEdge + 48 + index * LOOP_CHANNEL_STEP;
 
 const n2 = (v: number) => Number(v.toFixed(2));
 

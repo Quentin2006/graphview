@@ -141,7 +141,7 @@
    11/zoom clamped to 9-13px (zoom 0.85 floor -> ~13px, 1 -> 11px, >=1.3 -> 9px). */
 .elabel {
   position: absolute; pointer-events: none;
-  max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; /* keep in sync with LOOP_LABEL_MAX_W in shapes.ts */
   padding: 0 6px; border-radius: var(--radius-xs);
   font-family: var(--font-mono); font-weight: 500; line-height: 1.45;
   font-size: clamp(9px, calc(11px / var(--rf-zoom, 1)), 13px); color: var(--muted);

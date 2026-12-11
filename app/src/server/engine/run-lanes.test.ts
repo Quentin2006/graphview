@@ -257,6 +257,94 @@ describe("lane engine", () => {
     expect((await waitDone("g")).nodes.a.status).toBe("done");
   }, 90_000);
 
+  it("refreshes a running host node's file roots when syncGraph removes a mount", async () => {
+    const mountDir = mkdtempSync(join(tmpdir(), "gv-mount-"));
+    await setup({ name: "g", goal: "host mount refresh", version: 1, edges: [], nodes: [
+      node("a", "ASK mount ready?; SUBMIT", [], {
+        isolation: "host",
+        mounts: [{ path: mountDir, mode: "rw", why: "test mount for the file tools" }],
+      }),
+    ] });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const ask = await until("question", async () => (await view("g"))?.inbox.find((i) => i.kind === "question"));
+    const convId = (await view("g"))!.nodes.a.conversationId!;
+    // The start path installs mount roots for host conversations too.
+    expect(getNodeFileRoots(convId)!.writeRoots).toContain(mountDir);
+    const graphPath = join(dir, ".graph", "g", "graph.json");
+    const g = JSON.parse(readFileSync(graphPath, "utf8")) as Graph;
+    g.nodes = g.nodes.map((n) => n.id === "a" ? { ...n, mounts: [] } : n);
+    writeFileSync(graphPath, JSON.stringify(g, null, 2));
+    await engine!.run.syncGraph("g");
+    expect(getNodeFileRoots(convId)!.writeRoots).not.toContain(mountDir);
+    expect(getNodeFileRoots(convId)!.readRoots).not.toContain(mountDir);
+    await engine!.run.answerQuestion("g", "a", ask.taskId!, "ready");
+    expect((await waitDone("g")).nodes.a.status).toBe("done");
+  }, 90_000);
+
+  it("re-reads the graph after ensureLaneRunning before installing file roots", async () => {
+    const mountDir = mkdtempSync(join(tmpdir(), "gv-mount-"));
+    const fake = await setup({ name: "g", goal: "stale graph guard", version: 1, edges: [], nodes: [
+      node("a", "ASK mount ready?; BASH echo first; BASH echo second; SUBMIT", [], {
+        mounts: [{ path: mountDir, mode: "rw", why: "test mount for the file tools" }],
+      }),
+    ] });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const ask = await until("question", async () => (await view("g"))?.inbox.find((i) => i.kind === "question"));
+    const convId = (await view("g"))!.nodes.a.conversationId!;
+    expect(getNodeFileRoots(convId)!.writeRoots).toContain(mountDir);
+    const graphPath = join(dir, ".graph", "g", "graph.json");
+    let fired = false;
+    const get = fake.containers.get.bind(fake.containers);
+    fake.containers.get = (name: string) => {
+      // The second BASH: execForNode already read the graph for this exec and ensureLaneRunning
+      // is now inspecting the lane. Removing the mount here is a concurrent syncGraph refresh.
+      if (!fired && fake.calls.at(-1)?.[0] === "inspect" && fake.execs.at(-1)?.at(-1) === "echo first") {
+        fired = true;
+        const g = JSON.parse(readFileSync(graphPath, "utf8")) as Graph;
+        g.nodes = g.nodes.map((n) => n.id === "a" ? { ...n, mounts: [] } : n);
+        writeFileSync(graphPath, JSON.stringify(g, null, 2));
+      }
+      return get(name);
+    };
+    await engine!.run.answerQuestion("g", "a", ask.taskId!, "ready");
+    expect((await waitDone("g")).nodes.a.status).toBe("done");
+    expect(fired).toBe(true);
+    expect(getNodeFileRoots(convId)!.writeRoots).not.toContain(mountDir);
+  }, 90_000);
+
+  it("refreshes file roots when an exec retries after the container stopped", async () => {
+    const mountDir = mkdtempSync(join(tmpdir(), "gv-mount-"));
+    const fake = await setup({ name: "g", goal: "retry refresh", version: 1, edges: [], nodes: [
+      node("a", "ASK mount ready?; BASH echo retry-refresh; SUBMIT", [], {
+        mounts: [{ path: mountDir, mode: "rw", why: "test mount for the file tools" }],
+      }),
+    ] });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const ask = await until("question", async () => (await view("g"))?.inbox.find((i) => i.kind === "question"));
+    const convId = (await view("g"))!.nodes.a.conversationId!;
+    expect(getNodeFileRoots(convId)!.writeRoots).toContain(mountDir);
+    const graphPath = join(dir, ".graph", "g", "graph.json");
+    let fired = false;
+    const has = fake.containers.has.bind(fake.containers);
+    fake.containers.has = (name: string) => {
+      // The exec that will fail was just recorded. Change the graph behind the engine's back and
+      // stop the container, so the retry path re-resolves the lane and must refresh the roots.
+      if (!fired && fake.calls.at(-1)?.[0] === "exec" && fake.execs.at(-1)?.at(-1) === "echo retry-refresh") {
+        fired = true;
+        const g = JSON.parse(readFileSync(graphPath, "utf8")) as Graph;
+        g.nodes = g.nodes.map((n) => n.id === "a" ? { ...n, mounts: [] } : n);
+        writeFileSync(graphPath, JSON.stringify(g, null, 2));
+        fake.containers.get(name)!.stopped = true;
+      }
+      return has(name);
+    };
+    await engine!.run.answerQuestion("g", "a", ask.taskId!, "ready");
+    expect((await waitDone("g")).nodes.a.status).toBe("done");
+    expect(fired).toBe(true);
+    expect(getNodeFileRoots(convId)!.writeRoots).not.toContain(mountDir);
+    expect(getNodeFileRoots(convId)!.readRoots).not.toContain(mountDir);
+  }, 90_000);
+
   it("releases a condition child's file roots when a parent retry resets it", async () => {
     await setup({ name: "g", goal: "child roots", version: 1,
       edges: [

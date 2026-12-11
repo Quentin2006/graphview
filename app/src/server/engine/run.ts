@@ -2197,8 +2197,10 @@ export function createRunEngine(opts: RunEngineOptions): {
       if (!graph) throw new Error("The graph is unreadable.");
       handle = await ensureLaneRunning(name, graph, rec.lane, rec.workspaceDir);
       // The lane's mount set was just (re)resolved and the container recreated on a change: keep
-      // the file tools' roots in step with it (a mount can be added or removed mid-run).
-      await refreshNodeFileRoots(name, nodeId, rec, graph);
+      // the file tools' roots in step with it (a mount can be added or removed mid-run). Re-read
+      // the graph after the await: a concurrent syncGraph may have removed a mount meanwhile, and
+      // installing the pre-await roots would re-grant it.
+      await refreshNodeFileRoots(name, nodeId, rec);
     } catch (err) {
       return { ok: false, out: (err as Error).message, code: 125, killed: false, groupAlive: false };
     }
@@ -2211,7 +2213,13 @@ export function createRunEngine(opts: RunEngineOptions): {
       // Do not retry command failures or aborts, which may already have changed the working tree.
       const graph = await readGraph(name);
       if (graph && !signal?.aborted) {
-        try { result = await execute(await ensureLaneRunning(name, graph, rec.lane, rec.workspaceDir)); }
+        try {
+          const retry = await ensureLaneRunning(name, graph, rec.lane, rec.workspaceDir);
+          // The retry may have recreated the container from a changed mount set: refresh the
+          // file tools' roots too, otherwise a removed rw mount stays writable.
+          await refreshNodeFileRoots(name, nodeId, rec, graph);
+          result = await execute(retry);
+        }
         catch { /* return the original exec failure */ }
       }
     }
@@ -5673,8 +5681,8 @@ Do the work now.`;
       }, ctx);
       // Mounts drive the container file tools' confinement roots: apply the edited graph to running
       // conversations now, not only at their next start (a removed rw mount must stop being writable).
+      // Both container and host conversations get mount roots at start, so refresh both.
       for (const [id, rec] of Object.entries((await readRun(name))?.nodes ?? {})) {
-        if (rec.isolation !== "container") continue;
         await refreshNodeFileRoots(name, id, rec, graph).catch((e) => {
           console.warn(`[graphview] graph "${name}": file roots for node "${id}" not refreshed: ${(e as Error).message ?? String(e)}`);
         });

@@ -7,8 +7,10 @@
 ### Graph root
 
 ```jsonc
-{ "name": string, "goal": string, "version": integer, "defaultModel": string?, "nodes": Node[], "edges": Edge[] }
+{ "name": string, "goal": string, "version": integer, "defaultModel": string?, "services": Service[]?, "nodes": Node[], "edges": Edge[] }
 ```
+
+`services` declares seeded sidecars (`{ "kind": "postgres" | "redis", "seed"?: string }`, at most one per kind and 2 total). A `seed` is a repo-relative literal file path (no glob or directory; `.sql` for postgres). Services need at least one container agent or join and are rejected on host nodes.
 
 A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate.ts` ships at [`docs/schemas/graph.schema.json`](schemas/graph.schema.json). Paste `"$schema": "../../docs/schemas/graph.schema.json"` (relative to `.graph/<name>/graph.json`) at the top of a hand-edited `graph.json` for editor autocomplete; the app ignores the extra field — `checkShape` rejects unknown fields only inside mounts, conditions and routes, and there is no egress/network field on nodes or edges. Graph-wide rules (cycles, fork/join closure, upstream-produced inputs, overlapping parallel outputs, route/edge matching) are not expressible in JSON Schema and remain `validateGraph`'s job.
 

@@ -301,6 +301,14 @@ function checkMounts(value: unknown, w: string, errors: string[]): void {
   }
 }
 
+/** Why a service seed is not a literal file path, or null. Existence is checked when the lane starts. */
+function seedProblem(p: string): string | null {
+  if (!isLiteral(p)) return "must be a literal file path, not a glob";
+  const last = p.split(/[\\/]/).at(-1) ?? "";
+  if (last === "" || last === "." || last === "..") return "must name a file, not a directory";
+  return null;
+}
+
 /** Validate the graph-level services field; returns errors in the same style as checkShape. */
 function checkServices(value: unknown, errors: string[]): void {
   if (!Array.isArray(value)) {
@@ -318,7 +326,7 @@ function checkServices(value: unknown, errors: string[]): void {
     if (raw.seed !== undefined) {
       if (typeof raw.seed !== "string") errors.push(`${at}.seed must be a string`);
       else {
-        const problem = pathProblem(raw.seed);
+        const problem = pathProblem(raw.seed) ?? seedProblem(raw.seed);
         if (problem) errors.push(`${at}.seed ${problem}`);
         else if (raw.kind === "postgres" && !raw.seed.endsWith(".sql")) errors.push(`${at}.seed must end with .sql for postgres`);
       }

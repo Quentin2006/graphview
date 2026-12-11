@@ -1072,6 +1072,11 @@ describe("services", () => {
     expect(errs(withServices([svc("postgres", "seed.txt")])).join()).toMatch(/must end with \.sql/);
     expect(errs(withServices([svc("redis", "redis/commands.txt")]))).toEqual([]);
     expect(errs(withServices([{ kind: "redis", seed: 3 }])).join()).toMatch(/seed must be a string/);
+    // The seed is opened literally at lane start, so a glob or a directory is rejected here instead.
+    expect(errs(withServices([svc("postgres", "db/*.sql")])).join()).toMatch(/literal file path/);
+    expect(errs(withServices([svc("redis", "redis/")])).join()).toMatch(/name a file/);
+    expect(errs(withServices([svc("redis", ".")])).join()).toMatch(/name a file/);
+    expect(errs(withServices([svc("redis", "redis/.")])).join()).toMatch(/name a file/);
   });
 
   it("rejects services with host nodes or without a container agent/join", () => {

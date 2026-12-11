@@ -4,7 +4,7 @@ import type { Graph, GraphNode } from "../shared/types.ts";
 import type { SkillProposal, SkillSummary } from "../shared/skills.ts";
 import type { LibrarySummary } from "../shared/library.ts";
 import { diffGraph, lineDiff } from "../shared/graphdiff.ts";
-import { graphAccessFlags } from "./proposalDiff.ts";
+import { graphAccessFlags, type AccessFlag } from "./proposalDiff.ts";
 import { PlanDiagram } from "./PlanDiagram.tsx";
 import type { ArchitectAction, GraphPrInfo, LiveInboxItem, LiveNode } from "../shared/runstate.ts";
 import { nodeKind, validateGraph } from "../shared/validate.ts";
@@ -674,7 +674,12 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
   // Server validation errors arrive as "header:\n- one\n- two": render each bullet as its own list line.
   const errorLines = (e: string): string[] => (e.includes("\n- ") ? e.split(/\n- /).map((s) => s.trim()).filter(Boolean) : [e]);
   const toggleWarnings = () => { setShowWarnings((v) => !v); if (!inProposed) onReview?.(); };
-  const jumpToWarning = (id: string) => { if (onJumpToNode) onJumpToNode(id); else toggleWarnings(); };
+  // Service flags are graph-wide (id "service:<kind>"), not a node: toggle the warning list instead of selecting "service".
+  const flagNodeId = (f: AccessFlag) => f.kind === "service" ? null : f.id.split(":")[0]!;
+  const jumpToWarning = (f: AccessFlag) => {
+    const id = flagNodeId(f);
+    if (id && onJumpToNode) onJumpToNode(id); else toggleWarnings();
+  };
 
   return (
     <aside className="panel" id="panel-chat" role="tabpanel" aria-labelledby="panel-tab-chat" hidden={hidden} aria-hidden={hidden || undefined} style={hidden ? { display: "none" } : undefined}>
@@ -696,11 +701,11 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
               <PlanDiagram graph={proposal.graph} />
               <div className="chead"><I.Graph /><h4>Proposal v{proposal.graph.version} — {proposalCounts}</h4></div>
               {accessWarnings > 0 && <>
-                <button type="button" className="pdiff-card-note" style={{ color: "var(--attention)", background: "none", border: "none", padding: 0, cursor: "pointer", font: "inherit", textAlign: "left" }} title="Show host-access warnings" aria-expanded={showWarnings} onClick={() => jumpToWarning(warningFlags[0]!.id.split(":")[0]!)}>⚠ {accessWarnings} host-access warning{accessWarnings === 1 ? "" : "s"} — review before applying</button>
+                <button type="button" className="pdiff-card-note" style={{ color: "var(--attention)", background: "none", border: "none", padding: 0, cursor: "pointer", font: "inherit", textAlign: "left" }} title="Show host-access warnings" aria-expanded={showWarnings} onClick={() => jumpToWarning(warningFlags[0]!)}>⚠ {accessWarnings} host-access warning{accessWarnings === 1 ? "" : "s"} — review before applying</button>
                 {showWarnings && <ul className="pdiff-card-warnings">{warningFlags.map((f) => {
-                  const nodeId = f.id.split(":")[0]!;
-                  const nodeTitle = proposal.graph.nodes.find((n) => n.id === nodeId)?.title ?? nodeId;
-                  return <li key={f.id}><button type="button" className="pdiff-card-note" style={{ background: "none", border: "none", padding: 0, cursor: "pointer", font: "inherit", textAlign: "left" }} onClick={() => jumpToWarning(nodeId)}>{nodeTitle}: {f.text} — {f.detail}</button></li>;
+                  const nodeId = flagNodeId(f);
+                  const nodeTitle = nodeId ? proposal.graph.nodes.find((n) => n.id === nodeId)?.title ?? nodeId : "Graph services";
+                  return <li key={f.id}><button type="button" className="pdiff-card-note" style={{ background: "none", border: "none", padding: 0, cursor: "pointer", font: "inherit", textAlign: "left" }} onClick={() => jumpToWarning(f)}>{nodeTitle}: {f.text} — {f.detail}</button></li>;
                 })}</ul>}
               </>}
               <div className="cactions">

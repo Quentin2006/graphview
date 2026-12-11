@@ -11,6 +11,12 @@
     "version": { "type": "integer", "minimum": 1 },
     "defaultModel": { "type": "string" },
     "parallelCap": false,
+    "services": {
+      "type": "array",
+      "maxItems": 2,
+      "items": { "$ref": "#/$defs/service" },
+      "description": "Seeded database/cache sidecars started in every lane. At most one per kind and 2 total (validator rules). Requires a container agent or join node; host nodes cannot reach them."
+    },
     "nodes": { "type": "array", "items": { "$ref": "#/$defs/node" } },
     "edges": { "type": "array", "items": { "$ref": "#/$defs/edge" } }
   },
@@ -159,6 +165,18 @@
         },
         "mode": { "enum": ["ro", "rw"] },
         "why": { "type": "string", "minLength": 8, "pattern": "\\s", "description": "A sentence: at least 8 characters containing a space (validator rule)." }
+      }
+    },
+    "service": {
+      "type": "object",
+      "required": ["kind"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "enum": ["postgres", "redis"] },
+        "seed": {
+          "type": "string",
+          "description": "Repo-relative literal seed file (no glob, no directory). Must end with .sql for postgres (validator rule)."
+        }
       }
     },
     "edge": {

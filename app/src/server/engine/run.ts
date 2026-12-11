@@ -1224,6 +1224,8 @@ export interface RunApi {
   close(): Promise<void>;
   /** Test-only: sizes of the process-lifetime caches, for the leak regression tests. */
   cacheStatsForTests?(): { lanes: number; hooks: number; superseded: number };
+  /** Test-only: internal fields of one node's run record that the live view does not expose. */
+  nodeRecordForTests?(name: string, node: string): Promise<{ seq: number; notifyKey: string | null; rewinding: boolean } | null>;
   setHarness(h: Harness): void;
   /** Podman-backed lanes for one graph, inspected fresh on every call. */
   containers(name: string): Promise<LaneInspection[] | null>;
@@ -5520,6 +5522,8 @@ Do the work now.`;
       }
       // Stop the old attempt (including parked tools) before changing the workspace.
       markSuperseded(name, node, rec.seq);
+      // Test-only: hold between the supersede mark and the abort so a test can land a rewind FIRST.
+      if (testMode() && process.env.GV_TEST_RETRY_HOLD_MS) await nap(Number(process.env.GV_TEST_RETRY_HOLD_MS) || 0);
       await abortConversation(rec);
       let freshNote: string | null = null;
       if (opts?.fresh && rec.lane && rec.branch && existsSync(join(rec.workspaceDir, ".git"))) {
@@ -5638,7 +5642,13 @@ Do the work now.`;
         if (d.status === "attention" || d.status === "done") d.status = "running";
         return true;
       }, ctx);
-      if (!committed) return { ok: false, error: `node "${node}" is being rewound — try again when it finishes` };
+      if (!committed) {
+        // Undo this retry's supersede mark: the rewind may roll the seq back, and a stale mark
+        // would make the node's next submission look superseded.
+        const key = `${name}/${node}`;
+        if (supersededSeqs.get(key) === rec.seq) supersededSeqs.delete(key);
+        return { ok: false, error: `node "${node}" is being rewound — try again when it finishes` };
+      }
       if (doc.status !== "paused") await wakeRun(name);
       return { ok: true };
     },
@@ -5820,27 +5830,27 @@ Do the work now.`;
         await wakeRun(name).catch(() => {});
         return { ok: false, error: `node "${node}" changed while rewind was starting; nothing was rewound. Pause the run and try again.` };
       }
-      // Clear this attempt's claim; guarded so a concurrent change is never clobbered. A rollback
-      // also restores the pre-claim seq/notify key (the node resumes exactly as before the attempt).
-      const endClaim = async (rollback: boolean): Promise<void> => {
+      // Drop this attempt's claim; guarded so a concurrent change is never clobbered. Restoring the
+      // pre-claim seq/notify key matters on every path: the claim key never receives a submission, so
+      // a node with `failure` would otherwise wait forever for a SubmissionSettled that never fires.
+      const endClaim = async (): Promise<void> => {
         await harness.commit(async (tx) => {
           const r = (await runDoc(tx, name)).nodes[node];
           if (!r || r.seq !== claimSeq || !r.rewinding) return;
-          if (rollback) { r.seq = seq0; r.notifyKey = rec.notifyKey; }
+          r.seq = seq0;
+          r.notifyKey = rec.notifyKey;
           r.rewinding = false;
         }, ctx).catch(() => {});
       };
-      let laneReset = false;
       try {
         const rewound = await rewindLane({ laneDir: rec.workspaceDir, sha: startSha, runner: gitRunner });
         if (!rewound.ok) {
           // Nothing was touched in the lane: roll the claim back so the node resumes as it was.
-          await endClaim(true);
+          await endClaim();
           unmarkSuperseded();
           await wakeRun(name).catch(() => {});
           return { ok: false, error: rewound.error };
         }
-        laneReset = true;
         const folded = rec.conversationId !== null ? await foldedArchivedUsage(name, node, rec.conversationId) : null;
         const committed = await harness.commit(async (tx) => {
           const d = await runDoc(tx, name);
@@ -5881,7 +5891,7 @@ Do the work now.`;
             const back = await rewindLane({ laneDir: rec.workspaceDir, sha: rec.checkpointLastSha, runner: gitRunner }).catch(() => ({ ok: false as const }));
             restore = back.ok ? "restored" : "failed";
           }
-          await endClaim(false);
+          await endClaim();
           unmarkSuperseded();
           await wakeRun(name).catch(() => {});
           const tree = restore === "restored" ? "the pre-rewind tree was restored"
@@ -5892,9 +5902,9 @@ Do the work now.`;
         await wakeRun(name).catch(() => {}); // a Run started during the git ops is parked on this claim
         return { ok: true };
       } catch (e) {
-        // A throw must not leave the node claimed forever: roll back if the lane is untouched,
-        // otherwise just drop the (dead) claim and let the next start re-checkpoint.
-        await endClaim(!laneReset);
+        // A throw must not leave the node claimed forever: drop the claim (restoring the pre-claim
+        // seq/notify key) and let the next start re-checkpoint if the lane was already reset.
+        await endClaim();
         unmarkSuperseded();
         await wakeRun(name).catch(() => {});
         throw e;
@@ -6241,6 +6251,11 @@ Do the work now.`;
 
     cacheStatsForTests: () => ({ lanes: laneCache.size, hooks: hookFired.size, superseded: supersededSeqs.size }),
 
+    nodeRecordForTests: async (name, node) => {
+      const r = (await readRun(name))?.nodes[node];
+      return r ? { seq: r.seq, notifyKey: r.notifyKey, rewinding: Boolean(r.rewinding) } : null;
+    },
+
     async close() {
       laneCache.clear();
       hookFired.clear();
@@ -6286,12 +6301,21 @@ Do the work now.`;
           if (doc) {
             // A rewind claim only means something while its rewind runs in this process. After a crash
             // (or a lost final commit) nothing is in flight, so a persisted claim must not block the
-            // node forever: clear it so the scheduler (or a later rewind) can start it again.
+            // node forever: clear it and restore the pre-claim seq/notify key. The claim key never
+            // receives a submission, so leaving it would park a failed node on a SubmissionSettled
+            // signal that never fires.
             const staleRewinds = Object.entries(doc.nodes)
               .filter(([id, rec]) => rec.rewinding && !rewindingInFlight.has(`${name}/${id}`)).map(([id]) => id);
             if (staleRewinds.length) await harness.commit(async (tx) => {
               const d = await runDoc(tx, name);
-              for (const id of staleRewinds) if (d.nodes[id]?.rewinding) d.nodes[id]!.rewinding = false;
+              for (const id of staleRewinds) {
+                const r = d.nodes[id];
+                if (!r?.rewinding) continue;
+                const prevSeq = Math.max(0, (r.seq ?? 0) - 1);
+                r.rewinding = false;
+                r.seq = prevSeq;
+                r.notifyKey = `node.${id}.${prevSeq}`;
+              }
             }, ctx);
             const raw = await harness.snapshot(RunDoc, name, ctx);
             const obsolete = Object.entries(doc.nodes).filter(([id, rec]) => {

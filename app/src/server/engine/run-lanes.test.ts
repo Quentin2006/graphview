@@ -74,7 +74,7 @@ afterEach(async () => {
   engine = undefined;
   app = undefined;
   vi.restoreAllMocks();
-  for (const k of ["GV_TEST_HOST_ISOLATION", "GV_TEST_FAKE_PODMAN", "GRAPHVIEW_DATA_DIR"]) delete process.env[k];
+  for (const k of ["GV_TEST_HOST_ISOLATION", "GV_TEST_FAKE_PODMAN", "GV_TEST_RETRY_HOLD_MS", "GRAPHVIEW_DATA_DIR"]) delete process.env[k];
 });
 
 const json = async (path: string, init?: RequestInit) => {
@@ -788,6 +788,7 @@ it("a rewind claim left by a crash is cleared on restart instead of blocking the
   expect((await post("/api/graphs/g/nodes/b/answer", { taskId: firstAsk.taskId, text: "go" })).status).toBe(200);
   await until("b asks pause", async () => openQuestion("pause?"));
   expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+  const before = (await engine!.run.nodeRecordForTests!("g", "b"))!;
   armed = true;
   const pending = post("/api/graphs/g/nodes/b/rewind").catch((e) => e);
   await Promise.race([gateHit, sleep(10_000).then(() => { throw new Error("rewind never reached its reset"); })]);
@@ -801,10 +802,60 @@ it("a rewind claim left by a crash is cleared on restart instead of blocking the
   const { models } = nodeModels();
   engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
   app = createApp({ projectDir: dir, engine, defaultModel: { provider: "faux", modelId: "faux-1" } });
+  // The claim bumped seq/notifyKey; reconcile must restore them. Leaving the claim key would park a
+  // failed node forever on a SubmissionSettled signal that no submission ever emits.
+  const afterRestart = (await engine!.run.nodeRecordForTests!("g", "b"))!;
+  expect(afterRestart.seq).toBe(before.seq);
+  expect(afterRestart.notifyKey).toBe(before.notifyKey);
   const rewound = await post("/api/graphs/g/nodes/b/rewind");
   expect(rewound.status).toBe(200);
   expect(rewound.body.live.nodes.b.status).toBe("waiting");
 }, 120_000);
+
+it("a retry that loses to a rewind claim drops its supersede mark", async () => {
+  let armed = false;
+  let notifyGate!: () => void;
+  let releaseGate!: () => void;
+  const gateHit = new Promise<void>((resolve) => { notifyGate = resolve; });
+  const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+  const realRunner = gitflow.systemGitRunner;
+  vi.spyOn(gitflow, "systemGitRunner").mockImplementation(async (args, cwd, env, opts) => {
+    if (armed && args[0] === "reset" && cwd.includes("lanes")) {
+      armed = false;
+      notifyGate();
+      await gate; // held after the claim commit, before the lane is reset
+    }
+    return realRunner(args, cwd, env, opts);
+  });
+  await setup({ name: "g", goal: "retry loses to rewind", version: 1, edges: [{ from: "a", to: "b", label: "b" }],
+    nodes: [
+      node("a", "WRITE out.txt|original; SUBMIT", ["out.txt"]),
+      node("b", "ASK before?; WRITE out.txt|modified; ASK pause?; SUBMIT", ["out.txt"]),
+    ] });
+  expect((await post("/api/graphs/g/run")).status).toBe(200);
+  const openQuestion = async (text: string) => (await view("g"))?.inbox.find((i) => i.kind === "question" && !i.resolved && i.node === "b" && i.text.includes(text));
+  const firstAsk = await until("b asks before", async () => openQuestion("before?"));
+  expect((await post("/api/graphs/g/nodes/b/answer", { taskId: firstAsk.taskId, text: "go" })).status).toBe(200);
+  await until("b asks pause", async () => openQuestion("pause?"));
+  expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+  // Call the engine directly: the HTTP routes serialize on the graph lock, but the scheduler and
+  // other callers can still race a retry with a rewind. Hold the retry between its supersede mark
+  // and its commit, then claim the node with a rewind.
+  process.env.GV_TEST_RETRY_HOLD_MS = "10000";
+  const retryPromise = engine!.run.retryNode("g", "b");
+  await sleep(1_500);
+  armed = true;
+  const rewindPromise = engine!.run.rewindNode("g", "b");
+  const outcome = await Promise.race([rewindPromise.then((r) => `rewind ${JSON.stringify(r)}`), gateHit.then(() => "gate"), sleep(10_000).then(() => "timeout")]);
+  if (outcome !== "gate") throw new Error(outcome);
+  const retried = await Promise.race([retryPromise, sleep(20_000).then(() => { throw new Error("retry did not finish"); })]);
+  expect(retried.ok).toBe(false);
+  if (!retried.ok) expect(retried.error).toMatch(/being rewound/);
+  // A stale mark would make the next submission at the rolled-back seq look superseded.
+  expect(engine!.run.cacheStatsForTests!().superseded).toBe(0);
+  releaseGate();
+  expect((await rewindPromise).ok).toBe(true);
+}, 60_000);
 
 it("a rewind that loses its final commit says what really happened to the tree", async () => {
   let armed = false;

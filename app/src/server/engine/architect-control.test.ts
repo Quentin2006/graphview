@@ -275,6 +275,21 @@ it("records pause, resume and notify_user in the action log; a refused action is
   expect(run.actions![1]).toMatchObject({ reasoning: "look at it" });
 });
 
+it("resume_run refuses a finished run instead of reopening it without clearing finishedAt/previousStatus", async () => {
+  const t = await setup(graphOf([fine()]));
+  await t.fixture.start();
+  expect((await t.fixture.done()).status).toBe("done");
+  expect((await t.fixture.engine.run.finishGraph(t.fixture.graph.name, true)).ok).toBe(true);
+  t.plan("resume_run", { reasoning: "keep going" });
+  await t.fixture.engine.sendMessage(t.architectId, "resume the run");
+  const result = await t.tool("resume_run");
+  expect(result.status).toBe("error");
+  expect(result.result).toContain("finished");
+  const view = await t.fixture.view();
+  expect(view.status).toBe("finished");
+  expect(view.finishedAt).toBeTruthy();
+});
+
 it("compacts the Architect conversation and never throws", async () => {
   const t = await setup(graphOf([fine()]));
   await t.fixture.engine.sendMessage(t.architectId, "Build the thing, keep it small");

@@ -5,7 +5,7 @@ import type { GraphNode } from "../../shared/types.ts";
 export function shellNode(id: string, script: string, files: string[] = [], inputs: string[] = [], extra: Partial<GraphNode> = {}): GraphNode {
   const b64 = Buffer.from(script, "utf8").toString("base64");
   return {
-    id, title: id, prompt: `DIRECTIVE: BASH printf %s ${b64} | base64 -d | bash; SUBMIT`,
+    id, title: id, prompt: `DIRECTIVE: BASH bash -c "$(base64 -d <<< ${b64})"; SUBMIT`,
     input: { files: inputs }, output: { files, summary: true }, ...extra,
   };
 }

@@ -8,6 +8,11 @@ import { initTheme } from "./theme.ts";
 
 initTheme();
 
+// The shell service worker is production-only: dev has no built shell to cache and tests never register it.
+if (import.meta.env.PROD && "serviceWorker" in navigator) {
+  window.addEventListener("load", () => { void navigator.serviceWorker.register("/sw.js"); });
+}
+
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <App />

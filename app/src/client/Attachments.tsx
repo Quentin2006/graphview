@@ -2,9 +2,44 @@ import "./attachments.css";
 import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ApiError } from "./api.ts";
+import { RUN_NUMBER_SPECS } from "../shared/settings.ts";
+import { humanizeBytes } from "./runSettings.ts";
 
-export const MAX_IMAGES = 5;
-export const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+/** Fallbacks until the run settings load (or if they fail to): the settings' own defaults. */
+export const MAX_IMAGES = RUN_NUMBER_SPECS.maxAttachments.default;
+export const MAX_IMAGE_BYTES = RUN_NUMBER_SPECS.uploadMaxBytes.default;
+
+/** The run settings that bound attachments (`maxAttachments` / `uploadMaxBytes` in Settings -> Run limits). */
+export interface AttachmentLimits {
+  maxAttachments?: number;
+  maxBytes?: number;
+}
+
+export interface AttachmentFileLike { name: string; type: string; size: number }
+
+const saneLimit = (n: number | undefined, fallback: number): number =>
+  typeof n === "number" && Number.isFinite(n) && n > 0 ? n : fallback;
+
+/** Files a composer may accept under `limits`, given how many are already attached, plus why the rest were refused. */
+export function selectAttachments<F extends AttachmentFileLike>(
+  files: Iterable<F>,
+  existingCount: number,
+  { maxAttachments, maxBytes }: AttachmentLimits,
+): { accepted: F[]; problems: string[] } {
+  const maxCount = saneLimit(maxAttachments, MAX_IMAGES);
+  const maxSize = saneLimit(maxBytes, MAX_IMAGE_BYTES);
+  let count = existingCount;
+  const accepted: F[] = [];
+  const problems: string[] = [];
+  for (const file of files) {
+    if (!IMAGE_TYPES.includes(file.type)) { problems.push(`${file.name || "That file"} is not a PNG, JPEG, WebP or GIF image.`); continue; }
+    if (file.size > maxSize) { problems.push(`${file.name || "That image"} is larger than ${humanizeBytes(maxSize)}.`); continue; }
+    if (count >= maxCount) { problems.push(`At most ${maxCount} images per message.`); break; }
+    count++;
+    accepted.push(file);
+  }
+  return { accepted, problems: [...new Set(problems)] };
+}
 export const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 export const IMAGE_ACCEPT = IMAGE_TYPES.join(",");
 
@@ -23,14 +58,16 @@ export interface UseAttachmentsOptions {
   upload: (file: Blob) => Promise<{ id: string }>;
   /** When set, adding images is refused with this message (e.g. the model has no vision). */
   blockedReason?: string | null;
+  /** Effective run-setting limits; the defaults apply when unset or not yet loaded. */
+  maxAttachments?: number;
+  maxBytes?: number;
 }
 
 const errMsg = (e: unknown): string => (e instanceof ApiError ? e.errors.join("; ") : e instanceof Error ? e.message : String(e));
-const mb = (n: number) => `${Math.round(n / 1024 / 1024)} MB`;
 let seq = 0;
 
 /** Pending screenshots of one composer: uploads start as soon as a file is added. */
-export function useAttachments({ upload, blockedReason }: UseAttachmentsOptions) {
+export function useAttachments({ upload, blockedReason, maxAttachments, maxBytes }: UseAttachmentsOptions) {
   const [items, setItems] = useState<PendingImage[]>([]);
   const [message, setMessage] = useState("");
   const live = useRef<PendingImage[]>([]);
@@ -39,6 +76,8 @@ export function useAttachments({ upload, blockedReason }: UseAttachmentsOptions)
   uploadRef.current = upload;
   const blocked = useRef(blockedReason);
   blocked.current = blockedReason;
+  const limits = useRef<AttachmentLimits>({ maxAttachments, maxBytes });
+  limits.current = { maxAttachments, maxBytes };
 
   useEffect(() => () => { for (const it of live.current) URL.revokeObjectURL(it.previewUrl); }, []);
 
@@ -57,17 +96,9 @@ export function useAttachments({ upload, blockedReason }: UseAttachmentsOptions)
     const list = Array.from(files);
     if (!list.length) return;
     if (blocked.current) { setMessage(blocked.current); return; }
-    let count = live.current.length;
-    const added: PendingImage[] = [];
-    const problems: string[] = [];
-    for (const file of list) {
-      if (!IMAGE_TYPES.includes(file.type)) { problems.push(`${file.name || "That file"} is not a PNG, JPEG, WebP or GIF image.`); continue; }
-      if (file.size > MAX_IMAGE_BYTES) { problems.push(`${file.name || "That image"} is larger than ${mb(MAX_IMAGE_BYTES)}.`); continue; }
-      if (count >= MAX_IMAGES) { problems.push(`At most ${MAX_IMAGES} images per message.`); break; }
-      count++;
-      added.push({ localId: `att-${++seq}`, file, previewUrl: URL.createObjectURL(file), status: "uploading" });
-    }
-    setMessage([...new Set(problems)].join(" "));
+    const { accepted, problems } = selectAttachments(list, live.current.length, limits.current);
+    const added = accepted.map((file) => ({ localId: `att-${++seq}`, file, previewUrl: URL.createObjectURL(file), status: "uploading" as const }));
+    setMessage(problems.join(" "));
     if (!added.length) return;
     setItems((cur) => [...cur, ...added]);
     for (const a of added) start(a.localId, a.file);

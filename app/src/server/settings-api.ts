@@ -8,7 +8,7 @@ import {
   type CustomEndpoint, type EndpointApi, type LoginEvent, type LoginPrompt, type LoginState, type LoginType, type ModelOption,
   type ProviderStatus, type SettingsView, type TestResult,
 } from "../shared/settings.ts";
-import { HOST_REVIEWS, PR_BACKENDS, checkRunPatch } from "../shared/settings.ts";
+import { HOST_REVIEWS, PR_BACKENDS, checkRunPatch, checkWorkers } from "../shared/settings.ts";
 import { endpointListHeaders, parseEndpointModelList } from "./engine/live-models-others.ts";
 import { detectPodman } from "./engine/podman.ts";
 import { lastRefreshedAt, refreshAllModels } from "./engine/model-refresh.ts";
@@ -204,6 +204,7 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
       subagentModel: s.subagentModel ?? null,
       ...settings.isolation(),
       run: settings.run(),
+      workers: settings.workers(),
       podmanAvailable: (await detectPodman()).available,
       effective: await settings.effective(),
       ready: (await models.getAvailable().catch(() => [])).length > 0,
@@ -221,7 +222,7 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
     const b = await body(c);
     if (!b) return bad(c, "body must be a JSON object");
     const patch: Partial<Record<(typeof MODEL_ROLES)[number], string | null>> & {
-      prBackend?: string; hostReview?: string; run?: Record<string, unknown>;
+      prBackend?: string; hostReview?: string; workers?: unknown; run?: Record<string, unknown>;
     } = {};
     const errors: string[] = [];
     for (const role of MODEL_ROLES) {
@@ -244,6 +245,11 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
       const checked = checkRunPatch(b.run);
       if (!checked.ok) errors.push(...checked.errors);
       else patch.run = b.run as Record<string, unknown>;
+    }
+    if (b.workers !== undefined) {
+      const checked = checkWorkers(b.workers);
+      if (!checked.ok) errors.push(...checked.errors);
+      else patch.workers = checked.value;
     }
     if (errors.length) return bad(c, errors);
     await settings.update(patch as any);

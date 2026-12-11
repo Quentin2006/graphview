@@ -1,5 +1,5 @@
 // The global run settings: persistence, the one accessor, and that engine limits read it at use time.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +10,7 @@ import { buildRunArgs } from "./podman.ts";
 import { capReport } from "./inspect.ts";
 import { buildItems } from "./items.ts";
 import { parseSettings, resetRunSettings, runSettings, setRunSettings, SettingsService } from "./settings.ts";
+import { normalizeRunDoc } from "./run.ts";
 import { defaultRunSettings } from "../../shared/settings.ts";
 import { maxUploadBytes, saveUpload } from "../uploads.ts";
 import { maxAttachments } from "../architect.ts";
@@ -25,10 +26,22 @@ afterEach(() => { delete process.env.GRAPHVIEW_CONFIG_DIR; });
 const service = () => new SettingsService({ models: createModels() as never, store: new FileCredentialStore(join(configDir, "credentials.json")), path: join(configDir, "settings.json") });
 
 describe("runSettings()", () => {
-  it("returns the defaults when there is no settings.json, as a copy", () => {
+  it("returns the defaults when there is no settings.json, as one shared frozen object", () => {
     expect(runSettings()).toEqual(defaultRunSettings());
-    runSettings().publishedPorts.push(1);
-    expect(runSettings().publishedPorts).toHaveLength(9);
+    expect(runSettings()).toBe(runSettings());
+    expect(Object.isFrozen(runSettings())).toBe(true);
+    expect(Object.isFrozen(runSettings().publishedPorts)).toBe(true);
+  });
+
+  it("clones no settings per node when normalizing a run doc", () => {
+    setRunSettings({ maxAttempts: 4 });
+    const spy = vi.spyOn(globalThis, "structuredClone");
+    try {
+      const nodes = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`n${i}`, { status: "waiting" as const }]));
+      const doc = normalizeRunDoc({ nodes } as never)!;
+      expect(doc.nodes.n0!.maxAttempts).toBe(4);
+      expect(spy).not.toHaveBeenCalled();
+    } finally { spy.mockRestore(); }
   });
 
   it("reads settings.json lazily, then follows the SettingsService", async () => {
@@ -59,6 +72,21 @@ describe("runSettings()", () => {
     const svc = service();
     await expect(svc.update({ run: { maxAttempts: 0 } })).rejects.toThrow(/maxAttempts/);
     expect(runSettings().maxAttempts).toBe(10);
+  });
+
+  it("stores workers, tolerates a bad stored list and refuses an injection-shaped dest", async () => {
+    const worker = { id: "nas", label: "NAS", dest: "user@nas", enabled: true, maxLanes: 2 };
+    const svc = service();
+    expect(svc.workers()).toEqual([]);
+    await svc.update({ workers: [worker] });
+    expect(svc.workers()).toEqual([worker]);
+    expect(service().workers()).toEqual([worker]); // persisted
+    await expect(svc.update({ workers: [{ ...worker, dest: "-oProxyCommand=x" }] })).rejects.toThrow(/dest/);
+    expect(svc.workers()).toEqual([worker]); // unchanged
+    await svc.update({ workers: [] });
+    expect(JSON.parse(readFileSync(svc.path, "utf8")).workers).toBeUndefined(); // an empty list is not stored
+    writeFileSync(svc.path, JSON.stringify({ workers: [worker, { id: "BAD" }], customEndpoints: [] }));
+    expect(service().workers()).toEqual([]); // a bad list is dropped whole, with a warning
   });
 });
 

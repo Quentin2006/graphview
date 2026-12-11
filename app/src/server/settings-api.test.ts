@@ -106,7 +106,7 @@ describe("settings + models with nothing configured", () => {
     expect(s.body).toEqual({
       architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null,
       modelsRefreshedAt: null,
-      prBackend: "auto", hostReview: "ask", run: defaultRunSettings(),
+      prBackend: "auto", hostReview: "ask", workers: [], run: defaultRunSettings(),
       podmanAvailable: expect.any(Boolean),
       effective: { architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null }, ready: false, customEndpoints: [],
     });
@@ -231,6 +231,21 @@ describe("PUT /settings", () => {
       const r = await call("PUT", "/settings", bad);
       expect(r.status).toBe(400);
       expect(Array.isArray(r.body.errors) && r.body.errors.length).toBeTruthy();
+    }
+    expect((await call("GET", "/settings")).body.architectModel).toBe("my-gateway/other"); // unchanged by failures
+  });
+
+  it("trims a model ref's parts and rejects whitespace inside them", async () => {
+    await call("POST", "/endpoints", endpointBody({ keyless: true }));
+    const ok = await call<SettingsView>("PUT", "/settings", { architectModel: "my-gateway / other" });
+    expect(ok.status).toBe(200);
+    expect(ok.body.architectModel).toBe("my-gateway/other");
+    expect(ok.body.effective.architectModel).toBe("my-gateway/other");
+
+    for (const bad of ["my gateway/other", "my-gateway/ot her"]) {
+      const r = await call("PUT", "/settings", { architectModel: bad });
+      expect(r.status, bad).toBe(400);
+      expect(r.body.errors[0]).toContain("spaces");
     }
     expect((await call("GET", "/settings")).body.architectModel).toBe("my-gateway/other"); // unchanged by failures
   });

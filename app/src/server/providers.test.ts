@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FileCredentialStore } from "./engine/credentials.ts";
@@ -288,6 +288,31 @@ describe("custom endpoints", () => {
     expect(await settings.hasKey("keyed")).toBe(true);
     await settings.updateEndpoint("keyed", { apiKey: null });
     expect(await models.checkAuth("keyed")).toBeUndefined();
+  });
+
+  it("a failed settings write does not change the stored key (replace or delete)", async () => {
+    const { settings, store } = make();
+    await settings.addEndpoint(ep({ name: "Gw", keyless: false, apiKey: "old-key" }));
+    expect(await store.read("gw")).toMatchObject({ type: "api_key", key: "old-key" });
+    // A directory at settings.json makes the atomic rename fail.
+    rmSync(settingsFile());
+    mkdirSync(settingsFile());
+    await expect(settings.updateEndpoint("gw", { name: "Renamed", apiKey: "new-key" })).rejects.toThrow();
+    expect(await store.read("gw")).toMatchObject({ type: "api_key", key: "old-key" });
+    expect(settings.endpoint("gw")?.name).toBe("Gw");
+    await expect(settings.updateEndpoint("gw", { apiKey: null })).rejects.toThrow();
+    expect(await store.read("gw")).toMatchObject({ type: "api_key", key: "old-key" });
+  });
+
+  it("a failed credential write rolls the settings back", async () => {
+    const { settings } = make();
+    await settings.addEndpoint(ep({ name: "Gw", keyless: false, apiKey: "old-key" }));
+    // A directory at credentials.json makes the credential store fail.
+    rmSync(credsFile());
+    mkdirSync(credsFile());
+    await expect(settings.updateEndpoint("gw", { name: "Renamed", apiKey: "new-key" })).rejects.toThrow();
+    expect(settings.endpoint("gw")?.name).toBe("Gw");
+    expect(JSON.parse(readFileSync(settingsFile(), "utf8")).customEndpoints[0].name).toBe("Gw");
   });
 
   it("update changes models live and clears settings that pointed at removed ones", async () => {

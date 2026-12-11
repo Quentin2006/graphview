@@ -15,6 +15,8 @@ import { buildItems, createItemBuildState, diffItems, SYSTEM_TURN, takeNewEntrie
 import { architectPrompt, listAvailableModels } from "./prompt.ts";
 import { projectDataDir } from "./paths.ts";
 import { createRunEngine, type RaiseEvent, type RunApi } from "./run.ts";
+import type { GitRunner } from "./gitflow.ts";
+import type { CliRunner } from "./podman.ts";
 import { capReport, formatNodeDetail, formatRunOverview, formatUnknownNode } from "./inspect.ts";
 import { checkSkillInput, findSkillMentions, SKILL_NAME_RE, type SkillScope } from "../../shared/skills.ts";
 import type { SkillStore } from "../skills.ts";
@@ -61,6 +63,11 @@ export interface EngineOptions {
   conversationOfGraph?(graphName: string): Promise<number | null>;
   /** Called by the edit_graph tool: validate (like propose_graph, goal unchanged) and write graph.json. Without it edit_graph is unavailable. */
   onEditGraph?(graphName: string, graph: unknown): Promise<EditGraphResult>;
+  /** Injected git/podman runners, forwarded to the run engine (tests never touch real Podman). */
+  gitRunner?: GitRunner;
+  podmanRunner?: CliRunner;
+  /** Hook-dedup entries kept per graph; tests lower it to exercise eviction. */
+  hookFiredPerGraph?: number;
 }
 
 export interface Engine {
@@ -462,10 +469,11 @@ Do not write a chat reply for the user unless you need to say something that not
     const r = await run.api.pauseRun(g);
     return r.ok ? { title: "Paused the run", details: "", reply: "the run is paused" } : { error: r.error };
   });
-  const resumeRunTool = controlTool("resume_run", "Resume a paused (or stopped) graph run.", obj({ reasoning: reasoningArg }), async (g) => {
+  const resumeRunTool = controlTool("resume_run", "Resume a paused (or stopped) graph run. A finished run must be reopened first.", obj({ reasoning: reasoningArg }), async (g) => {
     const view = await run.api.runView(g);
     if (!view) return { error: "this graph has no run yet; the user starts it with Run" };
     if (view.status === "running") return { error: "the run is already running" };
+    if (view.status === "finished") return { error: "the run is finished; reopen it before resuming" };
     const r = await run.api.startRun(g);
     return r.ok ? { title: "Resumed the run", details: "", reply: "the run is resumed" } : { error: r.error };
   });
@@ -517,6 +525,9 @@ Do not write a chat reply for the user unless you need to say something that not
     worktreeRoot: join(dataDir, "worktrees"),
     context: BACKGROUND_CONTEXT,
     models: opts.models,
+    ...(opts.gitRunner ? { gitRunner: opts.gitRunner } : {}),
+    ...(opts.podmanRunner ? { podmanRunner: opts.podmanRunner } : {}),
+    ...(opts.hookFiredPerGraph ? { hookFiredPerGraph: opts.hookFiredPerGraph } : {}),
     ...(opts.settings ? { resolveNodeModel: () => opts.settings!.resolveNodeModel() } : {}),
     // A raise becomes a hidden background turn of the graph's Architect (no Architect: the user handles it).
     ...(opts.conversationOfGraph ? {

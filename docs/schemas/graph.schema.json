@@ -18,7 +18,7 @@
   "$defs": {
     "globalOnlyField": {
       "description": "A global Run setting (or the old resumeDelays alias). It belongs in settings.json, never on a graph or node.",
-      "enum": ["maxAttempts", "raiseAfter", "loopBudget", "parallelCap", "checkTimeoutSec", "readMaxBytes", "readMaxLines", "listMaxFiles", "walkMaxFiles", "searchMaxMatches", "searchMaxFileBytes", "searchMaxFiles", "reportMaxChars", "failureChars", "summaryChars", "detailChars", "transcriptTextChars", "overviewMaxFiles", "detailMaxFiles", "reasoningChars", "toolOutputChars", "toolResultChars", "commandChars", "diffSourceChars", "uploadMaxBytes", "maxAttachments", "automationMaxRunsPerDay", "tokenWarnAt", "tokenStopAt", "mergeNeedsApproval", "resumeDelaysMs", "publishedPorts", "resumeDelays"]
+      "enum": ["maxAttempts", "raiseAfter", "loopBudget", "parallelCap", "globalParallelCap", "checkTimeoutSec", "subagentTimeoutSec", "subagentMaxSteps", "warmPoolSize", "readMaxBytes", "readMaxLines", "listMaxFiles", "walkMaxFiles", "searchMaxMatches", "searchMaxFileBytes", "searchMaxFiles", "reportMaxChars", "failureChars", "summaryChars", "detailChars", "transcriptTextChars", "overviewMaxFiles", "detailMaxFiles", "reasoningChars", "toolOutputChars", "toolResultChars", "commandChars", "diffSourceChars", "uploadMaxBytes", "maxAttachments", "automationMaxRunsPerDay", "stewardMaxScansPerDay", "stewardTimeoutSec", "tokenWarnAt", "tokenStopAt", "maxReplansPerRun", "maxAddedNodesPerReplan", "maxAddedNodesPerRun", "maxNodeProposalsPerNode", "maxNodeProposalsPerRun", "workerLossMaxRequeues", "mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "resumeDelaysMs", "publishedPorts", "resumeDelays"]
     },
     "node": {
       "type": "object",
@@ -30,9 +30,10 @@
         "input": { "$ref": "#/$defs/input" },
         "output": { "$ref": "#/$defs/output" },
         "model": { "type": "string" },
-        "kind": { "enum": ["agent", "condition", "join", "milestone"] },
+        "kind": { "enum": ["agent", "condition", "join", "milestone", "subgraph"] },
         "join": { "$ref": "#/$defs/joinSpec" },
         "condition": { "$ref": "#/$defs/conditionSpec" },
+        "subgraph": { "$ref": "#/$defs/subgraphSpec" },
         "skills": {
           "type": "array",
           "maxItems": 20,
@@ -56,7 +57,7 @@
               "prompt": { "type": "string", "pattern": "\\S" },
               "output": { "type": "object", "required": ["files", "summary"], "properties": { "files": { "type": "array", "minItems": 1 } } }
             },
-            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }] }
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["subgraph"] }] }
           }
         },
         {
@@ -71,14 +72,14 @@
                 ]
               }
             },
-            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["skills"] }] }
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["skills"] }, { "required": ["subgraph"] }] }
           }
         },
         {
           "if": { "properties": { "kind": { "const": "join" } }, "required": ["kind"] },
           "then": {
             "description": "join is optional here, matching validate.ts: when omitted the runtime defaults to {\"mode\":\"merge-all\"}. When present it must satisfy joinSpec.",
-            "not": { "anyOf": [{ "required": ["condition"] }, { "required": ["isolation"] }] }
+            "not": { "anyOf": [{ "required": ["condition"] }, { "required": ["isolation"] }, { "required": ["subgraph"] }] }
           }
         },
         {
@@ -86,6 +87,16 @@
           "then": {
             "properties": {
               "output": { "type": "object", "required": ["files", "summary"], "properties": { "files": { "const": [] } } }
+            },
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["skills"] }, { "required": ["subgraph"] }] }
+          }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "subgraph" } }, "required": ["kind"] },
+          "then": {
+            "required": ["subgraph"],
+            "properties": {
+              "output": { "allOf": [{ "properties": { "check": { "type": "null", "description": "Validator forbids a non-null check on subgraph nodes." } } }] }
             },
             "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["skills"] }] }
           }
@@ -142,6 +153,26 @@
       "properties": {
         "routes": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/route" } },
         "default": { "type": "string", "description": "Must name one of routes[].name (validator rule; not expressible here)." }
+      }
+    },
+    "subgraphSpec": {
+      "type": "object",
+      "required": ["graph", "exits"],
+      "additionalProperties": false,
+      "properties": {
+        "graph": { "type": "object", "description": "The complete child graph, embedded inline; validateGraph checks it recursively (depth, size and id caps are validator rules)." },
+        "exits": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["node"],
+            "properties": {
+              "node": { "type": "string", "description": "Must name a child node (validator rule)." },
+              "route": { "type": "string", "description": "Only when node is a condition; must name one of its routes (validator rule)." }
+            }
+          }
+        }
       }
     },
     "route": {

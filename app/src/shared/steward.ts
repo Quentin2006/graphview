@@ -2,6 +2,7 @@
 // propose-only scan of a project that may suggest a graph. Storage, scanning and the
 // LLM turn live in server/steward.ts; this file only describes the data and validates it.
 import { AUTOMATION_DAILY_TIME_RE, AUTOMATION_MAX_INTERVAL_MINUTES, type AutomationSchedule } from "./automations.ts";
+import { splitModelRef } from "./settings.ts";
 
 /** Steward schedules are much less frequent than automation ones: a scan can run an LLM turn. */
 export const STEWARD_MIN_INTERVAL_MINUTES = 360;
@@ -117,8 +118,11 @@ export function checkStewardConfig(input: unknown): string[] {
     else if (new Set(checks).size !== checks.length) errors.push("checks must not contain duplicates");
   }
 
-  if (input.model !== undefined && (typeof input.model !== "string" || input.model.trim() === ""))
-    errors.push("model must be a non-empty \"provider/model\" string");
+  if (input.model !== undefined) {
+    const ref = typeof input.model === "string" ? splitModelRef(input.model) : undefined;
+    if (!ref || !ref.provider.trim() || !ref.id.trim())
+      errors.push('model must be a non-empty "provider/model" string');
+  }
 
   const t = input.threshold;
   const b = STEWARD_THRESHOLD_BOUNDS;
@@ -128,9 +132,11 @@ export function checkStewardConfig(input: unknown): string[] {
   return errors;
 }
 
-/** One-line finding detail: control characters stripped, capped at STEWARD_MAX_DETAIL. */
+/** One-line finding detail: control/format/bidi characters stripped, capped at STEWARD_MAX_DETAIL code points. */
 export function stewardDetail(text: string): string {
-  return text.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, STEWARD_MAX_DETAIL);
+  const cleaned = text.replace(/[\p{Cc}\p{Cf}]+/gu, " ").trim();
+  // Array.from iterates code points, so truncation never splits a surrogate pair.
+  return Array.from(cleaned).slice(0, STEWARD_MAX_DETAIL).join("");
 }
 
 const K = [

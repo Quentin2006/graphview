@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { RUN_NUMBER_SPECS, defaultRunSettings, runSettingProblem } from "./settings.ts";
 import {
@@ -27,6 +28,10 @@ describe("steward config validation", () => {
     expect(checkStewardConfig({ ...config, projectId: "" })).not.toEqual([]);
     expect(checkStewardConfig({ ...config, enabled: "yes" })).not.toEqual([]);
     expect(checkStewardConfig({ ...config, model: "" })).not.toEqual([]);
+    expect(checkStewardConfig({ ...config, model: "anthropic" })).not.toEqual([]);
+    expect(checkStewardConfig({ ...config, model: "/claude" })).not.toEqual([]);
+    expect(checkStewardConfig({ ...config, model: "anthropic/" })).not.toEqual([]);
+    expect(checkStewardConfig({ ...config, model: " / " })).not.toEqual([]);
     expect(checkStewardConfig({ ...config, checks: [] })).not.toEqual([]);
     expect(checkStewardConfig({ ...config, checks: ["nope"] })).not.toEqual([]);
     expect(checkStewardConfig({ ...config, checks: ["git-dirty", "git-dirty"] })).not.toEqual([]);
@@ -51,6 +56,19 @@ describe("sha256 and the scan fingerprint", () => {
     expect(sha256Hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")).toBe(
       "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
     );
+  });
+
+  it("matches node:crypto on multi-block and unicode input", () => {
+    const vectors = [
+      "x".repeat(64), // exactly one block of data: padding starts a second block
+      "a".repeat(1000),
+      "The quick brown fox jumps over the lazy dog",
+      "héllo wörld ✅ 日本語 🚀",
+      "🚀".repeat(100),
+    ];
+    for (const v of vectors) {
+      expect(sha256Hex(v)).toBe(createHash("sha256").update(v, "utf8").digest("hex"));
+    }
   });
 
   it("is stable for the same facts, ignoring order and repeats", () => {
@@ -88,6 +106,19 @@ describe("dismissal and finding details", () => {
     expect(stewardDetail("a\u0000b\nc")).toBe("a b c");
     const long = stewardDetail("x".repeat(STEWARD_MAX_DETAIL + 50));
     expect(long).toHaveLength(STEWARD_MAX_DETAIL);
+  });
+
+  it("strips C1, format and bidi characters", () => {
+    expect(stewardDetail("a\u0085b\u007fc")).toBe("a b c");
+    expect(stewardDetail("a\u200bb\u202ec\u2066d\uFEFFe")).toBe("a b c d e");
+  });
+
+  it("truncates at code-point boundaries, never inside a surrogate pair", () => {
+    const prefix = "x".repeat(STEWARD_MAX_DETAIL - 1);
+    const out = stewardDetail(prefix + "🚀");
+    expect(out).toBe(prefix + "🚀");
+    expect(Array.from(out)).toHaveLength(STEWARD_MAX_DETAIL);
+    expect(out.length).toBe(STEWARD_MAX_DETAIL + 1); // the rocket is two UTF-16 units
   });
 });
 

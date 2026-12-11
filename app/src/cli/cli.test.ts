@@ -80,23 +80,23 @@ describe("envelope", () => {
       graph: null, draft: false, architect: true, proposal: null,
       live: live({ status: "done", finishedAt: "2026-01-01T00:00:00.000Z", nodes: { a: { status: "done", conversationId: 1, summary: "ok", workspaceDir: "/secret", attempt: 2 } } }),
     };
-    const envelope = buildEnvelope("0123456789abcdef", "demo", graph);
+    const envelope = buildEnvelope("fake-task-id-0123", "demo", graph);
     expect(envelope).toMatchObject({
       schemaVersion: 1,
-      projectId: "0123456789abcdef",
+      projectId: "fake-task-id-0123",
       graph: "demo",
       status: "done",
       exitReason: "done",
       nodes: { a: { status: "done", summary: "ok", attempt: 2 } },
-      links: { export: "/api/v1/projects/0123456789abcdef/graphs/demo/export" },
+      links: { export: "/api/v1/projects/fake-task-id-0123/graphs/demo/export" },
       finishedAt: "2026-01-01T00:00:00.000Z",
     });
     expect(envelope.nodes.a).not.toHaveProperty("workspaceDir");
   });
 
   it("says unknown, not draft, when no view was ever read", () => {
-    expect(buildEnvelope("0123456789abcdef", "demo", null).status).toBe("unknown");
-    expect(buildEnvelope("0123456789abcdef", "demo", graphView({ draft: true, architect: true })).status).toBe("draft");
+    expect(buildEnvelope("fake-task-id-0123", "demo", null).status).toBe("unknown");
+    expect(buildEnvelope("fake-task-id-0123", "demo", graphView({ draft: true, architect: true })).status).toBe("draft");
   });
 });
 
@@ -110,14 +110,14 @@ describe("api client", () => {
       seen.push(init);
       return new Response(JSON.stringify({ errors: ["bad graph name"] }), { status: 400 });
     }));
-    await expect(api.request("POST", "/api/v1/projects/0123456789abcdef/graphs")).rejects.toMatchObject({ exitCode: EXIT.usage, message: "bad graph name" });
+    await expect(api.request("POST", "/api/v1/projects/fake-task-id-0123/graphs")).rejects.toMatchObject({ exitCode: EXIT.usage, message: "bad graph name" });
     expect(new Headers(seen[0]!.headers).get("authorization")).toBe("Bearer gv1_x_y");
   });
 
   it("maps v1 errors and auth statuses", async () => {
     const forbidden = new ApiClient({ url: "http://gv.test", projectDir: "/tmp" }, stubFetch(() =>
       new Response(JSON.stringify({ error: { code: "forbidden", message: "needs admin" } }), { status: 403 })));
-    await expect(forbidden.request("POST", "/api/v1/projects/0123456789abcdef/graphs")).rejects.toMatchObject({ exitCode: EXIT.auth, code: "forbidden" });
+    await expect(forbidden.request("POST", "/api/v1/projects/fake-task-id-0123/graphs")).rejects.toMatchObject({ exitCode: EXIT.auth, code: "forbidden" });
     const unreachable = new ApiClient({ url: "http://gv.test", projectDir: "/tmp" }, stubFetch(() => { throw new Error("connect ECONNREFUSED"); }));
     await expect(unreachable.request("GET", "/api/v1/health")).rejects.toMatchObject({ exitCode: EXIT.error, code: "unreachable" });
   });
@@ -198,12 +198,12 @@ describe("wait loops", () => {
       const body = calls < 3 ? graphView({ draft: true, architect: true }) : graphView({ proposal: { nodes: [] } });
       return new Response(JSON.stringify(body), { status: 200 });
     }));
-    const result = await waitForProposal(api, "0123456789abcdef", "demo", 60_000, { pollMs: 1 });
+    const result = await waitForProposal(api, "fake-task-id-0123", "demo", 60_000, { pollMs: 1 });
     expect(result.timedOut).toBe(false);
     expect(seen).toEqual([
-      "http://gv.test/api/v1/projects/0123456789abcdef/graphs/demo",
-      "http://gv.test/api/v1/projects/0123456789abcdef/graphs/demo",
-      "http://gv.test/api/v1/projects/0123456789abcdef/graphs/demo",
+      "http://gv.test/api/v1/projects/fake-task-id-0123/graphs/demo",
+      "http://gv.test/api/v1/projects/fake-task-id-0123/graphs/demo",
+      "http://gv.test/api/v1/projects/fake-task-id-0123/graphs/demo",
     ]);
   });
 
@@ -211,14 +211,14 @@ describe("wait loops", () => {
     let clock = 0;
     const api = new ApiClient({ url: "http://gv.test", projectDir: "/tmp" }, stubFetch(() =>
       new Response(JSON.stringify(graphView({ draft: true, architect: true })), { status: 200 })));
-    const result = await waitForProposal(api, "0123456789abcdef", "demo", 5_000, { pollMs: 1_000, now: () => (clock += 3_000) });
+    const result = await waitForProposal(api, "fake-task-id-0123", "demo", 5_000, { pollMs: 1_000, now: () => (clock += 3_000) });
     expect(result.timedOut).toBe(true);
   });
 
   it("waitForRun returns the run's terminal state with its exit code", async () => {
     const api = new ApiClient({ url: "http://gv.test", projectDir: "/tmp" }, stubFetch(() =>
       new Response(JSON.stringify(graphView({ live: live({ status: "done" }) })), { status: 200 })));
-    const result = await waitForRun(api, "0123456789abcdef", "demo", 1_000, { pollMs: 1 });
+    const result = await waitForRun(api, "fake-task-id-0123", "demo", 1_000, { pollMs: 1 });
     expect([result.exitCode, result.exitReason]).toEqual([EXIT.ok, "done"]);
   });
 
@@ -230,7 +230,7 @@ describe("wait loops", () => {
       return new Response(JSON.stringify(body), { status: 200 });
     }));
     const now = () => 0;
-    const result = await waitForRun(api, "0123456789abcdef", "demo", 60_000, { pollMs: 1, now });
+    const result = await waitForRun(api, "fake-task-id-0123", "demo", 60_000, { pollMs: 1, now });
     expect(calls).toBe(3);
     expect(result.exitReason).toBe("done");
   });
@@ -239,7 +239,7 @@ describe("wait loops", () => {
     let clock = 0;
     const api = new ApiClient({ url: "http://gv.test", projectDir: "/tmp" }, stubFetch(() =>
       new Response(JSON.stringify(graphView({ live: live({ status: "running" }) })), { status: 200 })));
-    const result = await waitForRun(api, "0123456789abcdef", "demo", 5_000, { pollMs: 1_000, now: () => (clock += 3_000) });
+    const result = await waitForRun(api, "fake-task-id-0123", "demo", 5_000, { pollMs: 1_000, now: () => (clock += 3_000) });
     expect([result.exitCode, result.exitReason]).toEqual([EXIT.timeout, "timeout"]);
   });
 
@@ -257,11 +257,11 @@ describe("wait loops", () => {
       return new Response(JSON.stringify(graphView({ live: live({ status: "running" }) })), { status: 200 });
     }));
     setTimeout(() => controller.abort(), 10);
-    const result = await waitForRun(api, "0123456789abcdef", "demo", 60_000, { pollMs: 1, signal: controller.signal });
+    const result = await waitForRun(api, "fake-task-id-0123", "demo", 60_000, { pollMs: 1, signal: controller.signal });
     expect([result.exitCode, result.exitReason]).toEqual([EXIT.detached, "detached"]);
     expect(result.graph?.live?.status).toBe("running");
     // The reviewer's case: the envelope must not claim the graph is a draft.
-    const envelope = buildEnvelope("0123456789abcdef", "demo", result.graph, { override: result.exitReason });
+    const envelope = buildEnvelope("fake-task-id-0123", "demo", result.graph, { override: result.exitReason });
     expect(envelope).toMatchObject({ status: "running", exitReason: "detached" });
   });
 });

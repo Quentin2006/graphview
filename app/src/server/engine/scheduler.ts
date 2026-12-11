@@ -52,7 +52,11 @@ export class GlobalScheduler {
       return false;
     }
     this.#leases.set(id, key);
-    if (this.#waiters[0] === graphId) this.#waiters.shift();
+    if (this.#waiters[0] === graphId) {
+      this.#waiters.shift();
+      // Hand the turn on at once: the new head must not sleep while a slot is still free.
+      if (this.#waiters.length && this.#leases.size < limits.globalParallelCap) this.#wakeGraphWaiters();
+    }
     return true;
   }
 

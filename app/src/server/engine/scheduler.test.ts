@@ -100,6 +100,31 @@ describe("GlobalScheduler", () => {
     expect(wakeC).toHaveBeenCalledOnce();
   });
 
+  it("wakes the next waiter when the head takes a lease and capacity remains", async () => {
+    const scheduler = new GlobalScheduler();
+    const cap = { globalParallelCap: 3, parallelCap: 3 };
+    const wakeA = vi.fn();
+    const wakeB = vi.fn();
+    scheduler.registerGraph("p", "a", wakeA);
+    scheduler.registerGraph("p", "b", wakeB);
+    const fill = ["x1", "x2", "x3"].map((id) => lease("p", "x", id));
+    for (const key of fill) expect(scheduler.tryAcquire(key, cap)).toBe(true);
+    expect(scheduler.tryAcquire(lease("p", "a", "one"), cap)).toBe(false); // a queues at the head
+    scheduler.endPass("p", "a");
+    expect(scheduler.tryAcquire(lease("p", "b", "one"), cap)).toBe(false); // b queues behind a
+    scheduler.endPass("p", "b");
+    // Two slots free: only the head (a) is woken. a takes one lease and must hand the turn to b,
+    // or b sleeps while a slot is still free (its own next tryAcquire just re-queues behind itself).
+    scheduler.release(fill[0]!);
+    scheduler.release(fill[1]!);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(wakeA).toHaveBeenCalledOnce();
+    expect(scheduler.tryAcquire(lease("p", "a", "one"), cap)).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(wakeB).toHaveBeenCalledOnce();
+    expect(scheduler.tryAcquire(lease("p", "b", "one"), cap)).toBe(true);
+  });
+
   it("yields the queue when a woken graph has nothing to admit", () => {
     const scheduler = new GlobalScheduler();
     const cap = { globalParallelCap: 1, parallelCap: 1 };

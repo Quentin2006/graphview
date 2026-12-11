@@ -1663,7 +1663,7 @@ export function createRunEngine(opts: RunEngineOptions): {
   async function wakeRun(name: string): Promise<void> {
     await dispatchRaises(name).catch(() => {}); // a raise goes to the Architect before anything else happens
     const doc = await readRun(name);
-    if (!doc || doc.status === "paused" || doc.status === "finished") return;
+    if (!doc || doc.status === "paused" || doc.status === "finished" || doc.status === "done" || doc.status === "attention") return;
     if (!doc.runTaskId || (await taskState(doc.runTaskId)) !== "live") {
       await createRunTask(name);
       return;
@@ -1685,6 +1685,9 @@ export function createRunEngine(opts: RunEngineOptions): {
   const primeScheduler = (graph: string, doc: RunDocState | null | undefined): void => {
     // Flag off: never register, prime or wake, so the legacy path stays byte-identical.
     if (!doc || !runSettings().globalSchedulerEnabled) return;
+    // Only a running graph gets a waker: reconcile primes done/attention graphs too, and a woken
+    // done graph would be reopened by createRunTask. Drop any stale registration instead.
+    if (doc.status !== "running") { releaseSchedulerGraph(graph); return; }
     if (!schedulerUnregister.has(graph)) {
       schedulerUnregister.set(graph, scheduler.registerGraph(schedulerProjectId, graph, () => {
         void wakeRun(graph).catch(() => {});

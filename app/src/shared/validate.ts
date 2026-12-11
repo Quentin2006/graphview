@@ -307,6 +307,8 @@ const KIND_FIELDS = ["join", "condition", "subgraph"] as const;
 /** Node fields that no longer exist. New proposals using them are rejected; old graph.json files are cleaned by loadGraph. */
 export const REMOVED_NODE_FIELDS = ["command", "timeoutSec", "maxAttempts", "review", "milestone"] as const;
 const REMOVED_HINT = "limits and command execution are not part of the graph (limits live in the global Run settings)";
+/** Command-based routing fields: removed from nodes, edges and condition routes. loadGraph keeps them for display. */
+const REMOVED_ROUTE_FIELDS = ["exitCodes", "match"] as const;
 
 export function checkShape(g: unknown, errors: string[]): g is Graph {
   if (!isObj(g)) {
@@ -336,6 +338,8 @@ export function checkShape(g: unknown, errors: string[]): g is Graph {
           errors.push(f === "milestone"
             ? `${w}: "milestone" was removed: a milestone has no options (it reviews the whole graph branch and opens the graph PR)`
             : `${w}: "${f}" was removed: ${REMOVED_HINT}`);
+      for (const f of REMOVED_ROUTE_FIELDS)
+        if (n[f] !== undefined) errors.push(`${w}: "${f}" was removed: ${REMOVED_HINT}`);
 
       // isolation and mounts
       if (n.isolation !== undefined) {
@@ -465,6 +469,9 @@ export function checkShape(g: unknown, errors: string[]): g is Graph {
           errors.push(`edges[${i}]: fork must be a boolean`);
         if (e.route !== undefined && typeof e.route !== "string")
           errors.push(`edge ${e.from} → ${e.to}: route must be a string`);
+        for (const f of REMOVED_ROUTE_FIELDS)
+          if ((e as Record<string, unknown>)[f] !== undefined)
+            errors.push(`edge ${e.from} → ${e.to}: "${f}" was removed: ${REMOVED_HINT}`);
       }
     });
   return errors.length === n0;
@@ -1377,12 +1384,19 @@ export function loadGraph(raw: unknown): LoadedGraph {
     }
     if (n.kind === "command" || n.command !== undefined) found.push(`command node "${id}"`);
     if (n.timeoutSec !== undefined) found.push(`timeoutSec on "${id}"`);
+    for (const f of REMOVED_ROUTE_FIELDS)
+      if (n[f] !== undefined) found.push(`${f} on "${id}"`);
     const routes = isObj(n.condition) && Array.isArray(n.condition.routes) ? n.condition.routes : [];
     for (const r of routes) {
       if (!isObj(r)) continue;
       if (r.exitCodes !== undefined) found.push(`exitCodes on route "${String(r.name)}" of "${id}"`);
       if (r.match !== undefined) found.push(`match on route "${String(r.name)}" of "${id}"`);
     }
+  }
+  for (const e of Array.isArray(g.edges) ? g.edges : []) {
+    if (!isObj(e)) continue;
+    for (const f of REMOVED_ROUTE_FIELDS)
+      if (e[f] !== undefined) found.push(`${f} on edge ${String(e.from)} → ${String(e.to)}`);
   }
   if (!found.length) return { graph };
   const shown = found.slice(0, 4).join(", ") + (found.length > 4 ? `, and ${found.length - 4} more` : "");

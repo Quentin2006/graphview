@@ -125,7 +125,8 @@ describe("notify webhook", () => {
     expect(needsYou).toMatchObject({ event: "needs-you", graph: "g", node: "a", kind: "agent", text: "Please decide now" });
     expect(needsYou.id).toMatch(/^notice-[0-9a-f-]+$/);
     expect(typeof needsYou.at).toBe("string");
-    expect(needsYou.status).toBeTruthy();
+    // The legacy status field keeps the node's real status (not a constant).
+    expect(needsYou.status).toBe((await view())!.nodes.a!.status);
 
     expect(await engine!.run.answerQuestion("g", "a", parked.taskId!, "yes")).toBe(true);
     const done = await until("run to finish", async () => {

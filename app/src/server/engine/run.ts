@@ -19,7 +19,7 @@ import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
 import { backEdges, effectiveIsolation, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
 import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeUsage, NodeStatus } from "../../shared/runstate.ts";
-import { ServerNotifier, claimNotifiedKey, clipNotifyText, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
+import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../../shared/push.ts";
 
 export { sendNotifyWebhook, drainNotifyWebhooksForTests, clipNotifyText, type NotifyWebhookPayload } from "../push.ts";
@@ -1976,12 +1976,14 @@ export function createRunEngine(opts: RunEngineOptions): {
   /** Post-commit canonical fire, claimed in the run doc's notifiedKeys ledger first so a
    *  tool replay or restart cannot re-fire the same durable item. Never throws to callers. */
   async function firePushEvent(event: PushEvent): Promise<void> {
-    const claimed = await harness.commit(async (tx) => {
-      const d = await runDoc(tx, event.graph);
-      d.notifiedKeys ??= {};
-      return claimNotifiedKey(d.notifiedKeys, event.id, event.at);
-    }, ctx).catch(() => true);
-    if (claimed) await notifier.notify(event);
+    await claimThenDispatch(
+      () => harness.commit(async (tx) => {
+        const d = await runDoc(tx, event.graph);
+        d.notifiedKeys ??= {};
+        return claimNotifiedKey(d.notifiedKeys, event.id, event.at);
+      }, ctx),
+      () => notifier.notify(event),
+    );
   }
   const fireHeld = (graph: string, node: string, itemId: string, text: string, taskId: number): void => {
     void firePushEvent(pushEvent({
@@ -5190,9 +5192,9 @@ Do the work now.`;
           }, context);
           if (terminalPoke !== null) {
             // Post-commit terminal fire (once per terminal poke, via the notifiedKeys ledger):
-            // finished when allDone; on attention only when no unresolved user item explains it
-            // (such an item already carried its own needs-you fire).
-            const explained = (now?.inbox ?? []).some((i) => !i.resolved && !(i.kind === "raise" && i.to === "architect"));
+            // finished when allDone; on attention only when no unresolved inbox item explains it
+            // (the item's own needs-you fire, or the Architect's in-flight raise/handBack, covers it).
+            const explained = (now?.inbox ?? []).some((i) => !i.resolved);
             if (allDone) void firePushEvent(pushEvent({
               id: `${name}:finished:${terminalPoke}`, kind: "finished", graph: name,
               title: "Graph finished", body: `${name} is done.`,
@@ -6189,10 +6191,12 @@ Do the work now.`;
       if (!target || !doc.nodes[target]) return { ok: false, error: `no such node "${target ?? node}" in the run` };
       const firedKind = doc.nodes[target].kind;
       let noticeId = "";
+      let noticeStatus: string | undefined;
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         for (const item of d.inbox) if (item.kind === "raise" && !item.resolved && item.node === target && item.to === "architect") item.to = "user";
         noticeId = `notice-${randomUUID()}`;
+        noticeStatus = d.nodes[target]?.status;
         d.inbox = [...d.inbox, {
           id: noticeId, kind: "raise", node: target, conversationId: d.nodes[target]?.conversationId ?? 0,
           taskId: null, reason: "architect-notice", text: message, resolved: false, to: "user",
@@ -6201,7 +6205,7 @@ Do the work now.`;
       // The inbox item landed: this is the needs-you fire point (spawn-and-forget).
       void firePushEvent(pushEvent({
         id: noticeId, kind: "needs-you", graph: name, node: target, itemId: noticeId,
-        title: "Graphview needs you", body: clipNotifyText(message), nodeKind: firedKind,
+        title: "Graphview needs you", body: clipNotifyText(message), nodeKind: firedKind, status: noticeStatus,
       })).catch(() => {});
       return { ok: true, node: target };
     },

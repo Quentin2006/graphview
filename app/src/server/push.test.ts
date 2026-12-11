@@ -1,7 +1,7 @@
 // ServerNotifier (design _11 PR2): canonical-event → webhook payload mapping, leg isolation,
 // and the notifiedKeys ledger claim. Web Push transport itself is PR3.
 import { describe, expect, it, vi } from "vitest";
-import { ServerNotifier, claimNotifiedKey, drainServerNotifiesForTests, webhookPayloadFor } from "./push.ts";
+import { ServerNotifier, claimNotifiedKey, claimThenDispatch, drainServerNotifiesForTests, webhookPayloadFor } from "./push.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../shared/push.ts";
 
 const event = (over: Partial<PushEvent> = {}): PushEvent => ({
@@ -59,6 +59,18 @@ describe("ServerNotifier", () => {
     await drainServerNotifiesForTests();
   });
 
+  it("isolates a synchronously throwing leg too (no unhandled rejection)", async () => {
+    const leg = vi.fn(async () => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const n = new ServerNotifier({ readWebhookUrl: async () => undefined, legs: [() => { throw new Error("sync boom"); }, leg] });
+      await expect(n.notify(event())).resolves.toBeUndefined();
+      expect(leg).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls.flat().join(" ")).toContain("sync boom");
+    } finally { warn.mockRestore(); }
+    await drainServerNotifiesForTests();
+  });
+
   it("no webhook URL = webhook leg is a no-op, extra legs still fire", async () => {
     const leg = vi.fn(async () => {});
     const n = new ServerNotifier({ readWebhookUrl: async () => undefined, legs: [leg] });
@@ -75,5 +87,15 @@ describe("claimNotifiedKey", () => {
     expect(claimNotifiedKey(keys, "ask-7", "2026-01-01T00:01:00.000Z")).toBe(false);
     expect(keys["ask-7"]).toBe("2026-01-01T00:00:00.000Z");
     expect(claimNotifiedKey(keys, "ask-8", "2026-01-01T00:02:00.000Z")).toBe(true);
+  });
+
+  it("claimThenDispatch: a failed claim commit never dispatches", async () => {
+    const dispatch = vi.fn(async () => {});
+    expect(await claimThenDispatch(async () => { throw new Error("commit failed"); }, dispatch)).toBe(false);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(await claimThenDispatch(async () => false, dispatch)).toBe(false);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(await claimThenDispatch(async () => true, dispatch)).toBe(true);
+    expect(dispatch).toHaveBeenCalledTimes(1);
   });
 });

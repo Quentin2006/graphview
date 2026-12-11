@@ -54,7 +54,7 @@ export function webhookPayloadFor(event: PushEvent): NotifyWebhookPayload {
     graph: event.graph,
     node: event.node ?? "",
     ...(event.nodeKind ? { kind: event.nodeKind as NodeKind } : {}),
-    status: event.kind === "failed" ? "failed" : event.kind === "finished" ? "done" : "needs-user",
+    status: event.status ?? (event.kind === "failed" ? "failed" : event.kind === "finished" ? "done" : "needs-user"),
     text: clipNotifyText(event.body),
     id: event.id,
     projectId: event.projectId,
@@ -94,6 +94,16 @@ export function claimNotifiedKey(keys: Record<string, string>, id: string, at: s
   return true;
 }
 
+/**
+ * Claim-then-dispatch: a rejected claim (failed ledger commit) is not a claim, so nothing
+ * dispatches. Returns whether the claim persisted.
+ */
+export async function claimThenDispatch(claim: () => Promise<boolean>, dispatch: () => Promise<void>): Promise<boolean> {
+  const claimed = await claim().catch(() => false);
+  if (claimed) await dispatch();
+  return claimed;
+}
+
 export interface ServerNotifierOptions {
   /** Re-read per fire (presence = enabled), exactly as the webhook behaved in run.ts. */
   readWebhookUrl?: () => Promise<string | undefined>;
@@ -128,7 +138,9 @@ export class ServerNotifier {
       }
     };
     const run = (async () => {
-      const settled = await Promise.allSettled([webhook(), ...this.#legs.map((leg) => leg(event))]);
+      // Wrap each leg so a synchronous throw is a handled rejection, not an unhandled one.
+      const legs = this.#legs.map((leg) => Promise.resolve().then(() => leg(event)));
+      const settled = await Promise.allSettled([webhook(), ...legs]);
       for (const s of settled) if (s.status === "rejected")
         console.warn(`[graphview] notify leg for ${event.id} failed: ${s.reason instanceof Error ? s.reason.message : "unknown error"}`);
     })();

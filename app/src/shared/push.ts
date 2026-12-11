@@ -29,6 +29,8 @@ export interface PushEvent {
   actions?: PushAction[];
   /** Node kind, when the seam knows it; carried onto the legacy webhook payload for compat. */
   nodeKind?: string;
+  /** Node's real status, when the seam has one; the legacy webhook payload's `status` field. */
+  status?: string;
   at: string;
 }
 

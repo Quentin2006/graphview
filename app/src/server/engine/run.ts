@@ -691,11 +691,20 @@ export class LockManager {
 // Both the raw command and the inside of `bash -c "…"` / `eval "…"` are checked.
 // shortcut: shell introspection stops at unknown variables ($DIR), aliases, functions,
 // `find -exec`, xargs arguments fed on stdin, script indirection and cwd changes: relative
-// paths are judged against the project root, so `cd /tmp && rm x` and `env -C /tmp rm x` are
-// not resolved (a safe cd tracker needs the absolute project root, which classify lacks);
-// upgrade to a sandbox when those bypasses must be closed.
+// paths are judged against the project root; cdThenWrite still blocks a direct write after
+// a cd to an outside path, but `env -C /tmp rm x` is not resolved (a safe cd tracker needs
+// the absolute project root, which classify lacks); upgrade to a sandbox when those
+// bypasses must be closed.
 
 const GIT_BLOCK = /\bgit(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*\s+(commit|push|reset|checkout|switch|branch|merge|rebase|restore|clean|worktree|update-ref)\b/i;
+// A cd/pushd to an absolute, parent or home path moves the working directory outside the project
+// for the rest of the command, so a later relative write lands outside without any path separator.
+const CD_OUTSIDE = /(?:^|[;&|]\s*)(?:builtin\s+)?(?:cd|pushd)\s+(?:--\s+)?['"]?(?:~|\/|\.\.(?:\/|['"]?(?:\s|$|[;&|])))/;
+const WRITE_CMD = /(?:^|[;&|]\s*)(?:[A-Za-z_][\w]*=\S*\s+)*(?:sudo\s+)?(?:rm|mv|cp|mkdir|touch|tee|ln|rmdir)\b/;
+const cdThenWrite = (command: string): boolean => {
+  const m = CD_OUTSIDE.exec(command);
+  return !!m && WRITE_CMD.test(command.slice(m.index + m[0].length));
+};
 const HOLD = /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b|curl[^|;&]*\|\s*(sudo\s+)?(ba)?sh\b|wget[^|;&]*\|\s*(ba)?sh\b|\bnpm\s+publish\b/;
 const LOCK = /\b(npm|pnpm|yarn|bun)\s+(install|ci|publish|test|run\s+build|run\s+test)\b|\bnpx\s+(?:--yes\s+)?prisma\s+(migrate|db)\b|\bdocker(\s+compose)?\s+/;
 const SHELL_WRAP = /(?:^|[\s;&|`(])(?:(?:bash|sh|zsh|dash)\s+-c|eval)\s+(['"])([\s\S]*?)\1/i;
@@ -713,11 +722,14 @@ function unwrap(command: string): string {
 type Token = { kind: "word" | "op"; value: string };
 
 /** Shell words and operators, plus the bodies of `$(…)` and backtick substitutions.
- * Quotes are removed, comments and heredoc bodies are dropped, redirections stay separate. */
-function shellTokens(command: string): { tokens: Token[]; substitutions: string[] } {
+ * Quotes are removed, comments are dropped, redirections stay separate, and heredoc bodies
+ * fed to an interpreter come back in `scripts`. */
+function shellTokens(command: string): { tokens: Token[]; substitutions: string[]; scripts: string[] } {
   const tokens: Token[] = [];
   const substitutions: string[] = [];
+  const scripts: string[] = [];
   let heredocs: Array<{ delim: string; stripTabs: boolean; expand: boolean }> = [];
+  let segmentStart = 0;
   let word = "";
   let hasWord = false;
   const push = () => { if (hasWord) { tokens.push({ kind: "word", value: word }); word = ""; hasWord = false; } };
@@ -743,6 +755,7 @@ function shellTokens(command: string): { tokens: Token[]; substitutions: string[
     if (c === '"') {
       hasWord = true;
       for (i++; i < command.length && command[i] !== '"'; i++) {
+        if (command[i] === "\\" && command[i + 1] === "\n") { i++; continue; } // line continuation
         if (command[i] === "\\" && i + 1 < command.length) { word += command[i]! + command[i + 1]!; i++; continue; }
         if (command[i] === "`" || (command[i] === "$" && command[i + 1] === "(")) i = appendSubstitution(i);
         else word += command[i]!;
@@ -750,11 +763,19 @@ function shellTokens(command: string): { tokens: Token[]; substitutions: string[
       continue;
     }
     if (c === "`" || (c === "$" && command[i + 1] === "(")) { i = appendSubstitution(i); continue; }
+    if (c === "\\" && command[i + 1] === "\n") { i++; continue; } // line continuation joins the lines
     if (c === "\\" && i + 1 < command.length) { hasWord = true; word += command[++i]!; continue; }
     if (c === "\n") {
       push();
+      const owner = tokens.slice(segmentStart).filter((t) => t.kind === "word").map((t) => t.value);
       tokens.push({ kind: "op", value: ";" }); // newline ends a command
-      if (heredocs.length > 0) { i = skipHeredocBodies(command, i, heredocs, substitutions); heredocs = []; }
+      segmentStart = tokens.length;
+      if (heredocs.length > 0) {
+        const bodies: string[] = [];
+        i = skipHeredocBodies(command, i, heredocs, substitutions, bodies);
+        if (runsScript(owner)) scripts.push(...bodies); // a shell executes the body, a pager does not
+        heredocs = [];
+      }
       continue;
     }
     if (/\s/.test(c)) { push(); continue; }
@@ -776,6 +797,7 @@ function shellTokens(command: string): { tokens: Token[]; substitutions: string[
     else if (c === "<" && next === ">") op = "<>";
     i += op.length - 1;
     tokens.push({ kind: "op", value: op });
+    if (SEPARATOR.has(op)) segmentStart = tokens.length;
     if (op === "<<" || op === "<<-") { // the delimiter word names the body that follows
       let j = i + 1;
       while (j < command.length && (command[j] === " " || command[j] === "\t")) j++;
@@ -795,7 +817,7 @@ function shellTokens(command: string): { tokens: Token[]; substitutions: string[
     }
   }
   push();
-  return { tokens, substitutions };
+  return { tokens, substitutions, scripts };
 }
 
 /** End index of a `$(…)` or backtick substitution starting at `start`, honouring quotes. */
@@ -833,7 +855,7 @@ function readSubstitution(s: string, start: number): { inner: string; end: numbe
 
 /** Index of the last line of the heredoc bodies that start after `newline`.
  * An unquoted delimiter still expands command substitutions in the body, so those are collected. */
-function skipHeredocBodies(command: string, newline: number, heredocs: Array<{ delim: string; stripTabs: boolean; expand: boolean }>, substitutions: string[]): number {
+function skipHeredocBodies(command: string, newline: number, heredocs: Array<{ delim: string; stripTabs: boolean; expand: boolean }>, substitutions: string[], bodies: string[]): number {
   let pos = newline + 1;
   for (const h of heredocs) {
     let body = "";
@@ -846,6 +868,7 @@ function skipHeredocBodies(command: string, newline: number, heredocs: Array<{ d
       if (end === -1) { pos = command.length + 1; break; }
       pos = end + 1;
     }
+    bodies.push(body);
     if (!h.expand) continue;
     for (let j = 0; j < body.length; j++) {
       if (body[j] !== "`" && !(body[j] === "$" && body[j + 1] === "(")) continue;
@@ -973,8 +996,8 @@ function tarWritesOutside(args: string[]): boolean {
   return (extract && dir !== undefined && outsidePath(dir)) || (create && file !== undefined && outsidePath(file));
 }
 
-/** Whether this simple command writes to a target outside the project. */
-function segmentWritesOutside(words: string[]): boolean {
+/** The words after leading assignments and launcher wrappers: the command that actually runs. */
+function commandWords(words: string[]): string[] {
   let i = 0;
   while (i < words.length) {
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]!)) { i++; continue; } // VAR=value prefix
@@ -990,8 +1013,22 @@ function segmentWritesOutside(words: string[]): boolean {
     }
     i += WRAPPER_POSITIONALS[wrapper] ?? 0; // timeout's DURATION, taskset's MASK, ...
   }
-  const name = (words[i] ?? "").split("/").pop()!;
-  const args = words.slice(i + 1);
+  return words.slice(i);
+}
+
+/** Interpreters that execute a heredoc or here-string as a script. */
+const INTERPRETERS = new Set(["bash", "sh", "zsh", "dash", "ksh", "mksh", "ash", "fish", "python", "python3", "node", "deno", "bun", "perl", "ruby", "php"]);
+
+/** Whether these command words run an interpreter, so its stdin is a script rather than data. */
+function runsScript(words: string[]): boolean {
+  return INTERPRETERS.has((commandWords(words)[0] ?? "").split("/").pop()!);
+}
+
+/** Whether this simple command writes to a target outside the project. */
+function segmentWritesOutside(words: string[]): boolean {
+  const command = commandWords(words);
+  const name = (command[0] ?? "").split("/").pop()!;
+  const args = command.slice(1);
   const anyOutside = (paths: string[]) => paths.some(outsidePath);
   switch (name) {
     case "rm": case "rmdir": case "mkdir": case "touch": case "tee": case "shred": case "unlink":
@@ -1033,7 +1070,7 @@ function segmentWritesOutside(words: string[]): boolean {
 
 /** Whether any simple command, substitution or redirection in the line targets a path outside the project. */
 function outsideWrite(command: string): boolean {
-  const { tokens, substitutions } = shellTokens(command);
+  const { tokens, substitutions, scripts } = shellTokens(command);
   let words: string[] = [];
   let redirects: string[] = [];
   const flush = (): boolean => {
@@ -1051,6 +1088,10 @@ function outsideWrite(command: string): boolean {
       continue;
     }
     if (SEPARATOR.has(t.value)) { if (flush()) return true; continue; }
+    if (t.value === "<<<" && runsScript(words)) { // the here-string is the interpreter's script
+      const payload = tokens[i + 1];
+      if (payload?.kind === "word" && (outsideWrite(payload.value) || cdThenWrite(payload.value))) return true;
+    }
     const target = tokens[i + 1];
     if (target?.kind === "word") {
       i++;
@@ -1058,7 +1099,7 @@ function outsideWrite(command: string): boolean {
       if (OUTPUT_REDIRECT.has(t.value) && !fdDup) redirects.push(target.value);
     }
   }
-  return flush() || substitutions.some(outsideWrite);
+  return flush() || substitutions.some(outsideWrite) || scripts.some((s) => outsideWrite(s) || cdThenWrite(s));
 }
 
 export interface Classified { block?: string; hold?: boolean; lock?: boolean }
@@ -1067,7 +1108,7 @@ export function classify(command: string): Classified {
   const inner = unwrap(command);
   if (GIT_BLOCK.test(command) || GIT_BLOCK.test(inner))
     return { block: "the user owns git history; Graphview never commits, pushes, resets, checks out, branches, cleans or edits worktrees/refs" };
-  if (outsideWrite(command) || outsideWrite(inner))
+  if (outsideWrite(command) || outsideWrite(inner) || cdThenWrite(command) || cdThenWrite(inner))
     return { block: "the command writes outside the project folder" };
   // Hold and lock are independent: an approved `npm publish` still waits for the graph's command lock.
   return {

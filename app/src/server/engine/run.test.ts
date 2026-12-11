@@ -542,10 +542,11 @@ setTimeout(() => process.exit(0), 500);
     expect(classify('mv -t ./dir /tmp/a').block).toMatch(/outside the project/);
     expect(classify('mv a b').block).toBeUndefined();
     expect(classify('cp /tmp/a b').block).toBeUndefined();
-    // Known limitation (see the shortcut comment): cwd changes are not tracked, so relative
-    // paths after cd/env -C are judged against the project root. Update these when a cd
-    // tracker lands; they document the gap rather than bless it.
-    expect(classify('cd /tmp && rm x').block).toBeUndefined();
+    // cwd changes: cdThenWrite keeps blocking a direct write after a cd to an outside path;
+    // env -C and writes outside its command list are still not resolved (see the shortcut comment).
+    expect(classify('cd /tmp && rm x').block).toMatch(/outside the project/);
+    expect(classify('cd /tmp && rm /tmp/x').block).toMatch(/outside the project/);
+    expect(classify('cd sub && rm x').block).toBeUndefined(); // relative cd stays in the project
     expect(classify('env -C /tmp rm x').block).toBeUndefined();
     expect(classify('cp -tfoo/bar a').block).toBeUndefined(); // -t with a relative attached directory
     expect(classify('mkdir my-project/src').block).toBeUndefined(); // path component ending in t is not a -t flag
@@ -617,6 +618,19 @@ setTimeout(() => process.exit(0), 500);
     expect(classify("cat <<EOF\n$(rm /tmp/x)\nEOF").block).toMatch(/outside the project/); // unquoted: expands
     expect(classify("cat <<-EOF\n\trm /tmp/x\n\tEOF").block).toBeUndefined(); // <<- strips tabs
     expect(classify("cat <<EOF\nrm /tmp/x\nEOF\nrm /tmp/y").block).toMatch(/outside the project/); // command after body
+    // A heredoc or here-string fed to an interpreter is a script, not data.
+    expect(classify("bash <<EOF\nrm /tmp/x\nEOF").block).toMatch(/outside the project/);
+    expect(classify("sh -s <<'EOF'\nrm /tmp/x\nEOF").block).toMatch(/outside the project/); // quoted delimiter still runs
+    expect(classify("sudo bash <<EOF\nrm /tmp/x\nEOF").block).toMatch(/outside the project/); // wrapper
+    expect(classify("bash <<EOF\nrm notes.txt\nEOF").block).toBeUndefined(); // relative stays allowed
+    expect(classify("bash <<EOF\ncd /tmp && rm x\nEOF").block).toMatch(/outside the project/); // cd guard in the body
+    expect(classify("bash <<< 'rm /tmp/x'").block).toMatch(/outside the project/);
+    expect(classify("bash <<< 'rm notes.txt'").block).toBeUndefined();
+    expect(classify("cat <<< 'rm /tmp/x'").block).toBeUndefined(); // here-string data to a non-interpreter
+    // Backslash-newline is a line continuation, not a separator.
+    expect(classify("rm \\\n/tmp/x").block).toMatch(/outside the project/);
+    expect(classify("cp a \\\n/tmp/b").block).toMatch(/outside the project/);
+    expect(classify("ech\\\no hi > /tmp/x").block).toMatch(/outside the project/); // joined command name
     // tar's classic dashless option word.
     expect(classify("tar czf /tmp/a.tgz .").block).toMatch(/outside the project/);
     expect(classify("tar xf a.tgz -C /tmp").block).toMatch(/outside the project/);

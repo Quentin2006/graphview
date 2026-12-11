@@ -197,7 +197,9 @@ G. **Graph finish state.** Add a `finished` graph status. Finish (allowed when n
 first if needed) stops/removes all the graph's containers, deletes lane dirs and marks the graph
 finished. Finished graphs appear at the very bottom of the sidebar with struck-through titles.
 Reopen returns the graph to its previous non-running status; lanes are recreated from the gv
-branches on the next run. Routes: `POST /api/projects/:pid/graphs/:name/finish` and
+branches on the next run. Run (and the Architect's `resume_run`) refuses a finished graph: Reopen
+is the only way out of `finished`, so `finishedAt`/`previousStatus` are cleared in one place.
+Routes: `POST /api/projects/:pid/graphs/:name/finish` and
 `POST /api/projects/:pid/graphs/:name/reopen`, matching `app.ts` style.
 
 H. **Command gates.** Inside containers there is no command classification at all: no git block,

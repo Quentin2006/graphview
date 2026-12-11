@@ -8,7 +8,7 @@ import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
 import { nodeModels } from "../testing/nodemodels.ts";
 import { startWorker, stopWorker } from "../testing/worker.ts";
-import { classify } from "./run.ts";
+import { classify, resetRunDocReadsForTests, runDocReadsForTests } from "./run.ts";
 import { setRunSettings } from "./settings.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
@@ -42,6 +42,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   delete process.env.GV_TEST_ABORT_NODE;
   await engine?.close().catch(() => {});
   engine = undefined;
@@ -162,6 +163,31 @@ describe("MVP run engine", () => {
     }, 60_000);
     expect(sawTwo).toBe(true);
     expect(peak).toBeLessThanOrEqual(2);
+  }, 120_000);
+
+  it("schedules a wide waiting graph without re-reading the run doc once per node", async () => {
+    setRunSettings({ parallelCap: 4, maxAttempts: 1 });
+    const width = 200;
+    const children = Array.from({ length: width }, (_, i) => node(`n${i}`, `Child ${i}`, "SUBMIT", [`n${i}.txt`]));
+    const root = node("root", "Root", "", ["root.txt"]);
+    await setup({
+      name: "wide", goal: "A wide waiting graph", version: 1,
+      nodes: [root, ...children], edges: children.map((n) => ({ from: "root", to: n.id, label: "work" })),
+    });
+    resetRunDocReadsForTests();
+    expect((await post("/api/graphs/wide/run")).status).toBe(200);
+    // Watch (not poll) for the end: polling runView would itself read the run doc and skew the count.
+    const settled = await new Promise<LiveRunState>((resolve) => {
+      let stop: (() => Promise<void>) | undefined;
+      void engine!.run.watchRun("wide", (v) => {
+        if (!v || !["done", "attention"].includes(v.status)) return;
+        resolve(v);
+        void stop?.();
+      }).then((s) => { stop = s; });
+    });
+    expect(["done", "attention"]).toContain(settled.status);
+    // The pass used to snapshot the whole doc (normalizing every node) once per waiting node.
+    expect(runDocReadsForTests()).toBeLessThan(width / 2);
   }, 120_000);
 
   it("SIGKILL just before the done commit: restart re-submits that node and finishes", async () => {
@@ -302,6 +328,20 @@ fs.appendFileSync(process.env.GV_CHECK_LOG, 'BSTART ' + process.pid + ' ' + n + 
   it("runs cd sub && test -f x in the project subfolder", async () => {
     await setup({ name: "g", goal: "compound cwd", version: 1, 
       nodes: [node("a", "A", "WRITE sub/x|ok; SUBMIT", ["sub/x"], "cd sub && test -f x")], edges: [] });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("done");
+  }, 120_000);
+
+  it("node bash and check shells drop provider keys but keep session, SSH agent and proxy variables", async () => {
+    vi.stubEnv("SSH_AUTH_SOCK", "ssh-agent-sock");
+    vi.stubEnv("HTTP_PROXY", "http://proxy.test:3128");
+    vi.stubEnv("WAYLAND_DISPLAY", "wayland-test");
+    await setup({ name: "g", goal: "scrubbed env", version: 1, edges: [], nodes: [
+      node("a", "A", "BASH printenv OPENCODE_API_KEY > env.txt || true; BASH printenv SSH_AUTH_SOCK HTTP_PROXY WAYLAND_DISPLAY > session.txt || true; SUBMIT", ["env.txt", "session.txt"],
+        `test -z "$OPENCODE_API_KEY" && test ! -s env.txt && test "$SSH_AUTH_SOCK" = ssh-agent-sock && test "$HTTP_PROXY" = http://proxy.test:3128 && test "$WAYLAND_DISPLAY" = wayland-test && grep -qx ssh-agent-sock session.txt && grep -qx http://proxy.test:3128 session.txt && grep -qx wayland-test session.txt`),
+    ] });
+    vi.stubEnv("OPENCODE_API_KEY", "sk-test-must-not-leak");
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const done = await waitDone("g");
     expect(done.nodes.a.status).toBe("done");
@@ -477,6 +517,22 @@ setTimeout(() => process.exit(0), 500);
     expect(failed.nodes.a.failure).toMatch(/did not match any file/);
   }, 120_000);
 
+  it("output-glob validation stops walking at walkMaxFiles, not a hardcoded 20,000", async () => {
+    await setup({ name: "g", goal: "walk limit demo", version: 1,
+      nodes: [one(node("a", "A", "SUBMIT", ["many/target-*.ts"])) ], edges: [] });
+    // 120 filler files created before the only glob match, so the match is walked
+    // past a walkMaxFiles of 100 (readdir yields creation order on tmpfs/ext4 linear dirs).
+    mkdirSync(join(dir, "many"), { recursive: true });
+    for (let i = 0; i < 120; i++) writeFileSync(join(dir, "many", `f${i}.txt`), "x");
+    writeFileSync(join(dir, "many", "target-one.ts"), "ok");
+    setRunSettings({ walkMaxFiles: 100 });
+    try {
+      expect((await post("/api/graphs/g/run")).status).toBe(200);
+      const failed = await waitDone("g");
+      expect(failed.nodes.a.failure).toMatch(/did not match any file/);
+    } finally { setRunSettings(undefined); }
+  }, 120_000);
+
   it("fails a node when its check command is blocked by the gate", async () => {
     await setup({ name: "g", goal: "blocked check", version: 1, 
       nodes: [one(node("a", "A", "WRITE src/a.ts|ok; SUBMIT", ["src/a.ts"], "git commit -m evil"))], edges: [] });
@@ -502,6 +558,17 @@ setTimeout(() => process.exit(0), 500);
     expect(blocked).toHaveLength(8);
     expect(blocked.every((i) => /blocked: the user owns git history/.test(i.result ?? ""))).toBe(true);
   }, 120_000);
+
+  it("blocks history-changing git subcommands beyond commit/merge, and still allows read-only ones", () => {
+    for (const cmd of [
+      "git pull origin main", "git pull --rebase", "git cherry-pick HEAD~1", "git revert HEAD",
+      "git tag -d v1", "git gc --prune=now", "git am x.patch", "git apply x.patch", "git stash",
+      "git prune", "git reflog expire --expire=now --all",
+    ]) expect(classify(cmd).block, cmd).toMatch(/git history/);
+    // fetch only moves remote-tracking refs; status/log/diff are read-only.
+    for (const cmd of ["git fetch origin", "git status", "git log --oneline", "git diff"])
+      expect(classify(cmd).block, cmd).toBeUndefined();
+  });
 
   it("checks raw and unwrapped commands for holds and locks, and holds a wrapped rm -rf", async () => {
     expect(classify('bash -c ":"; npm test').lock).toBe(true);
@@ -552,4 +619,17 @@ setTimeout(() => process.exit(0), 500);
     const done = await waitDone("g");
     expect(done.nodes.a.status).toBe("done");
   }, 120_000);
+
+  it("blocks relative writes after a cd or pushd out of the project", () => {
+    for (const cmd of [
+      "cd /etc && mkdir evil", "cd /tmp && cp a b", "cd /tmp && rm -r -f x", "cd ~ && mv a b",
+      "cd .. && touch x", "cd ../sibling && ln -s a b", 'cd "/etc" && mkdir evil',
+      "cd /tmp; rmdir x", "pushd /tmp && mkdir x", "mkdir a && cd /tmp && mkdir b",
+      "cd /tmp && FOO=1 sudo mkdir x", 'bash -c "cd /tmp && mkdir x"',
+    ]) expect(classify(cmd).block, cmd).toMatch(/outside the project/);
+    for (const cmd of [
+      "cd sub && mkdir x", "cd ./sub && cp a b", "cd /tmp && cat passwd", "cd /tmp && ls",
+      "mkdir a && cd /tmp", "cd ..hidden && mkdir x", "echo cd /tmp && echo mkdir x",
+    ]) expect(classify(cmd).block, cmd).toBeUndefined();
+  });
 });

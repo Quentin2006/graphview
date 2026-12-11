@@ -4,8 +4,8 @@ import type { Graph } from "../src/shared/types.ts";
 
 interface SseFrame { event: string; data: unknown }
 
-/** Read a bounded number of complete SSE frames, then cancel/release the stream reader. */
-async function readEvents(response: Response, count: number): Promise<SseFrame[]> {
+/** Read complete SSE frames until `count` is reached or `until` accepts them, then cancel/release the reader. */
+async function readEvents(response: Response, count: number, until?: (frames: SseFrame[]) => boolean): Promise<SseFrame[]> {
   expect(response.ok, `SSE response status ${response.status}`).toBeTruthy();
   expect(response.headers.get("content-type")).toContain("text/event-stream");
   const reader = response.body?.getReader();
@@ -14,7 +14,7 @@ async function readEvents(response: Response, count: number): Promise<SseFrame[]
   const frames: SseFrame[] = [];
   let pending = "";
   try {
-    while (frames.length < count) {
+    while (frames.length < count && !until?.(frames)) {
       const { value, done } = await reader.read();
       if (done) break;
       pending += decoder.decode(value, { stream: true });
@@ -29,7 +29,7 @@ async function readEvents(response: Response, count: number): Promise<SseFrame[]
           else if (line.startsWith("data:")) data.push(line.slice(5).trimStart());
         }
         if (data.length) frames.push({ event, data: JSON.parse(data.join("\n")) as unknown });
-        if (frames.length >= count) break;
+        if (frames.length >= count || until?.(frames)) break;
       }
     }
     return frames;
@@ -69,18 +69,29 @@ test("bounded graph and transcript SSE snapshots, updates, and reconnect without
   const put = await api.request(prefix, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(edited) });
   expect(put.ok, await put.clone().text()).toBeTruthy();
 
-  // Run state is a nullable snapshot for an unstarted graph. A recorded action is live and must not be replayed.
+  // Run state is a nullable snapshot for an unstarted graph.
   const streamPath = `${prefix}/run/stream`;
   const initialRun = await readEvents(await api.request(streamPath), 1);
-  expect(initialRun[0]!.event).toBe("state");
-  const initialState = initialRun[0]!.data;
+  expect(initialRun[0]).toEqual({ event: "state", data: null });
 
-  const action = await api.request(`${prefix}/run/actions`);
-  expect(action.ok).toBeTruthy();
-  // Make the action log nonempty and verify its event is delivered exactly once to the current reader.
-  const reconnectStream = await api.request(streamPath);
-  const recoveredState = await readEvents(reconnectStream, 1);
-  expect(recoveredState[0]).toEqual(initialRun[0]);
-  expect(recoveredState.filter((frame) => frame.event === "action")).toHaveLength(0);
+  // A recorded action is a live event, delivered exactly once to an open stream: pause and resume
+  // the started run through the Architect and read until both action frames have arrived.
+  const start = await api.request(`/api/graphs/${encodeURIComponent(name)}/run`, { method: "POST" });
+  expect(start.ok, await start.clone().text()).toBeTruthy();
+  const runStream = await api.request(streamPath);
+  for (const text of ["Please explain the current graph", "Resume the run now; keep the current goal and node intact."]) {
+    const sent = await api.request(`${prefix}/architect/messages`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text }),
+    });
+    expect(sent.ok, await sent.clone().text()).toBeTruthy();
+  }
+  const actions = (frames: SseFrame[]) => frames.filter((frame) => frame.event === "action");
+  const live = actions(await readEvents(runStream, 30, (frames) => actions(frames).length >= 2));
+  expect(live.map((frame) => (frame.data as { tool: string }).tool)).toEqual(["pause_run", "resume_run"]);
+
+  // A reconnect replays the state snapshot, whose action log carries them, but never the action events.
+  const recovered = await readEvents(await api.request(streamPath), 1);
+  expect(recovered[0]!.event).toBe("state");
+  expect((recovered[0]!.data as { actions: Array<{ id: string }> }).actions.map((a) => a.id)).toEqual(live.map((frame) => (frame.data as { id: string }).id));
   await waitFor(() => server.process.exitCode, (code) => code === null, "Fixture server remains alive after SSE disconnects");
 });

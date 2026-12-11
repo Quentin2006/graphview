@@ -23,15 +23,31 @@ A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate
 | `output.files` | `string[]` | no | Output contract globs; declared `check` commands see them pre-submission |
 | `output.summary` | boolean | **yes** | Must be `true` |
 | `output.check` | string \| null | no | Shell command run before `submit_output` accepts result |
-| `kind` | `"agent"\|"condition"\|"join"\|"milestone"` | no | Default `"agent"` when omitted |
+| `kind` | `"agent"\|"condition"\|"join"\|"milestone"\|"subgraph"` | no | Default `"agent"` when omitted |
 | `model` | string | no | Per-node model override; falls back to graph then engine default |
 | `join` | JoinSpec | cond. yes | Required on join nodes |
 | `condition` | ConditionSpec | cond. yes | Required on condition nodes |
 | `skills` | `string[]` | no | Extra skill slugs for this node's conversation |
-| `isolation` | `"host"\|"container"` | no | Default `"container"` |
-| `mounts` | `NodeMount[]` | no | Host-path binds for container mode |
+| `isolation` | `"host"\|"container"` | no | **Agent nodes only**; default `"container"` |
+| `mounts` | `NodeMount[]` | no | **Agent and join nodes only**; host-path binds for container mode; see NodeMount below |
 
 **Removed fields (new proposals rejected):** `command`, `timeoutSec`, `exitCodes`, `match`, `review`, `maxAttempts`, `parallelCap`, `milestone.approve`, `milestone.scope`.
+
+#### Isolation and mounts (agent / join only)
+
+`isolation` is rejected on every kind except `agent`. `mounts` is rejected on every kind except `agent` and `join`. A `NodeMount` is exactly:
+
+```jsonc
+{ "path": string, "mode": "ro" | "rw", "why": string }
+```
+
+- At most **10** mounts per node; no unknown fields in a mount.
+- `path`: non-empty, no NUL, starts with `/` or `~`, no `..` segment. After `~` expansion it must not be `/`, the home directory, a protected system directory (`/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/boot`, `/dev`, `/proc`, `/sys`, `/var`, `/home`, `/root`) or a parent of one, nor inside-or-a-parent-of a credential/kernel subtree (`/proc`, `/sys`, `/root`, `/etc/ssh`, `/etc/shadow`, `/etc/gshadow`, `/etc/sudoers`, `/etc/sudoers.d`, `/etc/ssl/private`), a protected home subtree (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.config`, `~/.docker`, `~/.netrc`, `~/.git-credentials`, `~/.local/share/keyrings`, `~/.password-store`), or Graphview's config directory.
+- `mode`: `"ro"` or `"rw"`.
+- `why`: required — at least 8 trimmed characters containing a space (a sentence explaining the mount).
+- Duplicate `path`s are rejected, and a mount that is a parent of another mount must have the same `mode` as its child.
+
+Enforcement: `checkMounts` / `mountProblem` and the per-kind checks in `app/src/shared/validate.ts`; see also the mount rules in [`docs/container-isolation.md`](container-isolation.md) §1.4.
 
 #### Agent node
 

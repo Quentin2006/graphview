@@ -181,8 +181,7 @@ default rootless network, with container ports 3000, 3001, 4000, 4173, 5000, 517
 a free host port at that moment and Podman holds it while the container runs. **Port rules:**
 (1) Host port numbers are never stored by Graphview. Every consumer (inspection API, UI, tests)
 re-reads `podman port <ctr>` each time. (2) If starting/restarting a lane container fails because
-a host port is in use (e.g. after a reboot Podman reuses a remembered number another program
-took), the engine removes and recreates that container from the same image and clone, records a
+a host port is in use (e.g. after a reboot another program holds the port), the engine removes and recreates that container from the same image and clone, records a
 short note in the run (not a failure), and retries the recreate at most twice before failing the
 node with a clear message. The node prompt tells agents to serve web apps on `0.0.0.0` on one of
 the published ports. `sleep infinity` as PID 1 (or `--init`). Every agent bash call and check

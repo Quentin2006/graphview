@@ -899,7 +899,7 @@ const cdThenWrite = (command: string): boolean => {
   const m = CD_OUTSIDE.exec(command);
   return !!m && WRITE_CMD.test(command.slice(m.index + m[0].length));
 };
-const HOLD = /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b|curl[^|;&]*\|\s*(sudo\s+)?(ba)?sh\b|wget[^|;&]*\|\s*(ba)?sh\b|\bnpm\s+publish\b/;
+const HOLD = /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b|\|\s*(?:sudo\s+)?(?:\S*\/)?(?:ba|z|da|a)?sh\b|\|\s*(?:python[0-9.]*|node|perl|ruby)\b|\b(npm|pnpm|yarn|bun)\s+publish\b/;
 const LOCK = /\b(npm|pnpm|yarn|bun)\s+(install|ci|publish|test|run\s+build|run\s+test)\b|\bnpx\s+(?:--yes\s+)?prisma\s+(migrate|db)\b|\bdocker(\s+compose)?\s+/;
 const SHELL_WRAP = /(?:^|[\s;&|`(])(?:(?:bash|sh|zsh|dash)\s+-c|eval)\s+(['"])([\s\S]*?)\1/i;
 

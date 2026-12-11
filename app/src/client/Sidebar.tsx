@@ -513,12 +513,14 @@ function GraphRow({ g, project, showProject, projectCaption = false, pinMarker =
   };
   const pickSnooze = (iso: string) => { setSnoozeOpen(false); setMenuOpen(false); void updateMeta({ snoozeUntil: iso }); };
   const startRename = () => { setDraftTitle(title); renameDoneRef.current = false; setRenaming(true); };
-  const finishRenameInput = (commit: boolean) => {
+  // restoreFocus is only for keyboard commit/cancel: a blur caused by clicking
+  // another control must leave focus on what the user clicked.
+  const finishRenameInput = (commit: boolean, restoreFocus = false) => {
     if (renameDoneRef.current) return;
     renameDoneRef.current = true;
     const next = draftTitle.trim();
     setRenaming(false);
-    requestAnimationFrame(() => rowRef.current?.focus({ preventScroll: true }));
+    if (restoreFocus) requestAnimationFrame(() => rowRef.current?.focus({ preventScroll: true }));
     if (!commit || !next || next === title) return;
     setBusy(true); setError("");
     void client.renameGraph(g.name, next)
@@ -621,8 +623,8 @@ function GraphRow({ g, project, showProject, projectCaption = false, pinMarker =
                 onChange={(e) => setDraftTitle(e.target.value)}
                 onKeyDown={(e) => {
                   e.stopPropagation();
-                  if (e.key === "Enter") { e.preventDefault(); finishRenameInput(true); }
-                  else if (e.key === "Escape") { e.preventDefault(); finishRenameInput(false); }
+                  if (e.key === "Enter") { e.preventDefault(); finishRenameInput(true, true); }
+                  else if (e.key === "Escape") { e.preventDefault(); finishRenameInput(false, true); }
                 }}
                 onBlur={() => finishRenameInput(true)} />
             : <span className="ttitle">{title}</span>}

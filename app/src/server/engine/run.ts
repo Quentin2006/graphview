@@ -4731,17 +4731,25 @@ Do the work now.`;
         rec.quotaParked = false;
         rec.submitted = false;
       }, ctx);
-      await conv.submit({
+      const submission = await conv.submit({
         type: "input",
         content: current.resumeNote ?? `[Graphview] The previous model call failed (${current.lastModelError ?? "model error"}). Continue exactly where you left off and finish with ${finishTool(current.kind)}.`,
         requestId: notifyKey,
         notify: { taskId: runTaskId as never, key: notifyKey },
       }, ctx);
-      await harness.commit(async (tx) => {
+      // Test-only: hold the post-submit window open so a test can land a Pause/Retry inside it (GV_TEST_PAUSE_HOLD_MS precedent).
+      if (testMode() && process.env.GV_TEST_SUBMIT_HOLD_MS) await nap(Number(process.env.GV_TEST_SUBMIT_HOLD_MS) || 0);
+      const owned = await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
-        d.nodes[id].submitted = true;
-        d.nodes[id].resumeNote = null;
+        const rec = d.nodes[id];
+        // A Pause/Retry/rewind during the submit bumped seq or swapped the conversation: that attempt owns the
+        // record now. Never resurrect `submitted` on it (the heal loops skip submitted nodes).
+        if (!rec || rec.seq !== seq || rec.conversationId !== Number(conv.id) || rec.status !== "running") return false;
+        rec.submitted = true;
+        rec.resumeNote = null;
+        return true;
       }, ctx);
+      if (!owned) await harness.abortSubmission(submission.id, ctx, conv.id).catch(() => {});
       active += 1;
     }
   };

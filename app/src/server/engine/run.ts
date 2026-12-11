@@ -5727,9 +5727,9 @@ Do the work now.`;
       const rootSha = tips[0] ?? base?.graphStart ?? base?.baseCommit;
       if (!rootSha || !/^[0-9a-f]{40,64}$/.test(rootSha)) return { ok: false, error: "the source run has no usable base commit" };
       const created: string[] = [];
-      // Seed refs are created only after the doc commit, and undone on a later failure: a later graph
-      // of the same name must never inherit them. The graph branch is merged once all tips exist.
-      // Only the refs this call made: a graph branch left by an earlier run is never discarded.
+      // The doc is committed only after the refs and seeds are complete, and seed refs are undone on a
+      // failure: a later graph of the same name must never inherit them, nor a half-seeded run doc.
+      // The graph branch is merged once all tips exist. Only the refs this call made are discarded.
       const discard = async () => {
         for (const ref of created.splice(0)) {
           const removed = await gitRunner(["update-ref", "-d", ref], projectDir);
@@ -5737,7 +5737,21 @@ Do the work now.`;
         }
       };
       try {
-        // The doc commit comes first so a failure here leaves no refs behind.
+        for (const seed of seeds) {
+          const branch = `gv/${name}/seed/${seed.node}`;
+          const made = await gitRunner(["branch", "--force", branch, seed.sha], projectDir);
+          if (!made.ok) { await discard(); return { ok: false, error: `could not create seed branch for "${seed.node}": ${made.stderr.trim() || made.stdout.trim()}` }; }
+          created.push(headRef(branch));
+        }
+        // Parallel seeded branches leave sibling work out of any single tip: start the graph branch
+        // from the base and merge every seed tip into it.
+        const started = await ensureGraphBranchAt({ hostRepo: projectDir, graph: name, sha: rootSha, runner: gitRunner });
+        if (!started.ok) { await discard(); return started; }
+        created.push(headRef(started.branch));
+        for (const sha of tips) {
+          const merged = await mergeIntoTarget({ hostRepo: projectDir, head: sha, target: started.branch, runner: gitRunner });
+          if (!merged.ok) { await discard(); return { ok: false, error: `could not seed the graph branch from ${sha.slice(0, 12)}: ${[merged.error, ...merged.conflicted].join("\n")}` }; }
+        }
         await harness.commit(async (tx) => {
           const doc = await runDoc(tx, name);
           if (doc.runTaskId) throw new Error("the child graph already has a run");
@@ -5759,21 +5773,6 @@ Do the work now.`;
           }
           if (dropped.length) doc.notes.push(`Continue seeded ${seeds.length} node(s); dropped after the first incomplete or edited result: ${dropped.join(", ")}.`);
         }, ctx);
-        for (const seed of seeds) {
-          const branch = `gv/${name}/seed/${seed.node}`;
-          const made = await gitRunner(["branch", "--force", branch, seed.sha], projectDir);
-          if (!made.ok) { await discard(); return { ok: false, error: `could not create seed branch for "${seed.node}": ${made.stderr.trim() || made.stdout.trim()}` }; }
-          created.push(headRef(branch));
-        }
-        // Parallel seeded branches leave sibling work out of any single tip: start the graph branch
-        // from the base and merge every seed tip into it.
-        const started = await ensureGraphBranchAt({ hostRepo: projectDir, graph: name, sha: rootSha, runner: gitRunner });
-        if (!started.ok) { await discard(); return started; }
-        created.push(headRef(started.branch));
-        for (const sha of tips) {
-          const merged = await mergeIntoTarget({ hostRepo: projectDir, head: sha, target: started.branch, runner: gitRunner });
-          if (!merged.ok) { await discard(); return { ok: false, error: `could not seed the graph branch from ${sha.slice(0, 12)}: ${[merged.error, ...merged.conflicted].join("\n")}` }; }
-        }
       } catch (e) {
         await discard();
         throw e;
@@ -6527,21 +6526,26 @@ Do the work now.`;
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         await removeNodes(tx, d, removed);
+        for (const node of graph.nodes) if (!d.nodes[node.id]) d.nodes[node.id] = newNodeRec(node);
+        // Repeat until nothing changes: one pass only sees downgrades made earlier in author order,
+        // so with nodes [b, a] and edge a -> b, b would stay done while a is downgraded.
+        let changed = true;
+        while (changed) {
+          changed = false;
+          for (const node of graph.nodes) {
+            const rec = d.nodes[node.id]!;
+            if (rec.status !== "done" || rec.origin?.kind !== "continued") continue;
+            // The run is auto-woken after a downgrade, so a seeded descendant must not be left done: its
+            // rerun ancestor could be merged into the child lane on top of the stale seeded branch.
+            if (seededOutputsCovered(node, rec.outputFiles) && !downgraded.some((id) => reachesFrom(id, node.id))) continue;
+            downgraded.push(node.id);
+            rec.status = "waiting"; rec.finishedAt = null; rec.summary = null; rec.outputFiles = null;
+            rec.route = null; rec.routeReason = null; rec.branch = null; rec.acceptedSha = null; rec.origin = null;
+            changed = true;
+          }
+        }
         for (const node of graph.nodes) {
-          const rec = d.nodes[node.id];
-          if (!rec) { d.nodes[node.id] = newNodeRec(node); continue; }
-          if (rec.status === "done" && rec.origin?.kind === "continued" && !seededOutputsCovered(node, rec.outputFiles)) {
-            downgraded.push(node.id);
-            rec.status = "waiting"; rec.finishedAt = null; rec.summary = null; rec.outputFiles = null;
-            rec.route = null; rec.routeReason = null; rec.branch = null; rec.acceptedSha = null; rec.origin = null;
-          }
-          // The run is auto-woken after a downgrade, so a seeded descendant must not be left done: its
-          // rerun ancestor could be merged into the child lane on top of the stale seeded branch.
-          if (rec.status === "done" && rec.origin?.kind === "continued" && downgraded.some((id) => reachesFrom(id, node.id))) {
-            downgraded.push(node.id);
-            rec.status = "waiting"; rec.finishedAt = null; rec.summary = null; rec.outputFiles = null;
-            rec.route = null; rec.routeReason = null; rec.branch = null; rec.acceptedSha = null; rec.origin = null;
-          }
+          const rec = d.nodes[node.id]!;
           if (rec.status === "waiting" && rec.conversationId === null) rec.kind = nodeKind(node); // an edit may change the kind of a node that has not started
         }
         if ((removed.length || added.length || downgraded.length) && (d.status === "done" || d.status === "attention")) d.status = "running";

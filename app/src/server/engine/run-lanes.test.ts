@@ -158,6 +158,8 @@ describe("continue seeding", () => {
     expect(failed).toMatchObject({ ok: false });
     // A later graph with the same name must not inherit the seed refs (or the graph branch) of the failure.
     expect(git(["branch", "--list", "gv/child/*"])).toBe("");
+    // Nor a half-seeded run doc pointing at refs that were discarded.
+    expect(await storedRun("child")).toBeUndefined();
   }, 60_000);
 });
 
@@ -172,6 +174,26 @@ describe("lane engine", () => {
       { node: "b", summary: "b", outputFiles: ["b/two.txt"], route: null, routeReason: null, sha: tip, defHash: "h" },
     ], { parent: { graph: "source", runId: "run-1" } })).toEqual({ ok: true });
     // a's declared outputs shrink to a/only/**: its seeded file no longer fits, so b must not stay done.
+    const graphPath = join(dir, ".graph", "g", "graph.json");
+    const g = JSON.parse(readFileSync(graphPath, "utf8")) as Graph;
+    g.nodes = g.nodes.map((n) => n.id === "a" ? { ...n, output: { files: ["a/only/**"], summary: true } } : n);
+    writeFileSync(graphPath, JSON.stringify(g, null, 2));
+    await engine!.run.syncGraph("g");
+    const doc = (await storedRun("g"))!;
+    expect(doc.nodes.a).toMatchObject({ status: "waiting", origin: null });
+    expect(doc.nodes.b).toMatchObject({ status: "waiting", origin: null });
+  }, 60_000);
+
+  it("downgrades a seeded descendant listed before its ancestor", async () => {
+    // Author order [b, a] with edge a -> b: one pass would see b first and leave it done.
+    await setup({ name: "g", goal: "downgrade-order", version: 1, edges: [{ from: "a", to: "b", label: "b" }], nodes: [
+      node("b", "SUBMIT", ["b/**"]), node("a", "SUBMIT", ["a/**"]),
+    ] });
+    const tip = git(["rev-parse", "HEAD"]);
+    expect(await engine!.run.seedRecords("g", [
+      { node: "a", summary: "a", outputFiles: ["a/one.txt"], route: null, routeReason: null, sha: tip, defHash: "h" },
+      { node: "b", summary: "b", outputFiles: ["b/two.txt"], route: null, routeReason: null, sha: tip, defHash: "h" },
+    ], { parent: { graph: "source", runId: "run-1" } })).toEqual({ ok: true });
     const graphPath = join(dir, ".graph", "g", "graph.json");
     const g = JSON.parse(readFileSync(graphPath, "utf8")) as Graph;
     g.nodes = g.nodes.map((n) => n.id === "a" ? { ...n, output: { files: ["a/only/**"], summary: true } } : n);

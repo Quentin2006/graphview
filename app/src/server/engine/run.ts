@@ -46,8 +46,9 @@ import {
   createPr, detectGitHub, findGraphPr, mergePr, pushBranch, systemGhRunner, waitForMergeability, type GraphPullRequest, type GhRunner,
 } from "./github.ts";
 import {
-  attachLaneContainer, cachedPodman, containerFingerprint, detectPodman, ensureImage, laneContainerName, laneContainerStatus, listGraphviewContainers,
-  reapStaleContainers, resolveCanonicalMounts, runEphemeralCheck, startLaneContainer, systemPodmanRunner, type BuildRunArgsInput, type CliRunner, type LaneHandle, type LaneInspection,
+  attachLaneContainer, cachedPodman, canonicalMountPath, containerFingerprint, detectPodman, ensureImage, laneContainerName, laneContainerStatus,
+  listGraphviewContainers, reapStaleContainers, resolveCanonicalMounts, runEphemeralCheck, startLaneContainer, systemPodmanRunner,
+  type BuildRunArgsInput, type CliRunner, type LaneHandle, type LaneInspection,
 } from "./podman.ts";
 import {
   getNodeFileRoots, nodeEditFile, nodeReadFile, nodeReadFileOrImage, nodeWriteFile, setNodeFileRoots,
@@ -967,10 +968,10 @@ export function classify(command: string): Classified {
 
 // ---- prompts ------------------------------------------------------------------------
 
-export function nodePrompt(node: GraphNode, workspaceDir?: string): string {
+export function nodePrompt(node: GraphNode, workspaceDir?: string, refsDir?: string): string {
   const kind = nodeKind(node);
   const container = nodeIsolation(node) === "container";
-  const base = baseNodePrompt(node, workspaceDir, container);
+  const base = baseNodePrompt(node, workspaceDir, container, refsDir);
   if (kind === "join") return joinInstructions(node, base);
   if (kind === "milestone") return graphPrInstructions(base);
   if (kind === "condition") return [node.prompt, routeInstructions(node)].filter(Boolean).join("\n\n");
@@ -990,10 +991,16 @@ ${parts.join("\n\n")}`;
 }
 
 /** Shared rules for every kind; kind-specific rules are appended by nodePrompt. */
-function baseNodePrompt(node: GraphNode, workspaceDir?: string, container = false): string {
+function baseNodePrompt(node: GraphNode, workspaceDir?: string, container = false, refsDir?: string): string {
   const where = workspaceDir
     ? `- Work only in your workspace folder: \`${workspaceDir}\`. Write the files in your output contract there and keep your changes to them: other nodes work in their own workspaces.`
     : "- Work in the shared project folder. Write the files in your output contract and keep your changes to them: other nodes work in the same folder.";
+  // A lane node only gets the refs folder when it was granted; citing the relative path there would
+  // name a folder its clone does not have. Host nodes still share the project checkout.
+  const refsPath = refsDir ? `${refsDir}/` : workspaceDir ? undefined : ".graph/<graph>/refs/";
+  const refsNote = refsPath
+    ? `- Your read tool can open image files (png, jpeg, webp, gif) when your model supports images. Reference screenshots named in your task are under ${refsPath}; look at them and compare your result to them when relevant. If you cannot see images, rely on the written description in your task.`
+    : "";
   return `${node.prompt}
 
 # Graphview node rules (fixed)
@@ -1009,7 +1016,16 @@ ${container ? `
 - Serve web apps on 0.0.0.0 and one of the published container ports: 3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888. Host ports are assigned dynamically and read from inspection.` : `- NEVER run git commit, push, pull, reset, checkout, switch, branch, merge, tag, cherry-pick, revert, stash, am, apply, gc, prune, reflog, clean, worktree or update-ref: the user owns git history. Blocked commands return an error.
 - Commands that touch shared state (install, test, build, migrate, docker) wait for a lock and run one at a time per graph.`}
 - The user may send you steering messages mid-task (they start with "${STEER_PREFIX.trim()}"): read them, adapt your plan, and still finish with submit_output.
-- Your read tool can open image files (png, jpeg, webp, gif) when your model supports images. Reference screenshots named in your task are under .graph/<graph>/refs/; look at them and compare your result to them when relevant. If you cannot see images, rely on the written description in your task.`;
+${refsNote}`;
+}
+
+/** Prompt for the milestone merge resolver, which runs in a worktree under the data dir (never the host checkout). */
+export function milestoneResolverInstructions(node: GraphNode, dir: string, refsDir: string | undefined): string {
+  return `${baseNodePrompt(node, dir, false, refsDir)}
+# Milestone merge resolver rules
+- The engine parked a conflicted merge of an incoming graph branch into the graph branch in this resolver workspace. Repair the conflicted files with read/write/edit/bash; keep changes limited to the files listed in your first message.
+- NEVER run git commit, git merge --continue, checkout, branch or worktree commands: submitting commits the pending merge for you and publishes it to the graph branch.
+- Call submit_output(files, summary) to finish this resolver phase. Afterwards Graphview restarts this milestone to review the updated graph diff in a new message.`;
 }
 
 /** The node's first message: its input contract, upstream summaries, and repair notes on a retry. */
@@ -1342,6 +1358,19 @@ export function createRunEngine(opts: RunEngineOptions): {
     return l;
   };
   const graphJsonPath = (name: string) => join(projectDir, ".graph", name, "graph.json");
+  // The canonical project path is what lane containers see; prompts must cite it, not a symlinked alias.
+  const projectRoot = canonicalMountPath(projectDir);
+  /**
+   * Applied reference screenshots: node file tools and lane containers get this folder, read-only.
+   * Canonicalised and confined to the graph's own folder (matching saveRefs): a symlinked refs folder
+   * must never widen the read roots beyond `.graph/<graph>/refs`, and a symlinked project must still
+   * be cited at the path the container mounts.
+   */
+  const refsDir = (name: string): string | undefined => {
+    const graphDir = canonicalMountPath(join(projectRoot, ".graph", name));
+    const refs = canonicalMountPath(join(graphDir, "refs"));
+    return graphDir.startsWith(projectRoot + sep) && dirname(refs) === graphDir ? refs : undefined;
+  };
   /** graph.json with the removed fields (parallelCap, maxAttempts, review, milestone.approve/scope) silently dropped. */
   const readGraph = async (name: string): Promise<Graph | null> => {
     graphReads += 1;
@@ -1378,8 +1407,9 @@ export function createRunEngine(opts: RunEngineOptions): {
     const unsafe = unsafeMounts(mounts);
     if (unsafe) throw new Error(`refusing to use mounts: ${unsafe}`);
     const base = rec.workspaceDir || projectDir;
+    const refs = refsDir(name);
     setNodeFileRoots(rec.conversationId, {
-      readRoots: [base, ...mounts.map((m) => expandMountPath(m.path))],
+      readRoots: [base, ...(refs ? [refs] : []), ...mounts.map((m) => expandMountPath(m.path))],
       writeRoots: [base, ...mounts.filter((m) => m.mode === "rw").map((m) => expandMountPath(m.path))],
     });
   }
@@ -1907,6 +1937,14 @@ export function createRunEngine(opts: RunEngineOptions): {
       if (lane !== laneId) continue;
       raw.push(...(n.mounts ?? []));
     }
+    // Reference screenshots live in the project, outside the lane clone: mount them read-only at
+    // their project path so a node can open the path the Architect cited. It goes through the same
+    // canonical resolution as declared mounts, and is deduped against them: a node that already
+    // declared this path (ro or rw) must not get a second, conflicting mode.
+    const refs = refsDir(graph.name);
+    const refsCanon = refs && existsSync(refs) ? canonicalMountPath(refs) : undefined;
+    if (refsCanon && !raw.some((m) => canonicalMountPath(m.path) === refsCanon))
+      raw.push({ path: refsCanon, mode: "ro", why: "reference screenshots (read-only)" });
     const resolved = resolveCanonicalMounts(raw);
     if (!resolved.ok) throw new Error(resolved.error);
     return resolved.mounts;
@@ -3310,7 +3348,10 @@ export function createRunEngine(opts: RunEngineOptions): {
       }
       const where = await lookupNode(id);
       const rec = where && (await readRun(where.graph))?.nodes[where.node];
-      if (rec?.kind === "condition") setNodeFileRoots(id, { readRoots: [rec.workspaceDir], writeRoots: [] });
+      if (rec?.kind === "condition") {
+        const refs = where ? refsDir(where.graph) : undefined;
+        setNodeFileRoots(id, { readRoots: [rec.workspaceDir, ...(refs ? [refs] : [])], writeRoots: [] });
+      }
       else if (rec?.isolation !== "container") return (nodeReadTool as any).execute(a, api, context);
       try {
         const ref = (await api.agent(context ?? ctx)).model as ModelRef | undefined;
@@ -3891,7 +3932,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         ownership: { kind: "ownerless" },
         agent: {
           model,
-          instructions: await withSkills(node, opts.instructions ?? nodePrompt(node, workspaceDir)),
+          instructions: await withSkills(node, opts.instructions ?? nodePrompt(node, workspaceDir, refsDir(name))),
           cwd: rec.workspaceDir ?? projectDir,
           extensions: [opts.extension ?? nodeExtension] as any,
           // spawn_subagent is agent-kind only: removed here for join (the default-toolset path);
@@ -4112,7 +4153,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     let state = doc.joins[nodeId] ?? emptyJoinState(group.source);
     if (!doc.joins[nodeId]) await harness.commit(async (tx) => { (await runDoc(tx, name)).joins[nodeId] = plain(state); }, ctx);
     const handoffs = (await upstreamHandoffs(graph, nodeId)).handoffs;
-    const instructions = joinInstructions(node, baseNodePrompt(node, rec.workspaceDir));
+    const instructions = joinInstructions(node, baseNodePrompt(node, rec.workspaceDir, undefined, refsDir(name)));
     const heads = joinHeads(graph, nodeId, doc, group);
     const branchDirs = Object.fromEntries(group.branches.map((b) => [b.root,
       graph.edges.filter((e) => e.to === nodeId && b.nodes.includes(e.from)).map((e) => doc.nodes[e.from]?.workspaceDir).filter(Boolean).join(", ")]));
@@ -4201,7 +4242,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         summaries[root] = upstream ? (snap.nodes[upstream.from]?.summary ?? "(none)") : "(none)";
       }
       await startConversation(name, nodeId, runTaskId, {
-        instructions: joinInstructions(node, baseNodePrompt(node, workspaceDir)),
+        instructions: joinInstructions(node, baseNodePrompt(node, workspaceDir, undefined, refsDir(name))),
         firstMessage: pickerFirstMessage({ graph, node, state, group, branchDirs: fork.branches, changes, summaries, upstreamSummaries: handoffs.handoffs, attempt: rec.attempt }),
       });
       return;
@@ -4237,21 +4278,13 @@ export function createRunEngine(opts: RunEngineOptions): {
       d.joins[nodeId] = plain({ ...state, resolverStarted: true });
     }, ctx);
     await startConversation(name, nodeId, runTaskId, {
-      instructions: joinInstructions(node, baseNodePrompt(node, workspaceDir)),
+      instructions: joinInstructions(node, baseNodePrompt(node, workspaceDir, undefined, refsDir(name))),
       firstMessage: resolverFirstMessage({ graph, node, state, group, branchDirs: fork.branches, upstreamSummaries: handoffs.handoffs, checkFailure, attempt: rec.attempt }),
     });
   }
 
   const milestoneResolverNote = (s: NonNullable<NodeRunRec["milestoneResolver"]>): string =>
     `Merging ${s.head} into ${s.target} conflicted in: ${s.files.join(", ")}. Resolve every conflict in this resolver workspace (${s.dir}) so each conflicted file holds the correct merged content, then call submit_output. Leave the resolved tree uncommitted — do not run git commit or git merge --continue; submitting commits the pending merge for you.`;
-
-  function milestoneResolverInstructions(node: GraphNode, dir: string): string {
-    return `${baseNodePrompt(node, dir)}
-# Milestone merge resolver rules
-- The engine parked a conflicted merge of an incoming graph branch into the graph branch in this resolver workspace. Repair the conflicted files with read/write/edit/bash; keep changes limited to the files listed in your first message.
-- NEVER run git commit, git merge --continue, checkout, branch or worktree commands: submitting commits the pending merge for you and publishes it to the graph branch.
-- Call submit_output(files, summary) to finish this resolver phase. Afterwards Graphview restarts this milestone to review the updated graph diff in a new message.`;
-  }
 
   function milestoneResolverMessage(graph: Graph, node: GraphNode, s: NonNullable<NodeRunRec["milestoneResolver"]>, attempt: number): string {
     return `Node "${node.id}" — ${node.title} — of graph "${graph.name}" — Milestone merge resolver. This is run ${attempt}.
@@ -4344,7 +4377,7 @@ Do the work now.`;
       }, ctx);
       if (!recorded) { await cleanup(); return "failed"; }
       await startConversation(name, nodeId, runTaskId, {
-        instructions: milestoneResolverInstructions(node, dir),
+        instructions: milestoneResolverInstructions(node, dir, refsDir(name)),
         firstMessage: milestoneResolverMessage(graph, node, state, rec.attempt),
         resumeMessage: `[Graphview] ${milestoneResolverNote(state)}`,
       });
@@ -4380,7 +4413,7 @@ Do the work now.`;
           r.workspaceDir = parked.dir;
         }, ctx);
         await startConversation(name, nodeId, runTaskId, {
-          instructions: milestoneResolverInstructions(node, parked.dir),
+          instructions: milestoneResolverInstructions(node, parked.dir, refsDir(name)),
           firstMessage: milestoneResolverMessage(graph, node, parked, rec.attempt),
           resumeMessage: `[Graphview] ${milestoneResolverNote(parked)}`,
         });
@@ -4422,7 +4455,7 @@ Do the work now.`;
     const message = graphPrMessage({ graph, node, patch: review.patch, base: refs.base, head: refs.head,
       approval: runSettings().mergeNeedsApproval, summaries: (await upstreamHandoffs(graph, nodeId)).handoffs });
     await startConversation(name, nodeId, runTaskId, {
-      instructions: graphPrInstructions(baseNodePrompt(node, undefined)), tools: milestoneTools,
+      instructions: graphPrInstructions(baseNodePrompt(node, undefined, false, refsDir(name))), tools: milestoneTools,
       firstMessage: message, resumeMessage: message,
     });
   }

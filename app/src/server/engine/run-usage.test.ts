@@ -7,9 +7,12 @@ import { join } from "node:path";
 import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
-import { tokenStopNote } from "./run.ts";
+import { emptyNodeUsage, RunDoc, tokenStopNote } from "./run.ts";
 import { setRunSettings } from "./settings.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
@@ -199,6 +202,47 @@ describe("token usage mirror", () => {
     const done = await waitDone("g");
     expect(done.status).toBe("done");
     expect(done.budget).toBeUndefined();
+  }, 60_000);
+
+  it("refreshing unchanged usage opens no commit per node (pauseRun refreshes all nodes)", async () => {
+    // Seed a running doc whose nodes' usage mirror already equals archived + their
+    // (absent) conversation snapshots, before any engine owns the storage.
+    faux = directiveModels();
+    dir = mkdtempSync(join(tmpdir(), "graphview-usage-"));
+    const graph = graphOf([
+      agent("a", "SUBMIT", ["a.txt"]), agent("b", "SUBMIT", ["b.txt"]), agent("c", "SUBMIT", ["c.txt"]),
+    ]);
+    mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
+    writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify({ ...graph, defaultModel: `${faux.model.provider}/${faux.model.modelId}` }, null, 2));
+    const storage = await openNodeSqliteStorage(join(dataDir, "graphview.sqlite"));
+    const seeded = await Harness.open(storage, { models: faux.models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+    try {
+      await seeded.commit(async (tx) => {
+        const doc = await tx.doc(RunDoc, "g", "g") as any;
+        doc.status = "running";
+        doc.nodes = Object.fromEntries(["a", "b", "c"].map((id, i) => [id, {
+          status: "done", conversationId: 41001 + i, seq: 1, notifyKey: `node.${id}.1`, submitted: true,
+          usage: emptyNodeUsage(), usageArchived: emptyNodeUsage(),
+        }]));
+      }, BACKGROUND_CONTEXT);
+    } finally {
+      await seeded.close(BACKGROUND_CONTEXT);
+      await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+    }
+    engine = await createEngine({ projectDir: dir, dataDir, models: faux.models, onPropose: async () => ({ ok: true, text: "stub" }) });
+    app = createApp({ projectDir: dir, engine, defaultModel: faux.model });
+    // Harness is a namespace object; the instance class behind Harness.open is
+    // shared by the engine's harness, so spy on the prototype that owns commit.
+    let proto: any = Object.getPrototypeOf(seeded);
+    while (proto && !Object.prototype.hasOwnProperty.call(proto, "commit")) proto = Object.getPrototypeOf(proto);
+    const commits = vi.spyOn(proto, "commit");
+    expect((await engine.run.pauseRun("g")).ok).toBe(true); // pauseRun refreshes every node's usage first
+    // The pause itself (and its lock reconcile) may commit; one refresh commit per
+    // unchanged node on top of that is the bug.
+    expect(commits.mock.calls.length).toBeLessThanOrEqual(3);
+    const viewAfter = await view("g");
+    expect(viewAfter?.status).toBe("paused");
+    expect(viewAfter?.nodes.a.usage?.totalTokens).toBe(0);
   }, 60_000);
 
   it("tokenWarnAt marks node and graph budgets without pausing", async () => {

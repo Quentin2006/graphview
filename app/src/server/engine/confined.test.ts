@@ -3,7 +3,8 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ConfineError, editAnchorHint, listFilesTool, nodeEditFile, nodeReadFile, nodeWriteFile, readFileTool, resolveInRoots, resolveInside, searchTool, setNodeFileRoots, writeNoFollow } from "./confined.ts";
+import { ConfineError, editAnchorHint, listFilesTool, nodeEditFile, nodeReadFile, nodeReadFileOrImage, nodeWriteFile, readFileTool, resolveInRoots, resolveInside, searchTool, setNodeFileRoots, writeNoFollow } from "./confined.ts";
+import { runSettings } from "./settings.ts";
 
 // Lets a test swap a directory for a symlink in the window between resolveInRoots and mkdir.
 const swapState = vi.hoisted(() => ({ from: null as string | null, to: null as string | null }));
@@ -235,6 +236,41 @@ describe("Architect tool confinement", () => {
       await rejects(() => nodeWriteFile(9903, "a/b/file.txt", "escaped!\n", ws), /outside/);
     } finally { swapState.from = swapState.to = null; setNodeFileRoots(9903, undefined); }
     expect(existsSync(join(outside, "b/file.txt"))).toBe(false);
+  });
+
+  it("returns a roots-confined image to a vision model and text to a blind one", async () => {
+    const base = mkdtempSync(join(tmpdir(), "graphview-confined-read-"));
+    const ws = join(base, "ws");
+    mkdirSync(ws);
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01, 0x02]);
+    writeFileSync(join(ws, "shot.png"), png);
+    writeFileSync(join(ws, "notes.txt"), "hello\n");
+    setNodeFileRoots(9904, { readRoots: [ws], writeRoots: [ws] });
+    try {
+      expect(await nodeReadFileOrImage(9904, "shot.png", undefined, undefined, { canSee: true }, ws))
+        .toMatchObject({ type: "image", image: { rel: "shot.png", mimeType: "image/png", data: png.toString("base64"), size: png.length } });
+      expect(await nodeReadFileOrImage(9904, "shot.png", undefined, undefined, { canSee: false, model: "p/blind" }, ws))
+        .toEqual({ type: "text", text: "shot.png is an image but the model p/blind cannot read images" });
+      expect(await nodeReadFileOrImage(9904, "notes.txt", undefined, undefined, { canSee: true }, ws))
+        .toMatchObject({ type: "text", text: expect.stringContaining("hello") });
+    } finally { setNodeFileRoots(9904, undefined); }
+  });
+
+  it("refuses images outside the roots and over the size limit", async () => {
+    const base = mkdtempSync(join(tmpdir(), "graphview-confined-read-"));
+    const ws = join(base, "ws"), outside = join(base, "outside");
+    mkdirSync(ws); mkdirSync(outside);
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    writeFileSync(join(outside, "secret.png"), png);
+    symlinkSync(join(outside, "secret.png"), join(ws, "link.png"));
+    const big = Buffer.alloc(runSettings().uploadMaxBytes + 1);
+    png.copy(big);
+    writeFileSync(join(ws, "huge.png"), big);
+    setNodeFileRoots(9905, { readRoots: [ws], writeRoots: [ws] });
+    try {
+      await rejects(() => nodeReadFileOrImage(9905, "link.png", undefined, undefined, { canSee: true }, ws), /outside your workspace/);
+      await rejects(() => nodeReadFileOrImage(9905, "huge.png", undefined, undefined, { canSee: true }, ws), /8 MB/);
+    } finally { setNodeFileRoots(9905, undefined); }
   });
 
   it("rejects glob escapes in list_files and search", async () => {

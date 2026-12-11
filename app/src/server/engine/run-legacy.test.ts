@@ -74,14 +74,14 @@ const post = (path: string, body?: unknown) => json(path, {
 const view = async (name: string) => (await json(`/api/graphs/${name}`)).body.live as LiveRunState | null;
 
 /** Seed an old-shape RunDoc straight into the storage while no engine owns it. */
-async function seedLegacyDoc(name: string): Promise<void> {
+async function seedLegacyDoc(name: string, segments?: unknown[]): Promise<void> {
   const storage = await openNodeSqliteStorage(join(dataDir, "graphview.sqlite"));
   const harness = await Harness.open(storage, { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
   try {
     await harness.commit(async (tx) => {
       // tx.doc() creates the doc with today's initial(); strip it down to the old shape.
       const doc = await tx.doc(RunDoc, name, name) as any;
-      for (const k of ["forks", "joins", "pendingJoins", "cleanedJoins"]) delete doc[k];
+      for (const k of ["forks", "joins", "pendingJoins", "cleanedJoins", "runId", "startedAt"]) delete doc[k];
       doc.runTaskId = null;
       doc.status = "done";
       doc.pokeSeq = 3;
@@ -90,6 +90,7 @@ async function seedLegacyDoc(name: string): Promise<void> {
         a: {
           status: "done", conversationId: 41, finishedAt: "2025-01-01T00:00:00.000Z", summary: "old summary",
           outputFiles: ["src/a.ts"], pr: { state: "open", reviewKey: "orphan" }, reviewRounds: 2, failure: null, seq: 1, notifyKey: "node.a.1", submitted: true, nextNotes: null,
+          ...(segments ? { segments } : {}),
         },
         b: {
           status: "failed", conversationId: 42, finishedAt: "2025-01-01T00:01:00.000Z", summary: null,
@@ -168,5 +169,24 @@ describe("legacy run docs", () => {
     expect(Object.values(done.nodes).map((n) => n.status)).toEqual(["done", "done"]);
     expect(done.nodes.b.conversationId).not.toBe(42); // a fresh node session, not the old one
     expect(done.nodes.b.summary).toMatch(/done:/);
+  });
+
+  it("mints a run id for a legacy doc without wiping the segments it already recorded", async () => {
+    mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
+    writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify({ ...graph, defaultModel: `${model.provider}/${model.modelId}` }, null, 2));
+    const kept = [{ attempt: 1, startedAt: "2025-01-01T00:00:00.000Z", endedAt: "2025-01-01T00:00:05.000Z", endReason: "done" }];
+    await seedLegacyDoc(graph.name, kept);
+
+    await startEngine();
+    const view0 = await view(graph.name); // runView normalizes but does not mint
+    expect(view0?.runId).toBeUndefined();
+
+    expect((await post("/api/graphs/old/nodes/b/retry")).status).toBe(200);
+    const running = await until("the legacy doc to mint a run id", async () => {
+      const v = await view("old");
+      return v?.runId ? v : undefined;
+    }, 60_000);
+    expect(running.nodes.a.segments).toEqual(kept); // the node that did not re-run keeps its timing
+    expect(running.startedAt).toBeDefined();
   });
 });

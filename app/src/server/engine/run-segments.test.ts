@@ -6,6 +6,9 @@ import { closeSegment, normalizeNodeRec, normalizeRunDoc, openSegment, openSegme
 let fixture: ReturnType<typeof deliveryFixture>;
 afterEach(async () => { await fixture?.dispose(); vi.unstubAllEnvs(); });
 
+/** A node that declares an output it never writes: its submission raises a contract violation. */
+const broken = (id = "bad") => agent(id, "SUBMIT", ["missing.txt"]);
+
 it("records one closed segment and a run id for a completed node", async () => {
   fixture = deliveryFixture(graphOf([agent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"])]));
   await fixture.open();
@@ -47,6 +50,77 @@ it("pause then resume produces two segments in one attempt and keeps the run id"
 
   expect(await fixture.engine.run.answerQuestion("delivery", "a", next.taskId!, "continue")).toBe(true);
   expect((await fixture.done()).nodes.a.status).toBe("done");
+}, 60_000);
+
+it("renews the run id after Finish and after Reset", async () => {
+  fixture = deliveryFixture(graphOf([agent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"])]));
+  await fixture.open();
+  await fixture.start();
+  const first = (await fixture.done()).runId!;
+  expect(typeof first).toBe("string");
+
+  expect((await fixture.post("/finish", { force: true })).status).toBe(200);
+  await fixture.start();
+  const afterFinish = await until("new run id after finish", async () => {
+    const v = await fixture.view();
+    return v.runId && v.runId !== first ? v : undefined;
+  });
+  expect(afterFinish.runId).not.toBe(first);
+  await fixture.done();
+
+  expect((await fixture.post("/run/reset", { force: true })).status).toBe(200);
+  await fixture.start();
+  const afterReset = await until("new run id after reset", async () => {
+    const v = await fixture.view();
+    return v.runId && v.runId !== afterFinish.runId ? v : undefined;
+  });
+  expect(afterReset.runId).not.toBe(afterFinish.runId);
+  await fixture.done();
+}, 90_000);
+
+it("closes a raise's segment instead of leaving it open, and a retry opens a new one", async () => {
+  fixture = deliveryFixture(graphOf([broken()]));
+  await fixture.open();
+  await fixture.start();
+  await fixture.inbox("bad", "raise");
+  const held = await fixture.done();
+  expect(held.nodes.bad.status).toBe("held");
+  expect(held.nodes.bad.segments).toHaveLength(1);
+  expect(held.nodes.bad.segments![0]).toMatchObject({ endReason: "needs-user" });
+  expect(held.nodes.bad.segments![0]!.endedAt).toBeDefined();
+  expect(openSegment({ segments: held.nodes.bad.segments! })).toBeUndefined();
+
+  expect((await fixture.post("/nodes/bad/retry", { fresh: true })).status).toBe(200);
+  // The retried attempt gets its own segment (the held one stays closed); it re-raises, so wait for that.
+  const retried = await until("a second segment after retry", async () => {
+    const v = await fixture.view();
+    const segs = v.nodes.bad.segments ?? [];
+    return segs.length === 2 && segs[1]!.endedAt ? v : undefined;
+  });
+  const [first, second] = retried.nodes.bad.segments!;
+  expect(first).toMatchObject({ endReason: "needs-user" });
+  expect(second!.startedAt >= first!.endedAt!).toBe(true);
+  expect(second).toMatchObject({ endReason: "needs-user" });
+}, 60_000);
+
+it("closes an in-flight segment as interrupted when the engine restarts", async () => {
+  fixture = deliveryFixture(graphOf([agent("a", "ASK wait; ASK confirm preserved; SUBMIT")]));
+  await fixture.open();
+  await fixture.start();
+  await fixture.inbox("a", "question");
+  const before = (await fixture.view()).nodes.a.segments!;
+  expect(before).toHaveLength(1);
+  expect(before[0]!.endedAt).toBeUndefined();
+
+  await fixture.close(); // the process died mid-attempt
+  await fixture.open(); // reconcile recovers the running node
+  const after = await until("interrupted then reopened", async () => {
+    const segs = (await fixture.view()).nodes.a.segments ?? [];
+    return segs.length === 2 ? segs : undefined;
+  });
+  expect(after[0]).toMatchObject({ endReason: "interrupted" });
+  expect(after[0]!.endedAt).toBeDefined();
+  expect(after[1]!.endedAt).toBeUndefined();
 }, 60_000);
 
 it("normalizes old docs and drops malformed segments", () => {

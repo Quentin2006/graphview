@@ -1338,6 +1338,13 @@ export function createRunEngine(opts: RunEngineOptions): {
     rec.finishedAt = new Date().toISOString();
   }
 
+  /** A raise parks the node (held, waiting on a person): close its timing there, never leave it open. */
+  function raiseHeld(state: RunDocState, nodeId: string, kind: RaiseKind, details: string): void {
+    const rec = state.nodes[nodeId];
+    if (rec) closeSegment(rec, "needs-user");
+    raise(state, nodeId, kind, details);
+  }
+
   const retryableKinds = new Set<NodeKind>(["agent", "join", "condition"]);
   const finishTool = (kind: NodeKind) => kind === "condition" ? "submit_route" : "submit_output";
   const repairNotes = (why: string, kind: NodeKind) =>
@@ -1351,8 +1358,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     r.maxAttempts = runSettings().maxAttempts;
     r.resumeAt = null;
     if (r.attempt >= r.maxAttempts) {
-      raise(d, nodeId, "max-attempts", `Attempt ${r.attempt} reached the limit (${r.maxAttempts}). ${why}`);
-      closeSegment(r, "needs-user");
+      raiseHeld(d, nodeId, "max-attempts", `Attempt ${r.attempt} reached the limit (${r.maxAttempts}). ${why}`);
       r.status = "needs-user";
       r.finishedAt = new Date().toISOString();
     } else if (retryableKinds.has(r.kind)) {
@@ -1474,8 +1480,10 @@ export function createRunEngine(opts: RunEngineOptions): {
       r.nextNotes = noProgress && !escalate
         ? `The output check failed and your last submission made no file changes. Edit the project files to repair the problem, then call submit_output again.\n${why}`
         : `The output check failed. Repair the problem and call submit_output again.\n${why}`;
-      if (forceHold || escalate || r.checkFailures % runSettings().raiseAfter === 0) raise(d, nodeId, "check-failed", detail);
+      if (forceHold || escalate || r.checkFailures % runSettings().raiseAfter === 0) raiseHeld(d, nodeId, "check-failed", detail);
       else if (r.conversationId !== null) {
+        // The attempt continues in a new stretch: this one ends at the failed check, not across the wait.
+        closeSegment(r, "failed");
         r.status = "waiting";
         r.submitted = false;
         r.failure = why;
@@ -1972,6 +1980,8 @@ export function createRunEngine(opts: RunEngineOptions): {
       const rec = d.nodes[nodeId];
       if (rec?.status !== "running" || rec.seq !== seq || isSuperseded(name, nodeId, seq)) return;
       if (rejectedReview) rec.rejectedReview = rejectedReview;
+      // A held node is parked, not working: its timing stops here and a release opens a new segment.
+      closeSegment(rec, "needs-user");
       raise(d, nodeId, kind, details);
     }, ctx);
     await wakeRun(name);
@@ -2649,6 +2659,7 @@ export function createRunEngine(opts: RunEngineOptions): {
               r.milestoneResolver = null;
               r.workspaceDir = projectDir;
               r.reviewSnapshot = null;
+              closeSegment(r, "superseded");
               r.status = "waiting";
               r.submitted = false;
               r.failure = staleNote;
@@ -2682,6 +2693,7 @@ export function createRunEngine(opts: RunEngineOptions): {
             r.milestoneResolver = null;
             r.workspaceDir = projectDir;
             r.reviewSnapshot = null;
+            closeSegment(r, "superseded");
             r.status = "waiting";
             r.submitted = false;
             r.failure = `Milestone merge resolved; restarting to review ${graphBranchOf(name)}.`;
@@ -3899,6 +3911,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         if (d.nodes[nodeId]?.status === "running") {
+          closeSegment(d.nodes[nodeId], "paused");
           d.nodes[nodeId].status = "waiting";
           d.nodes[nodeId].submitted = false;
           d.nodes[nodeId].resumeAt = null;
@@ -4210,6 +4223,8 @@ Do the work now.`;
         `Your previous summary: ${r.summary ?? "(none)"}\nYour previous outputs: ${r.outputFiles?.join(", ") || "(none)"}`;
       r.seq += 1;
       r.notifyKey = `node.${id}.${r.seq}`;
+      // The loop starts a new stretch of work for every node it reopens.
+      closeSegment(r, "superseded");
       r.status = "waiting";
       r.submitted = false;
       r.finishedAt = null;
@@ -4244,7 +4259,7 @@ Do the work now.`;
       if (r.status !== "running" || r.seq !== rec.seq || isSuperseded(name, id, rec.seq)) return;
       // A chosen route with no outgoing edge simply ends this path: fall through to markDone below.
       if (accepted && !accepted.ok) {
-        raise(d, id, "conflict" in accepted && accepted.conflict ? "conflict" : "node-failed", accepted.error);
+        raiseHeld(d, id, "conflict" in accepted && accepted.conflict ? "conflict" : "node-failed", accepted.error);
       } else if (!backs.length) {
         markDone(d, id, r.routeReason ?? "", []);
       } else {
@@ -4257,7 +4272,7 @@ Do the work now.`;
         }
         if (raised.length) {
           r.loopPending = true;
-          raise(d, id, "loop-exhausted", `Loop back to ${raised.join(", ")}. ${r.routeReason ?? ""}`);
+          raiseHeld(d, id, "loop-exhausted", `Loop back to ${raised.join(", ")}. ${r.routeReason ?? ""}`);
         } else resetLoop(d, graph, id, backs);
       }
     }, ctx);
@@ -4921,10 +4936,14 @@ Do the work now.`;
       const graph = await readGraph(name);
       // A finished run is sealed: the next start is a new logical run with a new id and fresh timing.
       // wakeRun also calls this to recreate a lost scheduler task mid-run, and must keep the same run.
-      if (doc.runId === null || doc.status === "finished") {
+      // A legacy doc has no runId yet: mint one (and its startedAt) but keep the timing it already recorded.
+      if (doc.status === "finished") {
         doc.runId = randomUUID();
         doc.startedAt = new Date().toISOString();
         for (const rec of Object.values(doc.nodes)) { rec.startedAt = null; rec.segments = []; rec.segmentsTruncated = false; }
+      } else if (doc.runId === null) {
+        doc.runId = randomUUID();
+        doc.startedAt ??= new Date().toISOString();
       }
       doc.status = "running";
       // Expired cooldowns are history; keep only ones still in force.
@@ -5801,6 +5820,8 @@ Do the work now.`;
         d.finishedAt = new Date().toISOString();
         d.previousStatus = previous;
         d.lanes = {};
+        // Finish is terminal for every node: nothing may stay open past it (a held node never reopened).
+        for (const r of Object.values(d.nodes)) closeSegment(r, "interrupted");
         if (!cleanup.ok) d.notes = [...d.notes, cleanup.error];
       }, ctx);
       return { ok: true, previousStatus: previous, ...(!cleanup.ok ? { warning: cleanup.error } : {}) };

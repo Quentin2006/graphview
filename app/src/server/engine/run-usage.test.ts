@@ -177,6 +177,28 @@ describe("token usage mirror", () => {
     expect(again?.notes?.filter((n) => n.startsWith("Token budget stop reached:"))).toHaveLength(1);
   }, 60_000);
 
+  it("a failing budget pause is retried until it lands instead of leaving the scheduler asleep", async () => {
+    await setup(graphOf([
+      agent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]),
+      agent("b", "WRITE b.txt|B; SUBMIT", ["b.txt"]),
+    ], { parallelCap: 1, tokenStopAt: 1 }));
+    const realPause = engine!.run.pauseRun.bind(engine!.run);
+    let fail = true;
+    vi.spyOn(engine!.run, "pauseRun").mockImplementation((name: string) => fail ? Promise.reject(new Error("pause failed")) : realPause(name));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("the token stop to latch", async () =>
+      (await view("g"))?.notes?.some((n) => n.startsWith("Token budget stop reached:")) ?? false);
+    // Let the fast attempts run out while the pause keeps failing: the schedule pass is asleep by then.
+    await sleep(300);
+    expect((await view("g"))?.status).toBe("running");
+    fail = false;
+    const paused = await until("the retried pause to land", async () => {
+      const v = await view("g");
+      return v?.status === "paused" ? v : null;
+    }, 10_000);
+    expect(paused.nodes.b.status).toBe("waiting");
+  }, 60_000);
+
   it("tokenWarnAt marks node and graph budgets without pausing", async () => {
     await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])], { tokenWarnAt: 1 }));
     expect((await post("/api/graphs/g/run")).status).toBe(200);

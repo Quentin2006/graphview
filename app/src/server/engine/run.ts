@@ -888,11 +888,44 @@ export class LockManager {
 
 // fetch is deliberately allowed: it only updates remote-tracking refs, never the user's branch or worktree.
 // Global options between `git` and the subcommand: value-taking ones (-C/-c and
-// --git-dir/--work-tree/--namespace/--super-prefix/--config-env, attached or separate,
-// quoted or not) consume their value; any other leading -option (--no-pager, -p,
-// --no-optional-locks, ...) is skipped as a bare token without consuming the next word,
-// so a read-only subcommand followed by a blocked word (git log commit) stays allowed.
-const GIT_BLOCK = /\bgit(?:\s+(?:-[Cc](?:\s+(?:"[^"]+"|'[^']+'|\S+))|--(?:git-dir|work-tree|namespace|super-prefix|config-env)(?:=(?:"[^"]+"|'[^']+'|\S+)|\s+(?:"[^"]+"|'[^']+'|\S+))|-\S+))*\s+(commit|push|pull|reset|checkout|switch|branch|merge|rebase|restore|clean|worktree|update-ref|cherry-pick|revert|tag|am|apply|stash|gc|prune|reflog)\b/i;
+// --git-dir/--work-tree/--namespace/--super-prefix/--config-env/--attr-source/--shallow-file,
+// attached or separate, quoted or not) consume their value; any other leading -option
+// (--no-pager, -p, --no-optional-locks, ...) is skipped as a bare token without consuming
+// the next word, so a read-only subcommand followed by a blocked word (git log commit)
+// stays allowed. Tokenised by hand: overlapping unbounded regex alternatives backtrack
+// catastrophically on a long run of options (e.g. many --git-dir=a tokens).
+const GIT_HISTORY = new Set(["commit", "push", "pull", "reset", "checkout", "switch", "branch", "merge", "rebase", "restore", "clean", "worktree", "update-ref", "cherry-pick", "revert", "tag", "am", "apply", "stash", "gc", "prune", "reflog"]);
+const GIT_VALUE_OPTS = new Set(["--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--attr-source", "--shallow-file"]);
+/** Read one whitespace-separated token, unquoting a leading " or ' and any of its contents. */
+function readToken(s: string, i: number): [string, number] {
+  while (i < s.length && /\s/.test(s[i]!)) i++;
+  if (i >= s.length) return ["", i];
+  const q = s[i] === '"' || s[i] === "'" ? s[i] : "";
+  if (q) i++;
+  let tok = "";
+  while (i < s.length && (q ? s[i] !== q : !/\s/.test(s[i]!))) tok += s[i++]!;
+  return [tok, q ? i + 1 : i];
+}
+function hasGitHistory(command: string): boolean {
+  const git = /\bgit\b/gi;
+  for (let m = git.exec(command); m; m = git.exec(command)) {
+    let i = m.index + m[0].length;
+    for (;;) {
+      const [tok, next] = readToken(command, i);
+      if (!tok) break;
+      i = next;
+      if (!tok.startsWith("-")) {
+        if (GIT_HISTORY.has(tok.toLowerCase())) return true;
+        break;
+      }
+      const eq = tok.indexOf("=");
+      const name = eq < 0 ? tok : tok.slice(0, eq);
+      // -C/-c and the listed long options take a separate value; anything with = has it attached.
+      if (eq < 0 && (name === "-C" || name === "-c" || GIT_VALUE_OPTS.has(name))) i = readToken(command, i)[1];
+    }
+  }
+  return false;
+}
 // The attached -t alternative requires preceding whitespace so a path component
 // ending in "t" (my-project/, my-first/) is not mistaken for a -t flag token.
 const OUTSIDE_WRITE = /\b(rm|mv|cp|mkdir|touch|tee|ln)\b[^;&|]*(?:\s|--[A-Za-z][\w-]*=|-[A-Za-z]=|\s-[A-Za-z]*t)['"]*(\/|\.\.['"]*(?:\/|(?=$|[\s;&|)'"`])))/;
@@ -922,7 +955,7 @@ export interface Classified { block?: string; hold?: boolean; lock?: boolean }
 
 export function classify(command: string): Classified {
   const inner = unwrap(command);
-  if (GIT_BLOCK.test(command) || GIT_BLOCK.test(inner))
+  if (hasGitHistory(command) || hasGitHistory(inner))
     return { block: "the user owns git history; Graphview never commits, pushes, pulls, resets, checks out, branches, tags, cleans or edits worktrees/refs" };
   if (OUTSIDE_WRITE.test(command) || OUTSIDE_WRITE.test(inner) || cdThenWrite(command) || cdThenWrite(inner))
     return { block: "the command writes outside the project folder" };

@@ -607,6 +607,22 @@ setTimeout(() => process.exit(0), 500);
     ]) expect(classify(cmd).block, cmd).toBeUndefined();
   });
 
+  it("stays fast on long global-option runs and blocks every value-taking option (Q-151 review)", () => {
+    // Overlapping unbounded alternatives used to backtrack exponentially here (~4 s at 26 tokens).
+    const start = Date.now();
+    expect(classify(`git ${"--git-dir=a ".repeat(26)}status`).block).toBeUndefined();
+    expect(Date.now() - start).toBeLessThan(1000);
+    // --attr-source and --shallow-file take a separate value too; skipping it let the next word hide the subcommand.
+    for (const cmd of [
+      "git --attr-source=HEAD commit -m x",
+      "git --attr-source HEAD commit -m x",
+      "git --shallow-file=.git/shallow commit -m x",
+      "git --shallow-file .git/shallow commit -m x",
+    ]) expect(classify(cmd).block, cmd).toMatch(/git history/);
+    for (const cmd of ["git --attr-source=HEAD status", "git --shallow-file=.git/shallow log --oneline"])
+      expect(classify(cmd).block, cmd).toBeUndefined();
+  });
+
   it("checks raw and unwrapped commands for holds and locks, and holds a wrapped rm -rf", async () => {
     expect(classify('bash -c ":"; npm test').lock).toBe(true);
     expect(classify('bash -c ":"; rm -rf x').hold).toBe(true);

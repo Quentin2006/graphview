@@ -27,7 +27,6 @@ describe("node-kinds Run settings block", () => {
 // Q-47: docs/node-kinds.md lane integration must say merge, not rebase —
 // prepareNodeLane merges each uncontained parent head via mergeInLane
 // (git merge, conflicts left as pending MERGE_HEAD for the node's conversation).
-const doc = readFileSync(new URL("../../../docs/node-kinds.md", import.meta.url), "utf8");
 const gitflow = readFileSync(new URL("./engine/gitflow.ts", import.meta.url), "utf8");
 // Q-50: docs/node-kinds.md listed `isolation`/`mounts` as ordinary base fields
 // without the per-kind limits or the NodeMount contract enforced in validate.ts.

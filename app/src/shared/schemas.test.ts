@@ -110,13 +110,13 @@ describe("JSON schemas vs code", () => {
   it("graph schema lists exactly the node kinds in validate.ts/types.ts", () => {
     const kindSchema = graphSchema.$defs.node.properties.kind;
     const kinds = kindSchema.anyOf[0].enum;
-    expect(kinds).toEqual(["agent", "condition", "join", "milestone"]);
+    expect(kinds).toEqual(["agent", "condition", "join", "milestone", "subgraph"]);
     // Extension kinds stay permissive: namespaced ids are validated by parseExtKind, not enumerated here.
     expect(kindSchema.anyOf[1].pattern).toContain("^ext:");
     const validate = src("./validate.ts");
     for (const k of kinds) expect(validate).toContain(`"${k}"`);
     expect(src("./types.ts")).toContain(`export type NodeKind = ${kinds.map((k: string) => `"${k}"`).join(" | ")}`);
-    expect(src("./validate.ts")).toContain('kind must be one of "agent", "condition", "join", "milestone"');
+    expect(src("./validate.ts")).toContain('kind must be one of "agent", "condition", "join", "milestone", "subgraph"');
   });
 
   it("accepts an extension kind with config and a graph extension pin", () => {

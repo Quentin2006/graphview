@@ -8,6 +8,7 @@ import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
 import { nodeModels } from "../testing/nodemodels.ts";
 import { resetHooksCacheForTests } from "./hooks.ts";
+import { startWorker, stopWorker } from "../testing/worker.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
 
@@ -127,6 +128,53 @@ describe("lifecycle hooks", () => {
     await sleep(500);
     expect(existsSync(join(dir, "hook-node_done.json"))).toBe(false);
   }, 120_000);
+
+  it("node_start hook dedupe persists across a crash-heal restart (same seq does not re-fire)", async () => {
+    dir = mkdtempSync(join(tmpdir(), "graphview-hooks-"));
+    mkdirSync(join(dir, ".graph", "g"), { recursive: true });
+    const { model } = nodeModels();
+    const graph: Graph = { name: "g", goal: "hooks demo", version: 1, nodes: [agent("WRITE src/a.ts|ok; SUBMIT")], edges: [] };
+    writeFileSync(join(dir, ".graph", "g", "graph.json"), JSON.stringify({ ...graph, defaultModel: `${model.provider}/${model.modelId}` }, null, 2));
+    writeFileSync(join(dir, ".graph", "hooks.json"), JSON.stringify({
+      events: { node_start: [{ command: "node .graph/record-slow.js", timeoutMs: 60_000 }] },
+    }));
+    // Record every fire as a line; while the marker exists, hang — so the kill lands after the
+    // hook fired but before conv.submit / the submitted commit (the crash-heal window).
+    writeFileSync(join(dir, ".graph", "record-slow.js"), `
+      const fs = require("fs");
+      let d = "";
+      process.stdin.on("data", (c) => { d += c; });
+      process.stdin.on("end", () => {
+        fs.appendFileSync("hook-fires.jsonl", d.trim() + "\\n");
+        if (fs.existsSync("slow-start")) setTimeout(() => {}, 30_000);
+      });
+    `);
+    writeFileSync(join(dir, "slow-start"), "");
+    const fires = (): any[] => existsSync(join(dir, "hook-fires.jsonl"))
+      ? readFileSync(join(dir, "hook-fires.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+    const startServer = () => startWorker("run-restart-worker.ts", { PROJECT_DIR: dir, GRAPHVIEW_DATA_DIR: dataDir });
+
+    const first = await startServer();
+    try {
+      expect((await fetch(`http://127.0.0.1:${first.port}/api/graphs/g/run`, { method: "POST" })).status).toBe(200);
+      await until("first node_start fire", async () => fires().length >= 1 || null);
+      first.proc.kill("SIGKILL");
+      await until("crashed worker to exit", async () => first.proc.exitCode !== null || first.proc.signalCode !== null ? true : null, 60_000);
+    } finally { await stopWorker(first.proc); }
+    rmSync(join(dir, "slow-start"));
+    const second = await startServer();
+    try {
+      // Startup reconcile restarts the unsubmitted node at the same seq; the run then finishes.
+      await until("run to finish after restart", async () => {
+        try {
+          const v = (await (await fetch(`http://127.0.0.1:${second.port}/api/graphs/g`)).json() as any).live;
+          return v && (v.status === "done" || v.status === "attention") ? v : null;
+        } catch { return null; }
+      });
+      await sleep(300);
+      expect(fires().filter((p) => p.event === "node_start")).toHaveLength(1);
+    } finally { await stopWorker(second.proc); }
+  }, 180_000);
 
   it("tool_pre HTTP {decision:deny} blocks the tool; other tools pass", async () => {
     const seen: any[] = [];

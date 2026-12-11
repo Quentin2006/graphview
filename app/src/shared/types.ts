@@ -16,7 +16,22 @@ export interface OutputContract {
   check?: string | null;
 }
 
-export type NodeKind = "agent" | "condition" | "join" | "milestone";
+export type NodeKind = "agent" | "condition" | "join" | "milestone" | "subgraph";
+
+/** One way out of a subgraph node: a child node (optionally through one of its condition routes). */
+export interface SubgraphExit {
+  node: string;
+  /** Set when the exit leaves through this route of a condition node. */
+  route?: string;
+}
+
+/** A subgraph node runs its own child graph inline. Entries are derived (no incoming child edge); exits are explicit. */
+export interface SubgraphSpec {
+  /** Child definition; its name/version are display-only (the parent owns persistence and versioning). */
+  graph: Graph;
+  /** Non-empty; each names a child node. */
+  exits: SubgraphExit[];
+}
 
 /** A node kind id: a builtin kind, or an extension kind "ext:<extId>:<kindName>". */
 export type NodeKindId = NodeKind | `ext:${string}`;
@@ -82,6 +97,8 @@ export interface GraphNode {
   join?: JoinSpec;
   /** Required on condition nodes, forbidden elsewhere. */
   condition?: ConditionSpec;
+  /** Required on subgraph nodes, forbidden elsewhere. */
+  subgraph?: SubgraphSpec;
   /** Extra skills for this node, on top of the default skills. Agent, condition and join nodes; at most 20 distinct names. */
   skills?: string[];
   /** Default "container". Agent nodes only. */

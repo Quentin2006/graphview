@@ -49,6 +49,18 @@ function filesLine(files: string[] | undefined, max: number): string {
   return `outputFiles: ${list.length}${list.length > max ? ` (first ${max})` : ""}: ${head(list.slice(0, max).join(", "), 2_000)}`;
 }
 
+/** What the node cost and when it settled, one line, only when the run recorded either. */
+function usageLine(live: LiveNode | undefined, limit: number): string | undefined {
+  if (!live) return undefined;
+  const u = live.usage;
+  const bits = [
+    // known=false means no usage snapshot was ever captured (old runs): say so instead of showing 0.
+    u ? `usage: ${u.known ? `${u.totalTokens} tokens (in ${u.input}, out ${u.output}, cacheRead ${u.cacheRead}, cacheWrite ${u.cacheWrite})` : "unknown"}` : undefined,
+    live.finishedAt ? `finishedAt: ${live.finishedAt}` : undefined,
+  ].filter((b): b is string => !!b);
+  return bits.length ? head(bits.join(" "), limit) : undefined;
+}
+
 /** One block per node, identical in the overview and the detail view apart from the clipping limits. */
 export function formatNode(node: GraphNode, live: LiveNode | undefined, detail: boolean): string {
   const rs = runSettings();
@@ -57,7 +69,8 @@ export function formatNode(node: GraphNode, live: LiveNode | undefined, detail: 
     `## ${node.id} — ${node.title} [${kindOf(node)}]`,
     `status: ${statusOf(live)}`,
     filesLine(live?.outputFiles, detail ? rs.detailMaxFiles : rs.overviewMaxFiles),
-  ];
+    usageLine(live, limit),
+  ].filter((l): l is string => l !== undefined);
   if (live?.failure) lines.push(`failure:\n${head(live.failure, detail ? rs.detailChars : rs.failureChars)}`);
   if (live?.summary) lines.push(`summary:\n${head(live.summary, limit)}`);
   return lines.join("\n");

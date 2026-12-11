@@ -54,6 +54,14 @@ async function waitForTool(engine: Engine, id: number, name: string, status: "ru
   }, { timeout: 5000, interval: 25 });
 }
 
+async function waitForTools(engine: Engine, id: number, name: string, count: number) {
+  return vi.waitFor(async () => {
+    const items = (await engine.items(id)).items.filter((it) => it.kind === "tool" && it.name === name);
+    if (items.length < count || items.some((it) => it.kind === "tool" && it.status === "running")) throw new Error(`Waiting for ${count} ${name} tools`);
+    return items;
+  }, { timeout: 5000, interval: 25 });
+}
+
 function useSpawnFallback() {
   const open = Harness.open.bind(Harness);
   vi.spyOn(Harness, "open").mockImplementation((storage, opts, context) => open(storage, { ...opts, env: undefined }, context));
@@ -78,7 +86,7 @@ it("offers run_command to the Architect and runs bash in the project with inheri
   expect(offered).not.toContain("bash");
   expect(exec).toHaveBeenCalledWith(["bash", "-lc", command], expect.objectContaining({ cwd: projectDir, timeout: 600, inheritEnv: true }), expect.anything());
   expect(item).toMatchObject({ tool: "shell", exitCode: 7 });
-  expect(item.output).toContain("[graphviz:architect-shell] HOST (full access)");
+  expect(item.output).toContain("[graphview:architect-shell] HOST (full access)");
   for (const value of [projectDir, "inherited", "stderr marker"]) expect(item.output).toContain(value);
   expect(item.output).not.toContain("output-head");
   expect(item.output).toMatch(/Command exited with code 7$/);
@@ -174,10 +182,86 @@ it("runs the default container shell with both streams and no host exec", async 
   expect(create).toContain("graphview.purpose=architect-shell");
   expect(create).not.toContain("-p");
   expect(create).not.toContain("--env-file");
-  expect(item.output).toContain("[graphviz:architect-shell] container");
+  expect(item.output).toContain("[graphview:architect-shell] container");
   expect(item.output).toContain("container stdout");
   expect(item.output).toContain("container stderr");
   expect(item.output).not.toContain("host-secret-value");
+});
+
+it("puts exec -w before the Architect container name", async () => {
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "1");
+  const { engine, faux, id, projectDir } = await setup("container");
+  const fake = testFakePodman();
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("run_command", { command: "echo order" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage("done"),
+  ]);
+  await engine.sendMessage(id, "Check argv order");
+  await waitForTool(engine, id, "run_command", "done");
+  const exec = fake.calls.find((call) => call[0] === "exec")!;
+  const name = exec[3]!;
+  expect(name).toMatch(/^gv-[a-f0-9]{8}-architect$/);
+  expect(exec.slice(0, 4)).toEqual(["exec", "-w", realpathSync(projectDir), name]);
+  expect(exec.indexOf("-w")).toBeLessThan(exec.indexOf(name));
+});
+
+it("reuses the Architect container across commands", async () => {
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "1");
+  const { engine, faux, id } = await setup("container");
+  const fake = testFakePodman();
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("run_command", { command: "echo one" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage(fauxToolCall("run_command", { command: "echo two" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage("done"),
+  ]);
+  await engine.sendMessage(id, "Run twice");
+  await waitForTools(engine, id, "run_command", 2);
+  expect(fake.calls.filter((call) => call[0] === "run")).toHaveLength(1);
+  expect(fake.calls.filter((call) => call[0] === "exec")).toHaveLength(2);
+});
+
+it("switches between host and container when the mode changes", async () => {
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "1");
+  const { engine, faux, id } = await setup("host");
+  const fake = testFakePodman();
+  const hostExec = vi.spyOn(NodeExecutionEnv.prototype, "exec");
+  const hostCommands = () => hostExec.mock.calls.map(([cmd]) => JSON.stringify(cmd));
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("run_command", { command: "echo host" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage("done"),
+  ]);
+  await engine.sendMessage(id, "First on host");
+  await waitForTools(engine, id, "run_command", 1);
+  expect(hostCommands().filter((cmd) => cmd.includes("echo host"))).toHaveLength(1);
+  writeFileSync(join(dir!, "data", "architect-shell.json"), JSON.stringify({ version: 1, mode: "container", updatedAt: new Date().toISOString() }));
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("run_command", { command: "echo container" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage("done"),
+  ]);
+  await engine.sendMessage(id, "Then in the container");
+  await waitForTools(engine, id, "run_command", 2);
+  expect(hostCommands().filter((cmd) => cmd.includes("echo container"))).toHaveLength(0);
+  expect(fake.calls.filter((call) => call[0] === "exec")).toHaveLength(1);
+});
+
+it("kills the timed-out command's process group inside the container", async () => {
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "1");
+  const { engine, faux, id } = await setup("container");
+  const fake = testFakePodman();
+  fake.execTimeout = (cmd) => cmd.includes("sleep 100");
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("run_command", { command: "sleep 100", timeout: 1 }), { stopReason: "toolUse" }),
+    fauxAssistantMessage("done"),
+  ]);
+  await engine.sendMessage(id, "Run a slow command");
+  const item = await waitForTool(engine, id, "run_command", "error");
+  expect(item.output).toMatch(/timed out after 1 seconds/);
+  const execs = fake.calls.filter((call) => call[0] === "exec");
+  expect(execs).toHaveLength(2);
+  const cleanup = execs[1]!.join(" ");
+  expect(cleanup).toContain("kill -TERM -- -");
+  expect(cleanup).toContain("kill -KILL -- -");
+  expect(cleanup).toMatch(/\/tmp\/gv-architect-[0-9a-f-]+\.pid/);
 });
 
 it("blocks git history changes in container mode", async () => {
@@ -191,7 +275,7 @@ it("blocks git history changes in container mode", async () => {
   await engine.sendMessage(id, "Try git");
   const item = await waitForTool(engine, id, "run_command", "error");
   expect(item.output).toContain("the user owns git history");
-  expect(item.output).toContain("[graphviz:architect-shell] container gv-");
+  expect(item.output).toContain("[graphview:architect-shell] container gv-");
   expect(fake.execs).toEqual([]);
 });
 

@@ -1003,8 +1003,47 @@ export class LockManager {
 // upgrade to shell parsing/a sandbox if those bypasses must be closed.
 // CD_OUTSIDE is best effort too: a cd through $VAR, a script or a subshell is not tracked.
 
-// fetch is deliberately allowed: it only updates remote-tracking refs, never the user's branch or worktree.
-const GIT_BLOCK = /\bgit(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*\s+(commit|push|pull|reset|checkout|switch|branch|merge|rebase|restore|clean|worktree|update-ref|cherry-pick|revert|tag|am|apply|stash|gc|prune|reflog)\b/i;
+// Git global options that take the next word as their value; every other -flag stands alone.
+const GIT_GLOBAL_VALUES = new Set(["-C", "-c", "--git-dir", "--work-tree", "--exec-path", "--namespace", "--config-env", "--super-prefix"]);
+const GIT_HISTORY = new Set([
+  "commit", "push", "pull", "reset", "checkout", "switch", "branch", "merge", "rebase", "restore", "clean",
+  "worktree", "update-ref", "symbolic-ref", "cherry-pick", "revert", "tag", "am", "apply", "stash", "gc", "prune", "reflog",
+]);
+/** Words of a command line: quotes dropped, shell separators split. Best effort, like the rest of the gate. */
+function commandWords(command: string): string[] {
+  const words: string[] = [];
+  let word = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (quote) { if (ch === quote) quote = null; else word += ch; }
+    else if (ch === "'" || ch === '"') quote = ch;
+    else if (ch === "\\" && i + 1 < command.length) word += command[++i];
+    else if (/[\s;&|()`]/.test(ch)) { if (word) { words.push(word); word = ""; } }
+    else word += ch;
+  }
+  if (word) words.push(word);
+  return words;
+}
+/** True when the command changes git history: a blocked subcommand after any global options,
+ *  symbolic-ref, or a fetch refspec with a destination that writes a local ref. */
+function gitHistoryCommand(command: string): boolean {
+  const words = commandWords(command);
+  for (let i = 0; i < words.length; i++) {
+    if (!/(?:^|\/)git(?:\.exe)?$/i.test(words[i]!)) continue;
+    let j = i + 1;
+    while (j < words.length && words[j]!.startsWith("-")) {
+      const option = words[j]!;
+      j += GIT_GLOBAL_VALUES.has(option.split("=")[0]!) && !option.includes("=") ? 2 : 1;
+    }
+    const sub = words[j];
+    if (!sub) continue;
+    if (GIT_HISTORY.has(sub)) return true;
+    // A plain fetch only moves remote-tracking refs; a refspec destination can overwrite a local branch.
+    if (sub === "fetch" && words.slice(j + 1).some((w) => !w.startsWith("-") && w.includes(":") && !w.endsWith(":"))) return true;
+  }
+  return false;
+}
 // The attached -t alternative requires preceding whitespace so a path component
 // ending in "t" (my-project/, my-first/) is not mistaken for a -t flag token.
 const OUTSIDE_WRITE = /\b(rm|mv|cp|mkdir|touch|tee|ln)\b[^;&|]*(?:\s|--[A-Za-z][\w-]*=|-[A-Za-z]=|\s-[A-Za-z]*t)['"]*(\/|\.\.['"]*(?:\/|(?=$|[\s;&|)'"`])))/;
@@ -1036,7 +1075,7 @@ export interface Classified { block?: string; hold?: boolean; lock?: boolean }
 
 export function classify(command: string): Classified {
   const inner = unwrap(command);
-  if (GIT_BLOCK.test(command) || GIT_BLOCK.test(inner))
+  if (gitHistoryCommand(command) || gitHistoryCommand(inner))
     return { block: "the user owns git history; Graphview never commits, pushes, pulls, resets, checks out, branches, tags, cleans or edits worktrees/refs" };
   if (OUTSIDE_WRITE.test(command) || OUTSIDE_WRITE.test(inner) || cdThenWrite(command) || cdThenWrite(inner))
     return { block: "the command writes outside the project folder" };
@@ -1050,7 +1089,7 @@ export function classify(command: string): Classified {
 /** The Architect shell only enforces the project checkout's git-history guardrail. */
 export function architectGitBlock(command: string): string | undefined {
   const inner = unwrap(command);
-  return GIT_BLOCK.test(command) || GIT_BLOCK.test(inner)
+  return gitHistoryCommand(command) || gitHistoryCommand(inner)
     ? "the user owns git history; Graphview never commits, pushes, pulls, resets, checks out, branches, tags, cleans or edits worktrees/refs"
     : undefined;
 }
@@ -2137,6 +2176,12 @@ export function createRunEngine(opts: RunEngineOptions): {
     });
   }
 
+  /** Kill the process group left behind in the container when the Podman client was killed. */
+  async function killArchitectCommand(handle: LaneHandle, pidFile: string): Promise<void> {
+    const script = `p=$(cat ${pidFile} 2>/dev/null) || exit 0; kill -TERM -- -"$p" 2>/dev/null; sleep 1; kill -KILL -- -"$p" 2>/dev/null; rm -f ${pidFile}`;
+    await handle.exec(["bash", "-lc", script], { cmd: ["bash", "-lc", script], timeoutMs: 10_000 }).catch(() => {});
+  }
+
   async function runArchitectCommand(command: string, timeoutMs: number, signal: AbortSignal | undefined, onOutput: (chunk: string, stream?: "stdout" | "stderr") => void) {
     const block = architectGitBlock(command);
     if (block) {
@@ -2152,7 +2197,14 @@ export function createRunEngine(opts: RunEngineOptions): {
         error.container = architectContainerName;
         throw error;
       }
-      const result = await handle.exec(["bash", "-lc", command], { cmd: ["bash", "-lc", command], cwd: realpathSync(projectDir), timeoutMs, signal, onOutput });
+      // Run the command as a job-control job so its whole process group can be killed inside the
+      // container: killing the Podman client alone leaves the command running in the persistent container.
+      const marker = `gv-architect-${randomUUID()}`;
+      const pidFile = `/tmp/${marker}.pid`;
+      const script = `set -m\neval "$1" &\nchild=$!\nprintf '%s\\n' "$child" > ${pidFile}\nwait "$child"`;
+      const argv = ["bash", "-lc", script, marker, command];
+      const result = await handle.exec(argv, { cmd: argv, cwd: realpathSync(projectDir), timeoutMs, signal, onOutput });
+      if (result.killed) await killArchitectCommand(handle, pidFile);
       const retryable = result.code === 125 && !result.killed && !signal?.aborted && /not running|container state improper/i.test(result.out);
       if (retryable && attempt === 0) {
         await handle.remove().catch(() => {});

@@ -15,6 +15,7 @@ export interface FakePodman {
   failNextRuns: string[];
   containers: Map<string, { image: string; labels: Record<string, string>; stopped?: boolean }>;
   execOutput?: (cmd: string[]) => { stdout?: string; stderr?: string };
+  execTimeout?: (cmd: string[]) => boolean;
 }
 
 /** Fake CLI runner: deterministic, scriptable, and fully observable. */
@@ -25,6 +26,8 @@ export function fakePodman(opts: {
   imageExists?: boolean;
   /** Exit code of `exec` commands matching this predicate. */
   execFail?: (cmd: string[]) => boolean;
+  /** Report the timeout kill (exit 137, no output) for `exec` commands matching this predicate. */
+  execTimeout?: (cmd: string[]) => boolean;
   /** Script stdout/stderr for an exec call; both streams are delivered to onOutput. */
   execOutput?: (cmd: string[]) => { stdout?: string; stderr?: string };
   /** Simulate a machine with no Podman installed. */
@@ -78,6 +81,7 @@ export function fakePodman(opts: {
         if (!containers.has(name)) return bad(`no container ${name}`);
         if (containers.get(name)?.stopped) return bad("can only create exec sessions on running containers: container state improper");
         if (opts.execFail?.(cmd)) return bad("exec failed", 1);
+        if (fake.execTimeout?.(cmd) ?? opts.execTimeout?.(cmd)) return { ok: false, code: 137, stdout: "", stderr: "\npodman command timed out or was aborted" };
         const scripted = fake.execOutput?.(cmd) ?? opts.execOutput?.(cmd);
         if (scripted) {
           if (scripted.stdout) callOpts.onOutput?.(scripted.stdout, "stdout");

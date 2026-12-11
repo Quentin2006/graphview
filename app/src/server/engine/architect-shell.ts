@@ -40,9 +40,10 @@ export async function readShellMode(dataDir: string): Promise<ArchitectShellMode
       console.warn("[graphview] invalid Architect shell preference; using container mode");
     }
   } catch (error) {
-    if (!warnedModeFiles.has(dataDir)) {
+    // No file is the normal default; only a real read error is worth a warning.
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT" && !warnedModeFiles.has(dataDir)) {
       warnedModeFiles.add(dataDir);
-      const detail = (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unreadable";
+      const detail = error instanceof SyntaxError ? "invalid" : "unreadable";
       console.warn(`[graphview] ${detail} Architect shell preference; using container mode`);
     }
   }

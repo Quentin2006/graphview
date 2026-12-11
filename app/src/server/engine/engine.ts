@@ -263,7 +263,7 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
       const onOutput = (chunk: string) => { void Promise.resolve(api.output(chunk)).catch(() => {}); };
       let mode: "container" | "host" = "container";
       let containerName: string | undefined;
-      const marker = () => `[graphviz:architect-shell] ${mode === "host" ? "HOST (full access)" : `container ${containerName ?? ""}`.trim()}`;
+      const marker = () => `[graphview:architect-shell] ${mode === "host" ? "HOST (full access)" : `container ${containerName ?? ""}`.trim()}`;
       const tagged = (output: string, trailer = "") => {
         const head = marker();
         const cap = runSettings().toolOutputChars;

@@ -563,10 +563,21 @@ setTimeout(() => process.exit(0), 500);
     for (const cmd of [
       "git pull origin main", "git pull --rebase", "git cherry-pick HEAD~1", "git revert HEAD",
       "git tag -d v1", "git gc --prune=now", "git am x.patch", "git apply x.patch", "git stash",
-      "git prune", "git reflog expire --expire=now --all",
+      "git prune", "git reflog expire --expire=now --all", "git symbolic-ref HEAD refs/heads/main",
     ]) expect(classify(cmd).block, cmd).toMatch(/git history/);
     // fetch only moves remote-tracking refs; status/log/diff are read-only.
-    for (const cmd of ["git fetch origin", "git status", "git log --oneline", "git diff"])
+    for (const cmd of ["git fetch origin", "git fetch --prune origin", "git fetch origin main:", "git status", "git log --oneline", "git diff"])
+      expect(classify(cmd).block, cmd).toBeUndefined();
+  });
+
+  it("sees through git global options and refspecs", () => {
+    for (const cmd of [
+      "git --no-pager commit -m evil", "git -p commit -m evil", "git --bare commit -m evil",
+      "git --exec-path=/tmp/evil commit -m evil", "git --exec-path /tmp/evil commit -m evil",
+      "git --git-dir=.git -C . commit -m evil", "git --namespace=ns reset --hard",
+      "git fetch origin main:main", "git fetch origin +refs/heads/x:refs/heads/y", "git fetch origin :main",
+    ]) expect(classify(cmd).block, cmd).toMatch(/git history/);
+    for (const cmd of ["git --no-pager log --oneline", "git -p diff", "git --bare status"])
       expect(classify(cmd).block, cmd).toBeUndefined();
   });
 

@@ -247,6 +247,23 @@ it("raises on the next pass after loopBudget is lowered mid-run below the existi
   expect((await view())!.inbox.filter((i) => !i.resolved)).toMatchObject([{ kind: "raise", reason: "loop-exhausted", node: "gate" }]);
 });
 
+it("runFromNode clears loop raise counters and handoff state so the re-run starts with a fresh budget", async () => {
+  const events: string[] = [];
+  setRunSettings({ loopBudget: 2, parallelCap: 1 });
+  const fixture = await setup(loop, runModel(events, true));
+  const { view } = fixture;
+  expect((await fixture.run.startRun(loop.name)).ok).toBe(true);
+  await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
+    gate: { status: "held", loopPasses: { build: 2 } },
+  } }), { timeout: 3_000 });
+  const ran = await fixture.run.runFromNode(loop.name, "build");
+  expect(ran).toMatchObject({ ok: true, reset: ["build", "review", "gate", "publish"] });
+  // runFromNode resolves the old raise; the next one must come after two more passes, not one.
+  await vi.waitFor(async () => expect((await view())!.inbox.filter((i) =>
+    i.kind === "raise" && i.reason === "loop-exhausted" && !i.resolved)).toHaveLength(1), { timeout: 3_000 });
+  expect((await view())!.nodes.gate.loopPasses).toEqual({ build: 2 });
+});
+
 it("uses the condition model override and rejects write and submit_output", async () => {
   const graph = { ...loop,
     nodes: loop.nodes.map((n) => n.kind === "condition" ? { ...n, model: "loop-test/router" } : n),

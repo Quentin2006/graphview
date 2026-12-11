@@ -564,6 +564,8 @@ setTimeout(() => process.exit(0), 500);
       "git pull origin main", "git pull --rebase", "git cherry-pick HEAD~1", "git revert HEAD",
       "git tag -d v1", "git gc --prune=now", "git am x.patch", "git apply x.patch", "git stash",
       "git prune", "git reflog expire --expire=now --all",
+      // These write objects / commit-graph files, so block them deliberately, not by commit* accident.
+      "git commit-tree HEAD^{tree} -m x", "git commit-graph write",
     ]) expect(classify(cmd).block, cmd).toMatch(/git history/);
     // fetch only moves remote-tracking refs; status/log/diff are read-only.
     for (const cmd of ["git fetch origin", "git status", "git log --oneline", "git diff"])
@@ -598,12 +600,20 @@ setTimeout(() => process.exit(0), 500);
       "git --no-pager -C . -c core.pager=cat --git-dir=.git commit -m x",
       "git -C . --no-pager reset --hard",
       'bash -c "git --no-pager commit -m x"',
+      // Full shell quoting: attached values, backslash escapes and single quotes.
+      'git --git-dir="my dir" commit -m x',
+      "git --git-dir='my dir' commit -m x",
+      "git --work-tree=my\\ dir commit -m x",
+      "git -C my\\ dir commit -m x",
+      "git -c core.pager='my cat' commit -m x",
     ]) expect(classify(cmd).block, cmd).toMatch(/git history/);
     // Read-only subcommands stay allowed even with global options / blocked words after them.
     for (const cmd of [
       "git status", "git --no-pager status", "git --no-pager log --oneline",
       "git --no-pager log -1 commit", "git -C . diff", "git --git-dir=.git log commit",
       "git -p fetch origin", "git --no-optional-locks fetch origin",
+      // --version/--help print and exit; the trailing word is never a subcommand.
+      "git --version commit", "git --help commit", "git -v commit", "git -h commit",
     ]) expect(classify(cmd).block, cmd).toBeUndefined();
   });
 

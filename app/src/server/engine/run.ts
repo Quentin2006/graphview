@@ -892,19 +892,38 @@ export class LockManager {
 // attached or separate, quoted or not) consume their value; any other leading -option
 // (--no-pager, -p, --no-optional-locks, ...) is skipped as a bare token without consuming
 // the next word, so a read-only subcommand followed by a blocked word (git log commit)
-// stays allowed. Tokenised by hand: overlapping unbounded regex alternatives backtrack
-// catastrophically on a long run of options (e.g. many --git-dir=a tokens).
-const GIT_HISTORY = new Set(["commit", "push", "pull", "reset", "checkout", "switch", "branch", "merge", "rebase", "restore", "clean", "worktree", "update-ref", "cherry-pick", "revert", "tag", "am", "apply", "stash", "gc", "prune", "reflog"]);
+// stays allowed. --version/--help print and exit, so nothing after them is a subcommand.
+// Tokenised by hand: overlapping unbounded regex alternatives backtrack catastrophically
+// on a long run of options (e.g. many --git-dir=a tokens).
+const GIT_HISTORY = new Set(["commit", "push", "pull", "reset", "checkout", "switch", "branch", "merge", "rebase", "restore", "clean", "worktree", "update-ref", "cherry-pick", "revert", "tag", "am", "apply", "stash", "gc", "prune", "reflog", "commit-tree", "commit-graph"]);
 const GIT_VALUE_OPTS = new Set(["--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--attr-source", "--shallow-file"]);
-/** Read one whitespace-separated token, unquoting a leading " or ' and any of its contents. */
+/** Read one shell word, joining '…', "…" and backslash-escaped segments; returns its unquoted text. */
 function readToken(s: string, i: number): [string, number] {
   while (i < s.length && /\s/.test(s[i]!)) i++;
-  if (i >= s.length) return ["", i];
-  const q = s[i] === '"' || s[i] === "'" ? s[i] : "";
-  if (q) i++;
   let tok = "";
-  while (i < s.length && (q ? s[i] !== q : !/\s/.test(s[i]!))) tok += s[i++]!;
-  return [tok, q ? i + 1 : i];
+  while (i < s.length) {
+    const c = s[i]!;
+    if (/\s/.test(c)) break;
+    if (c === "\\") {
+      if (i + 1 >= s.length) { i++; break; }
+      if (s[i + 1] !== "\n") tok += s[i + 1]; // backslash-newline is a line continuation
+      i += 2;
+    } else if (c === "'") {
+      const end = s.indexOf("'", i + 1);
+      tok += s.slice(i + 1, end < 0 ? s.length : end);
+      i = end < 0 ? s.length : end + 1;
+    } else if (c === '"') {
+      for (i++; i < s.length && s[i] !== '"'; i++) {
+        if (s[i] === "\\" && i + 1 < s.length) i++;
+        tok += s[i];
+      }
+      i++;
+    } else {
+      tok += c;
+      i++;
+    }
+  }
+  return [tok, i];
 }
 function hasGitHistory(command: string): boolean {
   const git = /\bgit\b/gi;
@@ -914,6 +933,7 @@ function hasGitHistory(command: string): boolean {
       const [tok, next] = readToken(command, i);
       if (!tok) break;
       i = next;
+      if (tok === "--version" || tok === "--help" || tok === "-v" || tok === "-h") break;
       if (!tok.startsWith("-")) {
         if (GIT_HISTORY.has(tok.toLowerCase())) return true;
         break;

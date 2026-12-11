@@ -1722,6 +1722,16 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   app.close = async () => { settingsApi?.dispose(); };
 
   if (staticDir && existsSync(staticDir)) {
+    // The service worker and manifest must revalidate on every load; the worker may control the whole origin.
+    app.use("/sw.js", async (c, next) => {
+      c.header("Cache-Control", "no-cache");
+      c.header("Service-Worker-Allowed", "/");
+      await next();
+    });
+    app.use("/manifest.webmanifest", async (c, next) => {
+      c.header("Cache-Control", "no-cache");
+      await next();
+    });
     // The SPA fallback is for client routes only: unmatched /api paths must 404 as JSON, not serve the app shell.
     const isApi = (path: string) => path === "/api" || path.startsWith("/api/");
     const files = serveStatic({ root: staticDir });

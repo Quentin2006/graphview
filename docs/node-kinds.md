@@ -210,7 +210,7 @@ When `maxAttempts` reached: node stops with `needs-user` status, desktop notific
 ### Lane model
 
 - **Every node commits its work** to its lane branch when finished (`afterNodeAccepted`).
-- **Sequential nodes share a lane branch**: each rebases onto the previous node's latest commit.
+- **Sequential nodes share a lane branch**: each start merges the previous node's latest commit into the lane (any incoming parent head not already contained in the lane is merged in). A conflicted merge stays pending (`MERGE_HEAD`) for that node's own conversation to resolve — it is a merge, not a rebase.
 - **Each divergence gets its own branch/lane**: parallel children and each fork branch root at the fork source's latest commit.
 - **Lanes merge automatically** where they converge at a join. Outside a join, a conflict is **raised**.
 - **Retries and reattachment after restart never reset a lane** or drop its committed or uncommitted work. Node-made commits are delivered like engine-made ones. An explicit Start fresh creates a new conversation and saves uncommitted changes in a recoverable stash.
@@ -235,7 +235,7 @@ All run-time constants move to **Settings tab → Run** (`settings.json`, global
 
 ```jsonc
 {
-  "maxAttempts": 10, "raiseAfter": 3, "loopBudget": 10, "parallelCap": 2, "checkTimeoutSec": 600,
+  "maxAttempts": 10, "raiseAfter": 3, "loopBudget": 10, "parallelCap": 2, "globalParallelCap": 200, "checkTimeoutSec": 600,
   "mergeNeedsApproval": true, "replanOnDone": false, "allowNodeProposals": false,
   "resumeDelaysMs": [10000, 30000, 60000, 120000, 300000],
   "publishedPorts": [3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888],
@@ -253,6 +253,7 @@ All run-time constants move to **Settings tab → Run** (`settings.json`, global
   "verifyTimeoutSec": 60, "verifyKeepPerNode": 10,
   "automationMaxRunsPerDay": 20,
   "stewardMaxScansPerDay": 4, "stewardTimeoutSec": 900,
+  "subagentTimeoutSec": 120, "subagentMaxSteps": 20, "warmPoolSize": 4,
   "tokenWarnAt": 0, "tokenStopAt": 0,
 
   "maxReplansPerRun": 12, "maxAddedNodesPerReplan": 3, "maxAddedNodesPerRun": 10,
@@ -269,7 +270,7 @@ Removed settings: `reviewRounds`, `reviewModel`.
 ## 7. Legacy Compatibility
 
 Existing `graph.json` files open normally:
-- Fields `parallelCap`, `maxAttempts`, `review`, `milestone.approve`, `milestone.scope` are **silently ignored** on load. In-progress graphs honor stored values from run doc.
+- Fields `parallelCap`, `maxAttempts`, `review`, `milestone.approve`, `milestone.scope` are **silently ignored** on load. In-progress graphs read the current global Run settings for `maxAttempts` and `parallelCap`; a run doc's stored per-node `maxAttempts` is only a fallback for old docs that lack it.
 - Graphs containing a `command` node, `timeoutSec`, `exitCodes` or `match` (on a node, edge or route) are marked **LEGACY**: displayed read-only with persistent note; **never runnable** under new model.
 - `propose_graph` rejects every removed field above.
 

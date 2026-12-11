@@ -8,12 +8,13 @@ const view = (patch: Partial<Omit<SettingsView, "effective">> & { effective?: Pa
     architectModel: "prov/old-architect",
     defaultNodeModel: "prov/old-default",
     titleModel: null,
+    subagentModel: null,
     verifyModel: null,
     modelsRefreshedAt: null,
     ready: true,
     customEndpoints: [],
     ...rest,
-    effective: { architectModel: "prov/old-architect", defaultNodeModel: "prov/old-default", titleModel: "prov/old-default", verifyModel: null, ...effective },
+    effective: { architectModel: "prov/old-architect", defaultNodeModel: "prov/old-default", titleModel: "prov/old-default", subagentModel: "prov/old-default", verifyModel: null, ...effective },
   };
 };
 

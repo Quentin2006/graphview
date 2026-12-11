@@ -146,8 +146,14 @@ export const RUN_NUMBER_SPECS = {
   maxAttempts: { default: 10, min: 1, max: 100, label: "Max attempts per node" },
   raiseAfter: { default: 3, min: 1, max: 50, label: "Raise to the Architect after N failures" },
   loopBudget: { default: 10, min: 1, max: 100, label: "Stop a loop after N passes" },
-  parallelCap: { default: 2, min: 1, max: 16, label: "Nodes running at once" },
+  parallelCap: { default: 2, min: 1, max: 256, label: "Nodes running at once" },
+  globalParallelCap: { default: 200, min: 1, max: 1000, label: "Nodes running at once (all graphs)" },
   checkTimeoutSec: { default: 600, min: 1, max: 3600, unit: "seconds", label: "Check command: timeout" },
+  // subagents (a node's spawn_subagent call)
+  subagentTimeoutSec: { default: 120, min: 5, max: 3600, unit: "seconds", label: "Subagent: timeout" },
+  subagentMaxSteps: { default: 20, min: 1, max: 200, label: "Subagent: max steps" },
+  // warm container lanes kept ready for the next node (0 = off)
+  warmPoolSize: { default: 4, min: 0, max: 64, label: "Warm container lanes kept ready" },
   // file tools (confined read/list/search)
   readMaxBytes: { default: 50_000, min: 1_000, max: 5_000_000, unit: "bytes", label: "Read tool: max bytes per call" },
   readMaxLines: { default: 2000, min: 10, max: 100_000, label: "Read tool: max lines per call" },
@@ -279,11 +285,12 @@ export interface ModelSettings {
   architectModel: ModelRefString | null;
   defaultNodeModel: ModelRefString | null;
   titleModel: ModelRefString | null;
+  subagentModel: ModelRefString | null;
   /** The vision judge of browser verification (falls back to the node, then the Architect model). */
   verifyModel: ModelRefString | null;
 }
 export type ModelRole = keyof ModelSettings;
-export const MODEL_ROLES: readonly ModelRole[] = ["architectModel", "defaultNodeModel", "titleModel", "verifyModel"];
+export const MODEL_ROLES: readonly ModelRole[] = ["architectModel", "defaultNodeModel", "titleModel", "subagentModel", "verifyModel"];
 
 /**
  * GET /settings. `effective` is what each role resolves to right now (null when no model is configured).
@@ -317,6 +324,7 @@ export interface SettingsPatch extends Partial<IsolationSettings> {
   architectModel?: ModelRefString | null;
   defaultNodeModel?: ModelRefString | null;
   titleModel?: ModelRefString | null;
+  subagentModel?: ModelRefString | null;
   verifyModel?: ModelRefString | null;
 }
 

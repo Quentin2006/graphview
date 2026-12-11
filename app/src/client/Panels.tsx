@@ -8,6 +8,7 @@ import { graphAccessFlags } from "./proposalDiff.ts";
 import { PlanDiagram } from "./PlanDiagram.tsx";
 import type { ArchitectAction, GraphPrInfo, LiveInboxItem, LiveNode } from "../shared/runstate.ts";
 import { nodeKind, validateGraph } from "../shared/validate.ts";
+import { duplicateNode as duplicateNodeOp, removeNodes } from "../shared/graphEdit.ts";
 import { attemptLabel, conditionChoice, conditionRoutesLabel, joinModeLabel, kindLabel, milestoneSpecLabel, outputTail, pickByLabel, pickQuestionOptions, usageLabel, usageTitle, type LiveConditionFields } from "./kinds.ts";
 import type { ArchItem, StreamEvent } from "../shared/arch.ts";
 import { ApiError, humanError, type ProjectApi, type Proposal } from "./api.ts";
@@ -1293,8 +1294,9 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
     setRewindArm(false);
     void act(() => client.rewindNode(graph.name, node.id));
   };
-  // PUT a whole-graph edit (delete/duplicate node). Client validation surfaces orphaned inputs
-  // inline before any PUT; the server re-validates and its 409-while-running is the backstop.
+  // PUT a whole-graph edit (delete/duplicate node). The shared ops and putEditedGraph both
+  // re-validate, so orphaned inputs surface inline before any PUT; the server re-validates and
+  // its 409-while-running is the backstop.
   const putEditedGraph = (next: Graph) => {
     const checked = validateGraph(next);
     if (!checked.ok) { setErrors(checked.errors); return; }
@@ -1305,37 +1307,13 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
     if (busy) return;
     if (!deleteArmed) { setDeleteArmed(true); return; }
     setDeleteArmed(false);
-    putEditedGraph({
-      ...graph,
-      nodes: graph.nodes.filter((n) => n.id !== node.id),
-      edges: graph.edges.filter((e) => e.from !== node.id && e.to !== node.id),
-    });
+    putEditedGraph(removeNodes(graph, [node.id]).graph);
   };
-  // Clone incoming edges (inputs still produced upstream); outgoing edges are NOT cloned —
-  // the copy would otherwise share the original's outputs and trip parallel-output validation.
   const duplicateNode = () => {
     if (busy) return;
-    const ids = new Set(graph.nodes.map((n) => n.id));
-    let copyId = `${node.id}-copy`;
-    for (let i = 2; ids.has(copyId); i++) copyId = `${node.id}-copy-${i}`;
-    const inEdges = graph.edges
-      .filter((e) => e.to === node.id && e.from !== node.id)
-      .map((e) => ({ ...e, to: copyId }));
-    const selfEdges = graph.edges
-      .filter((e) => e.from === node.id && e.to === node.id)
-      .map((e) => ({ ...e, from: copyId, to: copyId }));
-    // The clone produces no files yet (outputs stay with the original); inputs are cloned
-    // via the incoming edges above, so validation passes for mid-graph duplicates too.
-    const clone = { ...structuredClone(node), id: copyId, output: { ...structuredClone(node.output), files: [] as string[] } };
-    if (nodeKind(node) === "agent") {
-      // Agent outputs must declare >=1 file — give the clone a scratch output name.
-      clone.output.files = [`${copyId}.out`];
-    }
-    putEditedGraph({
-      ...graph,
-      nodes: [...graph.nodes, clone],
-      edges: [...graph.edges, ...inEdges, ...selfEdges],
-    });
+    const r = duplicateNodeOp(graph, node.id);
+    if (r.errors.length) { setErrors(r.errors); return; }
+    putEditedGraph(r.graph);
   };
   const open = (kind: LiveInboxItem["kind"]) => inbox.find((i) => !i.resolved && i.kind === kind);
   const question = open("question");

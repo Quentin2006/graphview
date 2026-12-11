@@ -16,7 +16,7 @@ import picomatch from "picomatch";
 import { OutputTail } from "./outputtail.ts";
 import { runSettings } from "./settings.ts";
 import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
-import { backEdges, effectiveIsolation, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
+import { backEdges, effectiveIsolation, flattenGraph, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
 import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
 import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
@@ -599,6 +599,7 @@ export type RunDocState = {
   providerCooldowns: Record<string, string>;
   /** Canonical push-event ids already claimed for dispatch (event id → ISO), the PR2 dedupe ledger. */
   notifiedKeys?: Record<string, string>;
+  subgraphs?: Record<string, { prefix: string; depth: number; exits: string[]; nodes: string[] }>;
 };
 
 /** A node proposal's candidate, built by the server from a whitelist (never a full GraphNode). */
@@ -619,11 +620,11 @@ export type NodeProposalRec = {
 };
 
 /** Current stored RunDoc shape. Bump when normalizeRunDoc learns a default so old docs are upgraded exactly once. */
-const RUN_DOC_SCHEMA = 2;
+const RUN_DOC_SCHEMA = 3;
 
 export const RunDoc = defineDocFamily<RunDocState, string>({
   kind: "gv.run", version: 1, scope: "session", family: true,
-  initial: () => ({ schemaVersion: RUN_DOC_SCHEMA, runTaskId: null, runId: null, status: "paused" as const, cleanup: null, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false, startedAt: null, providerCooldowns: {}, notifiedKeys: {} }),
+  initial: () => ({ schemaVersion: RUN_DOC_SCHEMA, runTaskId: null, runId: null, status: "paused" as const, cleanup: null, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false, startedAt: null, providerCooldowns: {}, notifiedKeys: {}, subgraphs: {} }),
   checkpointWhen: () => false,
 });
 
@@ -704,7 +705,7 @@ export function pruneRunDocHistory(state: Pick<RunDocState, "inbox" | "notes">):
   state.notes = notes.reverse();
 }
 
-const NODE_KINDS = new Set<NodeKind>(["agent", "join", "milestone", "condition"]);
+const NODE_KINDS = new Set<NodeKind>(["agent", "join", "milestone", "condition", "subgraph"]);
 
 /** Content hash of a node definition (canonical JSON): the identity a preserved result was accepted for. */
 export const nodeDefHash = (node: GraphNode): string => createHash("sha256").update(canonical(node)).digest("hex");
@@ -902,6 +903,7 @@ export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, pr
     startedAt: typeof doc.startedAt === "string" ? doc.startedAt : null,
     providerCooldowns: Object.fromEntries(Object.entries(doc.providerCooldowns ?? {}).filter(([, v]) => typeof v === "string")),
     notifiedKeys: Object.fromEntries(Object.entries(doc.notifiedKeys ?? {}).filter(([, v]) => typeof v === "string")),
+    subgraphs: doc.subgraphs ?? {},
   };
   pruneRunDocHistory(full);
   return full;
@@ -1417,11 +1419,12 @@ export function createRunEngine(opts: RunEngineOptions): {
     return graphDir.startsWith(projectRoot + sep) && dirname(refs) === graphDir ? refs : undefined;
   };
   /** graph.json with the removed fields (parallelCap, maxAttempts, review, milestone.approve/scope) silently dropped. */
-  const readGraph = async (name: string): Promise<Graph | null> => {
+  const readFlattened = async (name: string) => {
     graphReads += 1;
     const raw = await readJson<unknown>(graphJsonPath(name));
-    return raw ? loadGraph(raw).graph : null;
+    return raw ? flattenGraph(loadGraph(raw).graph) : null;
   };
+  const readGraph = async (name: string): Promise<Graph | null> => (await readFlattened(name))?.graph ?? null;
   /** Why a graph must not be started or resumed (legacy features), or undefined. */
   const unrunnableReason = async (name: string): Promise<string | undefined> => {
     const raw = await readJson<unknown>(graphJsonPath(name));
@@ -1516,6 +1519,30 @@ export function createRunEngine(opts: RunEngineOptions): {
       d.pendingJoins = d.pendingJoins.filter((j) => j !== id);
       for (const item of d.inbox) if (item.node === id) item.resolved = true;
     }
+  }
+
+  /**
+   * Pre-upgrade docs can keep a failed record under a subgraph design id and stale subgraph
+   * metadata: the record shadows the rollup and is never dispatched. Refresh both from the
+   * flattened graph before an id is resolved for an operation. Child records are seeded before
+   * the design-id record is dropped, so the rollup and Run from here still resolve.
+   */
+  async function reconcileSubgraphDoc(name: string): Promise<RunDocState | undefined> {
+    const flattened = await readFlattened(name);
+    const doc = await readRun(name);
+    if (!doc || !flattened) return doc;
+    const inGraph = new Set(flattened.graph.nodes.map((n) => n.id));
+    const stale = Object.keys(doc.nodes).filter((id) => !inGraph.has(id));
+    const missing = flattened.graph.nodes.filter((n) => !doc.nodes[n.id]);
+    const sameMeta = JSON.stringify(doc.subgraphs ?? {}) === JSON.stringify(flattened.subgraphs);
+    if (!stale.length && !missing.length && sameMeta) return doc;
+    await harness.commit(async (tx) => {
+      const d = await runDoc(tx, name);
+      d.subgraphs = flattened.subgraphs;
+      for (const node of missing) if (!d.nodes[node.id]) d.nodes[node.id] = newNodeRec(node);
+      await removeNodes(tx, d, stale.filter((id) => d.nodes[id]));
+    }, ctx);
+    return readRun(name);
   }
 
   const pushInbox = (state: RunDocState, item: InboxRec): void => {
@@ -4824,12 +4851,6 @@ Do the work now.`;
   const startByKind = async (name: string, nodeId: string, kind: NodeKind, runTaskId: number, context = ctx): Promise<void> => {
     const rec = (await readRun(name, context))?.nodes[nodeId];
     if (!rec || rec.status !== "running" || rec.submitted || isSuperseded(name, nodeId, rec.seq)) return;
-    // Temporary guard until the engine flattens subgraphs (PR2): fail the node loudly instead of running it as an agent.
-    if (kind === "subgraph") {
-      await failUnimplemented(name, nodeId, "subgraph nodes are not supported by this server yet; upgrade Graphview to run this graph");
-      await wakeRun(name);
-      return;
-    }
     await compactLoopNode(name, nodeId, rec, context);
     if (isSuperseded(name, nodeId, rec.seq)) return;
     if (kind !== "milestone") {
@@ -5531,7 +5552,9 @@ Do the work now.`;
       // A run that finished between the caller's check and this commit must not leave `finished`
       // without clearing its finish bookkeeping (only reopenGraph does that).
       if (doc.status === "finished") return false;
-      const graph = await readGraph(name);
+      const flattened = await readFlattened(name);
+      const graph = flattened?.graph;
+      doc.subgraphs = flattened?.subgraphs ?? {};
       // A legacy doc has no runId yet: mint one (and its startedAt) but keep the timing it already recorded.
       if (doc.runId === null) {
         doc.runId = randomUUID();
@@ -5608,7 +5631,14 @@ Do the work now.`;
     if (!(stopAt > 0)) return false;
     const total = graphNodeUsage(doc);
     if (!total || total.totalTokens <= stopAt) return false;
-    const note = tokenStopNote(total.totalTokens, stopAt);
+    const offending = Object.entries(doc.subgraphs ?? {}).map(([id, info]) => {
+      const members = new Set(info.nodes);
+      const usage = Object.entries(doc.nodes).filter(([node]) => members.has(node)).reduce<NodeUsage | null>((sum, [, rec]) => {
+        const u = recUsageView(rec); return u ? sum ? sumNodeUsage(sum, u) : u : sum;
+      }, null);
+      return usage && usage.totalTokens > stopAt ? { id, depth: info.depth, tokens: usage.totalTokens } : null;
+    }).filter((v): v is { id: string; depth: number; tokens: number } => v !== null).sort((a, b) => b.depth - a.depth || b.tokens - a.tokens)[0];
+    const note = tokenStopNote(total.totalTokens, stopAt) + (offending ? ` Deepest over-budget subgraph: "${offending.id}" (${offending.tokens} tokens).` : "");
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
       if (d.status !== "running") return;
@@ -5632,56 +5662,54 @@ Do the work now.`;
     const latchedStop = doc.tokenStopLatched && budgetSettings.tokenStopAt > 0 && doc.tokenStopLatchedAt === budgetSettings.tokenStopAt;
     const graphBudget = latchedStop || (graphUsage && budgetSettings.tokenStopAt > 0 && graphUsage.totalTokens > budgetSettings.tokenStopAt) ? "stop" as const
       : graphUsage && budgetSettings.tokenWarnAt > 0 && graphUsage.totalTokens > budgetSettings.tokenWarnAt ? "warn" as const : undefined;
+    const viewNodes: LiveRunState["nodes"] = Object.fromEntries(Object.entries(doc.nodes).map(([id, r]) => {
+      const j = doc.joins[id]; const usage = recUsageView(r);
+      return [id, { status: r.status, conversationId: r.conversationId, ...(r.startedAt ? { startedAt: r.startedAt } : {}),
+        ...(r.segments.length ? { segments: r.segments } : {}), ...(r.segmentsTruncated ? { segmentsTruncated: true } : {}),
+        finishedAt: r.finishedAt ?? undefined, summary: r.summary ?? undefined,
+        outputFiles: r.outputFiles ?? undefined, failure: r.failure ?? undefined, ...(r.kind ? { kind: r.kind } : {}),
+        ...(r.attempt ? { attempt: r.attempt, maxAttempts: runSettings().maxAttempts } : {}), ...(r.workspace ? { workspace: r.workspace } : {}),
+        ...(r.workspaceDir ? { workspaceDir: r.workspaceDir } : {}), ...(r.exitCode != null ? { exitCode: r.exitCode } : {}),
+        ...(r.route ? { route: r.route } : {}), ...(r.routeReason ? { routeReason: r.routeReason } : {}),
+        ...(Object.keys(r.loopPasses).length ? { loopPasses: r.loopPasses } : {}), ...(r.checkFailures ? { checkFailures: r.checkFailures } : {}),
+        ...(r.lastCheckFailSha ? { lastCheckFailSha: r.lastCheckFailSha } : {}), ...(r.noProgressChecks ? { noProgressChecks: r.noProgressChecks } : {}),
+        ...(j?.picked ? { picked: j.picked } : {}), ...(j?.merged.length ? { mergedBranches: j.merged } : {}), ...(j?.conflicts.length ? { conflicts: j.conflicts } : {}),
+        ...(r.resumes ? { resumes: r.resumes } : {}), ...(r.quotaResumes ? { quotaResumes: r.quotaResumes } : {}),
+        ...(r.quotaParked && r.resumeAt ? { quotaParked: true } : {}), ...(r.conversationModel ? { model: r.conversationModel } : {}),
+        ...(r.resumes || r.lastModelError ? { maxResumes: maxResumes() } : {}), ...(r.resumeAt ? { resumeAt: r.resumeAt } : {}),
+        ...(r.lastModelError ? { lastModelError: r.lastModelError } : {}), ...(r.status !== "running" && r.conversationId !== null ? { resumable: true } : {}),
+        ...(r.isolation ? { isolation: r.isolation } : {}), ...(r.lane ? { lane: r.lane } : {}),
+        ...(r.checkpointStartSha ? { checkpointStartSha: r.checkpointStartSha } : {}), ...(r.checkpointLastSha ? { checkpointLastSha: r.checkpointLastSha } : {}),
+        ...(r.origin ? { origin: r.origin } : {}), ...(usage ? { usage } : {}),
+        ...(usage && budgetSettings.tokenWarnAt > 0 && usage.totalTokens > budgetSettings.tokenWarnAt ? { budget: "warn" as const } : {}),
+      }];
+    }));
+    for (const [id, info] of Object.entries(doc.subgraphs ?? {})) {
+      // A real node may legally own this id (a root id can equal a nested subgraph's qualified id): keep its view.
+      if (doc.nodes[id]) continue;
+      const members = new Set(info.nodes);
+      const children = Object.entries(doc.nodes).filter(([key]) => members.has(key));
+      if (!children.length) continue;
+      const counts: Record<string, number> = {}; children.forEach(([, rec]) => counts[rec.status] = (counts[rec.status] ?? 0) + 1);
+      const states = children.map(([, rec]) => rec.status);
+      const status = states.includes("failed") ? "failed" : doc.inbox.some((item) => !item.resolved && members.has(item.node)) || states.includes("needs-user") ? "needs-user"
+        : states.includes("held") ? "held" : states.includes("running") ? "running" : states.every((s) => s === "done" || s === "skipped") ? states.every((s) => s === "skipped") ? "skipped" : "done" : "waiting";
+      let usage: NodeUsage | undefined;
+      for (const [, rec] of children) { const u = recUsageView(rec); if (u) usage = usage ? sumNodeUsage(usage, u) : u; }
+      const exits = info.exits.map((exit) => doc.nodes[exit]).filter((rec) => rec?.status === "done");
+      const summary = exits.map((rec) => `## ${info.exits.find((exit) => doc.nodes[exit] === rec)}\n${rec!.summary ?? ""}`).join("\n\n");
+      const outputFiles = [...new Set(exits.flatMap((rec) => rec!.outputFiles ?? []))];
+      viewNodes[id] = { status, conversationId: null, kind: "subgraph", ...(summary ? { summary } : {}), ...(outputFiles.length ? { outputFiles } : {}), ...(usage ? { usage } : {}),
+        ...(usage && budgetSettings.tokenStopAt > 0 && usage.totalTokens > budgetSettings.tokenStopAt ? { budget: "stop" as const }
+          : usage && budgetSettings.tokenWarnAt > 0 && usage.totalTokens > budgetSettings.tokenWarnAt ? { budget: "warn" as const } : {}),
+        subgraph: { depth: info.depth, counts } };
+    }
     return {
       status: doc.status,
       ...(doc.runId ? { runId: doc.runId } : {}),
       ...(doc.startedAt ? { startedAt: doc.startedAt } : {}),
       ...(doc.lineage ? { lineage: doc.lineage } : {}),
-      nodes: Object.fromEntries(Object.entries(doc.nodes).map(([id, r]) => {
-        const j = doc.joins[id];
-        const usage = recUsageView(r);
-        return [id, {
-          status: r.status,
-          conversationId: r.conversationId,
-          ...(r.startedAt ? { startedAt: r.startedAt } : {}),
-          ...(r.segments.length ? { segments: r.segments } : {}),
-          ...(r.segmentsTruncated ? { segmentsTruncated: true } : {}),
-          finishedAt: r.finishedAt ?? undefined,
-          summary: r.summary ?? undefined,
-          outputFiles: r.outputFiles ?? undefined,
-          failure: r.failure ?? undefined,
-          ...(r.kind ? { kind: r.kind } : {}),
-          ...(r.attempt ? { attempt: r.attempt } : {}),
-          ...(r.attempt ? { maxAttempts: runSettings().maxAttempts } : {}),
-          ...(r.workspace ? { workspace: r.workspace } : {}),
-          ...(r.workspaceDir ? { workspaceDir: r.workspaceDir } : {}),
-          ...(r.exitCode !== null && r.exitCode !== undefined ? { exitCode: r.exitCode } : {}),
-          ...(r.route ? { route: r.route } : {}),
-          ...(r.routeReason ? { routeReason: r.routeReason } : {}),
-          ...(Object.keys(r.loopPasses).length ? { loopPasses: r.loopPasses } : {}),
-          ...(r.checkFailures ? { checkFailures: r.checkFailures } : {}),
-          ...(r.lastCheckFailSha ? { lastCheckFailSha: r.lastCheckFailSha } : {}),
-          ...(r.noProgressChecks ? { noProgressChecks: r.noProgressChecks } : {}),
-          ...(j?.picked ? { picked: j.picked } : {}),
-          ...(j?.merged.length ? { mergedBranches: j.merged } : {}),
-          ...(j?.conflicts.length ? { conflicts: j.conflicts } : {}),
-          ...(r.resumes ? { resumes: r.resumes } : {}),
-          ...(r.quotaResumes ? { quotaResumes: r.quotaResumes } : {}),
-          ...(r.quotaParked && r.resumeAt ? { quotaParked: true } : {}),
-          ...(r.conversationModel ? { model: r.conversationModel } : {}),
-          ...(r.resumes || r.lastModelError ? { maxResumes: maxResumes() } : {}),
-          ...(r.resumeAt ? { resumeAt: r.resumeAt } : {}),
-          ...(r.lastModelError ? { lastModelError: r.lastModelError } : {}),
-          ...(r.status !== "running" && r.conversationId !== null ? { resumable: true } : {}),
-          ...(r.isolation ? { isolation: r.isolation } : {}),
-          ...(r.lane ? { lane: r.lane } : {}),
-          ...(r.checkpointStartSha ? { checkpointStartSha: r.checkpointStartSha } : {}),
-          ...(r.checkpointLastSha ? { checkpointLastSha: r.checkpointLastSha } : {}),
-          ...(r.origin ? { origin: r.origin } : {}),
-          ...(usage ? { usage } : {}),
-          ...(usage && budgetSettings.tokenWarnAt > 0 && usage.totalTokens > budgetSettings.tokenWarnAt ? { budget: "warn" as const } : {}),
-        }];
-      })),
+      nodes: viewNodes,
       inbox: doc.inbox,
       ...(doc.graphPr ? { graphPr: doc.graphPr } : {}),
       ...(Object.keys(doc.lanes ?? {}).length ? { lanes: doc.lanes } : {}),
@@ -5886,11 +5914,7 @@ Do the work now.`;
       }
       const doc = await readRun(name);
       if (doc?.runTaskId && (await taskState(doc.runTaskId)) === "live") return { ok: true };
-      const graph = await readGraph(name);
-      const stale = graph ? Object.keys(doc?.nodes ?? {}).filter((id) => !graph.nodes.some((n) => n.id === id)) : [];
-      if (stale.length) await harness.commit(async (tx) => {
-        await removeNodes(tx, await runDoc(tx, name), stale);
-      }, ctx);
+      await reconcileSubgraphDoc(name);
       if (!(await createRunTask(name))) return { ok: false, error: FINISHED_START_ERROR };
       return { ok: true };
     },
@@ -6039,7 +6063,16 @@ Do the work now.`;
     async retryNode(name, node, opts) {
       const unrunnable = await unrunnableReason(name);
       if (unrunnable) return { ok: false, error: unrunnable };
-      const doc = await readRun(name);
+      const doc = await reconcileSubgraphDoc(name);
+      // A real record wins over subgraph metadata: a root id can equal a nested subgraph's design id.
+      const child = doc?.nodes[node] ? undefined : doc?.subgraphs?.[node];
+      if (child) {
+        const members = new Set(child.nodes);
+        const targets = Object.entries(doc!.nodes).filter(([id, rec]) => members.has(id) && ["failed", "held", "needs-user"].includes(rec.status)).map(([id]) => id);
+        if (!targets.length) return { ok: false, error: `subgraph "${node}" has no failed, held, or needs-user nodes to retry` };
+        for (const id of targets) { const result = await api.retryNode(name, id, opts); if (!result.ok) return result; }
+        return { ok: true };
+      }
       const rec = doc?.nodes[node];
       // A quota-parked node is "running" only in name: Retry must be able to clear it (and its cooldown).
       if (!doc || !rec || (rec.status === "running" && !rec.resumeAt && !opts?.fresh) || doc.status === "finished")
@@ -6213,8 +6246,10 @@ Do the work now.`;
       if (unrunnable) return { ok: false, error: unrunnable };
       const graph = await readGraph(name);
       if (!graph) return { ok: false, error: `no such graph "${name}"`, unknown: true };
-      if (!nodeOf(graph, node)) return { ok: false, error: `no such node "${node}"`, unknown: true };
-      const doc = await readRun(name);
+      const doc = await reconcileSubgraphDoc(name);
+      // A real record wins over subgraph metadata: a root id can equal a nested subgraph's design id.
+      const child = doc?.nodes[node] ? undefined : doc?.subgraphs?.[node];
+      if (!nodeOf(graph, node) && !child) return { ok: false, error: `no such node "${node}"`, unknown: true };
       // Never run: a normal start runs upstream first anyway, so run-from-here is just Run.
       if (!doc) {
         const started = await api.startRun(name);
@@ -6224,7 +6259,8 @@ Do the work now.`;
       if (doc.status === "finished") return { ok: false, error: `node "${node}" cannot be run from here now` };
       // Transitive downstream closure over forward edges (back edges are loops, not downstream).
       const forward = withoutBackEdges(graph);
-      const reset = [node];
+      const reset = child ? child.nodes.filter((id) => doc!.nodes[id]) : [node];
+      if (!reset.length) return { ok: false, error: `subgraph "${node}" has no run records to reset` };
       const seen = new Set(reset);
       for (let i = 0; i < reset.length; i++)
         for (const e of forward.edges) if (e.from === reset[i] && !seen.has(e.to)) { seen.add(e.to); reset.push(e.to); }
@@ -6537,7 +6573,8 @@ Do the work now.`;
     },
 
     async syncGraph(name) {
-      const graph = await readGraph(name);
+      const flattened = await readFlattened(name);
+      const graph = flattened?.graph;
       const doc = await readRun(name);
       if (!graph || !doc) return { removed: [], added: [] };
       const inGraph = new Set(graph.nodes.map((n) => n.id));
@@ -6550,6 +6587,7 @@ Do the work now.`;
       }
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
+        d.subgraphs = flattened.subgraphs;
         await removeNodes(tx, d, removed);
         for (const node of graph.nodes) {
           const rec = d.nodes[node.id];
@@ -6812,7 +6850,7 @@ Do the work now.`;
       for (const d of dirs.filter((x) => x.isDirectory())) {
         const name = d.name;
         try {
-          const doc = await readRun(name);
+          let doc = await readRun(name);
           // A crash between the irreversible cleanup and the status commit: finish it before anything
           // can resume a run whose lanes and branches are already gone.
           if (doc?.cleanup) { await recoverCleanup(name, doc); continue; }
@@ -6854,12 +6892,7 @@ Do the work now.`;
               }
             }
           }
-          if (doc && graph) {
-            const stale = Object.keys(doc.nodes).filter((id) => !graph.nodes.some((n) => n.id === id));
-            if (stale.length) await harness.commit(async (tx) => {
-              await removeNodes(tx, await runDoc(tx, name), stale);
-            }, ctx);
-          }
+          if (doc && graph) doc = (await reconcileSubgraphDoc(name)) ?? doc;
           if (!doc || doc.status !== "running" || !graph || await unrunnableReason(name)) {
             if (doc?.status === "paused") {
               for (const rec of Object.values(doc.nodes)) if (rec.status === "waiting" && !rec.submitted && rec.conversationId !== null) {

@@ -334,7 +334,8 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
             continue;
           }
           const counts: Record<string, number> = {};
-          for (const n of Object.values(live?.nodes ?? {})) counts[n.status] = (counts[n.status] ?? 0) + 1;
+          // View-only subgraph rollups are not nodes: counting them double-counts every child.
+          for (const n of Object.values(live?.nodes ?? {})) if (!n.subgraph) counts[n.status] = (counts[n.status] ?? 0) + 1;
           const maxAttemptRaises = legacy ? [] : maxAttemptRaiseIds(live);
           const open = live?.inbox.filter(needsUser) ?? [];
           const recentActions = (live?.actions ?? []).slice(-10).map((a) => ({ id: a.id, tool: a.tool, title: a.title, reasoning: a.reasoning }));

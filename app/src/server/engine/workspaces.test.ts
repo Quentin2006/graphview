@@ -1,10 +1,10 @@
-import { mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { projectId } from "./paths.ts";
-import { laneDir } from "./workspaces.ts";
+import { laneDir, removeGraphLanes } from "./workspaces.ts";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "../../../..");
 const EXPANDED = "~/.local/share/graphview/<project id>/lanes/<project id>/<graph>/<lane>";
@@ -27,5 +27,25 @@ describe("lane clone path (Q-13)", () => {
 
     const runstate = readFileSync(join(repoRoot, "app/src/shared/runstate.ts"), "utf8");
     expect(runstate).toContain(EXPANDED);
+  });
+});
+
+describe("graph cleanup path (Q-192)", () => {
+  it("removeGraphLanes deletes the real lane root and no exported helper targets <worktrees>/lanes/<graph>", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "graphview-q192-"));
+    const projectDir = mkdtempSync(join(tmpdir(), "graphview-q192-project-"));
+    const realLane = laneDir(dataDir, projectDir, "my-graph", "lane-1");
+    const decoy = join(dataDir, "worktrees", "lanes", "my-graph", "keep.txt");
+    mkdirSync(realLane, { recursive: true });
+    mkdirSync(dirname(decoy), { recursive: true });
+    writeFileSync(decoy, "keep");
+
+    await removeGraphLanes(dataDir, projectDir, "my-graph");
+
+    expect(existsSync(realLane)).toBe(false);
+    expect(existsSync(decoy)).toBe(true);
+    // The old removeGraphWorktrees deleted that decoy path and never the real lanes.
+    const ws = await import("./workspaces.ts");
+    expect("removeGraphWorktrees" in ws).toBe(false);
   });
 });

@@ -286,8 +286,10 @@ export class LibraryStore {
           warnMalformed(join(root.base, entry.name), [`invalid library entry file name "${entry.name}"`]);
           continue;
         }
-        if (entry.isSymbolicLink()) blocked.push(name);
-        else if (entry.isFile()) out.push(name);
+        // Anything that is not a regular file (symlink, directory, socket, ...) blocks the id:
+        // readEntryFile refuses it too, so list and get must agree.
+        if (entry.isFile()) out.push(name);
+        else blocked.push(name);
       }
       return { names: out, blocked };
     } catch (e) {

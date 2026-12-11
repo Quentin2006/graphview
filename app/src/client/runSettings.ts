@@ -24,6 +24,10 @@ export const RUN_ADVANCED_GROUPS: ReadonlyArray<{ title: string; help: string; k
     keys: ["uploadMaxBytes", "maxAttachments"] },
   { title: "Automations", help: "Limit how often automations fire each day.",
     keys: ["automationMaxRunsPerDay"] },
+  { title: "Steward", help: "Limit how often the repo steward scans and how long its turn may run.",
+    keys: ["stewardMaxScansPerDay", "stewardTimeoutSec"] },
+  { title: "Workers", help: "Remote worker machines: how often a lost worker may re-queue its lane.",
+    keys: ["workerLossMaxRequeues"] },
 ];
 
 /** Deliberately not rendered: kept in RUN_NUMBER_SPECS/server defaults, never PUT by the UI. */
@@ -35,7 +39,7 @@ export const RUN_HIDDEN_KEYS: readonly Key[] = [
 /** Advanced keys whose shared label prefix (e.g. "Read tool: ") is dropped under their subhead. */
 const DROP_LABEL_PREFIX = new Set<Key>([
   "readMaxBytes", "readMaxLines", "listMaxFiles", "walkMaxFiles", "searchMaxMatches", "searchMaxFileBytes", "searchMaxFiles",
-  "overviewMaxFiles", "detailMaxFiles", "diffSourceChars", "automationMaxRunsPerDay",
+  "overviewMaxFiles", "detailMaxFiles", "diffSourceChars", "automationMaxRunsPerDay", "stewardMaxScansPerDay", "stewardTimeoutSec", "workerLossMaxRequeues",
 ]);
 
 export function runFieldInfo(key: Key): { label: string; help: string } {

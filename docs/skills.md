@@ -13,7 +13,7 @@ your approval.
 ```
 ~/.config/graphview/skills/review/SKILL.md        # global, Graphview-managed
 ~/.agents/skills/review/SKILL.md                 # global, read-only (cross-tool location)
-app/skills/review/SKILL.md                       # built-in, read-only, shipped with Graphview
+app/skills/graphview-architect/SKILL.md          # built-in, read-only, shipped with Graphview
 <project>/.graph/skills/review/SKILL.md           # project, Graphview-managed, overrides global
 <project>/.agents/skills/review/SKILL.md          # project, read-only, overrides global
 ```
@@ -92,7 +92,7 @@ the merged project-over-global view and write to that project (Q-117).
 A skill with `default: true` is added to the instructions of **every agent and
 join node** in its scope when that node's conversation is created (project
 defaults and global defaults that were not overridden). Default skills do not
-apply to command nodes (no conversation) or milestone nodes (no skill tools).
+apply to condition nodes (no conversation) or milestone nodes (no skill tools).
 Their full bodies are included once in the node's `# Skills` section; later
 changes to a skill do not rewrite an existing conversation. Use the Settings
 toggle "Use on every node" to flip this flag without editing the markdown.
@@ -134,8 +134,8 @@ of a proposed graph to add extra skills on top of the defaults:
   "skills": ["review", "security-review"] }
 ```
 
-At most 20 distinct, valid names are allowed; duplicates and skills on command
-or milestone nodes are validation errors. Unknown names are rejected when the
+At most 20 distinct, valid names are allowed; duplicates and skills on condition
+or milestone nodes are validation errors (skills are only allowed on agent and join nodes). Unknown names are rejected when the
 Architect proposes the graph, so a proposal cannot silently reference a skill
 that does not exist. The node panel shows the extra skills as pills with a note
 that defaults also apply.
@@ -182,7 +182,7 @@ When the Architect proposes a graph, the canvas switches to **Proposed** and
 shows added, removed and changed nodes/edges with colored outlines and tags;
 the **Current | Proposed** toggle switches views. Click a node to open a diff
 panel with its before/after fields (unchanged lines in prompts can be folded or
-expanded), plus graph-level changes such as the goal, parallel cap and edges —
+expanded), plus graph-level changes such as the goal and edges —
 including added or removed `skills` fields. The proposal card shows change
 counts and a **Review changes** shortcut. Approve (Apply) or Discard from the
 Architect panel; only Apply writes `graph.json`. Approval of a skill proposal

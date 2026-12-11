@@ -144,6 +144,41 @@ export function layoutGraph(graph: Graph, detailRows?: ReadonlyMap<string, numbe
   return pos;
 }
 
+/**
+ * First node per non-"main" workspace in topo order (the lane roots that carry
+ * the workspace card line). Set-backed Kahn pass: O(V+E) including the cyclic
+ * overlay fallback, which appends unvisited nodes in declaration order.
+ */
+export function laneRootIds(nodes: readonly GraphNode[], edges: readonly GraphEdge[],
+  loops: { has(e: GraphEdge): boolean }, workspaceOf: Readonly<Record<string, string>>): Set<string> {
+  const ids = new Set(nodes.map((n) => n.id));
+  const indeg = new Map<string, number>(nodes.map((n) => [n.id, 0]));
+  const succ = new Map<string, string[]>(nodes.map((n) => [n.id, []]));
+  for (const e of edges) {
+    if (loops.has(e) || e.from === e.to || !ids.has(e.from) || !ids.has(e.to)) continue;
+    succ.get(e.from)!.push(e.to);
+    indeg.set(e.to, indeg.get(e.to)! + 1);
+  }
+  const queue = nodes.filter((n) => !indeg.get(n.id)).map((n) => n.id);
+  const topo: string[] = [];
+  const inTopo = new Set<string>();
+  for (let i = 0; i < queue.length; i++) {
+    const id = queue[i]!;
+    topo.push(id); inTopo.add(id);
+    for (const t of succ.get(id)!) { const d = indeg.get(t)! - 1; indeg.set(t, d); if (!d) queue.push(t); }
+  }
+  for (const n of nodes) if (!inTopo.has(n.id)) topo.push(n.id); // cyclic overlay fallback
+  const seen = new Set<string>();
+  const roots = new Set<string>();
+  for (const id of topo) {
+    const ws = workspaceOf[id] ?? "main";
+    if (ws === "main" || seen.has(ws)) continue;
+    seen.add(ws);
+    roots.add(id);
+  }
+  return roots;
+}
+
 /** Axis-aligned card rectangle in flow coordinates. */
 export interface NodeRect { x: number; y: number; w: number; h: number }
 
@@ -160,8 +195,66 @@ function rectDistance(px: number, py: number, r: NodeRect): number {
  * point farthest from every node rect. Ties prefer t=0.5 (evaluated first).
  * Pure so Canvas and PlanDiagram share the same clearance behaviour.
  */
+/**
+ * Uniform-grid index over node rects so per-edge anchor queries only visit
+ * nearby rects instead of scanning every rect (O(E·V) -> local candidates).
+ * Rects sit in every cell they overlap; queries expand ring by ring and stop
+ * once the distance to the unsearched region reaches the best distance found,
+ * which keeps results identical to the brute-force scan.
+ */
+export interface RectIndex {
+  rects: readonly NodeRect[]; cell: number; grid: Map<string, number[]>;
+  minCx: number; maxCx: number; minCy: number; maxCy: number;
+}
+
+export function makeRectIndex(rects: readonly NodeRect[], cell = NODE_W): RectIndex {
+  const grid = new Map<string, number[]>();
+  let minCx = Infinity, maxCx = -Infinity, minCy = Infinity, maxCy = -Infinity;
+  rects.forEach((r, i) => {
+    const x0 = Math.floor(r.x / cell), x1 = Math.floor((r.x + r.w) / cell);
+    const y0 = Math.floor(r.y / cell), y1 = Math.floor((r.y + r.h) / cell);
+    for (let cx = x0; cx <= x1; cx++) for (let cy = y0; cy <= y1; cy++) {
+      const key = `${cx},${cy}`;
+      const bucket = grid.get(key);
+      if (bucket) bucket.push(i); else grid.set(key, [i]);
+      minCx = Math.min(minCx, cx); maxCx = Math.max(maxCx, cx);
+      minCy = Math.min(minCy, cy); maxCy = Math.max(maxCy, cy);
+    }
+  });
+  return { rects, cell, grid, minCx, maxCx, minCy, maxCy };
+}
+
+/** Exact nearest-rect distance via expanding grid rings (see RectIndex). */
+function nearestRectDistance(px: number, py: number, idx: RectIndex): number {
+  const { rects, cell, grid } = idx;
+  if (!rects.length) return Infinity;
+  const cx = Math.floor(px / cell), cy = Math.floor(py / cell);
+  const maxRing = Math.max(cx - idx.minCx, idx.maxCx - cx, cy - idx.minCy, idx.maxCy - cy);
+  let best = Infinity;
+  const seen = new Set<number>();
+  const visit = (gx: number, gy: number) => {
+    for (const i of grid.get(`${gx},${gy}`) ?? []) {
+      if (seen.has(i)) continue;
+      seen.add(i);
+      const d = rectDistance(px, py, rects[i]!);
+      if (d < best) best = d;
+    }
+  };
+  for (let ring = 0; ring <= maxRing && best > 0; ring++) {
+    for (let gx = cx - ring; gx <= cx + ring; gx++) { visit(gx, cy - ring); if (ring) visit(gx, cy + ring); }
+    for (let gy = cy - ring + 1; gy <= cy + ring - 1; gy++) { visit(cx - ring, gy); if (ring) visit(cx + ring, gy); }
+    if (best === Infinity) continue;
+    // Unsearched rects miss every searched cell, hence the searched square;
+    // their distance is at least the distance from the point to its boundary.
+    const exit = Math.min(px - (cx - ring) * cell, (cx + ring + 1) * cell - px,
+      py - (cy - ring) * cell, (cy + ring + 1) * cell - py);
+    if (exit >= best) break;
+  }
+  return best;
+}
+
 export function edgeLabelAnchor(sourceX: number, sourceY: number, targetX: number, targetY: number,
-  rects: readonly NodeRect[]): { x: number; y: number } {
+  rects: readonly NodeRect[] | RectIndex): { x: number; y: number } {
   const dy = Math.max(36, Math.abs(targetY - sourceY) / 2);
   const c1x = sourceX, c1y = sourceY + dy, c2x = targetX, c2y = targetY - dy;
   let best: { x: number; y: number } | null = null;
@@ -170,7 +263,18 @@ export function edgeLabelAnchor(sourceX: number, sourceY: number, targetX: numbe
     const u = 1 - t;
     const x = u * u * u * sourceX + 3 * u * u * t * c1x + 3 * u * t * t * c2x + t * t * t * targetX;
     const y = u * u * u * sourceY + 3 * u * u * t * c1y + 3 * u * t * t * c2y + t * t * t * targetY;
-    const dist = rects.length ? Math.min(...rects.map((r) => rectDistance(x, y, r))) : Infinity;
+    let dist: number;
+    if (Array.isArray(rects)) {
+      dist = Infinity;
+      for (const r of rects) {
+        const dx = Math.max(r.x - x, 0, x - (r.x + r.w)), ddy = Math.max(r.y - y, 0, y - (r.y + r.h));
+        if (dx >= dist || ddy >= dist) continue; // hypot(dx,ddy) >= max(dx,ddy) cannot win
+        dist = Math.min(dist, Math.hypot(dx, ddy));
+        if (!dist) break;
+      }
+    } else {
+      dist = nearestRectDistance(x, y, rects as RectIndex);
+    }
     if (dist > bestDist) { bestDist = dist; best = { x, y }; }
   }
   return best!;

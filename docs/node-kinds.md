@@ -23,7 +23,7 @@ A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate
 | `output.files` | `string[]` | no | Output contract globs; declared `check` commands see them pre-submission |
 | `output.summary` | boolean | **yes** | Must be `true` |
 | `output.check` | string \| null | no | Shell command run before `submit_output` accepts result |
-| `kind` | `"agent"\|"condition"\|"join"\|"milestone"` | no | Default `"agent"` when omitted |
+| `kind` | `"agent"\|"condition"\|"join"\|"milestone"\|"subgraph"` | no | Default `"agent"` when omitted |
 | `model` | string | no | Per-node model override; falls back to graph then engine default |
 | `join` | JoinSpec | cond. yes | Required on join nodes |
 | `condition` | ConditionSpec | cond. yes | Required on condition nodes |

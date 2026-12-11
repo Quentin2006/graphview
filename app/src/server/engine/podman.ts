@@ -20,12 +20,13 @@ export type ContainerRuntime = "podman" | "docker";
 const DOCKER_ENV_KEYS = ["DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT"] as const;
 
 export interface CliResult { ok: boolean; code: number; stdout: string; stderr: string }
+export type OutputStream = "stdout" | "stderr";
 export type CliRunner = (args: string[], opts: {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
   timeoutMs?: number;
-  onOutput?: (chunk: string) => void;
+  onOutput?: (chunk: string, stream?: OutputStream) => void;
 }) => Promise<CliResult>;
 
 export interface MakeSystemRunnerOptions {
@@ -67,7 +68,7 @@ export function makeSystemRunner(binary: "podman" | "docker", opts: MakeSystemRu
         const prior = target === "out" ? out : err;
         const next = prior.length === 0 ? Buffer.from(bytes) : Buffer.concat([prior, bytes]).subarray(-OUTPUT_TAIL);
         if (target === "out") out = next; else err = next;
-        if (callOpts.onOutput && target === "out") callOpts.onOutput(chunk.toString("utf8"));
+        callOpts.onOutput?.(chunk.toString("utf8"), target === "out" ? "stdout" : "stderr");
       };
       const finish = (ok: boolean, code: number, extra = "") => {
         if (settled) return;
@@ -574,7 +575,7 @@ export function containerFingerprint(input: BuildRunArgsInput, envFileContent?: 
 export interface ExecOptions {
   timeoutMs: number;
   signal?: AbortSignal;
-  onOutput?: (chunk: string) => void;
+  onOutput?: (chunk: string, stream?: OutputStream) => void;
   cmd: string[];
   cwd?: string;
 }
@@ -636,9 +637,10 @@ function makeHandle(name: string, runner: CliRunner, profile: RuntimeProfile = P
       const result = await runner(args, {
         timeoutMs: opts.timeoutMs,
         signal: opts.signal,
-        onOutput: (chunk) => {
-          streamed = (streamed + chunk).slice(-OUTPUT_TAIL);
-          opts.onOutput?.(chunk);
+        onOutput: (chunk, stream) => {
+          // `streamed` is only the stdout fallback for `result.stdout`; stderr is in result.stderr.
+          if (stream !== "stderr") streamed = (streamed + chunk).slice(-OUTPUT_TAIL);
+          opts.onOutput?.(chunk, stream);
         },
       });
       const killed = result.code === 137 || /\b(timed out|aborted)\b/i.test(result.stderr) ||

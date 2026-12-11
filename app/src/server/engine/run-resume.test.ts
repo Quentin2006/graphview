@@ -553,6 +553,33 @@ describe("node conversation resume", () => {
     expect(retried.nodes.a.outputFp).toBeUndefined();
   }, 60_000);
 
+  it("a resumed node whose model is unavailable fails instead of submitting into the abandoned conversation", async () => {
+    await setup(graphOf([agent("a", "BASH sleep 3; WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 0);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const started = await until("node started", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.status === "running" && v.nodes.a.conversationId ? v : null;
+    });
+    const oldId = started.nodes.a.conversationId!;
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+    // The model disappears while the node is paused: resuming must fail the node, not run a turn
+    // in the conversation the resume just abandoned.
+    const graphPath = join(dir, ".graph", "g", "graph.json");
+    const graphJson = JSON.parse(readFileSync(graphPath, "utf8"));
+    graphJson.defaultModel = `${flaky.model.provider}/removed-model`;
+    writeFileSync(graphPath, JSON.stringify(graphJson, null, 2));
+    const userItems = async () => ((await engine!.items(oldId)).items as any[]).filter((i) => i.kind === "user").length;
+    const before = await userItems();
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const failed = await until("node failed on the unavailable model", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.status === "failed" ? v : null;
+    });
+    expect(failed.nodes.a.failure).toMatch(/cannot start.*not available/s);
+    await sleep(250);
+    expect(await userItems()).toBe(before);
+  }, 60_000);
+
   it("Retry resumes the conversation, Retry with fresh:true creates a new one", async () => {
     await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT; SUBMIT", ["result.txt"], "node bad-check.js")]), 0);
     setRunSettings({ raiseAfter: 1 });

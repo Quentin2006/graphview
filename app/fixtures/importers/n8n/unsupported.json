@@ -1,0 +1,7 @@
+{
+  "name": "Community node",
+  "nodes": [
+    { "name": "Community Magic", "type": "n8n-nodes-community.magic", "parameters": { "spell": "open sesame" } }
+  ],
+  "connections": {}
+}

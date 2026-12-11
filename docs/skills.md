@@ -92,7 +92,8 @@ the merged project-over-global view and write to that project (Q-117).
 A skill with `default: true` is added to the instructions of **every agent and
 join node** in its scope when that node's conversation is created (project
 defaults and global defaults that were not overridden). Default skills do not
-apply to condition nodes (no conversation) or milestone nodes (no skill tools).
+apply to condition or milestone nodes: skills are only allowed on agent and join
+nodes.
 Their full bodies are included once in the node's `# Skills` section; later
 changes to a skill do not rewrite an existing conversation. Use the Settings
 toggle "Use on every node" to flip this flag without editing the markdown.

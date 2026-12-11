@@ -7,9 +7,12 @@ import { join } from "node:path";
 import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
-import { classifyModelFailure, classifyModelFailureKind, clearProviderCooldowns, isAuthModelFailure, isQuotaModelFailure, jitteredDelayMs, MAX_PROVIDER_COOLDOWN_MS, MAX_QUOTA_PARK_MS, MAX_QUOTA_RESUMES, MIN_RETRY_AFTER_MS, parseRetryAfterMs, quotaCooldownMs, quotaParkLimitExceeded, resumeWaitMs } from "./run.ts";
+import { classifyModelFailure, classifyModelFailureKind, clearProviderCooldowns, graphReadsForTests, isAuthModelFailure, isQuotaModelFailure, jitteredDelayMs, MAX_PROVIDER_COOLDOWN_MS, MAX_QUOTA_PARK_MS, MAX_QUOTA_RESUMES, MIN_RETRY_AFTER_MS, parseRetryAfterMs, quotaCooldownMs, quotaParkLimitExceeded, resetGraphReadsForTests, resumeWaitMs, RunDoc } from "./run.ts";
 import { setRunSettings } from "./settings.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
@@ -33,7 +36,7 @@ async function until<T>(what: string, fn: () => Promise<T | undefined | null | f
  * fail with a transient model error; the rest replay actions from the durable transcript, so a continuation after a
  * resume picks up exactly where the previous call stopped.
  */
-function flakyModels(failFirst = 0, errorText = CONNECT_TIMEOUT, onlyWhenPrompt?: RegExp) {
+function flakyModels(failFirst = 0, errorText: string | string[] = CONNECT_TIMEOUT, onlyWhenPrompt?: RegExp) {
   const faux = fauxProvider();
   const models = createModels();
   models.setProvider(faux.provider);
@@ -49,7 +52,12 @@ function flakyModels(failFirst = 0, errorText = CONNECT_TIMEOUT, onlyWhenPrompt?
     const system = msgs.find((m) => m.role === "system");
     const sys = system ? getSystemMessageText(system as any) : "";
     // `onlyWhenPrompt` limits the injected failures to the node whose instructions match it.
-    if (failed < failFirst && (!onlyWhenPrompt || onlyWhenPrompt.test(sys))) { failed++; return fauxAssistantMessage("", { stopReason: "error", errorMessage: errorText }); }
+    if (failed < failFirst && (!onlyWhenPrompt || onlyWhenPrompt.test(sys))) {
+      const errors = Array.isArray(errorText) ? errorText : [errorText];
+      const text = errors[failed] ?? errors[errors.length - 1];
+      failed++;
+      return fauxAssistantMessage("", { stopReason: "error", errorMessage: text });
+    }
     const actions = (/DIRECTIVE: (.*)/.exec(sys)?.[1] ?? "").split(";").map((s) => s.trim()).filter(Boolean);
     const first = textOf(msgs.find((m) => m.role === "user")?.content);
     const files = outputs(first);
@@ -92,7 +100,7 @@ afterEach(async () => {
   await engine?.close().catch(() => {});
   engine = undefined;
   app = undefined;
-  for (const k of ["GRAPHVIEW_DATA_DIR", "GV_RESUME_DELAYS_MS", "GV_TEST_HOST_ISOLATION"]) delete process.env[k];
+  for (const k of ["GRAPHVIEW_DATA_DIR", "GV_RESUME_DELAYS_MS", "GV_TEST_HOST_ISOLATION", "GV_TEST_SUBMIT_HOLD_MS"]) delete process.env[k];
 });
 
 const agent = (id: string, directive: string, outputs: string[], check?: string): GraphNode => ({
@@ -101,7 +109,7 @@ const agent = (id: string, directive: string, outputs: string[], check?: string)
 });
 const graphOf = (nodes: GraphNode[], cap = 2): Graph => { setRunSettings({ maxAttempts: 5, parallelCap: cap }); return { name: "g", goal: "resume", version: 1, nodes, edges: [] }; };
 
-async function setup(graph: Graph, failFirst = 0, git = false, errorText = MODEL_ERROR, onlyWhenPrompt?: RegExp) {
+async function setup(graph: Graph, failFirst = 0, git = false, errorText: string | string[] = MODEL_ERROR, onlyWhenPrompt?: RegExp) {
   flaky = flakyModels(failFirst, errorText, onlyWhenPrompt);
   dir = mkdtempSync(join(tmpdir(), "graphview-resume-"));
   mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
@@ -130,6 +138,17 @@ const post = (path: string, body?: unknown) => json(path, {
   method: "POST", headers: { "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
 });
 const view = async (name: string) => (await json(`/api/graphs/${name}`)).body.live as LiveRunState | null;
+/** The raw stored node record (submitted/seq are not part of the live view). */
+async function storedNode(name: string, node: string): Promise<any> {
+  const storage = await openNodeSqliteStorage(join(dataDir, "graphview.sqlite"));
+  const harness = await Harness.open(storage, { models: flaky.models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+  try {
+    return (await harness.snapshot(RunDoc, name, BACKGROUND_CONTEXT))?.nodes[node];
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+    await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+  }
+}
 const waitDone = (name: string, ms = 30_000) => until(`run ${name} to finish`, async () => {
   const v = await view(name);
   return v && (v.status === "done" || v.status === "attention") ? v : null;
@@ -259,11 +278,50 @@ describe("node conversation resume", () => {
     expect(done.nodes.a.attempt).toBe(1);
     expect(done.nodes.a.resumes).toBe(1);
     expect(done.nodes.a.maxResumes).toBe(5);
-    expect(done.nodes.a.lastModelError).toContain("UND_ERR_SOCKET");
+    // The resume succeeded, so the transient error must not linger for a later failure card.
+    expect(done.nodes.a.lastModelError).toBeUndefined();
     const items = (await engine!.items(id)).items as any[];
     expect(items.some((i) => i.kind === "user" && /previous model call failed/.test(i.text ?? ""))).toBe(true);
     expect(readFileSync(join(dir, "result.txt"), "utf8")).toBe("ok");
   }, 60_000);
+
+  it("a resume storm reads graph.json once per submitResumes call, not once per resuming node", async () => {
+    const width = 40;
+    flaky = flakyModels(0);
+    const nodes = Array.from({ length: width }, (_, i) => agent(`n${i}`, "SUBMIT", []));
+    const graph = graphOf(nodes, width);
+    setRunSettings({ maxAttempts: 1, parallelCap: width });
+    dir = mkdtempSync(join(tmpdir(), "graphview-resume-"));
+    mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
+    writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify({ ...graph, defaultModel: `${flaky.model.provider}/${flaky.model.modelId}` }, null, 2));
+    // Seed a running doc whose due resumes all point at a conversation that no longer exists: submitResumes
+    // handles every one of them in one pass, without starting or submitting any node.
+    const storage = await openNodeSqliteStorage(join(dataDir, "graphview.sqlite"));
+    const harness = await Harness.open(storage, { models: flaky.models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+    try {
+      await harness.commit(async (tx) => {
+        const doc = await tx.doc(RunDoc, graph.name, graph.name) as any;
+        doc.status = "running";
+        doc.runTaskId = null;
+        doc.nodes = Object.fromEntries(nodes.map((n) => [n.id, {
+          kind: "agent", status: "running", seq: 1, conversationId: 999_999, attempt: 1, maxAttempts: 1,
+          resumeAt: new Date(Date.now() - 1_000).toISOString(),
+        }]));
+      }, BACKGROUND_CONTEXT);
+    } finally {
+      await harness.close(BACKGROUND_CONTEXT);
+      await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+    }
+    resetGraphReadsForTests();
+    engine = await createEngine({ projectDir: dir, dataDir, models: flaky.models, onPropose: async () => ({ ok: true, text: "stub" }) });
+    app = createApp({ projectDir: dir, engine, defaultModel: flaky.model });
+    await until("all dead resumes settled", async () => {
+      const v = await view(graph.name);
+      return v && Object.values(v.nodes).every((n) => n.status !== "running") ? v : null;
+    }, 60_000);
+    // Each due resume used to re-read and re-parse graph.json; one pass now shares a single read.
+    expect(graphReadsForTests()).toBeLessThan(width / 2);
+  }, 120_000);
 
   it("exhausted resumes fail the node and name the model error", async () => {
     await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])], 1), 100);
@@ -291,6 +349,40 @@ describe("node conversation resume", () => {
     expect(flaky.state()).toBe(callsAtFail);
     expect(callsAtFail).toBeLessThan(5);
     expect(failed.nodes.a.status).toBe("failed");
+  }, 60_000);
+
+  it("a recovered transient error is not shown on a later terminal failure", async () => {
+    // First call: transient (parked for a resume). Second call: auth failure, which fails the node
+    // terminally. The failure card must not also show the stale ECONNRESET-style error.
+    await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 2, false,
+      [MODEL_ERROR, "401 Unauthorized: invalid API key"]);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const failed = await until("node terminally failed", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.status === "failed" ? v : null;
+    });
+    expect(failed.nodes.a.failure).toMatch(/401.*Check your API key in Settings/s);
+    expect(failed.nodes.a.lastModelError).toBeUndefined();
+  }, 60_000);
+
+  it("a Pause that lands during a due resume does not mark the paused node submitted", async () => {
+    vi.stubEnv("GV_TEST_SUBMIT_HOLD_MS", "1500");
+    // One transient failure arms a resume; HANG keeps the resumed attempt running through the hold.
+    await setup(graphOf([agent("a", "HANG; WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 1);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    // The resume was admitted: the pre-submit commit cleared resumeAt and the submit is in flight.
+    await until("resume admitted", async () => {
+      const n = (await view("g"))?.nodes.a;
+      return n?.lastModelError && !n.resumeAt ? true : undefined;
+    });
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+    const paused = (await view("g"))!;
+    expect(paused.status).toBe("paused");
+    expect(paused.nodes.a.status).toBe("waiting");
+    await sleep(2_000); // past the hold: the post-submit commit has landed
+    const rec = await storedNode("g", "a");
+    expect(rec.status).toBe("waiting");
+    expect(rec.submitted).toBe(false);
   }, 60_000);
 
   it("quota errors park without burning attempts or resumes, then succeed in the same conversation", async () => {

@@ -5530,6 +5530,12 @@ Do the work now.`;
         await wakeRun(name).catch(() => {});
         return { ok: false, error: `node "${node}" changed while rewind was starting; nothing was rewound. Pause the run and try again.` };
       }
+      // Snapshot the lane before resetting it: if the final guarded commit loses to a Run that
+      // started during the git ops, the reset has to be undone instead of left under the live node.
+      const snapshot = await createCheckpointCommit({
+        laneDir: rec.workspaceDir, message: `graphview rewind safety: ${node}`, runner: gitRunner,
+      });
+      if (!snapshot.ok) { unmarkSuperseded(); await wakeRun(name).catch(() => {}); return { ok: false, error: `cannot snapshot the lane before rewinding: ${snapshot.error}` }; }
       const rewound = await rewindLane({ laneDir: rec.workspaceDir, sha: startSha, runner: gitRunner });
       if (!rewound.ok) { unmarkSuperseded(); await wakeRun(name).catch(() => {}); return { ok: false, error: rewound.error }; }
       const folded = rec.conversationId !== null ? await foldedArchivedUsage(name, node, rec.conversationId) : null;
@@ -5566,9 +5572,14 @@ Do the work now.`;
         return true;
       }, ctx);
       if (!committed) {
+        // The lane was already reset, so undo it before reporting the abort: a Run that started
+        // underneath must not keep running on a tree that was silently rewound.
+        const restored = await rewindLane({ laneDir: rec.workspaceDir, sha: snapshot.sha, runner: gitRunner });
         unmarkSuperseded();
         await wakeRun(name).catch(() => {});
-        return { ok: false, error: `node "${node}" changed while rewinding; the rewind was not recorded.` };
+        return restored.ok
+          ? { ok: false, error: `node "${node}" changed while rewinding; the rewind was not recorded and the lane was restored.` }
+          : { ok: false, error: `node "${node}" changed while rewinding; the rewind was not recorded and the lane could not be restored: ${restored.error}` };
       }
       return { ok: true };
     },

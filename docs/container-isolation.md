@@ -206,7 +206,10 @@ H. **Command gates.** Inside containers there is no command classification at al
 no hold, no outside-write check, no per-graph lock (each lane has its own clone, dependencies and
 ports). Host-isolation nodes keep today's `classify()` and lock behavior unchanged. File tools
 (read/write/edit) run in the server process; for container nodes they are confined to the lane
-clone plus mounts (read: all, write/edit: clone + rw mounts), for host nodes as today.
+clone plus mounts (read: all, write/edit: clone + rw mounts), for host nodes as today. The roots
+follow the graph while a node runs: editing its mounts (the `edit_graph`/save path through
+`syncGraph`) or re-resolving the lane's mounts on an exec refreshes them, so a removed `rw` mount
+stops being writable and an added one becomes readable without restarting the node.
 
 I. **Mounts.** `NodeMount { path, mode: "ro" | "rw", why }`, optional `mounts?: NodeMount[]` on
 agent, command and join nodes, at most 10. Path rules and the proposal-diff highlight as specified

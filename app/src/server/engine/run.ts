@@ -3796,7 +3796,17 @@ export function createRunEngine(opts: RunEngineOptions): {
     let state = { ...original };
     for (const root of roots) {
       if (state.merged.includes(root)) continue;
-      const before = await tip("HEAD", rec.workspaceDir);
+      // Persist the pre-merge tip before merging: if the process dies after the merge commit but
+      // before the merged/branchFiles commit, a restart must still diff this root from its real base.
+      let before: string | undefined = state.bases?.[root];
+      if (!before) {
+        const head = await tip("HEAD", rec.workspaceDir);
+        if (head) {
+          before = head;
+          state = { ...state, bases: { ...state.bases, [root]: head } };
+          await harness.commit(async (tx) => { (await runDoc(tx, name)).joins[nodeId] = plain(state); }, ctx);
+        }
+      }
       for (const head of heads[root] ?? []) {
         const sha = await tip(head);
         if (sha && await contains(sha, "HEAD", rec.workspaceDir)) continue;
@@ -3807,8 +3817,19 @@ export function createRunEngine(opts: RunEngineOptions): {
           return { state, error: [result.error, ...result.conflicted].join("\n") };
         }
       }
-      const files = await gitRunner(["diff", "--name-only", before ?? "HEAD", "HEAD"], rec.workspaceDir, undefined, { lane: true });
-      state = { ...state, merged: [...state.merged, root], branchFiles: { ...state.branchFiles, [root]: files.stdout.split("\n").filter(Boolean) } };
+      const after = await tip("HEAD", rec.workspaceDir);
+      let files: string[];
+      if (before && after && before !== after) {
+        files = (await gitRunner(["diff", "--name-only", before, after], rec.workspaceDir, undefined, { lane: true })).stdout.split("\n").filter(Boolean);
+      } else if (state.branchFiles[root]?.length) {
+        files = state.branchFiles[root]; // nothing merged this pass: keep the recorded list
+      } else {
+        // State from before bases existed: each head's own changes since its fork point.
+        const diffs = await Promise.all((heads[root] ?? []).map((head) =>
+          gitRunner(["diff", "--name-only", `HEAD...${head}`], rec.workspaceDir, undefined, { lane: true })));
+        files = diffs.flatMap((d) => d.stdout.split("\n").filter(Boolean));
+      }
+      state = { ...state, merged: [...state.merged, root], branchFiles: { ...state.branchFiles, [root]: files } };
       await harness.commit(async (tx) => { (await runDoc(tx, name)).joins[nodeId] = plain(state); }, ctx);
     }
     return { state };

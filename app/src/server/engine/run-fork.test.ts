@@ -10,6 +10,7 @@ import { nodeModels } from "../testing/nodemodels.ts";
 import { resetTestFakePodman } from "./run.ts";
 import { resetPodmanCache } from "./podman.ts";
 import { runSettings, setRunSettings } from "./settings.ts";
+import { systemGitRunner, type GitRunner } from "./gitflow.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
 
@@ -43,7 +44,7 @@ function agent(id: string, directive: string, outputs: string[], inputs: string[
   return { id, title: id, prompt: `DIRECTIVE: ${directive}`, input: { files: inputs }, output: { files: outputs, summary: true } };
 }
 
-async function setup(graph: Graph, git: boolean) {
+async function setup(graph: Graph, git: boolean, opts: { gitRunner?: GitRunner } = {}) {
   setRunSettings({ ...runSettings(), parallelCap: 4 });
   const { models, model } = nodeModels();
   dir = mkdtempSync(join(tmpdir(), "graphview-fork-"));
@@ -61,7 +62,7 @@ async function setup(graph: Graph, git: boolean) {
     gitCmd("add", "seed.txt");
     gitCmd("commit", "-q", "-m", "initial");
   }
-  engine = await createEngine({ projectDir: dir, dataDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
+  engine = await createEngine({ projectDir: dir, dataDir, models, onPropose: async () => ({ ok: true, text: "stub" }), ...(opts.gitRunner ? { gitRunner: opts.gitRunner } : {}) });
   app = createApp({ projectDir: dir, engine, defaultModel: model });
 }
 const json = async (path: string, init?: RequestInit) => {
@@ -278,5 +279,36 @@ describe("branch-model forks and joins", () => {
     expect(branchFiles).toContain("base.txt");
     expect(branchFiles).toContain("left.txt");
     expect(branchFiles).toContain("right.txt");
+  }, 120_000);
+
+  it("a restart after a merge commit keeps that branch's changed files", async () => {
+    // The real merge runs, then the process dies before merged/branchFiles are persisted.
+    const crashAfterMerge: GitRunner = async (args, cwd, env, opts) => {
+      const result = await systemGitRunner(args, cwd, env, opts);
+      if (result.ok && args[0] === "merge" && args.includes("--no-edit")) throw new Error("simulated crash after the merge commit");
+      return result;
+    };
+    await setup(forkGraph(
+      agent("up", "WRITE base.txt|base; SUBMIT", ["base.txt"]),
+      agent("left", "WRITE left.txt|L; SUBMIT", ["left.txt"]),
+      agent("right", "WRITE right.txt|R; SUBMIT", ["right.txt"]),
+      { ...joinNode("join"), prompt: "DIRECTIVE: SUBMIT" },
+    ), true, { gitRunner: crashAfterMerge });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const failed = await until("join to fail after the merge", async () => {
+      const v = await view("g");
+      return v?.nodes.join?.status === "failed" ? v : null;
+    });
+    expect(failed.nodes.join.mergedBranches).toBeUndefined(); // merge commit exists, state was not recorded
+    await restart();
+    expect((await post("/api/graphs/g/nodes/join/retry")).status).toBe(200);
+    const v = await waitDone("g");
+    expect(v.status).toBe("done");
+    expect(v.nodes.join.mergedBranches).toEqual(["left", "right"]);
+    const items = (await engine!.items(v.nodes.join.conversationId!)).items as any[];
+    const firstUser = items.find((i) => i.kind === "user");
+    const changed = /changed files: (.*)/i.exec(firstUser?.text ?? "")?.[1] ?? "";
+    expect(changed).toContain("left.txt");
+    expect(changed).toContain("right.txt");
   }, 120_000);
 });

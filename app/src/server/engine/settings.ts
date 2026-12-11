@@ -9,6 +9,7 @@ import {
 } from "../../shared/settings.ts";
 import { checkEndpointConfig, checkEndpointId, registerEndpoint, unregisterEndpoint, isBuiltinProvider } from "./providers.ts";
 import { settingsPath } from "./paths.ts";
+import { isRuntimeId, type RuntimeId } from "../../shared/runtime.ts";
 
 export interface ModelRef { provider: string; modelId: string }
 
@@ -79,6 +80,7 @@ export interface Settings {
   prBackend?: PrBackend;
   /** Host-gate review mode; old settings.json files default to "ask". */
   hostReview?: HostReview;
+  defaultNodeRuntime?: RuntimeId;
   /** Remote worker machines; absent/empty = local only (today's behaviour). */
   workers?: WorkerConfig[];
   /** Overrides of the global run settings; a missing key means the default. */
@@ -166,6 +168,8 @@ export function parseSettings(text: string): { settings: Settings; migrated: boo
   if (typeof raw.hostReview === "string" && (HOST_REVIEWS as readonly string[]).includes(raw.hostReview))
     settings.hostReview = raw.hostReview as HostReview;
   else if (raw.hostReview !== undefined) console.warn(`[graphview] ignoring invalid hostReview in settings.json: ${String(raw.hostReview)}`);
+  if (isRuntimeId(raw.defaultNodeRuntime)) settings.defaultNodeRuntime = raw.defaultNodeRuntime;
+  else if (raw.defaultNodeRuntime !== undefined) console.warn(`[graphview] ignoring invalid defaultNodeRuntime in settings.json: ${String(raw.defaultNodeRuntime)}`);
   // Workers are additive: a bad entry is dropped with a warning, never blocks startup.
   if (raw.workers !== undefined) {
     const checked = checkWorkers(raw.workers);
@@ -284,7 +288,7 @@ export class SettingsService {
    * undefined leaves a field untouched.
    */
   update(patch: Partial<Record<ModelRole, string | null>> & Partial<{
-    prBackend: PrBackend; hostReview: HostReview; workers: WorkerConfig[]; run: { [K in keyof RunSettings]?: RunSettings[K] | null };
+    prBackend: PrBackend; hostReview: HostReview; defaultNodeRuntime: RuntimeId | null; workers: WorkerConfig[]; run: { [K in keyof RunSettings]?: RunSettings[K] | null };
   }>): Promise<Settings> {
     return this.#serial(async () => {
       const next: Settings = { ...this.#data };
@@ -302,6 +306,11 @@ export class SettingsService {
       if (patch.hostReview !== undefined) {
         if ((HOST_REVIEWS as readonly string[]).includes(patch.hostReview)) next.hostReview = patch.hostReview;
         else errors.push("hostReview must be ask or auto");
+      }
+      if (patch.defaultNodeRuntime !== undefined) {
+        if (patch.defaultNodeRuntime === null || patch.defaultNodeRuntime === "pi") delete next.defaultNodeRuntime;
+        else if (isRuntimeId(patch.defaultNodeRuntime)) next.defaultNodeRuntime = patch.defaultNodeRuntime;
+        else errors.push("defaultNodeRuntime must be a supported runtime or null");
       }
       if (patch.workers !== undefined) {
         const checked = checkWorkers(patch.workers);

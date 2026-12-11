@@ -5,6 +5,7 @@ import { nodeKind, validateGraph } from "../shared/validate.ts";
 import { diffGraph, diffGraphAccess, type FieldChange, type GraphDiff } from "../shared/graphdiff.ts";
 import { ApiError, type ProjectApi } from "./api.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
+import { RUNTIME_IDS, RUNTIME_LABELS, type RuntimeId } from "../shared/runtime.ts";
 import type { ModelOption } from "./settingsApi.ts";
 import { AccessList, EdgeChanges, FieldList } from "./ProposalDiff.tsx";
 import { kindLabel } from "./kinds.ts";
@@ -239,7 +240,7 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
   const incomingCount = incident.filter((e) => e.to === node.id && e.from !== node.id).length;
   /** Advanced disclosure starts open iff a runtime field is already non-default at mount. */
   const [advOpen, setAdvOpen] = useState(() =>
-    draft.isolation === "host" || !!draft.model?.trim()
+    draft.isolation === "host" || !!draft.model?.trim() || (!!draft.runtime && draft.runtime !== "pi")
     || (Array.isArray(draft.skills) && draft.skills.length > 0)
     || (Array.isArray(draft.mounts) && draft.mounts.length > 0));
   const usedIn = new Set(incident.filter((e) => e.to === node.id).map((e) => e.from));
@@ -478,13 +479,20 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
         {kind !== "milestone" && <details className="adv-fold" open={advOpen} onToggle={(e) => setAdvOpen(e.currentTarget.open)}>
           <summary>Advanced</summary>
           <div className="adv-body">
+          {kind === "agent" && <label className="f">Runtime
+            <select aria-label="Node runtime" value={draft.runtime ?? "pi"} disabled={locked}
+              onChange={(e) => editDraft((d) => { const nd: GraphNode = { ...d, runtime: e.target.value as RuntimeId }; if (nd.runtime !== "pi" && nd.isolation === "host") delete nd.isolation; if (nd.runtime === "pi") delete nd.runtime; return nd; })}>
+              {RUNTIME_IDS.map((id) => <option key={id} value={id}>{RUNTIME_LABELS[id]}</option>)}
+            </select>
+            {draft.runtime && draft.runtime !== "pi" && <span className="set-help">External runtimes require container isolation and may not be available yet.</span>}
+          </label>}
           <div className="f"><span>Model</span>
-            <ModelPicker compact allowAuto autoLabel="Auto (use my default model)" value={draft.model ?? null} models={models}
+            {draft.runtime && draft.runtime !== "pi" ? <input aria-label="Runtime model" value={draft.model ?? ""} disabled={locked} placeholder="CLI default" onChange={(e) => editDraft((d) => { const nd = { ...d }; if (e.target.value.trim()) nd.model = e.target.value; else delete nd.model; return nd; })} /> : <ModelPicker compact allowAuto autoLabel="Auto (use my default model)" value={draft.model ?? null} models={models}
               label="Node model" placeholder="Auto (use my default model)" disabled={locked}
-              onChange={(r) => editDraft((d) => { const nd = { ...d }; if (r) nd.model = r; else delete nd.model; return nd; })} />
+              onChange={(r) => editDraft((d) => { const nd = { ...d }; if (r) nd.model = r; else delete nd.model; return nd; })} />}
           </div>
           {kind === "agent" && <label className="f">Isolation
-            <select value={draft.isolation ?? "container"}
+            <select value={draft.isolation ?? "container"} disabled={locked || (!!draft.runtime && draft.runtime !== "pi")}
               onChange={(e) => editDraft((d) => { const nd = { ...d }; if (e.target.value === "host") nd.isolation = "host"; else delete nd.isolation; return nd; })}>
               <option value="container">Container</option><option value="host">Host</option>
             </select>

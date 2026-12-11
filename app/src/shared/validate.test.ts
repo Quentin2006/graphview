@@ -949,6 +949,17 @@ describe("isolation and mounts", () => {
     expect(effectiveIsolation({ ...node("a", [], ["a.md"]), isolation: "host" })).toBe("host");
   });
 
+  it("validates runtime fields as agent-only and container-only for external runtimes", () => {
+    expect(errs(withField({ runtime: "codex" }))).toEqual([]);
+    expect(errs(withField({ runtime: "not-a-runtime" } as any)).join()).toMatch(/runtime must be one of/);
+    expect(errs(withField({ runtime: "codex", isolation: "host" })).join()).toMatch(/external runtimes require container isolation/);
+    expect(errs(withField({ kind: "join", join: { mode: "merge-all" }, runtime: "codex" })).join()).toMatch(/runtime is only allowed on agent nodes/);
+    const g = base([node("a", [], ["a.md"])], []); g.defaultRuntime = "claude-code";
+    expect(errs(g)).toEqual([]);
+    g.defaultRuntime = "broken" as any;
+    expect(errs(g).join()).toMatch(/defaultRuntime must be one of/);
+  });
+
   it("rejects invalid isolation values and wrong kinds", () => {
     expect(errs(withField({ isolation: "docker" } as any)).join()).toMatch(/isolation must be "container" or "host"/);
     for (const kind of ["join", "milestone", "condition"] as const) {

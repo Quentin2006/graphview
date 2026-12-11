@@ -36,6 +36,7 @@ import { buildExportBundle } from "./export.ts";
 import { AutomationError, type AutomationService } from "./automations.ts";
 import { OMARCHY_THEME_PATH } from "../shared/omarchy.ts";
 import { detectPodman, PODMAN_SETUP } from "./engine/podman.ts";
+import { RUNTIME_IDS, RUNTIME_LABELS } from "../shared/runtime.ts";
 import { decideHost, originAllowed, type RemoteConfig } from "./remote.ts";
 import { hostRiskyNodeIds, projectIdOfPath, requiredScope, scopeAllows, type TokenPrincipal, type TokenStore } from "./api-tokens.ts";
 import { setIsolationSettingsProvider } from "./engine/run.ts";
@@ -1632,6 +1633,8 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
       }),
     });
   });
+
+  app.get("/api/runtimes", (c) => c.json({ runtimes: RUNTIME_IDS.map((id) => ({ id, label: RUNTIME_LABELS[id], available: id === "pi", ...(id === "pi" ? {} : { error: "External runtime support is not installed in this server image." }) })) }));
 
   if (settings) setIsolationSettingsProvider(() => settings.settings.isolation());
 

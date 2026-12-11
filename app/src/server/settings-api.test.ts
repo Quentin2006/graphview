@@ -109,7 +109,7 @@ describe("settings + models with nothing configured", () => {
     expect(s.body).toEqual({
       architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null,
       modelsRefreshedAt: null,
-      prBackend: "auto", hostReview: "ask", workers: [], run: defaultRunSettings(),
+      prBackend: "auto", hostReview: "ask", defaultNodeRuntime: "pi", workers: [], run: defaultRunSettings(),
       podmanAvailable: expect.any(Boolean),
       effective: { architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null }, ready: false, customEndpoints: [],
     });
@@ -175,6 +175,15 @@ describe("isolation settings and Podman status", () => {
     expect((await call("PUT", "/settings", { hostReview: "nope" })).status).toBe(400);
     expect((await call("PUT", "/settings", { hostReview: 3 })).status).toBe(400);
     expect((await call<SettingsView>("GET", "/settings")).body).toMatchObject({ hostReview: "auto" });
+  });
+
+  it("round-trips the default node runtime and rejects unknown runtimes", async () => {
+    expect((await call<SettingsView>("GET", "/settings")).body).toMatchObject({ defaultNodeRuntime: "pi" });
+    const updated = await call<SettingsView>("PUT", "/settings", { defaultNodeRuntime: "codex" });
+    expect(updated.status).toBe(200);
+    expect(updated.body).toMatchObject({ defaultNodeRuntime: "codex" });
+    expect((await call("PUT", "/settings", { defaultNodeRuntime: "unknown" })).status).toBe(400);
+    expect((await call<SettingsView>("PUT", "/settings", { defaultNodeRuntime: null })).body).toMatchObject({ defaultNodeRuntime: "pi" });
   });
 
   it("serves, updates, resets and validates the global run settings", async () => {

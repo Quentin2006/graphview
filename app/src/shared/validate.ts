@@ -1,6 +1,7 @@
 import picomatch from "picomatch";
 import type { Graph, GraphEdge, GraphNode, Isolation, NodeKind, NodeMount, SubgraphExit } from "./types.ts";
 import { SKILL_NAME_RE } from "./skills.ts";
+import { isRuntimeId } from "./runtime.ts";
 
 export type { ConditionRoute, ConditionSpec, NodeKind } from "./types.ts";
 export type ValidationResult = { ok: true; graph: Graph } | { ok: false; errors: string[] };
@@ -320,6 +321,7 @@ export function checkShape(g: unknown, errors: string[]): g is Graph {
   if (typeof g.goal !== "string") errors.push("goal must be a string");
   if (!Number.isInteger(g.version) || (g.version as number) < 1) errors.push("version must be a positive integer");
   if (g.defaultModel !== undefined && typeof g.defaultModel !== "string") errors.push("defaultModel must be a string");
+  if (g.defaultRuntime !== undefined && !isRuntimeId(g.defaultRuntime)) errors.push('defaultRuntime must be one of "pi", "claude-code", "codex", "opencode", "pi-cli"');
   if (g.parallelCap !== undefined) errors.push(`parallelCap was removed: ${REMOVED_HINT}`);
   if (!Array.isArray(g.nodes)) errors.push("nodes must be an array");
   else
@@ -332,6 +334,7 @@ export function checkShape(g: unknown, errors: string[]): g is Graph {
       if (typeof n.title !== "string" || !n.title.trim()) errors.push(`${w}: title must be a non-empty string`);
       if (typeof n.prompt !== "string" || (((n.kind ?? "agent") === "agent") && !n.prompt.trim())) errors.push(`${w}: prompt must be a string`);
       if (n.model !== undefined && typeof n.model !== "string") errors.push(`${w}: model must be a string`);
+      if (n.runtime !== undefined && !isRuntimeId(n.runtime)) errors.push(`${w}: runtime must be one of "pi", "claude-code", "codex", "opencode", "pi-cli"`);
 
       for (const f of REMOVED_NODE_FIELDS)
         if (n[f] !== undefined)
@@ -365,6 +368,8 @@ export function checkShape(g: unknown, errors: string[]): g is Graph {
       if (n.model !== undefined && kind === "subgraph") errors.push(`${w}: model is not allowed on subgraph nodes`);
       if (n.isolation !== undefined && kind !== "agent")
         errors.push(`${w}: isolation is only allowed on agent nodes (kind is "${kind}")`);
+      if (n.runtime !== undefined && kind !== "agent") errors.push(`${w}: runtime is only allowed on agent nodes (kind is "${kind}")`);
+      if (n.runtime !== undefined && n.runtime !== "pi" && (n.isolation ?? "container") === "host") errors.push(`${w}: external runtimes require container isolation`);
       if (n.mounts !== undefined && kind !== "agent" && kind !== "join")
         errors.push(`${w}: mounts are only allowed on agent and join nodes (kind is "${kind}")`);
       if (n.skills !== undefined) {

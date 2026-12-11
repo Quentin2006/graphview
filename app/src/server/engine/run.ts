@@ -5027,6 +5027,8 @@ Do the work now.`;
         // A node may have finished inside this same scheduler invocation: clean up before it terminates.
         await cleanupDoneJoins(name, graph, context);
         await dispatchRaises(name).catch(() => {});
+        // A batch left queued across a restart (or a pause) is sent as soon as the run is scheduled again.
+        await dispatchReplans(name).catch(() => {});
         const now = await readRun(name, context);
         if (process.env.GV_DEBUG_SCHEDULE) console.error("SCHED-END", JSON.stringify({ statuses: Object.fromEntries(Object.entries(now?.nodes ?? {}).map(([k, v]) => [k, v.status])), pendingJoins: now?.pendingJoins }));
         const allRunning = Object.entries(now?.nodes ?? {}).filter(([, r]) => r.status === "running" && r.notifyKey);
@@ -6422,11 +6424,19 @@ Do the work now.`;
           // can resume a run whose lanes and branches are already gone.
           if (doc?.cleanup) { await recoverCleanup(name, doc); continue; }
           const graph = await readGraph(name);
-          if (doc?.status === "running" && doc.replan?.active) {
+          if (doc?.replan?.active) {
+            const activeId = doc.replan.active.id;
             const recoveredId = await harness.commit(async (tx) => {
               const d = await runDoc(tx, name);
               const state = d.replan;
-              if (!state?.active) return null;
+              // Only the exact claim this pass saw may be replaced: a concurrent wake may have claimed a new batch.
+              if (state?.active?.id !== activeId) return null;
+              // Paused or waiting on the user: the hidden turn did not survive the restart and cannot run now.
+              // Drop the claim but keep the batch queued, so the next dispatch after Resume sends it.
+              if (d.status !== "running") {
+                d.replan = { ...state, active: null };
+                return null;
+              }
               const attempts = state.active.attempts + 1;
               if (attempts >= 2) {
                 d.replan = { ...state, active: null, pending: [] };
@@ -6435,7 +6445,7 @@ Do the work now.`;
                 return null;
               }
               d.replan = { ...state, active: { ...state.active, attempts } };
-              return state.active.id;
+              return activeId;
             }, ctx);
             if (recoveredId) {
               recoveredReplans.set(name, recoveredId);

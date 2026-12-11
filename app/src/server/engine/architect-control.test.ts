@@ -113,10 +113,14 @@ it("a raise queues a hidden background turn to the Architect and holds only that
 });
 
 it("does not queue auto-replan turns when the setting is off", async () => {
-  const t = await setup(graphOf([agent("first", "WRITE first.txt|done; SUBMIT", ["first.txt"]), agent("next", "WRITE next.txt|done; SUBMIT", ["next.txt"])]));
+  const t = await setup(graphOf([agent("first", "WRITE first.txt|done; SUBMIT", ["first.txt"]), agent("next", "ASK keep going")], [edge("first", "next")]));
   setRunSettings({ replanOnDone: false });
   await t.fixture.start();
-  await t.fixture.done();
+  await t.fixture.inbox("next", "question"); // first finished and next is waiting: the enabled test's exact trigger
+  // An Architect turn would be admitted by now; give a wrong-setting enqueue the same chance before asserting none.
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  // The inverse of the enabled test ("a completed node sends one hidden auto-replan turn"): same graph, same
+  // waiting successor, only the setting differs, so this fails if the enqueue reads the wrong setting.
   expect(t.seen.some((s) => s.includes("auto-replan"))).toBe(false);
 }, 20_000);
 
@@ -164,6 +168,39 @@ it("a restart requeues an active replan once, then drops it after a second resta
     return v && !v.replan?.active && v.replan?.pending === 0 ? v : undefined;
   }, 20_000);
   expect(dropped.notes).toContain("An auto-replan batch was dropped after two server restarts while its Architect turn was active.");
+}, 60_000);
+
+it("a restart while the run is paused requeues its active replan, and Resume sends it", async () => {
+  const t = await setup(graphOf([
+    agent("first", "WRITE first.txt|done; SUBMIT", ["first.txt"]),
+    agent("next", "ASK keep going"),
+  ], [edge("first", "next")]));
+  setRunSettings({ replanOnDone: true });
+  await t.fixture.start();
+  await until("the first replan turn", () => t.seen.find((s) => s.includes("auto-replan")));
+  // The user pauses while that turn is active, then the server restarts.
+  expect(await t.fixture.engine.run.pauseRun("delivery")).toEqual({ ok: true });
+  await t.fixture.close();
+  let seq = 1;
+  await t.editDoc((doc) => {
+    seq = doc.nodes.first.seq;
+    doc.replan = { ...doc.replan, active: { id: "paused-claim", claimedAt: new Date().toISOString(), attempts: 0 }, pending: [{ node: "first", seq }], plans: 1 };
+  });
+  await t.reopen();
+  // Reconcile drops the dead claim but keeps the batch queued: a paused run sends nothing.
+  await until("the paused claim cleared", async () => {
+    const v = await t.fixture.view();
+    return v && !v.replan?.active && v.replan?.pending === 1 ? v : undefined;
+  }, 20_000);
+  expect(t.seen.filter((s) => s.includes("auto-replan"))).toHaveLength(1);
+  const sent = t.seen.length;
+  await t.fixture.start(); // Resume
+  const turns = await until("the replan after Resume", () => {
+    const seen = t.seen.slice(sent).filter((s) => s.includes("auto-replan"));
+    return seen.length ? seen : undefined;
+  }, 20_000);
+  expect(turns).toHaveLength(1);
+  expect(turns[0]).toContain("Completed node first");
 }, 60_000);
 
 it("a held raise wins over queued replans, which coalesce into one turn after the raise is handed back", async () => {

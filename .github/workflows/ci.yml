@@ -120,6 +120,8 @@ jobs:
           [[ ${#files[@]} -eq 2 ]] || { echo "expected exactly 2 shard coverage files" >&2; exit 1; }
           mkdir -p coverage-merged
           node app/scripts/merge-coverage.mjs coverage-merged/coverage-final.json "${files[@]}"
+      - name: Enforce coverage thresholds on merged totals
+        run: node app/scripts/check-coverage.mjs coverage-merged/coverage-final.json
       - name: Upload merged coverage
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

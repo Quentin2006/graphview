@@ -130,7 +130,7 @@ Uploads are stored in the per-project data dir (`~/.local/share/graphview/<proje
 This is how the MVP earns its keep: have it change its own repo.
 
 1. `cd /path/to/graphview && PROJECT_DIR="$PWD" npm --prefix app start` (or `cd app && PROJECT_DIR=.. npm start`).
-2. Open http://127.0.0.1:4317, create a graph and give it one small, concrete goal, e.g. *"Add a `--dry-run` flag to scripts/screenshot.ts and write a test for it"*.
+2. Open http://127.0.0.1:4317, create a graph and give it one small, concrete goal, e.g. *"Add a `--dry-run` flag to app/scripts/screenshot.ts and write a test for it"*.
 3. Talk to the Architect until its proposal looks right; click **Apply**.
 4. Click **Run graph**. Answer questions in the "needs you" list, review PR feedback, approve the graph-PR merge at the milestone, and retry failed nodes after fixing the cause.
 5. Review node outputs and approve the graph-level milestone when you are ready to merge into your base branch.

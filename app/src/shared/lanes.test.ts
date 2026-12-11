@@ -49,6 +49,8 @@ describe("laneEgress", () => {
 
   it("throws on malformed data", () => {
     expect(() => laneEgress(chain([{ egress: allow(["http://example.com"]) }]), "a")).toThrow(/malformed egress host/);
+    expect(() => laneEgress(chain([{ egress: allow(["127.1"]) }]), "a")).toThrow(/malformed egress host/);
+    expect(() => laneEgress(chain([{ egress: allow([]) }]), "a")).toThrow(/malformed egress/);
     expect(() => laneEgress(chain([{ egress: { mode: "weird" } as any }]), "a")).toThrow(/malformed egress/);
   });
 

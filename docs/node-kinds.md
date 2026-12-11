@@ -10,7 +10,7 @@
 { "name": string, "goal": string, "version": integer, "defaultModel": string?, "nodes": Node[], "edges": Edge[] }
 ```
 
-A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate.ts` ships at [`docs/schemas/graph.schema.json`](schemas/graph.schema.json). Paste `"$schema": "../../docs/schemas/graph.schema.json"` (relative to `.graph/<name>/graph.json`) at the top of a hand-edited `graph.json` for editor autocomplete; the app ignores the extra field — `checkShape` rejects unknown fields only inside mounts, conditions and routes, and there is no egress/network field on nodes or edges. Graph-wide rules (cycles, fork/join closure, upstream-produced inputs, overlapping parallel outputs, route/edge matching) are not expressible in JSON Schema and remain `validateGraph`'s job.
+A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate.ts` ships at [`docs/schemas/graph.schema.json`](schemas/graph.schema.json). Paste `"$schema": "../../docs/schemas/graph.schema.json"` (relative to `.graph/<name>/graph.json`) at the top of a hand-edited `graph.json` for editor autocomplete; the app ignores the extra field — `checkShape` rejects unknown fields only inside mounts, conditions, routes and egress. Node `isolation`, `mounts` and `egress` are real fields (see the table below); edges have no egress/network field. Graph-wide rules (cycles, fork/join closure, upstream-produced inputs, overlapping parallel outputs, route/edge matching) are not expressible in JSON Schema and remain `validateGraph`'s job.
 
 ### Nodes (base fields)
 
@@ -30,6 +30,7 @@ A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate
 | `skills` | `string[]` | no | Extra skill slugs for this node's conversation |
 | `isolation` | `"host"\|"container"` | no | Default `"container"` |
 | `mounts` | `NodeMount[]` | no | Host-path binds for container mode |
+| `egress` | `Egress` | no | Network policy: `{ "mode": "open" }` (default), `{ "mode": "offline" }`, or `{ "mode": "allowlist", "hosts": string[], "why": string }` (1–20 hosts). Agent and join nodes only; a non-open policy requires container isolation. A lane takes the most restrictive policy of its nodes: offline if any node is offline, else the union of allowlist hosts, else open. Hosts are `host`, `host:port`, `*.host` or `*.host:port` (no scheme, path, IP literal or localhost; no duplicates after normalisation). |
 
 **Removed fields (new proposals rejected):** `command`, `timeoutSec`, `exitCodes`, `match`, `review`, `maxAttempts`, `parallelCap`, `milestone.approve`, `milestone.scope`.
 

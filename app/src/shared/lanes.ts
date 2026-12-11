@@ -54,7 +54,7 @@ export function laneEgress(graph: Graph, laneId: string): LaneEgress {
       offline = true;
       continue;
     }
-    if (!Array.isArray(e.hosts)) throw new Error(`node "${n.id}": malformed egress`);
+    if (!Array.isArray(e.hosts) || e.hosts.length === 0) throw new Error(`node "${n.id}": malformed egress`);
     for (const h of e.hosts) {
       const norm = normalizeEgressHost(h);
       if (norm === null) throw new Error(`node "${n.id}": malformed egress host "${String(h)}"`);

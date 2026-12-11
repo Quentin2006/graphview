@@ -308,6 +308,13 @@ function checkMounts(value: unknown, w: string, errors: string[]): void {
 
 // ---- egress hosts --------------------------------------------------------
 /**
+ * True when a resolver would read the whole host as an IPv4 address: a strict dotted quad, or any
+ * inet_aton form (integer, octal, hex or abbreviated), like 2130706433, 0177.0.0.1, 0x7f.1 or 127.1.
+ * Every label being a number covers all of them, and a numeric-only name is never a real hostname.
+ */
+const isIpLiteral = (host: string): boolean => host.split(".").every((l) => /^(?:0x[0-9a-f]+|\d+)$/.test(l));
+
+/**
  * Canonical form of an egress host entry: lowercase `host`, `host:port`, `*.host` or
  * `*.host:port`, or null when invalid. No port means both 80 and 443. Rejects schemes,
  * userinfo, paths, whitespace, bare or non-leading wildcards, IP literals and localhost.
@@ -338,7 +345,7 @@ export function normalizeEgressHost(raw: unknown): string | null {
   for (const label of hostPart.split(".")) {
     if (label.length > 63 || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label)) return null;
   }
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostPart)) return null; // IPv4 literal
+  if (isIpLiteral(hostPart)) return null;
   if (hostPart === "localhost" || hostPart.endsWith(".localhost")) return null;
   return `${wildcard ? "*." : ""}${hostPart}${port !== undefined ? `:${port}` : ""}`;
 }
@@ -362,10 +369,16 @@ function checkEgress(value: unknown, w: string, errors: string[]): void {
   }
   if (!Array.isArray(value.hosts)) errors.push(`${at}.hosts must be an array`);
   else {
+    if (value.hosts.length === 0) errors.push(`${at}.hosts must have at least one entry`);
     if (value.hosts.length > 20) errors.push(`${at}.hosts must have at most 20 entries`);
-    for (const [i, h] of value.hosts.entries())
-      if (normalizeEgressHost(h) === null)
+    const seen = new Set<string>();
+    for (const [i, h] of value.hosts.entries()) {
+      const norm = normalizeEgressHost(h);
+      if (norm === null)
         errors.push(`${at}.hosts[${i}] must be a host, host:port or *.host wildcard (no scheme, path or IP address)`);
+      else if (seen.has(norm)) errors.push(`${at}.hosts[${i}] duplicates "${norm}" after normalisation`);
+      else seen.add(norm);
+    }
   }
   if (typeof value.why !== "string" || value.why.trim().length < 8 || !value.why.trim().includes(" "))
     errors.push(`${at}.why must be a non-empty sentence (at least 8 characters with a space)`);

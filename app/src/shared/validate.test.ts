@@ -1066,11 +1066,24 @@ describe("egress", () => {
   it.each([
     "", " example.com", "example.com ", "http://example.com", "example.com/path", "user@example.com",
     "example.com?x", "*", "a.*.com", "foo*", "1.2.3.4", "127.0.0.1:80", "::1", "[::1]:80",
+    "127.1", "2130706433", "0x7f.1", "0177.0.0.1", "0x7f000001", "127.0.0.01", "1.2.3.4.5",
     "localhost", "foo.localhost", "example.com:0", "example.com:65536", "example.com:abc", "exa mple.com",
     "éxample.com", "-bad.example.com", "bad-.example.com", "bad..example.com",
   ])("rejects the invalid host %j", (host) => {
     expect(normalizeEgressHost(host)).toBeNull();
     expect(errs(withField({ egress: allow([host]) })).join()).toMatch(/hosts\[0\]/);
+  });
+
+  it("keeps numeric labels that are part of a real name", () => {
+    expect(normalizeEgressHost("1.2.3.4.example.com")).toBe("1.2.3.4.example.com");
+    expect(normalizeEgressHost("123.example.com")).toBe("123.example.com");
+    expect(normalizeEgressHost("v1.2.example.com")).toBe("v1.2.example.com");
+  });
+
+  it("requires at least one host and rejects duplicates after normalisation", () => {
+    expect(errs(withField({ egress: allow([]) })).join()).toMatch(/at least one entry/);
+    expect(errs(withField({ egress: allow(["Example.com", "example.com"]) })).join()).toMatch(/duplicates "example.com"/);
+    expect(errs(withField({ egress: allow(["example.com", "api.example.com"]) }))).toEqual([]);
   });
 
   it("rejects overlong labels and names", () => {

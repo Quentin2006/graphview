@@ -9,7 +9,7 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -142,6 +142,43 @@ async function writeEpoch(laneDir: string, epoch: number): Promise<void> {
   await writeFile(tmp, String(epoch), { mode: 0o600 });
   await chmod(tmp, 0o600);
   await rename(tmp, file);
+}
+
+const EPOCH_LOCK_WAIT_MS = 10_000;
+const EPOCH_LOCK_STALE_MS = 30_000;
+
+/**
+ * Serializes the epoch read-check-write across worker processes: each ssh channel is its own
+ * worker, so an in-process mutex is not enough. The lock is an O_EXCL file; a lock older than
+ * EPOCH_LOCK_STALE_MS is presumed abandoned by a crashed worker and removed.
+ */
+async function withEpochLock<T>(laneDir: string, fn: () => Promise<T>): Promise<T> {
+  const dir = join(laneDir, ".graphview");
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const lock = join(dir, "epoch.lock");
+  const deadline = Date.now() + EPOCH_LOCK_WAIT_MS;
+  for (;;) {
+    let handle;
+    try {
+      handle = await open(lock, "wx", 0o600);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      const st = await stat(lock).catch(() => undefined);
+      if (st && Date.now() - st.mtimeMs > EPOCH_LOCK_STALE_MS) {
+        await rm(lock, { force: true });
+        continue;
+      }
+      if (Date.now() > deadline) throw new Error("timed out waiting for the lane epoch lock");
+      await new Promise((r) => setTimeout(r, 5 + Math.floor(Math.random() * 20)));
+      continue;
+    }
+    try {
+      return await fn();
+    } finally {
+      await handle.close().catch(() => {});
+      await rm(lock, { force: true }).catch(() => {});
+    }
+  }
 }
 
 interface CliResult { ok: boolean; code: number; stdout: string; stderr: string }
@@ -422,18 +459,21 @@ async function laneEnsure(state: WorkerState, req: WorkerRequest, p: LaneEnsureP
   if (!Number.isInteger(p.epoch) || p.epoch < 0) throw new Error("epoch must be a non-negative integer");
   const lane = await laneDirFor(state.root, p.laneDir, true);
   await mkdir(lane, { recursive: true, mode: 0o700 });
-  const { value: stored } = await readEpoch(lane);
-  // Creation has no stored epoch; otherwise a stale server must never reclaim a newer lane.
-  if (stored !== null && p.epoch < stored) throw new Error(`stale epoch: lane is at ${stored}, request is ${p.epoch}`);
-  await writeEpoch(lane, p.epoch);
-  if (p.envContent !== undefined) {
-    const file = join(lane, ".graphview", "container.env");
-    await writeFile(file, p.envContent, { mode: 0o600 });
-    await chmod(file, 0o600);
-  }
-  if (p.dockerfileText !== undefined) {
-    await writeFile(join(lane, ".graphview", "Dockerfile"), p.dockerfileText, { mode: 0o600 });
-  }
+  await withEpochLock(lane, async () => {
+    const { value: stored } = await readEpoch(lane);
+    // Creation has no stored epoch; otherwise a stale server must never reclaim a newer lane.
+    if (stored !== null && p.epoch < stored) throw new Error(`stale epoch: lane is at ${stored}, request is ${p.epoch}`);
+    // Under the lock, only ever move the epoch forward; equal is a no-op.
+    if (stored === null || p.epoch > stored) await writeEpoch(lane, p.epoch);
+    if (p.envContent !== undefined) {
+      const file = join(lane, ".graphview", "container.env");
+      await writeFile(file, p.envContent, { mode: 0o600 });
+      await chmod(file, 0o600);
+    }
+    if (p.dockerfileText !== undefined) {
+      await writeFile(join(lane, ".graphview", "Dockerfile"), p.dockerfileText, { mode: 0o600 });
+    }
+  });
   if (p.seedBundle !== undefined) {
     await gitSeed(state.root, {
       laneDir: lane, bundle: p.seedBundle, bundleSha256: p.seedBundleSha256 ?? "",

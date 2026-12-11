@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -159,6 +159,30 @@ describe("worker program", () => {
     await expect(worker.request("fs.write", { root: bare, path: join(bare, "x.txt"), content: "x" }, 0))
       .rejects.toThrow(/stale epoch/);
   }, 30_000);
+
+  it("never lowers the stored epoch under concurrent ensures from several workers", async () => {
+    home = realpathSync(mkdtempSync(join(tmpdir(), "gv-worker-home-")));
+    const root = join(home, ".local", "share", "graphview", "workers");
+    const project = join(root, "0123456789abcdef");
+    const lane = join(project, "lane1");
+    mkdirSync(project, { recursive: true });
+    const workers = Array.from({ length: 4 }, () => startWorker(home!));
+    const epochFile = join(lane, ".graphview", "epoch");
+    const stored = () => Number(readFileSync(epochFile, "utf8"));
+    try {
+      let base = 0;
+      for (let round = 0; round < 5; round++) {
+        const epochs = Array.from({ length: 8 }, (_, i) => base + i + 1).sort(() => Math.random() - 0.5);
+        await Promise.allSettled(epochs.map((epoch, i) =>
+          workers[i % workers.length]!.request("lane.ensure", { laneDir: lane, epoch, branch: "main" }, epoch)));
+        // A stale ensure racing a newer one must never win: the highest epoch sticks.
+        expect(stored()).toBe(base + epochs.length);
+        base += epochs.length;
+      }
+    } finally {
+      await Promise.all(workers.map((w) => w.close()));
+    }
+  }, 60_000);
 
   it("fences lane.gc on the caller's epoch", async () => {
     home = realpathSync(mkdtempSync(join(tmpdir(), "gv-worker-home-")));

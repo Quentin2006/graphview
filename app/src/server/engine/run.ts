@@ -565,9 +565,9 @@ export type RunDocState = {
   /** Coalesced auto-replan batches (optional; older docs have none). */
   replan?: {
     /** One entry per completed node batch waiting for an Architect turn. */
-    pending: Array<{ node: string; seq: number }>;
+    pending: Array<{ node: string; seq: number; attempts?: number }>;
     /** The batch claimed by the in-flight turn, if any. */
-    active: { id: string; claimedAt: string; attempts: number } | null;
+    active: { id: string; claimedAt: string; attempts: number; batch?: Array<{ node: string; seq: number }> } | null;
     /** Node id -> the last completed seq already queued (idempotent enqueue). */
     handled: Record<string, number>;
     /** Architect turns claimed, and nodes actually synced into the graph. */
@@ -1258,6 +1258,8 @@ export interface RunEngineOptions {
    * whose `done` resolves when that turn has ended; `false` when the graph has no Architect (the user handles the raise).
    */
   onRaise?: (event: RaiseEvent) => Promise<false | { done: Promise<unknown> }>;
+  /** A coalesced node completion woke the graph's Architect for an optional replan. */
+  onReplan?: (event: ReplanEvent) => Promise<false | { done: Promise<unknown> }>;
   /** Credential store the notify webhook URL is read from (per fire); defaults to the file store at the default path. Tests inject. */
   credentialStore?: Pick<CredentialStore, "read">;
   /** Fetch used for notify webhook POSTs; defaults to the global fetch at call time. Tests inject a stub. */
@@ -1277,6 +1279,16 @@ export interface RaiseEvent {
   details: string;
   /** The inbox item of the raise. */
   itemId: string;
+}
+
+/** A durable batch of node completions offered to the Architect as a hidden turn. */
+export interface ReplanEvent {
+  graph: string;
+  id: string;
+  completed: Array<{ node: string; title: string; summary: string | null; outputFiles: string[] }>;
+  remaining: string[];
+  version: number;
+  proposals: Array<{ id: string; fromNode: string; reason: string; after: string[]; before?: string; nodes: ProposedNode[]; baseVersion: number }>;
 }
 
 /** An action of the Architect to record and announce. */
@@ -1777,6 +1789,7 @@ export function createRunEngine(opts: RunEngineOptions): {
   /** Wake (or recreate) the durable scheduler after an outside change to node statuses. */
   async function wakeRun(name: string): Promise<void> {
     await dispatchRaises(name).catch(() => {}); // a raise goes to the Architect before anything else happens
+    await dispatchReplans(name).catch(() => {});
     const doc = await readRun(name);
     if (!doc || doc.status === "paused" || doc.status === "finished") return;
     if (!doc.runTaskId || (await taskState(doc.runTaskId)) !== "live") {
@@ -2254,6 +2267,7 @@ export function createRunEngine(opts: RunEngineOptions): {
           at: new Date().toISOString(),
         });
       }
+      if (event === "node_done") await enqueueReplan(name, nodeId, rec.seq).catch(() => {});
       const results = await fireHooks(projectDir, event, {
         event, graph: name, node: nodeId, kind: rec.kind, status: rec.status, attempt: rec.attempt,
         ...(event === "node_done" ? { files: rec.outputFiles ?? [] } : {}),
@@ -2325,6 +2339,91 @@ export function createRunEngine(opts: RunEngineOptions): {
           : "The Architect's turn ended without resolving this."))
         .catch(() => {});
     }
+  }
+
+  /** Queue one durable completion marker; the persisted handled seq makes hook retries idempotent. */
+  async function enqueueReplan(name: string, nodeId: string, seq: number): Promise<void> {
+    if (!runSettings().replanOnDone) return;
+    const [graph, snapshot] = await Promise.all([readGraph(name), readRun(name)]);
+    if (!graph || !snapshot || !snapshot.nodes[nodeId]) return;
+    const loopNodes = new Set<string>();
+    for (const edge of backEdges(graph)) for (const id of loopBody(graph, edge)) loopNodes.add(id);
+    if (nodeKind(nodeOf(graph, nodeId)!) === "milestone" || loopNodes.has(nodeId)) return;
+    await harness.commit(async (tx) => {
+      const d = await runDoc(tx, name);
+      d.replan ??= { pending: [], active: null, handled: {}, plans: 0, added: 0 };
+      if (d.replan.handled[nodeId] === seq || !Object.values(d.nodes).some((r) => r.status === "waiting")) return;
+      const settings = runSettings();
+      if (d.replan.plans >= settings.maxReplansPerRun || settings.maxReplansPerRun === 0) return;
+      d.replan.pending.push({ node: nodeId, seq });
+      d.replan.handled[nodeId] = seq;
+    }, ctx);
+  }
+
+  /** Claim all queued completions together and run one hidden Architect turn. */
+  async function dispatchReplans(name: string): Promise<void> {
+    const settings = runSettings();
+    if (!settings.replanOnDone || settings.maxReplansPerRun === 0 || !opts.onReplan) return;
+    const doc = await readRun(name);
+    if (!doc || doc.status !== "running" || doc.replan?.active || !doc.replan?.pending.length) return;
+    // Raises always take priority, including ones already routed to the Architect.
+    if (doc.inbox.some((i) => i.kind === "raise" && !i.resolved && i.to === "architect")) return;
+    const graph = await readGraph(name);
+    if (!graph) return;
+    const claimed = await harness.commit(async (tx) => {
+      const d = await runDoc(tx, name);
+      d.replan ??= { pending: [], active: null, handled: {}, plans: 0, added: 0 };
+      if (d.replan.active || !d.replan.pending.length || d.inbox.some((i) => i.kind === "raise" && !i.resolved && i.to === "architect")) return null;
+      if (d.replan.plans >= settings.maxReplansPerRun) { d.replan.pending = []; return null; }
+      const batch = d.replan.pending.splice(0);
+      const id = randomUUID();
+      d.replan.active = { id, claimedAt: new Date().toISOString(), attempts: Math.max(0, ...batch.map((p) => p.attempts ?? 0)), batch };
+      d.replan.plans += 1;
+      return { id, batch, records: batch.map(({ node }) => ({ node, rec: d.nodes[node] })) };
+    }, ctx);
+    if (!claimed) return;
+    const activeGraph = await readGraph(name) ?? graph;
+    const event: ReplanEvent = {
+      graph: name, id: claimed.id,
+      completed: claimed.records.filter((x) => x.rec).map(({ node, rec }) => ({
+        node, title: nodeOf(activeGraph, node)?.title ?? node,
+        summary: String(redactSecrets(rec!.summary ?? "")).slice(0, 4_000),
+        outputFiles: rec!.outputFiles ?? [],
+      })),
+      remaining: Object.entries((await readRun(name))?.nodes ?? {}).filter(([, rec]) => rec.status === "waiting").map(([id]) => id),
+      version: activeGraph.version,
+      proposals: ((await readRun(name))?.nodeProposals ?? []).filter((p) => p.status === "pending").map((p) => ({
+        id: p.id, fromNode: p.fromNode, reason: String(redactSecrets(p.reason)).slice(0, 500),
+        after: p.after, ...(p.before ? { before: p.before } : {}),
+        nodes: p.nodes.map((n) => ({
+          title: String(redactSecrets(n.title)).slice(0, 120), prompt: String(redactSecrets(n.prompt)).slice(0, 8_000),
+          inputFiles: n.inputFiles, outputFiles: n.outputFiles,
+        })), baseVersion: p.baseVersion,
+      })),
+    };
+    const handle = await opts.onReplan(event).catch(() => false as const);
+    if (handle === false) {
+      await harness.commit(async (tx) => {
+        const r = (await runDoc(tx, name)).replan;
+        if (r?.active?.id !== claimed.id) return;
+        r.active = null;
+        r.pending.unshift(...claimed.batch);
+      }, ctx);
+      return;
+    }
+    void raceTimeout(handle.done.catch(() => {}), ARCHITECT_TURN_TIMEOUT_MS, true).then(async (settled) => {
+      await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const r = d.replan;
+        if (r?.active?.id !== claimed.id) return;
+        r.active = null;
+        if (settled === null) {
+          r.pending.unshift(...claimed.batch);
+          d.notes.push("An Architect replan turn timed out; the batch was returned to the queue.");
+        }
+      }, ctx);
+      await wakeRun(name).catch(() => {});
+    }).catch(() => {});
   }
 
   async function raiseNode(name: string, nodeId: string, kind: RaiseKind, details: string, seq: number, rejectedReview?: NodeRunRec["rejectedReview"]) {
@@ -6534,6 +6633,23 @@ Do the work now.`;
           // can resume a run whose lanes and branches are already gone.
           if (doc?.cleanup) { await recoverCleanup(name, doc); continue; }
           const graph = await readGraph(name);
+          if (doc?.status === "running" && graph && graph.nodes.some((n) => !doc!.nodes[n.id])) {
+            await api.syncGraph(name).catch(() => ({ removed: [], added: [] }));
+            doc = await readRun(name);
+          }
+          if (doc?.replan?.active) {
+            await harness.commit(async (tx) => {
+              const d = await runDoc(tx, name);
+              const r = d.replan;
+              if (!r?.active) return;
+              const active = r.active;
+              r.active = null;
+              if (active.attempts < 2) {
+                if (active.batch?.length) r.pending.unshift(...active.batch.map((item) => ({ ...item, attempts: active.attempts + 1 })));
+                else d.notes.push("An interrupted Architect replan batch could not be restored after restart.");
+              } else d.notes.push("An Architect replan batch was dropped after repeated server restarts.");
+            }, ctx);
+          }
           for (const rec of Object.values(doc?.nodes ?? {})) if (rec.milestoneResolver) liveResolverDirs.add(rec.milestoneResolver.parentDir);
           // The Architect's background turn did not survive the restart: those raises are the user's now.
           for (const item of doc?.inbox ?? []) if (item.kind === "raise" && !item.resolved && item.to === "architect") {

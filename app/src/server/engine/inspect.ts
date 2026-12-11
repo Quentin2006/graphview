@@ -86,7 +86,11 @@ export function formatRunOverview(graph: Graph, run: LiveRunState | null): strin
   const header = `run: ${run ? run.status : "This graph has not run yet"}`;
   const blocks = graph.nodes.map((n) => formatNode(n, run?.nodes[n.id], false));
   const inbox = formatInbox((run?.inbox ?? []).filter((i) => !i.resolved));
-  return capReport([header, "", ...blocks.flatMap((b) => [b, ""]), inbox].join("\n"));
+  const replan = run?.replan
+    ? `replan: pending=${run.replan.pending} active=${run.replan.active} plans=${run.replan.plans} added=${run.replan.added}`
+    : "replan: (disabled or not used)";
+  const proposals = `node proposals pending=${run?.proposalCounts?.pending ?? 0}`;
+  return capReport([header, replan, proposals, "", ...blocks.flatMap((b) => [b, ""]), inbox].join("\n"));
 }
 
 /** Unknown ids get a helpful error rather than an empty report. */

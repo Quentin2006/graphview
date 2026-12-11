@@ -1,15 +1,16 @@
 // The global run settings: persistence, the one accessor, and that engine limits read it at use time.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { FileCredentialStore } from "./credentials.ts";
-import { listFilesTool, readFileTool, searchTool } from "./confined.ts";
+import { listFilesTool, nodeReadFile, readFileTool, searchTool, setNodeFileRoots } from "./confined.ts";
 import { buildRunArgs } from "./podman.ts";
 import { capReport } from "./inspect.ts";
 import { buildItems } from "./items.ts";
 import { parseSettings, resetRunSettings, runSettings, setRunSettings, SettingsService } from "./settings.ts";
+import { normalizeRunDoc } from "./run.ts";
 import { defaultRunSettings } from "../../shared/settings.ts";
 import { maxUploadBytes, saveUpload } from "../uploads.ts";
 import { maxAttachments } from "../architect.ts";
@@ -25,10 +26,22 @@ afterEach(() => { delete process.env.GRAPHVIEW_CONFIG_DIR; });
 const service = () => new SettingsService({ models: createModels() as never, store: new FileCredentialStore(join(configDir, "credentials.json")), path: join(configDir, "settings.json") });
 
 describe("runSettings()", () => {
-  it("returns the defaults when there is no settings.json, as a copy", () => {
+  it("returns the defaults when there is no settings.json, as one shared frozen object", () => {
     expect(runSettings()).toEqual(defaultRunSettings());
-    runSettings().publishedPorts.push(1);
-    expect(runSettings().publishedPorts).toHaveLength(9);
+    expect(runSettings()).toBe(runSettings());
+    expect(Object.isFrozen(runSettings())).toBe(true);
+    expect(Object.isFrozen(runSettings().publishedPorts)).toBe(true);
+  });
+
+  it("clones no settings per node when normalizing a run doc", () => {
+    setRunSettings({ maxAttempts: 4 });
+    const spy = vi.spyOn(globalThis, "structuredClone");
+    try {
+      const nodes = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`n${i}`, { status: "waiting" as const }]));
+      const doc = normalizeRunDoc({ nodes } as never)!;
+      expect(doc.nodes.n0!.maxAttempts).toBe(4);
+      expect(spy).not.toHaveBeenCalled();
+    } finally { spy.mockRestore(); }
   });
 
   it("reads settings.json lazily, then follows the SettingsService", async () => {
@@ -40,6 +53,11 @@ describe("runSettings()", () => {
     expect(runSettings()).toMatchObject({ parallelCap: 5, maxAttempts: 10 });
     expect(JSON.parse(readFileSync(svc.path, "utf8")).run).toEqual({ parallelCap: 5 });
     expect(service().run().parallelCap).toBe(5); // a new service reads what was saved
+  });
+
+  it("an old settings.json keeps the defaults for new keys and ignores out-of-range ones", () => {
+    writeFileSync(join(configDir, "settings.json"), JSON.stringify({ run: { parallelCap: 5, globalParallelCap: 0, subagentMaxSteps: 500, warmPoolSize: 0 } }));
+    expect(runSettings()).toMatchObject({ parallelCap: 5, globalParallelCap: 200, subagentMaxSteps: 20, warmPoolSize: 0, subagentTimeoutSec: 120 });
   });
 
   it("drops reviewRounds and reviewModel from an old settings.json and writes them out no more", async () => {
@@ -54,6 +72,21 @@ describe("runSettings()", () => {
     const svc = service();
     await expect(svc.update({ run: { maxAttempts: 0 } })).rejects.toThrow(/maxAttempts/);
     expect(runSettings().maxAttempts).toBe(10);
+  });
+
+  it("stores workers, tolerates a bad stored list and refuses an injection-shaped dest", async () => {
+    const worker = { id: "nas", label: "NAS", dest: "user@nas", enabled: true, maxLanes: 2 };
+    const svc = service();
+    expect(svc.workers()).toEqual([]);
+    await svc.update({ workers: [worker] });
+    expect(svc.workers()).toEqual([worker]);
+    expect(service().workers()).toEqual([worker]); // persisted
+    await expect(svc.update({ workers: [{ ...worker, dest: "-oProxyCommand=x" }] })).rejects.toThrow(/dest/);
+    expect(svc.workers()).toEqual([worker]); // unchanged
+    await svc.update({ workers: [] });
+    expect(JSON.parse(readFileSync(svc.path, "utf8")).workers).toBeUndefined(); // an empty list is not stored
+    writeFileSync(svc.path, JSON.stringify({ workers: [worker, { id: "BAD" }], customEndpoints: [] }));
+    expect(service().workers()).toEqual([]); // a bad list is dropped whole, with a warning
   });
 });
 
@@ -77,6 +110,31 @@ describe("limits are read when used", () => {
     setRunSettings({ listMaxFiles: 10, walkMaxFiles: 100 });
     setRunSettings(undefined);
     expect(await searchTool(dir, "match")).not.toMatch(/stopped at/);
+  });
+
+  it("honours a readMaxBytes above the old 4 MB window and marks a truncated read window", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gv-run-settings-bigread-"));
+    const line = "x".repeat(99) + "\n"; // 100 bytes per line
+    writeFileSync(join(dir, "big.txt"), line.repeat(50_000)); // exactly 5,000,000 bytes
+    writeFileSync(join(dir, "bigger.txt"), line.repeat(60_000)); // 6,000,000 bytes: past the read window
+    setNodeFileRoots(99127, { readRoots: [dir], writeRoots: [dir] });
+    try {
+      setRunSettings({ readMaxBytes: 5_000_000, readMaxLines: 100_000 });
+      const out = await readFileTool(dir, "big.txt");
+      // Without the fix the window stopped at 4,000,000 bytes: 40,001 numbered lines and no marker at all.
+      expect(out.split("\n").filter((l) => /^\d+\t/.test(l)).length).toBeGreaterThan(40_001);
+      expect(out).toMatch(/… output cut at 5000000 bytes; continue with offset=\d+/);
+      const cont = Number(/continue with offset=(\d+)/.exec(out)![1]);
+      expect(await readFileTool(dir, "big.txt", cont)).toContain("50000\t");
+      // An offset past the window must say the read was truncated, not claim the file is empty/short.
+      const past = await readFileTool(dir, "bigger.txt", 60_000);
+      expect(past).toMatch(/… read truncated at 5000000 of 6000000 bytes/);
+      expect(past).not.toMatch(/empty file or offset past the end/);
+      expect(await nodeReadFile(99127, "bigger.txt", 60_000)).toMatch(/… read truncated at 5000000 of 6000000 bytes/);
+    } finally {
+      setNodeFileRoots(99127, undefined);
+      setRunSettings(undefined);
+    }
   });
 
   it("container ports", () => {

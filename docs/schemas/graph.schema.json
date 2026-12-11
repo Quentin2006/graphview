@@ -11,6 +11,11 @@
     "version": { "type": "integer", "minimum": 1 },
     "defaultModel": { "type": "string" },
     "parallelCap": false,
+    "extensions": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/extensionPin" },
+      "description": "Extensions this graph's ext: kinds and tools come from, pinned by manifest digest (stamped at Apply)."
+    },
     "nodes": { "type": "array", "items": { "$ref": "#/$defs/node" } },
     "edges": { "type": "array", "items": { "$ref": "#/$defs/edge" } }
   },
@@ -25,9 +30,20 @@
         "input": { "$ref": "#/$defs/input" },
         "output": { "$ref": "#/$defs/output" },
         "model": { "type": "string" },
-        "kind": { "enum": ["agent", "condition", "join", "milestone"] },
+        "kind": {
+          "anyOf": [
+            { "enum": ["agent", "condition", "join", "milestone", "subgraph"] },
+            { "type": "string", "pattern": "^ext:[a-z0-9][a-z0-9-]{0,63}:[a-z0-9][a-z0-9-]{0,31}$" }
+          ],
+          "description": "Missing means agent. An extension kind is namespaced ext:<extId>:<kindName> and must be declared by an installed extension (validator rule)."
+        },
+        "config": {
+          "type": "object",
+          "description": "Options for an extension kind, checked against that kind's configSchema and limited to 8 KB serialized (validator rules). Only allowed on extension kinds."
+        },
         "join": { "$ref": "#/$defs/joinSpec" },
         "condition": { "$ref": "#/$defs/conditionSpec" },
+        "subgraph": { "$ref": "#/$defs/subgraphSpec" },
         "skills": {
           "type": "array",
           "maxItems": 20,
@@ -51,7 +67,7 @@
               "prompt": { "type": "string", "pattern": "\\S" },
               "output": { "type": "object", "required": ["files", "summary"], "properties": { "files": { "type": "array", "minItems": 1 } } }
             },
-            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }] }
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["subgraph"] }] }
           }
         },
         {
@@ -66,14 +82,14 @@
                 ]
               }
             },
-            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["egress"] }, { "required": ["skills"] }] }
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["egress"] }, { "required": ["skills"] }, { "required": ["subgraph"] }] }
           }
         },
         {
           "if": { "properties": { "kind": { "const": "join" } }, "required": ["kind"] },
           "then": {
             "description": "join is optional here, matching validate.ts: when omitted the runtime defaults to {\"mode\":\"merge-all\"}. When present it must satisfy joinSpec.",
-            "not": { "anyOf": [{ "required": ["condition"] }, { "required": ["isolation"] }] }
+            "not": { "anyOf": [{ "required": ["condition"] }, { "required": ["isolation"] }, { "required": ["subgraph"] }] }
           }
         },
         {
@@ -82,10 +98,30 @@
             "properties": {
               "output": { "type": "object", "required": ["files", "summary"], "properties": { "files": { "const": [] } } }
             },
-            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["egress"] }, { "required": ["skills"] }] }
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["egress"] }, { "required": ["skills"] }, { "required": ["subgraph"] }] }
+          }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "subgraph" } }, "required": ["kind"] },
+          "then": {
+            "required": ["subgraph"],
+            "properties": {
+              "output": { "allOf": [{ "properties": { "check": { "type": "null", "description": "Validator forbids a non-null check on subgraph nodes." } } }] }
+            },
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["skills"] }] }
           }
         }
       ]
+    },
+    "extensionPin": {
+      "type": "object",
+      "required": ["id", "version", "digest"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,63}$" },
+        "version": { "type": "string" },
+        "digest": { "type": "string" }
+      },
+      "description": "One extension the graph was applied with. Extra fields are ignored by the validator."
     },
     "input": {
       "type": "object",
@@ -137,6 +173,26 @@
       "properties": {
         "routes": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/route" } },
         "default": { "type": "string", "description": "Must name one of routes[].name (validator rule; not expressible here)." }
+      }
+    },
+    "subgraphSpec": {
+      "type": "object",
+      "required": ["graph", "exits"],
+      "additionalProperties": false,
+      "properties": {
+        "graph": { "type": "object", "description": "The complete child graph, embedded inline; validateGraph checks it recursively (depth, size and id caps are validator rules)." },
+        "exits": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["node"],
+            "properties": {
+              "node": { "type": "string", "description": "Must name a child node (validator rule)." },
+              "route": { "type": "string", "description": "Only when node is a condition; must name one of its routes (validator rule)." }
+            }
+          }
+        }
       }
     },
     "route": {

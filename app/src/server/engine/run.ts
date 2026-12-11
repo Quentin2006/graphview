@@ -20,6 +20,7 @@ import { backEdges, effectiveIsolation, loadGraph, loopBody, mountProblem, nodeK
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
 import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeUsage, NodeStatus } from "../../shared/runstate.ts";
 import type { NodeOrigin, RunLineage } from "../../shared/lineage.ts";
+import { selectSeedSet, seededOutputsCovered, type SeedNodeRecord } from "./lineage.ts";
 import type { CredentialStore, Models } from "@earendil-works/pi-ai";
 import { createHash, randomUUID } from "node:crypto";
 import { STEER_PREFIX, USER_WITH_IMAGES, buildItems, type EntryLike } from "./items.ts";
@@ -38,7 +39,7 @@ import { addWorktree, gitInfo, linkDeps, removeWorktree, snapshot, unlinkDeps } 
 import { reopenSkipped, routeNames, routeInstructions, routingPass } from "./condition.ts";
 import {
   attachLaneClone, commitAll, createCheckpointCommit, deleteGraphBranches, fetchToHost,
-  mergeInLane, mergeIntoTarget, preserveRef, pruneRunRefs, rewindLane, stashLane, syncRemoteBranch, systemGitRunner, type GitRunner,
+  ensureGraphBranchAt, mergeInLane, mergeIntoTarget, preserveRef, pruneRunRefs, rewindLane, stashLane, syncRemoteBranch, systemGitRunner, type GitRunner,
 } from "./gitflow.ts";
 import { detectUnsavedWork, type UnsavedItem } from "./finish-guard.ts";
 import { ensureLaneDeps } from "./deps-cache.ts";
@@ -1240,6 +1241,8 @@ export type ActionInput = Omit<ArchitectAction, "id" | "time">;
 
 export interface RunApi {
   startRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
+  seedRecords(name: string, seeds: Array<{ node: string; summary: string | null; outputFiles: string[] | null; route: string | null; routeReason: string | null; sha: string; defHash: string; usageArchived?: NodeUsage }>, lineage: RunLineage, base?: { baseBranch: string | null; baseCommit: string | null; graphStart: string | null }, dropped?: string[]): Promise<{ ok: true } | { ok: false; error: string }>;
+  continueGraph(source: string, child: string, fromNode?: string): Promise<{ ok: true; seeded: string[]; dropped: string[] } | { ok: false; error: string }>;
   pauseRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
   runView(name: string): Promise<LiveRunState | null>;
   /** Same view, kept current by a document watch: a poll of every graph costs no snapshot read. Optional so fakes without it fall back to runView. */
@@ -5714,6 +5717,65 @@ Do the work now.`;
       for (const l of locks.values()) l.harness = h;
     },
 
+    async seedRecords(name, seeds, lineage, base, dropped = []) {
+      if ((await readRun(name))?.runTaskId) return { ok: false, error: "the child graph already has a run" };
+      const graph = await readGraph(name);
+      if (!graph) return { ok: false, error: `no such graph "${name}"` };
+      const firstTip = seeds.at(-1)?.sha;
+      const rootSha = firstTip ?? base?.graphStart ?? base?.baseCommit;
+      if (!rootSha || !/^[0-9a-f]{40,64}$/.test(rootSha)) return { ok: false, error: "the source run has no usable base commit" };
+      const root = await ensureGraphBranchAt({ hostRepo: projectDir, graph: name, sha: rootSha, runner: gitRunner });
+      if (!root.ok) return root;
+      for (const seed of seeds) {
+        const branch = `gv/${name}/seed/${seed.node}`;
+        const made = await gitRunner(["branch", "--force", branch, seed.sha], projectDir);
+        if (!made.ok) return { ok: false, error: `could not create seed branch for "${seed.node}": ${made.stderr.trim() || made.stdout.trim()}` };
+      }
+      await harness.commit(async (tx) => {
+        const doc = await runDoc(tx, name);
+        if (doc.runTaskId) throw new Error("the child graph already has a run");
+        doc.lineage = plain(lineage);
+        doc.graphBranch = root.branch;
+        doc.baseBranch = base?.baseBranch ?? null;
+        doc.baseCommit = base?.baseCommit ?? rootSha;
+        doc.graphStart = rootSha;
+        for (const seed of seeds) {
+          const node = graph.nodes.find((n) => n.id === seed.node);
+          if (!node) continue;
+          const rec = newNodeRec(node);
+          rec.status = "done"; rec.finishedAt = new Date().toISOString(); rec.summary = seed.summary;
+          rec.outputFiles = seed.outputFiles; rec.route = seed.route; rec.routeReason = seed.routeReason;
+          if (seed.usageArchived) rec.usageArchived = plain(seed.usageArchived);
+          rec.acceptedSha = seed.sha; rec.defHash = seed.defHash; rec.branch = `gv/${name}/seed/${seed.node}`;
+          rec.origin = { kind: "continued", graph: lineage.parent!.graph, runId: lineage.parent!.runId, node: seed.node, sha: seed.sha };
+          doc.nodes[seed.node] = rec;
+        }
+        if (dropped.length) doc.notes.push(`Continue seeded ${seeds.length} node(s); dropped after the first incomplete or edited result: ${dropped.join(", ")}.`);
+      }, ctx);
+      forgetSidebarMiss(name);
+      return { ok: true };
+    },
+
+    async continueGraph(source, child, fromNode) {
+      const sourceGraph = await readGraph(source);
+      const sourceDoc = await readRun(source);
+      if (!sourceGraph || !sourceDoc) return { ok: false, error: "the source graph has no run state" };
+      if (sourceDoc.runId === null) return { ok: false, error: "legacy runs cannot be continued" };
+      if (sourceDoc.status !== "paused" && sourceDoc.status !== "finished") return { ok: false, error: "continue is available for paused or finished source graphs" };
+      const selected = selectSeedSet(sourceGraph, sourceDoc.nodes as Record<string, SeedNodeRecord>, fromNode);
+      if (selected.error) return { ok: false, error: selected.error };
+      const seeds = selected.seeds.map(({ node, rec, sha }) => ({
+        node: node.id, summary: rec.summary ?? null, outputFiles: rec.outputFiles ?? null,
+        route: rec.route ?? null, routeReason: rec.routeReason ?? null, sha,
+        defHash: rec.defHash!, usageArchived: rec.usage ?? rec.usageArchived,
+      }));
+      const seeded = await api.seedRecords(child, seeds, { parent: { graph: source, runId: sourceDoc.runId!, ...(fromNode ? { fromNode } : {}) } }, {
+        baseBranch: sourceDoc.baseBranch, baseCommit: sourceDoc.baseCommit, graphStart: sourceDoc.graphStart,
+      }, selected.dropped);
+      if (!seeded.ok) return seeded;
+      return { ok: true, seeded: seeds.map((s) => s.node), dropped: selected.dropped };
+    },
+
     async startRun(name) {
       forgetSidebarMiss(name);
       const unrunnable = await unrunnableReason(name);
@@ -6418,6 +6480,7 @@ Do the work now.`;
       const inGraph = new Set(graph.nodes.map((n) => n.id));
       const removed = Object.keys(doc.nodes).filter((id) => !inGraph.has(id));
       const added = graph.nodes.filter((n) => !doc.nodes[n.id]).map((n) => n.id);
+      const downgraded: string[] = [];
       // Stop deleted nodes first so none finishes into a node that no longer exists.
       for (const id of removed) {
         markSuperseded(name, id, doc.nodes[id]!.seq);
@@ -6429,9 +6492,14 @@ Do the work now.`;
         for (const node of graph.nodes) {
           const rec = d.nodes[node.id];
           if (!rec) { d.nodes[node.id] = newNodeRec(node); continue; }
+          if (rec.status === "done" && rec.origin?.kind === "continued" && !seededOutputsCovered(node, rec.outputFiles)) {
+            downgraded.push(node.id);
+            rec.status = "waiting"; rec.finishedAt = null; rec.summary = null; rec.outputFiles = null;
+            rec.route = null; rec.routeReason = null; rec.branch = null; rec.acceptedSha = null; rec.origin = null;
+          }
           if (rec.status === "waiting" && rec.conversationId === null) rec.kind = nodeKind(node); // an edit may change the kind of a node that has not started
         }
-        if ((removed.length || added.length) && (d.status === "done" || d.status === "attention")) d.status = "running";
+        if ((removed.length || added.length || downgraded.length) && (d.status === "done" || d.status === "attention")) d.status = "running";
       }, ctx);
       // Mounts drive the container file tools' confinement roots: apply the edited graph to running
       // conversations now, not only at their next start (a removed rw mount must stop being writable).
@@ -6443,7 +6511,7 @@ Do the work now.`;
       }
       if (removed.length) await lockFor(name).reconcile(ctx);
       const after = await readRun(name);
-      if ((removed.length || added.length) && after && ["running"].includes(after.status)) await wakeRun(name);
+      if ((removed.length || added.length || downgraded.length) && after && ["running"].includes(after.status)) await wakeRun(name);
       return { removed, added };
     },
 

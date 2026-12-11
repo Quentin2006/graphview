@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp, resetSidebarBuildsForTests, sidebarBuildsForTests } from "./app.ts";
@@ -42,6 +42,29 @@ describe("API", () => {
     writeFileSync(join(dir, ".graph/recipe-app-v1/meta.json"), JSON.stringify({ title: "Changed title" }) + "\n");
     expect((await list()).find((g: any) => g.name === "recipe-app-v1").title).toBe("Changed title");
     expect(sidebarBuildsForTests()).toBe(3); // only the changed graph is rebuilt
+  });
+
+  it("invalidates the sidebar cache for every source of a graph's entry", async () => {
+    const list = async () => (await get("/api/graphs")).json();
+    resetSidebarBuildsForTests();
+    await list();
+    expect(sidebarBuildsForTests()).toBe(2); // both fixture graphs, once
+    const graphDir = join(dir, ".graph/recipe-app-v1");
+    const stateDir = join(dataDir, projectId(dir), "graphs/recipe-app-v1");
+    mkdirSync(stateDir, { recursive: true });
+    const sources: Array<[string, () => void]> = [
+      ["meta.json", () => writeFileSync(join(graphDir, "meta.json"), JSON.stringify({ title: "Changed" }) + "\n")],
+      ["graph.json", () => appendFileSync(join(graphDir, "graph.json"), "\n")],
+      ["architect.json", () => writeFileSync(join(stateDir, "architect.json"), JSON.stringify({ conversationId: 1 }) + "\n")],
+      ["proposal.json", () => writeFileSync(join(stateDir, "proposal.json"), JSON.stringify({ createdAt: "2020-01-01T00:00:00.000Z" }) + "\n")],
+      ["skill-proposals.json", () => writeFileSync(join(stateDir, "skill-proposals.json"), "[]\n")],
+    ];
+    for (const [source, write] of sources) {
+      const before = sidebarBuildsForTests();
+      write();
+      await list();
+      expect(sidebarBuildsForTests(), source).toBe(before + 1); // only the changed graph is rebuilt
+    }
   });
 
   it("PUT meta pin/snooze round-trips into the list and preserves other meta fields", async () => {

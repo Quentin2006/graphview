@@ -75,4 +75,27 @@ describe("sidebar run view", () => {
   it("returns null for a graph with no run doc", async () => {
     expect(await run!.api.sidebarView!("never")).toBeNull();
   });
+
+  it("probes a graph with no run doc once instead of on every poll", async () => {
+    const watch = vi.spyOn(harness!, "watchDoc");
+    const snapshot = vi.spyOn(harness!, "snapshot");
+    expect(await run!.api.sidebarView!("never")).toBeNull();
+    expect(watch).toHaveBeenCalledTimes(1);
+    expect(snapshot).not.toHaveBeenCalled();
+    // The next 5s poll is a cached miss: no watch, no snapshot.
+    expect(await run!.api.sidebarView!("never")).toBeNull();
+    expect(watch).toHaveBeenCalledTimes(1);
+    expect(snapshot).not.toHaveBeenCalled();
+  });
+
+  it("does not thrash the watch cache when a project has more graphs than the cap", async () => {
+    const names = Array.from({ length: 17 }, (_, i) => `g${i}`);
+    for (const name of names) await seed(name, "running");
+    const watch = vi.spyOn(harness!, "watchDoc");
+    for (const name of names) expect((await run!.api.sidebarView!(name))?.status).toBe("running");
+    expect(watch).toHaveBeenCalledTimes(17);
+    // Every graph was touched by the last poll, so none may be evicted: the second poll is all hits.
+    for (const name of names) expect((await run!.api.sidebarView!(name))?.status).toBe("running");
+    expect(watch).toHaveBeenCalledTimes(17);
+  });
 });

@@ -216,7 +216,7 @@ All run-time constants move to **Settings tab → Run** (`settings.json`, global
 ```jsonc
 {
   "maxAttempts": 10, "raiseAfter": 3, "loopBudget": 10, "parallelCap": 2, "mergeNeedsApproval": true,
-  "resumeDelays": [10000, 30000, 60000, 120000, 300000],
+  "resumeDelaysMs": [10000, 30000, 60000, 120000, 300000],
   "publishedPorts": [3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888],
   "fileToolLimits": { "readBytes": 65536, "readLines": 2000, "listMaxFiles": 500,
                       "searchMaxMatches": 200, "maxFileSize": 1048576 },

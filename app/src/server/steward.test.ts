@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { StewardService } from "./steward.ts";
+import { StewardError, StewardService } from "./steward.ts";
 import { healthScan } from "./healthscan.ts";
 import { projectId } from "./engine/paths.ts";
+import { resetRunSettings, setRunSettings } from "./engine/settings.ts";
+import { requiredScope } from "./api-tokens.ts";
 import { createApp } from "./app.ts";
 
 let configDir: string; let projectDir: string; let service: StewardService;
@@ -15,7 +17,35 @@ beforeEach(() => {
   execFileSync("git", ["init", "-q"], { cwd: projectDir }); execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@localhost.invalid", "commit", "--allow-empty", "-qm", "initial"], { cwd: projectDir });
   service = new StewardService({ dir: configDir, engineFor: async () => ({ projectDir }) });
 });
-afterEach(() => { service.close(); rmSync(configDir, { recursive: true, force: true }); rmSync(projectDir, { recursive: true, force: true }); });
+afterEach(() => { service.close(); resetRunSettings(); rmSync(configDir, { recursive: true, force: true }); rmSync(projectDir, { recursive: true, force: true }); });
+
+/** Injected clock and timers: nothing here waits on real time. */
+const fakeClock = (start = new Date("2026-01-01T00:00:00Z")) => {
+  let now = start;
+  const timers: Array<{ cb: () => void; ms: number; cleared: boolean; unref: () => void }> = [];
+  return {
+    timers,
+    active: () => timers.filter((t) => !t.cleared),
+    now: () => now,
+    advance: (ms: number) => { now = new Date(now.getTime() + ms); },
+    set: (date: Date) => { now = date; },
+    setTimer: (cb: () => void, ms: number) => {
+      const t = { ms, cleared: false, unref: () => {}, cb: () => { t.cleared = true; cb(); } };
+      timers.push(t); return t;
+    },
+    clearTimer: (h: unknown) => { (h as { cleared: boolean }).cleared = true; },
+  };
+};
+type Clock = ReturnType<typeof fakeClock>;
+const makeService = (clock: Clock, engineFor: ConstructorParameters<typeof StewardService>[0]["engineFor"] = async () => ({ projectDir })) => {
+  const svc = new StewardService({ dir: configDir, engineFor, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+  service = svc;
+  return svc;
+};
+const until = async (cond: () => boolean | Promise<boolean>): Promise<void> => {
+  for (let i = 0; i < 200; i++) { if (await cond()) return; await new Promise((r) => setTimeout(r, 10)); }
+  throw new Error("until: condition never met");
+};
 
 describe("StewardService report-only scans", () => {
   it("scans dirty paths and counts TODO markers without retaining source lines", async () => {
@@ -38,6 +68,33 @@ describe("StewardService report-only scans", () => {
     expect(await service.get("project-b")).toBeNull();
   });
 
+  it("rejects a second scan of the same project while one runs, without queueing it", async () => {
+    let release!: () => void; const gate = new Promise<void>((r) => (release = r)); let engineCalls = 0;
+    makeService(fakeClock(), async () => { engineCalls++; await gate; return { projectDir }; });
+    const pid = "project-a";
+    await service.set(pid, config(pid));
+    const first = service.runNow(pid);
+    await until(() => engineCalls === 1);
+    await expect(service.runNow(pid)).rejects.toBeInstanceOf(StewardError);
+    release();
+    await first;
+    expect(engineCalls).toBe(1);
+  });
+
+  it("does not block reads and writes of other projects behind a running scan", async () => {
+    let release!: () => void; const gate = new Promise<void>((r) => (release = r));
+    makeService(fakeClock(), async () => { await gate; return { projectDir }; });
+    await service.set("project-a", config("project-a"));
+    const scan = service.runNow("project-a");
+    await until(async () => (await service.scans("project-a")).some((r) => r.startedAt !== "")); // claim written before the scan
+    // These would hang behind the scan if it held the shared chain.
+    await service.get("project-b");
+    await service.set("project-b", config("project-b"));
+    expect((await service.scans("project-b"))).toEqual([]);
+    release();
+    await scan;
+  });
+
   it("forces project scope in API writes and returns 503 when disabled", async () => {
     const app = createApp({ projectDir, steward: service });
     const pid = (await (await app.request("/api/projects")).json())[0].id as string;
@@ -52,10 +109,34 @@ describe("StewardService report-only scans", () => {
   });
 });
 
+describe("steward token scope", () => {
+  it("requires admin for steward writes and run-now, read for GETs", () => {
+    for (const [method, path, scope] of [
+      ["GET", "/api/v1/projects/0123456789abcdef/steward", "read"],
+      ["GET", "/api/v1/projects/0123456789abcdef/steward/scans", "read"],
+      ["PUT", "/api/v1/projects/0123456789abcdef/steward", "admin"],
+      ["DELETE", "/api/v1/projects/0123456789abcdef/steward", "admin"],
+      ["POST", "/api/v1/projects/0123456789abcdef/steward/run-now", "admin"],
+    ] as const) expect(requiredScope(method, path), `${method} ${path}`).toBe(scope);
+  });
+});
+
 describe("healthScan", () => {
   it("reports no TODO finding on a clean repo", async () => {
     const result = await healthScan(projectDir, ["todo-density"]);
     expect(result.findings).toEqual([]);
+  });
+
+  it("marks the TODO count as a floor when the search limit is reached", async () => {
+    writeFileSync(join(projectDir, "many.txt"), Array.from({ length: 50 }, (_, i) => `TODO ${i}`).join("\n"));
+    setRunSettings({ searchMaxMatches: 5 });
+    const result = await healthScan(projectDir, ["todo-density"]);
+    expect(result.findings).toEqual([expect.objectContaining({ id: "todo-density", count: 5 })]);
+    expect(result.findings[0]!.detail).toMatch(/^5\+ .*search limit reached/);
+    resetRunSettings();
+    const full = await healthScan(projectDir, ["todo-density"]);
+    expect(full.findings[0]!.detail).not.toMatch(/\+|search limit/);
+    expect(full.findings[0]!.count).toBe(50);
   });
 
   it("counts a rename once, by its new path", async () => {
@@ -66,6 +147,17 @@ describe("healthScan", () => {
     const result = await healthScan(projectDir, ["git-dirty"]);
     expect(result.dirtyPaths).toEqual(["new-name.txt"]);
     expect(result.findings).toEqual([expect.objectContaining({ id: "git-dirty", count: 1 })]);
+  });
+
+  it("still runs the non-git checks when the project is not a git repo", async () => {
+    const plain = mkdtempSync(join(tmpdir(), "gv-steward-plain-"));
+    try {
+      writeFileSync(join(plain, "notes.txt"), "TODO: one\n");
+      const result = await healthScan(plain, ["git-dirty", "todo-density"]);
+      expect(result.gaps).toEqual(expect.arrayContaining(["head", "branch", "working tree"]));
+      expect(result.dirtyPaths).toEqual([]);
+      expect(result.findings).toEqual([expect.objectContaining({ id: "todo-density", count: 1 })]);
+    } finally { rmSync(plain, { recursive: true, force: true }); }
   });
 
   it("reports an old pending proposal, not an empty state dir", async () => {
@@ -91,43 +183,90 @@ describe("healthScan", () => {
   });
 });
 
+describe("StewardService storage", () => {
+  it("quarantines a partially corrupt file before overwriting it, keeping the valid subset", async () => {
+    writeFileSync(join(configDir, "steward.json"), JSON.stringify({
+      version: 1,
+      projects: { "project-a": config("project-a"), "project-b": { ...config("project-b"), threshold: "bad" } },
+      scans: [], dismissed: [],
+    }));
+    expect(await service.get("project-a")).toMatchObject({ projectId: "project-a" });
+    expect(await service.get("project-b")).toBeNull();
+    const copies = readdirSync(configDir).filter((f) => f.startsWith("steward.json.corrupt-"));
+    expect(copies).toHaveLength(1);
+    expect(readFileSync(join(configDir, copies[0]!), "utf8")).toContain("project-b");
+    await service.set("project-a", config("project-a")); // first overwrite
+    expect(await service.get("project-a")).toMatchObject({ projectId: "project-a" });
+  });
+
+  it("quarantines an unparseable file and starts empty", async () => {
+    writeFileSync(join(configDir, "steward.json"), "{not json");
+    expect(await service.get("project-a")).toBeNull();
+    expect(readdirSync(configDir).filter((f) => f.startsWith("steward.json.corrupt-"))).toHaveLength(1);
+  });
+
+  it("does not quarantine a valid file that is merely over the history caps", async () => {
+    const scans = Array.from({ length: 60 }, (_, i) => ({ id: `s${i}`, projectId: "project-a", trigger: "manual", startedAt: new Date(i * 1000).toISOString(), headSha: "", fingerprint: "", findings: [], outcome: "clean" }));
+    writeFileSync(join(configDir, "steward.json"), JSON.stringify({ version: 1, projects: { "project-a": config("project-a") }, scans, dismissed: [] }));
+    expect(await service.scans("project-a")).toHaveLength(50);
+    expect(readdirSync(configDir).filter((f) => f.startsWith("steward.json.corrupt-"))).toHaveLength(0);
+  });
+});
+
 describe("StewardService scheduling", () => {
   it("does not scan early when the interval exceeds the timer cap", async () => {
     const cap = 2_147_483_647;
     const intervalMs = 43200 * 60_000;
-    const t0 = new Date("2026-01-01T00:00:00Z");
-    let now = t0; let engineCalls = 0;
-    const timers: Array<{ cb: () => void; ms: number }> = [];
-    service = new StewardService({
-      dir: configDir,
-      engineFor: async () => { engineCalls++; return { projectDir }; },
-      now: () => now,
-      setTimer: (cb, ms) => { const t = { cb, ms }; timers.push(t); return t; },
-      clearTimer: () => {},
-    });
+    const clock = fakeClock(); let engineCalls = 0;
+    const svc = makeService(clock, async () => { engineCalls++; return { projectDir }; });
     const pid = "project-long";
-    await service.set(pid, { ...config(pid), enabled: true, schedule: { type: "interval", everyMinutes: 43200 } });
-    expect(timers).toHaveLength(1);
-    expect(timers[0]!.ms).toBe(cap);
+    await svc.set(pid, { ...config(pid), enabled: true, schedule: { type: "interval", everyMinutes: 43200 } });
+    expect(clock.active()).toHaveLength(1);
+    expect(clock.active()[0]!.ms).toBe(cap);
 
-    now = new Date(now.getTime() + cap);
-    timers[0]!.cb();
+    clock.advance(cap);
+    clock.active()[0]!.cb();
     expect(engineCalls).toBe(0);
-    expect(await service.scans(pid)).toEqual([]);
-    expect(timers).toHaveLength(2);
-    expect(timers[1]!.ms).toBe(intervalMs - cap);
+    expect(await svc.scans(pid)).toEqual([]);
+    expect(clock.active()).toHaveLength(1);
+    expect(clock.active()[0]!.ms).toBe(intervalMs - cap);
 
-    now = new Date(t0.getTime() + intervalMs);
-    timers[1]!.cb();
-    await waitFor(async () => (await service.scans(pid)).length === 1);
+    clock.advance(intervalMs - cap);
+    clock.active()[0]!.cb();
+    await until(async () => (await svc.scans(pid)).length === 1);
     expect(engineCalls).toBe(1);
   });
-});
 
-async function waitFor(check: () => Promise<boolean>): Promise<void> {
-  for (let i = 0; i < 200; i++) {
-    if (await check()) return;
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-  throw new Error("timed out waiting for condition");
-}
+  it("keeps the interval phase across a restart instead of restarting the countdown", async () => {
+    const clock = fakeClock();
+    const svc = makeService(clock);
+    const pid = "project-a";
+    await svc.set(pid, { ...config(pid), enabled: true, schedule: { type: "interval", everyMinutes: 360 } });
+    expect(clock.active()[0]!.ms).toBe(360 * 60_000);
+    clock.advance(360 * 60_000);
+    clock.active()[0]!.cb();
+    await until(async () => (await svc.scans(pid)).length === 1); // one completed scan anchors the phase
+    expect(clock.active()[0]!.ms).toBe(360 * 60_000);
+    svc.close();
+
+    clock.advance(2 * 3_600_000);
+    const restarted = makeService(clock);
+    await restarted.start();
+    expect(clock.active()).toHaveLength(1);
+    expect(clock.active()[0]!.ms).toBe(4 * 3_600_000);
+  });
+
+  it("arms no timer when disabled and scans once per wake", async () => {
+    const clock = fakeClock(); let engineCalls = 0;
+    const svc = makeService(clock, async () => { engineCalls++; return { projectDir }; });
+    await svc.set("project-a", config("project-a"));
+    expect(clock.active()).toHaveLength(0);
+    await svc.set("project-a", { ...config("project-a"), enabled: true });
+    expect(clock.active()).toHaveLength(1);
+    clock.advance(360 * 60_000);
+    clock.active()[0]!.cb();
+    await until(async () => (await svc.scans("project-a")).length === 1);
+    expect(engineCalls).toBe(1);
+    expect(clock.active()).toHaveLength(1); // re-armed from the scan's start
+  });
+});

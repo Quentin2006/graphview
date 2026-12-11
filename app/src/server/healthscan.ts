@@ -8,10 +8,13 @@ import { searchFiles } from "./engine/confined.ts";
 
 const exec = promisify(execFile);
 const cap = 200;
-export interface HealthScanResult { headSha: string; branch: string; dirtyPaths: string[]; truncated: boolean; findings: StewardFinding[]; fingerprint: string }
+export interface HealthScanResult { headSha: string; branch: string; dirtyPaths: string[]; truncated: boolean; findings: StewardFinding[]; fingerprint: string; gaps: string[] }
 export async function healthScan(projectDir: string, checks: readonly string[], runView?: (name: string) => Promise<{status?: string} | null>): Promise<HealthScanResult> {
   const git = async (args: string[]) => exec("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], { cwd: projectDir, timeout: 15_000, maxBuffer: 1024 * 1024 });
-  const [{ stdout: head }, { stdout: branch }, { stdout: status }] = await Promise.all([git(["rev-parse", "HEAD"]), git(["branch", "--show-current"]), git(["status", "--porcelain=v1", "-z"])]);
+  // One failing git command must not lose the checks that do not need git: degrade to a noted gap.
+  const gaps: string[] = [];
+  const read = async (args: string[], what: string) => { try { return (await git(args)).stdout; } catch { gaps.push(what); return ""; } };
+  const [head, branch, status] = await Promise.all([read(["rev-parse", "HEAD"], "head"), read(["branch", "--show-current"], "branch"), read(["status", "--porcelain=v1", "-z"], "working tree")]);
   // -z rename/copy entries are two NUL tokens: "XY <new>\0<old>\0". Keep the new path, skip the old.
   const tokens = status.split("\0");
   const paths: string[] = [];
@@ -54,10 +57,12 @@ export async function healthScan(projectDir: string, checks: readonly string[], 
   let todoCount = 0;
   if (checks.includes("todo-density")) {
     const hits = await searchFiles(projectDir, "\\b(TODO|FIXME)\\b", { regex: true, ignoreCase: true }).catch(() => "");
-    // searchFiles returns the literal "(no matches)" sentinel when nothing matched.
+    // searchFiles returns the literal "(no matches)" sentinel when nothing matched; it stops at
+    // searchMaxMatches, and its text then ends with "… stopped at N matches", so the count is a floor.
+    const todoCap = hits && hits !== "(no matches)" && /… stopped at \d+ matches$/.test(hits);
     todoCount = hits && hits !== "(no matches)" ? hits.split("\n").filter((line) => line && !line.startsWith("…")).length : 0;
-    if (todoCount) findings.push({ id: "todo-density", severity: todoCount >= 20 ? "warn" : "info", count: todoCount, detail: `${todoCount} TODO or FIXME markers found` });
+    if (todoCount) findings.push({ id: "todo-density", severity: todoCount >= 20 ? "warn" : "info", count: todoCount, detail: `${todoCount}${todoCap ? "+" : ""} TODO or FIXME markers found${todoCap ? " (search limit reached)" : ""}` });
   }
   const fingerprint = stewardFingerprint(head.trim(), dirtyPaths, [], findings.map((f) => `${f.id}:${f.path ?? ""}`));
-  return { headSha: head.trim(), branch: stewardDetail(branch.trim()), dirtyPaths, truncated, findings, fingerprint };
+  return { headSha: head.trim(), branch: stewardDetail(branch.trim()), dirtyPaths, truncated, findings, fingerprint, gaps };
 }

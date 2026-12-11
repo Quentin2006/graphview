@@ -213,6 +213,7 @@ export function requiredScope(method: string, path: string): TokenScope {
   if (rest.endsWith("/finish") || rest.endsWith("/run/reset")) return "admin";
   if (rest.startsWith("/tokens") || rest.startsWith("/projects") || rest.startsWith("/settings")) return "admin";
   if (rest.startsWith("/automations")) return "admin"; // the scheduler starts runs (host work) without a request
+  if (rest.startsWith("/steward")) return "admin"; // writes configure a scheduler; GETs were already read above
   return "run";
 }
 

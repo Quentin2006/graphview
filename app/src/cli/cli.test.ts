@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseCliArgs, parseDuration, parseGoal } from "./args.ts";
 import {
-  ApiClient, buildEnvelope, CliError, EXIT, exitCodeFor, exitReasonFor, isTerminal, loadConfig, resolveProjectId,
+  ApiClient, buildEnvelope, CliError, EXIT, exitCodeFor, exitReasonFor, isTerminal, loadConfig, resolveProjectId, waitForProposal, waitForRun,
+  type GraphResponse,
 } from "./client.ts";
+import { parseTaskId } from "./main.ts";
 import { projectId } from "../server/engine/paths.ts";
 import type { LiveRunState } from "../shared/runstate.ts";
 
@@ -89,6 +91,11 @@ describe("envelope", () => {
     });
     expect(envelope.nodes.a).not.toHaveProperty("workspaceDir");
   });
+
+  it("says unknown, not draft, when no view was ever read", () => {
+    expect(buildEnvelope("0123456789abcdef", "demo", null).status).toBe("unknown");
+    expect(buildEnvelope("0123456789abcdef", "demo", graphView({ draft: true, architect: true })).status).toBe("draft");
+  });
 });
 
 const stubFetch = (handler: (url: string, init: RequestInit) => Response | Promise<Response>): typeof fetch =>
@@ -136,17 +143,136 @@ describe("api client", () => {
 
   it("loads config: flags win over environment, then the files", async () => {
     const home = mkdtempSync(join(tmpdir(), "gv-cli-config-"));
-    const config = await loadConfig({ url: "http://flag.test/", project: "/tmp/x" }, { GRAPHVIEW_URL: "http://env.test", GRAPHVIEW_TOKEN: "env-token" }, home, "/tmp");
-    expect(config.url).toBe("http://flag.test");
-    expect(config.token).toBe("env-token");
-    expect(config.projectDir).toBe("/tmp/x");
-    const fromEnv = await loadConfig({}, { GRAPHVIEW_URL: "http://env.test" }, home, "/tmp");
-    expect(fromEnv.url).toBe("http://env.test");
+    const previous = process.env.GRAPHVIEW_CONFIG_DIR;
+    process.env.GRAPHVIEW_CONFIG_DIR = join(home, ".config", "graphview");
+    try {
+      const config = await loadConfig({ url: "http://flag.test/", project: "/tmp/x" }, { GRAPHVIEW_URL: "http://env.test", GRAPHVIEW_TOKEN: "env-token" }, "/tmp");
+      expect(config.url).toBe("http://flag.test");
+      expect(config.token).toBe("env-token");
+      expect(config.projectDir).toBe("/tmp/x");
+      const fromEnv = await loadConfig({}, { GRAPHVIEW_URL: "http://env.test" }, "/tmp");
+      expect(fromEnv.url).toBe("http://env.test");
+    } finally {
+      if (previous === undefined) delete process.env.GRAPHVIEW_CONFIG_DIR;
+      else process.env.GRAPHVIEW_CONFIG_DIR = previous;
+    }
+  });
+
+  it("reads cli.json and cli-token from GRAPHVIEW_CONFIG_DIR, the same dir token commands write", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gv-cli-configdir-"));
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "cli.json"), JSON.stringify({ url: "http://file.test" }));
+    writeFileSync(join(dir, "cli-token"), "file-token\n");
+    const previous = process.env.GRAPHVIEW_CONFIG_DIR;
+    process.env.GRAPHVIEW_CONFIG_DIR = dir;
+    try {
+      const config = await loadConfig({}, {}, "/tmp");
+      expect(config.url).toBe("http://file.test");
+      expect(config.token).toBe("file-token");
+    } finally {
+      if (previous === undefined) delete process.env.GRAPHVIEW_CONFIG_DIR;
+      else process.env.GRAPHVIEW_CONFIG_DIR = previous;
+    }
   });
 
   it("keeps CliError codes intact", () => {
     const error = new CliError("conflict", "already running", EXIT.error);
     expect(error).toBeInstanceOf(Error);
     expect([error.code, error.exitCode]).toEqual(["conflict", EXIT.error]);
+  });
+});
+
+const graphView = (over: Partial<GraphResponse> = {}): GraphResponse =>
+  ({ graph: null, live: null, proposal: null, draft: false, architect: false, ...over });
+
+describe("wait loops", () => {
+  it("waitForProposal polls the project-scoped graph URL, not a doubled path", async () => {
+    const seen: string[] = [];
+    let calls = 0;
+    const api = new ApiClient({ url: "http://gv.test", projectDir: "/tmp" }, stubFetch((url) => {
+      seen.push(url);
+      calls += 1;
+      // Still drafting for two polls, then the Architect proposes.
+      const body = calls < 3 ? graphView({ draft: true, architect: true }) : graphView({ proposal: { nodes: [] } });
+      return new Response(JSON.stringify(body), { status: 200 });
+    }));
+    const result = await waitForProposal(api, "0123456789abcdef", "demo", 60_000, { pollMs: 1 });
+    expect(result.timedOut).toBe(false);
+    expect(seen).toEqual([
+      "http://gv.test/api/v1/projects/0123456789abcdef/graphs/demo",
+      "http://gv.test/api/v1/projects/0123456789abcdef/graphs/demo",
+      "http://gv.test/api/v1/projects/0123456789abcdef/graphs/demo",
+    ]);
+  });
+
+  it("waitForProposal times out on a graph that stays drafting", async () => {
+    let clock = 0;
+    const api = new ApiClient({ url: "http://gv.test", projectDir: "/tmp" }, stubFetch(() =>
+      new Response(JSON.stringify(graphView({ draft: true, architect: true })), { status: 200 })));
+    const result = await waitForProposal(api, "0123456789abcdef", "demo", 5_000, { pollMs: 1_000, now: () => (clock += 3_000) });
+    expect(result.timedOut).toBe(true);
+  });
+
+  it("waitForRun returns the run's terminal state with its exit code", async () => {
+    const api = new ApiClient({ url: "http://gv.test", projectDir: "/tmp" }, stubFetch(() =>
+      new Response(JSON.stringify(graphView({ live: live({ status: "done" }) })), { status: 200 })));
+    const result = await waitForRun(api, "0123456789abcdef", "demo", 1_000, { pollMs: 1 });
+    expect([result.exitCode, result.exitReason]).toEqual([EXIT.ok, "done"]);
+  });
+
+  it("waitForRun keeps polling a draft graph (no run yet) until the run appears", async () => {
+    let calls = 0;
+    const api = new ApiClient({ url: "http://gv.test", projectDir: "/tmp" }, stubFetch(() => {
+      calls += 1;
+      const body = calls < 3 ? graphView() : graphView({ live: live({ status: "done" }) });
+      return new Response(JSON.stringify(body), { status: 200 });
+    }));
+    const now = () => 0;
+    const result = await waitForRun(api, "0123456789abcdef", "demo", 60_000, { pollMs: 1, now });
+    expect(calls).toBe(3);
+    expect(result.exitReason).toBe("done");
+  });
+
+  it("waitForRun exits 124 on --timeout", async () => {
+    let clock = 0;
+    const api = new ApiClient({ url: "http://gv.test", projectDir: "/tmp" }, stubFetch(() =>
+      new Response(JSON.stringify(graphView({ live: live({ status: "running" }) })), { status: 200 })));
+    const result = await waitForRun(api, "0123456789abcdef", "demo", 5_000, { pollMs: 1_000, now: () => (clock += 3_000) });
+    expect([result.exitCode, result.exitReason]).toEqual([EXIT.timeout, "timeout"]);
+  });
+
+  it("waitForRun on abort detaches with the last known view, not a false draft", async () => {
+    const controller = new AbortController();
+    let calls = 0;
+    const api = new ApiClient({ url: "http://gv.test", projectDir: "/tmp" }, stubFetch((_url, init) => {
+      calls += 1;
+      if (calls > 1) {
+        // Second poll: hang like a real request, then reject when the wait loop aborts it.
+        return new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        });
+      }
+      return new Response(JSON.stringify(graphView({ live: live({ status: "running" }) })), { status: 200 });
+    }));
+    setTimeout(() => controller.abort(), 10);
+    const result = await waitForRun(api, "0123456789abcdef", "demo", 60_000, { pollMs: 1, signal: controller.signal });
+    expect([result.exitCode, result.exitReason]).toEqual([EXIT.detached, "detached"]);
+    expect(result.graph?.live?.status).toBe("running");
+    // The reviewer's case: the envelope must not claim the graph is a draft.
+    const envelope = buildEnvelope("0123456789abcdef", "demo", result.graph, { override: result.exitReason });
+    expect(envelope).toMatchObject({ status: "running", exitReason: "detached" });
+  });
+});
+
+describe("answer --task-id", () => {
+  it("rejects empty and non-integer ids instead of sending 0", () => {
+    expect(parseTaskId("7")).toBe(7);
+    expect(parseTaskId(" 12 ")).toBe(12);
+    expect(parseTaskId("0")).toBe(0);
+    expect(() => parseTaskId("")).toThrow(/task-id/);
+    expect(() => parseTaskId("  ")).toThrow(/task-id/);
+    expect(() => parseTaskId("1.5")).toThrow(/task-id/);
+    expect(() => parseTaskId("-1")).toThrow(/task-id/);
+    expect(() => parseTaskId(undefined)).toThrow(/task-id/);
   });
 });

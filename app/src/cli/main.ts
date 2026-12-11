@@ -6,7 +6,7 @@ import { validateGraph } from "../shared/validate.ts";
 import { TokenStore, type TokenScope } from "../server/api-tokens.ts";
 import { HELP, parseCliArgs, parseDuration, parseGoal, type CliArgs, type FlagValue } from "./args.ts";
 import {
-  ApiClient, buildEnvelope, CliError, EXIT, exitCodeFor, loadConfig, projectBase, resolveProjectId, waitForProposal, waitForRun,
+  ApiClient, buildEnvelope, CliError, EXIT, exitCodeFor, jsonEnvelope, loadConfig, projectBase, resolveProjectId, waitForProposal, waitForRun,
   type GraphResponse, type RunEnvelope,
 } from "./client.ts";
 
@@ -29,6 +29,13 @@ function durationOr(value: FlagValue, fallbackMs: number, what: string): number 
   return parsed;
 }
 
+/** --task-id N: a non-negative integer; "", "  " or "1.5" are rejected instead of becoming 0 or 1.5. */
+export function parseTaskId(value: FlagValue): number {
+  const raw = typeof value === "string" ? value.trim() : "";
+  if (!/^\d+$/.test(raw)) throw usage("--task-id N is required");
+  return Number(raw);
+}
+
 async function readInput(source: string): Promise<string> {
   if (source !== "-") {
     try {
@@ -47,6 +54,19 @@ function emitResult(pid: string, name: string, graph: GraphResponse | null, json
   if (json) out(JSON.stringify(envelope));
   else out(`${name}  ${envelope.status}  ${envelope.exitReason}${envelope.inbox.length ? `  inbox=${envelope.inbox.length}` : ""}`);
   return envelope;
+}
+
+/** The shared states of `run --graph`, `run` after attach and `status`: report now, or wait for a running graph. */
+async function reportOrWait(api: ApiClient, pid: string, name: string, graph: GraphResponse, json: boolean, wait: boolean, timeoutMs: number): Promise<number> {
+  const status = graph.live?.status;
+  const proposalPending = graph.proposal != null;
+  if (status === "running" && wait) {
+    const waited = await waitForRun(api, pid, name, timeoutMs);
+    emitResult(pid, name, waited.graph, json, waited.exitReason === "timeout" || waited.exitReason === "detached" ? waited.exitReason : undefined);
+    return waited.exitCode;
+  }
+  emitResult(pid, name, graph, json);
+  return exitCodeFor(graph.live, { proposalPending });
 }
 
 interface GraphRow {
@@ -71,6 +91,7 @@ async function commandRun(args: CliArgs): Promise<number> {
   const proposalTimeoutMs = durationOr(args.values["proposal-timeout"], 10 * 60_000, "proposal timeout");
 
   let name: string;
+  let attached = false;
   const graphFlag = args.values.graph;
   if (typeof graphFlag === "string") {
     name = graphFlag;
@@ -80,14 +101,8 @@ async function commandRun(args: CliArgs): Promise<number> {
     });
     if (!existing) throw new CliError("not_found", `no such graph "${name}"`, EXIT.error);
     const status = existing.live?.status;
-    if (status === "done" || status === "finished" || (status === "running" && args.values.wait !== true)) {
-      emitResult(pid, name, existing, json);
-      return exitCodeFor(existing.live, { proposalPending: existing.proposal != null });
-    }
-    if (status === "running") {
-      const waited = await waitForRun(api, pid, name, timeoutMs);
-      emitResult(pid, name, waited.graph, json, waited.exitReason === "timeout" || waited.exitReason === "detached" ? waited.exitReason : undefined);
-      return waited.exitCode;
+    if (status === "running" || status === "done" || status === "finished") {
+      return await reportOrWait(api, pid, name, existing, json, args.values.wait === true, timeoutMs);
     }
   } else {
     const source = args.positionals[0];
@@ -121,13 +136,25 @@ async function commandRun(args: CliArgs): Promise<number> {
         name = created.name;
       } catch (e) {
         // --name is the idempotency key: a repeated CI job attaches to the existing graph.
-        if (e instanceof CliError && nameFlag !== undefined && /already exists/.test(e.message)) name = nameFlag;
-        else throw e;
+        if (e instanceof CliError && nameFlag !== undefined && /already exists/.test(e.message)) {
+          name = nameFlag;
+          attached = true;
+        } else throw e;
       }
     }
   }
 
-  const proposal = await waitForProposal(api, base, name, proposalTimeoutMs);
+  // An attached graph may already be running or finished: report it instead of POSTing /run (which
+  // 409s on a finished graph).
+  if (attached) {
+    const existing = await api.json<GraphResponse>("GET", `${base}/graphs/${name}`);
+    const status = existing.live?.status;
+    if (status === "running" || status === "done" || status === "finished") {
+      return await reportOrWait(api, pid, name, existing, json, args.values.wait === true, timeoutMs);
+    }
+  }
+
+  const proposal = await waitForProposal(api, pid, name, proposalTimeoutMs);
   if (proposal.timedOut) {
     emitResult(pid, name, proposal.graph, json, "proposal-timeout");
     return EXIT.needsInput;
@@ -184,7 +211,7 @@ async function commandRuns(args: CliArgs): Promise<number> {
   const api = new ApiClient(config);
   const pid = await resolveProjectId(api, config.projectDir);
   const rows = await api.json<GraphRow[]>("GET", `${projectBase(pid)}/graphs`);
-  if (jsonFlag(args)) out(JSON.stringify(rows));
+  if (jsonFlag(args)) out(JSON.stringify(jsonEnvelope({ runs: rows })));
   else for (const row of rows) out(`${row.name}  ${row.status ?? "draft"}${row.needYou ? `  needs-you=${row.needYou}` : ""}${row.title ? `  ${row.title}` : ""}`);
   return EXIT.ok;
 }
@@ -207,7 +234,7 @@ async function commandRetry(args: CliArgs): Promise<number> {
   const config = await loadConfig(args.values);
   const api = new ApiClient(config);
   const pid = await resolveProjectId(api, config.projectDir);
-  await api.json("POST", `${projectBase(pid)}/graphs/${name}/nodes/${node}/retry`, { fresh: args.values.fresh === true });
+  await api.json("POST", `${projectBase(pid)}/graphs/${name}/nodes/${node}/retry`, { fresh: args.values.fresh === true }, allowHost(args));
   out(`${name}/${node}  retry requested`);
   return EXIT.ok;
 }
@@ -215,9 +242,8 @@ async function commandRetry(args: CliArgs): Promise<number> {
 async function commandAnswer(args: CliArgs): Promise<number> {
   const name = requirePositional(args, 0, "graph name");
   const node = requirePositional(args, 1, "node id");
-  const taskId = Number(args.values["task-id"]);
+  const taskId = parseTaskId(args.values["task-id"]);
   const text = typeof args.values.text === "string" ? args.values.text.trim() : "";
-  if (!Number.isInteger(taskId)) throw usage("--task-id N is required");
   if (!text) throw usage("--text \"...\" is required");
   const config = await loadConfig(args.values);
   const api = new ApiClient(config);
@@ -280,7 +306,7 @@ async function commandToken(args: CliArgs): Promise<number> {
       const projects = typeof args.values.project === "string" ? [args.values.project] : null;
       const expiresAt = args.values.expires === undefined ? undefined : new Date(Date.now() + durationOr(args.values.expires, 0, "expires")).toISOString();
       const { token, info } = await store.create({ name, scopes, projects, ...(expiresAt ? { expiresAt } : {}) });
-      if (jsonFlag(args)) out(JSON.stringify({ token, ...info }));
+      if (jsonFlag(args)) out(JSON.stringify(jsonEnvelope({ token, ...info })));
       else {
         out(token);
         err(`created token ${info.name} (${info.id}) scopes=${info.scopes.join(",")}${info.projects ? ` projects=${info.projects.join(",")}` : ""}`);
@@ -289,7 +315,7 @@ async function commandToken(args: CliArgs): Promise<number> {
     }
     case "list": {
       const list = await store.list();
-      if (jsonFlag(args)) out(JSON.stringify(list));
+      if (jsonFlag(args)) out(JSON.stringify(jsonEnvelope({ tokens: list })));
       else for (const info of list) out(`${info.id}  ${info.name}  ${info.scopes.join(",")}${info.revokedAt ? "  revoked" : info.expiresAt ? `  expires ${info.expiresAt}` : ""}`);
       return EXIT.ok;
     }
@@ -334,17 +360,17 @@ async function dispatch(args: CliArgs): Promise<number> {
 }
 
 async function main(argv: string[]): Promise<number> {
-  let json = false;
+  // --json is honoured even when parsing fails (an unknown flag after --json still gets JSON).
+  const json = argv.includes("--json");
   try {
     const args = parseCliArgs(argv);
-    json = jsonFlag(args);
     return await dispatch(args);
   } catch (e) {
     const known = e instanceof CliError;
     const message = (e as Error).message;
     const code = known ? (e as CliError).code : ((e as NodeJS.ErrnoException).code ?? "error");
     const exitCode = known ? (e as CliError).exitCode : code.startsWith("ERR_PARSE_ARGS") ? EXIT.usage : EXIT.error;
-    if (json) out(JSON.stringify({ error: { code: exitCode === EXIT.usage ? "validation" : code, message } }));
+    if (json) out(JSON.stringify(jsonEnvelope({ error: { code: exitCode === EXIT.usage ? "validation" : code, message } })));
     else err(`graphview: ${message}`);
     return exitCode;
   }

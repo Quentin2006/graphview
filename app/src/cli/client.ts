@@ -1,10 +1,9 @@
 import { readFile } from "node:fs/promises";
-import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ProjectSummary } from "../shared/projects.ts";
 import type { GraphStatus, LiveInboxItem, LiveNode, LiveRunState } from "../shared/runstate.ts";
 import type { Graph } from "../shared/types.ts";
-import { projectId } from "../server/engine/paths.ts";
+import { configDir, projectId } from "../server/engine/paths.ts";
 import type { FlagValue } from "./args.ts";
 
 /** The single exit-code contract of the CLI (also in HELP and the design). */
@@ -50,14 +49,15 @@ const readTextFile = async (path: string): Promise<string | undefined> => {
 };
 
 /**
- * --flag > environment > ~/.config/graphview/cli.json / cli-token > defaults.
- * The config files are read-only here; nothing in the CLI writes them.
+ * --flag > environment > <config dir>/cli.json / cli-token > defaults.
+ * The config dir is the server's (GRAPHVIEW_CONFIG_DIR aware), so the CLI reads the token from the
+ * same place the `token` commands mint it. The config files are read-only here; nothing writes them.
  */
-export async function loadConfig(values: Record<string, FlagValue>, env: NodeJS.ProcessEnv = process.env, home: string = homedir(), cwd: string = process.cwd()): Promise<CliConfig> {
-  const dir = join(home, ".config", "graphview");
+export async function loadConfig(values: Record<string, FlagValue>, env: NodeJS.ProcessEnv = process.env, cwd: string = process.cwd()): Promise<CliConfig> {
+  const dir = configDir();
   const file = await readJsonFile(join(dir, "cli.json"));
   const rawUrl = typeof values.url === "string" ? values.url : env.GRAPHVIEW_URL ?? (typeof file.url === "string" ? file.url : undefined) ?? "http://127.0.0.1:4317";
-  const token = (typeof values.token === "string" ? values.token : undefined) ?? env.GRAPHVIEW_TOKEN ?? await readTextFile(join(dir, "cli-token"));
+  const token = env.GRAPHVIEW_TOKEN ?? await readTextFile(join(dir, "cli-token"));
   const projectDir = resolve(typeof values.project === "string" ? values.project : cwd);
   return { url: rawUrl.replace(/\/+$/, ""), ...(token ? { token } : {}), projectDir };
 }
@@ -188,7 +188,7 @@ export interface RunEnvelope {
   schemaVersion: 1;
   projectId: string;
   graph: string;
-  status: GraphStatus | "draft" | "missing";
+  status: GraphStatus | "draft" | "missing" | "unknown";
   exitReason: string;
   nodes: Record<string, NodeEnvelope>;
   inbox: LiveInboxItem[];
@@ -197,6 +197,14 @@ export interface RunEnvelope {
   links: { export: string };
   startedAt?: string;
   finishedAt?: string;
+}
+
+/**
+ * Every --json output is this wrapper: `{schemaVersion:1, ...}` around the command's payload
+ * (`run`/`wait`/`status` put the RunEnvelope fields at the top level).
+ */
+export function jsonEnvelope<T extends object>(payload: T): { schemaVersion: 1 } & T {
+  return { schemaVersion: 1, ...payload };
 }
 
 const openInbox = (live: LiveRunState | null): LiveInboxItem[] => (live?.inbox ?? []).filter((item) => !item.resolved);
@@ -229,7 +237,7 @@ export function exitCodeFor(live: LiveRunState | null, options: { proposalPendin
   return EXIT.needsInput;
 }
 
-/** Waiting stops on anything but running/draft, or as soon as a proposal is pending. */
+/** True once a run reaches a state that will not change on its own. */
 export function isTerminal(live: LiveRunState | null, proposalPending = false): boolean {
   if (proposalPending) return true;
   if (!live) return true;
@@ -254,7 +262,7 @@ export function buildEnvelope(pid: string, name: string, graph: GraphResponse | 
     schemaVersion: 1,
     projectId: pid,
     graph: name,
-    status: live?.status ?? "draft",
+    status: graph === null ? "unknown" : live?.status ?? "draft",
     exitReason: exitReasonFor(live, { proposalPending, ...(options.override ? { override: options.override } : {}) }),
     nodes,
     inbox: live?.inbox ?? [],
@@ -283,48 +291,75 @@ export interface WaitResult {
 }
 
 /**
+ * Runs finished (done/finished) or stopped for input: nothing will change without the user.
+ * A draft graph (no live run yet) is NOT settled: `wait <name>` right after creating a graph
+ * keeps polling until the run shows up.
+ */
+const settled = (live: LiveRunState | null, proposalPending: boolean): boolean =>
+  proposalPending || (live !== null && live.status !== "running");
+
+export interface WaitOptions {
+  /** Aborting detaches (the run continues server-side): exit 130, last known view kept. */
+  signal?: AbortSignal;
+  pollMs?: number;
+  now?: () => number;
+}
+
+/**
  * Reattach by graph name and poll runView every 2 s until terminal, --timeout, or SIGINT.
- * SIGINT detaches (the run continues server-side) and exits 130.
+ * SIGINT detaches (the run continues server-side) and exits 130; the last successful view is
+ * returned, so the envelope shows the real state instead of a false "draft".
  * shortcut: this is the design's 2 s polling fallback; the run/stream SSE fast path is not consumed yet.
  * Add SSE when wait latency matters.
  */
-export async function waitForRun(api: ApiClient, pid: string, name: string, timeoutMs: number): Promise<WaitResult> {
-  const deadline = Date.now() + timeoutMs;
+export async function waitForRun(api: ApiClient, pid: string, name: string, timeoutMs: number, options: WaitOptions = {}): Promise<WaitResult> {
+  const now = options.now ?? Date.now;
+  const pollMs = options.pollMs ?? 2000;
+  const deadline = now() + timeoutMs;
   const controller = new AbortController();
-  let detached = false;
-  const onSigint = (): void => { detached = true; controller.abort(); };
-  process.once("SIGINT", onSigint);
+  let detached = options.signal?.aborted === true;
+  const onAbort = (): void => { detached = true; controller.abort(); };
+  const signal = options.signal ?? controller.signal;
+  if (detached) controller.abort();
+  else if (options.signal) options.signal.addEventListener("abort", onAbort, { once: true });
+  // Without a caller signal (the CLI), Ctrl-C detaches instead of killing the poll.
+  else process.once("SIGINT", onAbort);
+  let last: GraphResponse | null = null;
   try {
     while (true) {
-      let graph: GraphResponse | null = null;
       try {
-        graph = await api.json<GraphResponse>("GET", `${projectBase(pid)}/graphs/${name}`, undefined, { signal: controller.signal });
+        last = await api.json<GraphResponse>("GET", `${projectBase(pid)}/graphs/${name}`, undefined, { signal });
       } catch (e) {
         if (!detached) throw e;
       }
-      if (detached) return { graph, exitCode: EXIT.detached, exitReason: "detached" };
-      const proposalPending = graph?.proposal != null;
-      const live = graph?.live ?? null;
-      if (isTerminal(live, proposalPending)) {
-        return { graph, exitCode: exitCodeFor(live, { proposalPending }), exitReason: exitReasonFor(live, { proposalPending }) };
+      if (detached) return { graph: last, exitCode: EXIT.detached, exitReason: "detached" };
+      const proposalPending = last?.proposal != null;
+      const live = last?.live ?? null;
+      if (settled(live, proposalPending)) {
+        return { graph: last, exitCode: exitCodeFor(live, { proposalPending }), exitReason: exitReasonFor(live, { proposalPending }) };
       }
-      if (Date.now() >= deadline) return { graph, exitCode: EXIT.timeout, exitReason: "timeout" };
-      await sleep(Math.min(2000, deadline - Date.now()), controller.signal);
+      if (now() >= deadline) return { graph: last, exitCode: EXIT.timeout, exitReason: "timeout" };
+      await sleep(Math.min(pollMs, deadline - now()), signal);
     }
   } finally {
-    process.removeListener("SIGINT", onSigint);
+    options.signal?.removeEventListener("abort", onAbort);
+    process.removeListener("SIGINT", onAbort);
   }
 }
 
 /** Wait for the Architect's proposal (or for a graph that no longer needs one), up to --proposal-timeout. */
-export async function waitForProposal(api: ApiClient, pid: string, name: string, timeoutMs: number): Promise<{ graph: GraphResponse; timedOut: boolean }> {
-  const deadline = Date.now() + timeoutMs;
+export async function waitForProposal(
+  api: ApiClient, pid: string, name: string, timeoutMs: number, options: { pollMs?: number; now?: () => number } = {},
+): Promise<{ graph: GraphResponse; timedOut: boolean }> {
+  const now = options.now ?? Date.now;
+  const pollMs = options.pollMs ?? 2000;
+  const deadline = now() + timeoutMs;
   while (true) {
     const graph = await api.json<GraphResponse>("GET", `${projectBase(pid)}/graphs/${name}`);
     if (graph.proposal != null) return { graph, timedOut: false };
     if (!graph.draft) return { graph, timedOut: false };
     if (!graph.architect) return { graph, timedOut: false };
-    if (Date.now() >= deadline) return { graph, timedOut: true };
-    await sleep(2000);
+    if (now() >= deadline) return { graph, timedOut: true };
+    await sleep(Math.min(pollMs, deadline - now()));
   }
 }

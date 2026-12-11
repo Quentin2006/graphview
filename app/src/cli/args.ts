@@ -27,7 +27,6 @@ const OPTIONS = {
   "proposal-timeout": { type: "string" },
   project: { type: "string" },
   url: { type: "string" },
-  token: { type: "string" },
   "task-id": { type: "string" },
   text: { type: "string" },
   fresh: { type: "boolean" },
@@ -96,13 +95,13 @@ export const HELP = `graphview - headless CLI for a Graphview server
 
 Usage:
   graphview run <goal.md|graph.json|-> [--name N] [--model p/id] [--wait] [--json]
-                [--approve-proposal] [--allow-host] [--timeout 45m] [--project DIR]
+                [--approve-proposal] [--allow-host] [--timeout 45m] [--proposal-timeout 10m] [--project DIR]
   graphview run --graph <name> [--wait] [--json]
   graphview wait <name> [--timeout 45m] [--json]
   graphview status <name> [--json]
   graphview runs [--json]
-  graphview pause|resume <name>
-  graphview retry <name> <node> [--fresh]
+  graphview pause|resume <name> [--allow-host]
+  graphview retry <name> <node> [--fresh] [--allow-host]
   graphview answer <name> <node> --task-id N --text "..."
   graphview validate <goal.md|graph.json>
   graphview export <name> [--out file.json]
@@ -110,7 +109,11 @@ Usage:
   graphview token list|revoke <id>
   graphview serve [--port N]
 
-Server: --url > GRAPHVIEW_URL > ~/.config/graphview/cli.json > http://127.0.0.1:4317
-Token:  --token > GRAPHVIEW_TOKEN > ~/.config/graphview/cli-token
+--json: every command writes one {schemaVersion:1, ...} object.
+--allow-host: needed to start, resume or retry on a graph whose nodes can run on the host (admin token).
+
+Server: --url > GRAPHVIEW_URL > <config dir>/cli.json > http://127.0.0.1:4317
+Token:  GRAPHVIEW_TOKEN > <config dir>/cli-token (no --token flag: argv leaks into ps and shell history)
+Config dir: GRAPHVIEW_CONFIG_DIR > ~/.config/graphview (shared with token create/list/revoke)
 
 Exit codes: 0 ok, 1 error, 2 usage/validation, 3 needs input, 4 auth, 124 timeout, 130 detached`;

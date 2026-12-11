@@ -4242,6 +4242,7 @@ Do the work now.`;
   }
 
   async function finalizeRoute(name: string, graph: Graph, id: string, rec: NodeRunRec): Promise<void> {
+    await refreshNodeUsage(name, id, rec.conversationId);
     const matching = graph.edges.filter((e) => e.from === id && e.route === rec.route);
     const backs = backEdges(graph).filter((e) => matching.includes(e));
     const forwards = matching.filter((e) => !backs.includes(e));
@@ -4382,17 +4383,24 @@ Do the work now.`;
    * Commits only when the summed view changed, and only while the record still points at that conversation
    * (a fold/pause in between owns the number then).
    */
-  const refreshNodeUsage = async (name: string, nodeId: string, conversationId?: number | null): Promise<void> => {
-    const conv = conversationId ?? (await readRun(name))?.nodes[nodeId]?.conversationId ?? null;
+  const refreshNodeUsage = async (name: string, nodeId: string, conversationId?: number | null, known?: Pick<NodeRunRec, "conversationId" | "usage" | "usageArchived">): Promise<void> => {
+    const conv = conversationId ?? known?.conversationId ?? (await readRun(name))?.nodes[nodeId]?.conversationId ?? null;
     if (conv === null) return;
     const current = await snapshotConversationUsage(conv);
+    // Compare outside the transaction so an unchanged node never opens a commit
+    // (each commit re-normalizes the whole doc). The in-commit re-check below stays
+    // for a record that moved between this read and the commit.
+    const rec = known ?? (await readRun(name))?.nodes[nodeId];
+    if (!rec || rec.conversationId !== conv) return;
+    const summed = sumNodeUsage(normalizeNodeUsage(rec.usageArchived), current);
+    if (rec.usage && JSON.stringify(normalizeNodeUsage(rec.usage)) === JSON.stringify(summed)) return;
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
       const r = d.nodes[nodeId];
       if (!r || r.conversationId !== conv) return;
-      const summed = sumNodeUsage(normalizeNodeUsage(r.usageArchived), current);
-      if (r.usage && JSON.stringify(normalizeNodeUsage(r.usage)) === JSON.stringify(summed)) return;
-      r.usage = summed;
+      const summedNow = sumNodeUsage(normalizeNodeUsage(r.usageArchived), current);
+      if (r.usage && JSON.stringify(normalizeNodeUsage(r.usage)) === JSON.stringify(summedNow)) return;
+      r.usage = summedNow;
     }, ctx);
   };
 
@@ -4401,7 +4409,7 @@ Do the work now.`;
     const doc = await readRun(name);
     if (!doc) return;
     for (const [id, rec] of Object.entries(doc.nodes))
-      if (rec.conversationId !== null) await refreshNodeUsage(name, id, rec.conversationId);
+      if (rec.conversationId !== null) await refreshNodeUsage(name, id, rec.conversationId, rec);
   };
 
   /**
@@ -4797,7 +4805,9 @@ Do the work now.`;
           joinId !== id && (spaces.workspaceOf[joinId] ?? "main") === workspace && ["running", "waiting"].includes(statusOf(joinId)));
         if (process.env.GV_DEBUG_SCHEDULE) console.error("SCHED", JSON.stringify({ statuses: Object.fromEntries(Object.entries(afterFails.nodes).map(([k, v]) => [k, v.status])), pendingJoins: afterFails.pendingJoins, frozen: [...frozen] }));
         // A settle/failure handled above may have pushed the graph past its token stop: re-check before starting nodes.
-        await refreshAllUsage(name);
+        // No second refreshAllUsage here: settled nodes were refreshed as they were handled
+        // (handleSettledSubmission, finalizeRoute) and every other node's usage was mirrored
+        // at the top of this pass; a conversation advancing concurrently is caught next pass.
         if (await enforceTokenStop(name)) {
           await runtime.commit(() => ({ status: "sleeping" as const, checkpoint, signals: [poke] }), context);
           return;

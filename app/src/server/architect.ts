@@ -83,18 +83,26 @@ export async function writeArchitect(projectDir: string, name: string, meta: Arc
   await writeAtomic(metaPath(projectDir, name), JSON.stringify(meta, null, 2) + "\n");
 }
 
+/** Every graph that has Architect state, names only: the graph list needs no meta read (drafts included). */
+export async function listArchitectNames(projectDir: string): Promise<string[]> {
+  try {
+    return (await readdir(join(projectDataDir(projectDir), "graphs"), { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => d.name);
+  } catch { return []; }
+}
+
 /** Every graph that has an Architect, as [name, meta], derived from the data dir (drafts included). */
 export async function listArchitects(projectDir: string): Promise<Array<[string, ArchitectMeta]>> {
-  let names: string[] = [];
-  try {
-    names = (await readdir(join(projectDataDir(projectDir), "graphs"), { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => d.name);
-  } catch { return []; }
   const out: Array<[string, ArchitectMeta]> = [];
-  for (const name of names) {
+  for (const name of await listArchitectNames(projectDir)) {
     const meta = await readArchitect(projectDir, name).catch(() => null);
     if (meta && typeof meta.conversationId === "number") out.push([name, meta]);
   }
   return out;
+}
+
+/** The Architect-side state files of one graph (meta, proposal), for cache invalidation. */
+export function architectStatePaths(projectDir: string, name: string): string[] {
+  return [metaPath(projectDir, name), proposalPath(projectDir, name)];
 }
 
 // ---- diff -----------------------------------------------------------------

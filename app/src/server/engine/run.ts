@@ -1229,6 +1229,8 @@ export interface RunApi {
   startRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
   pauseRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
   runView(name: string): Promise<LiveRunState | null>;
+  /** Same view, kept current by a document watch: a poll of every graph costs no snapshot read. Optional so fakes without it fall back to runView. */
+  sidebarView?(name: string): Promise<LiveRunState | null>;
   watchRun(name: string, listener: (run: LiveRunState | null) => void): Promise<() => Promise<void>>;
   answerQuestion(name: string, node: string, taskId: number, text: string): Promise<boolean>;
   decideHeld(name: string, node: string, taskId: number, allow: boolean): Promise<boolean>;
@@ -5556,6 +5558,66 @@ Do the work now.`;
     };
   };
 
+  /**
+   * Sidebar run views, kept current by one document watch per graph instead of a snapshot on every
+   * poll (the sidebar polls every graph every 5s and only needs status/counts/inbox). The cap only
+   * bounds graphs nobody polls any more: evicting a graph that was just polled would make the next
+   * poll miss it and recreate its watch forever once a project has more graphs than the cap
+   * (17 graphs used to mean 17 misses per poll). The value may trail a commit by one watch
+   * delivery, exactly like the run stream's watchRun.
+   */
+  const SIDEBAR_VIEWS_MAX = 16;
+  const SIDEBAR_VIEW_IDLE_MS = 60_000;
+  type SidebarView = { view: LiveRunState | null; stop: () => Promise<void>; usedAt: number };
+  const sidebarViews = new Map<string, SidebarView>();
+  function trimSidebarViews(now: number): void {
+    while (sidebarViews.size > SIDEBAR_VIEWS_MAX) {
+      const [oldName, old] = sidebarViews.entries().next().value as [string, SidebarView];
+      if (now - old.usedAt < SIDEBAR_VIEW_IDLE_MS) break;
+      sidebarViews.delete(oldName);
+      void old.stop();
+    }
+  }
+  /** Drop a remembered "no run doc" miss (startRun clears it so the new run attaches next poll). */
+  function forgetSidebarMiss(name: string): void {
+    const entry = sidebarViews.get(name);
+    if (entry && entry.view === null) sidebarViews.delete(name);
+  }
+  async function cachedRunView(name: string): Promise<LiveRunState | null> {
+    const now = Date.now();
+    trimSidebarViews(now);
+    const hit = sidebarViews.get(name);
+    if (hit) { hit.usedAt = now; sidebarViews.delete(name); sidebarViews.set(name, hit); return hit.view; }
+    const watch = await harness.watchDoc(RunDoc, name, ctx);
+    // Two polls racing for the same graph: keep one watch, drop the other instead of leaking it.
+    const raced = sidebarViews.get(name);
+    if (raced && raced.view !== null) { if (watch) void watch.stop(); raced.usedAt = now; return raced.view; }
+    // No run doc yet: remember the miss instead of redoing the watch (and snapshot) on every poll.
+    // startRun drops it, so a run started later attaches on the next poll.
+    if (!watch) {
+      if (raced) { raced.usedAt = now; return null; }
+      sidebarViews.set(name, { view: null, stop: async () => {}, usedAt: now });
+      trimSidebarViews(now);
+      return null;
+    }
+    if (raced) sidebarViews.delete(name); // a miss raced this watch: the run doc exists now
+    const entry: SidebarView = { view: toView(normalizeRunDoc(watch.value as RunDocState, projectDir)), stop: () => watch.stop().then(() => {}), usedAt: now };
+    sidebarViews.set(name, entry);
+    trimSidebarViews(now);
+    watch.start(async (call) => {
+      if (call.kind !== "value") return;
+      // A retired doc (reset/forget) must not keep showing the old run: re-read on the next poll.
+      if (call.retired) {
+        if (sidebarViews.get(name) === entry) sidebarViews.delete(name);
+        void entry.stop();
+        return;
+      }
+      entry.view = toView(normalizeRunDoc(call.value as RunDocState, projectDir));
+    });
+    void watch.closed.then(() => { if (sidebarViews.get(name) === entry) sidebarViews.delete(name); });
+    return entry.view;
+  }
+
   /** Irreversible run cleanup. Idempotent: a restart re-runs it from the durable intent. */
   async function cleanupRun(name: string, kind: CleanupIntent["kind"], doc: Pick<RunDocState, "forks"> | undefined) {
     await removeGraphContainers(name);
@@ -5633,6 +5695,7 @@ Do the work now.`;
     },
 
     async startRun(name) {
+      forgetSidebarMiss(name);
       const unrunnable = await unrunnableReason(name);
       if (unrunnable) return { ok: false, error: unrunnable };
       const pendingCleanup = (await readRun(name))?.cleanup;
@@ -5762,6 +5825,8 @@ Do the work now.`;
     },
 
     async runView(name) { return toView(await readRun(name)); },
+
+    async sidebarView(name) { return cachedRunView(name); },
 
     async watchRun(name, listener) {
       // No run doc yet (first run not started): watchDoc returns undefined and a
@@ -6534,6 +6599,8 @@ Do the work now.`;
     cacheStatsForTests: () => ({ lanes: laneCache.size, hooks: hookFired.size, superseded: supersededSeqs.size }),
 
     async close() {
+      for (const entry of sidebarViews.values()) void entry.stop();
+      sidebarViews.clear();
       budgetPauseClosed = true;
       laneCache.clear();
       hookFired.clear();

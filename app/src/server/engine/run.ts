@@ -1134,6 +1134,8 @@ export interface RunApi {
   reconcile(): Promise<void>;
   /** Stop any check processes before the engine/server closes. */
   close(): Promise<void>;
+  /** Test-only: sizes of the process-lifetime caches, for the leak regression tests. */
+  cacheStatsForTests?(): { lanes: number; hooks: number; superseded: number };
   setHarness(h: Harness): void;
   /** Podman-backed lanes for one graph, inspected fresh on every call. */
   containers(name: string): Promise<LaneInspection[] | null>;
@@ -1756,12 +1758,16 @@ export function createRunEngine(opts: RunEngineOptions): {
     return resolved.mounts;
   }
 
-  const laneCache = new Map<string, ReturnType<typeof import("../../shared/lanes.ts").analyzeLanes>>();
+  // One analysis per graph: a graph edit changes the key, and the old shape is replaced instead of
+  // kept forever (a long-lived graph with many edits must not grow this cache).
+  const laneCache = new Map<string, { key: string; lanes: ReturnType<typeof import("../../shared/lanes.ts").analyzeLanes> }>();
   function analyzeLanesCache(graph: Graph): ReturnType<typeof import("../../shared/lanes.ts").analyzeLanes> {
-    const key = `${graph.name}\0${JSON.stringify(graph.nodes.map((n) => n.id))}\0${JSON.stringify(graph.edges)}`;
-    let hit = laneCache.get(key);
-    if (!hit) laneCache.set(key, hit = analyzeLanes(graph));
-    return hit;
+    const key = `${JSON.stringify(graph.nodes.map((n) => n.id))}\0${JSON.stringify(graph.edges)}`;
+    const hit = laneCache.get(graph.name);
+    if (hit?.key === key) return hit.lanes;
+    const lanes = analyzeLanes(graph);
+    laneCache.set(graph.name, { key, lanes });
+    return lanes;
   }
 
   /** Keep secrets out of commits: ignore .graph/container.env in the host repo when it is used. */
@@ -1818,6 +1824,18 @@ export function createRunEngine(opts: RunEngineOptions): {
   // Called only AFTER the commit that sets the status being announced (markDone/failNode run inside a tx).
   // Deduped per graph/node/event/seq in-process; terminal events also persist (seq,event) on the rec.
   const hookFired = new Set<string>();
+  const HOOK_FIRED_MAX = 10_000;
+  function markHookFired(key: string): void {
+    hookFired.add(key);
+    // Insertion order: the oldest attempt's event goes first, so one busy graph cannot grow forever.
+    if (hookFired.size > HOOK_FIRED_MAX) hookFired.delete(hookFired.values().next().value!);
+  }
+  /** Drop every in-memory cache entry of one graph (forgotten, finished or reset). */
+  function evictGraphCaches(name: string): void {
+    laneCache.delete(name);
+    for (const key of hookFired) if (key.startsWith(`${name}\0`)) hookFired.delete(key);
+    for (const key of supersededSeqs.keys()) if (key.startsWith(`${name}/`)) supersededSeqs.delete(key);
+  }
   // Spawn-and-forget notify webhook: the URL is re-read per fire (presence = enabled);
   // the POST is never awaited by the scheduler, only tracked so tests can drain it.
   const notifyStore = opts.credentialStore ?? new FileCredentialStore();
@@ -1850,8 +1868,8 @@ export function createRunEngine(opts: RunEngineOptions): {
       // Terminal events persist their (seq,event) on the rec before firing, so a restart cannot
       // re-fire them; the in-memory set above stays the fast path within one process.
       if (event === "node_done" || event === "node_failed") {
-        if (rec.terminalHook?.seq === rec.seq && rec.terminalHook.event === event) { hookFired.add(key); return; }
-        hookFired.add(key);
+        if (rec.terminalHook?.seq === rec.seq && rec.terminalHook.event === event) { markHookFired(key); return; }
+        markHookFired(key);
         const persisted = await harness.commit(async (tx) => {
           const r = (await runDoc(tx, name)).nodes[nodeId];
           if (!r || r.seq !== rec.seq || r.status !== rec.status) return false;
@@ -1861,7 +1879,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         }, ctx).catch(() => true); // fail-open: a lost persist must not swallow the hook
         if (!persisted) return;
       } else {
-        hookFired.add(key);
+        markHookFired(key);
       }
       // Notify webhook, same post-commit + status-guarded + deduped seam as the hooks:
       // the single choke point every markDone site (submit join condition milestone) and
@@ -5786,6 +5804,7 @@ Do the work now.`;
         if (laneKeyGraph(key) === name) { await handle.remove().catch(() => {}); laneHandles.delete(key); }
       }
       locks.delete(name);
+      evictGraphCaches(name);
     },
 
     async finishGraph(name, force) {
@@ -5819,6 +5838,7 @@ Do the work now.`;
       }, ctx);
       // The run's conversations are no longer live: release their file roots (a reopen re-sets them on start).
       for (const rec of Object.values(current?.nodes ?? doc.nodes)) dropConversationRoots(rec.conversationId);
+      evictGraphCaches(name);
       return { ok: true, previousStatus: previous, ...(!cleanup.ok ? { warning: cleanup.error } : {}) };
     },
 
@@ -5852,6 +5872,7 @@ Do the work now.`;
           if (hasLock) await tx.retireDoc(LockDoc, name);
         }, ctx);
       }
+      evictGraphCaches(name);
       return { ok: true, previousStatus: previous, ...(!cleanup.ok ? { warning: cleanup.error } : {}) };
     },
 
@@ -5899,7 +5920,12 @@ Do the work now.`;
       return removed;
     },
 
+    cacheStatsForTests: () => ({ lanes: laneCache.size, hooks: hookFired.size, superseded: supersededSeqs.size }),
+
     async close() {
+      laneCache.clear();
+      hookFired.clear();
+      supersededSeqs.clear();
       for (const timer of resumeTimers.values()) clearTimeout(timer);
       resumeTimers.clear();
       for (const group of [...activeCheckGroups.values()]) group.stop();

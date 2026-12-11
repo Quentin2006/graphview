@@ -937,7 +937,9 @@ const cdThenWrite = (command: string): boolean => {
   const m = CD_OUTSIDE.exec(command);
   return !!m && WRITE_CMD.test(command.slice(m.index + m[0].length));
 };
-const HOLD = /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b|curl[^|;&]*\|\s*(sudo\s+)?(ba)?sh\b|wget[^|;&]*\|\s*(ba)?sh\b|\bnpm\s+publish\b/;
+// A single pipe (not `||`) into a shell or scripting interpreter runs whatever the left side prints,
+// whatever fetched it, so every source is held. Publishing is irreversible, so all package managers are.
+const HOLD = /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b|(?<!\|)\|(?!\|)\s*(?:sudo\s+)?(?:\S*\/)?(?:(?:ba|z|da|a|k)?sh|python[0-9.]*|node|deno|bun|perl|ruby|php)\b|\b(npm|pnpm|yarn|bun)\s+publish\b/;
 const LOCK = /\b(npm|pnpm|yarn|bun)\s+(install|ci|publish|test|run\s+build|run\s+test)\b|\bnpx\s+(?:--yes\s+)?prisma\s+(migrate|db)\b|\bdocker(\s+compose)?\s+/;
 const SHELL_WRAP = /(?:^|[\s;&|`(])(?:(?:bash|sh|zsh|dash)\s+-c|eval)\s+(['"])([\s\S]*?)\1/i;
 
@@ -5957,12 +5959,22 @@ Do the work now.`;
       const discardConv = rec.conversationId !== null && finalConv !== rec.conversationId ? rec.conversationId : null;
       const foldedMain = discardConv !== null ? await foldedArchivedUsage(name, node, discardConv) : null;
       const childFolds = new Map<string, NodeUsage>();
+      const resetChildren: Array<[string, NodeRunRec]> = [];
       if (graph && ["done", "failed", "needs-user"].includes(rec.status)) {
         for (const e of withoutBackEdges(graph).edges) {
           const child = doc.nodes[e.to];
-          if (e.from === node && child?.kind === "condition" && child.conversationId !== null)
+          if (e.from !== node || child?.kind !== "condition") continue;
+          if (child.conversationId !== null)
             childFolds.set(e.to, await foldedArchivedUsage(name, e.to, child.conversationId));
+          if (child.status !== "running" && !child.loopPending) resetChildren.push([e.to, child]);
         }
+      }
+      // The commit below reopens these conditions and drops their conversation ids; a conversation
+      // that is still live (a check failure leaves a condition waiting mid-turn) must be stopped first.
+      for (const [id, child] of resetChildren) {
+        if (child.conversationId === null) continue;
+        markSuperseded(name, id, child.seq);
+        await abortConversation(child);
       }
       const retryModelKey = model && typeof model !== "string" ? formatModel(model) : null;
       // A parking commit can land between the snapshot above and this commit (the resolver is parked
@@ -5987,6 +5999,9 @@ Do the work now.`;
             const childFold = childFolds.get(e.to);
             if (childFold) { child.usageArchived = childFold; child.usage = childFold; }
             reuseConversation(child, null);
+            // A new submission: the aborted conversation's seq was superseded above.
+            child.seq += 1;
+            child.notifyKey = `node.${e.to}.${child.seq}`;
             child.submitted = false;
             child.inputsMerged = false;
             child.mergeConflict = null;

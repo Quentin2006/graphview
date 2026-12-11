@@ -5,7 +5,7 @@ import { serveStatic } from "@hono/node-server/serve-static";
 import { basename, join, resolve } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readdir, rename, rm, stat, utimes } from "node:fs/promises";
-import { loadGraph, validateGraph } from "../shared/validate.ts";
+import { loadGraph, stripGlobalRunSettings, validateGraph } from "../shared/validate.ts";
 import type { Graph } from "../shared/types.ts";
 import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runstate.ts";
 import { readJson, writeAtomic } from "./fsutil.ts";
@@ -609,7 +609,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         try { source = await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")); }
         catch (e) { return c.json({ errors: [`graph files are unreadable: ${(e as Error).message}`] }, 422); }
         if (!source) return c.json({ errors: ["no such graph"] }, 404);
-        const src = loadGraph(source).graph;
+        const src = stripGlobalRunSettings(source);
         return allocate(async () => {
           const wanted = wantedName ?? (sanitizeName(`${name}-copy`) || `${name}-copy`);
           const newName = uniqueName(wanted, await graphNames());
@@ -647,7 +647,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       let wanted = unreservedSlug(sanitizeName(fromName) || sanitizeName(fromGoal) || "imported-graph");
       return allocate(async () => {
         const newName = uniqueName(wanted, await graphNames());
-        const checked = validateGraph({ ...loadGraph(rec).graph, name: newName });
+        const checked = validateGraph({ ...stripGlobalRunSettings(rec), name: newName });
         if (!checked.ok) return c.json({ errors: checked.errors }, 400);
         const title = humanizeGraphId(newName);
         const destDir = join(projectDir, ".graph", newName);

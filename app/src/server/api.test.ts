@@ -298,6 +298,45 @@ describe("API", () => {
     expect(imported.nodes[0].raiseAfter).toBeUndefined();
   });
 
+  it("POST duplicate and import tolerate nested global Run settings but still reject other removed fields", async () => {
+    const postImport = (body: unknown) => app.request("/api/graphs/import", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+    const child = { name: "child", goal: "g", version: 1,
+      nodes: [{ id: "leaf", title: "leaf", prompt: "p", input: { files: [] }, output: { files: ["sub.md"], summary: true } }],
+      edges: [], raiseAfter: 3 };
+    const nested = { name: "nested-graph", goal: "g", version: 1, checkTimeoutSec: 30,
+      nodes: [{ id: "sub", title: "sub", prompt: "", input: { files: [] }, output: { files: ["sub.md"], summary: true },
+        kind: "subgraph", subgraph: { graph: child, exits: [{ node: "leaf" }] } }],
+      edges: [] };
+
+    const imp = await postImport({ graph: nested });
+    expect(imp.status).toBe(201);
+    const imported = JSON.parse(readFileSync(join(dir, `.graph/${(await imp.json()).name}/graph.json`), "utf8"));
+    expect(imported.checkTimeoutSec).toBeUndefined();
+    expect(imported.nodes.map((n: any) => n.id)).toContain("sub--leaf");
+    expect(imported.nodes.some((n: any) => n.raiseAfter !== undefined)).toBe(false);
+
+    mkdirSync(join(dir, ".graph/nested-graph"), { recursive: true });
+    writeFileSync(join(dir, ".graph/nested-graph/graph.json"), JSON.stringify(nested));
+    const dup = await app.request("/api/graphs/nested-graph/duplicate", {
+      method: "POST", headers: { "content-type": "application/json" }, body: "{}",
+    });
+    expect(dup.status).toBe(201);
+    const copy = JSON.parse(readFileSync(join(dir, ".graph/nested-graph-copy/graph.json"), "utf8"));
+    expect(copy.checkTimeoutSec).toBeUndefined();
+    expect(copy.nodes.some((n: any) => n.raiseAfter !== undefined)).toBe(false);
+
+    // Only Run settings are dropped: review and milestone still fail validation rather than being silently lost.
+    const g = JSON.parse(readFileSync(join(dir, ".graph/recipe-app-v1/graph.json"), "utf8"));
+    const reviewed = await postImport({ graph: { ...g, name: "reviewed-graph", nodes: [{ ...g.nodes[0], review: true }, ...g.nodes.slice(1)] } });
+    expect(reviewed.status).toBe(400);
+    expect((await reviewed.json()).errors.join()).toMatch(/"review" was removed/);
+    const milestone = await postImport({ graph: { ...g, name: "milestone-graph", nodes: [{ ...g.nodes[0], milestone: { approve: true } }, ...g.nodes.slice(1)] } });
+    expect(milestone.status).toBe(400);
+    expect((await milestone.json()).errors.join()).toMatch(/"milestone" was removed/);
+  });
+
   it("POST /graphs/import/url fetches, validates and writes only valid graphs", async () => {
     const good = JSON.parse(readFileSync(join(dir, ".graph/recipe-app-v1/graph.json"), "utf8"));
     good.name = "from-url-graph";

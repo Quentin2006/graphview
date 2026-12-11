@@ -1385,39 +1385,61 @@ export interface LoadedGraph {
 export function loadGraph(raw: unknown): LoadedGraph {
   const graph = structuredClone(raw) as Graph;
   if (!isObj(graph)) return { graph };
-  const g = graph as unknown as Record<string, unknown>;
-  for (const k of GLOBAL_ONLY_FIELDS) delete g[k];
   const found: string[] = [];
-  for (const n of Array.isArray(g.nodes) ? g.nodes : []) {
-    if (!isObj(n)) continue;
-    const id = typeof n.id === "string" ? n.id : "?";
-    for (const k of GLOBAL_ONLY_FIELDS) delete n[k];
-    delete n.review;
-    if (isObj(n.milestone)) {
-      delete n.milestone.approve;
-      delete n.milestone.scope;
-      if (Object.keys(n.milestone).length === 0) delete n.milestone;
-    }
-    if (n.kind === "command" || n.command !== undefined) found.push(`command node "${id}"`);
-    if (n.timeoutSec !== undefined) found.push(`timeoutSec on "${id}"`);
-    for (const f of REMOVED_ROUTE_FIELDS)
-      if (n[f] !== undefined) found.push(`${f} on "${id}"`);
-    const routes = isObj(n.condition) && Array.isArray(n.condition.routes) ? n.condition.routes : [];
-    for (const r of routes) {
-      if (!isObj(r)) continue;
-      if (r.exitCodes !== undefined) found.push(`exitCodes on route "${String(r.name)}" of "${id}"`);
-      if (r.match !== undefined) found.push(`match on route "${String(r.name)}" of "${id}"`);
-    }
-  }
-  for (const e of Array.isArray(g.edges) ? g.edges : []) {
-    if (!isObj(e)) continue;
-    for (const f of REMOVED_ROUTE_FIELDS)
-      if (e[f] !== undefined) found.push(`${f} on edge ${String(e.from)} → ${String(e.to)}`);
-  }
+  cleanGraph(graph as unknown as Record<string, unknown>, found);
   if (!found.length) return { graph };
   const shown = found.slice(0, 4).join(", ") + (found.length > 4 ? `, and ${found.length - 4} more` : "");
   return {
     graph,
     legacy: `This graph uses features that no longer exist (${shown}). It is shown read-only and cannot be run; ask the Architect to rebuild it.`,
   };
+}
+
+/**
+ * Drop removed fields from a graph and its subgraph children, in place, recording legacy features in `found`.
+ * `full` also drops review and milestone.approve/scope; import and duplicate pass false so those still fail validation.
+ */
+function cleanGraph(g: Record<string, unknown>, found: string[], prefix = "", full = true): void {
+  for (const k of GLOBAL_ONLY_FIELDS) delete g[k];
+  for (const n of Array.isArray(g.nodes) ? g.nodes : []) {
+    if (!isObj(n)) continue;
+    const id = prefix + (typeof n.id === "string" ? n.id : "?");
+    for (const k of GLOBAL_ONLY_FIELDS) delete n[k];
+    if (full) {
+      delete n.review;
+      if (isObj(n.milestone)) {
+        delete n.milestone.approve;
+        delete n.milestone.scope;
+        if (Object.keys(n.milestone).length === 0) delete n.milestone;
+      }
+      if (n.kind === "command" || n.command !== undefined) found.push(`command node "${id}"`);
+      if (n.timeoutSec !== undefined) found.push(`timeoutSec on "${id}"`);
+      for (const f of REMOVED_ROUTE_FIELDS)
+        if (n[f] !== undefined) found.push(`${f} on "${id}"`);
+      const routes = isObj(n.condition) && Array.isArray(n.condition.routes) ? n.condition.routes : [];
+      for (const r of routes) {
+        if (!isObj(r)) continue;
+        if (r.exitCodes !== undefined) found.push(`exitCodes on route "${String(r.name)}" of "${id}"`);
+        if (r.match !== undefined) found.push(`match on route "${String(r.name)}" of "${id}"`);
+      }
+    }
+    if (isObj(n.subgraph) && isObj(n.subgraph.graph)) cleanGraph(n.subgraph.graph as Record<string, unknown>, found, `${id} › `, full);
+  }
+  if (!full) return;
+  for (const e of Array.isArray(g.edges) ? g.edges : []) {
+    if (!isObj(e)) continue;
+    for (const f of REMOVED_ROUTE_FIELDS)
+      if (e[f] !== undefined) found.push(`${f} on edge ${prefix}${String(e.from)} → ${String(e.to)}`);
+  }
+}
+
+/**
+ * Old-graph tolerance for import and duplicate: drop global Run-setting fields only, recursively, so a graph
+ * saved before the validator rejected them still imports. Other removed fields (review, milestone, command...)
+ * are left in place and still rejected by validateGraph.
+ */
+export function stripGlobalRunSettings<T>(graph: T): T {
+  const g = structuredClone(graph) as Record<string, unknown>;
+  if (isObj(g)) cleanGraph(g, [], "", false);
+  return g as T;
 }

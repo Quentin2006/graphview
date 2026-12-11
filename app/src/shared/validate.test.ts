@@ -1193,6 +1193,20 @@ describe("loadGraph", () => {
     expect(errs(loadGraph(raw).graph)).toEqual([]);
   });
 
+  it("drops global Run-setting fields inside subgraph child graphs too", () => {
+    const child = { ...base([{ ...node("leaf", [], ["sub.md"]), raiseAfter: 3 } as any], []), checkTimeoutSec: 30 };
+    const parent = base([{
+      id: "sub", title: "sub", prompt: "", input: { files: [] }, output: { files: ["sub.md"], summary: true },
+      kind: "subgraph", subgraph: { graph: child, exits: [{ node: "leaf" }] },
+    } as any], []);
+    expect(errs({ ...parent, checkTimeoutSec: 30 }).join("\n")).toMatch(/is a global Run setting/); // invalid as a new proposal
+    const g = loadGraph({ ...parent, checkTimeoutSec: 30 }).graph as any;
+    expect(g.checkTimeoutSec).toBeUndefined();
+    expect(g.nodes[0].subgraph.graph.checkTimeoutSec).toBeUndefined();
+    expect(g.nodes[0].subgraph.graph.nodes[0].raiseAfter).toBeUndefined();
+    expect(errs(g)).toEqual([]);
+  });
+
   it("flags command nodes, timeoutSec, exitCodes and match as legacy with a reason, keeping them for display", () => {
     const command = { ...node("t", [], ["t.md"]), kind: "command", command: "npm test", timeoutSec: 30 };
     const cond = condN("c", { routes: [{ name: "pass", description: "d", exitCodes: [0] }, { name: "fail", description: "d", match: "x" }] });

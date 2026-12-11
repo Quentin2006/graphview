@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StewardService } from "./steward.ts";
 import { healthScan } from "./healthscan.ts";
+import { projectId } from "./engine/paths.ts";
 import { createApp } from "./app.ts";
 
 let configDir: string; let projectDir: string; let service: StewardService;
@@ -50,3 +51,83 @@ describe("StewardService report-only scans", () => {
     await app.close();
   });
 });
+
+describe("healthScan", () => {
+  it("reports no TODO finding on a clean repo", async () => {
+    const result = await healthScan(projectDir, ["todo-density"]);
+    expect(result.findings).toEqual([]);
+  });
+
+  it("counts a rename once, by its new path", async () => {
+    const git = (args: string[]) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@localhost.invalid", ...args], { cwd: projectDir });
+    writeFileSync(join(projectDir, "old-name.txt"), "content\n");
+    git(["add", "old-name.txt"]); git(["commit", "-qm", "add"]);
+    git(["mv", "old-name.txt", "new-name.txt"]);
+    const result = await healthScan(projectDir, ["git-dirty"]);
+    expect(result.dirtyPaths).toEqual(["new-name.txt"]);
+    expect(result.findings).toEqual([expect.objectContaining({ id: "git-dirty", count: 1 })]);
+  });
+
+  it("reports an old pending proposal, not an empty state dir", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "gv-steward-data-"));
+    const old = process.env.GRAPHVIEW_DATA_DIR; process.env.GRAPHVIEW_DATA_DIR = dataDir;
+    try {
+      const graphs = join(dataDir, projectId(projectDir), "graphs");
+      const pending = join(graphs, "pending-graph"); mkdirSync(pending, { recursive: true });
+      writeFileSync(join(pending, "proposal.json"), "{}");
+      const tenDaysAgo = new Date(Date.now() - 10 * 86400000);
+      utimesSync(join(pending, "proposal.json"), tenDaysAgo, tenDaysAgo);
+      mkdirSync(join(graphs, "empty-graph"), { recursive: true });
+
+      const result = await healthScan(projectDir, ["stale-drafts"]);
+      expect(result.findings).toEqual([expect.objectContaining({ id: "stale-drafts", path: "pending-graph", count: 10 })]);
+
+      utimesSync(join(pending, "proposal.json"), new Date(), new Date());
+      expect((await healthScan(projectDir, ["stale-drafts"])).findings).toEqual([]);
+    } finally {
+      if (old === undefined) delete process.env.GRAPHVIEW_DATA_DIR; else process.env.GRAPHVIEW_DATA_DIR = old;
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("StewardService scheduling", () => {
+  it("does not scan early when the interval exceeds the timer cap", async () => {
+    const cap = 2_147_483_647;
+    const intervalMs = 43200 * 60_000;
+    const t0 = new Date("2026-01-01T00:00:00Z");
+    let now = t0; let engineCalls = 0;
+    const timers: Array<{ cb: () => void; ms: number }> = [];
+    service = new StewardService({
+      dir: configDir,
+      engineFor: async () => { engineCalls++; return { projectDir }; },
+      now: () => now,
+      setTimer: (cb, ms) => { const t = { cb, ms }; timers.push(t); return t; },
+      clearTimer: () => {},
+    });
+    const pid = "project-long";
+    await service.set(pid, { ...config(pid), enabled: true, schedule: { type: "interval", everyMinutes: 43200 } });
+    expect(timers).toHaveLength(1);
+    expect(timers[0]!.ms).toBe(cap);
+
+    now = new Date(now.getTime() + cap);
+    timers[0]!.cb();
+    expect(engineCalls).toBe(0);
+    expect(await service.scans(pid)).toEqual([]);
+    expect(timers).toHaveLength(2);
+    expect(timers[1]!.ms).toBe(intervalMs - cap);
+
+    now = new Date(t0.getTime() + intervalMs);
+    timers[1]!.cb();
+    await waitFor(async () => (await service.scans(pid)).length === 1);
+    expect(engineCalls).toBe(1);
+  });
+});
+
+async function waitFor(check: () => Promise<boolean>): Promise<void> {
+  for (let i = 0; i < 200; i++) {
+    if (await check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error("timed out waiting for condition");
+}

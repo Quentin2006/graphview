@@ -3,8 +3,7 @@ import { promisify } from "node:util";
 import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { stewardDetail, stewardFingerprint, type StewardFinding } from "../shared/steward.ts";
-import { listArchitectNames, readProposal } from "./architect.ts";
-import { projectDataDir } from "./engine/paths.ts";
+import { architectStatePaths, listArchitectNames } from "./architect.ts";
 import { searchFiles } from "./engine/confined.ts";
 
 const exec = promisify(execFile);
@@ -13,17 +12,36 @@ export interface HealthScanResult { headSha: string; branch: string; dirtyPaths:
 export async function healthScan(projectDir: string, checks: readonly string[], runView?: (name: string) => Promise<{status?: string} | null>): Promise<HealthScanResult> {
   const git = async (args: string[]) => exec("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], { cwd: projectDir, timeout: 15_000, maxBuffer: 1024 * 1024 });
   const [{ stdout: head }, { stdout: branch }, { stdout: status }] = await Promise.all([git(["rev-parse", "HEAD"]), git(["branch", "--show-current"]), git(["status", "--porcelain=v1", "-z"])]);
-  const paths = status.split("\0").filter(Boolean).map((s) => stewardDetail(s.slice(3))).filter(Boolean);
-  const dirtyPaths = [...new Set(paths)].slice(0, cap);
-  const truncated = paths.length > cap;
+  // -z rename/copy entries are two NUL tokens: "XY <new>\0<old>\0". Keep the new path, skip the old.
+  const tokens = status.split("\0");
+  const paths: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (!token) continue;
+    paths.push(stewardDetail(token.slice(3)));
+    const code = token.slice(0, 2);
+    if (code.includes("R") || code.includes("C")) i++;
+  }
+  const unique = [...new Set(paths.filter(Boolean))];
+  const dirtyPaths = unique.slice(0, cap);
+  const truncated = unique.length > cap;
   const findings: StewardFinding[] = [];
-  if (checks.includes("git-dirty") && paths.length) findings.push({ id: "git-dirty", severity: "warn", count: paths.length, detail: `${paths.length}${truncated ? "+" : ""} changed paths in working tree` });
+  if (checks.includes("git-dirty") && unique.length) findings.push({ id: "git-dirty", severity: "warn", count: unique.length, detail: `${unique.length}${truncated ? "+" : ""} changed paths in working tree` });
   if (checks.includes("stale-drafts")) {
     const now = Date.now();
     for (const name of await listArchitectNames(projectDir)) {
-      const ageDays = (now - (await stat(join(projectDataDir(projectDir), "graphs", name)).then((s) => s.mtimeMs).catch(() => now))) / 86400000;
+      const [meta, proposal] = architectStatePaths(projectDir, name);
+      // Age a pending proposal by its own file (writing it does not touch the directory mtime).
+      const pending = await stat(proposal).then((s) => s.mtimeMs).catch(() => null);
+      // No proposal: only a real draft (Architect state, no graph.json) can go stale; an empty state dir cannot.
+      const active = pending ?? await stat(meta).then((s) => s.mtimeMs).catch(() => null);
+      if (active === null) continue;
+      if (pending === null && await stat(join(projectDir, ".graph", name, "graph.json")).then(() => true).catch(() => false)) continue;
+      const ageDays = Math.floor((now - active) / 86400000);
       if (ageDays < 7) continue;
-      if (!(await readProposal(projectDir, name).catch(() => null))) findings.push({ id: "stale-drafts", severity: "info", path: name, count: Math.floor(ageDays), detail: `Draft has been inactive for ${Math.floor(ageDays)} days` });
+      findings.push(pending !== null
+        ? { id: "stale-drafts", severity: "info", path: name, count: ageDays, detail: `Pending proposal has been waiting for ${ageDays} days` }
+        : { id: "stale-drafts", severity: "info", path: name, count: ageDays, detail: `Draft has been inactive for ${ageDays} days` });
     }
   }
   if (checks.includes("failed-runs") && runView) {
@@ -36,7 +54,8 @@ export async function healthScan(projectDir: string, checks: readonly string[], 
   let todoCount = 0;
   if (checks.includes("todo-density")) {
     const hits = await searchFiles(projectDir, "\\b(TODO|FIXME)\\b", { regex: true, ignoreCase: true }).catch(() => "");
-    todoCount = hits ? hits.split("\n").filter((line) => line && !line.startsWith("…")).length : 0;
+    // searchFiles returns the literal "(no matches)" sentinel when nothing matched.
+    todoCount = hits && hits !== "(no matches)" ? hits.split("\n").filter((line) => line && !line.startsWith("…")).length : 0;
     if (todoCount) findings.push({ id: "todo-density", severity: todoCount >= 20 ? "warn" : "info", count: todoCount, detail: `${todoCount} TODO or FIXME markers found` });
   }
   const fingerprint = stewardFingerprint(head.trim(), dirtyPaths, [], findings.map((f) => `${f.id}:${f.path ?? ""}`));

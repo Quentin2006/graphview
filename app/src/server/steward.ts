@@ -1,10 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { copyFile, mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { nextRunAfter, automationDateKey, type AutomationSchedule } from "../shared/automations.ts";
+import { nextRunAfter } from "../shared/automations.ts";
 import { checkStewardConfig, STEWARD_MAX_DISMISSED, STEWARD_MAX_HISTORY, type StewardConfig, type StewardScanRecord, type StewardState } from "../shared/steward.ts";
 import { configDir } from "./engine/paths.ts";
-import { runSettings } from "./engine/settings.ts";
 import { readJson, writeAtomic } from "./fsutil.ts";
 import { healthScan } from "./healthscan.ts";
 
@@ -53,11 +52,17 @@ export class StewardService {
     this.#state = { version: 1, projects, scans: keptScans, dismissed: raw.dismissed.slice(-STEWARD_MAX_DISMISSED) as StewardState["dismissed"] };
   }
   async #save(): Promise<void> { await mkdir(dirname(this.path), { recursive: true }); await writeAtomic(this.path, JSON.stringify(this.#state, null, 2) + "\n"); }
-  #arm(config: StewardConfig): void {
+  #arm(config: StewardConfig, next = nextRunAfter(config.schedule, this.#now())): void {
     const old = this.#timers.get(config.projectId); if (old !== undefined) this.#clear(old); this.#timers.delete(config.projectId);
     if (this.#closed || !config.enabled) return;
-    const due = Math.max(1, nextRunAfter(config.schedule, this.#now()).getTime() - this.#now().getTime());
-    const h = this.#set(() => { this.#timers.delete(config.projectId); void this.runNow(config.projectId, "schedule").catch(() => {}).finally(() => { const c = this.#state.projects[config.projectId]; if (c) this.#arm(c); }); }, Math.min(due, MAX_TIMER_MS));
+    const due = Math.max(1, next.getTime() - this.#now().getTime());
+    const h = this.#set(() => {
+      this.#timers.delete(config.projectId);
+      const current = this.#state.projects[config.projectId]; if (!current) return;
+      // A wake capped at MAX_TIMER_MS is not a due scan: keep the same due time and wait out the remainder.
+      if (this.#now().getTime() < next.getTime()) { this.#arm(current, next); return; }
+      void this.runNow(config.projectId, "schedule").catch(() => {}).finally(() => { const c = this.#state.projects[config.projectId]; if (c) this.#arm(c); });
+    }, Math.min(due, MAX_TIMER_MS));
     if (h && typeof (h as {unref?: unknown}).unref === "function") (h as {unref: () => void}).unref(); this.#timers.set(config.projectId, h);
   }
   close(): void { this.#closed = true; for (const h of this.#timers.values()) this.#clear(h); this.#timers.clear(); }

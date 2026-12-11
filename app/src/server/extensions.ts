@@ -32,24 +32,35 @@ export function defaultBuiltinExtensionsDir(): string | undefined {
   return fileURLToPath(new URL("../../extensions/", import.meta.url));
 }
 
-/** sha256 over the sorted relative paths and bytes of every regular file in an extension. */
+/** sha256 over the sorted relative paths and bytes (or link targets) of everything in an extension. */
 async function extensionDigest(dir: string, realDir: string): Promise<string> {
   const files: string[] = [];
   const walk = async (rel: string): Promise<void> => {
     for (const entry of await readdir(join(dir, rel), { withFileTypes: true })) {
-      const child = join(rel, entry.name);
+      // "/" keeps the digest keys identical on every OS, not just POSIX.
+      const child = rel ? `${rel}/${entry.name}` : entry.name;
       if (entry.isDirectory()) await walk(child);
-      else if (entry.isFile()) files.push(child);
+      else if (entry.isFile() || entry.isSymbolicLink()) files.push(child);
     }
   };
   await walk("");
   const hash = createHash("sha256");
   for (const rel of files.sort()) {
-    // Read the resolved path, never the checked one, so a swapped symlink cannot change what is hashed.
     const path = join(dir, rel);
+    const stat = await lstat(path);
+    if (stat.isSymbolicLink()) {
+      const target = await readlink(path);
+      const real = await realpath(path).catch(() => undefined);
+      // Pin the link target, but never let a link reach outside the extension it belongs to.
+      if (!within(realDir, resolve(dirname(path), target)) || (real !== undefined && !within(realDir, real))) {
+        throw new Error(`extension symlink escapes its directory: ${rel}`);
+      }
+      hash.update(`${rel}\0link\0${target}\0`);
+      continue;
+    }
+    // Read the resolved path, never the checked one, so a swapped symlink cannot change what is hashed.
     const real = await realpath(path).catch(() => undefined);
-    const stat = real ? await lstat(real).catch(() => undefined) : undefined;
-    if (real && stat?.isFile() && within(realDir, real)) {
+    if (real && within(realDir, real)) {
       const bytes = await readFile(real);
       hash.update(`${rel}\0file\0${bytes.byteLength}\0`).update(bytes);
     } else {

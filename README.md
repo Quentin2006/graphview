@@ -114,6 +114,8 @@ Settings -> Appearance offers four schemes: **System** follows your OS light/dar
   - `customEndpoints`: custom endpoints (`id`, `name`, `baseUrl`, `api`, `keyless`, and `models[]` with an optional `images` flag).
   - `prBackend`: the per-node PR backend, `auto`, `github` or `local` (default `auto`: GitHub PRs when the project has a GitHub remote and `gh` is signed in, otherwise PRs recorded locally).
   - `hostReview`: how a risky host command escalates, `ask` or `auto` (default `ask`: it waits for you; `auto` asks a reviewer model first).
+  - `extensionsEnabled`: turns extension discovery and trust on (default `false`); `GRAPHVIEW_EXTENSIONS=0` disables it regardless.
+  - `allowHostExtensions`: lets enabled extensions request host-level capabilities instead of staying inside a node's container (default `false`).
   - `workers`: remote worker machines (`id`, `label`, `dest` as `[user@]host`, `enabled`, `maxLanes` 1–8); absent or empty means local only.
   - `run`: a partial object holding only the non-default global run settings (see Settings → Run limits); a key that is absent means its default.
 

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -49,6 +50,42 @@ describe("ExtensionStore", () => {
     const [changed] = await s.list(project);
     expect(changed!.digest).not.toBe(entry!.digest);
     expect(changed!.enabled).toBe(false);
+  });
+
+  it("pins symlinks by target, so repointing one drops trust", async () => {
+    const dir = projectExt();
+    writeFileSync(join(dir, "tool.sh"), "echo v1\n");
+    symlinkSync("tool.sh", join(dir, "run.sh"));
+    const s = store();
+    const [entry] = await s.list(project);
+    await s.setProjectTrust(project, "sample", entry!.digest, true);
+    expect(await s.list(project)).toMatchObject([{ enabled: true }]);
+    rmSync(join(dir, "run.sh"));
+    symlinkSync("other.sh", join(dir, "run.sh"));
+    const [changed] = await s.list(project);
+    expect(changed!.digest).not.toBe(entry!.digest);
+    expect(changed!.enabled).toBe(false);
+  });
+
+  it("rejects symlinks that escape the extension directory", async () => {
+    const dir = projectExt();
+    const outside = join(root, "outside.sh");
+    writeFileSync(outside, "echo outside\n");
+    symlinkSync(outside, join(dir, "escape.sh"));
+    expect(await store().list(project)).toEqual([]);
+  });
+
+  it("keys the digest with / on every OS", async () => {
+    const dir = projectExt();
+    mkdirSync(join(dir, "nested"));
+    writeFileSync(join(dir, "nested", "tool.sh"), "echo hi\n");
+    const [entry] = await store().list(project);
+    const hash = createHash("sha256");
+    for (const rel of ["extension.json", "nested/tool.sh"].sort()) {
+      const bytes = readFileSync(join(dir, rel));
+      hash.update(`${rel}\0file\0${bytes.byteLength}\0`).update(bytes);
+    }
+    expect(entry!.digest).toBe(hash.digest("hex"));
   });
 
   it("ignores malformed manifests and symlinked extension folders", async () => {

@@ -632,4 +632,17 @@ setTimeout(() => process.exit(0), 500);
       "mkdir a && cd /tmp", "cd ..hidden && mkdir x", "echo cd /tmp && echo mkdir x",
     ]) expect(classify(cmd).block, cmd).toBeUndefined();
   });
+
+  it("blocks outside writes through redirection, other writers and home paths", () => {
+    for (const cmd of [
+      "echo hi > /tmp/out", "echo hi >> ../out", "echo hi > \"$HOME/out\"",
+      "dd if=/dev/zero of=/tmp/x", "sed -i s/a/b/ /etc/passwd",
+      "chmod 777 /etc/hosts", "truncate -s 0 /etc/hosts", "install x /usr/local/bin/y",
+      "tar -xf a.tgz -C /", "cp a $HOME/b", "mv a ~/b", "cd /tmp && echo hi > out",
+    ]) expect(classify(cmd).block, cmd).toMatch(/outside the project/);
+    for (const cmd of [
+      "cp /etc/hosts ./h", "echo hi > /dev/null", "echo hi > out", "echo hi 2>&1",
+      "sed s/a/b/ /etc/passwd", "tar -xf a.tgz", "cat /etc/passwd", "chmod 777 ./x",
+    ]) expect(classify(cmd).block, cmd).toBeUndefined();
+  });
 });

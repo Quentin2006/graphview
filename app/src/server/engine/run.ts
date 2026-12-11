@@ -881,24 +881,175 @@ export class LockManager {
 // ---- command classification ------------------------------------------------------------
 // Best effort, not an sandbox: scripts, `node -e` and npm lifecycle scripts can still run git.
 // Both the raw command and the inside of `bash -c "…"` / `eval "…"` are checked.
-// shortcut: OUTSIDE_WRITE misses $VAR and ~/ outside paths, quoted attached flags
-// (e.g. -t"$DIR"/x), other writers (install/dd/rsync/…) and script indirection;
+// Outside writes are found per simple command from write operands (rm/mv/cp/...), redirection
+// targets, dd's of=, sed -i, tar -C and the like. A cd/pushd out of the project makes later
+// relative writes outside too. Variable-built paths are not resolved, except $HOME/~.
+// shortcut: a script, a subshell, or a path built at runtime can still write outside;
 // upgrade to shell parsing/a sandbox if those bypasses must be closed.
-// CD_OUTSIDE is best effort too: a cd through $VAR, a script or a subshell is not tracked.
 
 // fetch is deliberately allowed: it only updates remote-tracking refs, never the user's branch or worktree.
 const GIT_BLOCK = /\bgit(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*\s+(commit|push|pull|reset|checkout|switch|branch|merge|rebase|restore|clean|worktree|update-ref|cherry-pick|revert|tag|am|apply|stash|gc|prune|reflog)\b/i;
-// The attached -t alternative requires preceding whitespace so a path component
-// ending in "t" (my-project/, my-first/) is not mistaken for a -t flag token.
-const OUTSIDE_WRITE = /\b(rm|mv|cp|mkdir|touch|tee|ln)\b[^;&|]*(?:\s|--[A-Za-z][\w-]*=|-[A-Za-z]=|\s-[A-Za-z]*t)['"]*(\/|\.\.['"]*(?:\/|(?=$|[\s;&|)'"`])))/;
-// A cd/pushd to an absolute, parent or home path moves the working directory outside the project
-// for the rest of the command, so a later relative write lands outside without any path separator.
-const CD_OUTSIDE = /(?:^|[;&|]\s*)(?:builtin\s+)?(?:cd|pushd)\s+(?:--\s+)?['"]?(?:~|\/|\.\.(?:\/|['"]?(?:\s|$|[;&|])))/;
-const WRITE_CMD = /(?:^|[;&|]\s*)(?:[A-Za-z_][\w]*=\S*\s+)*(?:sudo\s+)?(?:rm|mv|cp|mkdir|touch|tee|ln|rmdir)\b/;
-const cdThenWrite = (command: string): boolean => {
-  const m = CD_OUTSIDE.exec(command);
-  return !!m && WRITE_CMD.test(command.slice(m.index + m[0].length));
+const REDIRECT_OUT = /^(?:\d*>>?\|?|&>>?)$/;
+const REDIRECT_IN = /^(?:\d*<+|<+>)$/;
+const FD_DUP = /^\d*[<>]&$/;
+
+/** Split a shell command into words, dropping quotes and keeping ; & | and redirections as tokens. */
+function shellWords(command: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let has = false;
+  let quote: "'" | '"' | null = null;
+  const flush = () => { if (has) { out.push(cur); cur = ""; has = false; } };
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i]!;
+    if (quote) {
+      if (c === quote) quote = null;
+      else if (quote === '"' && c === "\\" && i + 1 < command.length) { cur += command[++i]!; has = true; }
+      else { cur += c; has = true; }
+      continue;
+    }
+    if (c === "'" || c === '"') { quote = c; has = true; continue; }
+    if (c === "\\" && i + 1 < command.length) { cur += command[++i]!; has = true; continue; }
+    if (c === "\n") { flush(); out.push("\n"); continue; }
+    if (/\s/.test(c)) { flush(); continue; }
+    if (c === ";" || c === "|") { flush(); out.push(c); continue; }
+    if (c === "&") {
+      flush();
+      if (command[i + 1] === ">") {
+        i++;
+        let op = "&>";
+        if (command[i + 1] === ">") { op = "&>>"; i++; }
+        out.push(op);
+        continue;
+      }
+      out.push("&");
+      continue;
+    }
+    if (c === ">" || c === "<") {
+      const fd = has && /^\d+$/.test(cur) ? cur : "";
+      if (fd) { cur = ""; has = false; } else flush();
+      let op = c;
+      if (c === "<") {
+        while (op.length < 3 && command[i + 1] === "<") { op += "<"; i++; }
+      } else if (command[i + 1] === ">") { op += ">"; i++; }
+      else if (command[i + 1] === "|" || command[i + 1] === "&") { op += command[++i]!; }
+      out.push(fd + op);
+      continue;
+    }
+    cur += c; has = true;
+  }
+  flush();
+  return out;
+}
+
+const segments = (tokens: string[]): string[][] => {
+  const out: string[][] = [];
+  let cur: string[] = [];
+  for (const t of tokens) {
+    if (t === ";" || t === "&" || t === "|" || t === "\n") { if (cur.length) out.push(cur); cur = []; }
+    else cur.push(t);
+  }
+  if (cur.length) out.push(cur);
+  return out;
 };
+
+/** A path token that writes outside the project (or anywhere relative once the cwd is outside). */
+function outsideTarget(path: string, cwdOutside: boolean): boolean {
+  if (!path || path.startsWith("&")) return false; // fd duplication (2>&1) is not a file
+  if (path === "/dev/null" || path.startsWith("/dev/null/")) return false;
+  if (/^(?:\/|~|\.\.(?:\/|$)|\$(?:HOME|\{HOME\})(?:\/|$))/.test(path)) return true;
+  if (/^(?:\.\/)+\.\.(?:\/|$)/.test(path)) return true;
+  return cwdOutside && !/^(?:\/|~)/.test(path);
+}
+
+function commandParts(tokens: string[]): { cmd: string; args: string[] } {
+  let i = 0;
+  while (i < tokens.length) {
+    const t = tokens[i]!;
+    if (/^[A-Za-z_]\w*=/.test(t) || t === "sudo" || t === "env" || t === "command" || t === "builtin" || t === "nohup") { i++; continue; }
+    if (i > 0 && (tokens[i - 1] === "sudo" || tokens[i - 1] === "env") && t.startsWith("-")) { i++; continue; }
+    break;
+  }
+  const cmd = (tokens[i] ?? "").split("/").pop()!;
+  const args: string[] = [];
+  for (let j = i + 1; j < tokens.length; j++) {
+    const t = tokens[j]!;
+    if (FD_DUP.test(t) || REDIRECT_OUT.test(t) || REDIRECT_IN.test(t)) { j++; continue; }
+    args.push(t);
+  }
+  return { cmd, args };
+}
+
+/** cp/mv/ln/install -t (or --target-directory) value, attached or separate. */
+function targetDirectory(args: string[]): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "-t" || a === "--target-directory") return args[i + 1];
+    if (a.startsWith("--target-directory=")) return a.slice("--target-directory=".length);
+    const attached = /^-[A-Za-z]*t(.+)$/.exec(a);
+    if (attached) return attached[1];
+    if (/^-[A-Za-z]*t$/.test(a)) return args[i + 1];
+  }
+  return undefined;
+}
+
+/** tar -C/--directory values, attached or separate. */
+function tarDirs(args: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "-C" || a === "--directory") { if (args[i + 1]) out.push(args[i + 1]!); }
+    else if (a.startsWith("--directory=")) out.push(a.slice("--directory=".length));
+    else {
+      const attached = /^-[A-Za-z]*C(.+)$/.exec(a);
+      if (attached) out.push(attached[1]!);
+      else if (/^-[A-Za-z]*C$/.test(a) && args[i + 1]) out.push(args[i + 1]!);
+    }
+  }
+  return out;
+}
+
+const WRITE_ALL = new Set(["rm", "rmdir", "mkdir", "touch", "tee", "chmod", "chown", "truncate", "shred", "mkfifo", "mknod", "unlink"]);
+const WRITE_DEST = new Set(["cp", "mv", "ln", "install", "rsync", "scp"]);
+
+function segmentWritesOutside(tokens: string[], cwdOutside: boolean): boolean {
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i]!;
+    if (FD_DUP.test(t)) { i++; continue; }
+    if (REDIRECT_OUT.test(t)) {
+      if (outsideTarget(tokens[i + 1] ?? "", cwdOutside)) return true;
+      i++; continue;
+    }
+    if (REDIRECT_IN.test(t)) { i++; continue; }
+    if (t.startsWith("of=") && outsideTarget(t.slice(3), cwdOutside)) return true;
+  }
+  const { cmd, args } = commandParts(tokens);
+  const operands = args.filter((a) => !a.startsWith("-") || a === "-");
+  if (WRITE_ALL.has(cmd)) return operands.some((a) => outsideTarget(a, cwdOutside));
+  if (WRITE_DEST.has(cmd)) {
+    const dir = targetDirectory(args);
+    if (dir !== undefined) return outsideTarget(dir, cwdOutside);
+    return outsideTarget(operands[operands.length - 1] ?? "", cwdOutside);
+  }
+  if (cmd === "sed" && args.some((a) => a === "--in-place" || a.startsWith("--in-place=") || /^-[A-Za-z]*i/.test(a)))
+    return operands.some((a) => outsideTarget(a, cwdOutside));
+  if (cmd === "tar") return tarDirs(args).some((d) => outsideTarget(d, cwdOutside));
+  return false;
+}
+
+function writesOutside(command: string): boolean {
+  let cwdOutside = false;
+  for (const seg of segments(shellWords(command))) {
+    const { cmd, args } = commandParts(seg);
+    if (cmd === "cd" || cmd === "pushd") {
+      const target = args.find((a) => !a.startsWith("-"));
+      if (target && outsideTarget(target, cwdOutside)) cwdOutside = true;
+      continue;
+    }
+    if (segmentWritesOutside(seg, cwdOutside)) return true;
+  }
+  return false;
+}
 const HOLD = /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b|curl[^|;&]*\|\s*(sudo\s+)?(ba)?sh\b|wget[^|;&]*\|\s*(ba)?sh\b|\bnpm\s+publish\b/;
 const LOCK = /\b(npm|pnpm|yarn|bun)\s+(install|ci|publish|test|run\s+build|run\s+test)\b|\bnpx\s+(?:--yes\s+)?prisma\s+(migrate|db)\b|\bdocker(\s+compose)?\s+/;
 const SHELL_WRAP = /(?:^|[\s;&|`(])(?:(?:bash|sh|zsh|dash)\s+-c|eval)\s+(['"])([\s\S]*?)\1/i;
@@ -919,7 +1070,7 @@ export function classify(command: string): Classified {
   const inner = unwrap(command);
   if (GIT_BLOCK.test(command) || GIT_BLOCK.test(inner))
     return { block: "the user owns git history; Graphview never commits, pushes, pulls, resets, checks out, branches, tags, cleans or edits worktrees/refs" };
-  if (OUTSIDE_WRITE.test(command) || OUTSIDE_WRITE.test(inner) || cdThenWrite(command) || cdThenWrite(inner))
+  if (writesOutside(command) || writesOutside(inner))
     return { block: "the command writes outside the project folder" };
   // Hold and lock are independent: an approved `npm publish` still waits for the graph's command lock.
   return {

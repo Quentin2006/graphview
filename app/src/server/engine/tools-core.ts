@@ -95,6 +95,8 @@ export interface NodeToolHost {
   isolationSettings(): IsolationRuntimeSettings & { hostReview: "ask" | "auto" };
 
   recordFailure(doc: RunDocState, nodeId: string, why: string): void;
+  /** Point a node record at another conversation, releasing the roots of the one it leaves. */
+  reuseConversation(r: { conversationId: number | null }, next: number | null): void;
   recordCheckFailure(name: string, nodeId: string, seq: number, why: string, forceHold?: boolean): Promise<void>;
   markDone(doc: RunDocState, nodeId: string, summary: string, files: string[]): void;
   pushInbox(doc: RunDocState, item: InboxRec): void;
@@ -103,7 +105,7 @@ export interface NodeToolHost {
   wakeRun(name: string): Promise<void>;
   fireLifecycleHook(event: "node_done" | "node_failed", name: string, nodeId: string): Promise<void>;
   lockFor(graph: string): LockManager;
-  activeChecks: Map<number, Promise<void>>;
+  activeChecks: Map<number | string, Promise<void>>;
   trackCheck<T>(conversationId: number, check: Promise<T>): Promise<T>;
   requestedNodeAborts: Set<number>;
 
@@ -239,6 +241,7 @@ export class NodeToolService {
       lockFor, markDone, mergeGraphHead, milestoneRefs, movedBase, nap,
       nodeIsolation, normalizeNodeUsage, plain, pushHeld, pushInbox, raiseNode,
       recUsageView, recordCheckFailure, recordFailure, recordHostReviewAllow, requestedNodeAborts, resolverStatus,
+      reuseConversation,
       runCheckInContainer, runMilestoneCheck, runMilestoneCheckOnHost, runShell, seedCheckDeps, serialize,
       signalGateAllow, spacesFor, testMode, tip, trackCheck, transcriptTail,
       validateOutputs, wakeRun,
@@ -403,7 +406,7 @@ export class NodeToolService {
             const folded = recUsageView(r) ?? normalizeNodeUsage(r.usageArchived);
             r.usageArchived = folded;
             r.usage = folded;
-            r.conversationId = null;
+            reuseConversation(r, null);
             r.freshNext = true;
             r.milestoneResolver = null;
             r.workspaceDir = projectDir;
@@ -436,7 +439,7 @@ export class NodeToolService {
           const folded = recUsageView(r) ?? normalizeNodeUsage(r.usageArchived);
           r.usageArchived = folded;
           r.usage = folded;
-          r.conversationId = null;
+          reuseConversation(r, null);
           r.freshNext = true;
           r.milestoneResolver = null;
           r.workspaceDir = projectDir;

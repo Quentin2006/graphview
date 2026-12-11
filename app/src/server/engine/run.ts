@@ -3,7 +3,7 @@
 // Agents share durable lane clones along sequential paths. Only milestones deliver the graph to its base.
 import { spawn } from "node:child_process";
 import { constants, existsSync, lstatSync, realpathSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, readFile, readlink, readdir, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, open, readFile, readlink, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { withoutAbortSignal, type Context } from "@earendil-works/chord/context";
 import { arr, bool, num, obj, opt, str, union } from "@earendil-works/pi-schema";
@@ -19,11 +19,12 @@ import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
 import { backEdges, effectiveIsolation, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
 import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeUsage, NodeStatus } from "../../shared/runstate.ts";
+import type { NodeOrigin, RunLineage } from "../../shared/lineage.ts";
 import type { CredentialStore, Models } from "@earendil-works/pi-ai";
 import { createHash, randomUUID } from "node:crypto";
 import { STEER_PREFIX, USER_WITH_IMAGES, buildItems, type EntryLike } from "./items.ts";
 import { formatModel, parseModel, type ModelRef } from "./settings.ts";
-import { readJson } from "../fsutil.ts";
+import { readJson, canonical } from "../fsutil.ts";
 import { redactSecrets } from "../export.ts";
 import type { SkillStore } from "../skills.ts";
 import {
@@ -37,7 +38,7 @@ import { addWorktree, gitInfo, linkDeps, removeWorktree, snapshot, unlinkDeps } 
 import { reopenSkipped, routeNames, routeInstructions, routingPass } from "./condition.ts";
 import {
   attachLaneClone, commitAll, createCheckpointCommit, deleteGraphBranches, fetchToHost,
-  mergeInLane, mergeIntoTarget, rewindLane, stashLane, syncRemoteBranch, systemGitRunner, type GitRunner,
+  mergeInLane, mergeIntoTarget, preserveRef, pruneRunRefs, rewindLane, stashLane, syncRemoteBranch, systemGitRunner, type GitRunner,
 } from "./gitflow.ts";
 import { detectUnsavedWork, type UnsavedItem } from "./finish-guard.ts";
 import { ensureLaneDeps } from "./deps-cache.ts";
@@ -45,8 +46,9 @@ import {
   createPr, detectGitHub, findGraphPr, mergePr, pushBranch, systemGhRunner, waitForMergeability, type GraphPullRequest, type GhRunner,
 } from "./github.ts";
 import {
-  attachLaneContainer, cachedPodman, containerFingerprint, detectPodman, ensureImage, laneContainerName, laneContainerStatus, listGraphviewContainers,
-  reapStaleContainers, resolveCanonicalMounts, runEphemeralCheck, startLaneContainer, systemPodmanRunner, type BuildRunArgsInput, type CliRunner, type LaneHandle, type LaneInspection,
+  attachLaneContainer, cachedPodman, canonicalMountPath, containerFingerprint, detectPodman, ensureImage, laneContainerName, laneContainerStatus,
+  listGraphviewContainers, reapStaleContainers, resolveCanonicalMounts, runEphemeralCheck, startLaneContainer, systemPodmanRunner,
+  type BuildRunArgsInput, type CliRunner, type LaneHandle, type LaneInspection,
 } from "./podman.ts";
 import {
   getNodeFileRoots, nodeEditFile, nodeReadFile, nodeReadFileOrImage, nodeWriteFile, setNodeFileRoots,
@@ -127,6 +129,10 @@ let runDocReads = 0;
 /** Test-only: RunDoc snapshots taken since the last reset, so a schedule pass can be checked for re-read churn. */
 export function runDocReadsForTests(): number { return runDocReads; }
 export function resetRunDocReadsForTests(): void { runDocReads = 0; }
+let graphReads = 0;
+/** Test-only: graph.json reads taken since the last reset, so per-item re-reads in a loop are visible. */
+export function graphReadsForTests(): number { return graphReads; }
+export function resetGraphReadsForTests(): void { graphReads = 0; }
 
 /** Cap for a provider-supplied Retry-After and for the escalating quota cooldown. */
 export const MAX_PROVIDER_COOLDOWN_MS = 3_600_000;
@@ -442,6 +448,11 @@ export type NodeRunRec = {
   checkpointLastSha: string | null;
   /** Last terminal lifecycle hook fired for this node (persisted dedupe across restarts); null/absent = none. */
   terminalHook?: { seq: number; event: string } | null;
+  /** Accepted tree preserved under refs/graphview/runs/... and the definition hash it was accepted for. */
+  acceptedSha: string | null;
+  defHash: string | null;
+  /** Seeded continued/grafted result; null when the node ran for itself. */
+  origin: NodeOrigin | null;
   /** Seq whose node_start hook already fired (persisted dedupe across restarts, like terminalHook); null/absent = none. */
   startHookSeq?: number | null;
   /** Times a lost worker re-queued this node's lane (no attempt spent); capped by workerLossMaxRequeues. */
@@ -516,6 +527,10 @@ export type CleanupIntent = { kind: "finish" | "reset" | "forget"; previousStatu
 
 export type RunDocState = {
   runTaskId: number | null;
+  /** Identity of this run, minted once with the run task; null on a doc that never started (the view shows "legacy"). */
+  runId: string | null;
+  /** Where this run was continued from; absent for a run started on its own. */
+  lineage?: RunLineage;
   status: GraphStatus;
   /** Set before lanes/branches are deleted and cleared once the new status is durable. A run with an
    *  intent must not be resumed: reconcile completes the cleanup after a crash. */
@@ -550,6 +565,8 @@ export type RunDocState = {
   /** Latched once a token-budget stop has fired for this run doc, so the view stays "stop"
    *  even if the mirrored total later drops (e.g. an archived fold changes). */
   tokenStopLatched?: boolean;
+  /** The tokenStopAt the latch fired at; a changed limit makes the latch stale (see toView). */
+  tokenStopLatchedAt?: number;
   /** Coalesced auto-replan batches (optional; older docs have none). */
   replan?: {
     /** One entry per completed node batch waiting for an Architect turn. */
@@ -587,7 +604,7 @@ export type NodeProposalRec = {
 
 export const RunDoc = defineDocFamily<RunDocState, string>({
   kind: "gv.run", version: 1, scope: "session", family: true,
-  initial: () => ({ runTaskId: null, status: "paused" as const, cleanup: null, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false, providerCooldowns: {} }),
+  initial: () => ({ runTaskId: null, runId: null, status: "paused" as const, cleanup: null, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false, providerCooldowns: {} }),
   checkpointWhen: () => false,
 });
 
@@ -623,6 +640,9 @@ export function pruneRunDocHistory(state: Pick<RunDocState, "inbox" | "notes">):
 }
 
 const NODE_KINDS = new Set<NodeKind>(["agent", "join", "milestone", "condition"]);
+
+/** Content hash of a node definition (canonical JSON): the identity a preserved result was accepted for. */
+export const nodeDefHash = (node: GraphNode): string => createHash("sha256").update(canonical(node)).digest("hex");
 
 // ---- token usage (mirrored from pi-durable's per-conversation UsageDoc) --------------------------------------
 
@@ -761,6 +781,9 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     checkpointLastSha: r.checkpointLastSha ?? null,
     terminalHook: r.terminalHook && typeof r.terminalHook === "object" && typeof r.terminalHook.seq === "number"
       ? { seq: r.terminalHook.seq, event: String(r.terminalHook.event ?? "") } : null,
+    acceptedSha: typeof r.acceptedSha === "string" ? r.acceptedSha : null,
+    defHash: typeof r.defHash === "string" ? r.defHash : null,
+    origin: r.origin && (r.origin.kind === "continued" || r.origin.kind === "grafted") && typeof r.origin.sha === "string" ? r.origin : null,
     startHookSeq: typeof r.startHookSeq === "number" ? r.startHookSeq : null,
     workerRequeues: r.workerRequeues ?? 0,
     route: kind === "condition" ? r.route ?? null : null,
@@ -771,6 +794,9 @@ export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, pr
   if (!doc) return undefined;
   const full: RunDocState = {
     runTaskId: doc.runTaskId ?? null,
+    runId: doc.runId ?? null,
+    ...(doc.lineage && typeof doc.lineage === "object" && doc.lineage.parent && typeof doc.lineage.parent.graph === "string" && typeof doc.lineage.parent.runId === "string"
+      ? { lineage: doc.lineage } : {}),
     status: doc.status ?? "paused",
     cleanup: doc.cleanup && ["finish", "reset", "forget"].includes(doc.cleanup.kind)
       ? { kind: doc.cleanup.kind, previousStatus: doc.cleanup.previousStatus ?? "paused" } : null,
@@ -793,6 +819,9 @@ export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, pr
     actions: doc.actions ?? [],
     // Docs that hit a stop before this flag existed carry the note; derive the latch from it.
     tokenStopLatched: doc.tokenStopLatched ?? (doc.notes ?? []).some((n) => n.startsWith("Token budget stop reached:")),
+    // The note names the limit, so a pre-flag latch can still go stale when the setting changes.
+    tokenStopLatchedAt: doc.tokenStopLatchedAt
+      ?? (Number(/\(limit (\d+)\)/.exec((doc.notes ?? []).find((n) => n.startsWith("Token budget stop reached:")) ?? "")?.[1]) || undefined),
     replan: doc.replan ? {
       pending: doc.replan.pending ?? [],
       active: doc.replan.active ?? null,
@@ -908,7 +937,9 @@ const cdThenWrite = (command: string): boolean => {
   const m = CD_OUTSIDE.exec(command);
   return !!m && WRITE_CMD.test(command.slice(m.index + m[0].length));
 };
-const HOLD = /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b|curl[^|;&]*\|\s*(sudo\s+)?(ba)?sh\b|wget[^|;&]*\|\s*(ba)?sh\b|\bnpm\s+publish\b/;
+// A single pipe (not `||`) into a shell or scripting interpreter runs whatever the left side prints,
+// whatever fetched it, so every source is held. Publishing is irreversible, so all package managers are.
+const HOLD = /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b|(?<!\|)\|(?!\|)\s*(?:sudo\s+)?(?:\S*\/)?(?:(?:ba|z|da|a|k)?sh|python[0-9.]*|node|deno|bun|perl|ruby|php)\b|\b(npm|pnpm|yarn|bun)\s+publish\b/;
 const LOCK = /\b(npm|pnpm|yarn|bun)\s+(install|ci|publish|test|run\s+build|run\s+test)\b|\bnpx\s+(?:--yes\s+)?prisma\s+(migrate|db)\b|\bdocker(\s+compose)?\s+/;
 const SHELL_WRAP = /(?:^|[\s;&|`(])(?:(?:bash|sh|zsh|dash)\s+-c|eval)\s+(['"])([\s\S]*?)\1/i;
 
@@ -939,10 +970,10 @@ export function classify(command: string): Classified {
 
 // ---- prompts ------------------------------------------------------------------------
 
-export function nodePrompt(node: GraphNode, workspaceDir?: string): string {
+export function nodePrompt(node: GraphNode, workspaceDir?: string, refsDir?: string): string {
   const kind = nodeKind(node);
   const container = nodeIsolation(node) === "container";
-  const base = baseNodePrompt(node, workspaceDir, container);
+  const base = baseNodePrompt(node, workspaceDir, container, refsDir);
   if (kind === "join") return joinInstructions(node, base);
   if (kind === "milestone") return graphPrInstructions(base);
   if (kind === "condition") return [node.prompt, routeInstructions(node)].filter(Boolean).join("\n\n");
@@ -962,10 +993,16 @@ ${parts.join("\n\n")}`;
 }
 
 /** Shared rules for every kind; kind-specific rules are appended by nodePrompt. */
-function baseNodePrompt(node: GraphNode, workspaceDir?: string, container = false): string {
+function baseNodePrompt(node: GraphNode, workspaceDir?: string, container = false, refsDir?: string): string {
   const where = workspaceDir
     ? `- Work only in your workspace folder: \`${workspaceDir}\`. Write the files in your output contract there and keep your changes to them: other nodes work in their own workspaces.`
     : "- Work in the shared project folder. Write the files in your output contract and keep your changes to them: other nodes work in the same folder.";
+  // A lane node only gets the refs folder when it was granted; citing the relative path there would
+  // name a folder its clone does not have. Host nodes still share the project checkout.
+  const refsPath = refsDir ? `${refsDir}/` : workspaceDir ? undefined : ".graph/<graph>/refs/";
+  const refsNote = refsPath
+    ? `- Your read tool can open image files (png, jpeg, webp, gif) when your model supports images. Reference screenshots named in your task are under ${refsPath}; look at them and compare your result to them when relevant. If you cannot see images, rely on the written description in your task.`
+    : "";
   return `${node.prompt}
 
 # Graphview node rules (fixed)
@@ -981,7 +1018,16 @@ ${container ? `
 - Serve web apps on 0.0.0.0 and one of the published container ports: 3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888. Host ports are assigned dynamically and read from inspection.` : `- NEVER run git commit, push, pull, reset, checkout, switch, branch, merge, tag, cherry-pick, revert, stash, am, apply, gc, prune, reflog, clean, worktree or update-ref: the user owns git history. Blocked commands return an error.
 - Commands that touch shared state (install, test, build, migrate, docker) wait for a lock and run one at a time per graph.`}
 - The user may send you steering messages mid-task (they start with "${STEER_PREFIX.trim()}"): read them, adapt your plan, and still finish with submit_output.
-- Your read tool can open image files (png, jpeg, webp, gif) when your model supports images. Reference screenshots named in your task are under .graph/<graph>/refs/; look at them and compare your result to them when relevant. If you cannot see images, rely on the written description in your task.`;
+${refsNote}`;
+}
+
+/** Prompt for the milestone merge resolver, which runs in a worktree under the data dir (never the host checkout). */
+export function milestoneResolverInstructions(node: GraphNode, dir: string, refsDir: string | undefined): string {
+  return `${baseNodePrompt(node, dir, false, refsDir)}
+# Milestone merge resolver rules
+- The engine parked a conflicted merge of an incoming graph branch into the graph branch in this resolver workspace. Repair the conflicted files with read/write/edit/bash; keep changes limited to the files listed in your first message.
+- NEVER run git commit, git merge --continue, checkout, branch or worktree commands: submitting commits the pending merge for you and publishes it to the graph branch.
+- Call submit_output(files, summary) to finish this resolver phase. Afterwards Graphview restarts this milestone to review the updated graph diff in a new message.`;
 }
 
 /** The node's first message: its input contract, upstream summaries, and repair notes on a retry. */
@@ -1185,6 +1231,8 @@ export interface RunApi {
   startRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
   pauseRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
   runView(name: string): Promise<LiveRunState | null>;
+  /** Same view, kept current by a document watch: a poll of every graph costs no snapshot read. Optional so fakes without it fall back to runView. */
+  sidebarView?(name: string): Promise<LiveRunState | null>;
   watchRun(name: string, listener: (run: LiveRunState | null) => void): Promise<() => Promise<void>>;
   answerQuestion(name: string, node: string, taskId: number, text: string): Promise<boolean>;
   decideHeld(name: string, node: string, taskId: number, allow: boolean): Promise<boolean>;
@@ -1314,8 +1362,22 @@ export function createRunEngine(opts: RunEngineOptions): {
     return l;
   };
   const graphJsonPath = (name: string) => join(projectDir, ".graph", name, "graph.json");
+  // The canonical project path is what lane containers see; prompts must cite it, not a symlinked alias.
+  const projectRoot = canonicalMountPath(projectDir);
+  /**
+   * Applied reference screenshots: node file tools and lane containers get this folder, read-only.
+   * Canonicalised and confined to the graph's own folder (matching saveRefs): a symlinked refs folder
+   * must never widen the read roots beyond `.graph/<graph>/refs`, and a symlinked project must still
+   * be cited at the path the container mounts.
+   */
+  const refsDir = (name: string): string | undefined => {
+    const graphDir = canonicalMountPath(join(projectRoot, ".graph", name));
+    const refs = canonicalMountPath(join(graphDir, "refs"));
+    return graphDir.startsWith(projectRoot + sep) && dirname(refs) === graphDir ? refs : undefined;
+  };
   /** graph.json with the removed fields (parallelCap, maxAttempts, review, milestone.approve/scope) silently dropped. */
   const readGraph = async (name: string): Promise<Graph | null> => {
+    graphReads += 1;
     const raw = await readJson<unknown>(graphJsonPath(name));
     return raw ? loadGraph(raw).graph : null;
   };
@@ -1349,8 +1411,9 @@ export function createRunEngine(opts: RunEngineOptions): {
     const unsafe = unsafeMounts(mounts);
     if (unsafe) throw new Error(`refusing to use mounts: ${unsafe}`);
     const base = rec.workspaceDir || projectDir;
+    const refs = refsDir(name);
     setNodeFileRoots(rec.conversationId, {
-      readRoots: [base, ...mounts.map((m) => expandMountPath(m.path))],
+      readRoots: [base, ...(refs ? [refs] : []), ...mounts.map((m) => expandMountPath(m.path))],
       writeRoots: [base, ...mounts.filter((m) => m.mode === "rw").map((m) => expandMountPath(m.path))],
     });
   }
@@ -1445,6 +1508,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (!r || r.status !== "running") return;
     r.maxAttempts = runSettings().maxAttempts;
     r.resumeAt = null;
+    r.lastModelError = null;
     if (r.attempt >= r.maxAttempts) {
       raise(d, nodeId, "max-attempts", `Attempt ${r.attempt} reached the limit (${r.maxAttempts}). ${why}`);
       r.status = "needs-user";
@@ -1673,7 +1737,7 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   /** Abort a node's previous conversation and wait until its tools have stopped before reusing the node.
    *  `keepRoots` is for the steer path, which continues the same conversation after the abort. */
-  async function abortConversation(rec: NodeRunRec, opts?: { keepRoots?: boolean }): Promise<void> {
+  async function abortConversation(rec: Pick<NodeRunRec, "conversationId">, opts?: { keepRoots?: boolean }): Promise<void> {
     if (rec.conversationId === null) return;
     const id = rec.conversationId;
     await abortRegisteredChildren(id).catch(() => {});
@@ -1877,6 +1941,14 @@ export function createRunEngine(opts: RunEngineOptions): {
       if (lane !== laneId) continue;
       raw.push(...(n.mounts ?? []));
     }
+    // Reference screenshots live in the project, outside the lane clone: mount them read-only at
+    // their project path so a node can open the path the Architect cited. It goes through the same
+    // canonical resolution as declared mounts, and is deduped against them: a node that already
+    // declared this path (ro or rw) must not get a second, conflicting mode.
+    const refs = refsDir(graph.name);
+    const refsCanon = refs && existsSync(refs) ? canonicalMountPath(refs) : undefined;
+    if (refsCanon && !raw.some((m) => canonicalMountPath(m.path) === refsCanon))
+      raw.push({ path: refsCanon, mode: "ro", why: "reference screenshots (read-only)" });
     const resolved = resolveCanonicalMounts(raw);
     if (!resolved.ok) throw new Error(resolved.error);
     return resolved.mounts;
@@ -2068,6 +2140,9 @@ export function createRunEngine(opts: RunEngineOptions): {
     const doc = await readRun(name);
     if (!doc || doc.status === "finished") return;
     const pending = doc.inbox.filter((i) => i.kind === "raise" && !i.resolved && i.to === undefined && i.reason !== "architect-notice");
+    if (pending.length === 0) return;
+    // The graph cannot change between items of one dispatch, so read it once for all their titles.
+    const graph = await readGraph(name);
     for (const item of pending) {
       const claimed = await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
@@ -2077,7 +2152,6 @@ export function createRunEngine(opts: RunEngineOptions): {
         return true;
       }, ctx);
       if (!claimed) continue;
-      const graph = await readGraph(name);
       const handle = await opts.onRaise({
         graph: name, node: item.node, nodeTitle: (graph && nodeOf(graph, item.node)?.title) || item.node,
         kind: (item.reason ?? "node-failed") as RaiseKind, details: item.text, itemId: item.id,
@@ -2311,6 +2385,17 @@ export function createRunEngine(opts: RunEngineOptions): {
     return { ok: true };
   }
 
+  /** Remove a parked milestone merge resolver's worktree and its temp parent dir (idempotent). */
+  async function removeMilestoneResolverWorktree(s: NonNullable<NodeRunRec["milestoneResolver"]>): Promise<void> {
+    await removeWorktree(projectDir, s.dir).catch(() => {});
+    await rm(s.parentDir, { recursive: true, force: true }).catch(() => {});
+  }
+
+  /** Drop every parked resolver of a graph (Finish / Reset / Forget). Read before the run doc is retired. */
+  async function removeMilestoneResolvers(doc: RunDocState | undefined): Promise<void> {
+    for (const rec of Object.values(doc?.nodes ?? {})) if (rec.milestoneResolver) await removeMilestoneResolverWorktree(rec.milestoneResolver);
+  }
+
   /** Stop and remove every container labelled with this project's graph (including ones reattached after a
    *  restart), then forget only those lanes' handles. Other graphs'/projects' handles stay untouched. */
   async function removeGraphContainers(name: string): Promise<void> {
@@ -2489,12 +2574,40 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (!rec.lane || !rec.branch) return { ok: true as const };
     const fetched = await fetchToHost({ hostRepo: projectDir, laneDir: rec.workspaceDir, branch: rec.branch, runner: gitRunner });
     if (!fetched.ok) return fetched;
+    await captureAccepted(name, nodeId, fetched.sha);
     const graph = await readGraph(name);
     if (force || (graph && !graph.edges.some((e) => e.from === nodeId))) {
       const merged = await mergeGraphHead(name, fetched.sha);
       if (!merged.ok) return { ...merged, error: [merged.error, ...merged.conflicted].join("\n"), conflict: true };
     }
     return { ok: true as const };
+  }
+
+  /**
+   * Capture the accepted tree under refs/graphview/runs/<graph>/<runId>/<node> and record acceptedSha +
+   * defHash. Best-effort like checkpoints: a failure is a run note, never a failed submit. The ref sits
+   * outside the cleanup prefixes, so it survives Finish; legacy runs (no runId) capture nothing.
+   */
+  async function captureAccepted(name: string, nodeId: string, sha: string): Promise<void> {
+    const doc = await readRun(name);
+    if (!doc?.runId) return;
+    const node = (await readGraph(name))?.nodes.find((n) => n.id === nodeId);
+    if (!node) return;
+    const hash = nodeDefHash(node);
+    const preserved = await preserveRef({ hostRepo: projectDir, graph: name, runId: doc.runId, node: nodeId, sha, runner: gitRunner })
+      .catch(() => null);
+    const error = preserved && !preserved.ok ? preserved.error : preserved ? null : "git runner error";
+    await harness.commit(async (tx) => {
+      const d = await runDoc(tx, name);
+      const r = d.nodes[nodeId];
+      if (!r) return;
+      r.defHash = hash;
+      if (preserved?.ok) r.acceptedSha = sha;
+      else if (error) {
+        const note = `Could not preserve the accepted tree of node "${nodeId}" (${sha.slice(0, 12)}): ${error}`;
+        if (!d.notes.includes(note)) d.notes = [...d.notes, note];
+      }
+    }, ctx);
   }
 
   const mergeGraphHead = (name: string, head: string) => serialize(`graph:${name}`, () =>
@@ -3250,7 +3363,10 @@ export function createRunEngine(opts: RunEngineOptions): {
       }
       const where = await lookupNode(id);
       const rec = where && (await readRun(where.graph))?.nodes[where.node];
-      if (rec?.kind === "condition") setNodeFileRoots(id, { readRoots: [rec.workspaceDir], writeRoots: [] });
+      if (rec?.kind === "condition") {
+        const refs = where ? refsDir(where.graph) : undefined;
+        setNodeFileRoots(id, { readRoots: [rec.workspaceDir, ...(refs ? [refs] : [])], writeRoots: [] });
+      }
       else if (rec?.isolation !== "container") return (nodeReadTool as any).execute(a, api, context);
       try {
         const ref = (await api.agent(context ?? ctx)).model as ModelRef | undefined;
@@ -3831,7 +3947,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         ownership: { kind: "ownerless" },
         agent: {
           model,
-          instructions: await withSkills(node, opts.instructions ?? nodePrompt(node, workspaceDir)),
+          instructions: await withSkills(node, opts.instructions ?? nodePrompt(node, workspaceDir, refsDir(name))),
           cwd: rec.workspaceDir ?? projectDir,
           extensions: [opts.extension ?? nodeExtension] as any,
           // spawn_subagent is agent-kind only: removed here for join (the default-toolset path);
@@ -3843,16 +3959,28 @@ export function createRunEngine(opts: RunEngineOptions): {
       }, ctx);
       convId = Number(conv.id);
       created = true;
+      let kept = false;
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
-        d.nodes[nodeId].conversationId = convId;
-        d.nodes[nodeId].conversationStarted = false;
-        d.nodes[nodeId].conversationModel = typeof model === "string" ? null : formatModel(model);
-        d.nodes[nodeId].freshNext = false;
+        const r = d.nodes[nodeId];
+        // A Pause or a Start-fresh Retry that landed while createConversation was in flight has
+        // already bumped the seq (and cleared the conversation): its record wins over this attempt.
+        if (!r || r.seq !== rec.seq || r.status !== "running") return;
+        r.conversationId = convId;
+        r.conversationStarted = false;
+        r.conversationModel = typeof model === "string" ? null : formatModel(model);
+        r.freshNext = false;
         const idx = await tx.doc(NodeIndex, String(convId), String(convId));
         idx.graph = name;
         idx.node = nodeId;
+        kept = true;
       }, ctx);
+      if (!kept) {
+        // Nobody owns the just-created conversation: stop it instead of submitting into it.
+        const orphan = await harness.conversation(convId as never, ctx).catch(() => undefined);
+        await orphan?.abort(ctx).catch(() => {});
+        return;
+      }
     }
     // File-tool roots need the final conversation id; set them for both container and host lanes,
     // on every start (a conversation can be reused after pause/resume or reopen).
@@ -4040,7 +4168,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     let state = doc.joins[nodeId] ?? emptyJoinState(group.source);
     if (!doc.joins[nodeId]) await harness.commit(async (tx) => { (await runDoc(tx, name)).joins[nodeId] = plain(state); }, ctx);
     const handoffs = (await upstreamHandoffs(graph, nodeId)).handoffs;
-    const instructions = joinInstructions(node, baseNodePrompt(node, rec.workspaceDir));
+    const instructions = joinInstructions(node, baseNodePrompt(node, rec.workspaceDir, undefined, refsDir(name)));
     const heads = joinHeads(graph, nodeId, doc, group);
     const branchDirs = Object.fromEntries(group.branches.map((b) => [b.root,
       graph.edges.filter((e) => e.to === nodeId && b.nodes.includes(e.from)).map((e) => doc.nodes[e.from]?.workspaceDir).filter(Boolean).join(", ")]));
@@ -4129,7 +4257,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         summaries[root] = upstream ? (snap.nodes[upstream.from]?.summary ?? "(none)") : "(none)";
       }
       await startConversation(name, nodeId, runTaskId, {
-        instructions: joinInstructions(node, baseNodePrompt(node, workspaceDir)),
+        instructions: joinInstructions(node, baseNodePrompt(node, workspaceDir, undefined, refsDir(name))),
         firstMessage: pickerFirstMessage({ graph, node, state, group, branchDirs: fork.branches, changes, summaries, upstreamSummaries: handoffs.handoffs, attempt: rec.attempt }),
       });
       return;
@@ -4165,21 +4293,13 @@ export function createRunEngine(opts: RunEngineOptions): {
       d.joins[nodeId] = plain({ ...state, resolverStarted: true });
     }, ctx);
     await startConversation(name, nodeId, runTaskId, {
-      instructions: joinInstructions(node, baseNodePrompt(node, workspaceDir)),
+      instructions: joinInstructions(node, baseNodePrompt(node, workspaceDir, undefined, refsDir(name))),
       firstMessage: resolverFirstMessage({ graph, node, state, group, branchDirs: fork.branches, upstreamSummaries: handoffs.handoffs, checkFailure, attempt: rec.attempt }),
     });
   }
 
   const milestoneResolverNote = (s: NonNullable<NodeRunRec["milestoneResolver"]>): string =>
     `Merging ${s.head} into ${s.target} conflicted in: ${s.files.join(", ")}. Resolve every conflict in this resolver workspace (${s.dir}) so each conflicted file holds the correct merged content, then call submit_output. Leave the resolved tree uncommitted — do not run git commit or git merge --continue; submitting commits the pending merge for you.`;
-
-  function milestoneResolverInstructions(node: GraphNode, dir: string): string {
-    return `${baseNodePrompt(node, dir)}
-# Milestone merge resolver rules
-- The engine parked a conflicted merge of an incoming graph branch into the graph branch in this resolver workspace. Repair the conflicted files with read/write/edit/bash; keep changes limited to the files listed in your first message.
-- NEVER run git commit, git merge --continue, checkout, branch or worktree commands: submitting commits the pending merge for you and publishes it to the graph branch.
-- Call submit_output(files, summary) to finish this resolver phase. Afterwards Graphview restarts this milestone to review the updated graph diff in a new message.`;
-  }
 
   function milestoneResolverMessage(graph: Graph, node: GraphNode, s: NonNullable<NodeRunRec["milestoneResolver"]>, attempt: number): string {
     return `Node "${node.id}" — ${node.title} — of graph "${graph.name}" — Milestone merge resolver. This is run ${attempt}.
@@ -4272,7 +4392,7 @@ Do the work now.`;
       }, ctx);
       if (!recorded) { await cleanup(); return "failed"; }
       await startConversation(name, nodeId, runTaskId, {
-        instructions: milestoneResolverInstructions(node, dir),
+        instructions: milestoneResolverInstructions(node, dir, refsDir(name)),
         firstMessage: milestoneResolverMessage(graph, node, state, rec.attempt),
         resumeMessage: `[Graphview] ${milestoneResolverNote(state)}`,
       });
@@ -4308,7 +4428,7 @@ Do the work now.`;
           r.workspaceDir = parked.dir;
         }, ctx);
         await startConversation(name, nodeId, runTaskId, {
-          instructions: milestoneResolverInstructions(node, parked.dir),
+          instructions: milestoneResolverInstructions(node, parked.dir, refsDir(name)),
           firstMessage: milestoneResolverMessage(graph, node, parked, rec.attempt),
           resumeMessage: `[Graphview] ${milestoneResolverNote(parked)}`,
         });
@@ -4350,7 +4470,7 @@ Do the work now.`;
     const message = graphPrMessage({ graph, node, patch: review.patch, base: refs.base, head: refs.head,
       approval: runSettings().mergeNeedsApproval, summaries: (await upstreamHandoffs(graph, nodeId)).handoffs });
     await startConversation(name, nodeId, runTaskId, {
-      instructions: graphPrInstructions(baseNodePrompt(node, undefined)), tools: milestoneTools,
+      instructions: graphPrInstructions(baseNodePrompt(node, undefined, false, refsDir(name))), tools: milestoneTools,
       firstMessage: message, resumeMessage: message,
     });
   }
@@ -4395,6 +4515,17 @@ Do the work now.`;
     });
   }
 
+  /** A parked resolver a loop reset dropped: its worktree, and the conversation/seq it was parked with. */
+  type ClearedResolver = {
+    node: string;
+    /** The parked attempt's seq (superseded by the reset). */
+    parkedSeq: number;
+    /** The reset record's seq: the fold applies only while the record is still this one. */
+    seq: number;
+    conversationId: number | null;
+    resolver: NonNullable<NodeRunRec["milestoneResolver"]>;
+  };
+
   /** Reset one node for a new loop pass: the body's next attempt starts from its loop note. */
   function resetLoopNode(d: RunDocState, id: string, condition: string, reason: string | null, inBody: boolean): void {
     const r = d.nodes[id];
@@ -4424,16 +4555,30 @@ Do the work now.`;
     resolveFailItems(d, id);
   }
 
-  /** `keep` holds nodes back from the reset (a condition whose forward branch still needs its route live). */
-  function resetLoop(d: RunDocState, graph: Graph, condition: string, backs: GraphEdge[], keep: ReadonlySet<string> = new Set()): void {
+  /** Reset a loop body. `keep` holds nodes back from the reset (a condition whose forward branch still needs its
+   *  route live). Parked resolvers it clears are returned: their conversations are stopped, their usage folded
+   *  and their worktrees removed only after the commit that persists the cleared state, so a rolled-back commit
+   *  never leaves a live state on a dead cwd. */
+  function resetLoop(d: RunDocState, graph: Graph, condition: string, backs: GraphEdge[], keep: ReadonlySet<string> = new Set()): ClearedResolver[] {
+    const cleared: ClearedResolver[] = [];
     const source = d.nodes[condition];
     const reason = source.routeReason;
     const body = new Set(backs.flatMap((edge) => [...loopBody(graph, edge)]));
     const statuses = Object.fromEntries(Object.entries(d.nodes).map(([id, r]) => [id, r.status]));
     for (const id of [...body, ...reopenSkipped(graph, body, statuses)]) {
       if (keep.has(id)) continue;
+      const r = d.nodes[id];
+      if (!r) continue;
+      if (r.milestoneResolver) {
+        // The conversation and workspace point into the worktree being removed: drop them with it.
+        cleared.push({ node: id, parkedSeq: r.seq, seq: r.seq + 1, conversationId: r.conversationId, resolver: plain(r.milestoneResolver) });
+        r.workspaceDir = projectDir;
+        r.conversationId = null;
+        r.freshNext = true;
+      }
       resetLoopNode(d, id, condition, reason, body.has(id));
     }
+    return cleared;
   }
 
   /**
@@ -4459,6 +4604,26 @@ Do the work now.`;
     }
   }
 
+  /** After a loop reset dropped a parked resolver: supersede and stop its conversation, fold its usage into
+   *  the archive (else it drops out of graph totals on the next refresh), then remove its worktree. */
+  async function discardClearedResolver(name: string, c: ClearedResolver): Promise<void> {
+    try {
+      if (c.conversationId === null) return;
+      markSuperseded(name, c.node, c.parkedSeq);
+      await abortConversation({ conversationId: c.conversationId }).catch(() => {});
+      // Snapshot after the abort: the stopped run's usage is committed by then.
+      const folded = await foldedArchivedUsage(name, c.node, c.conversationId);
+      await harness.commit(async (tx) => {
+        const r = (await runDoc(tx, name)).nodes[c.node];
+        // Only while the reset record still owns the dropped state: never fold twice, never over a new conversation.
+        if (!r || r.seq !== c.seq || r.conversationId !== null || r.milestoneResolver) return;
+        r.usageArchived = folded;
+        r.usage = folded;
+      }, ctx).catch(() => {});
+    } catch { /* the worktree still goes: a failed fold must not leak it */ }
+    finally { await removeMilestoneResolverWorktree(c.resolver); }
+  }
+
   async function finalizeRoute(name: string, graph: Graph, id: string, rec: NodeRunRec): Promise<void> {
     await refreshNodeUsage(name, id, rec.conversationId);
     const matching = graph.edges.filter((e) => e.from === id && e.route === rec.route);
@@ -4471,6 +4636,7 @@ Do the work now.`;
     // The deferred path marks the condition done only to let its forward targets start, then resets it:
     // that is not a terminal completion, so it must not fire the node_done hook.
     let deferred = false;
+    let clearedResolvers: ClearedResolver[] = [];
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
       const r = d.nodes[id];
@@ -4495,12 +4661,13 @@ Do the work now.`;
           // The forward targets start only while this condition is done with the route live, so
           // reset the loop body now and leave this condition's reset to finishDeferredLoops.
           markDone(d, id, r.routeReason ?? "", []);
-          resetLoop(d, graph, id, backs, new Set([id]));
+          clearedResolvers = resetLoop(d, graph, id, backs, new Set([id]));
           r.loopPending = true;
           deferred = true;
-        } else resetLoop(d, graph, id, backs);
+        } else clearedResolvers = resetLoop(d, graph, id, backs);
       }
     }, ctx);
+    for (const c of clearedResolvers) await discardClearedResolver(name, c);
     if (!deferred) await fireLifecycleHook("node_done", name, id); // no-op unless that commit actually marked it done
   }
 
@@ -4797,6 +4964,9 @@ Do the work now.`;
     // A resume is a real model call: only submit while a slot is free. Nodes with a pending
     // resume (parked or due) hold no slot; each submission below takes one.
     let active = Object.values(doc.nodes).filter((r) => r.status === "running" && !r.resumeAt).length;
+    // Every due resume needs the same graph; read it at most once per call.
+    let graph: Graph | null | undefined;
+    const graphOnce = async (): Promise<Graph | null> => graph !== undefined ? graph : (graph = await readGraph(name));
     for (const [id, r] of Object.entries(doc.nodes)) {
       if (r.status !== "running" || !r.resumeAt || Date.parse(r.resumeAt) > now || !LLM_KINDS.has(r.kind)) continue;
       // A later quota hit on this provider/model may have extended the cooldown past this resume.
@@ -4810,7 +4980,7 @@ Do the work now.`;
         continue;
       }
       if (active >= cap) { armCapWake(name); continue; }
-      const graph = await readGraph(name);
+      const graph = await graphOnce();
       const node = graph && nodeOf(graph, id);
       const conv = r.conversationId !== null
         ? await harness.conversation(r.conversationId as never, ctx).catch(() => undefined)
@@ -4824,22 +4994,27 @@ Do the work now.`;
         await fireLifecycleHook("node_failed", name, id);
         continue;
       }
-      const current = (await readRun(name))?.nodes[id];
-      if (!current || current.status !== "running" || current.resumeAt !== r.resumeAt) continue;
-      const seq = current.seq + 1;
-      const notifyKey = `node.${id}.${seq}`;
-      await harness.commit(async (tx) => {
+      // Check and bump in one commit: a Pause/Retry during the awaits above must win over this resume,
+      // and the loop needs no extra run-doc snapshot per resuming node.
+      const admitted = await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         const rec = d.nodes[id];
+        if (!rec || rec.status !== "running" || rec.resumeAt !== r.resumeAt) return null;
+        const seq = rec.seq + 1;
+        const notifyKey = `node.${id}.${seq}`;
+        const content = rec.resumeNote ?? `[Graphview] The previous model call failed (${rec.lastModelError ?? "model error"}). Continue exactly where you left off and finish with ${finishTool(rec.kind)}.`;
         rec.seq = seq;
         rec.notifyKey = notifyKey;
         rec.resumeAt = null;
         rec.quotaParked = false;
         rec.submitted = false;
+        return { seq, notifyKey, content };
       }, ctx);
+      if (!admitted) continue;
+      const { seq, notifyKey } = admitted;
       const submission = await conv.submit({
         type: "input",
-        content: current.resumeNote ?? `[Graphview] The previous model call failed (${current.lastModelError ?? "model error"}). Continue exactly where you left off and finish with ${finishTool(current.kind)}.`,
+        content: admitted.content,
         requestId: notifyKey,
         notify: { taskId: runTaskId as never, key: notifyKey },
       }, ctx);
@@ -4853,6 +5028,8 @@ Do the work now.`;
         if (!rec || rec.seq !== seq || rec.conversationId !== Number(conv.id) || rec.status !== "running") return false;
         rec.submitted = true;
         rec.resumeNote = null;
+        // The resumed attempt is admitted, so the previous model error no longer applies.
+        rec.lastModelError = null;
         return true;
       }, ctx);
       if (!owned) await harness.abortSubmission(submission.id, ctx, conv.id).catch(() => {});
@@ -5133,6 +5310,7 @@ Do the work now.`;
               notifyKey: `node.${node.id}.${seq}`,
               kind, workspace, workspaceDir,
               attempt: Math.max(1, prev.attempt), maxAttempts: runSettings().maxAttempts,
+              lastModelError: null,
               exitCode: null, commandTaskId: null, route: null, routeReason: null,
             };
           }, context);
@@ -5211,7 +5389,7 @@ Do the work now.`;
       resumes: 0, quotaResumes: 0, quotaParkedMs: 0, quotaParked: false, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
       isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
       lane: null, branch: null, inputsMerged: false, mergeConflict: null, usage: null, usageArchived: emptyNodeUsage(), reviewSnapshot: null, rejectedReview: null, milestoneResolver: null,
-      checkpointStartSha: null, checkpointLastSha: null, terminalHook: null, startHookSeq: null, workerRequeues: 0,
+      checkpointStartSha: null, checkpointLastSha: null, terminalHook: null, acceptedSha: null, defHash: null, origin: null, startHookSeq: null, workerRequeues: 0,
     };
   }
 
@@ -5222,6 +5400,7 @@ Do the work now.`;
       // without clearing its finish bookkeeping (only reopenGraph does that).
       if (doc.status === "finished") return false;
       const graph = await readGraph(name);
+      doc.runId ??= randomUUID();
       doc.status = "running";
       // Expired cooldowns are history; keep only ones still in force.
       doc.providerCooldowns = Object.fromEntries(Object.entries(doc.providerCooldowns ?? {}).filter(([, v]) => Date.parse(v) > Date.now()));
@@ -5238,23 +5417,45 @@ Do the work now.`;
 
   /** Runs whose budget-stop pause is already deferred (pauseRun joins the calling task invocation, so it must
    *  run after the schedule phase commits, never from inside it). A run stays pending until its pause
-   *  succeeds (or the run is no longer running); a failed pause re-arms a bounded number of times. */
+   *  succeeds (or the run is no longer running); a failed pause is retried, fast at first, then slowly. */
   const pendingBudgetPauses = new Set<string>();
   const budgetPauseTimers = new Map<string, NodeJS.Timeout>();
+  /** Set by close(): a re-check already in flight must not re-arm a timer against a closed engine. */
+  let budgetPauseClosed = false;
   const BUDGET_PAUSE_MAX_ATTEMPTS = 3;
+  /** After the fast attempts fail, keep re-checking the stop at this interval. The schedule pass that saw the
+   *  stop is asleep waiting only for a poke, so dropping the pause would strand the run mid-stop with nothing
+   *  left to wake it. */
+  const BUDGET_PAUSE_RETRY_MS = 1_000;
   function armBudgetPause(name: string, attempt = 0): void {
-    if (budgetPauseTimers.has(name)) return;
+    if (budgetPauseClosed || budgetPauseTimers.has(name)) return;
+    const slow = attempt >= BUDGET_PAUSE_MAX_ATTEMPTS;
     const timer = setTimeout(() => {
       budgetPauseTimers.delete(name);
-      void api.pauseRun(name).then((res) => {
-        if (res.ok) { pendingBudgetPauses.delete(name); return; }
-        // pauseRun only refuses a run that is no longer running: the stop's goal is already met.
+      if (budgetPauseClosed || !pendingBudgetPauses.has(name)) return;
+      if (slow) {
+        // Re-run the stop check instead of pausing blindly: a raised limit or a stopped run drops the pause,
+        // and a still-exceeded budget re-arms the fast attempts.
+        pendingBudgetPauses.delete(name);
+        void enforceTokenStop(name).then((stopped) => {
+          // Dropping the pause must wake the scheduler: the pass that armed it is asleep on the poke signal
+          // alone, so without a poke the run stays running with nothing left to start the next node.
+          if (stopped || budgetPauseClosed) return;
+          return wakeRun(name).catch(() => {});
+        }).catch(() => {
+          if (budgetPauseClosed) return;
+          pendingBudgetPauses.add(name);
+          armBudgetPause(name, BUDGET_PAUSE_MAX_ATTEMPTS);
+        });
+        return;
+      }
+      void api.pauseRun(name).then(() => {
+        // Either paused, or refused because the run is no longer running: the stop's goal is met.
         pendingBudgetPauses.delete(name);
       }).catch(() => {
-        if (attempt + 1 < BUDGET_PAUSE_MAX_ATTEMPTS && pendingBudgetPauses.has(name)) armBudgetPause(name, attempt + 1);
-        else pendingBudgetPauses.delete(name); // a later schedule pass re-arms via enforceTokenStop
+        if (pendingBudgetPauses.has(name)) armBudgetPause(name, attempt + 1);
       });
-    }, 25);
+    }, slow ? BUDGET_PAUSE_RETRY_MS : 25);
     timer.unref();
     budgetPauseTimers.set(name, timer);
   }
@@ -5276,6 +5477,7 @@ Do the work now.`;
       const d = await runDoc(tx, name);
       if (d.status !== "running") return;
       d.tokenStopLatched = true;
+      d.tokenStopLatchedAt = stopAt;
       if (!d.notes.some((n) => n.startsWith("Token budget stop reached:"))) d.notes.push(note);
     }, ctx);
     pendingBudgetPauses.add(name);
@@ -5288,11 +5490,16 @@ Do the work now.`;
     if (!doc || !(doc.runTaskId !== null || Object.keys(doc.nodes).length > 0 || doc.status !== "paused")) return null;
     const budgetSettings = runSettings();
     const graphUsage = graphNodeUsage(doc);
-    // Latched stop (flag, or a pre-flag doc's stop note) never downgrades to warn when the total drops.
-    const graphBudget = doc.tokenStopLatched || (graphUsage && budgetSettings.tokenStopAt > 0 && graphUsage.totalTokens > budgetSettings.tokenStopAt) ? "stop" as const
+    // Latched stop (flag, or a pre-flag doc's stop note) never downgrades to warn when the total drops,
+    // but a latch only describes the limit that fired it: after the user raises or disables tokenStopAt
+    // the stale latch is ignored and the current total/setting decide again.
+    const latchedStop = doc.tokenStopLatched && budgetSettings.tokenStopAt > 0 && doc.tokenStopLatchedAt === budgetSettings.tokenStopAt;
+    const graphBudget = latchedStop || (graphUsage && budgetSettings.tokenStopAt > 0 && graphUsage.totalTokens > budgetSettings.tokenStopAt) ? "stop" as const
       : graphUsage && budgetSettings.tokenWarnAt > 0 && graphUsage.totalTokens > budgetSettings.tokenWarnAt ? "warn" as const : undefined;
     return {
       status: doc.status,
+      runId: doc.runId ?? "legacy",
+      ...(doc.lineage ? { lineage: doc.lineage } : {}),
       nodes: Object.fromEntries(Object.entries(doc.nodes).map(([id, r]) => {
         const j = doc.joins[id];
         const usage = recUsageView(r);
@@ -5330,6 +5537,7 @@ Do the work now.`;
           ...(r.lane ? { lane: r.lane } : {}),
           ...(r.checkpointStartSha ? { checkpointStartSha: r.checkpointStartSha } : {}),
           ...(r.checkpointLastSha ? { checkpointLastSha: r.checkpointLastSha } : {}),
+          ...(r.origin ? { origin: r.origin } : {}),
           ...(usage ? { usage } : {}),
           ...(usage && budgetSettings.tokenWarnAt > 0 && usage.totalTokens > budgetSettings.tokenWarnAt ? { budget: "warn" as const } : {}),
         }];
@@ -5352,6 +5560,66 @@ Do the work now.`;
     };
   };
 
+  /**
+   * Sidebar run views, kept current by one document watch per graph instead of a snapshot on every
+   * poll (the sidebar polls every graph every 5s and only needs status/counts/inbox). The cap only
+   * bounds graphs nobody polls any more: evicting a graph that was just polled would make the next
+   * poll miss it and recreate its watch forever once a project has more graphs than the cap
+   * (17 graphs used to mean 17 misses per poll). The value may trail a commit by one watch
+   * delivery, exactly like the run stream's watchRun.
+   */
+  const SIDEBAR_VIEWS_MAX = 16;
+  const SIDEBAR_VIEW_IDLE_MS = 60_000;
+  type SidebarView = { view: LiveRunState | null; stop: () => Promise<void>; usedAt: number };
+  const sidebarViews = new Map<string, SidebarView>();
+  function trimSidebarViews(now: number): void {
+    while (sidebarViews.size > SIDEBAR_VIEWS_MAX) {
+      const [oldName, old] = sidebarViews.entries().next().value as [string, SidebarView];
+      if (now - old.usedAt < SIDEBAR_VIEW_IDLE_MS) break;
+      sidebarViews.delete(oldName);
+      void old.stop();
+    }
+  }
+  /** Drop a remembered "no run doc" miss (startRun clears it so the new run attaches next poll). */
+  function forgetSidebarMiss(name: string): void {
+    const entry = sidebarViews.get(name);
+    if (entry && entry.view === null) sidebarViews.delete(name);
+  }
+  async function cachedRunView(name: string): Promise<LiveRunState | null> {
+    const now = Date.now();
+    trimSidebarViews(now);
+    const hit = sidebarViews.get(name);
+    if (hit) { hit.usedAt = now; sidebarViews.delete(name); sidebarViews.set(name, hit); return hit.view; }
+    const watch = await harness.watchDoc(RunDoc, name, ctx);
+    // Two polls racing for the same graph: keep one watch, drop the other instead of leaking it.
+    const raced = sidebarViews.get(name);
+    if (raced && raced.view !== null) { if (watch) void watch.stop(); raced.usedAt = now; return raced.view; }
+    // No run doc yet: remember the miss instead of redoing the watch (and snapshot) on every poll.
+    // startRun drops it, so a run started later attaches on the next poll.
+    if (!watch) {
+      if (raced) { raced.usedAt = now; return null; }
+      sidebarViews.set(name, { view: null, stop: async () => {}, usedAt: now });
+      trimSidebarViews(now);
+      return null;
+    }
+    if (raced) sidebarViews.delete(name); // a miss raced this watch: the run doc exists now
+    const entry: SidebarView = { view: toView(normalizeRunDoc(watch.value as RunDocState, projectDir)), stop: () => watch.stop().then(() => {}), usedAt: now };
+    sidebarViews.set(name, entry);
+    trimSidebarViews(now);
+    watch.start(async (call) => {
+      if (call.kind !== "value") return;
+      // A retired doc (reset/forget) must not keep showing the old run: re-read on the next poll.
+      if (call.retired) {
+        if (sidebarViews.get(name) === entry) sidebarViews.delete(name);
+        void entry.stop();
+        return;
+      }
+      entry.view = toView(normalizeRunDoc(call.value as RunDocState, projectDir));
+    });
+    void watch.closed.then(() => { if (sidebarViews.get(name) === entry) sidebarViews.delete(name); });
+    return entry.view;
+  }
+
   /** Irreversible run cleanup. Idempotent: a restart re-runs it from the durable intent. */
   async function cleanupRun(name: string, kind: CleanupIntent["kind"], doc: Pick<RunDocState, "forks"> | undefined) {
     await removeGraphContainers(name);
@@ -5363,6 +5631,10 @@ Do the work now.`;
     }
     const cleanup = await deleteGraphBranches({ hostRepo: projectDir, graph: name, runner: gitRunner });
     if (kind === "forget") {
+      // Preserved run refs sit outside every cleanup prefix, so they survive Finish and are
+      // pruned only when the graph itself is forgotten (best-effort: a miss is a warning).
+      const pruned = await pruneRunRefs({ hostRepo: projectDir, graph: name, runner: gitRunner }).catch(() => null);
+      if (pruned && !pruned.ok) console.warn(`[graphview] graph "${name}": could not prune preserved run refs: ${pruned.error}`);
       for (const [key, handle] of [...laneHandles]) {
         if (laneKeyGraph(key) === name) { await handle.remove().catch(() => {}); laneHandles.delete(key); }
       }
@@ -5425,6 +5697,7 @@ Do the work now.`;
     },
 
     async startRun(name) {
+      forgetSidebarMiss(name);
       const unrunnable = await unrunnableReason(name);
       if (unrunnable) return { ok: false, error: unrunnable };
       const pendingCleanup = (await readRun(name))?.cleanup;
@@ -5496,6 +5769,7 @@ Do the work now.`;
         await harness.commit(async (tx) => {
           const d = await runDoc(tx, name);
           d.tokenStopLatched = true;
+          d.tokenStopLatchedAt = stopAt;
           if (!d.notes.some((n) => n.startsWith("Token budget stop reached:"))) d.notes.push(note);
         }, ctx).catch(() => {});
       }
@@ -5553,6 +5827,8 @@ Do the work now.`;
     },
 
     async runView(name) { return toView(await readRun(name)); },
+
+    async sidebarView(name) { return cachedRunView(name); },
 
     async watchRun(name, listener) {
       // No run doc yet (first run not started): watchDoc returns undefined and a
@@ -5652,13 +5928,15 @@ Do the work now.`;
       if (graph && rec.loopPending && !opts?.fresh && rec.status !== "done") {
         const backs = backEdges(graph).filter((e) => e.from === node && e.route === rec.route);
         if (backs.length) {
+          let clearedResolvers: ClearedResolver[] = [];
           await harness.commit(async (tx) => {
             const d = await runDoc(tx, name);
             if (!d.nodes[node].loopPending || d.nodes[node].seq !== rec.seq) return;
-            resetLoop(d, graph, node, backs);
+            clearedResolvers = resetLoop(d, graph, node, backs);
             d.providerCooldowns = clearProviderCooldowns(d.providerCooldowns, [d.nodes[node]?.conversationModel]);
             if (d.status !== "paused") d.status = "running";
           }, ctx);
+          for (const c of clearedResolvers) await discardClearedResolver(name, c);
           if (doc.status !== "paused") await wakeRun(name);
           return { ok: true };
         }
@@ -5681,12 +5959,22 @@ Do the work now.`;
       const discardConv = rec.conversationId !== null && finalConv !== rec.conversationId ? rec.conversationId : null;
       const foldedMain = discardConv !== null ? await foldedArchivedUsage(name, node, discardConv) : null;
       const childFolds = new Map<string, NodeUsage>();
+      const resetChildren: Array<[string, NodeRunRec]> = [];
       if (graph && ["done", "failed", "needs-user"].includes(rec.status)) {
         for (const e of withoutBackEdges(graph).edges) {
           const child = doc.nodes[e.to];
-          if (e.from === node && child?.kind === "condition" && child.conversationId !== null)
+          if (e.from !== node || child?.kind !== "condition") continue;
+          if (child.conversationId !== null)
             childFolds.set(e.to, await foldedArchivedUsage(name, e.to, child.conversationId));
+          if (child.status !== "running" && !child.loopPending) resetChildren.push([e.to, child]);
         }
+      }
+      // The commit below reopens these conditions and drops their conversation ids; a conversation
+      // that is still live (a check failure leaves a condition waiting mid-turn) must be stopped first.
+      for (const [id, child] of resetChildren) {
+        if (child.conversationId === null) continue;
+        markSuperseded(name, id, child.seq);
+        await abortConversation(child);
       }
       const retryModelKey = model && typeof model !== "string" ? formatModel(model) : null;
       // A parking commit can land between the snapshot above and this commit (the resolver is parked
@@ -5711,6 +5999,9 @@ Do the work now.`;
             const childFold = childFolds.get(e.to);
             if (childFold) { child.usageArchived = childFold; child.usage = childFold; }
             reuseConversation(child, null);
+            // A new submission: the aborted conversation's seq was superseded above.
+            child.seq += 1;
+            child.notifyKey = `node.${e.to}.${child.seq}`;
             child.submitted = false;
             child.inputsMerged = false;
             child.mergeConflict = null;
@@ -6192,6 +6483,8 @@ Do the work now.`;
       }
       // Intent first, then containers (this project's graph labels), lane dirs and gv/<graph>/*
       // branches: a crash in between is finished by reconcile, never left as orphaned branches.
+      // The run doc is retired below: a parked resolver worktree would be unreachable afterwards.
+      await removeMilestoneResolvers(doc ?? undefined);
       await cleanupRun(name, "forget", doc);
       crashAfterCleanup();
       const latest = await readRun(name);
@@ -6218,6 +6511,7 @@ Do the work now.`;
       const current = await readRun(name);
       const previous: GraphStatus = current?.status ?? doc.status;
       await beginCleanup(name, "finish", previous);
+      await removeMilestoneResolvers(current ?? doc);
       const cleanup = await cleanupRun(name, "finish", current ?? doc);
       crashAfterCleanup();
       await harness.commit(async (tx) => {
@@ -6250,6 +6544,7 @@ Do the work now.`;
       }
       const previous: GraphStatus = doc.status;
       await beginCleanup(name, "reset", previous);
+      await removeMilestoneResolvers(await readRun(name) ?? doc);
       const cleanup = await cleanupRun(name, "reset", doc);
       crashAfterCleanup();
       // Retire RunDoc/NodeIndex/LockDoc but KEEP graph.json and Architect conversation (like forgetGraph).
@@ -6306,12 +6601,18 @@ Do the work now.`;
     cacheStatsForTests: () => ({ lanes: laneCache.size, hooks: hookFired.size, superseded: supersededSeqs.size }),
 
     async close() {
+      for (const entry of sidebarViews.values()) void entry.stop();
+      sidebarViews.clear();
+      budgetPauseClosed = true;
       laneCache.clear();
       hookFired.clear();
       hookFiredByGraph.clear();
       supersededSeqs.clear();
       for (const timer of resumeTimers.values()) clearTimeout(timer);
       resumeTimers.clear();
+      for (const timer of budgetPauseTimers.values()) clearTimeout(timer);
+      budgetPauseTimers.clear();
+      pendingBudgetPauses.clear();
       for (const group of [...activeCheckGroups.values()]) group.stop();
       await Promise.race([
         Promise.all([

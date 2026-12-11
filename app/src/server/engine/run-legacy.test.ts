@@ -156,7 +156,7 @@ describe("legacy run docs", () => {
     writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify(graph, null, 2));
     await startEngine();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    vi.spyOn(engine!.run, "runView").mockRejectedValue(new Error("boom"));
+    vi.spyOn(engine!.run, "sidebarView").mockRejectedValue(new Error("boom"));
     await json("/api/graphs");
     await json("/api/graphs");
     expect(warn.mock.calls.filter(([msg]) => String(msg).includes("old") && String(msg).includes("boom"))).toHaveLength(1);
@@ -169,11 +169,13 @@ describe("legacy run docs", () => {
 
     await startEngine();
     const migrated = await storedDoc(graph.name);
+    // A run that never started has no run id; the field is only minted with the run task.
+    expect(migrated.runId).toBeNull();
     expect(migrated.forks).toEqual({});
     expect(migrated.joins).toEqual({});
     expect(migrated.pendingJoins).toEqual([]);
     expect(migrated.cleanedJoins).toEqual([]);
-    expect(migrated.nodes.a).toMatchObject({ kind: "agent", workspace: "main", workspaceDir: dir, attempt: 1, maxAttempts: 5, exitCode: null, commandTaskId: null, reviewSnapshot: null });
+    expect(migrated.nodes.a).toMatchObject({ kind: "agent", workspace: "main", workspaceDir: dir, attempt: 1, maxAttempts: 5, exitCode: null, commandTaskId: null, reviewSnapshot: null, acceptedSha: null, defHash: null, origin: null });
     expect(migrated.nodes.a).not.toHaveProperty("pr");
     expect(migrated.nodes.a).not.toHaveProperty("reviewRounds");
     expect(migrated.nodes.b).toMatchObject({ kind: "agent", attempt: 1, maxAttempts: 5 });
@@ -184,6 +186,7 @@ describe("legacy run docs", () => {
       return v?.status === "done" ? v : null;
     }, 60_000);
     expect(Object.values(done.nodes).map((n) => n.status)).toEqual(["done", "done"]);
+    expect(done.runId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
     expect(done.nodes.b.conversationId).not.toBe(42); // a fresh node session, not the old one
     expect(done.nodes.b.summary).toMatch(/done:/);
   });

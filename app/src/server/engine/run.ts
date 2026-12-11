@@ -1524,7 +1524,8 @@ export function createRunEngine(opts: RunEngineOptions): {
   /**
    * Pre-upgrade docs can keep a failed record under a subgraph design id and stale subgraph
    * metadata: the record shadows the rollup and is never dispatched. Refresh both from the
-   * flattened graph before an id is resolved for an operation.
+   * flattened graph before an id is resolved for an operation. Child records are seeded before
+   * the design-id record is dropped, so the rollup and Run from here still resolve.
    */
   async function reconcileSubgraphDoc(name: string): Promise<RunDocState | undefined> {
     const flattened = await readFlattened(name);
@@ -1532,11 +1533,13 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (!doc || !flattened) return doc;
     const inGraph = new Set(flattened.graph.nodes.map((n) => n.id));
     const stale = Object.keys(doc.nodes).filter((id) => !inGraph.has(id));
+    const missing = flattened.graph.nodes.filter((n) => !doc.nodes[n.id]);
     const sameMeta = JSON.stringify(doc.subgraphs ?? {}) === JSON.stringify(flattened.subgraphs);
-    if (!stale.length && sameMeta) return doc;
+    if (!stale.length && !missing.length && sameMeta) return doc;
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
       d.subgraphs = flattened.subgraphs;
+      for (const node of missing) if (!d.nodes[node.id]) d.nodes[node.id] = newNodeRec(node);
       await removeNodes(tx, d, stale.filter((id) => d.nodes[id]));
     }, ctx);
     return readRun(name);
@@ -6847,7 +6850,7 @@ Do the work now.`;
       for (const d of dirs.filter((x) => x.isDirectory())) {
         const name = d.name;
         try {
-          const doc = await readRun(name);
+          let doc = await readRun(name);
           // A crash between the irreversible cleanup and the status commit: finish it before anything
           // can resume a run whose lanes and branches are already gone.
           if (doc?.cleanup) { await recoverCleanup(name, doc); continue; }
@@ -6889,12 +6892,7 @@ Do the work now.`;
               }
             }
           }
-          if (doc && graph) {
-            const stale = Object.keys(doc.nodes).filter((id) => !graph.nodes.some((n) => n.id === id));
-            if (stale.length) await harness.commit(async (tx) => {
-              await removeNodes(tx, await runDoc(tx, name), stale);
-            }, ctx);
-          }
+          if (doc && graph) doc = (await reconcileSubgraphDoc(name)) ?? doc;
           if (!doc || doc.status !== "running" || !graph || await unrunnableReason(name)) {
             if (doc?.status === "paused") {
               for (const rec of Object.values(doc.nodes)) if (rec.status === "waiting" && !rec.submitted && rec.conversationId !== null) {

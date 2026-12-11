@@ -2,10 +2,13 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createApp } from "../app.ts";
 import { nodeModels } from "../testing/nodemodels.ts";
 import { createEngine, type Engine } from "./engine.ts";
-import { normalizeRunDoc } from "./run.ts";
+import { normalizeRunDoc, RunDoc } from "./run.ts";
 import { setRunSettings } from "./settings.ts";
 import type { Graph, GraphEdge, GraphNode } from "../../shared/types.ts";
 
@@ -46,12 +49,30 @@ const writeGraph = (graph: Graph) => {
   mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
   writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify({ ...graph, defaultModel: modelRef }));
 };
-async function setup(graph: Graph) {
+async function setup(graph: Graph, beforeEngine?: (models: ReturnType<typeof nodeModels>["models"]) => Promise<void>) {
   const { models, model } = nodeModels();
   modelRef = `${model.provider}/${model.modelId}`;
   writeGraph(graph);
-  engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
+  if (beforeEngine) await beforeEngine(models);
+  engine = await createEngine({ projectDir: dir, dataDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
   app = createApp({ projectDir: dir, engine, defaultModel: model });
+}
+
+/** Seed a run doc straight into storage while no engine owns it. */
+async function seedRunDoc(name: string, nodes: Record<string, unknown>, models: ReturnType<typeof nodeModels>["models"]): Promise<void> {
+  const storage = await openNodeSqliteStorage(join(dataDir, "graphview.sqlite"));
+  const harness = await Harness.open(storage, { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+  try {
+    await harness.commit(async (tx) => {
+      const doc = await tx.doc(RunDoc, name, name) as any;
+      doc.status = "paused";
+      doc.nodes = nodes;
+      delete doc.subgraphs;
+    }, BACKGROUND_CONTEXT);
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT);
+    await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+  }
 }
 const view = async (name: string): Promise<any> => (await (await app!.request(`/api/graphs/${name}`)).json() as any).live;
 const post = (path: string, body: unknown = {}) => app!.request(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -151,6 +172,21 @@ describe("subgraph engine flattening", () => {
     const paused = await waitStatus("budget", "paused");
     expect(paused.budget).toBe("stop");
     expect(paused.notes.some((n: string) => n.includes('Deepest over-budget subgraph: "sub--inner"'))).toBe(true);
+  }, 60_000);
+
+  it("reconciles a pre-upgrade design-id record at startup: metadata, child records and Run from here", async () => {
+    const child = graphOf("child", [agentNode("leaf", "SUBMIT")]);
+    await setup(graphOf("upgrade", [subgraphNode("sub", child, ["leaf"])]), (models) =>
+      seedRunDoc("upgrade", { sub: { status: "failed", conversationId: null, failure: "old failure", seq: 1, notifyKey: "node.sub.1", submitted: true } }, models));
+    // createEngine's startup reconcile refreshed the rollup metadata and seeded the children.
+    const live = await view("upgrade");
+    expect(live.nodes["sub--leaf"]).toMatchObject({ status: "waiting" });
+    expect(live.nodes.sub).toMatchObject({ kind: "subgraph", subgraph: { depth: 1 } });
+    const res = await post("/api/graphs/upgrade/nodes/sub/run-from-here");
+    expect(res.status).toBe(200);
+    expect((await res.json() as any).reset).toEqual(["sub--leaf"]);
+    const done = await waitStatus("upgrade", "done");
+    expect(done.nodes["sub--leaf"].status).toBe("done");
   }, 60_000);
 
   it("normalizes subgraph metadata: empty by default, existing entries kept", () => {

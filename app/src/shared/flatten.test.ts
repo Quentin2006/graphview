@@ -87,6 +87,29 @@ describe("flattenGraph", () => {
     expect(flat.subgraphs["sub--inner"]!.nodes).toEqual(["sub--inner--leaf"]);
   });
 
+  it("keeps the shallowest entry when two subgraphs share a qualified design id, whatever the node order", () => {
+    const inner = graph([node("leaf", [], ["l.md"])]);
+    const mid = graph([sg("inner", inner, ["leaf"], { output: { files: ["l.md"], summary: true } })]);
+    const root = graph([
+      sg("sub--inner", graph([node("leaf2", [], ["l2.md"])]), ["leaf2"], { output: { files: ["l2.md"], summary: true } }),
+      sg("sub", mid, ["inner"], { output: { files: ["l.md"], summary: true } }),
+    ]);
+    for (const nodes of [root.nodes, [...root.nodes].reverse()])
+      expect(flattenGraph({ ...root, nodes }).subgraphs["sub--inner"]).toMatchObject({ depth: 1, nodes: ["sub--inner--leaf2"] });
+  });
+
+  it("rejects two subgraphs whose qualified design ids collide", () => {
+    const inner = graph([node("leaf", [], ["l.md"])]);
+    const mid = graph([sg("inner", inner, ["leaf"], { output: { files: ["l.md"], summary: true } })]);
+    const root = graph([
+      sg("sub--inner", graph([node("leaf2", [], ["l2.md"])]), ["leaf2"], { output: { files: ["l2.md"], summary: true } }),
+      sg("sub", mid, ["inner"], { output: { files: ["l.md"], summary: true } }),
+    ]);
+    const r = validateGraph(root);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.errors.join("\n")).toMatch(/qualified id "sub--inner" collides with subgraph/);
+  });
+
   it("materialises the child's defaultModel on nodes without one", () => {
     const child: Graph = { ...graph([node("leaf", [], ["x.md"])]), defaultModel: "child-model" };
     const flat = flattenGraph(graph([sg("sub", child, ["leaf"])]));

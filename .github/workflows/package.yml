@@ -42,7 +42,7 @@ jobs:
           set -euo pipefail
           stage="$RUNNER_TEMP/graphview-package"
           mkdir -p "$stage/app"
-          cp -a app/dist app/src app/package.json app/package-lock.json app/.npmrc "$stage/app/"
+          cp -a app/dist app/src app/package.json app/package-lock.json "$stage/app/"
           cat > "$stage/README.txt" <<'EOF'
           Graphview packaged build
 

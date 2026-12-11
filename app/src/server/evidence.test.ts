@@ -1,9 +1,9 @@
 // Evidence store: outside the repo, PNG-only, owner-only modes, retention prune and the startup orphan sweep.
-import { mkdtempSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { evidenceDir, pruneNodeEvidence, readEvidence, sweepOrphanEvidence, writeEvidence } from "./evidence.ts";
+import { evidenceDir, pruneNodeEvidence, readEvidence, SWEEP_MIN_AGE_MS, sweepOrphanEvidence, writeEvidence } from "./evidence.ts";
 
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
 const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10]), Buffer.from("JFIF\0rest")]);
@@ -59,11 +59,27 @@ describe("evidence store", () => {
   it("sweeps orphans but keeps every referenced file", async () => {
     const a = await writeEvidence(dir, "graph-a", PNG);
     const b = await writeEvidence(dir, "graph-a", PNG);
+    const old = new Date(Date.now() - 2 * SWEEP_MIN_AGE_MS);
+    for (const name of readdirSync(evidenceDir(dir, "graph-a"))) utimesSync(join(evidenceDir(dir, "graph-a"), name), old, old);
     expect(await sweepOrphanEvidence(dir, "graph-a", new Set([a.id]))).toEqual([b.id]);
     expect(await readEvidence(dir, "graph-a", a.id)).not.toBeNull();
     expect(await readEvidence(dir, "graph-a", b.id)).toBeNull();
     // no evidence dir yet is not an error
     expect(await sweepOrphanEvidence(dir, "graph-b", new Set())).toEqual([]);
+  });
+
+  it("keeps fresh files and crash .tmp leftovers until they age past the threshold, then sweeps both", async () => {
+    const folder = evidenceDir(dir, "graph-a");
+    const fresh = await writeEvidence(dir, "graph-a", PNG);
+    // A file just written whose run-state record is not committed yet, and a crash leftover of writeBinaryAtomic.
+    const crashTmp = `${folder}/${fresh.id}.png.0123456789abcdef.tmp`;
+    writeFileSync(crashTmp, "half");
+    expect(await sweepOrphanEvidence(dir, "graph-a", new Set())).toEqual([]);
+    expect(readdirSync(folder).sort()).toEqual([crashTmp.split("/").pop(), `${fresh.id}.png`].sort());
+    const old = new Date(Date.now() - 2 * SWEEP_MIN_AGE_MS);
+    for (const name of readdirSync(folder)) utimesSync(join(folder, name), old, old);
+    expect(await sweepOrphanEvidence(dir, "graph-a", new Set())).toEqual([fresh.id]);
+    expect(readdirSync(folder)).toEqual([]);
   });
 
   it("refuses a graph name that could escape the data dir", async () => {

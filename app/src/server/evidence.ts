@@ -67,19 +67,34 @@ export async function pruneNodeEvidence(projectDir: string, graph: string, evict
   return removed;
 }
 
-/** Startup sweep: unlink every evidence file no committed record references (crash orphans, never a live capture). */
-export async function sweepOrphanEvidence(projectDir: string, graph: string, referenced: ReadonlySet<string>): Promise<string[]> {
+/** Profiles and half-written evidence younger than this may belong to a live capture: a startup sweep skips them. */
+export const SWEEP_MIN_AGE_MS = 60 * 60 * 1000;
+
+/**
+ * Startup sweep: unlink every evidence file no committed record references (crash orphans, never a live capture).
+ * Call it only at process start, before any capture runs: the age threshold is the second guard, because
+ * `writeEvidence` writes the file BEFORE its run-state record is committed, so a fresh unreferenced file may be live.
+ * Half-written `<id>.png.<hex>.tmp` files from a crash inside `writeBinaryAtomic` are removed too.
+ */
+export async function sweepOrphanEvidence(
+  projectDir: string, graph: string, referenced: ReadonlySet<string>, minAgeMs = SWEEP_MIN_AGE_MS,
+): Promise<string[]> {
   const dir = evidenceDir(projectDir, graph);
   let names: string[];
   try { names = await readdir(dir); } catch { return []; }
+  const cutoff = Date.now() - minAgeMs;
   const removed: string[] = [];
   for (const name of names) {
+    const tmp = name.endsWith(".tmp") && name.includes(`.${EVIDENCE_EXT}.`);
     const suffix = `.${EVIDENCE_EXT}`;
-    const id = name.endsWith(suffix) ? name.slice(0, -suffix.length) : "";
-    if (!EVIDENCE_ID_RE.test(id) || referenced.has(id)) continue;
+    const id = tmp || name.endsWith(suffix) ? name.split(".")[0]! : "";
+    if (!EVIDENCE_ID_RE.test(id) || (!tmp && referenced.has(id))) continue;
+    const path = join(dir, name);
+    const st = await stat(path).catch(() => null);
+    if (!st || st.mtimeMs > cutoff) continue;
     try {
-      await unlink(join(dir, name));
-      removed.push(id);
+      await unlink(path);
+      if (!tmp) removed.push(id);
     } catch { /* raced with a reader or an eviction */ }
   }
   return removed;

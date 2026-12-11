@@ -2,7 +2,7 @@
 // a Chromium.
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
@@ -13,7 +13,7 @@ import { projectDataDir } from "./paths.ts";
 import { sniffImage } from "../uploads.ts";
 import {
   assembleVerdict, BASE_LAUNCH_ARGS, BrowserUnavailableError, findChromium, lockOrigin, normalizeVerifyPath,
-  requestAllowed, resolveTarget, runBrowserVerify, sweepBrowserProfiles, verifyPathProblem,
+  requestAllowed, resolveTarget, runBrowserVerify, SWEEP_MIN_AGE_MS, sweepBrowserProfiles, verifyPathProblem,
   type BrowserDriver, type CaptureInput, type LaunchOptions,
 } from "./verify.ts";
 
@@ -61,7 +61,7 @@ function fakeDriver(over: Partial<BrowserDriver> = {}) {
     newContext: async () => ctx as unknown as BrowserContext,
     capture: async (_ctx, input) => {
       captured.push(input);
-      return { screenshot: PNG, deterministic: { consoleErrors: [], pageErrors: [], failedRequests: [], blockedRequests: 0 } };
+      return { screenshot: PNG, deterministic: { consoleErrors: [], pageErrors: [], failedRequests: [], blockedRequests: 0, offOriginRequests: [] } };
     },
     ...over,
   };
@@ -139,7 +139,7 @@ describe("resolveTarget", () => {
 });
 
 describe("assembleVerdict", () => {
-  const base = { deterministic: { consoleErrors: [], pageErrors: [], failedRequests: [], blockedRequests: 0 } };
+  const base = { deterministic: { consoleErrors: [], pageErrors: [], failedRequests: [], blockedRequests: 0, offOriginRequests: [] } };
 
   it("passes a clean capture", () => {
     expect(assembleVerdict(base, {})).toEqual({ verdict: "pass", reasons: [] });
@@ -154,6 +154,12 @@ describe("assembleVerdict", () => {
     const noText = assembleVerdict({ ...base, deterministic: { ...base.deterministic, expectTextOk: false } }, { expectText: "Save" });
     expect(noText.verdict).toBe("fail");
     expect(noText.reasons.join()).toMatch(/"Save"/);
+  });
+
+  it("fails on an off-origin request, but not on blocked requests alone", () => {
+    const off = { ...base, deterministic: { ...base.deterministic, offOriginRequests: ["http://169.254.169.254/latest"] } };
+    expect(assembleVerdict(off, {}).reasons).toEqual(["request outside the target origin: http://169.254.169.254/latest"]);
+    expect(assembleVerdict({ ...base, deterministic: { ...base.deterministic, blockedRequests: 3 } }, {}).verdict).toBe("pass");
   });
 
   it("holds instead of failing when the browser is unavailable", () => {
@@ -175,12 +181,17 @@ describe("findChromium", () => {
 // ---- origin lock ---------------------------------------------------------------------------------------------
 
 describe("lockOrigin", () => {
-  it("continues the target origin and aborts everything else, counting blocks", async () => {
+  const ok = { status: () => 200, headers: () => ({}) };
+  const redirect = (to: string) => ({ status: () => 302, headers: () => ({ location: to }) });
+
+  it("continues the target origin and refuses everything else, counting blocks", async () => {
     const { ctx, routes, sockets } = fakeContext();
     const lock = await lockOrigin(ctx, "http://127.0.0.1:3000");
     const calls: string[] = [];
-    const route = (url: string) => ({
+    const route = (url: string, response: unknown = ok) => ({
       request: () => ({ url: () => url }),
+      fetch: async (o: { url?: string } = {}) => { calls.push(`fetch ${o.url ?? url}`); return response; },
+      fulfill: async (o: { status?: number; response?: unknown }) => { calls.push(o.response ? `fulfilled ${url}` : `refused ${url} ${o.status}`); },
       continue: async () => { calls.push(`continue ${url}`); },
       abort: async (code?: string) => { calls.push(`abort ${url} ${code}`); },
     });
@@ -188,9 +199,10 @@ describe("lockOrigin", () => {
     await routes[0]!(route("http://127.0.0.1:3001/other") as never);
     await routes[0]!(route("http://169.254.169.254/latest") as never);
     expect(calls).toEqual([
-      "continue http://127.0.0.1:3000/app.js",
-      "abort http://127.0.0.1:3001/other blockedbyclient",
-      "abort http://169.254.169.254/latest blockedbyclient",
+      "fetch http://127.0.0.1:3000/app.js",
+      "fulfilled http://127.0.0.1:3000/app.js",
+      "refused http://127.0.0.1:3001/other 204",
+      "refused http://169.254.169.254/latest 204",
     ]);
     const ws = (url: string) => ({
       url: () => url,
@@ -199,8 +211,46 @@ describe("lockOrigin", () => {
     });
     await sockets[0]!(ws("ws://127.0.0.1:3000/socket") as never);
     await sockets[0]!(ws("ws://127.0.0.1:3001/socket") as never);
-    expect(calls.slice(3)).toEqual(["connect ws://127.0.0.1:3000/socket", "close ws://127.0.0.1:3001/socket"]);
+    expect(calls.slice(4)).toEqual(["connect ws://127.0.0.1:3000/socket", "close ws://127.0.0.1:3001/socket"]);
     expect(lock.blockedRequests()).toBe(3);
+    expect([...lock.blockedUrls()].sort()).toEqual(["http://127.0.0.1:3001/other", "http://169.254.169.254/latest", "ws://127.0.0.1:3001/socket"]);
+  });
+
+  it("walks a redirect chain and refuses the first hop off the origin", async () => {
+    const { ctx, routes } = fakeContext();
+    const lock = await lockOrigin(ctx, "http://127.0.0.1:3000");
+    const calls: string[] = [];
+    const hops: Record<string, unknown> = {
+      "http://127.0.0.1:3000/a": redirect("/b"),
+      "http://127.0.0.1:3000/b": redirect("http://127.0.0.1:3001/escape"),
+    };
+    const route = {
+      request: () => ({ url: () => "http://127.0.0.1:3000/a" }),
+      fetch: async (o: { url?: string } = {}) => { const u = o.url ?? "http://127.0.0.1:3000/a"; calls.push(`fetch ${u}`); return hops[u]; },
+      fulfill: async (o: { status?: number; response?: unknown }) => { calls.push(o.response ? "fulfilled" : `refused ${o.status}`); },
+      continue: async (o: { url?: string } = {}) => { calls.push(`continue ${o.url}`); },
+      abort: async () => { calls.push("abort"); },
+    };
+    await routes[0]!(route as never);
+    expect(calls).toEqual(["fetch http://127.0.0.1:3000/a", "fetch http://127.0.0.1:3000/b", "refused 204"]);
+    expect(lock.blockedRequests()).toBe(1);
+    expect([...lock.blockedUrls()]).toEqual(["http://127.0.0.1:3001/escape"]);
+  });
+
+  it("fulfills the final response of an on-origin chain", async () => {
+    const { ctx, routes } = fakeContext();
+    await lockOrigin(ctx, "http://127.0.0.1:3000");
+    const calls: string[] = [];
+    const hops: Record<string, unknown> = { "http://127.0.0.1:3000/a": redirect("/done"), "http://127.0.0.1:3000/done": ok };
+    const route = {
+      request: () => ({ url: () => "http://127.0.0.1:3000/a" }),
+      fetch: async (o: { url?: string } = {}) => hops[o.url ?? "http://127.0.0.1:3000/a"],
+      fulfill: async (o: { response?: unknown }) => { calls.push(o.response ? "fulfilled" : "refused"); },
+      continue: async () => { calls.push("continue"); },
+      abort: async () => { calls.push("abort"); },
+    };
+    await routes[0]!(route as never);
+    expect(calls).toEqual(["fulfilled"]);
   });
 });
 
@@ -253,11 +303,42 @@ describe("runBrowserVerify", () => {
     expect(out.target?.origin).toBe("http://127.0.0.1:49153");
   });
 
-  it("sweeps leftover profiles at startup, keeping evidence", async () => {
+  it("sweeps leftover profiles at startup, keeping evidence and live captures", async () => {
     const graphs = join(projectDataDir(dir), "graphs", "graph-a");
-    for (const name of ["browser-profile-a", "browser-profile-b", "evidence"]) mkdirSync(join(graphs, name), { recursive: true });
-    expect((await sweepBrowserProfiles(dir, "graph-a")).sort()).toEqual(["browser-profile-a", "browser-profile-b"]);
-    expect(readdirSync(graphs)).toEqual(["evidence"]);
+    for (const name of ["browser-profile-old-a", "browser-profile-old-b", "browser-profile-live", "evidence"]) mkdirSync(join(graphs, name), { recursive: true });
+    const old = new Date(Date.now() - 2 * SWEEP_MIN_AGE_MS);
+    for (const name of ["browser-profile-old-a", "browser-profile-old-b"]) utimesSync(join(graphs, name), old, old);
+    expect((await sweepBrowserProfiles(dir, "graph-a")).sort()).toEqual(["browser-profile-old-a", "browser-profile-old-b"]);
+    expect(readdirSync(graphs).sort()).toEqual(["browser-profile-live", "evidence"]);
+  });
+
+  it("refuses a graph name that could escape the data dir", async () => {
+    await expect(sweepBrowserProfiles(dir, "..")).rejects.toThrow(/bad graph name/);
+    const fake = fakeDriver();
+    const out = await runBrowserVerify({ projectDir: dir, graph: "../x", scope: { kind: "host" }, spec: { port: 4321 }, verifyRunner: fake.driver });
+    expect(out.verdict.verdict).toBe("fail");
+    expect(out.error).toMatch(/bad graph name/);
+    expect(fake.launched).toHaveLength(0);
+  });
+
+  it("closes the page as soon as the signal aborts", async () => {
+    const controller = new AbortController();
+    const fake = fakeDriver({
+      capture: async (_ctx, input) => {
+        // Stand in for a navigation that only ends when the page closes.
+        await new Promise<void>((settle) => {
+          if (input.signal?.aborted) settle();
+          input.signal?.addEventListener("abort", () => settle(), { once: true });
+        });
+        return { deterministic: { consoleErrors: [], pageErrors: [], failedRequests: [], blockedRequests: 0, offOriginRequests: [] }, error: "aborted", errorKind: "timeout" };
+      },
+    });
+    const pending = runBrowserVerify({ projectDir: dir, graph: "graph-a", scope: { kind: "host" }, spec: { port: 4321 }, verifyRunner: fake.driver, signal: controller.signal });
+    controller.abort();
+    const out = await pending;
+    expect(out.verdict.verdict).toBe("fail");
+    expect(out.verdict.reasons).toContain("aborted");
+    expect(fake.closed()).toBe(1);
   });
 });
 
@@ -287,6 +368,62 @@ describe("real browser smoke", () => {
       expect(relaxed.verdict.verdict).toBe("pass");
     } finally {
       await new Promise<void>((done) => server.close(() => done()));
+    }
+  }, 60_000);
+
+  // The finding this guards: context.route() only sees the first URL of a redirect chain, so a 302 from the
+  // allowed origin to a second origin used to be followed. With the hop walk, the second origin is never contacted.
+  it.skipIf(!realChromium)("does not follow a 302 from the target origin to another origin", async () => {
+    const hits: string[] = [];
+    const elsewhere = createServer((req, res) => {
+      hits.push(req.url ?? "");
+      res.setHeader("content-type", "text/html");
+      res.end("<title>elsewhere</title><h1>ESCAPED</h1>");
+    });
+    await new Promise<void>((ready) => elsewhere.listen(0, "127.0.0.1", ready));
+    const elsewherePort = (elsewhere.address() as AddressInfo).port;
+    const target = createServer((req, res) => {
+      if ((req.url ?? "").startsWith("/redirect")) {
+        res.statusCode = 302;
+        res.setHeader("location", `http://127.0.0.1:${elsewherePort}/landed`);
+        res.end();
+        return;
+      }
+      res.setHeader("content-type", "text/html");
+      res.end("<title>target</title><h1>target</h1>");
+    });
+    await new Promise<void>((ready) => target.listen(0, "127.0.0.1", ready));
+    const port = (target.address() as AddressInfo).port;
+    try {
+      const out = await runBrowserVerify({ projectDir: dir, graph: "graph-a", scope: { kind: "host" }, spec: { port, path: "/redirect" } });
+      expect(hits).toEqual([]);
+      expect(out.deterministic.blockedRequests).toBe(1);
+      expect(out.deterministic.title).not.toBe("elsewhere");
+      expect(out.verdict.verdict).toBe("fail");
+    } finally {
+      await new Promise<void>((done) => target.close(() => done()));
+      await new Promise<void>((done) => elsewhere.close(() => done()));
+    }
+  }, 60_000);
+
+  it.skipIf(!realChromium)("an app that only references a cross-origin CDN still passes", async () => {
+    const cdn = createServer((_req, res) => { res.setHeader("content-type", "text/css"); res.end("body { color: red }"); });
+    await new Promise<void>((ready) => cdn.listen(0, "127.0.0.1", ready));
+    const cdnPort = (cdn.address() as AddressInfo).port;
+    const target = createServer((_req, res) => {
+      res.setHeader("content-type", "text/html");
+      res.end(`<html><head><title>cdn</title><link rel="stylesheet" href="http://127.0.0.1:${cdnPort}/x.css"></head><body><h1>hello</h1></body></html>`);
+    });
+    await new Promise<void>((ready) => target.listen(0, "127.0.0.1", ready));
+    const port = (target.address() as AddressInfo).port;
+    try {
+      const out = await runBrowserVerify({ projectDir: dir, graph: "graph-a", scope: { kind: "host" }, spec: { port, expectText: "hello" } });
+      expect(out.deterministic.blockedRequests).toBe(1);
+      expect(out.deterministic.offOriginRequests).toEqual([]);
+      expect(out.verdict).toEqual({ verdict: "pass", reasons: [] });
+    } finally {
+      await new Promise<void>((done) => target.close(() => done()));
+      await new Promise<void>((done) => cdn.close(() => done()));
     }
   }, 60_000);
 });

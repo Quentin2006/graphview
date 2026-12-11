@@ -2,13 +2,14 @@
 // driven through an injectable seam so tests and CI without Chromium can run the engine.
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, rm } from "node:fs/promises";
+import { mkdir, readdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
 import type { Browser, BrowserContext, Route, WebSocketRoute } from "playwright-core";
 import { projectDataDir } from "./paths.ts";
 import { inspectLane, type LaneInspection } from "./podman.ts";
 import { runSettings } from "./settings.ts";
+import { GRAPH_NAME_RE } from "./titles.ts";
 
 /** The `output.verify` contract. shared/types.ts will own the canonical type with the tool wiring. */
 export interface BrowserVerifySpec {
@@ -35,6 +36,8 @@ export interface DeterministicResult {
   pageErrors: string[];
   failedRequests: string[];
   blockedRequests: number;
+  /** Requests or responses seen outside the target origin (the lock refused them; a leak shows here too). */
+  offOriginRequests: string[];
   expectTextOk?: boolean;
 }
 
@@ -44,7 +47,8 @@ export interface CaptureOutcome {
   /** PNG bytes; a partial screenshot is kept even when navigation failed. */
   screenshot?: Uint8Array;
   deterministic: DeterministicResult;
-  finalPath?: string;
+  /** The full final URL (origin included), so an escape is visible to the caller. */
+  finalUrl?: string;
   errorKind?: VerifyErrorKind;
   error?: string;
 }
@@ -58,6 +62,10 @@ export interface CaptureInput {
   target: VerifyTarget;
   spec: BrowserVerifySpec;
   timeoutMs: number;
+  /** URLs the origin lock refused: their failed loads are the lock's doing, not the app's. */
+  blockedUrls?: ReadonlySet<string>;
+  /** Every URL the origin lock was asked about, read live; anything outside the origin that is NOT here escaped it. */
+  seenUrls?: () => ReadonlySet<string>;
   signal?: AbortSignal;
 }
 
@@ -155,22 +163,75 @@ export async function resolveTarget(
 
 // ---- origin lock ---------------------------------------------------------------------------------------------
 
-export interface OriginLock { blockedRequests: () => number }
+export interface OriginLock {
+  blockedRequests: () => number;
+  /** The URLs the lock refused, so a page-level "outside the origin" listener does not blame them on the app. */
+  blockedUrls: () => ReadonlySet<string>;
+  /** Every URL the lock was asked about (the routed request and each redirect hop it followed). */
+  seenUrls: () => ReadonlySet<string>;
+}
 
-/** Abort every request and WebSocket outside the target origin; redirects and subresources are requests too. */
+/** A redirect chain longer than this is refused: a real app needs a handful, a loop must not spin. */
+const MAX_REDIRECTS = 10;
+
+/**
+ * Abort every request and WebSocket outside the target origin. `context.route()` only sees the first URL of a
+ * redirect chain (Playwright: "The handler will only be called for the first url if the response is a redirect"), so
+ * an allowed URL that 302s elsewhere would be followed unchecked. Every routed request is therefore fetched with
+ * `maxRedirects: 0` and its hop walked here: each next URL is checked against the allowlist before it is fetched.
+ */
 export async function lockOrigin(
   context: Pick<BrowserContext, "route" | "routeWebSocket">, targetOrigin: string,
 ): Promise<OriginLock> {
   let blocked = 0;
+  const blockedUrls = new Set<string>();
+  const seenUrls = new Set<string>();
+  const block = (url: string) => { blocked++; blockedUrls.add(url); };
+  const see = (url: string) => { seenUrls.add(url); return url; };
   await context.route("**/*", async (route: Route) => {
-    if (requestAllowed(route.request().url(), targetOrigin)) await route.continue();
-    else { blocked++; await route.abort("blockedbyclient"); }
+    const start = see(route.request().url());
+    if (!requestAllowed(start, targetOrigin)) { block(start); await abortRoute(route); return; }
+    let url = start;
+    let response: Awaited<ReturnType<Route["fetch"]>>;
+    try {
+      response = await route.fetch({ maxRedirects: 0 });
+    } catch {
+      // The request itself failed (server gone, aborted): leave it to the page's normal error handling.
+      await route.continue().catch(() => {});
+      return;
+    }
+    for (let hop = 0; hop < MAX_REDIRECTS; hop++) {
+      const location = response.headers()["location"];
+      if (response.status() < 300 || response.status() >= 400 || !location) break;
+      const next = see(new URL(location, url).href);
+      if (!requestAllowed(next, targetOrigin)) { block(next); await abortRoute(route); return; }
+      url = next;
+      try {
+        response = await route.fetch({ maxRedirects: 0, url: next });
+      } catch {
+        await route.continue({ url }).catch(() => {});
+        return;
+      }
+    }
+    // Fulfilling sends the final response to the page; the cookies the hops set still reach the context jar.
+    await route.fulfill({ response }).catch(() => {});
   });
   await context.routeWebSocket(/.*/, async (ws: WebSocketRoute) => {
-    if (requestAllowed(ws.url(), targetOrigin)) ws.connectToServer();
-    else { blocked++; await ws.close(); }
+    const url = see(ws.url());
+    if (requestAllowed(url, targetOrigin)) ws.connectToServer();
+    else { block(url); await ws.close(); }
   });
-  return { blockedRequests: () => blocked };
+  return { blockedRequests: () => blocked, blockedUrls: () => blockedUrls, seenUrls: () => seenUrls };
+}
+
+/**
+ * Refuse a blocked request without the console noise an `abort` makes: Chromium logs
+ * "Failed to load resource: net::ERR_BLOCKED_BY_CLIENT" as a console error, which would fail the verdict for an app
+ * that merely references a CDN font or analytics. An empty 204 is not a page failure, and the blocked counter is
+ * the explicit record that something was refused.
+ */
+async function abortRoute(route: Route): Promise<void> {
+  await route.fulfill({ status: 204, body: "" }).catch(() => route.abort("blockedbyclient"));
 }
 
 // ---- capture -------------------------------------------------------------------------------------------------
@@ -182,11 +243,8 @@ function pushCapped(list: string[], text: string): void {
   if (list.length < MAX_ERRORS) list.push(text.length > MAX_ERROR_CHARS ? `${text.slice(0, MAX_ERROR_CHARS)}…` : text);
 }
 
-const emptyDeterministic = (): DeterministicResult => ({ consoleErrors: [], pageErrors: [], failedRequests: [], blockedRequests: 0 });
-
-function pathOf(url: string): string | undefined {
-  try { const u = new URL(url); return u.pathname + u.search; } catch { return undefined; }
-}
+const emptyDeterministic = (): DeterministicResult =>
+  ({ consoleErrors: [], pageErrors: [], failedRequests: [], blockedRequests: 0, offOriginRequests: [] });
 
 /** The Playwright capture: navigate, wait, collect errors, read the text, screenshot (also on failure). */
 async function capturePage(page: import("playwright-core").Page, input: CaptureInput): Promise<CaptureOutcome> {
@@ -194,19 +252,44 @@ async function capturePage(page: import("playwright-core").Page, input: CaptureI
   const deterministic = emptyDeterministic();
   page.on("console", (m) => { if (m.type() === "error") pushCapped(deterministic.consoleErrors, m.text()); });
   page.on("pageerror", (e) => pushCapped(deterministic.pageErrors, e.message));
-  page.on("requestfailed", (r) => pushCapped(deterministic.failedRequests, `${r.method()} ${r.url()}${r.failure()?.errorText ? ` (${r.failure()!.errorText})` : ""}`));
+  page.on("requestfailed", (r) => {
+    if (input.blockedUrls?.has(r.url())) return;
+    pushCapped(deterministic.failedRequests, `${r.method()} ${r.url()}${r.failure()?.errorText ? ` (${r.failure()!.errorText})` : ""}`);
+  });
+  // The route handler is the lock, but a redirect followed below it would only show up here: record it as a failure.
+  // A URL the lock saw (and refused) is the lock's doing; one it never saw is an escape. The lock records as it
+  // runs and a request event precedes its handler, so only the response event is judged (a refused request is
+  // always answered), deduped by URL.
+  const judged = new Set<string>();
+  const offOrigin = (url: string) => {
+    if (judged.has(url)) return;
+    judged.add(url);
+    if (input.seenUrls?.().has(url)) return;
+    if (!requestAllowed(url, target.origin)) pushCapped(deterministic.offOriginRequests, url);
+  };
+  page.on("response", (r) => offOrigin(r.url()));
   let errorKind: VerifyErrorKind | undefined;
   let error: string | undefined;
+  // The signal closes the page, which rejects the navigation at once instead of at the next timeout.
+  const onAbort = () => { void page.close().catch(() => {}); };
+  input.signal?.addEventListener("abort", onAbort, { once: true });
   try {
     if (input.signal?.aborted) throw new Error("aborted");
     const response = await page.goto(target.url, { waitUntil: "networkidle", timeout: timeoutMs });
     deterministic.status = response?.status();
     if (spec.waitFor) await page.waitForSelector(spec.waitFor, { timeout: timeoutMs });
   } catch (e) {
-    error = (e as Error).message;
+    error = input.signal?.aborted ? "aborted" : (e as Error).message;
     errorKind = /timeout|aborted/i.test(error) ? "timeout" : "target-unreachable";
+  } finally {
+    input.signal?.removeEventListener("abort", onAbort);
   }
-  const finalPath = pathOf(page.url());
+  const finalUrl = page.url();
+  // The lock should have kept the page on the target origin; if a navigation escaped it, that is a failure.
+  if (finalUrl && finalUrl !== "about:blank" && !requestAllowed(finalUrl, target.origin) && !input.seenUrls?.().has(finalUrl)) {
+    pushCapped(deterministic.offOriginRequests, finalUrl);
+    error ??= `the page navigated to ${finalUrl}, outside ${target.origin}`;
+  }
   try {
     deterministic.title = await page.title();
     if (spec.expectText !== undefined) {
@@ -221,7 +304,7 @@ async function capturePage(page: import("playwright-core").Page, input: CaptureI
   return {
     ...(screenshot ? { screenshot } : {}),
     deterministic,
-    ...(finalPath ? { finalPath } : {}),
+    ...(finalUrl ? { finalUrl } : {}),
     ...(errorKind ? { errorKind } : {}),
     ...(error ? { error } : {}),
   };
@@ -231,7 +314,11 @@ async function capturePage(page: import("playwright-core").Page, input: CaptureI
 
 export interface VerifyVerdict { verdict: "pass" | "fail" | "error"; reasons: string[] }
 
-/** Deterministic verdict: HTTP error, console/page error, or a missing expected text fails; infrastructure errors hold. */
+/**
+ * Deterministic verdict: HTTP error, console/page error, an off-origin request, or a missing expected text fails;
+ * infrastructure errors hold. Blocked requests alone do not fail: the app may merely reference a CDN, and the count
+ * is reported for the judge. The lock's refusals are fulfilled with an empty response, so they leave no console error.
+ */
 export function assembleVerdict(
   outcome: CaptureOutcome, spec: Pick<BrowserVerifySpec, "expectText" | "allowConsoleErrors">,
 ): VerifyVerdict {
@@ -243,6 +330,7 @@ export function assembleVerdict(
     for (const e of d.consoleErrors) reasons.push(`console error: ${e}`);
     for (const e of d.pageErrors) reasons.push(`page error: ${e}`);
   }
+  for (const u of d.offOriginRequests) reasons.push(`request outside the target origin: ${u}`);
   if (d.expectTextOk === false) reasons.push(`the page text does not contain ${JSON.stringify(spec.expectText)}`);
   if (!reasons.length) return { verdict: "pass", reasons: [] };
   return { verdict: outcome.errorKind === "browser-unavailable" ? "error" : "fail", reasons };
@@ -312,6 +400,9 @@ export interface VerifyRunResult extends CaptureOutcome {
   verdict: VerifyVerdict;
 }
 
+/** Profiles (and half-written evidence) younger than this may belong to a live capture: a sweep never touches them. */
+export const SWEEP_MIN_AGE_MS = 60 * 60 * 1000;
+
 /**
  * One browser verification: resolve the target, launch an ephemeral Chromium, lock the origin, capture, and always
  * close the browser and remove the profile. Never throws for a bad target or a missing browser: that is a verdict.
@@ -326,6 +417,11 @@ export async function runBrowserVerify(opts: VerifyRunOptions): Promise<VerifyRu
     const outcome: CaptureOutcome = { deterministic: emptyDeterministic(), errorKind: "target-unreachable", error: (e as Error).message };
     return { ...outcome, verdict: assembleVerdict(outcome, opts.spec) };
   }
+  // The graph name comes from run state, but it is joined into a path a sweep rm -rf's: validate it like evidenceDir.
+  if (!GRAPH_NAME_RE.test(opts.graph)) {
+    const outcome: CaptureOutcome = { deterministic: emptyDeterministic(), error: `bad graph name ${JSON.stringify(opts.graph)}` };
+    return { ...outcome, target, verdict: assembleVerdict(outcome, opts.spec) };
+  }
   const profile = join(projectDataDir(opts.projectDir), "graphs", opts.graph, `browser-profile-${randomUUID()}`);
   await mkdir(profile, { recursive: true, mode: 0o700 });
   let browser: Browser | undefined;
@@ -337,7 +433,8 @@ export async function runBrowserVerify(opts: VerifyRunOptions): Promise<VerifyRu
     const context = await driver.newContext(browser, { viewport: opts.spec.viewport ?? DEFAULT_VIEWPORT });
     const lock = await lockOrigin(context, target.origin);
     const outcome = await driver.capture(context, {
-      target, spec: opts.spec, timeoutMs, ...(opts.signal ? { signal: opts.signal } : {}),
+      target, spec: opts.spec, timeoutMs, blockedUrls: lock.blockedUrls(), seenUrls: lock.seenUrls,
+      ...(opts.signal ? { signal: opts.signal } : {}),
     });
     outcome.deterministic.blockedRequests = lock.blockedRequests();
     return { ...outcome, target, verdict: assembleVerdict(outcome, opts.spec) };
@@ -356,16 +453,24 @@ export async function runBrowserVerify(opts: VerifyRunOptions): Promise<VerifyRu
   }
 }
 
-/** Startup sweep: remove browser profiles a crash left behind (a live capture owns its own uuid dir). */
-export async function sweepBrowserProfiles(projectDir: string, graph: string): Promise<string[]> {
+/**
+ * Startup sweep: remove browser profiles a crash left behind. Call it only at process start, before any capture
+ * runs; the age threshold is the second guard, so a profile a live capture still owns survives either way.
+ */
+export async function sweepBrowserProfiles(projectDir: string, graph: string, minAgeMs = SWEEP_MIN_AGE_MS): Promise<string[]> {
+  if (!GRAPH_NAME_RE.test(graph)) throw new Error(`bad graph name ${JSON.stringify(graph)}`);
   const graphs = join(projectDataDir(projectDir), "graphs", graph);
   let names: string[];
   try { names = await readdir(graphs); } catch { return []; }
+  const cutoff = Date.now() - minAgeMs;
   const removed: string[] = [];
   for (const name of names) {
     if (!name.startsWith("browser-profile-")) continue;
+    const path = join(graphs, name);
+    const st = await stat(path).catch(() => null);
+    if (!st || st.mtimeMs > cutoff) continue;
     try {
-      await rm(join(graphs, name), { recursive: true, force: true });
+      await rm(path, { recursive: true, force: true });
       removed.push(name);
     } catch { /* a live capture or a permission error: leave it */ }
   }

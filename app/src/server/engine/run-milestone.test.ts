@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { agent, deliveryFixture, edge, graphOf, milestone, until } from "../testing/delivery.ts";
 import { setRunSettings } from "./settings.ts";
@@ -193,6 +193,26 @@ it("resolves a milestone-parent merge conflict in a parked resolver worktree, th
   const items = (await fixture.engine.items(run.nodes.m.conversationId!)).items;
   const userTexts = items.filter((i) => i.kind === "user").map((i) => ("text" in i ? i.text : ""));
   expect(userTexts.some((t) => t.includes("+RESOLVED"))).toBe(true);
+});
+
+it("drops the resolver worktree when a retry lands during its parking merge", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  fixture = deliveryFixture(conflictGraph(""));
+  let raced = false;
+  const gitRunner: GitRunner = async (args, cwd, env, opts) => {
+    if (!raced && args[0] === "merge" && cwd.includes("milestone-resolver-")) {
+      raced = true;
+      expect(await fixture.engine.run.retryNode("delivery", "m", { fresh: true })).toEqual({ ok: true });
+    }
+    return systemGitRunner(args, cwd, env, opts);
+  };
+  await fixture.open({ gitRunner });
+  await fixture.start();
+  const run = await fixture.done();
+  expect(raced).toBe(true);
+  expect(run.nodes.m.status).toBe("done");
+  // The superseded park must not leave its worktree behind (it was never recorded on the node).
+  expect(readdirSync(fixture.dataDir).filter((n) => n.startsWith("milestone-resolver-"))).toEqual([]);
 });
 
 it("runs the milestone check in an ephemeral networkless container, not on the host", async () => {

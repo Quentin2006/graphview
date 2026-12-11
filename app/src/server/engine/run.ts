@@ -4038,12 +4038,16 @@ Do the work now.`;
       const files = filesOut.stdout.split("\0").filter(Boolean);
       if (!files.length) { await cleanup(); return "failed"; }
       const state = { dir, parentDir, files, head, target };
-      await harness.commit(async (tx) => {
+      // A Pause/Retry can land while the merge runs. If this commit no-ops, nothing records the
+      // worktree: remove it instead of reporting "parked" and leaking it on disk.
+      const recorded = await harness.commit(async (tx) => {
         const r = (await runDoc(tx, name)).nodes[nodeId];
-        if (!r || r.seq !== rec.seq || r.status !== "running") return;
+        if (!r || r.seq !== rec.seq || r.status !== "running") return false;
         r.milestoneResolver = plain(state);
         r.workspaceDir = dir;
+        return true;
       }, ctx);
+      if (!recorded) { await cleanup(); return "failed"; }
       await startConversation(name, nodeId, runTaskId, {
         instructions: milestoneResolverInstructions(node, dir),
         firstMessage: milestoneResolverMessage(graph, node, state, rec.attempt),
@@ -5874,11 +5878,13 @@ Do the work now.`;
           }
         }
       }
+      const liveResolverDirs = new Set<string>();
       for (const d of dirs.filter((x) => x.isDirectory())) {
         const name = d.name;
         try {
           const doc = await readRun(name);
           const graph = await readGraph(name);
+          for (const rec of Object.values(doc?.nodes ?? {})) if (rec.milestoneResolver) liveResolverDirs.add(rec.milestoneResolver.parentDir);
           // The Architect's background turn did not survive the restart: those raises are the user's now.
           for (const item of doc?.inbox ?? []) if (item.kind === "raise" && !item.resolved && item.to === "architect") {
             await handBack(name, item.id, "The server restarted before the Architect resolved this.").catch(() => {});
@@ -5967,6 +5973,18 @@ Do the work now.`;
         } catch (e) {
           console.warn(`[graphview] reconcile of graph "${name}" failed: ${(e as Error).message ?? String(e)}`);
         }
+      }
+      // Resolver worktrees are only referenced through a node's milestoneResolver record. A crash
+      // between clearing that record and removing the worktree (or a parked commit that no-oped)
+      // leaves an orphan directory: reap every one no live record points at.
+      let entries: string[] = [];
+      try { entries = await readdir(dataDir); } catch { /* no data dir */ }
+      for (const entry of entries) {
+        if (!entry.startsWith("milestone-resolver-")) continue;
+        const parent = join(dataDir, entry);
+        if (liveResolverDirs.has(parent)) continue;
+        await removeWorktree(projectDir, join(parent, "tree")).catch(() => {});
+        await rm(parent, { recursive: true, force: true }).catch(() => {});
       }
     },
   };

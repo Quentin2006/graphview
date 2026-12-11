@@ -7,6 +7,7 @@ import { createEngine } from "./engine/engine.ts";
 import { SkillStore } from "./skills.ts";
 import { LibraryStore } from "./library.ts";
 import { AutomationService } from "./automations.ts";
+import { StewardService } from "./steward.ts";
 import { createProposeSkillHandler, createSaveLibraryEntryHandler } from "./architect.ts";
 import { createGraphviewModels } from "./engine/models.ts";
 import { initializeModelsRefreshedAt, refreshAllModels } from "./engine/model-refresh.ts";
@@ -51,6 +52,14 @@ const automations = new AutomationService({
   library,
 });
 await automations.start().catch((e: unknown) => console.warn(`[graphview] automations could not start: ${(e as Error).message}`));
+const steward = new StewardService({
+  engineFor: async (pid) => {
+    if (process.env.GRAPHVIEW_STEWARD === "0") return null;
+    const h = await projects.get(pid);
+    return h ? { projectDir: h.projectDir, runView: (name) => h.engine.run.runView(name) } : null;
+  },
+});
+if (process.env.GRAPHVIEW_STEWARD !== "0") await steward.start().catch((e: unknown) => console.warn(`[graphview] steward could not start: ${(e as Error).message}`));
 
 const port = Number(process.env.PORT ?? 4317);
 // Tailnet access is off unless GRAPHVIEW_TAILSCALE=1 (see remote.ts). The socket stays on 127.0.0.1 either way:
@@ -68,6 +77,7 @@ const app = createApp({
   skills,
   library,
   automations,
+  steward,
   settings: { models, store, settings, modelsStore },
   remote,
   tokens,

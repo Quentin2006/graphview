@@ -43,6 +43,7 @@ import { systemGitRunner } from "./engine/gitflow.ts";
 import { analyzeLanes } from "../shared/lanes.ts";
 import { fetchGraphFromUrl } from "./url-import.ts";
 import { defaultOmarchyThemeDir, readOmarchyTheme } from "./omarchy.ts";
+import { StewardError, type StewardService } from "./steward.ts";
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
@@ -84,6 +85,7 @@ interface ProjectContext {
   library: LibraryStore;
   /** Scheduled graph runs; shared by every project router, scoped by `projectId` per record. Absent: routes answer 503. */
   automations?: AutomationService | null;
+  steward?: StewardService | null;
   /** Fetch used by import-from-URL; tests inject a stub. Default: global fetch. */
   importFetch?: typeof fetch;
 }
@@ -107,6 +109,7 @@ export interface AppOptions {
   library?: LibraryStore;
   /** Automation service (one per server, constructed and started by index.ts). Omitted: automation routes answer 503, like a missing engine. */
   automations?: AutomationService;
+  steward?: StewardService;
   /** Tailnet access config (remote.ts). Omitted or disabled: local-only, exactly as before. */
   remote?: RemoteConfig;
   /** API tokens for /api/v1 (api-tokens.ts). Omitted: only the local bypass exists. */
@@ -149,7 +152,7 @@ const sampleGraph = (name: string): Graph => ({
 });
 
 /** The graph routes of one project, relative to its mount point (/graphs, /graphs/:name/...). */
-function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultModel, resolveArchitectModel, models, settings, skills, library, automations, importFetch }: ProjectContext): Hono {
+function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultModel, resolveArchitectModel, models, settings, skills, library, automations, steward, importFetch }: ProjectContext): Hono {
     // One write per graph at a time: an approve, PUT or run cannot land between another's checks and write.
     // Shared with the Architect's edit_graph (graphlock.ts), which runs in the engine outside this router.
     const keyed = <T>(name: string, fn: () => Promise<T>): Promise<T> => withGraphLock(projectDir, name, fn);
@@ -434,6 +437,31 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         if (!(await ownAutomation(id))) return c.json({ errors: [`no such automation "${id}"`] }, 404);
         return c.json(await automations.runNow(id));
       } catch (e) { return automationError(c, e); }
+    });
+
+    const stewardUnavailable = (c: Context) => c.json({ errors: ["steward is not available on this server"] }, 503);
+    const stewardError = (c: Context, e: unknown) => e instanceof StewardError ? c.json({ errors: e.errors }, e.status) : c.json({ errors: ["internal error"] }, 500);
+    api.get("/steward", async (c) => {
+      if (!steward || process.env.GRAPHVIEW_STEWARD === "0") return stewardUnavailable(c);
+      try { return c.json(await steward.get(ctxProjectId)); } catch (e) { return stewardError(c, e); }
+    });
+    api.put("/steward", async (c) => {
+      if (!steward || process.env.GRAPHVIEW_STEWARD === "0") return stewardUnavailable(c);
+      const body = await automationBody(c); if (!body) return c.json({ errors: ["body must be a JSON object"] }, 400);
+      if (body.projectId !== undefined && body.projectId !== ctxProjectId) return c.json({ errors: [`projectId must be "${ctxProjectId}" for this project`] }, 400);
+      try { return c.json(await steward.set(ctxProjectId, { ...body, projectId: ctxProjectId }), 200); } catch (e) { return stewardError(c, e); }
+    });
+    api.delete("/steward", async (c) => {
+      if (!steward || process.env.GRAPHVIEW_STEWARD === "0") return stewardUnavailable(c);
+      try { await steward.delete(ctxProjectId); return c.json({ ok: true }); } catch (e) { return stewardError(c, e); }
+    });
+    api.post("/steward/run-now", async (c) => {
+      if (!steward || process.env.GRAPHVIEW_STEWARD === "0") return stewardUnavailable(c);
+      try { return c.json(await steward.runNow(ctxProjectId)); } catch (e) { return stewardError(c, e); }
+    });
+    api.get("/steward/scans", async (c) => {
+      if (!steward || process.env.GRAPHVIEW_STEWARD === "0") return stewardUnavailable(c);
+      const raw = Number(c.req.query("limit") ?? 50); try { return c.json(await steward.scans(ctxProjectId, Number.isFinite(raw) ? raw : 50)); } catch (e) { return stewardError(c, e); }
     });
 
     api.get("/graphs", async (c) => c.json(await listGraphs()));
@@ -1563,7 +1591,7 @@ async function mapV1Error(c: Context<AppEnv>): Promise<void> {
   c.res = c.json({ error: { code: v1ErrorCode(res.status), message, ...(body.errors.length > 1 ? { details: body.errors.slice(1) } : {}) } }, res.status as V1Status);
 }
 
-export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, skills = new SkillStore(), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, tokens }: AppOptions): GraphviewApp {
+export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, skills = new SkillStore(), library = new LibraryStore(), automations, steward, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, tokens }: AppOptions): GraphviewApp {
   const app = new Hono<AppEnv>() as GraphviewApp;
 
   // Local-only by default: refuse requests addressed to any other host name (DNS rebinding).
@@ -1602,7 +1630,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   const resolveArchitectModel = settings ? () => settings.settings.resolveArchitectModel() : undefined;
   const models = settings?.models;
   const runtimeSettings = settings?.settings;
-  const defaultApi = buildGraphApi({ projectId: projectId(projectDir), projectDir, engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, library, automations, importFetch });
+  const defaultApi = buildGraphApi({ projectId: projectId(projectDir), projectDir, engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, library, automations, steward, importFetch });
 
   // Without a registry (tests), the single project is the one given.
   const registry: Pick<Projects, "list" | "add" | "remove"> & { get(id: string): Promise<{ summary: ProjectSummary; projectDir: string; engine: Engine | null } | null> } = projects ?? (() => {
@@ -1718,7 +1746,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
       } else {
         let entry = subApps.get(pid);
         if (!entry || entry.engine !== handle.engine || entry.dir !== handle.projectDir) {
-          entry = { engine: handle.engine, dir: handle.projectDir, app: buildGraphApi({ projectId: pid, projectDir: handle.projectDir, engine: handle.engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, library, automations, importFetch }) };
+          entry = { engine: handle.engine, dir: handle.projectDir, app: buildGraphApi({ projectId: pid, projectDir: handle.projectDir, engine: handle.engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, library, automations, steward, importFetch }) };
           subApps.set(pid, entry);
         }
         sub = entry.app;

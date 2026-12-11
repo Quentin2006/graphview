@@ -4961,22 +4961,30 @@ Do the work now.`;
    *  succeeds (or the run is no longer running); a failed pause is retried, fast at first, then slowly. */
   const pendingBudgetPauses = new Set<string>();
   const budgetPauseTimers = new Map<string, NodeJS.Timeout>();
+  /** Set by close(): a re-check already in flight must not re-arm a timer against a closed engine. */
+  let budgetPauseClosed = false;
   const BUDGET_PAUSE_MAX_ATTEMPTS = 3;
   /** After the fast attempts fail, keep re-checking the stop at this interval. The schedule pass that saw the
    *  stop is asleep waiting only for a poke, so dropping the pause would strand the run mid-stop with nothing
    *  left to wake it. */
   const BUDGET_PAUSE_RETRY_MS = 1_000;
   function armBudgetPause(name: string, attempt = 0): void {
-    if (budgetPauseTimers.has(name)) return;
+    if (budgetPauseClosed || budgetPauseTimers.has(name)) return;
     const slow = attempt >= BUDGET_PAUSE_MAX_ATTEMPTS;
     const timer = setTimeout(() => {
       budgetPauseTimers.delete(name);
-      if (!pendingBudgetPauses.has(name)) return;
+      if (budgetPauseClosed || !pendingBudgetPauses.has(name)) return;
       if (slow) {
         // Re-run the stop check instead of pausing blindly: a raised limit or a stopped run drops the pause,
         // and a still-exceeded budget re-arms the fast attempts.
         pendingBudgetPauses.delete(name);
-        void enforceTokenStop(name).catch(() => {
+        void enforceTokenStop(name).then((stopped) => {
+          // Dropping the pause must wake the scheduler: the pass that armed it is asleep on the poke signal
+          // alone, so without a poke the run stays running with nothing left to start the next node.
+          if (stopped || budgetPauseClosed) return;
+          return wakeRun(name).catch(() => {});
+        }).catch(() => {
+          if (budgetPauseClosed) return;
           pendingBudgetPauses.add(name);
           armBudgetPause(name, BUDGET_PAUSE_MAX_ATTEMPTS);
         });
@@ -5914,6 +5922,7 @@ Do the work now.`;
     },
 
     async close() {
+      budgetPauseClosed = true;
       for (const timer of resumeTimers.values()) clearTimeout(timer);
       resumeTimers.clear();
       for (const timer of budgetPauseTimers.values()) clearTimeout(timer);

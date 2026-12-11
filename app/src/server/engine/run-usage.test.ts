@@ -10,7 +10,7 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
 import { tokenStopNote } from "./run.ts";
-import { setRunSettings } from "./settings.ts";
+import { setRunSettings, runSettings } from "./settings.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
 
@@ -197,6 +197,56 @@ describe("token usage mirror", () => {
       return v?.status === "paused" ? v : null;
     }, 10_000);
     expect(paused.nodes.b.status).toBe("waiting");
+  }, 60_000);
+
+  it("a raised token limit wakes the scheduler instead of leaving it asleep", async () => {
+    await setup(graphOf([
+      agent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]),
+      agent("b", "WRITE b.txt|B; SUBMIT", ["b.txt"]),
+    ], { parallelCap: 1, tokenStopAt: 1 }));
+    vi.spyOn(engine!.run, "pauseRun").mockImplementation(() => Promise.reject(new Error("pause failed")));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("the token stop to latch", async () =>
+      (await view("g"))?.notes?.some((n) => n.startsWith("Token budget stop reached:")) ?? false);
+    // Let the fast attempts run out: the slow re-check is armed and the schedule pass is asleep.
+    await sleep(300);
+    expect((await view("g"))?.status).toBe("running");
+    setRunSettings({ ...runSettings(), tokenStopAt: 0 }); // the limit is raised
+    const done = await waitDone("g", 10_000);
+    expect(done.nodes.b.status).toBe("done");
+  }, 60_000);
+
+  it("close() stops an in-flight budget re-check from re-arming a timer", async () => {
+    await setup(graphOf([
+      agent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]),
+      agent("b", "WRITE b.txt|B; SUBMIT", ["b.txt"]),
+    ], { parallelCap: 1, tokenStopAt: 1 }));
+    let pauseCalls = 0;
+    let armingSlow = false;
+    let slowCb: (() => void) | undefined;
+    vi.spyOn(engine!.run, "pauseRun").mockImplementation(() => {
+      pauseCalls += 1;
+      if (pauseCalls === 3) armingSlow = true; // the next 1 s timer is the slow re-check
+      return Promise.reject(new Error("pause failed"));
+    });
+    const delays: number[] = [];
+    const realSetTimeout = globalThis.setTimeout;
+    vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: any, ms?: number, ...args: any[]) => {
+      delays.push(ms ?? 0);
+      if (ms === 1000 && armingSlow) { armingSlow = false; slowCb = () => fn(...args); }
+      return realSetTimeout(fn, ms, ...args);
+    }) as any);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("the token stop to latch", async () =>
+      (await view("g"))?.notes?.some((n) => n.startsWith("Token budget stop reached:")) ?? false);
+    await until("the slow re-check to be armed", () => slowCb, 5_000);
+    slowCb!(); // start the slow re-check...
+    await engine!.close(); // ...and close while it is in flight
+    engine = undefined;
+    const after = delays.length;
+    await sleep(150);
+    // Neither the fast (25 ms) nor the slow (1 s) budget timer may be re-armed after close().
+    expect(delays.slice(after).filter((ms) => ms === 25 || ms === 1000)).toEqual([]);
   }, 60_000);
 
   it("tokenWarnAt marks node and graph budgets without pausing", async () => {

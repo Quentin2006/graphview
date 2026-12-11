@@ -502,4 +502,16 @@ describe("skills API", () => {
     expect(await store.get("note")).toBeUndefined();
     expect((await call(app, "POST", `/projects/${pid}/graphs/g/skill-proposals/${second.id}/approve`)).status).toBe(404);
   });
+
+  it("answers 400, not 500, for an invalid graph name on approve and reject", async () => {
+    const app = createApp({ projectDir, skills: store });
+    const pid = (await (await app.request("/api/projects")).json())[0].id;
+    const id = "01234567-89ab-cdef-0123-456789abcdef";
+    for (const graph of ["bad.name", "..%2Fetc"]) {
+      for (const action of ["approve", "reject"]) {
+        const res = await call(app, "POST", `/projects/${pid}/graphs/${graph}/skill-proposals/${id}/${action}`);
+        expect({ graph, action, status: res.status }).toEqual({ graph, action, status: 400 });
+      }
+    }
+  });
 });

@@ -3824,10 +3824,21 @@ export function createRunEngine(opts: RunEngineOptions): {
       } else if (state.branchFiles[root]?.length) {
         files = state.branchFiles[root]; // nothing merged this pass: keep the recorded list
       } else {
-        // State from before bases existed: each head's own changes since its fork point.
-        const diffs = await Promise.all((heads[root] ?? []).map((head) =>
-          gitRunner(["diff", "--name-only", `HEAD...${head}`], rec.workspaceDir, undefined, { lane: true })));
-        files = diffs.flatMap((d) => d.stdout.split("\n").filter(Boolean));
+        // State from before bases existed (crash under the old code, upgrade, retry). HEAD...head is
+        // always empty here because an already-merged head is an ancestor of HEAD, so diff each head
+        // from its fork point: the group's fork snapshot when the doc has one, else the source branch.
+        const doc = await readRun(name);
+        const forkSnapshot = doc?.forks[state.source]?.snapshot;
+        const sourceHead = doc?.nodes[state.source]?.branch;
+        const parts = await Promise.all((heads[root] ?? []).map(async (head) => {
+          const base = forkSnapshot ?? (sourceHead
+            ? (await gitRunner(["merge-base", headRef(sourceHead), head], projectDir)).stdout.trim()
+            : "");
+          if (!base) return "";
+          // The head branch lives in the host repo (mergeInLane fetches it), so diff there too.
+          return (await gitRunner(["diff", "--name-only", base, head], projectDir)).stdout;
+        }));
+        files = parts.flatMap((s) => s.split("\n").filter(Boolean));
       }
       state = { ...state, merged: [...state.merged, root], branchFiles: { ...state.branchFiles, [root]: files } };
       await harness.commit(async (tx) => { (await runDoc(tx, name)).joins[nodeId] = plain(state); }, ctx);

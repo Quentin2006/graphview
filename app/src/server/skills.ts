@@ -44,6 +44,8 @@ interface SkillRoot {
   base: string;
   source: SkillSource;
   followLinks: boolean;
+  /** When set with followLinks, symlink targets must stay inside this directory. */
+  confine?: string;
 }
 
 /** Built-in skills ship next to this module (app/skills), not relative to the cwd. */
@@ -60,7 +62,8 @@ type Roots = SkillRoot[];
 
 /**
  * Read one <name>/SKILL.md. Managed folders stay strictly inside the root (no symlinks);
- * .agents folders are user-owned dotfiles and may be symlinked anywhere.
+ * .agents folders are user-owned dotfiles and may be symlinked anywhere, except a
+ * project .agents root, whose links must stay inside the project.
  */
 async function readSkillFile(root: SkillRoot, name: string): Promise<SkillInput | null> {
   if (!SKILL_NAME_RE.test(name)) return null;
@@ -79,8 +82,13 @@ async function readSkillFile(root: SkillRoot, name: string): Promise<SkillInput 
       ]);
       if (!isInside(realBase, realDir) || !isInside(realDir, realFile)) return null;
     } else {
-      await realpath(dir);
-      await realpath(file);
+      const [realBase, realDir, realFile] = await Promise.all([realpath(root.base), realpath(dir), realpath(file)]);
+      // A project .agents root is repository content: follow links only within the project.
+      // Compare real paths: the project dir itself may be reached through a symlink.
+      if (root.confine) {
+        const realConfine = await realpath(root.confine);
+        if (!isInside(realConfine, realBase) || !isInside(realConfine, realDir) || !isInside(realConfine, realFile)) return null;
+      }
     }
     const text = await readFile(file, "utf8");
     const parsed = parseSkillMd(text, root.source === "agents");
@@ -120,6 +128,12 @@ export interface SkillStoreOptions {
   builtinDir?: string | null;
 }
 
+/** File holding one graph's pending skill proposals (outside the project, next to the database). */
+export function skillProposalsPath(projectDir: string, graph: string): string {
+  if (!SKILL_NAME_RE.test(graph) && !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(graph)) throw new SkillError("bad graph name");
+  return join(projectDataDir(projectDir), "graphs", graph, "skill-proposals.json");
+}
+
 /** File-backed skills. Reads go straight to disk; each scope is a flat directory of <name>/SKILL.md. */
 export class SkillStore {
   readonly globalDir: string;
@@ -151,9 +165,10 @@ export class SkillStore {
       ];
     }
     const managed = this.projectDirRoot(projectDir!);
+    const project = resolve(projectDir!);
     return [
       { base: managed, source: "graphview", followLinks: false },
-      { base: join(resolve(projectDir!), ".agents", "skills"), source: "agents", followLinks: true },
+      { base: join(project, ".agents", "skills"), source: "agents", followLinks: true, confine: project },
     ];
   }
 
@@ -397,8 +412,7 @@ export class SkillStore {
   // ---- skill proposals ---------------------------------------------------
 
   private proposalsPath(projectDir: string, graph: string): string {
-    if (!SKILL_NAME_RE.test(graph) && !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(graph)) throw new SkillError("bad graph name");
-    return join(projectDataDir(projectDir), "graphs", graph, "skill-proposals.json");
+    return skillProposalsPath(projectDir, graph);
   }
 
   private async readProposals(path: string): Promise<SkillProposal[]> {

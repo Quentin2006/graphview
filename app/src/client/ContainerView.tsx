@@ -150,7 +150,7 @@ export function ContainerView({ client, graph, node, live, visible, graphPr: pr,
     setBrowserKey((k) => k + 1);
     setNotice("");
   };
-  const latestPort = browserPort !== null ? browserHostPort(inspection) : null;
+  const latestPort = browserPort !== null ? browserHostPort(inspection, browserPort) : null;
   const url = latestPort !== null ? browserUrl(latestPort) + browserPath.replace(/^\/+/, "") : "";
   selectedPort.current = browserPort;
   const columns = processColumns(inspection?.processes ?? []);

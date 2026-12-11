@@ -1,12 +1,12 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { attachLaneClone, commitAll, deleteGraphBranches, ensureGraphBranch, fetchToHost,
-  mergeInLane, mergeIntoTarget, stashLane, systemGitRunner } from "./gitflow.ts";
+import { attachLaneClone, commitAll, createCheckpointCommit, deleteGraphBranches, ensureGraphBranch, fetchToHost,
+  listRunRefs, mergeInLane, mergeIntoTarget, preserveRef, pruneRunRefs, rewindLane, stashLane, systemGitRunner, type GitRunner } from "./gitflow.ts";
 
 const run = promisify(execFile);
 const git = (dir: string, ...args: string[]) => run("git", args, { cwd: dir });
@@ -77,6 +77,25 @@ describe("ensureGraphBranch", () => {
     const second = await ensureGraphBranch({ hostRepo: host, graph: "demo" });
     expect(second.ok).toBe(true);
     if (second.ok) expect(second.created).toBe(false);
+  });
+
+  it("treats losing a branch-create race as success", async () => {
+    // Reproduces two Run starts: both see no branch, one creates it first. The loser's
+    // `git branch` fails with "already exists", which must not fail the run.
+    let raced = false;
+    const racingRunner: GitRunner = async (args, cwd, env, opts) => {
+      if (!raced && args[0] === "branch") {
+        raced = true;
+        expect(await systemGitRunner(args, cwd, env, opts)).toMatchObject({ ok: true });
+        return { ok: false, code: 128, stdout: "", stderr: `fatal: a branch named '${args[1]}' already exists` };
+      }
+      return systemGitRunner(args, cwd, env, opts);
+    };
+    const result = await ensureGraphBranch({ hostRepo: host, graph: "demo", runner: racingRunner });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.created).toBe(false);
+    expect(result.head).toBe(await head(host));
   });
 
   it("fails clearly for a non-git directory", async () => {
@@ -192,6 +211,67 @@ describe("lane delivery", () => {
   });
 });
 
+describe("lane checkpoints", () => {
+  it("captures untracked files so rewind restores them instead of deleting them", async () => {
+    const a = await publish("a", "a.txt", "A\n");
+    // Attempt-start state: an untracked file, a nested untracked file, a tracked
+    // modification, and a tracked deletion — none of it committed.
+    await write(a.laneDir, "untracked.txt", "keep me\n");
+    await write(a.laneDir, "nested/dir/deep.txt", "deep\n");
+    await write(a.laneDir, "base.txt", "modified\n");
+    await rm(join(a.laneDir, "a.txt"));
+    const statusBefore = (await git(a.laneDir, "status", "--porcelain")).stdout;
+    const headBefore = await head(a.laneDir);
+
+    const checkpoint = await createCheckpointCommit({ laneDir: a.laneDir, message: "graphview checkpoint: a attempt 1 start" });
+    expect(checkpoint.ok).toBe(true);
+    if (!checkpoint.ok) return;
+    expect(checkpoint.sha).not.toBe(headBefore);
+    // The checkpoint tree is a faithful snapshot, untracked files included.
+    expect((await git(a.laneDir, "show", `${checkpoint.sha}:untracked.txt`)).stdout).toBe("keep me\n");
+    expect((await git(a.laneDir, "show", `${checkpoint.sha}:nested/dir/deep.txt`)).stdout).toBe("deep\n");
+    expect((await git(a.laneDir, "show", `${checkpoint.sha}:base.txt`)).stdout).toBe("modified\n");
+    await expect(git(a.laneDir, "show", `${checkpoint.sha}:a.txt`)).rejects.toThrow();
+    // Creating the checkpoint touched neither the real index/worktree nor HEAD,
+    // and left no temporary index behind.
+    expect((await git(a.laneDir, "status", "--porcelain")).stdout).toBe(statusBefore);
+    expect(await head(a.laneDir)).toBe(headBefore);
+    const gitDir = (await git(a.laneDir, "rev-parse", "--absolute-git-dir")).stdout.trim();
+    expect((await readdir(gitDir)).filter((f) => f.startsWith("graphview-checkpoint-index"))).toEqual([]);
+
+    // The attempt then overwrites, deletes and adds files.
+    await write(a.laneDir, "untracked.txt", "overwritten by attempt\n");
+    await rm(join(a.laneDir, "nested/dir/deep.txt"));
+    await write(a.laneDir, "a.txt", "resurrected by attempt\n");
+    await write(a.laneDir, "base.txt", "attempt edit\n");
+    await write(a.laneDir, "junk.txt", "attempt junk\n");
+
+    expect(await rewindLane({ laneDir: a.laneDir, sha: checkpoint.sha })).toEqual({ ok: true, sha: checkpoint.sha });
+    // Pre-attempt untracked work is restored, not deleted; attempt work is gone.
+    expect(await read(a.laneDir, "untracked.txt")).toBe("keep me\n");
+    expect(await read(a.laneDir, "nested/dir/deep.txt")).toBe("deep\n");
+    expect(await read(a.laneDir, "base.txt")).toBe("modified\n");
+    expect(existsSync(join(a.laneDir, "a.txt"))).toBe(false);
+    expect(existsSync(join(a.laneDir, "junk.txt"))).toBe(false);
+  });
+
+  it("keeps ignored files out of the checkpoint and lets them survive rewind; clean tree records HEAD", async () => {
+    const a = lane("a");
+    expect(await attachLaneClone(a)).toEqual({ ok: true });
+    const clean = await createCheckpointCommit({ laneDir: a.laneDir, message: "graphview checkpoint: a attempt 1 start" });
+    expect(clean).toEqual({ ok: true, sha: await head(a.laneDir) });
+
+    await write(a.laneDir, ".gitignore", "ignored-dir/\n");
+    await write(a.laneDir, "ignored-dir/keep.txt", "keep\n");
+    const checkpoint = await createCheckpointCommit({ laneDir: a.laneDir, message: "graphview checkpoint: a attempt 1 start" });
+    expect(checkpoint.ok).toBe(true);
+    if (!checkpoint.ok) return;
+    await expect(git(a.laneDir, "show", `${checkpoint.sha}:ignored-dir/keep.txt`)).rejects.toThrow();
+    expect(await rewindLane({ laneDir: a.laneDir, sha: checkpoint.sha })).toMatchObject({ ok: true });
+    expect(await read(a.laneDir, "ignored-dir/keep.txt")).toBe("keep\n");
+  });
+});
+
 describe("checked-out target protection", () => {
   it("fast-forwards a clean checkout via Git, including a linked worktree", async () => {
     const a = await publish("a", "a.txt", "A");
@@ -219,5 +299,37 @@ describe("checked-out target protection", () => {
     await git(host, "worktree", "add", linked, graph);
     expect(await deleteGraphBranches({ hostRepo: host, graph: "demo" })).toMatchObject({ ok: false });
     expect(await head(linked)).toBe(await head(host, graph));
+  });
+});
+
+describe("preserved run refs", () => {
+  it("survives deleteGraphBranches, lists per graph, and prunes on demand", async () => {
+    await ensureGraphBranch({ hostRepo: host, graph: "demo" });
+    const sha = await head(host);
+    expect(await preserveRef({ hostRepo: host, graph: "demo", runId: "run-1", node: "a", sha })).toEqual({ ok: true, ref: "refs/graphview/runs/demo/run-1/a" });
+    expect(await preserveRef({ hostRepo: host, graph: "other", runId: "run-2", node: "b", sha })).toMatchObject({ ok: true });
+    expect(await deleteGraphBranches({ hostRepo: host, graph: "demo" })).toMatchObject({ ok: true });
+    expect(await head(host, "refs/graphview/runs/demo/run-1/a")).toBe(sha);
+    expect((await listRunRefs(host, "demo")).map((r) => [r.runId, r.node])).toEqual([["run-1", "a"]]);
+    expect(await pruneRunRefs({ hostRepo: host, graph: "demo" })).toMatchObject({ ok: true, deleted: ["refs/graphview/runs/demo/run-1/a"] });
+    expect(await refExists(host, "refs/graphview/runs/demo/run-1/a")).toBe(false);
+    // Another graph's refs are untouched by the prune.
+    expect(await refExists(host, "refs/graphview/runs/other/run-2/b")).toBe(true);
+  });
+
+  it("rejects a malformed sha and never creates a ref from it", async () => {
+    expect(await preserveRef({ hostRepo: host, graph: "demo", runId: "run-1", node: "a", sha: "not-a-sha" })).toMatchObject({ ok: false });
+    expect(await preserveRef({ hostRepo: host, graph: "demo", runId: "run-1", node: "a", sha: "abc123" })).toMatchObject({ ok: false });
+    expect(await listRunRefs(host, "demo")).toEqual([]);
+  });
+
+  it("is idempotent: preserving the same node again moves its ref", async () => {
+    const first = await head(host);
+    await write(host, "base.txt", "second\n");
+    await git(host, "commit", "-qam", "second");
+    const second = await head(host);
+    await preserveRef({ hostRepo: host, graph: "demo", runId: "run-1", node: "a", sha: first });
+    await preserveRef({ hostRepo: host, graph: "demo", runId: "run-1", node: "a", sha: second });
+    expect(await head(host, "refs/graphview/runs/demo/run-1/a")).toBe(second);
   });
 });

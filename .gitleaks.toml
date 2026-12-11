@@ -9,4 +9,10 @@ regexes = [
   '''numeric/boolean''',
   '''sk-test-SECRET-0123456789''',
   '''sk-test1234567890abcdef''',
+  # Fake credential in the n8n importer fixtures (app/fixtures/importers/n8n),
+  # not a real secret. Exact string only: an older commit still in history
+  # contains it, so the generic-api-key rule keeps flagging the history scan.
+  '''sk-live-verysecret-123''',
+  # Fake test token used as a project ID in worker tests.
+  '''^0123456789abcdef$''',
 ]

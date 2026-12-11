@@ -21,8 +21,13 @@ app/skills/review/SKILL.md                       # built-in, read-only, shipped 
 `.agents/skills` is the common cross-tool location used by tools such as Claude Code
 and opencode. `~/.agents/skills` may itself be a symlink into a dotfiles folder, and
 individual skill folders or `SKILL.md` files may be symlinks too: unlike Graphview's
-own folders, symlinks in these read-only roots are followed. Graphview's managed
-folders (`~/.config/graphview/skills` and `.graph/skills`) still refuse symlinks.
+own folders, symlinks in these read-only roots are followed. In a project,
+`<project>/.agents/skills` comes from the repository, so its symlinks are followed
+only when they resolve to a path inside that project. Graphview's managed folders
+(`~/.config/graphview/skills` and `.graph/skills`) still refuse symlinks.
+Like `library`, the name `skills` is reserved: a graph cannot be created with
+that name (or `Dockerfile` and the other `.graph/` project-data entries), so a
+graph folder can never shadow or delete the project skill store.
 Set `GRAPHVIEW_AGENTS_SKILLS_DIR` to override the global `.agents` root (an empty
 directory disables it).
 
@@ -77,6 +82,12 @@ folder and is available only there. When both scopes define the same name, the
 project skill **overrides** the global one completely (description, default flag
 and body) — the UI marks it "overrides global". This is also true for `default`:
 an override with `default: false` is not a default skill in that project.
+
+Over HTTP, global skills live at `/api/global/skills` (and the global library at
+`/api/global/library`); project skills and library entries live on the project routes
+(`/api/projects/:pid/skills`, `/api/projects/:pid/library`). The legacy un-prefixed
+routes (`/api/skills`, `/api/library`) are the **default project's** routes: they list
+the merged project-over-global view and write to that project (Q-117).
 
 A skill with `default: true` is added to the instructions of **every agent and
 join node** in its scope when that node's conversation is created (project

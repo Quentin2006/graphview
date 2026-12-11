@@ -30,6 +30,12 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+          # Full history so the guard sees the PR's real commits, not just the merge commit.
+          fetch-depth: 0
+      - name: Reject Graphview Swarm co-author trailer
+        if: github.event_name == 'pull_request'
+        working-directory: .
+        run: bash .github/scripts/reject-swarm-coauthor.sh "${{ github.event.pull_request.base.sha }}"
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -180,4 +186,16 @@ jobs:
           "${RUNNER_TEMP}/gitleaks" version
       - name: Scan for secrets
         run: |
-          "${RUNNER_TEMP}/gitleaks" detect --source . --config .gitleaks.toml --verbose
+          args=(detect --source . --config .gitleaks.toml --verbose)
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            before="${{ github.event.before }}"
+            if [[ "${before}" =~ ^0+$ ]]; then
+              "${RUNNER_TEMP}/gitleaks" "${args[@]}"
+            else
+              "${RUNNER_TEMP}/gitleaks" "${args[@]}" --log-opts="${before}..${GITHUB_SHA}"
+            fi
+          elif [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            "${RUNNER_TEMP}/gitleaks" "${args[@]}" --log-opts="${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+          else
+            "${RUNNER_TEMP}/gitleaks" "${args[@]}"
+          fi

@@ -815,12 +815,14 @@ export const MAX_FLATTENED_EDGES = 1200;
 export const SUBGRAPH_MAX_BYTES = 256 * 1024;
 
 export interface SubgraphInfo {
-  /** Qualified id prefix of every node in this child ("<design id>--"). */
+  /** Qualified id prefix of every node in this child ("<design id>--"), for display only. */
   prefix: string;
   /** 1 for a subgraph directly in the root graph. */
   depth: number;
   /** Qualified ids of the child's exit ports. */
   exits: string[];
+  /** Exact qualified ids of every node in this child (nested descendants included). Membership test, never a prefix. */
+  nodes: string[];
 }
 
 export interface FlattenedGraph {
@@ -882,7 +884,10 @@ export function flattenGraph(g: Graph): FlattenedGraph {
         .flatMap((cn) => child.inPorts.get(cn.id) ?? []);
       const exits = spec.exits.flatMap((x) =>
         (child.outPorts.get(x.node) ?? []).map((p) => ({ id: p.id, route: x.route ?? p.route })));
-      subgraphs[id] = { prefix: id + "--", depth: depth + 1, exits: [...new Set(exits.map((p) => p.id))] };
+      // A root subgraph id can equal a nested subgraph's qualified id: keep the shallowest so the
+      // result does not depend on node order (validation rejects the collision too).
+      if (!subgraphs[id] || subgraphs[id].depth > depth + 1)
+        subgraphs[id] = { prefix: id + "--", depth: depth + 1, exits: [...new Set(exits.map((p) => p.id))], nodes: child.graph.nodes.map((cn) => cn.id) };
       inPorts.set(n.id, entries);
       outPorts.set(n.id, exits);
     }
@@ -957,12 +962,16 @@ function bridgeErrors(n: GraphNode, child: Graph, entries: string[], exits: Subg
 }
 
 /** Recursively validate every child graph (shape, part structure, contract bridge, depth/size caps). */
-function validateSubgraphs(g: Graph, depth: number, path: string[]): string[] {
+function validateSubgraphs(g: Graph, depth: number, path: string[], designIds = new Map<string, string>()): string[] {
   const errors: string[] = [];
   for (const n of g.nodes) {
     if (nodeKind(n) !== "subgraph") continue;
     const here = [...path, n.id];
     const label = `subgraph "${here.join(" › ")}"`;
+    const qualified = here.join("--");
+    const other = designIds.get(qualified);
+    if (other === undefined) designIds.set(qualified, label);
+    else if (other !== label) errors.push(`${label}: its qualified id "${qualified}" collides with ${other}; rename one so nested ids do not collide`);
     const spec = n.subgraph;
     if (!spec || !isObj(spec.graph) || !Array.isArray(spec.exits)) continue; // shape already reported
     if (depth + 1 > MAX_SUBGRAPH_DEPTH) {
@@ -981,7 +990,7 @@ function validateSubgraphs(g: Graph, depth: number, path: string[]): string[] {
     const part = validatePart(child.nodes, child.edges, entries, spec.exits);
     if (!part.ok) errors.push(...part.errors.map((e) => `${label}: ${e}`));
     errors.push(...bridgeErrors(n, child, entries, spec.exits).map((e) => `${label}: ${e}`));
-    errors.push(...validateSubgraphs(child, depth + 1, here));
+    errors.push(...validateSubgraphs(child, depth + 1, here, designIds));
   }
   return errors;
 }

@@ -9,9 +9,9 @@ Shrink Graphview to the smallest useful thing: chat with the Architect, propose 
 ## Kept
 
 - Architect chat per graph: read-only confined tools, `propose_graph`, validation. Apply writes `.graph/<name>/graph.json`; no git commit. Discard stays available.
-- Validator: no cycles except a condition's route back-edge to an ancestor in the same fork scope (every other cycle is rejected), inputs produced upstream, parallel nodes cannot share outputs, safe relative paths and ids. Knows the node kinds in `docs/node-kinds.md` (`agent`, `condition`, `join`, `milestone`), fork groups, workspace placement and the branch overlap exception.
+- Validator: no cycles except a condition's route back-edge to an ancestor in the same fork scope (every other cycle is rejected), inputs produced upstream, parallel nodes cannot share outputs, safe relative paths and ids. Knows the node kinds in `docs/node-kinds.md` (`agent`, `condition`, `join`, `milestone`, `subgraph`), fork groups, workspace placement and the branch overlap exception.
 - Run: one durable Pi Durable task per graph, dependency scheduler with parallel cap (default 2), survives restart. Agent and join conversations have **no `maxTurns`**: they run until they finish or are paused.
-- Node: prompt + input contract + upstream summaries; tools are the coding tools, `ask_user` and `submit_output`. `maxAttempts` is a global Run setting (default 10), not a graph or node field: it controls automatic repair retries, and milestones never accept it.
+- Node: prompt + input contract + upstream summaries; tools are the coding tools, `ask_user` and `submit_output`. `maxAttempts` is a global Run setting (default 10), not a graph or node field: it controls automatic repair retries (milestones count against it but are not auto-retried).
 - `submit_output`: every literal output exists, every glob matches a safe file, optional check command; status + summary + recorded files commit atomically. A replay of an already-done node returns its recorded result without re-running the check. Retry clears failure/submission state, marks the node waiting and tells its next first message to inspect and repair the files already on disk.
 - Command gate: block git history/branch/worktree commands; hold `rm -rf`, `curl | sh`, `npm publish`; check both the raw command and the unwrapped `bash -c`/`eval` string; check commands go through the gate (blocked fails the node, held needs Allow).
 - Command lock for install/test/build and for submit checks: one at a time per graph.
@@ -26,7 +26,7 @@ Shrink Graphview to the smallest useful thing: chat with the Architect, propose 
 
 ## Removed
 
-- Git workflow of v1: graph/node branches owned by the app (forks are detached worktrees, not branches the user sees), app commits of graph.json or arbitrary node output, cherry-pick/apply/revert, trailers, git-intent recovery, repository git lock, pruning of user branches. The user's git history stays theirs; the graph branch and the PR a milestone opens are the only places the app writes.
+- Git workflow of v1: graph/node branches owned by the app (forks are detached worktrees, not branches the user sees), app commits of graph.json or arbitrary node output, cherry-pick/apply/revert, trailers, git-intent recovery, repository git lock, pruning of user branches. The user's git history stays theirs: the app writes only under its own `gv/<graph>/` refs (lane and fork branches, plus `gv/<graph>/main`) and the PR a milestone opens, and never touches the user's branches.
 - Checkpoints, stale re-runs and stale computation for live edits, `flag_spec_issue`.
 - Multi-project home screen, fork/archive of graphs, cross-graph inbox, `/api/poll`. One server can still manage several graphs per project as a list.
 - UI: proposal diff preview overlay, edge panel, contract/prompt editing, fixture views.

@@ -2216,8 +2216,10 @@ export function createRunEngine(opts: RunEngineOptions): {
         try {
           const retry = await ensureLaneRunning(name, graph, rec.lane, rec.workspaceDir);
           // The retry may have recreated the container from a changed mount set: refresh the
-          // file tools' roots too, otherwise a removed rw mount stays writable.
-          await refreshNodeFileRoots(name, nodeId, rec, graph);
+          // file tools' roots too, otherwise a removed rw mount stays writable. Re-read the graph
+          // after the await (as above): a concurrent syncGraph may have removed a mount meanwhile,
+          // and installing the pre-await roots would re-grant it.
+          await refreshNodeFileRoots(name, nodeId, rec);
           result = await execute(retry);
         }
         catch { /* return the original exec failure */ }

@@ -345,6 +345,47 @@ describe("lane engine", () => {
     expect(getNodeFileRoots(convId)!.readRoots).not.toContain(mountDir);
   }, 90_000);
 
+  it("re-reads the graph after the retry's ensureLaneRunning before installing file roots", async () => {
+    const mountDir = mkdtempSync(join(tmpdir(), "gv-mount-"));
+    const fake = await setup({ name: "g", goal: "retry stale graph guard", version: 1, edges: [], nodes: [
+      node("a", "ASK mount ready?; BASH echo retry-stale; SUBMIT", [], {
+        mounts: [{ path: mountDir, mode: "rw", why: "test mount for the file tools" }],
+      }),
+    ] });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const ask = await until("question", async () => (await view("g"))?.inbox.find((i) => i.kind === "question"));
+    const convId = (await view("g"))!.nodes.a.conversationId!;
+    expect(getNodeFileRoots(convId)!.writeRoots).toContain(mountDir);
+    const graphPath = join(dir, ".graph", "g", "graph.json");
+    let fired = false;
+    const has = fake.containers.has.bind(fake.containers);
+    fake.containers.has = (name: string) => {
+      // The exec about to run is recorded: stop the container so it fails with 125 and the retry
+      // path re-resolves the lane.
+      if (fake.calls.at(-1)?.[0] === "exec" && fake.execs.at(-1)?.at(-1) === "echo retry-stale" && !fired)
+        fake.containers.get(name)!.stopped = true;
+      return has(name);
+    };
+    // The retry re-reads the graph before ensureLaneRunning; remove the mount only while that call
+    // is awaiting (its inspect), so only a refresh that re-reads afterwards can see the removal.
+    // syncGraph is a no-op here (the engine's graph is unchanged).
+    const get = fake.containers.get.bind(fake.containers);
+    fake.containers.get = (name: string) => {
+      if (!fired && fake.calls.at(-1)?.[0] === "inspect" && fake.execs.some((e) => e.at(-1) === "echo retry-stale")) {
+        fired = true;
+        const g = JSON.parse(readFileSync(graphPath, "utf8")) as Graph;
+        g.nodes = g.nodes.map((n) => n.id === "a" ? { ...n, mounts: [] } : n);
+        writeFileSync(graphPath, JSON.stringify(g, null, 2));
+      }
+      return get(name);
+    };
+    await engine!.run.answerQuestion("g", "a", ask.taskId!, "ready");
+    expect((await waitDone("g")).nodes.a.status).toBe("done");
+    expect(fired).toBe(true);
+    expect(getNodeFileRoots(convId)!.writeRoots).not.toContain(mountDir);
+    expect(getNodeFileRoots(convId)!.readRoots).not.toContain(mountDir);
+  }, 90_000);
+
   it("releases a condition child's file roots when a parent retry resets it", async () => {
     await setup({ name: "g", goal: "child roots", version: 1,
       edges: [

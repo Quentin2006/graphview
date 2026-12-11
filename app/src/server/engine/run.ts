@@ -1447,7 +1447,11 @@ export function createRunEngine(opts: RunEngineOptions): {
   /** Read the run doc inside a commit. An old-shape doc is normalized and rewritten once; later commits just read it. */
   async function runDoc(tx: RunTx, name: string): Promise<RunDocState> {
     const doc = await tx.doc(RunDoc, name, name);
-    if ((doc.schemaVersion ?? 0) >= RUN_DOC_SCHEMA) return doc;
+    if ((doc.schemaVersion ?? 0) >= RUN_DOC_SCHEMA) {
+      // History pruning stays on every commit; only the node re-normalization is skipped once upgraded.
+      pruneRunDocHistory(doc);
+      return doc;
+    }
     const full = normalizeRunDoc(doc, projectDir)!;
     runDocNormalizedNodes += Object.keys(full.nodes).length;
     for (const [key, value] of Object.entries(full))

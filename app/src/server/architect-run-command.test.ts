@@ -9,6 +9,7 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 import { afterEach, expect, it, vi } from "vitest";
 import { createEngine, type Engine } from "./engine/engine.ts";
 import { runSettings } from "./engine/settings.ts";
+import { resetTestFakePodman, testFakePodman } from "./engine/run.ts";
 
 const MAX_OUTPUT_CHARS = runSettings().toolOutputChars;
 import type { Graph } from "../shared/types.ts";
@@ -23,15 +24,18 @@ afterEach(async () => {
   finally {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
+    resetTestFakePodman();
     if (dir) rmSync(dir, { recursive: true, force: true });
     engine = undefined;
     dir = undefined;
   }
 });
 
-async function setup() {
+async function setup(mode: "host" | "container" = "host") {
   dir = realpathSync(mkdtempSync(join(tmpdir(), "graphview-run-command-")));
   const projectDir = dir;
+  mkdirSync(join(dir, "data"), { recursive: true });
+  writeFileSync(join(dir, "data", "architect-shell.json"), JSON.stringify({ version: 1, mode, updatedAt: new Date().toISOString() }));
   const faux = fauxProvider();
   const models = createModels();
   models.setProvider(faux.provider);
@@ -74,6 +78,7 @@ it("offers run_command to the Architect and runs bash in the project with inheri
   expect(offered).not.toContain("bash");
   expect(exec).toHaveBeenCalledWith(["bash", "-lc", command], expect.objectContaining({ cwd: projectDir, timeout: 600, inheritEnv: true }), expect.anything());
   expect(item).toMatchObject({ tool: "shell", exitCode: 7 });
+  expect(item.output).toContain("[graphviz:architect-shell] HOST (full access)");
   for (const value of [projectDir, "inherited", "stderr marker"]) expect(item.output).toContain(value);
   expect(item.output).not.toContain("output-head");
   expect(item.output).toMatch(/Command exited with code 7$/);
@@ -146,6 +151,63 @@ it("keeps the Architect spawn error visible after a long retained output", async
   const item = await waitForTool(engine, id, "run_command", "error");
   expect(item.output).not.toContain("output-head");
   expect(item.output).toMatch(/stderr marker\s+command failed to run: spawn bash failed$/);
+});
+
+it("runs the default container shell with both streams and no host exec", async () => {
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "1");
+  vi.stubEnv("GV_TEST_ARCH_COMMAND", "host-secret-value");
+  const { engine, faux, id } = await setup("container");
+  const fake = testFakePodman();
+  fake.execOutput = () => ({ stdout: "container stdout\n", stderr: "container stderr\n" });
+  const hostExec = vi.spyOn(NodeExecutionEnv.prototype, "exec");
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("run_command", { command: "echo $GV_TEST_ARCH_COMMAND" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage("done"),
+  ]);
+  await engine.sendMessage(id, "Run in the sandbox");
+  const item = await waitForTool(engine, id, "run_command", "done");
+  expect(hostExec).not.toHaveBeenCalled();
+  expect(fake.execs[0]?.[0]).toMatch(/^gv-[a-f0-9]{8}-architect$/);
+  const create = fake.calls.find((call) => call[0] === "run")!;
+  expect(create).toContain(`-v`);
+  expect(create).toContain(`${realpathSync(dir!)}:${realpathSync(dir!)}:rw`);
+  expect(create).toContain("graphview.purpose=architect-shell");
+  expect(create).not.toContain("-p");
+  expect(create).not.toContain("--env-file");
+  expect(item.output).toContain("[graphviz:architect-shell] container");
+  expect(item.output).toContain("container stdout");
+  expect(item.output).toContain("container stderr");
+  expect(item.output).not.toContain("host-secret-value");
+});
+
+it("blocks git history changes in container mode", async () => {
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "1");
+  const { engine, faux, id } = await setup("container");
+  const fake = testFakePodman();
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("run_command", { command: "git commit -am unsafe" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage("done"),
+  ]);
+  await engine.sendMessage(id, "Try git");
+  const item = await waitForTool(engine, id, "run_command", "error");
+  expect(item.output).toContain("the user owns git history");
+  expect(item.output).toContain("[graphviz:architect-shell] container gv-");
+  expect(fake.execs).toEqual([]);
+});
+
+it("fails closed when Podman is unavailable", async () => {
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  const { engine, faux, id } = await setup("container");
+  const hostExec = vi.spyOn(NodeExecutionEnv.prototype, "exec");
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("run_command", { command: "echo must-not-run-on-host" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage("done"),
+  ]);
+  await engine.sendMessage(id, "Try the shell");
+  const item = await waitForTool(engine, id, "run_command", "error");
+  expect(item.output).toContain("Podman is required");
+  expect(item.output).toContain("Install and configure Podman");
+  expect(hostExec).not.toHaveBeenCalled();
 });
 
 it("keeps run_command off nodes and passes the node bash timeout in seconds, retaining spawn failure output", async () => {

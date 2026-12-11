@@ -26,7 +26,7 @@ import type { EditGraphResult } from "../architect.ts";
 import { readJson } from "../fsutil.ts";
 import type { Graph } from "../../shared/types.ts";
 import { loadGraph, NODE_ID_RE, ROUTE_NAME_RE } from "../../shared/validate.ts";
-import { formatModel, type ModelRef, type SettingsService } from "./settings.ts";
+import { formatModel, runSettings, type ModelRef, type SettingsService } from "./settings.ts";
 
 const ctx = BACKGROUND_CONTEXT;
 
@@ -255,17 +255,31 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
 
   const runCommandTool = defineTool({
     name: "run_command",
-    description: "Run bash on the host from the project folder with full permissions and inherited environment. Streams stdout and stderr. Prefer read-only commands unless the user requests an action.",
+    description: "Run bash in this project's sandbox container by default; host access is available only when the user allowed it for this project in Settings. Streams stdout and stderr. Prefer read-only commands unless the user requests an action.",
     parameters: obj({ command: str(), timeout: opt(int({ minimum: 1, maximum: 2_147_483, description: "Timeout in seconds (default 600)" })) }),
     replay: "unsafe",
     outputLimits: { retain: "tail" },
     execute: async ({ command, timeout = 600 }, api, context) => {
       const onOutput = (chunk: string) => { void Promise.resolve(api.output(chunk)).catch(() => {}); };
-      const failed = (message: string, output: string) => text([output, message].filter(Boolean).join("\n"), true);
+      let mode: "container" | "host" = "container";
+      let containerName: string | undefined;
+      const marker = () => `[graphviz:architect-shell] ${mode === "host" ? "HOST (full access)" : `container ${containerName ?? ""}`.trim()}`;
+      const tagged = (output: string, trailer = "") => {
+        const head = marker();
+        const cap = runSettings().toolOutputChars;
+        const prefix = `${head}\n`;
+        const trailerKeep = Math.max(0, cap - prefix.length - 2);
+        const ending = trailer.length > trailerKeep ? (trailerKeep ? trailer.slice(-trailerKeep) : "") : trailer;
+        const outputKeep = Math.max(0, cap - prefix.length - (ending ? ending.length + 1 : 0));
+        const tail = outputKeep ? output.slice(-outputKeep) : "";
+        return `${head}${tail ? `\n${tail}` : ""}${ending ? `\n${ending}` : ""}`;
+      };
+      const failed = (message: string, output: string) => text(tagged(output, message), true);
       let output: string;
       let exitCode: number;
       try {
-        if (api.env?.exec) {
+        mode = await run.api.architectShellMode();
+        if (mode === "host" && api.env?.exec) {
           const result = await api.env.exec(["bash", "-lc", command], {
             cwd: opts.projectDir, inheritEnv: true, timeout, onOutput,
           }, context);
@@ -276,7 +290,7 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
             return failed(error, output);
           }
           exitCode = result.value.exitCode;
-        } else {
+        } else if (mode === "host") {
           const result = await run.runArchitectShell(command, timeout * 1000, context.abortSignal, onOutput);
           output = result.out;
           const problem = result.timedOut ? `command timed out after ${timeout} seconds`
@@ -286,11 +300,20 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
           }
           if (problem) return failed(problem, output);
           exitCode = result.code;
+        } else {
+          const result = await run.runArchitectCommand(command, timeout * 1000, context.abortSignal, (chunk) => onOutput(chunk));
+          containerName = result.container;
+          output = api.retainedOutput().text || result.out;
+          const problem = result.timedOut ? `command timed out after ${timeout} seconds`
+            : context.abortSignal?.aborted ? "command was aborted" : "";
+          if (problem) return failed(problem, output);
+          exitCode = result.code;
         }
       } catch (e) {
+        containerName = (e as Error & { container?: string }).container;
         return failed(`command failed to run: ${(e as Error).message}`, api.retainedOutput().text);
       }
-      if (exitCode === 0) return text(output || "(no output)");
+      if (exitCode === 0) return text(tagged(output || "(no output)"));
       const message = `Command exited with code ${exitCode}`;
       return { ...failed(message, output), diagnostics: [{ severity: "error" as const, code: "exit_code", message }] };
     },
@@ -523,6 +546,7 @@ Do not write a chat reply for the user unless you need to say something that not
     projectDir: opts.projectDir,
     ...(opts.skills ? { skills: opts.skills } : {}),
     worktreeRoot: join(dataDir, "worktrees"),
+    dataDir,
     context: BACKGROUND_CONTEXT,
     models: opts.models,
     ...(opts.gitRunner ? { gitRunner: opts.gitRunner } : {}),

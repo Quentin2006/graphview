@@ -94,6 +94,19 @@ describe("limits are read when used", () => {
     expect(await searchTool(dir, "match")).not.toMatch(/stopped at/);
   });
 
+  it("reads past the old 4 MB disk cap when readMaxBytes allows it, and says when the file was truncated", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gv-run-settings-big-"));
+    const line = "x".repeat(99); // 100 bytes with the newline
+    writeFileSync(join(dir, "big.txt"), (line + "\n").repeat(60_000)); // 6 MB
+    setRunSettings({ readMaxBytes: 5_000_000, readMaxLines: 100_000 });
+    const out = await readFileTool(dir, "big.txt");
+    // The old 4 MB disk cap stopped at line 40,000 with no marker.
+    expect(out).toMatch(/^45000\t/m);
+    // Past the disk cap the caller is told, instead of getting a silently short file.
+    const tail = await readFileTool(dir, "big.txt", 45_000);
+    expect(tail).toMatch(/file truncated at 5000000 bytes \(6000000 total\)/);
+  });
+
   it("container ports", () => {
     const args = (ports?: number[]) => buildRunArgs({ name: "n", image: "i", laneDir: "/l", workdir: "/l", mounts: [], labels: {}, ...(ports ? { publishedPorts: ports } : {}) });
     expect(args().filter((a) => a.startsWith("127.0.0.1::"))).toHaveLength(9);

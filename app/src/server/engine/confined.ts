@@ -23,6 +23,20 @@ function limits() {
 export type SearchLimits = ReturnType<typeof limits>;
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", "build", ".next", ".venv", "__pycache__", "target", "coverage"]);
 
+// Bytes read from disk before line filtering. The output budget can exceed the old 4 MB cap, and
+// offset reads need headroom past the first chunk, so the disk cap is never below 4 MB.
+// shortcut: an offset past max(4 MB, readMaxBytes) is unreachable; upgrade to streaming if that matters.
+const DISK_READ_CAP = 4_000_000;
+async function readTextHead(abs: string, fileSize: number, maxBytes: number): Promise<{ text: string; bytesRead: number }> {
+  const fh = await open(abs, "r");
+  try {
+    const size = Math.min(fileSize, Math.max(DISK_READ_CAP, maxBytes));
+    const buf = Buffer.alloc(size);
+    const { bytesRead } = await fh.read(buf, 0, size, 0);
+    return { text: buf.subarray(0, bytesRead).toString("utf8"), bytesRead };
+  } finally { await fh.close(); }
+}
+
 const inside = (root: string, p: string) => p === root || p.startsWith(root + sep);
 
 function editDistance(a: string, b: string): number {
@@ -312,15 +326,9 @@ export async function nodeReadFile(conversationId: number, p: string, offset?: n
   if (st.isDirectory()) return dirListing(abs, p);
   if (!st.isFile()) throw new ConfineError(`"${p}" is not a regular file`);
   if (await looksBinary(abs)) throw new ConfineError(`"${p}" looks like a binary file`);
-  const fh = await open(abs, "r");
-  let text: string;
-  try {
-    const size = Math.min(st.size, 4_000_000);
-    const buf = Buffer.alloc(size);
-    const { bytesRead } = await fh.read(buf, 0, size, 0);
-    text = buf.subarray(0, bytesRead).toString("utf8");
-  } finally { await fh.close(); }
   const { MAX_READ_BYTES, MAX_READ_LINES } = limits();
+  const { text, bytesRead } = await readTextHead(abs, st.size, MAX_READ_BYTES);
+  const truncated = bytesRead < st.size;
   const lines = text.split("\n");
   const start = Math.max(1, Math.floor(offset ?? 1));
   const max = Math.min(MAX_READ_LINES, Math.max(1, Math.floor(limit ?? MAX_READ_LINES)));
@@ -332,6 +340,7 @@ export async function nodeReadFile(conversationId: number, p: string, offset?: n
     out += next;
   }
   if (start - 1 + n < lines.length) out += `… ${lines.length - (start - 1 + n)} more lines; continue with offset=${start + n}\n`;
+  if (truncated) out += `… file truncated at ${bytesRead} bytes (${st.size} total)\n`;
   return out || "(empty file or offset past the end)\n";
 }
 
@@ -403,17 +412,9 @@ export async function readFileTool(projectDir: string, p: string, offset?: numbe
   if (st.isDirectory()) return dirListing(abs, rel);
   if (!st.isFile()) throw new ConfineError(`"${rel}" is not a regular file`);
   if (await looksBinary(abs)) throw new ConfineError(`"${rel}" looks like a binary file`);
-  const fh = await open(abs, "r");
-  let text: string;
-  try {
-    const size = Math.min(st.size, 4_000_000);
-    const buf = Buffer.alloc(size);
-    const { bytesRead } = await fh.read(buf, 0, size, 0);
-    text = buf.subarray(0, bytesRead).toString("utf8");
-  } finally {
-    await fh.close();
-  }
   const { MAX_READ_BYTES, MAX_READ_LINES } = limits();
+  const { text, bytesRead } = await readTextHead(abs, st.size, MAX_READ_BYTES);
+  const truncated = bytesRead < st.size;
   const lines = text.split("\n");
   const start = Math.max(1, Math.floor(offset ?? 1));
   const max = Math.min(MAX_READ_LINES, Math.max(1, Math.floor(limit ?? MAX_READ_LINES)));
@@ -425,6 +426,7 @@ export async function readFileTool(projectDir: string, p: string, offset?: numbe
     out += next;
   }
   if (start - 1 + n < lines.length) out += `… ${lines.length - (start - 1 + n)} more lines; continue with offset=${start + n}\n`;
+  if (truncated) out += `… file truncated at ${bytesRead} bytes (${st.size} total)\n`;
   return out || "(empty file or offset past the end)\n";
 }
 

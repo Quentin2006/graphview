@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
-import { analyzeWorkspaces, backEdges, conditionOf, covers, effectiveIsolation, loadGraph, loopBody, mountProblem, nodeKind, overlaps, routeEdges, SUBGRAPH_MAX_BYTES, validateGraph } from "./validate.ts";
+import { analyzeWorkspaces, backEdges, conditionOf, covers, effectiveIsolation, effectiveRuntime, hostExternalRuntime, loadGraph, loopBody, mountProblem, nodeKind, overlaps, routeEdges, SUBGRAPH_MAX_BYTES, validateGraph } from "./validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeMount } from "./types.ts";
 
 const node = (id: string, input: string[], output: string[]): GraphNode => ({
@@ -10,8 +10,8 @@ const base = (nodes: GraphNode[], edges: [string, string][]): Graph => ({
   name: "t", goal: "g", version: 1,  nodes,
   edges: edges.map(([from, to]) => ({ from, to, label: "x" })),
 });
-const errs = (g: unknown) => {
-  const r = validateGraph(g);
+const errs = (g: unknown, context?: { defaultRuntime?: import("./runtime.ts").RuntimeId }) => {
+  const r = validateGraph(g, context);
   return r.ok ? [] : r.errors;
 };
 
@@ -968,6 +968,27 @@ describe("isolation and mounts", () => {
     const overridden = base([{ ...node("a", [], ["a.md"]), isolation: "host", runtime: "pi" }], []);
     overridden.defaultRuntime = "codex";
     expect(errs(overridden)).toEqual([]);
+  });
+
+  it("applies the container-only rule to the settings default runtime passed by the server", () => {
+    const host = base([{ ...node("a", [], ["a.md"]), isolation: "host" }], []);
+    // The settings default is the last level of node -> graph -> settings -> pi.
+    expect(validateGraph(host, { defaultRuntime: "codex" }).ok).toBe(false);
+    expect(errs(host, { defaultRuntime: "codex" }).join()).toMatch(/external runtimes require container isolation/);
+    // A node-level Pi overrides it.
+    const pi = base([{ ...node("a", [], ["a.md"]), isolation: "host", runtime: "pi" }], []);
+    expect(errs(pi, { defaultRuntime: "codex" })).toEqual([]);
+    // A graph-level Pi overrides the settings default too.
+    const graphPi = base([{ ...node("a", [], ["a.md"]), isolation: "host" }], []);
+    graphPi.defaultRuntime = "pi";
+    expect(errs(graphPi, { defaultRuntime: "codex" })).toEqual([]);
+    // effectiveRuntime is the one resolution every surface uses.
+    expect(effectiveRuntime(node("a", [], ["a.md"]), { defaultRuntime: "codex" }, "opencode")).toBe("codex");
+    expect(effectiveRuntime({ ...node("a", [], ["a.md"]), runtime: "pi" }, { defaultRuntime: "codex" }, "opencode")).toBe("pi");
+    expect(effectiveRuntime(node("a", [], ["a.md"]), null, "opencode")).toBe("opencode");
+    expect(effectiveRuntime(node("a", [], ["a.md"]))).toBe("pi");
+    expect(hostExternalRuntime(host, "codex")).toBe("a");
+    expect(hostExternalRuntime(pi, "codex")).toBeUndefined();
   });
 
   it("rejects invalid isolation values and wrong kinds", () => {

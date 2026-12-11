@@ -347,6 +347,9 @@ export class SettingsService {
     };
   }
 
+  /** The runtime new agent nodes start with; absent means Pi. */
+  nodeRuntime(): RuntimeId | undefined { return this.#data.defaultNodeRuntime; }
+
   /** The run settings with defaults filled in, for GET /settings. */
   run(): RunSettings { return mergeRunSettings(this.#data.run); }
 

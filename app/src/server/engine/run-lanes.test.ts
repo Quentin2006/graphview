@@ -539,6 +539,29 @@ describe("lane engine", () => {
     expect(finishCalls.some((c) => c.includes(otherContainers[0]!))).toBe(false);
     await expectOtherHandleKept();
   }, 120_000);
+
+  it("refuses Run on a finished graph instead of reopening it without clearing finishedAt/previousStatus", async () => {
+    await setup({ name: "g", goal: "finished guard", version: 1, edges: [],
+      nodes: [node("a", "WRITE a.txt|A; SUBMIT", ["a.txt"])] });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await waitDone("g");
+    expect((await post("/api/graphs/g/finish", { force: true })).status).toBe(200);
+    const finished = await view("g");
+    expect(finished?.status).toBe("finished");
+    expect(finished?.finishedAt).toBeTruthy();
+    // Run must not flip finished -> running behind reopenGraph's back: the finish bookkeeping would survive
+    // and Reopen would then refuse because the graph is no longer finished.
+    const started = await post("/api/graphs/g/run");
+    expect(started.status).toBe(409);
+    expect(started.body.errors[0]).toContain("reopen");
+    const after = await view("g");
+    expect(after?.status).toBe("finished");
+    expect(after?.finishedAt).toBe(finished?.finishedAt);
+    expect(after?.previousStatus).toBe(finished?.previousStatus);
+    // Reopen is still the way out.
+    expect((await post("/api/graphs/g/reopen")).status).toBe(200);
+    expect((await view("g"))?.status).toBe("done");
+  }, 120_000);
 });
 
 /** Helper for the confinement test: start the run and wait for it to finish. */

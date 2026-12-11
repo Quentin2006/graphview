@@ -88,6 +88,9 @@ async function fakeGateway(handler: (_req: unknown, res: { statusCode: number; s
         end: (chunk = "") => resolve(new Response(text + chunk, { status: res.statusCode, headers })),
       };
       req.signal.addEventListener("abort", () => reject(req.signal.reason), { once: true });
+      // Listen on the caller's signal too: dependent-signal propagation can be lost in the worker.
+      const srcSignal = init?.signal;
+      srcSignal?.addEventListener("abort", () => reject(srcSignal.reason), { once: true });
       if (req.signal.aborted) reject(req.signal.reason);
       else handler(undefined, res, body);
     });
@@ -497,6 +500,29 @@ describe("POST /endpoints/probe", () => {
     expect(r.status).toBe(400);
     expect(attacker.requests).toHaveLength(0);
     expect(gw.requests).toHaveLength(0);
+  });
+
+  it("rejects an oversized body without buffering it all", async () => {
+    const chunk = new Uint8Array(1_000_000).fill(97);
+    // 10 MB of chunks, no content-length: the reader must stop once the 5 MB cap is crossed.
+    // A plain fake Response (not undici's) so the stream is ours to observe and cancel.
+    let pulls = 0;
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(ctrl) { pulls++; if (pulls > 10) ctrl.close(); else ctrl.enqueue(chunk.slice()); },
+      cancel() { cancelled = true; },
+    });
+    const fake = {
+      ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }), body: stream,
+      text: async () => { const parts: Uint8Array[] = []; for await (const c of stream) parts.push(c); return parts.map((c) => new TextDecoder().decode(c)).join(""); },
+    };
+    const doFetch = vi.fn<typeof fetch>().mockResolvedValue(fake as unknown as Response);
+    mount({ fetch: doFetch });
+    const r = await call("POST", "/endpoints/probe", { baseUrl: "https://example.com/v1" });
+    expect(r.status).toBe(502);
+    expect(r.body.errors[0]).toBe("the model list is too large");
+    expect(cancelled).toBe(true);
+    expect(pulls).toBeLessThan(11);
   });
 
   it("maps failures to 502 with a message that has no secret", async () => {

@@ -1690,14 +1690,17 @@ export function createRunEngine(opts: RunEngineOptions): {
     }
   }
 
-  /** A check child can outlive an aborted tool call: track it so abort/lock release wait for its exit. */
-  const activeChecks = new Map<number, Promise<void>>();
+  /** A check child can outlive an aborted tool call: track it so abort/lock release wait for its exit.
+   *  Keyed by conversation id, except clean-join checks (no conversation): a dedicated string key + controller pause can abort. */
+  const activeChecks = new Map<number | string, Promise<void>>();
   const activeCheckGroups = new Map<number, { stop: () => void; exited: Promise<void> }>();
-  const trackCheck = <T,>(conversationId: number, check: Promise<T>): Promise<T> => {
+  const trackCheck = <T,>(id: number | string, check: Promise<T>): Promise<T> => {
     const exited = check.then(() => {}, () => {});
-    activeChecks.set(conversationId, exited);
-    return check.finally(() => { if (activeChecks.get(conversationId) === exited) activeChecks.delete(conversationId); });
+    activeChecks.set(id, exited);
+    return check.finally(() => { if (activeChecks.get(id) === exited) activeChecks.delete(id); });
   };
+  const joinCheckKey = (graph: string, nodeId: string): string => `join-check:${graph}:${nodeId}`;
+  const joinCheckAborts = new Map<string, AbortController>();
 
   const groupAlive = (pid: number | undefined): boolean => {
     if (!pid) return false;
@@ -3898,7 +3901,7 @@ export function createRunEngine(opts: RunEngineOptions): {
    * graph lock exactly as in submit_output. Returns false when the check is blocked/held or failed: the resolver
    * conversation then receives the failure text.
    */
-  async function cleanJoinFinish(name: string, node: GraphNode, rec: NodeRunRec, state: JoinState, runTaskId: number): Promise<string | null> {
+  async function cleanJoinFinish(name: string, node: GraphNode, rec: NodeRunRec, state: JoinState, runTaskId: number, context: Context = ctx): Promise<string | null> {
     const target = rec.workspaceDir ?? projectDir;
     const validated = await validateOutputs(target, node);
     if (!validated.ok) {
@@ -3913,15 +3916,22 @@ export function createRunEngine(opts: RunEngineOptions): {
       const lock = containerJoin ? { granted: true as const }
         : await lockFor(name).acquire(runTaskId, `lock.join-check.${node.id}.${rec.seq}`, ctx);
       if (!lock.granted) return `Check command waited for the graph lock (${node.output.check}); retry after the lock is free`;
+      // Pause aborts this schedule invocation (and joins register a controller pauseRun aborts directly):
+      // either signal kills the check, unlike the engine-wide background signal it used to run under.
+      const key = joinCheckKey(name, node.id);
+      const checkAbort = new AbortController();
+      joinCheckAborts.set(key, checkAbort);
+      const signal = context.abortSignal ? AbortSignal.any([context.abortSignal, checkAbort.signal]) : checkAbort.signal;
       try {
-        const result = await execForNode(name, node.id, node.output.check, checkTimeoutMs(), ctx.abortSignal);
+        const result = await trackCheck(key, execForNode(name, node.id, node.output.check, checkTimeoutMs(), signal));
+        if (signal.aborted) return null; // an abort is not a check failure; the paused node was already reset
         const failure = checkFailure(node.output.check, result);
         if (failure) {
           await recordCheckFailure(name, node.id, rec.seq, failure, result.groupAlive);
           return (await readRun(name))?.nodes[node.id]?.status === "running" ? failure : null;
         }
       } finally {
-        await activeChecks.get(runTaskId)?.catch(() => {});
+        if (joinCheckAborts.get(key) === checkAbort) joinCheckAborts.delete(key);
         if (!containerJoin) await lockFor(name).release(runTaskId, withoutAbortSignal(ctx)).catch(() => {});
       }
     }
@@ -3975,7 +3985,7 @@ export function createRunEngine(opts: RunEngineOptions): {
   }
 
   /** Fork joins merge in their own lane, never in the user's checkout or a sibling's lane. */
-  async function startBranchJoin(name: string, nodeId: string, runTaskId: number): Promise<void> {
+  async function startBranchJoin(name: string, nodeId: string, runTaskId: number, context: Context = ctx): Promise<void> {
     const graph = await readGraph(name);
     const node = graph && nodeOf(graph, nodeId);
     const doc = await readRun(name);
@@ -4011,7 +4021,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     state = applied.state;
     let error = applied.error ?? null;
     if (!error && !rec.conversationId && !state.picked && !state.conflicts.length && !rec.nextNotes) {
-      error = await cleanJoinFinish(name, node, rec, state, runTaskId);
+      error = await cleanJoinFinish(name, node, rec, state, runTaskId, context);
       if (error === null) return;
     }
     await startConversation(name, nodeId, runTaskId, { instructions,
@@ -4019,13 +4029,13 @@ export function createRunEngine(opts: RunEngineOptions): {
   }
 
   /** The Join's group lives in RunDoc.forks[group.source]: snapshot (merge base), parentDir and branches[root] dirs. */
-  async function startJoin(name: string, nodeId: string, runTaskId: number): Promise<void> {
+  async function startJoin(name: string, nodeId: string, runTaskId: number, context: Context = ctx): Promise<void> {
     const graph = await readGraph(name);
     const node = graph && nodeOf(graph, nodeId);
     const snap = await readRun(name);
     const rec = snap?.nodes[nodeId];
     if (!graph || !node || !node.join || !rec || rec.status !== "running" || !snap) return;
-    if (!legacyHostTests()) { await startBranchJoin(name, nodeId, runTaskId); return; }
+    if (!legacyHostTests()) { await startBranchJoin(name, nodeId, runTaskId, context); return; }
     const spaces = spacesFor(graph, name);
     const group = groupForJoin(spaces, nodeId);
     const fork = group && snap.forks[group.source];
@@ -4103,7 +4113,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     }
 
     if (state.conflicts.length === 0 && !rec.conversationId && !state.resolverStarted && !rec.nextNotes) {
-      checkFailure = await cleanJoinFinish(name, node, rec, state, runTaskId);
+      checkFailure = await cleanJoinFinish(name, node, rec, state, runTaskId, context);
       if (checkFailure === null) return;
     }
     await harness.commit(async (tx) => {
@@ -4516,7 +4526,7 @@ Do the work now.`;
       }
     }
     if (kind === "condition") await startCondition(name, nodeId, runTaskId);
-    else if (kind === "join") await startJoin(name, nodeId, runTaskId);
+    else if (kind === "join") await startJoin(name, nodeId, runTaskId, context);
     else if (kind === "milestone") await startMilestone(name, nodeId, runTaskId);
     else await startNodeSubmission(name, nodeId, runTaskId);
   };
@@ -5413,6 +5423,10 @@ Do the work now.`;
         d.providerCooldowns = {};
       }, ctx);
       for (const [, r] of paused) await abortConversation(r);
+      // A clean join has no conversation to abort: stop its check directly, wait for the child to
+      // exit, then checkpoint/reconcile — the lock must not change hands while it still runs.
+      for (const [id] of paused) joinCheckAborts.get(joinCheckKey(name, id))?.abort();
+      for (const [id] of paused) await activeChecks.get(joinCheckKey(name, id))?.catch(() => {});
       // Tools are stopped and the tree is stable: checkpoint each paused lane's work so far.
       for (const [id] of paused) await checkpointLane(name, id, "pause");
       if (doc.runTaskId) await harness.abortTask(doc.runTaskId as never, ctx).catch(() => {});

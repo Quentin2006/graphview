@@ -46,6 +46,24 @@ function splitArgs(s: string): string[] {
   return args;
 }
 
+describe("Q-29 canvas render cost", () => {
+  const canvas = readFileSync(new URL("./Canvas.tsx", import.meta.url), "utf8");
+  it("lane roots come from the memoized Set-backed helper, not an includes scan", () => {
+    expect(canvas).toContain("laneRootIds(shown.nodes, shown.edges, loopIndices");
+    expect(canvas).not.toContain("topo.includes");
+  });
+  it("dagre layout keys on structural detail rows, not the live status word", () => {
+    expect(canvas).toContain("const layoutDetailRows");
+    expect(canvas).toContain("[shown, layoutDetailKey, loopIndices]");
+    expect(canvas).not.toContain("[shown, detailKey, loopIndices]");
+  });
+  it("edge anchors are computed from a memoized rect index, not rescanned per render", () => {
+    expect(canvas).toContain("makeRectIndex(rects)");
+    expect(canvas).toContain("labelAnchors");
+    expect(canvas).not.toContain("rects);"); // no edgeLabelAnchor(..., all rects) call site left in Canvas
+  });
+});
+
 describe("edge label sizing", () => {
   it("keeps the screen-space font size within 9-13px at every zoom", () => {
     const css = readFileSync(new URL("./canvas.css", import.meta.url), "utf8");

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Graph } from "../shared/types.ts";
-import { NODE_GAP_X, NODE_H, NODE_W, ROW_GAP, edgeLabelAnchor, estimateNodeHeight, layoutGraph } from "./layout.ts";
+import { NODE_GAP_X, NODE_H, NODE_W, ROW_GAP, edgeLabelAnchor, estimateNodeHeight, laneRootIds, layoutGraph, makeRectIndex } from "./layout.ts";
 import { loopChannelX } from "./shapes.ts";
 
 const node = (id: string, title: string) => ({
@@ -123,6 +123,36 @@ describe("layout", () => {
     // Without the blocker the midpoint wins (ties prefer t=0.5).
     const clear = edgeLabelAnchor(120, 56, 120, 200, [rects[0]!, rects[2]!]);
     expect(clear).toEqual({ x: 120, y: 128 });
+  });
+
+  it("lane roots are the first node per workspace in topo order, cycle fallback included", () => {
+    const nodes = [node("a", "A"), node("b", "B"), node("c", "C"), node("d", "D")];
+    const edges = [
+      { from: "a", to: "b", label: "" }, { from: "b", to: "c", label: "" }, { from: "a", to: "d", label: "" },
+    ];
+    expect([...laneRootIds(nodes, edges, new Set(), { b: "x", c: "x", d: "y" })].sort()).toEqual(["b", "d"]);
+    // A loop edge does not demote b from its lane root.
+    const loop = { from: "c", to: "b", label: "", route: "retry" };
+    expect([...laneRootIds(nodes, [...edges, loop], new Set([loop]), { b: "x", c: "x", d: "y" })].sort()).toEqual(["b", "d"]);
+    // Fully cyclic overlay: declaration order is the fallback topo order.
+    const cyc = [node("p", "P"), node("q", "Q")];
+    const cycEdges = [{ from: "p", to: "q", label: "" }, { from: "q", to: "p", label: "" }];
+    expect([...laneRootIds(cyc, cycEdges, new Set(), { p: "wp", q: "wq" })].sort()).toEqual(["p", "q"]);
+  });
+
+  it("grid-indexed label anchors match the brute-force scan exactly", () => {
+    let seed = 42;
+    const rand = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+    const rects = Array.from({ length: 300 }, () => ({
+      x: Math.floor(rand() * 2000 - 500), y: Math.floor(rand() * 2000 - 500),
+      w: 40 + Math.floor(rand() * 260), h: 20 + Math.floor(rand() * 100),
+    }));
+    const index = makeRectIndex(rects);
+    for (let i = 0; i < 200; i++) {
+      const sx = rand() * 1600 - 300, sy = rand() * 1600 - 300, tx = rand() * 1600 - 300, ty = rand() * 1600 - 300;
+      expect(edgeLabelAnchor(sx, sy, tx, ty, index)).toEqual(edgeLabelAnchor(sx, sy, tx, ty, rects));
+    }
+    expect(edgeLabelAnchor(0, 0, 100, 200, makeRectIndex([]))).toEqual({ x: 50, y: 100 });
   });
 
   it("orders a row by parent centroid, not declaration order", () => {

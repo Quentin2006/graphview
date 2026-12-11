@@ -572,7 +572,7 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
           }
           chunks.push(value);
         }
-      } catch { return bad(c, "the server closed the connection", 502); }
+      } catch { return bad(c, "the server closed the connection", 502); } finally { reader.releaseLock(); }
       const buf = new Uint8Array(total);
       let off = 0;
       for (const chunk of chunks) { buf.set(chunk, off); off += chunk.byteLength; }

@@ -123,7 +123,7 @@ Settings -> Appearance offers four schemes: **System** follows your OS light/dar
 
 ### Screenshots
 
-Uploads are stored in the per-project data dir (`~/.local/share/graphview/<project id>/uploads/`), never in your repo. The Architect and the node agents can open image files in the project with their read tool, **when the model supports images** (for a custom endpoint, tick "images" on the model). Screenshots attached while designing are copied to `.graph/<name>/refs/shot-<n>.<ext>` when you Apply, so nodes can look at them; this is the one thing Apply writes besides `graph.json`. A model without vision gets only the written description.
+Uploads are stored in the per-project data dir (`~/.local/share/graphview/<project id>/uploads/`), never in your repo. The Architect and the node agents can open image files in the project with their read tool, **when the model supports images** (for a custom endpoint, tick "images" on the model). Screenshots attached while designing are copied to `.graph/<name>/refs/shot-<n>.<ext>` when you Apply, so nodes can look at them; this is the one thing Apply writes besides `graph.json`. Node agents run in lane clones under the data dir, so that refs folder is added to their read roots and mounted read-only into lane containers at the same project path: cite the absolute path (`<project>/.graph/<name>/refs/shot-<n>.<ext>`) in node prompts. A model without vision gets only the written description.
 
 ## Bootstrap: use Graphview on Graphview
 

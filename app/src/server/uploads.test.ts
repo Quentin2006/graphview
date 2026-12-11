@@ -685,6 +685,20 @@ describe("prompts", () => {
     const p = nodePrompt({ id: "a", title: "A", prompt: "do it", input: { files: [] }, output: { files: ["x"], summary: true } });
     expect(p).toMatch(/read tool can open image files/);
     expect(p).toContain(".graph/<graph>/refs/");
+    // In a real graph the node gets the absolute refs folder, since it runs in a lane clone.
+    const abs = nodePrompt({ id: "a", title: "A", prompt: "do it", input: { files: [] }, output: { files: ["x"], summary: true } }, undefined, "/home/user/project/.graph/g/refs");
+    expect(abs).toContain("/home/user/project/.graph/g/refs/");
+    // Join nodes run in a lane too: their prompt cites the same absolute refs folder.
+    const join = nodePrompt({ id: "j", title: "J", kind: "join", join: { mode: "merge-all" }, prompt: "merge it", input: { files: [] }, output: { files: ["x"], summary: true } }, undefined, "/home/user/project/.graph/g/refs");
+    expect(join).toContain("/home/user/project/.graph/g/refs/");
+    // A lane node without the refs folder is not told to open a path its clone lacks.
+    const lane = nodePrompt({ id: "a", title: "A", prompt: "do it", input: { files: [] }, output: { files: ["x"], summary: true } }, "/home/user/lanes/a");
+    expect(lane).not.toContain(".graph/<graph>/refs/");
+    expect(lane).not.toContain("read tool can open image files");
+    // With the folder granted, the lane node gets the absolute path.
+    const laneRefs = nodePrompt({ id: "a", title: "A", prompt: "do it", input: { files: [] }, output: { files: ["x"], summary: true } }, "/home/user/lanes/a", "/home/user/project/.graph/g/refs");
+    expect(laneRefs).toContain("/home/user/project/.graph/g/refs/");
+    expect(laneRefs).not.toContain(".graph/<graph>/refs/");
   });
 });
 

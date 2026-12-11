@@ -1217,6 +1217,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (loaded.legacy) return loaded.legacy;
     return undefined;
   };
+  const FINISHED_START_ERROR = "the graph is finished; reopen it before running again";
   const nodeOf = (g: Graph, id: string) => g.nodes.find((n) => n.id === id);
 
   /** The one place a conversation id is dropped: the file-root map is process-wide, so its entry must go too. */
@@ -4889,9 +4890,12 @@ Do the work now.`;
     };
   }
 
-  async function createRunTask(name: string): Promise<void> {
-    await harness.commit(async (tx) => {
+  async function createRunTask(name: string): Promise<boolean> {
+    const created = await harness.commit(async (tx) => {
       const doc = await runDoc(tx, name);
+      // A run that finished between the caller's check and this commit must not leave `finished`
+      // without clearing its finish bookkeeping (only reopenGraph does that).
+      if (doc.status === "finished") return false;
       const graph = await readGraph(name);
       doc.status = "running";
       // Expired cooldowns are history; keep only ones still in force.
@@ -4900,8 +4904,11 @@ Do the work now.`;
         if (!doc.nodes[node.id]) doc.nodes[node.id] = newNodeRec(node);
       }
       doc.runTaskId = Number(await tx.createTask(runTask, { name }, { ownership: { kind: "conversation" }, conversationId: ROOT_CONVERSATION_ID }));
+      return true;
     }, ctx);
+    if (!created) return false;
     harness.resume();
+    return true;
   }
 
   /** Runs whose budget-stop pause is already deferred (pauseRun joins the calling task invocation, so it must
@@ -5025,6 +5032,8 @@ Do the work now.`;
     async startRun(name) {
       const unrunnable = await unrunnableReason(name);
       if (unrunnable) return { ok: false, error: unrunnable };
+      // Reopen is the only way out of `finished`: starting would leave finishedAt/previousStatus behind.
+      if ((await readRun(name))?.status === "finished") return { ok: false, error: FINISHED_START_ERROR };
       const graphForGit = await readGraph(name);
       if (graphForGit) {
         const unsafe = unsafeGraphMount(graphForGit);
@@ -5071,7 +5080,7 @@ Do the work now.`;
       if (stale.length) await harness.commit(async (tx) => {
         await removeNodes(tx, await runDoc(tx, name), stale);
       }, ctx);
-      await createRunTask(name);
+      if (!(await createRunTask(name))) return { ok: false, error: FINISHED_START_ERROR };
       return { ok: true };
     },
 

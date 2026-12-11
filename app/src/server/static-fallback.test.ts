@@ -47,6 +47,15 @@ describe("production SPA fallback", () => {
     expect(Array.isArray(await res.json())).toBe(true);
   });
 
+  it("refuses framing of every app page and asset", async () => {
+    for (const path of ["/", "/some/client/route", "/app.js"]) {
+      const res = await app.request(path);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("x-frame-options")).toBe("DENY");
+      expect(res.headers.get("content-security-policy")).toBe("frame-ancestors 'none'");
+    }
+  });
+
   it("still serves index.html for client routes and real static files", async () => {
     const route = await app.request("/some/client/route");
     expect(route.status).toBe(200);

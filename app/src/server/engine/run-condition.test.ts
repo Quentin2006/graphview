@@ -99,6 +99,25 @@ function testGraph(route = "pass", spec = PASS_FAIL): Graph {
 }
 
 describe("condition routing", { timeout: 90_000 }, () => {
+  it("loops once on again, replays the looped agent's plan, then passes with loopPasses recorded", async () => {
+    const g: Graph = {
+      name: "cond-loop", goal: "repeat the build once", version: 1,
+      nodes: [
+        agent("build", "WRITE build.md|built; SUBMIT", ["build.md"]),
+        condition("check", { routes: [{ name: "again", description: "repeat" }, { name: "pass", description: "finish" }] }, "SUBMIT_ROUTE again; SUBMIT_ROUTE pass"),
+        agent("publish", "WRITE publish.md|published; SUBMIT", ["publish.md"], ["build.md"]),
+      ],
+      edges: [edge("build", "check"), edge("check", "build", "again"), edge("check", "publish", "pass")],
+    };
+    await setup(g, true);
+    expect(await start("cond-loop")).toBe(200);
+    const v = await waitDone("cond-loop");
+    expect(v.status).toBe("done");
+    expect(v.nodes.check).toMatchObject({ status: "done", route: "pass", loopPasses: { build: 1 } });
+    expect(v.nodes.build.status).toBe("done");
+    expect(v.nodes.publish.status).toBe("done");
+  });
+
   it("route pass takes the pass path, skips the fail path, and the run completes", async () => {
     await setup(testGraph("pass"));
     expect(await start("cond")).toBe(200);

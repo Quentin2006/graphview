@@ -208,7 +208,7 @@ describe("SkillsTab", () => {
     await act(async () => { root!.render(createElement(SkillsTab, { currentProject: "project-a" })); });
     respond("/api/projects", projects);
     await act(async () => {
-      respond("/api/skills", []);
+      respond("/api/global/skills", []);
       respond("/api/projects/project-a/skills/project", [skill("a-skill", "project")]);
       await flush();
     });

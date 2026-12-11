@@ -10,7 +10,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { createApp } from "../app.ts";
 import { nodeModels } from "../testing/nodemodels.ts";
 import { createEngine, type Engine } from "./engine.ts";
-import { RunDoc, normalizeRunDoc } from "./run.ts";
+import { normalizeRunDoc, resetRunDocNormalizedNodesForTests, runDocNormalizedNodesForTests, RunDoc } from "./run.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
 
@@ -81,7 +81,7 @@ async function seedLegacyDoc(name: string): Promise<void> {
     await harness.commit(async (tx) => {
       // tx.doc() creates the doc with today's initial(); strip it down to the old shape.
       const doc = await tx.doc(RunDoc, name, name) as any;
-      for (const k of ["forks", "joins", "pendingJoins", "cleanedJoins"]) delete doc[k];
+      for (const k of ["schemaVersion", "forks", "joins", "pendingJoins", "cleanedJoins"]) delete doc[k];
       doc.runTaskId = null;
       doc.status = "done";
       doc.pokeSeq = 3;
@@ -189,5 +189,20 @@ describe("legacy run docs", () => {
     expect(done.runId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
     expect(done.nodes.b.conversationId).not.toBe(42); // a fresh node session, not the old one
     expect(done.nodes.b.summary).toMatch(/done:/);
+  });
+
+  it("normalizes an old doc once, not on every later commit", async () => {
+    mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
+    writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify(graph, null, 2));
+    await seedLegacyDoc(graph.name);
+
+    await startEngine();
+    expect((await storedDoc(graph.name)).schemaVersion).toBeGreaterThan(0); // startup upgraded the doc
+
+    // A commit that only touches the action log must not walk every node (or write
+    // their defaults back) again: the upgrade runs once per loaded old doc.
+    resetRunDocNormalizedNodesForTests();
+    await engine!.run.recordAction(graph.name, { tool: "test", title: "test action", reasoning: "", details: "" });
+    expect(runDocNormalizedNodesForTests()).toBe(0);
   });
 });

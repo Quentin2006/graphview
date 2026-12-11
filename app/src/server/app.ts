@@ -1762,11 +1762,13 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   // Providers, models and settings (only when the server was given a settings service).
   if (settingsApi) app.route("/api", settingsApi);
 
-  // Global skills live in the config dir; project skills are on the graph routers above.
-  app.route("/api", createGlobalSkillsApi(skills));
+  // Global skills live in the config dir, under /api/global. They must not share the
+  // legacy /api prefix: that is the default project's mount below, so /api/skills there
+  // means the default project's merged skills — mounting globals at /api shadowed it (Q-117).
+  app.route("/api/global", createGlobalSkillsApi(skills));
 
-  // Global library likewise; project library routes are on the graph routers above.
-  app.route("/api", createGlobalLibraryApi(library));
+  // Global library likewise (/api/global/library); project library routes are on the graph routers.
+  app.route("/api/global", createGlobalLibraryApi(library));
 
   // Legacy un-prefixed routes: the default project.
   app.route("/api", defaultApi);

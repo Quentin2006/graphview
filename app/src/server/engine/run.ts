@@ -127,6 +127,10 @@ let runDocReads = 0;
 /** Test-only: RunDoc snapshots taken since the last reset, so a schedule pass can be checked for re-read churn. */
 export function runDocReadsForTests(): number { return runDocReads; }
 export function resetRunDocReadsForTests(): void { runDocReads = 0; }
+let graphReads = 0;
+/** Test-only: graph.json reads taken since the last reset, so per-item re-reads in a loop are visible. */
+export function graphReadsForTests(): number { return graphReads; }
+export function resetGraphReadsForTests(): void { graphReads = 0; }
 
 /** Cap for a provider-supplied Retry-After and for the escalating quota cooldown. */
 export const MAX_PROVIDER_COOLDOWN_MS = 3_600_000;
@@ -550,6 +554,8 @@ export type RunDocState = {
   /** Latched once a token-budget stop has fired for this run doc, so the view stays "stop"
    *  even if the mirrored total later drops (e.g. an archived fold changes). */
   tokenStopLatched?: boolean;
+  /** The tokenStopAt the latch fired at; a changed limit makes the latch stale (see toView). */
+  tokenStopLatchedAt?: number;
   /** Coalesced auto-replan batches (optional; older docs have none). */
   replan?: {
     /** One entry per completed node batch waiting for an Architect turn. */
@@ -793,6 +799,9 @@ export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, pr
     actions: doc.actions ?? [],
     // Docs that hit a stop before this flag existed carry the note; derive the latch from it.
     tokenStopLatched: doc.tokenStopLatched ?? (doc.notes ?? []).some((n) => n.startsWith("Token budget stop reached:")),
+    // The note names the limit, so a pre-flag latch can still go stale when the setting changes.
+    tokenStopLatchedAt: doc.tokenStopLatchedAt
+      ?? (Number(/\(limit (\d+)\)/.exec((doc.notes ?? []).find((n) => n.startsWith("Token budget stop reached:")) ?? "")?.[1]) || undefined),
     replan: doc.replan ? {
       pending: doc.replan.pending ?? [],
       active: doc.replan.active ?? null,
@@ -1316,6 +1325,7 @@ export function createRunEngine(opts: RunEngineOptions): {
   const graphJsonPath = (name: string) => join(projectDir, ".graph", name, "graph.json");
   /** graph.json with the removed fields (parallelCap, maxAttempts, review, milestone.approve/scope) silently dropped. */
   const readGraph = async (name: string): Promise<Graph | null> => {
+    graphReads += 1;
     const raw = await readJson<unknown>(graphJsonPath(name));
     return raw ? loadGraph(raw).graph : null;
   };
@@ -1445,6 +1455,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (!r || r.status !== "running") return;
     r.maxAttempts = runSettings().maxAttempts;
     r.resumeAt = null;
+    r.lastModelError = null;
     if (r.attempt >= r.maxAttempts) {
       raise(d, nodeId, "max-attempts", `Attempt ${r.attempt} reached the limit (${r.maxAttempts}). ${why}`);
       r.status = "needs-user";
@@ -2068,6 +2079,9 @@ export function createRunEngine(opts: RunEngineOptions): {
     const doc = await readRun(name);
     if (!doc || doc.status === "finished") return;
     const pending = doc.inbox.filter((i) => i.kind === "raise" && !i.resolved && i.to === undefined && i.reason !== "architect-notice");
+    if (pending.length === 0) return;
+    // The graph cannot change between items of one dispatch, so read it once for all their titles.
+    const graph = await readGraph(name);
     for (const item of pending) {
       const claimed = await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
@@ -2077,7 +2091,6 @@ export function createRunEngine(opts: RunEngineOptions): {
         return true;
       }, ctx);
       if (!claimed) continue;
-      const graph = await readGraph(name);
       const handle = await opts.onRaise({
         graph: name, node: item.node, nodeTitle: (graph && nodeOf(graph, item.node)?.title) || item.node,
         kind: (item.reason ?? "node-failed") as RaiseKind, details: item.text, itemId: item.id,
@@ -4797,6 +4810,9 @@ Do the work now.`;
     // A resume is a real model call: only submit while a slot is free. Nodes with a pending
     // resume (parked or due) hold no slot; each submission below takes one.
     let active = Object.values(doc.nodes).filter((r) => r.status === "running" && !r.resumeAt).length;
+    // Every due resume needs the same graph; read it at most once per call.
+    let graph: Graph | null | undefined;
+    const graphOnce = async (): Promise<Graph | null> => graph !== undefined ? graph : (graph = await readGraph(name));
     for (const [id, r] of Object.entries(doc.nodes)) {
       if (r.status !== "running" || !r.resumeAt || Date.parse(r.resumeAt) > now || !LLM_KINDS.has(r.kind)) continue;
       // A later quota hit on this provider/model may have extended the cooldown past this resume.
@@ -4810,7 +4826,7 @@ Do the work now.`;
         continue;
       }
       if (active >= cap) { armCapWake(name); continue; }
-      const graph = await readGraph(name);
+      const graph = await graphOnce();
       const node = graph && nodeOf(graph, id);
       const conv = r.conversationId !== null
         ? await harness.conversation(r.conversationId as never, ctx).catch(() => undefined)
@@ -4824,22 +4840,27 @@ Do the work now.`;
         await fireLifecycleHook("node_failed", name, id);
         continue;
       }
-      const current = (await readRun(name))?.nodes[id];
-      if (!current || current.status !== "running" || current.resumeAt !== r.resumeAt) continue;
-      const seq = current.seq + 1;
-      const notifyKey = `node.${id}.${seq}`;
-      await harness.commit(async (tx) => {
+      // Check and bump in one commit: a Pause/Retry during the awaits above must win over this resume,
+      // and the loop needs no extra run-doc snapshot per resuming node.
+      const admitted = await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         const rec = d.nodes[id];
+        if (!rec || rec.status !== "running" || rec.resumeAt !== r.resumeAt) return null;
+        const seq = rec.seq + 1;
+        const notifyKey = `node.${id}.${seq}`;
+        const content = rec.resumeNote ?? `[Graphview] The previous model call failed (${rec.lastModelError ?? "model error"}). Continue exactly where you left off and finish with ${finishTool(rec.kind)}.`;
         rec.seq = seq;
         rec.notifyKey = notifyKey;
         rec.resumeAt = null;
         rec.quotaParked = false;
         rec.submitted = false;
+        return { seq, notifyKey, content };
       }, ctx);
+      if (!admitted) continue;
+      const { seq, notifyKey } = admitted;
       const submission = await conv.submit({
         type: "input",
-        content: current.resumeNote ?? `[Graphview] The previous model call failed (${current.lastModelError ?? "model error"}). Continue exactly where you left off and finish with ${finishTool(current.kind)}.`,
+        content: admitted.content,
         requestId: notifyKey,
         notify: { taskId: runTaskId as never, key: notifyKey },
       }, ctx);
@@ -4853,6 +4874,8 @@ Do the work now.`;
         if (!rec || rec.seq !== seq || rec.conversationId !== Number(conv.id) || rec.status !== "running") return false;
         rec.submitted = true;
         rec.resumeNote = null;
+        // The resumed attempt is admitted, so the previous model error no longer applies.
+        rec.lastModelError = null;
         return true;
       }, ctx);
       if (!owned) await harness.abortSubmission(submission.id, ctx, conv.id).catch(() => {});
@@ -5133,6 +5156,7 @@ Do the work now.`;
               notifyKey: `node.${node.id}.${seq}`,
               kind, workspace, workspaceDir,
               attempt: Math.max(1, prev.attempt), maxAttempts: runSettings().maxAttempts,
+              lastModelError: null,
               exitCode: null, commandTaskId: null, route: null, routeReason: null,
             };
           }, context);
@@ -5276,6 +5300,7 @@ Do the work now.`;
       const d = await runDoc(tx, name);
       if (d.status !== "running") return;
       d.tokenStopLatched = true;
+      d.tokenStopLatchedAt = stopAt;
       if (!d.notes.some((n) => n.startsWith("Token budget stop reached:"))) d.notes.push(note);
     }, ctx);
     pendingBudgetPauses.add(name);
@@ -5288,8 +5313,11 @@ Do the work now.`;
     if (!doc || !(doc.runTaskId !== null || Object.keys(doc.nodes).length > 0 || doc.status !== "paused")) return null;
     const budgetSettings = runSettings();
     const graphUsage = graphNodeUsage(doc);
-    // Latched stop (flag, or a pre-flag doc's stop note) never downgrades to warn when the total drops.
-    const graphBudget = doc.tokenStopLatched || (graphUsage && budgetSettings.tokenStopAt > 0 && graphUsage.totalTokens > budgetSettings.tokenStopAt) ? "stop" as const
+    // Latched stop (flag, or a pre-flag doc's stop note) never downgrades to warn when the total drops,
+    // but a latch only describes the limit that fired it: after the user raises or disables tokenStopAt
+    // the stale latch is ignored and the current total/setting decide again.
+    const latchedStop = doc.tokenStopLatched && budgetSettings.tokenStopAt > 0 && doc.tokenStopLatchedAt === budgetSettings.tokenStopAt;
+    const graphBudget = latchedStop || (graphUsage && budgetSettings.tokenStopAt > 0 && graphUsage.totalTokens > budgetSettings.tokenStopAt) ? "stop" as const
       : graphUsage && budgetSettings.tokenWarnAt > 0 && graphUsage.totalTokens > budgetSettings.tokenWarnAt ? "warn" as const : undefined;
     return {
       status: doc.status,
@@ -5496,6 +5524,7 @@ Do the work now.`;
         await harness.commit(async (tx) => {
           const d = await runDoc(tx, name);
           d.tokenStopLatched = true;
+          d.tokenStopLatchedAt = stopAt;
           if (!d.notes.some((n) => n.startsWith("Token budget stop reached:"))) d.notes.push(note);
         }, ctx).catch(() => {});
       }

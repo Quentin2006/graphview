@@ -24,4 +24,6 @@ Each test receives:
 - `server.setCatalog(state)`: set the offline provider’s upstream fixture state, then exercise the real refresh API or UI.
 - `restartServer()`: stop/relaunch the production process with persistent fixture state and reload the page.
 
-Scenario graphs, types, and catalog helpers remain exported by `graphs.ts`, `models.ts`, and `catalog.ts`. See adjacent `fixtures.md`, `architect.md`, `catalog.md`, and `server.md` for behavior and safety details. Run `npm run typecheck` and `npm run e2e` from `app/`. The npm E2E script builds the client before launching Playwright.
+Scenario graphs, types, and catalog helpers remain exported by `graphs.ts`, `models.ts`, and `catalog.ts`. See adjacent `fixtures.md`, `architect.md`, `catalog.md`, and `server.md` for behavior and safety details.
+
+On a fresh machine, bootstrap with `bash e2e/setup.sh` from `app/` (or the repository root path to it). It installs dependencies, Chromium with its OS libraries (`--with-deps`, so it needs sudo/root on Linux), and builds. Then run `npm run typecheck` and `npm run e2e` from `app/`. The npm E2E script builds the client before launching Playwright.

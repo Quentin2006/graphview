@@ -10,6 +10,7 @@ import { createGraphviewModels } from "./engine/models.ts";
 import { endpointModels } from "./engine/providers.ts";
 import { parseSettings, runSettings } from "./engine/settings.ts";
 import { defaultRunSettings, type RunSettings } from "../shared/settings.ts";
+import { RUNTIME_IDS } from "../shared/runtime.ts";
 import type {
   CustomEndpoint, LoginState, ModelOption, ProbeResult, ProviderStatus, SettingsView, TestResult,
 } from "../shared/settings.ts";
@@ -184,6 +185,18 @@ describe("isolation settings and Podman status", () => {
     expect(updated.body).toMatchObject({ defaultNodeRuntime: "codex" });
     expect((await call("PUT", "/settings", { defaultNodeRuntime: "unknown" })).status).toBe(400);
     expect((await call<SettingsView>("PUT", "/settings", { defaultNodeRuntime: null })).body).toMatchObject({ defaultNodeRuntime: "pi" });
+  });
+
+  it("lists every runtime with only Pi available", async () => {
+    const r = await call<{ runtimes: Array<{ id: string; label: string; available: boolean; error?: string }> }>("GET", "/runtimes");
+    expect(r.status).toBe(200);
+    expect(r.body.runtimes.map((x) => x.id)).toEqual([...RUNTIME_IDS]);
+    expect(r.body.runtimes.filter((x) => x.available).map((x) => x.id)).toEqual(["pi"]);
+    for (const x of r.body.runtimes) {
+      expect(x.label).toBeTruthy();
+      if (x.id === "pi") expect(x.error).toBeUndefined();
+      else expect(x.error).toEqual(expect.any(String));
+    }
   });
 
   it("serves, updates, resets and validates the global run settings", async () => {

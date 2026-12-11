@@ -960,6 +960,16 @@ describe("isolation and mounts", () => {
     expect(errs(g).join()).toMatch(/defaultRuntime must be one of/);
   });
 
+  it("applies the container-only rule to the runtime a node inherits from the graph", () => {
+    const inherited = base([{ ...node("a", [], ["a.md"]), isolation: "host" }], []);
+    inherited.defaultRuntime = "codex";
+    expect(errs(inherited).join()).toMatch(/external runtimes require container isolation/);
+    // A node's own runtime wins over the graph default.
+    const overridden = base([{ ...node("a", [], ["a.md"]), isolation: "host", runtime: "pi" }], []);
+    overridden.defaultRuntime = "codex";
+    expect(errs(overridden)).toEqual([]);
+  });
+
   it("rejects invalid isolation values and wrong kinds", () => {
     expect(errs(withField({ isolation: "docker" } as any)).join()).toMatch(/isolation must be "container" or "host"/);
     for (const kind of ["join", "milestone", "condition"] as const) {

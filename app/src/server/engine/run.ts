@@ -31,7 +31,7 @@ import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, se
 import { pushEventUrl, pushEventActions, type PushEvent } from "../../shared/push.ts";
 import type { NodeOrigin, RunLineage } from "../../shared/lineage.ts";
 import type { RunHistoryDoc, RunRecord } from "../../shared/observability.ts";
-import { MAX_RUN_HISTORY } from "../../shared/observability.ts";
+import { upsertRunRecord } from "../../shared/observability.ts";
 import { stableStringify } from "../../shared/graphdiff.ts";
 
 export { sendNotifyWebhook, drainNotifyWebhooksForTests, clipNotifyText, type NotifyWebhookPayload } from "../push.ts";
@@ -1546,8 +1546,17 @@ export function createRunEngine(opts: RunEngineOptions): {
       if (live.runId === null) { live.runId = runId; live.startedAt ??= record.startedAt ?? new Date().toISOString(); }
       const history = await tx.doc(RunHistoryDocFamily, name, name);
       history.schema = 1;
-      history.runs = [record, ...(history.runs ?? []).filter((r) => r.runId !== runId)].slice(0, MAX_RUN_HISTORY);
+      history.runs = upsertRunRecord(history.runs, record);
     }, ctx);
+  }
+
+  /** Re-seal a terminal run whose history record is missing or older than the doc: the crash window
+   *  between the terminal status commit and the seal commit. Running/paused docs are never sealed. */
+  async function resealIfStale(name: string, doc: RunDocState | undefined): Promise<void> {
+    if (!doc || doc.runId === null || !["finished", "done", "attention"].includes(doc.status)) return;
+    const history = await harness.snapshot(RunHistoryDocFamily, name, ctx);
+    const record = history?.runs?.find((r) => r.runId === doc.runId);
+    if (!record || record.status !== doc.status || record.finishedAt !== doc.finishedAt) await sealRun(name, doc);
   }
 
   /** Drop nodes no longer in graph.json: records, join/fork state and their unresolved inbox items. */
@@ -6395,6 +6404,7 @@ Do the work now.`;
       crashAfterCleanup();
       const latest = await readRun(name);
       if (latest) await retireRun(name, latest, true);
+      else await harness.commit(async (tx) => { await tx.retireDoc(RunHistoryDocFamily, name); }, ctx);
       evictGraphCaches(name);
     },
 
@@ -6576,7 +6586,7 @@ Do the work now.`;
           let doc = await readRun(name);
           // A crash between the irreversible cleanup and the status commit: finish it before anything
           // can resume a run whose lanes and branches are already gone.
-          if (doc?.cleanup) { await recoverCleanup(name, doc); continue; }
+          if (doc?.cleanup) { await recoverCleanup(name, doc); await resealIfStale(name, await readRun(name)); continue; }
           const graph = await readGraph(name);
           for (const rec of Object.values(doc?.nodes ?? {})) if (rec.milestoneResolver) liveResolverDirs.add(rec.milestoneResolver.parentDir);
           // The Architect's background turn did not survive the restart: those raises are the user's now.
@@ -6624,6 +6634,7 @@ Do the work now.`;
               }
             }
             if (doc) await lockFor(name).reconcile(ctx);
+            await resealIfStale(name, doc);
             continue;
           }
           await armResumes(name);

@@ -8,6 +8,7 @@ import { mkdir, readdir, rename, rm, stat, utimes } from "node:fs/promises";
 import { loadGraph, validateGraph } from "../shared/validate.ts";
 import type { Graph } from "../shared/types.ts";
 import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runstate.ts";
+import { diffRuns } from "../shared/observability.ts";
 import { readJson, writeAtomic } from "./fsutil.ts";
 import { createSseSender } from "./sse.ts";
 import {
@@ -462,7 +463,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
       const [before, after] = await Promise.all([engine.run.getRunRecord(name, against), engine.run.getRunRecord(name, runId)]);
       if (!before || !after) return c.json({ errors: ["no such run"] }, 404);
-      return c.json({ before, after });
+      return c.json({ before, after, diff: diffRuns(before, after) });
     });
 
     api.get("/graphs/:name", async (c) => {

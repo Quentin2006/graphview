@@ -3,6 +3,7 @@
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveInboxItem, LiveNode, LiveRunState } from "../../shared/runstate.ts";
 import type { ArchItem } from "./items.ts";
+import { visibleCost } from "../../shared/observability.ts";
 import { runSettings } from "./settings.ts";
 
 const head = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
@@ -53,11 +54,12 @@ function filesLine(files: string[] | undefined, max: number): string {
 function usageLine(live: LiveNode | undefined, limit: number): string | undefined {
   if (!live) return undefined;
   const u = live.usage;
+  const cost = visibleCost(u);
   const bits = [
     // known=false means no usage snapshot was ever captured (old runs): say so instead of showing 0.
     u ? `usage: ${u.known ? `${u.totalTokens} tokens (in ${u.input}, out ${u.output}, cacheRead ${u.cacheRead}, cacheWrite ${u.cacheWrite})` : "unknown"}` : undefined,
     live.finishedAt ? `finishedAt: ${live.finishedAt}` : undefined,
-    u?.known ? `cost: $${u.costTotal.toFixed(6)}` : undefined,
+    cost > 0 ? `cost: $${cost.toFixed(6)}` : undefined,
     live.segments?.length ? `active time: ${Math.round(live.segments.reduce((sum, s) => sum + Math.max(0, (Date.parse(s.endedAt ?? new Date().toISOString()) || Date.now()) - (Date.parse(s.startedAt) || Date.now())), 0) / 1000)}s` : undefined,
   ].filter((b): b is string => !!b);
   return bits.length ? head(bits.join(" "), limit) : undefined;

@@ -213,3 +213,70 @@ describe("interrupted cleanup", () => {
     } finally { delete process.env.GV_TEST_CRASH_AT; await lane.dispose(); }
   });
 });
+
+// The run archive: a terminal run is sealed once, reset keeps it, forget purges it, and reconcile
+// re-seals a run whose record is missing or older than the doc (the crash window after a status commit).
+describe("run history", () => {
+  const oneNode = () => graphOf([agent("a", "WRITE output.txt|A; SUBMIT", ["output.txt"])]);
+
+  it("keeps a sealed run across reset and purges it on forget", async () => {
+    const lane = deliveryFixture(oneNode());
+    try {
+      await lane.open();
+      await lane.start();
+      const done = await lane.done();
+      expect(await lane.engine.run.runHistory("delivery")).toEqual([]);
+
+      expect((await lane.post("/run/reset", { force: true })).status).toBe(200);
+      const history = await lane.engine.run.runHistory("delivery");
+      expect(history).toHaveLength(1);
+      expect(history[0]).toMatchObject({ runId: done.runId, status: "done" });
+      expect(history[0]!.approximate).toBeUndefined();
+      expect(await lane.engine.run.getRunRecord("delivery", done.runId!)).toMatchObject({ runId: done.runId });
+
+      await lane.engine.run.forgetGraph("delivery");
+      expect(await lane.engine.run.runHistory("delivery")).toEqual([]);
+    } finally { await lane.dispose(); vi.unstubAllEnvs(); }
+  });
+
+  it("re-seals a terminal run that has no record yet, once", async () => {
+    const lane = deliveryFixture(oneNode());
+    try {
+      await lane.open();
+      await lane.start();
+      const done = await lane.done();
+
+      await lane.close();
+      await lane.open();
+      await lane.engine.run.reconcile();
+      const history = await lane.engine.run.runHistory("delivery");
+      expect(history).toHaveLength(1);
+      expect(history[0]).toMatchObject({ runId: done.runId, status: done.status });
+
+      // Idempotent: a second reconcile does not duplicate the record.
+      await lane.engine.run.reconcile();
+      expect(await lane.engine.run.runHistory("delivery")).toHaveLength(1);
+    } finally { await lane.dispose(); vi.unstubAllEnvs(); }
+  });
+
+  it("seals the recovered finish after a crash before the status commit", async () => {
+    const lane = deliveryFixture(oneNode());
+    try {
+      await lane.open();
+      await lane.start();
+      await lane.done();
+
+      process.env.GV_TEST_CRASH_AT = "after-cleanup";
+      await expect(lane.engine.run.finishGraph("delivery", true)).rejects.toThrow(/test crash/);
+      delete process.env.GV_TEST_CRASH_AT;
+      expect(await lane.engine.run.runHistory("delivery")).toEqual([]);
+
+      await lane.close();
+      await lane.open();
+      await lane.engine.run.reconcile();
+      const history = await lane.engine.run.runHistory("delivery");
+      expect(history).toHaveLength(1);
+      expect(history[0]).toMatchObject({ status: "finished", finishedAt: expect.any(String) });
+    } finally { delete process.env.GV_TEST_CRASH_AT; await lane.dispose(); vi.unstubAllEnvs(); }
+  });
+});

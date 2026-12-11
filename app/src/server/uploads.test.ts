@@ -399,7 +399,10 @@ describe("confined image reading", () => {
     expect(await readFileOrImage(dir, "ref/fake.png", undefined, undefined, { canSee: true })).toMatchObject({ type: "text", text: expect.stringContaining("not really a png") });
     writeFileSync(join(dir, "blob.bin"), Buffer.from([1, 2, 0, 3, 4]));
     await expect(readFileOrImage(dir, "blob.bin", undefined, undefined, { canSee: true })).rejects.toThrow(/looks like a binary file/);
-    await expect(readFileOrImage(dir, "ref", undefined, undefined, { canSee: true })).rejects.toThrow(/directory/);
+    const dirRead = await readFileOrImage(dir, "ref", undefined, undefined, { canSee: true });
+    expect(dirRead).toMatchObject({ type: "text", text: expect.stringContaining('"ref" is a directory. Listing:') });
+    expect(dirRead.type === "text" && dirRead.text).toContain("shot.png");
+    expect(dirRead.type === "text" && dirRead.text).toContain("notes.txt");
   });
 
   it("refuses `..`, absolute paths and symlinks out of the project", async () => {
@@ -628,6 +631,35 @@ describe("applyProposal validation", () => {
     expect(out.error).toMatch(/graph name must be "g", not "other"/);
     expect(readFileSync(join(dir, ".graph", "g", "graph.json"), "utf8")).toBe(raw);
     expect(existsSync(proposalPathFor("g"))).toBe(true);
+  });
+
+  it("refuses a corrupt proposal.json with a 400 instead of throwing", async () => {
+    const raw = seed(validGraph("g"));
+    writeFileSync(proposalPathFor("g"), "{ not json");
+    const app = createApp({ projectDir: dir });
+    const res = await post(app, "/api/graphs/g/proposal/approve", {});
+    expect(res.status).toBe(400);
+    expect(res.body.errors.join("\n")).toMatch(/proposal is invalid/);
+    expect(readFileSync(join(dir, ".graph", "g", "graph.json"), "utf8")).toBe(raw);
+    expect(existsSync(proposalPathFor("g"))).toBe(true);
+  });
+
+  it("discard deletes a corrupt proposal.json", async () => {
+    seed(validGraph("g"));
+    writeFileSync(proposalPathFor("g"), "{ not json");
+    const app = createApp({ projectDir: dir });
+    const res = await post(app, "/api/graphs/g/proposal/discard", {});
+    expect(res.status).toBe(200);
+    expect(existsSync(proposalPathFor("g"))).toBe(false);
+  });
+
+  it("run refuses a corrupt proposal.json with a 409 instead of throwing", async () => {
+    seed(validGraph("g"));
+    writeFileSync(proposalPathFor("g"), "{ not json");
+    const app = createApp({ projectDir: dir, engine: {} as unknown as Engine });
+    const res = await post(app, "/api/graphs/g/run", {});
+    expect(res.status).toBe(409);
+    expect(res.body.errors.join("\n")).toMatch(/unreadable/);
   });
 
   it("still applies a valid hand-written proposal", async () => {

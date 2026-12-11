@@ -104,7 +104,7 @@ Canvas: agents = rounded rect, conditions = hexagon, joins = funnel, milestones 
 
 ### Routing pass
 
-At every scheduler tick: edge is **live** when source is `done` and either has no `route` or chosen route matches edge's `route`. A condition whose chosen route has no matching edge ends that path and completes normally (no node starts via that route); nodes reachable only via unchosen routes become `skipped`. Nodes whose every incoming path is dead also become `skipped`.
+At every scheduler tick: edge is **live** when source is `done` and either has no `route` or chosen route matches edge's `route`. A condition whose chosen route has no matching edge ends that path and completes normally (no node starts via that route); its lane — including upstream nodes' commits — is published to the graph branch so the work is not stranded on the lane branch. A failed condition's lane is published the same way. Nodes reachable only via unchosen routes become `skipped`. Nodes whose every incoming path is dead also become `skipped`.
 
 ### Loop rules
 
@@ -117,6 +117,7 @@ Graphs may contain cycles, constrained as follows:
 
 When a back edge is taken:
 - Every node on the path from target to condition (the **loop body**) resets to `waiting`; seq increments.
+- A route may also fan out to a forward edge: the condition then stays `done` with that route until the forward targets start, and only then resets into the next pass. The forward branch runs from the pass that chose the route, unless that pass exhausts the loop budget: a `loop-exhausted` raise holds the condition instead, so the forward branch waits for the Retry.
 - Each body node's conversation is **compacted** (pi-durable), then re-prompted with: last summary/outputs, the condition's `reason` field, fresh upstream handoffs.
 - Each back edge carries a **pass counter** (stored in condition run state); increments each loop fire.
 - Loop counters feed into raising (§4): when a back edge's pass count reaches or exceeds `loopBudget`, the condition is raised (`loop-exhausted`) — including on a later pass after a Retry or after `loopBudget` is lowered mid-run. The loop budget is separate from `raiseAfter` (the check-failure limit).
@@ -127,7 +128,7 @@ When a back edge is taken:
 
 ### Checks
 
-Any agent, join or milestone may declare `output.check` — a shell command evaluated in the node's workspace before `submit_output` is accepted.
+Any agent, join or milestone may declare `output.check` — a shell command evaluated in the node's workspace before `submit_output` is accepted. A milestone check runs in an ephemeral networkless container over a fresh worktree of the reviewed head; the host checkout's installed `node_modules` are linked into that worktree and mounted read-only, so ordinary dependency-using checks (e.g. `npm test`) work without installing anything. Installing new dependencies and commands that need `.git` metadata are not available there.
 - Non-zero exit → engine **re-prompts the same node** with check output appended. Same attempt; no new attempt counted.
 - Node tracks a **check-failure counter** separate from loop counter.
 - Counter reaching `raiseAfter` (and every multiple) triggers raising. This limit applies to check failures only; loops use `loopBudget` instead.
@@ -160,7 +161,7 @@ If the graph has an Architect, every raise (also `node-failed`, `base-moved`, `m
 While a graph runs, the Architect acts as its operator. A raise wakes it with a hidden system turn; it should:
 
 1. **Fix it itself first.** Inspect the run, then use a run-control tool: `edit_graph` (a complete updated graph, validated like a proposal), `restart_node` (continue, or `fresh: true`), `message_node` (steer a running node), `release_node` (let a held node continue) or `pause_run`/`resume_run`. A node stays held until it is released or restarted.
-2. **Stay within the goal.** Edits must serve the goal and the user's plan. `edit_graph` cannot change the goal; that needs `propose_graph` and the user's Apply.
+2. **Stay within the goal.** Edits must serve the goal and the user's plan. `edit_graph` cannot change the goal; that needs `propose_graph` and the user's Apply. If the user saves the graph while an `edit_graph` is being checked, the edit is refused (nothing is overwritten) and the tool tells the Architect to re-read `graph.json` and call it again.
 3. **Notify the user only when something really goes wrong**, with `notify_user` (a needs-you item plus a desktop notification). A raise still unresolved at the end of its turn is handed to the user automatically.
 
 Every action is logged with its reasoning and shown as a card in the Architect panel; a node held by an open Architect raise reads "held · Architect" on the canvas, and raises the Architect is handling don't count as needs-you.
@@ -287,7 +288,7 @@ Every payload is a JSON object carrying an `event` field plus:
 
 | Event | Fires | Payload fields |
 |---|---|---|
-| `node_start` | A node's conversation is submitted for the first time at a given seq (the single `startConversation` seam all kinds pass through; **milestones excluded in v1**) | `graph`, `node`, `kind`, `status` (`"running"`), `attempt` |
+| `node_start` | A node's conversation is submitted for the first time at a given seq — once per seq, including after a crash-heal restart (the single `startConversation` seam all kinds pass through; **milestones excluded in v1**) | `graph`, `node`, `kind`, `status` (`"running"`), `attempt` |
 | `node_done` | A node is committed `done` (submit accepted, clean join, route finalised, milestone completed) | above with `status: "done"`, plus `files` (recorded outputs) |
 | `node_failed` | A node is committed terminally `failed` (the `failNode` path only — not retryable attempt failures, check re-prompts, or `needs-user` at max attempts) | above with `status: "failed"`, plus `failure` (the failure text) |
 | `tool_pre` | Before every node tool call executes (after the built-in not-running/classify blocks) | `graph`, `node`, `tool`, `input` (tool arguments), `attempt` |

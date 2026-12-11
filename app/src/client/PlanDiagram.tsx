@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import type { Graph } from "../shared/types.ts";
 import { backEdges, nodeKind } from "../shared/validate.ts";
 import { kindCardDetail, kindGlyph, kindLabel, hasExtraCardLine } from "./kinds.ts";
-import { NODE_W, edgeLabelAnchor, estimateNodeHeight, layoutGraph } from "./layout.ts";
+import { NODE_W, edgeLabelAnchor, estimateNodeHeight, layoutGraph, makeRectIndex } from "./layout.ts";
 import { loopChannelX, loopEdgePath } from "./shapes.ts";
 
 /** Escape every graph-supplied string before it enters the generated HTML. */
@@ -44,7 +44,7 @@ export function buildPlanDiagramHtml(graph: Graph, opts?: { title?: string; goal
     body{font:12px/1.45 system-ui,sans-serif;background:#fff;color:#1c1e21;overflow:auto}
     @media (prefers-color-scheme:dark){body{background:#17181a;color:#e6e7e9}
       .card{background:#232528;border-color:#3a3d40}.kind{color:#9aa0a6}
-      .edge{stroke:#8a8f96}.edge.fork,.edge.loop{stroke:#e08a3c}.edge.route{stroke:#5b9bd5}
+      .edge{stroke:#8a8f96}.edge.fork,.edge.loop{stroke:#e08a3c}.edge.route{stroke:#5b9bd5}#ar path{fill:#5b9bd5}
       .elabel{fill:#c9cdd2}}
     .wrap{position:relative}
     svg{position:absolute;left:0;top:0;overflow:visible}
@@ -123,7 +123,7 @@ export function buildPlanDiagramHtml(graph: Graph, opts?: { title?: string; goal
   const contentBottom = Math.max(0, ...graph.nodes.map((n) => (pos[n.id]?.y ?? 0) + (height.get(n.id) ?? 0)));
   const loopOuter = (i: number) => loopChannelX(contentRight, i);
   const width = Math.max(contentRight, ...loops.map((_, i) => loopOuter(i))) + (loops.length ? 110 : 20); // room for loop labels
-  const rects = graph.nodes.map((n) => ({ x: pos[n.id]?.x ?? 0, y: pos[n.id]?.y ?? 0, w: NODE_W, h: height.get(n.id) ?? 0 }));
+  const rects = makeRectIndex(graph.nodes.map((n) => ({ x: pos[n.id]?.x ?? 0, y: pos[n.id]?.y ?? 0, w: NODE_W, h: height.get(n.id) ?? 0 })));
   const totalH = contentBottom + 24;
 
   const edges: string[] = [];
@@ -147,7 +147,7 @@ export function buildPlanDiagramHtml(graph: Graph, opts?: { title?: string; goal
     }
     const fork = e.fork === true;
     const cls = li !== undefined ? "loop" : fork ? "fork" : e.route !== undefined ? "route" : "";
-    const marker = li !== undefined || fork ? "url(#af)" : "url(#a)";
+    const marker = li !== undefined || fork ? "url(#af)" : cls === "route" ? "url(#ar)" : "url(#a)";
     edges.push(`<path class="edge ${cls}" d="${d}" marker-end="${marker}"/>`);
     const label = li !== undefined ? `↶ ${e.route ?? ""}`.trim() : e.route;
     if (label) labels.push(`<text class="elabel" x="${num(lx)}" y="${num(ly)}" text-anchor="middle">${esc(label.slice(0, 100))}</text>`);
@@ -179,6 +179,7 @@ export function buildPlanDiagramHtml(graph: Graph, opts?: { title?: string; goal
   return doc(`<div class="wrap" style="width:${num(width)}px;height:${num(totalH)}px">`
     + `<svg width="${num(width)}" height="${num(totalH)}" viewBox="0 0 ${num(width)} ${num(totalH)}" aria-hidden="true">`
     + `<defs><marker id="a" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L7,3 L0,6 Z" fill="#9aa0a6"/></marker>`
-    + `<marker id="af" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L7,3 L0,6 Z" fill="#d97c26"/></marker></defs>`
+    + `<marker id="af" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L7,3 L0,6 Z" fill="#d97c26"/></marker>`
+    + `<marker id="ar" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L7,3 L0,6 Z" fill="#4a90d9"/></marker></defs>`
     + edges.join("") + labels.join("") + `</svg>` + cards + `</div>`);
 }

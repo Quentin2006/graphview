@@ -10,17 +10,19 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { NodeMount } from "../../shared/types.ts";
+import { PROTECTED_HOME_SUBTREES, PROTECTED_MOUNT_SUBTREES } from "../../shared/validate.ts";
 
 const execFileAsync = promisify(execFile);
 const OUTPUT_TAIL = 64 * 1024;
 
 export interface CliResult { ok: boolean; code: number; stdout: string; stderr: string }
+export type OutputStream = "stdout" | "stderr";
 export type CliRunner = (args: string[], opts: {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
   timeoutMs?: number;
-  onOutput?: (chunk: string) => void;
+  onOutput?: (chunk: string, stream?: OutputStream) => void;
 }) => Promise<CliResult>;
 
 /** Production runner: `podman` with an args array, killable on timeout/abort, 64 KB output tail. */
@@ -53,7 +55,7 @@ export const systemPodmanRunner: CliRunner = (args, opts = {}) =>
       const prior = target === "out" ? out : err;
       const next = prior.length === 0 ? Buffer.from(bytes) : Buffer.concat([prior, bytes]).subarray(-OUTPUT_TAIL);
       if (target === "out") out = next; else err = next;
-      if (opts.onOutput && target === "out") opts.onOutput(chunk.toString("utf8"));
+      opts.onOutput?.(chunk.toString("utf8"), target === "out" ? "stdout" : "stderr");
     };
     const finish = (ok: boolean, code: number, extra = "") => {
       if (settled) return;
@@ -234,8 +236,6 @@ export function canonicalMountPath(raw: string, home: string = homedir()): strin
 const PROTECTED_MOUNT_DIRS = [
   "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys", "/var", "/home", "/root",
 ] as const;
-// Home subpaths a container may read but never write.
-const SENSITIVE_HOME_DIRS = [".ssh", ".aws", ".gnupg", ".kube"] as const;
 
 const insideOrEqual = (root: string, p: string): boolean => p === root || p.startsWith(root + sep);
 
@@ -245,8 +245,9 @@ export type CanonicalMountsResult =
 
 /**
  * Canonicalise + authorise a lane's unioned mounts. Denies, on the resolved path: the filesystem
- * root, the home directory itself, any protected system directory or a parent of one (validate.ts
- * semantics), and — for rw only — anything inside ~/.ssh, ~/.aws, ~/.gnupg or ~/.kube. The same
+ * root, the home directory itself, any protected system directory or a parent of one, anything
+ * inside a protected credential/kernel subtree (ro included: a mounted file can be read), a
+ * credential home subtree or Graphview's config directory (or a parent of either). The same
  * canonical path twice with different modes is an error; with the same mode it dedupes silently.
  */
 export function resolveCanonicalMounts(
@@ -257,6 +258,13 @@ export function resolveCanonicalMounts(
   const home = canonicalMountPath(homeArg);
   // Protected dirs compared in both lexical and canonical form (/bin realpaths to /usr/bin).
   const protectedDirs = PROTECTED_MOUNT_DIRS.flatMap((d) => [...new Set([d, canonicalMountPath(d, homeArg)])]);
+  // Subtrees are resolved too: a symlinked component must not smuggle a credential store past the check.
+  const protectedSubtrees = [
+    ...PROTECTED_MOUNT_SUBTREES.map((dir) => ({ dir: canonicalMountPath(dir, homeArg), label: dir })),
+    ...PROTECTED_HOME_SUBTREES.map((seg) => ({ dir: canonicalMountPath(join(home, seg), homeArg), label: `~/${seg}` })),
+  ];
+  const configDir = process.env.GRAPHVIEW_CONFIG_DIR;
+  const configRoot = configDir ? canonicalMountPath(configDir, homeArg) : undefined;
   const byPath = new Map<string, NodeMount>();
   for (const m of mounts) {
     const resolved = canonicalMountPath(m.path, homeArg);
@@ -269,10 +277,12 @@ export function resolveCanonicalMounts(
     if (protectedHit) return refuse(`is the protected system directory "${protectedHit}"`);
     const parentHit = protectedDirs.find((d) => d.startsWith(resolved + sep));
     if (parentHit) return refuse(`is a parent of the protected system directory "${parentHit}"`);
-    if (m.mode === "rw") {
-      const hit = SENSITIVE_HOME_DIRS.find((seg) => insideOrEqual(join(home, seg), resolved));
-      if (hit) return refuse(`is inside the sensitive home directory "~/${hit}" and mounts are rw`);
-    }
+    const subtreeHit = protectedSubtrees.find((s) => insideOrEqual(s.dir, resolved));
+    if (subtreeHit) return refuse(`is inside the protected directory "${subtreeHit.label}"`);
+    const subtreeParentHit = protectedSubtrees.find((s) => s.dir.startsWith(resolved + sep));
+    if (subtreeParentHit) return refuse(`is a parent of the protected directory "${subtreeParentHit.label}"`);
+    if (configRoot && (insideOrEqual(configRoot, resolved) || configRoot.startsWith(resolved + sep)))
+      return refuse("is Graphview's config directory or a parent of it");
     const prev = byPath.get(resolved);
     if (prev) {
       if (prev.mode !== m.mode) {
@@ -326,7 +336,7 @@ export function containerFingerprint(input: BuildRunArgsInput, envFileContent?: 
 export interface ExecOptions {
   timeoutMs: number;
   signal?: AbortSignal;
-  onOutput?: (chunk: string) => void;
+  onOutput?: (chunk: string, stream?: OutputStream) => void;
   cmd: string[];
   cwd?: string;
 }
@@ -340,6 +350,11 @@ export interface LaneInspection {
   processes: Array<Record<string, string>>;
   listening: Array<{ port: number; address: string; process: string; reachable: boolean }>;
   published: Array<{ containerPort: number; hostPort: number | null; hostIp: string }>;
+  /** Worker the lane runs on; absent = local. */
+  workerId?: string;
+  workerLabel?: string;
+  /** True when the worker could not be reached (the rest of the fields are a stub). */
+  offline?: boolean;
 }
 export interface LaneHandle {
   name: string;
@@ -381,9 +396,10 @@ function makeHandle(name: string, runner: CliRunner): LaneHandle {
       const result = await runner(args, {
         timeoutMs: opts.timeoutMs,
         signal: opts.signal,
-        onOutput: (chunk) => {
-          streamed = (streamed + chunk).slice(-OUTPUT_TAIL);
-          opts.onOutput?.(chunk);
+        onOutput: (chunk, stream) => {
+          // `streamed` is only the stdout fallback for `result.stdout`; stderr is in result.stderr.
+          if (stream !== "stderr") streamed = (streamed + chunk).slice(-OUTPUT_TAIL);
+          opts.onOutput?.(chunk, stream);
         },
       });
       const killed = result.code === 137 || /\b(timed out|aborted)\b/i.test(result.stderr) ||
@@ -440,6 +456,8 @@ export interface RunEphemeralCheckArgs {
   runner?: CliRunner;
   name?: string;
   labels?: Record<string, string>;
+  /** Extra mounts (e.g. host-installed deps the candidate tree symlinks to), at their host paths. */
+  mounts?: NodeMount[];
 }
 
 export interface EphemeralCheckResult {
@@ -452,13 +470,13 @@ export interface EphemeralCheckResult {
  * One-off, networkless container for a single check command, reusing the lane machinery
  * (buildRunArgs/startLaneContainer, so the rootless user mapping is the lanes': container
  * root maps to the host user and written files stay host-owned). `podman rm -f` always runs
- * once the container started, so a timeout/abort cannot orphan it. No ports, no extra
- * mounts, no env file: the candidate tree is the only host path inside.
+ * once the container started, so a timeout/abort cannot orphan it. No ports, no env
+ * file: the candidate tree (plus any seeded-dep mounts) is the only host path inside.
  */
 export async function runEphemeralCheck(args: RunEphemeralCheckArgs): Promise<EphemeralCheckResult> {
   const name = args.name ?? `gv-check-${randomUUID().slice(0, 12)}`;
   const started = await startLaneContainer({
-    name, image: args.image, laneDir: args.dir, workdir: args.dir, mounts: [],
+    name, image: args.image, laneDir: args.dir, workdir: args.dir, mounts: args.mounts ?? [],
     labels: { ...args.labels, "graphview.check": "1" },
     publishedPorts: [], network: "none",
     ...(args.runner ? { runner: args.runner } : {}),

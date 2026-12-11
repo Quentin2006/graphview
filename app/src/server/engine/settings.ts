@@ -3,8 +3,9 @@ import { dirname } from "node:path";
 import type { CredentialStore, Models } from "@earendil-works/pi-ai";
 import type { MutableModels } from "@earendil-works/pi-ai/models";
 import {
-  HOST_REVIEWS, MODEL_ROLES, PR_BACKENDS, RUN_SETTINGS_KEYS, checkRunPatch, defaultRunSettings, runSettingProblem, slugify,
+  HOST_REVIEWS, MODEL_ROLES, PR_BACKENDS, RUN_SETTINGS_KEYS, checkRunPatch, checkWorkers, defaultRunSettings, runSettingProblem, slugify,
   type EndpointConfig, type EndpointInput, type EndpointPatch, type HostReview, type ModelRole, type ModelSettings, type PrBackend, type RunSettings,
+  type WorkerConfig,
 } from "../../shared/settings.ts";
 import { checkEndpointConfig, checkEndpointId, registerEndpoint, unregisterEndpoint, isBuiltinProvider } from "./providers.ts";
 import { settingsPath } from "./paths.ts";
@@ -27,7 +28,13 @@ export const formatModel = (m: ModelRef) => `${m.provider}/${m.modelId}`;
 export function parseModel(s: string): ModelRef {
   const i = s.indexOf("/");
   if (i <= 0 || i === s.length - 1) throw new Error(`model "${s}" must look like provider/modelId`);
-  return { provider: s.slice(0, i), modelId: s.slice(i + 1) };
+  const provider = s.slice(0, i).trim();
+  const modelId = s.slice(i + 1).trim();
+  // Whitespace inside a part is never valid: it makes the provider unknown and hides a bad ref.
+  if (!provider || !modelId || /\s/.test(provider) || /\s/.test(modelId)) {
+    throw new Error(`model "${s}" must look like provider/modelId without spaces`);
+  }
+  return { provider, modelId };
 }
 
 /** Bad input to the settings service; `errors` go to the client as {errors}. */
@@ -50,10 +57,12 @@ export interface Settings {
   defaultNodeModel?: string;
   titleModel?: string;
   customEndpoints: EndpointConfig[];
-  /** Per-node PR backend; old settings.json files default to "auto". */
+  /** PR backend for the single graph PR; old settings.json files default to "auto". */
   prBackend?: PrBackend;
   /** Host-gate review mode; old settings.json files default to "ask". */
   hostReview?: HostReview;
+  /** Remote worker machines; absent/empty = local only (today's behaviour). */
+  workers?: WorkerConfig[];
   /** Overrides of the global run settings; a missing key means the default. */
   run?: Partial<RunSettings>;
 }
@@ -74,22 +83,29 @@ export function mergeRunSettings(overrides: Partial<RunSettings> | undefined): R
   return out;
 }
 
+/** Freeze a settings object (and its lists) so a reader can never change what every run-time limit sees. */
+function frozenRunSettings(settings: RunSettings): RunSettings {
+  for (const value of Object.values(settings)) if (Array.isArray(value)) Object.freeze(value);
+  return Object.freeze(settings);
+}
+
 /** Publish the settings every run-time limit reads. Called by SettingsService when it loads or changes them. */
 export function setRunSettings(overrides: Partial<RunSettings> | undefined): void {
-  currentRun = mergeRunSettings(overrides);
+  currentRun = frozenRunSettings(mergeRunSettings(overrides));
 }
 
 /**
- * The current run settings (a fresh copy, safe to mutate). Read this at USE time, not at import time: the user can change
- * the values while the server runs. Before a SettingsService exists it reads settings.json once, falling back to defaults.
+ * The current run settings: one shared, frozen object, never a copy. Read this at USE time, not at import time: the
+ * user can change the values while the server runs. Before a SettingsService exists it reads settings.json once,
+ * falling back to defaults. Callers that need to change values use setRunSettings() or mergeRunSettings().
  */
 export function runSettings(): RunSettings {
   if (!currentRun) {
     let overrides: Partial<RunSettings> | undefined;
     try { overrides = parseSettings(readFileSync(settingsPath(), "utf8")).settings.run; } catch { /* no file or unreadable: defaults */ }
-    currentRun = mergeRunSettings(overrides);
+    currentRun = frozenRunSettings(mergeRunSettings(overrides));
   }
-  return structuredClone(currentRun);
+  return currentRun;
 }
 
 /** Forget the cached run settings so the next runSettings() rereads settings.json (tests). */
@@ -132,6 +148,12 @@ export function parseSettings(text: string): { settings: Settings; migrated: boo
   if (typeof raw.hostReview === "string" && (HOST_REVIEWS as readonly string[]).includes(raw.hostReview))
     settings.hostReview = raw.hostReview as HostReview;
   else if (raw.hostReview !== undefined) console.warn(`[graphview] ignoring invalid hostReview in settings.json: ${String(raw.hostReview)}`);
+  // Workers are additive: a bad entry is dropped with a warning, never blocks startup.
+  if (raw.workers !== undefined) {
+    const checked = checkWorkers(raw.workers);
+    if (!checked.ok) console.warn(`[graphview] ignoring workers in settings.json: ${checked.errors.join("; ")}`);
+    else if (checked.value.length) settings.workers = checked.value;
+  }
   // reviewRounds and reviewModel were removed: silently ignored (and not written back).
   if (typeof raw.run === "object" && raw.run !== null && !Array.isArray(raw.run)) {
     const run: Record<string, unknown> = {};
@@ -244,7 +266,7 @@ export class SettingsService {
    * undefined leaves a field untouched.
    */
   update(patch: Partial<Record<ModelRole, string | null>> & Partial<{
-    prBackend: PrBackend; hostReview: HostReview; run: { [K in keyof RunSettings]?: RunSettings[K] | null };
+    prBackend: PrBackend; hostReview: HostReview; workers: WorkerConfig[]; run: { [K in keyof RunSettings]?: RunSettings[K] | null };
   }>): Promise<Settings> {
     return this.#serial(async () => {
       const next: Settings = { ...this.#data };
@@ -262,6 +284,11 @@ export class SettingsService {
       if (patch.hostReview !== undefined) {
         if ((HOST_REVIEWS as readonly string[]).includes(patch.hostReview)) next.hostReview = patch.hostReview;
         else errors.push("hostReview must be ask or auto");
+      }
+      if (patch.workers !== undefined) {
+        const checked = checkWorkers(patch.workers);
+        if (!checked.ok) errors.push(...checked.errors);
+        else if (checked.value.length) next.workers = checked.value; else delete next.workers;
       }
       if (patch.run !== undefined) {
         const checked = checkRunPatch(patch.run);
@@ -295,6 +322,9 @@ export class SettingsService {
 
   /** The run settings with defaults filled in, for GET /settings. */
   run(): RunSettings { return mergeRunSettings(this.#data.run); }
+
+  /** Configured remote workers (empty = local only). */
+  workers(): WorkerConfig[] { return structuredClone(this.#data.workers ?? []); }
 
   // ------------------------------------------------------------ custom endpoints
 
@@ -382,11 +412,19 @@ export class SettingsService {
     const ep = checked.value;
     const next: Settings = { ...this.#data, customEndpoints: this.#data.customEndpoints.map((e) => (e.id === id ? ep : e)) };
     this.#clearRefs(next, id, new Set(ep.models.map((m) => m.id)));
-    if (key) await this.#putKey(id, key);
-    else if (patch.apiKey === null) await this.#store.delete(id);
+    // Settings first: a failed #write must not leave a changed/deleted credential behind an unchanged endpoint.
+    // A failed credential write rolls the settings back instead.
     const prev = this.#data;
     this.#data = next;
     try { this.#write(); } catch (e) { this.#data = prev; throw e; }
+    try {
+      if (key) await this.#putKey(id, key);
+      else if (patch.apiKey === null) await this.#store.delete(id);
+    } catch (e) {
+      this.#data = prev;
+      try { this.#write(); } catch { /* best effort: the credential error is the one to surface */ }
+      throw e;
+    }
     registerEndpoint(this.#models, ep);
     return structuredClone(ep);
   }

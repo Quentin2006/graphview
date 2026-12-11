@@ -38,8 +38,34 @@ export function edgeShapeStyle(shape: EdgeShape): { path: EdgePathKind; startCap
   }
 }
 
+/**
+ * Tangent angles (degrees) at both ends of an edge path, from its first and
+ * last coordinate pairs. A bezier leaves the source's bottom handle vertically,
+ * so the start tangent is not the straight source-to-target line. Falls back
+ * to that straight line when the path numbers are missing or degenerate.
+ */
+export function pathCapAngles(path: string, sourceX: number, sourceY: number, targetX: number, targetY: number): { startAngle: number; endAngle: number } {
+  const fallback = Math.atan2(targetY - sourceY, targetX - sourceX) * 180 / Math.PI;
+  const numbers = path.replace(/[^0-9.eE-]/g, " ").trim().split(/\s+/).filter(Boolean).map(Number);
+  if (numbers.length < 4) return { startAngle: fallback, endAngle: fallback };
+  const angle = (dx: number, dy: number) =>
+    Number.isFinite(dx) && Number.isFinite(dy) && (dx !== 0 || dy !== 0) ? Math.atan2(dy, dx) * 180 / Math.PI : fallback;
+  const n = numbers.length;
+  return {
+    startAngle: angle(numbers[2]! - numbers[0]!, numbers[3]! - numbers[1]!),
+    endAngle: angle(numbers[n - 2]! - numbers[n - 4]!, numbers[n - 1]! - numbers[n - 3]!),
+  };
+}
+
 /** Dedicated side channel for the nth loop edge: clear of the rightmost card. */
 export const loopChannelX = (rightEdge: number, index: number): number => rightEdge + 48 + index * 44;
+
+/**
+ * Right-side flow px a fit must reserve past the rightmost card so every loop
+ * channel and its centered label stay on screen: the outermost channel plus 80
+ * for the label. Zero without loops.
+ */
+export const loopReserve = (loops: number): number => loops ? loopChannelX(0, loops - 1) + 80 : 0;
 
 const n2 = (v: number) => Number(v.toFixed(2));
 
@@ -48,7 +74,7 @@ const n2 = (v: number) => Number(v.toFixed(2));
  * horizontally, run vertically in the channel, enter the target's RIGHT side
  * horizontally (arrow points left). Source/target are right-side points
  * (right edge x, mid-height y). Orthogonal with rounded corners; the final
- * segment is an explicit `L` so cap-angle parsing in Canvas sees the entry.
+ * segment is an explicit `L` so cap-angle parsing sees the entry.
  */
 export function loopEdgePath(sourceX: number, sourceY: number, targetX: number, targetY: number,
   channelX: number): [path: string, labelX: number, labelY: number] {
@@ -70,6 +96,7 @@ const SHAPES: Record<NodeKind, NodeShape> = {
   condition: "hexagon",
   join: "funnel",
   milestone: "flag",
+  subgraph: "square",
 };
 
 export function nodeShape(kind: NodeKind | GraphNode): NodeShape {

@@ -87,6 +87,24 @@ test("Force tooltips distinguish finishing from resetting when the guard offers 
   await expect(force).toHaveAttribute("title", "Skip the unsaved-work check and reset the run anyway (unmerged work is lost)");
 });
 
+test("Delete confirm text spans the sidebar width, not a squeezed column (Q-201)", async ({ page, createGraph }) => {
+  const name = await createGraph(qaQuestion, "sidebar-delete-readable");
+  await page.reload();
+  await page.locator(".trow").filter({ hasText: name }).first().hover();
+  await page.getByRole("button", { name: `More actions for ${name}` }).click();
+  await page.getByRole("menuitem", { name: `Delete graph ${name}` }).click();
+  const question = page.locator(".confirmbox > span").first();
+  await expect(question).toContainText("Delete");
+  const box = await question.boundingBox();
+  expect(box).not.toBeNull();
+  // Sidebar is 256px; the question must get (almost) the full row width, not the
+  // ~30px left over after the side-by-side buttons (one character per line).
+  expect(box!.width).toBeGreaterThan(150);
+  await page.waitForTimeout(400); // confirm grace guard
+  await page.getByRole("button", { name: "Keep graph", exact: true }).click();
+  await expect(page.locator(".trow").filter({ hasText: name }).first()).toBeVisible();
+});
+
 test("a parked question marks its row with the needYou bang and tooltip", async ({ page, createGraph, api }) => {
   const name = await createGraph(qaQuestion, "sidebar-need-you");
   await post(api, name, "run");

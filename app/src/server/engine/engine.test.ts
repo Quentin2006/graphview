@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../app.ts";
 import { createProposeHandler, readArchitect } from "../architect.ts";
-import { createEngine, type Engine } from "./engine.ts";
+import { createEngine, HUB_MAX_SUBSCRIBERS, type Engine } from "./engine.ts";
 import type { StreamEvent } from "../../shared/arch.ts";
 import { proposalModels } from "../testing/faux.ts";
 import { nodeModels } from "../testing/nodemodels.ts";
@@ -266,6 +266,39 @@ describe("Architect proposals", () => {
     expect(resynced.map((e) => e.type)).toEqual(["reset", "snapshot"]);
 
     await stop(); await stopReplay(); await stopReset();
+  });
+
+  it("gives reset and snapshot distinct seqs so a lost snapshot is replayed", async () => {
+    expect((await createGraph("g")).status).toBe(201);
+    await pendingProposal("g");
+    const meta = (await readArchitect(dir, "g"))!;
+    const seen: StreamEvent[] = [];
+    const stop = await engine.watch(meta.conversationId, (e) => seen.push(e));
+    const reset = seen.find((e): e is Extract<StreamEvent, { type: "reset" }> => e.type === "reset")!;
+    const snap = seen.find((e): e is Extract<StreamEvent, { type: "snapshot" }> => e.type === "snapshot")!;
+    expect(snap.seq).toBe(reset.seq + 1);
+
+    // A client that applied reset but lost the snapshot reconnects from reset's id: the snapshot is in the ring.
+    const replayed: StreamEvent[] = [];
+    const stopReplay = await engine.watch(meta.conversationId, (e) => replayed.push(e), `${engine.epoch}:${reset.seq}`);
+    expect(replayed[0]?.type).toBe("snapshot");
+    await stop(); await stopReplay();
+  });
+
+  it("reserves the last stream slot before the response starts", async () => {
+    expect((await createGraph("g")).status).toBe(201);
+    await pendingProposal("g");
+    const meta = (await readArchitect(dir, "g"))!;
+    for (let i = 0; i < HUB_MAX_SUBSCRIBERS; i++) expect(engine.canWatch(meta.conversationId)).toBe(true);
+    expect(engine.canWatch(meta.conversationId)).toBe(false);
+    engine.releaseWatch(meta.conversationId);
+    expect(engine.canWatch(meta.conversationId)).toBe(true);
+
+    const stops = [];
+    for (let i = 0; i < HUB_MAX_SUBSCRIBERS; i++) stops.push(await engine.watch(meta.conversationId, () => {}));
+    await expect(engine.watch(meta.conversationId, () => {})).rejects.toThrow(/too many open streams/);
+    for (const stop of stops) await stop();
+    expect(engine.activeWatches()).toBe(0);
   });
 
   it("caps subscribers per conversation", async () => {

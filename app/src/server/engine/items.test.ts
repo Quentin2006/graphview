@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildItems, createItemBuildState, diffItems, SYSTEM_TURN, takeNewEntries, type EntryLike } from "./items.ts";
+import { buildItems, buildItemsAtomic, createItemBuildState, diffItems, SYSTEM_TURN, takeNewEntries, type EntryLike } from "./items.ts";
 
 const entry = (id: number, kind: string, model?: any[], data?: unknown): EntryLike =>
   ({ id, kind, ...(model ? { model } : {}), ...(data === undefined ? {} : { data }) });
@@ -40,6 +40,17 @@ describe("incremental item building", () => {
     expect(running[0]).toMatchObject({ id: "tc1", status: "running" });
     expect(done[0]).toMatchObject({ id: "tc1", status: "done", output: "file" });
     expect(diffItems(running, done)).toEqual([{ type: "item", item: expect.objectContaining({ id: "tc1", status: "done" }) }]);
+  });
+
+  it("commits seen and state only when the batch builds, so a throw loses nothing", () => {
+    const seen = new Set<number>([1]);
+    const state = createItemBuildState();
+    state.items.push({ id: "e1", kind: "sys", text: "note" });
+    const before = [...state.items];
+    const boom: EntryLike = { id: 9, get kind(): string { throw new Error("boom"); } };
+    expect(() => buildItemsAtomic(seen, state, [boom], undefined)).toThrow("boom");
+    expect(seen.has(9)).toBe(false);
+    expect(state.items).toEqual(before);
   });
 
   it("takes a lower-id append the window delivers after a higher id", () => {

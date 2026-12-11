@@ -342,6 +342,23 @@ export function buildItems(entries: readonly EntryLike[], live: any, inbox?: Inb
 }
 
 /**
+ * One incremental batch, transactionally: `seen` and `state` are committed only when the build succeeds, so a
+ * throwing entry leaves the caller's tracking untouched and the same entries are retried on the next tick.
+ */
+export function buildItemsAtomic(
+  seen: ReadonlySet<number>,
+  state: ItemBuildState,
+  entries: readonly EntryLike[],
+  live: any,
+  inbox?: InboxLike | null,
+): { items: ArchItem[]; seen: Set<number>; state: ItemBuildState } {
+  const nextSeen = new Set(seen);
+  const nextState: ItemBuildState = { items: [...state.items], toolAt: new Map(state.toolAt) };
+  const items = buildItems(takeNewEntries(nextSeen, entries), live, inbox, nextState);
+  return { items, seen: nextSeen, state: nextState };
+}
+
+/**
  * Events that take a client from `prev` to `next`: append/replace by id, text deltas, removals. The client appends
  * an unknown id at the END of its list, so when `next` has a new item in front of one the client already holds (a
  * message that was queued at the end), the later items are removed and appended again to restore the order.

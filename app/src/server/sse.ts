@@ -8,9 +8,11 @@
  * sender instead:
  * - keeps exactly one write in flight (the next starts only after it resolves),
  * - coalesces losslessly while queued: `state` keeps the newest value, adjacent
- *   `delta`s of one item concatenate, a newer `item` supersedes a queued
- *   `item`/`delta` of the same id, `busy` keeps the latest, and `remove` is
- *   never dropped or crossed; `action` is never coalesced,
+ *   `delta`s of one item concatenate, a newer `item` supersedes the trailing
+ *   `item`/`delta` frames of the same id, `busy` keeps the latest, and `remove`
+ *   is never dropped or crossed; `action` is never coalesced. A coalesced
+ *   payload carries `fromSeq` (the first seq it represents) next to its `seq`
+ *   (the last), so a client can tell a merge from a sequence hole,
  * - drops heartbeats unless the queue is empty (the next tick re-sends one),
  * - caps queued events/bytes and reports overflow via `onError` so the caller
  *   closes the stream (the client reconnects and resyncs from the replay ring
@@ -32,8 +34,6 @@ export interface SseSenderOptions {
   onError?: () => void;
 }
 
-const TRANSCRIPT_EVENTS = new Set(["item", "delta", "busy", "remove"]);
-
 /** The item id a transcript frame is about; undefined for `busy` or unparseable data. */
 function frameId(m: SseMessage): string | undefined {
   if (m.event === "busy") return undefined;
@@ -41,6 +41,24 @@ function frameId(m: SseMessage): string | undefined {
     const d = JSON.parse(m.data);
     return m.event === "item" ? (typeof d?.item?.id === "string" ? d.item.id : undefined) : (typeof d?.id === "string" ? d.id : undefined);
   } catch { return undefined; }
+}
+
+/** The first seq a payload represents (`fromSeq` once merged), or undefined when it carries no seq. */
+function firstSeq(m: SseMessage): number | undefined {
+  try {
+    const d = JSON.parse(m.data);
+    const n = typeof d?.fromSeq === "number" ? d.fromSeq : d?.seq;
+    return typeof n === "number" ? n : undefined;
+  } catch { return undefined; }
+}
+
+/** Widen a payload's represented range to start at `from`; its `seq` stays the last event it covers. */
+function withFromSeq(message: SseMessage, from: number): SseMessage {
+  try {
+    const d = JSON.parse(message.data);
+    if (typeof d?.seq !== "number" || from >= d.seq) return message;
+    return { ...message, data: JSON.stringify({ ...d, fromSeq: from }) };
+  } catch { return message; }
 }
 
 export function createSseSender({ write, maxQueuedEvents = 256, maxQueuedBytes = 512 * 1024, retry, stallMs, onError }: SseSenderOptions) {
@@ -97,48 +115,41 @@ export function createSseSender({ write, maxQueuedEvents = 256, maxQueuedBytes =
       }
       return false;
     }
-    let start = queue.length;
-    while (start > 0 && TRANSCRIPT_EVENTS.has(queue[start - 1]!.event)) start--;
+    const last = queue[queue.length - 1];
     const id = frameId(message);
+    // Only the trailing frame is merged: replacing an older one would move a newer seq ahead of
+    // events queued between them, and the client would then drop those as duplicates.
     if (message.event === "busy") {
-      for (let i = queue.length - 1; i >= start; i--) {
-        if (queue[i]!.event === "busy") { replace(i, message); return true; }
-      }
-      return false;
+      if (last?.event !== "busy") return false;
+      const from = firstSeq(last);
+      replace(queue.length - 1, from === undefined ? message : withFromSeq(message, from));
+      return true;
     }
-    if (id === undefined) return false;
+    if (id === undefined || last === undefined) return false;
     if (message.event === "delta") {
-      for (let i = queue.length - 1; i >= start; i--) {
-        const m = queue[i]!;
-        if (m.event === "remove" && frameId(m) === id) return false; // never cross a removal
-        if (m.event === "item" && frameId(m) === id) return false; // a full item is not a delta base
-        if (m.event === "delta" && frameId(m) === id) {
-          const prev = JSON.parse(m.data);
-          const next = JSON.parse(message.data);
-          replace(i, { ...message, data: JSON.stringify({ ...next, text: String(prev.text ?? "") + String(next.text ?? "") }) });
-          return true;
-        }
-      }
-      return false;
+      if (last.event !== "delta" || frameId(last) !== id) return false;
+      const prev = JSON.parse(last.data);
+      const next = JSON.parse(message.data);
+      const from = firstSeq(last);
+      const merged: SseMessage = { ...message, data: JSON.stringify({ ...next, text: String(prev.text ?? "") + String(next.text ?? "") }) };
+      replace(queue.length - 1, from === undefined ? merged : withFromSeq(merged, from));
+      return true;
     }
     if (message.event === "item") {
-      // A newer item supersedes every queued item/delta of the same id since its last removal.
-      let first = -1;
-      for (let i = queue.length - 1; i >= start; i--) {
-        const m = queue[i]!;
-        if (m.event === "remove" && frameId(m) === id) break;
-        if ((m.event === "item" || m.event === "delta") && frameId(m) === id) first = i;
+      // A newer item supersedes the trailing item/delta frames of the same id (never one before a removal).
+      let from: number | undefined;
+      while (queue.length > 0) {
+        const m = queue[queue.length - 1]!;
+        if ((m.event !== "item" && m.event !== "delta") || frameId(m) !== id) break;
+        const f = firstSeq(m);
+        if (f !== undefined) from = from === undefined ? f : Math.min(from, f);
+        queuedBytes -= sizeOf(m);
+        queue.pop();
       }
-      if (first < 0) return false;
-      for (let i = queue.length - 1; i >= first; i--) {
-        const m = queue[i]!;
-        if ((m.event === "item" || m.event === "delta") && frameId(m) === id) {
-          queuedBytes -= sizeOf(m);
-          queue.splice(i, 1);
-        }
-      }
-      queue.splice(first, 0, message);
-      queuedBytes += sizeOf(message);
+      if (from === undefined) return false;
+      const kept = withFromSeq(message, from);
+      queue.push(kept);
+      queuedBytes += sizeOf(kept);
       return true;
     }
     return false; // remove: never dropped and never coalesced

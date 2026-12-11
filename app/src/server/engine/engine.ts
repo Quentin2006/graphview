@@ -11,7 +11,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { ConfineError, listFilesTool, readFileOrImage, searchTool } from "./confined.ts";
 import { acquireFileLock, LockHeldError } from "./filelock.ts";
-import { buildItems, createItemBuildState, diffItems, SYSTEM_TURN, takeNewEntries, USER_WITH_IMAGES, type ArchItem, type EntryLike, type StreamDiff, type StreamEvent } from "./items.ts";
+import { buildItems, buildItemsAtomic, createItemBuildState, diffItems, SYSTEM_TURN, USER_WITH_IMAGES, type ArchItem, type EntryLike, type StreamDiff, type StreamEvent } from "./items.ts";
 import { appendToRing, createReplayRing, parseLastEventId, replayFrom, type ReplayRing } from "./streamhub.ts";
 import { architectPrompt, listAvailableModels } from "./prompt.ts";
 import { projectDataDir } from "./paths.ts";
@@ -124,8 +124,13 @@ export interface Engine {
    * events. Throws WatchLimitError past the subscriber cap. Returns a stop function.
    */
   watch(conversationId: number, listener: (e: StreamEvent) => void, lastEventId?: string): Promise<() => Promise<void>>;
-  /** Whether watch() would accept another subscriber (checked before starting an SSE response). */
+  /**
+   * Reserve a subscriber slot before starting an SSE response; false when full. A true must be paired with
+   * watch() (which consumes it) or releaseWatch().
+   */
   canWatch(conversationId: number): boolean;
+  /** Give back a slot reserved by canWatch when no watch() will consume it. */
+  releaseWatch(conversationId: number): void;
   /** This process's stream epoch; SSE ids are `<epoch>:<seq>`. */
   readonly epoch: string;
   /** Number of live SSE watchers — used by tests to prove a disconnect releases its watch. */
@@ -642,32 +647,43 @@ Do not write a chat reply for the user unless you need to say something that not
     stopUpstream: () => Promise<void>;
   }
   const hubs = new Map<number, Hub>();
+  /** Slots handed out by canWatch but not yet turned into subscribers, so two streams cannot both take the last one. */
+  const reserved = new Map<number, number>();
+  const usedSlots = (id: number) => (hubs.get(id)?.subscribers.size ?? 0) + (reserved.get(id) ?? 0);
+  const releaseSlot = (id: number) => {
+    const n = reserved.get(id) ?? 0;
+    if (n > 1) reserved.set(id, n - 1); else reserved.delete(id);
+  };
 
-  const publish = (hub: Hub, event: StreamEvent) => {
-    appendToRing(hub.ring, event, HUB_RING_EVENTS, HUB_RING_BYTES);
-    for (const s of hub.subscribers) s(event);
+  // Every emitted event (control frames included) gets the next seq and a ring entry, so any id a client
+  // holds is resumable: a reconnect after `reset` replays the `snapshot` that followed it.
+  type HubEvent = StreamDiff | { type: "reset" } | { type: "snapshot"; items: ArchItem[]; busy: boolean; epoch: string };
+  const publish = (hub: Hub, event: HubEvent) => {
+    const stamped = { ...event, seq: ++hub.seq } as StreamEvent;
+    appendToRing(hub.ring, stamped, HUB_RING_EVENTS, HUB_RING_BYTES);
+    for (const s of hub.subscribers) s(stamped);
   };
 
   /** Drop sequence tracking and hand every subscriber a fresh snapshot; the stream stays open. */
   const resync = (hub: Hub) => {
-    for (const s of hub.subscribers) {
-      s({ type: "reset", seq: hub.seq });
-      s({ type: "snapshot", items: hub.prev, busy: hub.busy, epoch, seq: hub.seq });
-    }
+    publish(hub, { type: "reset" });
+    publish(hub, { type: "snapshot", items: hub.prev, busy: hub.busy, epoch });
   };
 
   const rebuild = (hub: Hub, view: any, emit = true): void => {
     try {
-      const fresh = takeNewEntries(hub.seen, view.entries as EntryLike[]);
       const live = view.docs?.["pi.live"];
-      const next = buildItems(fresh, live, view.docs?.["pi.inbox"] as any, hub.state);
-      const events: StreamDiff[] = diffItems(hub.prev, next);
-      hub.prev = next;
+      // Atomic: a throwing build must not consume entries or mutate the incremental state it started from.
+      const built = buildItemsAtomic(hub.seen, hub.state, view.entries as EntryLike[], live, view.docs?.["pi.inbox"] as any);
+      const events: StreamDiff[] = diffItems(hub.prev, built.items);
+      hub.prev = built.items;
+      hub.seen = built.seen;
+      hub.state = built.state;
       const nowBusy = live?.run !== undefined;
       if (nowBusy !== hub.busy) { hub.busy = nowBusy; events.push({ type: "busy", busy: nowBusy }); }
       // The first build only primes prev/busy: the subscriber's snapshot already carries it, so it must not
       // consume sequence numbers (a replaying client would otherwise re-apply it).
-      if (emit) for (const e of events) publish(hub, { ...e, seq: ++hub.seq } as StreamEvent);
+      if (emit) for (const e of events) publish(hub, e);
     } catch (e) {
       // A bad tick must not kill the stream (it used to be unhandled): resync and keep going.
       console.warn(`[graphview] stream rebuild failed: ${(e as Error).message ?? String(e)}`);
@@ -843,8 +859,19 @@ Do not write a chat reply for the user unless you need to say something that not
       return { items: buildItems(await allEntries(c), live, inbox), busy: live?.run !== undefined };
     },
     async watch(id, listener, lastEventId) {
-      const hub = await hubFor(id);
-      if (hub.subscribers.size >= HUB_MAX_SUBSCRIBERS) throw new WatchLimitError();
+      const reservedHere = (reserved.get(id) ?? 0) > 0;
+      let hub: Hub;
+      try {
+        hub = await hubFor(id);
+      } catch (e) {
+        if (reservedHere) releaseSlot(id);
+        throw e;
+      }
+      if (hub.subscribers.size >= HUB_MAX_SUBSCRIBERS) {
+        if (reservedHere) releaseSlot(id);
+        throw new WatchLimitError();
+      }
+      if (reservedHere) releaseSlot(id);
       const cursor = parseLastEventId(lastEventId);
       const replay = cursor && cursor.epoch === epoch ? replayFrom(hub.ring, hub.seq, cursor.seq) : null;
       hub.subscribers.add(listener);
@@ -852,8 +879,7 @@ Do not write a chat reply for the user unless you need to say something that not
         for (const e of replay) listener(e);
       } else {
         // No usable cursor (first connect, restart, evicted): from here the client replaces its state.
-        listener({ type: "reset", seq: hub.seq });
-        listener({ type: "snapshot", items: hub.prev, busy: hub.busy, epoch, seq: hub.seq });
+        resync(hub);
       }
       let stopped = false;
       return async () => {
@@ -862,7 +888,12 @@ Do not write a chat reply for the user unless you need to say something that not
         await unsubscribe(hub, listener);
       };
     },
-    canWatch: (id) => (hubs.get(id)?.subscribers.size ?? 0) < HUB_MAX_SUBSCRIBERS,
+    canWatch: (id) => {
+      if (usedSlots(id) >= HUB_MAX_SUBSCRIBERS) return false;
+      reserved.set(id, (reserved.get(id) ?? 0) + 1);
+      return true;
+    },
+    releaseWatch: releaseSlot,
     epoch,
     async close() {
       for (const stop of [...watches]) await stop().catch(() => {});

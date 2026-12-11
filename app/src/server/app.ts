@@ -899,7 +899,8 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       if (!engine.canWatch(meta.conversationId)) return c.json({ errors: ["too many open streams for this conversation"] }, 503);
       const lastEventId = c.req.header("last-event-id");
       c.header("cache-control", "no-cache");
-      return streamSSE(c, async (stream) => {
+      try {
+        return streamSSE(c, async (stream) => {
         const signal = c.req.raw.signal;
         const closed = new Promise<void>((resolve) => {
           stream.onAbort(() => resolve());
@@ -931,7 +932,11 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
           sender.send("heartbeat", new Date().toISOString());
         }, 15_000);
         try { await closed; } finally { await cleanup(); }
-      });
+        });
+      } catch (e) {
+        engine.releaseWatch(meta.conversationId);
+        throw e;
+      }
     });
 
     api.post("/graphs/:name/proposal/approve", async (c) => {
@@ -1513,7 +1518,12 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       if (conversationId === null) return c.json({ errors: ["this node has no session yet"] }, 404);
       if (!engine.canWatch(conversationId)) return c.json({ errors: ["too many open streams for this conversation"] }, 503);
       const lastEventId = c.req.header("last-event-id");
-      return openStream(c, async (emit) => engine.watch(conversationId, (e) => emit(e.type, e, `${engine.epoch}:${e.seq}`), lastEventId));
+      try {
+        return openStream(c, async (emit) => engine.watch(conversationId, (e) => emit(e.type, e, `${engine.epoch}:${e.seq}`), lastEventId));
+      } catch (e) {
+        engine.releaseWatch(conversationId);
+        throw e;
+      }
     });
 
   return api;

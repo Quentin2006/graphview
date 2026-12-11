@@ -31,7 +31,9 @@ export function applyStreamEvent(state: ConversationStreamState, ev: StreamEvent
     return { ...state, epoch: null, lastSeq: -1, stale: false };
   }
   if (ev.seq <= state.lastSeq) return state; // duplicate or replayed frame
-  const gap = ev.seq !== state.lastSeq + 1;
+  // A coalesced frame represents [fromSeq, seq] as one lossless payload: no hole if it starts at the next seq.
+  const first = ev.fromSeq ?? ev.seq;
+  const gap = first > state.lastSeq + 1;
   let items = state.items;
   let busy = state.busy;
   switch (ev.type) {

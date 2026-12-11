@@ -19,6 +19,16 @@ describe("applyStreamEvent", () => {
     expect(s.stale).toBe(false);
   });
 
+  it("accepts a coalesced frame's seq range as contiguous, not a hole", () => {
+    let s = applyStreamEvent(initialConversationStreamState(), snap(0));
+    s = applyStreamEvent(s, item("a", "x", 1));
+    // The sender merged deltas 2 and 3 into one payload: seq 3, fromSeq 2.
+    s = applyStreamEvent(s, { type: "delta", id: "a", text: "yz", seq: 3, fromSeq: 2 });
+    expect(s.stale).toBe(false);
+    expect(s.lastSeq).toBe(3);
+    expect(s.items).toEqual([{ id: "a", kind: "ai", text: "xyz" }]);
+  });
+
   it("marks a sequence hole stale but keeps applying", () => {
     let s = applyStreamEvent(initialConversationStreamState(), snap(0));
     s = applyStreamEvent(s, item("a", "x", 3));

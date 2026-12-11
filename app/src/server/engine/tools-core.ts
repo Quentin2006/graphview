@@ -9,7 +9,7 @@
 import { withoutAbortSignal, type Context } from "@earendil-works/chord/context";
 import { rm } from "node:fs/promises";
 import type { Graph, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
-import type { AskOption, GraphPrInfo, NodeUsage } from "../../shared/runstate.ts";
+import type { AskOption, GraphPrInfo, NodeUsage, RunSegment } from "../../shared/runstate.ts";
 import type { SkillStore } from "../skills.ts";
 import { commitAll, mergeIntoTarget, type GitRunner } from "./gitflow.ts";
 import { createPr, findGraphPr, mergePr, pushBranch, waitForMergeability, type GhRunner, type GraphPullRequest } from "./github.ts";
@@ -101,6 +101,12 @@ export interface NodeToolHost {
   markDone(doc: RunDocState, nodeId: string, summary: string, files: string[]): void;
   pushInbox(doc: RunDocState, item: InboxRec): void;
   pushHeld(doc: RunDocState, item: Omit<InboxRec, "kind" | "resolved">): void;
+  /** Canonical push for a held approval item (design _11 PR2): claimed and dispatched, never throws. */
+  fireHeld(graph: string, node: string, itemId: string, text: string, taskId: number): void;
+  /** Canonical push for an ask_user question (design _11 PR2): claimed and dispatched, never throws. */
+  fireQuestion(graph: string, node: string, taskId: number, question: string, options?: Array<string | AskOption>): void;
+  /** Close a node's open timing segment (observability), e.g. when a resolver restarts to waiting. */
+  closeSegment(rec: NodeRunRec, endReason: NonNullable<RunSegment["endReason"]>): void;
   raiseNode(name: string, nodeId: string, kind: RaiseKind, details: string, seq: number, rejectedReview?: NodeRunRec["rejectedReview"]): Promise<void>;
   wakeRun(name: string): Promise<void>;
   fireLifecycleHook(event: "node_done" | "node_failed", name: string, nodeId: string): Promise<void>;
@@ -204,6 +210,7 @@ export class NodeToolService {
           resolved: false,
         });
       }, context);
+      this.host.fireQuestion(where.graph, where.node, Number(api.taskId), String(args.question), checked.options);
     }
     return park([AskAnswer.key(key)]);
   }
@@ -325,6 +332,7 @@ export class NodeToolService {
                 text: node.output.check!, reason: "risky check command", resolved: false,
               });
             }, context);
+            this.host.fireHeld(name, where.node, `held-check-${api.taskId}-${suffix}`, node.output.check!, Number(api.taskId));
             return park([GateDecision.key(key)]);
           }
         }
@@ -371,6 +379,7 @@ export class NodeToolService {
                     text: node.output.check!, reason: "run milestone check on host (container unavailable)", resolved: false,
                   });
                 }, context);
+                this.host.fireHeld(name, where.node, `held-check-host-${api.taskId}-${suffix}`, node.output.check!, Number(api.taskId));
                 return park([GateDecision.key(key)]);
               }
               result = await trackCheck(Number(api.conversationId), runShell(node.output.check, checkTimeoutMs(), context.abortSignal, dir));
@@ -411,6 +420,7 @@ export class NodeToolService {
             r.milestoneResolver = null;
             r.workspaceDir = projectDir;
             r.reviewSnapshot = null;
+            this.host.closeSegment(r, "superseded");
             r.status = "waiting";
             r.submitted = false;
             r.failure = staleNote;
@@ -444,6 +454,7 @@ export class NodeToolService {
           r.milestoneResolver = null;
           r.workspaceDir = projectDir;
           r.reviewSnapshot = null;
+          this.host.closeSegment(r, "superseded");
           r.status = "waiting";
           r.submitted = false;
           r.failure = `Milestone merge resolved; restarting to review ${graphBranchOf(name)}.`;
@@ -491,6 +502,7 @@ export class NodeToolService {
                   text: node.output.check!, reason: "run milestone check on host (container unavailable)", resolved: false,
                 });
               }, context);
+              this.host.fireHeld(name, where.node, `held-check-host-${api.taskId}-${suffix}`, node.output.check!, Number(api.taskId));
               return park([GateDecision.key(key)]);
             }
             result = await trackCheck(Number(api.conversationId), runMilestoneCheckOnHost(node.output.check, reviewed.head, context.abortSignal));
@@ -553,6 +565,7 @@ export class NodeToolService {
           pushHeld(doc, { id: `held-merge-${taskId}`, node: where.node, conversationId: Number(api.conversationId), taskId,
             text: `Merge graph PR ${prUrl ?? ""} from ${refs.head} into ${refs.base}?`, reason: "graph PR merge" });
         }, context);
+        this.host.fireHeld(name, where.node, `held-merge-${taskId}`, `Merge graph PR ${prUrl ?? ""} from ${refs.head} into ${refs.base}?`, taskId);
         return park([GateDecision.key(key)]);
       }
       if (decision !== undefined && (decision.kind !== "value" || !decision.value.allow))

@@ -1,4 +1,4 @@
-import { parseAllDocuments } from "yaml";
+import { parseDocument } from "yaml";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import { validateGraph } from "../../shared/validate.ts";
 import { sanitizeName, unreservedSlug } from "../engine/titles.ts";
@@ -7,6 +7,9 @@ import { ReportBuilder } from "./report.ts";
 import type { ConversionResult, ConvertOptions } from "./types.ts";
 
 const FORMAT = "github-actions" as const;
+const MAX_BYTES = 2 * 1024 * 1024;
+/** yaml's default: enough for ordinary anchor reuse, still bounded for alias bombs. */
+const MAX_ALIASES = 100;
 const rec = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const str = (v: unknown): string => typeof v === "string" ? v : "";
 const stringify = (v: unknown): string => typeof v === "string" ? v : JSON.stringify(v) ?? String(v);
@@ -24,14 +27,16 @@ export function convertGithubActions(text: string, options: ConvertOptions = {})
     errors.forEach(e => report.error(code, "", e));
     return { format: FORMAT, graph: null, errors, report: report.build() };
   };
-  if (Buffer.byteLength(text, "utf8") > 2 * 1024 * 1024) return blocked(["the workflow exceeds the 2 MiB parser limit"]);
-  let docs;
-  try { docs = parseAllDocuments(text, { uniqueKeys: true, prettyErrors: false }); }
+  if (Buffer.byteLength(text, "utf8") > MAX_BYTES) return blocked(["the workflow exceeds the 2 MiB parser limit"]);
+  // parseDocument stops at the second document, unlike parseAllDocuments, which keeps every parsed
+  // document in memory before the single-document check can reject the input.
+  let doc;
+  try { doc = parseDocument(text, { uniqueKeys: true, prettyErrors: false }); }
   catch (e) { return blocked(["the GitHub Actions workflow is not valid YAML: " + (e as Error).message]); }
-  if (docs.length !== 1) return blocked(["the GitHub Actions workflow must contain exactly one YAML document"]);
-  if (docs[0]!.errors.length) return blocked(["the GitHub Actions workflow is not valid YAML: " + docs[0]!.errors[0]!.message]);
+  if (doc.errors.some(e => e.code === "MULTIPLE_DOCS")) return blocked(["the GitHub Actions workflow must contain exactly one YAML document"]);
+  if (doc.errors.length) return blocked(["the GitHub Actions workflow is not valid YAML: " + doc.errors[0]!.message]);
   let parsed: unknown;
-  try { parsed = docs[0]!.toJS({ maxAliasCount: 10 }); }
+  try { parsed = doc.toJS({ maxAliasCount: MAX_ALIASES }); }
   catch (e) { return blocked(["the GitHub Actions workflow could not be expanded safely: " + (e as Error).message]); }
   if (!rec(parsed)) return blocked(["the GitHub Actions workflow must be an object"]);
   const hardened = hardenSource(parsed);
@@ -63,6 +68,7 @@ export function convertGithubActions(text: string, options: ConvertOptions = {})
         if (/^actions\/setup-/i.test(uses)) { notes.push(label + " uses " + uses + "; runtime setup may need manual configuration."); report.warning("setup-action-not-imported", jobId, "setup action retained as a note"); }
       }
       if (step.run !== undefined) lines.push(label + " (" + (str(step.shell) || "default shell") + "):\n" + redactValue(str(step.run)));
+      if (step["working-directory"] !== undefined) lines.push("  working-directory: " + stringify(step["working-directory"]));
       if (rec(step.env)) lines.push("  env names: " + Object.keys(step.env).join(", ") + "; values: " + JSON.stringify(safe(step.env)));
       if (step.if !== undefined) { lines.push("  if: " + stringify(step.if)); report.warning("step-if-note", jobId, "step if condition retained as a note"); }
     }
@@ -83,7 +89,7 @@ export function convertGithubActions(text: string, options: ConvertOptions = {})
   for (const [jobId, raw] of jobs) {
     if (!idByJob.has(jobId) || !rec(raw)) continue;
     const needs = typeof raw.needs === "string" ? [raw.needs] : Array.isArray(raw.needs) ? raw.needs : [];
-    for (const need of needs) {
+    for (const need of new Set(needs)) {
       if (typeof need !== "string" || !ids.has(need) || !idByJob.has(need)) { report.warning("unknown-need", jobId, "unknown dependency " + String(need) + " was dropped"); continue; }
       edges.push({ from: idByJob.get(need)!, to: idByJob.get(jobId)!, label: "handoff from " + idByJob.get(need)! });
     }

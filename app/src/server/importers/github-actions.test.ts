@@ -23,10 +23,75 @@ describe("GitHub Actions importer", () => {
     expect(convertGithubActions(fixture("needs-secrets.yml"))).toEqual(r);
   });
 
-  it("accepts YAML 1.1 true as the on trigger key", () => {
-    const r = convertGithubActions("on: [push]\njobs:\n  test:\n    steps: []\n");
+  it("keeps the accounting invariant and only relative handoff paths", () => {
+    const r = convertGithubActions(fixture("needs-secrets.yml"));
+    expect(r.report.counts.source).toBe(2);
+    expect(r.report.counts.mapped + r.report.counts.dropped).toBe(r.report.counts.source);
+    const paths = r.graph!.nodes.flatMap(n => [...n.input.files, ...n.output.files]);
+    expect(paths.length).toBeGreaterThan(0);
+    for (const p of paths) {
+      expect(p).not.toMatch(/^(?:~|\/|\.\.?\/)/);
+      expect(p).not.toContain("..");
+    }
+  });
+
+  it("accepts both on and YAML 1.1 true as the trigger key", () => {
+    const on = convertGithubActions("on: [push]\njobs:\n  test:\n    steps: []\n");
+    expect(on.errors).toEqual([]);
+    expect(on.graph!.goal).toContain("triggers: push");
+    // yaml v2 is YAML 1.2, so only a literal `true:` key exercises the wf["true"] fallback.
+    const bool = convertGithubActions("true: [push]\njobs:\n  test:\n    steps: []\n");
+    expect(bool.errors).toEqual([]);
+    expect(bool.graph!.goal).toContain("triggers: push");
+  });
+
+  it("collapses a matrix job into one node with a warning", () => {
+    const r = convertGithubActions("jobs:\n  test:\n    strategy:\n      matrix:\n        node: [18, 20]\n    steps: []\n");
     expect(r.errors).toEqual([]);
-    expect(r.graph!.goal).toContain("triggers: push");
+    expect(r.graph!.nodes).toHaveLength(1);
+    expect(codes(r)).toContain("matrix-not-expanded");
+    expect(r.graph!.nodes[0]!.prompt).toContain("node");
+    expect(r.graph!.nodes[0]!.prompt).toContain("18");
+  });
+
+  it("represents a reusable workflow job as a never-fetched stub agent", () => {
+    const r = convertGithubActions("jobs:\n  call:\n    uses: org/repo/.github/workflows/build.yml@main\n");
+    expect(r.errors).toEqual([]);
+    expect(r.graph!.nodes).toHaveLength(1);
+    expect(codes(r)).toContain("reusable-workflow-not-fetched");
+    expect(r.graph!.nodes[0]!.prompt).toContain("org/repo/.github/workflows/build.yml@main");
+    expect(r.graph!.nodes[0]!.prompt).toContain("not fetched");
+  });
+
+  it("maps a step working-directory into the prompt", () => {
+    const r = convertGithubActions("jobs:\n  build:\n    steps:\n      - name: Build\n        working-directory: app\n        run: npm run build\n");
+    expect(r.errors).toEqual([]);
+    expect(r.graph!.nodes[0]!.prompt).toContain("working-directory: app");
+  });
+
+  it("collapses duplicate needs into one edge", () => {
+    const r = convertGithubActions("jobs:\n  build:\n    steps: []\n  publish:\n    needs: [build, build]\n    steps: []\n");
+    expect(r.errors).toEqual([]);
+    expect(r.graph!.edges).toEqual([{ from: "build", to: "publish", label: "handoff from build" }]);
+    expect(validateGraph(r.graph!).ok).toBe(true);
+  });
+
+  it("rejects alias bombs but allows ordinary anchor reuse", () => {
+    const bomb = [
+      "a: &a [x, x, x, x, x, x, x, x, x, x]",
+      "b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]",
+      "c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]",
+      "d: [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]",
+      "jobs: {}",
+    ].join("\n");
+    const blocked = convertGithubActions(bomb);
+    expect(blocked.graph).toBeNull();
+    expect(blocked.errors[0]).toContain("expanded safely");
+
+    const reused = "jobs:\n  a:\n    steps:\n      - &s {run: echo hi}\n" + "      - *s\n".repeat(30);
+    const ok = convertGithubActions(reused);
+    expect(ok.errors).toEqual([]);
+    expect(ok.graph).not.toBeNull();
   });
 
   it("rejects malformed and multi-document YAML", () => {

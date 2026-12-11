@@ -1,6 +1,6 @@
 // Pure formatting for the Architect's read-only `inspect_run` tool. No engine, database or file access here:
 // the caller gathers the graph, the run snapshot and (for a node) the transcript items and hands them over.
-import type { Graph, GraphNode, NodeKind } from "../../shared/types.ts";
+import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveInboxItem, LiveNode, LiveRunState } from "../../shared/runstate.ts";
 import type { ArchItem } from "./items.ts";
 import { runSettings } from "./settings.ts";
@@ -21,7 +21,7 @@ export function capReport(report: string): string {
 const val = (v: unknown): string | undefined =>
   typeof v === "string" && v.trim() ? v : typeof v === "number" && Number.isFinite(v) ? String(v) : undefined;
 
-const kindOf = (node: GraphNode): NodeKind => node.kind ?? "agent";
+const kindOf = (node: GraphNode): string => node.kind ?? "agent";
 
 /** Status line of a node: the run may not have started it yet, in which case graph order still tells us it is waiting. */
 function statusOf(live: LiveNode | undefined): string {
@@ -49,6 +49,18 @@ function filesLine(files: string[] | undefined, max: number): string {
   return `outputFiles: ${list.length}${list.length > max ? ` (first ${max})` : ""}: ${head(list.slice(0, max).join(", "), 2_000)}`;
 }
 
+/** What the node cost and when it settled, one line, only when the run recorded either. */
+function usageLine(live: LiveNode | undefined, limit: number): string | undefined {
+  if (!live) return undefined;
+  const u = live.usage;
+  const bits = [
+    // known=false means no usage snapshot was ever captured (old runs): say so instead of showing 0.
+    u ? `usage: ${u.known ? `${u.totalTokens} tokens (in ${u.input}, out ${u.output}, cacheRead ${u.cacheRead}, cacheWrite ${u.cacheWrite})` : "unknown"}` : undefined,
+    live.finishedAt ? `finishedAt: ${live.finishedAt}` : undefined,
+  ].filter((b): b is string => !!b);
+  return bits.length ? head(bits.join(" "), limit) : undefined;
+}
+
 /** One block per node, identical in the overview and the detail view apart from the clipping limits. */
 export function formatNode(node: GraphNode, live: LiveNode | undefined, detail: boolean): string {
   const rs = runSettings();
@@ -57,7 +69,8 @@ export function formatNode(node: GraphNode, live: LiveNode | undefined, detail: 
     `## ${node.id} — ${node.title} [${kindOf(node)}]`,
     `status: ${statusOf(live)}`,
     filesLine(live?.outputFiles, detail ? rs.detailMaxFiles : rs.overviewMaxFiles),
-  ];
+    usageLine(live, limit),
+  ].filter((l): l is string => l !== undefined);
   if (live?.failure) lines.push(`failure:\n${head(live.failure, detail ? rs.detailChars : rs.failureChars)}`);
   if (live?.summary) lines.push(`summary:\n${head(live.summary, limit)}`);
   return lines.join("\n");

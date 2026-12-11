@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { chmod, mkdtemp, mkdir, readFile, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdtemp, mkdir, readFile, readlink, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -14,6 +14,7 @@ import {
   mergeInto,
   removeWorktree,
   snapshot,
+  unlinkDeps,
 } from "./worktree.ts";
 
 const run = promisify(execFile);
@@ -132,6 +133,49 @@ describe("linkDeps", () => {
     expect(linked).not.toContain("a/b/c/d/node_modules");
     expect((await run("readlink", [join(wt, "node_modules")])).stdout.trim()).toBe(join(repo, "node_modules"));
     expect(await linkDeps(repo, wt)).toEqual([]);
+    await removeWorktree(repo, wt);
+  });
+
+  it("seeds links at the canonical source path so container mounts resolve", async () => {
+    await mkdir(join(repo, "node_modules", "pkg"), { recursive: true });
+    const alias = join(root, "repo-alias");
+    await symlink(repo, alias, "dir");
+    const sha = await snapshot(repo);
+    const wt = join(root, "deps-canonical-wt");
+    await addWorktree(repo, wt, sha);
+    await linkDeps(alias, wt);
+    // Container mounts are canonicalised (realpath), so a raw alias target would not resolve there.
+    expect((await run("readlink", [join(wt, "node_modules")])).stdout.trim()).toBe(await realpath(join(repo, "node_modules")));
+    await removeWorktree(repo, wt);
+  });
+});
+
+describe("unlinkDeps", () => {
+  it("removes untracked node_modules symlinks pointing outside", async () => {
+    const outside = join(root, "outside-deps");
+    await mkdir(outside, { recursive: true });
+    const sha = await snapshot(repo);
+    const wt = join(root, "deps-untracked-wt");
+    await addWorktree(repo, wt, sha);
+    await mkdir(join(wt, "node_modules"), { recursive: true });
+    await symlink(outside, join(wt, "node_modules", "shared"), "dir");
+    await unlinkDeps(wt);
+    await expect(lstat(join(wt, "node_modules", "shared"))).rejects.toThrow();
+    await removeWorktree(repo, wt);
+  });
+
+  it("never deletes a tracked node_modules symlink", async () => {
+    const outside = join(root, "tracked-deps");
+    await mkdir(outside, { recursive: true });
+    await mkdir(join(repo, "node_modules"), { recursive: true });
+    await symlink(outside, join(repo, "node_modules", "shared"), "dir");
+    await git(repo, "add", "-A");
+    await git(repo, "commit", "-qm", "track a dependency symlink");
+    const sha = await snapshot(repo);
+    const wt = join(root, "deps-tracked-wt");
+    await addWorktree(repo, wt, sha);
+    await unlinkDeps(wt);
+    expect((await lstat(join(wt, "node_modules", "shared"))).isSymbolicLink()).toBe(true);
     await removeWorktree(repo, wt);
   });
 });

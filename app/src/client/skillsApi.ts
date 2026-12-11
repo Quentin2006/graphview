@@ -1,5 +1,6 @@
-// Typed client for the skills REST routes. Global routes live at /api; project routes are
-// mounted on the per-project API base (see api.ts) so they work through the /api/projects/:pid forwarder.
+// Typed client for the skills REST routes. Global routes live at /api/global/skills;
+// project routes are mounted on the per-project API base (see api.ts) so they work
+// through the /api/projects/:pid forwarder.
 
 import type { Skill, SkillInput, SkillProposal, SkillScope, SkillSummary } from "../shared/skills.ts";
 
@@ -55,12 +56,12 @@ export interface ProjectSkillsApi {
 
 /** Global skills: all projects. */
 export const globalSkills = {
-  list: (signal?: AbortSignal) => send("GET", "/api/skills", undefined, signal).then((r) => json<Skill[]>(r)),
-  save: (input: SkillInput) => send("PUT", `/api/skills/${enc(input.name)}`, input).then((r) => json<Skill>(r)),
-  setDefault: (name: string, value: boolean) => send("PATCH", `/api/skills/${enc(name)}`, { default: value }).then((r) => json<Skill>(r)),
-  setArchitect: (name: string, value: boolean) => send("PATCH", `/api/skills/${enc(name)}`, { architect: value }).then((r) => json<Skill>(r)),
-  remove: (name: string) => send("DELETE", `/api/skills/${enc(name)}`).then((r) => json<{ ok: true }>(r)),
-  reset: (name: string) => send("POST", `/api/skills/${enc(name)}/reset`).then((r) => json<{ ok: true }>(r)),
+  list: (signal?: AbortSignal) => send("GET", "/api/global/skills", undefined, signal).then((r) => json<Skill[]>(r)),
+  save: (input: SkillInput) => send("PUT", `/api/global/skills/${enc(input.name)}`, input).then((r) => json<Skill>(r)),
+  setDefault: (name: string, value: boolean) => send("PATCH", `/api/global/skills/${enc(name)}`, { default: value }).then((r) => json<Skill>(r)),
+  setArchitect: (name: string, value: boolean) => send("PATCH", `/api/global/skills/${enc(name)}`, { architect: value }).then((r) => json<Skill>(r)),
+  remove: (name: string) => send("DELETE", `/api/global/skills/${enc(name)}`).then((r) => json<{ ok: true }>(r)),
+  reset: (name: string) => send("POST", `/api/global/skills/${enc(name)}/reset`).then((r) => json<{ ok: true }>(r)),
 };
 
 /** Build the skills calls for one project, given its API base (e.g. `/api/projects/:pid`). */

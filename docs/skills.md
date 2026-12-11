@@ -83,6 +83,12 @@ project skill **overrides** the global one completely (description, default flag
 and body) — the UI marks it "overrides global". This is also true for `default`:
 an override with `default: false` is not a default skill in that project.
 
+Over HTTP, global skills live at `/api/global/skills` (and the global library at
+`/api/global/library`); project skills and library entries live on the project routes
+(`/api/projects/:pid/skills`, `/api/projects/:pid/library`). The legacy un-prefixed
+routes (`/api/skills`, `/api/library`) are the **default project's** routes: they list
+the merged project-over-global view and write to that project (Q-117).
+
 A skill with `default: true` is added to the instructions of **every agent and
 join node** in its scope when that node's conversation is created (project
 defaults and global defaults that were not overridden). Default skills do not

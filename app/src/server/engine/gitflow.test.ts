@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { attachLaneClone, commitAll, createCheckpointCommit, deleteGraphBranches, ensureGraphBranch, fetchToHost,
-  mergeInLane, mergeIntoTarget, rewindLane, stashLane, systemGitRunner, type GitRunner } from "./gitflow.ts";
+  listRunRefs, mergeInLane, mergeIntoTarget, preserveRef, pruneRunRefs, rewindLane, stashLane, systemGitRunner, type GitRunner } from "./gitflow.ts";
 
 const run = promisify(execFile);
 const git = (dir: string, ...args: string[]) => run("git", args, { cwd: dir });
@@ -299,5 +299,37 @@ describe("checked-out target protection", () => {
     await git(host, "worktree", "add", linked, graph);
     expect(await deleteGraphBranches({ hostRepo: host, graph: "demo" })).toMatchObject({ ok: false });
     expect(await head(linked)).toBe(await head(host, graph));
+  });
+});
+
+describe("preserved run refs", () => {
+  it("survives deleteGraphBranches, lists per graph, and prunes on demand", async () => {
+    await ensureGraphBranch({ hostRepo: host, graph: "demo" });
+    const sha = await head(host);
+    expect(await preserveRef({ hostRepo: host, graph: "demo", runId: "run-1", node: "a", sha })).toEqual({ ok: true, ref: "refs/graphview/runs/demo/run-1/a" });
+    expect(await preserveRef({ hostRepo: host, graph: "other", runId: "run-2", node: "b", sha })).toMatchObject({ ok: true });
+    expect(await deleteGraphBranches({ hostRepo: host, graph: "demo" })).toMatchObject({ ok: true });
+    expect(await head(host, "refs/graphview/runs/demo/run-1/a")).toBe(sha);
+    expect((await listRunRefs(host, "demo")).map((r) => [r.runId, r.node])).toEqual([["run-1", "a"]]);
+    expect(await pruneRunRefs({ hostRepo: host, graph: "demo" })).toMatchObject({ ok: true, deleted: ["refs/graphview/runs/demo/run-1/a"] });
+    expect(await refExists(host, "refs/graphview/runs/demo/run-1/a")).toBe(false);
+    // Another graph's refs are untouched by the prune.
+    expect(await refExists(host, "refs/graphview/runs/other/run-2/b")).toBe(true);
+  });
+
+  it("rejects a malformed sha and never creates a ref from it", async () => {
+    expect(await preserveRef({ hostRepo: host, graph: "demo", runId: "run-1", node: "a", sha: "not-a-sha" })).toMatchObject({ ok: false });
+    expect(await preserveRef({ hostRepo: host, graph: "demo", runId: "run-1", node: "a", sha: "abc123" })).toMatchObject({ ok: false });
+    expect(await listRunRefs(host, "demo")).toEqual([]);
+  });
+
+  it("is idempotent: preserving the same node again moves its ref", async () => {
+    const first = await head(host);
+    await write(host, "base.txt", "second\n");
+    await git(host, "commit", "-qam", "second");
+    const second = await head(host);
+    await preserveRef({ hostRepo: host, graph: "demo", runId: "run-1", node: "a", sha: first });
+    await preserveRef({ hostRepo: host, graph: "demo", runId: "run-1", node: "a", sha: second });
+    expect(await head(host, "refs/graphview/runs/demo/run-1/a")).toBe(second);
   });
 });

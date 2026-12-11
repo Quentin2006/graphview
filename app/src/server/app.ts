@@ -310,8 +310,6 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
     };
 
     const api = new Hono();
-    mountProjectSkills(api, { projectDir, store: skills, engine });
-    mountProjectLibrary(api, { projectDir, store: library });
 
     // Automations: one shared service, but every route is scoped to this project's id (forced from
     // the route context — a body `projectId` may only repeat it). The service rearms timers itself
@@ -1631,12 +1629,28 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
 
   // One built graph router per project; rebuilt if the project's engine was replaced (removed, then added again).
   const subApps = new Map<string, { engine: Engine | null; dir: string; app: Hono }>();
+  // Project-scoped skills/library routes are mounted only under a project prefix, never on the legacy
+  // /api mount (which is the global routers' prefix). Wrapped around the project's graph router.
+  const projectApis = new Map<string, { sub: Hono; engine: Engine | null; dir: string; app: Hono }>();
+  const projectApi = (pid: string, dir: string, engine: Engine | null, sub: Hono): Hono => {
+    const cached = projectApis.get(pid);
+    if (cached && cached.sub === sub && cached.engine === engine && cached.dir === dir) return cached.app;
+    const data = new Hono();
+    mountProjectSkills(data, { projectDir: dir, store: skills, engine });
+    mountProjectLibrary(data, { projectDir: dir, store: library });
+    const app = new Hono();
+    app.route("/", data);
+    app.route("/", sub);
+    projectApis.set(pid, { sub, engine, dir, app });
+    return app;
+  };
 
   app.delete("/api/projects/:pid", async (c) => {
     const pid = c.req.param("pid");
     const removed = await registry.remove(pid);
     if (!removed.ok) return c.json({ errors: [removed.error] }, removed.status);
     subApps.delete(pid);
+    projectApis.delete(pid);
     return c.json({ ok: true });
   });
 
@@ -1699,7 +1713,8 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
       const body = method === "GET" || method === "HEAD" ? undefined : await c.req.arrayBuffer();
       const headers = new Headers(c.req.raw.headers);
       headers.set(API_BASE_HEADER, base);
-      return sub.fetch(new Request(url, { method, headers, body, signal: c.req.raw.signal }));
+      const target = projectApi(pid, handle.projectDir, handle.engine, sub);
+      return target.fetch(new Request(url, { method, headers, body, signal: c.req.raw.signal }));
     });
   };
   forwardProjectApi("/api/projects");

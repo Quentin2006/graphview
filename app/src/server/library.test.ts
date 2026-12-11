@@ -440,6 +440,18 @@ describe("library API", () => {
     expect(reserved.body.errors.join(" ")).toMatch(/reserved/);
   });
 
+  it("serves project-scoped library routes only under the project prefix", async () => {
+    const app = createApp({ projectDir, library: store });
+    const pid = (await (await app.request("/api/projects")).json())[0].id;
+    const saved = await call(app, "PUT", `/projects/${pid}/library/templates/local-only`, {
+      title: "Local only", description: "Project copy", version: 1, graph: templateEntry("local-only").graph,
+    });
+    expect(saved.status).toBe(200);
+    // The legacy /api mount belongs to the global router, not the default project.
+    expect((await call(app, "GET", "/library/templates/local-only")).status).toBe(404);
+    expect((await call(app, "GET", `/projects/${pid}/library/templates/local-only`)).body).toMatchObject({ scope: "project" });
+  });
+
   it("exposes blocked ids on the global and project list routes", async () => {
     const app = createApp({ projectDir, library: store });
     const gdir = join(configDir, "library", "templates");

@@ -478,6 +478,20 @@ describe("skills API", () => {
     expect((await call(app, "DELETE", "/skills/review")).status).toBe(200);
   });
 
+  it("does not expose project-scoped skill routes on the legacy /api mount", async () => {
+    const app = createApp({ projectDir, skills: store });
+    const pid = (await (await app.request("/api/projects")).json())[0].id;
+    await call(app, "PUT", "/skills/global-only", input("global-only"));
+    await call(app, "PUT", `/projects/${pid}/skills/project-only`, input("project-only"));
+
+    // /api is the global routers' mount: it lists global skills only ...
+    expect((await call(app, "GET", "/skills")).body.map((s: any) => s.name)).toEqual(["global-only"]);
+    // ... and has no project-scoped route (it used to leak through the default project's router).
+    expect((await call(app, "GET", "/skills/project")).status).toBe(404);
+    // The project prefix still serves the project scope.
+    expect((await call(app, "GET", `/projects/${pid}/skills/project`)).body.map((s: any) => s.name)).toEqual(["project-only"]);
+  });
+
   it("includes skill proposals in graph views and list, and notifies the Architect", async () => {
     mkdirSync(join(projectDir, ".graph", "g"), { recursive: true });
     writeFileSync(join(projectDir, ".graph", "g", "graph.json"), JSON.stringify({

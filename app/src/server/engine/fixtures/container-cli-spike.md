@@ -173,6 +173,11 @@ reports `"name=rootless"` in the same list. Ownership of files created inside a 
 1000
 (host: -rw-r--r-- 1 1000 1000 mine)
 
+Docker mounts `--tmpfs` `noexec` by default, so tools installed into HOME (`npx`, `pip --user`,
+`cargo`) could not execute. The lane's HOME tmpfs is therefore requested explicitly as
+`--tmpfs /tmp/graphview-home:rw,exec,mode=1777` (mode 1777 keeps it writable for the mapped user;
+reproduced on Docker 29.10.1).
+
 ### docker run --rm -v <lane>:/l:rw debian:stable-slim sh -c 'touch /l/root-owned'
 (host: -rw-r--r-- 1 0 0 root-owned)
 

@@ -109,9 +109,13 @@ export function dockerDaemonHost(env: NodeJS.ProcessEnv = process.env): string |
   const host = env.DOCKER_HOST?.trim();
   if (host) return host;
   const configDir = env.DOCKER_CONFIG?.trim() || join(env.HOME?.trim() || homedir(), ".docker");
-  let context = env.DOCKER_CONTEXT?.trim();
+  let context: string | undefined = env.DOCKER_CONTEXT?.trim() || undefined;
   if (!context) {
-    try { context = JSON.parse(readFileSync(join(configDir, "config.json"), "utf8")).currentContext; } catch { /* no config */ }
+    try {
+      // currentContext is user-edited JSON: anything but a non-empty string is ignored, not thrown on.
+      const configured = JSON.parse(readFileSync(join(configDir, "config.json"), "utf8"))?.currentContext;
+      if (typeof configured === "string") context = configured.trim() || undefined;
+    } catch { /* no config */ }
   }
   if (!context || context === "default") return undefined;
   // A context's endpoint lives in a directory named sha256(context); unreadable means we cannot
@@ -152,10 +156,11 @@ export interface RuntimeProfile {
 
 /** Rootful Docker's mapping; rootless Docker (like rootless Podman) already maps the host user.
  *  The mapped user cannot write the image's /root, so HOME is a tmpfs (mode 1777, nothing on the
- *  host) rather than a directory nobody creates. */
+ *  host) rather than a directory nobody creates. Docker mounts --tmpfs noexec by default, which
+ *  would block HOME-installed tools (npx, pip --user, cargo), so exec is requested explicitly. */
 const rootfulDockerUserArgs = (): string[] | undefined =>
   typeof process.getuid === "function"
-    ? ["--user", `${process.getuid()}:${process.getgid?.() ?? process.getuid()}`, "--tmpfs", "/tmp/graphview-home", "-e", "HOME=/tmp/graphview-home"]
+    ? ["--user", `${process.getuid()}:${process.getgid?.() ?? process.getuid()}`, "--tmpfs", "/tmp/graphview-home:rw,exec,mode=1777", "-e", "HOME=/tmp/graphview-home"]
     : undefined;
 
 export interface RuntimeProfileOptions {

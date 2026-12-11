@@ -573,7 +573,8 @@ describe("runtimeProfile (Podman vs Docker dialect)", () => {
     const rootful = runtimeProfile("docker", { dockerRootless: false });
     const rootless = runtimeProfile("docker", { dockerRootless: true });
     const unknown = runtimeProfile("docker");
-    expect(rootful.userArgs).toEqual(["--user", `${process.getuid!()}:${process.getgid!()}`, "--tmpfs", "/tmp/graphview-home", "-e", "HOME=/tmp/graphview-home"]);
+    // Docker's --tmpfs is noexec by default; HOME-installed tools need exec, and 1777 stays writable.
+    expect(rootful.userArgs).toEqual(["--user", `${process.getuid!()}:${process.getgid!()}`, "--tmpfs", "/tmp/graphview-home:rw,exec,mode=1777", "-e", "HOME=/tmp/graphview-home"]);
     expect(rootless.userArgs).toBeUndefined();
     // Unknown probe result is treated as rootful: --user can only fix ownership.
     expect(unknown.userArgs).toEqual(rootful.userArgs);
@@ -616,6 +617,16 @@ describe("runtimeProfile (Podman vs Docker dialect)", () => {
     expect(remoteDockerHost({ DOCKER_CONFIG: configDir, DOCKER_CONTEXT: "broken" })).toBe("context:broken");
     // HOME selects the config dir when DOCKER_CONFIG is unset.
     expect(remoteDockerHost({ HOME: root })).toBeUndefined();
+  });
+
+  it("ignores a non-string currentContext instead of throwing", async () => {
+    const configDir = join(await temp(), "docker");
+    await mkdir(configDir, { recursive: true });
+    for (const currentContext of [42, { name: "remote" }, null, ["remote"], true]) {
+      await writeFile(join(configDir, "config.json"), JSON.stringify({ currentContext }), "utf8");
+      expect(() => remoteDockerHost({ DOCKER_CONFIG: configDir }), JSON.stringify(currentContext)).not.toThrow();
+      expect(remoteDockerHost({ DOCKER_CONFIG: configDir })).toBeUndefined();
+    }
   });
 });
 
@@ -720,7 +731,7 @@ describe("Docker user mapping in run args", () => {
     expect(podman).toEqual(buildRunArgs(base));
     const rootful = buildRunArgs({ ...base, profile: runtimeProfile("docker", { dockerRootless: false }) });
     const uid = process.getuid!();
-    expect(rootful.slice(0, 9)).toEqual(["run", "-d", "--name", "n", "--user", `${uid}:${process.getgid!()}`, "--tmpfs", "/tmp/graphview-home", "-e"]);
+    expect(rootful.slice(0, 9)).toEqual(["run", "-d", "--name", "n", "--user", `${uid}:${process.getgid!()}`, "--tmpfs", "/tmp/graphview-home:rw,exec,mode=1777", "-e"]);
     expect(rootful).toContain("HOME=/tmp/graphview-home");
     // Rootless Docker: the namespace already maps the host user.
     expect(buildRunArgs({ ...base, profile: runtimeProfile("docker", { dockerRootless: true }) })).not.toContain("--user");

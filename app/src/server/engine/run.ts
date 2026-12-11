@@ -5295,23 +5295,45 @@ Do the work now.`;
 
   /** Runs whose budget-stop pause is already deferred (pauseRun joins the calling task invocation, so it must
    *  run after the schedule phase commits, never from inside it). A run stays pending until its pause
-   *  succeeds (or the run is no longer running); a failed pause re-arms a bounded number of times. */
+   *  succeeds (or the run is no longer running); a failed pause is retried, fast at first, then slowly. */
   const pendingBudgetPauses = new Set<string>();
   const budgetPauseTimers = new Map<string, NodeJS.Timeout>();
+  /** Set by close(): a re-check already in flight must not re-arm a timer against a closed engine. */
+  let budgetPauseClosed = false;
   const BUDGET_PAUSE_MAX_ATTEMPTS = 3;
+  /** After the fast attempts fail, keep re-checking the stop at this interval. The schedule pass that saw the
+   *  stop is asleep waiting only for a poke, so dropping the pause would strand the run mid-stop with nothing
+   *  left to wake it. */
+  const BUDGET_PAUSE_RETRY_MS = 1_000;
   function armBudgetPause(name: string, attempt = 0): void {
-    if (budgetPauseTimers.has(name)) return;
+    if (budgetPauseClosed || budgetPauseTimers.has(name)) return;
+    const slow = attempt >= BUDGET_PAUSE_MAX_ATTEMPTS;
     const timer = setTimeout(() => {
       budgetPauseTimers.delete(name);
-      void api.pauseRun(name).then((res) => {
-        if (res.ok) { pendingBudgetPauses.delete(name); return; }
-        // pauseRun only refuses a run that is no longer running: the stop's goal is already met.
+      if (budgetPauseClosed || !pendingBudgetPauses.has(name)) return;
+      if (slow) {
+        // Re-run the stop check instead of pausing blindly: a raised limit or a stopped run drops the pause,
+        // and a still-exceeded budget re-arms the fast attempts.
+        pendingBudgetPauses.delete(name);
+        void enforceTokenStop(name).then((stopped) => {
+          // Dropping the pause must wake the scheduler: the pass that armed it is asleep on the poke signal
+          // alone, so without a poke the run stays running with nothing left to start the next node.
+          if (stopped || budgetPauseClosed) return;
+          return wakeRun(name).catch(() => {});
+        }).catch(() => {
+          if (budgetPauseClosed) return;
+          pendingBudgetPauses.add(name);
+          armBudgetPause(name, BUDGET_PAUSE_MAX_ATTEMPTS);
+        });
+        return;
+      }
+      void api.pauseRun(name).then(() => {
+        // Either paused, or refused because the run is no longer running: the stop's goal is met.
         pendingBudgetPauses.delete(name);
       }).catch(() => {
-        if (attempt + 1 < BUDGET_PAUSE_MAX_ATTEMPTS && pendingBudgetPauses.has(name)) armBudgetPause(name, attempt + 1);
-        else pendingBudgetPauses.delete(name); // a later schedule pass re-arms via enforceTokenStop
+        if (pendingBudgetPauses.has(name)) armBudgetPause(name, attempt + 1);
       });
-    }, 25);
+    }, slow ? BUDGET_PAUSE_RETRY_MS : 25);
     timer.unref();
     budgetPauseTimers.set(name, timer);
   }
@@ -6368,12 +6390,16 @@ Do the work now.`;
     cacheStatsForTests: () => ({ lanes: laneCache.size, hooks: hookFired.size, superseded: supersededSeqs.size }),
 
     async close() {
+      budgetPauseClosed = true;
       laneCache.clear();
       hookFired.clear();
       hookFiredByGraph.clear();
       supersededSeqs.clear();
       for (const timer of resumeTimers.values()) clearTimeout(timer);
       resumeTimers.clear();
+      for (const timer of budgetPauseTimers.values()) clearTimeout(timer);
+      budgetPauseTimers.clear();
+      pendingBudgetPauses.clear();
       for (const group of [...activeCheckGroups.values()]) group.stop();
       await Promise.race([
         Promise.all([

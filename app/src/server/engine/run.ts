@@ -27,7 +27,7 @@ import { redactSecrets } from "../export.ts";
 import type { SkillStore } from "../skills.ts";
 import {
   laneDir, laneExists, legacyNestedGroups, legacyRequireGit, mapLegacyWorkspaces, mapWorkspaces, prepareLegacyForkGroups,
-  removeGraphLanes, removeGraphWorktrees, removeLegacyWorktrees, setupGraph,
+  removeGraphLanes, removeLegacyWorktrees, setupGraph,
   type ForkDoc, type GraphSetup, type WorkspaceMap,
 } from "./workspaces.ts";
 import { branchRoots, branchChanges, emptyJoinState, groupForJoin, joinInstructions, joinSummary, mergeBranch, pickerFirstMessage, resolverFirstMessage, type JoinState } from "./join.ts";
@@ -5726,7 +5726,6 @@ Do the work now.`;
       await removeGraphContainers(name);
       if (legacyHostTests()) await removeLegacyWorktrees(name, doc?.forks ?? {}, projectDir, worktreeRoot);
       else await removeGraphLanes(dataDir, projectDir, name);
-      await removeGraphWorktrees(name, doc?.forks ?? {}, projectDir, worktreeRoot);
       await deleteGraphBranches({ hostRepo: projectDir, graph: name, runner: gitRunner });
       for (const [key, handle] of [...laneHandles]) {
         if (laneKeyGraph(key) === name) { await handle.remove().catch(() => {}); laneHandles.delete(key); }

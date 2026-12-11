@@ -168,6 +168,10 @@ export function parseSettings(text: string): { settings: Settings; migrated: boo
   if (typeof raw.hostReview === "string" && (HOST_REVIEWS as readonly string[]).includes(raw.hostReview))
     settings.hostReview = raw.hostReview as HostReview;
   else if (raw.hostReview !== undefined) console.warn(`[graphview] ignoring invalid hostReview in settings.json: ${String(raw.hostReview)}`);
+  for (const key of ["extensionsEnabled", "allowHostExtensions"] as const) {
+    if (typeof raw[key] === "boolean") settings[key] = raw[key];
+    else if (raw[key] !== undefined) console.warn(`[graphview] ignoring invalid ${key} in settings.json: ${String(raw[key])}`);
+  }
   // Workers are additive: a bad entry is dropped with a warning, never blocks startup.
   if (raw.workers !== undefined) {
     const checked = checkWorkers(raw.workers);

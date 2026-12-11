@@ -208,6 +208,20 @@ describe("isolation settings and Podman status", () => {
     expect(parsed.settings).toEqual({ customEndpoints: [], run: { maxAttempts: 2 } });
   });
 
+  it("round-trips extensionsEnabled and allowHostExtensions through a restart", async () => {
+    const put = await call<SettingsView>("PUT", "/settings", { extensionsEnabled: true, allowHostExtensions: true });
+    expect(put.status).toBe(200);
+    expect(put.body).toMatchObject({ extensionsEnabled: true, allowHostExtensions: true });
+    const stored = parseSettings(readFileSync(built.settings.path, "utf8")).settings;
+    expect(stored).toMatchObject({ extensionsEnabled: true, allowHostExtensions: true });
+    // A new service on the same file re-parses them instead of silently resetting to false.
+    const { settings: fresh } = built;
+    const { SettingsService } = await import("./engine/settings.ts");
+    const restarted = new SettingsService({ models: built.models, store: built.store, path: fresh.path });
+    expect(restarted.get()).toMatchObject({ extensionsEnabled: true, allowHostExtensions: true });
+    expect((await call("PUT", "/settings", { extensionsEnabled: "yes" })).status).toBe(400);
+  });
+
   it("reports Podman availability and setup instructions", async () => {
     const r = await call<{ available: boolean; commands?: Record<string, string>; rootlessHint?: string }>("GET", "/podman/status");
     expect(r.status).toBe(200);

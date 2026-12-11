@@ -81,6 +81,8 @@ export interface Settings {
   hostReview?: HostReview;
   /** Remote worker machines; absent/empty = local only (today's behaviour). */
   workers?: WorkerConfig[];
+  extensionsEnabled?: boolean;
+  allowHostExtensions?: boolean;
   /** Overrides of the global run settings; a missing key means the default. */
   run?: Partial<RunSettings>;
 }
@@ -284,7 +286,7 @@ export class SettingsService {
    * undefined leaves a field untouched.
    */
   update(patch: Partial<Record<ModelRole, string | null>> & Partial<{
-    prBackend: PrBackend; hostReview: HostReview; workers: WorkerConfig[]; run: { [K in keyof RunSettings]?: RunSettings[K] | null };
+    prBackend: PrBackend; hostReview: HostReview; workers: WorkerConfig[]; extensionsEnabled: boolean; allowHostExtensions: boolean; run: { [K in keyof RunSettings]?: RunSettings[K] | null };
   }>): Promise<Settings> {
     return this.#serial(async () => {
       const next: Settings = { ...this.#data };
@@ -307,6 +309,12 @@ export class SettingsService {
         const checked = checkWorkers(patch.workers);
         if (!checked.ok) errors.push(...checked.errors);
         else if (checked.value.length) next.workers = checked.value; else delete next.workers;
+      }
+      for (const key of ["extensionsEnabled", "allowHostExtensions"] as const) {
+        if (patch[key] !== undefined) {
+          if (typeof patch[key] !== "boolean") errors.push(`${key} must be true or false`);
+          else next[key] = patch[key];
+        }
       }
       if (patch.run !== undefined) {
         const checked = checkRunPatch(patch.run);

@@ -110,6 +110,7 @@ describe("settings + models with nothing configured", () => {
       architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null,
       modelsRefreshedAt: null,
       prBackend: "auto", hostReview: "ask", workers: [], run: defaultRunSettings(),
+      extensionsEnabled: false, allowHostExtensions: false,
       podmanAvailable: expect.any(Boolean),
       effective: { architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null }, ready: false, customEndpoints: [],
     });

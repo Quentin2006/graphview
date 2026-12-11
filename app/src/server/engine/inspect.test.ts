@@ -95,6 +95,23 @@ describe("formatRunOverview", () => {
     expect(out).toContain("run: done");
   });
 
+  it("shows a node's token usage and finish time, marks unknown usage, and omits the line when neither exists", () => {
+    const usage = { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, costTotal: 0, byModel: {}, known: true };
+    const g = graph([node("with"), node("unknown"), node("none")]);
+    const r = run({ status: "done", nodes: {
+      with: { status: "done", conversationId: 1, finishedAt: "2026-01-01T00:00:00Z", usage },
+      unknown: { status: "done", conversationId: 2, usage: { ...usage, known: false } },
+      none: { status: "done", conversationId: 3 },
+    } });
+    const out = formatRunOverview(g, r);
+    expect(out).toContain("usage: 15 tokens (in 10, out 5, cacheRead 0, cacheWrite 0) finishedAt: 2026-01-01T00:00:00Z");
+    expect(out).toContain("usage: unknown");
+    // A node with neither usage nor finishedAt keeps its old block shape.
+    expect(out).toMatch(/## none[^]*?outputFiles: 0\n\n/);
+    // The detail view carries the same line.
+    expect(formatNodeDetail(g, r, "with", [], 10)).toContain("usage: 15 tokens");
+  });
+
   it("caps the whole report", () => {
     // Many nodes, each already clipped: the combined report still crosses the global cap.
     const nodes = Array.from({ length: 300 }, (_, i) => node(`n${i}`));

@@ -1,0 +1,14 @@
+{
+  "name": "Disabled splice",
+  "nodes": [
+    { "name": "Manual Trigger", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+    { "name": "Collect", "type": "n8n-nodes-base.set", "parameters": {} },
+    { "name": "Legacy Step", "type": "n8n-nodes-base.set", "parameters": {}, "disabled": true },
+    { "name": "Publish", "type": "n8n-nodes-base.set", "parameters": {} }
+  ],
+  "connections": {
+    "Manual Trigger": { "main": [[{ "node": "Collect", "type": "main", "index": 0 }]] },
+    "Collect": { "main": [[{ "node": "Legacy Step", "type": "main", "index": 0 }]] },
+    "Legacy Step": { "main": [[{ "node": "Publish", "type": "main", "index": 0 }]] }
+  }
+}

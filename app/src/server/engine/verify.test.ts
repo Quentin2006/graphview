@@ -2,7 +2,7 @@
 // a Chromium.
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, utimesSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
@@ -12,7 +12,7 @@ import type { LaneInspection } from "./podman.ts";
 import { projectDataDir } from "./paths.ts";
 import { sniffImage } from "../uploads.ts";
 import {
-  assembleVerdict, BASE_LAUNCH_ARGS, BrowserUnavailableError, findChromium, lockOrigin, normalizeVerifyPath,
+  assembleVerdict, BASE_LAUNCH_ARGS, BrowserUnavailableError, findChromium, lockOrigin, MAX_REDIRECTS, normalizeVerifyPath,
   requestAllowed, resolveTarget, runBrowserVerify, SWEEP_MIN_AGE_MS, sweepBrowserProfiles, verifyPathProblem,
   type BrowserDriver, type CaptureInput, type LaunchOptions,
 } from "./verify.ts";
@@ -132,7 +132,7 @@ describe("resolveTarget", () => {
   it("refuses a bad port or path before inspecting anything", async () => {
     let inspected = false;
     const inspect = async () => { inspected = true; return laneInspection([]); };
-    for (const port of [0, 1.5, 70000]) await expect(resolveTarget(port, { kind: "container", lane: "lane-1" }, "/", inspect)).rejects.toThrow(/port/);
+    for (const port of [0, 80, 1023, 1.5, 70000]) await expect(resolveTarget(port, { kind: "container", lane: "lane-1" }, "/", inspect)).rejects.toThrow(/port/);
     await expect(resolveTarget(3000, { kind: "container", lane: "lane-1" }, "//evil/", inspect)).rejects.toThrow(/host/);
     expect(inspected).toBe(false);
   });
@@ -182,14 +182,14 @@ describe("findChromium", () => {
 
 describe("lockOrigin", () => {
   const ok = { status: () => 200, headers: () => ({}) };
-  const redirect = (to: string) => ({ status: () => 302, headers: () => ({ location: to }) });
+  const redirect = (to: string, status = 302) => ({ status: () => status, headers: () => ({ location: to }) });
 
   it("continues the target origin and refuses everything else, counting blocks", async () => {
     const { ctx, routes, sockets } = fakeContext();
     const lock = await lockOrigin(ctx, "http://127.0.0.1:3000");
     const calls: string[] = [];
     const route = (url: string, response: unknown = ok) => ({
-      request: () => ({ url: () => url }),
+      request: () => ({ url: () => url, method: () => "GET", postDataBuffer: () => null, headers: () => ({}) }),
       fetch: async (o: { url?: string } = {}) => { calls.push(`fetch ${o.url ?? url}`); return response; },
       fulfill: async (o: { status?: number; response?: unknown }) => { calls.push(o.response ? `fulfilled ${url}` : `refused ${url} ${o.status}`); },
       continue: async () => { calls.push(`continue ${url}`); },
@@ -225,7 +225,7 @@ describe("lockOrigin", () => {
       "http://127.0.0.1:3000/b": redirect("http://127.0.0.1:3001/escape"),
     };
     const route = {
-      request: () => ({ url: () => "http://127.0.0.1:3000/a" }),
+      request: () => ({ url: () => "http://127.0.0.1:3000/a", method: () => "GET", postDataBuffer: () => null, headers: () => ({}) }),
       fetch: async (o: { url?: string } = {}) => { const u = o.url ?? "http://127.0.0.1:3000/a"; calls.push(`fetch ${u}`); return hops[u]; },
       fulfill: async (o: { status?: number; response?: unknown }) => { calls.push(o.response ? "fulfilled" : `refused ${o.status}`); },
       continue: async (o: { url?: string } = {}) => { calls.push(`continue ${o.url}`); },
@@ -243,7 +243,7 @@ describe("lockOrigin", () => {
     const calls: string[] = [];
     const hops: Record<string, unknown> = { "http://127.0.0.1:3000/a": redirect("/done"), "http://127.0.0.1:3000/done": ok };
     const route = {
-      request: () => ({ url: () => "http://127.0.0.1:3000/a" }),
+      request: () => ({ url: () => "http://127.0.0.1:3000/a", method: () => "GET", postDataBuffer: () => null, headers: () => ({}) }),
       fetch: async (o: { url?: string } = {}) => hops[o.url ?? "http://127.0.0.1:3000/a"],
       fulfill: async (o: { response?: unknown }) => { calls.push(o.response ? "fulfilled" : "refused"); },
       continue: async () => { calls.push("continue"); },
@@ -251,6 +251,60 @@ describe("lockOrigin", () => {
     };
     await routes[0]!(route as never);
     expect(calls).toEqual(["fulfilled"]);
+  });
+
+  it("turns a POST into a bodyless GET on 301/302/303, and keeps method and body on 307/308", async () => {
+    for (const status of [301, 302, 303, 307, 308]) {
+      const { ctx, routes } = fakeContext();
+      await lockOrigin(ctx, "http://127.0.0.1:3000");
+      const calls: string[] = [];
+      const hops: Record<string, unknown> = { "http://127.0.0.1:3000/a": redirect("/b", status), "http://127.0.0.1:3000/b": ok };
+      const route = {
+        request: () => ({
+          url: () => "http://127.0.0.1:3000/a", method: () => "POST",
+          postDataBuffer: () => Buffer.from("payload"), headers: () => ({ "content-type": "text/plain", "content-length": "7" }),
+        }),
+        fetch: async (o: { url?: string; method?: string; postData?: string | Buffer; headers?: Record<string, string> } = {}) => {
+          const u = o.url ?? "http://127.0.0.1:3000/a";
+          const method = o.method ?? "POST";
+          const body = o.postData !== undefined ? String(o.postData) : "payload";
+          const headers = o.headers ? Object.keys(o.headers).sort().join(",") || "(none)" : "original";
+          calls.push(`${u} ${method} ${body} ${headers}`);
+          return hops[u];
+        },
+        fulfill: async () => { calls.push("fulfilled"); },
+        continue: async () => { calls.push("continue"); },
+        abort: async () => { calls.push("abort"); },
+      };
+      await routes[0]!(route as never);
+      const keeps = status === 307 || status === 308;
+      expect(calls, String(status)).toEqual([
+        "http://127.0.0.1:3000/a POST payload original",
+        keeps ? "http://127.0.0.1:3000/b POST payload original" : "http://127.0.0.1:3000/b GET  (none)",
+        "fulfilled",
+      ]);
+    }
+  });
+
+  it("refuses a redirect chain longer than MAX_REDIRECTS", async () => {
+    const { ctx, routes } = fakeContext();
+    const lock = await lockOrigin(ctx, "http://127.0.0.1:3000");
+    let fetched = 0;
+    const route = {
+      request: () => ({ url: () => "http://127.0.0.1:3000/r0", method: () => "GET", postDataBuffer: () => null, headers: () => ({}) }),
+      fetch: async (o: { url?: string } = {}) => {
+        fetched++;
+        const n = Number(new URL(o.url ?? "http://127.0.0.1:3000/r0").pathname.slice(2));
+        return redirect(`/r${n + 1}`);
+      },
+      fulfill: async () => { /* refused */ },
+      continue: async () => { /* not reached */ },
+      abort: async () => { /* fallback */ },
+    };
+    await routes[0]!(route as never);
+    expect(fetched).toBe(MAX_REDIRECTS + 1);
+    expect(lock.blockedRequests()).toBe(1);
+    expect([...lock.blockedUrls()]).toEqual([`http://127.0.0.1:3000/r${MAX_REDIRECTS + 1}`]);
   });
 });
 
@@ -319,6 +373,18 @@ describe("runBrowserVerify", () => {
     expect(out.verdict.verdict).toBe("fail");
     expect(out.error).toMatch(/bad graph name/);
     expect(fake.launched).toHaveLength(0);
+  });
+
+  it("reports a profile it cannot create instead of throwing", async () => {
+    const graphs = join(projectDataDir(dir), "graphs");
+    mkdirSync(graphs, { recursive: true });
+    writeFileSync(join(graphs, "graph-a"), "not a directory");
+    const fake = fakeDriver();
+    const out = await runBrowserVerify({ projectDir: dir, graph: "graph-a", scope: { kind: "host" }, spec: { port: 4321 }, verifyRunner: fake.driver });
+    expect(out.verdict.verdict).toBe("fail");
+    expect(out.error).toMatch(/ENOTDIR|not a directory/i);
+    expect(fake.launched).toHaveLength(0);
+    expect(fake.closed()).toBe(0);
   });
 
   it("closes the page as soon as the signal aborts", async () => {

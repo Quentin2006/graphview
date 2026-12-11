@@ -133,7 +133,7 @@ export function requestAllowed(rawUrl: string, targetOrigin: string): boolean {
 }
 
 function checkPort(port: number): void {
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`port ${String(port)} must be an integer 1..65535`);
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error(`port ${String(port)} must be an integer 1024..65535`);
 }
 
 /**
@@ -172,7 +172,7 @@ export interface OriginLock {
 }
 
 /** A redirect chain longer than this is refused: a real app needs a handful, a loop must not spin. */
-const MAX_REDIRECTS = 10;
+export const MAX_REDIRECTS = 10;
 
 /**
  * Abort every request and WebSocket outside the target origin. `context.route()` only sees the first URL of a
@@ -189,9 +189,13 @@ export async function lockOrigin(
   const block = (url: string) => { blocked++; blockedUrls.add(url); };
   const see = (url: string) => { seenUrls.add(url); return url; };
   await context.route("**/*", async (route: Route) => {
-    const start = see(route.request().url());
+    const request = route.request();
+    const start = see(request.url());
     if (!requestAllowed(start, targetOrigin)) { block(start); await abortRoute(route); return; }
     let url = start;
+    // Browser redirect semantics: 303 and (for POST) 301/302 turn the request into a bodyless GET, 307/308
+    // preserve method and body. Overrides accumulate so a later hop sees the method the previous one produced.
+    let overrides: { method?: string; postData?: string | Buffer; headers?: Record<string, string> } = {};
     let response: Awaited<ReturnType<Route["fetch"]>>;
     try {
       response = await route.fetch({ maxRedirects: 0 });
@@ -200,14 +204,22 @@ export async function lockOrigin(
       await route.continue().catch(() => {});
       return;
     }
-    for (let hop = 0; hop < MAX_REDIRECTS; hop++) {
+    for (let hop = 0; ; hop++) {
+      const status = response.status();
       const location = response.headers()["location"];
-      if (response.status() < 300 || response.status() >= 400 || !location) break;
+      if (status < 300 || status >= 400 || !location) break;
       const next = see(new URL(location, url).href);
       if (!requestAllowed(next, targetOrigin)) { block(next); await abortRoute(route); return; }
+      if (hop >= MAX_REDIRECTS) { block(next); await abortRoute(route); return; }
+      const method = overrides.method ?? request.method();
+      if (((status === 301 || status === 302) && method === "POST") || (status === 303 && method !== "GET" && method !== "HEAD")) {
+        const headers = { ...(overrides.headers ?? request.headers()) };
+        for (const h of ["content-encoding", "content-language", "content-length", "content-location", "content-type"]) delete headers[h];
+        overrides = { method: "GET", postData: "", headers };
+      }
       url = next;
       try {
-        response = await route.fetch({ maxRedirects: 0, url: next });
+        response = await route.fetch({ maxRedirects: 0, url: next, ...overrides });
       } catch {
         await route.continue({ url }).catch(() => {});
         return;
@@ -423,9 +435,9 @@ export async function runBrowserVerify(opts: VerifyRunOptions): Promise<VerifyRu
     return { ...outcome, target, verdict: assembleVerdict(outcome, opts.spec) };
   }
   const profile = join(projectDataDir(opts.projectDir), "graphs", opts.graph, `browser-profile-${randomUUID()}`);
-  await mkdir(profile, { recursive: true, mode: 0o700 });
   let browser: Browser | undefined;
   try {
+    await mkdir(profile, { recursive: true, mode: 0o700 });
     browser = await driver.launch({
       args: [...BASE_LAUNCH_ARGS],
       env: { PATH: process.env.PATH ?? "", HOME: profile, LANG: process.env.LANG ?? "C.UTF-8" },

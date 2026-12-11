@@ -250,6 +250,7 @@ All run-time constants move to **Settings tab → Run** (`settings.json`, global
   "diffSourceChars": 300000,
 
   "uploadMaxBytes": 8388608, "maxAttachments": 5,
+  "verifyTimeoutSec": 60, "verifyKeepPerNode": 10,
   "automationMaxRunsPerDay": 20,
   "stewardMaxScansPerDay": 4, "stewardTimeoutSec": 900,
   "tokenWarnAt": 0, "tokenStopAt": 0,

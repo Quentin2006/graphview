@@ -289,6 +289,9 @@ In `app/src/shared/validate.ts`, using the existing `checkShape` shape checks:
     must not be a **parent** of any of those absolute protected paths (i.e. the resolved path
     must not be a prefix directory of one). Sibling directories under `/home` (e.g.
     `/home/alice`) are fine for that user's own home; the check is about parents.
+    `/run` (and its legacy alias `/var/run`) is refused at any depth, because it holds host
+    runtime sockets and state (session D-Bus, Wayland, keyring/gnupg agents, podman/libpod):
+    `/run/user/<uid>` and `/var/run/user/<uid>` are rejected too.
   * `mode`: `"ro"` or `"rw"`.
   * `why`: non-empty sentence (trimmed length >= 8, contains at least one space) shown at approval.
   * No two mounts with the same path; a mount that is a strict parent of another mount is

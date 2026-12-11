@@ -1004,6 +1004,7 @@ describe("isolation and mounts", () => {
     "~/.ssh", "~/.ssh/id_ed25519", "~//.ssh", "~//.ssh/id_ed25519", "~\\.ssh", "~/.aws/credentials", "~/.gnupg", "~/.kube/config",
     "~/.config/graphview", "~/.config/graphview/credentials.json", "~/.local/share", "~/.local/share/keyrings",
     "/etc/ssh", "/etc//ssh", "/etc/ssh/ssh_host_ed25519_key", "/etc/shadow", "/etc/ssl", "/root/.ssh", "/proc/self",
+    "/run", "/run/user/1000", "/run/user/1000/bus", "/var/run/user/1000",
   ])("rejects mounts inside protected secret locations %j", (path) => {
     expect(mountProblem(path)).toMatch(/protected/);
     expect(errs(withField({ mounts: [mount(path)] })).join()).toMatch(/protected/);

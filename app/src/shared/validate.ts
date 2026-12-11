@@ -209,6 +209,9 @@ const PROTECTED_MOUNT_DIRS = [
 // authoritative mirror in server/engine/podman.ts, which applies them to the resolved path.
 export const PROTECTED_MOUNT_SUBTREES = [
   "/proc", "/sys", "/root",
+  // Host runtime state and sockets: session D-Bus, Wayland, keyring/gnupg agents, podman/libpod.
+  // "/var/run" is the legacy symlink to "/run"; the server canonicalises it, this lexical mirror lists it.
+  "/run", "/var/run",
   "/etc/ssh", "/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/sudoers.d", "/etc/ssl/private",
 ] as const;
 

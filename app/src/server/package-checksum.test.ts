@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 
-// The published artifact ships graphview.tar.gz and its .sha256 together, and docs/package-validation.md tells
-// users to run `sha256sum --check graphview.tar.gz.sha256` next to them. The checksum line must therefore
+// Q-114: the published artifact ships graphview.tar.gz and its .sha256 together, and docs/package-validation.md
+// tells users to run `sha256sum --check graphview.tar.gz.sha256` next to them. The checksum line must therefore
 // record the bare file name, not the absolute path of the CI runner that produced it.
 const workflow = readFileSync(fileURLToPath(new URL("../../../.github/workflows/package.yml", import.meta.url)), "utf8");
 const checksumLine = workflow.split("\n").find((line) => line.includes("sha256sum") && line.includes(".sha256"));
@@ -16,8 +16,9 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-describe("published package checksum", () => {
-  it("records a relative file name so sha256sum --check works after download", () => {
+describe("published package checksum (Q-114)", () => {
+  // Needs bash and sha256sum, so only Linux (CI) runs it.
+  it.skipIf(process.platform !== "linux")("records a relative file name so sha256sum --check works after download", () => {
     expect(checksumLine).toBeDefined();
     // Run the workflow's own command with the runner temp directory in place of $RUNNER_TEMP.
     const runnerTemp = mkdtempSync(join(tmpdir(), "gv-checksum-"));

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { PassThrough } from "node:stream";
 import {
-  WorkerRpc, connectWorker, memoryTransportPair, probeWorker, sourceVersion, sshArgs, workerSource,
+  WorkerRpc, channelTransport, connectWorker, memoryTransportPair, probeWorker, sourceVersion, sshArgs, systemSshSpawn, workerSource,
   type SshChannel, type SshRunner, type SshSpawn,
 } from "./worker.ts";
 
@@ -38,6 +38,22 @@ describe("WorkerRpc", () => {
       peer.send(JSON.stringify({ id: req.id, ok: true, result: req.method }));
     });
     await expect(rpc.request("ping")).resolves.toBe("ping");
+    rpc.close();
+  });
+
+  it("puts the epoch on the wire only when one is given", async () => {
+    const [server, peer] = memoryTransportPair();
+    const lines: Array<Record<string, unknown>> = [];
+    peer.onLine((line) => {
+      const req = JSON.parse(line) as Record<string, unknown>;
+      lines.push(req);
+      peer.send(JSON.stringify({ id: req.id, ok: true, result: null }));
+    });
+    const rpc = new WorkerRpc(server);
+    await rpc.request("exec", { container: "c", argv: ["x"] }, { epoch: 7 });
+    await rpc.request("ping");
+    expect(lines[0]).toMatchObject({ method: "exec", epoch: 7 });
+    expect(lines[1]).not.toHaveProperty("epoch");
     rpc.close();
   });
 
@@ -83,6 +99,43 @@ describe("WorkerRpc", () => {
     rpc.close();
   });
 
+  it("ignores the abort response so it cannot settle the original request", async () => {
+    const [server, peer] = memoryTransportPair();
+    const lines: Array<{ id: string; method: string; params?: unknown }> = [];
+    peer.onLine((line) => lines.push(JSON.parse(line) as { id: string; method: string; params?: unknown }));
+    const rpc = new WorkerRpc(server);
+    const abort = new AbortController();
+    let settled = false;
+    const pending = rpc.request("exec", { container: "c", argv: ["x"] }, { signal: abort.signal, timeoutMs: 0 });
+    void pending.then(() => { settled = true; }, () => { settled = true; });
+    abort.abort();
+    await tick();
+    expect(lines.map((l) => l.method)).toEqual(["exec", "abort"]);
+    const exec = lines[0]!;
+    const abortFrame = lines[1]!;
+    expect(abortFrame.id).not.toBe(exec.id);
+    expect(abortFrame.params).toEqual({ id: exec.id });
+    peer.send(JSON.stringify({ id: abortFrame.id, ok: true, result: { aborted: true } }));
+    await tick();
+    expect(settled).toBe(false);
+    peer.send(JSON.stringify({ id: exec.id, ok: true, result: { ok: true, code: 0, killed: true } }));
+    await expect(pending).resolves.toEqual({ ok: true, code: 0, killed: true });
+    rpc.close();
+  });
+
+  it("rejects an already-aborted request without sending anything", async () => {
+    const [server, peer] = memoryTransportPair();
+    const lines: string[] = [];
+    peer.onLine((line) => lines.push(line));
+    const rpc = new WorkerRpc(server);
+    const abort = new AbortController();
+    abort.abort();
+    await expect(rpc.request("exec", { container: "c", argv: ["x"] }, { signal: abort.signal })).rejects.toThrow(/aborted/);
+    await tick();
+    expect(lines).toEqual([]);
+    rpc.close();
+  });
+
   it("rejects everything pending when the channel closes", async () => {
     const [server] = memoryTransportPair();
     const rpc = new WorkerRpc(server);
@@ -98,6 +151,18 @@ describe("ssh argv and worker source", () => {
     expect(sshArgs("user@host", "true")).toEqual(["-T", "-a", "-o", "BatchMode=yes", "user@host", "true"]);
     expect(sshArgs("host", "true")[4]).toBe("host");
     for (const bad of ["-oProxyCommand=x", "host name", "user@host; rm -rf /", ""]) expect(() => sshArgs(bad, "true")).toThrow();
+  });
+
+  it("surfaces a spawn failure as a channel close instead of an unhandled error", async () => {
+    const path = process.env.PATH;
+    process.env.PATH = "/nonexistent";
+    try {
+      const transport = channelTransport(systemSshSpawn(["-T", "host", "true"]));
+      const reason = await new Promise<string | undefined>((resolve) => transport.onClose(resolve));
+      expect(reason).toMatch(/ssh failed/);
+    } finally {
+      process.env.PATH = path;
+    }
   });
 
   it("reads and hashes the self-contained worker artifact", async () => {

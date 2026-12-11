@@ -30,8 +30,28 @@ const PROJECT_RE = /^[a-f0-9]{16}$/;
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const SHA_RE = /^[a-f0-9]{4,64}$/;
 const REF_RE = /^[A-Za-z0-9][A-Za-z0-9_.\/-]{0,200}$/;
+// Duplicated from shared/worker-protocol.ts because the worker artifact cannot import app code.
+// main.test.ts keeps this validator in sync with parseWorkerRequest.
+const METHODS = new Set<string>([
+  "hello", "ping", "abort", "lane.ensure", "lane.remove", "lane.gc", "exec",
+  "fs.read", "fs.write", "fs.edit", "fs.stat",
+  "git.seed", "git.commitAll", "git.merge", "git.checkpoint", "git.rewind", "git.stash",
+  "git.publish", "git.tip", "git.contains", "git.diffNames", "inspect",
+]);
 
 const inside = (root: string, p: string): boolean => p === root || p.startsWith(root + sep);
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** Mirror of shared/worker-protocol.ts' parseWorkerRequest; null when the line is not a well-formed request. */
+export function parseWorkerRequest(line: string): WorkerRequest | null {
+  let v: unknown;
+  try { v = JSON.parse(line); } catch { return null; }
+  if (!isRecord(v) || typeof v.id !== "string" || v.id.length === 0 || v.id.length > 200) return null;
+  if (typeof v.method !== "string" || !METHODS.has(v.method)) return null;
+  if (v.epoch !== undefined && (!Number.isInteger(v.epoch) || (v.epoch as number) < 0)) return null;
+  return { id: v.id, method: v.method as WorkerRequest["method"], params: v.params, ...(v.epoch !== undefined ? { epoch: v.epoch as number } : {}) };
+}
 
 /** Duplicated runtime constants, checked against shared/worker-protocol.ts by main.test.ts. */
 export const WORKER_ARTIFACT = { protocol: PROTOCOL_VERSION, maxFrameBytes: MAX_FRAME_BYTES, maxBundleBytes: MAX_BUNDLE_BYTES } as const;
@@ -99,12 +119,18 @@ async function laneDirFor(root: string, laneDir: string, forWrite: boolean): Pro
 
 const epochFile = (laneDir: string): string => join(laneDir, ".graphview", "epoch");
 
+/** The stored epoch, or null when the file is missing or not a non-negative integer. */
+async function readEpoch(laneDir: string): Promise<{ raw: string; value: number | null }> {
+  const raw = (await readFile(epochFile(laneDir), "utf8").catch(() => "")).trim();
+  const n = /^\d+$/.test(raw) ? Number(raw) : NaN;
+  return { raw, value: Number.isSafeInteger(n) ? n : null };
+}
+
 async function requireEpoch(laneDir: string, epoch: number | undefined): Promise<void> {
   if (epoch === undefined) throw new Error("mutating request is missing its epoch");
-  const raw = await readFile(epochFile(laneDir), "utf8").catch(() => "");
-  const stored = Number(raw.trim());
-  if (!Number.isInteger(stored) || stored !== epoch) {
-    throw new Error(`stale epoch: lane is at ${raw.trim() || "unknown"}, request is ${epoch}`);
+  const { raw, value } = await readEpoch(laneDir);
+  if (value === null || value !== epoch) {
+    throw new Error(`stale epoch: lane is at ${raw || "unknown"}, request is ${epoch}`);
   }
 }
 
@@ -393,8 +419,12 @@ function execContainer(state: WorkerState, req: WorkerRequest, p: ExecParams): P
 
 async function laneEnsure(state: WorkerState, req: WorkerRequest, p: LaneEnsureParams): Promise<unknown> {
   if (req.epoch === undefined || p.epoch !== req.epoch) throw new Error("lane.ensure needs matching epoch fields");
+  if (!Number.isInteger(p.epoch) || p.epoch < 0) throw new Error("epoch must be a non-negative integer");
   const lane = await laneDirFor(state.root, p.laneDir, true);
   await mkdir(lane, { recursive: true, mode: 0o700 });
+  const { value: stored } = await readEpoch(lane);
+  // Creation has no stored epoch; otherwise a stale server must never reclaim a newer lane.
+  if (stored !== null && p.epoch < stored) throw new Error(`stale epoch: lane is at ${stored}, request is ${p.epoch}`);
   await writeEpoch(lane, p.epoch);
   if (p.envContent !== undefined) {
     const file = join(lane, ".graphview", "container.env");
@@ -425,6 +455,7 @@ async function laneRemove(state: WorkerState, req: WorkerRequest, p: LaneRemoveP
 }
 
 async function laneGc(state: WorkerState, req: WorkerRequest, p: LaneGcParams): Promise<string[]> {
+  if (req.epoch === undefined) throw new Error("mutating request is missing its epoch");
   const keep = new Set<string>();
   for (const dir of p.keepDirs ?? []) keep.add(await laneDirFor(state.root, dir, true));
   const removed: string[] = [];
@@ -435,6 +466,10 @@ async function laneGc(state: WorkerState, req: WorkerRequest, p: LaneGcParams): 
       if (!entry.isDirectory() || !entry.name.includes(".stale-")) continue;
       const full = join(projectDir, entry.name);
       if (keep.has(full)) continue;
+      // Fence each candidate: a stale caller must not delete a lane newer than its epoch.
+      // No epoch file means it cannot be proven stale, so it is left for a later pass.
+      const { value: stored } = await readEpoch(full);
+      if (stored === null || stored > req.epoch) continue;
       await rm(full, { recursive: true, force: true });
       removed.push(full);
     }
@@ -469,16 +504,26 @@ export async function dispatch(state: WorkerState, req: WorkerRequest): Promise<
         result = await execContainer(state, req, ep);
         break;
       }
-      case "fs.read": result = await fsRead(state.root, p as unknown as FsReadParams); break;
+      case "fs.read": {
+        const fp = p as unknown as FsReadParams;
+        result = await fsRead(await laneDirFor(state.root, fp.root, false), fp); break;
+      }
       case "fs.write": {
-        await requireEpoch(await laneDirFor(state.root, (p as unknown as FsWriteParams).root, false), req.epoch);
-        await fsWrite(state.root, p as unknown as FsWriteParams); result = { ok: true }; break;
+        const fp = p as unknown as FsWriteParams;
+        const lane = await laneDirFor(state.root, fp.root, false);
+        await requireEpoch(lane, req.epoch);
+        await fsWrite(lane, fp); result = { ok: true }; break;
       }
       case "fs.edit": {
-        await requireEpoch(await laneDirFor(state.root, (p as unknown as FsEditParams).root, false), req.epoch);
-        result = await fsEdit(state.root, p as unknown as FsEditParams); break;
+        const fp = p as unknown as FsEditParams;
+        const lane = await laneDirFor(state.root, fp.root, false);
+        await requireEpoch(lane, req.epoch);
+        result = await fsEdit(lane, fp); break;
       }
-      case "fs.stat": result = await fsStat(state.root, p as unknown as FsStatParams); break;
+      case "fs.stat": {
+        const fp = p as unknown as FsStatParams;
+        result = await fsStat(await laneDirFor(state.root, fp.root, false), fp); break;
+      }
       case "git.seed": await gitSeed(state.root, p as unknown as GitSeedParams, req.epoch); result = { ok: true }; break;
       case "git.commitAll": result = await gitCommitAll(state.root, p as unknown as GitCommitParams, req.epoch); break;
       case "git.merge": result = await gitMerge(state.root, p as unknown as GitMergeParams, req.epoch); break;
@@ -540,12 +585,8 @@ async function main(): Promise<void> {
       const line = buffer.slice(0, nl);
       buffer = buffer.slice(nl + 1);
       if (!line.trim()) continue;
-      let req: WorkerRequest;
-      try { req = JSON.parse(line) as WorkerRequest; } catch {
-        state.send({ id: "?", ok: false, error: "malformed request" });
-        continue;
-      }
-      if (typeof req?.id !== "string" || typeof req.method !== "string") {
+      const req = parseWorkerRequest(line);
+      if (!req) {
         state.send({ id: "?", ok: false, error: "malformed request" });
         continue;
       }

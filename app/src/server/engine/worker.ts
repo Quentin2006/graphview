@@ -95,18 +95,27 @@ export interface SshChannel {
   stdout: Readable;
   stderr: Readable;
   kill(signal?: NodeJS.Signals): void;
-  onExit(cb: (code: number | null) => void): void;
+  onExit(cb: (code: number | null, reason?: string) => void): void;
 }
 export type SshSpawn = (args: string[]) => SshChannel;
 
 export const systemSshSpawn: SshSpawn = (args) => {
   const child: ChildProcess = spawn("ssh", args, { stdio: ["pipe", "pipe", "pipe"] });
+  const exits: Array<(code: number | null, reason?: string) => void> = [];
+  let settled: { code: number | null; reason?: string } | undefined;
+  const settle = (code: number | null, reason?: string) => {
+    if (settled) return;
+    settled = { code, ...(reason ? { reason } : {}) };
+    for (const cb of exits) cb(code, reason);
+  };
+  child.once("error", (e) => settle(127, `ssh failed: ${e.message}`));
+  child.once("exit", (code) => settle(code));
   return {
     stdin: child.stdin!,
     stdout: child.stdout!,
     stderr: child.stderr!,
     kill: (signal) => { try { child.kill(signal); } catch {} },
-    onExit: (cb) => { child.once("exit", (code) => cb(code)); },
+    onExit: (cb) => { if (settled) cb(settled.code, settled.reason); else exits.push(cb); },
   };
 };
 
@@ -137,7 +146,7 @@ export function channelTransport(channel: SshChannel): WorkerTransport {
   });
   channel.stderr.setEncoding("utf8");
   channel.stderr.on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-OUTPUT_TAIL); });
-  channel.onExit((code) => emitClose(`worker channel exited ${code ?? "?"}${stderr.trim() ? `: ${stderr.trim().slice(-2000)}` : ""}`));
+  channel.onExit((code, reason) => emitClose(reason ?? `worker channel exited ${code ?? "?"}${stderr.trim() ? `: ${stderr.trim().slice(-2000)}` : ""}`));
   return {
     send(line) { if (!closed) channel.stdin.write(line.endsWith("\n") ? line : line + "\n"); },
     onLine(cb) { lineCbs.push(cb); },
@@ -151,6 +160,8 @@ export function channelTransport(channel: SshChannel): WorkerTransport {
 export interface RpcOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** Fencing epoch; required by the worker on every mutating method. */
+  epoch?: number;
   onOutput?: (chunk: string, stream: "stdout" | "stderr") => void;
 }
 
@@ -180,6 +191,7 @@ export class WorkerRpc {
 
   request<T = unknown>(method: WorkerMethod, params?: unknown, opts: RpcOptions = {}): Promise<T> {
     if (this.#closed) return Promise.reject(new Error("worker channel is closed"));
+    if (opts.signal?.aborted) return Promise.reject(new Error(`${method} was aborted before it was sent`));
     const id = `r${++this.#nextId}`;
     const timeoutMs = opts.timeoutMs ?? this.#defaultTimeoutMs;
     return new Promise<T>((resolve, reject) => {
@@ -198,13 +210,10 @@ export class WorkerRpc {
       }
       const onAbort = () => { this.#abort(id); };
       if (opts.signal) {
-        if (opts.signal.aborted) onAbort();
-        else {
-          opts.signal.addEventListener("abort", onAbort, { once: true });
-          pending.cleanup = () => opts.signal!.removeEventListener("abort", onAbort);
-        }
+        opts.signal.addEventListener("abort", onAbort, { once: true });
+        pending.cleanup = () => opts.signal!.removeEventListener("abort", onAbort);
       }
-      this.#transport.send(encodeWorkerRequest({ id, method, params }));
+      this.#transport.send(encodeWorkerRequest({ id, method, params, ...(opts.epoch !== undefined ? { epoch: opts.epoch } : {}) }));
     });
   }
 
@@ -217,7 +226,8 @@ export class WorkerRpc {
 
   #abort(id: string): void {
     if (this.#closed) return;
-    this.#transport.send(encodeWorkerRequest({ id, method: "abort", params: { id } }));
+    // A separate id: the abort response must never settle the original request.
+    this.#transport.send(encodeWorkerRequest({ id: `${id}:abort`, method: "abort", params: { id } }));
   }
 
   #settle(id: string, error?: Error, value?: unknown): void {

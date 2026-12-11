@@ -1,12 +1,14 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveInRoots } from "../engine/confined.ts";
-import { WORKER_ARTIFACT, resolveWorkerPath } from "./main.ts";
-import { WORKER_MAX_BUNDLE_BYTES, WORKER_MAX_FRAME_BYTES, WORKER_PROTOCOL_VERSION } from "../../shared/worker-protocol.ts";
+import { WORKER_ARTIFACT, parseWorkerRequest, resolveWorkerPath } from "./main.ts";
+import {
+  WORKER_MAX_BUNDLE_BYTES, WORKER_MAX_FRAME_BYTES, WORKER_PROTOCOL_VERSION, parseWorkerRequest as parseSharedWorkerRequest,
+} from "../../shared/worker-protocol.ts";
 
 const mainPath = fileURLToPath(new URL("./main.ts", import.meta.url));
 
@@ -126,7 +128,7 @@ describe("worker program", () => {
       .rejects.toThrow(/missing its epoch/);
 
     await worker.request("lane.remove", { laneDir: lane }, 1);
-    await expect(worker.request("fs.stat", { root: root, path: lane })).resolves.toMatchObject({ exists: false });
+    await expect(worker.request("fs.stat", { root: join(root, "0123456789abcdef"), path: lane })).resolves.toMatchObject({ exists: false });
     expect(worker.stderr()).toBe("");
   }, 30_000);
 
@@ -138,4 +140,81 @@ describe("worker program", () => {
     await expect(worker.request("lane.ensure", { laneDir: join(root, "not-a-project", "lane"), epoch: 1, branch: "main" }, 1))
       .rejects.toThrow(/projectId16/);
   }, 30_000);
+
+  it("keeps lane.ensure monotonic and refuses a missing epoch file", async () => {
+    home = realpathSync(mkdtempSync(join(tmpdir(), "gv-worker-home-")));
+    const root = join(home, ".local", "share", "graphview", "workers");
+    const project = join(root, "0123456789abcdef");
+    const lane = join(project, "lane1");
+    mkdirSync(project, { recursive: true });
+    worker = startWorker(home);
+
+    await worker.request("lane.ensure", { laneDir: lane, epoch: 5, branch: "main" }, 5);
+    await expect(worker.request("lane.ensure", { laneDir: lane, epoch: 4, branch: "main" }, 4)).rejects.toThrow(/stale epoch/);
+    // The stale attempt did not lower the stored epoch.
+    await worker.request("fs.write", { root: lane, path: join(lane, "ok.txt"), content: "x" }, 5);
+
+    const bare = join(project, "bare");
+    mkdirSync(bare, { recursive: true });
+    await expect(worker.request("fs.write", { root: bare, path: join(bare, "x.txt"), content: "x" }, 0))
+      .rejects.toThrow(/stale epoch/);
+  }, 30_000);
+
+  it("fences lane.gc on the caller's epoch", async () => {
+    home = realpathSync(mkdtempSync(join(tmpdir(), "gv-worker-home-")));
+    const root = join(home, ".local", "share", "graphview", "workers");
+    const project = join(root, "0123456789abcdef");
+    mkdirSync(project, { recursive: true });
+    worker = startWorker(home);
+
+    const oldLane = join(project, "old");
+    await worker.request("lane.ensure", { laneDir: oldLane, epoch: 2, branch: "main" }, 2);
+    const oldStale = `${oldLane}.stale-1`;
+    renameSync(oldLane, oldStale);
+    const newLane = join(project, "new");
+    await worker.request("lane.ensure", { laneDir: newLane, epoch: 5, branch: "main" }, 5);
+    const newStale = `${newLane}.stale-1`;
+    renameSync(newLane, newStale);
+    const unknown = join(project, "unknown.stale-1");
+    mkdirSync(unknown);
+
+    expect((await worker.request("lane.gc", { keepDirs: [] }, 4)).removed).toEqual([oldStale]);
+    expect(existsSync(oldStale)).toBe(false);
+    expect(existsSync(newStale)).toBe(true);
+    expect(existsSync(unknown)).toBe(true);
+
+    expect((await worker.request("lane.gc", { keepDirs: [] }, 5)).removed).toEqual([newStale]);
+    expect(existsSync(unknown)).toBe(true);
+  }, 30_000);
+
+  it("confines fs tools to the lane root, not just the worker root", async () => {
+    home = realpathSync(mkdtempSync(join(tmpdir(), "gv-worker-home-")));
+    const root = join(home, ".local", "share", "graphview", "workers");
+    const laneA = join(root, "1111111111111111", "lane");
+    const laneB = join(root, "2222222222222222", "lane");
+    worker = startWorker(home);
+    await worker.request("lane.ensure", { laneDir: laneA, epoch: 1, branch: "main" }, 1);
+    await worker.request("lane.ensure", { laneDir: laneB, epoch: 1, branch: "main" }, 1);
+    await worker.request("fs.write", { root: laneB, path: join(laneB, "secret.txt"), content: "secret" }, 1);
+
+    await expect(worker.request("fs.read", { root: laneA, path: join(laneB, "secret.txt") })).rejects.toThrow(/outside/);
+    await expect(worker.request("fs.write", { root: laneA, path: join(laneB, "x.txt"), content: "x" }, 1)).rejects.toThrow(/outside/);
+    await expect(worker.request("fs.edit", { root: laneA, path: join(laneB, "secret.txt"), oldText: "secret", newText: "x" }, 1))
+      .rejects.toThrow(/outside/);
+    await expect(worker.request("fs.stat", { root: laneA, path: join(laneB, "secret.txt") })).resolves.toMatchObject({ exists: false });
+  }, 30_000);
+
+  it("keeps its request parser in sync with parseWorkerRequest", () => {
+    const lines = [
+      JSON.stringify({ id: "r1", method: "ping" }),
+      JSON.stringify({ id: "r2", method: "exec", params: { container: "c" }, epoch: 3 }),
+      JSON.stringify({ id: "", method: "ping" }),
+      JSON.stringify({ id: "r".repeat(201), method: "ping" }),
+      JSON.stringify({ id: "r", method: "nope" }),
+      JSON.stringify({ id: "r", method: "ping", epoch: -1 }),
+      JSON.stringify({ id: "r", method: "ping", epoch: 1.5 }),
+      "not json", "[]", "null", "{}",
+    ];
+    for (const line of lines) expect(parseWorkerRequest(line), line).toEqual(parseSharedWorkerRequest(line));
+  });
 });

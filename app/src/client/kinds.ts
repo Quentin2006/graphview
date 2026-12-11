@@ -1,7 +1,7 @@
 /** Pure helpers shared by the canvas and the node panel for node kinds / fork edges. */
 import type { Graph, GraphEdge, GraphNode } from "../shared/types.ts";
-import { nodeKind, analyzeWorkspaces, routeEdges, type NodeKind, type WorkspaceAnalysis } from "../shared/validate.ts";
-import type { AskOption, LiveNode, NodeUsage } from "../shared/runstate.ts";
+import { flattenGraph, nodeKind, analyzeWorkspaces, routeEdges, type NodeKind, type WorkspaceAnalysis } from "../shared/validate.ts";
+import type { AskOption, LiveInboxItem, LiveNode, NodeUsage } from "../shared/runstate.ts";
 import type { RunNodeStatus } from "./status.ts";
 
 export type { NodeKind };
@@ -265,6 +265,13 @@ export function pickQuestionOptions(node: GraphNode, graph: Graph, text: string,
   if (nodeKind(node) !== "join" || node.join?.mode !== "pick-one") return [];
   const parents = new Set(graph.edges.filter((e) => e.to === node.id).map((e) => e.from));
   return askOptionsFor(graph.edges.filter((e) => e.fork === true && parents.has(e.to)).map((e) => e.to));
+}
+
+/** Inbox items shown on a node's panel: its own, plus every child's for a subgraph (children run under qualified ids). */
+export function panelInbox(node: GraphNode, graph: Graph, inbox: LiveInboxItem[]): LiveInboxItem[] {
+  if (nodeKind(node) !== "subgraph" || !node.subgraph) return inbox.filter((i) => i.node === node.id);
+  const members = new Set(flattenGraph(graph).subgraphs[node.id]?.nodes ?? []);
+  return inbox.filter((i) => i.node === node.id || members.has(i.node));
 }
 
 /** Short command output tail: keep its last lines, never invent text when empty. */

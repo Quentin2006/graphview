@@ -108,12 +108,25 @@ describe("JSON schemas vs code", () => {
   });
 
   it("graph schema lists exactly the node kinds in validate.ts/types.ts", () => {
-    const kinds = graphSchema.$defs.node.properties.kind.enum;
+    const kindSchema = graphSchema.$defs.node.properties.kind;
+    const kinds = kindSchema.anyOf[0].enum;
     expect(kinds).toEqual(["agent", "condition", "join", "milestone", "fanout", "subgraph"]);
+    // Extension kinds stay permissive: namespaced ids are validated by parseExtKind, not enumerated here.
+    expect(kindSchema.anyOf[1].pattern).toContain("^ext:");
     const validate = src("./validate.ts");
     for (const k of kinds) expect(validate).toContain(`"${k}"`);
     expect(src("./types.ts")).toContain(`export type NodeKind = ${kinds.map((k: string) => `"${k}"`).join(" | ")}`);
     expect(src("./validate.ts")).toContain('kind must be one of "agent", "condition", "join", "milestone", "fanout", "subgraph"');
+  });
+
+  it("accepts an extension kind with config and a graph extension pin", () => {
+    const g = {
+      name: "t", goal: "g", version: 1,
+      extensions: [{ id: "demo", version: "1.0.0", digest: "sha256:abc" }],
+      nodes: [node({ id: "a", kind: "ext:demo:worker", config: { scope: "all" } })],
+      edges: [],
+    };
+    expect(schemaErrs(graphSchema, g)).toEqual([]);
   });
 
   it("hooks schema lists exactly the events in hooks.ts", () => {

@@ -46,12 +46,16 @@ test("@visual graph and Architect states 08–14", async ({ page, api, createGra
   await expect(page.getByText(/held/i).first()).toBeVisible();
   await page.screenshot({ path: "e2e/screenshots/11-held.png", fullPage: true });
 
-  // 12 — loop count: rerun the loop fixture and assert the graph contains its single back edge.
-  await page.evaluate(({ projectId, name }) => localStorage.setItem("graphview:current", JSON.stringify({ projectId, name })), { projectId, name });
+  // 12 — loop count: run the loop fixture (its gate routes `again` once, then `pass`) and
+  // capture the back edge after it has been taken exactly once.
+  const loopName = await createGraph(qaLoop, "visual-loop-count");
+  await page.evaluate(({ projectId, name }) => localStorage.setItem("graphview:current", JSON.stringify({ projectId, name })), { projectId, name: loopName });
   await page.reload();
-  const loopGraph = await api.json<{ graph: Graph }>(`/api/projects/${projectId}/graphs/${name}`);
+  const loopGraph = await api.json<{ graph: Graph }>(`/api/projects/${projectId}/graphs/${loopName}`);
   expect(loopGraph.graph.edges.filter((edge) => edge.from === "gate" && edge.to === "build")).toHaveLength(1);
   await expect(page.locator(".elabel.loop")).toContainText("↶ again · 0 passes");
+  await page.getByRole("button", { name: "Run graph", exact: true }).click();
+  await expect(page.locator(".elabel.loop")).toContainText("↶ again · 1 pass", { timeout: 30_000 });
   await page.screenshot({ path: "e2e/screenshots/12-loop-count.png", fullPage: true });
 
   // 13 — legacy graph is displayed read-only, never executed.

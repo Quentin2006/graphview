@@ -94,7 +94,7 @@ support.
 3. Graphview caches the Podman version at startup. After installing or
    fixing it, use **Settings → Containers → Re-check** (or
    `/api/podman/status?refresh=1`) instead of restarting blindly.
-4. Container start failing on a remembered host port: the engine removes
+4. Container start failing on an in-use host port: the engine removes
    and recreates the container from the same image/clone (up to twice) and
    records a note in the run — host ports are assigned fresh by the kernel
    and never stored. If it persists, check `podman ps -a` for stale

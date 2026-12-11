@@ -428,10 +428,10 @@ describe("architect skills", () => {
     expect((await store.defaults(projectDir)).map((s) => s.name)).toEqual(["normal"]);
     expect((await store.architectSkills(projectDir)).map((s) => s.name)).toEqual(["design"]);
     const app = createApp({ projectDir, skills: store });
-    expect((await call(app, "PUT", "/skills/design", { ...input("design"), default: true, architect: true })).status).toBe(400);
-    expect((await call(app, "PATCH", "/skills/design", { default: true })).status).toBe(400);
-    expect((await call(app, "PATCH", "/skills/design", { architect: true })).body).toMatchObject({ architect: true });
-    expect((await call(app, "GET", "/skills")).body.find((s: any) => s.name === "design")).toMatchObject({ architect: true });
+    expect((await call(app, "PUT", "/global/skills/design", { ...input("design"), default: true, architect: true })).status).toBe(400);
+    expect((await call(app, "PATCH", "/global/skills/design", { default: true })).status).toBe(400);
+    expect((await call(app, "PATCH", "/global/skills/design", { architect: true })).body).toMatchObject({ architect: true });
+    expect((await call(app, "GET", "/global/skills")).body.find((s: any) => s.name === "design")).toMatchObject({ architect: true });
   });
 });
 
@@ -460,11 +460,11 @@ describe("skill proposals", () => {
 describe("skills API", () => {
   it("serves global CRUD and project overrides through Hono", async () => {
     const app = createApp({ projectDir, skills: store });
-    expect(await call(app, "GET", "/skills")).toEqual({ status: 200, body: [] });
-    expect((await call(app, "PUT", "/skills/review", input("review", { default: true }))).status).toBe(200);
-    expect((await call(app, "GET", "/skills")).body.map((s: any) => s.name)).toEqual(["review"]);
-    expect((await call(app, "PATCH", "/skills/review", { default: false })).body.default).toBe(false);
-    expect((await call(app, "PUT", "/skills/Bad", input("Bad"))).status).toBe(400);
+    expect(await call(app, "GET", "/global/skills")).toEqual({ status: 200, body: [] });
+    expect((await call(app, "PUT", "/global/skills/review", input("review", { default: true }))).status).toBe(200);
+    expect((await call(app, "GET", "/global/skills")).body.map((s: any) => s.name)).toEqual(["review"]);
+    expect((await call(app, "PATCH", "/global/skills/review", { default: false })).body.default).toBe(false);
+    expect((await call(app, "PUT", "/global/skills/Bad", input("Bad"))).status).toBe(400);
 
     expect((await call(app, "PUT", "/projects/x/skills/review", input("review", { content: "local" }))).status).toBe(404);
     const pid = (await (await app.request("/api/projects")).json())[0].id;
@@ -475,7 +475,24 @@ describe("skills API", () => {
     expect(merged[0]).toMatchObject({ name: "review", scope: "project", overridesGlobal: true, content: "local" });
     expect((await call(app, "GET", `${base}/skills/project`)).body).toHaveLength(1);
     expect((await call(app, "DELETE", `${base}/skills/review`)).status).toBe(200);
-    expect((await call(app, "DELETE", "/skills/review")).status).toBe(200);
+    expect((await call(app, "DELETE", "/global/skills/review")).status).toBe(200);
+  });
+
+  it("legacy /api/skills is the default project, not the global list (Q-117)", async () => {
+    await store.save("global", input("glob-skill"));
+    await store.save("project", input("proj-skill"), projectDir);
+    const app = createApp({ projectDir, skills: store });
+    // Legacy mount = default project: merged project > global, with the project skill present.
+    const legacy = (await call(app, "GET", "/skills")).body;
+    expect(legacy.map((s: any) => s.name)).toEqual(["glob-skill", "proj-skill"]);
+    expect(legacy.find((s: any) => s.name === "proj-skill")).toMatchObject({ scope: "project" });
+    // Global list is only at /global/skills and does not include the project skill.
+    expect((await call(app, "GET", "/global/skills")).body.map((s: any) => s.name)).toEqual(["glob-skill"]);
+    // Writes on the legacy mount save to the project, not to global.
+    expect((await call(app, "PUT", "/skills/legacy-proj", input("legacy-proj"))).body).toMatchObject({ scope: "project" });
+    expect((await call(app, "GET", "/global/skills")).body.map((s: any) => s.name)).not.toContain("legacy-proj");
+    expect((await call(app, "DELETE", "/skills/legacy-proj")).status).toBe(200);
+    expect((await call(app, "GET", "/skills/project")).body.map((s: any) => s.name)).not.toContain("legacy-proj");
   });
 
   it("includes skill proposals in graph views and list, and notifies the Architect", async () => {

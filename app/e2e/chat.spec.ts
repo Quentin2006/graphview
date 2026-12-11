@@ -10,7 +10,7 @@ const selectGraph = async (page: import("@playwright/test").Page, projectId: str
   await page.reload();
 };
 
-test("Architect composer supports Markdown, Enter and Shift+Enter; generated PNG upload reads back", async ({ page, api, createGraph }) => {
+test("Architect composer supports Markdown, Enter and Shift+Enter; attached PNG is uploaded, sent and reads back", async ({ page, api, createGraph }) => {
   const project = (await api.json<Array<{ id: string }>>("/api/projects"))[0]!;
   const name = await createGraph(qaHandoff, "chat-upload");
   await selectGraph(page, project.id, name);
@@ -28,14 +28,25 @@ test("Architect composer supports Markdown, Enter and Shift+Enter; generated PNG
   await expect(page.locator(".msg.ai code").filter({ hasText: "inline-code" })).toBeVisible();
 
   const png = tinyPng();
+  await composer.fill("with a generated screenshot");
   await page.locator('.composer input[type="file"]').setInputFiles({ name: "generated.png", mimeType: "image/png", buffer: png });
   const preview = page.locator(".att-thumb img");
   await expect(preview).toBeVisible();
   await expect(preview).toHaveAttribute("src", /^blob:/);
-  const upload = await api.request(`/api/projects/${project.id}/uploads`, { method: "POST", headers: { "content-type": "image/png" }, body: png });
-  expect(upload.status).toBe(201);
-  const saved = await upload.json() as { id: string };
-  const readback = await api.request(`/api/projects/${project.id}/uploads/${saved.id}`);
+  // The composer uploads on attach; only send once that upload is ready.
+  await expect(page.locator(".att-thumb.ready")).toBeVisible();
+  await composer.press("Enter");
+  await expect(composer).toHaveValue("");
+  await expect(page.locator(".att-thumb")).toHaveCount(0);
+  // The sent message renders the screenshot from its server upload id, not the blob preview.
+  const sentText = page.locator(".msg.user").filter({ hasText: "with a generated screenshot" });
+  await expect(sentText).toBeVisible();
+  const sentImg = sentText.locator(".chat-images img");
+  await expect(sentImg).toBeVisible();
+  const src = await sentImg.getAttribute("src");
+  const uploadId = src?.match(/\/uploads\/([^/?]+)$/)?.[1];
+  expect(uploadId, `sent image src should carry a server upload id, got ${src}`).toBeTruthy();
+  const readback = await api.request(`/api/projects/${project.id}/uploads/${uploadId}`);
   expect(readback.ok).toBeTruthy();
   expect(Buffer.from(await readback.arrayBuffer())).toEqual(png);
 });

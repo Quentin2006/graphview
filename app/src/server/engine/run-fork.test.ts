@@ -4,12 +4,16 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
 import { nodeModels } from "../testing/nodemodels.ts";
-import { resetTestFakePodman } from "./run.ts";
+import { resetTestFakePodman, RunDoc } from "./run.ts";
 import { resetPodmanCache } from "./podman.ts";
 import { runSettings, setRunSettings } from "./settings.ts";
+import { systemGitRunner, type GitRunner } from "./gitflow.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
 
@@ -43,7 +47,7 @@ function agent(id: string, directive: string, outputs: string[], inputs: string[
   return { id, title: id, prompt: `DIRECTIVE: ${directive}`, input: { files: inputs }, output: { files: outputs, summary: true } };
 }
 
-async function setup(graph: Graph, git: boolean) {
+async function setup(graph: Graph, git: boolean, opts: { gitRunner?: GitRunner } = {}) {
   setRunSettings({ ...runSettings(), parallelCap: 4 });
   const { models, model } = nodeModels();
   dir = mkdtempSync(join(tmpdir(), "graphview-fork-"));
@@ -61,7 +65,7 @@ async function setup(graph: Graph, git: boolean) {
     gitCmd("add", "seed.txt");
     gitCmd("commit", "-q", "-m", "initial");
   }
-  engine = await createEngine({ projectDir: dir, dataDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
+  engine = await createEngine({ projectDir: dir, dataDir, models, onPropose: async () => ({ ok: true, text: "stub" }), ...(opts.gitRunner ? { gitRunner: opts.gitRunner } : {}) });
   app = createApp({ projectDir: dir, engine, defaultModel: model });
 }
 const json = async (path: string, init?: RequestInit) => {
@@ -77,12 +81,26 @@ const waitDone = (name: string) => until(`run ${name} to finish`, async () => {
   return v && (v.status === "done" || v.status === "attention") ? v : null;
 });
 const worktreeDir = (source: string, root: string) => join(dataDir, "worktrees", "g", source, root);
-const restart = async () => {
+const restart = async (before?: () => Promise<void>) => {
   await engine!.close();
+  await before?.();
   const { models, model } = nodeModels();
   engine = await createEngine({ projectDir: dir, dataDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
   app = createApp({ projectDir: dir, engine, defaultModel: model });
 };
+
+/** Read or rewrite a run doc while no engine owns the data dir. */
+async function withStoredRun<T>(fn: (harness: Harness) => Promise<T>): Promise<T> {
+  const { models } = nodeModels();
+  const storage = await openNodeSqliteStorage(join(dataDir, "graphview.sqlite"));
+  const harness = await Harness.open(storage, { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+  try { return await fn(harness); }
+  finally { await harness.close(BACKGROUND_CONTEXT); await storage.close(BACKGROUND_CONTEXT).catch(() => {}); }
+}
+const storedRun = (name: string) => withStoredRun((harness) => harness.snapshot(RunDoc, name, BACKGROUND_CONTEXT));
+const editStoredRun = (name: string, mutate: (doc: any) => void) => withStoredRun(async (harness) => {
+  await harness.commit(async (tx) => { mutate(await tx.doc(RunDoc, name, name)); }, BACKGROUND_CONTEXT);
+});
 
 const joinNode = (id = "join"): GraphNode => ({
   id, title: id, kind: "join", join: { mode: "merge-all" }, prompt: "", input: { files: [] }, output: { files: [], summary: true },
@@ -278,5 +296,114 @@ describe("branch-model forks and joins", () => {
     expect(branchFiles).toContain("base.txt");
     expect(branchFiles).toContain("left.txt");
     expect(branchFiles).toContain("right.txt");
+  }, 120_000);
+
+  it("a restart after a merge commit keeps that branch's changed files", async () => {
+    // The real merge runs, then the process dies before merged/branchFiles are persisted.
+    const crashAfterMerge: GitRunner = async (args, cwd, env, opts) => {
+      const result = await systemGitRunner(args, cwd, env, opts);
+      if (result.ok && args[0] === "merge" && args.includes("--no-edit")) throw new Error("simulated crash after the merge commit");
+      return result;
+    };
+    await setup(forkGraph(
+      agent("up", "WRITE base.txt|base; SUBMIT", ["base.txt"]),
+      agent("left", "WRITE left.txt|L; SUBMIT", ["left.txt"]),
+      agent("right", "WRITE right.txt|R; SUBMIT", ["right.txt"]),
+      { ...joinNode("join"), prompt: "DIRECTIVE: SUBMIT" },
+    ), true, { gitRunner: crashAfterMerge });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const failed = await until("join to fail after the merge", async () => {
+      const v = await view("g");
+      return v?.nodes.join?.status === "failed" ? v : null;
+    });
+    expect(failed.nodes.join.mergedBranches).toBeUndefined(); // merge commit exists, state was not recorded
+    await restart();
+    expect((await post("/api/graphs/g/nodes/join/retry")).status).toBe(200);
+    const v = await waitDone("g");
+    expect(v.status).toBe("done");
+    expect(v.nodes.join.mergedBranches).toEqual(["left", "right"]);
+    const items = (await engine!.items(v.nodes.join.conversationId!)).items as any[];
+    const firstUser = items.find((i) => i.kind === "user");
+    const changed = /changed files: (.*)/i.exec(firstUser?.text ?? "")?.[1] ?? "";
+    expect(changed).toContain("left.txt");
+    expect(changed).toContain("right.txt");
+  }, 120_000);
+
+  it("a legacy join state without bases recovers an already-merged branch's changed files", async () => {
+    const crashAfterMerge: GitRunner = async (args, cwd, env, opts) => {
+      const result = await systemGitRunner(args, cwd, env, opts);
+      if (result.ok && args[0] === "merge" && args.includes("--no-edit")) throw new Error("simulated crash after the merge commit");
+      return result;
+    };
+    await setup(forkGraph(
+      agent("up", "WRITE base.txt|base; SUBMIT", ["base.txt"]),
+      agent("left", "WRITE left.txt|L; SUBMIT", ["left.txt"]),
+      agent("right", "WRITE right.txt|R; SUBMIT", ["right.txt"]),
+      { ...joinNode("join"), prompt: "DIRECTIVE: SUBMIT" },
+    ), true, { gitRunner: crashAfterMerge });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("join to fail after the merge", async () => (await view("g"))?.nodes.join?.status === "failed");
+    // The pre-fix code wrote no bases: strip it so this looks like a crash under the old code, upgraded and retried.
+    await restart(async () => {
+      const doc = (await storedRun("g"))!;
+      expect(doc.joins.join.merged).toEqual([]);
+      expect(doc.joins.join.bases).toBeTruthy();
+      await editStoredRun("g", (d) => { delete d.joins.join.bases; });
+    });
+    expect((await post("/api/graphs/g/nodes/join/retry")).status).toBe(200);
+    const v = await waitDone("g");
+    expect(v.status).toBe("done");
+    expect(v.nodes.join.mergedBranches).toEqual(["left", "right"]);
+    await engine!.close();
+    engine = undefined;
+    const doc = (await storedRun("g"))!;
+    expect(doc.joins.join.branchFiles.left).toContain("left.txt");
+    expect(doc.joins.join.branchFiles.right).toContain("right.txt");
+  }, 120_000);
+
+  it("a legacy join state without bases keeps an already-merged head's files when another head of the same root merges", async () => {
+    const crashAfterMerge: GitRunner = async (args, cwd, env, opts) => {
+      const result = await systemGitRunner(args, cwd, env, opts);
+      if (result.ok && args[0] === "merge" && args.includes("--no-edit")) throw new Error("simulated crash after the merge commit");
+      return result;
+    };
+    // Two heads ("left", "left2") in the same branch root: the first is already merged when the retry
+    // merges the second, so the pass-level diff alone would lose the first head's file.
+    const multiHead: Graph = {
+      name: "g", goal: "multi-head legacy join", version: 1,
+      nodes: [
+        agent("up", "WRITE base.txt|base; SUBMIT", ["base.txt"]),
+        agent("left", "WRITE left.txt|L; SUBMIT", ["left.txt"]),
+        agent("left2", "WRITE left2.txt|L2; SUBMIT", ["left2.txt"]),
+        agent("right", "WRITE right.txt|R; SUBMIT", ["right.txt"]),
+        { ...joinNode("join"), prompt: "DIRECTIVE: SUBMIT" },
+      ],
+      edges: [
+        { from: "up", to: "left", label: "base", fork: true },
+        { from: "up", to: "right", label: "base", fork: true },
+        { from: "left", to: "left2", label: "next" },
+        { from: "left", to: "join", label: "left" },
+        { from: "left2", to: "join", label: "left2" },
+        { from: "right", to: "join", label: "right" },
+      ],
+    };
+    await setup(multiHead, true, { gitRunner: crashAfterMerge });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("join to fail after the merge", async () => (await view("g"))?.nodes.join?.status === "failed");
+    // Mimic a crash under the old code (no bases) after the first head was already merged.
+    await restart(async () => {
+      const doc = (await storedRun("g"))!;
+      expect(doc.joins.join.merged).toEqual([]);
+      expect(doc.joins.join.bases).toBeTruthy();
+      await editStoredRun("g", (d) => { delete d.joins.join.bases; });
+    });
+    expect((await post("/api/graphs/g/nodes/join/retry")).status).toBe(200);
+    const v = await waitDone("g");
+    expect(v.status).toBe("done");
+    expect(v.nodes.join.mergedBranches).toEqual(["left", "right"]);
+    await engine!.close();
+    engine = undefined;
+    const doc = (await storedRun("g"))!;
+    expect(doc.joins.join.branchFiles.left).toEqual(expect.arrayContaining(["left.txt", "left2.txt"]));
   }, 120_000);
 });

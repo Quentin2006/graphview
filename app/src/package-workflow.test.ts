@@ -15,3 +15,16 @@ describe("package.yml triggers", () => {
     expect(onBlock).toMatch(/^ {2}workflow_dispatch:/m);
   });
 });
+
+// Q-137: without a job timeout a hung package server holds the runner until
+// GitHub's 360-minute default, and without --max-time the readiness curl itself
+// never returns on a listening-but-silent server, so the retry loop cannot bound it.
+describe("package.yml timeouts (Q-137)", () => {
+  it("sets a job timeout-minutes", () => {
+    expect(workflow).toMatch(/^ {4}timeout-minutes: \d+$/m);
+  });
+
+  it("bounds each readiness curl with --max-time", () => {
+    expect(workflow).toMatch(/curl --fail --silent --max-time \d+ /);
+  });
+});

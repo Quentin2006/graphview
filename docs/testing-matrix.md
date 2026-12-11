@@ -1,6 +1,6 @@
 # Testing Matrix — graph "whole-graph-is-done"
 
-This matrix distinguishes older measured evidence from the latest authoritative retest. The latest recorded run in `test-reports/current.json` is **PASS** (see `test-reports/FINAL.md`, 2026-12-10 wave): Vitest 1199 passed / 2 skipped, Playwright/Chromium 53 passed. Previously cited historical baseline/combined reports are not in this tree, so no totals or coverage from them are presented as evidence here.
+This matrix distinguishes older measured evidence from the latest authoritative retest. The latest fresh run in `test-reports/current.json` is **PASS** (see `test-reports/FINAL.md`, 2026-12-10 wave): typecheck and build passed, Vitest 1199 passed / 0 failed / 2 skipped of 1201 total, Playwright/Chromium 53 passed / 0 failed of 53 total, and no failure entries. Previously cited historical baseline/combined reports are not in this tree, so no totals or coverage from them are presented as evidence here.
 
 ## Feature matrix
 
@@ -20,8 +20,8 @@ This matrix distinguishes older measured evidence from the latest authoritative 
 ## Exact totals and coverage status
 
 | Evidence point | Files | Passed | Failed | Skipped | Total | Coverage |
-|---|---:|---:|---:|---:|---:|---|
-| Latest recorded run (`current.json`) | Not recorded | 1199 | 0 | 2 | 1201 | Not recorded in `current.json` |
+|---|---|---:|---:|---:|---:|---|
+| Latest fresh retest (`current.json`) | Not recorded | 1199 Vitest / 53 Playwright | 0 | 2 Vitest | 1201 Vitest / 53 Playwright | Not recorded in `current.json` |
 
 Only `current.json` and `FINAL.md` are present under `test-reports/` in this tree. Historical baseline/combined totals and coverage percentages previously cited here came from reports that are not in this tree, so they are removed as unverifiable. **Coverage delta is not measurable**: no coverage percentages are recorded in the present reports.
 
@@ -34,7 +34,7 @@ No backlog report is present under `test-reports/` in this tree, so no confirmed
 - Public models.dev fetch historically returned HTTP 200 with 327 providers; this is not authenticated provider execution.
 - Signed-in live model smoke is blocked without explicit isolated `GV_QA_LIVE_CONFIG_DIR`; no personal credentials were used.
 - A separate upstream Podman report says 22/22 passed; it was not rerun in this workspace and is not current-run evidence.
-- No GitHub Actions run occurred. Workflow lint/static analysis and planned workflow checks are not actual CI-green evidence. See final report and `docs/live-testing.md`.
+- No GitHub Actions run is recorded in this document. Workflow lint/static analysis and planned workflow checks are not actual CI-green evidence. See final report and `docs/live-testing.md`.
 - Package validation in `docs/package-validation.md` describes a verified-package procedure/workflow, not deployment. No deployment or release is claimed.
 
 ## Historical inventory notes (not current verification)

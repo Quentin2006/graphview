@@ -106,8 +106,7 @@ describe("worker path confinement", () => {
 });
 
 describe("worker program", () => {
-  // Node 22 hangs indefinitely while waiting for a worker response; see the bug ticket.
-  it.skipIf(process.versions.node.startsWith("22"))("handshakes, confines file tools to its root, and fences stale epochs", async () => {
+  it("handshakes, confines file tools to its root, and fences stale epochs", async () => {
     home = realpathSync(mkdtempSync(join(tmpdir(), "gv-worker-home-")));
     const root = join(home, ".local", "share", "graphview", "workers");
     const lane = join(root, "0123456789abcdef", "lane1");

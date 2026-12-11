@@ -11,8 +11,8 @@ import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runs
 import { readJson, writeAtomic } from "./fsutil.ts";
 import { createSseSender } from "./sse.ts";
 import {
-  applyProposal, createArchitectForGraph, deleteGraphState, discardProposal, listArchitects, maxAttachments, readArchitect, readProposal, readProposalChecked,
-  sendArchitectMessage, writeArchitect,
+  applyProposal, architectStatePaths, createArchitectForGraph, deleteGraphState, discardProposal, listArchitectNames, maxAttachments, readArchitect, readProposal, readProposalChecked,
+  sendArchitectMessage, writeArchitect, type ArchitectMeta, type Proposal,
 } from "./architect.ts";
 import { maxUploadBytes, missingUpload, readUpload, saveUpload, UPLOAD_ID_RE, UploadError } from "./uploads.ts";
 import { isPreviewAsset, previewHeaders, readPreviewFile } from "./preview.ts";
@@ -27,7 +27,8 @@ import { formatModel, parseModel, type ModelRef, type SettingsService } from "./
 import { humanizeGraphId } from "../shared/graphTitle.ts";
 import { generateGraphTitle, isReservedGraphName, sanitizeName, uniqueName, unreservedSlug } from "./engine/titles.ts";
 import { createSettingsApi, type SettingsApiDeps } from "./settings-api.ts";
-import { SkillStore } from "./skills.ts";
+import { SkillStore, skillProposalsPath } from "./skills.ts";
+import type { SkillProposal } from "../shared/skills.ts";
 import { createGlobalSkillsApi, mountProjectSkills } from "./skills-api.ts";
 import { LibraryError, LibraryStore } from "./library.ts";
 import { createGlobalLibraryApi, mountProjectLibrary } from "./library-api.ts";
@@ -44,6 +45,11 @@ import { fetchGraphFromUrl } from "./url-import.ts";
 import { defaultOmarchyThemeDir, readOmarchyTheme } from "./omarchy.ts";
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
+let sidebarBuilds = 0;
+/** Test-only: sidebar entries rebuilt from disk since the last reset, to check the poll cache. */
+export function sidebarBuildsForTests(): number { return sidebarBuilds; }
+export function resetSidebarBuildsForTests(): void { sidebarBuilds = 0; }
 
 /** Request-body cap of every /api route except uploads (1 MB), and of the uploads POST (the image limit plus slack). */
 const DEFAULT_BODY_LIMIT = 1024 * 1024;
@@ -162,17 +168,17 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       try {
         for (const d of await readdir(join(projectDir, ".graph"), { withFileTypes: true })) if (d.isDirectory()) names.add(d.name);
       } catch {}
-      for (const [name] of await listArchitects(projectDir)) names.add(name);
+      for (const name of await listArchitectNames(projectDir)) names.add(name);
       // Reserved entries (.graph/skills, .graph/library, ...) are project data, not graphs.
       return [...names].filter((n) => !isReservedGraphName(n)).sort();
     };
 
-    /** The live run view is read fresh; there is no poll cache. A broken run must not silently look like a draft. */
+    /** A broken run must not silently look like a draft. `cached`: the sidebar poll uses the engine's watch-backed view. */
     const warnedRuns = new Set<string>();
-    const liveOf = async (name: string): Promise<LiveRunState | null> => {
+    const liveOf = async (name: string, cached = false): Promise<LiveRunState | null> => {
       if (!engine) return null;
       try {
-        return await engine.run.runView(name);
+        return await (cached && engine.run.sidebarView ? engine.run.sidebarView(name) : engine.run.runView(name));
       } catch (e) {
         if (!warnedRuns.has(name)) {
           warnedRuns.add(name);
@@ -262,31 +268,75 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       return legacy ? c.json({ errors: [legacy], legacy }, 409) : null;
     };
 
+    /**
+     * The file-derived half of a sidebar entry, rebuilt only when one of its source files changed:
+     * the 5s poll then costs a stat per source instead of re-reading and re-parsing every graph.
+     * The stat signature covers every writer (this server, the engine, a hand edit), so nothing
+     * has to remember to invalidate it.
+     */
+    const sidebarSources = (name: string) => [
+      metaPath(name),
+      join(projectDir, ".graph", name, "graph.json"),
+      ...architectStatePaths(projectDir, name),
+      skillProposalsPath(projectDir, name),
+    ];
+    const stampOf = async (paths: string[]): Promise<string> => {
+      const parts: string[] = [];
+      for (const path of paths) {
+        try { const s = await stat(path); parts.push(`${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`); } catch { parts.push("-"); }
+      }
+      return parts.join("|");
+    };
+    type SidebarFiles = {
+      title?: string; pin: boolean; snoozeUntil: string | null; sample: boolean;
+      graph: Graph | null; legacy?: string; meta: ArchitectMeta | null;
+      proposal: Proposal | null; skillProposals: SkillProposal[]; lastActivity: string;
+    };
+    const sidebarCache = new Map<string, { stamp: string; files: SidebarFiles | null }>();
+    /** null: not a graph folder (no graph.json and no Architect), remembered so a poll does not retry it. */
+    const readSidebarFiles = async (name: string): Promise<SidebarFiles | null> => {
+      const stamp = await stampOf(sidebarSources(name));
+      const hit = sidebarCache.get(name);
+      if (hit?.stamp === stamp) return hit.files;
+      sidebarBuilds += 1;
+      const { title, pin, snoozeUntil, sample } = metaFields(await readMeta(name));
+      const loaded = await readLoaded(name);
+      const graph = loaded?.graph ?? null;
+      const meta = await readArchitect(projectDir, name);
+      const proposal = await readProposal(projectDir, name).catch(() => null);
+      const skillProposals = await skills.listSkillProposals(projectDir, name).catch(() => []);
+      const files = graph || meta ? {
+        title, pin, snoozeUntil, sample, graph, ...(loaded?.legacy ? { legacy: loaded.legacy } : {}), meta, proposal, skillProposals,
+        lastActivity: await lastActivity(name, proposal?.createdAt),
+      } : null;
+      sidebarCache.set(name, { stamp, files });
+      return files;
+    };
+
     const listGraphs = async () => {
       const list = [];
-      for (const name of await graphNames()) {
+      const names = await graphNames();
+      for (const name of names) {
         let title: string | undefined;
         let pin = false;
         let snoozeUntil: string | null = null;
-        let sample = false;
         try {
           if (!NAME_RE.test(name)) throw new Error("directory name is not a valid graph name");
-          ({ title, pin, snoozeUntil, sample } = metaFields(await readMeta(name)));
-          const loaded = await readLoaded(name);
-          const graph = loaded?.graph ?? null;
-          const meta = await readArchitect(projectDir, name);
-          const proposal = await readProposal(projectDir, name).catch(() => null);
-          const skillProposals = await skills.listSkillProposals(projectDir, name).catch(() => []);
-          const live = await liveOf(name);
+          const files = await readSidebarFiles(name);
+          if (!files) continue; // not a graph folder
+          ({ title, pin, snoozeUntil } = files);
+          const { graph, meta, proposal, skillProposals, sample, legacy } = files;
+          const live = await liveOf(name, true);
           if (!graph) {
-            if (!meta) continue; // not a graph folder
+            if (!meta) continue;
             list.push({ name, title, pin, snoozeUntil, ...(sample ? { sample: true } : {}), goal: meta.goal, version: 0, status: "draft", counts: { waiting: 0 }, needYou: 1 + skillProposals.length,
-              model: meta.model, draft: true, lastActivity: await lastActivity(name, proposal?.createdAt) });
+              model: meta.model, draft: true, lastActivity: files.lastActivity });
             continue;
           }
           const counts: Record<string, number> = {};
-          for (const n of Object.values(live?.nodes ?? {})) counts[n.status] = (counts[n.status] ?? 0) + 1;
-          const maxAttemptRaises = loaded?.legacy ? [] : maxAttemptRaiseIds(live);
+          // View-only subgraph rollups are not nodes: counting them double-counts every child.
+          for (const n of Object.values(live?.nodes ?? {})) if (!n.subgraph) counts[n.status] = (counts[n.status] ?? 0) + 1;
+          const maxAttemptRaises = legacy ? [] : maxAttemptRaiseIds(live);
           const open = live?.inbox.filter(needsUser) ?? [];
           const recentActions = (live?.actions ?? []).slice(-10).map((a) => ({ id: a.id, tool: a.tool, title: a.title, reasoning: a.reasoning }));
           list.push({
@@ -298,14 +348,17 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
             ...(open.length ? { userItems: open.map((i) => ({ id: i.id, node: i.node, ...(i.reason ? { reason: i.reason } : {}), text: i.text.slice(0, 300) })) } : {}),
             ...(recentActions.length ? { actions: recentActions } : {}),
             model: graph.defaultModel ?? meta?.model, draft: false,
-            ...(loaded?.legacy ? { legacy: loaded.legacy } : {}),
-            lastActivity: await lastActivity(name, proposal?.createdAt),
+            ...(legacy ? { legacy } : {}),
+            lastActivity: files.lastActivity,
           });
         } catch (e) {
           list.push({ name, title, pin, snoozeUntil, goal: "", version: 0, status: "draft", counts: {}, needYou: 0, invalid: true,
             error: String((e as Error).message ?? e), lastActivity: "" });
         }
       }
+      // Drop entries of graphs that vanished, or the cache would outlive their folders.
+      const keep = new Set(names);
+      for (const name of sidebarCache.keys()) if (!keep.has(name)) sidebarCache.delete(name);
       return list;
     };
 
@@ -876,6 +929,20 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         }, 15_000);
         try { await closed; } finally { await cleanup(); }
       });
+    });
+
+    // The CLI's proposal wait: is the Architect still working, and what is the newest chat item?
+    // A turn that ended without a proposal leaves busy=false with a non-user item last, so the CLI
+    // can fail fast instead of waiting out --proposal-timeout.
+    api.get("/graphs/:name/architect/state", async (c) => {
+      const name = c.req.param("name");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+      const meta = await readArchitect(projectDir, name);
+      if (!meta) return c.json({ errors: ["no such graph"] }, 404);
+      if (!(await engine.hasConversation(meta.conversationId))) return c.json({ errors: ["the Architect conversation is missing"] }, 404);
+      const { items, busy } = await engine.items(meta.conversationId);
+      return c.json({ busy, last: items.at(-1)?.kind ?? null });
     });
 
     api.post("/graphs/:name/proposal/approve", async (c) => {
@@ -1710,11 +1777,13 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   // Providers, models and settings (only when the server was given a settings service).
   if (settingsApi) app.route("/api", settingsApi);
 
-  // Global skills live in the config dir; project skills are on the graph routers above.
-  app.route("/api", createGlobalSkillsApi(skills));
+  // Global skills live in the config dir, under /api/global. They must not share the
+  // legacy /api prefix: that is the default project's mount below, so /api/skills there
+  // means the default project's merged skills — mounting globals at /api shadowed it (Q-117).
+  app.route("/api/global", createGlobalSkillsApi(skills));
 
-  // Global library likewise; project library routes are on the graph routers above.
-  app.route("/api", createGlobalLibraryApi(library));
+  // Global library likewise (/api/global/library); project library routes are on the graph routers.
+  app.route("/api/global", createGlobalLibraryApi(library));
 
   // Legacy un-prefixed routes: the default project.
   app.route("/api", defaultApi);
@@ -1734,6 +1803,15 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
     });
     // The SPA fallback is for client routes only: unmatched /api paths must 404 as JSON, not serve the app shell.
     const isApi = (path: string) => path === "/api" || path.startsWith("/api/");
+    // The app has no cookies, so an iframe overlay is the only way another site could click its
+    // destructive buttons: refuse framing of every app page. The preview route above stays embeddable.
+    app.use("*", async (c, next) => {
+      if (!isApi(c.req.path)) {
+        c.header("X-Frame-Options", "DENY");
+        c.header("Content-Security-Policy", "frame-ancestors 'none'");
+      }
+      await next();
+    });
     const files = serveStatic({ root: staticDir });
     const index = serveStatic({ path: join(staticDir, "index.html") });
     app.use("*", async (c, next) => (isApi(c.req.path) ? next() : files(c, next)));

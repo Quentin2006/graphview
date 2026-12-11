@@ -7,7 +7,7 @@ import {
 import type { SettingsView } from "./shared/settings.ts";
 
 const ok = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
-const sampleSettings = { architectModel: null, defaultNodeModel: null, titleModel: null, effective: { architectModel: null, defaultNodeModel: null, titleModel: null }, ready: false, customEndpoints: [], modelsRefreshedAt: null } satisfies SettingsView;
+const sampleSettings = { architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null, effective: { architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null }, ready: false, customEndpoints: [], modelsRefreshedAt: null } satisfies SettingsView;
 
 describe("settings API contract", () => {
   const fetchMock = vi.fn<typeof fetch>();

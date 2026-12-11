@@ -288,7 +288,7 @@ Every payload is a JSON object carrying an `event` field plus:
 
 | Event | Fires | Payload fields |
 |---|---|---|
-| `node_start` | A node's conversation is submitted for the first time at a given seq (the single `startConversation` seam all kinds pass through; **milestones excluded in v1**) | `graph`, `node`, `kind`, `status` (`"running"`), `attempt` |
+| `node_start` | A node's conversation is submitted for the first time at a given seq — once per seq, including after a crash-heal restart (the single `startConversation` seam all kinds pass through; **milestones excluded in v1**) | `graph`, `node`, `kind`, `status` (`"running"`), `attempt` |
 | `node_done` | A node is committed `done` (submit accepted, clean join, route finalised, milestone completed) | above with `status: "done"`, plus `files` (recorded outputs) |
 | `node_failed` | A node is committed terminally `failed` (the `failNode` path only — not retryable attempt failures, check re-prompts, or `needs-user` at max attempts) | above with `status: "failed"`, plus `failure` (the failure text) |
 | `tool_pre` | Before every node tool call executes (after the built-in not-running/classify blocks) | `graph`, `node`, `tool`, `input` (tool arguments), `attempt` |

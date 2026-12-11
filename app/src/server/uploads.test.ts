@@ -399,7 +399,10 @@ describe("confined image reading", () => {
     expect(await readFileOrImage(dir, "ref/fake.png", undefined, undefined, { canSee: true })).toMatchObject({ type: "text", text: expect.stringContaining("not really a png") });
     writeFileSync(join(dir, "blob.bin"), Buffer.from([1, 2, 0, 3, 4]));
     await expect(readFileOrImage(dir, "blob.bin", undefined, undefined, { canSee: true })).rejects.toThrow(/looks like a binary file/);
-    await expect(readFileOrImage(dir, "ref", undefined, undefined, { canSee: true })).rejects.toThrow(/directory/);
+    const dirRead = await readFileOrImage(dir, "ref", undefined, undefined, { canSee: true });
+    expect(dirRead).toMatchObject({ type: "text", text: expect.stringContaining('"ref" is a directory. Listing:') });
+    expect(dirRead.type === "text" && dirRead.text).toContain("shot.png");
+    expect(dirRead.type === "text" && dirRead.text).toContain("notes.txt");
   });
 
   it("refuses `..`, absolute paths and symlinks out of the project", async () => {
@@ -630,6 +633,35 @@ describe("applyProposal validation", () => {
     expect(existsSync(proposalPathFor("g"))).toBe(true);
   });
 
+  it("refuses a corrupt proposal.json with a 400 instead of throwing", async () => {
+    const raw = seed(validGraph("g"));
+    writeFileSync(proposalPathFor("g"), "{ not json");
+    const app = createApp({ projectDir: dir });
+    const res = await post(app, "/api/graphs/g/proposal/approve", {});
+    expect(res.status).toBe(400);
+    expect(res.body.errors.join("\n")).toMatch(/proposal is invalid/);
+    expect(readFileSync(join(dir, ".graph", "g", "graph.json"), "utf8")).toBe(raw);
+    expect(existsSync(proposalPathFor("g"))).toBe(true);
+  });
+
+  it("discard deletes a corrupt proposal.json", async () => {
+    seed(validGraph("g"));
+    writeFileSync(proposalPathFor("g"), "{ not json");
+    const app = createApp({ projectDir: dir });
+    const res = await post(app, "/api/graphs/g/proposal/discard", {});
+    expect(res.status).toBe(200);
+    expect(existsSync(proposalPathFor("g"))).toBe(false);
+  });
+
+  it("run refuses a corrupt proposal.json with a 409 instead of throwing", async () => {
+    seed(validGraph("g"));
+    writeFileSync(proposalPathFor("g"), "{ not json");
+    const app = createApp({ projectDir: dir, engine: {} as unknown as Engine });
+    const res = await post(app, "/api/graphs/g/run", {});
+    expect(res.status).toBe(409);
+    expect(res.body.errors.join("\n")).toMatch(/unreadable/);
+  });
+
   it("still applies a valid hand-written proposal", async () => {
     seed({ ...validGraph("g"), goal: "Changed goal" });
     const out = await applyProposal(dir, "g", null, () => {});
@@ -653,6 +685,20 @@ describe("prompts", () => {
     const p = nodePrompt({ id: "a", title: "A", prompt: "do it", input: { files: [] }, output: { files: ["x"], summary: true } });
     expect(p).toMatch(/read tool can open image files/);
     expect(p).toContain(".graph/<graph>/refs/");
+    // In a real graph the node gets the absolute refs folder, since it runs in a lane clone.
+    const abs = nodePrompt({ id: "a", title: "A", prompt: "do it", input: { files: [] }, output: { files: ["x"], summary: true } }, undefined, "/home/user/project/.graph/g/refs");
+    expect(abs).toContain("/home/user/project/.graph/g/refs/");
+    // Join nodes run in a lane too: their prompt cites the same absolute refs folder.
+    const join = nodePrompt({ id: "j", title: "J", kind: "join", join: { mode: "merge-all" }, prompt: "merge it", input: { files: [] }, output: { files: ["x"], summary: true } }, undefined, "/home/user/project/.graph/g/refs");
+    expect(join).toContain("/home/user/project/.graph/g/refs/");
+    // A lane node without the refs folder is not told to open a path its clone lacks.
+    const lane = nodePrompt({ id: "a", title: "A", prompt: "do it", input: { files: [] }, output: { files: ["x"], summary: true } }, "/home/user/lanes/a");
+    expect(lane).not.toContain(".graph/<graph>/refs/");
+    expect(lane).not.toContain("read tool can open image files");
+    // With the folder granted, the lane node gets the absolute path.
+    const laneRefs = nodePrompt({ id: "a", title: "A", prompt: "do it", input: { files: [] }, output: { files: ["x"], summary: true } }, "/home/user/lanes/a", "/home/user/project/.graph/g/refs");
+    expect(laneRefs).toContain("/home/user/project/.graph/g/refs/");
+    expect(laneRefs).not.toContain(".graph/<graph>/refs/");
   });
 });
 

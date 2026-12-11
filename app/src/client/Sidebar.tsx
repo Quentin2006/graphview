@@ -3,6 +3,7 @@ import { api, ApiError, humanError, projectApi, type BrowseResult, type GraphSum
 import { finishedCount } from "./status.ts";
 import { graphTitle } from "../shared/graphTitle.ts";
 import { firstSearchResult, graphStatusKind, isFinishedGraph, isNeverRunGraph, isSnoozedActive, searchGraphs, splitFlatGraphs, type FlatGraphEntry } from "./sidebarOrder.ts";
+import { holdEscape } from "./escapeOwnership.ts";
 
 /* ---- Inline SVG icons (stroke = currentColor; sized by svg.ic in styles.css) ---- */
 const Svg = ({ children }: { children: ReactNode }) => (
@@ -409,6 +410,7 @@ function GraphRow({ g, project, showProject, projectCaption = false, pinMarker =
   // Esc returns focus to the ⋯ button when focus was inside the row or a menu.
   useEffect(() => {
     if (!menuOpen && !snoozeOpen) return;
+    const releaseEscape = holdEscape();
     const close = () => { setMenuOpen(false); setSnoozeOpen(false); };
     const onDown = (e: globalThis.PointerEvent) => {
       const t = e.target as Node;
@@ -425,7 +427,7 @@ function GraphRow({ g, project, showProject, projectCaption = false, pinMarker =
     };
     document.addEventListener("pointerdown", onDown);
     window.addEventListener("keydown", onKey);
-    return () => { document.removeEventListener("pointerdown", onDown); window.removeEventListener("keydown", onKey); };
+    return () => { releaseEscape(); document.removeEventListener("pointerdown", onDown); window.removeEventListener("keydown", onKey); };
   }, [menuOpen, snoozeOpen]);
 
   /** Run an action; if it fails with an ApiError that carries unsaved items, show them and let the user decide whether to force. */
@@ -1047,6 +1049,7 @@ export function Sidebar(p: SidebarProps) {
   // Close the projects popover when clicking anywhere outside it (header row or rail popover).
   useEffect(() => {
     if (!menuOpen) return;
+    const releaseEscape = holdEscape();
     const onDown = (e: globalThis.PointerEvent) => {
       const t = e.target as Node;
       if (!topRef.current?.contains(t) && !railPopRef.current?.contains(t)) setMenuOpen(false);
@@ -1056,29 +1059,64 @@ export function Sidebar(p: SidebarProps) {
     };
     document.addEventListener("pointerdown", onDown);
     window.addEventListener("keydown", onKey);
-    return () => { document.removeEventListener("pointerdown", onDown); window.removeEventListener("keydown", onKey); };
+    return () => { releaseEscape(); document.removeEventListener("pointerdown", onDown); window.removeEventListener("keydown", onKey); };
   }, [menuOpen]);
 
   // Phone drawer: swipe left on the open drawer closes it.
   const drawerSwipeX = useRef<number | null>(null);
-  // Phone drawer: Esc closes it (unless Settings is open above it — its Esc wins).
+  const drawerRef = useRef<HTMLElement>(null);
+  const drawerCloseRef = useRef<HTMLButtonElement>(null);
+  // App passes onClose as a fresh inline arrow each render; a ref keeps the drawer
+  // effect from re-running (and stealing focus) on every re-render while open.
+  const onCloseRef = useRef(p.onClose);
+  onCloseRef.current = p.onClose;
+  // Phone drawer: while open, focus its close button, make the page behind the
+  // scrim inert, and keep Tab inside; on close, restore focus to the opener
+  // (the menu button). Esc closes it (unless a modal above it — its Esc wins).
   useEffect(() => {
     if (!p.drawer || !p.drawerOpen) return;
+    const drawer = drawerRef.current;
+    if (!drawer) return;
+    const opener = document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+      ? document.activeElement : null;
+    const backgrounds = [...document.querySelectorAll<HTMLElement>(".maincol")].filter((el) => !drawer.contains(el));
+    backgrounds.forEach((el) => { el.inert = true; });
+    drawerCloseRef.current?.focus({ preventScroll: true });
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key !== "Escape" || document.querySelector(".set-dialog")) return;
+      if (e.key === "Escape") {
+        if (document.querySelector(".set-dialog")) return;
+        e.preventDefault();
+        onCloseRef.current?.();
+        return;
+      }
+      if (e.key !== "Tab" || !drawer.contains(document.activeElement)) return;
+      const els = [...drawer.querySelectorAll<HTMLElement>(
+        'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])')]
+        .filter((el) => typeof el.checkVisibility !== "function" || el.checkVisibility());
+      if (!els.length) return;
       e.preventDefault();
-      p.onClose?.();
+      const cur = els.indexOf(document.activeElement as HTMLElement);
+      const next = e.shiftKey
+        ? (cur <= 0 ? els.length - 1 : cur - 1)
+        : (cur < 0 || cur === els.length - 1 ? 0 : cur + 1);
+      els[next]?.focus({ preventScroll: true });
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [p.drawer, p.drawerOpen, p.onClose]);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      backgrounds.forEach((el) => { el.inert = false; });
+      if (opener?.isConnected && drawer.contains(document.activeElement)) {
+        opener.focus({ preventScroll: true });
+      }
+    };
+  }, [p.drawer, p.drawerOpen]);
 
   const draftProject = p.current?.projectId ?? usable[0]?.id ?? null;
   const alertTip = p.railAlert === "failed" ? "Something failed in one of your graphs"
     : p.railAlert === "attention" ? "Something needs you" : "";
   const toggleLabel = collapsed ? "Expand sidebar" : "Collapse sidebar";
   return (
-    <nav id="inbox" className={"sidebar" + (collapsed ? " collapsed" : "") + (p.drawer ? " drawer" : "") + (p.drawer && p.drawerOpen ? " open" : "")} aria-label="Projects and activity"
+    <nav id="inbox" ref={drawerRef} className={"sidebar" + (collapsed ? " collapsed" : "") + (p.drawer ? " drawer" : "") + (p.drawer && p.drawerOpen ? " open" : "")} aria-label="Projects and activity"
       onTouchStart={(e) => { drawerSwipeX.current = e.touches[0]?.clientX ?? null; }}
       onTouchEnd={(e) => {
         const x = e.changedTouches[0]?.clientX;
@@ -1087,7 +1125,7 @@ export function Sidebar(p: SidebarProps) {
       }}>
       <div className="sb-brand">
         {!collapsed && <span className="brand-name"><Icon.Logo /> Graphview</span>}
-        {p.drawer && <button type="button" className="iconbtn drawer-close" aria-label="Close sidebar" onClick={p.onClose}><Icon.X /></button>}
+        {p.drawer && <button type="button" ref={drawerCloseRef} className="iconbtn drawer-close" aria-label="Close sidebar" onClick={p.onClose}><Icon.X /></button>}
         <button type="button" className="iconbtn sb-toggle" aria-expanded={!collapsed} aria-label={toggleLabel}
           title={`${toggleLabel}${alertTip ? ` · ${alertTip}` : ""} (Ctrl/Cmd+B)`} onClick={p.onToggleCollapsed}>
           {collapsed ? <span className="t-expand" aria-hidden="true">›</span> : <Icon.PanelLeft />}

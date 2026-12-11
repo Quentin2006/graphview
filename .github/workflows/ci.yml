@@ -50,13 +50,16 @@ jobs:
         run: npm run build
 
   coverage:
-    name: Vitest coverage (Node ${{ matrix.node }})
+    name: Vitest coverage (Node ${{ matrix.node }}, shard ${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         node: ['22.19.0', '24']
+        shard: [1, 2]
+    env:
+      QA_VITEST_SHARD: ${{ matrix.shard }}/2
     defaults:
       run:
         working-directory: app
@@ -79,17 +82,84 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: coverage-node-${{ matrix.node }}
+          name: coverage-node-${{ matrix.node }}-shard-${{ matrix.shard }}
           path: |
             app/qa-output/**
             app/coverage/**
           if-no-files-found: warn
           retention-days: 7
 
+  coverage-merge:
+    # A skipped matrix job reports its name unexpanded, so this runs even when a shard failed.
+    name: Merge coverage (Node ${{ matrix.node }})
+    needs: coverage
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22.19.0', '24']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Download shard coverage artifacts
+        uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        with:
+          pattern: coverage-node-${{ matrix.node }}-shard-*
+          path: merged-input
+      - name: Merge shard coverage
+        run: |
+          shopt -s globstar nullglob
+          files=(merged-input/*/coverage/coverage-final.json)  # upload-artifact strips the common app/ prefix
+          echo "found ${#files[@]} shard coverage files"
+          [[ ${#files[@]} -eq 2 ]] || { echo "expected exactly 2 shard coverage files" >&2; exit 1; }
+          mkdir -p coverage-merged
+          node app/scripts/merge-coverage.mjs coverage-merged/coverage-final.json "${files[@]}"
+      - name: Enforce coverage thresholds on merged totals
+        run: node app/scripts/check-coverage.mjs coverage-merged/coverage-final.json
+      - name: Upload merged coverage
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: coverage-merged-node-${{ matrix.node }}
+          path: coverage-merged/**
+          if-no-files-found: error
+          retention-days: 7
+
+  # Branch protection requires these exact check names, so the sharded jobs report through a
+  # gate that keeps the required name and fails whenever any shard failed or was cancelled.
+  coverage-gate:
+    name: Vitest coverage (Node ${{ matrix.node }})
+    needs: coverage
+    if: always()
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22.19.0', '24']
+    runs-on: ubuntu-latest
+    steps:
+      - name: Coverage shards succeeded
+        if: needs.coverage.result != 'success'
+        run: |
+          echo "coverage shards finished with '${{ needs.coverage.result }}'" >&2
+          exit 1
+
   chromium:
-    name: Chromium functional suite
+    name: Chromium functional suite (shard ${{ matrix.shard }}/2)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    env:
+      QA_PLAYWRIGHT_SHARD: ${{ matrix.shard }}/2
     defaults:
       run:
         working-directory: app
@@ -106,23 +176,44 @@ jobs:
           cache-dependency-path: app/package-lock.json
       - name: Install clean dependencies
         run: npm ci
+      - name: Cache Playwright browsers
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-1.58.2-${{ hashFiles('app/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-playwright-1.58.2-
       - name: Install Chromium and OS dependencies
         run: npx playwright install --with-deps chromium
       - name: Build app
         run: npm run build
       - name: Run fail-closed Chromium suite
+        env:
+          QA_SKIP_BROWSER_INSTALL: "1"
         run: bash scripts/qa-run.sh chromium
       - name: Upload functional reports and traces
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: chromium-evidence
+          name: chromium-evidence-shard-${{ matrix.shard }}
           path: |
             app/qa-output/**
             app/test-results/**
             app/playwright-report/**
           if-no-files-found: warn
           retention-days: 7
+
+  chromium-gate:
+    name: Chromium functional suite
+    needs: chromium
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Chromium shards succeeded
+        if: needs.chromium.result != 'success'
+        run: |
+          echo "Chromium shards finished with '${{ needs.chromium.result }}'" >&2
+          exit 1
 
   visual:
     name: Chromium @visual screen capture
@@ -144,11 +235,20 @@ jobs:
           cache-dependency-path: app/package-lock.json
       - name: Install clean dependencies
         run: npm ci
+      - name: Cache Playwright browsers
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-1.58.2-${{ hashFiles('app/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-playwright-1.58.2-
       - name: Install Chromium and OS dependencies
         run: npx playwright install --with-deps chromium
       - name: Build app
         run: npm run build
       - name: Run fail-closed visual suite
+        env:
+          QA_SKIP_BROWSER_INSTALL: "1"
         run: bash scripts/qa-run.sh visual
       - name: Upload screenshots, reports and traces
         if: always()

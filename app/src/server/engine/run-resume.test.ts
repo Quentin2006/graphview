@@ -613,11 +613,12 @@ describe("node conversation resume", () => {
     app = createApp({ projectDir: dir, engine, defaultModel: flaky.model });
     expect((await view("g"))?.nodes.a?.staleReasons).toEqual(["upstream"]);
     expect((await post("/api/graphs/g/run")).status).toBe(200);
-    const started = await until("node started again", async () => {
+    // Starting clears the previous pass's invalidation asynchronously (after the running status commits),
+    // so wait for the cleared view instead of sampling it the instant the node is first seen running.
+    const started = await until("node started again with cleared invalidation", async () => {
       const v = await view("g");
-      return v?.nodes.a?.status === "running" ? v : null;
+      return v?.nodes.a?.status === "running" && v.nodes.a.staleReasons === undefined ? v : null;
     });
-    // The view must not keep the previous pass's invalidation while the node runs.
     expect(started.nodes.a.staleReasons).toBeUndefined();
     const done = await waitDone("g");
     expect(done.nodes.a.status).toBe("done");

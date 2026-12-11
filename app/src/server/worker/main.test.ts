@@ -44,6 +44,11 @@ function startWorker(home: string): WorkerProc {
   });
   child.stderr!.setEncoding("utf8");
   child.stderr!.on("data", (chunk: string) => { err += chunk; });
+  // A worker that dies must fail the pending request instead of leaving the test hanging.
+  child.once("exit", (code, signal) => {
+    for (const p of pending.values()) p.reject(new Error(`worker exited (code ${code}, signal ${signal})${err ? `: ${err}` : ""}`));
+    pending.clear();
+  });
   return {
     request(method, params, epoch) {
       const id = `t${++nextId}`;
@@ -54,7 +59,7 @@ function startWorker(home: string): WorkerProc {
     },
     stderr: () => err,
     async close() {
-      if (child.exitCode !== null) return;
+      if (child.exitCode !== null || child.signalCode !== null) return;
       const exited = new Promise<void>((r) => child.once("exit", () => r()));
       child.stdin!.end();
       child.kill("SIGKILL");
@@ -101,8 +106,7 @@ describe("worker path confinement", () => {
 });
 
 describe("worker program", () => {
-  // Node 22 hangs indefinitely while waiting for a worker response; see the bug ticket.
-  it.skipIf(process.versions.node.startsWith("22"))("handshakes, confines file tools to its root, and fences stale epochs", async () => {
+  it("handshakes, confines file tools to its root, and fences stale epochs", async () => {
     home = realpathSync(mkdtempSync(join(tmpdir(), "gv-worker-home-")));
     const root = join(home, ".local", "share", "graphview", "workers");
     const lane = join(root, "0123456789abcdef", "lane1");

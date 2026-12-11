@@ -1052,8 +1052,11 @@ async function projectFiles(root: string, limit = runSettings().walkMaxFiles): P
 }
 
 /** Validate a node's declared outputs against its workspace, the same way for agents and command nodes. */
-async function validateOutputs(root: string, node: GraphNode): Promise<{ ok: true; files: string[] } | { ok: false; why: string }> {
+export async function validateOutputs(root: string, node: GraphNode): Promise<{ ok: true; files: string[] } | { ok: false; why: string }> {
   const found: string[] = [];
+  // One walk per validation call, shared by every glob; lazy so literal-only outputs never walk.
+  let walk: Promise<string[]> | undefined;
+  const project = () => (walk ??= projectFiles(root));
   for (const raw of node.output.files) {
     const pattern = normalizePath(raw);
     if (pathProblem(pattern, "output")) return { ok: false, why: `Unsafe declared output "${raw}".` };
@@ -1064,7 +1067,7 @@ async function validateOutputs(root: string, node: GraphNode): Promise<{ ok: tru
       let matcher: (s: string) => boolean;
       try { matcher = picomatch(pattern, { dot: true }); } catch { return { ok: false, why: `Invalid output glob "${pattern}".` }; }
       // picomatch's second argument means "return index", so never pass filter's index into it.
-      const hits = (await projectFiles(root)).filter((f) => matcher(f));
+      const hits = (await project()).filter((f) => matcher(f));
       if (hits.length === 0) return { ok: false, why: `Declared output "${pattern}" did not match any file in the project.` };
       found.push(...hits);
     }

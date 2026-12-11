@@ -91,8 +91,13 @@ export async function readUpload(projectDir: string, id: string): Promise<Stored
         const st = await fh.stat();
         if (!st.isFile() || st.size > maxUploadBytes()) continue;
         const buf = Buffer.alloc(st.size);
-        const { bytesRead } = await fh.read(buf, 0, st.size, 0);
-        const bytes = new Uint8Array(buf.subarray(0, bytesRead));
+        let total = 0;
+        while (total < st.size) {
+          const { bytesRead } = await fh.read(buf, total, st.size - total, total);
+          if (bytesRead === 0) break;
+          total += bytesRead;
+        }
+        const bytes = new Uint8Array(buf.subarray(0, total));
         const mime = sniffImage(bytes);
         if (!mime || MIME_OF_EXT[ext] !== mime) continue;
         return { bytes, mime, path };

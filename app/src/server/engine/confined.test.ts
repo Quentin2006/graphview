@@ -9,10 +9,21 @@ import { runSettings } from "./settings.ts";
 
 // Lets a test swap a directory for a symlink in the window between resolveInRoots and mkdir.
 const swapState = vi.hoisted(() => ({ from: null as string | null, to: null as string | null }));
+// Lets a test make every FileHandle.read return at most `short` bytes, to exercise short reads.
+const readState = vi.hoisted(() => ({ short: 0 }));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const orig = await importOriginal<typeof import("node:fs/promises")>();
   return {
     ...orig,
+    open: (async (...args: Parameters<typeof orig.open>) => {
+      const fh = await orig.open(...args);
+      if (readState.short > 0) {
+        const realRead = fh.read.bind(fh);
+        fh.read = ((buf: Buffer, off: number, len: number, pos: number) =>
+          realRead(buf, off, Math.min(len, readState.short), pos)) as typeof fh.read;
+      }
+      return fh;
+    }) as typeof orig.open,
     mkdir: async (...args: Parameters<typeof orig.mkdir>) => {
       if (swapState.from && swapState.to) {
         const { from, to } = swapState;
@@ -343,6 +354,24 @@ describe("Architect tool confinement", () => {
       await nodeEditFile(9902, "nested/new.txt", "again", "edited", ws);
       expect(readFileSync(join(ws, "nested/new.txt"), "utf8")).toBe("edited\n");
     } finally { setNodeFileRoots(9902, undefined); }
+  });
+
+  // Regression (round-2 review): readHandle must loop on short reads, or nodeEditFile's
+  // read-modify-write truncates the file after the first short read.
+  it("edits the whole file when a read returns short", async () => {
+    const base = mkdtempSync(join(tmpdir(), "graphview-confined-short-"));
+    const ws = join(base, "ws");
+    mkdirSync(ws);
+    writeFileSync(join(ws, "f.txt"), "0123456789\nTARGET\n");
+    setNodeFileRoots(9903, { readRoots: [ws], writeRoots: [ws] });
+    readState.short = 4;
+    try {
+      expect(await nodeEditFile(9903, "f.txt", "TARGET", "DONE", ws)).toBe("Edited f.txt");
+      expect(readFileSync(join(ws, "f.txt"), "utf8")).toBe("0123456789\nDONE\n");
+    } finally {
+      readState.short = 0;
+      setNodeFileRoots(9903, undefined);
+    }
   });
 
   it("writeNoFollow refuses a symlink final component even when resolve is bypassed", async () => {

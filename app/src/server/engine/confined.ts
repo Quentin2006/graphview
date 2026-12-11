@@ -233,8 +233,13 @@ async function readHandle(fh: FileHandle, cap: number): Promise<Buffer> {
   const st = await fh.stat();
   const size = Math.min(st.size, cap);
   const buf = Buffer.alloc(size);
-  const { bytesRead } = await fh.read(buf, 0, size, 0);
-  return buf.subarray(0, bytesRead);
+  let total = 0;
+  while (total < size) {
+    const { bytesRead } = await fh.read(buf, total, size - total, total);
+    if (bytesRead === 0) break;
+    total += bytesRead;
+  }
+  return buf.subarray(0, total);
 }
 
 /** An image file read for the model: base64 data in the shape of pi-ai's ImageContent. */

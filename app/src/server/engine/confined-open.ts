@@ -66,9 +66,12 @@ async function openInRoot(root: string, segmentsIn: string[], opts: Required<Pic
   // Pin the root once: a symlink restart re-walks from this fd, never by re-opening the path.
   let rootFh: FileHandle;
   try {
-    rootFh = await open(root, O_RDONLY | O_DIRECTORY);
+    // O_NOFOLLOW: `root` is already canonical, so a symlink here means the path was swapped
+    // after realpath; fail closed instead of walking the outside target.
+    rootFh = await open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT" || (e as NodeJS.ErrnoException).code === "ENOTDIR") throw missing();
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") throw missing();
     throw e;
   }
   let rootHandedOff = false;

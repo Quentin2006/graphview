@@ -1210,6 +1210,8 @@ export interface RunEngineOptions {
    * whose `done` resolves when that turn has ended; `false` when the graph has no Architect (the user handles the raise).
    */
   onRaise?: (event: RaiseEvent) => Promise<false | { done: Promise<unknown> }>;
+  /** A completed node batch wakes the owning Architect for a hidden replan turn. */
+  onReplan?: (event: ReplanEvent) => Promise<false | { done: Promise<unknown> }>;
   /** Credential store the notify webhook URL is read from (per fire); defaults to the file store at the default path. Tests inject. */
   credentialStore?: Pick<CredentialStore, "read">;
   /** Fetch used for notify webhook POSTs; defaults to the global fetch at call time. Tests inject a stub. */
@@ -1229,6 +1231,15 @@ export interface RaiseEvent {
   details: string;
   /** The inbox item of the raise. */
   itemId: string;
+}
+
+/** Evidence for one coalesced hidden Architect replan turn. */
+export interface ReplanEvent {
+  graph: string;
+  graphVersion: number;
+  completed: Array<{ node: string; seq: number; title: string; summary: string; outputFiles: string[] }>;
+  waiting: string[];
+  proposals: NodeProposalRec[];
 }
 
 /** An action of the Architect to record and announce. */
@@ -1273,6 +1284,7 @@ export interface RunApi {
   watchActions(name: string, listener: (action: ArchitectAction) => void): () => void;
   /** Queue hidden Architect turns for raises that have not been routed yet. Normally automatic. */
   dispatchRaises(name: string): Promise<void>;
+  dispatchReplans(name: string): Promise<void>;
   /**
    * Forget a graph's run state (graph deletion): stop its scheduler and node sessions, then retire its run, lock and
    * node-index documents so a NEW graph of the same name starts clean (no stale status, inbox or node sessions).
@@ -1715,6 +1727,7 @@ export function createRunEngine(opts: RunEngineOptions): {
   /** Wake (or recreate) the durable scheduler after an outside change to node statuses. */
   async function wakeRun(name: string): Promise<void> {
     await dispatchRaises(name).catch(() => {}); // a raise goes to the Architect before anything else happens
+    await dispatchReplans(name).catch(() => {});
     const doc = await readRun(name);
     if (!doc || doc.status === "paused" || doc.status === "finished") return;
     if (!doc.runTaskId || (await taskState(doc.runTaskId)) !== "live") {
@@ -2053,6 +2066,8 @@ export function createRunEngine(opts: RunEngineOptions): {
   // ---- Architect hand-off: raises, action log ---------------------------------------------
 
   const actionListeners = new Map<string, Set<(a: ArchitectAction) => void>>();
+  /** Startup recovered an active durable replan; its original hidden turn did not survive. */
+  const recoveredReplans = new Set<string>();
   const MAX_ACTIONS = 200;
 
   async function recordAction(name: string, input: ActionInput): Promise<ArchitectAction> {
@@ -2180,6 +2195,27 @@ export function createRunEngine(opts: RunEngineOptions): {
         return true;
       }, ctx).catch(() => true); // fail-open: a lost persist must not swallow the hook
       if (!persisted) return;
+      if (event === "node_done") {
+        const settings = runSettings();
+        const graph = await readGraph(name);
+        const trigger = graph?.nodes.find((node) => node.id === nodeId);
+        const isLoopBody = !!graph && backEdges(graph).some((edge) => loopBody(graph, edge).has(nodeId));
+        if (settings.replanOnDone && trigger && nodeKind(trigger) !== "milestone" && !isLoopBody) {
+          await harness.commit(async (tx) => {
+            const d = await runDoc(tx, name);
+            const completed = d.nodes[nodeId];
+            if (!completed || completed.status !== "done" || completed.seq !== rec.seq) return;
+            const state = d.replan ?? { pending: [], active: null, handled: {}, plans: 0, added: 0 };
+            if (state.handled[nodeId] === rec.seq || state.plans >= settings.maxReplansPerRun ||
+                !Object.values(d.nodes).some((node) => node.status === "waiting")) return;
+            d.replan = {
+              ...state,
+              pending: [...state.pending, { node: nodeId, seq: rec.seq }],
+              handled: { ...state.handled, [nodeId]: rec.seq },
+            };
+          }, ctx);
+        }
+      }
       // Notify webhook, same post-commit + status-guarded + deduped seam as the hooks:
       // the single choke point every markDone site (submit join condition milestone) and
       // every terminal failNode/recordFailure site funnels through. A recordFailure retry
@@ -2263,6 +2299,75 @@ export function createRunEngine(opts: RunEngineOptions): {
           : "The Architect's turn ended without resolving this."))
         .catch(() => {});
     }
+  }
+
+  /** Claim one durable coalesced completion batch and submit a hidden Architect turn. */
+  async function dispatchReplans(name: string): Promise<void> {
+    if (!opts.onReplan || !runSettings().replanOnDone) return;
+    const doc = await readRun(name);
+    const recovering = !!doc?.replan?.active && recoveredReplans.has(name);
+    if (!doc || doc.status !== "running" || !doc.replan?.pending.length || (doc.replan.active && !recovering)) return;
+    if (doc.inbox.some((item) => item.kind === "raise" && !item.resolved && item.to === "architect")) return;
+    const graph = await readGraph(name);
+    if (!graph) return;
+    const claimId = randomUUID();
+    const claimed = await harness.commit(async (tx) => {
+      const d = await runDoc(tx, name);
+      const state = d.replan ?? { pending: [], active: null, handled: {}, plans: 0, added: 0 };
+      if (d.status !== "running" || (state.active && !recovering) || !state.pending.length || state.plans >= runSettings().maxReplansPerRun ||
+          d.inbox.some((item) => item.kind === "raise" && !item.resolved && item.to === "architect")) return null;
+      const batch = [...state.pending];
+      d.replan = { ...state, active: { id: claimId, claimedAt: new Date().toISOString(), attempts: state.active?.attempts ?? 0 }, plans: state.plans + 1 };
+      return batch;
+    }, ctx);
+    if (!claimed) return;
+    recoveredReplans.delete(name);
+    const completed = claimed.flatMap(({ node, seq }) => {
+      const rec = doc.nodes[node];
+      const definition = graph.nodes.find((item) => item.id === node);
+      if (!rec || rec.status !== "done" || rec.seq !== seq || !definition) return [];
+      return [{ node, seq, title: definition.title, summary: String(redactSecrets(rec.summary ?? "")).slice(0, 4_000), outputFiles: rec.outputFiles ?? [] }];
+    });
+    const event: ReplanEvent = {
+      graph: name, graphVersion: graph.version,
+      completed,
+      waiting: graph.nodes.filter((node) => doc.nodes[node.id]?.status === "waiting").map((node) => node.id),
+      proposals: (doc.nodeProposals ?? []).filter((proposal) => proposal.status === "pending").map((proposal) => ({
+        ...proposal,
+        reason: String(redactSecrets(proposal.reason)).slice(0, 500),
+        nodes: proposal.nodes.map((node) => ({
+          ...node, title: String(redactSecrets(node.title)).slice(0, 120), prompt: String(redactSecrets(node.prompt)).slice(0, 8_000),
+        })),
+      })),
+    };
+    const finish = async (keepPending: boolean) => {
+      await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const state = d.replan;
+        if (!state || state.active?.id !== claimId) return;
+        const updated = { ...state, active: null };
+        if (!keepPending) {
+          const done = new Set(claimed.map((entry) => `${entry.node}\0${entry.seq}`));
+          updated.pending = state.pending.filter((entry) => !done.has(`${entry.node}\0${entry.seq}`));
+        }
+        d.replan = updated;
+      }, ctx);
+      if (keepPending) await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const note = "An auto-replan turn timed out; its batch was left queued.";
+        if (!d.notes.includes(note)) d.notes.push(note);
+      }, ctx).catch(() => {});
+      else void dispatchReplans(name).catch(() => {});
+    };
+    // Do not hold the run scheduler (or a node's submit_output tool call) while the Architect
+    // admits its hidden turn. The durable active claim prevents another batch from dispatching.
+    void new Promise<void>((resolve) => setImmediate(resolve)).then(async () => {
+      const handle = await opts.onReplan!(event).catch(() => false as const);
+      if (handle === false) { await finish(false); return; }
+      await raceTimeout(handle.done.catch(() => {}), ARCHITECT_TURN_TIMEOUT_MS, true)
+        .then((settled) => finish(settled === null))
+        .catch(() => finish(true));
+    }).catch(() => finish(true));
   }
 
   async function raiseNode(name: string, nodeId: string, kind: RaiseKind, details: string, seq: number, rejectedReview?: NodeRunRec["rejectedReview"]) {
@@ -6104,6 +6209,7 @@ Do the work now.`;
 
     recordAction,
     dispatchRaises,
+    dispatchReplans,
 
     watchActions(name, listener) {
       let set = actionListeners.get(name);
@@ -6310,6 +6416,26 @@ Do the work now.`;
           // can resume a run whose lanes and branches are already gone.
           if (doc?.cleanup) { await recoverCleanup(name, doc); continue; }
           const graph = await readGraph(name);
+          if (doc?.status === "running" && doc.replan?.active) {
+            const shouldResume = await harness.commit(async (tx) => {
+              const d = await runDoc(tx, name);
+              const state = d.replan;
+              if (!state?.active) return false;
+              const attempts = state.active.attempts + 1;
+              if (attempts >= 2) {
+                d.replan = { ...state, active: null, pending: [] };
+                const note = "An auto-replan batch was dropped after two server restarts while its Architect turn was active.";
+                if (!d.notes.includes(note)) d.notes.push(note);
+                return false;
+              }
+              d.replan = { ...state, active: { ...state.active, attempts } };
+              return true;
+            }, ctx);
+            if (shouldResume) {
+              recoveredReplans.add(name);
+              void dispatchReplans(name).catch(() => {});
+            }
+          }
           for (const rec of Object.values(doc?.nodes ?? {})) if (rec.milestoneResolver) liveResolverDirs.add(rec.milestoneResolver.parentDir);
           // The Architect's background turn did not survive the restart: those raises are the user's now.
           for (const item of doc?.inbox ?? []) if (item.kind === "raise" && !item.resolved && item.to === "architect") {
@@ -6347,7 +6473,12 @@ Do the work now.`;
               }
             }
           }
-          if (doc && graph) doc = (await reconcileSubgraphDoc(name)) ?? doc;
+          if (doc && graph) {
+            const currentDoc = doc;
+            if (currentDoc.status === "running" && graph.nodes.some((node) => !currentDoc.nodes[node.id]))
+              await this.syncGraph(name).catch(() => {});
+            doc = (await reconcileSubgraphDoc(name)) ?? doc;
+          }
           if (!doc || doc.status !== "running" || !graph || await unrunnableReason(name)) {
             if (doc?.status === "paused") {
               for (const rec of Object.values(doc.nodes)) if (rec.status === "waiting" && !rec.submitted && rec.conversationId !== null) {

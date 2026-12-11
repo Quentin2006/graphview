@@ -13,6 +13,7 @@ import { createApp } from "../app.ts";
 import { createEditGraphHandler, writeArchitect } from "../architect.ts";
 import { FileCredentialStore, writeNotifyWebhookUrl } from "./credentials.ts";
 import { drainNotifyWebhooksForTests } from "./run.ts";
+import { setRunSettings } from "./settings.ts";
 import { agent, deliveryFixture, edge, graphOf, until } from "../testing/delivery.ts";
 import { directiveModels } from "./directive-model.ts";
 import { projectDataDir } from "./paths.ts";
@@ -26,6 +27,7 @@ afterEach(async () => {
   if (dataDir) rmSync(dataDir, { recursive: true, force: true });
   dataDir = undefined;
   delete process.env.GRAPHVIEW_DATA_DIR;
+  setRunSettings(undefined);
 });
 
 const textOf = (c: unknown): string => typeof c === "string" ? c : Array.isArray(c) ? c.map((p: any) => (p?.type === "text" ? p.text : "")).join("") : "";
@@ -94,6 +96,14 @@ it("a raise queues a hidden background turn to the Architect and holds only that
   expect(after.nodes.bad.status).toBe("held");
   expect(after.actions?.find((a) => a.tool === "notify_user")).toMatchObject({ title: expect.stringContaining("bad") });
 });
+
+it("does not queue auto-replan turns when the setting is off", async () => {
+  const t = await setup(graphOf([agent("first", "WRITE first.txt|done; SUBMIT", ["first.txt"]), agent("next", "WRITE next.txt|done; SUBMIT", ["next.txt"])]));
+  setRunSettings({ replanOnDone: false });
+  await t.fixture.start();
+  await t.fixture.done();
+  expect(t.seen.some((s) => s.includes("auto-replan"))).toBe(false);
+}, 20_000);
 
 it("terminal attention does not double-fire while the Architect still holds the raise", async () => {
   const cfg = mkdtempSync(join(tmpdir(), "gv-architect-cfg-"));

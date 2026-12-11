@@ -40,13 +40,14 @@ const laneInspection = (published: LaneInspection["published"]): LaneInspection 
 // ---- fakes ---------------------------------------------------------------------------------------------------
 
 type Handler = (arg: never) => Promise<void> | void;
-function fakeContext() {
+function fakeContext(cookies: (url: string) => Array<{ name: string; value: string }> = () => []) {
   const routes: Handler[] = [];
   const sockets: Handler[] = [];
   const ctx = {
     route: async (_url: unknown, h: Handler) => { routes.push(h); },
     routeWebSocket: async (_url: unknown, h: Handler) => { sockets.push(h); },
-  } as unknown as Pick<BrowserContext, "route" | "routeWebSocket">;
+    cookies: async (url: string) => cookies(url),
+  } as unknown as Pick<BrowserContext, "route" | "routeWebSocket" | "cookies">;
   return { ctx, routes, sockets };
 }
 
@@ -237,6 +238,30 @@ describe("lockOrigin", () => {
     expect([...lock.blockedUrls()]).toEqual(["http://127.0.0.1:3001/escape"]);
   });
 
+  it("recomputes the Cookie header per hop from the jar instead of replaying the original", async () => {
+    const jar: Record<string, Array<{ name: string; value: string }>> = {
+      "http://127.0.0.1:3000/a": [{ name: "first", value: "a" }],
+      "http://127.0.0.1:3000/b": [{ name: "first", value: "a" }, { name: "hop", value: "1" }],
+    };
+    const { ctx, routes } = fakeContext((url) => jar[url] ?? []);
+    await lockOrigin(ctx, "http://127.0.0.1:3000");
+    const hops: Record<string, unknown> = { "http://127.0.0.1:3000/a": redirect("/b"), "http://127.0.0.1:3000/b": ok };
+    const sent: Array<string | undefined> = [];
+    const route = {
+      request: () => ({ url: () => "http://127.0.0.1:3000/a", method: () => "GET", postDataBuffer: () => null, headers: () => ({ cookie: "first=a" }) }),
+      fetch: async (o: { url?: string; headers?: Record<string, string> } = {}) => {
+        const u = o.url ?? "http://127.0.0.1:3000/a";
+        sent.push(o.headers?.cookie);
+        return hops[u];
+      },
+      fulfill: async () => { /* done */ },
+      continue: async () => { /* not reached */ },
+      abort: async () => { /* fallback */ },
+    };
+    await routes[0]!(route as never);
+    expect(sent).toEqual([undefined, "first=a; hop=1"]);
+  });
+
   it("fulfills the final response of an on-origin chain", async () => {
     const { ctx, routes } = fakeContext();
     await lockOrigin(ctx, "http://127.0.0.1:3000");
@@ -280,7 +305,7 @@ describe("lockOrigin", () => {
       const keeps = status === 307 || status === 308;
       expect(calls, String(status)).toEqual([
         "http://127.0.0.1:3000/a POST payload original",
-        keeps ? "http://127.0.0.1:3000/b POST payload original" : "http://127.0.0.1:3000/b GET  (none)",
+        keeps ? "http://127.0.0.1:3000/b POST payload content-length,content-type" : "http://127.0.0.1:3000/b GET  (none)",
         "fulfilled",
       ]);
     }
@@ -490,6 +515,41 @@ describe("real browser smoke", () => {
     } finally {
       await new Promise<void>((done) => target.close(() => done()));
       await new Promise<void>((done) => cdn.close(() => done()));
+    }
+  }, 60_000);
+
+  // A hop fetch replays the original request's Cookie header, so a cookie a redirect hop set never reached the
+  // next hop even though the context jar had it.
+  it.skipIf(!realChromium)("sends a cookie set by a redirect hop to the next hop", async () => {
+    let landed: string | undefined;
+    const target = createServer((req, res) => {
+      const url = req.url ?? "";
+      if (url.startsWith("/start")) { res.statusCode = 302; res.setHeader("location", "/mid"); res.end(); return; }
+      if (url.startsWith("/mid")) {
+        res.statusCode = 302;
+        res.setHeader("location", "/landed");
+        res.setHeader("set-cookie", "hop=1; Path=/");
+        res.end();
+        return;
+      }
+      landed = req.headers.cookie;
+      res.setHeader("content-type", "text/html");
+      res.end("<title>landed</title>");
+    });
+    await new Promise<void>((ready) => target.listen(0, "127.0.0.1", ready));
+    const port = (target.address() as AddressInfo).port;
+    const browser = await chromium.launch({ executablePath: findChromium() ?? chromium.executablePath(), headless: true, args: [...BASE_LAUNCH_ARGS] });
+    try {
+      const context = await browser.newContext();
+      await context.addCookies([{ name: "first", value: "a", domain: "127.0.0.1", path: "/" }]);
+      await lockOrigin(context, `http://127.0.0.1:${port}`);
+      const page = await context.newPage();
+      await page.goto(`http://127.0.0.1:${port}/start`, { waitUntil: "networkidle" });
+      expect(landed).toContain("first=a");
+      expect(landed).toContain("hop=1");
+    } finally {
+      await browser.close();
+      await new Promise<void>((done) => target.close(() => done()));
     }
   }, 60_000);
 });

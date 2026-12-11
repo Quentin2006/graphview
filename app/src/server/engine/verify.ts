@@ -181,7 +181,7 @@ export const MAX_REDIRECTS = 10;
  * `maxRedirects: 0` and its hop walked here: each next URL is checked against the allowlist before it is fetched.
  */
 export async function lockOrigin(
-  context: Pick<BrowserContext, "route" | "routeWebSocket">, targetOrigin: string,
+  context: Pick<BrowserContext, "route" | "routeWebSocket" | "cookies">, targetOrigin: string,
 ): Promise<OriginLock> {
   let blocked = 0;
   const blockedUrls = new Set<string>();
@@ -219,7 +219,12 @@ export async function lockOrigin(
       }
       url = next;
       try {
-        response = await route.fetch({ maxRedirects: 0, url: next, ...overrides });
+        // A hop fetch replays the original request's Cookie header, so a cookie an earlier hop set (the jar has
+        // it: route.fetch stores Set-Cookie) would never be sent. Recompute it per hop from the shared jar.
+        const headers: Record<string, string> = { ...(overrides.headers ?? request.headers()) };
+        const cookie = (await context.cookies(next)).map((c) => `${c.name}=${c.value}`).join("; ");
+        if (cookie) headers.cookie = cookie; else delete headers.cookie;
+        response = await route.fetch({ maxRedirects: 0, url: next, ...overrides, headers });
       } catch {
         await route.continue({ url }).catch(() => {});
         return;

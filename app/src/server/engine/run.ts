@@ -13,6 +13,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-durable/tools";
 import picomatch from "picomatch";
+import { OutputTail } from "./outputtail.ts";
 import { runSettings } from "./settings.ts";
 import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
 import { backEdges, effectiveIsolation, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
@@ -1745,7 +1746,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       const exited = new Promise<void>((r) => { resolveExited = r; });
       const group = { stop: () => {}, exited };
       const tailBytes = 64 * 1024;
-      let out = Buffer.alloc(0);
+      const out = new OutputTail(tailBytes);
       let childError = "";
       let settled = false;
       let killed = false;
@@ -1755,9 +1756,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       let exitPoll: NodeJS.Timeout | undefined;
       const append = (data: Buffer | string) => {
         if (typeof data === "string") loginOutput?.(data);
-        const chunk = typeof data === "string" ? Buffer.from(data) : data;
-        const bytes = chunk.length > tailBytes ? chunk.subarray(-tailBytes) : chunk;
-        out = out.length === 0 ? Buffer.from(bytes) : Buffer.concat([out, bytes]).subarray(-tailBytes);
+        out.append(typeof data === "string" ? Buffer.from(data) : data);
       };
       const confirmExit = (): boolean => {
         if (groupAlive(pid)) return false;
@@ -1766,7 +1765,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         return true;
       };
       const decodeTail = (extra: string): string => {
-        const bytes = Buffer.concat([out, Buffer.from(extra)]).subarray(-tailBytes);
+        const bytes = Buffer.concat([out.bytes(), Buffer.from(extra)]).subarray(-tailBytes);
         let start = 0;
         while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start++; // skip a cut UTF-8 sequence
         return bytes.subarray(start).toString("utf8");

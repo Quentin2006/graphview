@@ -41,6 +41,17 @@ describe("continue graph API", () => {
     expect((await (await app.request("/api/graphs")).json() as any[]).find((g) => g.name === "child").continuedFrom.parent.runId).toBe("run-1");
   });
 
+  it("never deletes an existing entry when the child directory cannot be created", async () => {
+    // A file (not a graph folder) already holds the child name: mkdir fails, and the catch must not
+    // remove what it did not create.
+    await writeFile(join(dir, ".graph", "child"), "user work");
+    const response = await app.request("/api/graphs/source/continue", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ newName: "child" }),
+    });
+    expect(response.status).toBe(500);
+    expect(await readFile(join(dir, ".graph", "child"), "utf8")).toBe("user work");
+  });
+
   it("starts when requested and validates ids", async () => {
     const response = await app.request("/api/graphs/source/continue", {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ start: true }),

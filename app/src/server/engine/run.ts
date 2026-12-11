@@ -5721,37 +5721,63 @@ Do the work now.`;
       if ((await readRun(name))?.runTaskId) return { ok: false, error: "the child graph already has a run" };
       const graph = await readGraph(name);
       if (!graph) return { ok: false, error: `no such graph "${name}"` };
-      const firstTip = seeds.at(-1)?.sha;
-      const rootSha = firstTip ?? base?.graphStart ?? base?.baseCommit;
+      // No seeds matches every tip; a seeded run with nothing to merge is refused instead.
+      const tips = [...new Set(seeds.map((s) => s.sha))];
+      if (!tips.length && seeds.length) return { ok: false, error: "the source run has no usable base commit" };
+      const rootSha = tips[0] ?? base?.graphStart ?? base?.baseCommit;
       if (!rootSha || !/^[0-9a-f]{40,64}$/.test(rootSha)) return { ok: false, error: "the source run has no usable base commit" };
-      const root = await ensureGraphBranchAt({ hostRepo: projectDir, graph: name, sha: rootSha, runner: gitRunner });
-      if (!root.ok) return root;
-      for (const seed of seeds) {
-        const branch = `gv/${name}/seed/${seed.node}`;
-        const made = await gitRunner(["branch", "--force", branch, seed.sha], projectDir);
-        if (!made.ok) return { ok: false, error: `could not create seed branch for "${seed.node}": ${made.stderr.trim() || made.stdout.trim()}` };
-      }
-      await harness.commit(async (tx) => {
-        const doc = await runDoc(tx, name);
-        if (doc.runTaskId) throw new Error("the child graph already has a run");
-        doc.lineage = plain(lineage);
-        doc.graphBranch = root.branch;
-        doc.baseBranch = base?.baseBranch ?? null;
-        doc.baseCommit = base?.baseCommit ?? rootSha;
-        doc.graphStart = rootSha;
-        for (const seed of seeds) {
-          const node = graph.nodes.find((n) => n.id === seed.node);
-          if (!node) continue;
-          const rec = newNodeRec(node);
-          rec.status = "done"; rec.finishedAt = new Date().toISOString(); rec.summary = seed.summary;
-          rec.outputFiles = seed.outputFiles; rec.route = seed.route; rec.routeReason = seed.routeReason;
-          if (seed.usageArchived) rec.usageArchived = plain(seed.usageArchived);
-          rec.acceptedSha = seed.sha; rec.defHash = seed.defHash; rec.branch = `gv/${name}/seed/${seed.node}`;
-          rec.origin = { kind: "continued", graph: lineage.parent!.graph, runId: lineage.parent!.runId, node: seed.node, sha: seed.sha };
-          doc.nodes[seed.node] = rec;
+      const created: string[] = [];
+      // Seed refs are created only after the doc commit, and undone on a later failure: a later graph
+      // of the same name must never inherit them. The graph branch is merged once all tips exist.
+      // Only the refs this call made: a graph branch left by an earlier run is never discarded.
+      const discard = async () => {
+        for (const ref of created.splice(0)) {
+          const removed = await gitRunner(["update-ref", "-d", ref], projectDir);
+          if (!removed.ok) console.warn(`[graphview] graph "${name}": could not remove ${ref} after a failed continue: ${removed.stderr.trim() || removed.stdout.trim()}`);
         }
-        if (dropped.length) doc.notes.push(`Continue seeded ${seeds.length} node(s); dropped after the first incomplete or edited result: ${dropped.join(", ")}.`);
-      }, ctx);
+      };
+      try {
+        // The doc commit comes first so a failure here leaves no refs behind.
+        await harness.commit(async (tx) => {
+          const doc = await runDoc(tx, name);
+          if (doc.runTaskId) throw new Error("the child graph already has a run");
+          doc.lineage = plain(lineage);
+          doc.graphBranch = graphBranchOf(name);
+          doc.baseBranch = base?.baseBranch ?? null;
+          doc.baseCommit = base?.baseCommit ?? rootSha;
+          doc.graphStart = rootSha;
+          for (const seed of seeds) {
+            const node = graph.nodes.find((n) => n.id === seed.node);
+            if (!node) continue;
+            const rec = newNodeRec(node);
+            rec.status = "done"; rec.finishedAt = new Date().toISOString(); rec.summary = seed.summary;
+            rec.outputFiles = seed.outputFiles; rec.route = seed.route; rec.routeReason = seed.routeReason;
+            if (seed.usageArchived) rec.usageArchived = plain(seed.usageArchived);
+            rec.acceptedSha = seed.sha; rec.defHash = seed.defHash; rec.branch = `gv/${name}/seed/${seed.node}`;
+            rec.origin = { kind: "continued", graph: lineage.parent!.graph, runId: lineage.parent!.runId, node: seed.node, sha: seed.sha };
+            doc.nodes[seed.node] = rec;
+          }
+          if (dropped.length) doc.notes.push(`Continue seeded ${seeds.length} node(s); dropped after the first incomplete or edited result: ${dropped.join(", ")}.`);
+        }, ctx);
+        for (const seed of seeds) {
+          const branch = `gv/${name}/seed/${seed.node}`;
+          const made = await gitRunner(["branch", "--force", branch, seed.sha], projectDir);
+          if (!made.ok) { await discard(); return { ok: false, error: `could not create seed branch for "${seed.node}": ${made.stderr.trim() || made.stdout.trim()}` }; }
+          created.push(headRef(branch));
+        }
+        // Parallel seeded branches leave sibling work out of any single tip: start the graph branch
+        // from the base and merge every seed tip into it.
+        const started = await ensureGraphBranchAt({ hostRepo: projectDir, graph: name, sha: rootSha, runner: gitRunner });
+        if (!started.ok) { await discard(); return started; }
+        created.push(headRef(started.branch));
+        for (const sha of tips) {
+          const merged = await mergeIntoTarget({ hostRepo: projectDir, head: sha, target: started.branch, runner: gitRunner });
+          if (!merged.ok) { await discard(); return { ok: false, error: `could not seed the graph branch from ${sha.slice(0, 12)}: ${[merged.error, ...merged.conflicted].join("\n")}` }; }
+        }
+      } catch (e) {
+        await discard();
+        throw e;
+      }
       forgetSidebarMiss(name);
       return { ok: true };
     },
@@ -6481,6 +6507,18 @@ Do the work now.`;
       const removed = Object.keys(doc.nodes).filter((id) => !inGraph.has(id));
       const added = graph.nodes.filter((n) => !doc.nodes[n.id]).map((n) => n.id);
       const downgraded: string[] = [];
+      const loops = new Set(backEdges(graph));
+      const reachesFrom = (ancestor: string, id: string): boolean => {
+        if (ancestor === id) return false;
+        const seen = new Set<string>();
+        const visit = (at: string): boolean => {
+          if (at === ancestor) return true;
+          if (seen.has(at)) return false;
+          seen.add(at);
+          return graph.edges.some((e) => !loops.has(e) && e.to === at && visit(e.from));
+        };
+        return visit(id);
+      };
       // Stop deleted nodes first so none finishes into a node that no longer exists.
       for (const id of removed) {
         markSuperseded(name, id, doc.nodes[id]!.seq);
@@ -6493,6 +6531,13 @@ Do the work now.`;
           const rec = d.nodes[node.id];
           if (!rec) { d.nodes[node.id] = newNodeRec(node); continue; }
           if (rec.status === "done" && rec.origin?.kind === "continued" && !seededOutputsCovered(node, rec.outputFiles)) {
+            downgraded.push(node.id);
+            rec.status = "waiting"; rec.finishedAt = null; rec.summary = null; rec.outputFiles = null;
+            rec.route = null; rec.routeReason = null; rec.branch = null; rec.acceptedSha = null; rec.origin = null;
+          }
+          // The run is auto-woken after a downgrade, so a seeded descendant must not be left done: its
+          // rerun ancestor could be merged into the child lane on top of the stale seeded branch.
+          if (rec.status === "done" && rec.origin?.kind === "continued" && downgraded.some((id) => reachesFrom(id, node.id))) {
             downgraded.push(node.id);
             rec.status = "waiting"; rec.finishedAt = null; rec.summary = null; rec.outputFiles = null;
             rec.route = null; rec.routeReason = null; rec.branch = null; rec.acceptedSha = null; rec.origin = null;

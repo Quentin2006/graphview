@@ -671,9 +671,11 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
           const checked = validateGraph({ ...source, name: newName });
           if (!checked.ok || !checked.graph) return c.json({ errors: checked.ok ? ["invalid source graph"] : checked.errors }, 400);
           const childDir = join(projectDir, ".graph", newName);
+          let created = false;
           try {
             await mkdir(join(projectDir, ".graph"), { recursive: true });
-            await mkdir(childDir);
+            await mkdir(childDir); // non-recursive: an existing destination is an error, never an overwrite
+            created = true;
             await writeAtomic(join(childDir, "graph.json"), JSON.stringify(checked.graph, null, 2) + "\n");
             const lineage = { parent: { graph: name, runId: from.runId, ...(input.fromNode ? { fromNode: input.fromNode } : {}) } };
             await writeAtomic(metaPath(newName), JSON.stringify({ title: humanizeGraphId(newName), lineage }, null, 2) + "\n");
@@ -687,7 +689,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
             }
             return c.json({ name: newName, seeded: seeded.seeded, dropped: seeded.dropped, started, lineage }, 201);
           } catch (e) {
-            await rm(childDir, { recursive: true, force: true }).catch(() => {});
+            if (created) await rm(childDir, { recursive: true, force: true }).catch(() => {});
             return c.json({ errors: [`could not continue the graph: ${(e as Error).message}`] }, 500);
           }
         });

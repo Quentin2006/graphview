@@ -204,6 +204,9 @@ function run(cmd: string, args: string[], opts: { cwd?: string; input?: string; 
     child.stderr.on("data", (c: Buffer) => { err = Buffer.concat([err, c]).subarray(-OUTPUT_TAIL); });
     child.once("error", (e) => { err = Buffer.from(e.message); finish(false, 127); });
     child.once("close", (code) => finish(code === 0, code ?? 1));
+    // A child that exits before reading stdin (e.g. `git --version`) makes end() emit EPIPE;
+    // the close/error handlers above still settle the promise, so the pipe error is not fatal.
+    child.stdin.on("error", () => {});
     child.stdin.end(opts.input ?? "");
   });
 }

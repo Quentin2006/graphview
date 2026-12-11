@@ -175,6 +175,9 @@ export const RUN_NUMBER_SPECS = {
   maxAttachments: { default: 5, min: 1, max: 20, label: "Screenshots per Architect message" },
   // automations (per-automation daily fire cap; 0 blocks every fire as skipped-cap)
   automationMaxRunsPerDay: { default: 20, min: 0, max: 1000, label: "Automations: max fires per day per automation" },
+  // repo steward (counts LLM scans, not deterministic scans; 0 = never run the LLM turn)
+  stewardMaxScansPerDay: { default: 4, min: 0, max: 100, label: "Steward: max LLM scans per day per project" },
+  stewardTimeoutSec: { default: 900, min: 60, max: 3600, unit: "seconds", label: "Steward: turn timeout" },
   // token budgets (graph totals across nodes; 0 = off, warn never pauses, stop pauses at settle boundaries)
   tokenWarnAt: { default: 0, min: 0, max: 1_000_000_000, unit: "tokens", label: "Tokens: warn at (whole graph)" },
   tokenStopAt: { default: 0, min: 0, max: 1_000_000_000, unit: "tokens", label: "Tokens: stop graph at (whole graph)" },

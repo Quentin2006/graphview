@@ -117,6 +117,7 @@ Graphs may contain cycles, constrained as follows:
 
 When a back edge is taken:
 - Every node on the path from target to condition (the **loop body**) resets to `waiting`; seq increments.
+- A route may also fan out to a forward edge: the condition then stays `done` with that route until the forward targets start, and only then resets into the next pass. The forward branch runs from the pass that chose the route, unless that pass exhausts the loop budget: a `loop-exhausted` raise holds the condition instead, so the forward branch waits for the Retry.
 - Each body node's conversation is **compacted** (pi-durable), then re-prompted with: last summary/outputs, the condition's `reason` field, fresh upstream handoffs.
 - Each back edge carries a **pass counter** (stored in condition run state); increments each loop fire.
 - Loop counters feed into raising (§4): when a back edge's pass count reaches or exceeds `loopBudget`, the condition is raised (`loop-exhausted`) — including on a later pass after a Retry or after `loopBudget` is lowered mid-run. The loop budget is separate from `raiseAfter` (the check-failure limit).

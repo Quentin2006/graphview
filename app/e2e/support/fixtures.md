@@ -10,7 +10,7 @@
 | `qa-stable-run` | Independent `stable` completion and `held` check failure/retry behavior converge at `review`. |
 | `qa-question` | `asker` asks **“Which colour?”** with `blue` / `red` options and writes `ask.md`; `answer` writes Markdown. |
 | `qa-retry` | Fixed marker output check fails once and passes after retry. |
-| `qa-loop` | `gate` routes `pass → finish` or `again → build` (back edge); the deterministic default is `pass`. |
+| `qa-loop` | `gate` routes `again → build` (back edge) once, then `pass → finish`; the looped `build` plan replays on the second pass. |
 | `qa-skip-convergence` | `gate` routes `pass → finish` or `skip → converge`; `seed` and the optional result converge. |
 | `qa-merge-all` | Two seed-forked branches converge through `merge` (`merge-all`). |
 | `qa-pick` | Two fork groups exercise `agent-pick` (criteria: prefer concise candidate) and `user-pick`; separate candidate files avoid cross-branch path collisions. |

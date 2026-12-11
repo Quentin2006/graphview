@@ -32,6 +32,9 @@ describe("steward config validation", () => {
     expect(checkStewardConfig({ ...config, model: "/claude" })).not.toEqual([]);
     expect(checkStewardConfig({ ...config, model: "anthropic/" })).not.toEqual([]);
     expect(checkStewardConfig({ ...config, model: " / " })).not.toEqual([]);
+    expect(checkStewardConfig({ ...config, model: "anthropic/claude sonnet" })).not.toEqual([]);
+    expect(checkStewardConfig({ ...config, model: "anthropic /claude" })).not.toEqual([]);
+    expect(checkStewardConfig({ ...config, model: "anthropic/ claude" })).not.toEqual([]);
     expect(checkStewardConfig({ ...config, checks: [] })).not.toEqual([]);
     expect(checkStewardConfig({ ...config, checks: ["nope"] })).not.toEqual([]);
     expect(checkStewardConfig({ ...config, checks: ["git-dirty", "git-dirty"] })).not.toEqual([]);
@@ -111,6 +114,7 @@ describe("dismissal and finding details", () => {
   it("strips C1, format and bidi characters", () => {
     expect(stewardDetail("a\u0085b\u007fc")).toBe("a b c");
     expect(stewardDetail("a\u200bb\u202ec\u2066d\uFEFFe")).toBe("a b c d e");
+    expect(stewardDetail("a\u2028b\u2029c")).toBe("a b c");
   });
 
   it("truncates at code-point boundaries, never inside a surrogate pair", () => {

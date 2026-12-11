@@ -120,8 +120,8 @@ export function checkStewardConfig(input: unknown): string[] {
 
   if (input.model !== undefined) {
     const ref = typeof input.model === "string" ? splitModelRef(input.model) : undefined;
-    if (!ref || !ref.provider.trim() || !ref.id.trim())
-      errors.push('model must be a non-empty "provider/model" string');
+    if (!ref || /\s/.test(ref.provider) || /\s/.test(ref.id))
+      errors.push('model must be a non-empty "provider/model" string without whitespace');
   }
 
   const t = input.threshold;
@@ -132,9 +132,9 @@ export function checkStewardConfig(input: unknown): string[] {
   return errors;
 }
 
-/** One-line finding detail: control/format/bidi characters stripped, capped at STEWARD_MAX_DETAIL code points. */
+/** One-line finding detail: control/format/bidi/separator characters stripped, capped at STEWARD_MAX_DETAIL code points. */
 export function stewardDetail(text: string): string {
-  const cleaned = text.replace(/[\p{Cc}\p{Cf}]+/gu, " ").trim();
+  const cleaned = text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").trim();
   // Array.from iterates code points, so truncation never splits a surrogate pair.
   return Array.from(cleaned).slice(0, STEWARD_MAX_DETAIL).join("");
 }

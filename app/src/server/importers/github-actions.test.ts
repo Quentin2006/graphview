@@ -102,7 +102,19 @@ describe("GitHub Actions importer", () => {
   it("rejects needs cycles and duplicate YAML keys", () => {
     const cycle = "jobs:\n  a:\n    needs: b\n  b:\n    needs: a\n";
     expect(codes(convertGithubActions(cycle))).toContain("needs-cycle");
-    expect(convertGithubActions("jobs: {}\njobs: {}").graph).toBeNull();
+    const dup = convertGithubActions("jobs: {}\njobs: {}");
+    expect(dup.graph).toBeNull();
+    expect(dup.errors[0]).toContain('duplicate key "jobs"');
+  });
+
+  it("checks large key maps in linear time", () => {
+    // A map near the 20k parsed-value cap: yaml's own uniqueKeys check takes seconds here.
+    const many = "jobs:\n  test:\n    steps: []\nmeta:\n" + Array.from({ length: 19_000 }, (_, i) => "  k" + i + ": " + i).join("\n");
+    const start = performance.now();
+    const r = convertGithubActions(many);
+    const elapsed = performance.now() - start;
+    expect(r.errors).toEqual([]);
+    expect(elapsed).toBeLessThan(1500);
   });
 
   it("enforces byte and parsed-source caps", () => {

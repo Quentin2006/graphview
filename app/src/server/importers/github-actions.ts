@@ -1,4 +1,4 @@
-import { parseDocument } from "yaml";
+import { isMap, isScalar, isSeq, parseDocument } from "yaml";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import { validateGraph } from "../../shared/validate.ts";
 import { sanitizeName, unreservedSlug } from "../engine/titles.ts";
@@ -15,6 +15,32 @@ const str = (v: unknown): string => typeof v === "string" ? v : "";
 const stringify = (v: unknown): string => typeof v === "string" ? v : JSON.stringify(v) ?? String(v);
 const secretKey = (s: string): boolean => /secret|token|password|passwd|credential|private.?key|api.?key/i.test(s);
 const redactValue = (s: string): string => redactText(s).replace(/\$\{\{\s*secrets\.([A-Za-z0-9_]+)\s*\}\}/g, "[configure secret $1 in Graphview]");
+/**
+ * The first duplicate mapping key, found in one pass over the composed tree. yaml's own
+ * uniqueKeys check compares each key against every earlier pair (quadratic on big maps).
+ * Matches its equality: scalar keys by value, other keys only by node identity. Aliases are
+ * not resolved, so an alias bomb cannot fan this walk out.
+ */
+function duplicateKey(node: unknown): string | null {
+  if (isMap(node)) {
+    const seen = new Set<string>();
+    for (const { key, value } of node.items) {
+      if (isScalar(key)) {
+        const id = typeof key.value + "\u0000" + String(key.value);
+        if (seen.has(id)) return String(key.value);
+        seen.add(id);
+      }
+      const found = duplicateKey(key) ?? duplicateKey(value);
+      if (found !== null) return found;
+    }
+  } else if (isSeq(node)) {
+    for (const item of node.items) {
+      const found = duplicateKey(item);
+      if (found !== null) return found;
+    }
+  }
+  return null;
+}
 function safe(v: unknown): unknown {
   if (Array.isArray(v)) return v.map(safe);
   if (!rec(v)) return typeof v === "string" ? redactValue(v) : v;
@@ -31,10 +57,13 @@ export function convertGithubActions(text: string, options: ConvertOptions = {})
   // parseDocument stops at the second document, unlike parseAllDocuments, which keeps every parsed
   // document in memory before the single-document check can reject the input.
   let doc;
-  try { doc = parseDocument(text, { uniqueKeys: true, prettyErrors: false }); }
+  // uniqueKeys stays off: its check is quadratic on large maps, and duplicateKey below is linear.
+  try { doc = parseDocument(text, { uniqueKeys: false, prettyErrors: false }); }
   catch (e) { return blocked(["the GitHub Actions workflow is not valid YAML: " + (e as Error).message]); }
   if (doc.errors.some(e => e.code === "MULTIPLE_DOCS")) return blocked(["the GitHub Actions workflow must contain exactly one YAML document"]);
   if (doc.errors.length) return blocked(["the GitHub Actions workflow is not valid YAML: " + doc.errors[0]!.message]);
+  const duplicate = duplicateKey(doc.contents);
+  if (duplicate !== null) return blocked(["the GitHub Actions workflow is not valid YAML: duplicate key \"" + duplicate + "\""]);
   let parsed: unknown;
   try { parsed = doc.toJS({ maxAliasCount: MAX_ALIASES }); }
   catch (e) { return blocked(["the GitHub Actions workflow could not be expanded safely: " + (e as Error).message]); }

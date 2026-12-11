@@ -175,9 +175,18 @@ export const RUN_NUMBER_SPECS = {
   maxAttachments: { default: 5, min: 1, max: 20, label: "Screenshots per Architect message" },
   // automations (per-automation daily fire cap; 0 blocks every fire as skipped-cap)
   automationMaxRunsPerDay: { default: 20, min: 0, max: 1000, label: "Automations: max fires per day per automation" },
+  // repo steward (counts LLM scans, not deterministic scans; 0 = never run the LLM turn)
+  stewardMaxScansPerDay: { default: 4, min: 0, max: 100, label: "Steward: max LLM scans per day per project" },
+  stewardTimeoutSec: { default: 900, min: 60, max: 3600, unit: "seconds", label: "Steward: turn timeout" },
   // token budgets (graph totals across nodes; 0 = off, warn never pauses, stop pauses at settle boundaries)
   tokenWarnAt: { default: 0, min: 0, max: 1_000_000_000, unit: "tokens", label: "Tokens: warn at (whole graph)" },
   tokenStopAt: { default: 0, min: 0, max: 1_000_000_000, unit: "tokens", label: "Tokens: stop graph at (whole graph)" },
+  // self-extending graphs (all guarded by their own boolean toggle; 0 disables a dimension even with the toggle on)
+  maxReplansPerRun: { default: 12, min: 0, max: 100, label: "Auto-replans per run" },
+  maxAddedNodesPerReplan: { default: 3, min: 0, max: 20, label: "Nodes added per replan" },
+  maxAddedNodesPerRun: { default: 10, min: 0, max: 100, label: "Nodes added per run" },
+  maxNodeProposalsPerNode: { default: 2, min: 0, max: 10, label: "Node proposals per node" },
+  maxNodeProposalsPerRun: { default: 10, min: 0, max: 100, label: "Node proposals per run" },
   // remote workers: how many times a lost worker re-queues its lane before the node goes to the inbox
   workerLossMaxRequeues: { default: 3, min: 0, max: 20, label: "Workers: re-queue a lost lane at most N times" },
 } as const satisfies Record<string, NumberSpec>;
@@ -195,26 +204,35 @@ export const PUBLISHED_PORTS_BOUNDS = { maxCount: 50, min: 1024, max: 65535 } as
 export type RunSettings = { [K in RunNumberKey]: number } & {
   /** A merge into the base branch waits for the user in the inbox. */
   mergeNeedsApproval: boolean;
+  /** The Architect may replan the remaining graph after a node completes. */
+  replanOnDone: boolean;
+  /** Agent nodes may propose new nodes (the Architect still adopts them). */
+  allowNodeProposals: boolean;
   /** Delay before each automatic resume after a crash or rate limit; its length is the number of resumes. */
   resumeDelaysMs: number[];
   /** Container ports published to the host (127.0.0.1, random host port). */
   publishedPorts: number[];
 };
 
-export const RUN_SETTINGS_KEYS: readonly (keyof RunSettings)[] = [...RUN_NUMBER_KEYS, "mergeNeedsApproval", "resumeDelaysMs", "publishedPorts"];
+export const RUN_SETTINGS_KEYS: readonly (keyof RunSettings)[] = [...RUN_NUMBER_KEYS, "mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "resumeDelaysMs", "publishedPorts"];
 
 export function defaultRunSettings(): RunSettings {
   const out: Record<string, unknown> = {};
   for (const k of RUN_NUMBER_KEYS) out[k] = RUN_NUMBER_SPECS[k].default;
   out.mergeNeedsApproval = true;
+  out.replanOnDone = false;
+  out.allowNodeProposals = false;
   out.resumeDelaysMs = [...DEFAULT_RESUME_DELAYS_MS];
   out.publishedPorts = [...DEFAULT_PUBLISHED_PORTS];
   return out as unknown as RunSettings;
 }
 
+/** Run settings whose value is a boolean. */
+export const RUN_BOOLEAN_KEYS: readonly (keyof RunSettings)[] = ["mergeNeedsApproval", "replanOnDone", "allowNodeProposals"];
+
 /** Why `value` is not a valid value of run setting `key`, or null. */
 export function runSettingProblem(key: keyof RunSettings, value: unknown): string | null {
-  if (key === "mergeNeedsApproval") return typeof value === "boolean" ? null : `${key} must be true or false`;
+  if ((RUN_BOOLEAN_KEYS as readonly string[]).includes(key)) return typeof value === "boolean" ? null : `${key} must be true or false`;
   if (key === "resumeDelaysMs") {
     const b = RESUME_DELAYS_BOUNDS;
     if (!Array.isArray(value) || value.length < b.minCount || value.length > b.maxCount || value.some((n) => !Number.isInteger(n) || n < b.min || n > b.max))

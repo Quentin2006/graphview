@@ -48,7 +48,7 @@ import {
   reapStaleContainers, resolveCanonicalMounts, runEphemeralCheck, startLaneContainer, systemPodmanRunner, type BuildRunArgsInput, type CliRunner, type LaneHandle, type LaneInspection,
 } from "./podman.ts";
 import {
-  getNodeFileRoots, nodeEditFile, nodeReadFile, nodeWriteFile, setNodeFileRoots,
+  getNodeFileRoots, nodeEditFile, nodeReadFile, nodeReadFileOrImage, nodeWriteFile, setNodeFileRoots,
 } from "./confined.ts";
 import { projectId } from "./paths.ts";
 import { raise, type RaiseKind } from "./raise.ts";
@@ -543,8 +543,39 @@ export type RunDocState = {
   /** Latched once a token-budget stop has fired for this run doc, so the view stays "stop"
    *  even if the mirrored total later drops (e.g. an archived fold changes). */
   tokenStopLatched?: boolean;
+  /** Coalesced auto-replan batches (optional; older docs have none). */
+  replan?: {
+    /** One entry per completed node batch waiting for an Architect turn. */
+    pending: Array<{ node: string; seq: number }>;
+    /** The batch claimed by the in-flight turn, if any. */
+    active: { id: string; claimedAt: string; attempts: number } | null;
+    /** Node id -> the last completed seq already queued (idempotent enqueue). */
+    handled: Record<string, number>;
+    /** Architect turns claimed, and nodes actually synced into the graph. */
+    plans: number;
+    added: number;
+  };
+  /** Node-authored proposals, capped like the action log (optional; older docs have none). */
+  nodeProposals?: NodeProposalRec[];
   /** Per-"provider/model" quota cooldown end (ISO), keyed by model ref; other providers keep running. */
   providerCooldowns: Record<string, string>;
+};
+
+/** A node proposal's candidate, built by the server from a whitelist (never a full GraphNode). */
+export type ProposedNode = { title: string; prompt: string; inputFiles: string[]; outputFiles: string[] };
+
+/** One recorded node proposal. Text is node-authored and untrusted; only the Architect adopts it. */
+export type NodeProposalRec = {
+  id: string;
+  fromNode: string;
+  proposerSeq: number;
+  baseVersion: number;
+  createdAt: string;
+  reason: string;
+  after: string[];
+  before?: string;
+  nodes: ProposedNode[];
+  status: "pending" | "consumed" | "rejected" | "superseded" | "expired";
 };
 
 export const RunDoc = defineDocFamily<RunDocState, string>({
@@ -552,6 +583,37 @@ export const RunDoc = defineDocFamily<RunDocState, string>({
   initial: () => ({ runTaskId: null, status: "paused" as const, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false, providerCooldowns: {} }),
   checkpointWhen: () => false,
 });
+
+/** History caps for the durable run doc, matching MAX_ACTIONS: resolved inbox items and notes are history. */
+export const MAX_RESOLVED_INBOX = 200;
+export const MAX_RUN_NOTES = 200;
+
+/**
+ * Bound the history a long run accumulates. Unresolved inbox items are live state and are never dropped;
+ * resolved ones and notes are history, so keep the newest and drop repeats. Mutates in place.
+ */
+export function pruneRunDocHistory(state: Pick<RunDocState, "inbox" | "notes">): void {
+  let resolvedBudget = MAX_RESOLVED_INBOX;
+  const inbox: InboxRec[] = [];
+  for (let i = state.inbox.length - 1; i >= 0; i--) {
+    const item = state.inbox[i]!;
+    if (item.resolved) {
+      if (resolvedBudget === 0) continue;
+      resolvedBudget--;
+    }
+    inbox.push(item);
+  }
+  state.inbox = inbox.reverse();
+  const seen = new Set<string>();
+  const notes: string[] = [];
+  for (let i = state.notes.length - 1; i >= 0 && notes.length < MAX_RUN_NOTES; i--) {
+    const note = state.notes[i]!;
+    if (seen.has(note)) continue;
+    seen.add(note);
+    notes.push(note);
+  }
+  state.notes = notes.reverse();
+}
 
 const NODE_KINDS = new Set<NodeKind>(["agent", "join", "milestone", "condition"]);
 
@@ -700,7 +762,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
 
 export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, projectDir = ""): RunDocState | undefined {
   if (!doc) return undefined;
-  return {
+  const full: RunDocState = {
     runTaskId: doc.runTaskId ?? null,
     status: doc.status ?? "paused",
     pokeSeq: doc.pokeSeq ?? 0,
@@ -722,8 +784,18 @@ export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, pr
     actions: doc.actions ?? [],
     // Docs that hit a stop before this flag existed carry the note; derive the latch from it.
     tokenStopLatched: doc.tokenStopLatched ?? (doc.notes ?? []).some((n) => n.startsWith("Token budget stop reached:")),
+    replan: doc.replan ? {
+      pending: doc.replan.pending ?? [],
+      active: doc.replan.active ?? null,
+      handled: doc.replan.handled ?? {},
+      plans: doc.replan.plans ?? 0,
+      added: doc.replan.added ?? 0,
+    } : undefined,
+    nodeProposals: doc.nodeProposals ?? [],
     providerCooldowns: Object.fromEntries(Object.entries(doc.providerCooldowns ?? {}).filter(([, v]) => typeof v === "string")),
   };
+  pruneRunDocHistory(full);
+  return full;
 }
 
 /** conversationId → the graph and node it runs (overwritten when a node re-runs in a new conversation). */
@@ -980,8 +1052,11 @@ async function projectFiles(root: string, limit = runSettings().walkMaxFiles): P
 }
 
 /** Validate a node's declared outputs against its workspace, the same way for agents and command nodes. */
-async function validateOutputs(root: string, node: GraphNode): Promise<{ ok: true; files: string[] } | { ok: false; why: string }> {
+export async function validateOutputs(root: string, node: GraphNode): Promise<{ ok: true; files: string[] } | { ok: false; why: string }> {
   const found: string[] = [];
+  // One walk per validation call, shared by every glob; lazy so literal-only outputs never walk.
+  let walk: Promise<string[]> | undefined;
+  const project = () => (walk ??= projectFiles(root));
   for (const raw of node.output.files) {
     const pattern = normalizePath(raw);
     if (pathProblem(pattern, "output")) return { ok: false, why: `Unsafe declared output "${raw}".` };
@@ -992,7 +1067,7 @@ async function validateOutputs(root: string, node: GraphNode): Promise<{ ok: tru
       let matcher: (s: string) => boolean;
       try { matcher = picomatch(pattern, { dot: true }); } catch { return { ok: false, why: `Invalid output glob "${pattern}".` }; }
       // picomatch's second argument means "return index", so never pass filter's index into it.
-      const hits = (await projectFiles(root)).filter((f) => matcher(f));
+      const hits = (await project()).filter((f) => matcher(f));
       if (hits.length === 0) return { ok: false, why: `Declared output "${pattern}" did not match any file in the project.` };
       found.push(...hits);
     }
@@ -1079,6 +1154,8 @@ export interface RunEngineOptions {
   credentialStore?: Pick<CredentialStore, "read">;
   /** Fetch used for notify webhook POSTs; defaults to the global fetch at call time. Tests inject a stub. */
   webhookFetch?: typeof fetch;
+  /** Hook-dedup entries kept per graph; tests lower it to exercise eviction. Defaults to 1000. */
+  hookFiredPerGraph?: number;
 }
 
 /** What the Architect is told about a raise. */
@@ -1141,6 +1218,8 @@ export interface RunApi {
   reconcile(): Promise<void>;
   /** Stop any check processes before the engine/server closes. */
   close(): Promise<void>;
+  /** Test-only: sizes of the process-lifetime caches, for the leak regression tests. */
+  cacheStatsForTests?(): { lanes: number; hooks: number; superseded: number };
   setHarness(h: Harness): void;
   /** Podman-backed lanes for one graph, inspected fresh on every call. */
   containers(name: string): Promise<LaneInspection[] | null>;
@@ -1175,6 +1254,12 @@ const text = (t: string, isError = false) => ({ output: [{ type: "text" as const
 interface RunTaskInput { name: string }
 interface RunTaskCheckpoint { phase: "schedule"; name: string }
 type RunTaskDef = Task<RunTaskInput, RunTaskCheckpoint, { graph: string; done: boolean }, object>;
+
+/** Cache key for analyzeLanes: everything it reads from the graph's nodes and edges. */
+export function laneAnalysisKey(graph: Graph): string {
+  // kind/join change lanes (milestone boundaries, join branches), so they belong in the key.
+  return `${JSON.stringify(graph.nodes.map((n) => [n.id, n.kind ?? null, n.join ?? null]))}\0${JSON.stringify(graph.edges)}`;
+}
 
 export function createRunEngine(opts: RunEngineOptions): {
   nodeExtension: Extension;
@@ -1241,6 +1326,26 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (typeof id === "number") setNodeFileRoots(id, undefined);
   }
 
+  /**
+   * (Re)install a conversation's file-tool roots from the graph as it is now. A node's mounts can
+   * change while it runs (edit_graph writes graph.json, syncGraph applies it; ensureLaneRunning
+   * recreates the container on the next exec), so the roots are refreshed wherever the mount set is
+   * (re)resolved, never only once at conversation creation.
+   */
+  async function refreshNodeFileRoots(name: string, nodeId: string,
+    rec: Pick<NodeRunRec, "conversationId" | "workspaceDir">, graph?: Graph | null): Promise<void> {
+    if (rec.conversationId === null || legacyHostTests()) return;
+    const g = graph ?? await readGraph(name);
+    const mounts = (g && nodeOf(g, nodeId)?.mounts) ?? [];
+    const unsafe = unsafeMounts(mounts);
+    if (unsafe) throw new Error(`refusing to use mounts: ${unsafe}`);
+    const base = rec.workspaceDir || projectDir;
+    setNodeFileRoots(rec.conversationId, {
+      readRoots: [base, ...mounts.map((m) => expandMountPath(m.path))],
+      writeRoots: [base, ...mounts.filter((m) => m.mode === "rw").map((m) => expandMountPath(m.path))],
+    });
+  }
+
   /** Point a record at another conversation (or none), releasing the roots of the one it leaves. */
   function reuseConversation(r: { conversationId: number | null }, next: number | null): void {
     if (r.conversationId !== next) dropConversationRoots(r.conversationId);
@@ -1266,6 +1371,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     const full = normalizeRunDoc(doc, projectDir)!;
     for (const [key, value] of Object.entries(full))
       if ((doc as any)[key] === undefined) (doc as any)[key] = value;
+    pruneRunDocHistory(doc);
     for (const [id, rec] of Object.entries(full.nodes)) {
       if (!doc.nodes[id]) { doc.nodes[id] = rec; continue; }
       for (const key of ["pr", "reviewRounds", "autoCommitSha", "laneTarget", "pendingCommit", "commitRecords", "commits", "commandOutput"])
@@ -1767,12 +1873,16 @@ export function createRunEngine(opts: RunEngineOptions): {
     return resolved.mounts;
   }
 
-  const laneCache = new Map<string, ReturnType<typeof import("../../shared/lanes.ts").analyzeLanes>>();
+  // One analysis per graph: a graph edit changes the key, and the old shape is replaced instead of
+  // kept forever (a long-lived graph with many edits must not grow this cache).
+  const laneCache = new Map<string, { key: string; lanes: ReturnType<typeof import("../../shared/lanes.ts").analyzeLanes> }>();
   function analyzeLanesCache(graph: Graph): ReturnType<typeof import("../../shared/lanes.ts").analyzeLanes> {
-    const key = `${graph.name}\0${JSON.stringify(graph.nodes.map((n) => n.id))}\0${JSON.stringify(graph.edges)}`;
-    let hit = laneCache.get(key);
-    if (!hit) laneCache.set(key, hit = analyzeLanes(graph));
-    return hit;
+    const key = laneAnalysisKey(graph);
+    const hit = laneCache.get(graph.name);
+    if (hit?.key === key) return hit.lanes;
+    const lanes = analyzeLanes(graph);
+    laneCache.set(graph.name, { key, lanes });
+    return lanes;
   }
 
   /** Keep secrets out of commits: ignore .graph/container.env in the host repo when it is used. */
@@ -1829,6 +1939,30 @@ export function createRunEngine(opts: RunEngineOptions): {
   // Called only AFTER the commit that sets the status being announced (markDone/failNode run inside a tx).
   // Deduped per graph/node/event/seq in-process; every event also persists its seq on the rec.
   const hookFired = new Set<string>();
+  const hookFiredByGraph = new Map<string, Set<string>>();
+  const HOOK_FIRED_PER_GRAPH = opts.hookFiredPerGraph ?? 1_000;
+  function markHookFired(key: string): void {
+    if (hookFired.has(key)) return;
+    hookFired.add(key);
+    const graph = key.slice(0, key.indexOf("\0"));
+    let keys = hookFiredByGraph.get(graph);
+    if (!keys) { keys = new Set<string>(); hookFiredByGraph.set(graph, keys); }
+    keys.add(key);
+    // Per graph, oldest first: a busy graph is bounded without evicting another (still running)
+    // graph's node_start key, which could otherwise re-fire. Persisted hook seqs guard that too.
+    while (keys.size > HOOK_FIRED_PER_GRAPH) {
+      const oldest = keys.values().next().value!;
+      keys.delete(oldest);
+      hookFired.delete(oldest);
+    }
+  }
+  /** Drop every in-memory cache entry of one graph (forgotten, finished or reset). */
+  function evictGraphCaches(name: string): void {
+    laneCache.delete(name);
+    for (const key of hookFiredByGraph.get(name) ?? []) hookFired.delete(key);
+    hookFiredByGraph.delete(name);
+    for (const key of supersededSeqs.keys()) if (key.startsWith(`${name}/`)) supersededSeqs.delete(key);
+  }
   // Spawn-and-forget notify webhook: the URL is re-read per fire (presence = enabled);
   // the POST is never awaited by the scheduler, only tracked so tests can drain it.
   const notifyStore = opts.credentialStore ?? new FileCredentialStore();
@@ -1864,8 +1998,8 @@ export function createRunEngine(opts: RunEngineOptions): {
       const alreadyFired = event === "node_start"
         ? rec.startHookSeq === rec.seq
         : rec.terminalHook?.seq === rec.seq && rec.terminalHook.event === event;
-      if (alreadyFired) { hookFired.add(key); return; }
-      hookFired.add(key);
+      if (alreadyFired) { markHookFired(key); return; }
+      markHookFired(key);
       const persisted = await harness.commit(async (tx) => {
         const r = (await runDoc(tx, name)).nodes[nodeId];
         if (!r || r.seq !== rec.seq || r.status !== rec.status) return false;
@@ -2201,6 +2335,11 @@ export function createRunEngine(opts: RunEngineOptions): {
       const graph = await readGraph(name);
       if (!graph) throw new Error("The graph is unreadable.");
       handle = await ensureLaneRunning(name, graph, rec.lane, rec.workspaceDir);
+      // The lane's mount set was just (re)resolved and the container recreated on a change: keep
+      // the file tools' roots in step with it (a mount can be added or removed mid-run). Re-read
+      // the graph after the await: a concurrent syncGraph may have removed a mount meanwhile, and
+      // installing the pre-await roots would re-grant it.
+      await refreshNodeFileRoots(name, nodeId, rec);
     } catch (err) {
       return { ok: false, out: (err as Error).message, code: 125, killed: false, groupAlive: false };
     }
@@ -2213,7 +2352,15 @@ export function createRunEngine(opts: RunEngineOptions): {
       // Do not retry command failures or aborts, which may already have changed the working tree.
       const graph = await readGraph(name);
       if (graph && !signal?.aborted) {
-        try { result = await execute(await ensureLaneRunning(name, graph, rec.lane, rec.workspaceDir)); }
+        try {
+          const retry = await ensureLaneRunning(name, graph, rec.lane, rec.workspaceDir);
+          // The retry may have recreated the container from a changed mount set: refresh the
+          // file tools' roots too, otherwise a removed rw mount stays writable. Re-read the graph
+          // after the await (as above): a concurrent syncGraph may have removed a mount meanwhile,
+          // and installing the pre-await roots would re-grant it.
+          await refreshNodeFileRoots(name, nodeId, rec);
+          result = await execute(retry);
+        }
         catch { /* return the original exec failure */ }
       }
     }
@@ -3097,7 +3244,14 @@ export function createRunEngine(opts: RunEngineOptions): {
       if (rec?.kind === "condition") setNodeFileRoots(id, { readRoots: [rec.workspaceDir], writeRoots: [] });
       else if (rec?.isolation !== "container") return (nodeReadTool as any).execute(a, api, context);
       try {
-        return text(await nodeReadFile(id, String(a.path), a.offset, a.limit, rec?.workspaceDir));
+        const ref = (await api.agent(context ?? ctx)).model as ModelRef | undefined;
+        const model = ref && opts.models ? opts.models.getModel(ref.provider, ref.modelId) : undefined;
+        const canSee = !!model?.input.includes("image");
+        const r = await nodeReadFileOrImage(id, String(a.path), a.offset, a.limit,
+          canSee ? { canSee: true } : { canSee: false, model: ref ? formatModel(ref) : "(unknown)" }, rec?.workspaceDir);
+        if (r.type === "text") return text(r.text);
+        // The same shape pi-durable's own read tool returns for an image.
+        return { output: [{ type: "image" as const, data: r.image.data, mimeType: r.image.mimeType }] };
       } catch (e) { return text(`error: ${(e as Error).message}`, true); }
     },
   });
@@ -3693,18 +3847,9 @@ export function createRunEngine(opts: RunEngineOptions): {
     }
     // File-tool roots need the final conversation id; set them for both container and host lanes,
     // on every start (a conversation can be reused after pause/resume or reopen).
-    if (convId !== null && !legacyHostTests()) {
-      const graphNow = await readGraph(name);
-      const nodeNow = graphNow && nodeOf(graphNow, nodeId);
-      const unsafe = unsafeMounts(nodeNow?.mounts);
-      if (unsafe) throw new Error(`refusing to use mounts: ${unsafe}`);
-      setNodeFileRoots(convId, {
-        readRoots: [(await readRun(name))?.nodes[nodeId]?.workspaceDir ?? projectDir,
-          ...(nodeNow?.mounts ?? []).map((m) => expandMountPath(m.path))],
-        writeRoots: [(await readRun(name))?.nodes[nodeId]?.workspaceDir ?? projectDir,
-          ...(nodeNow?.mounts ?? []).filter((m) => m.mode === "rw").map((m) => expandMountPath(m.path))],
-      });
-    }
+    if (convId !== null) await refreshNodeFileRoots(name, nodeId, {
+      conversationId: convId, workspaceDir: (await readRun(name))?.nodes[nodeId]?.workspaceDir ?? projectDir,
+    });
 
     // A reused conversation already has its first message and any merge/commit work in the transcript: continue it,
     // never replay the full first message. Join and milestone resume rule is identical to the agent's.
@@ -4259,6 +4404,7 @@ Do the work now.`;
   }
 
   async function finalizeRoute(name: string, graph: Graph, id: string, rec: NodeRunRec): Promise<void> {
+    await refreshNodeUsage(name, id, rec.conversationId);
     const matching = graph.edges.filter((e) => e.from === id && e.route === rec.route);
     const backs = backEdges(graph).filter((e) => matching.includes(e));
     const forwards = matching.filter((e) => !backs.includes(e));
@@ -4399,17 +4545,24 @@ Do the work now.`;
    * Commits only when the summed view changed, and only while the record still points at that conversation
    * (a fold/pause in between owns the number then).
    */
-  const refreshNodeUsage = async (name: string, nodeId: string, conversationId?: number | null): Promise<void> => {
-    const conv = conversationId ?? (await readRun(name))?.nodes[nodeId]?.conversationId ?? null;
+  const refreshNodeUsage = async (name: string, nodeId: string, conversationId?: number | null, known?: Pick<NodeRunRec, "conversationId" | "usage" | "usageArchived">): Promise<void> => {
+    const conv = conversationId ?? known?.conversationId ?? (await readRun(name))?.nodes[nodeId]?.conversationId ?? null;
     if (conv === null) return;
     const current = await snapshotConversationUsage(conv);
+    // Compare outside the transaction so an unchanged node never opens a commit
+    // (each commit re-normalizes the whole doc). The in-commit re-check below stays
+    // for a record that moved between this read and the commit.
+    const rec = known ?? (await readRun(name))?.nodes[nodeId];
+    if (!rec || rec.conversationId !== conv) return;
+    const summed = sumNodeUsage(normalizeNodeUsage(rec.usageArchived), current);
+    if (rec.usage && JSON.stringify(normalizeNodeUsage(rec.usage)) === JSON.stringify(summed)) return;
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
       const r = d.nodes[nodeId];
       if (!r || r.conversationId !== conv) return;
-      const summed = sumNodeUsage(normalizeNodeUsage(r.usageArchived), current);
-      if (r.usage && JSON.stringify(normalizeNodeUsage(r.usage)) === JSON.stringify(summed)) return;
-      r.usage = summed;
+      const summedNow = sumNodeUsage(normalizeNodeUsage(r.usageArchived), current);
+      if (r.usage && JSON.stringify(normalizeNodeUsage(r.usage)) === JSON.stringify(summedNow)) return;
+      r.usage = summedNow;
     }, ctx);
   };
 
@@ -4418,7 +4571,7 @@ Do the work now.`;
     const doc = await readRun(name);
     if (!doc) return;
     for (const [id, rec] of Object.entries(doc.nodes))
-      if (rec.conversationId !== null) await refreshNodeUsage(name, id, rec.conversationId);
+      if (rec.conversationId !== null) await refreshNodeUsage(name, id, rec.conversationId, rec);
   };
 
   /**
@@ -4625,21 +4778,30 @@ Do the work now.`;
         rec.seq = seq;
         rec.notifyKey = notifyKey;
         rec.resumeAt = null;
-        rec.lastModelError = null;
         rec.quotaParked = false;
         rec.submitted = false;
       }, ctx);
-      await conv.submit({
+      const submission = await conv.submit({
         type: "input",
         content: current.resumeNote ?? `[Graphview] The previous model call failed (${current.lastModelError ?? "model error"}). Continue exactly where you left off and finish with ${finishTool(current.kind)}.`,
         requestId: notifyKey,
         notify: { taskId: runTaskId as never, key: notifyKey },
       }, ctx);
-      await harness.commit(async (tx) => {
+      // Test-only: hold the post-submit window open so a test can land a Pause/Retry inside it (GV_TEST_PAUSE_HOLD_MS precedent).
+      if (testMode() && process.env.GV_TEST_SUBMIT_HOLD_MS) await nap(Number(process.env.GV_TEST_SUBMIT_HOLD_MS) || 0);
+      const owned = await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
-        d.nodes[id].submitted = true;
-        d.nodes[id].resumeNote = null;
+        const rec = d.nodes[id];
+        // A Pause/Retry/rewind during the submit bumped seq or swapped the conversation: that attempt owns the
+        // record now. Never resurrect `submitted` on it (the heal loops skip submitted nodes).
+        if (!rec || rec.seq !== seq || rec.conversationId !== Number(conv.id) || rec.status !== "running") return false;
+        rec.submitted = true;
+        rec.resumeNote = null;
+        // The resumed attempt is admitted, so the previous model error no longer applies.
+        rec.lastModelError = null;
+        return true;
       }, ctx);
+      if (!owned) await harness.abortSubmission(submission.id, ctx, conv.id).catch(() => {});
       active += 1;
     }
   };
@@ -4846,7 +5008,9 @@ Do the work now.`;
         };
         if (process.env.GV_DEBUG_SCHEDULE) console.error("SCHED", JSON.stringify({ statuses: Object.fromEntries(Object.entries(afterFails.nodes).map(([k, v]) => [k, v.status])), pendingJoins: afterFails.pendingJoins, frozen: [...frozen] }));
         // A settle/failure handled above may have pushed the graph past its token stop: re-check before starting nodes.
-        await refreshAllUsage(name);
+        // No second refreshAllUsage here: settled nodes were refreshed as they were handled
+        // (handleSettledSubmission, finalizeRoute) and every other node's usage was mirrored
+        // at the top of this pass; a conversation advancing concurrently is caught next pass.
         if (await enforceTokenStop(name)) {
           await runtime.commit(() => ({ status: "sleeping" as const, checkpoint, signals: [poke] }), context);
           return;
@@ -5126,6 +5290,10 @@ Do the work now.`;
       ...(doc.actions.length ? { actions: doc.actions } : {}),
       ...(graphUsage ? { usage: graphUsage } : {}),
       ...(graphBudget ? { budget: graphBudget } : {}),
+      ...(doc.replan ? { replan: {
+        pending: doc.replan.pending.length, active: doc.replan.active !== null, plans: doc.replan.plans, added: doc.replan.added,
+      } } : {}),
+      ...(doc.nodeProposals?.length ? { proposalCounts: { pending: doc.nodeProposals.filter((p) => p.status === "pending").length } } : {}),
       ...(Object.keys(doc.providerCooldowns ?? {}).filter((k) => Date.parse(doc.providerCooldowns[k]!) > Date.now()).length
         ? { providerCooldowns: Object.fromEntries(Object.entries(doc.providerCooldowns).filter(([, v]) => Date.parse(v) > Date.now())) } : {}),
     };
@@ -5486,24 +5654,53 @@ Do the work now.`;
       const seen = new Set(reset);
       for (let i = 0; i < reset.length; i++)
         for (const e of forward.edges) if (e.from === reset[i] && !seen.has(e.to)) { seen.add(e.to); reset.push(e.to); }
+      // A Run can start while the folds below await (another client, the Architect, an automation).
+      // Snapshot every record the commit may rewrite so it can refuse instead of resetting a node
+      // the scheduler already restarted (rewindNode does the same).
+      const snapshot = new Map(Object.entries(doc.nodes).map(([id, r]) => [id, { seq: r.seq ?? 0, status: r.status }]));
+      const changedSinceSnapshot = (d: RunDocState): boolean => {
+        if (d.status === "running") return true;
+        for (const [id, was] of snapshot) {
+          const r = d.nodes[id];
+          if (!r || (r.seq ?? 0) !== was.seq || r.status !== was.status) return true;
+        }
+        return false;
+      };
       // Each reset node's conversation is discarded (usage folded first, like a fresh retry) so it
       // starts with a clean first message built from its (possibly new) upstream handoffs.
-      const folds = new Map<string, NodeUsage>();
+      const folds = new Map<string, { conv: number; usage: NodeUsage }>();
       for (const id of reset) {
         const conv = doc.nodes[id]?.conversationId;
-        if (conv !== null && conv !== undefined) folds.set(id, await foldedArchivedUsage(name, id, conv));
+        if (conv !== null && conv !== undefined) folds.set(id, { conv, usage: await foldedArchivedUsage(name, id, conv) });
+      }
+      // Test-only: hold the fold window open so a test can start a Run inside it (GV_TEST_PAUSE_HOLD_MS precedent).
+      if (testMode() && process.env.GV_TEST_RUNFROM_HOLD_MS) await nap(Number(process.env.GV_TEST_RUNFROM_HOLD_MS) || 0);
+      // Re-check before aborting anything: a Run started during the folds may own these conversations now.
+      const now = await readRun(name);
+      if (!now || changedSinceSnapshot(now)) {
+        await wakeRun(name).catch(() => {});
+        return { ok: false, error: `node "${node}" changed while run-from-here was starting; nothing was reset. Pause the run and try again.` };
       }
       // Stop each discarded conversation (parked tools, subagent/host-review children, active
       // checks) before the reset commit points the record at a new one, exactly like retryNode.
+      const marks: [string, number][] = [];
       for (const id of reset) {
         const rec = doc.nodes[id];
         if (!rec || rec.conversationId === null) continue;
         markSuperseded(name, id, rec.seq);
+        marks.push([id, rec.seq]);
         await abortConversation(rec);
       }
+      const unmarkSuperseded = (): void => {
+        for (const [id, seq] of marks) {
+          const key = `${name}/${id}`;
+          if (supersededSeqs.get(key) === seq) supersededSeqs.delete(key);
+        }
+      };
       const statuses = Object.fromEntries(Object.entries(doc.nodes).map(([id, r]) => [id, r.status]));
-      await harness.commit(async (tx) => {
+      const committed = await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
+        if (changedSinceSnapshot(d)) return false;
         // A fresh run-from-here overrides the breaker for the reset nodes' providers.
         d.providerCooldowns = clearProviderCooldowns(d.providerCooldowns, reset.map((id) => d.nodes[id]?.conversationModel));
         for (const id of reset) {
@@ -5515,9 +5712,10 @@ Do the work now.`;
           r.loopPasses = {}; r.checkFailures = 0; r.loopNote = null; r.loopCompactionId = null;
           r.seq = (r.seq ?? 0) + 1;
           r.notifyKey = `node.${id}.${r.seq}`;
-          reuseConversation(r, null);
           const folded = folds.get(id);
-          if (folded) { r.usageArchived = folded; r.usage = folded; }
+          // Apply a fold only while the record still points at the conversation it was computed for.
+          if (folded && r.conversationId === folded.conv) { r.usageArchived = folded.usage; r.usage = folded.usage; }
+          reuseConversation(r, null);
           r.freshNext = true;
           r.resumeAt = null; r.resumes = 0; r.quotaResumes = 0; r.quotaParkedMs = 0; r.quotaParked = false; r.lastModelError = null;
           // Target mirrors retryNode (attempt+1, only if it had attempts); downstream nodes are
@@ -5539,7 +5737,13 @@ Do the work now.`;
           if (!seen.has(id)) { seen.add(id); reset.push(id); }
         }
         if (d.status === "attention" || d.status === "done") d.status = "running";
+        return true;
       }, ctx);
+      if (!committed) {
+        unmarkSuperseded();
+        await wakeRun(name).catch(() => {});
+        return { ok: false, error: `node "${node}" changed while run-from-here was starting; nothing was reset. Pause the run and try again.` };
+      }
       const started = await api.startRun(name);
       if (!started.ok) return { ok: false, error: started.error };
       return { ok: true, reset };
@@ -5776,6 +5980,14 @@ Do the work now.`;
         }
         if ((removed.length || added.length) && (d.status === "done" || d.status === "attention")) d.status = "running";
       }, ctx);
+      // Mounts drive the container file tools' confinement roots: apply the edited graph to running
+      // conversations now, not only at their next start (a removed rw mount must stop being writable).
+      // Both container and host conversations get mount roots at start, so refresh both.
+      for (const [id, rec] of Object.entries((await readRun(name))?.nodes ?? {})) {
+        await refreshNodeFileRoots(name, id, rec, graph).catch((e) => {
+          console.warn(`[graphview] graph "${name}": file roots for node "${id}" not refreshed: ${(e as Error).message ?? String(e)}`);
+        });
+      }
       if (removed.length) await lockFor(name).reconcile(ctx);
       const after = await readRun(name);
       if ((removed.length || added.length) && after && ["running"].includes(after.status)) await wakeRun(name);
@@ -5850,6 +6062,7 @@ Do the work now.`;
         if (laneKeyGraph(key) === name) { await handle.remove().catch(() => {}); laneHandles.delete(key); }
       }
       locks.delete(name);
+      evictGraphCaches(name);
     },
 
     async finishGraph(name, force) {
@@ -5883,6 +6096,7 @@ Do the work now.`;
       }, ctx);
       // The run's conversations are no longer live: release their file roots (a reopen re-sets them on start).
       for (const rec of Object.values(current?.nodes ?? doc.nodes)) dropConversationRoots(rec.conversationId);
+      evictGraphCaches(name);
       return { ok: true, previousStatus: previous, ...(!cleanup.ok ? { warning: cleanup.error } : {}) };
     },
 
@@ -5916,6 +6130,7 @@ Do the work now.`;
           if (hasLock) await tx.retireDoc(LockDoc, name);
         }, ctx);
       }
+      evictGraphCaches(name);
       return { ok: true, previousStatus: previous, ...(!cleanup.ok ? { warning: cleanup.error } : {}) };
     },
 
@@ -5963,7 +6178,13 @@ Do the work now.`;
       return removed;
     },
 
+    cacheStatsForTests: () => ({ lanes: laneCache.size, hooks: hookFired.size, superseded: supersededSeqs.size }),
+
     async close() {
+      laneCache.clear();
+      hookFired.clear();
+      hookFiredByGraph.clear();
+      supersededSeqs.clear();
       for (const timer of resumeTimers.values()) clearTimeout(timer);
       resumeTimers.clear();
       for (const group of [...activeCheckGroups.values()]) group.stop();
@@ -6057,15 +6278,7 @@ Do the work now.`;
               if (graph && rec.isolation === "container" && rec.lane) {
                 // Don't touch the clone even if starting the container fails; the next exec retries recovery.
                 await ensureLaneRunning(name, graph, rec.lane, rec.workspaceDir).catch(() => {});
-                if (rec.conversationId !== null) {
-                  const mounts = nodeOf(graph, id)?.mounts ?? [];
-                  const unsafe = unsafeMounts(mounts);
-                  if (unsafe) throw new Error(`refusing to use mounts: ${unsafe}`);
-                  setNodeFileRoots(rec.conversationId, {
-                    readRoots: [rec.workspaceDir, ...mounts.map((m) => expandMountPath(m.path))],
-                    writeRoots: [rec.workspaceDir, ...mounts.filter((m) => m.mode === "rw").map((m) => expandMountPath(m.path))],
-                  });
-                }
+                await refreshNodeFileRoots(name, id, rec, graph);
               }
               if (!rec.submitted && !rec.resumeAt) {
                 await startSafely(name, id, rec.kind, doc.runTaskId ?? 0);

@@ -3,7 +3,7 @@
 // the engine itself (never by agents), so they do not go through the node command gate in run.ts.
 import { execFile } from "node:child_process";
 import type { Dirent } from "node:fs";
-import { lstat, mkdtemp, mkdir, readdir, readlink, realpath, rm, symlink } from "node:fs/promises";
+import { lstat, mkdtemp, mkdir, readdir, readlink, realpath, rm, symlink, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve as resolvePath, sep } from "node:path";
 import { promisify } from "node:util";
@@ -189,7 +189,7 @@ export async function addWorktree(repoDir: string, path: string, commit: string,
 }
 
 /** Recursively find node_modules directories up to depth 3, skipping .git and not descending into node_modules. */
-async function findNodeModules(dir: string, depth: number, base: string, found: string[]): Promise<void> {
+export async function findNodeModules(dir: string, depth: number, base: string, found: string[]): Promise<void> {
   if (depth > 3) return;
   let entries: Dirent[];
   try {
@@ -231,8 +231,11 @@ export async function linkDeps(fromDir: string, toDir: string): Promise<string[]
     }
     if (exists) continue;
     await mkdir(dirname(target), { recursive: true });
+    // Container mounts are canonicalised, so the link target must be too or a symlinked
+    // project path resolves to a MODULE_NOT_FOUND inside the check container.
+    const canonical = await realpath(source).catch(() => source);
     try {
-      await symlink(source, target, "dir");
+      await symlink(canonical, target, "dir");
       linked.push(rel);
       rememberLink(toDir, rel);
     } catch (err: any) {
@@ -240,6 +243,33 @@ export async function linkDeps(fromDir: string, toDir: string): Promise<string[]
     }
   }
   return linked;
+}
+
+/** Remove the dependency symlinks linkDeps seeded into dir, so `git add -A` never records them.
+ *  Discovers them by target (node_modules pointing outside dir), not by this process's history.
+ *  A tracked symlink is a project file: deleting it would publish its removal. */
+export async function unlinkDeps(dir: string): Promise<void> {
+  const base = resolvePath(dir);
+  const seeded = linkedDeps.get(base) ?? new Set<string>();
+  const candidates = [...(await outsideLinks(dir))].filter((rel) => rel.split(sep).includes("node_modules"));
+  if (candidates.length === 0) {
+    linkedDeps.delete(base);
+    return;
+  }
+  let tracked: Set<string> | undefined;
+  try {
+    const out = (await git(dir, ["ls-files", "-z", "--", ...candidates])).stdout;
+    tracked = new Set(out.split("\0").filter(Boolean));
+  } catch {
+    // Cannot prove what git tracks: fall back to only what this process seeded.
+  }
+  for (const rel of candidates) {
+    if (tracked) {
+      if ([...tracked].some((p) => p === rel || p.startsWith(rel + sep))) continue;
+    } else if (!seeded.has(rel)) continue;
+    await unlink(join(base, rel)).catch(() => {});
+  }
+  linkedDeps.delete(base);
 }
 
 /** Remove a worktree and prune stale worktree metadata; idempotent when already gone. */
@@ -276,6 +306,23 @@ async function ensureParentDir(targetDir: string, path: string): Promise<void> {
     if (!stat.isDirectory()) await rm(ancestor, { recursive: true, force: true });
   }
   await mkdir(join(targetDir, ...parts.slice(0, -1)), { recursive: true });
+}
+
+/**
+ * Remove `path` only when every ancestor is a real directory inside targetDir.
+ * A symlinked ancestor (e.g. written earlier in this merge) would otherwise
+ * resolve the removal onto files outside the repo, so skip it: the entry it
+ * replaced is already gone from inside the repo.
+ */
+async function rmInside(targetDir: string, path: string): Promise<void> {
+  const parts = path.split("/");
+  if (parts.some((p) => !p || p === "." || p === "..")) return;
+  for (let i = 1; i < parts.length; i++) {
+    let stat;
+    try { stat = await lstat(join(targetDir, ...parts.slice(0, i))); } catch { return; }
+    if (!stat.isDirectory()) return;
+  }
+  await rm(join(targetDir, ...parts), { recursive: true, force: true });
 }
 
 /** Read a blob from a tree as bytes (needed for binary-safe file writes). */
@@ -360,7 +407,7 @@ export async function mergeInto(
           continue;
         }
         // A file may be replacing a directory (or vice versa): clear the old entry first.
-        await rm(dest, { recursive: true, force: true }).catch(() => {});
+        await rmInside(targetDir, path).catch(() => {});
         await ensureParentDir(targetDir, path);
         if (mode === "120000") {
           await symlink(data.toString("utf8"), dest);
@@ -370,12 +417,7 @@ export async function mergeInto(
         }
       } else {
         // A path listed as conflicted but absent from the merge tree was deleted.
-        try {
-          await rm(dest, { recursive: true, force: true });
-        } catch (e) {
-          if ((e as NodeJS.ErrnoException).code !== "ENOTDIR") throw e;
-          // already gone
-        }
+        await rmInside(targetDir, path);
       }
       changed.push(path);
     }
@@ -385,7 +427,7 @@ export async function mergeInto(
       if (entries.includes(path)) continue; // still present in the merged tree
       if (entries.some((p) => p.startsWith(path + "/"))) continue; // replaced by a directory
       if (!changedEntries.includes(path)) continue; // not part of the branch's changes
-      await rm(join(targetDir, path), { recursive: true, force: true });
+      await rmInside(targetDir, path);
       if (!changed.includes(path)) changed.push(path);
     }
   } finally {

@@ -7,9 +7,12 @@ import { join } from "node:path";
 import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
-import { classifyModelFailure, classifyModelFailureKind, clearProviderCooldowns, isAuthModelFailure, isQuotaModelFailure, jitteredDelayMs, MAX_PROVIDER_COOLDOWN_MS, MAX_QUOTA_PARK_MS, MAX_QUOTA_RESUMES, MIN_RETRY_AFTER_MS, parseRetryAfterMs, quotaCooldownMs, quotaParkLimitExceeded, resumeWaitMs } from "./run.ts";
+import { classifyModelFailure, classifyModelFailureKind, clearProviderCooldowns, isAuthModelFailure, isQuotaModelFailure, jitteredDelayMs, MAX_PROVIDER_COOLDOWN_MS, MAX_QUOTA_PARK_MS, MAX_QUOTA_RESUMES, MIN_RETRY_AFTER_MS, parseRetryAfterMs, quotaCooldownMs, quotaParkLimitExceeded, resumeWaitMs, RunDoc } from "./run.ts";
 import { setRunSettings } from "./settings.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
@@ -92,7 +95,7 @@ afterEach(async () => {
   await engine?.close().catch(() => {});
   engine = undefined;
   app = undefined;
-  for (const k of ["GRAPHVIEW_DATA_DIR", "GV_RESUME_DELAYS_MS", "GV_TEST_HOST_ISOLATION"]) delete process.env[k];
+  for (const k of ["GRAPHVIEW_DATA_DIR", "GV_RESUME_DELAYS_MS", "GV_TEST_HOST_ISOLATION", "GV_TEST_SUBMIT_HOLD_MS"]) delete process.env[k];
 });
 
 const agent = (id: string, directive: string, outputs: string[], check?: string): GraphNode => ({
@@ -130,6 +133,17 @@ const post = (path: string, body?: unknown) => json(path, {
   method: "POST", headers: { "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
 });
 const view = async (name: string) => (await json(`/api/graphs/${name}`)).body.live as LiveRunState | null;
+/** The raw stored node record (submitted/seq are not part of the live view). */
+async function storedNode(name: string, node: string): Promise<any> {
+  const storage = await openNodeSqliteStorage(join(dataDir, "graphview.sqlite"));
+  const harness = await Harness.open(storage, { models: flaky.models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+  try {
+    return (await harness.snapshot(RunDoc, name, BACKGROUND_CONTEXT))?.nodes[node];
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+    await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+  }
+}
 const waitDone = (name: string, ms = 30_000) => until(`run ${name} to finish`, async () => {
   const v = await view(name);
   return v && (v.status === "done" || v.status === "attention") ? v : null;
@@ -291,6 +305,26 @@ describe("node conversation resume", () => {
     expect(flaky.state()).toBe(callsAtFail);
     expect(callsAtFail).toBeLessThan(5);
     expect(failed.nodes.a.status).toBe("failed");
+  }, 60_000);
+
+  it("a Pause that lands during a due resume does not mark the paused node submitted", async () => {
+    vi.stubEnv("GV_TEST_SUBMIT_HOLD_MS", "1500");
+    // One transient failure arms a resume; HANG keeps the resumed attempt running through the hold.
+    await setup(graphOf([agent("a", "HANG; WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 1);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    // The resume was admitted: the pre-submit commit cleared resumeAt and the submit is in flight.
+    await until("resume admitted", async () => {
+      const n = (await view("g"))?.nodes.a;
+      return n?.lastModelError && !n.resumeAt ? true : undefined;
+    });
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+    const paused = (await view("g"))!;
+    expect(paused.status).toBe("paused");
+    expect(paused.nodes.a.status).toBe("waiting");
+    await sleep(2_000); // past the hold: the post-submit commit has landed
+    const rec = await storedNode("g", "a");
+    expect(rec.status).toBe("waiting");
+    expect(rec.submitted).toBe(false);
   }, 60_000);
 
   it("quota errors park without burning attempts or resumes, then succeed in the same conversation", async () => {

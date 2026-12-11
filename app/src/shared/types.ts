@@ -33,6 +33,9 @@ export interface SubgraphSpec {
   exits: SubgraphExit[];
 }
 
+/** A node kind id: a builtin kind, or an extension kind "ext:<extId>:<kindName>". */
+export type NodeKindId = NodeKind | `ext:${string}`;
+
 /** One way out of a condition node. Route names are unique within the node. */
 export interface ConditionRoute {
   /** ^[a-z0-9][a-z0-9-]{0,31}$ */
@@ -86,8 +89,10 @@ export interface GraphNode {
   output: OutputContract;
   /** Allowed on agent, join and condition nodes; forbidden on milestone. */
   model?: string;
-  /** Missing means "agent". */
-  kind?: NodeKind;
+  /** Missing means "agent". An "ext:<extId>:<kindName>" kind is declared by an extension manifest. */
+  kind?: NodeKindId;
+  /** Extension-kind options, validated against the kind's configSchema (at most 8 KB serialized). */
+  config?: Record<string, unknown>;
   /** Required on join nodes, forbidden elsewhere. */
   join?: JoinSpec;
   /** Required on condition nodes, forbidden elsewhere. */
@@ -116,6 +121,13 @@ export interface GraphEdge {
   route?: string;
 }
 
+/** An extension a graph was applied with, pinned by manifest digest so an edit cannot swap it silently. */
+export interface GraphExtensionPin {
+  id: string;
+  version: string;
+  digest: string;
+}
+
 export interface Graph {
   name: string;
   goal: string;
@@ -123,4 +135,6 @@ export interface Graph {
   defaultModel?: string;
   nodes: GraphNode[];
   edges: GraphEdge[];
+  /** Extensions this graph's ext: kinds/tools come from. Stamped at Apply. */
+  extensions?: GraphExtensionPin[];
 }

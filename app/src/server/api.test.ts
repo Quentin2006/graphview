@@ -485,6 +485,20 @@ describe("API", () => {
     expect(again.graph.nodes.find((n: any) => n.id === "apitest").prompt).toBe("FIRST edit");
   });
 
+  it("GET /graphs/:name/architect/state reports the turn and its newest item", async () => {
+    await writeArchitect(dir, "recipe-app-v1", { conversationId: 7, goal: "g", model: "faux/m" });
+    const fake = {
+      hasConversation: async () => true,
+      items: async () => ({ items: [{ id: "1", kind: "ai", text: "done" }], busy: false }),
+    };
+    app = createApp({ projectDir: dir, engine: fake as any });
+    expect(await (await app.request("/api/graphs/recipe-app-v1/architect/state")).json()).toEqual({ busy: false, last: "ai" });
+    expect((await app.request("/api/graphs/nope/architect/state")).status).toBe(404);
+    expect((await app.request("/api/graphs/..%2Fetc/architect/state")).status).toBe(400);
+    app = createApp({ projectDir: dir });
+    expect((await app.request("/api/graphs/recipe-app-v1/architect/state")).status).toBe(503);
+  });
+
   it("expands referenced nodes into one note before the Architect message", async () => {
     await writeArchitect(dir, "recipe-app-v1", { conversationId: 7, goal: "g", model: "faux/m" });
     const calls: string[] = [];

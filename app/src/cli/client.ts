@@ -340,18 +340,59 @@ export async function waitForRun(api: ApiClient, pid: string, name: string, time
   }
 }
 
+export interface ArchitectState {
+  /** A turn is running (the model is working). */
+  busy: boolean;
+  /** Kind of the newest chat item ("user", "ai", "tool", ...); null when the chat is empty. */
+  last: string | null;
+}
+
+/**
+ * The Architect's turn state, or null when the server cannot say (no engine, a server without the
+ * route, a missing conversation): the caller then keeps polling to the timeout instead of guessing.
+ */
+export async function architectState(api: ApiClient, pid: string, name: string): Promise<ArchitectState | null> {
+  try {
+    return await api.json<ArchitectState>("GET", `${projectBase(pid)}/graphs/${name}/architect/state`);
+  } catch {
+    return null;
+  }
+}
+
+export interface ProposalWaitResult {
+  graph: GraphResponse;
+  timedOut: boolean;
+  /** The Architect turn ended without storing a proposal: waiting longer cannot help. */
+  turnEnded?: boolean;
+}
+
+export interface ProposalWaitOptions {
+  pollMs?: number;
+  now?: () => number;
+  /** Architect turn state; omitted when the caller only polls the graph. */
+  architectState?: () => Promise<ArchitectState | null>;
+}
+
 /** Wait for the Architect's proposal (or for a graph that no longer needs one), up to --proposal-timeout. */
 export async function waitForProposal(
-  api: ApiClient, pid: string, name: string, timeoutMs: number, options: { pollMs?: number; now?: () => number } = {},
-): Promise<{ graph: GraphResponse; timedOut: boolean }> {
+  api: ApiClient, pid: string, name: string, timeoutMs: number, options: ProposalWaitOptions = {},
+): Promise<ProposalWaitResult> {
   const now = options.now ?? Date.now;
   const pollMs = options.pollMs ?? 2000;
   const deadline = now() + timeoutMs;
+  let sawBusy = false;
   while (true) {
     const graph = await api.json<GraphResponse>("GET", `${projectBase(pid)}/graphs/${name}`);
     if (graph.proposal != null) return { graph, timedOut: false };
     if (!graph.draft) return { graph, timedOut: false };
     if (!graph.architect) return { graph, timedOut: false };
+    if (options.architectState) {
+      const state = await options.architectState().catch(() => null);
+      if (state?.busy) sawBusy = true;
+      // Idle again after a turn, or idle with a finished last item (a fast turn we never saw busy):
+      // the Architect is waiting for the user, so no proposal is coming.
+      else if (state && (sawBusy || (state.last !== null && state.last !== "user"))) return { graph, timedOut: false, turnEnded: true };
+    }
     if (now() >= deadline) return { graph, timedOut: true };
     await sleep(Math.min(pollMs, deadline - now()));
   }

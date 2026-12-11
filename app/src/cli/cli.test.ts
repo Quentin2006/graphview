@@ -207,6 +207,32 @@ describe("wait loops", () => {
     ]);
   });
 
+  it("waitForProposal fails fast when the Architect turn ended without a proposal", async () => {
+    const api = new ApiClient({ url: "http://gv.test", projectDir: "/tmp" }, stubFetch(() =>
+      new Response(JSON.stringify(graphView({ draft: true, architect: true })), { status: 200 })));
+    const states = [{ busy: true, last: "user" }, { busy: false, last: "ai" }];
+    const result = await waitForProposal(api, "fake-task-id-0123", "demo", 10 * 60_000, {
+      pollMs: 1,
+      architectState: async () => states.shift() ?? { busy: false, last: "ai" },
+    });
+    expect([result.turnEnded, result.timedOut]).toEqual([true, false]);
+  });
+
+  it("waitForProposal keeps waiting while the turn has not started (idle, the user's goal is last)", async () => {
+    let calls = 0;
+    const api = new ApiClient({ url: "http://gv.test", projectDir: "/tmp" }, stubFetch(() => {
+      calls += 1;
+      const body = calls < 3 ? graphView({ draft: true, architect: true }) : graphView({ proposal: { nodes: [] } });
+      return new Response(JSON.stringify(body), { status: 200 });
+    }));
+    const result = await waitForProposal(api, "fake-task-id-0123", "demo", 60_000, {
+      pollMs: 1,
+      architectState: async () => ({ busy: false, last: "user" }),
+    });
+    expect(result.turnEnded).toBeUndefined();
+    expect(result.graph.proposal).not.toBeNull();
+  });
+
   it("waitForProposal times out on a graph that stays drafting", async () => {
     let clock = 0;
     const api = new ApiClient({ url: "http://gv.test", projectDir: "/tmp" }, stubFetch(() =>

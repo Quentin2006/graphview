@@ -878,6 +878,20 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       });
     });
 
+    // The CLI's proposal wait: is the Architect still working, and what is the newest chat item?
+    // A turn that ended without a proposal leaves busy=false with a non-user item last, so the CLI
+    // can fail fast instead of waiting out --proposal-timeout.
+    api.get("/graphs/:name/architect/state", async (c) => {
+      const name = c.req.param("name");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+      const meta = await readArchitect(projectDir, name);
+      if (!meta) return c.json({ errors: ["no such graph"] }, 404);
+      if (!(await engine.hasConversation(meta.conversationId))) return c.json({ errors: ["the Architect conversation is missing"] }, 404);
+      const { items, busy } = await engine.items(meta.conversationId);
+      return c.json({ busy, last: items.at(-1)?.kind ?? null });
+    });
+
     api.post("/graphs/:name/proposal/approve", async (c) => {
       const name = c.req.param("name");
       if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);

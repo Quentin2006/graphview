@@ -104,12 +104,12 @@ Usage:
   graphview retry <name> <node> [--fresh] [--allow-host]
   graphview answer <name> <node> --task-id N --text "..."
   graphview validate <goal.md|graph.json>
-  graphview export <name> [--out file.json]
+  graphview export <name> [--out file.json] [--json]
   graphview token create --name ci [--scope run] [--project ID] [--expires 90d]
   graphview token list|revoke <id>
   graphview serve [--port N]
 
---json: every command writes one {schemaVersion:1, ...} object.
+--json: every command except serve writes one {schemaVersion:1, ...} object (serve streams the server log).
 --allow-host: needed to start, resume or retry on a graph whose nodes can run on the host (admin token).
 
 Server: --url > GRAPHVIEW_URL > <config dir>/cli.json > http://127.0.0.1:4317

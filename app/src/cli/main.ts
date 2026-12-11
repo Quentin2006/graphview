@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { validateGraph } from "../shared/validate.ts";
 import { TokenStore, type TokenScope } from "../server/api-tokens.ts";
 import { HELP, parseCliArgs, parseDuration, parseGoal, type CliArgs, type FlagValue } from "./args.ts";
 import {
-  ApiClient, buildEnvelope, CliError, EXIT, exitCodeFor, jsonEnvelope, loadConfig, projectBase, resolveProjectId, waitForProposal, waitForRun,
+  ApiClient, architectState, buildEnvelope, CliError, EXIT, exitCodeFor, jsonEnvelope, loadConfig, projectBase, resolveProjectId, waitForProposal, waitForRun,
   type GraphResponse, type RunEnvelope,
 } from "./client.ts";
 
@@ -154,7 +155,12 @@ async function commandRun(args: CliArgs): Promise<number> {
     }
   }
 
-  const proposal = await waitForProposal(api, pid, name, proposalTimeoutMs);
+  const proposal = await waitForProposal(api, pid, name, proposalTimeoutMs, { architectState: () => architectState(api, pid, name) });
+  if (proposal.turnEnded) {
+    emitResult(pid, name, proposal.graph, json, "proposal-missing");
+    err(`graphview: the Architect turn ended without a proposal for "${name}"; open the graph in the UI to read its reply, or send it another message`);
+    return EXIT.needsInput;
+  }
   if (proposal.timedOut) {
     emitResult(pid, name, proposal.graph, json, "proposal-timeout");
     return EXIT.needsInput;
@@ -267,7 +273,12 @@ async function commandExport(args: CliArgs): Promise<number> {
   const target = typeof args.values.out === "string" ? args.values.out : undefined;
   if (target) {
     await writeFile(target, text);
-    err(`wrote ${target}`);
+    if (jsonFlag(args)) out(JSON.stringify(jsonEnvelope({ graph: name, out: target })));
+    else err(`wrote ${target}`);
+  } else if (jsonFlag(args)) {
+    let bundle: unknown = text;
+    try { bundle = JSON.parse(text); } catch { /* not JSON: keep the text */ }
+    out(JSON.stringify(jsonEnvelope({ graph: name, export: bundle })));
   } else {
     process.stdout.write(text.endsWith("\n") ? text : `${text}\n`);
   }
@@ -368,7 +379,7 @@ async function dispatch(args: CliArgs): Promise<number> {
   }
 }
 
-async function main(argv: string[]): Promise<number> {
+export async function main(argv: string[]): Promise<number> {
   // --json is honoured even when parsing fails (an unknown flag after --json still gets JSON).
   const json = argv.includes("--json");
   try {
@@ -385,4 +396,12 @@ async function main(argv: string[]): Promise<number> {
   }
 }
 
-process.exitCode = await main(process.argv.slice(2));
+/** True when this module is the process entry (the `graphview` bin), not imported by a test. */
+function isEntryPoint(): boolean {
+  const invoked = process.argv[1];
+  if (invoked === undefined) return false;
+  // realpath: the npm bin is a symlink to this file, so the two paths differ textually.
+  try { return realpathSync(invoked) === realpathSync(fileURLToPath(import.meta.url)); } catch { return false; }
+}
+
+if (isEntryPoint()) process.exitCode = await main(process.argv.slice(2));

@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { projectId } from "../server/engine/paths.ts";
 
 const MAIN = fileURLToPath(new URL("./main.ts", import.meta.url));
@@ -99,6 +99,35 @@ describe("run", () => {
     expect(requests.some((r) => r.path.endsWith("/run"))).toBe(false);
   });
 
+  it("approves, starts and waits for the primary run path", async () => {
+    let approved = false;
+    let started = false;
+    const { result, requests } = await withServer((seen) => {
+      if (seen.path === "/api/projects") return { json: projects() };
+      if (seen.method === "POST" && seen.path.endsWith("/graphs")) return { status: 201, json: { name: "demo" } };
+      if (seen.method === "POST" && seen.path.endsWith("/proposal/approve")) { approved = true; return { json: { ok: true } }; }
+      if (seen.method === "POST" && seen.path.endsWith("/run")) { started = true; return { json: { ok: true } }; }
+      if (!approved) return { json: graph({ draft: true, architect: true, proposal: { nodes: [] } }) };
+      return { json: graph({ live: live({ status: started ? "done" : "running" }) }) };
+    }, ["run", "goal.md", "--name", "demo", "--approve-proposal", "--wait", "--project", "/tmp"]);
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("done");
+    const paths = requests.map((r) => `${r.method} ${r.path}`);
+    expect(paths).toContain("POST /api/v1/projects/" + PID + "/graphs/demo/proposal/approve");
+    expect(paths).toContain("POST /api/v1/projects/" + PID + "/graphs/demo/run");
+  });
+
+  it("fails fast, not on --proposal-timeout, when the Architect turn ends without a proposal", async () => {
+    const { result } = await withServer((seen) => {
+      if (seen.path === "/api/projects") return { json: projects() };
+      if (seen.method === "POST" && seen.path.endsWith("/graphs")) return { status: 201, json: { name: "demo" } };
+      if (seen.path.endsWith("/architect/state")) return { json: { busy: false, last: "ai" } };
+      return { json: graph({ draft: true, architect: true }) };
+    }, ["run", "goal.md", "--name", "demo", "--proposal-timeout", "30m", "--project", "/tmp"]);
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain("ended without a proposal");
+  });
+
   it("attaches --name to an already-finished run instead of POSTing /run and exiting 1", async () => {
     const { result, requests } = await withServer((seen) => {
       if (seen.path === "/api/projects") return { json: projects() };
@@ -184,6 +213,16 @@ describe("json output", () => {
     expect(JSON.parse(result.stdout)).toEqual({ schemaVersion: 1, valid: true, kind: "goal" });
   });
 
+  it("wraps `export --json` in the schemaVersion envelope", async () => {
+    const bundle = { graph: { name: "demo", nodes: [] }, nodes: {} };
+    const { result } = await withServer((seen) => {
+      if (seen.path === "/api/projects") return { json: projects() };
+      return { text: JSON.stringify(bundle) };
+    }, ["export", "demo", "--json", "--project", "/tmp"]);
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ schemaVersion: 1, graph: "demo", export: bundle });
+  });
+
   it("wraps `token revoke --json` in the schemaVersion envelope", async () => {
     const record = {
       id: "tok1", name: "ci", prefix: "gv1_aaaaaaaaaaaa", hash: "0".repeat(64),
@@ -195,6 +234,15 @@ describe("json output", () => {
     });
     expect(result.code).toBe(0);
     expect(JSON.parse(result.stdout)).toEqual({ schemaVersion: 1, revoked: "tok1" });
+  });
+});
+
+describe("entry point", () => {
+  it("does not run the CLI when main.ts is imported", async () => {
+    const stdout = await new Promise<string>((done) => {
+      execFile(process.execPath, ["--input-type=module", "-e", `await import(${JSON.stringify(pathToFileURL(MAIN).href)})`], (_error, out) => done(out));
+    });
+    expect(stdout).toBe("");
   });
 });
 

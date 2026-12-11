@@ -58,8 +58,8 @@ export async function healthScan(projectDir: string, checks: readonly string[], 
   if (checks.includes("todo-density")) {
     const hits = await searchFiles(projectDir, "\\b(TODO|FIXME)\\b", { regex: true, ignoreCase: true }).catch(() => "");
     // searchFiles returns the literal "(no matches)" sentinel when nothing matched; it stops at
-    // searchMaxMatches, and its text then ends with "… stopped at N matches", so the count is a floor.
-    const todoCap = hits && hits !== "(no matches)" && /… stopped at \d+ matches$/.test(hits);
+    // searchMaxMatches or searchMaxFiles, appending a "… stopped …" line, so the count is a floor.
+    const todoCap = hits && hits !== "(no matches)" && /… stopped (?:at \d+ matches|after \d+ files)/.test(hits);
     todoCount = hits && hits !== "(no matches)" ? hits.split("\n").filter((line) => line && !line.startsWith("…")).length : 0;
     if (todoCount) findings.push({ id: "todo-density", severity: todoCount >= 20 ? "warn" : "info", count: todoCount, detail: `${todoCount}${todoCap ? "+" : ""} TODO or FIXME markers found${todoCap ? " (search limit reached)" : ""}` });
   }

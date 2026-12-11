@@ -46,6 +46,9 @@ const until = async (cond: () => boolean | Promise<boolean>): Promise<void> => {
   for (let i = 0; i < 200; i++) { if (await cond()) return; await new Promise((r) => setTimeout(r, 10)); }
   throw new Error("until: condition never met");
 };
+/** A scan record is written at claim time; its head is filled in only when the scan finishes. */
+const scanDone = async (svc: StewardService, pid: string, clock?: Clock): Promise<void> =>
+  until(async () => (await svc.scans(pid)).some((r) => r.headSha !== "") && (!clock || clock.active().length === 1));
 
 describe("StewardService report-only scans", () => {
   it("scans dirty paths and counts TODO markers without retaining source lines", async () => {
@@ -137,6 +140,14 @@ describe("healthScan", () => {
     const full = await healthScan(projectDir, ["todo-density"]);
     expect(full.findings[0]!.detail).not.toMatch(/\+|search limit/);
     expect(full.findings[0]!.count).toBe(50);
+  });
+
+  it("marks the TODO count as a floor when the file limit is reached", async () => {
+    for (const name of Array.from({ length: 12 }, (_, i) => `${String(i).padStart(2, "0")}.txt`)) writeFileSync(join(projectDir, name), "TODO one\n");
+    setRunSettings({ searchMaxFiles: 10 });
+    const result = await healthScan(projectDir, ["todo-density"]);
+    expect(result.findings).toEqual([expect.objectContaining({ id: "todo-density", count: 10 })]);
+    expect(result.findings[0]!.detail).toMatch(/^10\+ .*search limit reached/);
   });
 
   it("counts a rename once, by its new path", async () => {
@@ -233,7 +244,7 @@ describe("StewardService scheduling", () => {
 
     clock.advance(intervalMs - cap);
     clock.active()[0]!.cb();
-    await until(async () => (await svc.scans(pid)).length === 1);
+    await scanDone(svc, pid);
     expect(engineCalls).toBe(1);
   });
 
@@ -245,7 +256,7 @@ describe("StewardService scheduling", () => {
     expect(clock.active()[0]!.ms).toBe(360 * 60_000);
     clock.advance(360 * 60_000);
     clock.active()[0]!.cb();
-    await until(async () => (await svc.scans(pid)).length === 1); // one completed scan anchors the phase
+    await scanDone(svc, pid, clock); // one completed scan anchors the phase
     expect(clock.active()[0]!.ms).toBe(360 * 60_000);
     svc.close();
 
@@ -265,7 +276,7 @@ describe("StewardService scheduling", () => {
     expect(clock.active()).toHaveLength(1);
     clock.advance(360 * 60_000);
     clock.active()[0]!.cb();
-    await until(async () => (await svc.scans("project-a")).length === 1);
+    await scanDone(svc, "project-a", clock);
     expect(engineCalls).toBe(1);
     expect(clock.active()).toHaveLength(1); // re-armed from the scan's start
   });

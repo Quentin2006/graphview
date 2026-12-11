@@ -3,6 +3,7 @@ import { api, ApiError, humanError, projectApi, type BrowseResult, type GraphSum
 import { finishedCount } from "./status.ts";
 import { graphTitle } from "../shared/graphTitle.ts";
 import { firstSearchResult, graphStatusKind, isFinishedGraph, isNeverRunGraph, isSnoozedActive, searchGraphs, splitFlatGraphs, type FlatGraphEntry } from "./sidebarOrder.ts";
+import { holdEscape } from "./escapeOwnership.ts";
 
 /* ---- Inline SVG icons (stroke = currentColor; sized by svg.ic in styles.css) ---- */
 const Svg = ({ children }: { children: ReactNode }) => (
@@ -408,6 +409,7 @@ function GraphRow({ g, project, showProject, projectCaption = false, pinMarker =
   // Esc returns focus to the ⋯ button when focus was inside the row or a menu.
   useEffect(() => {
     if (!menuOpen && !snoozeOpen) return;
+    const releaseEscape = holdEscape();
     const close = () => { setMenuOpen(false); setSnoozeOpen(false); };
     const onDown = (e: globalThis.PointerEvent) => {
       const t = e.target as Node;
@@ -424,7 +426,7 @@ function GraphRow({ g, project, showProject, projectCaption = false, pinMarker =
     };
     document.addEventListener("pointerdown", onDown);
     window.addEventListener("keydown", onKey);
-    return () => { document.removeEventListener("pointerdown", onDown); window.removeEventListener("keydown", onKey); };
+    return () => { releaseEscape(); document.removeEventListener("pointerdown", onDown); window.removeEventListener("keydown", onKey); };
   }, [menuOpen, snoozeOpen]);
 
   /** Run an action; if it fails with an ApiError that carries unsaved items, show them and let the user decide whether to force. */
@@ -1045,6 +1047,7 @@ export function Sidebar(p: SidebarProps) {
   // Close the projects popover when clicking anywhere outside it (header row or rail popover).
   useEffect(() => {
     if (!menuOpen) return;
+    const releaseEscape = holdEscape();
     const onDown = (e: globalThis.PointerEvent) => {
       const t = e.target as Node;
       if (!topRef.current?.contains(t) && !railPopRef.current?.contains(t)) setMenuOpen(false);
@@ -1054,7 +1057,7 @@ export function Sidebar(p: SidebarProps) {
     };
     document.addEventListener("pointerdown", onDown);
     window.addEventListener("keydown", onKey);
-    return () => { document.removeEventListener("pointerdown", onDown); window.removeEventListener("keydown", onKey); };
+    return () => { releaseEscape(); document.removeEventListener("pointerdown", onDown); window.removeEventListener("keydown", onKey); };
   }, [menuOpen]);
 
   // Phone drawer: swipe left on the open drawer closes it.

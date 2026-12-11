@@ -467,10 +467,11 @@ Do not write a chat reply for the user unless you need to say something that not
     const r = await run.api.pauseRun(g);
     return r.ok ? { title: "Paused the run", details: "", reply: "the run is paused" } : { error: r.error };
   });
-  const resumeRunTool = controlTool("resume_run", "Resume a paused (or stopped) graph run.", obj({ reasoning: reasoningArg }), async (g) => {
+  const resumeRunTool = controlTool("resume_run", "Resume a paused (or stopped) graph run. A finished run must be reopened first.", obj({ reasoning: reasoningArg }), async (g) => {
     const view = await run.api.runView(g);
     if (!view) return { error: "this graph has no run yet; the user starts it with Run" };
     if (view.status === "running") return { error: "the run is already running" };
+    if (view.status === "finished") return { error: "the run is finished; reopen it before resuming" };
     const r = await run.api.startRun(g);
     return r.ok ? { title: "Resumed the run", details: "", reply: "the run is resumed" } : { error: r.error };
   });

@@ -123,6 +123,7 @@ export function mountProjectSkills(api: Hono, { projectDir, store, engine }: Pro
   const decide = async (c: Context, approve: boolean) => {
     const graph = c.req.param("name") ?? "";
     const id = c.req.param("id");
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(graph)) return c.json({ errors: ["bad graph name"] }, 400);
     if (!id || !/^[0-9a-f-]{36}$/.test(id)) return c.json({ errors: ["bad proposal id"] }, 400);
     const pending = await store.listSkillProposals(projectDir, graph);
     const proposal = pending.find((p) => p.id === id);

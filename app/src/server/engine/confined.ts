@@ -4,7 +4,7 @@
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, readFile, realpath, stat } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Worker } from "node:worker_threads";
 import picomatch from "picomatch";
 import { runSettings } from "./settings.ts";
@@ -25,6 +25,147 @@ const SKIP_DIRS = new Set([".git", "node_modules", "dist", "build", ".next", ".v
 
 const inside = (root: string, p: string) => p === root || p.startsWith(root + sep);
 
+function editDistance(a: string, b: string): number {
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j++) cur[j] = Math.min(prev[j]! + 1, cur[j - 1]! + 1, prev[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = cur;
+  }
+  return prev[b.length]!;
+}
+
+/** Score a candidate path against the wanted one (lower is closer); null when not close enough to suggest. */
+function pathScore(wanted: string, cand: string): number | null {
+  const w = wanted.toLowerCase(), c = cand.toLowerCase();
+  if (w === c) return 0;
+  if (c.startsWith(w) || w.startsWith(c)) return 1 + Math.abs(w.length - c.length) / 100;
+  const sameDir = dirname(w) === dirname(c);
+  const dFull = editDistance(w, c), dBase = editDistance(basename(w), basename(c));
+  const dist = sameDir ? Math.min(dFull, dBase) : Math.min(dFull, dBase + 3);
+  const refLen = sameDir ? Math.max(basename(w).length, basename(c).length, 3) : Math.max(w.length, c.length, 3);
+  return dist <= Math.max(3, Math.ceil(refLen / 3)) ? dist + Math.abs(w.length - c.length) / 100 : null;
+}
+
+/** Nearest existing paths to `wanted` (relative, forward slashes) inside `root`, best first (max 3), with scores. */
+async function suggestNearestScored(root: string, wanted: string): Promise<{ c: string; s: number }[]> {
+  const want = wanted.split(sep).join("/").replace(/\/+$/, "");
+  if (!want || want === ".") return [];
+  let rootReal: string;
+  try { rootReal = await realpath(root); } catch { return []; }
+  const cands = new Set<string>();
+  try { for (const f of (await listProjectFiles(rootReal)).files) cands.add(f.split(sep).join("/")); } catch { /* fall through to parent listing */ }
+  const parent = dirname(want);
+  try {
+    // Same confinement rule as resolveInside: a symlinked parent escaping the root is never listed.
+    const realParent = await realpath(parent === "." ? rootReal : join(rootReal, parent));
+    if (inside(rootReal, realParent)) {
+      for (const e of await readdir(realParent, { withFileTypes: true }))
+        cands.add(parent === "." ? e.name : `${parent}/${e.name}`);
+    }
+  } catch { /* parent itself may be missing; project files above still cover it */ }
+  const scored = [...cands]
+    .map((c) => ({ c, s: pathScore(want, c) }))
+    .filter((x): x is { c: string; s: number } => x.s !== null)
+    .sort((a, b) => a.s - b.s || a.c.localeCompare(b.c));
+  // Keep only candidates that exist now and resolve inside the root (drops deleted-but-tracked files and escaping symlinks).
+  const out: { c: string; s: number }[] = [];
+  for (const hit of scored) {
+    if (out.length >= 3) break;
+    try { if (inside(rootReal, await realpath(join(rootReal, hit.c)))) out.push(hit); } catch { /* gone now */ }
+  }
+  return out;
+}
+
+async function suggestNearest(root: string, wanted: string): Promise<string[]> {
+  return (await suggestNearestScored(root, wanted)).map((h) => h.c);
+}
+
+async function notExistMessage(root: string, p: string, wanted = p): Promise<string> {
+  const hits = await suggestNearest(root, wanted).catch(() => []);
+  if (!hits.length) return `"${p}" does not exist`;
+  const [best, ...rest] = hits;
+  return `"${p}" does not exist. Did you mean "${best}"?${rest.length ? ` Also close: ${rest.map((h) => `"${h}"`).join(", ")}` : ""}`;
+}
+
+function fmtSize(n: number): string {
+  return n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KiB` : `${(n / 1024 / 1024).toFixed(1)} MiB`;
+}
+
+/** Directory listing returned instead of an error when `read` is pointed at a directory. Names only from lstat (no symlink following). */
+async function dirListing(abs: string, rel: string): Promise<string> {
+  let entries;
+  try { entries = await readdir(abs, { withFileTypes: true }); } catch { return `"${rel}" is a directory (listing unavailable)`; }
+  entries.sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name));
+  const MAX = 100;
+  const rows: string[] = [];
+  for (const e of entries.slice(0, MAX)) {
+    let kind = "file";
+    try {
+      const st = await lstat(join(abs, e.name));
+      kind = st.isDirectory() ? "directory" : st.isSymbolicLink() ? "symlink" : st.isFile() ? fmtSize(st.size) : "special file";
+    } catch { kind = "broken symlink"; }
+    rows.push(`- ${e.name}${kind === "directory" ? "/" : ""} (${kind})`);
+  }
+  return `"${rel}" is a directory. Listing:\n${rows.join("\n") || "(empty directory)"}${entries.length > MAX ? `\n… and ${entries.length - MAX} more entries` : ""}`;
+}
+
+const clipLine = (s: string) => (s.length > 200 ? s.slice(0, 200) + "…" : s);
+const numbered = (lines: string[], from1: number, count: number) =>
+  lines.slice(from1 - 1, from1 - 1 + count).map((l, i) => `${from1 + i}\t${clipLine(l)}`).join("\n");
+
+/** Re-anchor hint for a failed `edit`: where a whitespace-only variant lives, else the closest matching region with line numbers. */
+export function editAnchorHint(text: string, oldText: string): string {
+  const lines = text.split("\n");
+  const oldLines = oldText.split("\n");
+  // Slice before normalizing so very long lines stay cheap to compare; the hint shows exact original lines regardless.
+  const norm = (s: string) => s.slice(0, 500).trim().replace(/\s+/g, " ");
+  const nLines = lines.map(norm), nOld = oldLines.map(norm);
+  const shown = Math.min(oldLines.length, 10);
+  // Whitespace-only difference: a window matching once each line's whitespace is collapsed.
+  // Compare full lines here (uncapped): the 500-char cap above could hide a real difference past char 500.
+  const fullNorm = (s: string) => s.trim().replace(/\s+/g, " ");
+  const fLines = lines.map(fullNorm), fOld = oldLines.map(fullNorm);
+  for (let i = 0; i + oldLines.length <= lines.length; i++) {
+    if (fOld.every((o, k) => o === fLines[i + k])) {
+      return `the text differs only in whitespace at line ${i + 1} — retry with the exact text from there:\n${numbered(lines, i + 1, shown)}`;
+    }
+  }
+  // Closest window: positional line matches, tie-broken by edit distance on the first line.
+  // Distance is quadratic, so it runs only for windows that tie or beat the best match count,
+  // on a short prefix, under a total cell budget, over a bounded prefix of the file.
+  const scanMax = Math.min(lines.length, 2_000); // shortcut: gigantic files get a prefix scan, upgrade if misses reported
+  const cmpLines = Math.min(oldLines.length, 50);
+  let distBudget = 4_000_000;
+  const firstDist = (i: number): number => {
+    const a = (nOld[0] ?? "").slice(0, 120), b = (nLines[i] ?? "").slice(0, 120);
+    const cost = (a.length + 1) * (b.length + 1);
+    if (cost > distBudget) return Infinity;
+    distBudget -= cost;
+    return editDistance(a, b);
+  };
+  let best = 0, bestMatches = -1, bestFirstDist = Infinity;
+  for (let i = 0; i + oldLines.length <= scanMax; i++) {
+    let matches = 0;
+    for (let k = 0; k < cmpLines; k++) if (nOld[k] === nLines[i + k]) matches++;
+    if (matches < bestMatches) continue;
+    const d = firstDist(i);
+    if (matches > bestMatches || d < bestFirstDist) { best = i; bestMatches = matches; bestFirstDist = d; }
+    if (bestMatches === cmpLines) break;
+  }
+  if (bestMatches <= 0 && oldLines.length > 1) {
+    // No window lines up: fall back to the single most similar line to the first old line.
+    let bi = 0, bd = Infinity;
+    for (let i = 0; i < scanMax; i++) { const d = firstDist(i); if (d < bd) { bd = d; bi = i; if (d === 0) break; } }
+    best = bi;
+  }
+  const end = Math.min(best + oldLines.length, lines.length);
+  return `closest matching region is lines ${best + 1}-${end} — retry with the exact text from there:\n${numbered(lines, best + 1, shown)}`;
+}
+
 /**
  * Resolve a user-supplied relative path to a real path inside the project. Rejects absolute paths, `..` segments,
  * NUL bytes, and anything whose real location (symlinks resolved) is outside the project.
@@ -39,7 +180,7 @@ export async function resolveInside(projectDir: string, p: string): Promise<{ ab
   try {
     real = await realpath(abs);
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") throw new ConfineError(`"${p}" does not exist`);
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") throw new ConfineError(await notExistMessage(root, p));
     throw new ConfineError(`cannot access "${p}"`);
   }
   if (!inside(root, real)) throw new ConfineError(`"${p}" resolves outside the project (symlink); refused`);
@@ -114,7 +255,24 @@ export async function resolveInRoots(roots: readonly string[], p: string, forWri
   try {
     real = await realpath(target);
   } catch (e) {
-    if (!forWrite || (e as NodeJS.ErrnoException).code !== "ENOENT") throw new ConfineError(`"${p}" does not exist`);
+    if (!forWrite || (e as NodeJS.ErrnoException).code !== "ENOENT") {
+      // Suggest the nearest existing path across all roots: a root containing the target wins,
+      // otherwise the best score wins (not the first root with any suggestion).
+      let msg = `"${p}" does not exist`;
+      let best: { c: string; s: number; contains: boolean } | undefined;
+      for (const rootRaw of roots) {
+        const root = await realpath(rootRaw).catch(() => undefined);
+        if (!root) continue;
+        const contains = inside(root, target);
+        const relToRoot = contains ? relative(root, target) : basename(target);
+        const hits = await suggestNearestScored(root, relToRoot).catch(() => []);
+        if (!hits.length) continue;
+        const cand = { ...hits[0]!, contains };
+        if (!best || (cand.contains && !best.contains) || (cand.contains === best.contains && cand.s < best.s)) best = cand;
+      }
+      if (best) msg = `"${p}" does not exist. Did you mean "${best.c}"?`;
+      throw new ConfineError(msg);
+    }
     // The final path (or several parents) may not exist yet: realpath the nearest existing ancestor.
     const missing: string[] = [];
     let ancestor = dirname(target);
@@ -156,7 +314,7 @@ export async function nodeReadFile(conversationId: number, p: string, offset?: n
   if (!roots) throw new ConfineError("this node has no confined file roots");
   const abs = await resolveInRoots(roots.readRoots, p, false, cwd);
   const st = await stat(abs);
-  if (st.isDirectory()) throw new ConfineError(`"${p}" is a directory; use bash/ls to list it`);
+  if (st.isDirectory()) return dirListing(abs, p);
   if (!st.isFile()) throw new ConfineError(`"${p}" is not a regular file`);
   if (await looksBinary(abs)) throw new ConfineError(`"${p}" looks like a binary file`);
   const fh = await open(abs, "r");
@@ -216,8 +374,12 @@ export async function nodeEditFile(conversationId: number, p: string, oldText: s
   if (!oldText) throw new ConfineError("oldText must not be empty");
   const text = await readFile(abs, "utf8");
   const at = text.indexOf(oldText);
-  if (at < 0) throw new ConfineError(`oldText was not found in "${p}"`);
-  if (text.indexOf(oldText, at + oldText.length) !== -1) throw new ConfineError(`oldText is not unique in "${p}"`);
+  if (at < 0) throw new ConfineError(`oldText was not found in "${p}". Hint: ${editAnchorHint(text, oldText)}`);
+  const second = text.indexOf(oldText, at + oldText.length);
+  if (second !== -1) {
+    const lineOf = (idx: number) => text.slice(0, idx).split("\n").length;
+    throw new ConfineError(`oldText is not unique in "${p}"; it occurs at lines ${lineOf(at)} and ${lineOf(second)} (add surrounding context to disambiguate)`);
+  }
   const abs2 = await resolveInRoots(roots.writeRoots, p, true, cwd);
   await writeNoFollow(abs2, text.slice(0, at) + newText + text.slice(at + oldText.length), p);
   return `Edited ${p}`;
@@ -262,7 +424,7 @@ export async function readFileOrImage(
 export async function readFileTool(projectDir: string, p: string, offset?: number, limit?: number): Promise<string> {
   const { abs, rel } = await resolveInside(projectDir, p);
   const st = await stat(abs);
-  if (st.isDirectory()) throw new ConfineError(`"${rel}" is a directory; use list_files`);
+  if (st.isDirectory()) return dirListing(abs, rel);
   if (!st.isFile()) throw new ConfineError(`"${rel}" is not a regular file`);
   if (await looksBinary(abs)) throw new ConfineError(`"${rel}" looks like a binary file`);
   const fh = await open(abs, "r");

@@ -536,17 +536,43 @@ setTimeout(() => process.exit(0), 500);
     expect(classify('mkdir //tmp/x').block).toMatch(/outside the project/);
     expect(classify('mv x ..').block).toMatch(/outside the project/); // parent directory, no trailing slash
     expect(classify('mv x ".."').block).toMatch(/outside the project/);
+    // Interior .. escapes are normalised before deciding inside/outside.
+    expect(classify('rm ./../x').block).toMatch(/outside the project/);
+    expect(classify('cp a sub/../../b').block).toMatch(/outside the project/);
+    expect(classify('mkdir a/b/../../../c').block).toMatch(/outside the project/);
+    expect(classify('cp a sub/../b').block).toBeUndefined(); // stays inside after normalisation
     // mv consumes its source, so an outside source is flagged too (cp only reads its source).
     expect(classify('mv /tmp/a ./b').block).toMatch(/outside the project/);
     expect(classify('mv /tmp/a b').block).toMatch(/outside the project/);
     expect(classify('mv -t ./dir /tmp/a').block).toMatch(/outside the project/);
     expect(classify('mv a b').block).toBeUndefined();
     expect(classify('cp /tmp/a b').block).toBeUndefined();
-    // cwd changes: cdThenWrite keeps blocking a direct write after a cd to an outside path;
-    // env -C and writes outside its command list are still not resolved (see the shortcut comment).
+    // cwd changes are tracked across separators, compounds and substitutions: after a cd that
+    // may leave the project, relative writes count as outside. env -C is still not resolved.
     expect(classify('cd /tmp && rm x').block).toMatch(/outside the project/);
     expect(classify('cd /tmp && rm /tmp/x').block).toMatch(/outside the project/);
     expect(classify('cd sub && rm x').block).toBeUndefined(); // relative cd stays in the project
+    expect(classify('cd /tmp; rm x').block).toMatch(/outside the project/); // ; instead of &&
+    expect(classify('cd /tmp\nrm x').block).toMatch(/outside the project/); // newline separator
+    expect(classify('cd /tmp \\\n&& rm x').block).toMatch(/outside the project/); // line continuation
+    expect(classify('(cd /tmp; rm x)').block).toMatch(/outside the project/); // subshell
+    expect(classify('cd /tmp; (rm x)').block).toMatch(/outside the project/); // compound after cd
+    expect(classify('if true; then cd /tmp; fi; rm x').block).toMatch(/outside the project/);
+    expect(classify('echo $(cd /tmp; rm x)').block).toMatch(/outside the project/); // substitution
+    expect(classify('x=`cd /tmp && rm x`').block).toMatch(/outside the project/); // backticks
+    expect(classify('cd ..; rm x').block).toMatch(/outside the project/); // parent directory
+    expect(classify('cd ~; rm x').block).toMatch(/outside the project/); // home
+    expect(classify('cd; rm x').block).toMatch(/outside the project/); // bare cd goes home
+    expect(classify('pushd /tmp; rm x').block).toMatch(/outside the project/);
+    // Writers come from the same table as the analyser, not a short regex list.
+    expect(classify('cd /tmp; shred x').block).toMatch(/outside the project/);
+    expect(classify('cd /tmp; chmod 600 x').block).toMatch(/outside the project/);
+    expect(classify('cd /tmp; truncate -s 0 x').block).toMatch(/outside the project/);
+    expect(classify('cd /tmp; dd of=x').block).toMatch(/outside the project/);
+    expect(classify('cd /tmp; sed -i s/a/b/ x').block).toMatch(/outside the project/);
+    expect(classify('cd /tmp; tar cf x .').block).toMatch(/outside the project/);
+    expect(classify('cd /tmp; echo hi > x').block).toMatch(/outside the project/); // redirect
+    expect(classify('cd sub; rm x').block).toBeUndefined(); // still inside
     expect(classify('env -C /tmp rm x').block).toBeUndefined();
     expect(classify('cp -tfoo/bar a').block).toBeUndefined(); // -t with a relative attached directory
     expect(classify('mkdir my-project/src').block).toBeUndefined(); // path component ending in t is not a -t flag
@@ -569,6 +595,12 @@ setTimeout(() => process.exit(0), 500);
     expect(classify("tar -xf a.tgz").block).toBeUndefined();
     expect(classify("cp a $HOME/b").block).toMatch(/outside the project/); // variable prefix
     expect(classify("mv a ~/b").block).toMatch(/outside the project/); // tilde prefix
+    expect(classify('cp a "$HOME/b"').block).toMatch(/outside the project/); // double quotes expand
+    expect(classify('mv a "~/b"').block).toMatch(/outside the project/); // double quotes expand
+    // Single quotes are literal: no $HOME or ~ expansion.
+    expect(classify("rm '$HOME/x'").block).toBeUndefined();
+    expect(classify("mv a '~/b'").block).toBeUndefined();
+    expect(classify("cp a 'some dir/$HOME'").block).toBeUndefined();
     expect(classify("cp /etc/hosts ./h").block).toBeUndefined(); // absolute source, project destination
     expect(classify("cat /etc/hosts").block).toBeUndefined(); // reads are not writes
     expect(classify("echo ok\nrm /tmp/x").block).toMatch(/outside the project/); // newline separates commands

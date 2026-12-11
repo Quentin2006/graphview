@@ -687,24 +687,16 @@ export class LockManager {
 }
 
 // ---- command classification ------------------------------------------------------------
-// Best effort, not an sandbox: scripts, `node -e` and npm lifecycle scripts can still run git.
+// Best effort, not a sandbox: scripts, `node -e` and npm lifecycle scripts can still run git.
 // Both the raw command and the inside of `bash -c "…"` / `eval "…"` are checked.
 // shortcut: shell introspection stops at unknown variables ($DIR), aliases, functions,
-// `find -exec`, xargs arguments fed on stdin, script indirection and cwd changes: relative
-// paths are judged against the project root; cdThenWrite still blocks a direct write after
-// a cd to an outside path, but `env -C /tmp rm x` is not resolved (a safe cd tracker needs
-// the absolute project root, which classify lacks); upgrade to a sandbox when those
-// bypasses must be closed.
+// `find -exec`, xargs arguments fed on stdin and script indirection. The cwd is tracked
+// conservatively: after a cd/pushd that may leave the project, every later relative write
+// counts as outside and it never returns (the project root is not known here).
+// `env -C /tmp rm x` is still not resolved; upgrade to a sandbox when those bypasses must
+// be closed.
 
 const GIT_BLOCK = /\bgit(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*\s+(commit|push|reset|checkout|switch|branch|merge|rebase|restore|clean|worktree|update-ref)\b/i;
-// A cd/pushd to an absolute, parent or home path moves the working directory outside the project
-// for the rest of the command, so a later relative write lands outside without any path separator.
-const CD_OUTSIDE = /(?:^|[;&|]\s*)(?:builtin\s+)?(?:cd|pushd)\s+(?:--\s+)?['"]?(?:~|\/|\.\.(?:\/|['"]?(?:\s|$|[;&|])))/;
-const WRITE_CMD = /(?:^|[;&|]\s*)(?:[A-Za-z_][\w]*=\S*\s+)*(?:sudo\s+)?(?:rm|mv|cp|mkdir|touch|tee|ln|rmdir)\b/;
-const cdThenWrite = (command: string): boolean => {
-  const m = CD_OUTSIDE.exec(command);
-  return !!m && WRITE_CMD.test(command.slice(m.index + m[0].length));
-};
 const HOLD = /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b|curl[^|;&]*\|\s*(sudo\s+)?(ba)?sh\b|wget[^|;&]*\|\s*(ba)?sh\b|\bnpm\s+publish\b/;
 const LOCK = /\b(npm|pnpm|yarn|bun)\s+(install|ci|publish|test|run\s+build|run\s+test)\b|\bnpx\s+(?:--yes\s+)?prisma\s+(migrate|db)\b|\bdocker(\s+compose)?\s+/;
 const SHELL_WRAP = /(?:^|[\s;&|`(])(?:(?:bash|sh|zsh|dash)\s+-c|eval)\s+(['"])([\s\S]*?)\1/i;
@@ -749,7 +741,8 @@ function shellTokens(command: string): { tokens: Token[]; substitutions: string[
     }
     if (c === "'") {
       hasWord = true;
-      for (i++; i < command.length && command[i] !== "'"; i++) word += command[i]!;
+      // Single quotes are literal: keep $ and ~ from reading as expansions downstream.
+      for (i++; i < command.length && command[i] !== "'"; i++) word += command[i] === "$" || command[i] === "~" ? "\\" + command[i] : command[i]!;
       continue;
     }
     if (c === '"') {
@@ -884,12 +877,18 @@ const SEPARATOR = new Set([";", ";;", "&&", "||", "|", "|&", "&", "(", ")"]);
 const RESERVED = new Set(["if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "in", "select", "function", "{", "}", "!", "[[", "]]"]);
 const OUTPUT_REDIRECT = new Set([">", ">>", ">|", "&>", "&>>", ">&", "<>"]);
 
-/** A path that cannot be inside the project: absolute, parent-relative, home or $HOME. */
-function outsidePath(word: string): boolean {
+/** A path that cannot be inside the project: absolute, escaping a relative path,
+ * home or $HOME, or any relative path when the cwd has already left the project. */
+function outsidePath(word: string, cwdOutside = false): boolean {
   if (/^~(?:\/|$)/.test(word) || /^~[^/]/.test(word)) return true; // ~ and ~user are home directories
   if (/^\$(?:HOME|\{HOME\})(?:\/|$)/.test(word)) return true;
   if (word.startsWith("/")) return word !== "/dev/null" && word !== "/dev/stdout" && word !== "/dev/stderr";
-  return word === ".." || word.startsWith("../");
+  let depth = 0; // lexical normalisation: a/../../b climbs above the starting point
+  for (const part of word.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") { if (--depth < 0) return true; } else depth++;
+  }
+  return cwdOutside;
 }
 
 /** Non-flag operands, skipping the separate values of flags listed in valueFlags. */
@@ -963,7 +962,7 @@ const WRAPPER_POSITIONALS: Record<string, number> = { timeout: 1, taskset: 1, ch
 const TAR_VALUE = new Set(["b", "C", "f", "F", "g", "H", "I", "K", "L", "N", "T", "V", "X"]);
 
 /** tar's write targets, including the classic dashless option word (`tar czf …`). */
-function tarWritesOutside(args: string[]): boolean {
+function tarWritesOutside(args: string[], cwdOutside = false): boolean {
   let create = false;
   let extract = false;
   let file: string | undefined;
@@ -993,7 +992,7 @@ function tarWritesOutside(args: string[]): boolean {
       if (letter === "C") dir = value;
     }
   }
-  return (extract && dir !== undefined && outsidePath(dir)) || (create && file !== undefined && outsidePath(file));
+  return (extract && dir !== undefined && outsidePath(dir, cwdOutside)) || (create && file !== undefined && outsidePath(file, cwdOutside));
 }
 
 /** The words after leading assignments and launcher wrappers: the command that actually runs. */
@@ -1025,11 +1024,12 @@ function runsScript(words: string[]): boolean {
 }
 
 /** Whether this simple command writes to a target outside the project. */
-function segmentWritesOutside(words: string[]): boolean {
+function segmentWritesOutside(words: string[], cwdOutside = false): boolean {
   const command = commandWords(words);
   const name = (command[0] ?? "").split("/").pop()!;
   const args = command.slice(1);
-  const anyOutside = (paths: string[]) => paths.some(outsidePath);
+  const out = (path: string) => outsidePath(path, cwdOutside);
+  const anyOutside = (paths: string[]) => paths.some(out);
   switch (name) {
     case "rm": case "rmdir": case "mkdir": case "touch": case "tee": case "shred": case "unlink":
       return anyOutside(operands(args));
@@ -1039,30 +1039,30 @@ function segmentWritesOutside(words: string[]): boolean {
       return anyOutside(operands(args, ["-s", "--size"]));
     case "cp": case "ln": case "install": {
       const dir = flagValue(args, "target-directory", "t");
-      if (dir !== undefined) return outsidePath(dir);
+      if (dir !== undefined) return out(dir);
       const ops = operands(args);
-      return ops.length > 0 && outsidePath(ops[ops.length - 1]!); // destination is the last operand
+      return ops.length > 0 && out(ops[ops.length - 1]!); // destination is the last operand
     }
     case "mv": { // mv consumes its sources, so an outside source is deleted too
       const dir = flagValue(args, "target-directory", "t");
-      return anyOutside(operands(args)) || (dir !== undefined && outsidePath(dir));
+      return anyOutside(operands(args)) || (dir !== undefined && out(dir));
     }
     case "rsync": {
       const dir = longFlagValue(args, "target-directory"); // rsync -t means times, not target-directory
-      if (dir !== undefined) return outsidePath(dir);
+      if (dir !== undefined) return out(dir);
       const ops = operands(args);
-      return ops.length > 0 && outsidePath(ops[ops.length - 1]!);
+      return ops.length > 0 && out(ops[ops.length - 1]!);
     }
     case "dd": {
       const of = args.find((a) => a.startsWith("of="));
-      return of ? outsidePath(of.slice(3)) : false;
+      return of ? out(of.slice(3)) : false;
     }
     case "sed": {
       if (!hasFlag(args, "in-place", "i")) return false;
       return anyOutside(operands(args).slice(1)); // first operand is the script
     }
     case "tar":
-      return tarWritesOutside(args);
+      return tarWritesOutside(args, cwdOutside);
     default:
       return false;
   }
@@ -1073,8 +1073,16 @@ function outsideWrite(command: string): boolean {
   const { tokens, substitutions, scripts } = shellTokens(command);
   let words: string[] = [];
   let redirects: string[] = [];
+  let cwdOutside = false; // a previous cd/pushd may have left the project; never returns
   const flush = (): boolean => {
-    const outside = redirects.some(outsidePath) || segmentWritesOutside(words);
+    const outside = redirects.some((r) => outsidePath(r, cwdOutside)) || segmentWritesOutside(words, cwdOutside);
+    const cmd = commandWords(words);
+    const name = (cmd[0] ?? "").split("/").pop()!;
+    if (name === "cd" || name === "pushd") {
+      const target = operands(cmd.slice(1))[0];
+      // Bare cd goes home; `cd -` and `pushd +N` go somewhere unknown.
+      if (target === undefined || target === "-" || target.startsWith("+") || outsidePath(target, cwdOutside)) cwdOutside = true;
+    }
     words = [];
     redirects = [];
     return outside;
@@ -1090,7 +1098,7 @@ function outsideWrite(command: string): boolean {
     if (SEPARATOR.has(t.value)) { if (flush()) return true; continue; }
     if (t.value === "<<<" && runsScript(words)) { // the here-string is the interpreter's script
       const payload = tokens[i + 1];
-      if (payload?.kind === "word" && (outsideWrite(payload.value) || cdThenWrite(payload.value))) return true;
+      if (payload?.kind === "word" && outsideWrite(payload.value)) return true;
     }
     const target = tokens[i + 1];
     if (target?.kind === "word") {
@@ -1099,7 +1107,7 @@ function outsideWrite(command: string): boolean {
       if (OUTPUT_REDIRECT.has(t.value) && !fdDup) redirects.push(target.value);
     }
   }
-  return flush() || substitutions.some(outsideWrite) || scripts.some((s) => outsideWrite(s) || cdThenWrite(s));
+  return flush() || substitutions.some(outsideWrite) || scripts.some(outsideWrite);
 }
 
 export interface Classified { block?: string; hold?: boolean; lock?: boolean }
@@ -1108,7 +1116,7 @@ export function classify(command: string): Classified {
   const inner = unwrap(command);
   if (GIT_BLOCK.test(command) || GIT_BLOCK.test(inner))
     return { block: "the user owns git history; Graphview never commits, pushes, resets, checks out, branches, cleans or edits worktrees/refs" };
-  if (outsideWrite(command) || outsideWrite(inner) || cdThenWrite(command) || cdThenWrite(inner))
+  if (outsideWrite(command) || outsideWrite(inner))
     return { block: "the command writes outside the project folder" };
   // Hold and lock are independent: an approved `npm publish` still waits for the graph's command lock.
   return {

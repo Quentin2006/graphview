@@ -78,6 +78,15 @@ describe("flattenGraph", () => {
     expect(flat.subgraphs["sub--inner"]).toMatchObject({ prefix: "sub--inner--", depth: 2, exits: ["sub--inner--leaf"] });
   });
 
+  it("tracks members by exact id, so a root id equal to a nested subgraph's qualified id is not a member", () => {
+    const inner = graph([node("leaf", [], ["l.md"])]);
+    const mid = graph([sg("inner", inner, ["leaf"], { output: { files: ["l.md"], summary: true } })]);
+    const root = graph([node("sub--inner"), sg("sub", mid, ["inner"], { output: { files: ["l.md"], summary: true } })]);
+    const flat = flattenGraph(root);
+    expect(flat.subgraphs.sub!.nodes).toEqual(["sub--inner--leaf"]);
+    expect(flat.subgraphs["sub--inner"]!.nodes).toEqual(["sub--inner--leaf"]);
+  });
+
   it("materialises the child's defaultModel on nodes without one", () => {
     const child: Graph = { ...graph([node("leaf", [], ["x.md"])]), defaultModel: "child-model" };
     const flat = flattenGraph(graph([sg("sub", child, ["leaf"])]));

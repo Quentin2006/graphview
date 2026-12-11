@@ -87,7 +87,8 @@ function countRunAttention(run: LiveRunState | null): number {
   const open = run.inbox.filter((i) => !i.resolved);
   // A raise the Architect is still handling does not need the user yet.
   const represented = new Set(open.map((i) => i.node));
-  return open.filter(needsUser).length + Object.entries(run.nodes).filter(([id, n]) => isHeldStatus(n.status) && !represented.has(id)).length;
+  // Subgraph rollups mirror their children: counting them would double the attention badge.
+  return open.filter(needsUser).length + Object.entries(run.nodes).filter(([id, n]) => !n.subgraph && isHeldStatus(n.status) && !represented.has(id)).length;
 }
 
 const NO_STATUSES: Record<string, RunNodeStatus> = {};
@@ -1515,7 +1516,8 @@ export function App() {
       out[pid] = list?.map((g) => {
         if (!live || liveStale || !data || `${pid}/${g.name}` !== curKey) return g;
         const counts: Record<string, number> = {};
-        for (const n of Object.values(live.nodes)) counts[n.status] = (counts[n.status] ?? 0) + 1;
+        // Rollup entries duplicate their children's statuses: count real nodes only.
+        for (const n of Object.values(live.nodes)) if (!n.subgraph) counts[n.status] = (counts[n.status] ?? 0) + 1;
         return {
           // Finish/Reopen updates the list immediately; SSE may still show the opposite status.
           ...g, status: g.status === "finished" || live.status === "finished" ? g.status : live.status,

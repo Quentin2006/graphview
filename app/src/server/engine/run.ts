@@ -591,7 +591,7 @@ export type RunDocState = {
   providerCooldowns: Record<string, string>;
   /** Canonical push-event ids already claimed for dispatch (event id → ISO), the PR2 dedupe ledger. */
   notifiedKeys?: Record<string, string>;
-  subgraphs?: Record<string, { prefix: string; depth: number; exits: string[] }>;
+  subgraphs?: Record<string, { prefix: string; depth: number; exits: string[]; nodes: string[] }>;
 };
 
 /** A node proposal's candidate, built by the server from a whitelist (never a full GraphNode). */
@@ -5525,7 +5525,8 @@ Do the work now.`;
     const total = graphNodeUsage(doc);
     if (!total || total.totalTokens <= stopAt) return false;
     const offending = Object.entries(doc.subgraphs ?? {}).map(([id, info]) => {
-      const usage = Object.entries(doc.nodes).filter(([node]) => node.startsWith(info.prefix)).reduce<NodeUsage | null>((sum, [, rec]) => {
+      const members = new Set(info.nodes);
+      const usage = Object.entries(doc.nodes).filter(([node]) => members.has(node)).reduce<NodeUsage | null>((sum, [, rec]) => {
         const u = recUsageView(rec); return u ? sum ? sumNodeUsage(sum, u) : u : sum;
       }, null);
       return usage && usage.totalTokens > stopAt ? { id, depth: info.depth, tokens: usage.totalTokens } : null;
@@ -5575,16 +5576,19 @@ Do the work now.`;
       }];
     }));
     for (const [id, info] of Object.entries(doc.subgraphs ?? {})) {
-      const children = Object.entries(doc.nodes).filter(([key]) => key.startsWith(info.prefix));
+      // A real node may legally own this id (a root id can equal a nested subgraph's qualified id): keep its view.
+      if (doc.nodes[id]) continue;
+      const members = new Set(info.nodes);
+      const children = Object.entries(doc.nodes).filter(([key]) => members.has(key));
       if (!children.length) continue;
       const counts: Record<string, number> = {}; children.forEach(([, rec]) => counts[rec.status] = (counts[rec.status] ?? 0) + 1);
       const states = children.map(([, rec]) => rec.status);
-      const status = states.includes("failed") ? "failed" : doc.inbox.some((item) => !item.resolved && item.node.startsWith(info.prefix)) || states.includes("needs-user") ? "needs-user"
+      const status = states.includes("failed") ? "failed" : doc.inbox.some((item) => !item.resolved && members.has(item.node)) || states.includes("needs-user") ? "needs-user"
         : states.includes("held") ? "held" : states.includes("running") ? "running" : states.every((s) => s === "done" || s === "skipped") ? states.every((s) => s === "skipped") ? "skipped" : "done" : "waiting";
       let usage: NodeUsage | undefined;
       for (const [, rec] of children) { const u = recUsageView(rec); if (u) usage = usage ? sumNodeUsage(usage, u) : u; }
       const exits = info.exits.map((exit) => doc.nodes[exit]).filter((rec) => rec?.status === "done");
-      const summary = exits.map((rec) => `## ${info.exits.find((exit) => doc.nodes[exit] === rec)}\n${rec!.summary ?? ""}`).filter((s) => !s.endsWith("\n")).join("\n\n");
+      const summary = exits.map((rec) => `## ${info.exits.find((exit) => doc.nodes[exit] === rec)}\n${rec!.summary ?? ""}`).join("\n\n");
       const outputFiles = [...new Set(exits.flatMap((rec) => rec!.outputFiles ?? []))];
       viewNodes[id] = { status, conversationId: null, kind: "subgraph", ...(summary ? { summary } : {}), ...(outputFiles.length ? { outputFiles } : {}), ...(usage ? { usage } : {}),
         ...(usage && budgetSettings.tokenStopAt > 0 && usage.totalTokens > budgetSettings.tokenStopAt ? { budget: "stop" as const }
@@ -5955,7 +5959,8 @@ Do the work now.`;
       const doc = await readRun(name);
       const child = doc?.subgraphs?.[node];
       if (child) {
-        const targets = Object.entries(doc!.nodes).filter(([id, rec]) => id.startsWith(child.prefix) && ["failed", "held", "needs-user"].includes(rec.status)).map(([id]) => id);
+        const members = new Set(child.nodes);
+        const targets = Object.entries(doc!.nodes).filter(([id, rec]) => members.has(id) && ["failed", "held", "needs-user"].includes(rec.status)).map(([id]) => id);
         if (!targets.length) return { ok: false, error: `subgraph "${node}" has no failed, held, or needs-user nodes to retry` };
         for (const id of targets) { const result = await api.retryNode(name, id, opts); if (!result.ok) return result; }
         return { ok: true };
@@ -6144,7 +6149,7 @@ Do the work now.`;
       if (doc.status === "finished") return { ok: false, error: `node "${node}" cannot be run from here now` };
       // Transitive downstream closure over forward edges (back edges are loops, not downstream).
       const forward = withoutBackEdges(graph);
-      const reset = child ? Object.keys(doc!.nodes).filter((id) => id.startsWith(child.prefix)) : [node];
+      const reset = child ? child.nodes.filter((id) => doc!.nodes[id]) : [node];
       if (!reset.length) return { ok: false, error: `subgraph "${node}" has no run records to reset` };
       const seen = new Set(reset);
       for (let i = 0; i < reset.length; i++)

@@ -815,12 +815,14 @@ export const MAX_FLATTENED_EDGES = 1200;
 export const SUBGRAPH_MAX_BYTES = 256 * 1024;
 
 export interface SubgraphInfo {
-  /** Qualified id prefix of every node in this child ("<design id>--"). */
+  /** Qualified id prefix of every node in this child ("<design id>--"), for display only. */
   prefix: string;
   /** 1 for a subgraph directly in the root graph. */
   depth: number;
   /** Qualified ids of the child's exit ports. */
   exits: string[];
+  /** Exact qualified ids of every node in this child (nested descendants included). Membership test, never a prefix. */
+  nodes: string[];
 }
 
 export interface FlattenedGraph {
@@ -882,7 +884,7 @@ export function flattenGraph(g: Graph): FlattenedGraph {
         .flatMap((cn) => child.inPorts.get(cn.id) ?? []);
       const exits = spec.exits.flatMap((x) =>
         (child.outPorts.get(x.node) ?? []).map((p) => ({ id: p.id, route: x.route ?? p.route })));
-      subgraphs[id] = { prefix: id + "--", depth: depth + 1, exits: [...new Set(exits.map((p) => p.id))] };
+      subgraphs[id] = { prefix: id + "--", depth: depth + 1, exits: [...new Set(exits.map((p) => p.id))], nodes: child.graph.nodes.map((cn) => cn.id) };
       inPorts.set(n.id, entries);
       outPorts.set(n.id, exits);
     }

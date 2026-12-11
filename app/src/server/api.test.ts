@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createApp } from "./app.ts";
+import { createApp, resetSidebarBuildsForTests, sidebarBuildsForTests } from "./app.ts";
 import { sendArchitectMessage, writeArchitect } from "./architect.ts";
 import { projectId } from "./engine/paths.ts";
 import type { Graph } from "../shared/types.ts";
@@ -30,6 +30,41 @@ describe("API", () => {
     const list = await (await get("/api/graphs")).json();
     expect(list.map((g: any) => g.name)).toEqual(["add-dark-mode", "recipe-app-v1"]);
     expect(list.every((g: any) => !g.archived && g.status === "draft")).toBe(true);
+  });
+
+  it("serves the sidebar from a cache: a poll with unchanged files rebuilds nothing", async () => {
+    const list = async () => (await get("/api/graphs")).json();
+    resetSidebarBuildsForTests();
+    await list();
+    expect(sidebarBuildsForTests()).toBe(2); // both fixture graphs, once
+    await list();
+    expect(sidebarBuildsForTests()).toBe(2); // unchanged: the poll only stats the sources
+    writeFileSync(join(dir, ".graph/recipe-app-v1/meta.json"), JSON.stringify({ title: "Changed title" }) + "\n");
+    expect((await list()).find((g: any) => g.name === "recipe-app-v1").title).toBe("Changed title");
+    expect(sidebarBuildsForTests()).toBe(3); // only the changed graph is rebuilt
+  });
+
+  it("invalidates the sidebar cache for every source of a graph's entry", async () => {
+    const list = async () => (await get("/api/graphs")).json();
+    resetSidebarBuildsForTests();
+    await list();
+    expect(sidebarBuildsForTests()).toBe(2); // both fixture graphs, once
+    const graphDir = join(dir, ".graph/recipe-app-v1");
+    const stateDir = join(dataDir, projectId(dir), "graphs/recipe-app-v1");
+    mkdirSync(stateDir, { recursive: true });
+    const sources: Array<[string, () => void]> = [
+      ["meta.json", () => writeFileSync(join(graphDir, "meta.json"), JSON.stringify({ title: "Changed" }) + "\n")],
+      ["graph.json", () => appendFileSync(join(graphDir, "graph.json"), "\n")],
+      ["architect.json", () => writeFileSync(join(stateDir, "architect.json"), JSON.stringify({ conversationId: 1 }) + "\n")],
+      ["proposal.json", () => writeFileSync(join(stateDir, "proposal.json"), JSON.stringify({ createdAt: "2020-01-01T00:00:00.000Z" }) + "\n")],
+      ["skill-proposals.json", () => writeFileSync(join(stateDir, "skill-proposals.json"), "[]\n")],
+    ];
+    for (const [source, write] of sources) {
+      const before = sidebarBuildsForTests();
+      write();
+      await list();
+      expect(sidebarBuildsForTests(), source).toBe(before + 1); // only the changed graph is rebuilt
+    }
   });
 
   it("PUT meta pin/snooze round-trips into the list and preserves other meta fields", async () => {
@@ -236,6 +271,38 @@ describe("API", () => {
 
     expect((await postImport({})).status).toBe(400);
     expect((await postImport({ graph: "nope" })).status).toBe(400);
+  });
+
+  it("POST /graphs/import/url fetches, validates and writes only valid graphs", async () => {
+    const good = JSON.parse(readFileSync(join(dir, ".graph/recipe-app-v1/graph.json"), "utf8"));
+    good.name = "from-url-graph";
+    const bad = { ...good, name: "bad-url-graph", edges: [{ from: "nope", to: good.nodes[0].id, label: "x" }] };
+    const stub = async (input: unknown) => {
+      const url = String(input);
+      if (url.includes("good")) return new Response(JSON.stringify({ graph: good }), { status: 200, headers: { "content-type": "application/json" } });
+      if (url.includes("bad")) return new Response(JSON.stringify(bad), { status: 200 });
+      return new Response("nope", { status: 200 });
+    };
+    const urlApp = createApp({ projectDir: dir, importFetch: stub as typeof fetch });
+    const post = (body: unknown) => urlApp.request("/api/graphs/import/url", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+
+    const okRes = await post({ url: "https://example.com/good.json" });
+    expect(okRes.status).toBe(201);
+    expect((await okRes.json()).name).toBe("from-url-graph");
+    expect(existsSync(join(dir, ".graph/from-url-graph/graph.json"))).toBe(true);
+
+    const badRes = await post({ url: "https://example.com/bad.json" });
+    expect(badRes.status).toBe(400);
+    expect((await badRes.json()).errors.join()).toMatch(/unknown node/);
+    expect(existsSync(join(dir, ".graph/bad-url-graph"))).toBe(false);
+
+    expect((await post({ url: "https://example.com/other.json" })).status).toBe(502); // non-JSON
+    expect((await post({ url: "http://example.com/good.json" })).status).toBe(400); // https only
+    expect((await post({ url: "https://127.0.0.1/good.json" })).status).toBe(400); // private literal
+    expect((await post({})).status).toBe(400);
+    expect((await post({ url: 42 })).status).toBe(400);
   });
 
   it("concurrent duplicate and import requests allocate distinct names instead of overwriting", async () => {

@@ -1,5 +1,7 @@
 # Graphview
 
+[![Run this graph](https://img.shields.io/badge/Run%20this%20graph-see%20quickstart-blue)](https://github.com/Quentin2006/graphview#setup) — there is no hosted one-click runner; the badge links to the install/quickstart below.
+
 Graphview is a local harness for turning a goal into a graph of short-lived agent sessions. You chat with an Architect, it proposes a graph, you apply it, and the nodes run in dependency order — a few at a time. Agent sessions have **no turn limit**: they run until they finish (call `submit_output`) or you pause them. Runs, questions and held commands survive crashes and restarts.
 
 It is standalone: it never reads `~/.pi`, and keeps its own credentials, settings and run database.
@@ -21,13 +23,13 @@ It is standalone: it never reads `~/.pi`, and keeps its own credentials, setting
   Full examples and the validator contract are in [docs/node-kinds.md](docs/node-kinds.md).
 - **Joins.** Every fork group ends in exactly one join, which all its branches feed. The engine merges the fork branches on the host into the parent target; a clean merge with no check (or a passing check) finishes **with no LLM conversation**. In `pick-one` mode a picker agent chooses by `criteria`, or asks you with `ask_user` (options are the branch ids) when configured with `pickBy: "user"`, then merges exactly that branch. Conflicts or a failed check start the join's resolver agent, in its own container and clone, with the conflict paths, failure text, branch summaries and changed files.
 - **Milestones and review.** A milestone represents the graph-level merge from `gv/<graph>/main` into the base branch; approval is handled at that graph-level milestone. Do not confuse it with per-node PR/reviewer rounds.
-- **Command gate.** With the default container isolation, agents may use git freely inside their lane clone (the host repo is invisible and pushing is disabled); there is no command classification or per-graph lock: lanes have their own clone, dependencies and ports. Host-isolation nodes (`isolation: "host"`) keep the original gate: git history commands are blocked, dangerous commands need your Allow/Deny, and install/test/build commands take a per-graph lock. Engine-owned git operations never go through the gate.
+- **Command gate.** With the default container isolation, agents may use git freely inside their lane clone (the host repo is invisible and pushing is disabled); there is no command classification or per-graph lock: lanes have their own clone, dependencies and ports. Host-isolation nodes (`isolation: "host"`) keep the original gate: git history commands are blocked, dangerous commands need your Allow/Deny for the exact command shown (if a parked check command is edited in the graph, the new command is presented for Allow/Deny again instead of reusing the earlier decision), and install/test/build commands take a per-graph lock. Their bash tool and check commands run with a scrubbed environment (an allowlist of PATH, HOME, locale, terminal, session/desktop, SSH agent, proxy/CA and project variables), so provider keys in the server environment are not visible to them. HOME is still inherited, so files under the server user's home remain readable, including Graphview's own `~/.config/graphview/credentials.json`; that exposure is tracked as a separate bug. Only the Architect's `run_command` and project hook shell handlers inherit the server environment (see [docs/node-kinds.md](docs/node-kinds.md) for hooks). Engine-owned git operations never go through the gate.
 - **UI.** A chat-first, OpenCode-style interface:
   - **Creating a graph.** Describe the goal in the chat; the graph gets an automatic title. Pick the Architect's model in the composer, or leave it on Auto.
   - **Canvas.** Read-only, with full wrapped node names, red failed nodes and a `!` on nodes that need input. Node cards show kind glyphs, a Host/Container isolation badge and relevant run state; fork edges are accent-tinted, route edges show their route name and are highlighted when chosen, and skipped nodes are faded.
   - **Chat and node panels.** Markdown messages and a collapsible tool-call timeline (reasoning, shell commands, file edits with diffs, other tools). A node panel shows its live conversation and available answer/allow/deny/Retry controls, isolation details and the container panel (processes, listeners, mounts, iframe browser). A held graph-level merge renders as an approval card. Conditions have an agent conversation; skipped nodes have no active conversation. Both the Architect and nodes with models have a model picker.
   - **Steering.** A message sent while an agent is busy is queued (shown dimmed) for its next turn. The Architect and *running* nodes accept this; a node that is not running does not.
-  - **Screenshots.** Paste, drag or attach images in the Architect chat (png, jpeg, webp or gif; up to 5 per message, 8 MB each) for vision models.
+  - **Screenshots.** Paste, drag or attach images in the Architect chat (png, jpeg, webp or gif; by default up to 5 per message, 8 MB each — both limits are in Settings → Run limits) for vision models.
   - **Navigation.** Projects and graphs in a sidebar with an Activity list (failed first, then running, then a collapsed done list). Finished graphs sort to the very bottom with struck-through titles and offer Finish/Reopen actions. Cmd/Ctrl+B collapses the sidebar. The right panel is resizable.
   - **Top bar and Settings.** The top bar shows `project / graph name` and run controls. **Settings** covers accounts, models, custom endpoints, appearance, global **Run** controls, and **Containers** (Podman status/setup and PR backend). Model-list refresh documentation refers to a client cache reload unless a server refresh endpoint is explicitly available.
   - **Notifications.** Optional (bell in the sidebar footer): browser notifications and a tab-title badge when a graph needs you, fails or finishes, also from a background tab.
@@ -87,7 +89,9 @@ The old v1 — with per-node worktrees, the app's own git workflow, checkpoints,
 cd app && npm install && npm run build && npm start
 ```
 
-Then open http://127.0.0.1:4317 and sign in under **Settings -> Accounts** (Anthropic or OpenAI subscription, an OpenAI API key, one of the built-in OpenCode Go or OpenCode Zen cards, or a custom endpoint). OpenCode Go and Zen are API-key only: paste the key from opencode.ai on its card, or set `OPENCODE_API_KEY` in the environment when you start Graphview. You can also sign in from the terminal: `npm run login -- <provider>`, where `<provider>` is `anthropic`, `openai-codex` (the OpenAI subscription), `openai`, `opencode-go` or `opencode` (an API key).
+To run an existing graph, open the Library (sidebar) and use **Import graph bundle…** for a local JSON file, or **Import from URL** with an `https://` URL to a graph JSON file. The server fetches it (10-second timeout, 1 MB cap, private/loopback addresses refused), validates it like any import, and saves it as a new graph — nothing is written if validation fails.
+
+Then open http://127.0.0.1:4317 and sign in under **Settings -> Accounts** (Anthropic or OpenAI subscription, an OpenAI API key, a GitHub Copilot subscription, one of the built-in OpenCode Go or OpenCode Zen cards, or a custom endpoint). OpenCode Go and Zen are API-key only: paste the key from opencode.ai on its card, or set `OPENCODE_API_KEY` in the environment when you start Graphview. You can also sign in from the terminal: `npm run login -- <provider>`, where `<provider>` is `anthropic`, `openai-codex` (the OpenAI subscription), `openai`, `opencode-go` or `opencode` (an API key), or `github-copilot` (GitHub Copilot subscription, sign-in via device code).
 
 The server listens on `127.0.0.1:4317` (`PORT` changes the port). The default project is `PROJECT_DIR` (an absolute path) or the directory you start it in; more projects can be added from the sidebar.
 
@@ -106,9 +110,11 @@ Settings -> Appearance offers four schemes: **System** follows your OS light/dar
   - `architectModel`: the Architect's model, as `provider/modelId`.
   - `defaultNodeModel`: the model nodes use unless a graph or node picks another.
   - `titleModel`: the model that names new graphs (falls back to `defaultNodeModel`, then `architectModel`).
+  - `subagentModel`: the model subagents use (falls back to the catalog's Savant, then the parent node's model, then `defaultNodeModel`).
   - `customEndpoints`: custom endpoints (`id`, `name`, `baseUrl`, `api`, `keyless`, and `models[]` with an optional `images` flag).
   - `prBackend`: the per-node PR backend, `auto`, `github` or `local` (default `auto`: GitHub PRs when the project has a GitHub remote and `gh` is signed in, otherwise PRs recorded locally).
   - `hostReview`: how a risky host command escalates, `ask` or `auto` (default `ask`: it waits for you; `auto` asks a reviewer model first).
+  - `workers`: remote worker machines (`id`, `label`, `dest` as `[user@]host`, `enabled`, `maxLanes` 1–8); absent or empty means local only.
   - `run`: a partial object holding only the non-default global run settings (see Settings → Run limits); a key that is absent means its default.
 
   The Settings dialog edits all of these (the model picks and custom endpoints under Models, `prBackend` under Runtime & Git, and `hostReview` and `run` under Run limits). A model you did not set falls back to the newest Claude Sonnet when Anthropic is signed in, otherwise to the first available model. An old `{"defaultModel": …}` file is migrated on load.
@@ -117,7 +123,7 @@ Settings -> Appearance offers four schemes: **System** follows your OS light/dar
 
 ### Screenshots
 
-Uploads are stored in the per-project data dir (`~/.local/share/graphview/<project id>/uploads/`), never in your repo. The Architect and the node agents can open image files in the project with their read tool, **when the model supports images** (for a custom endpoint, tick "images" on the model). Screenshots attached while designing are copied to `.graph/<name>/refs/shot-<n>.<ext>` when you Apply, so nodes can look at them; this is the one thing Apply writes besides `graph.json`. A model without vision gets only the written description.
+Uploads are stored in the per-project data dir (`~/.local/share/graphview/<project id>/uploads/`), never in your repo. The Architect and the node agents can open image files in the project with their read tool, **when the model supports images** (for a custom endpoint, tick "images" on the model). Screenshots attached while designing are copied to `.graph/<name>/refs/shot-<n>.<ext>` when you Apply, so nodes can look at them; this is the one thing Apply writes besides `graph.json`. Node agents run in lane clones under the data dir, so that refs folder is added to their read roots and mounted read-only into lane containers at the same project path: cite the absolute path (`<project>/.graph/<name>/refs/shot-<n>.<ext>`) in node prompts. A model without vision gets only the written description.
 
 ## Bootstrap: use Graphview on Graphview
 

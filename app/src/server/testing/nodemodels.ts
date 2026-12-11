@@ -6,6 +6,7 @@
 //   SUBMIT                  -> tool submit_output(files=the node's declared outputs, summary)
 //   SUBMIT_ROUTE <name>     -> tool submit_route(route=name, reason) in a condition
 //   SUBMIT ON RETRY         -> end the turn until a repair message arrives, then submit
+//   HANG                    -> keep the model call pending for a few seconds (a live conversation)
 // When the plan is exhausted the model ends its turn with a plain text reply.
 import type { Message } from "@earendil-works/pi-ai";
 import { getSystemMessageText } from "@earendil-works/pi-ai";
@@ -52,6 +53,8 @@ export function nodeModels() {
     if (idx >= actions.length) return fauxAssistantMessage("node finished.");
     const action = actions[idx];
 
+    // A slow model call, for tests that need a live conversation with no tool running.
+    if (action === "HANG") return new Promise<any>((resolve) => { setTimeout(() => resolve(fauxAssistantMessage("hung up.")), 5_000); });
     if (action.startsWith("WRITE ")) {
       const rest = action.slice(6);
       const i = rest.indexOf("|");

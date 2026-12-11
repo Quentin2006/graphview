@@ -9,7 +9,7 @@ import type { GraphPrInfo, LiveInboxItem, LiveNode } from "../shared/runstate.ts
 import { backEdges, nodeKind } from "../shared/validate.ts";
 import type { GraphDiff } from "../shared/graphdiff.ts";
 import { NODE_W, edgeLabelAnchor, estimateNodeHeight, layoutGraph } from "./layout.ts";
-import { edgeShape, edgeShapeStyle, loopChannelX, loopEdgePath, nodeShape, pathCapAngles, shapePath, type EdgeShape, type NodeShape } from "./shapes.ts";
+import { edgeShape, edgeShapeStyle, loopChannelX, loopEdgePath, loopReserve, nodeShape, pathCapAngles, shapePath, type EdgeShape, type NodeShape } from "./shapes.ts";
 import { ST, displayStatus, heldByArchitect, isHeldStatus, statusShort, type DisplayStatus, type RunNodeStatus } from "./status.ts";
 import { attemptLabel, branchTint, conditionChoice, edgeStroke, loopPassLabel, kindGlyph, kindLabel, routeEdgeState, routeEdgeStyle, safeWorkspaces, shortFileLabel, usageTitle, type LiveConditionFields } from "./kinds.ts";
 import { diffBackEdges, diffLegend, edgeDiffStatus, mergeForDiff, nodeDecoration, type DiffStatus } from "./proposalDiff.ts";
@@ -183,6 +183,21 @@ const nodeTypes = { g: GNode };
 const edgeTypes = { g: GEdge };
 export type Selection = { type: "architect" } | { type: "node"; id: string };
 export type CanvasMode = "current" | "proposed";
+/** Minimap/loop-aware fit padding (see fitPadding in Canvas); shared with App's proposed-mode fit. */
+export type FitPadding = number | { top: number; bottom: number; left: number; right: number };
+
+/**
+ * Fit padding for the canvas. Phone width uses a uniform 16 base (the desktop
+ * minZoom would clamp a fit otherwise); desktop adds top room for loop labels
+ * and the minimap's footprint. Both reserve the loop side channels on the
+ * right, since loops are drawn past the rightmost card at every width.
+ */
+export function canvasFitPadding(narrow: boolean, loops: number, minimapShown: boolean): { top: number; bottom: number; left: number; right: number } {
+  if (narrow) return { top: 16, bottom: 16, left: 16, right: 16 + loopReserve(loops) };
+  return { top: loops ? 32 : 24, bottom: minimapShown ? 140 : 24, left: 24,
+    // 226 = minimap width 170 + its margin-right 56 (canvas.css), so fitted content clears it.
+    right: (minimapShown ? 226 : 24) + loopReserve(loops) };
+}
 
 type XY = { x: number; y: number };
 const POS_PREFIX = "graphview:pos:";
@@ -203,7 +218,7 @@ function loadOverrides(key: string, ids: ReadonlySet<string>): Record<string, XY
 }
 
 /** Read-only canvas: the graph is the Architect's design; status colors come from the live run. */
-export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [], onToggleRef, onSetRefs, graphKey, live, attention, legacy, diff, mode = "current", onModeChange, minimapPref = "auto", showEdgeLabels = true, sidebarCollapsed }: {
+export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [], onToggleRef, onSetRefs, graphKey, live, attention, legacy, diff, mode = "current", onModeChange, minimapPref = "auto", showEdgeLabels = true, sidebarCollapsed, sharedFitPaddingRef }: {
   graph: Graph; statuses: Statuses; selection: Selection; onSelect: (s: Selection) => void;
   referencedIds?: string[]; onToggleRef?: (id: string) => void;
   /** Bulk-replace the referenced set (selection-box result). Absent: no lasso/selectable. */
@@ -225,6 +240,8 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
   showEdgeLabels?: boolean;
   /** Desktop sidebar state: a toggle refits the view (the canvas width changed). */
   sidebarCollapsed?: boolean;
+  /** App-owned ref kept current with fitPadding, so fits outside the canvas (proposed mode) clear the minimap/loops too. */
+  sharedFitPaddingRef?: { current: FitPadding };
 }) {
   const current = diff?.current;
   const proposed = diff?.proposalGraph;
@@ -535,8 +552,7 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
   const rects = nodes.map((n) => ({ x: n.position.x, y: n.position.y, w: NODE_W, h: n.initialHeight ?? 56 }));
   const effRightEdge = Math.max(rightEdge, ...rects.map((r) => r.x + r.w), 0);
   const minimapShown = minimapPref === "on" || (minimapPref === "auto" && shown.nodes.length > 6);
-  const fitPadding = narrow ? 16 : { top: loops.length ? 32 : 24, bottom: minimapShown ? 140 : 24, left: 24,
-    right: (minimapShown ? 190 : 24) + (loops.length ? 48 + (loops.length - 1) * 44 + 80 : 0) };
+  const fitPadding = canvasFitPadding(narrow, loops.length, minimapShown);
   // Seam: RF 13 Controls has no aria-hidden passthrough (buttons carry their own
   // aria-labels; the inner SVGs are decorative) and MiniMap types aria-* props it
   // never spreads onto its svg. Hide the mounted decorative SVGs imperatively;
@@ -553,6 +569,7 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
   // neither effect re-runs on every render's fresh padding object.
   const fitPaddingRef = useRef(fitPadding);
   fitPaddingRef.current = fitPadding;
+  if (sharedFitPaddingRef) sharedFitPaddingRef.current = fitPadding;
   const refit = useCallback(() => {
     rfRef.current?.fitView({ padding: fitPaddingRef.current, maxZoom: 1, duration: 0 });
   }, []);
@@ -667,7 +684,7 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
         onNodeMouseLeave={(_e, n) => setHoverId((cur) => cur === n.id ? null : cur)}
         onPaneClick={() => { onSelect({ type: "architect" }); canvasRef.current?.focus({ preventScroll: true }); }}>
         <Background variant={BackgroundVariant.Dots} gap={22} size={1} color="var(--dot)" />
-        <Controls showInteractive={false} position="bottom-right" fitViewOptions={{ duration: camDuration }} />
+        <Controls showInteractive={false} position="bottom-right" fitViewOptions={{ padding: fitPadding, maxZoom: 1, duration: camDuration }} />
         {minimapShown && <MiniMap position="bottom-right" pannable zoomable />}
       </ReactFlow>
     </div>

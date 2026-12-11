@@ -32,6 +32,19 @@ describe("API", () => {
     expect(list.every((g: any) => !g.archived && g.status === "draft")).toBe(true);
   });
 
+  it("sidebar counts skip subgraph rollup entries so children are not counted twice", async () => {
+    const fake = { run: { runView: async () => ({
+      status: "attention", inbox: [],
+      nodes: {
+        "sub--leaf": { status: "failed", conversationId: 1 },
+        sub: { status: "failed", conversationId: null, subgraph: { depth: 1, counts: { failed: 1 } } },
+      },
+    }) } };
+    app = createApp({ projectDir: dir, engine: fake as any });
+    const entry = (await (await get("/api/graphs")).json()).find((g: any) => g.name === "recipe-app-v1");
+    expect(entry.counts).toEqual({ failed: 1 });
+  });
+
   it("serves the sidebar from a cache: a poll with unchanged files rebuilds nothing", async () => {
     const list = async () => (await get("/api/graphs")).json();
     resetSidebarBuildsForTests();

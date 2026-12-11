@@ -41,14 +41,15 @@ jobs:
         run: |
           set -euo pipefail
           stage="$RUNNER_TEMP/graphview-package"
-          mkdir -p "$stage/app"
+          project="$stage/project"
+          mkdir -p "$stage/app" "$project"
           cp -a app/dist app/src app/package.json app/package-lock.json app/.npmrc "$stage/app/"
           cat > "$stage/README.txt" <<'EOF'
           Graphview packaged build
 
           Requirements: Node.js 22.19 or newer and npm.
           Install production dependencies: cd app && npm ci --omit=dev
-          Start: PROJECT_DIR="$PWD" npm start
+          Start: mkdir -p ~/graphview-project && PROJECT_DIR=~/graphview-project npm start
           Open http://127.0.0.1:4317. Set PORT to change the port.
           The server is intentionally bound to loopback only.
           EOF
@@ -59,9 +60,11 @@ jobs:
         run: |
           set -euo pipefail
           stage="$RUNNER_TEMP/graphview-package"
+          project="$stage/project"
+          mkdir -p "$project"
           cd "$stage/app"
           npm ci --omit=dev
-          PROJECT_DIR="$RUNNER_TEMP" PORT=4317 NODE_ENV=production npm start > "$RUNNER_TEMP/package-server.log" 2>&1 &
+          PROJECT_DIR="$project" PORT=4317 NODE_ENV=production npm start > "$RUNNER_TEMP/package-server.log" 2>&1 &
           pid=$!
           cleanup() { kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; }
           trap cleanup EXIT

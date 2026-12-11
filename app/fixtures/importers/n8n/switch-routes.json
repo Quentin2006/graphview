@@ -1,0 +1,18 @@
+{
+  "name": "Switch routes",
+  "nodes": [
+    { "name": "Manual Trigger", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+    { "name": "Route By Kind", "type": "n8n-nodes-base.switch", "parameters": { "rules": { "values": [{ "outputKey": "bug" }, { "outputKey": "feature" }] } } },
+    { "name": "Fix Bug", "type": "n8n-nodes-base.set", "parameters": {} },
+    { "name": "Build Feature", "type": "n8n-nodes-base.set", "parameters": {} }
+  ],
+  "connections": {
+    "Manual Trigger": { "main": [[{ "node": "Route By Kind", "type": "main", "index": 0 }]] },
+    "Route By Kind": {
+      "main": [
+        [{ "node": "Fix Bug", "type": "main", "index": 0 }],
+        [{ "node": "Build Feature", "type": "main", "index": 0 }]
+      ]
+    }
+  }
+}

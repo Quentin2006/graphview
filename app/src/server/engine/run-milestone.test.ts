@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { agent, deliveryFixture, edge, graphOf, milestone, until } from "../testing/delivery.ts";
 import { setRunSettings } from "./settings.ts";
@@ -10,6 +10,15 @@ let fixture: ReturnType<typeof deliveryFixture>;
 afterEach(async () => { await fixture?.dispose(); vi.unstubAllEnvs(); });
 
 const withReview = (review = milestone("m")) => graphOf([agent("a", "WRITE a.txt|visible diff; SUBMIT", ["a.txt"]), review], [edge("a", "m")]);
+
+/** Install a fake dependency in the host checkout (gitignored, as a real install would be). */
+const installPkg = (f: typeof fixture) => {
+  mkdirSync(join(f.repo, "node_modules", "pkg"), { recursive: true });
+  writeFileSync(join(f.repo, "node_modules", "pkg", "index.js"), "module.exports = { value: 'pkg-loaded' };\n");
+  writeFileSync(join(f.repo, ".gitignore"), "node_modules\n");
+  f.git(["add", ".gitignore"]);
+  f.git(["commit", "-qm", "ignore deps"]);
+};
 
 /** The next open held gate for node m after `firstId` was decided; throws fast if the run ends instead. */
 const parkedAgain = (firstId: string) => until("re-parked gate for edited check", async () => {
@@ -186,6 +195,68 @@ it("resolves a milestone-parent merge conflict in a parked resolver worktree, th
   expect(userTexts.some((t) => t.includes("+RESOLVED"))).toBe(true);
 });
 
+it("drops the resolver worktree when a retry lands during its parking merge", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  fixture = deliveryFixture(conflictGraph(""));
+  let raced = false;
+  const gitRunner: GitRunner = async (args, cwd, env, opts) => {
+    if (!raced && args[0] === "merge" && cwd.includes("milestone-resolver-")) {
+      raced = true;
+      expect(await fixture.engine.run.retryNode("delivery", "m", { fresh: true })).toEqual({ ok: true });
+    }
+    return systemGitRunner(args, cwd, env, opts);
+  };
+  await fixture.open({ gitRunner });
+  await fixture.start();
+  const run = await fixture.done();
+  expect(raced).toBe(true);
+  expect(run.nodes.m.status).toBe("done");
+  // The superseded park must not leave its worktree behind (it was never recorded on the node).
+  expect(readdirSync(fixture.dataDir).filter((n) => n.startsWith("milestone-resolver-"))).toEqual([]);
+});
+
+it("drops the resolver worktree when a retry lands just after the parking commit", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  fixture = deliveryFixture(conflictGraph("", "ASK park; WRITE same.txt|RESOLVED; SUBMIT; VERDICT approve|Resolved"));
+  await fixture.open();
+  await fixture.start();
+  await fixture.inbox("m", "question"); // the resolver is parked and its conversation is live
+  const parked = (await fixture.view()).nodes.m.workspaceDir!;
+  expect(parked).toContain("milestone-resolver-");
+  expect((await fixture.post("/nodes/m/retry", { fresh: true })).status).toBe(200);
+  // The retry clears the record and removes the worktree it superseded.
+  expect((await fixture.view()).nodes.m.workspaceDir).not.toBe(parked);
+  expect(existsSync(parked)).toBe(false);
+}, 30_000);
+
+it("keeps a live parked resolver and reaps an orphan resolver dir on the startup sweep", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  fixture = deliveryFixture(conflictGraph("", "ASK park; WRITE same.txt|RESOLVED; SUBMIT; VERDICT approve|Resolved"));
+  await fixture.open();
+  await fixture.start();
+  await fixture.inbox("m", "question");
+  const live = (await fixture.view()).nodes.m.workspaceDir!;
+  await fixture.close();
+  // An orphan from a crash between clearing the record and removing the worktree.
+  const orphan = mkdtempSync(join(fixture.dataDir, "milestone-resolver-"));
+  mkdirSync(join(orphan, "tree"));
+  await fixture.open();
+  expect(existsSync(live)).toBe(true);
+  expect(existsSync(orphan)).toBe(false);
+}, 30_000);
+
+it("keeps every resolver dir when a graph's state cannot be read (fail closed)", async () => {
+  fixture = deliveryFixture(graphOf([agent("a", "SUBMIT")]));
+  await fixture.open();
+  await fixture.close();
+  const kept = mkdtempSync(join(fixture.dataDir, "milestone-resolver-"));
+  // An unreadable graph.json throws inside that graph's reconcile: nothing may be reaped after it.
+  mkdirSync(join(fixture.repo, ".graph", "broken"), { recursive: true });
+  writeFileSync(join(fixture.repo, ".graph", "broken", "graph.json"), "{ not json");
+  await fixture.open();
+  expect(existsSync(kept)).toBe(true);
+}, 30_000);
+
 it("runs the milestone check in an ephemeral networkless container, not on the host", async () => {
   setRunSettings({ mergeNeedsApproval: false });
   const m = milestone("m");
@@ -207,6 +278,58 @@ it("runs the milestone check in an ephemeral networkless container, not on the h
   expect(mount).toMatch(/^(\/.+):\1:rw$/);
   expect(mount).toContain("milestone-check-");
   expect(fixture.podman.calls).toContainEqual(["rm", "-f", exec![0]]);
+});
+
+it("seeds the milestone check worktree with host node_modules, mounted read-only into the container", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.output.check = "node -e \"require('pkg')\"";
+  fixture = deliveryFixture(withReview(m));
+  installPkg(fixture);
+  await fixture.open();
+  await fixture.start();
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  const exec = fixture.podman.execs.find((e) => e.join(" ").includes("require('pkg')"))!;
+  const runCall = fixture.podman.calls.find((c) => c[0] === "run" && c.includes(exec[0]))!;
+  const deps = join(fixture.repo, "node_modules");
+  expect(runCall.join(" ")).toContain(`-v ${deps}:${deps}:ro`);
+});
+
+it("runs a dependency-using milestone check on the host fallback with seeded node_modules", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.output.check = "node -e \"if (require('pkg').value !== 'pkg-loaded') process.exit(1)\"";
+  fixture = deliveryFixture(withReview(m));
+  installPkg(fixture);
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  await fixture.open();
+  await fixture.start();
+  const held = await fixture.inbox("m", "held");
+  expect(held.id).toMatch(/^held-check-host-/);
+  await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  expect(fixture.git(["show", "main:a.txt"])).toBe("visible diff");
+});
+
+it("seeds dependencies at the canonical project path when PROJECT_DIR is a symlink", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  const m = milestone("m");
+  // The worktree's node_modules link must name the path the container mounts (the real one).
+  m.output.check = `test "$(readlink node_modules)" = "$GV_EXPECT_DEPS" && node -e "require('pkg')"`;
+  fixture = deliveryFixture(withReview(m));
+  installPkg(fixture);
+  vi.stubEnv("GV_EXPECT_DEPS", realpathSync(join(fixture.repo, "node_modules")));
+  const alias = join(fixture.root, "repo-alias");
+  symlinkSync(fixture.repo, alias, "dir");
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  await fixture.open({ projectDir: alias });
+  await fixture.start();
+  const held = await fixture.inbox("m", "held");
+  await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
 });
 
 it("runs the milestone check on the host only after Allow when no check container is available", async () => {
@@ -320,9 +443,9 @@ it("fails the milestone check without running it on the host when the fallback i
   expect(existsSync(join(fixture.repo, "a.txt"))).toBe(false);
 });
 
-const conflictGraph = (check: string) => {
+const conflictGraph = (check: string, plan = "WRITE same.txt|RESOLVED; SUBMIT; VERDICT approve|Resolved and reviewed") => {
   const m = milestone("m");
-  m.prompt = "DIRECTIVE: WRITE same.txt|RESOLVED; SUBMIT; VERDICT approve|Resolved and reviewed";
+  m.prompt = `DIRECTIVE: ${plan}`;
   m.output.check = check;
   return graphOf([
     agent("a", "WRITE same.txt|from-a; SUBMIT", ["same.txt"]),
@@ -368,6 +491,30 @@ it("runs the resolver check on the host in the resolver dir only after the held-
   // The check only reads (echo to stdout): nothing check-written rides along in the merge commit.
   expect(() => fixture.git(["show", "main:resolver-check-ran.txt"])).toThrow();
   expect(fixture.podman.execs.some((e) => e.join(" ").includes("resolver-host-ran"))).toBe(false);
+});
+
+it("never publishes the seeded node_modules symlink when the resolver check waits for the held-check-host Allow", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  fixture = deliveryFixture(conflictGraph("grep -qx RESOLVED same.txt && node -e \"require('pkg')\""));
+  installPkg(fixture);
+  // Match the real root .gitignore (`node_modules/`): the trailing slash does not match a symlink,
+  // so a surviving seed is exactly what `git add -A` would publish.
+  writeFileSync(join(fixture.repo, ".gitignore"), "node_modules/\n");
+  fixture.git(["commit", "-qam", "ignore deps as a directory"]);
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  await fixture.open();
+  await fixture.start();
+  const first = await fixture.inbox("m", "held");
+  expect(first.id).toMatch(/^held-check-host-/);
+  await fixture.engine.run.decideHeld("delivery", "m", first.taskId!, true);
+  // The resolver committed and reparked for review: the gate wait must not leave the seed behind.
+  const second = await fixture.inbox("m", "held", first.id);
+  expect(() => fixture.git(["show", "gv/delivery/main:node_modules"])).toThrow();
+  await fixture.engine.run.decideHeld("delivery", "m", second.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  expect(fixture.git(["show", "main:same.txt"])).toBe("RESOLVED");
+  expect(() => fixture.git(["show", "main:node_modules"])).toThrow();
 });
 
 it("fails the resolver submit without running its check on the host when the container-unavailable fallback is denied", async () => {

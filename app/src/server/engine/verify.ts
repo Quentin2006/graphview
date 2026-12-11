@@ -219,7 +219,12 @@ function splitAuthority(authority: string | undefined): { host: string; port: nu
  * URL/base URL. A route layer answers the page's direct off-origin loads quietly (an https one would otherwise
  * CONNECT-fail and log a console error); redirect hops, which the route layer never sees, are refused by the proxy.
  */
-export async function lockOrigin(targetOrigin: string): Promise<OriginLock> {
+export interface OriginLockOptions {
+  /** A real browser also makes background CONNECTs: record only the ones a redirect hop led to. */
+  browser?: boolean;
+}
+
+export async function lockOrigin(targetOrigin: string, opts: OriginLockOptions = {}): Promise<OriginLock> {
   let blocked = 0;
   const blockedUrls = new Set<string>();
   const blockedNavigations = new Set<string>();
@@ -231,6 +236,7 @@ export async function lockOrigin(targetOrigin: string): Promise<OriginLock> {
     if (navigation) blockedNavigations.add(url);
   };
 
+  const redirectHosts = new Set<string>();
   const forward = (req: IncomingMessage, res: ServerResponse) => {
     let u: URL;
     try { u = new URL(req.url ?? ""); } catch { res.writeHead(400); res.end(); return; }
@@ -247,6 +253,11 @@ export async function lockOrigin(targetOrigin: string): Promise<OriginLock> {
     const upstream = httpRequest({
       hostname: u.hostname, port: u.port || 80, path: u.pathname + u.search, method: req.method, headers,
     }, (up) => {
+      // A redirect hop to https never reaches the route layer; remember where the browser is being sent so the
+      // CONNECT it makes next can be told apart from Chromium's own background CONNECTs.
+      if (typeof up.headers.location === "string") {
+        try { redirectHosts.add(new URL(up.headers.location, url).host); } catch { /* the browser rejects it */ }
+      }
       res.writeHead(up.statusCode ?? 502, up.headers);
       up.pipe(res);
     });
@@ -255,10 +266,16 @@ export async function lockOrigin(targetOrigin: string): Promise<OriginLock> {
   };
 
   const server = createServer(forward);
-  // WebSockets are tunnelled with CONNECT: only the target origin may be reached.
+  // WebSockets are tunnelled with CONNECT: only the target origin may be reached. A refused CONNECT is recorded
+  // like any other block (an https redirect hop only appears here, never at the route layer).
   server.on("connect", (req: IncomingMessage, socket: Socket, head: Buffer) => {
     const authority = splitAuthority(req.url);
+    const url = authority ? `https://${authority.host}:${authority.port}/` : undefined;
+    // In a browser, Chromium's own background services also CONNECT through the proxy; only a hop it was
+    // redirected to is a page attempt. Without a browser (a direct proxy probe) every refused CONNECT counts.
+    const pageConnect = url !== undefined && (!opts.browser || redirectHosts.has(new URL(url).host));
     if (!authority || !requestAllowed(`http://${authority.host}:${authority.port}/`, targetOrigin)) {
+      if (url && pageConnect) block(url, true);
       socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
       return;
     }
@@ -512,7 +529,7 @@ export async function runBrowserVerify(opts: VerifyRunOptions): Promise<VerifyRu
   let lock: OriginLock | undefined;
   try {
     await mkdir(profile, { recursive: true, mode: 0o700 });
-    lock = await lockOrigin(target.origin);
+    lock = await lockOrigin(target.origin, { browser: true });
     browser = await driver.launch({
       args: [...BASE_LAUNCH_ARGS],
       env: { PATH: process.env.PATH ?? "", HOME: profile, LANG: process.env.LANG ?? "C.UTF-8" },

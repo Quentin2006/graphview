@@ -249,6 +249,9 @@ describe("lockOrigin", () => {
       const denied = await tunnel("127.0.0.1:1");
       expect(denied.status).toContain("403");
       denied.socket.destroy();
+      // A refused CONNECT (an https redirect hop only shows up here) is a counted, classified block.
+      expect(lock.blockedRequests()).toBe(1);
+      expect([...lock.blockedNavigations()]).toEqual(["https://127.0.0.1:1/"]);
     } finally {
       await lock.close();
       await close(echo);
@@ -469,6 +472,40 @@ describe("real browser smoke", () => {
       expect(reasons).not.toMatch(/\u001b\[/);
       expect(reasons).not.toMatch(/net::ERR_ABORTED/);
       expect(reasons).toMatch(new RegExp(`tried to navigate to http://127\\.0\\.0\\.1:${elsewherePort}/landed`));
+    } finally {
+      await new Promise<void>((done) => target.close(() => done()));
+      await new Promise<void>((done) => elsewhere.close(() => done()));
+    }
+  }, 60_000);
+
+  // The finding this guards: an https redirect hop never reaches the route layer, so only the CONNECT refusal
+  // can record it. It must count as a blocked navigation with a clean reason, not a raw net:: tunnel error.
+  it.skipIf(!realChromium)("records an https redirect hop refused at CONNECT as a blocked navigation", async () => {
+    const hits: string[] = [];
+    const elsewhere = createTcpServer((socket) => { hits.push("connected"); socket.destroy(); });
+    await new Promise<void>((ready) => elsewhere.listen(0, "127.0.0.1", ready));
+    const elsewherePort = (elsewhere.address() as AddressInfo).port;
+    const target = createServer((req, res) => {
+      if ((req.url ?? "").startsWith("/redirect")) {
+        res.statusCode = 302;
+        res.setHeader("location", `https://127.0.0.1:${elsewherePort}/landed`);
+        res.end();
+        return;
+      }
+      res.setHeader("content-type", "text/html");
+      res.end("<title>target</title><h1>target</h1>");
+    });
+    await new Promise<void>((ready) => target.listen(0, "127.0.0.1", ready));
+    const port = (target.address() as AddressInfo).port;
+    try {
+      const out = await runBrowserVerify({ projectDir: dir, graph: "graph-a", scope: { kind: "host" }, spec: { port, path: "/redirect" } });
+      expect(hits).toEqual([]);
+      expect(out.deterministic.blockedRequests).toBeGreaterThanOrEqual(1);
+      expect(out.verdict.verdict).toBe("fail");
+      expect(out.errorKind).toBeUndefined();
+      const reasons = out.verdict.reasons.join("\n");
+      expect(reasons).not.toMatch(/net::ERR_/);
+      expect(reasons).toMatch(new RegExp(`tried to navigate to https://127\\.0\\.0\\.1:${elsewherePort}/`));
     } finally {
       await new Promise<void>((done) => target.close(() => done()));
       await new Promise<void>((done) => elsewhere.close(() => done()));

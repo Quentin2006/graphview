@@ -104,11 +104,11 @@ describe("settings + models with nothing configured", () => {
     const s = await call<SettingsView>("GET", "/settings");
     expect(s.status).toBe(200);
     expect(s.body).toEqual({
-      architectModel: null, defaultNodeModel: null, titleModel: null,
+      architectModel: null, defaultNodeModel: null, titleModel: null, verifyModel: null,
       modelsRefreshedAt: null,
       prBackend: "auto", hostReview: "ask", workers: [], run: defaultRunSettings(),
       podmanAvailable: expect.any(Boolean),
-      effective: { architectModel: null, defaultNodeModel: null, titleModel: null }, ready: false, customEndpoints: [],
+      effective: { architectModel: null, defaultNodeModel: null, titleModel: null, verifyModel: null }, ready: false, customEndpoints: [],
     });
     expect((await call<ModelOption[]>("GET", "/models")).body).toEqual([]);
     const providers = (await call<ProviderStatus[]>("GET", "/providers")).body;

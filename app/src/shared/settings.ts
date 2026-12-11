@@ -170,6 +170,9 @@ export const RUN_NUMBER_SPECS = {
   toolResultChars: { default: 4000, min: 100, max: 500_000, unit: "chars", label: "Timeline: tool result length" },
   commandChars: { default: 2000, min: 100, max: 100_000, unit: "chars", label: "Timeline: shell command length" },
   diffSourceChars: { default: 300_000, min: 1_000, max: 10_000_000, unit: "chars", label: "Timeline: largest file diffed" },
+  // browser verification (output.verify)
+  verifyTimeoutSec: { default: 60, min: 5, max: 300, unit: "seconds", label: "Browser verify: capture timeout" },
+  verifyKeepPerNode: { default: 10, min: 1, max: 100, label: "Browser verify: evidence kept per node" },
   // uploads (screenshots)
   uploadMaxBytes: { default: 8 * 1024 * 1024, min: 1024, max: 100 * 1024 * 1024, unit: "bytes", label: "Screenshot upload: max size" },
   maxAttachments: { default: 5, min: 1, max: 20, label: "Screenshots per Architect message" },
@@ -271,14 +274,16 @@ export function checkRunPatch(patch: unknown): { ok: true; value: Partial<RunSet
   return errors.length ? { ok: false, errors } : { ok: true, value: value as Partial<RunSettings> };
 }
 
-/** The three model roles a user can pick. null = not set (automatic). */
+/** The model roles a user can pick. null = not set (automatic). */
 export interface ModelSettings {
   architectModel: ModelRefString | null;
   defaultNodeModel: ModelRefString | null;
   titleModel: ModelRefString | null;
+  /** The vision judge of browser verification (falls back to the node, then the Architect model). */
+  verifyModel: ModelRefString | null;
 }
 export type ModelRole = keyof ModelSettings;
-export const MODEL_ROLES: readonly ModelRole[] = ["architectModel", "defaultNodeModel", "titleModel"];
+export const MODEL_ROLES: readonly ModelRole[] = ["architectModel", "defaultNodeModel", "titleModel", "verifyModel"];
 
 /**
  * GET /settings. `effective` is what each role resolves to right now (null when no model is configured).
@@ -312,6 +317,7 @@ export interface SettingsPatch extends Partial<IsolationSettings> {
   architectModel?: ModelRefString | null;
   defaultNodeModel?: ModelRefString | null;
   titleModel?: ModelRefString | null;
+  verifyModel?: ModelRefString | null;
 }
 
 /** GET /podman/status: cached availability plus setup instructions when missing. */

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  RUN_NUMBER_KEYS, RUN_NUMBER_SPECS, RUN_SETTINGS_KEYS, checkRunPatch, checkWorkers, defaultRunSettings, runSettingProblem,
+  MODEL_ROLES, RUN_NUMBER_KEYS, RUN_NUMBER_SPECS, RUN_SETTINGS_KEYS, checkRunPatch, checkWorkers, defaultRunSettings, runSettingProblem,
 } from "./settings.ts";
 
 describe("run settings defaults and bounds", () => {
@@ -63,6 +63,23 @@ describe("run settings defaults and bounds", () => {
   it("does not know reviewRounds or reviewModel any more", () => {
     expect(RUN_SETTINGS_KEYS).not.toContain("reviewRounds" as never);
     expect(RUN_SETTINGS_KEYS).not.toContain("reviewModel" as never);
+  });
+});
+
+describe("browser verify settings", () => {
+  it("has the design's defaults and bounds", () => {
+    expect(RUN_NUMBER_SPECS.verifyTimeoutSec).toMatchObject({ default: 60, min: 5, max: 300 });
+    expect(RUN_NUMBER_SPECS.verifyKeepPerNode).toMatchObject({ default: 10, min: 1, max: 100 });
+    expect(defaultRunSettings()).toMatchObject({ verifyTimeoutSec: 60, verifyKeepPerNode: 10 });
+    expect(runSettingProblem("verifyTimeoutSec", 5)).toBeNull();
+    expect(runSettingProblem("verifyTimeoutSec", 4)).not.toBeNull();
+    expect(runSettingProblem("verifyTimeoutSec", 301)).not.toBeNull();
+    expect(runSettingProblem("verifyKeepPerNode", 1)).toBeNull();
+    expect(runSettingProblem("verifyKeepPerNode", 101)).not.toBeNull();
+  });
+
+  it("has a verifyModel role", () => {
+    expect(MODEL_ROLES).toContain("verifyModel");
   });
 });
 

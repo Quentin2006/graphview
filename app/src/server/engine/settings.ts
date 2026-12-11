@@ -56,6 +56,7 @@ export interface Settings {
   architectModel?: string;
   defaultNodeModel?: string;
   titleModel?: string;
+  verifyModel?: string;
   customEndpoints: EndpointConfig[];
   /** PR backend for the single graph PR; old settings.json files default to "auto". */
   prBackend?: PrBackend;
@@ -470,6 +471,8 @@ export class SettingsService {
   resolveArchitectModel(): Promise<ModelRef> { return this.#resolve(["architectModel", "defaultNodeModel"]); }
   resolveNodeModel(): Promise<ModelRef> { return this.#resolve(["defaultNodeModel", "architectModel"]); }
   resolveTitleModel(): Promise<ModelRef> { return this.#resolve(["titleModel", "defaultNodeModel", "architectModel"]); }
+  /** The browser-verify judge: its own role, then the node model, then the Architect model. */
+  resolveVerifyModel(): Promise<ModelRef> { return this.#resolve(["verifyModel", "defaultNodeModel", "architectModel"]); }
 
   /** What each role resolves to right now; null when nothing is configured. */
   async effective(): Promise<ModelSettings> {
@@ -478,6 +481,7 @@ export class SettingsService {
       architectModel: await one(() => this.resolveArchitectModel()),
       defaultNodeModel: await one(() => this.resolveNodeModel()),
       titleModel: await one(() => this.resolveTitleModel()),
+      verifyModel: await one(() => this.resolveVerifyModel()),
     };
   }
 }

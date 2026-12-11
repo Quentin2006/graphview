@@ -5,7 +5,7 @@
 import { runSettings } from "./settings.ts";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
@@ -102,12 +102,31 @@ export function makeSystemRunner(binary: "podman" | "docker", opts: MakeSystemRu
 /** The Podman runner (kept as the historical name every importer uses). */
 export const systemPodmanRunner: CliRunner = makeSystemRunner("podman");
 
-/** True when DOCKER_HOST points somewhere other than a local socket: the daemon would resolve
+/** The daemon endpoint Docker would use: DOCKER_HOST, else the active context's Host.
+ *  The context comes from DOCKER_CONTEXT or the config dir's currentContext (DOCKER_CONFIG or
+ *  $HOME/.docker), because forwarded DOCKER_CONFIG/HOME can reach a remote daemon too. */
+export function dockerDaemonHost(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const host = env.DOCKER_HOST?.trim();
+  if (host) return host;
+  const configDir = env.DOCKER_CONFIG?.trim() || join(env.HOME?.trim() || homedir(), ".docker");
+  let context = env.DOCKER_CONTEXT?.trim();
+  if (!context) {
+    try { context = JSON.parse(readFileSync(join(configDir, "config.json"), "utf8")).currentContext; } catch { /* no config */ }
+  }
+  if (!context || context === "default") return undefined;
+  // A context's endpoint lives in a directory named sha256(context); unreadable means we cannot
+  // prove it is local, so it is returned as remote.
+  const meta = join(configDir, "contexts", "meta", createHash("sha256").update(context).digest("hex"), "meta.json");
+  try { return JSON.parse(readFileSync(meta, "utf8"))?.Endpoints?.docker?.Host ?? `context:${context}`; }
+  catch { return `context:${context}`; }
+}
+
+/** True when the effective Docker endpoint is not a local socket: the daemon would resolve
  *  bind-mount paths on its side, so server-side mount authorisation would no longer hold. */
 export function remoteDockerHost(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const host = env.DOCKER_HOST?.trim();
+  const host = dockerDaemonHost(env);
   if (!host) return undefined;
-  return /^(tcp|ssh|http|https):\/\//.test(host) ? host : undefined;
+  return host.startsWith("unix://") ? undefined : host;
 }
 
 export interface PodmanDetection { available: boolean; version?: string; error?: string }
@@ -131,10 +150,12 @@ export interface RuntimeProfile {
   extraEnv?: string[];
 }
 
-/** Rootful Docker's mapping; rootless Docker (like rootless Podman) already maps the host user. */
+/** Rootful Docker's mapping; rootless Docker (like rootless Podman) already maps the host user.
+ *  The mapped user cannot write the image's /root, so HOME is a tmpfs (mode 1777, nothing on the
+ *  host) rather than a directory nobody creates. */
 const rootfulDockerUserArgs = (): string[] | undefined =>
   typeof process.getuid === "function"
-    ? ["--user", `${process.getuid()}:${process.getgid?.() ?? process.getuid()}`, "-e", "HOME=/tmp/graphview-home"]
+    ? ["--user", `${process.getuid()}:${process.getgid?.() ?? process.getuid()}`, "--tmpfs", "/tmp/graphview-home", "-e", "HOME=/tmp/graphview-home"]
     : undefined;
 
 export interface RuntimeProfileOptions {
@@ -174,9 +195,9 @@ export interface RuntimeDetection extends PodmanDetection {
   runtime: ContainerRuntime;
   /** Docker only: true/false when the daemon answered, undefined when it could not be probed. */
   rootless?: boolean;
-  /** Docker only: the daemon was not reachable (install is not the problem). */
+  /** Docker only: the daemon could not be reached (install is not the problem). */
   daemonDown?: boolean;
-  /** Docker only: the daemon socket exists but the user may not access it. */
+  /** Docker only: the daemon socket exists but the user may not access it (never set with daemonDown). */
   permissionDenied?: boolean;
 }
 
@@ -241,7 +262,8 @@ export async function detectRuntime(runtime: ContainerRuntime, runner?: CliRunne
 
 function classifyDockerFailure(runtime: ContainerRuntime, error: string): Partial<RuntimeDetection> {
   if (runtime !== "docker") return {};
-  if (/permission denied|access denied/i.test(error)) return { daemonDown: true, permissionDenied: true };
+  // A permission failure is its own class: the socket is there, this user just cannot open it.
+  if (/permission denied|access denied/i.test(error)) return { permissionDenied: true };
   if (/cannot connect|failed to connect|no such file or directory|is the docker daemon running|connection refused/i.test(error)) return { daemonDown: true };
   return {};
 }
@@ -506,8 +528,10 @@ export function buildRunArgs(input: BuildRunArgsInput): string[] {
   const args = ["run", "-d", "--name", input.name];
   // Rootful Docker only: keep files the lane writes host-owned and give tools a writable HOME.
   if (profile.userArgs) args.push(...profile.userArgs);
-  for (const key of Object.keys(input.labels).sort()) {
-    args.push("--label", `${key}=${input.labels[key]}`);
+  // Stamped here (not by callers) so every container and fingerprint carries its runtime.
+  const labels: Record<string, string> = { ...input.labels, "graphview.runtime": profile.runtime };
+  for (const key of Object.keys(labels).sort()) {
+    args.push("--label", `${key}=${labels[key]}`);
   }
   if (input.network) args.push(`--network=${input.network}`);
   if (input.envFile) args.push("--env-file", input.envFile);

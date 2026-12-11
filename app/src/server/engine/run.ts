@@ -5599,24 +5599,53 @@ Do the work now.`;
       const seen = new Set(reset);
       for (let i = 0; i < reset.length; i++)
         for (const e of forward.edges) if (e.from === reset[i] && !seen.has(e.to)) { seen.add(e.to); reset.push(e.to); }
+      // A Run can start while the folds below await (another client, the Architect, an automation).
+      // Snapshot every record the commit may rewrite so it can refuse instead of resetting a node
+      // the scheduler already restarted (rewindNode does the same).
+      const snapshot = new Map(Object.entries(doc.nodes).map(([id, r]) => [id, { seq: r.seq ?? 0, status: r.status }]));
+      const changedSinceSnapshot = (d: RunDocState): boolean => {
+        if (d.status === "running") return true;
+        for (const [id, was] of snapshot) {
+          const r = d.nodes[id];
+          if (!r || (r.seq ?? 0) !== was.seq || r.status !== was.status) return true;
+        }
+        return false;
+      };
       // Each reset node's conversation is discarded (usage folded first, like a fresh retry) so it
       // starts with a clean first message built from its (possibly new) upstream handoffs.
-      const folds = new Map<string, NodeUsage>();
+      const folds = new Map<string, { conv: number; usage: NodeUsage }>();
       for (const id of reset) {
         const conv = doc.nodes[id]?.conversationId;
-        if (conv !== null && conv !== undefined) folds.set(id, await foldedArchivedUsage(name, id, conv));
+        if (conv !== null && conv !== undefined) folds.set(id, { conv, usage: await foldedArchivedUsage(name, id, conv) });
+      }
+      // Test-only: hold the fold window open so a test can start a Run inside it (GV_TEST_PAUSE_HOLD_MS precedent).
+      if (testMode() && process.env.GV_TEST_RUNFROM_HOLD_MS) await nap(Number(process.env.GV_TEST_RUNFROM_HOLD_MS) || 0);
+      // Re-check before aborting anything: a Run started during the folds may own these conversations now.
+      const now = await readRun(name);
+      if (!now || changedSinceSnapshot(now)) {
+        await wakeRun(name).catch(() => {});
+        return { ok: false, error: `node "${node}" changed while run-from-here was starting; nothing was reset. Pause the run and try again.` };
       }
       // Stop each discarded conversation (parked tools, subagent/host-review children, active
       // checks) before the reset commit points the record at a new one, exactly like retryNode.
+      const marks: [string, number][] = [];
       for (const id of reset) {
         const rec = doc.nodes[id];
         if (!rec || rec.conversationId === null) continue;
         markSuperseded(name, id, rec.seq);
+        marks.push([id, rec.seq]);
         await abortConversation(rec);
       }
+      const unmarkSuperseded = (): void => {
+        for (const [id, seq] of marks) {
+          const key = `${name}/${id}`;
+          if (supersededSeqs.get(key) === seq) supersededSeqs.delete(key);
+        }
+      };
       const statuses = Object.fromEntries(Object.entries(doc.nodes).map(([id, r]) => [id, r.status]));
-      await harness.commit(async (tx) => {
+      const committed = await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
+        if (changedSinceSnapshot(d)) return false;
         // A fresh run-from-here overrides the breaker for the reset nodes' providers.
         d.providerCooldowns = clearProviderCooldowns(d.providerCooldowns, reset.map((id) => d.nodes[id]?.conversationModel));
         for (const id of reset) {
@@ -5628,9 +5657,10 @@ Do the work now.`;
           r.loopPasses = {}; r.checkFailures = 0; r.loopNote = null; r.loopCompactionId = null;
           r.seq = (r.seq ?? 0) + 1;
           r.notifyKey = `node.${id}.${r.seq}`;
-          reuseConversation(r, null);
           const folded = folds.get(id);
-          if (folded) { r.usageArchived = folded; r.usage = folded; }
+          // Apply a fold only while the record still points at the conversation it was computed for.
+          if (folded && r.conversationId === folded.conv) { r.usageArchived = folded.usage; r.usage = folded.usage; }
+          reuseConversation(r, null);
           r.freshNext = true;
           r.resumeAt = null; r.resumes = 0; r.quotaResumes = 0; r.quotaParkedMs = 0; r.quotaParked = false; r.lastModelError = null;
           // Target mirrors retryNode (attempt+1, only if it had attempts); downstream nodes are
@@ -5652,7 +5682,13 @@ Do the work now.`;
           if (!seen.has(id)) { seen.add(id); reset.push(id); }
         }
         if (d.status === "attention" || d.status === "done") d.status = "running";
+        return true;
       }, ctx);
+      if (!committed) {
+        unmarkSuperseded();
+        await wakeRun(name).catch(() => {});
+        return { ok: false, error: `node "${node}" changed while run-from-here was starting; nothing was reset. Pause the run and try again.` };
+      }
       const started = await api.startRun(name);
       if (!started.ok) return { ok: false, error: started.error };
       return { ok: true, reset };

@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { Graph, GraphNode } from "../shared/types.ts";
-import type { NodeUsage } from "../shared/runstate.ts";
+import type { LiveInboxItem, NodeUsage } from "../shared/runstate.ts";
 import { nodeKind, analyzeWorkspaces } from "../shared/validate.ts";
-import { askOptionsFor, attemptLabel, branchTint, conditionChoice, conditionRouteEdges, conditionRoutesLabel, edgeStroke, formatTokenCount, hasExtraCardLine, joinModeLabel, kindCardDetail, kindGlyph, kindLabel, loopPassLabel, milestoneSpecLabel, outputTail, parseCommitRequest, pickByLabel, pickQuestionOptions, questionOptions, routeEdgeState, routeEdgeStyle, shortFileLabel, shortHash, usageAmountLabel, usageLabel, usageTitle } from "./kinds.ts";
+import { askOptionsFor, attemptLabel, branchTint, conditionChoice, conditionRouteEdges, conditionRoutesLabel, edgeStroke, formatTokenCount, hasExtraCardLine, joinModeLabel, kindCardDetail, kindGlyph, kindLabel, loopPassLabel, milestoneSpecLabel, outputTail, panelInbox, parseCommitRequest, pickByLabel, pickQuestionOptions, questionOptions, routeEdgeState, routeEdgeStyle, shortFileLabel, shortHash, usageAmountLabel, usageLabel, usageTitle } from "./kinds.ts";
 import { displayStatus, finishedCount, isFinishedStatus, ST } from "./status.ts";
 
 const n = (extra: Partial<GraphNode> = {}): GraphNode => ({
@@ -19,6 +19,19 @@ describe("kind helpers", () => {
     expect(kindGlyph(n({ kind: "milestone" }))).toBe("⚑");
     expect(kindLabel(n({ kind: "condition" }))).toBe("Condition");
     expect(kindGlyph(n({ kind: "condition" }))).toBe("◇");
+  });
+
+  it("routes a subgraph child's inbox items to the subgraph panel by exact membership", () => {
+    const innerGraph: Graph = { name: "inner", goal: "", version: 1, nodes: [n({ id: "leaf" })], edges: [] };
+    const midGraph: Graph = { name: "mid", goal: "", version: 1, nodes: [n({ id: "inner", kind: "subgraph", subgraph: { graph: innerGraph, exits: [{ node: "leaf" }] } })], edges: [] };
+    const sub = n({ id: "sub", kind: "subgraph", subgraph: { graph: midGraph, exits: [{ node: "inner" }] } });
+    const root = n({ id: "sub--inner" });
+    const graph: Graph = { name: "g", goal: "", version: 1, nodes: [root, sub], edges: [] };
+    const item = (node: string, id: string): LiveInboxItem => ({ id, kind: "question", node, conversationId: 1, taskId: 1, text: id });
+    const inbox = [item("sub--inner--leaf", "q-leaf"), item("sub--inner", "q-root"), item("other", "q-other")];
+    expect(panelInbox(sub, graph, inbox).map((i) => i.id)).toEqual(["q-leaf"]);
+    // The nested subgraph's design id equals the root node's id, but the real node's panel shows only its own items.
+    expect(panelInbox(root, graph, inbox).map((i) => i.id)).toEqual(["q-root"]);
   });
 
   it("condition card lists route names and reserves a detail line", () => {

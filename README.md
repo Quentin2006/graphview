@@ -110,6 +110,7 @@ Settings -> Appearance offers four schemes: **System** follows your OS light/dar
   - `architectModel`: the Architect's model, as `provider/modelId`.
   - `defaultNodeModel`: the model nodes use unless a graph or node picks another.
   - `titleModel`: the model that names new graphs (falls back to `defaultNodeModel`, then `architectModel`).
+  - `subagentModel`: the model subagents use (falls back to the catalog's Savant, then the parent node's model, then `defaultNodeModel`).
   - `customEndpoints`: custom endpoints (`id`, `name`, `baseUrl`, `api`, `keyless`, and `models[]` with an optional `images` flag).
   - `prBackend`: the per-node PR backend, `auto`, `github` or `local` (default `auto`: GitHub PRs when the project has a GitHub remote and `gh` is signed in, otherwise PRs recorded locally).
   - `hostReview`: how a risky host command escalates, `ask` or `auto` (default `ask`: it waits for you; `auto` asks a reviewer model first).
@@ -122,7 +123,7 @@ Settings -> Appearance offers four schemes: **System** follows your OS light/dar
 
 ### Screenshots
 
-Uploads are stored in the per-project data dir (`~/.local/share/graphview/<project id>/uploads/`), never in your repo. The Architect and the node agents can open image files in the project with their read tool, **when the model supports images** (for a custom endpoint, tick "images" on the model). Screenshots attached while designing are copied to `.graph/<name>/refs/shot-<n>.<ext>` when you Apply, so nodes can look at them; this is the one thing Apply writes besides `graph.json`. A model without vision gets only the written description.
+Uploads are stored in the per-project data dir (`~/.local/share/graphview/<project id>/uploads/`), never in your repo. The Architect and the node agents can open image files in the project with their read tool, **when the model supports images** (for a custom endpoint, tick "images" on the model). Screenshots attached while designing are copied to `.graph/<name>/refs/shot-<n>.<ext>` when you Apply, so nodes can look at them; this is the one thing Apply writes besides `graph.json`. Node agents run in lane clones under the data dir, so that refs folder is added to their read roots and mounted read-only into lane containers at the same project path: cite the absolute path (`<project>/.graph/<name>/refs/shot-<n>.<ext>`) in node prompts. A model without vision gets only the written description.
 
 ## Bootstrap: use Graphview on Graphview
 

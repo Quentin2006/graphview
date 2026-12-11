@@ -54,7 +54,7 @@ beforeEach(() => {
     if (url === "/api/settings/webhook") return json({ webhookConfigured: false });
     if (url === "/api/providers") return json([]);
     if (url === "/api/projects") return json([project]);
-    if (url === "/api/skills") return json([]);
+    if (url === "/api/global/skills") return json([]);
     if (url.endsWith("/skills/project")) return json([]);
     return json({});
   });

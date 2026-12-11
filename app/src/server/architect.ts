@@ -85,18 +85,26 @@ export async function writeArchitect(projectDir: string, name: string, meta: Arc
   await writeAtomic(metaPath(projectDir, name), JSON.stringify(meta, null, 2) + "\n");
 }
 
+/** Every graph that has Architect state, names only: the graph list needs no meta read (drafts included). */
+export async function listArchitectNames(projectDir: string): Promise<string[]> {
+  try {
+    return (await readdir(join(projectDataDir(projectDir), "graphs"), { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => d.name);
+  } catch { return []; }
+}
+
 /** Every graph that has an Architect, as [name, meta], derived from the data dir (drafts included). */
 export async function listArchitects(projectDir: string): Promise<Array<[string, ArchitectMeta]>> {
-  let names: string[] = [];
-  try {
-    names = (await readdir(join(projectDataDir(projectDir), "graphs"), { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => d.name);
-  } catch { return []; }
   const out: Array<[string, ArchitectMeta]> = [];
-  for (const name of names) {
+  for (const name of await listArchitectNames(projectDir)) {
     const meta = await readArchitect(projectDir, name).catch(() => null);
     if (meta && typeof meta.conversationId === "number") out.push([name, meta]);
   }
   return out;
+}
+
+/** The Architect-side state files of one graph (meta, proposal), for cache invalidation. */
+export function architectStatePaths(projectDir: string, name: string): string[] {
+  return [metaPath(projectDir, name), proposalPath(projectDir, name)];
 }
 
 // ---- diff -----------------------------------------------------------------
@@ -341,7 +349,11 @@ async function applyProposalLocked(
   }
   if (meta && engine) {
     let message = `Proposal saved as v${graph.version}. Review your git diff and commit when you're ready.`;
-    if (refs?.saved.length) message += ` Reference screenshots are in the project: ${refs.saved.join(", ")}.`;
+    if (refs?.saved.length) {
+      // Cite the canonical project path: lane containers mount refs at the real path, not a symlinked alias.
+      const citedDir = await realpath(projectDir).catch(() => projectDir);
+      message += ` Reference screenshots are in the project: ${refs.saved.map((r) => join(citedDir, r)).join(", ")}. Cite those absolute paths in node prompts: nodes run in lane clones, not the project folder.`;
+    }
     if (refs?.problems.length) message += ` Some screenshots could not be saved (${refs.problems.join("; ")}); the node prompts must then describe them in words.`;
     await engine.note(meta.conversationId, message).catch(() => {});
   }
@@ -447,11 +459,13 @@ async function attachUploads(projectDir: string, name: string, meta: ArchitectMe
   }
   const next: ArchitectMeta = { ...meta, attachments: known };
   if (known.length !== (meta.attachments?.length ?? 0)) await writeArchitect(projectDir, name, next);
+  // Canonical project path: the refs mount inside lane containers is at the real path.
+  const citedDir = await realpath(projectDir).catch(() => projectDir);
   for (const att of announced) {
     const base = att.name.replace(/\.[a-z]+$/, "");
     await engine.note(
       meta.conversationId,
-      `Screenshot ${base} is attached below. After the user applies a proposal it is saved at .graph/${name}/refs/${att.name} in the project; node agents can look at image files with their read tool when their model supports images, so cite that path in the prompts of the nodes that build or verify the UI, AND still transcribe the key details in words.`,
+      `Screenshot ${base} is attached below. After the user applies a proposal it is saved at .graph/${name}/refs/${att.name} in the project (absolute: ${join(citedDir, ".graph", name, "refs", att.name)}); node agents can look at image files with their read tool when their model supports images, so cite the absolute path in the prompts of the nodes that build or verify the UI, AND still transcribe the key details in words.`,
     ).catch(() => {});
   }
   return { meta: next, images };

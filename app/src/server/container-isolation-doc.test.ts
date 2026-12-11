@@ -24,6 +24,16 @@ describe("container-isolation spec vs the code", () => {
     expect(doc).toContain("GraphNode` has no `review` field");
   });
 
+  it("does not describe host ports as remembered (Q-70)", () => {
+    const readme = read("../../../README.md");
+    const troubleshooting = read("../../../docs/troubleshooting.md");
+    // Host ports are assigned by the kernel and re-read from `podman port` on every inspection.
+    for (const text of [readme, doc, troubleshooting])
+      expect(text).not.toMatch(/remembered host port|remembered number/i);
+    expect(readme).toContain("published host port is in use");
+    expect(troubleshooting).toContain("in-use host port");
+  });
+
   it("does not document command nodes or fields the validator rejects", () => {
     expect(doc).not.toMatch(/agent, command and join/);
     expect(doc).not.toMatch(/agent\/command\/join/);

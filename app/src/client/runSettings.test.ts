@@ -13,9 +13,9 @@ describe("run settings form", () => {
     expect(new Set(rendered).size).toBe(rendered.length);
     expect([...rendered].sort()).toEqual(
       RUN_SETTINGS_KEYS.filter((k) => !(RUN_HIDDEN_KEYS as readonly string[]).includes(k)).sort());
-    expect(RUN_GROUPS.map((g) => g.title)).toEqual(["Scheduling & approval", "Budgets", "Crash recovery & preview ports"]);
+    expect(RUN_GROUPS.map((g) => g.title)).toEqual(["Scheduling & approval", "Self-extending graphs", "Budgets", "Crash recovery & preview ports"]);
     expect(RUN_ADVANCED_GROUPS.map((g) => [g.title, g.keys.length])).toEqual([
-      ["File tools", 7], ["Inspect file counts", 2], ["Timeline", 1], ["Uploads", 2], ["Automations", 1],
+      ["File tools", 7], ["Inspect file counts", 2], ["Timeline", 1], ["Uploads", 2], ["Automations", 1], ["Steward", 2], ["Workers", 1],
     ]);
   });
   it("keeps deleted fields out of the UI but in the specs and defaults", () => {
@@ -40,6 +40,9 @@ describe("run settings form", () => {
     expect(runFieldInfo("publishedPorts").label).toBe("Preview ports published from containers");
     expect(runFieldInfo("readMaxBytes").label).toBe("Max bytes per call");
     expect(runFieldInfo("searchMaxFiles").label).not.toContain(":");
+    expect(runFieldInfo("replanOnDone").label).toBe("Replan after each completed step");
+    expect(runFieldInfo("allowNodeProposals").help).toContain("Architect decides");
+    expect(runFieldInfo("maxAddedNodesPerReplan").help).toContain("0–20");
   });
   it("humanizes resume delays and upload size for display", () => {
     expect(humanizeResumeDelays([10_000, 30_000, 60_000, 120_000, 300_000])).toBe("10s, 30s, 1m, 2m, 5m");

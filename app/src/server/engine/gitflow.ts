@@ -162,7 +162,13 @@ export async function ensureGraphBranch(args: {
     return { ok: true, branch, head: existing ?? head, created: false, dirty };
   }
   const created = await runner(["branch", branch, head], hostRepo);
-  if (!created.ok) return fail(gitError(["branch", branch, head], hostRepo, created));
+  if (!created.ok) {
+    // Two Run starts can race between the check above and this create; losing the
+    // race is fine as long as the other starter's branch is now there.
+    const existing = await revParse(branch, hostRepo, runner);
+    if (existing) return { ok: true, branch, head: existing, created: false, dirty };
+    return fail(gitError(["branch", branch, head], hostRepo, created));
+  }
   return { ok: true, branch, head, created: true, dirty };
 }
 

@@ -192,11 +192,14 @@ All numeric bounds live in **Run settings** (`settings.json`, global, not per-pr
 | `raiseAfter` | 3 |
 | `loopBudget` | 10 |
 | `parallelCap` | 2 |
+| `checkTimeoutSec` | 600 |
 | `mergeNeedsApproval` | true |
-| Resume delays | `[10s, 30s, 60s, 120s, 300s]` |
-| Container ports | `[3000,3001,4000,4173,5000,5173,8000,8080,8888]` |
-| File-tool limits (read bytes/lines, list, search, size) | app defaults |
-| Transcript/inspect lengths & upload limits | app defaults |
+| `resumeDelaysMs` | `[10s, 30s, 60s, 120s, 300s]` |
+| `publishedPorts` | `[3000,3001,4000,4173,5000,5173,8000,8080,8888]` |
+| File-tool limits (read bytes/lines, list, walk, search matches/file size/files) | `readMaxBytes` 50 000, `readMaxLines` 2000, `listMaxFiles` 500, `walkMaxFiles` 20 000, `searchMaxMatches` 100, `searchMaxFileBytes` 1 000 000, `searchMaxFiles` 5000 |
+| Inspect/transcript lengths & upload limits | `reportMaxChars`, `failureChars`, `summaryChars`, `detailChars`, `transcriptTextChars`, `uploadMaxBytes`, … |
+
+The complete list of Run settings with their defaults is in §6.
 
 When `maxAttempts` reached: node stops with `needs-user` status, desktop notification fires, node is raised. Automatic resume after crash/rate-limit stays active.
 
@@ -232,14 +235,32 @@ All run-time constants move to **Settings tab → Run** (`settings.json`, global
 
 ```jsonc
 {
-  "maxAttempts": 10, "raiseAfter": 3, "loopBudget": 10, "parallelCap": 2, "mergeNeedsApproval": true,
-  "resumeDelays": [10000, 30000, 60000, 120000, 300000],
+  "maxAttempts": 10, "raiseAfter": 3, "loopBudget": 10, "parallelCap": 2, "checkTimeoutSec": 600,
+  "mergeNeedsApproval": true, "replanOnDone": false, "allowNodeProposals": false,
+  "resumeDelaysMs": [10000, 30000, 60000, 120000, 300000],
   "publishedPorts": [3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888],
-  "fileToolLimits": { "readBytes": 65536, "readLines": 2000, "listMaxFiles": 500,
-                      "searchMaxMatches": 200, "maxFileSize": 1048576 },
-  "transcriptLength": 50000, "inspectOutputLength": 10000, "uploadLimitBytes": 10485760
+
+  "readMaxBytes": 50000, "readMaxLines": 2000, "listMaxFiles": 500, "walkMaxFiles": 20000,
+  "searchMaxMatches": 100, "searchMaxFileBytes": 1000000, "searchMaxFiles": 5000,
+
+  "reportMaxChars": 40000, "failureChars": 1500, "summaryChars": 800, "detailChars": 8000,
+  "transcriptTextChars": 1500, "overviewMaxFiles": 20, "detailMaxFiles": 200,
+
+  "reasoningChars": 2000, "toolOutputChars": 6000, "toolResultChars": 4000, "commandChars": 2000,
+  "diffSourceChars": 300000,
+
+  "uploadMaxBytes": 8388608, "maxAttachments": 5,
+  "automationMaxRunsPerDay": 20,
+  "stewardMaxScansPerDay": 4, "stewardTimeoutSec": 900,
+  "tokenWarnAt": 0, "tokenStopAt": 0,
+
+  "maxReplansPerRun": 12, "maxAddedNodesPerReplan": 3, "maxAddedNodesPerRun": 10,
+  "maxNodeProposalsPerNode": 2, "maxNodeProposalsPerRun": 10,
+  "workerLossMaxRequeues": 3
 }
 ```
+
+Every key here is a member of `RUN_SETTINGS_KEYS` and every value is its default from `RUN_NUMBER_SPECS`, `DEFAULT_RESUME_DELAYS_MS` or `DEFAULT_PUBLISHED_PORTS` (`app/src/shared/settings.ts`).
 Removed settings: `reviewRounds`, `reviewModel`.
 
 ---

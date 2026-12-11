@@ -116,6 +116,16 @@ describe("extractLessons: evidence snippet", () => {
     expect(snippet).not.toContain("hunter2");
   });
 
+  it("strips macOS and Windows home paths", () => {
+    const drafts = extractLessons(graph, run({
+      nodes: { a: { status: "failed", failure: "cannot read /Users/alice/work/out.txt or C:\\Users\\alice\\work\\out.txt" } },
+    }));
+    const snippet = drafts[0]!.evidence.snippet!;
+    expect(snippet).not.toContain("alice");
+    expect(snippet).toContain("~/work/out.txt");
+    expect(snippet).toContain("~\\work\\out.txt");
+  });
+
   it("keeps the templated fact when there is no failure text", () => {
     const drafts = extractLessons(graph, run({ nodes: { a: { status: "failed" } } }));
     expect(drafts[0]!.evidence.snippet).toBeUndefined();

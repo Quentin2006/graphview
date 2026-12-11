@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Graph } from "../shared/types.ts";
@@ -129,5 +129,15 @@ describe("LessonsStore corrupt file", () => {
     expect(await store().list()).toEqual([]);
     expect(existsSync(join(dir, "lessons.json"))).toBe(false);
     expect(readdirSync(dir).some((f) => f.startsWith("lessons.json.bad-"))).toBe(true);
+  });
+
+  it("quarantines every corruption under its own name", async () => {
+    writeFileSync(join(dir, "lessons.json"), "{first");
+    expect(await store().list()).toEqual([]);
+    writeFileSync(join(dir, "lessons.json"), "{second");
+    expect(await store().list()).toEqual([]);
+    const bad = readdirSync(dir).filter((f) => f.startsWith("lessons.json.bad-"));
+    expect(bad).toHaveLength(2);
+    expect(bad.map((f) => readFileSync(join(dir, f), "utf8")).sort()).toEqual(["{first", "{second"]);
   });
 });

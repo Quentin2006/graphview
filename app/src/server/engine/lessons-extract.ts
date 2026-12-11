@@ -50,9 +50,14 @@ export interface LessonDraft {
 
 const terminalGraph = (s: GraphStatus): boolean => s === "done" || s === "attention" || s === "finished";
 
-/** Strip home-directory prefixes: only project-relative paths are stored. */
+/** Strip home-directory prefixes (Linux, macOS, Windows): only project-relative paths are stored. */
 const stripHome = (s: string): string =>
-  s.replace(/\/home\/[^/\s"']+/g, "~").replace(/\$HOME/g, "~").replace(/~[A-Za-z0-9_.-]+\//g, "~/");
+  s
+    .replace(/\/home\/[^/\s"']+/g, "~")
+    .replace(/\/Users\/[^/\s"']+/g, "~")
+    .replace(/[A-Za-z]:[\\/]Users[\\/][^\\/\s"']+/g, "~")
+    .replace(/\$\{?HOME\}?/g, "~")
+    .replace(/~[A-Za-z0-9_.-]+\//g, "~/");
 
 /**
  * The only free text a lesson stores. Redacted and path-stripped first; if a secret pattern still

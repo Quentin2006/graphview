@@ -99,10 +99,11 @@ export class LessonsStore {
     } catch (e) {
       problem = (e as Error).message;
     }
+    // Quarantine every corruption under a unique name; the warn-once set only silences the log.
+    const bad = `${this.file}.bad-${Date.now()}-${randomUUID().slice(0, 8)}`;
+    await rename(this.file, bad).catch(() => {});
     if (!warnedMalformed.has(this.file)) {
       warnedMalformed.add(this.file);
-      const bad = `${this.file}.bad-${Date.now()}`;
-      await rename(this.file, bad).catch(() => {});
       console.warn(`[graphview] quarantined unreadable lessons file to ${bad}: ${problem}`);
     }
     return { version: 1, lessons: [] };

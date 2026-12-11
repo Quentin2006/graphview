@@ -12,6 +12,8 @@ export type JoinState = {
   merged: string[];
   /** Changed files for each merged branch (relative to the group's fork snapshot). */
   branchFiles: Record<string, string[]>;
+  /** HEAD tip captured before a branch root's first merge, so a restart can still diff that root. */
+  bases: Record<string, string>;
   /** Conflicting paths reported by the last merge (empty when clean). */
   conflicts: string[];
   /** pick-one: the branch chosen by the agent or the user's answer. */
@@ -21,7 +23,7 @@ export type JoinState = {
 };
 
 export const emptyJoinState = (source: string): JoinState => ({
-  source, merged: [], branchFiles: {}, conflicts: [], picked: null, resolverStarted: false,
+  source, merged: [], branchFiles: {}, bases: {}, conflicts: [], picked: null, resolverStarted: false,
 });
 
 /** Find the fork group a join node belongs to. Validated graphs always have exactly one. */

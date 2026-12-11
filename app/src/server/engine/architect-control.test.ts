@@ -11,6 +11,8 @@ import type { ArchitectAction } from "../../shared/runstate.ts";
 import type { Graph } from "../../shared/types.ts";
 import { createApp } from "../app.ts";
 import { createEditGraphHandler, writeArchitect } from "../architect.ts";
+import { FileCredentialStore, writeNotifyWebhookUrl } from "./credentials.ts";
+import { drainNotifyWebhooksForTests } from "./run.ts";
 import { agent, deliveryFixture, edge, graphOf, until } from "../testing/delivery.ts";
 import { directiveModels } from "./directive-model.ts";
 import { projectDataDir } from "./paths.ts";
@@ -91,6 +93,30 @@ it("a raise queues a hidden background turn to the Architect and holds only that
   const after = await t.fixture.view();
   expect(after.nodes.bad.status).toBe("held");
   expect(after.actions?.find((a) => a.tool === "notify_user")).toMatchObject({ title: expect.stringContaining("bad") });
+});
+
+it("terminal attention does not double-fire while the Architect still holds the raise", async () => {
+  const cfg = mkdtempSync(join(tmpdir(), "gv-architect-cfg-"));
+  process.env.GRAPHVIEW_CONFIG_DIR = cfg;
+  const bodies: any[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (_u: unknown, init?: RequestInit) => { bodies.push(JSON.parse(String(init?.body))); return new Response("ok"); }));
+  try {
+    await writeNotifyWebhookUrl(new FileCredentialStore(join(cfg, "credentials.json")), "https://ntf.sh/topic");
+    const t = await setup(graphOf([broken(), fine()]));
+    // Keep the Architect's raise turn in flight so terminal attention is decided while it holds the item.
+    t.plan("run_command", { command: "sleep 2", timeout: 10 });
+    await t.fixture.start();
+    const item = await t.fixture.inbox("bad", "raise");
+    await t.fixture.done();
+    await until("the raise handed to the user", async () => (await t.fixture.view()).inbox.find((i) => i.id === item.id && i.to === "user"));
+    await drainNotifyWebhooksForTests();
+    // One needs-you for the item (handBack), never a second terminal-attention one.
+    expect(bodies.filter((b) => b.event === "needs-you").map((b) => b.id)).toEqual([item.id]);
+  } finally {
+    vi.unstubAllGlobals();
+    delete process.env.GRAPHVIEW_CONFIG_DIR;
+    rmSync(cfg, { recursive: true, force: true });
+  }
 });
 
 it("a raise belongs to the user alone when the graph has no Architect", async () => {
@@ -273,6 +299,21 @@ it("records pause, resume and notify_user in the action log; a refused action is
   ]);
   expect(run.actions![0]).toMatchObject({ reasoning: "needs a human", details: "Please decide about a.\nIt keeps asking." });
   expect(run.actions![1]).toMatchObject({ reasoning: "look at it" });
+});
+
+it("resume_run refuses a finished run instead of reopening it without clearing finishedAt/previousStatus", async () => {
+  const t = await setup(graphOf([fine()]));
+  await t.fixture.start();
+  expect((await t.fixture.done()).status).toBe("done");
+  expect((await t.fixture.engine.run.finishGraph(t.fixture.graph.name, true)).ok).toBe(true);
+  t.plan("resume_run", { reasoning: "keep going" });
+  await t.fixture.engine.sendMessage(t.architectId, "resume the run");
+  const result = await t.tool("resume_run");
+  expect(result.status).toBe("error");
+  expect(result.result).toContain("finished");
+  const view = await t.fixture.view();
+  expect(view.status).toBe("finished");
+  expect(view.finishedAt).toBeTruthy();
 });
 
 it("compacts the Architect conversation and never throws", async () => {

@@ -3,7 +3,7 @@
 // the engine itself (never by agents), so they do not go through the node command gate in run.ts.
 import { execFile } from "node:child_process";
 import type { Dirent } from "node:fs";
-import { lstat, mkdtemp, mkdir, readdir, readlink, realpath, rm, symlink } from "node:fs/promises";
+import { lstat, mkdtemp, mkdir, readdir, readlink, realpath, rm, symlink, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve as resolvePath, sep } from "node:path";
 import { promisify } from "node:util";
@@ -231,8 +231,11 @@ export async function linkDeps(fromDir: string, toDir: string): Promise<string[]
     }
     if (exists) continue;
     await mkdir(dirname(target), { recursive: true });
+    // Container mounts are canonicalised, so the link target must be too or a symlinked
+    // project path resolves to a MODULE_NOT_FOUND inside the check container.
+    const canonical = await realpath(source).catch(() => source);
     try {
-      await symlink(source, target, "dir");
+      await symlink(canonical, target, "dir");
       linked.push(rel);
       rememberLink(toDir, rel);
     } catch (err: any) {
@@ -240,6 +243,33 @@ export async function linkDeps(fromDir: string, toDir: string): Promise<string[]
     }
   }
   return linked;
+}
+
+/** Remove the dependency symlinks linkDeps seeded into dir, so `git add -A` never records them.
+ *  Discovers them by target (node_modules pointing outside dir), not by this process's history.
+ *  A tracked symlink is a project file: deleting it would publish its removal. */
+export async function unlinkDeps(dir: string): Promise<void> {
+  const base = resolvePath(dir);
+  const seeded = linkedDeps.get(base) ?? new Set<string>();
+  const candidates = [...(await outsideLinks(dir))].filter((rel) => rel.split(sep).includes("node_modules"));
+  if (candidates.length === 0) {
+    linkedDeps.delete(base);
+    return;
+  }
+  let tracked: Set<string> | undefined;
+  try {
+    const out = (await git(dir, ["ls-files", "-z", "--", ...candidates])).stdout;
+    tracked = new Set(out.split("\0").filter(Boolean));
+  } catch {
+    // Cannot prove what git tracks: fall back to only what this process seeded.
+  }
+  for (const rel of candidates) {
+    if (tracked) {
+      if ([...tracked].some((p) => p === rel || p.startsWith(rel + sep))) continue;
+    } else if (!seeded.has(rel)) continue;
+    await unlink(join(base, rel)).catch(() => {});
+  }
+  linkedDeps.delete(base);
 }
 
 /** Remove a worktree and prune stale worktree metadata; idempotent when already gone. */

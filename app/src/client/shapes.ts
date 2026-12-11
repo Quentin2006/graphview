@@ -57,8 +57,26 @@ export function pathCapAngles(path: string, sourceX: number, sourceY: number, ta
   };
 }
 
-/** Dedicated side channel for the nth loop edge: clear of the rightmost card. */
-export const loopChannelX = (rightEdge: number, index: number): number => rightEdge + 48 + index * 44;
+/** Widest a loop label can render: `.elabel { max-width: 220px }` in canvas.css. */
+export const LOOP_LABEL_MAX_WIDTH = 220;
+/** Clearance kept between a loop label and the cards / the neighbouring label. */
+const LOOP_LABEL_GAP = 12;
+
+/**
+ * Dedicated side channel for the nth loop edge. Labels are centred on their
+ * channel, so channels step by the widest possible label (not a fixed line
+ * spacing): adjacent labels then cannot overlap even at the same y, and the
+ * first label's left edge stays clear of the rightmost card.
+ */
+export const loopChannelX = (rightEdge: number, index: number): number =>
+  rightEdge + LOOP_LABEL_MAX_WIDTH / 2 + LOOP_LABEL_GAP + index * (LOOP_LABEL_MAX_WIDTH + LOOP_LABEL_GAP);
+
+/**
+ * Right-side flow px a fit must reserve past the rightmost card so every loop
+ * channel and its centered label stay on screen: the outermost channel plus
+ * half the widest label. Zero without loops.
+ */
+export const loopReserve = (loops: number): number => loops ? loopChannelX(0, loops - 1) + LOOP_LABEL_MAX_WIDTH / 2 : 0;
 
 const n2 = (v: number) => Number(v.toFixed(2));
 
@@ -89,6 +107,7 @@ const SHAPES: Record<NodeKind, NodeShape> = {
   condition: "hexagon",
   join: "funnel",
   milestone: "flag",
+  subgraph: "square",
 };
 
 export function nodeShape(kind: NodeKind | GraphNode): NodeShape {

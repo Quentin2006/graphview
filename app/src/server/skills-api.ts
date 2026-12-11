@@ -1,5 +1,6 @@
-// HTTP routes for skills. The global router is mounted next to /api/settings; the project
-// routes are mounted onto the existing per-project graph router (so they work with /api/projects/:pid).
+// HTTP routes for skills. The global router is mounted at /api/global (not /api, which is
+// the legacy default-project mount); the project routes are mounted onto the existing
+// per-project graph router (so they work with /api/projects/:pid).
 import { Hono, type Context } from "hono";
 import type { SkillInput } from "../shared/skills.ts";
 import { SKILL_NAME_RE } from "../shared/skills.ts";
@@ -123,6 +124,7 @@ export function mountProjectSkills(api: Hono, { projectDir, store, engine }: Pro
   const decide = async (c: Context, approve: boolean) => {
     const graph = c.req.param("name") ?? "";
     const id = c.req.param("id");
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(graph)) return c.json({ errors: ["bad graph name"] }, 400);
     if (!id || !/^[0-9a-f-]{36}$/.test(id)) return c.json({ errors: ["bad proposal id"] }, 400);
     const pending = await store.listSkillProposals(projectDir, graph);
     const proposal = pending.find((p) => p.id === id);

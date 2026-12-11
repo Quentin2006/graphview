@@ -113,6 +113,8 @@ export interface LiveNode {
   usage?: NodeUsage;
   /** "warn" when this node's totalTokens passed the tokenWarnAt run setting. Stop is graph-level only. */
   budget?: "warn" | "stop";
+  /** View-only rollup for an inline child graph. */
+  subgraph?: { depth: number; counts: Record<string, number> };
   /** Lane checkpoint commit shas (start of current attempt / last boundary). Absent on old runs and host nodes. */
   checkpointStartSha?: string | null;
   checkpointLastSha?: string | null;

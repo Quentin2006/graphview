@@ -762,6 +762,48 @@ it("a rewind whose git ops throw releases its claim so the node can be rewound a
   expect(readFileSync(join((await view("g"))!.nodes.b.workspaceDir!, "out.txt"), "utf8")).toBe("original");
 }, 90_000);
 
+it("a throw after the lane was rewound restores the pre-rewind checkpoint instead of stranding the node", async () => {
+  await setup({ name: "g", goal: "rewind post-throw", version: 1, edges: [{ from: "a", to: "b", label: "b" }],
+    nodes: [
+      node("a", "WRITE out.txt|original; SUBMIT", ["out.txt"]),
+      node("b", "ASK before?; WRITE out.txt|modified; ASK pause?; SUBMIT", ["out.txt"]),
+    ] });
+  expect((await post("/api/graphs/g/run")).status).toBe(200);
+  const openQuestion = async (text: string) => (await view("g"))?.inbox.find((i) => i.kind === "question" && !i.resolved && i.node === "b" && i.text.includes(text));
+  const firstAsk = await until("b asks before", async () => openQuestion("before?"));
+  expect((await post("/api/graphs/g/nodes/b/answer", { taskId: firstAsk.taskId, text: "go" })).status).toBe(200);
+  await until("b asks pause", async () => openQuestion("pause?"));
+  expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+  const before = (await view("g"))!.nodes.b;
+  const laneDir = before.workspaceDir!;
+  expect(before.conversationId).not.toBeNull();
+  expect(readFileSync(join(laneDir, "out.txt"), "utf8")).toBe("modified");
+  // Let the real rewind run, then throw as a step after it returned: the lane is reset but the
+  // node's final commit never happened.
+  const realRewind = gitflow.rewindLane;
+  let threw = false;
+  vi.spyOn(gitflow, "rewindLane").mockImplementation(async (args) => {
+    const result = await realRewind(args);
+    if (!threw) {
+      threw = true;
+      throw new Error("post-rewind step exploded");
+    }
+    return result;
+  });
+  const failed = await app!.request("/api/graphs/g/nodes/b/rewind", { method: "POST" });
+  expect(failed.status).toBe(500);
+  expect(threw).toBe(true);
+  // The catch put the pre-rewind checkpoint back and kept the node's attempt: no half-rewound lane.
+  const after = (await view("g"))!.nodes.b;
+  expect(readFileSync(join(laneDir, "out.txt"), "utf8")).toBe("modified");
+  expect(after.conversationId).toBe(before.conversationId);
+  expect(after.checkpointStartSha).toBe(before.checkpointStartSha);
+  const second = await post("/api/graphs/g/nodes/b/rewind");
+  expect(second.status).toBe(200);
+  expect(second.body.live.nodes.b.status).toBe("waiting");
+  expect(readFileSync(join(laneDir, "out.txt"), "utf8")).toBe("original");
+}, 90_000);
+
 it("a rewind claim left by a crash is cleared on restart instead of blocking the node forever", async () => {
   let armed = false;
   let notifyGate!: () => void;

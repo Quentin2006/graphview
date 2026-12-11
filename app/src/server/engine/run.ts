@@ -5902,8 +5902,30 @@ Do the work now.`;
         await wakeRun(name).catch(() => {}); // a Run started during the git ops is parked on this claim
         return { ok: true };
       } catch (e) {
-        // A throw must not leave the node claimed forever: drop the claim (restoring the pre-claim
-        // seq/notify key) and let the next start re-checkpoint if the lane was already reset.
+        // A throw can land after the lane was already reset. Put the pre-rewind checkpoint back (as
+        // the lost-commit path does); checkpointLane("start") would return the existing start sha,
+        // so it would NOT re-checkpoint and the node would resume its old conversation on a rewound
+        // tree. When no later checkpoint exists (or the restore fails), reset the node instead so
+        // its next start begins a fresh conversation from the lane's current tree.
+        let restored = false;
+        if (rec.checkpointLastSha && rec.checkpointLastSha !== startSha) {
+          const back = await rewindLane({ laneDir: rec.workspaceDir, sha: rec.checkpointLastSha, runner: gitRunner }).catch(() => ({ ok: false as const }));
+          restored = back.ok;
+        }
+        if (!restored) {
+          await harness.commit(async (tx) => {
+            const d = await runDoc(tx, name);
+            const r = d.nodes[node];
+            if (!r || r.seq !== claimSeq || !r.rewinding) return;
+            reuseConversation(r, null);
+            r.submitted = false;
+            r.checkpointStartSha = null;
+            r.checkpointLastSha = null;
+            r.freshNext = true;
+            for (const item of d.inbox) if (item.node === node && !item.resolved) item.resolved = true;
+          }, ctx).catch(() => {});
+        }
+        // Drop the claim and restore the pre-claim seq/notify key on every path.
         await endClaim();
         unmarkSuperseded();
         await wakeRun(name).catch(() => {});

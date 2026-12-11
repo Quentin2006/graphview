@@ -1455,6 +1455,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (!r || r.status !== "running") return;
     r.maxAttempts = runSettings().maxAttempts;
     r.resumeAt = null;
+    r.lastModelError = null;
     if (r.attempt >= r.maxAttempts) {
       raise(d, nodeId, "max-attempts", `Attempt ${r.attempt} reached the limit (${r.maxAttempts}). ${why}`);
       r.status = "needs-user";
@@ -4873,6 +4874,8 @@ Do the work now.`;
         if (!rec || rec.seq !== seq || rec.conversationId !== Number(conv.id) || rec.status !== "running") return false;
         rec.submitted = true;
         rec.resumeNote = null;
+        // The resumed attempt is admitted, so the previous model error no longer applies.
+        rec.lastModelError = null;
         return true;
       }, ctx);
       if (!owned) await harness.abortSubmission(submission.id, ctx, conv.id).catch(() => {});
@@ -5153,6 +5156,7 @@ Do the work now.`;
               notifyKey: `node.${node.id}.${seq}`,
               kind, workspace, workspaceDir,
               attempt: Math.max(1, prev.attempt), maxAttempts: runSettings().maxAttempts,
+              lastModelError: null,
               exitCode: null, commandTaskId: null, route: null, routeReason: null,
             };
           }, context);

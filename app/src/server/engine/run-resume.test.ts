@@ -36,7 +36,7 @@ async function until<T>(what: string, fn: () => Promise<T | undefined | null | f
  * fail with a transient model error; the rest replay actions from the durable transcript, so a continuation after a
  * resume picks up exactly where the previous call stopped.
  */
-function flakyModels(failFirst = 0, errorText = CONNECT_TIMEOUT, onlyWhenPrompt?: RegExp) {
+function flakyModels(failFirst = 0, errorText: string | string[] = CONNECT_TIMEOUT, onlyWhenPrompt?: RegExp) {
   const faux = fauxProvider();
   const models = createModels();
   models.setProvider(faux.provider);
@@ -52,7 +52,12 @@ function flakyModels(failFirst = 0, errorText = CONNECT_TIMEOUT, onlyWhenPrompt?
     const system = msgs.find((m) => m.role === "system");
     const sys = system ? getSystemMessageText(system as any) : "";
     // `onlyWhenPrompt` limits the injected failures to the node whose instructions match it.
-    if (failed < failFirst && (!onlyWhenPrompt || onlyWhenPrompt.test(sys))) { failed++; return fauxAssistantMessage("", { stopReason: "error", errorMessage: errorText }); }
+    if (failed < failFirst && (!onlyWhenPrompt || onlyWhenPrompt.test(sys))) {
+      const errors = Array.isArray(errorText) ? errorText : [errorText];
+      const text = errors[failed] ?? errors[errors.length - 1];
+      failed++;
+      return fauxAssistantMessage("", { stopReason: "error", errorMessage: text });
+    }
     const actions = (/DIRECTIVE: (.*)/.exec(sys)?.[1] ?? "").split(";").map((s) => s.trim()).filter(Boolean);
     const first = textOf(msgs.find((m) => m.role === "user")?.content);
     const files = outputs(first);
@@ -104,7 +109,7 @@ const agent = (id: string, directive: string, outputs: string[], check?: string)
 });
 const graphOf = (nodes: GraphNode[], cap = 2): Graph => { setRunSettings({ maxAttempts: 5, parallelCap: cap }); return { name: "g", goal: "resume", version: 1, nodes, edges: [] }; };
 
-async function setup(graph: Graph, failFirst = 0, git = false, errorText = MODEL_ERROR, onlyWhenPrompt?: RegExp) {
+async function setup(graph: Graph, failFirst = 0, git = false, errorText: string | string[] = MODEL_ERROR, onlyWhenPrompt?: RegExp) {
   flaky = flakyModels(failFirst, errorText, onlyWhenPrompt);
   dir = mkdtempSync(join(tmpdir(), "graphview-resume-"));
   mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
@@ -273,7 +278,8 @@ describe("node conversation resume", () => {
     expect(done.nodes.a.attempt).toBe(1);
     expect(done.nodes.a.resumes).toBe(1);
     expect(done.nodes.a.maxResumes).toBe(5);
-    expect(done.nodes.a.lastModelError).toContain("UND_ERR_SOCKET");
+    // The resume succeeded, so the transient error must not linger for a later failure card.
+    expect(done.nodes.a.lastModelError).toBeUndefined();
     const items = (await engine!.items(id)).items as any[];
     expect(items.some((i) => i.kind === "user" && /previous model call failed/.test(i.text ?? ""))).toBe(true);
     expect(readFileSync(join(dir, "result.txt"), "utf8")).toBe("ok");
@@ -343,6 +349,20 @@ describe("node conversation resume", () => {
     expect(flaky.state()).toBe(callsAtFail);
     expect(callsAtFail).toBeLessThan(5);
     expect(failed.nodes.a.status).toBe("failed");
+  }, 60_000);
+
+  it("a recovered transient error is not shown on a later terminal failure", async () => {
+    // First call: transient (parked for a resume). Second call: auth failure, which fails the node
+    // terminally. The failure card must not also show the stale ECONNRESET-style error.
+    await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 2, false,
+      [MODEL_ERROR, "401 Unauthorized: invalid API key"]);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const failed = await until("node terminally failed", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.status === "failed" ? v : null;
+    });
+    expect(failed.nodes.a.failure).toMatch(/401.*Check your API key in Settings/s);
+    expect(failed.nodes.a.lastModelError).toBeUndefined();
   }, 60_000);
 
   it("a Pause that lands during a due resume does not mark the paused node submitted", async () => {

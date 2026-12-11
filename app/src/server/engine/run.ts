@@ -3798,6 +3798,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       if (state.merged.includes(root)) continue;
       // Persist the pre-merge tip before merging: if the process dies after the merge commit but
       // before the merged/branchFiles commit, a restart must still diff this root from its real base.
+      const hadBase = Boolean(state.bases?.[root]);
       let before: string | undefined = state.bases?.[root];
       if (!before) {
         const head = await tip("HEAD", rec.workspaceDir);
@@ -3818,15 +3819,15 @@ export function createRunEngine(opts: RunEngineOptions): {
         }
       }
       const after = await tip("HEAD", rec.workspaceDir);
-      let files: string[];
+      const files = new Set<string>();
       if (before && after && before !== after) {
-        files = (await gitRunner(["diff", "--name-only", before, after], rec.workspaceDir, undefined, { lane: true })).stdout.split("\n").filter(Boolean);
-      } else if (state.branchFiles[root]?.length) {
-        files = state.branchFiles[root]; // nothing merged this pass: keep the recorded list
-      } else {
+        for (const f of (await gitRunner(["diff", "--name-only", before, after], rec.workspaceDir, undefined, { lane: true })).stdout.split("\n")) if (f) files.add(f);
+      }
+      if (!hadBase) {
         // State from before bases existed (crash under the old code, upgrade, retry). HEAD...head is
-        // always empty here because an already-merged head is an ancestor of HEAD, so diff each head
-        // from its fork point: the group's fork snapshot when the doc has one, else the source branch.
+        // always empty here because an already-merged head is an ancestor of HEAD, so diff every head
+        // of this root from its fork point, including one merged in an earlier pass: the group's fork
+        // snapshot when the doc has one, else the source branch.
         const doc = await readRun(name);
         const forkSnapshot = doc?.forks[state.source]?.snapshot;
         const sourceHead = doc?.nodes[state.source]?.branch;
@@ -3838,9 +3839,12 @@ export function createRunEngine(opts: RunEngineOptions): {
           // The head branch lives in the host repo (mergeInLane fetches it), so diff there too.
           return (await gitRunner(["diff", "--name-only", base, head], projectDir)).stdout;
         }));
-        files = parts.flatMap((s) => s.split("\n").filter(Boolean));
+        for (const part of parts) for (const f of part.split("\n")) if (f) files.add(f);
       }
-      state = { ...state, merged: [...state.merged, root], branchFiles: { ...state.branchFiles, [root]: files } };
+      if (!files.size && state.branchFiles[root]?.length) {
+        for (const f of state.branchFiles[root]) files.add(f); // nothing merged this pass: keep the recorded list
+      }
+      state = { ...state, merged: [...state.merged, root], branchFiles: { ...state.branchFiles, [root]: [...files] } };
       await harness.commit(async (tx) => { (await runDoc(tx, name)).joins[nodeId] = plain(state); }, ctx);
     }
     return { state };
@@ -5425,6 +5429,9 @@ Do the work now.`;
         r.nextNotes = [notes, freshNote].filter(Boolean).join("\n");
         r.resumeNote = fresh ? null : notes;
         if (freshNote) d.notes = [...d.notes, freshNote];
+        // A join retry is a new merge pass: stale bases/branchFiles from the discarded attempt would
+        // make it diff from a commit that may no longer be its ancestor and report inverted changes.
+        delete d.joins[node];
         for (const item of d.inbox) if (item.node === node && !item.resolved &&
           !(rec.rejectedReview && item.kind === "raise" && item.reason === "changes-requested")) item.resolved = true;
         if (d.status === "attention" || d.status === "done") d.status = "running";
@@ -5594,6 +5601,9 @@ Do the work now.`;
         r.checkpointLastSha = rewound.sha;
         r.lastCheckFailSha = null;
         r.noProgressChecks = 0;
+        // The merge pass was discarded with the rest of the attempt: its bases/branchFiles no longer
+        // describe this workspace, and a retried join would diff from a commit that is not an ancestor.
+        delete d.joins[node];
         for (const item of d.inbox) if (item.node === node && !item.resolved) item.resolved = true;
         return true;
       }, ctx);

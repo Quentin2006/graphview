@@ -7,9 +7,12 @@ import { join } from "node:path";
 import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
-import { classifyModelFailure, isAuthModelFailure } from "./run.ts";
+import { classifyModelFailure, classifyModelFailureKind, clearProviderCooldowns, graphReadsForTests, isAuthModelFailure, isQuotaModelFailure, jitteredDelayMs, MAX_PROVIDER_COOLDOWN_MS, MAX_QUOTA_PARK_MS, MAX_QUOTA_RESUMES, MIN_RETRY_AFTER_MS, parseRetryAfterMs, quotaCooldownMs, quotaParkLimitExceeded, resetGraphReadsForTests, resumeWaitMs, RunDoc } from "./run.ts";
 import { setRunSettings } from "./settings.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
@@ -33,7 +36,7 @@ async function until<T>(what: string, fn: () => Promise<T | undefined | null | f
  * fail with a transient model error; the rest replay actions from the durable transcript, so a continuation after a
  * resume picks up exactly where the previous call stopped.
  */
-function flakyModels(failFirst = 0, errorText = CONNECT_TIMEOUT, onlyWhenPrompt?: RegExp) {
+function flakyModels(failFirst = 0, errorText: string | string[] = CONNECT_TIMEOUT, onlyWhenPrompt?: RegExp) {
   const faux = fauxProvider();
   const models = createModels();
   models.setProvider(faux.provider);
@@ -49,7 +52,12 @@ function flakyModels(failFirst = 0, errorText = CONNECT_TIMEOUT, onlyWhenPrompt?
     const system = msgs.find((m) => m.role === "system");
     const sys = system ? getSystemMessageText(system as any) : "";
     // `onlyWhenPrompt` limits the injected failures to the node whose instructions match it.
-    if (failed < failFirst && (!onlyWhenPrompt || onlyWhenPrompt.test(sys))) { failed++; return fauxAssistantMessage("", { stopReason: "error", errorMessage: errorText }); }
+    if (failed < failFirst && (!onlyWhenPrompt || onlyWhenPrompt.test(sys))) {
+      const errors = Array.isArray(errorText) ? errorText : [errorText];
+      const text = errors[failed] ?? errors[errors.length - 1];
+      failed++;
+      return fauxAssistantMessage("", { stopReason: "error", errorMessage: text });
+    }
     const actions = (/DIRECTIVE: (.*)/.exec(sys)?.[1] ?? "").split(";").map((s) => s.trim()).filter(Boolean);
     const first = textOf(msgs.find((m) => m.role === "user")?.content);
     const files = outputs(first);
@@ -69,8 +77,12 @@ function flakyModels(failFirst = 0, errorText = CONNECT_TIMEOUT, onlyWhenPrompt?
     return fauxAssistantMessage("idle.");
   };
   faux.appendResponses(Array.from({ length: 2000 }, () => reply as any));
+  // A second faux provider on a different id, for per-provider cooldown tests.
+  const other = fauxProvider({ provider: "other-faux" });
+  models.setProvider(other.provider);
+  other.appendResponses(Array.from({ length: 2000 }, () => reply as any));
   const m = faux.getModel();
-  return { models, model: { provider: m.provider, modelId: m.id }, state: () => calls };
+  return { models, model: { provider: m.provider, modelId: m.id }, otherModel: { provider: other.getModel().provider, modelId: other.getModel().id }, state: () => calls };
 }
 
 let dir: string, dataDir: string;
@@ -88,7 +100,7 @@ afterEach(async () => {
   await engine?.close().catch(() => {});
   engine = undefined;
   app = undefined;
-  for (const k of ["GRAPHVIEW_DATA_DIR", "GV_RESUME_DELAYS_MS", "GV_TEST_HOST_ISOLATION"]) delete process.env[k];
+  for (const k of ["GRAPHVIEW_DATA_DIR", "GV_RESUME_DELAYS_MS", "GV_TEST_HOST_ISOLATION", "GV_TEST_SUBMIT_HOLD_MS"]) delete process.env[k];
 });
 
 const agent = (id: string, directive: string, outputs: string[], check?: string): GraphNode => ({
@@ -97,7 +109,7 @@ const agent = (id: string, directive: string, outputs: string[], check?: string)
 });
 const graphOf = (nodes: GraphNode[], cap = 2): Graph => { setRunSettings({ maxAttempts: 5, parallelCap: cap }); return { name: "g", goal: "resume", version: 1, nodes, edges: [] }; };
 
-async function setup(graph: Graph, failFirst = 0, git = false, errorText = MODEL_ERROR, onlyWhenPrompt?: RegExp) {
+async function setup(graph: Graph, failFirst = 0, git = false, errorText: string | string[] = MODEL_ERROR, onlyWhenPrompt?: RegExp) {
   flaky = flakyModels(failFirst, errorText, onlyWhenPrompt);
   dir = mkdtempSync(join(tmpdir(), "graphview-resume-"));
   mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
@@ -126,6 +138,17 @@ const post = (path: string, body?: unknown) => json(path, {
   method: "POST", headers: { "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
 });
 const view = async (name: string) => (await json(`/api/graphs/${name}`)).body.live as LiveRunState | null;
+/** The raw stored node record (submitted/seq are not part of the live view). */
+async function storedNode(name: string, node: string): Promise<any> {
+  const storage = await openNodeSqliteStorage(join(dataDir, "graphview.sqlite"));
+  const harness = await Harness.open(storage, { models: flaky.models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+  try {
+    return (await harness.snapshot(RunDoc, name, BACKGROUND_CONTEXT))?.nodes[node];
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+    await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+  }
+}
 const waitDone = (name: string, ms = 30_000) => until(`run ${name} to finish`, async () => {
   const v = await view(name);
   return v && (v.status === "done" || v.status === "attention") ? v : null;
@@ -148,6 +171,85 @@ describe("classifyModelFailure", () => {
     ]) expect(classifyModelFailure("model_error", s)).toBeNull();
     expect(classifyModelFailure("aborted", "the run was paused")).toBeNull();
     expect(classifyModelFailure("no_model", "faux/faux-1")).toBeNull();
+  });
+  it("classifies quota separately from fatal and from short transients", () => {
+    for (const s of [
+      "insufficient quota", "insufficient_quota: billing", "quota exceeded", "quota_exhausted",
+      "insufficient balance", "out of credits", "HTTP 429 insufficient quota",
+      "HTTP 429 rate limit exceeded Retry-After: 30",
+    ]) {
+      expect(classifyModelFailureKind("model_error", s)?.kind, s).toBe("quota");
+      expect(isQuotaModelFailure("model_error", s), s).toBe(true);
+      expect(classifyModelFailure("model_error", s), s).toBeNull();
+    }
+    // A bare 429 is a short transient on the normal resume path.
+    expect(classifyModelFailureKind("model_error", "HTTP 429 rate limit exceeded")).toEqual({ kind: "transient", text: "HTTP 429 rate limit exceeded" });
+    // Quota/credit exhaustion wins over the fatal check (providers wrap it in 401/403/invalid-request).
+    for (const s of ["401 insufficient quota", "403 insufficient_quota", "invalid request: insufficient credits"]) {
+      expect(classifyModelFailureKind("model_error", s)?.kind, s).toBe("quota");
+      expect(isQuotaModelFailure("model_error", s), s).toBe(true);
+    }
+    // Pure auth/context/model errors stay fatal.
+    for (const s of ["401 Unauthorized: invalid API key", "maximum context length exceeded", "invalid request: prompt too long", "model not found"]) {
+      expect(classifyModelFailureKind("model_error", s), s).toBeNull();
+      expect(isQuotaModelFailure("model_error", s), s).toBe(false);
+    }
+  });
+  it("parseRetryAfterMs reads seconds and HTTP-dates and caps at the maximum", () => {
+    expect(parseRetryAfterMs("HTTP 429 Retry-After: 120")).toBe(120_000);
+    expect(parseRetryAfterMs("retry_after=45")).toBe(45_000);
+    expect(parseRetryAfterMs("retry after 2m")).toBe(120_000);
+    const now = Date.parse("Wed, 21 Oct 2015 07:28:00 GMT");
+    expect(parseRetryAfterMs(`Retry-After: ${new Date(now + 90_000).toUTCString()}`, now)).toBe(90_000);
+    expect(parseRetryAfterMs("Retry-After: 999999")).toBe(MAX_PROVIDER_COOLDOWN_MS);
+    // Zero or past Retry-After clamps to the minimum instead of tight-looping / scheduling in the past.
+    expect(parseRetryAfterMs("Retry-After: 0")).toBe(MIN_RETRY_AFTER_MS);
+    expect(parseRetryAfterMs("retry_after=0s")).toBe(MIN_RETRY_AFTER_MS);
+    expect(parseRetryAfterMs(`Retry-After: ${new Date(now - 90_000).toUTCString()}`, now)).toBe(MIN_RETRY_AFTER_MS);
+    expect(quotaCooldownMs(0, "HTTP 429 Retry-After: 0", () => 0)).toBe(MIN_RETRY_AFTER_MS);
+    expect(parseRetryAfterMs("no retry hint here")).toBeNull();
+    expect(parseRetryAfterMs(undefined)).toBeNull();
+  });
+  it("jitteredDelayMs and quotaCooldownMs stay bounded and escalate", () => {
+    expect(jitteredDelayMs(1000, () => 0)).toBe(1000);
+    expect(jitteredDelayMs(1000, () => 1)).toBe(1250);
+    expect(jitteredDelayMs(1000, () => 0.5)).toBe(1125);
+    expect(jitteredDelayMs(0, () => 1)).toBe(0);
+    // Retry-After wins verbatim over the escalating base.
+    expect(quotaCooldownMs(3, "HTTP 429 Retry-After: 7", () => 1)).toBe(7000);
+    // Test delays are [10,10,10,10,10]: base is the last delay, doubling per consecutive quota failure,
+    // never below the minimum (a tiny or configured-zero delay must not tight-loop).
+    expect(quotaCooldownMs(0, "insufficient quota", () => 0)).toBe(MIN_RETRY_AFTER_MS);
+    expect(quotaCooldownMs(1, "insufficient quota", () => 0)).toBe(MIN_RETRY_AFTER_MS);
+    expect(quotaCooldownMs(9, "insufficient quota", () => 0)).toBe(MIN_RETRY_AFTER_MS);
+    for (let i = 0; i < 50; i++) {
+      const d = quotaCooldownMs(2, "quota exceeded");
+      expect(d).toBeGreaterThanOrEqual(MIN_RETRY_AFTER_MS);
+      expect(d).toBeLessThanOrEqual(MIN_RETRY_AFTER_MS + 10);
+    }
+    // A user-configured zero delay is floored too, for both the quota and the transient path.
+    process.env.GV_RESUME_DELAYS_MS = "[0]";
+    expect(quotaCooldownMs(0, "insufficient quota", () => 0)).toBe(MIN_RETRY_AFTER_MS);
+    expect(resumeWaitMs(0, null, () => 0)).toBe(MIN_RETRY_AFTER_MS);
+    expect(resumeWaitMs(0, 0)).toBe(MIN_RETRY_AFTER_MS);
+    expect(resumeWaitMs(0, 5_000)).toBe(5_000);
+  });
+  it("quota parking is bounded in parks and parked time, never in time spent working", () => {
+    expect(quotaParkLimitExceeded(0, 0)).toBe(false);
+    expect(quotaParkLimitExceeded(MAX_QUOTA_RESUMES - 1, 0)).toBe(false);
+    expect(quotaParkLimitExceeded(MAX_QUOTA_RESUMES, 0)).toBe(true);
+    expect(quotaParkLimitExceeded(1, MAX_QUOTA_PARK_MS)).toBe(true);
+    expect(quotaParkLimitExceeded(1, MAX_QUOTA_PARK_MS - 1)).toBe(false);
+    // Only parked time accumulates: a node that parked briefly and then worked for hours is not over the bound.
+    expect(quotaParkLimitExceeded(1, 60_000)).toBe(false);
+    expect(MAX_QUOTA_RESUMES).toBeGreaterThan(0);
+    expect(MAX_QUOTA_PARK_MS).toBeGreaterThan(0);
+  });
+  it("clearProviderCooldowns removes only the given providers", () => {
+    const cooldowns = { "p/a": "x", "q/b": "y" };
+    expect(clearProviderCooldowns(cooldowns, ["p/a"])).toEqual({ "q/b": "y" });
+    expect(clearProviderCooldowns(cooldowns, [null, undefined, ""])).toEqual(cooldowns);
+    expect(clearProviderCooldowns(cooldowns, ["p/a", "q/b"])).toEqual({});
   });
   it("isAuthModelFailure matches only conservative auth patterns", () => {
     for (const s of [
@@ -176,11 +278,50 @@ describe("node conversation resume", () => {
     expect(done.nodes.a.attempt).toBe(1);
     expect(done.nodes.a.resumes).toBe(1);
     expect(done.nodes.a.maxResumes).toBe(5);
-    expect(done.nodes.a.lastModelError).toContain("UND_ERR_SOCKET");
+    // The resume succeeded, so the transient error must not linger for a later failure card.
+    expect(done.nodes.a.lastModelError).toBeUndefined();
     const items = (await engine!.items(id)).items as any[];
     expect(items.some((i) => i.kind === "user" && /previous model call failed/.test(i.text ?? ""))).toBe(true);
     expect(readFileSync(join(dir, "result.txt"), "utf8")).toBe("ok");
   }, 60_000);
+
+  it("a resume storm reads graph.json once per submitResumes call, not once per resuming node", async () => {
+    const width = 40;
+    flaky = flakyModels(0);
+    const nodes = Array.from({ length: width }, (_, i) => agent(`n${i}`, "SUBMIT", []));
+    const graph = graphOf(nodes, width);
+    setRunSettings({ maxAttempts: 1, parallelCap: width });
+    dir = mkdtempSync(join(tmpdir(), "graphview-resume-"));
+    mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
+    writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify({ ...graph, defaultModel: `${flaky.model.provider}/${flaky.model.modelId}` }, null, 2));
+    // Seed a running doc whose due resumes all point at a conversation that no longer exists: submitResumes
+    // handles every one of them in one pass, without starting or submitting any node.
+    const storage = await openNodeSqliteStorage(join(dataDir, "graphview.sqlite"));
+    const harness = await Harness.open(storage, { models: flaky.models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+    try {
+      await harness.commit(async (tx) => {
+        const doc = await tx.doc(RunDoc, graph.name, graph.name) as any;
+        doc.status = "running";
+        doc.runTaskId = null;
+        doc.nodes = Object.fromEntries(nodes.map((n) => [n.id, {
+          kind: "agent", status: "running", seq: 1, conversationId: 999_999, attempt: 1, maxAttempts: 1,
+          resumeAt: new Date(Date.now() - 1_000).toISOString(),
+        }]));
+      }, BACKGROUND_CONTEXT);
+    } finally {
+      await harness.close(BACKGROUND_CONTEXT);
+      await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+    }
+    resetGraphReadsForTests();
+    engine = await createEngine({ projectDir: dir, dataDir, models: flaky.models, onPropose: async () => ({ ok: true, text: "stub" }) });
+    app = createApp({ projectDir: dir, engine, defaultModel: flaky.model });
+    await until("all dead resumes settled", async () => {
+      const v = await view(graph.name);
+      return v && Object.values(v.nodes).every((n) => n.status !== "running") ? v : null;
+    }, 60_000);
+    // Each due resume used to re-read and re-parse graph.json; one pass now shares a single read.
+    expect(graphReadsForTests()).toBeLessThan(width / 2);
+  }, 120_000);
 
   it("exhausted resumes fail the node and name the model error", async () => {
     await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])], 1), 100);
@@ -210,6 +351,185 @@ describe("node conversation resume", () => {
     expect(failed.nodes.a.status).toBe("failed");
   }, 60_000);
 
+  it("a recovered transient error is not shown on a later terminal failure", async () => {
+    // First call: transient (parked for a resume). Second call: auth failure, which fails the node
+    // terminally. The failure card must not also show the stale ECONNRESET-style error.
+    await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 2, false,
+      [MODEL_ERROR, "401 Unauthorized: invalid API key"]);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const failed = await until("node terminally failed", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.status === "failed" ? v : null;
+    });
+    expect(failed.nodes.a.failure).toMatch(/401.*Check your API key in Settings/s);
+    expect(failed.nodes.a.lastModelError).toBeUndefined();
+  }, 60_000);
+
+  it("a Pause that lands during a due resume does not mark the paused node submitted", async () => {
+    vi.stubEnv("GV_TEST_SUBMIT_HOLD_MS", "1500");
+    // One transient failure arms a resume; HANG keeps the resumed attempt running through the hold.
+    await setup(graphOf([agent("a", "HANG; WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 1);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    // The resume was admitted: the pre-submit commit cleared resumeAt and the submit is in flight.
+    await until("resume admitted", async () => {
+      const n = (await view("g"))?.nodes.a;
+      return n?.lastModelError && !n.resumeAt ? true : undefined;
+    });
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+    const paused = (await view("g"))!;
+    expect(paused.status).toBe("paused");
+    expect(paused.nodes.a.status).toBe("waiting");
+    await sleep(2_000); // past the hold: the post-submit commit has landed
+    const rec = await storedNode("g", "a");
+    expect(rec.status).toBe("waiting");
+    expect(rec.submitted).toBe(false);
+  }, 60_000);
+
+  it("quota errors park without burning attempts or resumes, then succeed in the same conversation", async () => {
+    // 3 quota failures (below the park bound) would exhaust attempts (5) and resumes (5) under the old path.
+    await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 3, false, "insufficient_quota: quota exceeded");
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g", 60_000);
+    expect(done.nodes.a.status).toBe("done");
+    expect(done.nodes.a.attempt).toBe(1);
+    expect(done.nodes.a.resumes ?? 0).toBe(0);
+    expect(done.nodes.a.quotaResumes).toBe(3);
+    expect(readFileSync(join(dir, "result.txt"), "utf8")).toBe("ok");
+  }, 60_000);
+
+  it("Retry-After is honored for a rate-limit failure (long park, attempt untouched)", async () => {
+    await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 1, false, "HTTP 429 insufficient_quota Retry-After: 1");
+    const t0 = Date.now();
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const parked = await until("node parked on cooldown", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.status === "running" && v.nodes.a.resumeAt && Date.parse(v.nodes.a.resumeAt) > Date.now() ? v : null;
+    });
+    expect(Date.parse(parked.nodes.a.resumeAt!) - t0).toBeGreaterThanOrEqual(900);
+    expect(parked.nodes.a.attempt).toBe(1);
+    expect(Object.keys(parked.providerCooldowns ?? {})).toEqual([`${flaky.model.provider}/${flaky.model.modelId}`]);
+    const done = await waitDone("g");
+    expect(done.nodes.a).toMatchObject({ status: "done", attempt: 1 });
+    expect(done.nodes.a.resumes ?? 0).toBe(0);
+    expect(done.nodes.a.quotaResumes).toBeGreaterThanOrEqual(1);
+  }, 60_000);
+
+  it("a bare 429 still uses the normal short resume path", async () => {
+    // More failures than the harness's internal retries, so some settle as transient resumes.
+    await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 6, false, "HTTP 429 rate limit exceeded");
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("done");
+    expect(done.nodes.a.attempt).toBe(1);
+    expect(done.nodes.a.resumes ?? 0).toBeGreaterThanOrEqual(1);
+    expect(done.nodes.a.quotaResumes ?? 0).toBe(0);
+  }, 60_000);
+
+  it("other providers keep running while one provider cools down", async () => {
+    const a = agent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]);
+    const c = agent("c", "WRITE c.txt|C; SUBMIT", ["c.txt"]);
+    const b = { ...agent("b", "WRITE b.txt|B; SUBMIT", ["b.txt"]), model: "other-faux/faux-1" };
+    const graph = graphOf([a, c, b]);
+    graph.edges = [{ from: "c", to: "b", label: "c.txt" }];
+    await setup(graph, 1, false, "HTTP 429 insufficient_quota Retry-After: 3", /WRITE a\.txt/);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    // B (other provider) completes while A is still parked on its provider's cooldown.
+    const both = await until("other provider done while quota node parked", async () => {
+      const v = await view("g");
+      return v?.nodes.b?.status === "done" && v.nodes.a?.status === "running" && v.nodes.a.resumeAt && Date.parse(v.nodes.a.resumeAt) > Date.now() ? v : null;
+    }, 30_000);
+    expect(both.nodes.a.attempt).toBe(1);
+    expect(Object.keys(both.providerCooldowns ?? {})).toEqual([`${flaky.model.provider}/${flaky.model.modelId}`]);
+    const done = await waitDone("g");
+    expect(done.nodes.a).toMatchObject({ status: "done", attempt: 1 });
+    expect(done.nodes.b).toMatchObject({ status: "done", attempt: 1 });
+  }, 60_000);
+
+  it("quota parking stops at the bound and falls back to the normal failure path", async () => {
+    await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 100, false, "insufficient_quota: quota exceeded");
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const failed = await until("quota-bound failure", async () => {
+      const v = await view("g");
+      return v && ["needs-user", "failed"].includes(v.nodes.a?.status ?? "") ? v : null;
+    }, 60_000);
+    expect(JSON.stringify(failed)).toMatch(/stopped parking/);
+    // Parking never silently succeeds, and the bound message survives to the user.
+    expect(failed.nodes.a.status).not.toBe("done");
+  }, 60_000);
+
+  it("a quota-parked node releases its parallel slot to a healthy provider (cap 1)", async () => {
+    const a = agent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]);
+    const b = { ...agent("b", "WRITE b.txt|B; SUBMIT", ["b.txt"]), model: "other-faux/faux-1" };
+    await setup(graphOf([a, b], 1), 1, false, "HTTP 429 insufficient_quota Retry-After: 3", /WRITE a\.txt/);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    // With cap 1, B can only finish now if parked A no longer holds the slot.
+    const both = await until("B done while A parked occupying no slot", async () => {
+      const v = await view("g");
+      return v?.nodes.b?.status === "done" && v.nodes.a?.status === "running" && v.nodes.a.quotaParked && v.nodes.a.resumeAt && Date.parse(v.nodes.a.resumeAt) > Date.now() ? v : null;
+    }, 30_000);
+    expect(both.nodes.a.attempt).toBe(1);
+    const done = await waitDone("g");
+    expect(done.nodes.a).toMatchObject({ status: "done", attempt: 1 });
+    expect(done.nodes.b).toMatchObject({ status: "done", attempt: 1 });
+  }, 60_000);
+
+  it("a due quota resume waits for a free slot instead of running beside the healthy node (cap 1)", async () => {
+    const a = agent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]);
+    const b = { ...agent("b", "ASK waiting; WRITE b.txt|B; SUBMIT", ["b.txt"]), model: "other-faux/faux-1" };
+    await setup(graphOf([a, b], 1), 1, false, "HTTP 429 insufficient_quota Retry-After: 1", /WRITE a\.txt/);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    // B holds the only slot (parked on a question) while A's cooldown runs out.
+    const asked = await until("B parked on a question while A cools down", async () => {
+      const v = await view("g");
+      const q = v?.inbox.find((i) => i.node === "b" && i.kind === "question" && !i.resolved);
+      return q && v?.nodes.a?.resumeAt && v.nodes.b?.status === "running" ? { v, q } : null;
+    });
+    await until("A's cooldown is due", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.resumeAt && Date.parse(v.nodes.a.resumeAt) <= Date.now() ? true : null;
+    });
+    await sleep(500); // a submit that ignored the cap would have finished A by now
+    const mid = (await view("g"))!;
+    expect(mid.nodes.b.status).toBe("running");
+    expect(mid.nodes.a.status).not.toBe("done");
+    expect(await engine!.run.answerQuestion("g", "b", asked.q.taskId!, "go")).toBe(true);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("done");
+    expect(done.nodes.b.status).toBe("done");
+  }, 60_000);
+
+  it("manual Retry clears a stale provider cooldown and a parked node can be retried", async () => {
+    await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 1, false, "HTTP 429 insufficient_quota Retry-After: 30");
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const parked = await until("node parked on long cooldown", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.status === "running" && v.nodes.a.quotaParked && v.nodes.a.resumeAt && Date.parse(v.nodes.a.resumeAt) > Date.now() + 10_000 ? v : null;
+    });
+    expect(Object.keys(parked.providerCooldowns ?? {})).toEqual([`${flaky.model.provider}/${flaky.model.modelId}`]);
+    expect((await post("/api/graphs/g/nodes/a/retry")).status).toBe(200);
+    // The 30s cooldown is gone: the node retries now and finishes well before it would have expired.
+    const done = await waitDone("g", 20_000);
+    expect(done.nodes.a.status).toBe("done");
+    expect(done.providerCooldowns ?? {}).toEqual({});
+  }, 60_000);
+
+  it("pause drops provider cooldowns so Run continues before the parked cooldown expires", async () => {
+    await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 1, false, "HTTP 429 insufficient_quota Retry-After: 30");
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const parked = await until("node parked on long cooldown", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.status === "running" && v.nodes.a.quotaParked && v.nodes.a.resumeAt && Date.parse(v.nodes.a.resumeAt) > Date.now() + 10_000 ? v : null;
+    });
+    expect(Object.keys(parked.providerCooldowns ?? {})).toEqual([`${flaky.model.provider}/${flaky.model.modelId}`]);
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+    expect((await view("g"))!.providerCooldowns ?? {}).toEqual({});
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    // The 30s cooldown is gone: the run continues now instead of waiting it out.
+    const done = await waitDone("g", 20_000);
+    expect(done.nodes.a.status).toBe("done");
+    expect(done.providerCooldowns ?? {}).toEqual({});
+  }, 60_000);
+
   it("pause then Run continues the same conversation", async () => {
     await setup(graphOf([agent("a", "BASH sleep 3; WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 0);
     expect((await post("/api/graphs/g/run")).status).toBe(200);
@@ -224,6 +544,33 @@ describe("node conversation resume", () => {
     expect(done.nodes.a.conversationId).toBe(id);
     const items = (await engine!.items(id)).items as any[];
     expect(items.some((i) => i.kind === "user" && /run was paused and has resumed/i.test(i.text ?? ""))).toBe(true);
+  }, 60_000);
+
+  it("a resumed node whose model is unavailable fails instead of submitting into the abandoned conversation", async () => {
+    await setup(graphOf([agent("a", "BASH sleep 3; WRITE result.txt|ok; SUBMIT", ["result.txt"])]), 0);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const started = await until("node started", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.status === "running" && v.nodes.a.conversationId ? v : null;
+    });
+    const oldId = started.nodes.a.conversationId!;
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+    // The model disappears while the node is paused: resuming must fail the node, not run a turn
+    // in the conversation the resume just abandoned.
+    const graphPath = join(dir, ".graph", "g", "graph.json");
+    const graphJson = JSON.parse(readFileSync(graphPath, "utf8"));
+    graphJson.defaultModel = `${flaky.model.provider}/removed-model`;
+    writeFileSync(graphPath, JSON.stringify(graphJson, null, 2));
+    const userItems = async () => ((await engine!.items(oldId)).items as any[]).filter((i) => i.kind === "user").length;
+    const before = await userItems();
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const failed = await until("node failed on the unavailable model", async () => {
+      const v = await view("g");
+      return v?.nodes.a?.status === "failed" ? v : null;
+    });
+    expect(failed.nodes.a.failure).toMatch(/cannot start.*not available/s);
+    await sleep(250);
+    expect(await userItems()).toBe(before);
   }, 60_000);
 
   it("Retry resumes the conversation, Retry with fresh:true creates a new one", async () => {

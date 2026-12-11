@@ -276,6 +276,17 @@ describe("LibraryStore", () => {
     expect((await store.get("part", "step"))?.title).toBe("Global step");
   });
 
+  it("blocks an id whose entry path is a directory, matching get", async () => {
+    await store.save("template", templateEntry("shadow", { title: "Global shadow" }), { scope: "global" });
+    // A directory squatting on the entry file name: neither a file nor a symlink.
+    mkdirSync(join(projectDir, ".graph", "library", "templates", "shadow.json"), { recursive: true });
+    const listed = await store.listWithBlocked(projectDir);
+    // The global entry must not show through, and the id is reported blocked rather than absent.
+    expect(listed.items.map((s) => s.id)).not.toContain("template:shadow");
+    expect(listed.blocked).toContain("template:shadow");
+    await expect(store.get("template", "shadow", projectDir)).rejects.toMatchObject({ status: 409 });
+  });
+
   it("refuses an oversize entry file before parsing it", async () => {
     await store.save("template", templateEntry("big", { title: "Global big" }), { scope: "global" });
     // Invalid JSON too: the size refusal must win, proving the file was never parsed.
@@ -399,16 +410,16 @@ describe("validatePart", () => {
 describe("library API", () => {
   it("serves global CRUD, project overrides and the reserved graph name through Hono", async () => {
     const app = createApp({ projectDir, library: store });
-    expect(await call(app, "GET", "/library")).toEqual({ status: 200, body: { items: [], blocked: [] } });
-    const put = await call(app, "PUT", "/library/templates/http-one", {
+    expect(await call(app, "GET", "/global/library")).toEqual({ status: 200, body: { items: [], blocked: [] } });
+    const put = await call(app, "PUT", "/global/library/templates/http-one", {
       title: "HTTP one", description: "Saved over HTTP", version: 1, graph: templateEntry("http-one").graph,
     });
     expect(put.status).toBe(200);
     expect(put.body).toMatchObject({ kind: "template", name: "http-one", id: "template:http-one", scope: "global", source: "graphview" });
-    expect((await call(app, "GET", "/library/templates/http-one")).body).toMatchObject({ title: "HTTP one" });
-    expect((await call(app, "GET", "/library?kind=part")).body).toEqual({ items: [], blocked: [] });
-    expect((await call(app, "PUT", "/library/widgets/x", templateEntry("x"))).status).toBe(400);
-    expect((await call(app, "PUT", "/library/templates/Bad", templateEntry("Bad"))).status).toBe(400);
+    expect((await call(app, "GET", "/global/library/templates/http-one")).body).toMatchObject({ title: "HTTP one" });
+    expect((await call(app, "GET", "/global/library?kind=part")).body).toEqual({ items: [], blocked: [] });
+    expect((await call(app, "PUT", "/global/library/widgets/x", templateEntry("x"))).status).toBe(400);
+    expect((await call(app, "PUT", "/global/library/templates/Bad", templateEntry("Bad"))).status).toBe(400);
 
     const pid = (await (await app.request("/api/projects")).json())[0].id;
     const base = `/projects/${pid}`;
@@ -421,12 +432,33 @@ describe("library API", () => {
 
     expect((await call(app, "DELETE", `${base}/library/templates/http-one`)).status).toBe(200);
     expect((await call(app, "GET", `${base}/library/templates/http-one`)).body).toMatchObject({ title: "HTTP one" });
-    expect((await call(app, "DELETE", "/library/templates/http-one")).status).toBe(200);
+    expect((await call(app, "DELETE", "/global/library/templates/http-one")).status).toBe(200);
+    expect((await call(app, "GET", "/global/library/templates/http-one")).status).toBe(404);
+    // The legacy mount is the default project: it must not see the deleted global entry as a project one.
     expect((await call(app, "GET", "/library/templates/http-one")).status).toBe(404);
 
     const reserved = await call(app, "POST", "/graphs", { name: "library", goal: "x" });
     expect(reserved.status).toBe(400);
     expect(reserved.body.errors.join(" ")).toMatch(/reserved/);
+  });
+
+  it("legacy /api/library is the default project, not the global store (Q-117)", async () => {
+    const app = createApp({ projectDir, library: store });
+    await store.save("template", templateEntry("shared-one", { title: "Global shared" }), { scope: "global", origin: { by: "user", at: "2026-01-01T00:00:00.000Z" } });
+    await store.save("template", templateEntry("proj-only", { title: "Project only" }), { scope: "project", projectDir, origin: { by: "user", at: "2026-01-01T00:00:00.000Z" } });
+    // Legacy mount = default project: merged project > global, project entry present.
+    const legacyList = (await call(app, "GET", "/library?kind=template")).body;
+    expect(legacyList.items.map((s: any) => s.id)).toEqual(expect.arrayContaining(["template:shared-one", "template:proj-only"]));
+    expect((await call(app, "GET", "/library/templates/proj-only")).body).toMatchObject({ title: "Project only", scope: "project" });
+    expect((await call(app, "GET", "/global/library/templates/proj-only")).status).toBe(404);
+    // Writes on the legacy mount save to the project, not to global.
+    const put = await call(app, "PUT", "/library/templates/legacy-proj", {
+      title: "Legacy proj", description: "Saved via legacy mount", version: 1, graph: templateEntry("legacy-proj").graph,
+    });
+    expect(put.body).toMatchObject({ scope: "project" });
+    expect((await call(app, "GET", "/global/library/templates/legacy-proj")).status).toBe(404);
+    expect((await call(app, "DELETE", "/library/templates/legacy-proj")).status).toBe(200);
+    expect((await call(app, "GET", "/library/templates/legacy-proj")).status).toBe(404);
   });
 
   it("exposes blocked ids on the global and project list routes", async () => {
@@ -440,7 +472,7 @@ describe("library API", () => {
     writeFileSync(join(pdir, "ptbad.json"), "{not json\n");
     await store.save("template", templateEntry("shadowed", { title: "Project shadowed" }), { scope: "project", projectDir });
 
-    const globalList = await call(app, "GET", "/library?kind=template");
+    const globalList = await call(app, "GET", "/global/library?kind=template");
     expect(globalList.status).toBe(200);
     expect(globalList.body.items).toEqual([]);
     expect(globalList.body.blocked).toEqual(["template:gtbad", "template:shadowed"]);
@@ -471,7 +503,7 @@ describe("library API", () => {
   it("stamps a user origin on HTTP PUTs, ignoring a forged client origin", async () => {
     const app = createApp({ projectDir, library: store });
     const forged = { by: "architect", graph: "g1", at: "2020-01-01T00:00:00.000Z", reasoning: "trust me" };
-    const put = await call(app, "PUT", "/library/templates/forged", {
+    const put = await call(app, "PUT", "/global/library/templates/forged", {
       title: "Forged", description: "Saved over HTTP", version: 1, origin: forged, graph: templateEntry("forged").graph,
     });
     expect(put.status).toBe(200);
@@ -480,7 +512,7 @@ describe("library API", () => {
     expect(put.body.origin.reasoning).toBeUndefined();
     expect(typeof put.body.origin.at).toBe("string");
     expect(put.body.origin.at).not.toBe(forged.at);
-    const got = (await call(app, "GET", "/library/templates/forged")).body;
+    const got = (await call(app, "GET", "/global/library/templates/forged")).body;
     expect(got.origin.by).toBe("user");
 
     const pid = (await (await app.request("/api/projects")).json())[0].id;

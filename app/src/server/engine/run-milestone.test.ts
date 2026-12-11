@@ -1,7 +1,12 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createRegistry, Harness, UsageDoc } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { agent, deliveryFixture, edge, graphOf, milestone, until } from "../testing/delivery.ts";
+import { directiveModels } from "./directive-model.ts";
+import { RunDoc } from "./run.ts";
 import { setRunSettings } from "./settings.ts";
 import { systemGitRunner, type GitRunner } from "./gitflow.ts";
 import type { CliRunner } from "./podman.ts";
@@ -10,6 +15,31 @@ let fixture: ReturnType<typeof deliveryFixture>;
 afterEach(async () => { await fixture?.dispose(); vi.unstubAllEnvs(); });
 
 const withReview = (review = milestone("m")) => graphOf([agent("a", "WRITE a.txt|visible diff; SUBMIT", ["a.txt"]), review], [edge("a", "m")]);
+
+/** Install a fake dependency in the host checkout (gitignored, as a real install would be). */
+const installPkg = (f: typeof fixture) => {
+  mkdirSync(join(f.repo, "node_modules", "pkg"), { recursive: true });
+  writeFileSync(join(f.repo, "node_modules", "pkg", "index.js"), "module.exports = { value: 'pkg-loaded' };\n");
+  writeFileSync(join(f.repo, ".gitignore"), "node_modules\n");
+  f.git(["add", ".gitignore"]);
+  f.git(["commit", "-qm", "ignore deps"]);
+};
+
+/** The next open held gate for node m after `firstId` was decided; throws fast if the run ends instead. */
+const parkedAgain = (firstId: string) => until("re-parked gate for edited check", async () => {
+  const v = await fixture.view();
+  const item = v?.inbox.find((i) => i.kind === "held" && !i.resolved && i.node === "m" && i.id !== firstId);
+  if (item) return item;
+  if (v && ["done", "attention"].includes(v.status)) throw new Error(`run ended without re-parking: ${JSON.stringify(v.inbox)}`);
+  return undefined;
+});
+
+/** Rewrite node m's check in graph.json, as edit_graph can while the node is parked. */
+const editCheck = (check: string) => {
+  const saved = JSON.parse(readFileSync(join(fixture.repo, ".graph", "delivery", "graph.json"), "utf8"));
+  saved.nodes.find((n: any) => n.id === "m").output.check = check;
+  writeFileSync(join(fixture.repo, ".graph", "delivery", "graph.json"), JSON.stringify(saved));
+};
 
 it("shows the full graph diff in its visible review conversation, then waits for Allow", async () => {
   fixture = deliveryFixture(withReview());
@@ -170,6 +200,68 @@ it("resolves a milestone-parent merge conflict in a parked resolver worktree, th
   expect(userTexts.some((t) => t.includes("+RESOLVED"))).toBe(true);
 });
 
+it("drops the resolver worktree when a retry lands during its parking merge", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  fixture = deliveryFixture(conflictGraph(""));
+  let raced = false;
+  const gitRunner: GitRunner = async (args, cwd, env, opts) => {
+    if (!raced && args[0] === "merge" && cwd.includes("milestone-resolver-")) {
+      raced = true;
+      expect(await fixture.engine.run.retryNode("delivery", "m", { fresh: true })).toEqual({ ok: true });
+    }
+    return systemGitRunner(args, cwd, env, opts);
+  };
+  await fixture.open({ gitRunner });
+  await fixture.start();
+  const run = await fixture.done();
+  expect(raced).toBe(true);
+  expect(run.nodes.m.status).toBe("done");
+  // The superseded park must not leave its worktree behind (it was never recorded on the node).
+  expect(readdirSync(fixture.dataDir).filter((n) => n.startsWith("milestone-resolver-"))).toEqual([]);
+});
+
+it("drops the resolver worktree when a retry lands just after the parking commit", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  fixture = deliveryFixture(conflictGraph("", "ASK park; WRITE same.txt|RESOLVED; SUBMIT; VERDICT approve|Resolved"));
+  await fixture.open();
+  await fixture.start();
+  await fixture.inbox("m", "question"); // the resolver is parked and its conversation is live
+  const parked = (await fixture.view()).nodes.m.workspaceDir!;
+  expect(parked).toContain("milestone-resolver-");
+  expect((await fixture.post("/nodes/m/retry", { fresh: true })).status).toBe(200);
+  // The retry clears the record and removes the worktree it superseded.
+  expect((await fixture.view()).nodes.m.workspaceDir).not.toBe(parked);
+  expect(existsSync(parked)).toBe(false);
+}, 30_000);
+
+it("keeps a live parked resolver and reaps an orphan resolver dir on the startup sweep", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  fixture = deliveryFixture(conflictGraph("", "ASK park; WRITE same.txt|RESOLVED; SUBMIT; VERDICT approve|Resolved"));
+  await fixture.open();
+  await fixture.start();
+  await fixture.inbox("m", "question");
+  const live = (await fixture.view()).nodes.m.workspaceDir!;
+  await fixture.close();
+  // An orphan from a crash between clearing the record and removing the worktree.
+  const orphan = mkdtempSync(join(fixture.dataDir, "milestone-resolver-"));
+  mkdirSync(join(orphan, "tree"));
+  await fixture.open();
+  expect(existsSync(live)).toBe(true);
+  expect(existsSync(orphan)).toBe(false);
+}, 30_000);
+
+it("keeps every resolver dir when a graph's state cannot be read (fail closed)", async () => {
+  fixture = deliveryFixture(graphOf([agent("a", "SUBMIT")]));
+  await fixture.open();
+  await fixture.close();
+  const kept = mkdtempSync(join(fixture.dataDir, "milestone-resolver-"));
+  // An unreadable graph.json throws inside that graph's reconcile: nothing may be reaped after it.
+  mkdirSync(join(fixture.repo, ".graph", "broken"), { recursive: true });
+  writeFileSync(join(fixture.repo, ".graph", "broken", "graph.json"), "{ not json");
+  await fixture.open();
+  expect(existsSync(kept)).toBe(true);
+}, 30_000);
+
 it("runs the milestone check in an ephemeral networkless container, not on the host", async () => {
   setRunSettings({ mergeNeedsApproval: false });
   const m = milestone("m");
@@ -191,6 +283,58 @@ it("runs the milestone check in an ephemeral networkless container, not on the h
   expect(mount).toMatch(/^(\/.+):\1:rw$/);
   expect(mount).toContain("milestone-check-");
   expect(fixture.podman.calls).toContainEqual(["rm", "-f", exec![0]]);
+});
+
+it("seeds the milestone check worktree with host node_modules, mounted read-only into the container", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.output.check = "node -e \"require('pkg')\"";
+  fixture = deliveryFixture(withReview(m));
+  installPkg(fixture);
+  await fixture.open();
+  await fixture.start();
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  const exec = fixture.podman.execs.find((e) => e.join(" ").includes("require('pkg')"))!;
+  const runCall = fixture.podman.calls.find((c) => c[0] === "run" && c.includes(exec[0]))!;
+  const deps = join(fixture.repo, "node_modules");
+  expect(runCall.join(" ")).toContain(`-v ${deps}:${deps}:ro`);
+});
+
+it("runs a dependency-using milestone check on the host fallback with seeded node_modules", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.output.check = "node -e \"if (require('pkg').value !== 'pkg-loaded') process.exit(1)\"";
+  fixture = deliveryFixture(withReview(m));
+  installPkg(fixture);
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  await fixture.open();
+  await fixture.start();
+  const held = await fixture.inbox("m", "held");
+  expect(held.id).toMatch(/^held-check-host-/);
+  await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  expect(fixture.git(["show", "main:a.txt"])).toBe("visible diff");
+});
+
+it("seeds dependencies at the canonical project path when PROJECT_DIR is a symlink", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  const m = milestone("m");
+  // The worktree's node_modules link must name the path the container mounts (the real one).
+  m.output.check = `test "$(readlink node_modules)" = "$GV_EXPECT_DEPS" && node -e "require('pkg')"`;
+  fixture = deliveryFixture(withReview(m));
+  installPkg(fixture);
+  vi.stubEnv("GV_EXPECT_DEPS", realpathSync(join(fixture.repo, "node_modules")));
+  const alias = join(fixture.root, "repo-alias");
+  symlinkSync(fixture.repo, alias, "dir");
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  await fixture.open({ projectDir: alias });
+  await fixture.start();
+  const held = await fixture.inbox("m", "held");
+  await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
 });
 
 it("runs the milestone check on the host only after Allow when no check container is available", async () => {
@@ -225,12 +369,12 @@ it("a risky-check Allow does not count for the host fallback: the fallback parks
   await fixture.open();
   await fixture.start();
   const risky = await fixture.inbox("m", "held");
-  expect(risky.id).toMatch(/^held-check-\d+$/);
+  expect(risky.id).toMatch(/^held-check-\d+-[0-9a-f]+$/);
   expect(risky.reason).toBe("risky check command");
   await fixture.engine.run.decideHeld("delivery", "m", risky.taskId!, true);
   // Container unavailable: the host fallback must park on its OWN gate, not reuse the Allow above.
   const fallback = await fixture.inbox("m", "held", risky.id);
-  expect(fallback.id).toMatch(/^held-check-host-\d+$/);
+  expect(fallback.id).toMatch(/^held-check-host-\d+-[0-9a-f]+$/);
   expect(fallback.reason).toMatch(/container unavailable/);
   // Parked at the fallback gate: the host check has not run yet (no failure raised).
   expect((await fixture.view())?.inbox.some((i) => i.kind === "raise")).toBe(false);
@@ -238,6 +382,50 @@ it("a risky-check Allow does not count for the host fallback: the fallback parks
   const run = await fixture.done();
   expect(run.nodes.m.status).toBe("done");
   expect(fixture.git(["show", "main:a.txt"])).toBe("visible diff");
+});
+
+it("re-parks a risky check whose command changed while its gate was open, instead of reusing the Allow", async () => {
+  setRunSettings({ raiseAfter: 1, mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.output.check = "rm -rf scratch; echo check-c1";
+  fixture = deliveryFixture(withReview(m));
+  await fixture.open();
+  await fixture.start();
+  const first = await fixture.inbox("m", "held");
+  expect(first.text).toBe("rm -rf scratch; echo check-c1");
+  editCheck("rm -rf scratch; echo check-c2");
+  await fixture.engine.run.decideHeld("delivery", "m", first.taskId!, true);
+  // The C1 Allow must not carry over: the edited command parks on its own gate, unrun.
+  const second = await parkedAgain(first.id);
+  expect(second.text).toBe("rm -rf scratch; echo check-c2");
+  expect(fixture.podman.execs.some((e) => e.join(" ").includes("check-c2"))).toBe(false);
+  await fixture.engine.run.decideHeld("delivery", "m", second.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  expect(fixture.podman.execs.some((e) => e.join(" ").includes("echo check-c2"))).toBe(true);
+  expect(fixture.podman.execs.some((e) => e.join(" ").includes("echo check-c1"))).toBe(false);
+});
+
+it("re-parks the milestone host fallback when the check changed after its gate opened", async () => {
+  setRunSettings({ raiseAfter: 1, mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.output.check = "echo host-c1; false";
+  fixture = deliveryFixture(withReview(m));
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  await fixture.open();
+  await fixture.start();
+  const first = await fixture.inbox("m", "held");
+  expect(first.text).toBe("echo host-c1; false");
+  editCheck("echo host-c2; false");
+  await fixture.engine.run.decideHeld("delivery", "m", first.taskId!, true);
+  const second = await parkedAgain(first.id);
+  expect(second.text).toBe("echo host-c2; false");
+  await fixture.engine.run.decideHeld("delivery", "m", second.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m).toMatchObject({ status: "held", checkFailures: 1 });
+  const raise = run.inbox.find((i) => i.kind === "raise");
+  expect(raise).toMatchObject({ reason: "check-failed", text: expect.stringContaining("host-c2") });
+  expect(raise!.text).not.toContain("host-c1");
 });
 
 it("fails the milestone check without running it on the host when the fallback is denied", async () => {
@@ -260,9 +448,9 @@ it("fails the milestone check without running it on the host when the fallback i
   expect(existsSync(join(fixture.repo, "a.txt"))).toBe(false);
 });
 
-const conflictGraph = (check: string) => {
+const conflictGraph = (check: string, plan = "WRITE same.txt|RESOLVED; SUBMIT; VERDICT approve|Resolved and reviewed") => {
   const m = milestone("m");
-  m.prompt = "DIRECTIVE: WRITE same.txt|RESOLVED; SUBMIT; VERDICT approve|Resolved and reviewed";
+  m.prompt = `DIRECTIVE: ${plan}`;
   m.output.check = check;
   return graphOf([
     agent("a", "WRITE same.txt|from-a; SUBMIT", ["same.txt"]),
@@ -308,6 +496,30 @@ it("runs the resolver check on the host in the resolver dir only after the held-
   // The check only reads (echo to stdout): nothing check-written rides along in the merge commit.
   expect(() => fixture.git(["show", "main:resolver-check-ran.txt"])).toThrow();
   expect(fixture.podman.execs.some((e) => e.join(" ").includes("resolver-host-ran"))).toBe(false);
+});
+
+it("never publishes the seeded node_modules symlink when the resolver check waits for the held-check-host Allow", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  fixture = deliveryFixture(conflictGraph("grep -qx RESOLVED same.txt && node -e \"require('pkg')\""));
+  installPkg(fixture);
+  // Match the real root .gitignore (`node_modules/`): the trailing slash does not match a symlink,
+  // so a surviving seed is exactly what `git add -A` would publish.
+  writeFileSync(join(fixture.repo, ".gitignore"), "node_modules/\n");
+  fixture.git(["commit", "-qam", "ignore deps as a directory"]);
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  await fixture.open();
+  await fixture.start();
+  const first = await fixture.inbox("m", "held");
+  expect(first.id).toMatch(/^held-check-host-/);
+  await fixture.engine.run.decideHeld("delivery", "m", first.taskId!, true);
+  // The resolver committed and reparked for review: the gate wait must not leave the seed behind.
+  const second = await fixture.inbox("m", "held", first.id);
+  expect(() => fixture.git(["show", "gv/delivery/main:node_modules"])).toThrow();
+  await fixture.engine.run.decideHeld("delivery", "m", second.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  expect(fixture.git(["show", "main:same.txt"])).toBe("RESOLVED");
+  expect(() => fixture.git(["show", "main:node_modules"])).toThrow();
 });
 
 it("fails the resolver submit without running its check on the host when the container-unavailable fallback is denied", async () => {
@@ -528,3 +740,223 @@ it("re-parks a resolver whose graph tip moved after parking, instead of publishi
   expect(run.notes?.some((n) => n.includes("stale tip"))).toBe(true);
   expect(fixture.git(["show", "main:same.txt"])).toBe("RESOLVED");
 });
+
+it("Finish removes a parked milestone resolver worktree instead of leaking it", async () => {
+  fixture = deliveryFixture(parkedResolverGraph());
+  const resolverDir = await parkResolver();
+  expect(fixture.git(["worktree", "list", "--porcelain"])).toContain(resolverDir);
+  // Pause keeps it (it must resume), Finish must not.
+  expect((await fixture.post("/run/pause")).status).toBe(200);
+  expect(existsSync(join(resolverDir, ".git"))).toBe(true);
+  expect((await fixture.post("/finish", { force: true })).status).toBe(200);
+  expect(existsSync(join(resolverDir, ".git"))).toBe(false);
+  expect(existsSync(dirname(resolverDir))).toBe(false);
+  expect(fixture.git(["worktree", "list", "--porcelain"])).not.toContain(resolverDir);
+});
+
+/** A milestone whose conflicted merge parks a resolver (it asks, so the run stays parked). */
+const parkedResolverGraph = () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.prompt = "DIRECTIVE: ASK resolver ready?; WRITE same.txt|RESOLVED; SUBMIT; VERDICT approve|Resolved and reviewed";
+  return graphOf([
+    agent("a", "WRITE same.txt|from-a; SUBMIT", ["same.txt"]),
+    agent("b", "WRITE same.txt|from-b; SUBMIT", ["same.txt"]),
+    m,
+  ], [edge("a", "m"), edge("b", "m")]);
+};
+const parkResolver = async () => {
+  await fixture.open();
+  await fixture.start();
+  await until("parked resolver question", async () =>
+    (await fixture.view())?.inbox.find((i) => i.kind === "question" && !i.resolved && i.node === "m"));
+  const dir = (await fixture.view()).nodes.m.workspaceDir!;
+  expect(dir).toContain("milestone-resolver-");
+  expect(existsSync(join(dir, ".git"))).toBe(true);
+  return dir;
+};
+
+it("Reset removes a parked milestone resolver worktree", async () => {
+  fixture = deliveryFixture(parkedResolverGraph());
+  const dir = await parkResolver();
+  expect((await fixture.post("/run/pause")).status).toBe(200);
+  expect((await fixture.post("/run/reset", { force: true })).status).toBe(200);
+  expect(existsSync(dir)).toBe(false);
+  expect(fixture.git(["worktree", "list", "--porcelain"])).not.toContain(dir);
+});
+
+it("startup sweeps orphaned resolver dirs but keeps a parked one a live run references", async () => {
+  fixture = deliveryFixture(parkedResolverGraph());
+  const parked = await parkResolver();
+  const orphan = join(fixture.dataDir, "milestone-resolver-orphan");
+  mkdirSync(join(orphan, "tree"), { recursive: true });
+  const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+  utimesSync(orphan, old, old);
+  await fixture.post("/run/pause");
+  await fixture.close();
+  await fixture.open();
+  expect(existsSync(orphan)).toBe(false);
+  expect(existsSync(join(parked, ".git"))).toBe(true);
+});
+
+it("startup sweep fails closed: an unreadable .graph deletes no resolver dir", async () => {
+  fixture = deliveryFixture(parkedResolverGraph());
+  await parkResolver();
+  const orphan = join(fixture.dataDir, "milestone-resolver-orphan");
+  mkdirSync(join(orphan, "tree"), { recursive: true });
+  const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+  utimesSync(orphan, old, old);
+  await fixture.post("/run/pause");
+  await fixture.close();
+  // Without the graph list every resolver dir looks orphaned: a read error must sweep nothing.
+  renameSync(join(fixture.repo, ".graph"), join(fixture.repo, ".graph-real"));
+  writeFileSync(join(fixture.repo, ".graph"), "not a directory");
+  await fixture.open();
+  expect(existsSync(orphan)).toBe(true);
+});
+
+it("Forget removes a parked milestone resolver worktree", async () => {
+  fixture = deliveryFixture(parkedResolverGraph());
+  const dir = await parkResolver();
+  await fixture.engine.run.forgetGraph("delivery");
+  expect(existsSync(dir)).toBe(false);
+  expect(existsSync(dirname(dir))).toBe(false);
+  expect(fixture.git(["worktree", "list", "--porcelain"])).not.toContain(dir);
+});
+
+it("a loop reset clears a parked resolver's state, folds its usage and removes its worktree", async () => {
+  fixture = deliveryFixture(loopResolverGraph());
+  mkdirSync(fixture.dataDir, { recursive: true });
+  const parentDir = join(fixture.dataDir, "milestone-resolver-seeded");
+  const dir = join(parentDir, "tree");
+  fixture.git(["worktree", "add", "-q", "--detach", dir, "HEAD"]);
+  const conversationId = await seedParkedLoop(dir);
+  await fixture.open();
+  expect(await fixture.engine.run.retryNode("delivery", "gate")).toEqual({ ok: true });
+  expect(existsSync(join(dir, ".git"))).toBe(false);
+  expect(existsSync(parentDir)).toBe(false);
+  expect(fixture.git(["worktree", "list", "--porcelain"])).not.toContain(dir);
+  const run = await fixture.view();
+  expect(run.nodes.m.workspaceDir).toBe(fixture.repo);
+  expect(run.nodes.m.conversationId).toBeNull();
+  expect(conversationId).toBeGreaterThan(0);
+  // archived 5 + the conversation's 10: the discarded conversation still counts in graph totals.
+  expect(run.nodes.m.usage?.totalTokens).toBe(15);
+});
+
+it("a loop reset aborts the parked resolver's conversation before removing its worktree", async () => {
+  fixture = deliveryFixture(loopParkedResolverGraph());
+  await fixture.open();
+  await fixture.start();
+  await fixture.inbox("m", "question");
+  const parked = await fixture.view();
+  const conversationId = parked.nodes.m.conversationId!;
+  const dir = parked.nodes.m.workspaceDir!;
+  expect(dir).toContain("milestone-resolver-");
+  // Not paused: reopening a paused run aborts waiting conversations by itself, which would hide the reset's abort.
+  await fixture.close();
+  await seedLoopPendingGate();
+  await fixture.open();
+  expect(await fixture.engine.run.retryNode("delivery", "gate")).toEqual({ ok: true });
+  expect(existsSync(join(dir, ".git"))).toBe(false);
+  await fixture.close();
+  // The parked ask task must be terminal: an un-aborted conversation would leave it waiting.
+  const tasks = await storedTasks(conversationId);
+  expect(tasks.length).toBeGreaterThan(0);
+  expect(tasks.map((t) => t.state.status)).not.toContain("waiting");
+});
+
+/** Like parkedResolverGraph, but m feeds a gate that loops back, so a loop reset can reach the resolver. */
+const loopParkedResolverGraph = () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.prompt = "DIRECTIVE: ASK resolver ready?; WRITE same.txt|RESOLVED; SUBMIT; VERDICT approve|Resolved and reviewed";
+  return graphOf([
+    agent("a", "WRITE same.txt|from-a; SUBMIT", ["same.txt"]),
+    agent("b", "WRITE same.txt|from-b; SUBMIT", ["same.txt"]),
+    m,
+    {
+      id: "gate", title: "Gate", prompt: "Role: gate", kind: "condition", input: { files: [] },
+      output: { files: [], summary: true }, condition: { routes: [
+        { name: "again", description: "revise" }, { name: "pass", description: "finish" },
+      ] },
+    },
+    agent("publish", "WRITE published.txt|p; SUBMIT", ["published.txt"]),
+  ], [edge("a", "m"), edge("b", "m"), edge("m", "gate"),
+    { from: "gate", to: "m", label: "", route: "again" },
+    { from: "gate", to: "publish", label: "", route: "pass" }]);
+};
+
+/** Seed a held gate mid-loop while no engine owns the storage: retrying it resets the loop body. */
+async function seedLoopPendingGate(): Promise<void> {
+  const { models } = directiveModels();
+  const storage = await openNodeSqliteStorage(join(fixture.dataDir, "graphview.sqlite"));
+  const harness = await Harness.open(storage, { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+  try {
+    await harness.commit(async (tx) => {
+      const doc = await tx.doc(RunDoc, "delivery", "delivery") as any;
+      doc.nodes.gate = { kind: "condition", status: "held", seq: 1, route: "again", routeReason: "revise", loopPending: true, loopPasses: { m: 1 } };
+    }, BACKGROUND_CONTEXT);
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT);
+    await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+  }
+}
+
+/** Every stored task of a conversation, read while no engine owns the storage. */
+async function storedTasks(conversationId: number): Promise<readonly any[]> {
+  const { models } = directiveModels();
+  const storage = await openNodeSqliteStorage(join(fixture.dataDir, "graphview.sqlite"));
+  const harness = await Harness.open(storage, { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+  try {
+    return await harness.commit(async (tx) => (await tx.scanTasks({ conversationId: conversationId as never }, 100)).items, BACKGROUND_CONTEXT);
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT);
+    await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+  }
+}
+
+/** A loop whose body is build -> m -> gate, with gate routing back to build. */
+const loopResolverGraph = () => graphOf([
+  agent("build", "WRITE build.txt|b; SUBMIT", ["build.txt"]),
+  milestone("m"),
+  {
+    id: "gate", title: "Gate", prompt: "Role: gate", kind: "condition", input: { files: [] },
+    output: { files: [], summary: true }, condition: { routes: [
+      { name: "again", description: "revise" }, { name: "pass", description: "finish" },
+    ] },
+  },
+  agent("publish", "WRITE published.txt|p; SUBMIT", ["published.txt"]),
+], [edge("build", "m"), edge("m", "gate"),
+  { from: "gate", to: "build", label: "", route: "again" },
+  { from: "gate", to: "publish", label: "", route: "pass" }]);
+
+/** Seed a paused run whose gate raised loop-exhausted and whose loop body holds a parked resolver,
+ *  while no engine owns the storage. Retrying the gate resets the loop. Returns the resolver conversation. */
+async function seedParkedLoop(dir: string): Promise<number> {
+  const { models } = directiveModels();
+  const storage = await openNodeSqliteStorage(join(fixture.dataDir, "graphview.sqlite"));
+  const harness = await Harness.open(storage, { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+  try {
+    return await harness.commit(async (tx) => {
+      const conversation = await tx.createConversation({ ownership: { kind: "ownerless" } });
+      const usage = await tx.doc(UsageDoc, conversation.id);
+      usage.models = { "faux/model": { input: 3, output: 7, cacheRead: 0, cacheWrite: 0, totalTokens: 10, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+      const doc = await tx.doc(RunDoc, "delivery", "delivery") as any;
+      doc.status = "paused";
+      doc.nodes = {
+        build: { status: "done", seq: 1 },
+        m: {
+          kind: "milestone", status: "waiting", seq: 1, conversationId: conversation.id, workspaceDir: dir,
+          usageArchived: { input: 2, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 5, costTotal: 0, byModel: {}, known: true },
+          milestoneResolver: { dir, parentDir: dirname(dir), files: ["same.txt"], head: "HEAD", target: "main" },
+        },
+        gate: { kind: "condition", status: "held", seq: 1, route: "again", routeReason: "revise", loopPending: true, loopPasses: { build: 1 } },
+      };
+      return conversation.id as number;
+    }, BACKGROUND_CONTEXT);
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT);
+    await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+  }
+}

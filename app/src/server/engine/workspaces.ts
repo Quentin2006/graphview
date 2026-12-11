@@ -112,12 +112,6 @@ export async function legacyRequireGit(graph: Graph, projectDir: string): Promis
 export async function prepareForkGroups(): Promise<Set<string>> { return new Set(); }
 export function nestedGroups(): Array<{ source: string; join: string; branches: Array<{ root: string; workspace: string }> }> { return []; }
 
-/** Delete all lane clones of a graph. Safe to call twice. */
-export async function removeGraphWorktrees(name: string, _forks: ForkDoc, _projectDir: string, dataDir: string): Promise<void> {
-  const root = join(dataDir, "lanes", name); // legacy callers pass worktreeRoot; graph folders used to live directly here
-  await rm(root, { recursive: true, force: true }).catch(() => {});
-}
-
 /** Delete one graph's lane clones (Finish / forgetGraph). */
 export async function removeGraphLanes(dataDir: string, projectDir: string, name: string): Promise<void> {
   await rm(join(laneRoot(dataDir, projectDir), name), { recursive: true, force: true }).catch(() => {});

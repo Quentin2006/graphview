@@ -211,6 +211,33 @@ describe("MVP run engine", () => {
     } finally { setRunSettings(undefined); }
   }, 120_000);
 
+  it("a completed graph is not reopened when the scheduler wakes every registered graph", async () => {
+    const { models, model } = nodeModels();
+    setRunSettings({ globalSchedulerEnabled: true, globalParallelCap: 4, parallelCap: 4, maxAttempts: 1 });
+    try {
+      const scheduler = new GlobalScheduler();
+      initProject({ ...graph3(2), defaultModel: `${model.provider}/${model.modelId}` });
+      engine = await createEngine({ projectDir: dir, models, scheduler, onPropose: async () => ({ ok: true, text: "stub" }) });
+      app = createApp({ projectDir: dir, engine, defaultModel: model });
+      expect((await post("/api/graphs/g/run")).status).toBe(200);
+      const done = await waitDone("g");
+      expect(Object.values(done.nodes).map((n) => n.status)).toEqual(["done", "done", "done"]);
+      // A new runnable node, so a reopened graph would stay running instead of completing again at once.
+      const path = join(dir, ".graph/g/graph.json");
+      const reopened = JSON.parse(readFileSync(path, "utf8"));
+      reopened.nodes.push(node("d", "D", "WRITE src/d.ts|d; SUBMIT", ["src/d.ts"]));
+      writeFileSync(path, JSON.stringify(reopened, null, 2));
+      // Restart priming: reconcile primes every graph in .graph/, including this completed one.
+      await engine.run.reconcile();
+      // A release with an empty wait queue wakes every registered graph: a done graph must not be one.
+      scheduler.wakeAll();
+      await sleep(1000);
+      const after = await view("g");
+      expect(after?.status).toBe(done.status); // still done/attention, not running
+      expect(after?.nodes.d?.status ?? "waiting").toBe("waiting"); // the new node never started
+    } finally { setRunSettings(undefined); }
+  }, 120_000);
+
   it("A→B and A→C with cap 2: B and C run together but their checks never overlap", async () => {
     await setup(graph3(2));
     expect((await post("/api/graphs/g/run")).status).toBe(200);

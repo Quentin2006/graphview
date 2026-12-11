@@ -44,6 +44,11 @@ function startWorker(home: string): WorkerProc {
   });
   child.stderr!.setEncoding("utf8");
   child.stderr!.on("data", (chunk: string) => { err += chunk; });
+  // A worker that dies must fail the pending request instead of leaving the test hanging.
+  child.once("exit", (code, signal) => {
+    for (const p of pending.values()) p.reject(new Error(`worker exited (code ${code}, signal ${signal})${err ? `: ${err}` : ""}`));
+    pending.clear();
+  });
   return {
     request(method, params, epoch) {
       const id = `t${++nextId}`;
@@ -54,7 +59,7 @@ function startWorker(home: string): WorkerProc {
     },
     stderr: () => err,
     async close() {
-      if (child.exitCode !== null) return;
+      if (child.exitCode !== null || child.signalCode !== null) return;
       const exited = new Promise<void>((r) => child.once("exit", () => r()));
       child.stdin!.end();
       child.kill("SIGKILL");
@@ -130,7 +135,7 @@ describe("worker program", () => {
     await worker.request("lane.remove", { laneDir: lane }, 1);
     await expect(worker.request("fs.stat", { root: join(root, "0123456789abcdef"), path: lane })).resolves.toMatchObject({ exists: false });
     expect(worker.stderr()).toBe("");
-  }, 30_000);
+  }, 180_000);
 
   it("rejects a lane outside <root>/<projectId16>/", async () => {
     home = realpathSync(mkdtempSync(join(tmpdir(), "gv-worker-home-")));

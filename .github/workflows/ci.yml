@@ -90,8 +90,10 @@ jobs:
           retention-days: 7
 
   coverage-merge:
+    # A skipped matrix job reports its name unexpanded, so this runs even when a shard failed.
     name: Merge coverage (Node ${{ matrix.node }})
     needs: coverage
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -129,6 +131,24 @@ jobs:
           path: coverage-merged/**
           if-no-files-found: error
           retention-days: 7
+
+  # Branch protection requires these exact check names, so the sharded jobs report through a
+  # gate that keeps the required name and fails whenever any shard failed or was cancelled.
+  coverage-gate:
+    name: Vitest coverage (Node ${{ matrix.node }})
+    needs: coverage
+    if: always()
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22.19.0', '24']
+    runs-on: ubuntu-latest
+    steps:
+      - name: Coverage shards succeeded
+        if: needs.coverage.result != 'success'
+        run: |
+          echo "coverage shards finished with '${{ needs.coverage.result }}'" >&2
+          exit 1
 
   chromium:
     name: Chromium functional suite (shard ${{ matrix.shard }}/2)
@@ -182,6 +202,18 @@ jobs:
             app/playwright-report/**
           if-no-files-found: warn
           retention-days: 7
+
+  chromium-gate:
+    name: Chromium functional suite
+    needs: chromium
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Chromium shards succeeded
+        if: needs.chromium.result != 'success'
+        run: |
+          echo "Chromium shards finished with '${{ needs.chromium.result }}'" >&2
+          exit 1
 
   visual:
     name: Chromium @visual screen capture

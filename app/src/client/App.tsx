@@ -2000,11 +2000,15 @@ export function App() {
     <button className="primary sm" onClick={retryLists}>Retry</button>);
   else if (!client || !projectId) content = empty("No project", "Add a project folder from the sidebar.");
   else if (!name) {
-    content = activeGraphs === undefined && !error
-      ? empty("Loading graphs…", "")
-      : !activeGraphs?.length
-        ? empty("Start your first graph", "Describe a goal and Graphview will plan and build it step by step.", landingActions)
-        : empty("No graph open", "Pick a graph from the sidebar, or start a new one.", newGraphButton);
+    const graphsListError = projectId ? graphsError[projectId] : undefined;
+    content = activeGraphs === undefined && graphsListError
+      ? empty("Could not load graphs", graphsListError,
+        <button type="button" className="primary sm" onClick={retryLists}>Retry</button>)
+      : activeGraphs === undefined && !error
+        ? empty("Loading graphs…", "")
+        : !activeGraphs?.length
+          ? empty("Start your first graph", "Describe a goal and Graphview will plan and build it step by step.", landingActions)
+          : empty("No graph open", "Pick a graph from the sidebar, or start a new one.", newGraphButton);
   } else if (!data || !graph) content = empty(loadError ? "Could not load" : loadStalled ? "Still loading…" : "Loading…",
     loadError || (loadStalled ? "The server may be restarting." : title),
     (loadError || loadStalled)

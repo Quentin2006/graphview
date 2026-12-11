@@ -8,9 +8,11 @@ import {
   type CustomEndpoint, type EndpointApi, type LoginEvent, type LoginPrompt, type LoginState, type LoginType, type ModelOption,
   type ProviderStatus, type SettingsView, type TestResult,
 } from "../shared/settings.ts";
-import { HOST_REVIEWS, PR_BACKENDS, checkRunPatch, checkWorkers } from "../shared/settings.ts";
+import { HOST_REVIEWS, PR_BACKENDS, checkRunPatch, checkWorkers, WORKER_DEST_RE } from "../shared/settings.ts";
+import type { WorkerProbeResult } from "../shared/worker-protocol.ts";
 import { endpointListHeaders, parseEndpointModelList } from "./engine/live-models-others.ts";
 import { detectPodman } from "./engine/podman.ts";
+import { probeWorker as probeWorkerOverSsh } from "./engine/worker.ts";
 import { lastRefreshedAt, refreshAllModels } from "./engine/model-refresh.ts";
 import { checkBaseUrl, loginOptions } from "./engine/providers.ts";
 import { SettingsError, checkApiKey, type SettingsService } from "./engine/settings.ts";
@@ -83,6 +85,8 @@ export interface SettingsApiDeps {
   loginTtlMs?: number;
   /** Timeout of POST /endpoints/probe. Default 8000. */
   probeTimeoutMs?: number;
+  /** For POST /settings/workers/probe; tests inject a stub. Default: probe over real ssh. */
+  probeWorker?: (dest: string) => Promise<WorkerProbeResult>;
 }
 
 export type SettingsApi = Hono & { dispose(): void };
@@ -283,6 +287,15 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
     if (isPrivateHost(host)) return bad(c, "webhookUrl must not point to a private, loopback or link-local address");
     await writeNotifyWebhookUrl(store, url);
     return c.json({ webhookConfigured: true });
+  });
+
+  // Probe a worker over ssh (the settings card's Test button). dest is the only input.
+  api.post("/settings/workers/probe", async (c) => {
+    const b = await body(c);
+    if (!b) return bad(c, "body must be a JSON object");
+    if (typeof b.dest !== "string" || !WORKER_DEST_RE.test(b.dest)) return bad(c, "dest must look like [user@]host");
+    const result = await (deps.probeWorker ?? ((dest: string) => probeWorkerOverSsh({ dest })))(b.dest);
+    return c.json(result, result.ok ? 200 : 502);
   });
 
   // The global run settings (limits that shape a run). PUT takes a partial object; null resets a key to its default.

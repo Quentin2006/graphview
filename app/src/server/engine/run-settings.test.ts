@@ -55,6 +55,11 @@ describe("runSettings()", () => {
     expect(service().run().parallelCap).toBe(5); // a new service reads what was saved
   });
 
+  it("an old settings.json keeps the defaults for new keys and ignores out-of-range ones", () => {
+    writeFileSync(join(configDir, "settings.json"), JSON.stringify({ run: { parallelCap: 5, globalParallelCap: 0, subagentMaxSteps: 500, warmPoolSize: 0 } }));
+    expect(runSettings()).toMatchObject({ parallelCap: 5, globalParallelCap: 200, subagentMaxSteps: 20, warmPoolSize: 0, subagentTimeoutSec: 120 });
+  });
+
   it("drops reviewRounds and reviewModel from an old settings.json and writes them out no more", async () => {
     writeFileSync(join(configDir, "settings.json"), JSON.stringify({ prBackend: "local", reviewRounds: 4, reviewModel: "a/b", customEndpoints: [] }));
     const svc = service();

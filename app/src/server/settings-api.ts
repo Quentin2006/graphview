@@ -201,6 +201,7 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
       architectModel: s.architectModel ?? null,
       defaultNodeModel: s.defaultNodeModel ?? null,
       titleModel: s.titleModel ?? null,
+      subagentModel: s.subagentModel ?? null,
       ...settings.isolation(),
       run: settings.run(),
       workers: settings.workers(),

@@ -1,6 +1,7 @@
 // The Architect's control of the running graph: raises become hidden background turns, edit_graph changes the live
 // graph, and every run-control action lands in the action log.
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
@@ -10,8 +11,11 @@ import type { ArchitectAction } from "../../shared/runstate.ts";
 import type { Graph } from "../../shared/types.ts";
 import { createApp } from "../app.ts";
 import { createEditGraphHandler, writeArchitect } from "../architect.ts";
+import { FileCredentialStore, writeNotifyWebhookUrl } from "./credentials.ts";
+import { drainNotifyWebhooksForTests } from "./run.ts";
 import { agent, deliveryFixture, edge, graphOf, until } from "../testing/delivery.ts";
 import { directiveModels } from "./directive-model.ts";
+import { projectDataDir } from "./paths.ts";
 import { SYSTEM_TURN } from "./items.ts";
 
 let fixture: ReturnType<typeof deliveryFixture> | undefined;
@@ -91,6 +95,30 @@ it("a raise queues a hidden background turn to the Architect and holds only that
   expect(after.actions?.find((a) => a.tool === "notify_user")).toMatchObject({ title: expect.stringContaining("bad") });
 });
 
+it("terminal attention does not double-fire while the Architect still holds the raise", async () => {
+  const cfg = mkdtempSync(join(tmpdir(), "gv-architect-cfg-"));
+  process.env.GRAPHVIEW_CONFIG_DIR = cfg;
+  const bodies: any[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (_u: unknown, init?: RequestInit) => { bodies.push(JSON.parse(String(init?.body))); return new Response("ok"); }));
+  try {
+    await writeNotifyWebhookUrl(new FileCredentialStore(join(cfg, "credentials.json")), "https://ntf.sh/topic");
+    const t = await setup(graphOf([broken(), fine()]));
+    // Keep the Architect's raise turn in flight so terminal attention is decided while it holds the item.
+    t.plan("run_command", { command: "sleep 2", timeout: 10 });
+    await t.fixture.start();
+    const item = await t.fixture.inbox("bad", "raise");
+    await t.fixture.done();
+    await until("the raise handed to the user", async () => (await t.fixture.view()).inbox.find((i) => i.id === item.id && i.to === "user"));
+    await drainNotifyWebhooksForTests();
+    // One needs-you for the item (handBack), never a second terminal-attention one.
+    expect(bodies.filter((b) => b.event === "needs-you").map((b) => b.id)).toEqual([item.id]);
+  } finally {
+    vi.unstubAllGlobals();
+    delete process.env.GRAPHVIEW_CONFIG_DIR;
+    rmSync(cfg, { recursive: true, force: true });
+  }
+});
+
 it("a raise belongs to the user alone when the graph has no Architect", async () => {
   const f = deliveryFixture(graphOf([broken()]));
   fixture = f;
@@ -166,6 +194,67 @@ it("edit_graph applies a valid edit live: cancels a deleted running node, schedu
   stop();
 });
 
+it("applying a proposal reconciles the run: added nodes start, removed nodes lose records and inbox items", { timeout: 30_000 }, async () => {
+  const graph = graphOf([agent("a", "ASK keep going"), fine()]);
+  const t = await setup(graph);
+  await t.fixture.start();
+  await t.fixture.inbox("a", "question");
+  const raw = readFileSync(join(t.fixture.repo, ".graph", graph.name, "graph.json"), "utf8");
+  const proposalDir = join(projectDataDir(t.fixture.repo), "graphs", graph.name);
+  mkdirSync(proposalDir, { recursive: true });
+  writeFileSync(join(proposalDir, "proposal.json"), JSON.stringify({
+    graph: { ...(JSON.parse(raw) as Graph), version: 2, nodes: [fine(), agent("d", "WRITE d.txt|new; SUBMIT", ["d.txt"])], edges: [] },
+    diff: [], createdAt: new Date().toISOString(),
+    base: { version: 1, sha256: createHash("sha256").update(raw).digest("hex") },
+  }, null, 2) + "\n");
+  expect((await t.fixture.post("/proposal/approve", {})).status).toBe(200);
+  const run = await until("d done and a gone after apply", async () => {
+    const v = await t.fixture.view();
+    return v.nodes.d?.status === "done" && !v.nodes.a ? v : undefined;
+  });
+  expect(Object.keys(run.nodes).sort()).toEqual(["d", "ok"]);
+  expect(run.inbox.filter((i) => i.node === "a" && !i.resolved)).toEqual([]);
+  expect((await t.fixture.done()).status).toBe("done");
+});
+
+it("starting a run resolves the inbox items of a node removed from graph.json", { timeout: 30_000 }, async () => {
+  const graph = graphOf([broken(), agent("a", "ASK keep going"), fine()]);
+  const t = await setup(graph);
+  await t.fixture.start();
+  const raise = await t.fixture.inbox("bad", "raise");
+  await t.fixture.inbox("a", "question"); // keeps the run running so it can be paused
+  expect(await t.fixture.engine.run.pauseRun("delivery")).toEqual({ ok: true });
+  expect((await t.fixture.view()).inbox.find((i) => i.id === raise.id)?.resolved).toBe(false);
+  const edited = { ...t.graphJson(), nodes: t.graphJson().nodes.filter((n) => n.id !== "bad") };
+  writeFileSync(join(t.fixture.repo, ".graph", graph.name, "graph.json"), JSON.stringify(edited, null, 2) + "\n");
+  await t.fixture.start();
+  const run = await until("bad's raise resolved after restart", async () => {
+    const v = await t.fixture.view();
+    return v.inbox.find((i) => i.id === raise.id)?.resolved && !v.nodes.bad ? v : undefined;
+  });
+  expect(run.inbox.filter((i) => i.node === "bad" && !i.resolved)).toEqual([]);
+  expect(Object.keys(run.nodes)).not.toContain("bad");
+});
+
+it("startup reconcile resolves the inbox items of a node removed from graph.json while the server was down", { timeout: 30_000 }, async () => {
+  const graph = graphOf([broken(), agent("a", "ASK keep going"), fine()]);
+  const t = await setup(graph);
+  await t.fixture.start();
+  const raise = await t.fixture.inbox("bad", "raise");
+  await t.fixture.inbox("a", "question"); // keeps the run running so it can be paused
+  expect(await t.fixture.engine.run.pauseRun("delivery")).toEqual({ ok: true });
+  const edited = { ...t.graphJson(), nodes: t.graphJson().nodes.filter((n) => n.id !== "bad") };
+  writeFileSync(join(t.fixture.repo, ".graph", graph.name, "graph.json"), JSON.stringify(edited, null, 2) + "\n");
+  await t.fixture.close();
+  await t.fixture.open();
+  const run = await until("bad's raise resolved after reconcile", async () => {
+    const v = await t.fixture.view();
+    return v.inbox.find((i) => i.id === raise.id)?.resolved && !v.nodes.bad ? v : undefined;
+  });
+  expect(run.inbox.filter((i) => i.node === "bad" && !i.resolved)).toEqual([]);
+  expect(Object.keys(run.nodes)).not.toContain("bad");
+});
+
 it("edit_graph validates like propose_graph and refuses a graph with no applied graph.json", async () => {
   const graph = graphOf([fine()]);
   const t = await setup(graph);
@@ -210,6 +299,21 @@ it("records pause, resume and notify_user in the action log; a refused action is
   ]);
   expect(run.actions![0]).toMatchObject({ reasoning: "needs a human", details: "Please decide about a.\nIt keeps asking." });
   expect(run.actions![1]).toMatchObject({ reasoning: "look at it" });
+});
+
+it("resume_run refuses a finished run instead of reopening it without clearing finishedAt/previousStatus", async () => {
+  const t = await setup(graphOf([fine()]));
+  await t.fixture.start();
+  expect((await t.fixture.done()).status).toBe("done");
+  expect((await t.fixture.engine.run.finishGraph(t.fixture.graph.name, true)).ok).toBe(true);
+  t.plan("resume_run", { reasoning: "keep going" });
+  await t.fixture.engine.sendMessage(t.architectId, "resume the run");
+  const result = await t.tool("resume_run");
+  expect(result.status).toBe("error");
+  expect(result.result).toContain("finished");
+  const view = await t.fixture.view();
+  expect(view.status).toBe("finished");
+  expect(view.finishedAt).toBeTruthy();
 });
 
 it("compacts the Architect conversation and never throws", async () => {

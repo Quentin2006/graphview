@@ -2,12 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   SettingsApiError, settingsErrText, getSettings, putSettings, putRunSettings, getModels,
   getPodmanStatus, getProviders, putProviderKey, deleteProviderCredential, startLogin, getLogin,
-  answerLogin, cancelLogin, createEndpoint, updateEndpoint, deleteEndpoint, probeEndpoint, testEndpoint,
+  answerLogin, cancelLogin, createEndpoint, updateEndpoint, deleteEndpoint, probeEndpoint, testEndpoint, endpointProbeInput,
 } from "./client/settingsApi.ts";
 import type { SettingsView } from "./shared/settings.ts";
 
 const ok = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
-const sampleSettings = { architectModel: null, defaultNodeModel: null, titleModel: null, effective: { architectModel: null, defaultNodeModel: null, titleModel: null }, ready: false, customEndpoints: [], modelsRefreshedAt: null } satisfies SettingsView;
+const sampleSettings = { architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null, effective: { architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null }, ready: false, customEndpoints: [], modelsRefreshedAt: null } satisfies SettingsView;
 
 describe("settings API contract", () => {
   const fetchMock = vi.fn<typeof fetch>();
@@ -50,6 +50,24 @@ describe("settings API contract", () => {
     expect(fetchMock.mock.calls[4][1]?.body).toBe(JSON.stringify({ key: "secret" }));
     expect(fetchMock.mock.calls[14][1]?.body).toBe(JSON.stringify({}));
     expect(fetchMock.mock.calls[15][1]?.body).toBe(JSON.stringify({ model: "m" }));
+  });
+
+  it("probes a saved endpoint by id alone, without baseUrl", async () => {
+    fetchMock.mockResolvedValue(ok({ models: [] }));
+    await probeEndpoint({ endpointId: "stored" });
+    expect(fetchMock.mock.calls[0][1]?.body).toBe(JSON.stringify({ endpointId: "stored" }));
+  });
+
+  it("only reuses a stored key via endpointId while baseUrl/api still match the saved endpoint", () => {
+    const saved = { baseUrl: "https://example.test/v1", api: "openai-completions" as const };
+    const base = { id: "stored", saved, baseUrl: saved.baseUrl, api: saved.api, useStoredKey: true };
+    expect(endpointProbeInput(base)).toEqual({ baseUrl: saved.baseUrl, api: saved.api, endpointId: "stored" });
+    expect(endpointProbeInput({ ...base, baseUrl: `${saved.baseUrl}/` }).endpointId).toBe("stored");
+    expect(endpointProbeInput({ ...base, baseUrl: "https://other.test/v1" })).toEqual({ baseUrl: "https://other.test/v1", api: saved.api });
+    expect(endpointProbeInput({ ...base, api: "anthropic-messages" })).toEqual({ baseUrl: saved.baseUrl, api: "anthropic-messages" });
+    expect(endpointProbeInput({ ...base, useStoredKey: false }).endpointId).toBeUndefined();
+    expect(endpointProbeInput({ ...base, id: null, saved: null }).endpointId).toBeUndefined();
+    expect(endpointProbeInput({ ...base, apiKey: "typed" })).toMatchObject({ apiKey: "typed", endpointId: "stored" });
   });
 
   it("decodes API errors, falls back for malformed error bodies and preserves network errors", async () => {

@@ -1,5 +1,5 @@
 // Condition / route-end-to-end tests: deterministic faux agents that submit a route, in a temp folder.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,6 +9,7 @@ import { createEngine, type Engine } from "./engine.ts";
 import { runSettings, setRunSettings } from "./settings.ts";
 import { startWorker, stopWorker } from "../testing/worker.ts";
 import { nodeModels } from "../testing/nodemodels.ts";
+import { agent as laneAgent, deliveryFixture, edge as laneEdge, graphOf } from "../testing/delivery.ts";
 import type { Graph, GraphNode, ConditionSpec } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
 
@@ -154,6 +155,26 @@ describe("condition routing", { timeout: 90_000 }, () => {
     expect(v.nodes.final.status).toBe("skipped");
   });
 
+  it("publishes the lane to the graph branch when the chosen route ends the path", async () => {
+    const run = deliveryFixture(graphOf([
+      laneAgent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]),
+      laneAgent("c", "ROUTE stop|path ends", [], {
+        kind: "condition",
+        condition: { routes: [{ name: "go", description: "continue" }, { name: "stop", description: "stop here" }] },
+      }),
+      laneAgent("b", "WRITE b.txt|B; SUBMIT", ["b.txt"]),
+    ], [laneEdge("a", "c"), { ...laneEdge("c", "b"), route: "go" }]));
+    try {
+      await run.open();
+      await run.start();
+      const v = await run.done();
+      expect(v.nodes.c).toMatchObject({ status: "done", route: "stop" });
+      expect(v.nodes.b.status).toBe("skipped");
+      expect(run.git(["show", "gv/delivery/l/a:a.txt"])).toBe("A");
+      expect(run.git(["show", `${run.branch}:a.txt`])).toBe("A");
+    } finally { await run.dispose(); vi.unstubAllEnvs(); }
+  });
+
   it("merges if/else paths into one node that runs once", async () => {
     await setup(testGraph("pass"));
     expect(await start("cond")).toBe(200);
@@ -242,6 +263,24 @@ describe("condition routing", { timeout: 90_000 }, () => {
     expect(second.nodes.test.attempt).toBe(2);
     expect(second.nodes.check.status).toBe("done");
     expect(second.nodes.check.summary).toBe("faux condition decision");
+  });
+
+  it("manual retry aborts a child condition's live conversation before dropping its id", async () => {
+    // A done condition whose conversation is live again (a follow-up turn is running) is reopened by
+    // retrying its parent; the retry must stop that conversation before it drops the id.
+    const g = testGraph("pass");
+    g.nodes[1] = condition("check", PASS_FAIL, "SUBMIT_ROUTE pass; HANG");
+    await setup(g);
+    expect(await start("cond")).toBe(200);
+    const done = await waitDone("cond");
+    const oldId = done.nodes.check.conversationId!;
+    expect((await engine!.sendMessage(oldId, "keep going")).ok).toBe(true);
+    await until("the condition conversation to be busy again", async () => (await engine!.items(oldId)).busy);
+    expect((await engine!.run.retryNode("cond", "test")).ok).toBe(true);
+    await until("the old condition conversation to be aborted", async () => {
+      const items = (await engine!.items(oldId)).items as any[];
+      return items.some((i) => i.kind === "sys" && /Run stopped: aborted/.test(i.text ?? ""));
+    }, 15_000);
   });
 
   it("routes inside a fork branch and joins the surviving branch", async () => {

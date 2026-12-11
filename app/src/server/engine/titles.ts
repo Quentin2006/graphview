@@ -6,6 +6,13 @@ import type { ModelRef } from "./settings.ts";
 
 /** The graph name rule of the HTTP API (letters, digits, - and _, starting alphanumeric). */
 export const GRAPH_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
+/** Entries directly under <project>/.graph/ that hold project data or files, never graph folders
+ * (compared case-insensitively, like uniqueName, so a graph folder can never shadow them). */
+export const RESERVED_GRAPH_NAMES = new Set([".gitignore", ".trash", "container.env", "dockerfile", "hooks.json", "library", "skills"]);
+export const isReservedGraphName = (name: string): boolean => RESERVED_GRAPH_NAMES.has(name.trim().toLowerCase());
+/** A generated slug that would collide with a reserved entry, made into a safe graph id instead. */
+export const unreservedSlug = (slug: string): string => isReservedGraphName(slug) ? `${slug}-graph` : slug;
 export const MAX_NAME_LENGTH = 40;
 export const TITLE_TIMEOUT_MS = 10_000;
 const MAX_FALLBACK_WORDS = 4;

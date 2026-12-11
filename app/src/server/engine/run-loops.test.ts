@@ -70,7 +70,7 @@ async function setup(graph: Graph, respond: FauxResponseFactory, git = false) {
   };
 }
 
-function runModel(events: string[], forceLoop = false) {
+function runModel(events: string[], forceLoop: boolean | (() => boolean) = false) {
   return ({ messages }: { messages: Message[] }) => {
     const system = messages.find((m) => m.role === "system");
     const sys = system ? getSystemMessageText(system) : "";
@@ -91,7 +91,8 @@ function runModel(events: string[], forceLoop = false) {
       }
       if (tail.length === 1) {
         expect(content(tail[0])).toContain(second ? "updated" : "initial");
-        return call("submit_route", { route: second && !forceLoop ? "pass" : "again", reason: second && !forceLoop ? "Ready" : "Please revise the build" });
+        const force = typeof forceLoop === "function" ? forceLoop() : forceLoop;
+        return call("submit_route", { route: second && !force ? "pass" : "again", reason: second && !force ? "Ready" : "Please revise the build" });
       }
     } else if (!tail.length) {
       const version = second ? "updated" : "initial";
@@ -124,26 +125,143 @@ it("loops in a real lane, compacts before re-prompting, and takes the forward ro
   expect(events.indexOf("build:loop")).toBeGreaterThan(events.indexOf("compact"));
 });
 
-it("holds just the condition at each raiseAfter multiple and Retry continues the counted pass", async () => {
+it("takes a forward edge that shares a looping route instead of dropping it", async () => {
   const events: string[] = [];
-  setRunSettings({ raiseAfter: 1, parallelCap: 1 });
+  setRunSettings({ loopBudget: 2, parallelCap: 2 });
+  // gate -again-> build is a back edge; gate -again-> publish is a forward edge on the same route.
+  const graph: Graph = { ...loop, name: "fanout", edges: [
+    { label: "", from: "build", to: "review" }, { label: "", from: "review", to: "gate" },
+    { label: "", from: "gate", to: "build", route: "again" }, { label: "", from: "gate", to: "publish", route: "again" },
+  ] };
+  const { run, view } = await setup(graph, runModel(events, true));
+  expect((await run.startRun(graph.name)).ok).toBe(true);
+  // The loop keeps going to the budget, but the forward branch must have run from the first pass.
+  await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
+    gate: { status: "held", loopPasses: { build: 2 } }, publish: { status: "done" },
+  } }), { timeout: 3_000 });
+});
+
+it("resets a deferred loop when a graph edit removes its forward target", async () => {
+  const events: string[] = [];
+  setRunSettings({ loopBudget: 2, parallelCap: 2 });
+  // park holds a slot on a question, so publish (blocked by park) stays waiting while gate is deferred.
+  const graph: Graph = { ...loop, name: "edited", nodes: [...loop.nodes, agent("park")], edges: [
+    { label: "", from: "build", to: "review" }, { label: "", from: "review", to: "gate" },
+    { label: "", from: "gate", to: "build", route: "again" }, { label: "", from: "gate", to: "publish", route: "again" },
+    { label: "", from: "park", to: "publish" },
+  ] };
+  const base = runModel(events, true);
+  const fixture = await setup(graph, ({ messages }) => {
+    const sys = getSystemMessageText(messages.find((m) => m.role === "system")! as any);
+    if (/Role: park/.test(sys)) return call("ask_user", { question: "hold" });
+    return base({ messages });
+  }, false);
+  const { run, view, projectDir } = fixture;
+  expect((await run.startRun(graph.name)).ok).toBe(true);
+  // Deferred: gate is done with its route live, publish cannot start (park is still asking).
+  await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
+    gate: { status: "done", route: "again", loopPasses: { build: 1 } }, publish: { status: "waiting" },
+  } }), { timeout: 10_000 });
+  // A graph edit drops the forward target mid-run: the deferred reset must still complete.
+  const saved = JSON.parse(readFileSync(join(projectDir, ".graph", graph.name, "graph.json"), "utf8"));
+  writeFileSync(join(projectDir, ".graph", graph.name, "graph.json"), JSON.stringify({
+    ...saved,
+    nodes: saved.nodes.filter((n: GraphNode) => n.id !== "publish"),
+    edges: saved.edges.filter((e: { from: string; to: string }) => e.from !== "publish" && e.to !== "publish"),
+  }));
+  await run.syncGraph(graph.name);
+  // Gate leaves done and loops to the budget instead of staying done with a pending reset forever.
+  await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
+    gate: { status: "held", loopPasses: { build: 2 } },
+  } }), { timeout: 15_000 });
+  expect((await view())!.nodes.publish).toBeUndefined();
+  expect((await view())!.inbox.filter((i) => !i.resolved && i.kind === "raise")).toMatchObject([{ reason: "loop-exhausted", node: "gate" }]);
+});
+
+it("does not fire the node_done hook for a deferred loop reset", async () => {
+  const events: string[] = [];
+  setRunSettings({ loopBudget: 2, parallelCap: 2 });
+  const graph: Graph = { ...loop, name: "hooked", edges: [
+    { label: "", from: "build", to: "review" }, { label: "", from: "review", to: "gate" },
+    { label: "", from: "gate", to: "build", route: "again" }, { label: "", from: "gate", to: "publish", route: "again" },
+  ] };
+  const { run, view, projectDir } = await setup(graph, runModel(events, true));
+  writeFileSync(join(projectDir, ".graph", "hooks.json"),
+    JSON.stringify({ events: { node_done: [{ command: "cat >> node-done.log; echo >> node-done.log" }] } }));
+  expect((await run.startRun(graph.name)).ok).toBe(true);
+  await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
+    gate: { status: "held", loopPasses: { build: 2 } }, publish: { status: "done" },
+  } }), { timeout: 10_000 });
+  const payloads = readFileSync(join(projectDir, "node-done.log"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  // The deferred markDone is not a terminal completion: no node_done for gate, while real ones still fire.
+  expect(payloads.filter((p) => p.node === "gate")).toEqual([]);
+  expect(payloads.filter((p) => p.node === "build").length).toBeGreaterThan(0);
+});
+
+it("holds at loopBudget (ignoring raiseAfter) and raises again on the next pass after Retry", async () => {
+  const events: string[] = [];
+  // raiseAfter: 1 must not hold at pass 1; loopBudget: 2 holds at pass 2 and again at pass 3 after Retry.
+  setRunSettings({ raiseAfter: 1, loopBudget: 2, parallelCap: 1 });
   const graph = { ...loop, nodes: [...loop.nodes, agent("independent")] };
-  const fixture = await setup(graph, runModel(events, true));
+  let gateRoutes = 0;
+  const fixture = await setup(graph, runModel(events, () => ++gateRoutes <= 3));
   const { view } = fixture;
   expect((await fixture.run.startRun(graph.name)).ok).toBe(true);
-  for (const pass of [1, 2]) {
-    await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
-      gate: { status: "held", loopPasses: { build: pass } }, build: { status: "done" },
-      review: { status: "done" }, independent: { status: "done" }, publish: { status: "waiting" },
-    } }), { timeout: 3_000 });
-    expect((await view())!.inbox.filter((i) => !i.resolved)).toMatchObject([{ kind: "raise", reason: "loop-exhausted", node: "gate" }]);
-    if (pass === 1) {
-      expect(events.indexOf("independent:first")).toBeGreaterThan(events.indexOf("gate:first"));
-      await fixture.restart();
-      expect((await view())?.nodes.gate.loopPasses).toEqual({ build: 1 });
-      expect((await fixture.run.retryNode(graph.name, "gate")).ok).toBe(true);
-    }
-  }
+  // Reaching pass 2 held proves pass 1 did not hold despite raiseAfter: 1.
+  await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
+    gate: { status: "held", loopPasses: { build: 2 } }, build: { status: "done" },
+    review: { status: "done" }, independent: { status: "done" }, publish: { status: "waiting" },
+  } }), { timeout: 3_000 });
+  expect((await view())!.inbox.filter((i) => !i.resolved)).toMatchObject([{ kind: "raise", reason: "loop-exhausted", node: "gate" }]);
+  expect(events.indexOf("independent:first")).toBeGreaterThan(events.indexOf("gate:first"));
+  await fixture.restart();
+  expect((await view())?.nodes.gate.loopPasses).toEqual({ build: 2 });
+  expect((await fixture.run.retryNode(graph.name, "gate")).ok).toBe(true);
+  // Pass 3 (gate route 3) loops again, so it must raise again rather than run uncapped past the budget.
+  await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
+    gate: { status: "held", loopPasses: { build: 3 } }, publish: { status: "waiting" },
+  } }), { timeout: 3_000 });
+  expect((await view())!.inbox.filter((i) => i.reason === "loop-exhausted" && !i.resolved)).toHaveLength(1);
+  expect((await fixture.run.retryNode(graph.name, "gate")).ok).toBe(true);
+  // Route 4 passes forward and finishes with the count intact.
+  await vi.waitFor(async () => expect(await view()).toMatchObject({ status: "done", nodes: {
+    gate: { status: "done", route: "pass", loopPasses: { build: 3 } }, publish: { status: "done" },
+  } }), { timeout: 3_000 });
+});
+
+it("raises on the next pass after loopBudget is lowered mid-run below the existing count", async () => {
+  const events: string[] = [];
+  setRunSettings({ loopBudget: 10, parallelCap: 1 });
+  let gateRoutes = 0;
+  // On the second gate decision (pass 1 already counted), drop the budget to 1 before it loops again:
+  // the next pass increments to 2, past the lowered budget, and must raise.
+  const fixture = await setup(loop, runModel(events, () => {
+    if (++gateRoutes === 2) setRunSettings({ loopBudget: 1, parallelCap: 1 });
+    return true;
+  }));
+  const { view } = fixture;
+  expect((await fixture.run.startRun(loop.name)).ok).toBe(true);
+  await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
+    gate: { status: "held", loopPasses: { build: 2 } }, publish: { status: "waiting" },
+  } }), { timeout: 3_000 });
+  expect((await view())!.inbox.filter((i) => !i.resolved)).toMatchObject([{ kind: "raise", reason: "loop-exhausted", node: "gate" }]);
+});
+
+it("runFromNode clears loop raise counters and handoff state so the re-run starts with a fresh budget", async () => {
+  const events: string[] = [];
+  setRunSettings({ loopBudget: 2, parallelCap: 1 });
+  const fixture = await setup(loop, runModel(events, true));
+  const { view } = fixture;
+  expect((await fixture.run.startRun(loop.name)).ok).toBe(true);
+  await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
+    gate: { status: "held", loopPasses: { build: 2 } },
+  } }), { timeout: 3_000 });
+  const ran = await fixture.run.runFromNode(loop.name, "build");
+  expect(ran).toMatchObject({ ok: true, reset: ["build", "review", "gate", "publish"] });
+  // runFromNode resolves the old raise; the next one must come after two more passes, not one.
+  await vi.waitFor(async () => expect((await view())!.inbox.filter((i) =>
+    i.kind === "raise" && i.reason === "loop-exhausted" && !i.resolved)).toHaveLength(1), { timeout: 3_000 });
+  expect((await view())!.nodes.gate.loopPasses).toEqual({ build: 2 });
 });
 
 it("uses the condition model override and rejects write and submit_output", async () => {

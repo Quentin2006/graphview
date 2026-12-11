@@ -1,0 +1,194 @@
+import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { validateGraph } from "./validate.ts";
+
+// Guards docs/schemas/{graph,hooks}.schema.json against rotting away from
+// validate.ts / hooks.ts. No new dependency: a tiny structural checker for the
+// subset of JSON Schema those files use (type/required/properties/items/enum/
+// const/pattern/min/maxItems/minLength/minimum/exclusiveMinimum/anyOf/allOf/
+// if-then/not/$ref, boolean schemas). Graph-wide rules (cycles, dangling
+// edges, upstream provenance, ...) are validateGraph's job and tested there.
+
+type Schema = Record<string, any> | boolean;
+const load = (p: string) =>
+  JSON.parse(readFileSync(new URL(`../../../docs/schemas/${p}`, import.meta.url), "utf8")) as Schema & Record<string, any>;
+const graphSchema = load("graph.schema.json");
+const hooksSchema = load("hooks.schema.json");
+const src = (p: string) => readFileSync(new URL(p, import.meta.url), "utf8");
+
+function resolveRef(root: any, ref: string): Schema {
+  let cur: any = root;
+  for (const seg of ref.replace(/^#\//, "").split("/")) cur = cur?.[seg];
+  return cur as Schema;
+}
+function typeOf(v: unknown): string {
+  if (v === null) return "null";
+  if (Array.isArray(v)) return "array";
+  if (Number.isInteger(v)) return "integer";
+  return typeof v;
+}
+function check(s: Schema, v: unknown, root: any, at = "$"): string[] {
+  if (s === false) return [`${at}: forbidden`];
+  if (s === true) return [];
+  const errs: string[] = [];
+  const bad = (m: string) => errs.push(`${at}: ${m}`);
+  if (typeof s.$ref === "string") return check(resolveRef(root, s.$ref), v, root, at);
+  if (s.const !== undefined && JSON.stringify(v) !== JSON.stringify(s.const)) bad(`expected ${JSON.stringify(s.const)}`);
+  if (Array.isArray(s.enum) && !s.enum.some((e) => JSON.stringify(e) === JSON.stringify(v))) bad(`not in enum ${JSON.stringify(s.enum)}`);
+  if (s.type !== undefined) {
+    const types = Array.isArray(s.type) ? s.type : [s.type];
+    const ok = types.some((t) => t === "number" ? typeof v === "number" : typeOf(v) === t);
+    if (!ok) return [`${at}: expected ${types.join("|")}, got ${typeOf(v)}`];
+  }
+  if (typeof v === "string") {
+    if (s.minLength !== undefined && v.length < s.minLength) bad(`shorter than minLength ${s.minLength}`);
+    if (typeof s.pattern === "string" && !new RegExp(s.pattern).test(v)) bad(`does not match ${s.pattern}`);
+  }
+  if (typeof v === "number") {
+    if (s.minimum !== undefined && v < s.minimum) bad(`below minimum ${s.minimum}`);
+    if (s.exclusiveMinimum !== undefined && v <= s.exclusiveMinimum) bad(`not above ${s.exclusiveMinimum}`);
+  }
+  if (Array.isArray(v)) {
+    if (s.minItems !== undefined && v.length < s.minItems) bad(`fewer than minItems ${s.minItems}`);
+    if (s.maxItems !== undefined && v.length > s.maxItems) bad(`more than maxItems ${s.maxItems}`);
+    if (s.items) for (const [i, item] of v.entries()) errs.push(...check(s.items as Schema, item, root, `${at}[${i}]`));
+  }
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    const o = v as Record<string, unknown>;
+    for (const k of s.required ?? []) if (!(k in o)) bad(`missing required "${k}"`);
+    const props = (s.properties ?? {}) as Record<string, Schema>;
+    for (const [k, sub] of Object.entries(props)) if (k in o) errs.push(...check(sub, o[k], root, `${at}.${k}`));
+    if (s.additionalProperties === false)
+      for (const k of Object.keys(o)) if (!(k in props)) bad(`unknown field "${k}"`);
+    else if (s.additionalProperties && typeof s.additionalProperties === "object")
+      for (const k of Object.keys(o)) if (!(k in props)) errs.push(...check(s.additionalProperties as Schema, o[k], root, `${at}.${k}`));
+  }
+  if (Array.isArray(s.allOf)) for (const sub of s.allOf) errs.push(...check(sub as Schema, v, root, at));
+  if (Array.isArray(s.anyOf) && !s.anyOf.some((sub) => !check(sub as Schema, v, root, at).length)) bad("matches no anyOf branch");
+  if (s.not && !check(s.not as Schema, v, root, at).length) bad("matches forbidden schema");
+  if (s.if !== undefined) {
+    const then = !check(s.if as Schema, v, root, at).length;
+    if (then && s.then) errs.push(...check(s.then as Schema, v, root, at));
+    if (s.else && !then) errs.push(...check(s.else as Schema, v, root, at));
+  }
+  return errs;
+}
+const schemaErrs = (schema: any, v: unknown) => check(schema, v, schema);
+
+const node = (over: Record<string, unknown>) => ({
+  id: "a", title: "A", prompt: "do it", input: { files: [] },
+  output: { files: ["a.md"], summary: true }, ...over,
+});
+const allKindsGraph = {
+  $schema: "../../docs/schemas/graph.schema.json",
+  name: "demo", goal: "ship it", version: 1,
+  nodes: [
+    node({ id: "start" }),
+    node({ id: "gate", kind: "condition", prompt: "", input: { files: ["a.md"] },
+      output: { files: [], summary: true },
+      condition: { routes: [{ name: "yes-route", description: "yes" }, { name: "no-route", description: "no" }], default: "yes-route" } }),
+    node({ id: "left", input: { files: ["a.md"] }, output: { files: ["left.md"], summary: true }, mounts: [{ path: "/tmp/example-data", mode: "ro", why: "needs the example dataDir" }] }),
+    node({ id: "right", input: { files: ["a.md"] }, output: { files: ["right.md"], summary: true } }),
+    node({ id: "merge", kind: "join", prompt: "", input: { files: [] }, output: { files: [], summary: true }, join: { mode: "pick-one", pickBy: "agent", criteria: "smallest diff" } }),
+    node({ id: "review", kind: "milestone", prompt: "", input: { files: [] }, output: { files: [], summary: true } }),
+  ],
+  edges: [
+    { from: "start", to: "gate", label: "x" },
+    { from: "gate", to: "left", label: "x", route: "yes-route" },
+    { from: "gate", to: "right", label: "x", route: "no-route" },
+    { from: "left", to: "merge", label: "x" },
+    { from: "right", to: "merge", label: "x" },
+    { from: "merge", to: "review", label: "x" },
+  ],
+};
+
+describe("JSON schemas vs code", () => {
+  it("are draft 2020-12 and parse", () => {
+    for (const s of [graphSchema, hooksSchema]) expect(s.$schema).toBe("https://json-schema.org/draft/2020-12/schema");
+  });
+
+  it("graph schema lists exactly the node kinds in validate.ts/types.ts", () => {
+    const kinds = graphSchema.$defs.node.properties.kind.enum;
+    expect(kinds).toEqual(["agent", "condition", "join", "milestone", "subgraph"]);
+    const validate = src("./validate.ts");
+    for (const k of kinds) expect(validate).toContain(`"${k}"`);
+    expect(src("./types.ts")).toContain(`export type NodeKind = ${kinds.map((k: string) => `"${k}"`).join(" | ")}`);
+    expect(src("./validate.ts")).toContain('kind must be one of "agent", "condition", "join", "milestone", "subgraph"');
+  });
+
+  it("hooks schema lists exactly the events in hooks.ts", () => {
+    const events = Object.keys(hooksSchema.properties.events.properties);
+    const m = /export type HookEvent = ([^;]+);/.exec(src("../server/engine/hooks.ts"));
+    expect(m).not.toBeNull();
+    expect(events).toEqual([...m![1].matchAll(/"([^"]+)"/g)].map((x) => x[1]));
+  });
+
+  it("accepts a minimal valid graph (schema + validateGraph agree)", () => {
+    const g = {
+      name: "t", goal: "g", version: 1,
+      nodes: [node({}), node({ id: "b", input: { files: ["a.md"] }, output: { files: ["b.md"], summary: true } })],
+      edges: [{ from: "a", to: "b", label: "x" }],
+    };
+    expect(schemaErrs(graphSchema, g)).toEqual([]);
+    expect(validateGraph(g).ok).toBe(true);
+  });
+
+  it("accepts validator-optional forms: a join without join, and a condition with check: null", () => {
+    // join optional in validate.ts (runtime defaults to merge-all); check:null allowed (only check != null is forbidden on conditions).
+    const joinNoSpec = {
+      name: "t", goal: "g", version: 1,
+      nodes: [
+        node({ id: "a" }),
+        node({ id: "b1", input: { files: ["a.md"] }, output: { files: ["b1.md"], summary: true } }),
+        node({ id: "b2", input: { files: ["a.md"] }, output: { files: ["b2.md"], summary: true } }),
+        node({ id: "j", kind: "join", prompt: "", input: { files: ["b1.md", "b2.md"] }, output: { files: [], summary: true } }),
+      ],
+      edges: [
+        { from: "a", to: "b1", label: "x", fork: true }, { from: "a", to: "b2", label: "x", fork: true },
+        { from: "b1", to: "j", label: "x" }, { from: "b2", to: "j", label: "x" },
+      ],
+    };
+    expect(schemaErrs(graphSchema, joinNoSpec)).toEqual([]);
+    expect(validateGraph(joinNoSpec).ok).toBe(true);
+
+    const condCheckNull = {
+      name: "t", goal: "g", version: 1,
+      nodes: [
+        node({ id: "a" }),
+        node({ id: "gate", kind: "condition", prompt: "", input: { files: [] },
+          output: { files: [], summary: true, check: null },
+          condition: { routes: [{ name: "yes-route", description: "yes" }, { name: "no-route", description: "no" }], default: "yes-route" } }),
+      ],
+      edges: [{ from: "a", to: "gate", label: "x" }],
+    };
+    expect(schemaErrs(graphSchema, condCheckNull)).toEqual([]);
+    expect(validateGraph(condCheckNull).ok).toBe(true);
+  });
+
+  it("accepts one node of every kind structurally", () => {
+    expect(schemaErrs(graphSchema, allKindsGraph)).toEqual([]);
+    // The topology above is only a schema sample; conditions/forks have graph-wide
+    // rules validateGraph owns. The mount path must be validator-safe too:
+    expect(validateGraph(allKindsGraph).ok).toBe(false); // left/right are not fork branches feeding a join
+  });
+
+  it("rejects shape errors the validator also rejects", () => {
+    const bad = structuredClone(allKindsGraph);
+    bad.nodes[0].output.files = []; // agent with no outputs
+    (bad.nodes[2] as any).join = { mode: "merge-all" }; // join spec on an agent
+    ((bad.nodes[1] as any).condition.routes[0] as any).exitCodes = [0]; // removed route field
+    expect(schemaErrs(graphSchema, bad).join("\n")).toMatch(/minItems|forbidden|unknown field/);
+    expect(validateGraph(bad).ok).toBe(false);
+  });
+
+  it("accepts a valid hooks.json sample and rejects a handler with neither command nor url", () => {
+    const ok = { $schema: "../docs/schemas/hooks.schema.json", events: {
+      node_start: [{ command: "echo start" }],
+      node_done: [{ url: "https://example.invalid/hook", timeoutMs: 5000 }],
+      tool_pre: [{ command: "check.sh", timeoutMs: 500 }],
+    } };
+    expect(schemaErrs(hooksSchema, ok)).toEqual([]);
+    const bad = { events: { node_failed: [{ timeoutMs: 10 }] } };
+    expect(schemaErrs(hooksSchema, bad).length).toBeGreaterThan(0);
+  });
+});

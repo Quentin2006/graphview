@@ -1,7 +1,8 @@
 // Engine-owned git operations. Lane clones commit locally and publish only via host-side fetch.
 import { existsSync } from "node:fs";
 import { execFile } from "node:child_process";
-import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
@@ -161,7 +162,13 @@ export async function ensureGraphBranch(args: {
     return { ok: true, branch, head: existing ?? head, created: false, dirty };
   }
   const created = await runner(["branch", branch, head], hostRepo);
-  if (!created.ok) return fail(gitError(["branch", branch, head], hostRepo, created));
+  if (!created.ok) {
+    // Two Run starts can race between the check above and this create; losing the
+    // race is fine as long as the other starter's branch is now there.
+    const existing = await revParse(branch, hostRepo, runner);
+    if (existing) return { ok: true, branch, head: existing, created: false, dirty };
+    return fail(gitError(["branch", branch, head], hostRepo, created));
+  }
   return { ok: true, branch, head, created: true, dirty };
 }
 
@@ -313,12 +320,16 @@ export async function commitAll(args: {
 }
 
 /**
- * Create a checkpoint commit object from the lane tree WITHOUT touching index,
- * worktree or HEAD (`git stash create`): the sha is a rewind target that
- * preserves staged/unstaged state exactly (restart-resume contract), unlike
- * commitAll which advances the branch. Clean tree records HEAD. The created
- * commit is dangling (unreachable) until a rewind references it — a later
- * `git gc` may prune it; v1 accepts that lifetime bound.
+ * Create a checkpoint commit object from the lane tree WITHOUT touching the
+ * real index, worktree or HEAD: a temporary index (GIT_INDEX_FILE in the git
+ * dir) seeded from HEAD, `git add -A`, then `git write-tree` + `commit-tree`.
+ * The tree therefore captures tracked changes AND untracked (non-ignored)
+ * files, so a later rewindLane restores a faithful snapshot instead of
+ * `clean -fd`-deleting files that predated the attempt. Ignored files stay
+ * out (add -A respects ignore rules), matching clean's keep-ignored rule.
+ * A tree identical to HEAD's records HEAD. The created commit is dangling
+ * (unreachable) until a rewind references it — a later `git gc` may prune
+ * it; v1 accepts that lifetime bound.
  */
 export async function createCheckpointCommit(args: {
   laneDir: string; message: string; runner?: GitRunner;
@@ -331,21 +342,43 @@ export async function createCheckpointCommit(args: {
   if (!name.ok || !name.stdout.trim() || !email.ok || !email.stdout.trim()) {
     return fail("git identity is not configured (set user.name and user.email)");
   }
-  const argv = ["stash", "create", "-m", message];
-  const created = await runner(argv, laneDir, undefined, { lane: true });
-  if (!created.ok) return fail(gitError(argv, laneDir, created));
-  const sha = created.stdout.trim();
-  if (sha) return { ok: true, sha };
   const head = await revParse("HEAD", laneDir, runner, true);
   if (!head) return fail(`Cannot resolve HEAD in ${laneDir}.`);
-  return { ok: true, sha: head };
+  const gitDir = await runner(["rev-parse", "--absolute-git-dir"], laneDir, undefined, { lane: true });
+  if (!gitDir.ok || !gitDir.stdout.trim()) return fail(gitError(["rev-parse", "--absolute-git-dir"], laneDir, gitDir));
+  const indexFile = join(gitDir.stdout.trim(), `graphview-checkpoint-index-${randomUUID()}`);
+  const env = { GIT_INDEX_FILE: indexFile };
+  try {
+    for (const argv of [["read-tree", head], ["add", "-A"]] as const) {
+      const result = await runner([...argv], laneDir, env, { lane: true });
+      if (!result.ok) return fail(gitError([...argv], laneDir, result));
+    }
+    const treeResult = await runner(["write-tree"], laneDir, env, { lane: true });
+    if (!treeResult.ok) return fail(gitError(["write-tree"], laneDir, treeResult));
+    const tree = treeResult.stdout.trim();
+    if (!tree) return fail(`Cannot create checkpoint tree in ${laneDir}.`);
+    const headTree = await runner(["rev-parse", `${head}^{tree}`], laneDir, undefined, { lane: true });
+    if (!headTree.ok) return fail(gitError(["rev-parse", `${head}^{tree}`], laneDir, headTree));
+    if (tree === headTree.stdout.trim()) return { ok: true, sha: head };
+    const argv = ["commit-tree", tree, "-p", head, "-m", message];
+    const created = await runner(argv, laneDir, undefined, { lane: true });
+    if (!created.ok) return fail(gitError(argv, laneDir, created));
+    const sha = created.stdout.trim();
+    if (!sha) return fail(`Cannot create checkpoint commit in ${laneDir}.`);
+    return { ok: true, sha };
+  } finally {
+    await rm(indexFile, { force: true }).catch(() => {});
+    await rm(`${indexFile}.lock`, { force: true }).catch(() => {});
+  }
 }
 
 /**
  * Rewind a lane worktree to a checkpoint commit: reset --hard, then clean -fd.
- * Untracked files are deleted; ignored files (e.g. node_modules installed in the
- * clone) survive, so a retry does not pay a reinstall. Lane-sanitised like every
- * other lane op here (config scrubbed first, lane runner flags).
+ * Files untracked at checkpoint time are in the checkpoint tree, so reset
+ * restores them; untracked files created since are deleted. Ignored files
+ * (e.g. node_modules installed in the clone) survive, so a retry does not
+ * pay a reinstall. Lane-sanitised like every other lane op here (config
+ * scrubbed first, lane runner flags).
  */
 export async function rewindLane(args: {
   laneDir: string; sha: string; runner?: GitRunner;
@@ -447,6 +480,56 @@ export async function syncRemoteBranch(args: {
   }
   const updated = await advanceBranch(hostRepo, ref, before, tip, runner);
   return updated.ok ? updated : { ok: true, sha: tip, warning: `Merged on GitHub, but the local base was not updated. ${updated.error}` };
+}
+
+/** Run refs live under refs/graphview/runs/<graph>/..., outside every cleanup prefix deleteGraphBranches touches. */
+export const runRefPrefix = (graph: string): string => `refs/graphview/runs/${cleanRef(graph)}/`;
+
+export interface RunRef { graph: string; runId: string; node: string; ref: string }
+
+/** Every preserved run ref of one graph, oldest ref name first (callers order by their own rule). */
+export async function listRunRefs(hostRepo: string, graph: string, runner: GitRunner = systemGitRunner): Promise<RunRef[]> {
+  const prefix = runRefPrefix(graph);
+  const listed = await runner(["for-each-ref", "--format=%(refname)", prefix], hostRepo);
+  if (!listed.ok) throw new Error(gitError(["for-each-ref"], hostRepo, listed));
+  return listed.stdout.split("\n").map((l) => l.trim()).filter(Boolean).flatMap((ref) => {
+    const rest = ref.slice(prefix.length).split("/");
+    return rest.length === 2 ? [{ graph: cleanRef(graph), runId: rest[0]!, node: rest[1]!, ref }] : [];
+  });
+}
+
+/**
+ * Preserve one accepted node tree under refs/graphview/runs/<graph>/<runId>/<node>.
+ * Ids are validated here (they become ref path segments): a bad id is an error, never a ref.
+ * Best-effort by contract: the caller turns a failure into a run note, never a failed submit.
+ */
+export async function preserveRef(args: {
+  hostRepo: string; graph: string; runId: string; node: string; sha: string; runner?: GitRunner;
+}): Promise<{ ok: true; ref: string } | ErrorResult> {
+  const { hostRepo, graph, runId, node, sha, runner = systemGitRunner } = args;
+  if (!/^[0-9a-f]{40,64}$/.test(sha)) return fail(`preserveRef: sha ${JSON.stringify(sha)} is not a hex commit id`);
+  const ref = `${runRefPrefix(graph)}${cleanRef(runId)}/${cleanRef(node)}`;
+  const set = await runner(["update-ref", ref, sha], hostRepo);
+  if (!set.ok) return fail(gitError(["update-ref", ref], hostRepo, set));
+  return { ok: true, ref };
+}
+
+/** Delete every preserved run ref of one graph (graph delete). */
+export async function pruneRunRefs(args: {
+  hostRepo: string; graph: string; runner?: GitRunner;
+}): Promise<{ ok: true; deleted: string[] } | ErrorResult> {
+  const { hostRepo, graph, runner = systemGitRunner } = args;
+  const prefix = runRefPrefix(graph);
+  const listed = await runner(["for-each-ref", "--format=%(refname)", prefix], hostRepo);
+  if (!listed.ok) return fail(gitError(["for-each-ref"], hostRepo, listed));
+  const deleted: string[] = [];
+  const warnings: string[] = [];
+  for (const ref of listed.stdout.split("\n").map((l) => l.trim()).filter(Boolean)) {
+    const removed = await runner(["update-ref", "-d", ref], hostRepo);
+    if (removed.ok) deleted.push(ref);
+    else warnings.push(`Kept ${ref}: ${removed.stderr.trim() || removed.stdout.trim()}`);
+  }
+  return warnings.length ? fail(warnings.join("\n")) : { ok: true, deleted };
 }
 
 /** Delete all graph-owned refs (branches and durable fetch refs) on the host. */

@@ -1,4 +1,4 @@
-# Container isolation, lanes and per-node PRs — implementation specification
+# Container isolation, lanes and the graph PR — implementation specification
 
 This document is the contract for the `agent-container-isolation` change. It is written so that
 independent implementers (schema/validation, Podman module, git-flow module, two engine passes,
@@ -33,66 +33,136 @@ The sections below are the specification. Where the implementation deliberately 
   their behavior follows from the rootless `podman run` mount and the Finish implementation.
 * **Milestone legacy compatibility:** `scope: "working-tree"` is ignored by graph-PR milestones;
   the old commit-tool candidate logic remains only for replaying pre-existing run states.
-  `approve: false` still gates the final graph-PR merge through the inbox.
+  `approve` is a removed field (`loadGraph` drops it); the `mergeNeedsApproval` run setting alone
+  decides whether the graph-PR merge waits for the user in the inbox.
+* **No per-node PRs, reviewer rounds or `GraphNode.review`:** sequential lane-mates share one lane
+  clone and lane branch (`gv/<graph>/l/<lane>`); a terminal lane head merges into `gv/<graph>/main`
+  on the host. The only PR is the single graph PR recorded as `GraphPrInfo` (`LiveRunState.graphPr`),
+  opened/merged by a milestone. `review` is in `REMOVED_NODE_FIELDS` in `validate.ts` (new proposals
+  using it are rejected; `loadGraph` deletes it from old files), and the removed per-node review
+  settings are not run settings: the engine settings parser silently ignores and strips them.
+  `submit_review` (in `run.ts`) is unrelated: it is the read-only host-gate reviewer that returns
+  `allow`/`deny` for one risky host command, available only inside a host-review conversation.
+
+## Dependency cache (host lanes, E1 / BUG-6)
+
+Host-isolation lanes no longer each pay a full install. When a host lane is prepared
+(`prepareNodeLane` in `run.ts`, after inputs are merged) and has no complete
+`node_modules` (a tree stamped with a marker naming the current hash — see Hit),
+the engine calls `ensureLaneDeps` (`app/src/server/engine/deps-cache.ts`):
+
+* Key: `sha256` over every directory with both `package.json` and
+  `package-lock.json` governing the lane (the root and first-level subdirs such as
+  `app/` — a lone lockfile with no matching `package.json` participates in nothing);
+  entries live in `<dataDir>/deps/<hash>/` with a `.complete` marker naming the hash.
+  Changing a lockfile (or `package.json`) is a different key, so stale entries are
+  simply never read again. The key also mixes in the Node version, since native
+  deps differ across it. A cache entry is trusted only when its marker names its
+  own hash and every expected tree is present.
+* Hit: `node_modules` trees are **copied** from the entry into the lane, each via a
+  temp dir under `<dataDir>/deps/.lane-tmp/` (outside the lane, so a leftover can
+  never be picked up by `git add -A`) renamed into place, so an interrupted copy
+  never leaves a partial tree behind. All copies use `verbatimSymlinks: true`:
+  relative links inside `node_modules` (`.bin/*`, workspace links) stay relative
+  and resolve inside the destination tree — without it, `fs.cp` rewrites them to
+  absolute paths into the source lane/cache entry, which break when that source
+  is removed or pruned. Copies, not the legacy fork path's symlinks
+  (`linkDeps`): lane commits use plain `git add -A`, which would record an outside
+  symlink as a change, and a shared symlink would let one lane's install mutate the
+  others. A lane tree counts as ready only with the completion marker stamped after
+  a full install/copy into it, naming the current hash.
+* Miss: `npm ci` runs once per governing manifest dir (e.g. in `app/`) under a
+  cross-process file lock (`<hash>.lock`, so concurrent lanes cannot corrupt or
+  duplicate the entry — readers copy under it too, and prune skips locked entries).
+  The install runs in a staging dir sibling to the manifest dir (only
+  `package.json`/`package-lock.json`/`.npmrc` are copied in) and its
+  `node_modules` is swapped into the lane only after the install succeeds, so a
+  failed install — `npm ci` wipes its target's `node_modules` first — leaves the
+  lane's existing deps intact. The installed trees are then copied to a cache
+  publish staging dir (`<hash>.tmp-…`), stamped with the `.complete` marker, and
+  atomically renamed into `<dataDir>/deps/<hash>/`. Failures are best-effort —
+  prep never blocks on them and the agent can install itself. Other
+  managers/trees are left to the agent.
+* Sweep: every `ensureLaneDeps` call — including the "present" fast path for an
+  already-ready lane — first sweeps temp dirs older than an hour left by
+  hard-killed runs (cache publish stagings, lane-copy temps in
+  `<dataDir>/deps/.lane-tmp/`, and legacy lane-local / install-staging dirs).
+  Younger dirs, and publish stagings whose hash lock is held, are left alone.
+* Bound: after each publish, oldest entries are pruned down to 3 (skipping any in
+  use). Delete `<dataDir>/deps` any time to reset manually.
+
+Container lanes are unchanged: the cache is not mounted into containers because
+host-built `node_modules` may contain platform-specific binaries that do not run
+in the image, and a read-only mount would need container-fingerprint/mount changes
+in `podman.ts`. Container agents keep installing in their own clone.
+
+---
 
 ## 0. Scope and the agreed decisions (unchanged)
 
-A. **Isolation.** Every agent, command and join node runs in a rootless Podman container by
-default. Podman only; no Docker support. A node may set `isolation: "host"` (agent and command
-nodes only). The Architect chooses host isolation only when the task needs the real machine:
+A. **Isolation.** Every agent and join node runs in a rootless Podman container by
+default. Podman only; no Docker support. A node may set `isolation: "host"` (agent nodes only). The Architect chooses host isolation only when the task needs the real machine:
 desktop/Hyprland, `~/.config`, hardware. Conditions and milestones need no shell, so they do not
 run containers. Rootless root inside the container maps to the host user: agents have root, may
 `apt install` anything, and host files stay owned by the user.
 
 B. **Branch model.** Requires a git repo. A non-git project blocks the run with a message
-offering to initialize git. On first run the graph gets branch `gv/<graph>` from the current HEAD.
+offering to initialize git. On first run the graph gets branch `gv/<graph>/main` from the current HEAD.
 Uncommitted changes in the user's checkout are left out and a warning note is recorded in the run.
 The user's own checkout is never touched. The graph is split into **lanes**: maximal chains of
 nodes; a new lane starts at every divergence (a node with several children, or a node with several
 parents). Plain parallel siblings (not forks) get separate lanes. Each lane has its own directory
-under the engine data dir: `<graphview data>/lanes/<project hash>/<graph>/<lane>`. That directory
+under the per-project engine data dir (`~/.local/share/graphview/<project id>/`, i.e. `<dataDir>` below):
+`<dataDir>/lanes/<project hash>/<graph>/<lane>`. That directory
 is a git clone of the host repo (origin = host repo path), created by the engine on the host and
 checked out at the lane's base. It is bind-mounted into the lane container at the **same absolute
 path**, so file tools and prompts need no path translation. The container never sees the host
 repo: agents may use git freely in their clone and cannot push. All fetch/push between clone and
 host repo is engine-owned on the host. Sequential nodes in a lane share the lane container and
-clone. Each node works on branch `gv/<graph>/n/<node>`, starting from the up-to-date target
-branch. Target branch = `gv/<graph>`, or for nodes inside a fork `gv/<graph>/f/<branch-root>`.
-A node with several parents starts from the target branch after all parents have merged.
+clone. Sequential nodes in a lane share the lane branch `gv/<graph>/l/<lane>`; inside a fork the
+lane branch is `gv/<graph>/f/<branch-root>`. A node with several parents starts only after its
+parents' lane heads have been merged into its lane clone.
 
-C. **Per-node commit + PR + review + merge.** After `submit_output` passes (declared outputs exist,
-check passes inside the container), the engine auto-commits all changes in the clone with the
-user's git identity (message = node title + summary) and fetches the node branch into the host
-repo; opens a PR from the node branch into its target; runs a **reviewer**: a fresh agent
-conversation in the same container, given the node's prompt and contract, the diff and the check
-result. The reviewer must call `submit_review(verdict: "approve" | "changes", comments)`. On
-`changes`, the comments are sent to the node's agent conversation as a `[Graphview review]`
-message; the agent fixes, calls `submit_output` again, and the loop repeats. Max rounds =
-setting `reviewRounds` (default 3); if still not approved, the node fails into the inbox. Merges
-happen on approval: fast-forward when possible, else a merge commit. On conflict, the node agent
-is asked to merge the target into its branch and resubmit. Command nodes commit and merge without
-review (skip the commit when nothing changed). New optional GraphNode field `review?: boolean`
-(agent nodes only, default true) lets the Architect skip review on trivial nodes. PR backend
-setting `prBackend: "auto" | "github" | "local"`, default auto. `github` = when origin is a GitHub
-remote and `gh auth status` succeeds: push gv branches to origin, `gh pr create`, `gh pr review`,
-`gh pr merge`, then fetch. `local` = a PR record in run state: title, body, base, head, diff stat,
-review rounds with comments, state. The run state records the PR for every node (number or local
-id, url for github, state, rounds) so the UI can show it.
+C. **Lane commits, then one graph PR at the milestone (no per-node PRs).** After `submit_output`
+passes (declared outputs exist, check passes inside the container), the engine auto-commits all
+changes in the lane clone with the user's git identity (message = `Graphview: <graph>/<node>` plus
+the node's summary) and fetches the lane branch into the host repo. Sequential lane-mates keep
+working on that same lane branch and clone; when a lane head is terminal (the node has no outgoing
+edges) the engine merges it into the graph branch `gv/<graph>/main` on the host (fast-forward when
+possible, else a merge commit). A non-terminal head is handed to the successor lane, whose inputs
+are merged into its clone before that node starts; a conflict there is deferred to the successor
+node to resolve, not to a reviewer. There is **no per-node PR, no per-node reviewer conversation
+and no review-round loop**, and `GraphNode` has no `review` field: `review` is a removed node field
+(`REMOVED_NODE_FIELDS` in `validate.ts`; new proposals using it are rejected and `loadGraph` deletes
+it from old graph files). Only a **milestone** delivers the graph: the milestone agent itself reviews
+the full graph diff (`gv/<graph>/main` against the base branch the graph started from) and finishes
+with `submit_output(files: [], summary, verdict)`. On `changes` the feedback raises the milestone
+into the inbox. On `approve` the engine opens or updates the one graph PR from `gv/<graph>/main`
+into the base branch and merges it — gated by the `mergeNeedsApproval` run setting, which parks a
+held Allow item in the inbox when on. PR backend setting `prBackend: "auto" | "github" | "local"`
+(default auto) selects how that single graph PR is handled: `github` = when origin is a GitHub
+remote and `gh auth status` succeeds, push the graph branch, `gh pr create`, `gh pr merge`, then
+fetch; `local` = merge the graph branch into the base directly on the host. The run state records
+that one graph PR per graph as `GraphPrInfo` (`backend`, `base`, `head`, `headSha`, `state`,
+and number/url for GitHub) on `LiveRunState.graphPr`, so the UI can show it. The `submit_review`
+tool is a different thing entirely: a read-only host-gate reviewer for risky host commands (see §6.3).
 
 D. **Forks and joins become branches.** A fork group creates `gv/<graph>/f/<root>` for each branch
 from the source's target branch at the fork point; each branch is its own lane and container.
-Branch nodes commit/PR/review/merge into their fork branch. merge-all joins merge every fork
-branch into the parent target; pick-one merges only the chosen one. The existing `pickBy`
-agent/user semantics stay. Conflicts go to the join's resolver agent, which runs in its own
-container on a clone. **Milestones become the graph PR**: they open or update the PR from
-`gv/<graph>` into the base branch the graph started from, run the same review loop, and merge into
-the base only after the user approves in the inbox (approve defaults to true for milestones in
-this model). The milestone `scope` option is dropped or ignored; document how old graphs behave.
+Fork-lane heads are committed on their fork branch and integrated by the join (see C): merge-all
+joins merge every fork branch into the parent target; pick-one merges only the chosen one. The
+existing `pickBy` agent/user semantics stay. Conflicts go to the join's resolver agent, which runs
+in its own container on a clone. **Milestones are the graph PR** (see C): the milestone reviews the
+graph diff and, on approval, the engine opens or updates the single PR from `gv/<graph>/main` into
+the base branch and merges it only after the user approves in the inbox (when `mergeNeedsApproval`
+is on). A milestone has no options: the old `scope`/`approve` fields are removed fields, dropped by
+`loadGraph` from old graphs.
 
 E. **Container image.** `.graph/Dockerfile` in the project if present, else bundled
-`app/docker/Dockerfile`, based on `debian:stable-slim` with git, curl, ca-certificates,
+`app/docker/Dockerfile`, based on `debian:stable-slim` pinned by `@sha256:` digest with git, curl, ca-certificates,
 build-essential, python3, python3-pip, python3-venv, Node LTS + npm, ripgrep, jq, iproute2 (for
-`ss`), procps. Images tagged by content hash, built lazily with `podman build`, cached. The image
+`ss`), procps. Debian's PEP 668 marker (`EXTERNALLY-MANAGED`) is removed so plain `pip install`
+works in a lane; `python3-venv` remains available for isolated environments. The bundled image is multi-arch: the Node tarball follows the build architecture (amd64 → x64, arm64 → arm64, via `TARGETARCH` with a `dpkg` fallback) and is verified against `SHASUMS256.txt` (`sha256sum -c`) before extraction. Images tagged by content hash, built lazily with `podman build`, cached. The image
 is rebuilt when a merged commit changes `.graph/Dockerfile`, and a lane's container is recreated
 at its next node start (the clone persists; running processes are lost). Nothing is automatic
 about Dockerfile edits: a node that finds a needed tool may add it to `.graph/Dockerfile` itself,
@@ -115,8 +185,8 @@ a host port is in use (e.g. after a reboot Podman reuses a remembered number ano
 took), the engine removes and recreates that container from the same image and clone, records a
 short note in the run (not a failure), and retries the recreate at most twice before failing the
 node with a clear message. The node prompt tells agents to serve web apps on `0.0.0.0` on one of
-the published ports. `sleep infinity` as PID 1 (or `--init`). Every agent bash call, check command
-and command-node command runs via `podman exec`, with timeouts; abort kills the exec. Containers
+the published ports. `sleep infinity` as PID 1 (or `--init`). Every agent bash call and check
+command runs via `podman exec`, with timeouts; abort kills the exec. Containers
 survive Graphview restarts and are reattached by label; containers whose graph no longer exists
 are reaped at startup. Containers stay up when a graph pauses, fails or finishes running. They
 are stopped and removed, and lane dirs deleted (all commits already live in the host repo), only
@@ -126,17 +196,22 @@ G. **Graph finish state.** Add a `finished` graph status. Finish (allowed when n
 first if needed) stops/removes all the graph's containers, deletes lane dirs and marks the graph
 finished. Finished graphs appear at the very bottom of the sidebar with struck-through titles.
 Reopen returns the graph to its previous non-running status; lanes are recreated from the gv
-branches on the next run. Routes: `POST /api/projects/:pid/graphs/:name/finish` and
+branches on the next run. Run (and the Architect's `resume_run`) refuses a finished graph: Reopen
+is the only way out of `finished`, so `finishedAt`/`previousStatus` are cleared in one place.
+Routes: `POST /api/projects/:pid/graphs/:name/finish` and
 `POST /api/projects/:pid/graphs/:name/reopen`, matching `app.ts` style.
 
 H. **Command gates.** Inside containers there is no command classification at all: no git block,
 no hold, no outside-write check, no per-graph lock (each lane has its own clone, dependencies and
 ports). Host-isolation nodes keep today's `classify()` and lock behavior unchanged. File tools
 (read/write/edit) run in the server process; for container nodes they are confined to the lane
-clone plus mounts (read: all, write/edit: clone + rw mounts), for host nodes as today.
+clone plus mounts (read: all, write/edit: clone + rw mounts), for host nodes as today. The roots
+follow the graph while a node runs: editing its mounts (the `edit_graph`/save path through
+`syncGraph`) or re-resolving the lane's mounts on an exec refreshes them, so a removed `rw` mount
+stops being writable and an added one becomes readable without restarting the node.
 
 I. **Mounts.** `NodeMount { path, mode: "ro" | "rw", why }`, optional `mounts?: NodeMount[]` on
-agent, command and join nodes, at most 10. Path rules and the proposal-diff highlight as specified
+agent and join nodes, at most 10. Path rules and the proposal-diff highlight as specified
 below.
 
 J. **Container inspection API.** Per-lane container status, image, current node, process list
@@ -152,12 +227,14 @@ podman`, Debian/Ubuntu `sudo apt install podman`, Fedora `sudo dnf install podma
 install podman && podman machine init && podman machine start`, plus rootless subuid/subgid hint).
 Host-only graphs still run.
 
-L. **Settings.** `prBackend`, `reviewRounds` (1..5, default 3), `reviewModel` (model ref or null =
-default node model), in `GET`/`PUT /settings`.
+L. **Settings.** `prBackend` (backend for the single graph PR, see C) and `hostReview`
+(`"ask" | "auto"`: how a risky host command escalates — to the user, or to the read-only host-gate
+auto-reviewer first), in `GET`/`PUT /settings`. There are no per-node reviewer settings.
 
 M. **Architect prompt** explains the container default and when to use host isolation; lanes
-(overlap rule now prevents merge conflicts rather than corruption: keep it); per-node auto PR,
-review and merge (no separate review nodes; `review:false` for trivial); mounts with least
+(overlap rule now prevents merge conflicts rather than corruption: keep it); lane commits and
+terminal-lane merges into the graph branch are built in, and there are no per-node PRs or reviewer
+rounds (the milestone reviews the whole graph; do not create separate review nodes); mounts with least
 privilege; `.graph/Dockerfile` and the environment-node pattern; published ports; milestones as
 the graph PR; no secrets in Dockerfile, use `.graph/container.env`. Hard rules stay in the prompt;
 detailed guidance later moves into a built-in Architect-only skill.
@@ -178,36 +255,37 @@ processes dying on Finish; clone files owned by host user.
 export interface NodeMount { path: string; mode: "ro" | "rw"; why: string }
 export type Isolation = "container" | "host";
 ```
-`GraphNode` gains all three optional fields:
-`isolation?: Isolation` (agent + command only, default `"container"`),
-`review?: boolean` (agent only, default `true`; ignored on command),
-`mounts?: NodeMount[]` (agent, command, join; max 10).
+`GraphNode` gains two optional fields:
+`isolation?: Isolation` (agent only, default `"container"`),
+`mounts?: NodeMount[]` (agent and join; max 10).
+There is no `review` field on `GraphNode` (see §1.4).
 `GraphEdge.fork` keeps its name but now means a git branch/lane, not a detached worktree.
 
 ### 1.2 `app/src/shared/runstate.ts`
 
-`GraphStatus` gains `"finished"`. New exported types: `NodeIsolation`, `PrState`
-(`"open" | "approved" | "merged" | "closed"`), `ReviewRound`, `NodePrRecord`,
-`LaneInfo`. `LiveNode` gains optional `isolation`, `lane`, `pr`, `reviewRounds`,
-`reviewRequested`. `LiveRunState` gains optional `lanes: Record<string, LaneInfo>`,
-`notes: string[]`, `finishedAt`, `previousStatus`.
+`GraphStatus` gains `"finished"`. New exported types: `NodeIsolation`, `LaneInfo` and
+`GraphPrInfo` (`backend: "local" | "github"`, `base`, `head`, `headSha`,
+`state: "open" | "merged"`, optional PR `number`/`url`) — the single current graph PR, not a
+per-node record. `LiveNode` gains optional `isolation` and `lane`. `LiveRunState` gains optional
+`lanes: Record<string, LaneInfo>`, `graphPr: GraphPrInfo`, `notes: string[]`, `finishedAt`,
+`previousStatus`.
 
 ### 1.3 `app/src/shared/settings.ts`
 
-New exported types/constants: `PrBackend`, `PR_BACKENDS`, `DEFAULT_REVIEW_ROUNDS = 3`,
-`MIN_REVIEW_ROUNDS = 1`, `MAX_REVIEW_ROUNDS = 5`, `IsolationSettings` (`prBackend`,
-`reviewRounds`, `reviewModel`), `PodmanStatus`. `SettingsView` extends
-`Partial<IsolationSettings>` (optional on the wire for older servers/test fakes; the updated
-settings API always sends all three, defaulted) and has optional `podmanAvailable`;
-`SettingsPatch` extends `Partial<IsolationSettings>`.
+New exported types/constants: `PrBackend`, `PR_BACKENDS`, `HostReview`, `HOST_REVIEWS`
+(`"ask" | "auto"` — see §0.C), `IsolationSettings` (`prBackend`, `hostReview`), `PodmanStatus`.
+`SettingsView` extends `Partial<IsolationSettings>` (optional on the wire for older servers/test
+fakes; the updated settings API always sends both, defaulted) and has optional `podmanAvailable`;
+`SettingsPatch` extends `Partial<IsolationSettings>`. `RunSettings` has no per-node review keys.
 
 ### 1.4 Validation rules to add (schema/validation implementer)
 
 In `app/src/shared/validate.ts`, using the existing `checkShape` shape checks:
 
-* `isolation`: allowed only on `agent` and `command`; must be `"container"` or `"host"`.
-* `review`: allowed only on `agent`; must be a boolean.
-* `mounts`: allowed only on `agent`, `command`, `join`; an array of at most 10 objects, each:
+* `isolation`: allowed only on `agent`; must be `"container"` or `"host"`.
+* `review`: a removed node field — it is in `REMOVED_NODE_FIELDS`, so a new proposal using it is
+  rejected, and `loadGraph` deletes it from old graph files. (No replacement field exists.)
+* `mounts`: allowed only on `agent` and `join`; an array of at most 10 objects, each:
   * `path`: non-empty string; either starts with `/` or starts with `~/`; no NUL; no `..`
     segment (`split(/[\\/]/).includes("..")`); after expanding `~` to the host home, must not
     equal `/`, `~`, the home dir itself, nor any of
@@ -233,9 +311,11 @@ In `app/src/shared/validate.ts`, using the existing `checkShape` shape checks:
 
 * `projectHash` = `projectId(projectDir)` from `engine/paths.ts` (16 hex chars).
 * `shortProjectHash` = first 8 chars of `projectHash`.
-* `gvBranch(graph)` = `gv/<graph>`.
+* `gvBranch(graph)` = `gv/<graph>/main` (the logical target the lanes module names `gv/<graph>`
+  is normalized to this by the engine when calling git — see Implementation notes).
 * `targetBranch(graph, forkRoot?)` = `gv/<graph>/f/<forkRoot>` when inside a fork, else `gvBranch(graph)`.
-* `nodeBranch(graph, nodeId)` = `gv/<graph>/n/<nodeId>`.
+* `laneBranch(graph, laneId)` = `gv/<graph>/l/<laneId>` (sequential lane-mates share it; there is
+  no per-node branch).
 * `forkBranch(graph, rootId)` = `gv/<graph>/f/<rootId>`.
 * `laneDir(dataDir, projectHash, graph, laneId)` = `<dataDir>/lanes/<projectHash>/<graph>/<laneId>`.
 * `containerName(shortProjectHash, graph, laneId)` = `gv-<shortProjectHash>-<graph>-<laneId>`.
@@ -299,12 +379,12 @@ repo must be a git repo, regardless of fork/milestone presence, because every no
 If not, the run is blocked with:
 `"Graph \"<graph>\" needs the project folder to be a git repository. Run 'git init' in <projectDir> and try again."`
 
-On first run (no `gv/<graph>` ref in the host repo):
+On first run (no `gv/<graph>/main` ref in the host repo):
 1. Verify HEAD exists (unborn HEAD is a clear error: commit something first).
 2. Record `baseCommit = rev-parse HEAD` and `baseBranch = symbolic-ref --short HEAD` in run state.
 3. Check `git status --porcelain` in the user's checkout; if non-empty, add a run note:
    `"Uncommitted changes in the user's checkout were left out of gv/<graph>."` Never touch them.
-4. `git branch gv/<graph> HEAD` on the host. Idempotent: if the branch already exists, reuse it.
+4. `git branch gv/<graph>/main HEAD` on the host. Idempotent: if the branch already exists, reuse it.
 5. For every fork group, at the fork point create `gv/<graph>/f/<root>` from the source node's
    target branch (see §7).
 
@@ -440,8 +520,8 @@ least one recreate happened.
 
 `LaneHandle.exec`: `podman exec <name> ...cmd` with a timeout and abort. On timeout/abort, kill
 the exec via `podman exec` signal or remove the exec process; return `killed: true` and the tail
-of output (64 KiB, like `runShell`). Every agent bash call, check command and command-node command
-for container nodes goes through this method.
+of output (64 KiB, like `runShell`). Every agent bash call and check command for container
+nodes goes through this method.
 
 `inspect()`: `podman inspect --format` for status/image/labels, `podman top <ctr>` for processes,
 `podman exec <ctr> ss -ltnpH` for listening sockets (parse `LISTEN <addr:port> ... users:(("name",pid=..))`
@@ -480,13 +560,9 @@ export function ensureGraphBranch(args: {
 }): Promise<{ ok: true; branch: string; head: string; created: boolean; dirty: boolean }
           | { ok: false; error: string }>;
 
-export function createLaneClone(args: {
-  hostRepo: string; laneDir: string; branch: string; runner?: GitRunner;
-}): Promise<{ ok: true; dir: string } | { ok: false; error: string }>;
-
-export function startNodeBranch(args: {
-  hostRepo: string; laneDir: string; graph: string; node: string; target: string; runner?: GitRunner;
-}): Promise<{ ok: true; branch: string; base: string } | { ok: false; error: string }>;
+export function attachLaneClone(args: {
+  hostRepo: string; laneDir: string; branch: string; from: string; runner: GitRunner; reattach?: boolean;
+}): Promise<{ ok: true } | { ok: false; error: string }>;
 
 export function commitAll(args: {
   laneDir: string; message: string; runner?: GitRunner;
@@ -503,17 +579,6 @@ export function mergeIntoTarget(args: {
   | { ok: false; conflicted: string[]; error: string }
 >;
 
-export function createForkBranch(args: {
-  hostRepo: string; graph: string; root: string; from: string; runner?: GitRunner;
-}): Promise<{ ok: true; branch: string; sha: string } | { ok: false; error: string }>;
-
-export function mergeForkBranches(args: {
-  hostRepo: string; target: string; branches: string[]; runner?: GitRunner;
-}): Promise<
-  { ok: true; merged: string[]; sha: string }
-  | { ok: false; merged: string[]; conflicted: string[]; error: string }
->;
-
 export function deleteGraphBranches(args: {
   hostRepo: string; graph: string; runner?: GitRunner;
 }): Promise<{ ok: true; deleted: string[] } | { ok: false; error: string }>;
@@ -522,17 +587,15 @@ export function deleteGraphBranches(args: {
 Semantics:
 
 * `ensureGraphBranch`: see §2.3; `created: false` on reuse, `dirty` from `git status --porcelain`.
-* `createLaneClone`: `git clone --no-local <hostRepo> <laneDir>` (so `origin` is the host repo
-  path and no hardlinks to the host objects), `git -C <laneDir> checkout -B <branch> origin/<branch>`
-  (fallback `git fetch origin <branch>` then `git checkout -B <branch> FETCH_HEAD`), configure
-  `user.name/email` locally from the host identity, `git remote set-url --push origin DISABLED`
-  and a `pre-push` hook that exits 1 (defense in depth: the container never sees the host repo,
-  but agents must not be able to push). Idempotent: if `<laneDir>/.git` exists, fetch and reset
-  to the branch instead of re-cloning; never delete uncommitted work.
-* `startNodeBranch`: in the lane clone, fetch host target, `git reset --hard origin/<target>`,
-  `git checkout -B gv/<graph>/n/<node>`, record the base sha. Called at the start of each node;
-  sequential nodes share the clone but always start from the up-to-date target. A multi-parent
-  node is only started after all parents merged into the target (enforced by the scheduler).
+* `attachLaneClone`: create (or reattach to) the lane clone on its lane branch
+  (`gv/<graph>/l/<lane>`, or `gv/<graph>/f/<root>` inside a fork) starting from `from`. The first
+  clone is `git clone --no-local <hostRepo> <laneDir>` (so `origin` is the host repo path and no
+  hardlinks to the host objects); then push is disabled (`git remote set-url --push origin
+  DISABLED` plus a `pre-push` hook that exits 1) and `user.name/email` are set locally from the
+  host identity. Idempotent: an existing clone is scrubbed and reused, never re-cloned over
+  uncommitted work. Called at the start of each node; sequential nodes share the clone and branch.
+  A multi-parent node's parents are merged into the lane clone before its conversation starts
+  (`mergeInLane`; conflicts are deferred to that node). There is no per-node branch.
 * `commitAll`: `git add -A` in the lane clone, `git diff --cached --quiet` ⇒ `nothing: true` and
   no commit; else `commit -m "<message>"` with the host identity, returns sha and changed paths.
 * `fetchToHost`: from the host repo, `git fetch <laneDir> <branch>` (lane clone as a path remote);
@@ -545,11 +608,11 @@ Semantics:
   to resolve). A pending `MERGE_HEAD` is detected on the next attempt and resumed, not restarted.
   On success, fetch back into each lane clone is the engine's job (via `fetchToHost` in reverse:
   `git -C laneDir fetch origin <target>`).
-* `createForkBranch`: `git branch <gv/<graph>/f/<root>> <from-sha>` on host, idempotent.
-* `mergeForkBranches`: sequentially `mergeIntoTarget` per branch; stop at first conflict,
-  return the list already merged plus conflicted paths.
-* `deleteGraphBranches`: delete all local refs matching `refs/heads/gv/<graph>` (including `/n/`,
-  `/f/` subbranches) and `refs/graphview/<graph>/*`; invoked by Finish after containers are gone.
+* `mergeInLane`: `git fetch origin <head>` in the lane clone, then `git merge --no-edit
+  FETCH_HEAD`, leaving the working tree and `MERGE_HEAD` for the resolver on conflict. Fork-branch
+  heads are merged this way into the join lane; there is no host-side fork merge.
+* `deleteGraphBranches`: delete all local refs matching `refs/heads/gv/<graph>` (including `/l/`
+  and `/f/` subbranches) and `refs/graphview/<graph>/*`; invoked by Finish after containers are gone.
   Never deletes the base branch or the user's branches.
 
 ---
@@ -564,32 +627,34 @@ export const systemGhRunner: GhRunner;
 export function detectGitHub(args: {
   hostRepo: string; prBackend: "auto" | "github" | "local"; runner?: GhRunner; gitRunner?: GitRunner;
 }): Promise<{ ok: true; use: boolean; owner?: string; repo?: string; reason?: string }>;
-export function pushBranch(args: { hostRepo: string; branch: string; runner?: GhRunner }): Promise<{ ok: true } | { ok: false; error: string }>;
+export function pushBranch(args: { hostRepo: string; branch: string; sha?: string; runner?: GitRunner }): Promise<{ ok: true } | { ok: false; error: string }>;
 export function createPr(args: {
   hostRepo: string; base: string; head: string; title: string; body: string; runner?: GhRunner;
 }): Promise<{ ok: true; number: number; url: string } | { ok: false; error: string }>;
-export function postReview(args: {
-  hostRepo: string; number: number; verdict: "approve" | "changes"; comments: string; runner?: GhRunner;
-}): Promise<{ ok: true } | { ok: false; error: string }>;
 export function mergePr(args: {
-  hostRepo: string; number: number; runner?: GhRunner;
+  hostRepo: string; number: number; expectedHead?: string; runner?: GhRunner;
 }): Promise<{ ok: true; sha: string } | { ok: false; error: string }>;
+export function findGraphPr(args: {
+  hostRepo: string; base: string; head: string; sha: string; runner: GhRunner;
+}): Promise<{ ok: true; pr?: GraphPullRequest } | { ok: false; error: string }>;
 ```
 `detectGitHub`: `prBackend === "local"` ⇒ `use: false`; `"github"` ⇒ require GitHub origin and
 `gh auth status`; `"auto"` ⇒ use GitHub only when both hold, else local. Origin detection via
 `git remote get-url origin` and regex for `github.com[: /]<owner>/<repo>(.git)?`. `gh` calls:
-`gh pr create --base <base> --head <head> --title <title> --body <body> --json number,url`,
-`gh pr review <number> --approve|--request-changes --body <comments>`, `gh pr merge <number>
---merge` (or `--squash`? spec says merge commit when not ff, so `--merge`), `gh pr view --json
-state,mergedAt` for post-merge fetch. Falling back to local mid-run is forbidden: the backend is
-decided once per run and recorded in each `NodePrRecord.backend`. Unit tests inject a fake `gh`.
+These functions serve only the single graph PR a milestone opens (§6.3): `gh pr create --base
+<base> --head <head> --title <title> --body <body>` (the PR number/URL are parsed from stdout),
+`gh pr merge <number> --merge` (with `--match-head-commit <expectedHead>` when the caller pins the
+reviewed head), `gh pr list`/`gh pr view` to find the graph PR and read its merge commit. There is
+no GitHub review step: the milestone's own verdict is the review. Falling back to local mid-run is
+forbidden: the backend is decided once per milestone submission and recorded in `GraphPrInfo.backend`.
+Unit tests inject a fake `gh`.
 
 ---
 
 ## 6. Engine pass 1 — run scheduler + node tools (`run.ts`)
 
 Key existing entry points to change: `classify()`, `runShell()`, `bashTool`, `submitOutput`,
-`commandTask`, `startJoin`, `startMilestone`, `startNodeSubmission`, `createRunTask`, `RunApi`.
+`startJoin`, `startMilestone`, `startNodeSubmission`, `createRunTask`, `RunApi`.
 
 ### 6.1 Isolation decision and lane assignment
 
@@ -598,16 +663,16 @@ default host isolation (`GV_TEST_HOST_ISOLATION=1`) or inject a fake container r
 the existing `run-*.test.ts` suites keep passing. Production default is container.
 
 For container nodes:
-1. Ensure `ensureGraphBranch`, `createLaneClone`, `analyzeLanes` ran (once per graph/run, results
+1. Ensure `ensureGraphBranch`, `attachLaneClone`, `analyzeLanes` ran (once per graph/run, results
    recorded in `RunDoc` durable fields: `lanes: Record<string, LaneRecord>`, `baseBranch`,
    `baseCommit`, `prBackend`, `notes`).
-2. `startNodeBranch` in the lane clone from the up-to-date target branch.
+2. `attachLaneClone` on the lane branch, then merge any parent lane heads into the clone (`mergeInLane`).
 3. `ensureImage` and compare hash to the lane's recorded image; if changed or container absent,
    `attachLaneContainer` by name (label check), else `startLaneContainer` with the union of mounts
    of all nodes in the lane (ro unless a node declares rw). Recreate on port-in-use per §3.5.
 4. Record `LaneInfo` in `LiveRunState.lanes` and `LiveNode.lane`/`isolation`.
-5. Node conversation `cwd` = lane clone absolute path. Agent bash, `node.output.check`, command-node
-   command and join checks use `LaneHandle.exec(["bash","-lc",command], { timeoutMs, signal, onOutput })`.
+5. Node conversation `cwd` = lane clone absolute path. Agent bash, `node.output.check` and
+   join checks use `LaneHandle.exec(["bash","-lc",command], { timeoutMs, signal, onOutput })`.
 
 For host-isolation nodes: use today's `classify()`, `runShell`, lock, projectDir cwd and file
 tools unchanged. Host nodes must not be assigned a lane container (they still get a `LaneInfo`
@@ -627,82 +692,81 @@ with `isolation: "host"` for file-tool confinement, but no container).
 * `submit_output` validation: declared outputs are checked in the lane clone (same absolute path,
   file tools see it). `check` runs via `podman exec` for container nodes.
 
-### 6.3 After `submit_output` passes — commit, PR, review, merge
+### 6.3 After `submit_output` passes — lane commit (no per-node PR or review)
 
-New durable signal/tool names (all additive):
+For ordinary (non-milestone) nodes there is no PR and no reviewer step. Submission in
+`submitOutput`, after validation and check, is (`afterNodeAccepted` / `publishLaneHead` in `run.ts`):
 
-```ts
-export const ReviewDone = defineSignal({ name: "gv.review", version: 1,
-  schema: obj({ verdict: str(), comments: str() }) });
-export const MergeDone = defineSignal({ name: "gv.merge", version: 1,
-  schema: obj({ sha: str() }) });
-```
-`submit_review` is a **reviewer-only** tool, installed in a fresh conversation:
-`defineTool({ name: "submit_review", parameters: obj({ verdict: str(), comments: str() }), ... })`.
-It validates `verdict ∈ {"approve","changes"}`, non-empty comments for `changes`, then signals
-`ReviewDone` and ends the review turn. Reviewer conversation uses the node's model or
-`settings.reviewModel` (null = node model), in the same container and cwd.
+1. `commitAll` in the lane clone with message `Graphview: <graph>/<node>` plus the node's summary
+   (the node must be back on its lane branch; a clean tree still publishes its existing HEAD, so
+   commits the agent made itself are delivered too). Nothing is committed when there are no changes
+   and no agent commits — the existing lane HEAD is published as-is.
+2. `fetchToHost` the lane branch into the host repo. If the node is terminal (no outgoing edges),
+   or the publish is forced, `mergeIntoTarget` merges that head into the graph branch
+   `gv/<graph>/main` on the host (fast-forward when possible, else a merge commit). A conflict there
+   raises the node into the inbox; there is no reviewer to send it back to.
+3. Otherwise the lane head stays on the lane branch for the successor lane-mate, which merges its
+   parents' heads into its clone at node start (`mergeInLane`); a conflict is deferred into that
+   node's own conversation to resolve before it submits.
+4. `markDone` as before.
 
-Submission order in `submitOutput`, after validation and check:
+The only PR in the system is the graph PR a milestone handles (§6.6), recorded as `GraphPrInfo`.
+Steps stay replay-safe the same way submissions already are: the commit is recorded durably before
+the node is marked done, and republishing an already-fetched lane head is idempotent.
 
-1. `commitAll` (agent nodes always; command nodes only when changed) with message
-   `"<node.title>: <summary>"`. Record sha.
-2. `fetchToHost` into host repo; create/update PR record (`NodePrRecord`) depending on
-   `prBackend`. Title = node title; body = summary + diff stat + check result; base = target;
-   head = node branch. `state: "open"`.
-3. If `agent` and `review !== false`: start the reviewer conversation (round = `pr.rounds.length+1`).
-   It receives the node prompt and contract, the diff (`git diff <base>..<head>` plus diff stat),
-   the check command/result, and the rule "call submit_review; do not edit files". On `approve`:
-   append `ReviewRound`, set `state: "approved"`, go to step 4. On `changes`: append round,
-   send `[Graphview review] <comments>` to the node's agent conversation (steer / new submission),
-   agent fixes and calls `submit_output` again; increment `reviewRounds`; after `settings.reviewRounds`
-   rounds without approval, fail node into inbox with the last comments. Each new submission
-   reuses the same node branch and PR (commitAll makes another commit, PR body/diff stat updated).
-4. Merge: `mergeIntoTarget` on host (`ff` when possible, else merge commit). On conflict, send the
-   node agent `[Graphview] The merge into <target> conflicted: <paths>. Merge <target> into your
-   branch (git fetch origin && git merge origin/<target>), resolve and call submit_output again.`
-   (container nodes may run git freely). Record `state: "merged"`, `mergedAt`, `mergeCommit`.
-   Command nodes skip steps 2–3 review but still create a PR record and merge.
-5. Fetch the merged target back into every lane clone at the next node start (`startNodeBranch`
-   already fetches), so sequential nodes see up-to-date target.
-6. `markDone` as before.
+`submit_review` is **not** part of node submission. It is a read-only host-gate tool
+(`defineTool({ name: "submit_review", parameters: obj({ decision: str(), reason: str() }) })`,
+installed only in a host-review conversation): a fresh reviewer conversation judges one risky host
+command/check from its text and transcript and records `decision: "allow" | "deny"` plus a reason.
+It runs when `hostReview` is `"auto"` for a risky host command in a host-isolation node and for a
+risky `output.check` command of any node, including milestone checks. An `allow` verdict lets the
+command proceed; a `deny` is final (the command does not run and never reaches the user's gate);
+only no verdict (timeout/error) falls through to the user's held gate, never auto-allow. It never
+reviews node output, diffs or PRs.
 
-The loop must be replay-safe: every step writes a durable record before the next side effect, and
-on restart a resume checks the recorded sha/round before repeating a commit or PR call. Review and
-merge signals use the same notify-key patterns as existing submissions.
+### 6.4 Command nodes (removed)
 
-### 6.4 Command nodes
-
-`commandTask` keeps its durable structure; only the execution path changes: for container nodes,
-skip gate/lock entirely, run via `LaneHandle.exec`, still validate outputs in the clone, commit and
-merge without review. Non-zero exit feeding a condition behaves as today. Keep `exitCode`,
-`commandOutput`, `maxAttempts` semantics.
+There are no command nodes: `kind: "command"` and the `command` node field were removed. Conditions
+are agents that call `submit_route`, so no node kind commits or merges "without review" — submission
+is §6.3 for every kind, and the milestone graph PR is §6.6. Old graphs using command nodes are
+flagged legacy by `loadGraph` and shown read-only.
 
 ### 6.5 Join nodes
 
 Container joins get their own lane (`forkRoot`'s parent target for merge-all join), a clone and a
 container. Existing `pickBy` semantics are preserved: `pick_branch` tool, ask_user options for
 `pickBy: "user"`, criteria for `pickBy: "agent"`. Instead of applying worktree snapshots with
-`mergeInto`, the engine merges fork branches on the **host** with `mergeForkBranches`, fetches the
-result into the join lane clone, and reports conflicts to the resolver agent (its own container,
-own clone). Conflict resolution is committed to the join lane and PR/merged into the parent target
-with the same per-node flow (review allowed on join nodes). `JoinState` stays durable; only the
+`mergeInto`, the engine merges each fork-branch head into the join lane clone with `mergeInLane`,
+and reports conflicts to the resolver agent (its own container, own clone). Conflict resolution is
+committed to the join lane and published like any lane head
+(§6.3); §6.3's terminal merge (or the join's own branch merge) carries it onward. There is no
+join-node PR or review step. `JoinState` stays durable; only the
 underlying merge mechanism changes.
 
 ### 6.6 Milestones = graph PR
 
-A milestone no longer commits files with the old `commit` tool. It:
-1. reads the current graph PR (open or create) from `gv/<graph>` into the graph's
-   `baseBranch` (the branch HEAD pointed to at first run);
-2. runs the same reviewer loop with the graph diff and check results;
-3. creates an inbox `held` item with the PR url/id and diff stat; on user Allow, merges the graph
-   PR into the base on the host (ff or merge commit), on Deny leaves it open.
-`approve` defaults to `true` in this model; `scope` is ignored. Old graphs with
-`scope: "working-tree"` behave as `"graph"` (all graph-produced commits are on `gv/<graph>` and
-the user's uncommitted checkout was never part of it). Old `approve: false` milestones still
-require the new user approval before merging the graph PR (decisions that affect shared history
-are always gated). `commitTool` remains registered only for old run-state replay; new milestone
-conversations get read + `submit_output` + the graph-PR tools.
+A milestone is a read-only reviewer agent on the whole graph, not a committer: it has no output
+files and no options. The engine snapshots the graph patch (`git diff <base>..<graph-head>`,
+hashed as `reviewSnapshot` so an unchanged patch is not re-reviewed after a `changes` verdict) and
+the milestone conversation gets read tools + `submit_output` only. It finishes with
+`submit_output(files: [], summary, verdict)` where `verdict` is `"approve"` or `"changes"`:
+
+1. On `changes` the milestone is raised into the inbox with the feedback (`changes-requested`);
+   nothing is opened or merged, and the same patch cannot be resubmitted for review.
+2. On `approve`, after its optional `output.check` passes against the reviewed head, the engine
+   opens or updates the single graph PR from `gv/<graph>/main` into the graph's `baseBranch` (the
+   branch HEAD pointed to at first run) via the PR backend (§5): GitHub pushes the graph branch and
+   `gh pr create`s/merges the PR; local merges the graph branch into the base on the host. It records
+   `GraphPrInfo` (backend, base, head, headSha, state, number/url) on the run state.
+3. The merge is gated by the `mergeNeedsApproval` run setting: when on, an inbox held item asks the
+   user to Allow the graph-PR merge (on Deny the milestone is raised and nothing merges); when off,
+   an approved milestone merges without that wait.
+
+Old milestone fields (`scope`, `approve`) are removed fields: `loadGraph` deletes them, so an old
+`scope: "working-tree"` graph behaves exactly like any other — all graph-produced commits are on
+`gv/<graph>/main`, the user's uncommitted checkout was never part of it, and the current
+`mergeNeedsApproval` setting alone decides whether the user is asked before the graph PR merges.
+No `commit` tool remains for milestones.
 
 ### 6.7 Run API additions
 
@@ -718,7 +782,7 @@ interface RunApi {
 ```
 `finishGraph`: if status is `running`, call `pauseRun` first; then stop/remove all containers with
 this graph's labels, delete all lane dirs, `deleteGraphBranches`, set status `finished`,
-`finishedAt`, `previousStatus`, drop podman handles and PR records unchanged (history stays in
+`finishedAt`, `previousStatus`, drop podman handles and leave the graph-PR record unchanged (history stays in
 run state). Containers are NOT stopped on pause, failure, or run completion. `reopenGraph`:
 only from `finished`; restore `previousStatus` (default `"paused"`), clear `finishedAt`; lanes are
 recreated from the gv branches at the next run. `forgetGraph` (graph deletion) must also remove
@@ -735,13 +799,13 @@ Existing style: project router under `/api/projects/:pid/...`, `NAME_RE` validat
 
 | Route | Request | Response |
 | --- | --- | --- |
-| `POST /api/projects/:pid/graphs/:name/finish` | none | `{ ok: true, previousStatus: string }` or `{ errors }` (404 no graph, 409 if not finishable) |
+| `POST /api/projects/:pid/graphs/:name/finish` | `{ force?: boolean }` (400 if `force` is present and not a boolean; same for `POST .../run/reset`) | `{ ok: true, previousStatus: string }` or `{ errors }` (400 bad `force`, 404 no graph, 409 if not finishable) |
 | `POST /api/projects/:pid/graphs/:name/reopen` | none | `{ ok: true, status: string }` or `{ errors }` (409 unless `finished`) |
 | `GET /api/projects/:pid/graphs/:name/containers` | none | `{ containers: LaneInspection[] }`; `[]` when graph has no lanes; 404 no graph |
 | `GET /api/projects/:pid/graphs/:name/containers/:lane` | none | `{ container: LaneInspection }` or 404 |
 | `GET /api/podman/status` | `?refresh=1` forces recheck | `PodmanStatus` (see shared/settings.ts) |
-| `GET /api/settings` | — | `SettingsView` (existing shape + `prBackend`, `reviewRounds`, `reviewModel`, optional `podmanAvailable`) |
-| `PUT /api/settings` | `SettingsPatch` | the same `SettingsView`; invalid `prBackend`/`reviewRounds` ⇒ 400 `{ errors }`; `reviewModel` validated like other model refs, `null` clears |
+| `GET /api/settings` | — | `SettingsView` (existing shape + `prBackend`, `hostReview`, optional `podmanAvailable`) |
+| `PUT /api/settings` | `SettingsPatch` | the same `SettingsView`; invalid `prBackend`/`hostReview` ⇒ 400 `{ errors }` |
 
 `LaneInspection` JSON is exactly the shared shape from §3.5; it is authored in `podman.ts` and
 re-exported from `app.ts` for the client (or duplicated in `app/src/client/api.ts` as a type-only
@@ -762,14 +826,14 @@ highlighted in the Architect proposal diff.
 
 ## 8. Engine settings (`app/src/server/engine/settings.ts`)
 
-`Settings` gains optional `prBackend?: PrBackend`, `reviewRounds?: number`,
-`reviewModel?: string`. `parseSettings` tolerates missing values (defaults: `"auto"`, `3`, `null`)
-and ignores invalid ones with a warning (old settings.json stays readable). `SettingsService.update`
-accepts `SettingsPatch` including the three new fields and validates:
-`prBackend ∈ PR_BACKENDS`; `reviewRounds` integer 1..5; `reviewModel` null or a well-formed,
-available model ref via existing `validateModel`. `settingsView()` in `settings-api.ts` fills the
-defaults and includes `podmanAvailable` from cached `detectPodman`. No secrets are stored in
-settings.json; secrets go in `.graph/container.env` (gitignored by the engine) and credentials.json.
+`Settings` gains optional `prBackend?: PrBackend` and `hostReview?: HostReview` (`"ask" | "auto"` —
+see §6.3). `parseSettings` tolerates missing values (defaults: `"auto"`, `"ask"`) and ignores
+invalid ones with a warning (old settings.json stays readable); the removed per-node review
+settings are silently ignored and not written back. `SettingsService.update` accepts
+`SettingsPatch` including the two new fields and validates: `prBackend ∈ PR_BACKENDS`;
+`hostReview ∈ HOST_REVIEWS`. `settingsView()` in `settings-api.ts` fills the defaults and includes
+`podmanAvailable` from cached `detectPodman`. No secrets are stored in settings.json; secrets go in
+`.graph/container.env` (gitignored by the engine) and credentials.json.
 
 ---
 
@@ -778,15 +842,16 @@ settings.json; secrets go in `.graph/container.env` (gitignored by the engine) a
 Add hard rules, concise, to `architectPrompt` (detailed guidance later moves to a built-in
 Architect-only skill; the prompt keeps the rules):
 
-* Every agent, command and join node runs in a rootless Podman container by default. Set
-  `isolation: "host"` only when the task needs the real machine (desktop or Hyprland, `~/.config`,
-  hardware). Conditions and milestones run no shell.
+* Every agent and join node runs in a rootless Podman container by default. Set
+  `isolation: "host"` (agent nodes only) only when the task needs the real machine (desktop or
+  Hyprland, `~/.config`, hardware). Conditions and milestones run no shell.
 * Lanes: parallel nodes no longer share one working tree; they get separate clones/containers.
   The output-overlap rule stays — it now prevents merge conflicts rather than corruption. Keep
   shared files with exactly one node.
-* Per-node auto commit, PR, review and merge are built in; do NOT create separate review nodes.
-  Use `review: false` on trivial agent nodes only.
-* Mounts: `mounts: [{ path, mode, why }]` on agent/command/join nodes, at most 10, least privilege
+* Lane commits are built in (sequential nodes share a lane clone/branch; terminal lane heads merge
+  into the graph branch). There are no per-node PRs or reviewer rounds and no per-node review
+  field — do NOT create separate review nodes; the milestone reviews the whole graph.
+* Mounts: `mounts: [{ path, mode, why }]` on agent and join nodes, at most 10, least privilege
   (`ro` unless writes are required), same absolute path in the container; `why` must explain it to
   the user. Never mount the home dir or system dirs.
 * `.graph/Dockerfile` defines the image; a node that needs a tool may add it there, or the first
@@ -795,22 +860,23 @@ Architect-only skill; the prompt keeps the rules):
 * Published container ports: 3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888. Tell agents
   to serve on `0.0.0.0` and one of those ports. Host ports are assigned dynamically; the UI
   reads them from inspection.
-* Milestones are the graph PR into the base branch; they review and merge only after user
-  approval. Do not add commit-shell nodes.
+* Milestones review the whole graph diff and are the graph PR into the base branch; the merge
+  waits for user approval while `mergeNeedsApproval` is on. Do not add commit-shell nodes.
 * Every graph needs a git repo; the user's checkout is untouched.
-Update the `propose_graph` example object to show optional `isolation`, `review` and `mounts`.
+Update the `propose_graph` example object to show optional `isolation` and `mounts` (never a per-node review field).
 
 ---
 
 ## 10. Container image file (`app/docker/Dockerfile`)
 
 ```
-FROM debian:stable-slim
+FROM debian:stable-slim@sha256:a64d9dbf633e2a2503afac76be521dc25d9b5765150b30d31a3914d4ae969cab
 RUN apt-get update && apt-get install -y --no-install-recommends \
       git curl ca-certificates build-essential python3 python3-pip python3-venv \
       ripgrep jq iproute2 procps \
     && rm -rf /var/lib/apt/lists/*
-# Node LTS + npm: install from nodejs.org tarball (curl is present) or NodeSource; pin LTS major.
+RUN rm -f /usr/lib/python3*/EXTERNALLY-MANAGED   # PEP 668: let pip install without a venv
+# Node LTS + npm: install from nodejs.org tarball, verified against SHASUMS256.txt before extraction; pin LTS major.
 ```
 No `sudo` required (root inside maps to host user). No host env baked in. `.graph/Dockerfile`,
 when present, replaces this file entirely for that project; agents are responsible for their own
@@ -830,8 +896,8 @@ package installs inside their clone.
   note), clone + disabled push, node branch from target, commitAll with nothing changed, fetch
   to host, ff and merge commits, conflict report, fork branch creation, fork merges, branch
   deletion. Test identity from host config.
-* `github.test.ts`: fake `gh` runner; `detectGitHub` for auto/github/local, PR create/review/merge
-  arg shape.
+* `github.test.ts`: fake `gh` runner; `detectGitHub` for auto/github/local, graph-PR
+  create/merge/find arg shape (there is no GitHub review step).
 * `lanes.test.ts`: pure lane analysis: chains, divergence with multiple children/parents, plain
   parallel siblings, nested forks, stable ids.
 * `validate.test.ts`: new field rules including all forbidden mount paths, at most 10, `why`,
@@ -843,10 +909,10 @@ Which existing tests change **meaning** (not removed):
 * `run-fork.test.ts`: forks are now branches/clones/lanes instead of detached worktrees; assertions
   on worktree dirs become assertions on lane clones and `gv/<graph>/f/<root>` branches. pick-one
   semantics and ask_user options stay identical.
-* `run-milestone.test.ts`: milestones no longer run the `commit` tool; assertions change to graph
-  PR creation/review/held-approval/merge into the base branch. Old graphs with
-  `scope: "working-tree"` are asserted to behave as `graph`. `approve: false` still gates the final
-  merge.
+* `run-milestone.test.ts`: milestones are read-only graph reviewers (no `commit` tool, no options);
+  assertions cover the graph PR creation/held-approval/merge into the base branch, `changes`
+  raising the milestone, and the same patch not being re-reviewed. Old graphs with
+  `scope: "working-tree"` behave exactly like any other graph.
 * `run.test.ts`, `run-audit.test.ts`, `run-resume.test.ts`, `run-join.test.ts`, `run-condition.test.ts`,
   `run-legacy.test.ts`: unchanged semantics on host-isolation test default (classify, locks,
   check failures, resumes), plus new cases for container bash bypassing the gate.
@@ -869,7 +935,7 @@ Which existing tests change **meaning** (not removed):
 
 1. Shared types (done) → schema/validation + `lanes.ts` → podman + gitflow + github modules →
    engine passes (scheduler/tools first, join/milestone second) → routes/UI → settings/prompt.
-2. Old run states: normalize missing `lanes`, `pr`, `isolation`, `notes`, `finishedAt` to
+2. Old run states: normalize missing `lanes`, `graphPr`, `isolation`, `notes`, `finishedAt` to
    `undefined`/empty; old `forks`/`joins` docs still readable. Old graphs with no new fields run
    entirely in containers in production; tests may use host default.
 3. No host port number is ever persisted in run state, settings, tests fixtures, or the client.

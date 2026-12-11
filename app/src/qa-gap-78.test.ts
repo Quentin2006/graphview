@@ -76,6 +76,9 @@ describe("run.ts focused normalization and failure-classification branches", () 
       .toMatchObject({ attempt: 1, conversationStarted: true, route: "yes", inputsMerged: true, workspaceDir: "/p" });
     expect(normalizeNodeRec({ status: "running", kind: "not-a-kind" as never, route: "ignored" }, "n"))
       .toMatchObject({ kind: "agent", attempt: 1, route: null, isolation: "host" });
+    // Worker fields are additive: old docs read as local with no re-queues.
+    expect(normalizeNodeRec(undefined, "n", "/project").workerRequeues).toBe(0);
+    expect(normalizeNodeRec({ workerRequeues: 2 } as never, "n", "/project").workerRequeues).toBe(2);
   });
 
   it("distinguishes transient transport errors from fatal configuration and unrelated failures", () => {

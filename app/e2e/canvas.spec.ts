@@ -21,7 +21,7 @@ test("canvas renders distinct node-kind glyphs and node selection", async ({ pag
   await expect(page.getByRole("heading", { name: "left", exact: true })).toBeVisible();
 });
 
-test("loop labels report the exact pass count", async ({ page, api, createGraph }) => {
+test("loop labels report the exact pass count", async ({ page, api, createGraph, waitFor }) => {
   const name = await createGraph(qaLoop, "canvas-loop-count");
   const project = (await api.json<Array<{ id: string }>>("/api/projects"))[0]!;
   await selectGraph(page, api, name);
@@ -36,9 +36,17 @@ test("loop labels report the exact pass count", async ({ page, api, createGraph 
   expect(build.id).toBe("build");
   const loopEdge = response.graph.edges.find((e) => e.from === "gate" && e.to === "build")!;
   expect(loopEdge).toMatchObject({ route: "again" });
-  // The display is driven by live run state; verify its exact formatting via the stable label helper's output
-  // contract by checking zero before a run (the loop edge remains represented even while pending).
   await expect(page.locator(".elabel.loop")).toContainText("↶ again · 0 passes");
+  // The qa-loop gate routes `again` once, then `pass`: running it must take the back edge
+  // exactly once, so the live label reaches 1 pass (not just the formatted zero).
+  await page.getByRole("button", { name: "Run graph" }).click();
+  await expect(page.locator(".elabel.loop")).toContainText("↶ again · 1 pass", { timeout: 15_000 });
+  const live = await waitFor(
+    async () => (await api.json<any>(`/api/projects/${project.id}/graphs/${name}`)).live,
+    (l) => l?.nodes?.gate?.loopPasses?.build === 1 && l?.nodes?.gate?.route === "pass",
+    "gate loops once then passes",
+  );
+  expect(live.nodes.build.status).toBe("done");
 });
 
 test("chosen and untaken routes, skipped branch, and live convergence are visible", async ({ page, api, createGraph }) => {
@@ -58,6 +66,41 @@ test("chosen and untaken routes, skipped branch, and live convergence are visibl
   await expect(page.getByTestId("rf__node-finish")).toContainText(/Skipped/);
   await expect(page.getByTestId("rf__node-converge")).toContainText(/Done/);
   expect(graph.edges.filter((e: any) => e.to === "converge").map((e: any) => e.from)).toEqual(["gate", "finish", "seed"]);
+});
+
+test("Escape closes a sidebar row menu without clearing the canvas selection (Q-181)", async ({ page, api, createGraph }) => {
+  const name = await createGraph("qa-merge-all", "canvas-escape-row-menu");
+  await selectGraph(page, api, name);
+  const node = page.locator(".node").filter({ hasText: "Left" });
+  await node.click();
+  await expect(node).toHaveClass(/sel/);
+  const panelHeading = page.getByRole("heading", { name: "left", exact: true });
+  await expect(panelHeading).toBeVisible();
+  await page.locator(".trow").filter({ hasText: name }).first().hover();
+  await page.getByRole("button", { name: `More actions for ${name}` }).click();
+  const menu = page.getByRole("menu", { name: `Actions for ${name}` });
+  await expect(menu).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await expect(node).toHaveClass(/sel/);
+  await expect(panelHeading).toBeVisible();
+});
+
+test("Escape closes the header Projects popover without clearing the canvas selection (Q-181)", async ({ page, api, createGraph }) => {
+  const name = await createGraph("qa-merge-all", "canvas-escape-projects");
+  await selectGraph(page, api, name);
+  const node = page.locator(".node").filter({ hasText: "Left" });
+  await node.click();
+  await expect(node).toHaveClass(/sel/);
+  const panelHeading = page.getByRole("heading", { name: "left", exact: true });
+  await expect(panelHeading).toBeVisible();
+  await page.locator(".crumb-proj-btn").click();
+  const menu = page.getByRole("menu", { name: "Projects" });
+  await expect(menu).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await expect(node).toHaveClass(/sel/);
+  await expect(panelHeading).toBeVisible();
 });
 
 test("legacy graph has a read-only banner and disabled run control", async ({ page, api, createGraph }) => {

@@ -3,7 +3,7 @@
 // All Podman calls go through the injectable fake runner: no real container is needed.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../app.ts";
@@ -37,7 +37,7 @@ function git(args: string[], cwd = dir): string {
   return execFileSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1" } }).trim();
 }
 
-function initRepo(graph: Graph): void {
+function initRepo(graph: Graph | ((dir: string) => Graph)): void {
   dir = mkdtempSync(join(tmpdir(), "gv-lanes-"));
   git(["init", "-b", "main", "-q"]);
   git(["config", "user.name", "Graphview Test"]);
@@ -46,8 +46,9 @@ function initRepo(graph: Graph): void {
   writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "lanes", version: "1.0.0" }));
   git(["add", "-A"]);
   git(["commit", "-qm", "initial"]);
-  mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
-  writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify(graph, null, 2));
+  const g = typeof graph === "function" ? graph(dir) : graph;
+  mkdirSync(join(dir, ".graph", g.name), { recursive: true });
+  writeFileSync(join(dir, ".graph", g.name, "graph.json"), JSON.stringify(g, null, 2));
 }
 
 const node = (id: string, directive: string, outputs: string[], extra: Partial<GraphNode> = {}): GraphNode => ({
@@ -55,17 +56,21 @@ const node = (id: string, directive: string, outputs: string[], extra: Partial<G
   output: { files: outputs, summary: true }, ...extra,
 });
 
-async function setup(graph: Graph) {
+async function setup(graph: Graph | ((dir: string) => Graph), opts: { symlinkedProject?: boolean } = {}) {
   dataDir = mkdtempSync(join(tmpdir(), "gv-lanes-data-"));
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
   process.env.GV_TEST_HOST_ISOLATION = "0";
   process.env.GV_TEST_FAKE_PODMAN = "1";
   resetTestFakePodman();
   resetPodmanCache();
-  initRepo({ ...graph, defaultModel: "faux/faux-1" });
+  initRepo((d) => ({ ...(typeof graph === "function" ? graph(d) : graph), defaultModel: "faux/faux-1" }));
+  // A symlinked project dir: the refs path cited/mounted must still be the canonical one.
+  const projectDir = opts.symlinkedProject
+    ? (() => { const link = join(mkdtempSync(join(tmpdir(), "gv-lanes-link-")), "project"); symlinkSync(dir, link); return link; })()
+    : dir;
   const { models } = nodeModels();
-  engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
-  app = createApp({ projectDir: dir, engine, defaultModel: { provider: "faux", modelId: "faux-1" } });
+  engine = await createEngine({ projectDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
+  app = createApp({ projectDir, engine, defaultModel: { provider: "faux", modelId: "faux-1" } });
   return testFakePodman();
 }
 
@@ -225,10 +230,82 @@ describe("lane engine", () => {
     const convId = done.nodes.a.conversationId!;
     const roots = getNodeFileRoots(convId)!;
     expect(roots.readRoots).toContain(refs);
+    // The refs folder is read-only: it must never leak into the write roots.
+    expect(roots.writeRoots).not.toContain(refs);
+    expect(roots.writeRoots.some((r) => r === refs || r.startsWith(refs + "/"))).toBe(false);
     await expect(resolveInRoots(roots.readRoots, join(refs, "shot-1.png"))).resolves.toBe(join(refs, "shot-1.png"));
     // The lane container bind-mounts the refs folder read-only at the same project path.
     const run = fake.calls.find((c) => c[0] === "run")!;
     expect(run).toContain(`${refs}:${refs}:ro`);
+  }, 90_000);
+
+  it("gives a condition node the refs folder as a read root, never a write root", async () => {
+    await setup({ name: "g", goal: "condition refs", version: 1,
+      edges: [
+        { from: "c", to: "p", label: "p", route: "pass" },
+        { from: "c", to: "f", label: "f", route: "fail" },
+      ],
+      nodes: [
+        { id: "c", title: "c", kind: "condition",
+          condition: { routes: [{ name: "pass", description: "ok" }, { name: "fail", description: "no" }], default: "fail" },
+          prompt: "DIRECTIVE: SUBMIT_ROUTE pass", input: { files: [] }, output: { files: [], summary: true } },
+        node("p", "WRITE src/p.ts|P; SUBMIT", ["src/p.ts"]),
+        node("f", "WRITE src/f.ts|F; SUBMIT", ["src/f.ts"]),
+      ] });
+    const refs = join(dir, ".graph", "g", "refs");
+    mkdirSync(refs, { recursive: true });
+    writeFileSync(join(refs, "shot-1.png"), "screenshot bytes");
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    const roots = getNodeFileRoots(done.nodes.c.conversationId!)!;
+    expect(roots.readRoots).toContain(refs);
+    expect(roots.writeRoots).not.toContain(refs);
+  }, 90_000);
+
+  it("never follows a symlinked refs folder out of the project", async () => {
+    await setup({ name: "g", goal: "refs escape", version: 1, edges: [], nodes: [
+      node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"]),
+    ] });
+    const secrets = mkdtempSync(join(tmpdir(), "gv-lanes-secrets-"));
+    writeFileSync(join(secrets, "id_rsa"), "PRIVATE KEY");
+    symlinkSync(secrets, join(dir, ".graph", "g", "refs"));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    const roots = getNodeFileRoots(done.nodes.a.conversationId!)!;
+    expect(roots.readRoots).not.toContain(secrets);
+    expect(roots.writeRoots).not.toContain(secrets);
+    await expect(resolveInRoots(roots.readRoots, join(secrets, "id_rsa"))).rejects.toBeInstanceOf(ConfineError);
+  }, 90_000);
+
+  it("cites and mounts the refs folder at the canonical project path when the project is a symlink", async () => {
+    const fake = await setup({ name: "g", goal: "refs symlink", version: 1, edges: [], nodes: [
+      node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"]),
+    ] }, { symlinkedProject: true });
+    const refs = join(dir, ".graph", "g", "refs");
+    mkdirSync(refs, { recursive: true });
+    writeFileSync(join(refs, "shot-1.png"), "screenshot bytes");
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    const roots = getNodeFileRoots(done.nodes.a.conversationId!)!;
+    expect(roots.readRoots).toContain(refs);
+    expect(roots.readRoots.some((r) => r.includes("gv-lanes-link-"))).toBe(false);
+    const run = fake.calls.find((c) => c[0] === "run")!;
+    expect(run).toContain(`${refs}:${refs}:ro`);
+  }, 90_000);
+
+  it("dedupes the refs mount against a node that already declared it rw", async () => {
+    const fake = await setup((d) => ({ name: "g", goal: "refs rw", version: 1, edges: [], nodes: [
+      node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"], { mounts: [{ path: join(d, ".graph", "g", "refs"), mode: "rw", why: "test" }] }),
+    ] }));
+    const refs = join(dir, ".graph", "g", "refs");
+    mkdirSync(refs, { recursive: true });
+    writeFileSync(join(refs, "shot-1.png"), "screenshot bytes");
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    // A ro refs mount appended next to the declared rw one would make the lane refuse to start.
+    expect(done.nodes.a.status).toBe("done");
+    const run = fake.calls.find((c) => c[0] === "run")!;
+    expect(run.filter((arg) => arg.includes(`${refs}:${refs}`))).toEqual([`${refs}:${refs}:rw`]);
   }, 90_000);
 
   it("releases a node conversation's file roots when the run is retired", async () => {

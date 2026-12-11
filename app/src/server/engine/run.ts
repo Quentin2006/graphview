@@ -44,8 +44,9 @@ import {
   createPr, detectGitHub, findGraphPr, mergePr, pushBranch, systemGhRunner, waitForMergeability, type GraphPullRequest, type GhRunner,
 } from "./github.ts";
 import {
-  attachLaneContainer, cachedPodman, containerFingerprint, detectPodman, ensureImage, laneContainerName, laneContainerStatus, listGraphviewContainers,
-  reapStaleContainers, resolveCanonicalMounts, runEphemeralCheck, startLaneContainer, systemPodmanRunner, type BuildRunArgsInput, type CliRunner, type LaneHandle, type LaneInspection,
+  attachLaneContainer, cachedPodman, canonicalMountPath, containerFingerprint, detectPodman, ensureImage, laneContainerName, laneContainerStatus,
+  listGraphviewContainers, reapStaleContainers, resolveCanonicalMounts, runEphemeralCheck, startLaneContainer, systemPodmanRunner,
+  type BuildRunArgsInput, type CliRunner, type LaneHandle, type LaneInspection,
 } from "./podman.ts";
 import {
   getNodeFileRoots, nodeEditFile, nodeReadFile, nodeWriteFile, setNodeFileRoots,
@@ -1204,8 +1205,17 @@ export function createRunEngine(opts: RunEngineOptions): {
     return l;
   };
   const graphJsonPath = (name: string) => join(projectDir, ".graph", name, "graph.json");
-  /** Applied reference screenshots: node file tools and lane containers get this folder, read-only. */
-  const refsDir = (name: string) => join(projectDir, ".graph", name, "refs");
+  // The canonical project path is what lane containers see; prompts must cite it, not a symlinked alias.
+  const projectRoot = canonicalMountPath(projectDir);
+  /**
+   * Applied reference screenshots: node file tools and lane containers get this folder, read-only.
+   * Canonicalised and confined to the project: a symlinked refs folder must never widen the read roots,
+   * and a symlinked project must still be cited at the path the container mounts.
+   */
+  const refsDir = (name: string): string | undefined => {
+    const refs = canonicalMountPath(join(projectRoot, ".graph", name, "refs"));
+    return refs === projectRoot || refs.startsWith(projectRoot + sep) ? refs : undefined;
+  };
   /** graph.json with the removed fields (parallelCap, maxAttempts, review, milestone.approve/scope) silently dropped. */
   const readGraph = async (name: string): Promise<Graph | null> => {
     const raw = await readJson<unknown>(graphJsonPath(name));
@@ -1744,14 +1754,17 @@ export function createRunEngine(opts: RunEngineOptions): {
       if (lane !== laneId) continue;
       raw.push(...(n.mounts ?? []));
     }
+    // Reference screenshots live in the project, outside the lane clone: mount them read-only at
+    // their project path so a node can open the path the Architect cited. It goes through the same
+    // canonical resolution as declared mounts, and is deduped against them: a node that already
+    // declared this path (ro or rw) must not get a second, conflicting mode.
+    const refs = refsDir(graph.name);
+    const refsCanon = refs && existsSync(refs) ? canonicalMountPath(refs) : undefined;
+    if (refsCanon && !raw.some((m) => canonicalMountPath(m.path) === refsCanon))
+      raw.push({ path: refsCanon, mode: "ro", why: "reference screenshots (read-only)" });
     const resolved = resolveCanonicalMounts(raw);
     if (!resolved.ok) throw new Error(resolved.error);
-    // Reference screenshots live in the project, outside the lane clone: mount them read-only at
-    // their project path so a node can open the path the Architect cited.
-    const refs = refsDir(graph.name);
-    return existsSync(refs)
-      ? [...resolved.mounts, { path: refs, mode: "ro" as const, why: "reference screenshots (read-only)" }]
-      : resolved.mounts;
+    return resolved.mounts;
   }
 
   const laneCache = new Map<string, ReturnType<typeof import("../../shared/lanes.ts").analyzeLanes>>();
@@ -3076,7 +3089,10 @@ export function createRunEngine(opts: RunEngineOptions): {
       }
       const where = await lookupNode(id);
       const rec = where && (await readRun(where.graph))?.nodes[where.node];
-      if (rec?.kind === "condition") setNodeFileRoots(id, { readRoots: [rec.workspaceDir, ...(where ? [refsDir(where.graph)] : [])], writeRoots: [] });
+      if (rec?.kind === "condition") {
+        const refs = where ? refsDir(where.graph) : undefined;
+        setNodeFileRoots(id, { readRoots: [rec.workspaceDir, ...(refs ? [refs] : [])], writeRoots: [] });
+      }
       else if (rec?.isolation !== "container") return (nodeReadTool as any).execute(a, api, context);
       try {
         return text(await nodeReadFile(id, String(a.path), a.offset, a.limit, rec?.workspaceDir));
@@ -3680,8 +3696,9 @@ export function createRunEngine(opts: RunEngineOptions): {
       const nodeNow = graphNow && nodeOf(graphNow, nodeId);
       const unsafe = unsafeMounts(nodeNow?.mounts);
       if (unsafe) throw new Error(`refusing to use mounts: ${unsafe}`);
+      const refs = refsDir(name);
       setNodeFileRoots(convId, {
-        readRoots: [(await readRun(name))?.nodes[nodeId]?.workspaceDir ?? projectDir, refsDir(name),
+        readRoots: [(await readRun(name))?.nodes[nodeId]?.workspaceDir ?? projectDir, ...(refs ? [refs] : []),
           ...(nodeNow?.mounts ?? []).map((m) => expandMountPath(m.path))],
         writeRoots: [(await readRun(name))?.nodes[nodeId]?.workspaceDir ?? projectDir,
           ...(nodeNow?.mounts ?? []).filter((m) => m.mode === "rw").map((m) => expandMountPath(m.path))],
@@ -5950,8 +5967,9 @@ Do the work now.`;
                   const mounts = nodeOf(graph, id)?.mounts ?? [];
                   const unsafe = unsafeMounts(mounts);
                   if (unsafe) throw new Error(`refusing to use mounts: ${unsafe}`);
+                  const refs = refsDir(name);
                   setNodeFileRoots(rec.conversationId, {
-                    readRoots: [rec.workspaceDir, refsDir(name), ...mounts.map((m) => expandMountPath(m.path))],
+                    readRoots: [rec.workspaceDir, ...(refs ? [refs] : []), ...mounts.map((m) => expandMountPath(m.path))],
                     writeRoots: [rec.workspaceDir, ...mounts.filter((m) => m.mode === "rw").map((m) => expandMountPath(m.path))],
                   });
                 }

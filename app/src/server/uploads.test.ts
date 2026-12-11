@@ -688,6 +688,9 @@ describe("prompts", () => {
     // In a real graph the node gets the absolute refs folder, since it runs in a lane clone.
     const abs = nodePrompt({ id: "a", title: "A", prompt: "do it", input: { files: [] }, output: { files: ["x"], summary: true } }, undefined, "/home/user/project/.graph/g/refs");
     expect(abs).toContain("/home/user/project/.graph/g/refs/");
+    // Join nodes run in a lane too: their prompt cites the same absolute refs folder.
+    const join = nodePrompt({ id: "j", title: "J", kind: "join", join: { mode: "merge-all" }, prompt: "merge it", input: { files: [] }, output: { files: ["x"], summary: true } }, undefined, "/home/user/project/.graph/g/refs");
+    expect(join).toContain("/home/user/project/.graph/g/refs/");
   });
 });
 

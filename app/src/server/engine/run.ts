@@ -5567,9 +5567,12 @@ Do the work now.`;
         }
       }
       const retryModelKey = model && typeof model !== "string" ? formatModel(model) : null;
-      await harness.commit(async (tx) => {
+      const committed = await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         const r = d.nodes[node];
+        // A rewind claimed this node while the folds above awaited (the early guard saw a stale
+        // snapshot): refuse inside the commit so the retry cannot clobber the claim token.
+        if (r.rewinding && rewindingInFlight.has(`${name}/${node}`)) return false;
         // Manual Retry is the user overriding the breaker: clear this provider's stale cooldown.
         d.providerCooldowns = clearProviderCooldowns(d.providerCooldowns, [rec.conversationModel, retryModelKey]);
         if (graph && ["done", "failed", "needs-user"].includes(rec.status)) {
@@ -5633,7 +5636,9 @@ Do the work now.`;
         for (const item of d.inbox) if (item.node === node && !item.resolved &&
           !(rec.rejectedReview && item.kind === "raise" && item.reason === "changes-requested")) item.resolved = true;
         if (d.status === "attention" || d.status === "done") d.status = "running";
+        return true;
       }, ctx);
+      if (!committed) return { ok: false, error: `node "${node}" is being rewound — try again when it finishes` };
       if (doc.status !== "paused") await wakeRun(name);
       return { ok: true };
     },
@@ -5795,6 +5800,9 @@ Do the work now.`;
       };
       markSuperseded(name, node, seq0);
       await abortConversation(rec);
+      // Mark in-flight BEFORE the claim commits, so no scheduler pass can observe the persisted
+      // flag without the marker (the skip needs both).
+      rewindingInFlight.add(flightKey);
       const claimed = await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         const r = d.nodes[node];
@@ -5807,11 +5815,11 @@ Do the work now.`;
         return true;
       }, ctx);
       if (!claimed) {
+        rewindingInFlight.delete(flightKey);
         unmarkSuperseded();
         await wakeRun(name).catch(() => {});
         return { ok: false, error: `node "${node}" changed while rewind was starting; nothing was rewound. Pause the run and try again.` };
       }
-      rewindingInFlight.add(flightKey);
       // Clear this attempt's claim; guarded so a concurrent change is never clobbered. A rollback
       // also restores the pre-claim seq/notify key (the node resumes exactly as before the attempt).
       const endClaim = async (rollback: boolean): Promise<void> => {

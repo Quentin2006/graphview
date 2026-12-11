@@ -65,8 +65,7 @@ Most useful first. Each is something I saw a reason for in this repo; none is im
 6. **Run history.** A graph shows only its latest run state; failures and retries leave no browsable record apart from the raw conversations.
 7. **Keyboard shortcuts beyond Cmd/Ctrl+B.** New graph, focus the composer, Run/Pause and switching between needs-you items would help now that the sidebar can be collapsed to an icon rail.
 8. **Editing the graph by hand.** The canvas is read-only and every change goes through the Architect, which is slow for fixing one output path or one model.
-9. **A light theme.** Colors are now tokens in `styles.css` and the other stylesheets contain no hard-coded colors, so a second token set is a small job.
-10. **Split the client bundle.** The build warns that the JS chunk is over 500 kB; the Settings dialog and the markdown/diff code could be loaded lazily.
+9. **Split the client bundle.** The build warns that the JS chunk is over 500 kB; the Settings dialog and the markdown/diff code could be loaded lazily.
 
 **LLM endpoints**
 1. **Model fallback chains.** `resolveArchitectModel`/`resolveNodeModel` only pick one model at start (setting, then Sonnet, then the first available); when a provider errors or rate-limits, the node fails and needs a manual Retry. A per-role "then try" list would let it continue.

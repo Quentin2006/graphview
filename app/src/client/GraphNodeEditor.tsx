@@ -9,6 +9,7 @@ import type { ModelOption } from "./settingsApi.ts";
 import { AccessList, EdgeChanges, FieldList } from "./ProposalDiff.tsx";
 import { kindLabel } from "./kinds.ts";
 import { accessFlags, diffCountsText } from "./proposalDiff.ts";
+import { createDraftPersist, type DraftPersist } from "./draftPersist.ts";
 import "./proposal-diff.css";
 
 const lines = (xs: string[]): string[] => xs.map((s) => s.trim()).filter(Boolean);
@@ -145,16 +146,20 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
   const [incident, setIncident] = useState<GraphEdge[]>(initial.incident);
   const pristineRef = useRef(JSON.stringify({ draft: structuredClone(node), incident: origIncident }));
   // Persist edits debounced (skipped past the cap); back to pristine clears the saved draft.
+  const persistDraft = useRef<DraftPersist | null>(null);
+  if (!persistDraft.current) persistDraft.current = createDraftPersist((k, v) => {
+    try { localStorage.setItem(k, v); } catch { /* storage unavailable */ }
+  });
   useEffect(() => {
     const payload = JSON.stringify({ draft, incident });
-    if (payload === pristineRef.current) { lsEditorRemove(editDraftKey); return; }
-    if (payload.length > EDITOR_DRAFT_CAP) return;
-    const t = window.setTimeout(() => {
-      try { localStorage.setItem(editDraftKey, payload); } catch { /* storage unavailable */ }
-    }, 300);
-    return () => window.clearTimeout(t);
+    if (payload === pristineRef.current) { persistDraft.current!.cancel(); lsEditorRemove(editDraftKey); return; }
+    if (payload.length > EDITOR_DRAFT_CAP) { persistDraft.current!.cancel(); return; }
+    persistDraft.current!.schedule(editDraftKey, payload);
   }, [editDraftKey, draft, incident]);
-  const clearDraft = () => lsEditorRemove(editDraftKey);
+  // Selecting another node remounts the editor: write the pending edit instead of dropping it.
+  useEffect(() => () => persistDraft.current!.flush(), [editDraftKey]);
+  // Cancel the pending write too: discarding or saving must not be undone by the unmount flush.
+  const clearDraft = () => { persistDraft.current!.cancel(); lsEditorRemove(editDraftKey); };
   /** Discarding the edit (Cancel button or Esc) also discards its persisted draft. */
   const cancel = () => { clearDraft(); onCancel(); };
   // Live graph updates replace the graph/node props while this editor stays mounted.

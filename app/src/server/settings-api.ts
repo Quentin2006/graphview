@@ -8,9 +8,11 @@ import {
   type CustomEndpoint, type EndpointApi, type LoginEvent, type LoginPrompt, type LoginState, type LoginType, type ModelOption,
   type ProviderStatus, type SettingsView, type TestResult,
 } from "../shared/settings.ts";
-import { HOST_REVIEWS, PR_BACKENDS, checkRunPatch } from "../shared/settings.ts";
+import { HOST_REVIEWS, PR_BACKENDS, checkRunPatch, checkWorkers, WORKER_DEST_RE } from "../shared/settings.ts";
+import type { WorkerProbeResult } from "../shared/worker-protocol.ts";
 import { endpointListHeaders, parseEndpointModelList } from "./engine/live-models-others.ts";
 import { detectPodman } from "./engine/podman.ts";
+import { probeWorker as probeWorkerOverSsh } from "./engine/worker.ts";
 import { lastRefreshedAt, refreshAllModels } from "./engine/model-refresh.ts";
 import { checkBaseUrl, loginOptions } from "./engine/providers.ts";
 import { SettingsError, checkApiKey, type SettingsService } from "./engine/settings.ts";
@@ -83,6 +85,8 @@ export interface SettingsApiDeps {
   loginTtlMs?: number;
   /** Timeout of POST /endpoints/probe. Default 8000. */
   probeTimeoutMs?: number;
+  /** For POST /settings/workers/probe; tests inject a stub. Default: probe over real ssh. */
+  probeWorker?: (dest: string) => Promise<WorkerProbeResult>;
 }
 
 export type SettingsApi = Hono & { dispose(): void };
@@ -225,8 +229,10 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
       architectModel: s.architectModel ?? null,
       defaultNodeModel: s.defaultNodeModel ?? null,
       titleModel: s.titleModel ?? null,
+      subagentModel: s.subagentModel ?? null,
       ...settings.isolation(),
       run: settings.run(),
+      workers: settings.workers(),
       podmanAvailable: (await detectPodman()).available,
       effective: await settings.effective(),
       ready: (await models.getAvailable().catch(() => [])).length > 0,
@@ -244,7 +250,7 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
     const b = await body(c);
     if (!b) return bad(c, "body must be a JSON object");
     const patch: Partial<Record<(typeof MODEL_ROLES)[number], string | null>> & {
-      prBackend?: string; hostReview?: string; run?: Record<string, unknown>;
+      prBackend?: string; hostReview?: string; workers?: unknown; run?: Record<string, unknown>;
     } = {};
     const errors: string[] = [];
     for (const role of MODEL_ROLES) {
@@ -267,6 +273,11 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
       const checked = checkRunPatch(b.run);
       if (!checked.ok) errors.push(...checked.errors);
       else patch.run = b.run as Record<string, unknown>;
+    }
+    if (b.workers !== undefined) {
+      const checked = checkWorkers(b.workers);
+      if (!checked.ok) errors.push(...checked.errors);
+      else patch.workers = checked.value;
     }
     if (errors.length) return bad(c, errors);
     await settings.update(patch as any);
@@ -300,6 +311,15 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
     if (isPrivateHost(host)) return bad(c, "webhookUrl must not point to a private, loopback or link-local address");
     await writeNotifyWebhookUrl(store, url);
     return c.json({ webhookConfigured: true });
+  });
+
+  // Probe a worker over ssh (the settings card's Test button). dest is the only input.
+  api.post("/settings/workers/probe", async (c) => {
+    const b = await body(c);
+    if (!b) return bad(c, "body must be a JSON object");
+    if (typeof b.dest !== "string" || !WORKER_DEST_RE.test(b.dest)) return bad(c, "dest must look like [user@]host");
+    const result = await (deps.probeWorker ?? ((dest: string) => probeWorkerOverSsh({ dest })))(b.dest);
+    return c.json(result, result.ok ? 200 : 502);
   });
 
   // The global run settings (limits that shape a run). PUT takes a partial object; null resets a key to its default.
@@ -523,35 +543,61 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
   api.post("/endpoints/probe", async (c) => {
     const b = await body(c);
     if (!b) return bad(c, "body must be a JSON object");
-    const url = checkBaseUrl(b.baseUrl);
-    if (!url.ok) return bad(c, url.errors);
+    // With endpointId, only that custom endpoint's stored key may be reused, and only against its
+    // stored baseUrl/api — never an arbitrary credential-store key sent to a caller-supplied URL.
+    let baseUrl: string;
     let api2: EndpointApi = "openai-completions";
-    if (b.api !== undefined) {
-      if (typeof b.api !== "string" || !(ENDPOINT_APIS as readonly string[]).includes(b.api)) return bad(c, `api must be one of ${ENDPOINT_APIS.join(", ")}`);
-      api2 = b.api as EndpointApi;
+    let storedKey: string | undefined;
+    if (b.endpointId !== undefined) {
+      if (typeof b.endpointId !== "string") return bad(c, "endpointId must be a string");
+      const ep = settings.endpoint(b.endpointId);
+      if (!ep) return bad(c, `no such endpoint "${b.endpointId}"`, 404);
+      baseUrl = ep.baseUrl;
+      api2 = ep.api;
+      if (b.baseUrl !== undefined) {
+        const url = checkBaseUrl(b.baseUrl);
+        if (!url.ok) return bad(c, url.errors);
+        if (url.value !== ep.baseUrl)
+          return bad(c, "baseUrl does not match the endpoint named by endpointId; save the endpoint first or probe without endpointId");
+      }
+      if (b.api !== undefined && b.api !== ep.api)
+        return bad(c, "api does not match the endpoint named by endpointId; save the endpoint first or probe without endpointId");
+      const cred = await store.read(ep.id).catch(() => undefined);
+      if (cred?.type === "api_key" && cred.key) storedKey = cred.key;
+    } else {
+      const url = checkBaseUrl(b.baseUrl);
+      if (!url.ok) return bad(c, url.errors);
+      baseUrl = url.value;
+      if (b.api !== undefined) {
+        if (typeof b.api !== "string" || !(ENDPOINT_APIS as readonly string[]).includes(b.api)) return bad(c, `api must be one of ${ENDPOINT_APIS.join(", ")}`);
+        api2 = b.api as EndpointApi;
+      }
     }
     let key: string | undefined;
     if (b.apiKey !== undefined && b.apiKey !== null && b.apiKey !== "") key = checkApiKey(b.apiKey);
-    else if (typeof b.endpointId === "string") {
-      const cred = await store.read(b.endpointId).catch(() => undefined);
-      if (cred?.type === "api_key" && cred.key) key = cred.key;
-    }
+    else key = storedKey;
     const headers = endpointListHeaders(api2, key);
     let res: Response;
     try {
-      res = await doFetch(`${url.value}/models`, { headers, signal: AbortSignal.timeout(probeTimeout), redirect: "manual" });
+      res = await doFetch(`${baseUrl}/models`, { headers, signal: AbortSignal.timeout(probeTimeout), redirect: "manual" });
     } catch (e) {
       const timedOut = e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError");
-      return bad(c, timedOut ? `no answer from ${url.value} within ${Math.round(probeTimeout / 1000)}s` : `cannot reach ${url.value}`, 502);
+      return bad(c, timedOut ? `no answer from ${baseUrl} within ${Math.round(probeTimeout / 1000)}s` : `cannot reach ${baseUrl}`, 502);
     }
-    if (!res.ok) return bad(c, `${url.value}/models answered ${res.status}${res.status === 401 || res.status === 403 ? " (check the API key)" : ""}`, 502);
+    if (!res.ok) return bad(c, `${baseUrl}/models answered ${res.status}${res.status === 401 || res.status === 403 ? " (check the API key)" : ""}`, 502);
+    // Bound the read itself: a caller-supplied URL must not stream an unbounded body into memory.
+    const declared = Number(res.headers.get("content-length"));
+    if (Number.isFinite(declared) && declared > PROBE_MAX_BYTES) {
+      await res.body?.cancel().catch(() => {});
+      return bad(c, "the model list is too large", 502);
+    }
     let text: string | null;
     try { text = await readLimited(res, PROBE_MAX_BYTES); } catch { return bad(c, "the server closed the connection", 502); }
     if (text === null) return bad(c, "the model list is too large", 502);
     let json: unknown;
-    try { json = JSON.parse(text); } catch { return bad(c, `${url.value}/models did not return JSON`, 502); }
+    try { json = JSON.parse(text); } catch { return bad(c, `${baseUrl}/models did not return JSON`, 502); }
     const result = parseEndpointModelList(json);
-    if (!result) return bad(c, `${url.value}/models did not return a model list`, 502);
+    if (!result) return bad(c, `${baseUrl}/models did not return a model list`, 502);
     return c.json(result);
   });
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Graph, GraphNode } from "../shared/types.ts";
-import { edgeShape, edgeShapeStyle, loopChannelX, loopEdgePath, nodeShape, shapeHalfWidth, shapePath, shapeTextInset, type EdgeShape, type NodeShape } from "./shapes.ts";
+import { LOOP_LABEL_MAX_WIDTH, edgeShape, edgeShapeStyle, loopChannelX, loopEdgePath, nodeShape, pathCapAngles, shapeHalfWidth, shapePath, shapeTextInset, type EdgeShape, type NodeShape } from "./shapes.ts";
 
 const n = (extra: Partial<GraphNode> = {}): GraphNode => ({
   id: "x", title: "X", prompt: "", input: { files: [] }, output: { files: [], summary: true }, ...extra,
@@ -129,11 +129,40 @@ describe("edge shapes", () => {
     expect(path).toMatch(/^M 240,270 H 306 Q 320,270 320,256 V 144 Q 320,130 306,130 L 240,130$/);
     expect([x, y]).toEqual([320, 200]); // label at channel midpoint
     // Channel sits clear of the rightmost card and steps per loop.
-    expect(loopChannelX(500, 0)).toBe(548);
-    expect(loopChannelX(500, 2)).toBe(500 + 48 + 88);
+    expect(loopChannelX(500, 0)).toBe(500 + LOOP_LABEL_MAX_WIDTH / 2 + 12);
+    expect(loopChannelX(500, 2)).toBe(500 + LOOP_LABEL_MAX_WIDTH / 2 + 12 + 2 * (LOOP_LABEL_MAX_WIDTH + 12));
     // Entry is horizontal from the right, never the target's top handle.
     expect(path.endsWith("L 240,130")).toBe(true);
     expect(path).not.toContain("V 130");
+  });
+
+  it("steps loop channels by the widest label so same-y loop labels never overlap", () => {
+    // .elabel is 11px monospace (~6.6px/char) capped at LOOP_LABEL_MAX_WIDTH;
+    // labels are centred on their channel, so intervals must be disjoint.
+    const widthOf = (label: string) => Math.min(LOOP_LABEL_MAX_WIDTH, label.length * 6.6 + 12);
+    const labels = ["↶ ok · 0 passes", "↶ again · 0 passes", "↶ a-very-long-route-name · 12 passes"];
+    const spans = labels.map((label, i) => {
+      const cx = loopChannelX(500, i), half = widthOf(label) / 2;
+      return [cx - half, cx + half] as const;
+    });
+    for (let i = 1; i < spans.length; i++) expect(spans[i]![0]).toBeGreaterThan(spans[i - 1]![1]);
+    // Even two widest-possible (clamped) labels clear each other and the card edge.
+    expect(loopChannelX(500, 1) - LOOP_LABEL_MAX_WIDTH / 2).toBeGreaterThan(loopChannelX(500, 0) + LOOP_LABEL_MAX_WIDTH / 2);
+    expect(loopChannelX(500, 0) - LOOP_LABEL_MAX_WIDTH / 2).toBeGreaterThan(500);
+  });
+
+  it("derives cap angles from the path tangents, not the straight source-to-target line", () => {
+    // Route-edge bezier from a bottom handle: leaves straight down and enters
+    // straight down, even though the handles sit diagonally (straight line: 45°).
+    const right = pathCapAngles("M100,100 C100,200 300,200 300,300", 100, 100, 300, 300);
+    expect(right.startAngle).toBeCloseTo(90);
+    expect(right.endAngle).toBeCloseTo(90);
+    const left = pathCapAngles("M300,100 C300,200 100,200 100,300", 300, 100, 100, 300);
+    expect(left.startAngle).toBeCloseTo(90);
+    expect(left.endAngle).toBeCloseTo(90);
+    // Unparseable or degenerate paths fall back to the straight line (45° here).
+    expect(pathCapAngles("", 100, 100, 300, 300)).toEqual({ startAngle: 45, endAngle: 45 });
+    expect(pathCapAngles("M100,100 C100,100 300,200 300,300", 100, 100, 300, 300).startAngle).toBe(45);
   });
 
   it("assigns distinct path geometry and caps to every shape", () => {

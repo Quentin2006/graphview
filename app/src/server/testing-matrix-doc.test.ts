@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 // Q-41: docs/testing-matrix.md claimed POST /api/models/refresh was absent (404)
@@ -19,6 +19,25 @@ describe("testing-matrix model-refresh row vs the code", () => {
     expect(doc).toContain("POST /api/models/refresh");
     expect(doc).toContain("model-refresh.test.ts");
     expect(doc).toContain("refreshModels()");
+  });
+
+  // Q-45: the matrix cited test-reports/baseline.md, combined.md and
+  // backlog.json (absent from this tree) plus a 22-slot inventory in
+  // FINAL.md that FINAL.md does not contain.
+  it("cites only test-reports files that exist in this tree", () => {
+    const cited = [...doc.matchAll(/test-reports\/([A-Za-z0-9._-]+)/g)].map((m) => m[1]);
+    expect(cited.length).toBeGreaterThan(0);
+    for (const name of cited) {
+      expect(existsSync(new URL(`../../../test-reports/${name}`, import.meta.url)), name).toBe(true);
+    }
+  });
+
+  it("does not present totals from absent reports or a FINAL.md visual inventory", () => {
+    expect(doc).not.toContain("baseline.md");
+    expect(doc).not.toContain("combined.md");
+    expect(doc).not.toContain("backlog.json");
+    expect(doc).not.toContain("22 visual screen slots");
+    expect(doc).not.toMatch(/\b864 passed\b|\b885\b|72\.23%/);
   });
 
   it("matches the sources it cites", () => {

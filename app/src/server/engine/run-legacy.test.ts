@@ -138,7 +138,7 @@ describe("legacy run docs", () => {
     writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify(graph, null, 2));
     await startEngine();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    vi.spyOn(engine!.run, "runView").mockRejectedValue(new Error("boom"));
+    vi.spyOn(engine!.run, "sidebarView").mockRejectedValue(new Error("boom"));
     await json("/api/graphs");
     await json("/api/graphs");
     expect(warn.mock.calls.filter(([msg]) => String(msg).includes("old") && String(msg).includes("boom"))).toHaveLength(1);

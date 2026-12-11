@@ -1092,6 +1092,8 @@ export interface RunApi {
   startRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
   pauseRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
   runView(name: string): Promise<LiveRunState | null>;
+  /** Same view, kept current by a document watch: a poll of every graph costs no snapshot read. Optional so fakes without it fall back to runView. */
+  sidebarView?(name: string): Promise<LiveRunState | null>;
   watchRun(name: string, listener: (run: LiveRunState | null) => void): Promise<() => Promise<void>>;
   answerQuestion(name: string, node: string, taskId: number, text: string): Promise<boolean>;
   decideHeld(name: string, node: string, taskId: number, allow: boolean): Promise<boolean>;
@@ -5068,6 +5070,44 @@ Do the work now.`;
     };
   };
 
+  /**
+   * Sidebar run views, kept current by one document watch per graph instead of a snapshot on every
+   * poll (the sidebar polls every graph every 5s and only needs status/counts/inbox). Bounded: the
+   * least recently used graph's watch is stopped when a new one is added. The value may trail a
+   * commit by one watch delivery, exactly like the run stream's watchRun.
+   */
+  const SIDEBAR_VIEWS_MAX = 16;
+  const sidebarViews = new Map<string, { view: LiveRunState | null; stop: () => Promise<void> }>();
+  async function cachedRunView(name: string): Promise<LiveRunState | null> {
+    const hit = sidebarViews.get(name);
+    if (hit) { sidebarViews.delete(name); sidebarViews.set(name, hit); return hit.view; }
+    const watch = await harness.watchDoc(RunDoc, name, ctx);
+    // No run doc yet: nothing to watch or cache (startRun creates it later and the next poll attaches).
+    if (!watch) return toView(await readRun(name));
+    // Two polls racing for the same graph: keep one watch, drop the other instead of leaking it.
+    const raced = sidebarViews.get(name);
+    if (raced) { void watch.stop(); return raced.view; }
+    const entry = { view: toView(normalizeRunDoc(watch.value as RunDocState, projectDir)), stop: () => watch.stop().then(() => {}) };
+    sidebarViews.set(name, entry);
+    while (sidebarViews.size > SIDEBAR_VIEWS_MAX) {
+      const [oldName, old] = sidebarViews.entries().next().value as [string, typeof entry];
+      sidebarViews.delete(oldName);
+      void old.stop();
+    }
+    watch.start(async (call) => {
+      if (call.kind !== "value") return;
+      // A retired doc (reset/forget) must not keep showing the old run: re-read on the next poll.
+      if (call.retired) {
+        if (sidebarViews.get(name) === entry) sidebarViews.delete(name);
+        void entry.stop();
+        return;
+      }
+      entry.view = toView(normalizeRunDoc(call.value as RunDocState, projectDir));
+    });
+    void watch.closed.then(() => { if (sidebarViews.get(name) === entry) sidebarViews.delete(name); });
+    return entry.view;
+  }
+
   const api: RunApi = {
     setHarness(h: Harness): void {
       harness = h;
@@ -5194,6 +5234,8 @@ Do the work now.`;
     },
 
     async runView(name) { return toView(await readRun(name)); },
+
+    async sidebarView(name) { return cachedRunView(name); },
 
     async watchRun(name, listener) {
       // No run doc yet (first run not started): watchDoc returns undefined and a
@@ -5900,6 +5942,8 @@ Do the work now.`;
     },
 
     async close() {
+      for (const entry of sidebarViews.values()) void entry.stop();
+      sidebarViews.clear();
       for (const timer of resumeTimers.values()) clearTimeout(timer);
       resumeTimers.clear();
       for (const group of [...activeCheckGroups.values()]) group.stop();

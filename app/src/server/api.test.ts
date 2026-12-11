@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createApp } from "./app.ts";
+import { createApp, resetSidebarBuildsForTests, sidebarBuildsForTests } from "./app.ts";
 import { sendArchitectMessage, writeArchitect } from "./architect.ts";
 import { projectId } from "./engine/paths.ts";
 import type { Graph } from "../shared/types.ts";
@@ -30,6 +30,18 @@ describe("API", () => {
     const list = await (await get("/api/graphs")).json();
     expect(list.map((g: any) => g.name)).toEqual(["add-dark-mode", "recipe-app-v1"]);
     expect(list.every((g: any) => !g.archived && g.status === "draft")).toBe(true);
+  });
+
+  it("serves the sidebar from a cache: a poll with unchanged files rebuilds nothing", async () => {
+    const list = async () => (await get("/api/graphs")).json();
+    resetSidebarBuildsForTests();
+    await list();
+    expect(sidebarBuildsForTests()).toBe(2); // both fixture graphs, once
+    await list();
+    expect(sidebarBuildsForTests()).toBe(2); // unchanged: the poll only stats the sources
+    writeFileSync(join(dir, ".graph/recipe-app-v1/meta.json"), JSON.stringify({ title: "Changed title" }) + "\n");
+    expect((await list()).find((g: any) => g.name === "recipe-app-v1").title).toBe("Changed title");
+    expect(sidebarBuildsForTests()).toBe(3); // only the changed graph is rebuilt
   });
 
   it("PUT meta pin/snooze round-trips into the list and preserves other meta fields", async () => {

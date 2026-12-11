@@ -80,9 +80,12 @@ export class GlobalScheduler {
     if (timer) clearTimeout(timer);
     this.#wakeTimers.delete(id);
     this.#wakers.delete(id);
-    for (let i = this.#waiters.length - 1; i >= 0; i--) if (this.#waiters[i] === id) this.#waiters.splice(i, 1);
+    let queued = false;
+    for (let i = this.#waiters.length - 1; i >= 0; i--) if (this.#waiters[i] === id) { this.#waiters.splice(i, 1); queued = true; }
     this.#passBlocked.delete(id);
-    if (released) this.#wakeGraphWaiters();
+    // A graph that leaves the queue must hand its turn on, even when it held no lease:
+    // otherwise a paused graph at the head would block every graph behind it.
+    if (released || queued) this.#wakeGraphWaiters();
   }
 
   prime(projectId: string, graph: string, running: Array<{ nodeId: string; seq: number; resumeAt?: string | null }>): void {

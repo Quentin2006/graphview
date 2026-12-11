@@ -161,6 +161,41 @@ describe("MVP run engine", () => {
     } finally { setRunSettings(undefined); }
   }, 60_000);
 
+  it("a paused graph gives up its wait-queue place so the graph behind it still runs", async () => {
+    const { models, model } = nodeModels();
+    setRunSettings({ globalSchedulerEnabled: true, globalParallelCap: 1, parallelCap: 4, maxAttempts: 1 });
+    try {
+    const graph = (name: string, ms: number): Graph => ({
+      name, goal: "pause queue", version: 1, defaultModel: `${model.provider}/${model.modelId}`,
+      nodes: [node("n", name, ms ? `BASH node -e "setTimeout(() => process.exit(0), ${ms})"; WRITE src/${name}.txt|ok; SUBMIT` : `WRITE src/${name}.txt|ok; SUBMIT`, [`src/${name}.txt`])],
+      edges: [],
+    });
+    initProject(graph("a", 0));
+    for (const name of ["b", "c"]) {
+      mkdirSync(join(dir, ".graph", name), { recursive: true });
+      writeFileSync(join(dir, ".graph", name, "graph.json"), JSON.stringify(graph(name, name === "b" ? 2000 : 0), null, 2) + "\n");
+    }
+    engine = await createEngine({ projectDir: dir, models, scheduler: new GlobalScheduler(), onPropose: async () => ({ ok: true, text: "stub" }) });
+    app = createApp({ projectDir: dir, engine, defaultModel: model });
+
+    expect((await post("/api/graphs/b/run")).status).toBe(200);
+    await until("graph b to hold the only global lease", async () => (await view("b"))?.nodes.n.status === "running");
+    for (const name of ["a", "c"]) {
+      expect((await post(`/api/graphs/${name}/run`)).status).toBe(200);
+      await until(`graph ${name} to wait for global capacity`, async () => {
+        const v = await view(name);
+        return v?.status === "running" && v.nodes.n.status === "waiting";
+      });
+    }
+    // a is at the head of the queue: pausing it must not block c forever.
+    expect((await post("/api/graphs/a/run/pause")).status).toBe(200);
+    await waitDone("b");
+    const cDone = await waitDone("c");
+    expect(cDone.nodes.n.status).toBe("done");
+    expect((await view("a"))?.status).toBe("paused");
+    } finally { setRunSettings(undefined); }
+  }, 60_000);
+
   it("leaves the global scheduler untouched when server-wide scheduling is off", async () => {
     const { models, model } = nodeModels();
     setRunSettings({ globalSchedulerEnabled: false, parallelCap: 2, maxAttempts: 1 });

@@ -1722,6 +1722,12 @@ export function createRunEngine(opts: RunEngineOptions): {
       .filter(([, rec]) => rec.status === "running")
       .map(([nodeId, rec]) => ({ nodeId, seq: rec.seq, resumeAt: rec.resumeAt })));
   };
+  /** Drop a graph's leases, queue place and waker: a completed or stopped graph must not be woken again. */
+  const releaseSchedulerGraph = (graph: string): void => {
+    scheduler.releaseGraph(schedulerProjectId, graph);
+    schedulerUnregister.get(graph)?.();
+    schedulerUnregister.delete(graph);
+  };
 
   /** Conversation ids aborted by an explicit Pause/Retry/Start fresh, whose in-flight failure is no longer relevant. */
   const requestedNodeAborts = new Set<number>();
@@ -5429,13 +5435,18 @@ Do the work now.`;
           (forwardIncoming.get(n.id) ?? []).every((e) => ["done", "skipped"].includes(nowStatus(e.from)) || deadSources.has(e.from)));
         if (allRunning.length === 0 && !hasRunnable) {
           const allDone = graph.nodes.every((n) => ["done", "skipped"].includes(now?.nodes[n.id]?.status ?? "waiting"));
+          let completed = false;
           await runtime.commit(async (tx) => {
+            completed = false;
             const d = await runDoc(tx, name);
             // Re-evaluate instead of closing on a snapshot superseded by a wake.
             if (d.pokeSeq !== doc.pokeSeq) return { status: "sleeping" as const, checkpoint, signals: [poke] };
             d.status = allDone ? "done" : "attention";
+            completed = true;
             return { status: "terminal" as const, outcome: { status: "completed" as const, result: { graph: name, done: allDone } } };
           }, context);
+          // A done/attention graph is no longer runnable: drop its waker so a later wake-all cannot reopen it.
+          if (completed) releaseSchedulerGraph(name);
           return;
         }
         const signals: any[] = [
@@ -5906,6 +5917,8 @@ Do the work now.`;
         // A pause stops every model call: the breaker's cooldowns are stale and must not block the next Run.
         d.providerCooldowns = {};
       }, ctx);
+      // A paused graph must leave the wait queue now, or its place at the head blocks every graph behind it.
+      releaseSchedulerGraph(name);
       for (const [, r] of paused) await abortConversation(r);
       // A clean join has no conversation to abort: stop its check directly, wait for the child to
       // exit, then checkpoint/reconcile — the lock must not change hands while it still runs.
@@ -6582,9 +6595,7 @@ Do the work now.`;
       crashAfterCleanup();
       const latest = await readRun(name);
       if (latest) await retireRun(name, latest);
-      scheduler.releaseGraph(schedulerProjectId, name);
-      schedulerUnregister.get(name)?.();
-      schedulerUnregister.delete(name);
+      releaseSchedulerGraph(name);
       evictGraphCaches(name);
     },
 
@@ -6619,6 +6630,7 @@ Do the work now.`;
         d.cleanup = null;
         if (!cleanup.ok) d.notes = [...d.notes, cleanup.error];
       }, ctx);
+      releaseSchedulerGraph(name);
       // The run's conversations are no longer live: release their file roots (a reopen re-sets them on start).
       for (const rec of Object.values(current?.nodes ?? doc.nodes)) dropConversationRoots(rec.conversationId);
       evictGraphCaches(name);
@@ -6646,6 +6658,7 @@ Do the work now.`;
       // Retire RunDoc/NodeIndex/LockDoc but KEEP graph.json and Architect conversation (like forgetGraph).
       const docForRetire = await readRun(name);
       if (docForRetire) await retireRun(name, docForRetire);
+      releaseSchedulerGraph(name);
       evictGraphCaches(name);
       return { ok: true, previousStatus: previous, ...(!cleanup.ok ? { warning: cleanup.error } : {}) };
     },
@@ -6767,9 +6780,7 @@ Do the work now.`;
           // can resume a run whose lanes and branches are already gone.
           if (doc?.cleanup) {
             await recoverCleanup(name, doc);
-            scheduler.releaseGraph(schedulerProjectId, name);
-            schedulerUnregister.get(name)?.();
-            schedulerUnregister.delete(name);
+            releaseSchedulerGraph(name);
             continue;
           }
           const graph = await readGraph(name);

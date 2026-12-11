@@ -76,6 +76,30 @@ describe("GlobalScheduler", () => {
     expect(scheduler.tryAcquire(lease("p", "b", "one"), cap)).toBe(true);
   });
 
+  it("forgets a graph's waker once it is released, so wake-all cannot reopen it", () => {
+    const scheduler = new GlobalScheduler();
+    const wake = vi.fn();
+    scheduler.registerGraph("p", "done", wake);
+    scheduler.releaseGraph("p", "done");
+    scheduler.wakeAll();
+    expect(wake).not.toHaveBeenCalled();
+  });
+
+  it("hands the queue on when a queued graph with no leases is released", async () => {
+    const scheduler = new GlobalScheduler();
+    const cap = { globalParallelCap: 1, parallelCap: 1 };
+    const wakeC = vi.fn();
+    scheduler.registerGraph("p", "c", wakeC);
+    const a = lease("p", "a", "one");
+    expect(scheduler.tryAcquire(a, cap)).toBe(true);
+    expect(scheduler.tryAcquire(lease("p", "b", "one"), cap)).toBe(false); // b queues
+    expect(scheduler.tryAcquire(lease("p", "c", "one"), cap)).toBe(false); // c queues behind b
+    // b is paused/stopped while it holds no lease and sits at the head: c must get the turn.
+    scheduler.releaseGraph("p", "b");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(wakeC).toHaveBeenCalledOnce();
+  });
+
   it("yields the queue when a woken graph has nothing to admit", () => {
     const scheduler = new GlobalScheduler();
     const cap = { globalParallelCap: 1, parallelCap: 1 };

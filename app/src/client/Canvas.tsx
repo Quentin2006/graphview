@@ -497,8 +497,8 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
     return () => mq.removeEventListener("change", onChange);
   }, []);
   const camDuration = reduceMotion ? 0 : 350;
-  // Phone width: the desktop minZoom (0.85) would clamp fitView and leave large
-  // graphs clipped, and the minimap padding below is wasted (minimap hidden on phones).
+  // Phone width: fits want a tighter margin and the minimap padding below is
+  // wasted (minimap hidden on phones).
   const [narrow, setNarrow] = useState(() =>
     typeof window !== "undefined" && window.matchMedia("(max-width: 759px)").matches);
   useEffect(() => {
@@ -662,7 +662,7 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
           rfRef.current = inst;
           // Fit after mount so the pane's real size is known (the fitView prop can run before layout on phones).
           if (shown.nodes.length) inst.fitView({ padding: fitPadding, maxZoom: 1, duration: camDuration });
-        }} minZoom={narrow ? 0.1 : 0.85}
+        }} minZoom={0.1}
         nodesDraggable={dragEnabled} nodesConnectable={false} elementsSelectable={!!onSetRefs} edgesFocusable={false}
         selectionKeyCode={onSetRefs ? "Shift" : null} selectionOnDrag={!!onSetRefs} deleteKeyCode={null}
         onSelectionChange={onSelectionChange} onSelectionStart={onSelectionStart} onSelectionEnd={onSelectionEnd}

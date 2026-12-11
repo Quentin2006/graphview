@@ -226,6 +226,37 @@ describe("lane engine", () => {
     expect(getNodeFileRoots(convId!)).toBeUndefined();
   }, 90_000);
 
+  it("refreshes a running node's file roots when the graph's mounts change mid-run", async () => {
+    const mountDir = mkdtempSync(join(tmpdir(), "gv-mount-"));
+    await setup({ name: "g", goal: "mount refresh", version: 1, edges: [], nodes: [
+      node("a", "ASK mount ready?; WRITE src/a.ts|A; SUBMIT", ["src/a.ts"], {
+        mounts: [{ path: mountDir, mode: "rw", why: "test mount for the file tools" }],
+      }),
+    ] });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const ask = await until("question", async () => (await view("g"))?.inbox.find((i) => i.kind === "question"));
+    const convId = (await view("g"))!.nodes.a.conversationId!;
+    expect(getNodeFileRoots(convId)!.writeRoots).toContain(mountDir);
+    const graphPath = join(dir, ".graph", "g", "graph.json");
+    // The edit_graph path: graph.json is written, then syncGraph applies it to the run.
+    const editMounts = async (mounts: GraphNode["mounts"]) => {
+      const g = JSON.parse(readFileSync(graphPath, "utf8")) as Graph;
+      g.nodes = g.nodes.map((n) => n.id === "a" ? { ...n, mounts } : n);
+      writeFileSync(graphPath, JSON.stringify(g, null, 2));
+      await engine!.run.syncGraph("g");
+    };
+    // Removed: the host-side roots must go even though the container still has the mount.
+    await editMounts([]);
+    expect(getNodeFileRoots(convId)!.writeRoots).not.toContain(mountDir);
+    expect(getNodeFileRoots(convId)!.readRoots).not.toContain(mountDir);
+    // Added back read-only: readable, not writable.
+    await editMounts([{ path: mountDir, mode: "ro", why: "test mount for the file tools" }]);
+    expect(getNodeFileRoots(convId)!.readRoots).toContain(mountDir);
+    expect(getNodeFileRoots(convId)!.writeRoots).not.toContain(mountDir);
+    await engine!.run.answerQuestion("g", "a", ask.taskId!, "ready");
+    expect((await waitDone("g")).nodes.a.status).toBe("done");
+  }, 90_000);
+
   it("releases a condition child's file roots when a parent retry resets it", async () => {
     await setup({ name: "g", goal: "child roots", version: 1,
       edges: [

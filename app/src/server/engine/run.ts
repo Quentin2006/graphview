@@ -1224,6 +1224,26 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (typeof id === "number") setNodeFileRoots(id, undefined);
   }
 
+  /**
+   * (Re)install a conversation's file-tool roots from the graph as it is now. A node's mounts can
+   * change while it runs (edit_graph writes graph.json, syncGraph applies it; ensureLaneRunning
+   * recreates the container on the next exec), so the roots are refreshed wherever the mount set is
+   * (re)resolved, never only once at conversation creation.
+   */
+  async function refreshNodeFileRoots(name: string, nodeId: string,
+    rec: Pick<NodeRunRec, "conversationId" | "workspaceDir">, graph?: Graph | null): Promise<void> {
+    if (rec.conversationId === null || legacyHostTests()) return;
+    const g = graph ?? await readGraph(name);
+    const mounts = (g && nodeOf(g, nodeId)?.mounts) ?? [];
+    const unsafe = unsafeMounts(mounts);
+    if (unsafe) throw new Error(`refusing to use mounts: ${unsafe}`);
+    const base = rec.workspaceDir || projectDir;
+    setNodeFileRoots(rec.conversationId, {
+      readRoots: [base, ...mounts.map((m) => expandMountPath(m.path))],
+      writeRoots: [base, ...mounts.filter((m) => m.mode === "rw").map((m) => expandMountPath(m.path))],
+    });
+  }
+
   /** Point a record at another conversation (or none), releasing the roots of the one it leaves. */
   function reuseConversation(r: { conversationId: number | null }, next: number | null): void {
     if (r.conversationId !== next) dropConversationRoots(r.conversationId);
@@ -2176,6 +2196,9 @@ export function createRunEngine(opts: RunEngineOptions): {
       const graph = await readGraph(name);
       if (!graph) throw new Error("The graph is unreadable.");
       handle = await ensureLaneRunning(name, graph, rec.lane, rec.workspaceDir);
+      // The lane's mount set was just (re)resolved and the container recreated on a change: keep
+      // the file tools' roots in step with it (a mount can be added or removed mid-run).
+      await refreshNodeFileRoots(name, nodeId, rec, graph);
     } catch (err) {
       return { ok: false, out: (err as Error).message, code: 125, killed: false, groupAlive: false };
     }
@@ -3668,18 +3691,9 @@ export function createRunEngine(opts: RunEngineOptions): {
     }
     // File-tool roots need the final conversation id; set them for both container and host lanes,
     // on every start (a conversation can be reused after pause/resume or reopen).
-    if (convId !== null && !legacyHostTests()) {
-      const graphNow = await readGraph(name);
-      const nodeNow = graphNow && nodeOf(graphNow, nodeId);
-      const unsafe = unsafeMounts(nodeNow?.mounts);
-      if (unsafe) throw new Error(`refusing to use mounts: ${unsafe}`);
-      setNodeFileRoots(convId, {
-        readRoots: [(await readRun(name))?.nodes[nodeId]?.workspaceDir ?? projectDir,
-          ...(nodeNow?.mounts ?? []).map((m) => expandMountPath(m.path))],
-        writeRoots: [(await readRun(name))?.nodes[nodeId]?.workspaceDir ?? projectDir,
-          ...(nodeNow?.mounts ?? []).filter((m) => m.mode === "rw").map((m) => expandMountPath(m.path))],
-      });
-    }
+    if (convId !== null) await refreshNodeFileRoots(name, nodeId, {
+      conversationId: convId, workspaceDir: (await readRun(name))?.nodes[nodeId]?.workspaceDir ?? projectDir,
+    });
 
     // A reused conversation already has its first message and any merge/commit work in the transcript: continue it,
     // never replay the full first message. Join and milestone resume rule is identical to the agent's.
@@ -5657,6 +5671,14 @@ Do the work now.`;
         }
         if ((removed.length || added.length) && (d.status === "done" || d.status === "attention")) d.status = "running";
       }, ctx);
+      // Mounts drive the container file tools' confinement roots: apply the edited graph to running
+      // conversations now, not only at their next start (a removed rw mount must stop being writable).
+      for (const [id, rec] of Object.entries((await readRun(name))?.nodes ?? {})) {
+        if (rec.isolation !== "container") continue;
+        await refreshNodeFileRoots(name, id, rec, graph).catch((e) => {
+          console.warn(`[graphview] graph "${name}": file roots for node "${id}" not refreshed: ${(e as Error).message ?? String(e)}`);
+        });
+      }
       if (removed.length) await lockFor(name).reconcile(ctx);
       const after = await readRun(name);
       if ((removed.length || added.length) && after && ["running"].includes(after.status)) await wakeRun(name);
@@ -5939,15 +5961,7 @@ Do the work now.`;
               if (graph && rec.isolation === "container" && rec.lane) {
                 // Don't touch the clone even if starting the container fails; the next exec retries recovery.
                 await ensureLaneRunning(name, graph, rec.lane, rec.workspaceDir).catch(() => {});
-                if (rec.conversationId !== null) {
-                  const mounts = nodeOf(graph, id)?.mounts ?? [];
-                  const unsafe = unsafeMounts(mounts);
-                  if (unsafe) throw new Error(`refusing to use mounts: ${unsafe}`);
-                  setNodeFileRoots(rec.conversationId, {
-                    readRoots: [rec.workspaceDir, ...mounts.map((m) => expandMountPath(m.path))],
-                    writeRoots: [rec.workspaceDir, ...mounts.filter((m) => m.mode === "rw").map((m) => expandMountPath(m.path))],
-                  });
-                }
+                await refreshNodeFileRoots(name, id, rec, graph);
               }
               if (!rec.submitted && !rec.resumeAt) {
                 await startSafely(name, id, rec.kind, doc.runTaskId ?? 0);

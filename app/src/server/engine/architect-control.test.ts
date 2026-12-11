@@ -6,13 +6,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { afterEach, expect, it, vi } from "vitest";
 import type { ArchitectAction } from "../../shared/runstate.ts";
 import type { Graph } from "../../shared/types.ts";
 import { createApp } from "../app.ts";
 import { createEditGraphHandler, writeArchitect } from "../architect.ts";
 import { FileCredentialStore, writeNotifyWebhookUrl } from "./credentials.ts";
-import { drainNotifyWebhooksForTests } from "./run.ts";
+import { drainNotifyWebhooksForTests, RunDoc } from "./run.ts";
 import { setRunSettings } from "./settings.ts";
 import { agent, deliveryFixture, edge, graphOf, until } from "../testing/delivery.ts";
 import { directiveModels } from "./directive-model.ts";
@@ -53,14 +56,26 @@ async function setup(graph: Graph) {
   const f = deliveryFixture(graph, built);
   fixture = f;
   let architectId = -1;
-  await f.open({
+  const open = () => f.open({
     graphOfConversation: async (id) => id === architectId ? graph.name : null,
     conversationOfGraph: async (name) => name === graph.name ? architectId : null,
     onEditGraph: createEditGraphHandler(f.repo),
   });
+  await open();
   architectId = await f.engine.createArchitect({ graphName: graph.name, model: built.model });
+  /** Edit the stored run doc while the engine is closed (a simulated restart boundary). */
+  const editDoc = async (edit: (doc: any) => void) => {
+    const storage = await openNodeSqliteStorage(join(f.dataDir, "graphview.sqlite"));
+    const harness = await Harness.open(storage, { models: built.models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+    try {
+      await harness.commit(async (tx) => { edit(await tx.doc(RunDoc, graph.name, graph.name)); }, BACKGROUND_CONTEXT);
+    } finally {
+      await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+      await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+    }
+  };
   return {
-    fixture: f, seen, architectId,
+    fixture: f, seen, architectId, reopen: open, editDoc,
     plan: (name: string, args: unknown) => { next = { name, args }; },
     graphJson: () => JSON.parse(readFileSync(join(f.repo, ".graph", graph.name, "graph.json"), "utf8")) as Graph,
     /** The Architect's latest finished call of a tool. */
@@ -104,6 +119,79 @@ it("does not queue auto-replan turns when the setting is off", async () => {
   await t.fixture.done();
   expect(t.seen.some((s) => s.includes("auto-replan"))).toBe(false);
 }, 20_000);
+
+it("a completed node sends one hidden auto-replan turn and no user item", async () => {
+  const t = await setup(graphOf([
+    agent("first", "WRITE first.txt|done; SUBMIT", ["first.txt"]),
+    agent("next", "ASK keep going"),
+  ], [edge("first", "next")]));
+  setRunSettings({ replanOnDone: true });
+  await t.fixture.start();
+  const told = await until("an auto-replan turn", () => t.seen.find((s) => s.includes("auto-replan")));
+  expect(told).toContain("Completed node first");
+  // The hidden turn is not an inbox item for the user.
+  expect((await t.fixture.view()).inbox.filter((i) => i.node === "first" && !i.resolved)).toEqual([]);
+}, 30_000);
+
+it("a restart requeues an active replan once, then drops it after a second restart", async () => {
+  const t = await setup(graphOf([
+    agent("first", "WRITE first.txt|done; SUBMIT", ["first.txt"]),
+    agent("next", "ASK keep going"),
+  ], [edge("first", "next")]));
+  setRunSettings({ replanOnDone: true });
+  await t.fixture.start();
+  await until("the first replan turn", () => t.seen.find((s) => s.includes("auto-replan")));
+  await t.fixture.close();
+  // Simulate a server restart while a claim was active.
+  let seq = 1;
+  await t.editDoc((doc) => {
+    seq = doc.nodes.first.seq;
+    doc.replan = { ...doc.replan, active: { id: "recovered-1", claimedAt: new Date().toISOString(), attempts: 0 }, pending: [{ node: "first", seq }], plans: 1 };
+  });
+  await t.reopen();
+  const recovered = await until("the recovered claim", async () => {
+    const v = await t.fixture.view();
+    return v?.replan?.plans === 2 ? v : undefined;
+  }, 20_000);
+  expect(recovered.replan?.plans).toBe(2);
+  await t.fixture.close();
+  await t.editDoc((doc) => {
+    doc.replan = { ...doc.replan, active: { id: "recovered-2", claimedAt: new Date().toISOString(), attempts: 1 }, pending: [{ node: "first", seq }], plans: 2 };
+  });
+  await t.reopen();
+  const dropped = await until("the dropped batch", async () => {
+    const v = await t.fixture.view();
+    return v && !v.replan?.active && v.replan?.pending === 0 ? v : undefined;
+  }, 20_000);
+  expect(dropped.notes).toContain("An auto-replan batch was dropped after two server restarts while its Architect turn was active.");
+}, 60_000);
+
+it("a held raise wins over queued replans, which coalesce into one turn after the raise is handed back", async () => {
+  const t = await setup(graphOf([
+    broken(),
+    agent("first", "WRITE first.txt|done; SUBMIT", ["first.txt"]),
+    agent("second", "WRITE second.txt|done; SUBMIT", ["second.txt"]),
+    agent("next", "ASK keep going"),
+  ], [edge("first", "next"), edge("second", "next")]));
+  setRunSettings({ replanOnDone: true });
+  // Hold the Architect's raise turn so both completions are queued meanwhile.
+  t.plan("run_command", { command: "sleep 2", timeout: 10 });
+  await t.fixture.start();
+  await until("both nodes done", async () => {
+    const v = await t.fixture.view();
+    return v.nodes.first?.status === "done" && v.nodes.second?.status === "done";
+  });
+  expect((await t.fixture.view()).replan?.pending).toBe(2);
+  expect(t.seen.some((s) => s.includes("auto-replan"))).toBe(false);
+  expect(await t.fixture.engine.run.releaseNode("delivery", "bad")).toEqual({ ok: true });
+  const replans = await until("the coalesced replan after the raise", () => {
+    const seen = t.seen.filter((s) => s.includes("auto-replan"));
+    return seen.length ? seen : undefined;
+  }, 15_000);
+  expect(replans).toHaveLength(1);
+  expect(replans[0]).toContain("Completed node first");
+  expect(replans[0]).toContain("Completed node second");
+}, 30_000);
 
 it("terminal attention does not double-fire while the Architect still holds the raise", async () => {
   const cfg = mkdtempSync(join(tmpdir(), "gv-architect-cfg-"));

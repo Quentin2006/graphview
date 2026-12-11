@@ -2066,8 +2066,8 @@ export function createRunEngine(opts: RunEngineOptions): {
   // ---- Architect hand-off: raises, action log ---------------------------------------------
 
   const actionListeners = new Map<string, Set<(a: ArchitectAction) => void>>();
-  /** Startup recovered an active durable replan; its original hidden turn did not survive. */
-  const recoveredReplans = new Set<string>();
+  /** Startup recovered an active durable replan (graph -> active claim id); its original hidden turn did not survive. */
+  const recoveredReplans = new Map<string, string>();
   const MAX_ACTIONS = 200;
 
   async function recordAction(name: string, input: ActionInput): Promise<ArchitectAction> {
@@ -2305,7 +2305,8 @@ export function createRunEngine(opts: RunEngineOptions): {
   async function dispatchReplans(name: string): Promise<void> {
     if (!opts.onReplan || !runSettings().replanOnDone) return;
     const doc = await readRun(name);
-    const recovering = !!doc?.replan?.active && recoveredReplans.has(name);
+    const recoveredId = recoveredReplans.get(name);
+    const recovering = !!recoveredId && doc?.replan?.active?.id === recoveredId;
     if (!doc || doc.status !== "running" || !doc.replan?.pending.length || (doc.replan.active && !recovering)) return;
     if (doc.inbox.some((item) => item.kind === "raise" && !item.resolved && item.to === "architect")) return;
     const graph = await readGraph(name);
@@ -2314,16 +2315,21 @@ export function createRunEngine(opts: RunEngineOptions): {
     const claimed = await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
       const state = d.replan ?? { pending: [], active: null, handled: {}, plans: 0, added: 0 };
-      if (d.status !== "running" || (state.active && !recovering) || !state.pending.length || state.plans >= runSettings().maxReplansPerRun ||
+      // Only the exact claim recovered at startup may be replaced: two concurrent dispatches must not
+      // each submit a turn for the same batch.
+      if (d.status !== "running" || (state.active && state.active.id !== recoveredId) || !state.pending.length ||
+          state.plans >= runSettings().maxReplansPerRun ||
           d.inbox.some((item) => item.kind === "raise" && !item.resolved && item.to === "architect")) return null;
-      const batch = [...state.pending];
+      const batch = state.pending.map(({ node, seq }) => ({ node, seq }));
       d.replan = { ...state, active: { id: claimId, claimedAt: new Date().toISOString(), attempts: state.active?.attempts ?? 0 }, plans: state.plans + 1 };
+      recoveredReplans.delete(name);
       return batch;
     }, ctx);
     if (!claimed) return;
-    recoveredReplans.delete(name);
+    // The claim commit's doc is settled: read the committed doc for the event, never the overlay.
+    const after = (await readRun(name)) ?? doc;
     const completed = claimed.flatMap(({ node, seq }) => {
-      const rec = doc.nodes[node];
+      const rec = after.nodes[node];
       const definition = graph.nodes.find((item) => item.id === node);
       if (!rec || rec.status !== "done" || rec.seq !== seq || !definition) return [];
       return [{ node, seq, title: definition.title, summary: String(redactSecrets(rec.summary ?? "")).slice(0, 4_000), outputFiles: rec.outputFiles ?? [] }];
@@ -2331,8 +2337,8 @@ export function createRunEngine(opts: RunEngineOptions): {
     const event: ReplanEvent = {
       graph: name, graphVersion: graph.version,
       completed,
-      waiting: graph.nodes.filter((node) => doc.nodes[node.id]?.status === "waiting").map((node) => node.id),
-      proposals: (doc.nodeProposals ?? []).filter((proposal) => proposal.status === "pending").map((proposal) => ({
+      waiting: graph.nodes.filter((node) => after.nodes[node.id]?.status === "waiting").map((node) => node.id),
+      proposals: (after.nodeProposals ?? []).filter((proposal) => proposal.status === "pending").map((proposal) => ({
         ...proposal,
         reason: String(redactSecrets(proposal.reason)).slice(0, 500),
         nodes: proposal.nodes.map((node) => ({
@@ -6417,22 +6423,22 @@ Do the work now.`;
           if (doc?.cleanup) { await recoverCleanup(name, doc); continue; }
           const graph = await readGraph(name);
           if (doc?.status === "running" && doc.replan?.active) {
-            const shouldResume = await harness.commit(async (tx) => {
+            const recoveredId = await harness.commit(async (tx) => {
               const d = await runDoc(tx, name);
               const state = d.replan;
-              if (!state?.active) return false;
+              if (!state?.active) return null;
               const attempts = state.active.attempts + 1;
               if (attempts >= 2) {
                 d.replan = { ...state, active: null, pending: [] };
                 const note = "An auto-replan batch was dropped after two server restarts while its Architect turn was active.";
                 if (!d.notes.includes(note)) d.notes.push(note);
-                return false;
+                return null;
               }
               d.replan = { ...state, active: { ...state.active, attempts } };
-              return true;
+              return state.active.id;
             }, ctx);
-            if (shouldResume) {
-              recoveredReplans.add(name);
+            if (recoveredId) {
+              recoveredReplans.set(name, recoveredId);
               void dispatchReplans(name).catch(() => {});
             }
           }

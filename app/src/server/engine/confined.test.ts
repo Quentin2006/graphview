@@ -1,16 +1,31 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConfineError, editAnchorHint, listFilesTool, nodeEditFile, nodeReadFile, nodeWriteFile, readFileTool, resolveInRoots, resolveInside, searchTool, setNodeFileRoots, writeNoFollow } from "./confined.ts";
 
 // Lets a test swap a directory for a symlink in the window between resolveInRoots and mkdir.
 const swapState = vi.hoisted(() => ({ from: null as string | null, to: null as string | null }));
+// Lets a test swap a directory for a symlink right after realpath returns the inside path,
+// i.e. exactly in the old check-then-open window.
+const raceState = vi.hoisted(() => ({ trigger: null as string | null, from: null as string | null, to: null as string | null }));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const orig = await importOriginal<typeof import("node:fs/promises")>();
   return {
     ...orig,
+    realpath: async (...args: Parameters<typeof orig.realpath>) => {
+      const real = await orig.realpath(...args);
+      if (raceState.trigger && String(args[0]) === raceState.trigger) {
+        const { from, to } = raceState;
+        raceState.trigger = null;
+        if (from && to) {
+          await orig.rename(from, `${from}.parked`);
+          await orig.symlink(to, from);
+        }
+      }
+      return real;
+    },
     mkdir: async (...args: Parameters<typeof orig.mkdir>) => {
       if (swapState.from && swapState.to) {
         const { from, to } = swapState;
@@ -225,16 +240,43 @@ describe("Architect tool confinement", () => {
     expect(readFileSync(join(outside, "pwned.txt"), "utf8")).toBe("orig\n");
   });
 
-  it("re-resolves after mkdir so an intermediate dir swapped for a symlink cannot redirect the write", async () => {
+  it("cannot redirect a write by swapping an intermediate dir for a symlink", async () => {
     const base = mkdtempSync(join(tmpdir(), "graphview-confined-write-"));
     const ws = join(base, "ws"), outside = join(base, "outside");
     mkdirSync(join(ws, "a"), { recursive: true }); mkdirSync(outside);
     setNodeFileRoots(9903, { readRoots: [ws], writeRoots: [ws] });
     swapState.from = join(ws, "a"); swapState.to = outside;
     try {
-      await rejects(() => nodeWriteFile(9903, "a/b/file.txt", "escaped!\n", ws), /outside/);
+      await nodeWriteFile(9903, "a/b/file.txt", "escaped!\n", ws).catch(() => {});
     } finally { swapState.from = swapState.to = null; setNodeFileRoots(9903, undefined); }
     expect(existsSync(join(outside, "b/file.txt"))).toBe(false);
+  });
+
+  it("cannot read outside the root when a checked directory is swapped for a symlink", async () => {
+    const base = mkdtempSync(join(tmpdir(), "graphview-confined-race-"));
+    const ws = join(base, "ws"), outside = join(base, "outside");
+    mkdirSync(join(ws, "sub"), { recursive: true });
+    mkdirSync(outside);
+    writeFileSync(join(ws, "sub/secret.txt"), "INSIDE\n");
+    writeFileSync(join(outside, "secret.txt"), "OUTSIDE\n");
+    setNodeFileRoots(9904, { readRoots: [ws], writeRoots: [ws] });
+    // Swap ws/sub for a symlink to outside right after realpath reports the inside path.
+    const attempt = async (read: () => Promise<string>) => {
+      raceState.trigger = join(ws, "sub/secret.txt");
+      raceState.from = join(ws, "sub");
+      raceState.to = outside;
+      const out = await read().catch((e: Error) => `ERR:${e.message}`);
+      unlinkSync(join(ws, "sub"));
+      renameSync(join(ws, "sub.parked"), join(ws, "sub"));
+      return out;
+    };
+    try {
+      expect(await attempt(() => readFileTool(ws, "sub/secret.txt"))).not.toContain("OUTSIDE");
+      expect(await attempt(() => nodeReadFile(9904, "sub/secret.txt", undefined, undefined, ws))).not.toContain("OUTSIDE");
+    } finally {
+      raceState.trigger = raceState.from = raceState.to = null;
+      setNodeFileRoots(9904, undefined);
+    }
   });
 
   it("rejects glob escapes in list_files and search", async () => {

@@ -2,9 +2,10 @@
 // from the node's lane workspace (or the project dir for host nodes), confined per request.
 // Security: realpath + prefix check against the roots (no traversal, no symlink escape), an
 // extension allowlist, a 2 MB per-file cap, and strict response headers (see previewHeaders).
-import { createReadStream } from "node:fs";
-import { realpath, stat } from "node:fs/promises";
-import { extname, join, sep } from "node:path";
+import { constants } from "node:fs";
+import { realpath } from "node:fs/promises";
+import { extname, join, relative, sep } from "node:path";
+import { openBeneath } from "./engine/secure-open.ts";
 
 /** Per-file size cap for preview files (2 MB), mirroring the uploads limit precedent. */
 export const PREVIEW_MAX_BYTES = 2 * 1024 * 1024;
@@ -131,37 +132,39 @@ export async function readPreviewFile(roots: readonly string[], relpath: string)
       escaped = true; // exists, but only outside the root (symlink escape): never serve
       continue;
     }
-    let st;
+    // Open once, no-follow, beneath the root: stat and read all use the same fd, so swapping a
+    // checked directory for a symlink after realpath cannot redirect the read.
+    const fh = await openBeneath(root, relative(root, real), constants.O_RDONLY).catch(() => null);
+    if (!fh) continue;
     try {
-      st = await stat(real);
-    } catch {
-      continue;
-    }
-    if (!st.isFile()) continue;
-    if (st.size > PREVIEW_MAX_BYTES) {
-      return { ok: false, status: 413, error: `the file is too large (max ${PREVIEW_MAX_BYTES / 1024 / 1024} MB)` };
-    }
-    // Stream with a hard byte cap instead of buffering the whole file up front: a file that grows
-    // after stat() (or whose size lies) is aborted with 413 as soon as the cap is exceeded, so the
-    // bytes held here never exceed the cap plus the chunk being checked. Confinement (realpath
-    // checks above) already ran before this open. Breaking the loop destroys the stream.
-    const chunks: Buffer[] = [];
-    let total = 0;
-    let over = false;
-    try {
-      for await (const chunk of createReadStream(real, { highWaterMark: 64 * 1024 })) {
-        const buf = chunk as Buffer;
-        total += buf.length;
-        if (total > PREVIEW_MAX_BYTES) { over = true; break; }
-        chunks.push(buf);
+      const st = await fh.stat();
+      if (!st.isFile()) continue;
+      if (st.size > PREVIEW_MAX_BYTES) {
+        return { ok: false, status: 413, error: `the file is too large (max ${PREVIEW_MAX_BYTES / 1024 / 1024} MB)` };
       }
+      // Read with a hard byte cap: a file that grows after fstat (or whose size lies) is aborted
+      // with 413 as soon as the cap is exceeded, so the bytes held here never exceed the cap plus
+      // one chunk.
+      const chunks: Buffer[] = [];
+      let total = 0;
+      let over = false;
+      for (;;) {
+        const buf = Buffer.allocUnsafe(64 * 1024);
+        const { bytesRead } = await fh.read(buf, 0, buf.length, null);
+        if (!bytesRead) break;
+        total += bytesRead;
+        if (total > PREVIEW_MAX_BYTES) { over = true; break; }
+        chunks.push(buf.subarray(0, bytesRead));
+      }
+      if (over) {
+        return { ok: false, status: 413, error: `the file is too large (max ${PREVIEW_MAX_BYTES / 1024 / 1024} MB)` };
+      }
+      return { ok: true, bytes: Buffer.concat(chunks, total), mime };
     } catch {
       continue;
+    } finally {
+      await fh.close();
     }
-    if (over) {
-      return { ok: false, status: 413, error: `the file is too large (max ${PREVIEW_MAX_BYTES / 1024 / 1024} MB)` };
-    }
-    return { ok: true, bytes: Buffer.concat(chunks, total), mime };
   }
   return escaped
     ? { ok: false, status: 403, error: "file path escapes the preview folder" }

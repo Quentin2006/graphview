@@ -6,9 +6,11 @@ import { isHeldStatus, ST, type RunNodeStatus } from "./status.ts";
 import { graphTitle } from "../shared/graphTitle.ts";
 import { backEdges, validateGraph } from "../shared/validate.ts";
 import { openGraphState, startDraftState } from "./draft.ts";
+import { subscribeRunStream } from "./runStream.ts";
 import { createDraftPersist, type DraftPersist } from "./draftPersist.ts";
+import { parseDeepLink, stripDeepLink, type DeepLink } from "./deepLink.ts";
 import { api, ApiError, humanError, isNetworkError, projectApi, type GraphData, type GraphSummary, type ProjectSummary } from "./api.ts";
-import { Canvas, type CanvasMode, type Selection } from "./Canvas.tsx";
+import { Canvas, type CanvasMode, type FitPadding, type Selection } from "./Canvas.tsx";
 import { buildPlanDiagramHtml } from "./PlanDiagram.tsx";
 import { graphAccessFlags } from "./proposalDiff.ts";
 import { diffGraph } from "../shared/graphdiff.ts";
@@ -20,6 +22,7 @@ import {
 import { ArchitectPanel, NewGraphPanel, NodePanel, PanelTabs, type PanelTab } from "./Panels.tsx";
 import { drawerVisible, phoneViewAfterSelect, useIsMobile, type PhoneView } from "./mobile.ts";
 import { SettingsDialog, type SettingsTab } from "./SettingsDialog.tsx";
+import { useEscapeClose } from "./modalEscape.ts";
 import { useModels } from "./settingsApi.ts";
 import { Icon, Sidebar, type ActivityRow, type NotifyState } from "./Sidebar.tsx";
 import { Palette, type PaletteAction } from "./Palette.tsx";
@@ -65,6 +68,15 @@ function lsDraftJson<T>(key: string, fallback: T, valid: (v: unknown) => v is T)
   lsDraftRemove(key);
   return fallback;
 }
+
+/** Notification deep link (?project=&graph=&node=&item=), captured once at boot and stripped from the URL. */
+const bootLink = ((): DeepLink | null => {
+  if (typeof window === "undefined") return null;
+  const link = parseDeepLink(window.location.search);
+  if (!link) return null;
+  try { window.history.replaceState(null, "", stripDeepLink(window.location.href)); } catch { /* keep the URL */ }
+  return link;
+})();
 
 interface Current { projectId: string; name: string | null }
 
@@ -205,6 +217,7 @@ function LibraryDialog({ projectId, hasGraphs, onClose, onUseTemplate, insertDis
   const [savingTpl, setSavingTpl] = useState(false);
   const [savedNote, setSavedNote] = useState("");
   const [importError, setImportError] = useState("");
+  const [importUrl, setImportUrl] = useState("");
   const [importing, setImporting] = useState(false);
   const importRef = useRef<HTMLInputElement>(null);
   const downOnBackdrop = useRef(false);
@@ -334,6 +347,18 @@ function LibraryDialog({ projectId, hasGraphs, onClose, onUseTemplate, insertDis
       setImportError(e instanceof ApiError ? e.errors.join("; ") : humanError(e));
     } finally { setImporting(false); }
   };
+  const onImportUrl = async () => {
+    const url = importUrl.trim();
+    if (!projectId || importing || !url) return;
+    setImportError(""); setImporting(true);
+    try {
+      const result = await projectApi(projectId).importGraphFromUrl(url);
+      if (onOpenGraph) onOpenGraph(projectId, result.name);
+      else { onAnnounce?.(`Imported graph ${result.title}`); onClose(); }
+    } catch (e) {
+      setImportError(e instanceof ApiError ? e.errors.join("; ") : humanError(e));
+    } finally { setImporting(false); }
+  };
   return (
     <div className="set-backdrop"
       onMouseDown={(e) => { downOnBackdrop.current = e.target === e.currentTarget; }}
@@ -383,6 +408,10 @@ function LibraryDialog({ projectId, hasGraphs, onClose, onUseTemplate, insertDis
               <button type="button" className="sm" disabled={!projectId || !currentGraph} onClick={openSaveTemplate}>Save current graph as template…</button>
               <input ref={importRef} type="file" accept=".json,application/json" style={{ display: "none" }} aria-label="Import graph bundle file" onChange={(e) => { void onImportFile(e.currentTarget); }} />
               <button type="button" className="sm" disabled={!projectId || importing} onClick={() => importRef.current?.click()}>{importing ? "Importing…" : "Import graph bundle…"}</button>
+              <input aria-label="Import graph from URL" placeholder="https://example.com/graph.json" value={importUrl} disabled={!projectId || importing}
+                onChange={(e) => setImportUrl(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter") void onImportUrl(); }} />
+              <button type="button" className="sm" disabled={!projectId || importing || !importUrl.trim()} onClick={() => void onImportUrl()}>{importing ? "Importing…" : "Import from URL"}</button>
               {!currentGraph && <span className="set-help">Open a saved graph to save it as a template.</span>}
             </div>
             {savedNote && <div className="set-note">{savedNote}</div>}
@@ -505,13 +534,7 @@ function ConnectModelSheet({ onClose, onProvider, onCustom }: {
 }) {
   const downOnBackdrop = useRef(false);
   const dialogRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); onClose(); }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  useEscapeClose(onClose);
   const onTab = (e: KeyboardEvent<HTMLDivElement>) => trapTab(e, dialogRef.current);
   return (
     <div className="connect-backdrop"
@@ -569,6 +592,8 @@ export function App() {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [projectsLoaded, setProjectsLoaded] = useState(false);
   const [current, setCurrent] = useState<Current | null>(null);
+  /** The launch deep link is consumed by the first projects load; later loads keep the current selection. */
+  const bootLinkRef = useRef<DeepLink | null>(bootLink);
   /** Identity of the New graph draft; null when not drafting. */
   const [draft, setDraft] = useState<{ projectId: string; n: number } | null>(null);
   const [query, setQuery] = useState("");
@@ -619,7 +644,7 @@ export function App() {
     if (target && document.contains(target)) target.focus({ preventScroll: true });
   }, []);
   const openConnect = (invoker: HTMLElement | null) => { connectInvoker.current = invoker; setConnectOpen(true); };
-  const closeConnect = () => { setConnectOpen(false); focusGoalOrInvoker(); };
+  const closeConnect = () => { setConnectOpen(false); if (!settingsOpen) focusGoalOrInvoker(); };
   const openProviderFromSheet = (id: string, withKey: boolean, invoker: HTMLElement | null) => {
     openSettings("models", invoker);
     setSettingsFocusAccount({ id, key: withKey }); // after the clear in openSettings (same batch, later wins)
@@ -674,6 +699,8 @@ export function App() {
   const [seenProposalKey, setSeenProposalKey] = useState<string | null>(null);
   /** RF instance captured inside ReactFlowProvider (FlowCapture); null until the canvas mounts. */
   const flowRef = useRef<FlowInstance | null>(null);
+  /** Canvas's minimap/loop-aware fit padding (kept current by Canvas); fallback only until it first renders. */
+  const fitPaddingRef = useRef<FitPadding>(0.12);
   /** Node to pan to on entering Proposed mode (warning jump); cleared once panned. */
   const pendingPanRef = useRef<string | null>(null);
   const prevCanvasModeRef = useRef<CanvasMode>("current");
@@ -828,10 +855,15 @@ export function App() {
       setProjectsError("");
       setProjects(list);
       const saved = lsJson<Current | null>(LS_CURRENT, null);
-      const savedProject = saved ? list.find((p) => p.id === saved.projectId && !p.missing) : undefined;
+      // A launch deep link wins over the last-opened graph; it is consumed once, so Retry keeps the selection.
+      const link = bootLinkRef.current;
+      bootLinkRef.current = null;
+      const wantProject = link?.project ?? saved?.projectId;
+      const savedProject = wantProject ? list.find((p) => p.id === wantProject && !p.missing) : undefined;
       const pick = savedProject ?? list.find((p) => p.isDefault && !p.missing) ?? list.find((p) => !p.missing) ?? list[0];
+      const restoreName = link ? link.graph ?? null : saved && typeof saved.name === "string" ? saved.name : null;
       // A saved graph that no longer exists is handled by the 404 path of the graph loader.
-      if (pick) setCurrent((cur) => (cur && list.some((p) => p.id === cur.projectId) ? cur : { projectId: pick.id, name: savedProject && saved && typeof saved.name === "string" ? saved.name : null }));
+      if (pick) setCurrent((cur) => (cur && list.some((p) => p.id === cur.projectId) ? cur : { projectId: pick.id, name: savedProject || !wantProject ? restoreName : null }));
       else setError("no projects available");
       setProjectsLoaded(true);
     } catch (e) { const msg = humanError(e); setProjectsError(msg); setError(msg); }
@@ -1062,25 +1094,17 @@ export function App() {
     // Subscribe even for draft graphs (data.live null): gating on existing live state
     // misses the very first run transition (no stream -> no event -> never subscribes).
     if (!name || !client || !data) return;
-    const es = new EventSource(client.runStream(name));
-    let lastEvent = Date.now();
-    // Snapshot-after-subscribe: events may have fired between the graph snapshot fetch and this subscribe.
-    void refresh();
-    es.addEventListener("state", (e) => {
-      lastEvent = Date.now();
-      try {
-        setLive(JSON.parse((e as MessageEvent).data) as LiveRunState | null);
-        setLiveStale(false);
-      } catch { /* malformed frame: ignore, keep previous live */ }
+    return subscribeRunStream(client.runStream(name), {
+      refresh: () => void refresh(),
+      onState: (frame) => {
+        try {
+          setLive(JSON.parse(frame) as LiveRunState | null);
+          setLiveStale(false);
+        } catch { /* malformed frame: ignore, keep previous live */ }
+      },
+      onStale: () => setLiveStale(true),
     });
-    es.addEventListener("error", () => setLiveStale(true));
-    // Silence fallback: no state event for >10s while subscribed -> stale + force a graph refresh
-    // on each 10s tick until the next event (the poll's liveStale path then also restocks data.live).
-    const silence = window.setInterval(() => {
-      if (Date.now() - lastEvent > 10_000) { setLiveStale(true); void refresh(); }
-    }, 10_000);
-    return () => { window.clearInterval(silence); es.close(); };
-  }, [client, name, Boolean(data), esRetry]);
+  }, [client, name, Boolean(data), esRetry, refresh]);
 
   // Referenced ids belong to one graph: restore this graph's saved set on switch
   // (pruned to its nodes by the effect below), persist changes debounced, empty clears.
@@ -1372,7 +1396,7 @@ export function App() {
       }
       return;
     }
-    if (entered) flowRef.current?.fitView({ padding: 0.12, duration: 0 });
+    if (entered) flowRef.current?.fitView({ padding: fitPaddingRef.current, maxZoom: 1, duration: 0 });
   }, [canvasMode, sel, data]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // While SSE is stale, `live` is frozen: read statuses/panels/run state from the polled snapshot (data.live, restocked by the poll above).
@@ -1805,21 +1829,40 @@ export function App() {
   const polledIds = pollKey ? pollKey.split("|") : [];
   const notifierReady = projectsLoaded && polledIds.length > 0 && polledIds.every((id) => graphsByProject[id] !== undefined);
 
-  // Open a graph from a notification, then select what needs attention once it has loaded.
-  const pendingFocus = useRef<string | null>(null);
+  // Open a graph from a notification (or a deep link), then select its node/item once it has loaded.
+  const pendingFocus = useRef<{ key: string; node?: string; item?: string } | null>(null);
+  /** Launch-URL node/item and the graph it belongs to, focused the first time that graph has loaded. */
+  const bootFocus = useRef(bootLink && (bootLink.node || bootLink.item)
+    ? { key: bootLink.project && bootLink.graph ? `${bootLink.project}/${bootLink.graph}` : undefined, node: bootLink.node, item: bootLink.item }
+    : null);
   const openFromNotification = useCallback((key: string) => {
     const cut = key.lastIndexOf("/");
     if (cut < 0) return;
-    pendingFocus.current = key;
+    pendingFocus.current = { key };
     openGraph(key.slice(0, cut), key.slice(cut + 1));
     setSettingsOpen(false);
   }, [projectId, name]); // eslint-disable-line react-hooks/exhaustive-deps
   const openFromNotificationRef = useRef(openFromNotification);
   openFromNotificationRef.current = openFromNotification;
   useEffect(() => {
-    if (!pendingFocus.current || pendingFocus.current !== curKey || !data || (data.live && !effLive)) return;
+    if (bootFocus.current && curKey && data && !(data.live && !effLive)) {
+      // Only the graph named by the link may take its focus; a stale link must not hit a same-id node elsewhere.
+      if (!bootFocus.current.key || bootFocus.current.key === curKey) pendingFocus.current = { ...bootFocus.current, key: curKey };
+      bootFocus.current = null;
+    }
+    const pf = pendingFocus.current;
+    if (!pf || pf.key !== curKey || !data || (data.live && !effLive)) return;
     pendingFocus.current = null;
-    const target = data.graph.nodes.find((n) => attention[n.id]) ?? data.graph.nodes.find((n) => statuses[n.id] === "failed");
+    const byId = (id?: string) => (id ? data.graph.nodes.find((n) => n.id === id) : undefined);
+    // The SSE inbox can lag the polled snapshot (or be absent while it connects), so fall back to data.live.
+    const itemNode = pf.item
+      ? (effLive?.inbox.find((i) => i.id === pf.item) ?? data.live?.inbox.find((i) => i.id === pf.item))?.node
+      : undefined;
+    const named = byId(itemNode) ?? byId(pf.node);
+    // A stale link opens the graph home (Architect) instead of some unrelated attention item.
+    const target = named ?? (pf.node || pf.item
+      ? undefined
+      : data.graph.nodes.find((n) => attention[n.id]) ?? data.graph.nodes.find((n) => statuses[n.id] === "failed"));
     setSel(target ? { type: "node", id: target.id } : { type: "architect" });
     setPanelTab(target ? "node" : "chat");
     if (target) announce(`${target.title} selected`);
@@ -2008,7 +2051,7 @@ export function App() {
           {nodeForPanel && (
             <NodePanel key={projectId + graph.name + nodeForPanel.id} client={client} graph={graph} node={nodeForPanel} readOnly={!!legacy} graphRunning={graphRunning} status={statuses[nodeForPanel.id]!}
               graphKey={curKey ?? undefined} hidden={activeTab !== "node"}
-              live={effLive?.nodes[nodeForPanel.id] ?? null} graphPr={effLive?.graphPr} inbox={inbox.filter((i) => i.node === nodeForPanel.id)}
+              live={effLive?.nodes[nodeForPanel.id] ?? null} graphPr={effLive?.graphPr} providerCooldowns={effLive?.providerCooldowns} inbox={inbox.filter((i) => i.node === nodeForPanel.id)}
               onAction={() => void refresh()} onBack={() => select({ type: "architect" })} onDismissToCanvas={() => setPhoneView("canvas")} onAnnounce={announce} onRunGraph={() => void toggleRun()}
               onOpenSettings={(tab, invoker) => openSettings(tab, invoker)} />
           )}
@@ -2128,7 +2171,7 @@ export function App() {
               referencedIds={referencedIds.filter((id) => graph.nodes.some((n) => n.id === id))} onToggleRef={toggleRef}
               onSetRefs={setRefs} graphKey={curKey ?? undefined}
               live={effLive} attention={attention} legacy={legacy}
-              minimapPref={minimapPref} showEdgeLabels={edgeLabelPref === "on"} sidebarCollapsed={collapsed}
+              minimapPref={minimapPref} showEdgeLabels={edgeLabelPref === "on"} sidebarCollapsed={collapsed} sharedFitPaddingRef={fitPaddingRef}
               diff={proposal && graphDiff ? { current: graph, proposalGraph: proposal.graph, diff: graphDiff } : null}
               mode={proposal ? canvasMode : "current"} onModeChange={setCanvasMode} />
           </ReactFlowProvider>}

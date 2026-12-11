@@ -2,7 +2,7 @@
 // reusable templates (whole graphs) and parts (subgraph fragments with entries/exits).
 // Storage/API live in server/library.ts; this file only validates the envelope.
 import { SKILL_MAX_DESCRIPTION, SKILL_NAME_RE } from "./skills.ts";
-import type { Graph, GraphEdge, GraphNode } from "./types.ts";
+import type { Graph, GraphEdge, GraphNode, SubgraphExit } from "./types.ts";
 
 export type LibraryKind = "template" | "part";
 export type LibraryScope = "global" | "project";
@@ -15,11 +15,8 @@ export const LIBRARY_MAX_NODES = 50;
 /** Serialized entry size cap, bytes (256 KB). */
 export const LIBRARY_MAX_BYTES = 256 * 1024;
 
-export interface PartExit {
-  node: string;
-  /** Set when the exit leaves through this route of a condition node. */
-  route?: string;
-}
+/** A part exit is the same shape as a subgraph exit (kept as an alias to avoid a types→library cycle). */
+export type PartExit = SubgraphExit;
 
 /** Who saved an entry. Absent origin (entries saved before this field existed) is treated as user-authored. */
 export interface LibraryOrigin {

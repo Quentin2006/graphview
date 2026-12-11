@@ -13,7 +13,7 @@ import { nodeModels } from "../testing/nodemodels.ts";
 import { resetTestFakePodman, testFakePodman } from "./run.ts";
 import * as gitflow from "./gitflow.ts";
 import { dockerfileHash, resetPodmanCache } from "./podman.ts";
-import { setNodeFileRoots, ConfineError, resolveInRoots } from "./confined.ts";
+import { getNodeFileRoots, setNodeFileRoots, ConfineError, resolveInRoots } from "./confined.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
 
@@ -213,6 +213,49 @@ describe("lane engine", () => {
     setNodeFileRoots(42, undefined);
   }, 90_000);
 
+  it("releases a node conversation's file roots when the run is retired", async () => {
+    await setup({ name: "g", goal: "roots lifecycle", version: 1, edges: [], nodes: [
+      node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"]),
+    ] });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    const convId = done.nodes.a.conversationId;
+    expect(convId).not.toBeNull();
+    expect(getNodeFileRoots(convId!)).toBeDefined();
+    expect((await post("/api/graphs/g/run/reset", { force: true })).status).toBe(200);
+    expect(getNodeFileRoots(convId!)).toBeUndefined();
+  }, 90_000);
+
+  it("releases a condition child's file roots when a parent retry resets it", async () => {
+    await setup({ name: "g", goal: "child roots", version: 1,
+      edges: [
+        { from: "a", to: "c", label: "c" },
+        { from: "c", to: "p", label: "p", route: "pass" },
+        { from: "c", to: "f", label: "f", route: "fail" },
+      ],
+      nodes: [
+        node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"]),
+        { id: "c", title: "c", kind: "condition",
+          condition: { routes: [{ name: "pass", description: "ok" }, { name: "fail", description: "no" }], default: "fail" },
+          prompt: "DIRECTIVE: SUBMIT_ROUTE pass", input: { files: [] }, output: { files: [], summary: true } },
+        node("p", "WRITE src/p.ts|P; SUBMIT", ["src/p.ts"]),
+        node("f", "WRITE src/f.ts|F; SUBMIT", ["src/f.ts"]),
+      ] });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    const childConv = done.nodes.c.conversationId;
+    expect(childConv).not.toBeNull();
+    expect(getNodeFileRoots(childConv!)).toBeDefined();
+    // A retry of the parent resets its condition child without aborting it: the id is dropped in a commit.
+    expect((await post("/api/graphs/g/nodes/a/retry")).status).toBe(200);
+    const after = await until("condition child reset", async () => {
+      const v = await view("g");
+      return v?.nodes.c.conversationId === null ? v : null;
+    }, 45_000);
+    expect(after.nodes.c.conversationId).toBeNull();
+    expect(getNodeFileRoots(childConv!)).toBeUndefined();
+  }, 90_000);
+
   it("refuses to start a graph whose graph.json declares an unsafe mount", async () => {
     await setup({ name: "g", goal: "unsafe mount", version: 1, edges: [], nodes: [
       node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"], {
@@ -335,6 +378,29 @@ describe("lane engine", () => {
     expect(finishCalls.some((c) => c[0] === "rm" && c.includes(gContainers[0]!))).toBe(true);
     expect(finishCalls.some((c) => c.includes(otherContainers[0]!))).toBe(false);
     await expectOtherHandleKept();
+  }, 120_000);
+
+  it("refuses Run on a finished graph instead of reopening it without clearing finishedAt/previousStatus", async () => {
+    await setup({ name: "g", goal: "finished guard", version: 1, edges: [],
+      nodes: [node("a", "WRITE a.txt|A; SUBMIT", ["a.txt"])] });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await waitDone("g");
+    expect((await post("/api/graphs/g/finish", { force: true })).status).toBe(200);
+    const finished = await view("g");
+    expect(finished?.status).toBe("finished");
+    expect(finished?.finishedAt).toBeTruthy();
+    // Run must not flip finished -> running behind reopenGraph's back: the finish bookkeeping would survive
+    // and Reopen would then refuse because the graph is no longer finished.
+    const started = await post("/api/graphs/g/run");
+    expect(started.status).toBe(409);
+    expect(started.body.errors[0]).toContain("reopen");
+    const after = await view("g");
+    expect(after?.status).toBe("finished");
+    expect(after?.finishedAt).toBe(finished?.finishedAt);
+    expect(after?.previousStatus).toBe(finished?.previousStatus);
+    // Reopen is still the way out.
+    expect((await post("/api/graphs/g/reopen")).status).toBe(200);
+    expect((await view("g"))?.status).toBe("done");
   }, 120_000);
 });
 

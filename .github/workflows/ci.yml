@@ -184,6 +184,15 @@ jobs:
           echo "${expected_sha256}  ${RUNNER_TEMP}/${archive}" | sha256sum -c -
           tar -xzf "${RUNNER_TEMP}/${archive}" -C "${RUNNER_TEMP}" gitleaks
           "${RUNNER_TEMP}/gitleaks" version
-      - name: Scan for secrets
+      # A pull request scans only its own commits (base..head). Scanning every
+      # branch's history made a fake secret on any unrelated branch fail every
+      # open PR. Pushes to main and manual runs still scan the full history.
+      - name: Scan for secrets (pull request range)
+        if: github.event_name == 'pull_request'
+        run: |
+          "${RUNNER_TEMP}/gitleaks" detect --source . --config .gitleaks.toml --verbose \
+            --log-opts="${{ github.event.pull_request.base.sha }}..HEAD"
+      - name: Scan for secrets (full history)
+        if: github.event_name != 'pull_request'
         run: |
           "${RUNNER_TEMP}/gitleaks" detect --source . --config .gitleaks.toml --verbose

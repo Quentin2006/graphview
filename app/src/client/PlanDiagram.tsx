@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import type { Graph } from "../shared/types.ts";
 import { backEdges, nodeKind } from "../shared/validate.ts";
 import { kindCardDetail, kindGlyph, kindLabel, hasExtraCardLine } from "./kinds.ts";
-import { NODE_W, edgeLabelAnchor, estimateNodeHeight, layoutGraph } from "./layout.ts";
+import { NODE_W, edgeLabelAnchor, estimateNodeHeight, layoutGraph, makeRectIndex } from "./layout.ts";
 import { LOOP_LABEL_MAX_WIDTH, loopChannelX, loopEdgePath } from "./shapes.ts";
 
 /** Escape every graph-supplied string before it enters the generated HTML. */
@@ -123,7 +123,7 @@ export function buildPlanDiagramHtml(graph: Graph, opts?: { title?: string; goal
   const contentBottom = Math.max(0, ...graph.nodes.map((n) => (pos[n.id]?.y ?? 0) + (height.get(n.id) ?? 0)));
   const loopOuter = (i: number) => loopChannelX(contentRight, i);
   const width = Math.max(contentRight, ...loops.map((_, i) => loopOuter(i))) + (loops.length ? LOOP_LABEL_MAX_WIDTH / 2 : 20); // room for loop labels
-  const rects = graph.nodes.map((n) => ({ x: pos[n.id]?.x ?? 0, y: pos[n.id]?.y ?? 0, w: NODE_W, h: height.get(n.id) ?? 0 }));
+  const rects = makeRectIndex(graph.nodes.map((n) => ({ x: pos[n.id]?.x ?? 0, y: pos[n.id]?.y ?? 0, w: NODE_W, h: height.get(n.id) ?? 0 })));
   const totalH = contentBottom + 24;
 
   const edges: string[] = [];

@@ -8,8 +8,8 @@ import type { Graph, GraphNode } from "../shared/types.ts";
 import type { GraphPrInfo, LiveInboxItem, LiveNode } from "../shared/runstate.ts";
 import { backEdges, nodeKind } from "../shared/validate.ts";
 import type { GraphDiff } from "../shared/graphdiff.ts";
-import { NODE_W, edgeLabelAnchor, estimateNodeHeight, layoutGraph } from "./layout.ts";
-import { LOOP_LABEL_MAX_WIDTH, edgeShape, edgeShapeStyle, loopChannelX, loopEdgePath, nodeShape, pathCapAngles, shapePath, type EdgeShape, type NodeShape } from "./shapes.ts";
+import { NODE_W, edgeLabelAnchor, estimateNodeHeight, laneRootIds, layoutGraph, makeRectIndex } from "./layout.ts";
+import { edgeShape, edgeShapeStyle, loopChannelX, loopEdgePath, loopReserve, nodeShape, pathCapAngles, shapePath, type EdgeShape, type NodeShape } from "./shapes.ts";
 import { ST, displayStatus, heldByArchitect, isHeldStatus, statusShort, type DisplayStatus, type RunNodeStatus } from "./status.ts";
 import { attemptLabel, branchTint, conditionChoice, edgeStroke, loopPassLabel, kindGlyph, kindLabel, routeEdgeState, routeEdgeStyle, safeWorkspaces, shortFileLabel, usageTitle, type LiveConditionFields } from "./kinds.ts";
 import { diffBackEdges, diffLegend, edgeDiffStatus, mergeForDiff, nodeDecoration, type DiffStatus } from "./proposalDiff.ts";
@@ -186,6 +186,19 @@ export type CanvasMode = "current" | "proposed";
 /** Minimap/loop-aware fit padding (see fitPadding in Canvas); shared with App's proposed-mode fit. */
 export type FitPadding = number | { top: number; bottom: number; left: number; right: number };
 
+/**
+ * Fit padding for the canvas. Phone width uses a uniform 16 base (the desktop
+ * minZoom would clamp a fit otherwise); desktop adds top room for loop labels
+ * and the minimap's footprint. Both reserve the loop side channels on the
+ * right, since loops are drawn past the rightmost card at every width.
+ */
+export function canvasFitPadding(narrow: boolean, loops: number, minimapShown: boolean): { top: number; bottom: number; left: number; right: number } {
+  if (narrow) return { top: 16, bottom: 16, left: 16, right: 16 + loopReserve(loops) };
+  return { top: loops ? 32 : 24, bottom: minimapShown ? 140 : 24, left: 24,
+    // 226 = minimap width 170 + its margin-right 56 (canvas.css), so fitted content clears it.
+    right: (minimapShown ? 226 : 24) + loopReserve(loops) };
+}
+
 type XY = { x: number; y: number };
 const POS_PREFIX = "graphview:pos:";
 /** A lasso rect must grow past this (px from its start) before release replaces the refs. */
@@ -242,33 +255,8 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
   const decorations = useMemo(() => new Map(changes?.nodes.map((n) => [n.id, nodeDecoration(n)])), [changes]);
   const architectHeld = heldByArchitect(live?.inbox);
   // Workspace line only on the lane root: first node per workspace in topo order.
-  const laneRoots = ((): Set<string> => {
-    const ids = new Set(shown.nodes.map((n) => n.id));
-    const indeg = new Map<string, number>(shown.nodes.map((n) => [n.id, 0]));
-    const succ = new Map<string, string[]>(shown.nodes.map((n) => [n.id, []]));
-    for (const e of shown.edges) {
-      if (loopIndices.has(e) || e.from === e.to || !ids.has(e.from) || !ids.has(e.to)) continue;
-      succ.get(e.from)!.push(e.to);
-      indeg.set(e.to, indeg.get(e.to)! + 1);
-    }
-    const queue = shown.nodes.filter((n) => !indeg.get(n.id)).map((n) => n.id);
-    const topo: string[] = [];
-    for (let i = 0; i < queue.length; i++) {
-      const id = queue[i]!;
-      topo.push(id);
-      for (const t of succ.get(id)!) { const d = indeg.get(t)! - 1; indeg.set(t, d); if (!d) queue.push(t); }
-    }
-    for (const n of shown.nodes) if (!topo.includes(n.id)) topo.push(n.id); // cyclic overlay fallback
-    const seen = new Set<string>();
-    const roots = new Set<string>();
-    for (const id of topo) {
-      const ws = workspaces?.workspaceOf[id] ?? "main";
-      if (ws === "main" || seen.has(ws)) continue;
-      seen.add(ws);
-      roots.add(id);
-    }
-    return roots;
-  })();
+  const laneRoots = useMemo(() => laneRootIds(shown.nodes, shown.edges, loopIndices, workspaces?.workspaceOf ?? {}),
+    [shown, loopIndices, workspaces]);
   // Card line 2 (canvas-only composition; kinds.ts helpers keep their panel semantics):
   // [lane-root workspace | join mode | milestone "needs approval"] + status word (non-default
   // only) + attempt/PR/budget. No kind word, no condition route list, no milestone "graph PR".
@@ -299,8 +287,19 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
     + Number(inDiff ? !!decorations.get(n.id)?.detail : n.kind === "condition" && !!live?.nodes[n.id]?.route),
   ]));
   const detailKey = JSON.stringify([...detailRows]);
-  const positions = useMemo(() => layoutGraph(shown, detailRows, shown.edges.filter((e) => !loopIndices.has(e))),
-    [shown, detailKey, loopIndices]);
+  // Layout heights use structural rows only: live status/attempt/budget words
+  // grow a card in place instead of re-running dagre on every SSE update. The
+  // 44px row gap absorbs the one extra detail line when a live word appears.
+  const layoutDetailRows = new Map(shown.nodes.map((n) => {
+    const ws = workspaces?.workspaceOf[n.id] ?? "main";
+    const kind = nodeKind(n);
+    const structural = (laneRoots.has(n.id) && ws !== "main") || kind === "join" || kind === "milestone"
+      || (inDiff && !!decorations.get(n.id));
+    return [n.id, Number(structural) + Number(inDiff && !!decorations.get(n.id)?.detail)] as const;
+  }));
+  const layoutDetailKey = JSON.stringify([...layoutDetailRows]);
+  const positions = useMemo(() => layoutGraph(shown, layoutDetailRows, shown.edges.filter((e) => !loopIndices.has(e))),
+    [shown, layoutDetailKey, loopIndices]);
   const rightEdge = Math.max(0, ...Object.values(positions).map(({ x }) => x + NODE_W));
   const selId = selection.type === "node" ? selection.id : null;
   const refSet = new Set(referencedIds);
@@ -321,10 +320,13 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
     setLoadedKey(storageKey);
     setOverrides(loadOverrides(storageKey, shownIds));
   }
-  const effectiveOverrides: Record<string, XY> = {};
-  if (!inDiff) {
-    for (const [id, p] of Object.entries(overrides)) if (shownIds.has(id)) effectiveOverrides[id] = p;
-  }
+  const effectiveOverrides = useMemo<Record<string, XY>>(() => {
+    const out: Record<string, XY> = {};
+    if (!inDiff) {
+      for (const [id, p] of Object.entries(overrides)) if (shownIds.has(id)) out[id] = p;
+    }
+    return out;
+  }, [overrides, shownIds, inDiff]);
   const hasOverrides = Object.keys(effectiveOverrides).length > 0;
   useEffect(() => {
     if (inDiff) return;
@@ -531,17 +533,29 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
   });
   // Effective rects (layout + drag overrides/preview) drive loop channels and
   // label clearance, so both follow a dragged card instead of the stale layout.
-  const nodeById = new Map(nodes.map((n) => [n.id, n]));
-  const rectOf = (id: string) => {
-    const n = nodeById.get(id);
-    return n ? { x: n.position.x, y: n.position.y, w: NODE_W, h: n.initialHeight ?? 56 } : null;
-  };
-  const rects = nodes.map((n) => ({ x: n.position.x, y: n.position.y, w: NODE_W, h: n.initialHeight ?? 56 }));
-  const effRightEdge = Math.max(rightEdge, ...rects.map((r) => r.x + r.w), 0);
+  // Memoized on the geometry inputs, so ordinary re-renders (selection,
+  // hover) do not rebuild rects, the grid index, or the edge anchors.
+  const rects = useMemo(() => shown.nodes.map((n) => {
+    const p = dragPos[n.id] ?? effectiveOverrides[n.id] ?? positions[n.id]!;
+    return { x: p.x, y: p.y, w: NODE_W, h: estimateNodeHeight(n.title, detailRows.get(n.id), n) };
+  }), [shown, positions, effectiveOverrides, dragPos, detailKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const rectById = useMemo(() => new Map(shown.nodes.map((n, i) => [n.id, rects[i]!])), [shown, rects]);
+  const rectIndex = useMemo(() => makeRectIndex(rects), [rects]);
+  const effRightEdge = useMemo(() => rects.reduce((m, r) => Math.max(m, r.x + r.w), rightEdge), [rects, rightEdge]);
+  // Label anchors depend only on rect geometry: compute once per rect change,
+  // not per render/edge-label evaluation.
+  const labelAnchors = useMemo(() => {
+    const anchors = new Map<object, { x: number; y: number }>();
+    for (const e of shown.edges) {
+      if (loopIndices.has(e)) continue;
+      const fromRect = rectById.get(e.from), toRect = rectById.get(e.to);
+      if (!fromRect || !toRect) continue;
+      anchors.set(e, edgeLabelAnchor(fromRect.x + NODE_W / 2, fromRect.y + fromRect.h, toRect.x + NODE_W / 2, toRect.y, rectIndex));
+    }
+    return anchors;
+  }, [shown, loopIndices, rectById, rectIndex]);
   const minimapShown = minimapPref === "on" || (minimapPref === "auto" && shown.nodes.length > 6);
-  const fitPadding = narrow ? 16 : { top: loops.length ? 32 : 24, bottom: minimapShown ? 140 : 24, left: 24,
-    // 226 = minimap width 170 + its margin-right 56 (canvas.css), so fitted content clears it.
-    right: (minimapShown ? 226 : 24) + (loops.length ? loopChannelX(0, loops.length - 1) + LOOP_LABEL_MAX_WIDTH / 2 : 0) };
+  const fitPadding = canvasFitPadding(narrow, loops.length, minimapShown);
   // Seam: RF 13 Controls has no aria-hidden passthrough (buttons carry their own
   // aria-labels; the inner SVGs are decorative) and MiniMap types aria-* props it
   // never spreads onto its svg. Hide the mounted decorative SVGs imperatively;
@@ -599,9 +613,8 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
       : loopIndex !== undefined || e.route !== undefined ? true
       : !revealed ? false
       : e.fork === true ? firstForkEdge.get(e.from) === e : true;
-    const fromRect = rectOf(e.from), toRect = rectOf(e.to);
-    const anchor = loopIndex !== undefined || !fromRect || !toRect ? null
-      : edgeLabelAnchor(fromRect.x + NODE_W / 2, fromRect.y + fromRect.h, toRect.x + NODE_W / 2, toRect.y, rects);
+    const fromRect = rectById.get(e.from), toRect = rectById.get(e.to);
+    const anchor = labelAnchors.get(e) ?? null;
     return {
       id: `${e.from}->${e.to}`, source: e.from, target: e.to, type: "g",
       data: { label: e.label ?? "", showLabel, dashed: !inDiff && status(e.from) !== "done", hot: isSel,

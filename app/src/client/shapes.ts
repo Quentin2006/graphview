@@ -71,6 +71,13 @@ const LOOP_LABEL_GAP = 12;
 export const loopChannelX = (rightEdge: number, index: number): number =>
   rightEdge + LOOP_LABEL_MAX_WIDTH / 2 + LOOP_LABEL_GAP + index * (LOOP_LABEL_MAX_WIDTH + LOOP_LABEL_GAP);
 
+/**
+ * Right-side flow px a fit must reserve past the rightmost card so every loop
+ * channel and its centered label stay on screen: the outermost channel plus
+ * half the widest label. Zero without loops.
+ */
+export const loopReserve = (loops: number): number => loops ? loopChannelX(0, loops - 1) + LOOP_LABEL_MAX_WIDTH / 2 : 0;
+
 const n2 = (v: number) => Number(v.toFixed(2));
 
 /**
@@ -100,6 +107,7 @@ const SHAPES: Record<NodeKind, NodeShape> = {
   condition: "hexagon",
   join: "funnel",
   milestone: "flag",
+  subgraph: "square",
 };
 
 export function nodeShape(kind: NodeKind | GraphNode): NodeShape {

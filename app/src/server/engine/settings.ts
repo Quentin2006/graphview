@@ -83,22 +83,29 @@ export function mergeRunSettings(overrides: Partial<RunSettings> | undefined): R
   return out;
 }
 
+/** Freeze a settings object (and its lists) so a reader can never change what every run-time limit sees. */
+function frozenRunSettings(settings: RunSettings): RunSettings {
+  for (const value of Object.values(settings)) if (Array.isArray(value)) Object.freeze(value);
+  return Object.freeze(settings);
+}
+
 /** Publish the settings every run-time limit reads. Called by SettingsService when it loads or changes them. */
 export function setRunSettings(overrides: Partial<RunSettings> | undefined): void {
-  currentRun = mergeRunSettings(overrides);
+  currentRun = frozenRunSettings(mergeRunSettings(overrides));
 }
 
 /**
- * The current run settings (a fresh copy, safe to mutate). Read this at USE time, not at import time: the user can change
- * the values while the server runs. Before a SettingsService exists it reads settings.json once, falling back to defaults.
+ * The current run settings: one shared, frozen object, never a copy. Read this at USE time, not at import time: the
+ * user can change the values while the server runs. Before a SettingsService exists it reads settings.json once,
+ * falling back to defaults. Callers that need to change values use setRunSettings() or mergeRunSettings().
  */
 export function runSettings(): RunSettings {
   if (!currentRun) {
     let overrides: Partial<RunSettings> | undefined;
     try { overrides = parseSettings(readFileSync(settingsPath(), "utf8")).settings.run; } catch { /* no file or unreadable: defaults */ }
-    currentRun = mergeRunSettings(overrides);
+    currentRun = frozenRunSettings(mergeRunSettings(overrides));
   }
-  return structuredClone(currentRun);
+  return currentRun;
 }
 
 /** Forget the cached run settings so the next runSettings() rereads settings.json (tests). */

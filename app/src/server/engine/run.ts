@@ -27,7 +27,7 @@ import { redactSecrets } from "../export.ts";
 import type { SkillStore } from "../skills.ts";
 import {
   laneDir, laneExists, legacyNestedGroups, legacyRequireGit, mapLegacyWorkspaces, mapWorkspaces, prepareLegacyForkGroups,
-  removeGraphLanes, removeGraphWorktrees, removeLegacyWorktrees, setupGraph,
+  removeGraphLanes, removeLegacyWorktrees, setupGraph,
   type ForkDoc, type GraphSetup, type WorkspaceMap,
 } from "./workspaces.ts";
 import { branchRoots, branchChanges, emptyJoinState, groupForJoin, joinInstructions, joinSummary, mergeBranch, pickerFirstMessage, resolverFirstMessage, type JoinState } from "./join.ts";
@@ -396,7 +396,7 @@ export type NodeRunRec = {
   route: string | null;
   routeReason: string | null;
   loopPasses: Record<string, number>;
-  /** A raised back edge is counted but its reset waits for Retry. */
+  /** A taken back edge's reset is deferred: while held it waits for Retry; while done it waits for the forward branch to start. */
   loopPending: boolean;
   /** Last pass handoff and durable compaction task for a node awaiting a loop re-prompt. */
   loopNote: string | null;
@@ -437,6 +437,8 @@ export type NodeRunRec = {
   checkpointLastSha: string | null;
   /** Last terminal lifecycle hook fired for this node (persisted dedupe across restarts); null/absent = none. */
   terminalHook?: { seq: number; event: string } | null;
+  /** Seq whose node_start hook already fired (persisted dedupe across restarts, like terminalHook); null/absent = none. */
+  startHookSeq?: number | null;
   /** Times a lost worker re-queued this node's lane (no attempt spent); capped by workerLossMaxRequeues. */
   workerRequeues: number;
 };
@@ -686,6 +688,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     checkpointLastSha: r.checkpointLastSha ?? null,
     terminalHook: r.terminalHook && typeof r.terminalHook === "object" && typeof r.terminalHook.seq === "number"
       ? { seq: r.terminalHook.seq, event: String(r.terminalHook.event ?? "") } : null,
+    startHookSeq: typeof r.startHookSeq === "number" ? r.startHookSeq : null,
     workerRequeues: r.workerRequeues ?? 0,
     route: kind === "condition" ? r.route ?? null : null,
   };
@@ -805,12 +808,21 @@ export class LockManager {
 // shortcut: OUTSIDE_WRITE misses $VAR and ~/ outside paths, quoted attached flags
 // (e.g. -t"$DIR"/x), other writers (install/dd/rsync/…) and script indirection;
 // upgrade to shell parsing/a sandbox if those bypasses must be closed.
+// CD_OUTSIDE is best effort too: a cd through $VAR, a script or a subshell is not tracked.
 
 // fetch is deliberately allowed: it only updates remote-tracking refs, never the user's branch or worktree.
 const GIT_BLOCK = /\bgit(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*\s+(commit|push|pull|reset|checkout|switch|branch|merge|rebase|restore|clean|worktree|update-ref|cherry-pick|revert|tag|am|apply|stash|gc|prune|reflog)\b/i;
 // The attached -t alternative requires preceding whitespace so a path component
 // ending in "t" (my-project/, my-first/) is not mistaken for a -t flag token.
 const OUTSIDE_WRITE = /\b(rm|mv|cp|mkdir|touch|tee|ln)\b[^;&|]*(?:\s|--[A-Za-z][\w-]*=|-[A-Za-z]=|\s-[A-Za-z]*t)['"]*(\/|\.\.['"]*(?:\/|(?=$|[\s;&|)'"`])))/;
+// A cd/pushd to an absolute, parent or home path moves the working directory outside the project
+// for the rest of the command, so a later relative write lands outside without any path separator.
+const CD_OUTSIDE = /(?:^|[;&|]\s*)(?:builtin\s+)?(?:cd|pushd)\s+(?:--\s+)?['"]?(?:~|\/|\.\.(?:\/|['"]?(?:\s|$|[;&|])))/;
+const WRITE_CMD = /(?:^|[;&|]\s*)(?:[A-Za-z_][\w]*=\S*\s+)*(?:sudo\s+)?(?:rm|mv|cp|mkdir|touch|tee|ln|rmdir)\b/;
+const cdThenWrite = (command: string): boolean => {
+  const m = CD_OUTSIDE.exec(command);
+  return !!m && WRITE_CMD.test(command.slice(m.index + m[0].length));
+};
 const HOLD = /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b|curl[^|;&]*\|\s*(sudo\s+)?(ba)?sh\b|wget[^|;&]*\|\s*(ba)?sh\b|\bnpm\s+publish\b/;
 const LOCK = /\b(npm|pnpm|yarn|bun)\s+(install|ci|publish|test|run\s+build|run\s+test)\b|\bnpx\s+(?:--yes\s+)?prisma\s+(migrate|db)\b|\bdocker(\s+compose)?\s+/;
 const SHELL_WRAP = /(?:^|[\s;&|`(])(?:(?:bash|sh|zsh|dash)\s+-c|eval)\s+(['"])([\s\S]*?)\1/i;
@@ -831,7 +843,7 @@ export function classify(command: string): Classified {
   const inner = unwrap(command);
   if (GIT_BLOCK.test(command) || GIT_BLOCK.test(inner))
     return { block: "the user owns git history; Graphview never commits, pushes, pulls, resets, checks out, branches, tags, cleans or edits worktrees/refs" };
-  if (OUTSIDE_WRITE.test(command) || OUTSIDE_WRITE.test(inner))
+  if (OUTSIDE_WRITE.test(command) || OUTSIDE_WRITE.test(inner) || cdThenWrite(command) || cdThenWrite(inner))
     return { block: "the command writes outside the project folder" };
   // Hold and lock are independent: an approved `npm publish` still waits for the graph's command lock.
   return {
@@ -1808,7 +1820,7 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   // ---- lifecycle hooks (fire-and-forget notifications; see hooks.ts and docs/node-kinds.md §8) ----------------
   // Called only AFTER the commit that sets the status being announced (markDone/failNode run inside a tx).
-  // Deduped per graph/node/event/seq in-process; terminal events also persist (seq,event) on the rec.
+  // Deduped per graph/node/event/seq in-process; every event also persists its seq on the rec.
   const hookFired = new Set<string>();
   // Spawn-and-forget notify webhook: the URL is re-read per fire (presence = enabled);
   // the POST is never awaited by the scheduler, only tracked so tests can drain it.
@@ -1839,22 +1851,27 @@ export function createRunEngine(opts: RunEngineOptions): {
       if (event === "node_failed" && rec.status !== "failed") return;
       const key = `${name}\0${nodeId}\0${event}\0${rec.seq}`;
       if (hookFired.has(key)) return;
-      // Terminal events persist their (seq,event) on the rec before firing, so a restart cannot
-      // re-fire them; the in-memory set above stays the fast path within one process.
-      if (event === "node_done" || event === "node_failed") {
-        if (rec.terminalHook?.seq === rec.seq && rec.terminalHook.event === event) { hookFired.add(key); return; }
-        hookFired.add(key);
-        const persisted = await harness.commit(async (tx) => {
-          const r = (await runDoc(tx, name)).nodes[nodeId];
-          if (!r || r.seq !== rec.seq || r.status !== rec.status) return false;
+      // Every event persists its seq on the rec before firing, so a restart cannot re-fire it —
+      // node_start included: a crash-heal restarts the same seq (submitted never committed, or
+      // healStuckSteer kept it) with an empty in-memory set. That set stays the fast path meanwhile.
+      const alreadyFired = event === "node_start"
+        ? rec.startHookSeq === rec.seq
+        : rec.terminalHook?.seq === rec.seq && rec.terminalHook.event === event;
+      if (alreadyFired) { hookFired.add(key); return; }
+      hookFired.add(key);
+      const persisted = await harness.commit(async (tx) => {
+        const r = (await runDoc(tx, name)).nodes[nodeId];
+        if (!r || r.seq !== rec.seq || r.status !== rec.status) return false;
+        if (event === "node_start") {
+          if (r.startHookSeq === rec.seq) return false;
+          r.startHookSeq = rec.seq;
+        } else {
           if (r.terminalHook?.seq === rec.seq && r.terminalHook.event === event) return false;
           r.terminalHook = { seq: rec.seq, event };
-          return true;
-        }, ctx).catch(() => true); // fail-open: a lost persist must not swallow the hook
-        if (!persisted) return;
-      } else {
-        hookFired.add(key);
-      }
+        }
+        return true;
+      }, ctx).catch(() => true); // fail-open: a lost persist must not swallow the hook
+      if (!persisted) return;
       // Notify webhook, same post-commit + status-guarded + deduped seam as the hooks:
       // the single choke point every markDone site (submit join condition milestone) and
       // every terminal failNode/recordFailure site funnels through. A recordFailure retry
@@ -3698,7 +3715,8 @@ export function createRunEngine(opts: RunEngineOptions): {
     const conv = await harness.conversation(convId as never, ctx);
     if (!conv) { dropConversationRoots(convId); return; }
     // node_start: startConversation is the single choke point every kind's conversation passes through
-    // (milestone excluded inside fireLifecycleHook). Deduped per seq there, so continuations don't re-fire.
+    // (milestone excluded inside fireLifecycleHook). Deduped per seq there (persisted, so a crash-heal
+    // restart of the same seq doesn't re-fire), so continuations don't re-fire.
     await fireLifecycleHook("node_start", name, nodeId);
     await conv.submit({
       type: "input",
@@ -4169,46 +4187,81 @@ Do the work now.`;
     });
   }
 
-  function resetLoop(d: RunDocState, graph: Graph, condition: string, backs: GraphEdge[]): void {
+  /** Reset one node for a new loop pass: the body's next attempt starts from its loop note. */
+  function resetLoopNode(d: RunDocState, id: string, condition: string, reason: string | null, inBody: boolean): void {
+    const r = d.nodes[id];
+    if (!r) return;
+    if (inBody) r.loopNote = `# Loop feedback from ${condition}\n${reason}\n\n` +
+      `Your previous summary: ${r.summary ?? "(none)"}\nYour previous outputs: ${r.outputFiles?.join(", ") || "(none)"}`;
+    r.seq += 1;
+    r.notifyKey = `node.${id}.${r.seq}`;
+    r.status = "waiting";
+    r.submitted = false;
+    r.finishedAt = null;
+    r.failure = null;
+    r.summary = null;
+    r.outputFiles = null;
+    r.route = null;
+    r.routeReason = null;
+    r.loopPending = false;
+    r.loopCompactionId = null;
+    r.inputsMerged = false;
+    r.mergeConflict = null;
+    r.milestoneResolver = null;
+    r.resumes = 0;
+    r.resumeAt = null;
+    r.lastModelError = null;
+    r.nextNotes = null;
+    r.resumeNote = null;
+    resolveFailItems(d, id);
+  }
+
+  /** `keep` holds nodes back from the reset (a condition whose forward branch still needs its route live). */
+  function resetLoop(d: RunDocState, graph: Graph, condition: string, backs: GraphEdge[], keep: ReadonlySet<string> = new Set()): void {
     const source = d.nodes[condition];
     const reason = source.routeReason;
     const body = new Set(backs.flatMap((edge) => [...loopBody(graph, edge)]));
     const statuses = Object.fromEntries(Object.entries(d.nodes).map(([id, r]) => [id, r.status]));
     for (const id of [...body, ...reopenSkipped(graph, body, statuses)]) {
-      const r = d.nodes[id];
-      if (!r) continue;
-      if (body.has(id)) r.loopNote = `# Loop feedback from ${condition}\n${reason}\n\n` +
-        `Your previous summary: ${r.summary ?? "(none)"}\nYour previous outputs: ${r.outputFiles?.join(", ") || "(none)"}`;
-      r.seq += 1;
-      r.notifyKey = `node.${id}.${r.seq}`;
-      r.status = "waiting";
-      r.submitted = false;
-      r.finishedAt = null;
-      r.failure = null;
-      r.summary = null;
-      r.outputFiles = null;
-      r.route = null;
-      r.routeReason = null;
-      r.loopPending = false;
-      r.loopCompactionId = null;
-      r.inputsMerged = false;
-      r.mergeConflict = null;
-      r.milestoneResolver = null;
-      r.resumes = 0;
-      r.resumeAt = null;
-      r.lastModelError = null;
-      r.nextNotes = null;
-      r.resumeNote = null;
-      resolveFailItems(d, id);
+      if (keep.has(id)) continue;
+      resetLoopNode(d, id, condition, reason, body.has(id));
+    }
+  }
+
+  /**
+   * A route that fans out to a loop and a forward edge keeps the condition done (route live) so the
+   * forward targets can start; once they have, the condition's own loop reset finishes here.
+   * Only a forward target that can still start holds the reset: a removed edge or node (graph edit
+   * mid-run) must not strand the condition done with loopPending forever.
+   */
+  async function finishDeferredLoops(name: string, graph: Graph, context: Context): Promise<void> {
+    const doc = await readRun(name, context);
+    if (!doc) return;
+    const forward = withoutBackEdges(graph);
+    for (const [id, rec] of Object.entries(doc.nodes)) {
+      if (!rec.loopPending || rec.status !== "done" || rec.route === null) continue;
+      const targets = forward.edges.filter((e) => e.from === id && e.route === rec.route).map((e) => e.to);
+      if (targets.some((t) => doc.nodes[t]?.status === "waiting")) continue;
+      await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const r = d.nodes[id];
+        if (!r || !r.loopPending || r.status !== "done") return;
+        resetLoopNode(d, id, id, r.routeReason, true);
+      }, context);
     }
   }
 
   async function finalizeRoute(name: string, graph: Graph, id: string, rec: NodeRunRec): Promise<void> {
     const matching = graph.edges.filter((e) => e.from === id && e.route === rec.route);
     const backs = backEdges(graph).filter((e) => matching.includes(e));
+    const forwards = matching.filter((e) => !backs.includes(e));
     // Publish any engine-merged incoming tips before a forward route can start its child. A route
     // with no matching edge ends the path, so its lane (carrying upstream work) is terminal: force it in.
-    const accepted = !backs.length ? await publishLaneHead(name, id, rec, !matching.length) : null;
+    // A route that also fans out forward needs the same publish even when a back edge matches.
+    const accepted = !backs.length || forwards.length ? await publishLaneHead(name, id, rec, !matching.length) : null;
+    // The deferred path marks the condition done only to let its forward targets start, then resets it:
+    // that is not a terminal completion, so it must not fire the node_done hook.
+    let deferred = false;
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
       const r = d.nodes[id];
@@ -4229,10 +4282,17 @@ Do the work now.`;
         if (raised.length) {
           r.loopPending = true;
           raise(d, id, "loop-exhausted", `Loop back to ${raised.join(", ")}. ${r.routeReason ?? ""}`);
+        } else if (forwards.length) {
+          // The forward targets start only while this condition is done with the route live, so
+          // reset the loop body now and leave this condition's reset to finishDeferredLoops.
+          markDone(d, id, r.routeReason ?? "", []);
+          resetLoop(d, graph, id, backs, new Set([id]));
+          r.loopPending = true;
+          deferred = true;
         } else resetLoop(d, graph, id, backs);
       }
     }, ctx);
-    await fireLifecycleHook("node_done", name, id); // no-op unless that commit actually marked it done
+    if (!deferred) await fireLifecycleHook("node_done", name, id); // no-op unless that commit actually marked it done
   }
 
   /** Compact the old conversation once, before admitting the new input. A short transcript may need no cut. */
@@ -4711,6 +4771,7 @@ Do the work now.`;
         await cleanupDoneJoins(name, graph, context);
         const spaces = spacesFor(graph, name);
         const pendingForks = await prepareForks(name, graph, spaces, (await readRun(name, context)) ?? doc, context);
+        await finishDeferredLoops(name, graph, context);
         const afterFails = (await readRun(name, context)) ?? doc;
         const statusOf = (id: string): NodeStatus => afterFails.nodes[id]?.status ?? "waiting";
         // Route edges and skipped nodes: settle dead paths in this same pass, including whole skip chains.
@@ -4886,7 +4947,7 @@ Do the work now.`;
       resumes: 0, quotaResumes: 0, quotaParkedMs: 0, quotaParked: false, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
       isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
       lane: null, branch: null, inputsMerged: false, mergeConflict: null, usage: null, usageArchived: emptyNodeUsage(), reviewSnapshot: null, rejectedReview: null, milestoneResolver: null,
-      checkpointStartSha: null, checkpointLastSha: null, terminalHook: null, workerRequeues: 0,
+      checkpointStartSha: null, checkpointLastSha: null, terminalHook: null, startHookSeq: null, workerRequeues: 0,
     };
   }
 
@@ -5247,7 +5308,7 @@ Do the work now.`;
         if (!saved.ok) freshNote = saved.error;
         else if (saved.sha) freshNote = `Start fresh saved uncommitted work in a recoverable stash ${saved.sha} in ${rec.workspaceDir}.`;
       }
-      if (graph && rec.loopPending && !opts?.fresh) {
+      if (graph && rec.loopPending && !opts?.fresh && rec.status !== "done") {
         const backs = backEdges(graph).filter((e) => e.from === node && e.route === rec.route);
         if (backs.length) {
           await harness.commit(async (tx) => {
@@ -5403,6 +5464,8 @@ Do the work now.`;
           if (!r) continue;
           r.status = "waiting";
           r.route = null; r.routeReason = null; r.loopPending = false; r.submitted = false;
+          // Fresh budget and handoff, like resetLoop: stale raise counts would trip the next pass.
+          r.loopPasses = {}; r.checkFailures = 0; r.loopNote = null; r.loopCompactionId = null;
           r.seq = (r.seq ?? 0) + 1;
           r.notifyKey = `node.${id}.${r.seq}`;
           reuseConversation(r, null);
@@ -5735,7 +5798,6 @@ Do the work now.`;
       await removeGraphContainers(name);
       if (legacyHostTests()) await removeLegacyWorktrees(name, doc?.forks ?? {}, projectDir, worktreeRoot);
       else await removeGraphLanes(dataDir, projectDir, name);
-      await removeGraphWorktrees(name, doc?.forks ?? {}, projectDir, worktreeRoot);
       await deleteGraphBranches({ hostRepo: projectDir, graph: name, runner: gitRunner });
       for (const [key, handle] of [...laneHandles]) {
         if (laneKeyGraph(key) === name) { await handle.remove().catch(() => {}); laneHandles.delete(key); }

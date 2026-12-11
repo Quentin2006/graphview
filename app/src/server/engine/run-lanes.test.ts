@@ -546,6 +546,54 @@ it("a Run started during rewind's git ops aborts the rewind without discarding t
   expect(doneB.nodes.b.conversationId).toBe(convAtPause);
 }, 90_000);
 
+it("records a rewind when a Run starts during its reset instead of resetting the lane under it", async () => {
+  let armed = false;
+  let gateUsed = false;
+  let notifyGate!: () => void;
+  let releaseGate!: () => void;
+  const gateHit = new Promise<void>((resolve) => { notifyGate = resolve; });
+  const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+  const realRunner = gitflow.systemGitRunner;
+  vi.spyOn(gitflow, "systemGitRunner").mockImplementation(async (args, cwd, env, opts) => {
+    if (armed && !gateUsed && args[0] === "reset" && args.includes("--hard") && cwd.includes("lanes")) {
+      gateUsed = true;
+      notifyGate();
+      await gate; // held after the rewind reserved the node, inside reset --hard
+    }
+    return realRunner(args, cwd, env, opts);
+  });
+  await setup({ name: "g", goal: "rewind reset race", version: 1, edges: [{ from: "a", to: "b", label: "b" }],
+    nodes: [
+      node("a", "WRITE out.txt|original; SUBMIT", ["out.txt"]),
+      node("b", "ASK before?; WRITE out.txt|modified; ASK pause?; SUBMIT", ["out.txt"]),
+    ] });
+  expect((await post("/api/graphs/g/run")).status).toBe(200);
+  const openQuestion = async (text: string) => (await view("g"))?.inbox.find((i) => i.kind === "question" && !i.resolved && i.node === "b" && i.text.includes(text));
+  const firstAsk = await until("b asks before", async () => openQuestion("before?"));
+  expect((await post("/api/graphs/g/nodes/b/answer", { taskId: firstAsk.taskId, text: "go" })).status).toBe(200);
+  await until("b asks pause", async () => openQuestion("pause?"));
+  expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+  const convAtPause = (await view("g"))!.nodes.b.conversationId;
+  const laneDir = (await view("g"))!.nodes.b.workspaceDir!;
+  expect(convAtPause).not.toBeNull();
+  // Start the rewind, hold it inside reset --hard (the lane is already being mutated), then start
+  // the run underneath it: the reservation must keep the scheduler off this node.
+  armed = true;
+  const rewindPromise = post("/api/graphs/g/nodes/b/rewind");
+  await Promise.race([gateHit, sleep(10_000).then(() => { throw new Error("rewind never reached its reset"); })]);
+  expect(await engine!.run.startRun("g")).toEqual({ ok: true });
+  await until("run is running", async () => (await view("g"))?.status === "running" ? true : null);
+  // Give the scheduler a pass to try starting b while the rewind is still inside reset.
+  await sleep(500);
+  releaseGate();
+  const rewound = await rewindPromise;
+  expect(rewound.status).toBe(200);
+  expect(readFileSync(join(laneDir, "out.txt"), "utf8")).toBe("original");
+  // The rewind is recorded: the old conversation is discarded rather than left running on a reset tree.
+  expect((await view("g"))!.nodes.b.conversationId).not.toBe(convAtPause);
+  await post("/api/graphs/g/run/pause");
+}, 90_000);
+
 it("refuses to rewind a host node", async () => {
   await setup({ name: "g", goal: "host rewind", version: 1, edges: [],
     nodes: [node("a", "ASK wait?; WRITE out.txt|H; SUBMIT", ["out.txt"], { isolation: "host" })] });

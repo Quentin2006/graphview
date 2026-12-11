@@ -382,12 +382,17 @@ export async function createCheckpointCommit(args: {
  */
 export async function rewindLane(args: {
   laneDir: string; sha: string; runner?: GitRunner;
+  /** Runs after the target resolves and before the first worktree mutation: the caller reserves the
+   *  node here. Returning an error aborts with the lane untouched. */
+  beforeReset?: () => Promise<ErrorResult | null>;
 }): Promise<{ ok: true; sha: string } | ErrorResult> {
   const { laneDir, sha, runner = systemGitRunner } = args;
   const scrubbed = await scrubLaneConfig(laneDir, runner);
   if (scrubbed) return scrubbed;
   const target = await revParse(sha, laneDir, runner, true);
   if (!target) return fail(`Checkpoint ${sha} does not resolve to a commit in ${laneDir}.`);
+  const refused = await args.beforeReset?.();
+  if (refused) return refused;
   const resetArgv = ["reset", "--hard", target];
   const reset = await runner(resetArgv, laneDir, undefined, { lane: true });
   if (!reset.ok) return fail(gitError(resetArgv, laneDir, reset));

@@ -352,6 +352,8 @@ export function createSubagentStepBudget(cap: number): { take(): boolean; readon
 /** Doc values use null, not undefined: Pi Durable stores strict JSON. */
 export type NodeRunRec = {
   status: NodeStatus;
+  /** A rewind reserved this node before touching its lane: the scheduler must not start it until the rewind records or releases. */
+  rewinding?: boolean;
   conversationId: number | null;
   /** First input admitted for this conversation; independent of the current attempt. */
   conversationStarted: boolean;
@@ -637,6 +639,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
   const kind = r.kind && NODE_KINDS.has(r.kind) ? r.kind : "agent";
   return {
     status,
+    rewinding: r.rewinding ?? false,
     conversationId: r.conversationId ?? null,
     conversationStarted: r.conversationStarted ?? (r.conversationId != null),
     finishedAt: r.finishedAt ?? null,
@@ -4731,7 +4734,7 @@ Do the work now.`;
             const d = await runDoc(tx, name);
             for (const id of routing.skip) {
               const r = d.nodes[id];
-              if (r && r.status === "waiting") {
+              if (r && r.status === "waiting" && !r.rewinding) {
                 r.status = "skipped";
                 r.finishedAt = new Date().toISOString();
                 r.summary = "skipped: upstream route was not taken";
@@ -4773,7 +4776,7 @@ Do the work now.`;
           const liveStatus = (id: string): NodeStatus => liveDoc.nodes[id]?.status ?? "waiting";
           if (nodeKind(node) === "milestone" && !milestoneReady(graph, node.id, liveDoc)) continue;
           const previous = liveDoc.nodes[node.id];
-          if (liveDoc.status !== "running" || previous?.status !== "waiting") continue;
+          if (liveDoc.status !== "running" || previous?.status !== "waiting" || previous.rewinding) continue;
           // Per-provider circuit breaker: a node on a cooling-down provider/model waits; others start normally.
           if (LLM_KINDS.has(nodeKind(node)) && Object.keys(liveDoc.providerCooldowns ?? {}).length) {
             const model = await resolveModelFor(node, graph).catch(() => null);
@@ -4874,7 +4877,7 @@ Do the work now.`;
   /** The initial run record of a node that has never started. */
   function newNodeRec(node: GraphNode): NodeRunRec {
     return {
-      status: "waiting", conversationId: null, conversationStarted: false, submitted: false, seq: 0,
+      status: "waiting", rewinding: false, conversationId: null, conversationStarted: false, submitted: false, seq: 0,
       finishedAt: null, summary: null, outputFiles: null, failure: null,
       notifyKey: null, nextNotes: null,
       kind: nodeKind(node), workspace: "main", workspaceDir: projectDir,
@@ -5216,6 +5219,7 @@ Do the work now.`;
       // A quota-parked node is "running" only in name: Retry must be able to clear it (and its cooldown).
       if (!doc || !rec || (rec.status === "running" && !rec.resumeAt && !opts?.fresh) || doc.status === "finished")
         return { ok: false, error: `node "${node}" cannot be retried now` };
+      if (rec.rewinding) return { ok: false, error: `node "${node}" is being rewound; try again when the rewind finishes` };
       if (rec.lane && Object.entries(doc.nodes).some(([id, r]) => id !== node && r.lane === rec.lane && r.status === "running"))
         return { ok: false, error: "Another running node is using this lane." };
       const graph = await readGraph(name);
@@ -5363,6 +5367,7 @@ Do the work now.`;
       }
       if (doc.status === "running") return { ok: false, error: "the graph is running — pause it before running from here" };
       if (doc.status === "finished") return { ok: false, error: `node "${node}" cannot be run from here now` };
+      if (Object.values(doc.nodes).some((r) => r.rewinding)) return { ok: false, error: "a rewind is in progress; try again when it finishes" };
       // Transitive downstream closure over forward edges (back edges are loops, not downstream).
       const forward = withoutBackEdges(graph);
       const reset = [node];
@@ -5452,9 +5457,10 @@ Do the work now.`;
         return { ok: false, error: `node "${node}" has no checkpoint for its current attempt yet` };
       // Supersede + abort FIRST (like retryNode), then recheck seq/status before any git work: a Run
       // started in the meantime (seq bump / running graph / lane-mate running) aborts the rewind
-      // with no lane touched. The final commit rechecks again before recording anything.
+      // with no lane touched.
       const seq0 = rec.seq;
       const status0 = rec.status;
+      const notify0 = rec.notifyKey;
       // On any abort below, undo the supersede mark: a Run that started underneath us may be
       // reusing this very seq (resumeNote path), and a stale mark would strand it unsubmitted.
       const unmarkSuperseded = (): void => {
@@ -5476,23 +5482,67 @@ Do the work now.`;
         await wakeRun(name).catch(() => {});
         return { ok: false, error: `node "${node}" changed while rewind was starting; nothing was rewound. Pause the run and try again.` };
       }
-      const rewound = await rewindLane({ laneDir: rec.workspaceDir, sha: startSha, runner: gitRunner });
-      if (!rewound.ok) { unmarkSuperseded(); await wakeRun(name).catch(() => {}); return { ok: false, error: rewound.error }; }
+      // Reserve the node in a commit BEFORE the lane is mutated. The reservation is the seq token
+      // the final commit below owns: the scheduler skips a rewinding node (and Retry/Run-from-here
+      // refuse it), so a Run started during the git ops can no longer invalidate the record after
+      // the lane has already been reset.
+      let reservedSeq: number | null = null;
+      const reserve = async (): Promise<{ ok: false; error: string } | null> => {
+        const seq1 = seq0 + 1;
+        const reserved = await harness.commit(async (tx) => {
+          const d = await runDoc(tx, name);
+          const r = d.nodes[node];
+          if (!r || r.seq !== seq0 || r.status !== status0) return false;
+          if (d.status === "running") return false;
+          if (r.lane && Object.entries(d.nodes).some(([id, x]) => id !== node && x.lane === r.lane && x.status === "running")) return false;
+          r.rewinding = true;
+          r.seq = seq1;
+          r.notifyKey = `node.${node}.${seq1}`;
+          return true;
+        }, ctx);
+        if (!reserved) return { ok: false, error: `node "${node}" changed while rewind was starting; nothing was rewound. Pause the run and try again.` };
+        reservedSeq = seq1;
+        return null;
+      };
+      const releaseReservation = async (): Promise<void> => {
+        const seq1 = reservedSeq;
+        if (seq1 === null) return;
+        reservedSeq = null;
+        await harness.commit(async (tx) => {
+          const d = await runDoc(tx, name);
+          const r = d.nodes[node];
+          if (!r || !r.rewinding) return;
+          r.rewinding = false;
+          // Only undo the seq bump while the reservation still owns it; a different seq belongs to
+          // another actor and must not be rewritten.
+          if (r.seq === seq1) {
+            r.seq = seq0;
+            r.notifyKey = notify0;
+          }
+        }, ctx).catch(() => {});
+      };
+      const rewound = await rewindLane({ laneDir: rec.workspaceDir, sha: startSha, runner: gitRunner, beforeReset: reserve });
+      if (!rewound.ok) {
+        await releaseReservation();
+        unmarkSuperseded();
+        await wakeRun(name).catch(() => {});
+        return { ok: false, error: rewound.error };
+      }
       const folded = rec.conversationId !== null ? await foldedArchivedUsage(name, node, rec.conversationId) : null;
+      const seq1 = reservedSeq;
       const committed = await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         const r = d.nodes[node];
-        if (!r || r.seq !== seq0 || r.status !== status0) return false;
+        if (!r || !r.rewinding || seq1 === null || r.seq !== seq1 || r.status !== status0) return false;
         // Fresh-retry handling: the conversation is discarded (usage folded), the node waits
         // retry-ready, and the next start is a first message carrying the rewind note. The
         // attempt is NOT advanced here — Retry (or Run) composes with the restored tree.
         r.status = "waiting";
+        r.rewinding = false;
         r.route = null;
         r.routeReason = null;
         r.loopPending = false;
         r.submitted = false;
-        r.seq = seq0 + 1;
-        r.notifyKey = `node.${node}.${seq0 + 1}`;
         reuseConversation(r, null);
         if (folded) { r.usageArchived = folded; r.usage = folded; }
         r.freshNext = true;
@@ -5512,10 +5562,14 @@ Do the work now.`;
         return true;
       }, ctx);
       if (!committed) {
+        // The lane is already restored: never claim nothing was rewound. Clear the reservation so
+        // the node is not stranded, and let the caller retry the rewind against the new state.
+        await releaseReservation();
         unmarkSuperseded();
         await wakeRun(name).catch(() => {});
-        return { ok: false, error: `node "${node}" changed while rewinding; the rewind was not recorded.` };
+        return { ok: false, error: `node "${node}" changed while rewinding; the lane was rewound but the node record was not updated. Retry the rewind.` };
       }
+      reservedSeq = null;
       return { ok: true };
     },
 
@@ -5877,7 +5931,15 @@ Do the work now.`;
       for (const d of dirs.filter((x) => x.isDirectory())) {
         const name = d.name;
         try {
-          const doc = await readRun(name);
+          let doc = await readRun(name);
+          // A rewind does not survive a restart: clear its reservation so the node is not stranded.
+          if (doc && Object.values(doc.nodes).some((r) => r.rewinding)) {
+            await harness.commit(async (tx) => {
+              const d = await runDoc(tx, name);
+              for (const r of Object.values(d.nodes)) if (r.rewinding) r.rewinding = false;
+            }, ctx);
+            doc = await readRun(name);
+          }
           const graph = await readGraph(name);
           // The Architect's background turn did not survive the restart: those raises are the user's now.
           for (const item of doc?.inbox ?? []) if (item.kind === "raise" && !item.resolved && item.to === "architect") {

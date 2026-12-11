@@ -222,9 +222,11 @@ async function commandControl(args: CliArgs): Promise<number> {
   const api = new ApiClient(config);
   const pid = await resolveProjectId(api, config.projectDir);
   const base = projectBase(pid);
+  const status = args.command === "pause" ? "paused" : "resumed";
   if (args.command === "pause") await api.json("POST", `${base}/graphs/${name}/run/pause`);
   else await api.json("POST", `${base}/graphs/${name}/run`, undefined, allowHost(args));
-  out(`${name}  ${args.command === "pause" ? "paused" : "resumed"}`);
+  if (jsonFlag(args)) out(JSON.stringify(jsonEnvelope({ graph: name, status })));
+  else out(`${name}  ${status}`);
   return EXIT.ok;
 }
 
@@ -235,7 +237,8 @@ async function commandRetry(args: CliArgs): Promise<number> {
   const api = new ApiClient(config);
   const pid = await resolveProjectId(api, config.projectDir);
   await api.json("POST", `${projectBase(pid)}/graphs/${name}/nodes/${node}/retry`, { fresh: args.values.fresh === true }, allowHost(args));
-  out(`${name}/${node}  retry requested`);
+  if (jsonFlag(args)) out(JSON.stringify(jsonEnvelope({ graph: name, node, status: "retry-requested" })));
+  else out(`${name}/${node}  retry requested`);
   return EXIT.ok;
 }
 
@@ -249,7 +252,8 @@ async function commandAnswer(args: CliArgs): Promise<number> {
   const api = new ApiClient(config);
   const pid = await resolveProjectId(api, config.projectDir);
   await api.json("POST", `${projectBase(pid)}/graphs/${name}/nodes/${node}/answer`, { taskId, text });
-  out(`${name}/${node}  answered task ${taskId}`);
+  if (jsonFlag(args)) out(JSON.stringify(jsonEnvelope({ graph: name, node, taskId, status: "answered" })));
+  else out(`${name}/${node}  answered task ${taskId}`);
   return EXIT.ok;
 }
 
@@ -271,6 +275,7 @@ async function commandExport(args: CliArgs): Promise<number> {
 }
 
 async function commandValidate(args: CliArgs): Promise<number> {
+  const json = jsonFlag(args);
   const source = requirePositional(args, 0, "goal file or graph JSON file");
   const text = await readInput(source);
   if (source.endsWith(".json")) {
@@ -279,16 +284,19 @@ async function commandValidate(args: CliArgs): Promise<number> {
     const raw = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) && "graph" in parsed ? (parsed as { graph: unknown }).graph : parsed;
     const result = validateGraph(raw);
     if (!result.ok) {
-      for (const problem of result.errors) err(problem);
+      if (json) out(JSON.stringify(jsonEnvelope({ valid: false, errors: result.errors })));
+      else for (const problem of result.errors) err(problem);
       return EXIT.usage;
     }
-    out(`valid graph (${result.graph.nodes.length} nodes)`);
+    if (json) out(JSON.stringify(jsonEnvelope({ valid: true, kind: "graph", nodes: result.graph.nodes.length })));
+    else out(`valid graph (${result.graph.nodes.length} nodes)`);
     return EXIT.ok;
   }
   let goal: ReturnType<typeof parseGoal>;
   try { goal = parseGoal(text); } catch (e) { throw usage((e as Error).message); }
   if (!goal.goal) throw usage("goal is empty");
-  out("valid goal");
+  if (json) out(JSON.stringify(jsonEnvelope({ valid: true, kind: "goal" })));
+  else out("valid goal");
   return EXIT.ok;
 }
 
@@ -323,7 +331,8 @@ async function commandToken(args: CliArgs): Promise<number> {
       const id = requirePositional(args, 0, "token id");
       const revoked = await store.revoke(id);
       if (!revoked) throw new CliError("not_found", `no active token with id ${id}`, EXIT.error);
-      out(`revoked ${id}`);
+      if (jsonFlag(args)) out(JSON.stringify(jsonEnvelope({ revoked: id })));
+      else out(`revoked ${id}`);
       return EXIT.ok;
     }
     default:

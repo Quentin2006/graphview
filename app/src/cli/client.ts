@@ -237,13 +237,6 @@ export function exitCodeFor(live: LiveRunState | null, options: { proposalPendin
   return EXIT.needsInput;
 }
 
-/** True once a run reaches a state that will not change on its own. */
-export function isTerminal(live: LiveRunState | null, proposalPending = false): boolean {
-  if (proposalPending) return true;
-  if (!live) return true;
-  return live.status !== "running";
-}
-
 export function buildEnvelope(pid: string, name: string, graph: GraphResponse | null, options: { override?: string } = {}): RunEnvelope {
   const live = graph?.live ?? null;
   const proposalPending = graph?.proposal != null;
@@ -295,7 +288,7 @@ export interface WaitResult {
  * A draft graph (no live run yet) is NOT settled: `wait <name>` right after creating a graph
  * keeps polling until the run shows up.
  */
-const settled = (live: LiveRunState | null, proposalPending: boolean): boolean =>
+export const settled = (live: LiveRunState | null, proposalPending: boolean): boolean =>
   proposalPending || (live !== null && live.status !== "running");
 
 export interface WaitOptions {

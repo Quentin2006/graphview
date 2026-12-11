@@ -4,7 +4,7 @@
  */
 import { afterEach, describe, expect, it } from "vitest";
 import { execFile } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,6 +33,7 @@ let server: Server | undefined;
 async function withServer(
   route: (seen: Seen, body: string) => { status?: number; json?: unknown; text?: string },
   args: string[],
+  prepare?: (cwd: string) => void,
 ): Promise<{ result: Result; requests: Seen[] }> {
   const requests: Seen[] = [];
   server = createServer((req, res) => {
@@ -50,6 +51,7 @@ async function withServer(
   const port = (server.address() as { port: number }).port;
   const cwd = mkdtempSync(join(tmpdir(), "gv-cli-main-"));
   writeFileSync(join(cwd, "goal.md"), "Fix the tests\n");
+  prepare?.(cwd);
   const result = await new Promise<Result>((done) => {
     execFile(process.execPath, [MAIN, ...args], {
       cwd,
@@ -136,6 +138,63 @@ describe("json output", () => {
     }, ["runs", "--json", "--project", "/tmp"]);
     expect(result.code).toBe(0);
     expect(JSON.parse(result.stdout)).toEqual({ schemaVersion: 1, runs: [{ name: "a", status: "running" }] });
+  });
+
+  it("wraps `pause --json` in the schemaVersion envelope", async () => {
+    const { result, requests } = await withServer((seen) => {
+      if (seen.path === "/api/projects") return { json: projects() };
+      return { json: { ok: true } };
+    }, ["pause", "demo", "--json", "--project", "/tmp"]);
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ schemaVersion: 1, graph: "demo", status: "paused" });
+    expect(requests.some((r) => r.method === "POST" && r.path.endsWith("/run/pause"))).toBe(true);
+  });
+
+  it("wraps `resume --json` in the schemaVersion envelope", async () => {
+    const { result, requests } = await withServer((seen) => {
+      if (seen.path === "/api/projects") return { json: projects() };
+      return { json: { ok: true } };
+    }, ["resume", "demo", "--json", "--project", "/tmp"]);
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ schemaVersion: 1, graph: "demo", status: "resumed" });
+    expect(requests.some((r) => r.method === "POST" && r.path.endsWith("/run"))).toBe(true);
+  });
+
+  it("wraps `retry --json` in the schemaVersion envelope", async () => {
+    const { result } = await withServer((seen) => {
+      if (seen.path === "/api/projects") return { json: projects() };
+      return { json: { ok: true } };
+    }, ["retry", "demo", "n1", "--json", "--project", "/tmp"]);
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ schemaVersion: 1, graph: "demo", node: "n1", status: "retry-requested" });
+  });
+
+  it("wraps `answer --json` in the schemaVersion envelope", async () => {
+    const { result } = await withServer((seen) => {
+      if (seen.path === "/api/projects") return { json: projects() };
+      return { json: { ok: true } };
+    }, ["answer", "demo", "n1", "--task-id", "7", "--text", "hi", "--json", "--project", "/tmp"]);
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ schemaVersion: 1, graph: "demo", node: "n1", taskId: 7, status: "answered" });
+  });
+
+  it("wraps `validate --json` in the schemaVersion envelope", async () => {
+    const { result } = await withServer(() => ({ json: {} }), ["validate", "goal.md", "--json"]);
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ schemaVersion: 1, valid: true, kind: "goal" });
+  });
+
+  it("wraps `token revoke --json` in the schemaVersion envelope", async () => {
+    const record = {
+      id: "tok1", name: "ci", prefix: "gv1_aaaaaaaaaaaa", hash: "0".repeat(64),
+      scopes: ["run"], projects: null, createdAt: "2026-01-01T00:00:00.000Z",
+    };
+    const { result } = await withServer(() => ({ json: {} }), ["token", "revoke", "tok1", "--json"], (cwd) => {
+      mkdirSync(join(cwd, "config"), { recursive: true });
+      writeFileSync(join(cwd, "config", "api-tokens.json"), JSON.stringify([record]));
+    });
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ schemaVersion: 1, revoked: "tok1" });
   });
 });
 

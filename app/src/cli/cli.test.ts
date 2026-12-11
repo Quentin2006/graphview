@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseCliArgs, parseDuration, parseGoal } from "./args.ts";
 import {
-  ApiClient, buildEnvelope, CliError, EXIT, exitCodeFor, exitReasonFor, isTerminal, loadConfig, resolveProjectId, waitForProposal, waitForRun,
+  ApiClient, buildEnvelope, CliError, EXIT, exitCodeFor, exitReasonFor, loadConfig, resolveProjectId, settled, waitForProposal, waitForRun,
   type GraphResponse,
 } from "./client.ts";
 import { parseTaskId } from "./main.ts";
@@ -65,10 +65,12 @@ describe("exit contract", () => {
     expect(exitReasonFor(live({ status: "running" }), { proposalPending: true })).toBe("proposal-pending");
   });
 
-  it("keeps waiting only while the run is running", () => {
-    expect(isTerminal(live({ status: "running" }))).toBe(false);
-    expect(isTerminal(live({ status: "paused" }))).toBe(true);
-    expect(isTerminal(null)).toBe(true);
+  it("is settled only once the run stopped or a proposal is pending", () => {
+    expect(settled(live({ status: "running" }), false)).toBe(false);
+    expect(settled(live({ status: "paused" }), false)).toBe(true);
+    expect(settled(null, true)).toBe(true);
+    // A draft graph is not settled: wait keeps polling until the run shows up.
+    expect(settled(null, false)).toBe(false);
   });
 });
 

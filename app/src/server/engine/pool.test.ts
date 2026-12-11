@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   COOLDOWN_BASE_MS, COOLDOWN_MAX_MS, accountHealth, cooldownMs, newAccountState, observeAccount,
-  parseRetryAfterMs, pickAccount, rememberSession, resetAccount, type AccountPoolState,
+  pickAccount, rememberSession, resetAccount, type AccountPoolState,
 } from "./pool.ts";
 
 const all = (slots: string[], hasCredential: (slot: string) => boolean = () => true) => (slot: string) =>
@@ -104,6 +104,9 @@ describe("health", () => {
     const s = newAccountState("p");
     observeAccount(s, "rate", 1_000, 30_000);
     expect(s.cooldownUntil).toBe(31_000);
+    // The shared parser flattens null (absent) and a date hint into epoch ms before it reaches the pool.
+    observeAccount(s, "rate", 1_000, null);
+    expect(s.cooldownUntil).toBe(1_000 + COOLDOWN_BASE_MS * 2);
     expect(cooldownMs(1, 60 * 60_000)).toBe(COOLDOWN_MAX_MS);
   });
 
@@ -118,16 +121,6 @@ describe("health", () => {
     s.consecutiveFailures = 3; s.cooldownUntil = 9_999;
     observeAccount(s, null, 0);
     expect(s).toMatchObject({ authFailed: false, quotaExhausted: false, consecutiveFailures: 0, cooldownUntil: 0, lastErrorKind: undefined });
-  });
-
-  it("parses Retry-After hints from error text", () => {
-    expect(parseRetryAfterMs("HTTP 429 (retry-after: 30)")).toBe(30_000);
-    expect(parseRetryAfterMs("Retry-After: 1.5")).toBe(1_500);
-    expect(parseRetryAfterMs("rate limited, retry in 2 minutes")).toBe(120_000);
-    expect(parseRetryAfterMs("retry in 250 ms")).toBe(250);
-    expect(parseRetryAfterMs("retry-after: 99999")).toBe(COOLDOWN_MAX_MS);
-    expect(parseRetryAfterMs("service unavailable")).toBeUndefined();
-    expect(parseRetryAfterMs(undefined)).toBeUndefined();
   });
 });
 

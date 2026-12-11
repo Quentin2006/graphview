@@ -40,29 +40,16 @@ export function accountHealth(state: AccountPoolState, now: number): AccountHeal
 }
 
 /** Cooldown for the nth consecutive rate failure: 60s doubling, capped at 15 min. Retry-After wins when present. */
-export function cooldownMs(failures: number, retryAfterMs?: number): number {
+export function cooldownMs(failures: number, retryAfterMs?: number | null): number {
   const backoff = COOLDOWN_BASE_MS * 2 ** Math.max(0, failures - 1);
   return Math.min(retryAfterMs ?? backoff, COOLDOWN_MAX_MS);
-}
-
-/** Read a Retry-After hint out of an error text: "retry-after: 30", "retry in 2 minutes", ... Returns ms. */
-export function parseRetryAfterMs(text: string | undefined): number | undefined {
-  if (!text) return undefined;
-  const hit = /retry[- ]?after["']?\s*[:=]?\s*(\d+(?:\.\d+)?)/i.exec(text) ??
-    /retry (?:in|after) (\d+(?:\.\d+)?)\s*(ms|s|seconds?|m|minutes?)?/i.exec(text);
-  if (!hit) return undefined;
-  const n = Number(hit[1]);
-  if (!Number.isFinite(n) || n <= 0) return undefined;
-  const unit = (hit[2] ?? "s").toLowerCase();
-  const ms = unit === "ms" ? n : unit.startsWith("m") ? n * 60_000 : n * 1_000;
-  return Math.min(ms, COOLDOWN_MAX_MS);
 }
 
 /**
  * Record one settled attempt: success clears everything, auth/quota exclude the slot, rate cools it.
  * Every outcome releases the in-flight count taken by pickAccount.
  */
-export function observeAccount(state: AccountPoolState, failure: AccountFailure | null, now: number, retryAfterMs?: number): void {
+export function observeAccount(state: AccountPoolState, failure: AccountFailure | null, now: number, retryAfterMs?: number | null): void {
   state.inFlight = Math.max(0, state.inFlight - 1);
   if (!failure) {
     resetAccount(state);

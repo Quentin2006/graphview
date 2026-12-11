@@ -4,8 +4,8 @@
 // legitimate (an edge deleted before its input is fixed). Callers refuse a gesture by checking
 // errors before keeping the result, and the dirty bar shows the first error otherwise.
 
-import type { Graph, GraphEdge, GraphNode, NodeKind } from "./types.ts";
-import { nodeKind, validateGraph } from "./validate.ts";
+import type { Graph, GraphEdge, GraphNode, NodeKind, SubgraphSpec } from "./types.ts";
+import { nodeKind, overlaps, validateGraph } from "./validate.ts";
 
 export interface GraphEdit {
   graph: Graph;
@@ -99,16 +99,36 @@ export interface DuplicateResult extends GraphEdit {
  * the parallel-output check. The clone produces no files yet; an agent clone gets <copyId>.out
  * because agent outputs must declare at least one file.
  */
+/**
+ * Move a cloned subgraph's exit outputs under `prefix` (and any child inputs reading them), so the
+ * copy's outputs don't collide with the original's when both can run in parallel.
+ */
+function namespaceSubgraph(spec: SubgraphSpec, prefix: string): void {
+  const exitIds = new Set(spec.exits.map((x) => x.node));
+  const moved = new Set(spec.graph.nodes.filter((n) => exitIds.has(n.id)).flatMap((n) => n.output.files));
+  if (!moved.size) return;
+  for (const n of spec.graph.nodes) {
+    // A nested subgraph exit must keep covering its own renamed exits.
+    if (exitIds.has(n.id) && n.subgraph) namespaceSubgraph(n.subgraph, prefix);
+    n.output.files = n.output.files.map((f) => (moved.has(f) ? `${prefix}/${f}` : f));
+    n.input.files = n.input.files.map((f) => ([...moved].some((o) => overlaps(o, f)) ? `${prefix}/${f}` : f));
+  }
+}
+
 export function duplicateNode(g: Graph, id: string): DuplicateResult {
   const node = g.nodes.find((n) => n.id === id);
   if (!node) return { graph: g, errors: [`node "${id}" is not in the graph`], id };
   const copyId = uniqueNodeId(g, `${id}-copy`);
   const inEdges = g.edges.filter((e) => e.to === id && e.from !== id).map((e) => ({ ...e, to: copyId }));
   const selfEdges = g.edges.filter((e) => e.from === id && e.to === id).map((e) => ({ ...e, from: copyId, to: copyId }));
-  const clone: GraphNode = {
-    ...structuredClone(node),
-    id: copyId,
-    output: { ...structuredClone(node.output), files: nodeKind(node) === "agent" ? [`${copyId}.out`] : [] },
-  };
+  const copied = structuredClone(node);
+  const kind = nodeKind(copied);
+  if (kind === "subgraph" && copied.subgraph) namespaceSubgraph(copied.subgraph, copyId);
+  // A subgraph's declared outputs must cover (and only cover) what its exits write, so rebuild
+  // them from the copied child instead of dropping them: the Duplicate button refuses an invalid copy.
+  const exitIds = new Set(copied.subgraph?.exits.map((x) => x.node) ?? []);
+  const exitFiles = (copied.subgraph?.graph.nodes ?? []).filter((n) => exitIds.has(n.id)).flatMap((n) => n.output.files);
+  const files = kind === "agent" ? [`${copyId}.out`] : kind === "subgraph" ? [...new Set(exitFiles)] : [];
+  const clone: GraphNode = { ...copied, id: copyId, output: { ...copied.output, files } };
   return { ...edit({ ...g, nodes: [...g.nodes, clone], edges: [...g.edges, ...inEdges, ...selfEdges] }), id: copyId };
 }

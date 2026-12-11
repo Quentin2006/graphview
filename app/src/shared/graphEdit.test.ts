@@ -115,6 +115,33 @@ describe("duplicateNode", () => {
     expect(r.graph.edges.map(edgeKey)).toEqual(["x→x", "x-copy→x-copy"]);
   });
 
+  it("keeps a cloned subgraph's outputs covering its exits", () => {
+    const g = addNode(graph([]), minimalNode("subgraph", "s")).graph;
+    const r = duplicateNode(g, "s");
+    expect(r.errors).toEqual([]);
+    const copy = r.graph.nodes.find((n) => n.id === "s-copy")!;
+    expect(copy.output.files).toEqual(["s-copy/step.out"]);
+    const exits = new Set(copy.subgraph!.exits.map((x) => x.node));
+    for (const o of copy.subgraph!.graph.nodes.filter((n) => exits.has(n.id)).flatMap((n) => n.output.files))
+      expect(copy.output.files).toContain(o);
+  });
+
+  it("moves a cloned subgraph's exit outputs and the child inputs that read them", () => {
+    const child = graph([node("a"), node("b", { input: { files: ["a.out"] } })], [edge("a", "b")]);
+    const sg: GraphNode = {
+      ...minimalNode("subgraph", "s"),
+      subgraph: { graph: child, exits: [{ node: "a" }, { node: "b" }] },
+      output: { files: ["a.out", "b.out"], summary: true },
+    };
+    const g = addNode(graph([]), sg).graph;
+    const r = duplicateNode(g, "s");
+    expect(r.errors).toEqual([]);
+    const copied = r.graph.nodes.find((n) => n.id === "s-copy")!.subgraph!;
+    expect(copied.graph.nodes.find((n) => n.id === "a")!.output.files).toEqual(["s-copy/a.out"]);
+    expect(copied.graph.nodes.find((n) => n.id === "b")!.input.files).toEqual(["s-copy/a.out"]);
+    expect(copied.graph.nodes.find((n) => n.id === "b")!.output.files).toEqual(["s-copy/b.out"]);
+  });
+
   it("reports an unknown node without changing the graph", () => {
     const g = graph([node("a")]);
     const r = duplicateNode(g, "zzz");

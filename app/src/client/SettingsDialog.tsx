@@ -13,6 +13,7 @@ import { checkAutomation } from "../shared/automations.ts";
 import { HOST_REVIEWS, MODEL_ROLES, PR_BACKENDS, RUN_NUMBER_SPECS, runSettingProblem, type RunSettings } from "../shared/settings.ts";
 import { RUN_ADVANCED_GROUPS, RUN_GROUPS, humanizeBytes, humanizeResumeDelays, mergeSavedRunSetting, parseRunInput, runFieldInfo } from "./runSettings.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
+import { useEscapeClose } from "./modalEscape.ts";
 import { refreshLines } from "./modelRefreshText.ts";
 import { api, projectApi, type GraphSummary, type ProjectSummary } from "./api.ts";
 import type { LibrarySummary } from "../shared/library.ts";
@@ -119,12 +120,10 @@ export function SettingsDialog({ onClose, projectId, initialTab = "models", invo
     void reloadModels();
   }, [reloadSettings, reloadModels]);
 
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
   const invokerElement = useRef<HTMLElement | null>(null);
+  useEscapeClose(onClose);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented) onCloseRef.current();
       // Focus trap (aria-modal, Palette pattern): Tab cycles through the dialog's
       // visible controls only, wrapping from the last back to the first.
       if (e.key !== "Tab") return;
@@ -177,6 +176,10 @@ export function SettingsDialog({ onClose, projectId, initialTab = "models", invo
         return t.label.toLowerCase().includes(q) || (t.keywords ?? "").includes(q);
       })
     : tabs;
+  // The search filters the tablist, so the panel follows a tab that is still rendered:
+  // otherwise aria-labelledby points at a removed tab and the panel shows a section the
+  // list hides. No matches leaves no active tab (the panel is not a tabpanel then).
+  const activeTab = visibleTabs.some((t) => t.id === tab) ? tab : visibleTabs[0]?.id;
 
   return (
     <div className="set-backdrop"
@@ -191,8 +194,8 @@ export function SettingsDialog({ onClose, projectId, initialTab = "models", invo
             onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setTabQuery(""); } }} />
           {visibleTabs.map((t, i) => (
             <button key={t.id} ref={(el) => { tabRefs.current[i] = el; }} type="button" role="tab" id={`settings-tab-${t.id}`}
-              className={`set-tab${tab === t.id ? " on" : ""}`} aria-selected={tab === t.id} aria-controls="settings-panel"
-              tabIndex={tab === t.id ? 0 : -1}
+              className={`set-tab${activeTab === t.id ? " on" : ""}`} aria-selected={activeTab === t.id} aria-controls="settings-panel"
+              tabIndex={activeTab === t.id ? 0 : -1}
               onClick={() => setTab(t.id)}
               onKeyDown={(e) => {
                 let n: number | null = null;
@@ -208,22 +211,25 @@ export function SettingsDialog({ onClose, projectId, initialTab = "models", invo
           ))}
           {visibleTabs.length === 0 && <div className="set-note">No matching sections</div>}
         </nav>
-        <div className="set-body" id="settings-panel" role="tabpanel" aria-labelledby={`settings-tab-${tab}`} style={tab === "containers" ? { textAlign: "left" } : undefined}>
+        <div className="set-body" id="settings-panel" role={activeTab ? "tabpanel" : undefined}
+          aria-labelledby={activeTab ? `settings-tab-${activeTab}` : undefined}
+          aria-label={activeTab ? undefined : "Settings"}
+          style={activeTab === "containers" ? { textAlign: "left" } : undefined}>
           <button type="button" className="iconbtn set-x" aria-label="Close settings" title="Close" onClick={onClose}>
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" /></svg>
           </button>
           {loadError && <div className="errors">{loadError}</div>}
-          {tab === "models" && <ModelsTab settings={settings} models={models} onSettings={setSettings} onChanged={changed} focusAccount={focusAccount} endpoints={settings?.customEndpoints ?? []} endpointsLoaded={settings !== null} onReloadModels={reloadModels} />}
-          {/* WebhookCard stays mounted (hidden) off-tab, like RunTab, so a typed URL survives tab switches. */}
-          <div hidden={tab !== "models"}><WebhookCard /></div>
-          {settings?.run ? <div hidden={tab !== "run"}>
+          {/* Tabs with in-progress forms stay mounted (hidden) off-tab so typed work survives tab switches. */}
+          <div hidden={activeTab !== "models"}><ModelsTab settings={settings} models={models} onSettings={setSettings} onChanged={changed} focusAccount={focusAccount} endpoints={settings?.customEndpoints ?? []} endpointsLoaded={settings !== null} onReloadModels={reloadModels} /></div>
+          <div hidden={activeTab !== "models"}><WebhookCard /></div>
+          {settings?.run ? <div hidden={activeTab !== "run"}>
             <RunTab run={settings.run} hostReview={settings.hostReview ?? "ask"} onSettings={setSettings} onSaved={(key, next) => setSettings((prev) => prev?.run
               ? { ...prev, run: mergeSavedRunSetting(prev.run, key, next) } : prev)} />
-          </div> : tab === "run" && <div className="set-note">{settings ? "Run settings are unavailable." : "Loading settings…"}</div>}
-          {tab === "containers" && <ContainersTab settings={settings} onSettings={setSettings} />}
-          {tab === "skills" && <SkillsTab currentProject={projectId ?? null} />}
-          {projectId && <div hidden={tab !== "automations"}><AutomationsTab projectId={projectId} projectName={projectName} /></div>}
-          {tab === "appearance" && <AppearanceTab onViewPrefChange={onViewPrefChange} />}
+          </div> : activeTab === "run" && <div className="set-note">{settings ? "Run settings are unavailable." : "Loading settings…"}</div>}
+          {activeTab === "containers" && <ContainersTab settings={settings} onSettings={setSettings} />}
+          <div hidden={activeTab !== "skills"}><SkillsTab currentProject={projectId ?? null} /></div>
+          {projectId && <div hidden={activeTab !== "automations"}><AutomationsTab projectId={projectId} projectName={projectName} /></div>}
+          {activeTab === "appearance" && <AppearanceTab onViewPrefChange={onViewPrefChange} />}
         </div>
       </div>
     </div>
@@ -737,6 +743,7 @@ const ROLES: RoleDef[] = [
   { role: "defaultNodeModel", label: "Default agent model", help: "Default for nodes without their own.", autoLabel: "Auto" },
   { role: "architectModel", label: "Architect model", help: "Default for new Architect chats.", autoLabel: "Auto" },
   { role: "titleModel", label: "Title model", help: "Names new graphs.", autoLabel: "Same as Default agent model" },
+  { role: "subagentModel", label: "Subagent model", help: "Model for subagents a node spawns.", autoLabel: "Savant (auto)" },
 ];
 
 function relativeTime(timestamp: string): string {
@@ -877,7 +884,7 @@ function ModelsTab({ settings, models, onSettings, onChanged, focusAccount = nul
         )}
         {settings && models.length > 0 && ROLES.slice(0, 2).map(renderRole)}
         {settings && models.length > 0 && (
-          <details className="set-run-advanced"><summary>Advanced</summary>{renderRole(ROLES[2]!)}</details>
+          <details className="set-run-advanced"><summary>Advanced</summary>{ROLES.slice(2).map(renderRole)}</details>
         )}
       </div>
       <div id="settings-models-endpoints" className="set-model-subsec">
@@ -1629,7 +1636,7 @@ function SkillForm({ scope, initial, client, projectName, onDone, onClose }: {
     ? "Use lowercase letters, digits and hyphens; start with a letter or digit (max 64 characters)."
     : "";
   const descError = description.length > 300 ? "Description must be at most 300 characters." : "";
-  const canSave = !!initial || (!!name && !nameError && !!description.trim() && !descError);
+  const canSave = !!name.trim() && !nameError && !!description.trim() && !descError;
 
   const save = async (e: FormEvent) => {
     e.preventDefault();
@@ -1709,7 +1716,7 @@ const automationWhen = (iso: string | null): string => {
 };
 
 /** Scheduled graph runs for the selected project: list, toggle, run now, delete, and a create form. */
-function AutomationsTab({ projectId, projectName }: { projectId: string; projectName?: string | null }) {
+export function AutomationsTab({ projectId, projectName }: { projectId: string; projectName?: string | null }) {
   const [records, setRecords] = useState<AutomationRecord[] | null>(null);
   const [templates, setTemplates] = useState<LibrarySummary[]>([]);
   const [templatesLoaded, setTemplatesLoaded] = useState(false);
@@ -1794,6 +1801,7 @@ function AutomationsTab({ projectId, projectName }: { projectId: string; project
       await deleteAutomation(projectId, rec.id);
       setConfirm(null);
       setRecords((cur) => cur?.filter((r) => r.id !== rec.id) ?? null);
+      if (editingId === rec.id) clearForm(); // the form must not keep saving to a deleted id
     } catch (e) { setError(settingsErrText(e)); }
     finally { setBusyId(null); }
   };

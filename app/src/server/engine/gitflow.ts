@@ -162,7 +162,13 @@ export async function ensureGraphBranch(args: {
     return { ok: true, branch, head: existing ?? head, created: false, dirty };
   }
   const created = await runner(["branch", branch, head], hostRepo);
-  if (!created.ok) return fail(gitError(["branch", branch, head], hostRepo, created));
+  if (!created.ok) {
+    // Two Run starts can race between the check above and this create; losing the
+    // race is fine as long as the other starter's branch is now there.
+    const existing = await revParse(branch, hostRepo, runner);
+    if (existing) return { ok: true, branch, head: existing, created: false, dirty };
+    return fail(gitError(["branch", branch, head], hostRepo, created));
+  }
   return { ok: true, branch, head, created: true, dirty };
 }
 
@@ -474,6 +480,56 @@ export async function syncRemoteBranch(args: {
   }
   const updated = await advanceBranch(hostRepo, ref, before, tip, runner);
   return updated.ok ? updated : { ok: true, sha: tip, warning: `Merged on GitHub, but the local base was not updated. ${updated.error}` };
+}
+
+/** Run refs live under refs/graphview/runs/<graph>/..., outside every cleanup prefix deleteGraphBranches touches. */
+export const runRefPrefix = (graph: string): string => `refs/graphview/runs/${cleanRef(graph)}/`;
+
+export interface RunRef { graph: string; runId: string; node: string; ref: string }
+
+/** Every preserved run ref of one graph, oldest ref name first (callers order by their own rule). */
+export async function listRunRefs(hostRepo: string, graph: string, runner: GitRunner = systemGitRunner): Promise<RunRef[]> {
+  const prefix = runRefPrefix(graph);
+  const listed = await runner(["for-each-ref", "--format=%(refname)", prefix], hostRepo);
+  if (!listed.ok) throw new Error(gitError(["for-each-ref"], hostRepo, listed));
+  return listed.stdout.split("\n").map((l) => l.trim()).filter(Boolean).flatMap((ref) => {
+    const rest = ref.slice(prefix.length).split("/");
+    return rest.length === 2 ? [{ graph: cleanRef(graph), runId: rest[0]!, node: rest[1]!, ref }] : [];
+  });
+}
+
+/**
+ * Preserve one accepted node tree under refs/graphview/runs/<graph>/<runId>/<node>.
+ * Ids are validated here (they become ref path segments): a bad id is an error, never a ref.
+ * Best-effort by contract: the caller turns a failure into a run note, never a failed submit.
+ */
+export async function preserveRef(args: {
+  hostRepo: string; graph: string; runId: string; node: string; sha: string; runner?: GitRunner;
+}): Promise<{ ok: true; ref: string } | ErrorResult> {
+  const { hostRepo, graph, runId, node, sha, runner = systemGitRunner } = args;
+  if (!/^[0-9a-f]{40,64}$/.test(sha)) return fail(`preserveRef: sha ${JSON.stringify(sha)} is not a hex commit id`);
+  const ref = `${runRefPrefix(graph)}${cleanRef(runId)}/${cleanRef(node)}`;
+  const set = await runner(["update-ref", ref, sha], hostRepo);
+  if (!set.ok) return fail(gitError(["update-ref", ref], hostRepo, set));
+  return { ok: true, ref };
+}
+
+/** Delete every preserved run ref of one graph (graph delete). */
+export async function pruneRunRefs(args: {
+  hostRepo: string; graph: string; runner?: GitRunner;
+}): Promise<{ ok: true; deleted: string[] } | ErrorResult> {
+  const { hostRepo, graph, runner = systemGitRunner } = args;
+  const prefix = runRefPrefix(graph);
+  const listed = await runner(["for-each-ref", "--format=%(refname)", prefix], hostRepo);
+  if (!listed.ok) return fail(gitError(["for-each-ref"], hostRepo, listed));
+  const deleted: string[] = [];
+  const warnings: string[] = [];
+  for (const ref of listed.stdout.split("\n").map((l) => l.trim()).filter(Boolean)) {
+    const removed = await runner(["update-ref", "-d", ref], hostRepo);
+    if (removed.ok) deleted.push(ref);
+    else warnings.push(`Kept ${ref}: ${removed.stderr.trim() || removed.stdout.trim()}`);
+  }
+  return warnings.length ? fail(warnings.join("\n")) : { ok: true, deleted };
 }
 
 /** Delete all graph-owned refs (branches and durable fetch refs) on the host. */

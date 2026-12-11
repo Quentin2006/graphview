@@ -70,6 +70,10 @@ is the node held and raised to the Architect/inbox.
   in the lane), say so in the node panel or inbox — the Architect can edit
   the graph. Checks run inside the node's lane clone, so paths are
   relative to the project, and dependencies must be installed there.
+  Milestone checks run networkless over a fresh worktree, but the host
+  checkout's installed `node_modules` are linked in read-only, so a check
+  that needs an install beyond what the host checkout already has (or
+  `.git` metadata) cannot work — fix the command or install on the host.
 - If a runaway check will not stop: pause the run or stop the server.
   Check commands run in their own process groups (SIGTERM, then SIGKILL
   on shutdown); a hard server crash can leave one running — inspect and
@@ -90,7 +94,7 @@ support.
 3. Graphview caches the Podman version at startup. After installing or
    fixing it, use **Settings → Containers → Re-check** (or
    `/api/podman/status?refresh=1`) instead of restarting blindly.
-4. Container start failing on a remembered host port: the engine removes
+4. Container start failing on an in-use host port: the engine removes
    and recreates the container from the same image/clone (up to twice) and
    records a note in the run — host ports are assigned fresh by the kernel
    and never stored. If it persists, check `podman ps -a` for stale

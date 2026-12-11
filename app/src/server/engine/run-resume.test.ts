@@ -12,7 +12,7 @@ import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
-import { classifyModelFailure, classifyModelFailureKind, clearProviderCooldowns, isAuthModelFailure, isQuotaModelFailure, jitteredDelayMs, MAX_PROVIDER_COOLDOWN_MS, MAX_QUOTA_PARK_MS, MAX_QUOTA_RESUMES, MIN_RETRY_AFTER_MS, parseRetryAfterMs, quotaCooldownMs, quotaParkLimitExceeded, resumeWaitMs, RunDoc } from "./run.ts";
+import { classifyModelFailure, classifyModelFailureKind, clearProviderCooldowns, graphReadsForTests, isAuthModelFailure, isQuotaModelFailure, jitteredDelayMs, MAX_PROVIDER_COOLDOWN_MS, MAX_QUOTA_PARK_MS, MAX_QUOTA_RESUMES, MIN_RETRY_AFTER_MS, parseRetryAfterMs, quotaCooldownMs, quotaParkLimitExceeded, resetGraphReadsForTests, resumeWaitMs, RunDoc } from "./run.ts";
 import { setRunSettings } from "./settings.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
@@ -278,6 +278,44 @@ describe("node conversation resume", () => {
     expect(items.some((i) => i.kind === "user" && /previous model call failed/.test(i.text ?? ""))).toBe(true);
     expect(readFileSync(join(dir, "result.txt"), "utf8")).toBe("ok");
   }, 60_000);
+
+  it("a resume storm reads graph.json once per submitResumes call, not once per resuming node", async () => {
+    const width = 40;
+    flaky = flakyModels(0);
+    const nodes = Array.from({ length: width }, (_, i) => agent(`n${i}`, "SUBMIT", []));
+    const graph = graphOf(nodes, width);
+    setRunSettings({ maxAttempts: 1, parallelCap: width });
+    dir = mkdtempSync(join(tmpdir(), "graphview-resume-"));
+    mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
+    writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify({ ...graph, defaultModel: `${flaky.model.provider}/${flaky.model.modelId}` }, null, 2));
+    // Seed a running doc whose due resumes all point at a conversation that no longer exists: submitResumes
+    // handles every one of them in one pass, without starting or submitting any node.
+    const storage = await openNodeSqliteStorage(join(dataDir, "graphview.sqlite"));
+    const harness = await Harness.open(storage, { models: flaky.models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+    try {
+      await harness.commit(async (tx) => {
+        const doc = await tx.doc(RunDoc, graph.name, graph.name) as any;
+        doc.status = "running";
+        doc.runTaskId = null;
+        doc.nodes = Object.fromEntries(nodes.map((n) => [n.id, {
+          kind: "agent", status: "running", seq: 1, conversationId: 999_999,
+          resumeAt: new Date(Date.now() - 1_000).toISOString(),
+        }]));
+      }, BACKGROUND_CONTEXT);
+    } finally {
+      await harness.close(BACKGROUND_CONTEXT);
+      await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+    }
+    resetGraphReadsForTests();
+    engine = await createEngine({ projectDir: dir, dataDir, models: flaky.models, onPropose: async () => ({ ok: true, text: "stub" }) });
+    app = createApp({ projectDir: dir, engine, defaultModel: flaky.model });
+    await until("all dead resumes settled", async () => {
+      const v = await view(graph.name);
+      return v && Object.values(v.nodes).every((n) => n.status !== "running") ? v : null;
+    }, 60_000);
+    // Each due resume used to re-read and re-parse graph.json; one pass now shares a single read.
+    expect(graphReadsForTests()).toBeLessThan(width / 2);
+  }, 120_000);
 
   it("exhausted resumes fail the node and name the model error", async () => {
     await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])], 1), 100);

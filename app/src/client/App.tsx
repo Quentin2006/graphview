@@ -6,6 +6,7 @@ import { isHeldStatus, ST, type RunNodeStatus } from "./status.ts";
 import { graphTitle } from "../shared/graphTitle.ts";
 import { backEdges, validateGraph } from "../shared/validate.ts";
 import { openGraphState, startDraftState } from "./draft.ts";
+import { subscribeRunStream } from "./runStream.ts";
 import { createDraftPersist, type DraftPersist } from "./draftPersist.ts";
 import { api, ApiError, humanError, isNetworkError, projectApi, type GraphData, type GraphSummary, type ProjectSummary } from "./api.ts";
 import { Canvas, type CanvasMode, type FitPadding, type Selection } from "./Canvas.tsx";
@@ -1076,25 +1077,17 @@ export function App() {
     // Subscribe even for draft graphs (data.live null): gating on existing live state
     // misses the very first run transition (no stream -> no event -> never subscribes).
     if (!name || !client || !data) return;
-    const es = new EventSource(client.runStream(name));
-    let lastEvent = Date.now();
-    // Snapshot-after-subscribe: events may have fired between the graph snapshot fetch and this subscribe.
-    void refresh();
-    es.addEventListener("state", (e) => {
-      lastEvent = Date.now();
-      try {
-        setLive(JSON.parse((e as MessageEvent).data) as LiveRunState | null);
-        setLiveStale(false);
-      } catch { /* malformed frame: ignore, keep previous live */ }
+    return subscribeRunStream(client.runStream(name), {
+      refresh: () => void refresh(),
+      onState: (frame) => {
+        try {
+          setLive(JSON.parse(frame) as LiveRunState | null);
+          setLiveStale(false);
+        } catch { /* malformed frame: ignore, keep previous live */ }
+      },
+      onStale: () => setLiveStale(true),
     });
-    es.addEventListener("error", () => setLiveStale(true));
-    // Silence fallback: no state event for >10s while subscribed -> stale + force a graph refresh
-    // on each 10s tick until the next event (the poll's liveStale path then also restocks data.live).
-    const silence = window.setInterval(() => {
-      if (Date.now() - lastEvent > 10_000) { setLiveStale(true); void refresh(); }
-    }, 10_000);
-    return () => { window.clearInterval(silence); es.close(); };
-  }, [client, name, Boolean(data), esRetry]);
+  }, [client, name, Boolean(data), esRetry, refresh]);
 
   // Referenced ids belong to one graph: restore this graph's saved set on switch
   // (pruned to its nodes by the effect below), persist changes debounced, empty clears.

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FileCredentialStore } from "./engine/credentials.ts";
 import { createGraphviewModels } from "./engine/models.ts";
-import { NO_MODEL_MESSAGE, SettingsError, SettingsService, newestSonnet, parseSettings } from "./engine/settings.ts";
+import { NO_MODEL_MESSAGE, SettingsError, SettingsService, newestSonnet, parseSettings, savantModel } from "./engine/settings.ts";
 import { KEYLESS_PLACEHOLDER, buildEndpointProvider, builtinProviders, checkBaseUrl, checkEndpointId, endpointModels, isBuiltinProvider } from "./engine/providers.ts";
 import { BUILTIN_PROVIDER_IDS, RESERVED_PROVIDER_IDS } from "../shared/settings.ts";
 
@@ -178,7 +178,7 @@ describe("model fallback order", () => {
     await expect(settings.resolveArchitectModel()).rejects.toThrow(NO_MODEL_MESSAGE);
     await expect(settings.resolveNodeModel()).rejects.toThrow("open Settings");
     await expect(settings.resolveTitleModel()).rejects.toThrow("open Settings");
-    expect(await settings.effective()).toEqual({ architectModel: null, defaultNodeModel: null, titleModel: null });
+    expect(await settings.effective()).toEqual({ architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null });
   });
 
   it("explicit -> other role -> newest Sonnet (anthropic configured) -> first available", async () => {
@@ -220,6 +220,38 @@ describe("model fallback order", () => {
     const again = createGraphviewModels(new FileCredentialStore());
     expect(await again.settings.resolveArchitectModel()).toEqual({ provider: "local-lm-studio", modelId: "llama-3" });
     expect(await again.settings.resolveNodeModel()).toEqual({ provider: "local-lm-studio", modelId: "llama-3" });
+  });
+});
+
+describe("subagent model resolution", () => {
+  const available = (entries: [string, string][]) => ({
+    getAvailable: async () => entries.map(([provider, id]) => ({ provider, id, name: id })),
+  }) as never;
+
+  it("finds the available Savant, preferring opencode-go/opencode over any other provider", async () => {
+    expect(await savantModel(available([["anthropic", "savant-x"]]))).toEqual({ provider: "anthropic", modelId: "savant-x" });
+    expect(await savantModel(available([["opencode", "savant-a"], ["opencode-go", "savant-b"]]))).toEqual({ provider: "opencode-go", modelId: "savant-b" });
+    expect(await savantModel(available([["anthropic", "claude-sonnet-5"]]))).toBeUndefined();
+  });
+
+  it("explicit subagent model -> Savant -> parent -> node chain", async () => {
+    const { settings } = make();
+    await settings.addEndpoint(ep({ models: [{ id: "worker" }, { id: "subq-savant-1.4-free" }] }));
+    // no explicit role: the Savant in the catalog wins over the parent and the node chain
+    expect(await settings.resolveSubagentModel({ provider: "local-lm-studio", modelId: "qwen3-coder" }))
+      .toEqual({ provider: "local-lm-studio", modelId: "subq-savant-1.4-free" });
+    await settings.update({ subagentModel: "local-lm-studio/worker" });
+    expect(await settings.resolveSubagentModel({ provider: "local-lm-studio", modelId: "qwen3-coder" }))
+      .toEqual({ provider: "local-lm-studio", modelId: "worker" });
+    expect((await settings.effective()).subagentModel).toBe("local-lm-studio/worker");
+  });
+
+  it("falls back to the parent model, then the node chain, when no Savant is available", async () => {
+    const { settings } = make();
+    await settings.addEndpoint(ep()); // no Savant
+    expect(await settings.resolveSubagentModel({ provider: "local-lm-studio", modelId: "llama-3" }))
+      .toEqual({ provider: "local-lm-studio", modelId: "llama-3" });
+    expect(await settings.resolveSubagentModel()).toEqual(await settings.resolveNodeModel());
   });
 });
 

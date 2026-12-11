@@ -110,7 +110,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes podman uidmap
-          podman info --format '{{.Host.Security.Rootless}}'
+          # Rootless UID mapping needs a subordinate range for the runner user.
+          grep -q "^$(id -un):" /etc/subuid || sudo usermod --add-subuids 100000-165535 "$(id -un)"
+          grep -q "^$(id -un):" /etc/subgid || sudo usermod --add-subgids 100000-165535 "$(id -un)"
+          # The lane's guarantees (container root maps to the host user, files stay
+          # host-owned) only hold in rootless mode, so fail instead of just printing it.
+          test "$(podman info --format '{{.Host.Security.Rootless}}')" = "true"
       - name: Install dependencies and Chromium
         working-directory: app
         run: |

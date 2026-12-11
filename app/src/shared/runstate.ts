@@ -1,6 +1,7 @@
 // Live run state: durable in the engine's SQLite database, never written to graph.json.
 
 import type { NodeKind } from "./types.ts";
+import type { NodeOrigin, RunLineage } from "./lineage.ts";
 
 export type NodeStatus = "waiting" | "running" | "done" | "failed" | "skipped" | "held" | "needs-user";
 export type GraphStatus = "draft" | "running" | "paused" | "done" | "attention" | "finished";
@@ -115,6 +116,8 @@ export interface LiveNode {
   /** Lane checkpoint commit shas (start of current attempt / last boundary). Absent on old runs and host nodes. */
   checkpointStartSha?: string | null;
   checkpointLastSha?: string | null;
+  /** Set when this node's result was seeded from a continued run or a grafted donor. */
+  origin?: NodeOrigin;
 
 }
 
@@ -181,6 +184,9 @@ export interface LiveRunState {
   nodes: Record<string, LiveNode>;
   inbox: LiveInboxItem[];
   graphPr?: GraphPrInfo;
+  /** Identity of this run (minted with the run task) and where it was continued from. Absent on legacy runs. */
+  runId?: string;
+  lineage?: RunLineage;
   /** Lanes created for this run, keyed by lane id. Optional on old runs. */
   lanes?: Record<string, LaneInfo>;
   /** Notes added by the engine (uncommitted changes left out, container port recreate, image rebuild, ...). */

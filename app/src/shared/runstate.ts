@@ -1,6 +1,7 @@
 // Live run state: durable in the engine's SQLite database, never written to graph.json.
 
 import type { NodeKind } from "./types.ts";
+import type { NodeOrigin, RunLineage } from "./lineage.ts";
 
 export type NodeStatus = "waiting" | "running" | "done" | "failed" | "skipped" | "held" | "needs-user";
 export type GraphStatus = "draft" | "running" | "paused" | "done" | "attention" | "finished";
@@ -47,10 +48,28 @@ export type NodeUsage = ModelUsage & {
   known: boolean;
 };
 
+/** One continuous stretch of work on a node. An attempt can span pause → resume, so timing uses segments, not attempts. */
+export type RunSegment = {
+  /** 1-based attempt this segment belongs to. */
+  attempt: number;
+  /** ISO. */
+  startedAt: string;
+  /** ISO; absent while the segment is still open. */
+  endedAt?: string;
+  endReason?: "done" | "failed" | "needs-user" | "paused" | "superseded" | "interrupted";
+  conversationId?: number | null;
+};
+
 export interface LiveNode {
   status: NodeStatus;
   /** The node's Pi conversation, null before it starts. */
   conversationId: number | null;
+  /** ISO of the node's first start (kept across retries); absent on old runs. */
+  startedAt?: string;
+  /** Timing segments, oldest first (capped; the oldest are dropped first). */
+  segments?: RunSegment[];
+  /** True when the segment cap dropped older segments. */
+  segmentsTruncated?: boolean;
   finishedAt?: string;
   summary?: string;
   /** Files the node's declared outputs resolved to, recorded at completion. */
@@ -112,10 +131,21 @@ export interface LiveNode {
   usage?: NodeUsage;
   /** "warn" when this node's totalTokens passed the tokenWarnAt run setting. Stop is graph-level only. */
   budget?: "warn" | "stop";
+  /** View-only rollup for an inline child graph. */
+  subgraph?: { depth: number; counts: Record<string, number> };
   /** Lane checkpoint commit shas (start of current attempt / last boundary). Absent on old runs and host nodes. */
   checkpointStartSha?: string | null;
   checkpointLastSha?: string | null;
-
+  /** Incremental re-run provenance: fingerprints of the spec, the inputs and the output. Absent on old runs. */
+  specFp?: string;
+  inputFp?: string;
+  outputFp?: string;
+  /** True when this node's result was reused instead of executed. */
+  cached?: boolean;
+  /** Why this node can no longer be reused (reason codes only; cleared when it runs again). */
+  staleReasons?: string[];
+  /** Set when this node's result was seeded from a continued run or a grafted donor. */
+  origin?: NodeOrigin;
 }
 
 export type LiveInboxKind = "question" | "held" | "failed" | "raise";
@@ -178,9 +208,15 @@ export type GraphPrInfo = {
 
 export interface LiveRunState {
   status: GraphStatus;
+  /** Identifies one logical run (one RunDoc lifetime); absent on old runs. */
+  runId?: string;
+  /** ISO of the run's first start; absent on old runs. */
+  startedAt?: string;
   nodes: Record<string, LiveNode>;
   inbox: LiveInboxItem[];
   graphPr?: GraphPrInfo;
+  /** Identity of this run's lineage: where it was continued from. Absent on legacy runs. */
+  lineage?: RunLineage;
   /** Lanes created for this run, keyed by lane id. Optional on old runs. */
   lanes?: Record<string, LaneInfo>;
   /** Notes added by the engine (uncommitted changes left out, container port recreate, image rebuild, ...). */
@@ -194,6 +230,10 @@ export interface LiveRunState {
   usage?: NodeUsage;
   /** Graph token budget: warn past tokenWarnAt, stop past tokenStopAt (both 0 = off). */
   budget?: "warn" | "stop";
+  /** Auto-replan summary; the queued batch and proposal text stay in the run doc. */
+  replan?: { pending: number; active: boolean; plans: number; added: number };
+  /** Node-proposal summary (text is not part of the polled view). */
+  proposalCounts?: { pending: number };
   /** Active per-"provider/model" quota cooldown ends (ISO), keyed by model ref. */
   providerCooldowns?: Record<string, string>;
 }

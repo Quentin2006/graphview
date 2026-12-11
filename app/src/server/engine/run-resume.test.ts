@@ -315,7 +315,7 @@ describe("node conversation resume", () => {
         doc.status = "running";
         doc.runTaskId = null;
         doc.nodes = Object.fromEntries(nodes.map((n) => [n.id, {
-          kind: "agent", status: "running", seq: 1, conversationId: 999_999,
+          kind: "agent", status: "running", seq: 1, conversationId: 999_999, attempt: 1, maxAttempts: 1,
           resumeAt: new Date(Date.now() - 1_000).toISOString(),
         }]));
       }, BACKGROUND_CONTEXT);

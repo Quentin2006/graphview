@@ -3,7 +3,7 @@
 // Agents share durable lane clones along sequential paths. Only milestones deliver the graph to its base.
 import { spawn } from "node:child_process";
 import { constants, existsSync, lstatSync, realpathSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, readFile, readlink, readdir, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, open, readFile, readlink, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { withoutAbortSignal, type Context } from "@earendil-works/chord/context";
 import { arr, bool, num, obj, opt, str, union } from "@earendil-works/pi-schema";
@@ -1229,6 +1229,8 @@ export interface RunApi {
   startRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
   pauseRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
   runView(name: string): Promise<LiveRunState | null>;
+  /** Same view, kept current by a document watch: a poll of every graph costs no snapshot read. Optional so fakes without it fall back to runView. */
+  sidebarView?(name: string): Promise<LiveRunState | null>;
   watchRun(name: string, listener: (run: LiveRunState | null) => void): Promise<() => Promise<void>>;
   answerQuestion(name: string, node: string, taskId: number, text: string): Promise<boolean>;
   decideHeld(name: string, node: string, taskId: number, allow: boolean): Promise<boolean>;
@@ -1733,7 +1735,7 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   /** Abort a node's previous conversation and wait until its tools have stopped before reusing the node.
    *  `keepRoots` is for the steer path, which continues the same conversation after the abort. */
-  async function abortConversation(rec: NodeRunRec, opts?: { keepRoots?: boolean }): Promise<void> {
+  async function abortConversation(rec: Pick<NodeRunRec, "conversationId">, opts?: { keepRoots?: boolean }): Promise<void> {
     if (rec.conversationId === null) return;
     const id = rec.conversationId;
     await abortRegisteredChildren(id).catch(() => {});
@@ -2379,6 +2381,17 @@ export function createRunEngine(opts: RunEngineOptions): {
     // (the deferred-conflict returns above skip this — a conflicted tree is never committed).
     await checkpointLane(name, nodeId, "start");
     return { ok: true };
+  }
+
+  /** Remove a parked milestone merge resolver's worktree and its temp parent dir (idempotent). */
+  async function removeMilestoneResolverWorktree(s: NonNullable<NodeRunRec["milestoneResolver"]>): Promise<void> {
+    await removeWorktree(projectDir, s.dir).catch(() => {});
+    await rm(s.parentDir, { recursive: true, force: true }).catch(() => {});
+  }
+
+  /** Drop every parked resolver of a graph (Finish / Reset / Forget). Read before the run doc is retired. */
+  async function removeMilestoneResolvers(doc: RunDocState | undefined): Promise<void> {
+    for (const rec of Object.values(doc?.nodes ?? {})) if (rec.milestoneResolver) await removeMilestoneResolverWorktree(rec.milestoneResolver);
   }
 
   /** Stop and remove every container labelled with this project's graph (including ones reattached after a
@@ -4500,6 +4513,17 @@ Do the work now.`;
     });
   }
 
+  /** A parked resolver a loop reset dropped: its worktree, and the conversation/seq it was parked with. */
+  type ClearedResolver = {
+    node: string;
+    /** The parked attempt's seq (superseded by the reset). */
+    parkedSeq: number;
+    /** The reset record's seq: the fold applies only while the record is still this one. */
+    seq: number;
+    conversationId: number | null;
+    resolver: NonNullable<NodeRunRec["milestoneResolver"]>;
+  };
+
   /** Reset one node for a new loop pass: the body's next attempt starts from its loop note. */
   function resetLoopNode(d: RunDocState, id: string, condition: string, reason: string | null, inBody: boolean): void {
     const r = d.nodes[id];
@@ -4529,16 +4553,30 @@ Do the work now.`;
     resolveFailItems(d, id);
   }
 
-  /** `keep` holds nodes back from the reset (a condition whose forward branch still needs its route live). */
-  function resetLoop(d: RunDocState, graph: Graph, condition: string, backs: GraphEdge[], keep: ReadonlySet<string> = new Set()): void {
+  /** Reset a loop body. `keep` holds nodes back from the reset (a condition whose forward branch still needs its
+   *  route live). Parked resolvers it clears are returned: their conversations are stopped, their usage folded
+   *  and their worktrees removed only after the commit that persists the cleared state, so a rolled-back commit
+   *  never leaves a live state on a dead cwd. */
+  function resetLoop(d: RunDocState, graph: Graph, condition: string, backs: GraphEdge[], keep: ReadonlySet<string> = new Set()): ClearedResolver[] {
+    const cleared: ClearedResolver[] = [];
     const source = d.nodes[condition];
     const reason = source.routeReason;
     const body = new Set(backs.flatMap((edge) => [...loopBody(graph, edge)]));
     const statuses = Object.fromEntries(Object.entries(d.nodes).map(([id, r]) => [id, r.status]));
     for (const id of [...body, ...reopenSkipped(graph, body, statuses)]) {
       if (keep.has(id)) continue;
+      const r = d.nodes[id];
+      if (!r) continue;
+      if (r.milestoneResolver) {
+        // The conversation and workspace point into the worktree being removed: drop them with it.
+        cleared.push({ node: id, parkedSeq: r.seq, seq: r.seq + 1, conversationId: r.conversationId, resolver: plain(r.milestoneResolver) });
+        r.workspaceDir = projectDir;
+        r.conversationId = null;
+        r.freshNext = true;
+      }
       resetLoopNode(d, id, condition, reason, body.has(id));
     }
+    return cleared;
   }
 
   /**
@@ -4564,6 +4602,26 @@ Do the work now.`;
     }
   }
 
+  /** After a loop reset dropped a parked resolver: supersede and stop its conversation, fold its usage into
+   *  the archive (else it drops out of graph totals on the next refresh), then remove its worktree. */
+  async function discardClearedResolver(name: string, c: ClearedResolver): Promise<void> {
+    try {
+      if (c.conversationId === null) return;
+      markSuperseded(name, c.node, c.parkedSeq);
+      await abortConversation({ conversationId: c.conversationId }).catch(() => {});
+      // Snapshot after the abort: the stopped run's usage is committed by then.
+      const folded = await foldedArchivedUsage(name, c.node, c.conversationId);
+      await harness.commit(async (tx) => {
+        const r = (await runDoc(tx, name)).nodes[c.node];
+        // Only while the reset record still owns the dropped state: never fold twice, never over a new conversation.
+        if (!r || r.seq !== c.seq || r.conversationId !== null || r.milestoneResolver) return;
+        r.usageArchived = folded;
+        r.usage = folded;
+      }, ctx).catch(() => {});
+    } catch { /* the worktree still goes: a failed fold must not leak it */ }
+    finally { await removeMilestoneResolverWorktree(c.resolver); }
+  }
+
   async function finalizeRoute(name: string, graph: Graph, id: string, rec: NodeRunRec): Promise<void> {
     await refreshNodeUsage(name, id, rec.conversationId);
     const matching = graph.edges.filter((e) => e.from === id && e.route === rec.route);
@@ -4576,6 +4634,7 @@ Do the work now.`;
     // The deferred path marks the condition done only to let its forward targets start, then resets it:
     // that is not a terminal completion, so it must not fire the node_done hook.
     let deferred = false;
+    let clearedResolvers: ClearedResolver[] = [];
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
       const r = d.nodes[id];
@@ -4600,12 +4659,13 @@ Do the work now.`;
           // The forward targets start only while this condition is done with the route live, so
           // reset the loop body now and leave this condition's reset to finishDeferredLoops.
           markDone(d, id, r.routeReason ?? "", []);
-          resetLoop(d, graph, id, backs, new Set([id]));
+          clearedResolvers = resetLoop(d, graph, id, backs, new Set([id]));
           r.loopPending = true;
           deferred = true;
-        } else resetLoop(d, graph, id, backs);
+        } else clearedResolvers = resetLoop(d, graph, id, backs);
       }
     }, ctx);
+    for (const c of clearedResolvers) await discardClearedResolver(name, c);
     if (!deferred) await fireLifecycleHook("node_done", name, id); // no-op unless that commit actually marked it done
   }
 
@@ -5498,6 +5558,66 @@ Do the work now.`;
     };
   };
 
+  /**
+   * Sidebar run views, kept current by one document watch per graph instead of a snapshot on every
+   * poll (the sidebar polls every graph every 5s and only needs status/counts/inbox). The cap only
+   * bounds graphs nobody polls any more: evicting a graph that was just polled would make the next
+   * poll miss it and recreate its watch forever once a project has more graphs than the cap
+   * (17 graphs used to mean 17 misses per poll). The value may trail a commit by one watch
+   * delivery, exactly like the run stream's watchRun.
+   */
+  const SIDEBAR_VIEWS_MAX = 16;
+  const SIDEBAR_VIEW_IDLE_MS = 60_000;
+  type SidebarView = { view: LiveRunState | null; stop: () => Promise<void>; usedAt: number };
+  const sidebarViews = new Map<string, SidebarView>();
+  function trimSidebarViews(now: number): void {
+    while (sidebarViews.size > SIDEBAR_VIEWS_MAX) {
+      const [oldName, old] = sidebarViews.entries().next().value as [string, SidebarView];
+      if (now - old.usedAt < SIDEBAR_VIEW_IDLE_MS) break;
+      sidebarViews.delete(oldName);
+      void old.stop();
+    }
+  }
+  /** Drop a remembered "no run doc" miss (startRun clears it so the new run attaches next poll). */
+  function forgetSidebarMiss(name: string): void {
+    const entry = sidebarViews.get(name);
+    if (entry && entry.view === null) sidebarViews.delete(name);
+  }
+  async function cachedRunView(name: string): Promise<LiveRunState | null> {
+    const now = Date.now();
+    trimSidebarViews(now);
+    const hit = sidebarViews.get(name);
+    if (hit) { hit.usedAt = now; sidebarViews.delete(name); sidebarViews.set(name, hit); return hit.view; }
+    const watch = await harness.watchDoc(RunDoc, name, ctx);
+    // Two polls racing for the same graph: keep one watch, drop the other instead of leaking it.
+    const raced = sidebarViews.get(name);
+    if (raced && raced.view !== null) { if (watch) void watch.stop(); raced.usedAt = now; return raced.view; }
+    // No run doc yet: remember the miss instead of redoing the watch (and snapshot) on every poll.
+    // startRun drops it, so a run started later attaches on the next poll.
+    if (!watch) {
+      if (raced) { raced.usedAt = now; return null; }
+      sidebarViews.set(name, { view: null, stop: async () => {}, usedAt: now });
+      trimSidebarViews(now);
+      return null;
+    }
+    if (raced) sidebarViews.delete(name); // a miss raced this watch: the run doc exists now
+    const entry: SidebarView = { view: toView(normalizeRunDoc(watch.value as RunDocState, projectDir)), stop: () => watch.stop().then(() => {}), usedAt: now };
+    sidebarViews.set(name, entry);
+    trimSidebarViews(now);
+    watch.start(async (call) => {
+      if (call.kind !== "value") return;
+      // A retired doc (reset/forget) must not keep showing the old run: re-read on the next poll.
+      if (call.retired) {
+        if (sidebarViews.get(name) === entry) sidebarViews.delete(name);
+        void entry.stop();
+        return;
+      }
+      entry.view = toView(normalizeRunDoc(call.value as RunDocState, projectDir));
+    });
+    void watch.closed.then(() => { if (sidebarViews.get(name) === entry) sidebarViews.delete(name); });
+    return entry.view;
+  }
+
   /** Irreversible run cleanup. Idempotent: a restart re-runs it from the durable intent. */
   async function cleanupRun(name: string, kind: CleanupIntent["kind"], doc: Pick<RunDocState, "forks"> | undefined) {
     await removeGraphContainers(name);
@@ -5575,6 +5695,7 @@ Do the work now.`;
     },
 
     async startRun(name) {
+      forgetSidebarMiss(name);
       const unrunnable = await unrunnableReason(name);
       if (unrunnable) return { ok: false, error: unrunnable };
       const pendingCleanup = (await readRun(name))?.cleanup;
@@ -5705,6 +5826,8 @@ Do the work now.`;
 
     async runView(name) { return toView(await readRun(name)); },
 
+    async sidebarView(name) { return cachedRunView(name); },
+
     async watchRun(name, listener) {
       // No run doc yet (first run not started): watchDoc returns undefined and a
       // no-op stop would strand the subscriber forever — the doc created later
@@ -5803,13 +5926,15 @@ Do the work now.`;
       if (graph && rec.loopPending && !opts?.fresh && rec.status !== "done") {
         const backs = backEdges(graph).filter((e) => e.from === node && e.route === rec.route);
         if (backs.length) {
+          let clearedResolvers: ClearedResolver[] = [];
           await harness.commit(async (tx) => {
             const d = await runDoc(tx, name);
             if (!d.nodes[node].loopPending || d.nodes[node].seq !== rec.seq) return;
-            resetLoop(d, graph, node, backs);
+            clearedResolvers = resetLoop(d, graph, node, backs);
             d.providerCooldowns = clearProviderCooldowns(d.providerCooldowns, [d.nodes[node]?.conversationModel]);
             if (d.status !== "paused") d.status = "running";
           }, ctx);
+          for (const c of clearedResolvers) await discardClearedResolver(name, c);
           if (doc.status !== "paused") await wakeRun(name);
           return { ok: true };
         }
@@ -6343,6 +6468,8 @@ Do the work now.`;
       }
       // Intent first, then containers (this project's graph labels), lane dirs and gv/<graph>/*
       // branches: a crash in between is finished by reconcile, never left as orphaned branches.
+      // The run doc is retired below: a parked resolver worktree would be unreachable afterwards.
+      await removeMilestoneResolvers(doc ?? undefined);
       await cleanupRun(name, "forget", doc);
       crashAfterCleanup();
       const latest = await readRun(name);
@@ -6369,6 +6496,7 @@ Do the work now.`;
       const current = await readRun(name);
       const previous: GraphStatus = current?.status ?? doc.status;
       await beginCleanup(name, "finish", previous);
+      await removeMilestoneResolvers(current ?? doc);
       const cleanup = await cleanupRun(name, "finish", current ?? doc);
       crashAfterCleanup();
       await harness.commit(async (tx) => {
@@ -6401,6 +6529,7 @@ Do the work now.`;
       }
       const previous: GraphStatus = doc.status;
       await beginCleanup(name, "reset", previous);
+      await removeMilestoneResolvers(await readRun(name) ?? doc);
       const cleanup = await cleanupRun(name, "reset", doc);
       crashAfterCleanup();
       // Retire RunDoc/NodeIndex/LockDoc but KEEP graph.json and Architect conversation (like forgetGraph).
@@ -6457,6 +6586,8 @@ Do the work now.`;
     cacheStatsForTests: () => ({ lanes: laneCache.size, hooks: hookFired.size, superseded: supersededSeqs.size }),
 
     async close() {
+      for (const entry of sidebarViews.values()) void entry.stop();
+      sidebarViews.clear();
       budgetPauseClosed = true;
       laneCache.clear();
       hookFired.clear();

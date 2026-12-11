@@ -505,6 +505,8 @@ export const askOptionIds = (options?: Array<string | AskOption>): string[] =>
   (options ?? []).map((o) => (typeof o === "string" ? o : o.id));
 
 export type RunDocState = {
+  /** Shape version of the stored doc; old docs are normalized and rewritten once, on the first commit that reads them. */
+  schemaVersion: number;
   runTaskId: number | null;
   status: GraphStatus;
   /** Increments with every sleep the run task commits; a retry pokes the current key. */
@@ -541,9 +543,12 @@ export type RunDocState = {
   providerCooldowns: Record<string, string>;
 };
 
+/** Current stored RunDoc shape. Bump when normalizeRunDoc learns a default so old docs are upgraded exactly once. */
+const RUN_DOC_SCHEMA = 2;
+
 export const RunDoc = defineDocFamily<RunDocState, string>({
   kind: "gv.run", version: 1, scope: "session", family: true,
-  initial: () => ({ runTaskId: null, status: "paused" as const, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false, providerCooldowns: {} }),
+  initial: () => ({ schemaVersion: RUN_DOC_SCHEMA, runTaskId: null, status: "paused" as const, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false, providerCooldowns: {} }),
   checkpointWhen: () => false,
 });
 
@@ -694,6 +699,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
 export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, projectDir = ""): RunDocState | undefined {
   if (!doc) return undefined;
   return {
+    schemaVersion: doc.schemaVersion ?? 0,
     runTaskId: doc.runTaskId ?? null,
     status: doc.status ?? "paused",
     pokeSeq: doc.pokeSeq ?? 0,
@@ -718,6 +724,11 @@ export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, pr
     providerCooldowns: Object.fromEntries(Object.entries(doc.providerCooldowns ?? {}).filter(([, v]) => typeof v === "string")),
   };
 }
+
+let runDocNormalizedNodes = 0;
+/** Test-only: node records re-normalized by a RunDoc upgrade since the last reset. */
+export function runDocNormalizedNodesForTests(): number { return runDocNormalizedNodes; }
+export function resetRunDocNormalizedNodesForTests(): void { runDocNormalizedNodes = 0; }
 
 /** conversationId → the graph and node it runs (overwritten when a node re-runs in a new conversation). */
 export const NodeIndex = defineDocFamily<{ graph: string; node: string }, string>({
@@ -1250,10 +1261,12 @@ export function createRunEngine(opts: RunEngineOptions): {
   const readRun = async (name: string, context: Context = ctx): Promise<RunDocState | undefined> =>
     normalizeRunDoc(await harness.snapshot(RunDoc, name, context), projectDir);
 
-  /** Same normalization inside a commit: also writes the missing defaults into the stored doc, one field at a time. */
+  /** Read the run doc inside a commit. An old-shape doc is normalized and rewritten once; later commits just read it. */
   async function runDoc(tx: RunTx, name: string): Promise<RunDocState> {
     const doc = await tx.doc(RunDoc, name, name);
+    if ((doc.schemaVersion ?? 0) >= RUN_DOC_SCHEMA) return doc;
     const full = normalizeRunDoc(doc, projectDir)!;
+    runDocNormalizedNodes += Object.keys(full.nodes).length;
     for (const [key, value] of Object.entries(full))
       if ((doc as any)[key] === undefined) (doc as any)[key] = value;
     for (const [id, rec] of Object.entries(full.nodes)) {
@@ -1263,6 +1276,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       for (const [key, value] of Object.entries(rec))
         if ((doc.nodes[id] as any)[key] === undefined) (doc.nodes[id] as any)[key] = value;
     }
+    doc.schemaVersion = RUN_DOC_SCHEMA;
     return doc;
   }
 

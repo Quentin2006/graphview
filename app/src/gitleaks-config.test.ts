@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 const config = readFileSync(new URL("../../.gitleaks.toml", import.meta.url), "utf8");
+const workflow = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
 
 function allowlistRegexes(): string[] {
   const section = config.split(/^\[allowlist\]/m)[1]?.split(/^\[/m)[0] ?? "";
@@ -32,6 +33,18 @@ describe("gitleaks config", () => {
         expect(exactValues).toContain(regex);
       }
     }
+  });
+
+  it("scopes push and pull request scans to their commit ranges", () => {
+    expect(workflow).toContain('before}..${GITHUB_SHA}');
+    expect(workflow).toContain("^0+$");
+    expect(workflow).toContain("github.event.pull_request.base.sha");
+    expect(workflow).toContain("github.event.pull_request.head.sha");
+    expect(workflow).toContain("Secret scan (gitleaks)");
+  });
+
+  it("allowlists the fake worker test token as an exact string", () => {
+    expect(allowlistRegexes()).toContain("^0123456789abcdef$");
   });
 
   it("still detects a planted high-entropy secret", () => {

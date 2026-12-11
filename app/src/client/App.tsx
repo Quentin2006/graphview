@@ -27,7 +27,7 @@ import { useEscapeClose } from "./modalEscape.ts";
 import { useModels } from "./settingsApi.ts";
 import { Icon, Sidebar, type ActivityRow, type NotifyState } from "./Sidebar.tsx";
 import { Palette, type PaletteAction } from "./Palette.tsx";
-import { usageAmountLabel, usageTitle } from "./kinds.ts";
+import { panelInbox, usageAmountLabel, usageTitle } from "./kinds.ts";
 import { isNeverRunGraph, pruneProjectLists, searchGraphs, splitFlatGraphs } from "./sidebarOrder.ts";
 import type { LibrarySummary, PartEntry } from "../shared/library.ts";
 import type { Graph } from "../shared/types.ts";
@@ -87,7 +87,8 @@ function countRunAttention(run: LiveRunState | null): number {
   const open = run.inbox.filter((i) => !i.resolved);
   // A raise the Architect is still handling does not need the user yet.
   const represented = new Set(open.map((i) => i.node));
-  return open.filter(needsUser).length + Object.entries(run.nodes).filter(([id, n]) => isHeldStatus(n.status) && !represented.has(id)).length;
+  // Subgraph rollups mirror their children: counting them would double the attention badge.
+  return open.filter(needsUser).length + Object.entries(run.nodes).filter(([id, n]) => !n.subgraph && isHeldStatus(n.status) && !represented.has(id)).length;
 }
 
 const NO_STATUSES: Record<string, RunNodeStatus> = {};
@@ -1515,7 +1516,8 @@ export function App() {
       out[pid] = list?.map((g) => {
         if (!live || liveStale || !data || `${pid}/${g.name}` !== curKey) return g;
         const counts: Record<string, number> = {};
-        for (const n of Object.values(live.nodes)) counts[n.status] = (counts[n.status] ?? 0) + 1;
+        // Rollup entries duplicate their children's statuses: count real nodes only.
+        for (const n of Object.values(live.nodes)) if (!n.subgraph) counts[n.status] = (counts[n.status] ?? 0) + 1;
         return {
           // Finish/Reopen updates the list immediately; SSE may still show the opposite status.
           ...g, status: g.status === "finished" || live.status === "finished" ? g.status : live.status,
@@ -2004,8 +2006,13 @@ export function App() {
     <button className="primary sm" onClick={retryLists}>Retry</button>);
   else if (!client || !projectId) content = empty("No project", "Add a project folder from the sidebar.");
   else if (!name) {
+    // A failed list load must not leave the main pane loading forever: `graphsError` is the
+    // persistent per-project failure (the sidebar already surfaces it).
+    const listError = projectId ? graphsError[projectId] : undefined;
     content = activeGraphs === undefined && !error
-      ? empty("Loading graphs…", "")
+      ? listError
+        ? empty("Could not load graphs", listError, <button className="primary sm" onClick={retryLists}>Retry</button>)
+        : empty("Loading graphs…", "")
       : !activeGraphs?.length
         ? empty("Start your first graph", "Describe a goal and Graphview will plan and build it step by step.", landingActions)
         : empty("No graph open", "Pick a graph from the sidebar, or start a new one.", newGraphButton);
@@ -2053,7 +2060,7 @@ export function App() {
           {nodeForPanel && (
             <NodePanel key={projectId + graph.name + nodeForPanel.id} client={client} graph={graph} node={nodeForPanel} readOnly={!!legacy} graphRunning={graphRunning} status={statuses[nodeForPanel.id]!}
               graphKey={curKey ?? undefined} hidden={activeTab !== "node"}
-              live={effLive?.nodes[nodeForPanel.id] ?? null} graphPr={effLive?.graphPr} providerCooldowns={effLive?.providerCooldowns} inbox={inbox.filter((i) => i.node === nodeForPanel.id)}
+              live={effLive?.nodes[nodeForPanel.id] ?? null} graphPr={effLive?.graphPr} providerCooldowns={effLive?.providerCooldowns} inbox={panelInbox(nodeForPanel, graph, inbox)}
               onAction={() => void refresh()} onBack={() => select({ type: "architect" })} onDismissToCanvas={() => setPhoneView("canvas")} onAnnounce={announce} onRunGraph={() => void toggleRun()}
               onOpenSettings={(tab, invoker) => openSettings(tab, invoker)} />
           )}

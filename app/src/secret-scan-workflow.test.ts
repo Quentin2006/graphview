@@ -54,11 +54,14 @@ describe("CI secret scan", () => {
     expect(prScan).toContain("--config .gitleaks.toml");
   });
 
-  it("scans full history on pushes to main and manual runs", () => {
+  it("scopes push scans to the pushed range and scans everything on manual runs", () => {
     const fullScan = stepNamed("Scan for secrets (full history)");
     expect(fullScan).toContain("if: github.event_name != 'pull_request'");
-    // No --log-opts: gitleaks detect walks the whole history.
-    expect(fullScan).not.toContain("--log-opts");
+    // Pushes scan before..SHA; a brand-new branch (all-zero before) scans everything.
+    expect(fullScan).toContain('if [[ "${before}" =~ ^0+$ ]]');
+    expect(fullScan).toContain('--log-opts="${before}..${GITHUB_SHA}"');
+    // Manual runs get no --log-opts: gitleaks detect walks the whole history.
+    expect(fullScan).toMatch(/else\n\s+"\$\{RUNNER_TEMP\}\/gitleaks" "\$\{args\[@\]\}"\n\s+fi/);
     expect(fullScan).toContain("--config .gitleaks.toml");
   });
 });

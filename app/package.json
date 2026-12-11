@@ -2,6 +2,9 @@
   "name": "graphview-app",
   "private": true,
   "type": "module",
+  "bin": {
+    "graphview": "./src/cli/main.ts"
+  },
   "engines": {
     "node": ">=22.19"
   },

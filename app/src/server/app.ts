@@ -334,7 +334,8 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
             continue;
           }
           const counts: Record<string, number> = {};
-          for (const n of Object.values(live?.nodes ?? {})) counts[n.status] = (counts[n.status] ?? 0) + 1;
+          // View-only subgraph rollups are not nodes: counting them double-counts every child.
+          for (const n of Object.values(live?.nodes ?? {})) if (!n.subgraph) counts[n.status] = (counts[n.status] ?? 0) + 1;
           const maxAttemptRaises = legacy ? [] : maxAttemptRaiseIds(live);
           const open = live?.inbox.filter(needsUser) ?? [];
           const recentActions = (live?.actions ?? []).slice(-10).map((a) => ({ id: a.id, tool: a.tool, title: a.title, reasoning: a.reasoning }));
@@ -928,6 +929,20 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         }, 15_000);
         try { await closed; } finally { await cleanup(); }
       });
+    });
+
+    // The CLI's proposal wait: is the Architect still working, and what is the newest chat item?
+    // A turn that ended without a proposal leaves busy=false with a non-user item last, so the CLI
+    // can fail fast instead of waiting out --proposal-timeout.
+    api.get("/graphs/:name/architect/state", async (c) => {
+      const name = c.req.param("name");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+      const meta = await readArchitect(projectDir, name);
+      if (!meta) return c.json({ errors: ["no such graph"] }, 404);
+      if (!(await engine.hasConversation(meta.conversationId))) return c.json({ errors: ["the Architect conversation is missing"] }, 404);
+      const { items, busy } = await engine.items(meta.conversationId);
+      return c.json({ busy, last: items.at(-1)?.kind ?? null });
     });
 
     api.post("/graphs/:name/proposal/approve", async (c) => {

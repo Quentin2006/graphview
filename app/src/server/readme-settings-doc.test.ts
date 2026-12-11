@@ -1,10 +1,25 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { BUILTIN_PROVIDER_IDS } from "../shared/settings.ts";
 
+const repoRoot = new URL("../../../", import.meta.url);
 const readme = readFileSync(fileURLToPath(new URL("../../../README.md", import.meta.url)), "utf8");
+const quickstart = readFileSync(fileURLToPath(new URL("../../../docs/quickstart.md", import.meta.url)), "utf8");
 const engine = readFileSync(fileURLToPath(new URL("./engine/settings.ts", import.meta.url)), "utf8");
 const dialog = readFileSync(fileURLToPath(new URL("../client/SettingsDialog.tsx", import.meta.url)), "utf8");
+
+// Q-69: the bootstrap example named scripts/screenshot.ts, which does not exist
+// at the repo root (the helper is app/scripts/screenshot.ts).
+describe("bootstrap example goal paths (Q-69)", () => {
+  for (const [name, doc] of [["README", readme], ["quickstart", quickstart]] as const) {
+    it(`${name} names a script that exists from the repo root`, () => {
+      const script = doc.match(/Add a `--dry-run` flag to\s+(\S+)\s+and write a test/)?.[1];
+      expect(script).toBeTruthy();
+      expect(existsSync(new URL(script!, repoRoot)), script).toBe(true);
+    });
+  }
+});
 
 describe("README settings.json field list", () => {
   it("names every field of the Settings interface", () => {
@@ -12,6 +27,12 @@ describe("README settings.json field list", () => {
     const fields = [...body.matchAll(/^\s+(\w+)\??:/gm)].map((m) => m[1]!);
     expect(fields.length).toBeGreaterThan(0);
     for (const field of fields) expect(readme, field).toContain(`\`${field}\``);
+  });
+
+  it("lists every built-in provider in the sign-in instructions", () => {
+    for (const id of BUILTIN_PROVIDER_IDS) expect(readme, id).toContain(`\`${id}\``);
+    const signIn = readme.split("\n").find((line) => line.includes("sign in under")) ?? "";
+    expect(signIn).toContain("GitHub Copilot");
   });
 });
 

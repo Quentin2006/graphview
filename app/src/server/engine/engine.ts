@@ -66,6 +66,8 @@ export interface EngineOptions {
   /** Injected git/podman runners, forwarded to the run engine (tests never touch real Podman). */
   gitRunner?: GitRunner;
   podmanRunner?: CliRunner;
+  /** Hook-dedup entries kept per graph; tests lower it to exercise eviction. */
+  hookFiredPerGraph?: number;
 }
 
 export interface Engine {
@@ -525,6 +527,7 @@ Do not write a chat reply for the user unless you need to say something that not
     models: opts.models,
     ...(opts.gitRunner ? { gitRunner: opts.gitRunner } : {}),
     ...(opts.podmanRunner ? { podmanRunner: opts.podmanRunner } : {}),
+    ...(opts.hookFiredPerGraph ? { hookFiredPerGraph: opts.hookFiredPerGraph } : {}),
     ...(opts.settings ? { resolveNodeModel: () => opts.settings!.resolveNodeModel() } : {}),
     // A raise becomes a hidden background turn of the graph's Architect (no Architect: the user handles it).
     ...(opts.conversationOfGraph ? {

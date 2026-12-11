@@ -1154,6 +1154,8 @@ export interface RunEngineOptions {
   credentialStore?: Pick<CredentialStore, "read">;
   /** Fetch used for notify webhook POSTs; defaults to the global fetch at call time. Tests inject a stub. */
   webhookFetch?: typeof fetch;
+  /** Hook-dedup entries kept per graph; tests lower it to exercise eviction. Defaults to 1000. */
+  hookFiredPerGraph?: number;
 }
 
 /** What the Architect is told about a raise. */
@@ -1216,6 +1218,8 @@ export interface RunApi {
   reconcile(): Promise<void>;
   /** Stop any check processes before the engine/server closes. */
   close(): Promise<void>;
+  /** Test-only: sizes of the process-lifetime caches, for the leak regression tests. */
+  cacheStatsForTests?(): { lanes: number; hooks: number; superseded: number };
   setHarness(h: Harness): void;
   /** Podman-backed lanes for one graph, inspected fresh on every call. */
   containers(name: string): Promise<LaneInspection[] | null>;
@@ -1250,6 +1254,12 @@ const text = (t: string, isError = false) => ({ output: [{ type: "text" as const
 interface RunTaskInput { name: string }
 interface RunTaskCheckpoint { phase: "schedule"; name: string }
 type RunTaskDef = Task<RunTaskInput, RunTaskCheckpoint, { graph: string; done: boolean }, object>;
+
+/** Cache key for analyzeLanes: everything it reads from the graph's nodes and edges. */
+export function laneAnalysisKey(graph: Graph): string {
+  // kind/join change lanes (milestone boundaries, join branches), so they belong in the key.
+  return `${JSON.stringify(graph.nodes.map((n) => [n.id, n.kind ?? null, n.join ?? null]))}\0${JSON.stringify(graph.edges)}`;
+}
 
 export function createRunEngine(opts: RunEngineOptions): {
   nodeExtension: Extension;
@@ -1862,12 +1872,16 @@ export function createRunEngine(opts: RunEngineOptions): {
     return resolved.mounts;
   }
 
-  const laneCache = new Map<string, ReturnType<typeof import("../../shared/lanes.ts").analyzeLanes>>();
+  // One analysis per graph: a graph edit changes the key, and the old shape is replaced instead of
+  // kept forever (a long-lived graph with many edits must not grow this cache).
+  const laneCache = new Map<string, { key: string; lanes: ReturnType<typeof import("../../shared/lanes.ts").analyzeLanes> }>();
   function analyzeLanesCache(graph: Graph): ReturnType<typeof import("../../shared/lanes.ts").analyzeLanes> {
-    const key = `${graph.name}\0${JSON.stringify(graph.nodes.map((n) => n.id))}\0${JSON.stringify(graph.edges)}`;
-    let hit = laneCache.get(key);
-    if (!hit) laneCache.set(key, hit = analyzeLanes(graph));
-    return hit;
+    const key = laneAnalysisKey(graph);
+    const hit = laneCache.get(graph.name);
+    if (hit?.key === key) return hit.lanes;
+    const lanes = analyzeLanes(graph);
+    laneCache.set(graph.name, { key, lanes });
+    return lanes;
   }
 
   /** Keep secrets out of commits: ignore .graph/container.env in the host repo when it is used. */
@@ -1924,6 +1938,30 @@ export function createRunEngine(opts: RunEngineOptions): {
   // Called only AFTER the commit that sets the status being announced (markDone/failNode run inside a tx).
   // Deduped per graph/node/event/seq in-process; every event also persists its seq on the rec.
   const hookFired = new Set<string>();
+  const hookFiredByGraph = new Map<string, Set<string>>();
+  const HOOK_FIRED_PER_GRAPH = opts.hookFiredPerGraph ?? 1_000;
+  function markHookFired(key: string): void {
+    if (hookFired.has(key)) return;
+    hookFired.add(key);
+    const graph = key.slice(0, key.indexOf("\0"));
+    let keys = hookFiredByGraph.get(graph);
+    if (!keys) { keys = new Set<string>(); hookFiredByGraph.set(graph, keys); }
+    keys.add(key);
+    // Per graph, oldest first: a busy graph is bounded without evicting another (still running)
+    // graph's node_start key, which could otherwise re-fire. Persisted hook seqs guard that too.
+    while (keys.size > HOOK_FIRED_PER_GRAPH) {
+      const oldest = keys.values().next().value!;
+      keys.delete(oldest);
+      hookFired.delete(oldest);
+    }
+  }
+  /** Drop every in-memory cache entry of one graph (forgotten, finished or reset). */
+  function evictGraphCaches(name: string): void {
+    laneCache.delete(name);
+    for (const key of hookFiredByGraph.get(name) ?? []) hookFired.delete(key);
+    hookFiredByGraph.delete(name);
+    for (const key of supersededSeqs.keys()) if (key.startsWith(`${name}/`)) supersededSeqs.delete(key);
+  }
   // Spawn-and-forget notify webhook: the URL is re-read per fire (presence = enabled);
   // the POST is never awaited by the scheduler, only tracked so tests can drain it.
   const notifyStore = opts.credentialStore ?? new FileCredentialStore();
@@ -1959,8 +1997,8 @@ export function createRunEngine(opts: RunEngineOptions): {
       const alreadyFired = event === "node_start"
         ? rec.startHookSeq === rec.seq
         : rec.terminalHook?.seq === rec.seq && rec.terminalHook.event === event;
-      if (alreadyFired) { hookFired.add(key); return; }
-      hookFired.add(key);
+      if (alreadyFired) { markHookFired(key); return; }
+      markHookFired(key);
       const persisted = await harness.commit(async (tx) => {
         const r = (await runDoc(tx, name)).nodes[nodeId];
         if (!r || r.seq !== rec.seq || r.status !== rec.status) return false;
@@ -6020,6 +6058,7 @@ Do the work now.`;
         if (laneKeyGraph(key) === name) { await handle.remove().catch(() => {}); laneHandles.delete(key); }
       }
       locks.delete(name);
+      evictGraphCaches(name);
     },
 
     async finishGraph(name, force) {
@@ -6053,6 +6092,7 @@ Do the work now.`;
       }, ctx);
       // The run's conversations are no longer live: release their file roots (a reopen re-sets them on start).
       for (const rec of Object.values(current?.nodes ?? doc.nodes)) dropConversationRoots(rec.conversationId);
+      evictGraphCaches(name);
       return { ok: true, previousStatus: previous, ...(!cleanup.ok ? { warning: cleanup.error } : {}) };
     },
 
@@ -6086,6 +6126,7 @@ Do the work now.`;
           if (hasLock) await tx.retireDoc(LockDoc, name);
         }, ctx);
       }
+      evictGraphCaches(name);
       return { ok: true, previousStatus: previous, ...(!cleanup.ok ? { warning: cleanup.error } : {}) };
     },
 
@@ -6133,7 +6174,13 @@ Do the work now.`;
       return removed;
     },
 
+    cacheStatsForTests: () => ({ lanes: laneCache.size, hooks: hookFired.size, superseded: supersededSeqs.size }),
+
     async close() {
+      laneCache.clear();
+      hookFired.clear();
+      hookFiredByGraph.clear();
+      supersededSeqs.clear();
       for (const timer of resumeTimers.values()) clearTimeout(timer);
       resumeTimers.clear();
       for (const group of [...activeCheckGroups.values()]) group.stop();

@@ -48,10 +48,28 @@ export type NodeUsage = ModelUsage & {
   known: boolean;
 };
 
+/** One continuous stretch of work on a node. An attempt can span pause → resume, so timing uses segments, not attempts. */
+export type RunSegment = {
+  /** 1-based attempt this segment belongs to. */
+  attempt: number;
+  /** ISO. */
+  startedAt: string;
+  /** ISO; absent while the segment is still open. */
+  endedAt?: string;
+  endReason?: "done" | "failed" | "needs-user" | "paused" | "superseded" | "interrupted";
+  conversationId?: number | null;
+};
+
 export interface LiveNode {
   status: NodeStatus;
   /** The node's Pi conversation, null before it starts. */
   conversationId: number | null;
+  /** ISO of the node's first start (kept across retries); absent on old runs. */
+  startedAt?: string;
+  /** Timing segments, oldest first (capped; the oldest are dropped first). */
+  segments?: RunSegment[];
+  /** True when the segment cap dropped older segments. */
+  segmentsTruncated?: boolean;
   finishedAt?: string;
   summary?: string;
   /** Files the node's declared outputs resolved to, recorded at completion. */
@@ -113,6 +131,8 @@ export interface LiveNode {
   usage?: NodeUsage;
   /** "warn" when this node's totalTokens passed the tokenWarnAt run setting. Stop is graph-level only. */
   budget?: "warn" | "stop";
+  /** View-only rollup for an inline child graph. */
+  subgraph?: { depth: number; counts: Record<string, number> };
   /** Lane checkpoint commit shas (start of current attempt / last boundary). Absent on old runs and host nodes. */
   checkpointStartSha?: string | null;
   checkpointLastSha?: string | null;
@@ -181,11 +201,14 @@ export type GraphPrInfo = {
 
 export interface LiveRunState {
   status: GraphStatus;
+  /** Identifies one logical run (one RunDoc lifetime); absent on old runs. */
+  runId?: string;
+  /** ISO of the run's first start; absent on old runs. */
+  startedAt?: string;
   nodes: Record<string, LiveNode>;
   inbox: LiveInboxItem[];
   graphPr?: GraphPrInfo;
-  /** Identity of this run (minted with the run task) and where it was continued from. Absent on legacy runs. */
-  runId?: string;
+  /** Identity of this run's lineage: where it was continued from. Absent on legacy runs. */
   lineage?: RunLineage;
   /** Lanes created for this run, keyed by lane id. Optional on old runs. */
   lanes?: Record<string, LaneInfo>;

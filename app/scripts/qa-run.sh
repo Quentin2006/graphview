@@ -51,7 +51,10 @@ if [[ "$MODE" == all || "$MODE" == chromium || "$MODE" == visual ]]; then
     if [[ "$MODE" == visual ]]; then
       run visual "$OUT/playwright-visual.json" env PLAYWRIGHT_JSON_OUTPUT_NAME="$OUT/visual-raw.json" npx playwright test --config=e2e/playwright.config.ts --grep @visual --reporter=json
     else
-      run chromium "$OUT/playwright.json" env PLAYWRIGHT_JSON_OUTPUT_NAME="$OUT/chromium-raw.json" npx playwright test --config=e2e/playwright.config.ts --reporter=json
+      # @visual captures belong to the visual suite only; `all` still runs them once because it has no separate visual pass.
+      chromium_grep=()
+      [[ "$MODE" == chromium ]] && chromium_grep=(--grep-invert @visual)
+      run chromium "$OUT/playwright.json" env PLAYWRIGHT_JSON_OUTPUT_NAME="$OUT/chromium-raw.json" npx playwright test --config=e2e/playwright.config.ts "${chromium_grep[@]}" --reporter=json
     fi
   fi
 fi

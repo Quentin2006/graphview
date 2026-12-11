@@ -43,6 +43,19 @@ describe("extractLessons: failed nodes", () => {
     expect(extractLessons(graph, run({ nodes: { a: { status: "failed", failure: "invalid api key" } } }))).toEqual([]);
   });
 
+  it("treats a held node as terminal failed", () => {
+    const drafts = extractLessons(graph, run({ nodes: { a: { status: "held", failure: "merge conflict" } } }), [], "2026-01-01T00:00:00.000Z");
+    expect(drafts.map((d) => d.kind)).toEqual(["node-failed"]);
+    expect(drafts[0]!.evidence.at).toBe("2026-01-01T00:00:00.000Z");
+  });
+
+  it("takes the clock as a parameter, so the same run extracts the same evidence", () => {
+    const r = run({ nodes: { a: { status: "failed", failure: "boom" } } });
+    expect(extractLessons(graph, r, [], "2026-01-01T00:00:00.000Z")).toEqual(
+      extractLessons(graph, r, [], "2026-01-01T00:00:00.000Z"),
+    );
+  });
+
   it("ignores skipped, running and waiting nodes", () => {
     expect(extractLessons(graph, run({
       nodes: {

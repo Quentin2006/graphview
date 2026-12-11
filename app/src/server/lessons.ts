@@ -41,7 +41,8 @@ export function runSourceKey(graph: Graph, run: LessonRunInput, actions: readonl
       return `${id}:${n.status}:${n.attempt ?? 0}:${n.finishedAt ?? ""}`;
     })
     .join(",");
-  return sha(`${graph.name}|${graph.version}|${run.status}|${nodes}|${actions.length}`);
+  const acted = actions.map((a) => `${a.tool}:${a.id}`).sort().join(",");
+  return sha(`${graph.name}|${graph.version}|${run.status}|${nodes}|${acted}`);
 }
 
 const evidenceKey = (e: LessonEvidence): string => `${e.graph}|${e.node ?? ""}|${e.at}|${e.attempts ?? ""}`;
@@ -82,7 +83,10 @@ export class LessonsStore {
     return run;
   }
 
-  /** Tolerant load: absence is empty; an unreadable file is quarantined and replaced by an empty store. */
+  /**
+   * Tolerant load: absence is empty; a corrupt file (bad JSON or failed validation) is quarantined and
+   * replaced by an empty store. Any other read error (EACCES, EISDIR, ...) propagates.
+   */
   private async load(): Promise<LessonsFile> {
     let text: string;
     try {
@@ -181,13 +185,13 @@ export class LessonsStore {
     graph: Graph, run: LessonRunInput, origin: LessonOrigin = "extractor", actions: readonly ArchitectAction[] = [],
   ): Promise<{ added: number; updated: number; total: number }> {
     return this.serialize(async () => {
-      const drafts = extractLessons(graph, run, actions);
+      const now = new Date().toISOString();
+      const drafts = extractLessons(graph, run, actions, now);
       if (!drafts.length) {
         const file = await this.load();
         return { added: 0, updated: 0, total: file.lessons.length };
       }
       const sourceKey = runSourceKey(graph, run, actions);
-      const now = new Date().toISOString();
       const file = await this.load();
       let added = 0, updated = 0;
 

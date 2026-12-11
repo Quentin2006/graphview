@@ -189,19 +189,21 @@ export function checkLessonsFile(raw: unknown): { ok: true; value: LessonsFile }
 }
 
 /**
- * Keep at most `max` lessons. Dismissed tombstones go first, then the lowest (support, lastSeenAt).
+ * Keep at most `max` lessons by dropping the lowest (support, lastSeenAt) extractor lessons.
+ * User-authored lessons and dismissed tombstones are never victims: pruning a tombstone would let
+ * the next extraction re-create it active. The result can exceed `max` when those fill the store.
  * Survivors keep their order.
  */
 export function pruneLessons(lessons: readonly Lesson[], max = LESSONS_MAX): Lesson[] {
   if (lessons.length <= max) return [...lessons];
-  const victims = [...lessons]
-    .sort((a, b) =>
-      (a.status === "dismissed" ? 0 : 1) - (b.status === "dismissed" ? 0 : 1)
-      || a.support - b.support
-      || a.lastSeenAt.localeCompare(b.lastSeenAt))
-    .slice(0, lessons.length - max);
-  const drop = new Set(victims.map((l) => l.id));
-  return lessons.filter((l) => !drop.has(l.id));
+  const victims = new Set(
+    lessons
+      .filter((l) => l.status === "active" && l.origin !== "user")
+      .sort((a, b) => a.support - b.support || a.lastSeenAt.localeCompare(b.lastSeenAt))
+      .slice(0, lessons.length - max)
+      .map((l) => l.id),
+  );
+  return lessons.filter((l) => !victims.has(l.id));
 }
 
 /** Whether a lesson may be injected into a prompt: active, and recurring enough for interventions. */

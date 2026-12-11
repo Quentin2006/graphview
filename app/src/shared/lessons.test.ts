@@ -72,17 +72,23 @@ describe("pruneLessons", () => {
     expect(pruneLessons(lessons, 5)).toHaveLength(2);
   });
 
-  it("drops dismissed tombstones first", () => {
-    const dismissed = lesson({ id: "aaaaaaaaaaaaaaaa", status: "dismissed", support: 99 });
-    const low = lesson({ id: "bbbbbbbbbbbbbbbb", support: 1 });
-    const high = lesson({ id: "cccccccccccccccc", support: 5 });
-    expect(pruneLessons([dismissed, low, high], 2).map((l) => l.id)).toEqual([low.id, high.id]);
+  it("never drops dismissed tombstones", () => {
+    const dismissed = lesson({ id: "aaaaaaaaaaaaaaaa", origin: "extractor", status: "dismissed", support: 1 });
+    const low = lesson({ id: "bbbbbbbbbbbbbbbb", origin: "extractor", support: 1 });
+    const high = lesson({ id: "cccccccccccccccc", origin: "extractor", support: 5 });
+    expect(pruneLessons([dismissed, low, high], 2).map((l) => l.id)).toEqual([dismissed.id, high.id]);
   });
 
-  it("then drops the lowest support, oldest last seen", () => {
-    const low = lesson({ id: "aaaaaaaaaaaaaaaa", support: 1, lastSeenAt: "2026-02-01T00:00:00.000Z" });
-    const lower = lesson({ id: "bbbbbbbbbbbbbbbb", support: 1, lastSeenAt: "2026-01-01T00:00:00.000Z" });
-    const high = lesson({ id: "cccccccccccccccc", support: 2 });
+  it("never drops user-authored lessons", () => {
+    const mine = lesson({ id: "aaaaaaaaaaaaaaaa", origin: "user", support: 1 });
+    const auto = lesson({ id: "bbbbbbbbbbbbbbbb", origin: "extractor", kind: "check-failed", support: 9 });
+    expect(pruneLessons([mine, auto], 1).map((l) => l.id)).toEqual([mine.id]);
+  });
+
+  it("drops the lowest support, oldest last seen, among extractor lessons", () => {
+    const low = lesson({ id: "aaaaaaaaaaaaaaaa", origin: "extractor", support: 1, lastSeenAt: "2026-02-01T00:00:00.000Z" });
+    const lower = lesson({ id: "bbbbbbbbbbbbbbbb", origin: "extractor", support: 1, lastSeenAt: "2026-01-01T00:00:00.000Z" });
+    const high = lesson({ id: "cccccccccccccccc", origin: "extractor", support: 2 });
     expect(pruneLessons([low, lower, high], 2).map((l) => l.id)).toEqual([low.id, high.id]);
   });
 });

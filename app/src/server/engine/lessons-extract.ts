@@ -1,5 +1,5 @@
 // Pure lesson extraction from durable run state. No I/O here (like inspect.ts): the store hands over
-// the graph, a run view and the Architect action log, and persists the drafts it gets back.
+// the graph, a run view, the Architect action log and the clock, and persists the drafts it gets back.
 import type { Graph, NodeKind } from "../../shared/types.ts";
 import type { ArchitectAction, GraphStatus, NodeStatus } from "../../shared/runstate.ts";
 import {
@@ -109,9 +109,11 @@ function failureKind(reason: string | undefined): LessonKind {
  * Rules (design #9): terminal failed/needs-user node, recovered node, graph pattern at terminal,
  * Architect interventions, token-budget stop. Skipped, running and waiting nodes produce nothing.
  */
-export function extractLessons(graph: Graph, run: LessonRunInput, actions: readonly ArchitectAction[] = []): LessonDraft[] {
+export function extractLessons(
+  graph: Graph, run: LessonRunInput, actions: readonly ArchitectAction[] = [], now: string = new Date().toISOString(),
+): LessonDraft[] {
   const drafts: LessonDraft[] = [];
-  const fallbackAt = run.finishedAt ?? new Date().toISOString();
+  const fallbackAt = run.finishedAt ?? now;
   const graphNode = (id: string) => graph.nodes.find((n) => n.id === id);
   const kindOf = (id: string, n: LessonNodeInput): string => n.kind ?? graphNode(id)?.kind ?? "agent";
   const unresolvedRaise = (id: string) => run.inbox?.find((i) => i.node === id && i.kind === "raise" && !i.resolved);

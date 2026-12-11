@@ -100,9 +100,8 @@ in `podman.ts`. Container agents keep installing in their own clone.
 
 ## 0. Scope and the agreed decisions (unchanged)
 
-A. **Isolation.** Every agent, command and join node runs in a rootless Podman container by
-default. Podman only; no Docker support. A node may set `isolation: "host"` (agent and command
-nodes only). The Architect chooses host isolation only when the task needs the real machine:
+A. **Isolation.** Every agent and join node runs in a rootless Podman container by
+default. Podman only; no Docker support. A node may set `isolation: "host"` (agent nodes only). The Architect chooses host isolation only when the task needs the real machine:
 desktop/Hyprland, `~/.config`, hardware. Conditions and milestones need no shell, so they do not
 run containers. Rootless root inside the container maps to the host user: agents have root, may
 `apt install` anything, and host files stay owned by the user.
@@ -186,8 +185,8 @@ a host port is in use (e.g. after a reboot Podman reuses a remembered number ano
 took), the engine removes and recreates that container from the same image and clone, records a
 short note in the run (not a failure), and retries the recreate at most twice before failing the
 node with a clear message. The node prompt tells agents to serve web apps on `0.0.0.0` on one of
-the published ports. `sleep infinity` as PID 1 (or `--init`). Every agent bash call, check command
-and command-node command runs via `podman exec`, with timeouts; abort kills the exec. Containers
+the published ports. `sleep infinity` as PID 1 (or `--init`). Every agent bash call and check
+command runs via `podman exec`, with timeouts; abort kills the exec. Containers
 survive Graphview restarts and are reattached by label; containers whose graph no longer exists
 are reaped at startup. Containers stay up when a graph pauses, fails or finishes running. They
 are stopped and removed, and lane dirs deleted (all commits already live in the host repo), only
@@ -212,7 +211,7 @@ follow the graph while a node runs: editing its mounts (the `edit_graph`/save pa
 stops being writable and an added one becomes readable without restarting the node.
 
 I. **Mounts.** `NodeMount { path, mode: "ro" | "rw", why }`, optional `mounts?: NodeMount[]` on
-agent, command and join nodes, at most 10. Path rules and the proposal-diff highlight as specified
+agent and join nodes, at most 10. Path rules and the proposal-diff highlight as specified
 below.
 
 J. **Container inspection API.** Per-lane container status, image, current node, process list
@@ -524,8 +523,8 @@ least one recreate happened.
 
 `LaneHandle.exec`: `podman exec <name> ...cmd` with a timeout and abort. On timeout/abort, kill
 the exec via `podman exec` signal or remove the exec process; return `killed: true` and the tail
-of output (64 KiB, like `runShell`). Every agent bash call, check command and command-node command
-for container nodes goes through this method.
+of output (64 KiB, like `runShell`). Every agent bash call and check command for container
+nodes goes through this method.
 
 `inspect()`: `podman inspect --format` for status/image/labels, `podman top <ctr>` for processes,
 `podman exec <ctr> ss -ltnpH` for listening sockets (parse `LISTEN <addr:port> ... users:(("name",pid=..))`
@@ -658,7 +657,7 @@ Unit tests inject a fake `gh`.
 ## 6. Engine pass 1 — run scheduler + node tools (`run.ts`)
 
 Key existing entry points to change: `classify()`, `runShell()`, `bashTool`, `submitOutput`,
-`commandTask`, `startJoin`, `startMilestone`, `startNodeSubmission`, `createRunTask`, `RunApi`.
+`startJoin`, `startMilestone`, `startNodeSubmission`, `createRunTask`, `RunApi`.
 
 ### 6.1 Isolation decision and lane assignment
 
@@ -675,8 +674,8 @@ For container nodes:
    `attachLaneContainer` by name (label check), else `startLaneContainer` with the union of mounts
    of all nodes in the lane (ro unless a node declares rw). Recreate on port-in-use per §3.5.
 4. Record `LaneInfo` in `LiveRunState.lanes` and `LiveNode.lane`/`isolation`.
-5. Node conversation `cwd` = lane clone absolute path. Agent bash, `node.output.check`, command-node
-   command and join checks use `LaneHandle.exec(["bash","-lc",command], { timeoutMs, signal, onOutput })`.
+5. Node conversation `cwd` = lane clone absolute path. Agent bash, `node.output.check` and
+   join checks use `LaneHandle.exec(["bash","-lc",command], { timeoutMs, signal, onOutput })`.
 
 For host-isolation nodes: use today's `classify()`, `runShell`, lock, projectDir cwd and file
 tools unchanged. Host nodes must not be assigned a lane container (they still get a `LaneInfo`
@@ -846,16 +845,16 @@ settings are silently ignored and not written back. `SettingsService.update` acc
 Add hard rules, concise, to `architectPrompt` (detailed guidance later moves to a built-in
 Architect-only skill; the prompt keeps the rules):
 
-* Every agent, command and join node runs in a rootless Podman container by default. Set
-  `isolation: "host"` only when the task needs the real machine (desktop or Hyprland, `~/.config`,
-  hardware). Conditions and milestones run no shell.
+* Every agent and join node runs in a rootless Podman container by default. Set
+  `isolation: "host"` (agent nodes only) only when the task needs the real machine (desktop or
+  Hyprland, `~/.config`, hardware). Conditions and milestones run no shell.
 * Lanes: parallel nodes no longer share one working tree; they get separate clones/containers.
   The output-overlap rule stays — it now prevents merge conflicts rather than corruption. Keep
   shared files with exactly one node.
 * Lane commits are built in (sequential nodes share a lane clone/branch; terminal lane heads merge
   into the graph branch). There are no per-node PRs or reviewer rounds and no per-node review
   field — do NOT create separate review nodes; the milestone reviews the whole graph.
-* Mounts: `mounts: [{ path, mode, why }]` on agent/command/join nodes, at most 10, least privilege
+* Mounts: `mounts: [{ path, mode, why }]` on agent and join nodes, at most 10, least privilege
   (`ro` unless writes are required), same absolute path in the container; `why` must explain it to
   the user. Never mount the home dir or system dirs.
 * `.graph/Dockerfile` defines the image; a node that needs a tool may add it there, or the first

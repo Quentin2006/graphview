@@ -1708,7 +1708,7 @@ const automationWhen = (iso: string | null): string => {
 };
 
 /** Scheduled graph runs for the selected project: list, toggle, run now, delete, and a create form. */
-function AutomationsTab({ projectId, projectName }: { projectId: string; projectName?: string | null }) {
+export function AutomationsTab({ projectId, projectName }: { projectId: string; projectName?: string | null }) {
   const [records, setRecords] = useState<AutomationRecord[] | null>(null);
   const [templates, setTemplates] = useState<LibrarySummary[]>([]);
   const [templatesLoaded, setTemplatesLoaded] = useState(false);
@@ -1793,6 +1793,7 @@ function AutomationsTab({ projectId, projectName }: { projectId: string; project
       await deleteAutomation(projectId, rec.id);
       setConfirm(null);
       setRecords((cur) => cur?.filter((r) => r.id !== rec.id) ?? null);
+      if (editingId === rec.id) clearForm(); // the form must not keep saving to a deleted id
     } catch (e) { setError(settingsErrText(e)); }
     finally { setBusyId(null); }
   };

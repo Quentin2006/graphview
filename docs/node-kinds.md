@@ -117,6 +117,7 @@ Graphs may contain cycles, constrained as follows:
 
 When a back edge is taken:
 - Every node on the path from target to condition (the **loop body**) resets to `waiting`; seq increments.
+- A route may also fan out to a forward edge: the condition then stays `done` with that route until the forward targets start, and only then resets into the next pass. The forward branch runs from the pass that chose the route, unless that pass exhausts the loop budget: a `loop-exhausted` raise holds the condition instead, so the forward branch waits for the Retry.
 - Each body node's conversation is **compacted** (pi-durable), then re-prompted with: last summary/outputs, the condition's `reason` field, fresh upstream handoffs.
 - Each back edge carries a **pass counter** (stored in condition run state); increments each loop fire.
 - Loop counters feed into raising (§4): when a back edge's pass count reaches or exceeds `loopBudget`, the condition is raised (`loop-exhausted`) — including on a later pass after a Retry or after `loopBudget` is lowered mid-run. The loop budget is separate from `raiseAfter` (the check-failure limit).
@@ -287,7 +288,7 @@ Every payload is a JSON object carrying an `event` field plus:
 
 | Event | Fires | Payload fields |
 |---|---|---|
-| `node_start` | A node's conversation is submitted for the first time at a given seq (the single `startConversation` seam all kinds pass through; **milestones excluded in v1**) | `graph`, `node`, `kind`, `status` (`"running"`), `attempt` |
+| `node_start` | A node's conversation is submitted for the first time at a given seq — once per seq, including after a crash-heal restart (the single `startConversation` seam all kinds pass through; **milestones excluded in v1**) | `graph`, `node`, `kind`, `status` (`"running"`), `attempt` |
 | `node_done` | A node is committed `done` (submit accepted, clean join, route finalised, milestone completed) | above with `status: "done"`, plus `files` (recorded outputs) |
 | `node_failed` | A node is committed terminally `failed` (the `failNode` path only — not retryable attempt failures, check re-prompts, or `needs-user` at max attempts) | above with `status: "failed"`, plus `failure` (the failure text) |
 | `tool_pre` | Before every node tool call executes (after the built-in not-running/classify blocks) | `graph`, `node`, `tool`, `input` (tool arguments), `attempt` |

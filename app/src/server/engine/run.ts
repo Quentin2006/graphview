@@ -437,6 +437,8 @@ export type NodeRunRec = {
   checkpointLastSha: string | null;
   /** Last terminal lifecycle hook fired for this node (persisted dedupe across restarts); null/absent = none. */
   terminalHook?: { seq: number; event: string } | null;
+  /** Seq whose node_start hook already fired (persisted dedupe across restarts, like terminalHook); null/absent = none. */
+  startHookSeq?: number | null;
   /** Times a lost worker re-queued this node's lane (no attempt spent); capped by workerLossMaxRequeues. */
   workerRequeues: number;
 };
@@ -686,6 +688,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     checkpointLastSha: r.checkpointLastSha ?? null,
     terminalHook: r.terminalHook && typeof r.terminalHook === "object" && typeof r.terminalHook.seq === "number"
       ? { seq: r.terminalHook.seq, event: String(r.terminalHook.event ?? "") } : null,
+    startHookSeq: typeof r.startHookSeq === "number" ? r.startHookSeq : null,
     workerRequeues: r.workerRequeues ?? 0,
     route: kind === "condition" ? r.route ?? null : null,
   };
@@ -1816,7 +1819,7 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   // ---- lifecycle hooks (fire-and-forget notifications; see hooks.ts and docs/node-kinds.md §8) ----------------
   // Called only AFTER the commit that sets the status being announced (markDone/failNode run inside a tx).
-  // Deduped per graph/node/event/seq in-process; terminal events also persist (seq,event) on the rec.
+  // Deduped per graph/node/event/seq in-process; every event also persists its seq on the rec.
   const hookFired = new Set<string>();
   // Spawn-and-forget notify webhook: the URL is re-read per fire (presence = enabled);
   // the POST is never awaited by the scheduler, only tracked so tests can drain it.
@@ -1847,22 +1850,27 @@ export function createRunEngine(opts: RunEngineOptions): {
       if (event === "node_failed" && rec.status !== "failed") return;
       const key = `${name}\0${nodeId}\0${event}\0${rec.seq}`;
       if (hookFired.has(key)) return;
-      // Terminal events persist their (seq,event) on the rec before firing, so a restart cannot
-      // re-fire them; the in-memory set above stays the fast path within one process.
-      if (event === "node_done" || event === "node_failed") {
-        if (rec.terminalHook?.seq === rec.seq && rec.terminalHook.event === event) { hookFired.add(key); return; }
-        hookFired.add(key);
-        const persisted = await harness.commit(async (tx) => {
-          const r = (await runDoc(tx, name)).nodes[nodeId];
-          if (!r || r.seq !== rec.seq || r.status !== rec.status) return false;
+      // Every event persists its seq on the rec before firing, so a restart cannot re-fire it —
+      // node_start included: a crash-heal restarts the same seq (submitted never committed, or
+      // healStuckSteer kept it) with an empty in-memory set. That set stays the fast path meanwhile.
+      const alreadyFired = event === "node_start"
+        ? rec.startHookSeq === rec.seq
+        : rec.terminalHook?.seq === rec.seq && rec.terminalHook.event === event;
+      if (alreadyFired) { hookFired.add(key); return; }
+      hookFired.add(key);
+      const persisted = await harness.commit(async (tx) => {
+        const r = (await runDoc(tx, name)).nodes[nodeId];
+        if (!r || r.seq !== rec.seq || r.status !== rec.status) return false;
+        if (event === "node_start") {
+          if (r.startHookSeq === rec.seq) return false;
+          r.startHookSeq = rec.seq;
+        } else {
           if (r.terminalHook?.seq === rec.seq && r.terminalHook.event === event) return false;
           r.terminalHook = { seq: rec.seq, event };
-          return true;
-        }, ctx).catch(() => true); // fail-open: a lost persist must not swallow the hook
-        if (!persisted) return;
-      } else {
-        hookFired.add(key);
-      }
+        }
+        return true;
+      }, ctx).catch(() => true); // fail-open: a lost persist must not swallow the hook
+      if (!persisted) return;
       // Notify webhook, same post-commit + status-guarded + deduped seam as the hooks:
       // the single choke point every markDone site (submit join condition milestone) and
       // every terminal failNode/recordFailure site funnels through. A recordFailure retry
@@ -3706,7 +3714,8 @@ export function createRunEngine(opts: RunEngineOptions): {
     const conv = await harness.conversation(convId as never, ctx);
     if (!conv) { dropConversationRoots(convId); return; }
     // node_start: startConversation is the single choke point every kind's conversation passes through
-    // (milestone excluded inside fireLifecycleHook). Deduped per seq there, so continuations don't re-fire.
+    // (milestone excluded inside fireLifecycleHook). Deduped per seq there (persisted, so a crash-heal
+    // restart of the same seq doesn't re-fire), so continuations don't re-fire.
     await fireLifecycleHook("node_start", name, nodeId);
     await conv.submit({
       type: "input",
@@ -4937,7 +4946,7 @@ Do the work now.`;
       resumes: 0, quotaResumes: 0, quotaParkedMs: 0, quotaParked: false, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
       isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
       lane: null, branch: null, inputsMerged: false, mergeConflict: null, usage: null, usageArchived: emptyNodeUsage(), reviewSnapshot: null, rejectedReview: null, milestoneResolver: null,
-      checkpointStartSha: null, checkpointLastSha: null, terminalHook: null, workerRequeues: 0,
+      checkpointStartSha: null, checkpointLastSha: null, terminalHook: null, startHookSeq: null, workerRequeues: 0,
     };
   }
 

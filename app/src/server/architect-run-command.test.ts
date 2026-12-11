@@ -9,6 +9,9 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 import { afterEach, expect, it, vi } from "vitest";
 import { createEngine, type Engine } from "./engine/engine.ts";
 import { runSettings } from "./engine/settings.ts";
+import { testFakePodman, resetTestFakePodman } from "./engine/run.ts";
+import { resetPodmanCache } from "./engine/podman.ts";
+import { projectId } from "./engine/paths.ts";
 
 const MAX_OUTPUT_CHARS = runSettings().toolOutputChars;
 import type { Graph } from "../shared/types.ts";
@@ -22,6 +25,8 @@ afterEach(async () => {
   try { await engine?.close(); }
   finally {
     vi.restoreAllMocks();
+    resetTestFakePodman();
+    resetPodmanCache();
     vi.unstubAllEnvs();
     if (dir) rmSync(dir, { recursive: true, force: true });
     engine = undefined;
@@ -29,7 +34,7 @@ afterEach(async () => {
   }
 });
 
-async function setup() {
+async function setup(mode: "host" | null = "host") {
   dir = realpathSync(mkdtempSync(join(tmpdir(), "graphview-run-command-")));
   const projectDir = dir;
   const faux = fauxProvider();
@@ -38,6 +43,7 @@ async function setup() {
   const m = faux.getModel();
   const model = { provider: m.provider, modelId: m.id };
   engine = await createEngine({ projectDir, dataDir: join(dir, "data"), models, onPropose: async () => ({ ok: true, text: "stub" }) });
+  if (mode) await engine.run.setArchitectShell(mode);
   const id = await engine.createArchitect({ graphName: "g", model });
   return { projectDir, engine, faux, model, id };
 }
@@ -76,7 +82,57 @@ it("offers run_command to the Architect and runs bash in the project with inheri
   expect(item).toMatchObject({ tool: "shell", exitCode: 7 });
   for (const value of [projectDir, "inherited", "stderr marker"]) expect(item.output).toContain(value);
   expect(item.output).not.toContain("output-head");
+  expect(item.output).toContain("[graphviz:architect-shell] HOST (full access)");
   expect(item.output).toMatch(/Command exited with code 7$/);
+});
+
+it("runs in the default container without calling the host execution environment", async () => {
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "1");
+  const { engine, faux, id, projectDir } = await setup(null);
+  const exec = vi.spyOn(NodeExecutionEnv.prototype, "exec");
+  testFakePodman().execOutput = () => ({ stdout: "container output\n", stderr: "container stderr\n", code: 7 });
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("run_command", { command: "echo test" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage("done"),
+  ]);
+  await engine.sendMessage(id, "Run a command");
+  const item = await waitForTool(engine, id, "run_command", "error");
+  expect(exec).not.toHaveBeenCalled();
+  expect(item.output).toContain(`[graphviz:architect-shell] container gv-${projectId(projectDir).slice(0, 8)}-architect`);
+  expect(item.output).toContain("container output");
+  expect(item.output).toContain("container stderr");
+  expect(item.output).toContain("Command exited with code 7");
+  const execCall = testFakePodman().calls.find((args) => args[0] === "exec")!;
+  expect(execCall).toContain("-w");
+  expect(execCall).toContain(projectDir);
+});
+
+it("fails closed when Podman is unavailable and blocks git history commands in container mode", async () => {
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  const { engine, faux, id } = await setup(null);
+  const exec = vi.spyOn(NodeExecutionEnv.prototype, "exec");
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("run_command", { command: "echo must-not-run" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage("done"),
+  ]);
+  await engine.sendMessage(id, "Run without Podman");
+  const item = await waitForTool(engine, id, "run_command", "error");
+  expect(exec).not.toHaveBeenCalled();
+  expect(item.output).toContain("sudo pacman -S podman");
+  expect(item.output).toContain("Set this project's Architect shell to Host in Settings");
+});
+
+it("blocks git history commands in container mode before contacting Podman", async () => {
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "1");
+  const { engine, faux, id } = await setup(null);
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("run_command", { command: "git commit -m test" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage("done"),
+  ]);
+  await engine.sendMessage(id, "Try a blocked command");
+  const blocked = await waitForTool(engine, id, "run_command", "error");
+  expect(blocked.output).toContain("user owns git history");
+  expect(testFakePodman().calls).toEqual([]);
 });
 
 it.each([false, true])("streams both channels before killing a timed-out command (spawn fallback: %s)", async (fallback) => {

@@ -13,7 +13,9 @@ import { ConfineError, listFilesTool, readFileOrImage, searchTool } from "./conf
 import { acquireFileLock, LockHeldError } from "./filelock.ts";
 import { buildItems, createItemBuildState, diffItems, SYSTEM_TURN, takeNewEntries, USER_WITH_IMAGES, type ArchItem, type EntryLike, type StreamEvent } from "./items.ts";
 import { architectPrompt, listAvailableModels } from "./prompt.ts";
-import { projectDataDir } from "./paths.ts";
+import { projectDataDir, projectId } from "./paths.ts";
+import { runSettings } from "./settings.ts";
+import { readShellMode } from "./architect-shell.ts";
 import { createRunEngine, type RaiseEvent, type RunApi } from "./run.ts";
 import type { GitRunner } from "./gitflow.ts";
 import type { CliRunner } from "./podman.ts";
@@ -168,6 +170,7 @@ const text = (t: string, isError = false) => ({ output: [{ type: "text" as const
 export async function createEngine(opts: EngineOptions): Promise<Engine> {
   const dataDir = opts.dataDir ?? projectDataDir(opts.projectDir);
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
+  await readShellMode(opts.projectDir, dataDir);
   // One process per database (Pi Durable has no cross-process locking).
   let release: () => Promise<void>;
   try {
@@ -255,17 +258,29 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
 
   const runCommandTool = defineTool({
     name: "run_command",
-    description: "Run bash on the host from the project folder with full permissions and inherited environment. Streams stdout and stderr. Prefer read-only commands unless the user requests an action.",
+    description: "Run bash in this project's sandbox container by default; host execution is available only if the user allowed it for this project in Settings. Streams stdout and stderr. Prefer read-only commands unless the user requests an action.",
     parameters: obj({ command: str(), timeout: opt(int({ minimum: 1, maximum: 2_147_483, description: "Timeout in seconds (default 600)" })) }),
     replay: "unsafe",
     outputLimits: { retain: "tail" },
     execute: async ({ command, timeout = 600 }, api, context) => {
       const onOutput = (chunk: string) => { void Promise.resolve(api.output(chunk)).catch(() => {}); };
-      const failed = (message: string, output: string) => text([output, message].filter(Boolean).join("\n"), true);
+      const mode = await run.api.architectShellMode();
+      const tag = mode === "host" ? "[graphviz:architect-shell] HOST (full access)" : `[graphviz:architect-shell] container gv-${projectId(opts.projectDir).slice(0, 8)}-architect`;
+      const withTag = (output: string) => {
+        const budget = Math.max(0, runSettings().toolOutputChars - tag.length - 1);
+        const tail = output.length > budget ? output.slice(-budget) : output;
+        return `${tag}\n${tail}`;
+      };
+      const failed = (message: string, output: string) => text(withTag([output, message].filter(Boolean).join("\n")), true);
       let output: string;
       let exitCode: number;
       try {
-        if (api.env?.exec) {
+        if (mode === "container") {
+          const result = await run.runArchitectCommand(command, timeout * 1000, context.abortSignal, onOutput);
+          output = result.out;
+          if (result.killed || context.abortSignal?.aborted) return failed(context.abortSignal?.aborted ? "command was aborted" : `command timed out after ${timeout} seconds`, output);
+          exitCode = result.code;
+        } else if (api.env?.exec) {
           const result = await api.env.exec(["bash", "-lc", command], {
             cwd: opts.projectDir, inheritEnv: true, timeout, onOutput,
           }, context);
@@ -288,9 +303,10 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
           exitCode = result.code;
         }
       } catch (e) {
-        return failed(`command failed to run: ${(e as Error).message}`, api.retainedOutput().text);
+        const hint = mode === "container" ? " Set this project's Architect shell to Host in Settings if this command requires host access." : "";
+        return failed(`command failed to run: ${(e as Error).message}.${hint}`, api.retainedOutput().text);
       }
-      if (exitCode === 0) return text(output || "(no output)");
+      if (exitCode === 0) return text(withTag(output || "(no output)"));
       const message = `Command exited with code ${exitCode}`;
       return { ...failed(message, output), diagnostics: [{ severity: "error" as const, code: "exit_code", message }] };
     },

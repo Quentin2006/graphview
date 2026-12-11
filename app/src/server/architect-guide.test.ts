@@ -40,9 +40,11 @@ describe("built-in graphview-architect skill", () => {
     expect(prompt).toContain("The graphview-architect skill below is the reference");
   });
 
-  it("explains when to use the unrestricted host shell", () => {
+  it("explains the sandbox default and the explicit host setting", () => {
     const prompt = architectPrompt("guide-test");
-    expect(prompt).toContain("run_command (full permissions, streamed stdout and stderr, default timeout 600 seconds)");
+    expect(prompt).toContain("sandbox container via run_command");
+    expect(prompt).toContain("only if the user allowed that for this project in Settings");
+    expect(prompt).toContain("instead of retrying it");
     expect(prompt).toContain("Prefer read-only commands unless the user asks for an action, and never write project code yourself.");
   });
 

@@ -14,6 +14,7 @@ export interface FakePodman {
   /** Extra stderr returned by the next `podman run` (port collision simulation). */
   failNextRuns: string[];
   containers: Map<string, { image: string; labels: Record<string, string>; stopped?: boolean }>;
+  execOutput?: (cmd: string[]) => { stdout?: string; stderr?: string; code?: number };
 }
 
 /** Fake CLI runner: deterministic, scriptable, and fully observable. */
@@ -36,7 +37,7 @@ export function fakePodman(opts: {
   const containers = new Map<string, { image: string; labels: Record<string, string>; stopped?: boolean }>();
   const runtime = opts.runtime ?? "podman";
   let runsLeft = opts.portInUseRuns ?? 0;
-  const runner: CliRunner = async (args) => {
+  const runner: CliRunner = async (args, callOpts = {}) => {
     calls.push([...args]);
     const ok = (stdout = "", stderr = ""): CliResult => ({ ok: true, code: 0, stdout, stderr });
     const bad = (stderr: string, code = 125): CliResult => ({ ok: false, code, stdout: "", stderr });
@@ -74,6 +75,12 @@ export function fakePodman(opts: {
         if (!containers.has(name)) return bad(`no container ${name}`);
         if (containers.get(name)?.stopped) return bad("can only create exec sessions on running containers: container state improper");
         if (opts.execFail?.(cmd)) return bad("exec failed", 1);
+        const scripted = fake.execOutput?.(cmd);
+        if (scripted) {
+          if (scripted.stdout) callOpts.onOutput?.(scripted.stdout, "stdout");
+          if (scripted.stderr) callOpts.onOutput?.(scripted.stderr, "stderr");
+          return { ok: (scripted.code ?? 0) === 0, code: scripted.code ?? 0, stdout: scripted.stdout ?? "", stderr: scripted.stderr ?? "" };
+        }
         // A test command can produce output via a special marker; otherwise nothing.
         const echoed = cmd.at(-1) ?? "";
         return ok(echoed.startsWith("echo ") ? `${echoed.slice(5)}\n` : "");

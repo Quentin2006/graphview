@@ -8,7 +8,7 @@ import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
 import { nodeModels } from "../testing/nodemodels.ts";
 import { startWorker, stopWorker } from "../testing/worker.ts";
-import { classify } from "./run.ts";
+import { classify, resetRunDocReadsForTests, runDocReadsForTests } from "./run.ts";
 import { setRunSettings } from "./settings.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
@@ -163,6 +163,31 @@ describe("MVP run engine", () => {
     }, 60_000);
     expect(sawTwo).toBe(true);
     expect(peak).toBeLessThanOrEqual(2);
+  }, 120_000);
+
+  it("schedules a wide waiting graph without re-reading the run doc once per node", async () => {
+    setRunSettings({ parallelCap: 4, maxAttempts: 1 });
+    const width = 200;
+    const children = Array.from({ length: width }, (_, i) => node(`n${i}`, `Child ${i}`, "SUBMIT", [`n${i}.txt`]));
+    const root = node("root", "Root", "", ["root.txt"]);
+    await setup({
+      name: "wide", goal: "A wide waiting graph", version: 1,
+      nodes: [root, ...children], edges: children.map((n) => ({ from: "root", to: n.id, label: "work" })),
+    });
+    resetRunDocReadsForTests();
+    expect((await post("/api/graphs/wide/run")).status).toBe(200);
+    // Watch (not poll) for the end: polling runView would itself read the run doc and skew the count.
+    const settled = await new Promise<LiveRunState>((resolve) => {
+      let stop: (() => Promise<void>) | undefined;
+      void engine!.run.watchRun("wide", (v) => {
+        if (!v || !["done", "attention"].includes(v.status)) return;
+        resolve(v);
+        void stop?.();
+      }).then((s) => { stop = s; });
+    });
+    expect(["done", "attention"]).toContain(settled.status);
+    // The pass used to snapshot the whole doc (normalizing every node) once per waiting node.
+    expect(runDocReadsForTests()).toBeLessThan(width / 2);
   }, 120_000);
 
   it("SIGKILL just before the done commit: restart re-submits that node and finishes", async () => {

@@ -122,6 +122,10 @@ export function testFakeGh(): ReturnType<typeof import("../testing/fakeruntime.t
   return fakeGhSingleton;
 }
 export function resetTestFakeGh(): void { fakeGhSingleton = undefined; }
+let runDocReads = 0;
+/** Test-only: RunDoc snapshots taken since the last reset, so a schedule pass can be checked for re-read churn. */
+export function runDocReadsForTests(): number { return runDocReads; }
+export function resetRunDocReadsForTests(): void { runDocReads = 0; }
 
 /** Cap for a provider-supplied Retry-After and for the escalating quota cooldown. */
 export const MAX_PROVIDER_COOLDOWN_MS = 3_600_000;
@@ -1238,8 +1242,10 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   type RunTx = Parameters<Parameters<Harness["commit"]>[0]>[0];
   /** One accessor for stored snapshots: never hand an old-shape doc to a reader. */
-  const readRun = async (name: string, context: Context = ctx): Promise<RunDocState | undefined> =>
-    normalizeRunDoc(await harness.snapshot(RunDoc, name, context), projectDir);
+  const readRun = async (name: string, context: Context = ctx): Promise<RunDocState | undefined> => {
+    runDocReads += 1;
+    return normalizeRunDoc(await harness.snapshot(RunDoc, name, context), projectDir);
+  };
 
   /** Same normalization inside a commit: also writes the missing defaults into the stored doc, one field at a time. */
   async function runDoc(tx: RunTx, name: string): Promise<RunDocState> {
@@ -4626,19 +4632,32 @@ Do the work now.`;
     }
   }
 
-  function milestoneReady(graph: Graph, id: string, doc: RunDocState): boolean {
-    const settled = (id: string) => ["done", "skipped"].includes(doc.nodes[id]?.status ?? "waiting");
-    const barriers = graph.nodes.filter((n) => nodeKind(n) === "milestone" && !settled(n.id));
-    if (barriers.some((n) => n.id !== id && ["running", "held"].includes(doc.nodes[n.id]?.status ?? "waiting"))) return false;
-    const later = new Set(barriers.map((n) => n.id));
-    const queue = [...later];
-    const forward = withoutBackEdges(graph);
-    for (const from of queue) {
-      for (const edge of forward.edges) if (edge.from === from && !later.has(edge.to)) {
-        later.add(edge.to);
-        queue.push(edge.to);
-      }
+  /** Each milestone's forward-reachable set, computed once per pass instead of a full BFS per milestone. */
+  function milestoneReach(forward: Graph): Map<string, Set<string>> {
+    const next = new Map<string, string[]>();
+    for (const edge of forward.edges) {
+      const list = next.get(edge.from);
+      if (list) list.push(edge.to); else next.set(edge.from, [edge.to]);
     }
+    const reach = new Map<string, Set<string>>();
+    for (const n of forward.nodes) {
+      if (nodeKind(n) !== "milestone") continue;
+      const seen = new Set([n.id]);
+      const queue = [n.id];
+      for (let i = 0; i < queue.length; i++) {
+        for (const to of next.get(queue[i]) ?? []) if (!seen.has(to)) { seen.add(to); queue.push(to); }
+      }
+      reach.set(n.id, seen);
+    }
+    return reach;
+  }
+
+  function milestoneReady(graph: Graph, id: string, statusOf: (id: string) => NodeStatus, reach: Map<string, Set<string>>): boolean {
+    const settled = (n: string) => ["done", "skipped"].includes(statusOf(n));
+    const barriers = graph.nodes.filter((n) => nodeKind(n) === "milestone" && !settled(n.id));
+    if (barriers.some((n) => n.id !== id && ["running", "held"].includes(statusOf(n.id)))) return false;
+    const later = new Set<string>();
+    for (const n of barriers) for (const reached of reach.get(n.id) ?? [n.id]) later.add(reached);
     return graph.nodes.every((n) => settled(n.id) || later.has(n.id));
   }
 
@@ -4664,6 +4683,14 @@ Do the work now.`;
         const poke = RunPoke.key(`poke.${doc.pokeSeq}`);
         const checkpoint: RunTaskCheckpoint = { phase: "schedule", name };
         const forward = withoutBackEdges(graph);
+        // Graph structure is fixed for the pass: index forward edges and milestone reachability once
+        // instead of rescanning every edge per node.
+        const forwardIncoming = new Map<string, GraphEdge[]>();
+        for (const edge of forward.edges) {
+          const list = forwardIncoming.get(edge.to);
+          if (list) list.push(edge); else forwardIncoming.set(edge.to, [edge]);
+        }
+        const milestoneReachByNode = milestoneReach(forward);
 
         // Mirror token usage for every conversation (done nodes included), then enforce the graph stop budget
         // before anything else in this pass starts new work.
@@ -4741,8 +4768,18 @@ Do the work now.`;
         }
         // The quiet rule: while a group's snapshot waits for its source workspace, start nothing new there.
         const frozen = new Set([...pendingForks].map((source) => spaces.workspaceOf[source] ?? "main"));
-        const workspaceLockedByJoin = (id: string, workspace: string) => afterFails.pendingJoins.some((joinId) =>
-          joinId !== id && (spaces.workspaceOf[joinId] ?? "main") === workspace && ["running", "waiting"].includes(statusOf(joinId)));
+        // Index pending joins by workspace once instead of scanning pendingJoins for every node.
+        const joinsByWorkspace = new Map<string, Set<string>>();
+        for (const joinId of afterFails.pendingJoins) {
+          if (!["running", "waiting"].includes(statusOf(joinId))) continue;
+          const ws = spaces.workspaceOf[joinId] ?? "main";
+          const ids = joinsByWorkspace.get(ws);
+          if (ids) ids.add(joinId); else joinsByWorkspace.set(ws, new Set([joinId]));
+        }
+        const workspaceLockedByJoin = (id: string, workspace: string) => {
+          const joins = joinsByWorkspace.get(workspace);
+          return !!joins && joins.size > (joins.has(id) ? 1 : 0);
+        };
         if (process.env.GV_DEBUG_SCHEDULE) console.error("SCHED", JSON.stringify({ statuses: Object.fromEntries(Object.entries(afterFails.nodes).map(([k, v]) => [k, v.status])), pendingJoins: afterFails.pendingJoins, frozen: [...frozen] }));
         // A settle/failure handled above may have pushed the graph past its token stop: re-check before starting nodes.
         await refreshAllUsage(name);
@@ -4758,6 +4795,11 @@ Do the work now.`;
           const r = afterFails.nodes[n.id];
           return statusOf(n.id) === "running" && !(r?.resumeAt && Date.parse(r.resumeAt) > parkCutoff);
         }).length;
+        // Live statuses for this pass: seeded once and updated after every commit/start, so the
+        // per-node loop never re-reads the whole RunDoc.
+        const liveStatus = new Map<string, NodeStatus>(graph.nodes.map((n) => [n.id, statusOf(n.id)]));
+        const liveStatusOf = (id: string): NodeStatus => liveStatus.get(id) ?? "waiting";
+        for (const id of routing.skip) if (liveStatus.get(id) === "waiting") liveStatus.set(id, "skipped");
         for (const node of graph.nodes) {
           if (slots <= 0) break;
           if (statusOf(node.id) !== "waiting") continue;
@@ -4766,30 +4808,27 @@ Do the work now.`;
           // A join waits until nothing else is running in its parent workspace; no new node starts there meanwhile.
           if (nodeKind(node) === "join" && graph.nodes.some((n) => n.id !== node.id && statusOf(n.id) === "running" &&
             (spaces.workspaceOf[n.id] ?? "main") === workspace)) continue;
-          // Read live status here: an earlier node in this pass may have finished or been skipped.
           // A node starts when every forward parent is settled and at least
           // one incoming edge is live. Roots (no incoming edges) start unconditionally.
-          const liveDoc = (await readRun(name, context)) ?? doc;
-          const liveStatus = (id: string): NodeStatus => liveDoc.nodes[id]?.status ?? "waiting";
-          if (nodeKind(node) === "milestone" && !milestoneReady(graph, node.id, liveDoc)) continue;
-          const previous = liveDoc.nodes[node.id];
-          if (liveDoc.status !== "running" || previous?.status !== "waiting") continue;
+          if (nodeKind(node) === "milestone" && !milestoneReady(graph, node.id, liveStatusOf, milestoneReachByNode)) continue;
+          const previous = afterFails.nodes[node.id];
+          if (afterFails.status !== "running" || !previous || liveStatusOf(node.id) !== "waiting") continue;
           // Per-provider circuit breaker: a node on a cooling-down provider/model waits; others start normally.
-          if (LLM_KINDS.has(nodeKind(node)) && Object.keys(liveDoc.providerCooldowns ?? {}).length) {
+          if (LLM_KINDS.has(nodeKind(node)) && Object.keys(afterFails.providerCooldowns ?? {}).length) {
             const model = await resolveModelFor(node, graph).catch(() => null);
             const key = model && typeof model !== "string" ? formatModel(model) : null;
-            const until = key ? liveDoc.providerCooldowns[key] : undefined;
+            const until = key ? afterFails.providerCooldowns[key] : undefined;
             if (until && Date.parse(until) > Date.now()) continue;
           }
           if (previous?.failure && previous.notifyKey && previous.conversationId !== null && !previous.resumeNote) {
             const settled = await runtime.readSignal(SubmissionSettled, previous.notifyKey, context);
             if (settled?.kind !== "value") continue;
           }
-          const incoming = forward.edges.filter((x) => x.to === node.id);
+          const incoming = forwardIncoming.get(node.id) ?? [];
           if (incoming.length) {
-            const allSettled = incoming.every((e) => ["done", "skipped"].includes(liveStatus(e.from)) || deadSources.has(e.from));
+            const allSettled = incoming.every((e) => ["done", "skipped"].includes(liveStatusOf(e.from)) || deadSources.has(e.from));
             const anyLive = incoming.some((e) =>
-              liveStatus(e.from) === "done" && (e.route === undefined || (liveDoc.nodes[e.from]?.route ?? null) === e.route));
+              liveStatusOf(e.from) === "done" && (e.route === undefined || (afterFails.nodes[e.from]?.route ?? null) === e.route));
             if (!allSettled || !anyLive) continue;
           }
           // Legacy test worktrees are prepared lazily by the scheduler.
@@ -4800,7 +4839,7 @@ Do the work now.`;
           // Pause/Retry/transient resumes already advanced the seq and notify key for their continuation.
           const seq = previous.resumeNote || previous.loopNote ? previous.seq : previous.seq + 1;
           const kind = nodeKind(node);
-          const workspaceDir = liveDoc.nodes[node.id]?.lane ? liveDoc.nodes[node.id]!.workspaceDir
+          const workspaceDir = previous?.lane ? previous.workspaceDir
             : kind === "milestone" ? projectDir : spaces.dirOf[node.id] ?? projectDir;
           await runtime.commit(async (tx) => {
             const d = await runDoc(tx, name);
@@ -4816,7 +4855,11 @@ Do the work now.`;
             };
           }, context);
           await startSafely(name, node.id, kind, Number(task.id), context);
-          if ((await readRun(name, context))?.nodes[node.id]?.status === "running") slots -= 1;
+          // A start can leave the node running, held, failed or (a join) done: refresh the map from
+          // that one read instead of re-reading the doc for every waiting candidate.
+          const afterStart = await readRun(name, context);
+          for (const [id, r] of Object.entries(afterStart?.nodes ?? {})) liveStatus.set(id, r.status);
+          if (liveStatusOf(node.id) === "running") slots -= 1;
         }
 
         // A node may have finished inside this same scheduler invocation: clean up before it terminates.
@@ -4832,8 +4875,9 @@ Do the work now.`;
           await runtime.commit(() => ({ status: "sleeping" as const, checkpoint, signals: [poke] }), context);
           return;
         }
-        const hasRunnable = waiting.some((n) => (nodeKind(n) !== "milestone" || !now || milestoneReady(graph, n.id, now)) &&
-          forward.edges.filter((e) => e.to === n.id).every((e) => ["done", "skipped"].includes(now?.nodes[e.from]?.status ?? "waiting") || deadSources.has(e.from)));
+        const nowStatus = (id: string): NodeStatus => now?.nodes[id]?.status ?? "waiting";
+        const hasRunnable = waiting.some((n) => (nodeKind(n) !== "milestone" || !now || milestoneReady(graph, n.id, nowStatus, milestoneReachByNode)) &&
+          (forwardIncoming.get(n.id) ?? []).every((e) => ["done", "skipped"].includes(nowStatus(e.from)) || deadSources.has(e.from)));
         if (allRunning.length === 0 && !hasRunnable) {
           const allDone = graph.nodes.every((n) => ["done", "skipped"].includes(now?.nodes[n.id]?.status ?? "waiting"));
           await runtime.commit(async (tx) => {

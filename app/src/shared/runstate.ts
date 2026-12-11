@@ -1,6 +1,7 @@
 // Live run state: durable in the engine's SQLite database, never written to graph.json.
 
 import type { NodeKind } from "./types.ts";
+import type { NodeOrigin, RunLineage } from "./lineage.ts";
 
 export type NodeStatus = "waiting" | "running" | "done" | "failed" | "skipped" | "held" | "needs-user";
 export type GraphStatus = "draft" | "running" | "paused" | "done" | "attention" | "finished";
@@ -24,6 +25,10 @@ export interface LaneInfo {
   imageHash?: string;
   /** sha256 of the run config (image, mounts, env file, ports) the container was created with. */
   fingerprint?: string;
+  /** Worker this lane runs on; absent = local (this machine). */
+  workerId?: string;
+  /** Placement epoch: bumped on every re-placement so a stale worker's writes are rejected. */
+  epoch?: number;
 }
 
 /** One model's token/cost totals. `costTotal` is the catalog cost (pi-ai `cost.total`). */
@@ -101,6 +106,9 @@ export interface LiveNode {
   isolation?: NodeIsolation;
   /** Lane id and container used by this node (container nodes). */
   lane?: string;
+  /** Worker this node's lane runs on and its display label; absent = local. */
+  workerId?: string;
+  workerLabel?: string;
   /** Mirrored token usage (archived conversations folded in). Absent on old runs / never-started nodes. */
   usage?: NodeUsage;
   /** "warn" when this node's totalTokens passed the tokenWarnAt run setting. Stop is graph-level only. */
@@ -108,6 +116,8 @@ export interface LiveNode {
   /** Lane checkpoint commit shas (start of current attempt / last boundary). Absent on old runs and host nodes. */
   checkpointStartSha?: string | null;
   checkpointLastSha?: string | null;
+  /** Set when this node's result was seeded from a continued run or a grafted donor. */
+  origin?: NodeOrigin;
 
 }
 
@@ -174,6 +184,9 @@ export interface LiveRunState {
   nodes: Record<string, LiveNode>;
   inbox: LiveInboxItem[];
   graphPr?: GraphPrInfo;
+  /** Identity of this run (minted with the run task) and where it was continued from. Absent on legacy runs. */
+  runId?: string;
+  lineage?: RunLineage;
   /** Lanes created for this run, keyed by lane id. Optional on old runs. */
   lanes?: Record<string, LaneInfo>;
   /** Notes added by the engine (uncommitted changes left out, container port recreate, image rebuild, ...). */
@@ -187,6 +200,10 @@ export interface LiveRunState {
   usage?: NodeUsage;
   /** Graph token budget: warn past tokenWarnAt, stop past tokenStopAt (both 0 = off). */
   budget?: "warn" | "stop";
+  /** Auto-replan summary; the queued batch and proposal text stay in the run doc. */
+  replan?: { pending: number; active: boolean; plans: number; added: number };
+  /** Node-proposal summary (text is not part of the polled view). */
+  proposalCounts?: { pending: number };
   /** Active per-"provider/model" quota cooldown ends (ISO), keyed by model ref. */
   providerCooldowns?: Record<string, string>;
 }

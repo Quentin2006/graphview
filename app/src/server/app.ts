@@ -3,7 +3,7 @@ import { bodyLimit } from "hono/body-limit";
 import { streamSSE } from "hono/streaming";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { basename, join, resolve } from "node:path";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readdir, rename, rm, stat, utimes } from "node:fs/promises";
 import { loadGraph, validateGraph } from "../shared/validate.ts";
 import type { Graph } from "../shared/types.ts";
@@ -11,8 +11,8 @@ import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runs
 import { readJson, writeAtomic } from "./fsutil.ts";
 import { createSseSender } from "./sse.ts";
 import {
-  applyProposal, createArchitectForGraph, deleteGraphState, discardProposal, listArchitects, maxAttachments, readArchitect, readProposal, readProposalChecked,
-  sendArchitectMessage, writeArchitect,
+  applyProposal, architectStatePaths, createArchitectForGraph, deleteGraphState, discardProposal, listArchitectNames, maxAttachments, readArchitect, readProposal, readProposalChecked,
+  sendArchitectMessage, writeArchitect, type ArchitectMeta, type Proposal,
 } from "./architect.ts";
 import { maxUploadBytes, missingUpload, readUpload, saveUpload, UPLOAD_ID_RE, UploadError } from "./uploads.ts";
 import { isPreviewAsset, previewHeaders, readPreviewFile } from "./preview.ts";
@@ -27,7 +27,8 @@ import { formatModel, parseModel, type ModelRef, type SettingsService } from "./
 import { humanizeGraphId } from "../shared/graphTitle.ts";
 import { generateGraphTitle, isReservedGraphName, sanitizeName, uniqueName, unreservedSlug } from "./engine/titles.ts";
 import { createSettingsApi, type SettingsApiDeps } from "./settings-api.ts";
-import { SkillStore } from "./skills.ts";
+import { SkillStore, skillProposalsPath } from "./skills.ts";
+import type { SkillProposal } from "../shared/skills.ts";
 import { createGlobalSkillsApi, mountProjectSkills } from "./skills-api.ts";
 import { LibraryError, LibraryStore } from "./library.ts";
 import { createGlobalLibraryApi, mountProjectLibrary } from "./library-api.ts";
@@ -36,6 +37,7 @@ import { AutomationError, type AutomationService } from "./automations.ts";
 import { OMARCHY_THEME_PATH } from "../shared/omarchy.ts";
 import { detectPodman, PODMAN_SETUP } from "./engine/podman.ts";
 import { decideHost, originAllowed, type RemoteConfig } from "./remote.ts";
+import { hostRiskyNodeIds, projectIdOfPath, requiredScope, scopeAllows, type TokenPrincipal, type TokenStore } from "./api-tokens.ts";
 import { setIsolationSettingsProvider } from "./engine/run.ts";
 import { systemGitRunner } from "./engine/gitflow.ts";
 import { analyzeLanes } from "../shared/lanes.ts";
@@ -44,14 +46,26 @@ import { defaultOmarchyThemeDir, readOmarchyTheme } from "./omarchy.ts";
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
+let sidebarBuilds = 0;
+/** Test-only: sidebar entries rebuilt from disk since the last reset, to check the poll cache. */
+export function sidebarBuildsForTests(): number { return sidebarBuilds; }
+export function resetSidebarBuildsForTests(): void { sidebarBuilds = 0; }
+
 /** Request-body cap of every /api route except uploads (1 MB), and of the uploads POST (the image limit plus slack). */
 const DEFAULT_BODY_LIMIT = 1024 * 1024;
 /** Headroom on top of the image limit for the multipart request itself. */
 const UPLOAD_BODY_SLACK = 2 * 1024 * 1024;
-const UPLOAD_POST_PATH = /^\/api(?:\/projects\/[^/]+)?\/uploads\/?$/;
+const UPLOAD_POST_PATH = /^\/api(?:\/v1)?(?:\/projects\/[^/]+)?\/uploads\/?$/;
 /** Set by the project-scoped forwarder so a sub-app can build absolute upload URLs. */
 const API_BASE_HEADER = "x-graphview-api-base";
-const API_BASE_RE = /^\/api\/projects\/[0-9a-f]{16}$/;
+const API_BASE_RE = /^\/api(?:\/v1)?\/projects\/[0-9a-f]{16}$/;
+/** The package version reported by GET /api/v1/health. */
+const PKG_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version?: unknown };
+    return typeof pkg.version === "string" ? pkg.version : "0.0.0";
+  } catch { return "0.0.0"; }
+})();
 
 interface ProjectContext {
   projectId: string;
@@ -95,6 +109,8 @@ export interface AppOptions {
   automations?: AutomationService;
   /** Tailnet access config (remote.ts). Omitted or disabled: local-only, exactly as before. */
   remote?: RemoteConfig;
+  /** API tokens for /api/v1 (api-tokens.ts). Omitted: only the local bypass exists. */
+  tokens?: TokenStore;
   /** Active Omarchy theme directory; defaults to the standard active-theme path. */
   omarchyThemeDir?: string;
   /** Fetch used by import-from-URL; tests inject a stub. Default: global fetch. */
@@ -108,7 +124,9 @@ const MAX_REFERENCED_NODES = 20;
 /** Character cap of a lane diff response (the chat diff budget in engine/diff.ts); past it, `truncated` is set. */
 const MAX_LANE_DIFF_CHARS = 40_000;
 
-export type GraphviewApp = Hono & { close(): Promise<void> };
+type AppEnv = { Variables: { apiToken: TokenPrincipal | null } };
+
+export type GraphviewApp = Hono<AppEnv> & { close(): Promise<void> };
 
 const draftGraph = (name: string, goal: string, model?: string): Graph => ({
   name, goal, version: 0, ...(model ? { defaultModel: model } : {}), nodes: [], edges: [],
@@ -150,17 +168,17 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       try {
         for (const d of await readdir(join(projectDir, ".graph"), { withFileTypes: true })) if (d.isDirectory()) names.add(d.name);
       } catch {}
-      for (const [name] of await listArchitects(projectDir)) names.add(name);
+      for (const name of await listArchitectNames(projectDir)) names.add(name);
       // Reserved entries (.graph/skills, .graph/library, ...) are project data, not graphs.
       return [...names].filter((n) => !isReservedGraphName(n)).sort();
     };
 
-    /** The live run view is read fresh; there is no poll cache. A broken run must not silently look like a draft. */
+    /** A broken run must not silently look like a draft. `cached`: the sidebar poll uses the engine's watch-backed view. */
     const warnedRuns = new Set<string>();
-    const liveOf = async (name: string): Promise<LiveRunState | null> => {
+    const liveOf = async (name: string, cached = false): Promise<LiveRunState | null> => {
       if (!engine) return null;
       try {
-        return await engine.run.runView(name);
+        return await (cached && engine.run.sidebarView ? engine.run.sidebarView(name) : engine.run.runView(name));
       } catch (e) {
         if (!warnedRuns.has(name)) {
           warnedRuns.add(name);
@@ -250,31 +268,74 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       return legacy ? c.json({ errors: [legacy], legacy }, 409) : null;
     };
 
+    /**
+     * The file-derived half of a sidebar entry, rebuilt only when one of its source files changed:
+     * the 5s poll then costs a stat per source instead of re-reading and re-parsing every graph.
+     * The stat signature covers every writer (this server, the engine, a hand edit), so nothing
+     * has to remember to invalidate it.
+     */
+    const sidebarSources = (name: string) => [
+      metaPath(name),
+      join(projectDir, ".graph", name, "graph.json"),
+      ...architectStatePaths(projectDir, name),
+      skillProposalsPath(projectDir, name),
+    ];
+    const stampOf = async (paths: string[]): Promise<string> => {
+      const parts: string[] = [];
+      for (const path of paths) {
+        try { const s = await stat(path); parts.push(`${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`); } catch { parts.push("-"); }
+      }
+      return parts.join("|");
+    };
+    type SidebarFiles = {
+      title?: string; pin: boolean; snoozeUntil: string | null; sample: boolean;
+      graph: Graph | null; legacy?: string; meta: ArchitectMeta | null;
+      proposal: Proposal | null; skillProposals: SkillProposal[]; lastActivity: string;
+    };
+    const sidebarCache = new Map<string, { stamp: string; files: SidebarFiles | null }>();
+    /** null: not a graph folder (no graph.json and no Architect), remembered so a poll does not retry it. */
+    const readSidebarFiles = async (name: string): Promise<SidebarFiles | null> => {
+      const stamp = await stampOf(sidebarSources(name));
+      const hit = sidebarCache.get(name);
+      if (hit?.stamp === stamp) return hit.files;
+      sidebarBuilds += 1;
+      const { title, pin, snoozeUntil, sample } = metaFields(await readMeta(name));
+      const loaded = await readLoaded(name);
+      const graph = loaded?.graph ?? null;
+      const meta = await readArchitect(projectDir, name);
+      const proposal = await readProposal(projectDir, name).catch(() => null);
+      const skillProposals = await skills.listSkillProposals(projectDir, name).catch(() => []);
+      const files = graph || meta ? {
+        title, pin, snoozeUntil, sample, graph, ...(loaded?.legacy ? { legacy: loaded.legacy } : {}), meta, proposal, skillProposals,
+        lastActivity: await lastActivity(name, proposal?.createdAt),
+      } : null;
+      sidebarCache.set(name, { stamp, files });
+      return files;
+    };
+
     const listGraphs = async () => {
       const list = [];
-      for (const name of await graphNames()) {
+      const names = await graphNames();
+      for (const name of names) {
         let title: string | undefined;
         let pin = false;
         let snoozeUntil: string | null = null;
-        let sample = false;
         try {
           if (!NAME_RE.test(name)) throw new Error("directory name is not a valid graph name");
-          ({ title, pin, snoozeUntil, sample } = metaFields(await readMeta(name)));
-          const loaded = await readLoaded(name);
-          const graph = loaded?.graph ?? null;
-          const meta = await readArchitect(projectDir, name);
-          const proposal = await readProposal(projectDir, name).catch(() => null);
-          const skillProposals = await skills.listSkillProposals(projectDir, name).catch(() => []);
-          const live = await liveOf(name);
+          const files = await readSidebarFiles(name);
+          if (!files) continue; // not a graph folder
+          ({ title, pin, snoozeUntil } = files);
+          const { graph, meta, proposal, skillProposals, sample, legacy } = files;
+          const live = await liveOf(name, true);
           if (!graph) {
-            if (!meta) continue; // not a graph folder
+            if (!meta) continue;
             list.push({ name, title, pin, snoozeUntil, ...(sample ? { sample: true } : {}), goal: meta.goal, version: 0, status: "draft", counts: { waiting: 0 }, needYou: 1 + skillProposals.length,
-              model: meta.model, draft: true, lastActivity: await lastActivity(name, proposal?.createdAt) });
+              model: meta.model, draft: true, lastActivity: files.lastActivity });
             continue;
           }
           const counts: Record<string, number> = {};
           for (const n of Object.values(live?.nodes ?? {})) counts[n.status] = (counts[n.status] ?? 0) + 1;
-          const maxAttemptRaises = loaded?.legacy ? [] : maxAttemptRaiseIds(live);
+          const maxAttemptRaises = legacy ? [] : maxAttemptRaiseIds(live);
           const open = live?.inbox.filter(needsUser) ?? [];
           const recentActions = (live?.actions ?? []).slice(-10).map((a) => ({ id: a.id, tool: a.tool, title: a.title, reasoning: a.reasoning }));
           list.push({
@@ -286,14 +347,17 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
             ...(open.length ? { userItems: open.map((i) => ({ id: i.id, node: i.node, ...(i.reason ? { reason: i.reason } : {}), text: i.text.slice(0, 300) })) } : {}),
             ...(recentActions.length ? { actions: recentActions } : {}),
             model: graph.defaultModel ?? meta?.model, draft: false,
-            ...(loaded?.legacy ? { legacy: loaded.legacy } : {}),
-            lastActivity: await lastActivity(name, proposal?.createdAt),
+            ...(legacy ? { legacy } : {}),
+            lastActivity: files.lastActivity,
           });
         } catch (e) {
           list.push({ name, title, pin, snoozeUntil, goal: "", version: 0, status: "draft", counts: {}, needYou: 0, invalid: true,
             error: String((e as Error).message ?? e), lastActivity: "" });
         }
       }
+      // Drop entries of graphs that vanished, or the cache would outlive their folders.
+      const keep = new Set(names);
+      for (const name of sidebarCache.keys()) if (!keep.has(name)) sidebarCache.delete(name);
       return list;
     };
 
@@ -1447,8 +1511,60 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
   return api;
 }
 
-export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, skills = new SkillStore(), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch }: AppOptions): GraphviewApp {
-  const app = new Hono() as GraphviewApp;
+type V1Status = 400 | 401 | 403 | 404 | 409 | 500 | 503;
+
+const v1Error = (c: Context<AppEnv>, status: V1Status, code: string, message: string, details?: unknown) =>
+  c.json({ error: { code, message, ...(details !== undefined ? { details } : {}) } }, status);
+
+const v1ErrorCode = (status: number): string => {
+  switch (status) {
+    case 400: case 413: case 415: case 422: return "validation";
+    case 401: return "unauthorized";
+    case 403: return "forbidden";
+    case 404: return "not_found";
+    case 409: return "conflict";
+    case 503: return "engine_unavailable";
+    default: return status >= 500 ? "error" : "request_failed";
+  }
+};
+
+const LOCAL_PRINCIPAL: TokenPrincipal = { id: "local", name: "local", scopes: ["read", "run", "admin"], projects: null };
+
+/**
+ * /api/v1 auth: a bearer token when present (always checked, never downgraded), else the local-only
+ * bypass. GRAPHVIEW_REQUIRE_API_TOKEN=1 removes that bypass. Scope and project allowlist are checked here.
+ */
+async function authorizeV1(c: Context<AppEnv>, tokens: TokenStore | undefined, remote: RemoteConfig): Promise<TokenPrincipal | Response> {
+  const decision = decideHost(remote, c.req.header("host"), c.req.header("tailscale-user-login"), c.req.header("x-forwarded-host"));
+  const local = decision.kind === "local";
+  const header = c.req.header("authorization");
+  if (header === undefined) {
+    if (local && process.env.GRAPHVIEW_REQUIRE_API_TOKEN !== "1") return LOCAL_PRINCIPAL;
+    return v1Error(c, 401, "unauthorized", "missing API token");
+  }
+  const bearer = /^Bearer\s+(.+)$/i.exec(header)?.[1]?.trim();
+  if (!bearer) return v1Error(c, 401, "unauthorized", "expected an Authorization: Bearer token");
+  const principal = tokens ? await tokens.verify(bearer) : null;
+  if (!principal) return v1Error(c, 401, "unauthorized", "invalid, expired or revoked API token");
+  const needed = requiredScope(c.req.method, c.req.path);
+  if (!scopeAllows(principal.scopes, needed)) return v1Error(c, 403, "forbidden", `this token needs the "${needed}" scope`);
+  const pid = projectIdOfPath(c.req.path);
+  if (pid !== null && principal.projects !== null && !principal.projects.includes(pid)) return v1Error(c, 403, "forbidden", "this token is not allowed for this project");
+  return principal;
+}
+
+/** Rewrites the legacy `{errors:[...]}` body of a forwarded v1 response into the v1 error envelope. */
+async function mapV1Error(c: Context<AppEnv>): Promise<void> {
+  const res = c.res;
+  if (!(res.headers.get("content-type") ?? "").includes("application/json")) return;
+  const body = await res.clone().json().catch(() => undefined) as { errors?: unknown } | undefined;
+  if (!body || !Array.isArray(body.errors) || body.errors.length === 0) return;
+  const message = String(body.errors[0]);
+  c.res = c.json({ error: { code: v1ErrorCode(res.status), message, ...(body.errors.length > 1 ? { details: body.errors.slice(1) } : {}) } }, res.status as V1Status);
+}
+
+export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, skills = new SkillStore(), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, tokens }: AppOptions): GraphviewApp {
+  const app = new Hono<AppEnv>() as GraphviewApp;
 
   // Local-only by default: refuse requests addressed to any other host name (DNS rebinding).
   // With tailnet access on, an allowed remote host is accepted only for an allowed Tailscale identity.
@@ -1467,6 +1583,15 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
     }
     await next();
   });
+  // /api/v1 is authenticated (except the public health check) and speaks the v1 error envelope.
+  app.use("/api/v1/*", async (c, next) => {
+    if (c.req.method === "GET" && c.req.path === "/api/v1/health") return next();
+    const principal = await authorizeV1(c, tokens, remote);
+    if (principal instanceof Response) return principal;
+    c.set("apiToken", principal);
+    await next();
+  });
+  app.use("/api/v1/*", async (c, next) => { await next(); await mapV1Error(c); });
   // 1 MB everywhere, except the uploads POST (images up to 8 MB; the extra headroom is for the request itself).
   const jsonLimit = bodyLimit({ maxSize: DEFAULT_BODY_LIMIT, onError: (c) => c.json({ errors: ["request body too large (max 1 MB)"] }, 413) });
   // The upload limit is a run setting the user can change at any time, so the limiter is built per request.
@@ -1567,46 +1692,83 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
     return c.json({ ok: true });
   });
 
-  // Every graph route again, under /api/projects/:pid/...; forwarded with the prefix stripped.
-  app.all("/api/projects/:pid/*", async (c) => {
-    const pid = c.req.param("pid");
-    const summary = (await registry.list()).find((p) => p.id === pid);
-    if (!summary) return c.json({ errors: ["no such project"] }, 404);
-    if (summary.missing) return c.json({ errors: ["the project directory is missing"] }, 409);
-    let handle;
-    try { handle = await registry.get(pid); } catch (e) {
-      return c.json({ errors: [`could not start the project's engine: ${(e as Error).message}`] }, 500);
-    }
-    if (!handle) return c.json({ errors: ["the project directory is missing"] }, 409);
-    let sub: Hono;
-    if (handle.summary.isDefault) {
-      sub = defaultApi; // shares the default project's write locks with the legacy routes
-    } else {
-      let entry = subApps.get(pid);
-      if (!entry || entry.engine !== handle.engine || entry.dir !== handle.projectDir) {
-        entry = { engine: handle.engine, dir: handle.projectDir, app: buildGraphApi({ projectId: pid, projectDir: handle.projectDir, engine: handle.engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, library, automations, importFetch }) };
-        subApps.set(pid, entry);
+  // Host-executing v1 POSTs, matched against the same decoded, dot-segment-normalised path Hono routes on.
+  // retry/run-from-here get the same conditional gate as run: admin + allow-host only when the graph is host-risky.
+  const RUN_START_RE = /^\/graphs\/([^/]+)\/(?:run|nodes\/[^/]+\/(?:run-from-here|retry))$/;
+  // Routes that execute host work regardless of the graph: approving a held action, the Architect's
+  // unsandboxed run_command, and an automation's startRun.
+  const OTHER_HOST_EXEC_RE = /^\/graphs\/[^/]+\/(?:nodes\/[^/]+\/held|architect\/messages)$|^\/automations\/[^/]+\/run-now$/;
+
+  // Every graph route again, under <prefix>/:pid/...; forwarded with the prefix stripped.
+  // The same forwarder serves the legacy /api/projects mount and the versioned /api/v1/projects alias.
+  const forwardProjectApi = (apiPrefix: string) => {
+    app.all(`${apiPrefix}/:pid/*`, async (c) => {
+      const pid = c.req.param("pid");
+      const summary = (await registry.list()).find((p) => p.id === pid);
+      if (!summary) return c.json({ errors: ["no such project"] }, 404);
+      if (summary.missing) return c.json({ errors: ["the project directory is missing"] }, 409);
+      let handle;
+      try { handle = await registry.get(pid); } catch (e) {
+        return c.json({ errors: [`could not start the project's engine: ${(e as Error).message}`] }, 500);
       }
-      sub = entry.app;
-    }
-    const url = new URL(c.req.url);
-    const prefix = `/api/projects/${pid}`;
-    url.pathname = url.pathname.slice(prefix.length) || "/";
-    const method = c.req.method;
-    const body = method === "GET" || method === "HEAD" ? undefined : await c.req.arrayBuffer();
-    const headers = new Headers(c.req.raw.headers);
-    headers.set(API_BASE_HEADER, prefix);
-    return sub.fetch(new Request(url, { method, headers, body, signal: c.req.raw.signal }));
-  });
+      if (!handle) return c.json({ errors: ["the project directory is missing"] }, 409);
+      let sub: Hono;
+      if (handle.summary.isDefault) {
+        sub = defaultApi; // shares the default project's write locks with the legacy routes
+      } else {
+        let entry = subApps.get(pid);
+        if (!entry || entry.engine !== handle.engine || entry.dir !== handle.projectDir) {
+          entry = { engine: handle.engine, dir: handle.projectDir, app: buildGraphApi({ projectId: pid, projectDir: handle.projectDir, engine: handle.engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, library, automations, importFetch }) };
+          subApps.set(pid, entry);
+        }
+        sub = entry.app;
+      }
+      const base = `${apiPrefix}/${pid}`;
+      const url = new URL(c.req.url);
+      url.pathname = url.pathname.slice(base.length) || "/";
+      // v1 only: starting a graph that can execute on the host needs admin and an explicit opt-in
+      // (the CLI's --allow-host sends x-graphview-allow-host: 1, or the server sets GRAPHVIEW_HEADLESS_ALLOW_HOST=1).
+      // c.req.path is what Hono routed on (percent-decoded, dot segments resolved); url.pathname is not.
+      if (apiPrefix.startsWith("/api/v1") && c.req.method === "POST") {
+        const path = c.req.path.slice(base.length) || "/";
+        const admin = c.get("apiToken")?.scopes.includes("admin") ?? false;
+        const start = RUN_START_RE.exec(path);
+        if (start) {
+          const name = start[1]!;
+          if (NAME_RE.test(name)) {
+            const graph = await readJson<Graph>(join(handle.projectDir, ".graph", name, "graph.json")).catch(() => null);
+            const risky = graph ? hostRiskyNodeIds(graph) : [];
+            if (risky.length > 0) {
+              const allowHost = c.req.header("x-graphview-allow-host") === "1" || process.env.GRAPHVIEW_HEADLESS_ALLOW_HOST === "1";
+              if (!admin || !allowHost) return v1Error(c, 403, "forbidden", `starting this graph can run on the host (nodes: ${risky.join(", ")}); an admin token and an explicit allow-host opt-in are required`, { nodes: risky });
+            }
+          }
+        } else if (!admin && OTHER_HOST_EXEC_RE.test(path)) {
+          return v1Error(c, 403, "forbidden", "this route can execute on the host; an admin token is required");
+        }
+      }
+      const method = c.req.method;
+      const body = method === "GET" || method === "HEAD" ? undefined : await c.req.arrayBuffer();
+      const headers = new Headers(c.req.raw.headers);
+      headers.set(API_BASE_HEADER, base);
+      return sub.fetch(new Request(url, { method, headers, body, signal: c.req.raw.signal }));
+    });
+  };
+  forwardProjectApi("/api/projects");
+  forwardProjectApi("/api/v1/projects");
+
+  app.get("/api/v1/health", (c) => c.json({ status: "ok", apiVersion: 1, pkgVersion: PKG_VERSION }));
 
   // Providers, models and settings (only when the server was given a settings service).
   if (settingsApi) app.route("/api", settingsApi);
 
-  // Global skills live in the config dir; project skills are on the graph routers above.
-  app.route("/api", createGlobalSkillsApi(skills));
+  // Global skills live in the config dir, under /api/global. They must not share the
+  // legacy /api prefix: that is the default project's mount below, so /api/skills there
+  // means the default project's merged skills — mounting globals at /api shadowed it (Q-117).
+  app.route("/api/global", createGlobalSkillsApi(skills));
 
-  // Global library likewise; project library routes are on the graph routers above.
-  app.route("/api", createGlobalLibraryApi(library));
+  // Global library likewise (/api/global/library); project library routes are on the graph routers.
+  app.route("/api/global", createGlobalLibraryApi(library));
 
   // Legacy un-prefixed routes: the default project.
   app.route("/api", defaultApi);
@@ -1614,6 +1776,16 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   app.close = async () => { settingsApi?.dispose(); };
 
   if (staticDir && existsSync(staticDir)) {
+    // The service worker and manifest must revalidate on every load; the worker may control the whole origin.
+    app.use("/sw.js", async (c, next) => {
+      c.header("Cache-Control", "no-cache");
+      c.header("Service-Worker-Allowed", "/");
+      await next();
+    });
+    app.use("/manifest.webmanifest", async (c, next) => {
+      c.header("Cache-Control", "no-cache");
+      await next();
+    });
     // The SPA fallback is for client routes only: unmatched /api paths must 404 as JSON, not serve the app shell.
     const isApi = (path: string) => path === "/api" || path.startsWith("/api/");
     const files = serveStatic({ root: staticDir });

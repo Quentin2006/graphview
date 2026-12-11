@@ -1,0 +1,15 @@
+{
+  "name": "Duplicate connections",
+  "nodes": [
+    { "name": "Source", "type": "n8n-nodes-base.set", "parameters": {} },
+    { "name": "Target", "type": "n8n-nodes-base.set", "parameters": {} }
+  ],
+  "connections": {
+    "Source": {
+      "main": [[
+        { "node": "Target", "type": "main", "index": 0 },
+        { "node": "Target", "type": "main", "index": 0 }
+      ]]
+    }
+  }
+}

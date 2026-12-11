@@ -653,13 +653,13 @@ export function normalizeSegments(raw: unknown): RunSegment[] {
 }
 
 /** The still-open segment, if any. */
-export const openSegment = (rec: Pick<NodeRunRec, "segments">): RunSegment | undefined => rec.segments.find((s) => !s.endedAt);
+export const openSegment = (rec: Pick<NodeRunRec, "segments">): RunSegment | undefined => (rec.segments ?? []).find((s) => !s.endedAt);
 
 /** Start timing for the node's current attempt; a no-op while a segment is already open. */
 export function openSegmentFor(rec: NodeRunRec, at = new Date().toISOString()): void {
   if (openSegment(rec)) return;
   rec.startedAt ??= at;
-  rec.segments = [...rec.segments, { attempt: Math.max(1, rec.attempt), startedAt: at, conversationId: rec.conversationId }];
+  rec.segments = [...(rec.segments ?? []), { attempt: Math.max(1, rec.attempt), startedAt: at, conversationId: rec.conversationId }];
   if (rec.segments.length > MAX_NODE_SEGMENTS) {
     rec.segments = rec.segments.slice(-MAX_NODE_SEGMENTS);
     rec.segmentsTruncated = true;
@@ -668,7 +668,7 @@ export function openSegmentFor(rec: NodeRunRec, at = new Date().toISOString()): 
 
 /** Close the open segment with `endReason`; a skewed `at` before `startedAt` clamps to it (a 0ms bar, never a negative one). */
 export function closeSegment(rec: NodeRunRec, endReason: NonNullable<RunSegment["endReason"]>, at = new Date().toISOString()): void {
-  rec.segments = rec.segments.map((s) => (!s.endedAt
+  rec.segments = (rec.segments ?? []).map((s) => (!s.endedAt
     ? { ...s, endedAt: at < s.startedAt ? s.startedAt : at, endReason, conversationId: s.conversationId ?? rec.conversationId }
     : s));
 }

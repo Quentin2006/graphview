@@ -600,8 +600,12 @@ setTimeout(() => process.exit(0), 500);
       "rm -rf x", "rm -fr x", "rm -r -f x", "rm -f -r x", "rm -Rf x", "rm -fR x",
       "rm --recursive --force x", "rm --force --recursive x", "rm -r --force x", "rm --recursive -f x",
       "rm -rfx y", "rm x -r -f", "sudo rm -r -f x", "/bin/rm -rf x", 'bash -c "rm -r -f x"',
+      // A leading backslash only quotes the word; the base still ran \rm.
+      "\\rm -rf x", "sudo \\rm -r -f x", "command \\rm -rf x", "env X=1 \\rm -rf x",
+      // GNU long-option prefixes: --r/--rec mean --recursive, --f/--for mean --force.
+      "rm --recurs --forc x", "rm --r --f x", "rm --rec --for x",
     ]) expect(classify(cmd).hold, cmd).toBe(true);
-    for (const cmd of ["rm x", "rm -r x", "rm -f x", "rm -i x", "rmdir -rf x", "grep -rn foo ."])
+    for (const cmd of ["rm x", "rm -r x", "rm -f x", "rm -i x", "rmdir -rf x", "grep -rn foo .", "rm --re x", "rm --fo x"])
       expect(classify(cmd).hold, cmd).toBeUndefined();
     // -- ends the flags: what follows are operands, not a force/recursive pair.
     expect(classify("rm -- x -rf").hold).toBeUndefined();

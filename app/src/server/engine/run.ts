@@ -822,20 +822,22 @@ const cdThenWrite = (command: string): boolean => {
 };
 const HOLD = /curl[^|;&]*\|\s*(sudo\s+)?(ba)?sh\b|wget[^|;&]*\|\s*(ba)?sh\b|\bnpm\s+publish\b/;
 // Recursive-force rm is held however the flags are split, ordered or spelled: `rm -rf`, `rm -r -f`,
-// `rm -Rf`, `rm -rfx`, `rm --recursive --force`. Words after `--` are operands, not flags.
+// `rm -Rf`, `rm -rfx`, `rm --recursive --force`, `rm --rec --for`. Words after `--` are operands, not flags.
 function rmRecursiveForce(command: string): boolean {
   // Wrappers are separators too, so `(rm …)`, `$(rm …)`, `{rm …}` and backticks are scanned inside;
   // a redirection ends the flag token it is glued to, so `rm -rf>log` reads as `rm -rf` + redirect.
   return command.replace(/[<>]+&?/g, " ").split(/[;&|\n(){}`]/).some((segment) => {
-    const words = segment.trim().split(/\s+/).filter(Boolean);
+    const words = segment.trim().split(/\s+/).filter(Boolean).map((w) => w.replace(/^\\/, ""));
     const at = words.findIndex((w) => /^(?:.*\/)?rm$/.test(w));
     if (at < 0) return false;
     let recursive = false;
     let force = false;
     for (const w of words.slice(at + 1)) {
       if (w === "--") break;
-      if (w === "--recursive") recursive = true;
-      else if (w === "--force") force = true;
+      // GNU getopt_long accepts any unambiguous prefix, so `--r`/`--rec` mean --recursive and
+      // `--f`/`--for` mean --force. Both are unambiguous among rm's long options.
+      if (w.length > 2 && "--recursive".startsWith(w)) recursive = true;
+      else if (w.length > 2 && "--force".startsWith(w)) force = true;
       else if (/^-[A-Za-z]+$/.test(w)) {
         if (/[rR]/.test(w)) recursive = true;
         if (w.includes("f")) force = true;

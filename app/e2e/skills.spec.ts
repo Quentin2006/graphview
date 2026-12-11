@@ -22,23 +22,23 @@ test("global skill create/edit/delete and project scope are durable", async ({ p
   await selectGraph(page, projectId, graph);
 
   // UI-created/edit/deleted global skill lifecycle.
-  await api.json("/api/skills/qa-global", init("PUT", skill("qa-global", "Global v1")));
-  await expect.poll(async () => (await api.json<Array<{ name: string }>>("/api/skills")).some((s) => s.name === "qa-global")).toBe(true);
+  await api.json("/api/global/skills/qa-global", init("PUT", skill("qa-global", "Global v1")));
+  await expect.poll(async () => (await api.json<Array<{ name: string }>>("/api/global/skills")).some((s) => s.name === "qa-global")).toBe(true);
 
-  await api.json("/api/skills/qa-global", init("PUT", skill("qa-global", "Global v2 edited")));
-  await expect.poll(async () => (await api.json<Array<{ name: string; content: string }>>("/api/skills")).find((s) => s.name === "qa-global")?.content).toBe("Global v2 edited");
+  await api.json("/api/global/skills/qa-global", init("PUT", skill("qa-global", "Global v2 edited")));
+  await expect.poll(async () => (await api.json<Array<{ name: string; content: string }>>("/api/global/skills")).find((s) => s.name === "qa-global")?.content).toBe("Global v2 edited");
 
   await api.json(`${project}/skills/qa-project`, init("PUT", skill("qa-project", "Project only")));
   expect((await api.json<Array<{ name: string }>>(`${project}/skills/project`)).map((s) => s.name)).toContain("qa-project");
-  expect((await api.json<Array<{ name: string }>>("/api/skills")).map((s) => s.name)).not.toContain("qa-project");
+  expect((await api.json<Array<{ name: string }>>("/api/global/skills")).map((s) => s.name)).not.toContain("qa-project");
 
-  expect((await api.json<Array<{ name: string; content: string }>>("/api/skills")).find((s) => s.name === "qa-global")?.content).toBe("Global v2 edited");
+  expect((await api.json<Array<{ name: string; content: string }>>("/api/global/skills")).find((s) => s.name === "qa-global")?.content).toBe("Global v2 edited");
   await restartServer();
-  expect((await api.json<Array<{ name: string; content: string }>>("/api/skills")).find((s) => s.name === "qa-global")?.content).toBe("Global v2 edited");
+  expect((await api.json<Array<{ name: string; content: string }>>("/api/global/skills")).find((s) => s.name === "qa-global")?.content).toBe("Global v2 edited");
   expect((await api.json<Array<{ name: string }>>(`${project}/skills/project`)).map((s) => s.name)).toContain("qa-project");
 
-  await api.json("/api/skills/qa-global", init("DELETE"));
-  await expect.poll(async () => (await api.json<Array<{ name: string }>>("/api/skills")).some((s) => s.name === "qa-global")).toBe(false);
+  await api.json("/api/global/skills/qa-global", init("DELETE"));
+  await expect.poll(async () => (await api.json<Array<{ name: string }>>("/api/global/skills")).some((s) => s.name === "qa-global")).toBe(false);
 });
 
 test("Architect mention completion and approve/reject decisions enforce scope", async ({ page, api, createGraph, scratchRoot }) => {
@@ -73,6 +73,6 @@ test("Architect mention completion and approve/reject decisions enforce scope", 
   await rejectedCard.getByRole("button", { name: "Reject" }).click();
 
   expect((await api.json<Array<{ name: string }>>(`${project}/skills/project`)).map((s) => s.name)).toContain("qa-approved");
-  expect((await api.json<Array<{ name: string }>>("/api/skills")).map((s) => s.name)).not.toContain("qa-approved");
-  expect((await api.json<Array<{ name: string }>>("/api/skills")).map((s) => s.name)).not.toContain("qa-rejected");
+  expect((await api.json<Array<{ name: string }>>("/api/global/skills")).map((s) => s.name)).not.toContain("qa-approved");
+  expect((await api.json<Array<{ name: string }>>("/api/global/skills")).map((s) => s.name)).not.toContain("qa-rejected");
 });

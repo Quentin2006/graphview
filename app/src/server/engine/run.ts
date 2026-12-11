@@ -4,7 +4,7 @@
 import { spawn } from "node:child_process";
 import { constants, existsSync, lstatSync, realpathSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readFile, readlink, readdir, rm, writeFile } from "node:fs/promises";
-import { join, resolve, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { withoutAbortSignal, type Context } from "@earendil-works/chord/context";
 import { arr, bool, num, obj, opt, str, union } from "@earendil-works/pi-schema";
 import {
@@ -870,6 +870,12 @@ function baseNodePrompt(node: GraphNode, workspaceDir?: string, container = fals
   const where = workspaceDir
     ? `- Work only in your workspace folder: \`${workspaceDir}\`. Write the files in your output contract there and keep your changes to them: other nodes work in their own workspaces.`
     : "- Work in the shared project folder. Write the files in your output contract and keep your changes to them: other nodes work in the same folder.";
+  // A lane node only gets the refs folder when it was granted; citing the relative path there would
+  // name a folder its clone does not have. Host nodes still share the project checkout.
+  const refsPath = refsDir ? `${refsDir}/` : workspaceDir ? undefined : ".graph/<graph>/refs/";
+  const refsNote = refsPath
+    ? `- Your read tool can open image files (png, jpeg, webp, gif) when your model supports images. Reference screenshots named in your task are under ${refsPath}; look at them and compare your result to them when relevant. If you cannot see images, rely on the written description in your task.`
+    : "";
   return `${node.prompt}
 
 # Graphview node rules (fixed)
@@ -885,7 +891,16 @@ ${container ? `
 - Serve web apps on 0.0.0.0 and one of the published container ports: 3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888. Host ports are assigned dynamically and read from inspection.` : `- NEVER run git commit, push, pull, reset, checkout, switch, branch, merge, tag, cherry-pick, revert, stash, am, apply, gc, prune, reflog, clean, worktree or update-ref: the user owns git history. Blocked commands return an error.
 - Commands that touch shared state (install, test, build, migrate, docker) wait for a lock and run one at a time per graph.`}
 - The user may send you steering messages mid-task (they start with "${STEER_PREFIX.trim()}"): read them, adapt your plan, and still finish with submit_output.
-- Your read tool can open image files (png, jpeg, webp, gif) when your model supports images. Reference screenshots named in your task are under ${refsDir ? `${refsDir}/` : ".graph/<graph>/refs/"}; look at them and compare your result to them when relevant. If you cannot see images, rely on the written description in your task.`;
+${refsNote}`;
+}
+
+/** Prompt for the milestone merge resolver, which runs in a worktree under the data dir (never the host checkout). */
+export function milestoneResolverInstructions(node: GraphNode, dir: string, refsDir: string | undefined): string {
+  return `${baseNodePrompt(node, dir, false, refsDir)}
+# Milestone merge resolver rules
+- The engine parked a conflicted merge of an incoming graph branch into the graph branch in this resolver workspace. Repair the conflicted files with read/write/edit/bash; keep changes limited to the files listed in your first message.
+- NEVER run git commit, git merge --continue, checkout, branch or worktree commands: submitting commits the pending merge for you and publishes it to the graph branch.
+- Call submit_output(files, summary) to finish this resolver phase. Afterwards Graphview restarts this milestone to review the updated graph diff in a new message.`;
 }
 
 /** The node's first message: its input contract, upstream summaries, and repair notes on a retry. */
@@ -1209,12 +1224,14 @@ export function createRunEngine(opts: RunEngineOptions): {
   const projectRoot = canonicalMountPath(projectDir);
   /**
    * Applied reference screenshots: node file tools and lane containers get this folder, read-only.
-   * Canonicalised and confined to the project: a symlinked refs folder must never widen the read roots,
-   * and a symlinked project must still be cited at the path the container mounts.
+   * Canonicalised and confined to the graph's own folder (matching saveRefs): a symlinked refs folder
+   * must never widen the read roots beyond `.graph/<graph>/refs`, and a symlinked project must still
+   * be cited at the path the container mounts.
    */
   const refsDir = (name: string): string | undefined => {
-    const refs = canonicalMountPath(join(projectRoot, ".graph", name, "refs"));
-    return refs === projectRoot || refs.startsWith(projectRoot + sep) ? refs : undefined;
+    const graphDir = canonicalMountPath(join(projectRoot, ".graph", name));
+    const refs = canonicalMountPath(join(graphDir, "refs"));
+    return graphDir.startsWith(projectRoot + sep) && dirname(refs) === graphDir ? refs : undefined;
   };
   /** graph.json with the removed fields (parallelCap, maxAttempts, review, milestone.approve/scope) silently dropped. */
   const readGraph = async (name: string): Promise<Graph | null> => {
@@ -3974,14 +3991,6 @@ export function createRunEngine(opts: RunEngineOptions): {
   const milestoneResolverNote = (s: NonNullable<NodeRunRec["milestoneResolver"]>): string =>
     `Merging ${s.head} into ${s.target} conflicted in: ${s.files.join(", ")}. Resolve every conflict in this resolver workspace (${s.dir}) so each conflicted file holds the correct merged content, then call submit_output. Leave the resolved tree uncommitted — do not run git commit or git merge --continue; submitting commits the pending merge for you.`;
 
-  function milestoneResolverInstructions(node: GraphNode, dir: string): string {
-    return `${baseNodePrompt(node, dir)}
-# Milestone merge resolver rules
-- The engine parked a conflicted merge of an incoming graph branch into the graph branch in this resolver workspace. Repair the conflicted files with read/write/edit/bash; keep changes limited to the files listed in your first message.
-- NEVER run git commit, git merge --continue, checkout, branch or worktree commands: submitting commits the pending merge for you and publishes it to the graph branch.
-- Call submit_output(files, summary) to finish this resolver phase. Afterwards Graphview restarts this milestone to review the updated graph diff in a new message.`;
-  }
-
   function milestoneResolverMessage(graph: Graph, node: GraphNode, s: NonNullable<NodeRunRec["milestoneResolver"]>, attempt: number): string {
     return `Node "${node.id}" — ${node.title} — of graph "${graph.name}" — Milestone merge resolver. This is run ${attempt}.
 
@@ -4069,7 +4078,7 @@ Do the work now.`;
         r.workspaceDir = dir;
       }, ctx);
       await startConversation(name, nodeId, runTaskId, {
-        instructions: milestoneResolverInstructions(node, dir),
+        instructions: milestoneResolverInstructions(node, dir, refsDir(name)),
         firstMessage: milestoneResolverMessage(graph, node, state, rec.attempt),
         resumeMessage: `[Graphview] ${milestoneResolverNote(state)}`,
       });
@@ -4105,7 +4114,7 @@ Do the work now.`;
           r.workspaceDir = parked.dir;
         }, ctx);
         await startConversation(name, nodeId, runTaskId, {
-          instructions: milestoneResolverInstructions(node, parked.dir),
+          instructions: milestoneResolverInstructions(node, parked.dir, refsDir(name)),
           firstMessage: milestoneResolverMessage(graph, node, parked, rec.attempt),
           resumeMessage: `[Graphview] ${milestoneResolverNote(parked)}`,
         });

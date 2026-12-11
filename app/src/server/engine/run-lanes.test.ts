@@ -235,7 +235,7 @@ describe("lane engine", () => {
     expect(roots.writeRoots.some((r) => r === refs || r.startsWith(refs + "/"))).toBe(false);
     await expect(resolveInRoots(roots.readRoots, join(refs, "shot-1.png"))).resolves.toBe(join(refs, "shot-1.png"));
     // The lane container bind-mounts the refs folder read-only at the same project path.
-    const run = fake.calls.find((c) => c[0] === "run")!;
+    const run = fake.calls.find((c) => c[0] === "run" && c.some((a) => a.includes(`${refs}:${refs}`)))!;
     expect(run).toContain(`${refs}:${refs}:ro`);
   }, 90_000);
 
@@ -277,6 +277,22 @@ describe("lane engine", () => {
     await expect(resolveInRoots(roots.readRoots, join(secrets, "id_rsa"))).rejects.toBeInstanceOf(ConfineError);
   }, 90_000);
 
+  it("never follows a refs symlink to the project root or another project folder", async () => {
+    await setup({ name: "g", goal: "refs escape inside project", version: 1, edges: [], nodes: [
+      node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"]),
+    ] });
+    writeFileSync(join(dir, ".env"), "SECRET=1");
+    symlinkSync(dir, join(dir, ".graph", "g", "refs"));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    const roots = getNodeFileRoots(done.nodes.a.conversationId!)!;
+    // The project root (and anything below it) must not become a read root.
+    expect(roots.readRoots).not.toContain(dir);
+    expect(roots.readRoots.some((r) => r === dir || r.startsWith(dir + "/"))).toBe(false);
+    await expect(resolveInRoots(roots.readRoots, join(dir, ".env"))).rejects.toBeInstanceOf(ConfineError);
+    await expect(resolveInRoots(roots.readRoots, join(dir, ".git", "config"))).rejects.toBeInstanceOf(ConfineError);
+  }, 90_000);
+
   it("cites and mounts the refs folder at the canonical project path when the project is a symlink", async () => {
     const fake = await setup({ name: "g", goal: "refs symlink", version: 1, edges: [], nodes: [
       node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"]),
@@ -289,7 +305,7 @@ describe("lane engine", () => {
     const roots = getNodeFileRoots(done.nodes.a.conversationId!)!;
     expect(roots.readRoots).toContain(refs);
     expect(roots.readRoots.some((r) => r.includes("gv-lanes-link-"))).toBe(false);
-    const run = fake.calls.find((c) => c[0] === "run")!;
+    const run = fake.calls.find((c) => c[0] === "run" && c.some((a) => a.includes(`${refs}:${refs}`)))!;
     expect(run).toContain(`${refs}:${refs}:ro`);
   }, 90_000);
 
@@ -304,7 +320,7 @@ describe("lane engine", () => {
     const done = await waitDone("g");
     // A ro refs mount appended next to the declared rw one would make the lane refuse to start.
     expect(done.nodes.a.status).toBe("done");
-    const run = fake.calls.find((c) => c[0] === "run")!;
+    const run = fake.calls.find((c) => c[0] === "run" && c.some((a) => a.includes(`${refs}:${refs}`)))!;
     expect(run.filter((arg) => arg.includes(`${refs}:${refs}`))).toEqual([`${refs}:${refs}:rw`]);
   }, 90_000);
 

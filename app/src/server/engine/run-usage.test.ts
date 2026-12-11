@@ -180,6 +180,30 @@ describe("token usage mirror", () => {
     expect(again?.notes?.filter((n) => n.startsWith("Token budget stop reached:"))).toHaveLength(1);
   }, 60_000);
 
+  it("raising or disabling tokenStopAt releases the latched stop", async () => {
+    await setup(graphOf([
+      agent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]),
+      agent("b", "WRITE b.txt|B; SUBMIT", ["b.txt"]),
+    ], { parallelCap: 1, tokenStopAt: 1 }));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const paused = await until("run paused by token budget", async () => {
+      const v = await view("g");
+      return v?.status === "paused" ? v : null;
+    });
+    expect(paused.budget).toBe("stop");
+
+    // Raising the limit above the mirrored total: the latch belongs to the old limit.
+    setRunSettings({ tokenStopAt: (paused.nodes.a.usage?.totalTokens ?? 1) + 1 });
+    expect((await view("g"))?.budget).toBeUndefined();
+
+    // Disabling it and running to completion must not report a stop either.
+    setRunSettings({ tokenStopAt: 0 });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.status).toBe("done");
+    expect(done.budget).toBeUndefined();
+  }, 60_000);
+
   it("refreshing unchanged usage opens no commit per node (pauseRun refreshes all nodes)", async () => {
     // Seed a running doc whose nodes' usage mirror already equals archived + their
     // (absent) conversation snapshots, before any engine owns the storage.

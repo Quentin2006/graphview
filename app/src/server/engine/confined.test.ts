@@ -135,6 +135,52 @@ describe("Architect tool confinement", () => {
     }
   }, 30_000);
 
+  // Regression (Q-165): dirListing must read from the pinned handle, not re-open the path —
+  // a subdir swapped for an outside symlink must never list the outside directory's names.
+  it("never lists outside names when a subdir is swapped for a symlink mid-read", async () => {
+    if (process.platform !== "linux") return; // fd-based listing is Linux-only; other platforms keep the path fallback
+    const ws = mkdtempSync(join(tmpdir(), "graphview-confined-listing-ws-"));
+    const outside = mkdtempSync(join(tmpdir(), "graphview-confined-listing-out-"));
+    mkdirSync(join(ws, "sub"));
+    writeFileSync(join(ws, "sub", "inside-name.txt"), "INSIDE\n");
+    writeFileSync(join(outside, "outside-secret-name.txt"), "OUTSIDE\n");
+    const sub = join(ws, "sub");
+    const parked = join(ws, "parked-sub");
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    let stop = false;
+    const swapper = (async () => {
+      while (!stop) {
+        try {
+          await sleep(2);
+          await rename(sub, parked);
+          await symlink(outside, sub, "dir");
+          await sleep(2);
+          await unlink(sub);
+          await rename(parked, sub);
+        } catch { /* inverse steps still run on the next pass */ }
+      }
+    })();
+    try {
+      const seen: string[] = [];
+      const pending: Promise<void>[] = [];
+      const until = Date.now() + 2000;
+      while (Date.now() < until) {
+        pending.push(readFileTool(ws, "sub")
+          .then((t) => { seen.push(t); })
+          .catch((e: Error) => { seen.push(e.message); }));
+        await sleep(1);
+      }
+      await Promise.all(pending);
+      expect(seen.some((s) => s.includes("outside-secret-name"))).toBe(false);
+      expect(seen.some((s) => s.includes("inside-name.txt"))).toBe(true);
+    } finally {
+      stop = true;
+      await swapper;
+      await unlink(sub).catch(() => {});
+      await rename(parked, sub).catch(() => {});
+    }
+  }, 30_000);
+
   // Regression (Q-165 review): a restart after an in-root symlink must not hand back the
   // pre-symlink directory handle just because the resolved and walked segment counts match.
   it("follows an in-root symlink to a sibling file and keeps trailing segments", async () => {

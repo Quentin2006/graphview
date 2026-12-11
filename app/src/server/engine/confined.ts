@@ -65,12 +65,14 @@ async function suggestNearestScored(root: string, wanted: string): Promise<{ c: 
   try { for (const f of (await listProjectFiles(rootReal)).files) cands.add(f.split(sep).join("/")); } catch { /* fall through to parent listing */ }
   const parent = dirname(want);
   try {
-    // Same confinement rule as resolveInside: a symlinked parent escaping the root is never listed.
-    const realParent = await realpath(parent === "." ? rootReal : join(rootReal, parent));
-    if (inside(rootReal, realParent)) {
-      for (const e of await readdir(realParent, { withFileTypes: true }))
+    // Pinned open of the parent: a symlinked parent escaping the root is never listed, and a
+    // directory swapped after the check cannot redirect the listing outside.
+    const segs = parent === "." ? [] : parent.split("/").filter((s) => s !== "" && s !== ".");
+    const { fh } = await openConfinedFile([rootReal], segs);
+    try {
+      for (const e of await readdir(fdDir(fh, join(rootReal, ...segs)), { withFileTypes: true }))
         cands.add(parent === "." ? e.name : `${parent}/${e.name}`);
-    }
+    } finally { await fh.close().catch(() => {}); }
   } catch { /* parent itself may be missing; project files above still cover it */ }
   const scored = [...cands]
     .map((c) => ({ c, s: pathScore(want, c) }))
@@ -100,17 +102,22 @@ function fmtSize(n: number): string {
   return n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KiB` : `${(n / 1024 / 1024).toFixed(1)} MiB`;
 }
 
+/** Directory to pass to readdir/lstat for an already-open handle: on Linux the pinned fd itself, else the path. */
+const fdDir = (fh: FileHandle, fallback: string): string =>
+  process.platform === "linux" ? `/proc/self/fd/${fh.fd}` : fallback;
+
 /** Directory listing returned instead of an error when `read` is pointed at a directory. Names only from lstat (no symlink following). */
-async function dirListing(abs: string, rel: string): Promise<string> {
+async function dirListing(fh: FileHandle, abs: string, rel: string): Promise<string> {
   let entries;
-  try { entries = await readdir(abs, { withFileTypes: true }); } catch { return `"${rel}" is a directory (listing unavailable)`; }
+  const dir = fdDir(fh, abs);
+  try { entries = await readdir(dir, { withFileTypes: true }); } catch { return `"${rel}" is a directory (listing unavailable)`; }
   entries.sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name));
   const MAX = 100;
   const rows: string[] = [];
   for (const e of entries.slice(0, MAX)) {
     let kind = "file";
     try {
-      const st = await lstat(join(abs, e.name));
+      const st = await lstat(join(dir, e.name));
       kind = st.isDirectory() ? "directory" : st.isSymbolicLink() ? "symlink" : st.isFile() ? fmtSize(st.size) : "special file";
     } catch { kind = "broken symlink"; }
     rows.push(`- ${e.name}${kind === "directory" ? "/" : ""} (${kind})`);
@@ -366,7 +373,7 @@ export async function nodeReadFile(conversationId: number, p: string, offset?: n
   let text: string;
   try {
     const st = await fh.stat();
-    if (st.isDirectory()) return dirListing(join(root, ...segments), p);
+    if (st.isDirectory()) return await dirListing(fh, join(root, ...segments), p);
     if (!st.isFile()) throw new ConfineError(`"${p}" is not a regular file`);
     if (await looksBinary(fh)) throw new ConfineError(`"${p}" looks like a binary file`);
     text = (await readHandle(fh, 4_000_000)).toString("utf8");
@@ -476,7 +483,7 @@ export async function readFileTool(projectDir: string, p: string, offset?: numbe
   let text: string;
   try {
     const st = await fh.stat();
-    if (st.isDirectory()) return dirListing(join(projectDir, rel), rel);
+    if (st.isDirectory()) return await dirListing(fh, join(projectDir, rel), rel);
     if (!st.isFile()) throw new ConfineError(`"${rel}" is not a regular file`);
     if (await looksBinary(fh)) throw new ConfineError(`"${rel}" looks like a binary file`);
     text = (await readHandle(fh, 4_000_000)).toString("utf8");
@@ -518,8 +525,13 @@ export async function listProjectFiles(projectDir: string, walkMax: number = run
     files = [];
     const walk = async (dir: string): Promise<void> => {
       if (files.length >= MAX_WALK) { truncated = true; return; }
+      // Pinned open per directory: a subdir swapped for an outside symlink is never walked into.
+      let fh;
+      try { ({ fh } = await openConfinedFile([root], dir ? dir.split("/") : [])); } catch { return; }
       let entries;
-      try { entries = await readdir(join(root, dir), { withFileTypes: true }); } catch { return; }
+      try { entries = await readdir(fdDir(fh, join(root, dir)), { withFileTypes: true }); }
+      catch { return; }
+      finally { await fh.close().catch(() => {}); }
       entries.sort((a, b) => a.name.localeCompare(b.name));
       for (const e of entries) {
         const rel = dir ? `${dir}/${e.name}` : e.name;

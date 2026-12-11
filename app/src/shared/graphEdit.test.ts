@@ -14,13 +14,13 @@ const graph = (nodes: GraphNode[], edges: GraphEdge[] = []): Graph => ({ name: "
 describe("minimalNode", () => {
   it("builds validator-satisfying defaults for every kind", () => {
     const g = graph([]);
-    for (const kind of ["agent", "milestone"] as const) {
+    for (const kind of ["agent", "milestone", "subgraph"] as const) {
       const r = addNode(g, minimalNode(kind, `${kind}-1`));
       expect(r.errors).toEqual([]);
     }
     // a condition needs an incoming edge, a join needs parents (branches of a fork group)
     expect(addNode(g, minimalNode("condition", "c")).errors).toEqual([
-      'node "c": a condition needs an incoming edge from an agent or another condition',
+      'node "c": a condition needs an incoming edge from an agent, another condition or a subgraph',
     ]);
     expect(addNode(g, minimalNode("join", "j")).errors).toEqual(['node "j": a join must have parents (branches of a fork group)']);
     const withAgent = addNode(addNode(g, minimalNode("condition", "c")).graph, minimalNode("agent", "a"));
@@ -29,6 +29,9 @@ describe("minimalNode", () => {
     expect(minimalNode("condition", "c").condition?.routes).toHaveLength(2);
     expect(minimalNode("join", "j").join).toEqual({ mode: "merge-all" });
     expect(minimalNode("milestone", "m").output.files).toEqual([]);
+    const sg = minimalNode("subgraph", "s");
+    expect(sg.subgraph?.exits).toEqual([{ node: "step" }]);
+    expect(sg.output.files).toEqual(sg.subgraph?.graph.nodes[0]?.output.files);
   });
 });
 

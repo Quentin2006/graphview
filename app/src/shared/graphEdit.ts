@@ -32,7 +32,8 @@ export function uniqueNodeId(g: Graph, base: string): string {
 }
 
 /** Validator-satisfying defaults for a new node: agent (placeholder prompt + <id>.out),
- *  condition (two routes), join (merge-all) and milestone (no outputs). */
+ *  condition (two routes), join (merge-all), subgraph (one child agent as its exit) and
+ *  milestone (no outputs). */
 export function minimalNode(kind: NodeKind, id: string): GraphNode {
   const node: GraphNode = { id, title: id, prompt: "", kind, input: { files: [] }, output: { files: [], summary: true } };
   if (kind === "agent") return { ...node, prompt: `Describe what "${id}" should do.`, output: { files: [`${id}.out`], summary: true } };
@@ -47,6 +48,15 @@ export function minimalNode(kind: NodeKind, id: string): GraphNode {
       },
     };
   if (kind === "join") return { ...node, join: { mode: "merge-all" } };
+  if (kind === "subgraph") {
+    const child = minimalNode("agent", "step");
+    return {
+      ...node,
+      // the subgraph's outputs must cover what its exits write
+      output: { files: child.output.files, summary: true },
+      subgraph: { graph: { name: id, goal: "", version: 1, nodes: [child], edges: [] }, exits: [{ node: child.id }] },
+    };
+  }
   return node; // milestone
 }
 

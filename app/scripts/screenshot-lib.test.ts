@@ -38,7 +38,7 @@ async function closedPort(): Promise<number> {
 
 describe("waitForServer", () => {
   it("resolves once the server answers", async () => {
-    await expect(waitForServer(await serve(), alive, 5, 5)).resolves.toBeUndefined();
+    await expect(waitForServer(await serve(), alive, 5, 5, 20)).resolves.toBeUndefined();
   });
 
   it("rejects when nothing answers", async () => {
@@ -56,7 +56,17 @@ describe("waitForServer", () => {
     let exitCode: number | null = null;
     const child = { get exitCode() { return exitCode; } };
     setTimeout(() => { exitCode = 1; }, 2);
-    await expect(waitForServer(url, child, 5, 10)).rejects.toThrow("server exited (1)");
+    await expect(waitForServer(url, child, 5, 10, 100)).rejects.toThrow("server exited (1)");
+  });
+
+  it("rejects when a foreign listener answers and the child exits after the old fixed pause", async () => {
+    // A real EADDRINUSE exit takes ~368ms; the child here exits after 40ms,
+    // which the previous short fixed grace would have trusted the port before.
+    const url = await serve();
+    let exitCode: number | null = null;
+    const child = { get exitCode() { return exitCode; } };
+    setTimeout(() => { exitCode = 1; }, 40);
+    await expect(waitForServer(url, child, 5, 10, 200)).rejects.toThrow("server exited (1)");
   });
 });
 

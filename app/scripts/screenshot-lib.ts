@@ -2,6 +2,10 @@
 import { closeSync, copyFileSync, existsSync, fsyncSync, openSync, renameSync, rmSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
+// A child that lost the port to another listener takes a few hundred ms to
+// exit (measured ~368ms for EADDRINUSE), so a fixed short pause is not enough.
+export const ANSWER_GRACE_MS = 2000;
+
 // Waits for the server to answer. Fails when it never does, or when the child
 // exits first (e.g. EADDRINUSE because something else already owns the port).
 export async function waitForServer(
@@ -9,12 +13,17 @@ export async function waitForServer(
   child: { exitCode: number | null },
   attempts = 50,
   delayMs = 100,
+  answerGraceMs = ANSWER_GRACE_MS,
 ): Promise<void> {
   for (let i = 0; i < attempts; i++) {
     const answered = await fetch(url).then((r) => r.ok, () => false);
     if (answered) {
-      // Give a failed bind a moment to surface before trusting the port.
-      await new Promise((r) => setTimeout(r, delayMs));
+      // The port may belong to another process while our child is still dying
+      // from EADDRINUSE, so only trust it once the child has survived the grace.
+      const deadline = Date.now() + answerGraceMs;
+      while (child.exitCode === null && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
       if (child.exitCode !== null) throw new Error(`server exited (${child.exitCode}) before answering ${url}`);
       return;
     }

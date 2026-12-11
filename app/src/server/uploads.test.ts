@@ -685,6 +685,9 @@ describe("prompts", () => {
     const p = nodePrompt({ id: "a", title: "A", prompt: "do it", input: { files: [] }, output: { files: ["x"], summary: true } });
     expect(p).toMatch(/read tool can open image files/);
     expect(p).toContain(".graph/<graph>/refs/");
+    // In a real graph the node gets the absolute refs folder, since it runs in a lane clone.
+    const abs = nodePrompt({ id: "a", title: "A", prompt: "do it", input: { files: [] }, output: { files: ["x"], summary: true } }, undefined, "/home/user/project/.graph/g/refs");
+    expect(abs).toContain("/home/user/project/.graph/g/refs/");
   });
 });
 

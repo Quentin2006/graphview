@@ -327,7 +327,7 @@ async function applyProposalLocked(
   }
   if (meta && engine) {
     let message = `Proposal saved as v${graph.version}. Review your git diff and commit when you're ready.`;
-    if (refs?.saved.length) message += ` Reference screenshots are in the project: ${refs.saved.join(", ")}.`;
+    if (refs?.saved.length) message += ` Reference screenshots are in the project: ${refs.saved.map((r) => join(projectDir, r)).join(", ")}. Cite those absolute paths in node prompts: nodes run in lane clones, not the project folder.`;
     if (refs?.problems.length) message += ` Some screenshots could not be saved (${refs.problems.join("; ")}); the node prompts must then describe them in words.`;
     await engine.note(meta.conversationId, message).catch(() => {});
   }
@@ -437,7 +437,7 @@ async function attachUploads(projectDir: string, name: string, meta: ArchitectMe
     const base = att.name.replace(/\.[a-z]+$/, "");
     await engine.note(
       meta.conversationId,
-      `Screenshot ${base} is attached below. After the user applies a proposal it is saved at .graph/${name}/refs/${att.name} in the project; node agents can look at image files with their read tool when their model supports images, so cite that path in the prompts of the nodes that build or verify the UI, AND still transcribe the key details in words.`,
+      `Screenshot ${base} is attached below. After the user applies a proposal it is saved at .graph/${name}/refs/${att.name} in the project (absolute: ${join(projectDir, ".graph", name, "refs", att.name)}); node agents can look at image files with their read tool when their model supports images, so cite the absolute path in the prompts of the nodes that build or verify the UI, AND still transcribe the key details in words.`,
     ).catch(() => {});
   }
   return { meta: next, images };

@@ -213,6 +213,24 @@ describe("lane engine", () => {
     setNodeFileRoots(42, undefined);
   }, 90_000);
 
+  it("makes applied reference screenshots readable from a lane node and mounts them read-only", async () => {
+    const fake = await setup({ name: "g", goal: "refs", version: 1, edges: [], nodes: [
+      node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"]),
+    ] });
+    const refs = join(dir, ".graph", "g", "refs");
+    mkdirSync(refs, { recursive: true });
+    writeFileSync(join(refs, "shot-1.png"), "screenshot bytes");
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    const convId = done.nodes.a.conversationId!;
+    const roots = getNodeFileRoots(convId)!;
+    expect(roots.readRoots).toContain(refs);
+    await expect(resolveInRoots(roots.readRoots, join(refs, "shot-1.png"))).resolves.toBe(join(refs, "shot-1.png"));
+    // The lane container bind-mounts the refs folder read-only at the same project path.
+    const run = fake.calls.find((c) => c[0] === "run")!;
+    expect(run).toContain(`${refs}:${refs}:ro`);
+  }, 90_000);
+
   it("releases a node conversation's file roots when the run is retired", async () => {
     await setup({ name: "g", goal: "roots lifecycle", version: 1, edges: [], nodes: [
       node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"]),

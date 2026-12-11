@@ -842,10 +842,10 @@ export function classify(command: string): Classified {
 
 // ---- prompts ------------------------------------------------------------------------
 
-export function nodePrompt(node: GraphNode, workspaceDir?: string): string {
+export function nodePrompt(node: GraphNode, workspaceDir?: string, refsDir?: string): string {
   const kind = nodeKind(node);
   const container = nodeIsolation(node) === "container";
-  const base = baseNodePrompt(node, workspaceDir, container);
+  const base = baseNodePrompt(node, workspaceDir, container, refsDir);
   if (kind === "join") return joinInstructions(node, base);
   if (kind === "milestone") return graphPrInstructions(base);
   if (kind === "condition") return [node.prompt, routeInstructions(node)].filter(Boolean).join("\n\n");
@@ -865,7 +865,7 @@ ${parts.join("\n\n")}`;
 }
 
 /** Shared rules for every kind; kind-specific rules are appended by nodePrompt. */
-function baseNodePrompt(node: GraphNode, workspaceDir?: string, container = false): string {
+function baseNodePrompt(node: GraphNode, workspaceDir?: string, container = false, refsDir?: string): string {
   const where = workspaceDir
     ? `- Work only in your workspace folder: \`${workspaceDir}\`. Write the files in your output contract there and keep your changes to them: other nodes work in their own workspaces.`
     : "- Work in the shared project folder. Write the files in your output contract and keep your changes to them: other nodes work in the same folder.";
@@ -884,7 +884,7 @@ ${container ? `
 - Serve web apps on 0.0.0.0 and one of the published container ports: 3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888. Host ports are assigned dynamically and read from inspection.` : `- NEVER run git commit, push, pull, reset, checkout, switch, branch, merge, tag, cherry-pick, revert, stash, am, apply, gc, prune, reflog, clean, worktree or update-ref: the user owns git history. Blocked commands return an error.
 - Commands that touch shared state (install, test, build, migrate, docker) wait for a lock and run one at a time per graph.`}
 - The user may send you steering messages mid-task (they start with "${STEER_PREFIX.trim()}"): read them, adapt your plan, and still finish with submit_output.
-- Your read tool can open image files (png, jpeg, webp, gif) when your model supports images. Reference screenshots named in your task are under .graph/<graph>/refs/; look at them and compare your result to them when relevant. If you cannot see images, rely on the written description in your task.`;
+- Your read tool can open image files (png, jpeg, webp, gif) when your model supports images. Reference screenshots named in your task are under ${refsDir ? `${refsDir}/` : ".graph/<graph>/refs/"}; look at them and compare your result to them when relevant. If you cannot see images, rely on the written description in your task.`;
 }
 
 /** The node's first message: its input contract, upstream summaries, and repair notes on a retry. */
@@ -1204,6 +1204,8 @@ export function createRunEngine(opts: RunEngineOptions): {
     return l;
   };
   const graphJsonPath = (name: string) => join(projectDir, ".graph", name, "graph.json");
+  /** Applied reference screenshots: node file tools and lane containers get this folder, read-only. */
+  const refsDir = (name: string) => join(projectDir, ".graph", name, "refs");
   /** graph.json with the removed fields (parallelCap, maxAttempts, review, milestone.approve/scope) silently dropped. */
   const readGraph = async (name: string): Promise<Graph | null> => {
     const raw = await readJson<unknown>(graphJsonPath(name));
@@ -1744,7 +1746,12 @@ export function createRunEngine(opts: RunEngineOptions): {
     }
     const resolved = resolveCanonicalMounts(raw);
     if (!resolved.ok) throw new Error(resolved.error);
-    return resolved.mounts;
+    // Reference screenshots live in the project, outside the lane clone: mount them read-only at
+    // their project path so a node can open the path the Architect cited.
+    const refs = refsDir(graph.name);
+    return existsSync(refs)
+      ? [...resolved.mounts, { path: refs, mode: "ro" as const, why: "reference screenshots (read-only)" }]
+      : resolved.mounts;
   }
 
   const laneCache = new Map<string, ReturnType<typeof import("../../shared/lanes.ts").analyzeLanes>>();
@@ -3069,7 +3076,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       }
       const where = await lookupNode(id);
       const rec = where && (await readRun(where.graph))?.nodes[where.node];
-      if (rec?.kind === "condition") setNodeFileRoots(id, { readRoots: [rec.workspaceDir], writeRoots: [] });
+      if (rec?.kind === "condition") setNodeFileRoots(id, { readRoots: [rec.workspaceDir, ...(where ? [refsDir(where.graph)] : [])], writeRoots: [] });
       else if (rec?.isolation !== "container") return (nodeReadTool as any).execute(a, api, context);
       try {
         return text(await nodeReadFile(id, String(a.path), a.offset, a.limit, rec?.workspaceDir));
@@ -3643,7 +3650,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         ownership: { kind: "ownerless" },
         agent: {
           model,
-          instructions: await withSkills(node, opts.instructions ?? nodePrompt(node, workspaceDir)),
+          instructions: await withSkills(node, opts.instructions ?? nodePrompt(node, workspaceDir, refsDir(name))),
           cwd: rec.workspaceDir ?? projectDir,
           extensions: [opts.extension ?? nodeExtension] as any,
           // spawn_subagent is agent-kind only: removed here for join (the default-toolset path);
@@ -3674,7 +3681,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       const unsafe = unsafeMounts(nodeNow?.mounts);
       if (unsafe) throw new Error(`refusing to use mounts: ${unsafe}`);
       setNodeFileRoots(convId, {
-        readRoots: [(await readRun(name))?.nodes[nodeId]?.workspaceDir ?? projectDir,
+        readRoots: [(await readRun(name))?.nodes[nodeId]?.workspaceDir ?? projectDir, refsDir(name),
           ...(nodeNow?.mounts ?? []).map((m) => expandMountPath(m.path))],
         writeRoots: [(await readRun(name))?.nodes[nodeId]?.workspaceDir ?? projectDir,
           ...(nodeNow?.mounts ?? []).filter((m) => m.mode === "rw").map((m) => expandMountPath(m.path))],
@@ -3817,7 +3824,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     let state = doc.joins[nodeId] ?? emptyJoinState(group.source);
     if (!doc.joins[nodeId]) await harness.commit(async (tx) => { (await runDoc(tx, name)).joins[nodeId] = plain(state); }, ctx);
     const handoffs = (await upstreamHandoffs(graph, nodeId)).handoffs;
-    const instructions = joinInstructions(node, baseNodePrompt(node, rec.workspaceDir));
+    const instructions = joinInstructions(node, baseNodePrompt(node, rec.workspaceDir, undefined, refsDir(name)));
     const heads = joinHeads(graph, nodeId, doc, group);
     const branchDirs = Object.fromEntries(group.branches.map((b) => [b.root,
       graph.edges.filter((e) => e.to === nodeId && b.nodes.includes(e.from)).map((e) => doc.nodes[e.from]?.workspaceDir).filter(Boolean).join(", ")]));
@@ -3906,7 +3913,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         summaries[root] = upstream ? (snap.nodes[upstream.from]?.summary ?? "(none)") : "(none)";
       }
       await startConversation(name, nodeId, runTaskId, {
-        instructions: joinInstructions(node, baseNodePrompt(node, workspaceDir)),
+        instructions: joinInstructions(node, baseNodePrompt(node, workspaceDir, undefined, refsDir(name))),
         firstMessage: pickerFirstMessage({ graph, node, state, group, branchDirs: fork.branches, changes, summaries, upstreamSummaries: handoffs.handoffs, attempt: rec.attempt }),
       });
       return;
@@ -3942,7 +3949,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       d.joins[nodeId] = plain({ ...state, resolverStarted: true });
     }, ctx);
     await startConversation(name, nodeId, runTaskId, {
-      instructions: joinInstructions(node, baseNodePrompt(node, workspaceDir)),
+      instructions: joinInstructions(node, baseNodePrompt(node, workspaceDir, undefined, refsDir(name))),
       firstMessage: resolverFirstMessage({ graph, node, state, group, branchDirs: fork.branches, upstreamSummaries: handoffs.handoffs, checkFailure, attempt: rec.attempt }),
     });
   }
@@ -4123,7 +4130,7 @@ Do the work now.`;
     const message = graphPrMessage({ graph, node, patch: review.patch, base: refs.base, head: refs.head,
       approval: runSettings().mergeNeedsApproval, summaries: (await upstreamHandoffs(graph, nodeId)).handoffs });
     await startConversation(name, nodeId, runTaskId, {
-      instructions: graphPrInstructions(baseNodePrompt(node, undefined)), tools: milestoneTools,
+      instructions: graphPrInstructions(baseNodePrompt(node, undefined, false, refsDir(name))), tools: milestoneTools,
       firstMessage: message, resumeMessage: message,
     });
   }
@@ -5944,7 +5951,7 @@ Do the work now.`;
                   const unsafe = unsafeMounts(mounts);
                   if (unsafe) throw new Error(`refusing to use mounts: ${unsafe}`);
                   setNodeFileRoots(rec.conversationId, {
-                    readRoots: [rec.workspaceDir, ...mounts.map((m) => expandMountPath(m.path))],
+                    readRoots: [rec.workspaceDir, refsDir(name), ...mounts.map((m) => expandMountPath(m.path))],
                     writeRoots: [rec.workspaceDir, ...mounts.filter((m) => m.mode === "rw").map((m) => expandMountPath(m.path))],
                   });
                 }

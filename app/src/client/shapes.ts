@@ -57,8 +57,33 @@ export function pathCapAngles(path: string, sourceX: number, sourceY: number, ta
   };
 }
 
-/** Dedicated side channel for the nth loop edge: clear of the rightmost card. */
-export const loopChannelX = (rightEdge: number, index: number): number => rightEdge + 48 + index * 44;
+/**
+ * Rendered width of a loop label, matching `.elabel` in canvas.css: 11px
+ * monospace (~6.8px per char, rounded up), 6px side padding, max-width 220
+ * (border-box, so the cap includes the padding).
+ */
+export const LOOP_LABEL_CHAR_W = 6.8;
+const LOOP_LABEL_PAD_W = 12;
+const LOOP_LABEL_MAX_W = 220;
+export function loopLabelWidth(text: string): number {
+  return Math.min(LOOP_LABEL_MAX_W, text.length * LOOP_LABEL_CHAR_W + LOOP_LABEL_PAD_W);
+}
+
+/** Closest two loop channels may sit (the old fixed step, kept as the floor). */
+export const LOOP_CHANNEL_MIN_STEP = 44;
+
+/**
+ * Channel step that keeps adjacent loop labels from overlapping. Labels are
+ * centred on their channel, so two neighbours clear each other when the step
+ * is at least the wider label, plus a small gap.
+ */
+export function loopChannelStep(labels: readonly string[]): number {
+  return Math.max(LOOP_CHANNEL_MIN_STEP, ...labels.map((label) => loopLabelWidth(label) + 8));
+}
+
+/** Dedicated side channel for the nth loop edge: clear of the rightmost card and of the previous label. */
+export const loopChannelX = (rightEdge: number, index: number, step = LOOP_CHANNEL_MIN_STEP): number =>
+  rightEdge + 48 + index * step;
 
 const n2 = (v: number) => Number(v.toFixed(2));
 

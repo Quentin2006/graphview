@@ -9,7 +9,7 @@ import type { GraphPrInfo, LiveInboxItem, LiveNode } from "../shared/runstate.ts
 import { backEdges, nodeKind } from "../shared/validate.ts";
 import type { GraphDiff } from "../shared/graphdiff.ts";
 import { NODE_W, edgeLabelAnchor, estimateNodeHeight, layoutGraph } from "./layout.ts";
-import { edgeShape, edgeShapeStyle, loopChannelX, loopEdgePath, nodeShape, pathCapAngles, shapePath, type EdgeShape, type NodeShape } from "./shapes.ts";
+import { edgeShape, edgeShapeStyle, loopChannelStep, loopChannelX, loopEdgePath, loopLabelWidth, nodeShape, pathCapAngles, shapePath, type EdgeShape, type NodeShape } from "./shapes.ts";
 import { ST, displayStatus, heldByArchitect, isHeldStatus, statusShort, type DisplayStatus, type RunNodeStatus } from "./status.ts";
 import { attemptLabel, branchTint, conditionChoice, edgeStroke, loopPassLabel, kindGlyph, kindLabel, routeEdgeState, routeEdgeStyle, safeWorkspaces, shortFileLabel, usageTitle, type LiveConditionFields } from "./kinds.ts";
 import { diffBackEdges, diffLegend, edgeDiffStatus, mergeForDiff, nodeDecoration, type DiffStatus } from "./proposalDiff.ts";
@@ -239,6 +239,10 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
   const workspaces = useMemo(() => safeWorkspaces(inDiff ? proposed! : shown), [shown, inDiff, proposed]);
   const loops = useMemo(() => inDiff ? diffBackEdges(current!, proposed!, shown) : backEdges(shown), [inDiff, current, proposed, shown]);
   const loopIndices = useMemo(() => new Map(loops.map((edge, index) => [edge, index])), [loops]);
+  // One channel per loop, spaced by the widest label so neighbouring labels cannot overlap.
+  const loopLabels = loops.map((e) => inDiff ? `↶ ${e.route}` : loopPassLabel(e, live?.nodes[e.from]));
+  const loopStep = loopChannelStep(loopLabels);
+  const loopLabelMax = Math.max(0, ...loopLabels.map(loopLabelWidth));
   const decorations = useMemo(() => new Map(changes?.nodes.map((n) => [n.id, nodeDecoration(n)])), [changes]);
   const architectHeld = heldByArchitect(live?.inbox);
   // Workspace line only on the lane root: first node per workspace in topo order.
@@ -541,7 +545,8 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
   const minimapShown = minimapPref === "on" || (minimapPref === "auto" && shown.nodes.length > 6);
   const fitPadding = narrow ? 16 : { top: loops.length ? 32 : 24, bottom: minimapShown ? 140 : 24, left: 24,
     // 226 = minimap width 170 + its margin-right 56 (canvas.css), so fitted content clears it.
-    right: (minimapShown ? 226 : 24) + (loops.length ? 48 + (loops.length - 1) * 44 + 80 : 0) };
+    // Loops sit beyond the rightmost card: offset + all channels + half the widest label.
+    right: (minimapShown ? 226 : 24) + (loops.length ? 48 + (loops.length - 1) * loopStep + loopLabelMax / 2 + 12 : 0) };
   // Seam: RF 13 Controls has no aria-hidden passthrough (buttons carry their own
   // aria-labels; the inner SVGs are decorative) and MiniMap types aria-* props it
   // never spreads onto its svg. Hide the mounted decorative SVGs imperatively;
@@ -606,13 +611,13 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
       id: `${e.from}->${e.to}`, source: e.from, target: e.to, type: "g",
       data: { label: e.label ?? "", showLabel, dashed: !inDiff && status(e.from) !== "done", hot: isSel,
         fork: e.fork === true, shape: edgeShape(e, shown, loopIndex !== undefined),
-        loopX: loopIndex === undefined ? undefined : loopChannelX(effRightEdge, loopIndex),
+        loopX: loopIndex === undefined ? undefined : loopChannelX(effRightEdge, loopIndex, loopStep),
         loopFromX: loopIndex === undefined || !fromRect ? undefined : fromRect.x + NODE_W,
         loopFromY: loopIndex === undefined || !fromRect ? undefined : fromRect.y + fromRect.h / 2,
         loopToX: loopIndex === undefined || !toRect ? undefined : toRect.x + NODE_W,
         loopToY: loopIndex === undefined || !toRect ? undefined : toRect.y + toRect.h / 2,
         labelX: anchor?.x, labelY: anchor?.y,
-        loopLabel: loopIndex === undefined ? undefined : inDiff ? `↶ ${e.route}` : loopPassLabel(e, live?.nodes[e.from]),
+        loopLabel: loopIndex === undefined ? undefined : loopLabels[loopIndex],
         diffStatus: inDiff ? edgeDiffStatus(`${e.from}→${e.to}`, changes!.edges) : undefined,
         route: e.route,
         routeState: e.route === undefined ? undefined : routeEdgeState(e.route, inDiff ? "waiting" : status(e.from), inDiff ? undefined : live?.nodes[e.from]?.route) },

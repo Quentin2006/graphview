@@ -3,7 +3,7 @@ import type { Graph } from "../shared/types.ts";
 import { backEdges, nodeKind } from "../shared/validate.ts";
 import { kindCardDetail, kindGlyph, kindLabel, hasExtraCardLine } from "./kinds.ts";
 import { NODE_W, edgeLabelAnchor, estimateNodeHeight, layoutGraph } from "./layout.ts";
-import { loopChannelX, loopEdgePath } from "./shapes.ts";
+import { loopChannelStep, loopChannelX, loopEdgePath, loopLabelWidth } from "./shapes.ts";
 
 /** Escape every graph-supplied string before it enters the generated HTML. */
 const esc = (s: string) =>
@@ -121,8 +121,11 @@ export function buildPlanDiagramHtml(graph: Graph, opts?: { title?: string; goal
   if (loops.length > MAX_DIAGRAM_LOOPS) return placeholder(loops.length);
   const contentRight = Math.max(0, ...graph.nodes.map((n) => (pos[n.id]?.x ?? 0) + NODE_W));
   const contentBottom = Math.max(0, ...graph.nodes.map((n) => (pos[n.id]?.y ?? 0) + (height.get(n.id) ?? 0)));
-  const loopOuter = (i: number) => loopChannelX(contentRight, i);
-  const width = Math.max(contentRight, ...loops.map((_, i) => loopOuter(i))) + (loops.length ? 110 : 20); // room for loop labels
+  const loopLabels = loops.map((e) => `↶ ${e.route ?? ""}`.trim());
+  const loopStep = loopChannelStep(loopLabels);
+  const loopOuter = (i: number) => loopChannelX(contentRight, i, loopStep);
+  const loopLabelMax = Math.max(0, ...loopLabels.map(loopLabelWidth));
+  const width = Math.max(contentRight, ...loops.map((_, i) => loopOuter(i))) + (loops.length ? loopLabelMax / 2 + 16 : 20);
   const rects = graph.nodes.map((n) => ({ x: pos[n.id]?.x ?? 0, y: pos[n.id]?.y ?? 0, w: NODE_W, h: height.get(n.id) ?? 0 }));
   const totalH = contentBottom + 24;
 
@@ -149,7 +152,7 @@ export function buildPlanDiagramHtml(graph: Graph, opts?: { title?: string; goal
     const cls = li !== undefined ? "loop" : fork ? "fork" : e.route !== undefined ? "route" : "";
     const marker = li !== undefined || fork ? "url(#af)" : cls === "route" ? "url(#ar)" : "url(#a)";
     edges.push(`<path class="edge ${cls}" d="${d}" marker-end="${marker}"/>`);
-    const label = li !== undefined ? `↶ ${e.route ?? ""}`.trim() : e.route;
+    const label = li !== undefined ? loopLabels[li] : e.route;
     if (label) labels.push(`<text class="elabel" x="${num(lx)}" y="${num(ly)}" text-anchor="middle">${esc(label.slice(0, 100))}</text>`);
   }
 

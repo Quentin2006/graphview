@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Graph, GraphNode } from "../shared/types.ts";
-import { edgeShape, edgeShapeStyle, loopChannelX, loopEdgePath, nodeShape, pathCapAngles, shapeHalfWidth, shapePath, shapeTextInset, type EdgeShape, type NodeShape } from "./shapes.ts";
+import { edgeShape, edgeShapeStyle, loopChannelStep, loopChannelX, loopEdgePath, loopLabelWidth, nodeShape, pathCapAngles, shapeHalfWidth, shapePath, shapeTextInset, type EdgeShape, type NodeShape } from "./shapes.ts";
 
 const n = (extra: Partial<GraphNode> = {}): GraphNode => ({
   id: "x", title: "X", prompt: "", input: { files: [] }, output: { files: [], summary: true }, ...extra,
@@ -134,6 +134,22 @@ describe("edge shapes", () => {
     // Entry is horizontal from the right, never the target's top handle.
     expect(path.endsWith("L 240,130")).toBe(true);
     expect(path).not.toContain("V 130");
+  });
+
+  it("spaces loop channels by the label width so adjacent labels do not overlap", () => {
+    const short = "↶ ok · 0 passes";
+    const long = "↶ again · 12 passes";
+    // The old fixed 44px step was narrower than a label, so two loops at the same y overlapped.
+    expect(loopChannelStep([short])).toBeGreaterThan(44);
+    // Labels are centred on their channel: the step must cover the wider of two neighbours.
+    const step = loopChannelStep([short, long]);
+    expect(step).toBeGreaterThanOrEqual(Math.max(loopLabelWidth(short), loopLabelWidth(long)));
+    expect(loopChannelStep([long, long])).toBe(loopLabelWidth(long) + 8);
+    // More text means a wider label, up to the .elabel max-width cap.
+    expect(loopLabelWidth(long)).toBeGreaterThan(loopLabelWidth(short));
+    expect(loopLabelWidth("x".repeat(200))).toBe(220);
+    // Channels actually use the step.
+    expect(loopChannelX(500, 1, step) - loopChannelX(500, 0, step)).toBeCloseTo(step);
   });
 
   it("derives cap angles from the path tangents, not the straight source-to-target line", () => {

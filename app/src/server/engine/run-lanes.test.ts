@@ -134,6 +134,18 @@ describe("lane engine", () => {
     expect(branches).toContain("gv/g/main");
     expect(git(["log", "--oneline", "gv/g/main"])).toMatch(/g\/b/);
     expect(git(["log", "--oneline", "gv/g/main"])).toMatch(/g\/a/);
+    // Each accepted node's tree is preserved under refs/graphview/runs/<graph>/<runId>/<node>.
+    expect(done.runId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    for (const id of ["a", "b"]) {
+      const ref = `refs/graphview/runs/g/${done.runId}/${id}`;
+      expect(git(["rev-parse", "--verify", ref])).toMatch(/^[0-9a-f]{40}$/);
+      expect(() => git(["merge-base", "--is-ancestor", ref, "gv/g/main"])).not.toThrow();
+    }
+    // Finish keeps them (they sit outside the cleanup prefixes); deleting the graph prunes them.
+    expect((await post("/api/graphs/g/finish", { force: true })).status).toBe(200);
+    expect(git(["for-each-ref", "--format=%(refname)", "refs/graphview/runs/g"])).toContain(`refs/graphview/runs/g/${done.runId}/a`);
+    await engine!.run.forgetGraph("g");
+    expect(git(["for-each-ref", "--format=%(refname)", "refs/graphview/runs/g"])).toBe("");
   }, 90_000);
 
   it("refills both slots when a node finishes during slow startup of another lane", async () => {

@@ -10,7 +10,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { createApp } from "../app.ts";
 import { nodeModels } from "../testing/nodemodels.ts";
 import { createEngine, type Engine } from "./engine.ts";
-import { RunDoc } from "./run.ts";
+import { RunDoc, normalizeRunDoc } from "./run.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
 
@@ -116,6 +116,24 @@ async function storedDoc(name: string): Promise<any> {
 }
 
 describe("legacy run docs", () => {
+  it("normalizes a pre-B19 doc: no replan, empty proposals, partial fields defaulted", () => {
+    const preB19 = {
+      runTaskId: 1, status: "running" as const, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {},
+      pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null,
+      baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [],
+    };
+    const doc = normalizeRunDoc(preB19)!;
+    expect(doc.replan).toBeUndefined();
+    expect(doc.nodeProposals).toEqual([]);
+    const partial = normalizeRunDoc({
+      ...preB19,
+      replan: { pending: [{ node: "a", seq: 3 }] } as any,
+      nodeProposals: [{ id: "p1", fromNode: "a", status: "pending" }] as any,
+    })!;
+    expect(partial.replan).toEqual({ pending: [{ node: "a", seq: 3 }], active: null, handled: {}, plans: 0, added: 0 });
+    expect(partial.nodeProposals).toHaveLength(1);
+  });
+
   it("runView and GET /api/graphs see an old done run; a never-run graph stays draft", async () => {
     mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
     writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify({ ...graph, defaultModel: `${model.provider}/${model.modelId}` }, null, 2));

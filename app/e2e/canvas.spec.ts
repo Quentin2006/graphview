@@ -60,6 +60,41 @@ test("chosen and untaken routes, skipped branch, and live convergence are visibl
   expect(graph.edges.filter((e: any) => e.to === "converge").map((e: any) => e.from)).toEqual(["gate", "finish", "seed"]);
 });
 
+test("Escape closes a sidebar row menu without clearing the canvas selection (Q-181)", async ({ page, api, createGraph }) => {
+  const name = await createGraph("qa-merge-all", "canvas-escape-row-menu");
+  await selectGraph(page, api, name);
+  const node = page.locator(".node").filter({ hasText: "Left" });
+  await node.click();
+  await expect(node).toHaveClass(/sel/);
+  const panelHeading = page.getByRole("heading", { name: "left", exact: true });
+  await expect(panelHeading).toBeVisible();
+  await page.locator(".trow").filter({ hasText: name }).first().hover();
+  await page.getByRole("button", { name: `More actions for ${name}` }).click();
+  const menu = page.getByRole("menu", { name: `Actions for ${name}` });
+  await expect(menu).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await expect(node).toHaveClass(/sel/);
+  await expect(panelHeading).toBeVisible();
+});
+
+test("Escape closes the header Projects popover without clearing the canvas selection (Q-181)", async ({ page, api, createGraph }) => {
+  const name = await createGraph("qa-merge-all", "canvas-escape-projects");
+  await selectGraph(page, api, name);
+  const node = page.locator(".node").filter({ hasText: "Left" });
+  await node.click();
+  await expect(node).toHaveClass(/sel/);
+  const panelHeading = page.getByRole("heading", { name: "left", exact: true });
+  await expect(panelHeading).toBeVisible();
+  await page.locator(".crumb-proj-btn").click();
+  const menu = page.getByRole("menu", { name: "Projects" });
+  await expect(menu).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await expect(node).toHaveClass(/sel/);
+  await expect(panelHeading).toBeVisible();
+});
+
 test("legacy graph has a read-only banner and disabled run control", async ({ page, api, createGraph }) => {
   const name = await createGraph(qaLegacy as any, "canvas-legacy");
   await selectGraph(page, api, name);

@@ -60,6 +60,7 @@ it("renews the run id after Finish and after Reset", async () => {
   expect(typeof first).toBe("string");
 
   expect((await fixture.post("/finish", { force: true })).status).toBe(200);
+  expect((await fixture.post("/reopen")).status).toBe(200);
   await fixture.start();
   const afterFinish = await until("new run id after finish", async () => {
     const v = await fixture.view();

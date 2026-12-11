@@ -1,0 +1,8 @@
+{
+  "name": "Duplicate names",
+  "nodes": [
+    { "name": "Same", "type": "n8n-nodes-base.set", "parameters": {} },
+    { "name": "Same", "type": "n8n-nodes-base.set", "parameters": {} }
+  ],
+  "connections": {}
+}

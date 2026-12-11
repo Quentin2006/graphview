@@ -197,14 +197,19 @@ G. **Graph finish state.** Add a `finished` graph status. Finish (allowed when n
 first if needed) stops/removes all the graph's containers, deletes lane dirs and marks the graph
 finished. Finished graphs appear at the very bottom of the sidebar with struck-through titles.
 Reopen returns the graph to its previous non-running status; lanes are recreated from the gv
-branches on the next run. Routes: `POST /api/projects/:pid/graphs/:name/finish` and
+branches on the next run. Run (and the Architect's `resume_run`) refuses a finished graph: Reopen
+is the only way out of `finished`, so `finishedAt`/`previousStatus` are cleared in one place.
+Routes: `POST /api/projects/:pid/graphs/:name/finish` and
 `POST /api/projects/:pid/graphs/:name/reopen`, matching `app.ts` style.
 
 H. **Command gates.** Inside containers there is no command classification at all: no git block,
 no hold, no outside-write check, no per-graph lock (each lane has its own clone, dependencies and
 ports). Host-isolation nodes keep today's `classify()` and lock behavior unchanged. File tools
 (read/write/edit) run in the server process; for container nodes they are confined to the lane
-clone plus mounts (read: all, write/edit: clone + rw mounts), for host nodes as today.
+clone plus mounts (read: all, write/edit: clone + rw mounts), for host nodes as today. The roots
+follow the graph while a node runs: editing its mounts (the `edit_graph`/save path through
+`syncGraph`) or re-resolving the lane's mounts on an exec refreshes them, so a removed `rw` mount
+stops being writable and an added one becomes readable without restarting the node.
 
 I. **Mounts.** `NodeMount { path, mode: "ro" | "rw", why }`, optional `mounts?: NodeMount[]` on
 agent, command and join nodes, at most 10. Path rules and the proposal-diff highlight as specified

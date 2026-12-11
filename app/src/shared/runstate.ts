@@ -24,6 +24,10 @@ export interface LaneInfo {
   imageHash?: string;
   /** sha256 of the run config (image, mounts, env file, ports) the container was created with. */
   fingerprint?: string;
+  /** Worker this lane runs on; absent = local (this machine). */
+  workerId?: string;
+  /** Placement epoch: bumped on every re-placement so a stale worker's writes are rejected. */
+  epoch?: number;
 }
 
 /** One model's token/cost totals. `costTotal` is the catalog cost (pi-ai `cost.total`). */
@@ -119,6 +123,9 @@ export interface LiveNode {
   isolation?: NodeIsolation;
   /** Lane id and container used by this node (container nodes). */
   lane?: string;
+  /** Worker this node's lane runs on and its display label; absent = local. */
+  workerId?: string;
+  workerLabel?: string;
   /** Mirrored token usage (archived conversations folded in). Absent on old runs / never-started nodes. */
   usage?: NodeUsage;
   /** "warn" when this node's totalTokens passed the tokenWarnAt run setting. Stop is graph-level only. */
@@ -209,6 +216,10 @@ export interface LiveRunState {
   usage?: NodeUsage;
   /** Graph token budget: warn past tokenWarnAt, stop past tokenStopAt (both 0 = off). */
   budget?: "warn" | "stop";
+  /** Auto-replan summary; the queued batch and proposal text stay in the run doc. */
+  replan?: { pending: number; active: boolean; plans: number; added: number };
+  /** Node-proposal summary (text is not part of the polled view). */
+  proposalCounts?: { pending: number };
   /** Active per-"provider/model" quota cooldown ends (ISO), keyed by model ref. */
   providerCooldowns?: Record<string, string>;
 }

@@ -3,9 +3,11 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readdir, rm, stat } from "node:fs/promises";
+import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
+import { connect as netConnect, type AddressInfo, type Socket } from "node:net";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
-import type { Browser, BrowserContext, Route, WebSocketRoute } from "playwright-core";
+import type { Browser, BrowserContext } from "playwright-core";
 import { projectDataDir } from "./paths.ts";
 import { inspectLane, type LaneInspection } from "./podman.ts";
 import { runSettings } from "./settings.ts";
@@ -64,6 +66,8 @@ export interface CaptureInput {
   timeoutMs: number;
   /** URLs the origin lock refused: their failed loads are the lock's doing, not the app's. */
   blockedUrls?: ReadonlySet<string>;
+  /** Navigation targets the origin lock refused: an escape attempt, which fails the verdict. */
+  blockedNavigations?: () => ReadonlySet<string>;
   /** Every URL the origin lock was asked about, read live; anything outside the origin that is NOT here escaped it. */
   seenUrls?: () => ReadonlySet<string>;
   signal?: AbortSignal;
@@ -78,7 +82,7 @@ export interface LaunchOptions {
 /** The browser seam. The Playwright implementation is below; tests inject a fake. */
 export interface BrowserDriver {
   launch(opts: LaunchOptions): Promise<Browser>;
-  newContext(browser: Browser, opts: { viewport: { width: number; height: number } }): Promise<BrowserContext>;
+  newContext(browser: Browser, opts: { viewport: { width: number; height: number }; proxy?: string }): Promise<BrowserContext>;
   capture(context: BrowserContext, input: CaptureInput): Promise<CaptureOutcome>;
 }
 
@@ -164,91 +168,136 @@ export async function resolveTarget(
 // ---- origin lock ---------------------------------------------------------------------------------------------
 
 export interface OriginLock {
+  /** The proxy every browser request must use (loopback included). */
+  proxyUrl: string;
+  /** Intercept the page's own requests too, so a direct off-origin load (https included) is answered quietly. */
+  attach: (context: Pick<BrowserContext, "route">) => Promise<void>;
   blockedRequests: () => number;
   /** The URLs the lock refused, so a page-level "outside the origin" listener does not blame them on the app. */
   blockedUrls: () => ReadonlySet<string>;
-  /** Every URL the lock was asked about (the routed request and each redirect hop it followed). */
+  /** Navigation targets the lock refused: the page tried to leave the origin, which fails the verdict. */
+  blockedNavigations: () => ReadonlySet<string>;
+  /** Every URL the lock was asked about. */
   seenUrls: () => ReadonlySet<string>;
+  close: () => Promise<void>;
 }
 
-/** A redirect chain longer than this is refused: a real app needs a handful, a loop must not spin. */
-export const MAX_REDIRECTS = 10;
+/** The neutral page a refused navigation gets, so Chromium reports no ERR_ABORTED call log. */
+const BLOCKED_PAGE = '<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,"><title>Blocked</title><p>This navigation was blocked: it leaves the verified origin.</p>';
+
+function refuse(res: ServerResponse, navigation: boolean): void {
+  if (navigation) {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(BLOCKED_PAGE);
+  } else {
+    // An empty 204: a blocked subresource is not a page failure, and the counter records the refusal.
+    res.writeHead(204);
+    res.end();
+  }
+}
+
+/** Chromium marks renderer requests (the page's own) with Sec-Fetch; browser-internal traffic has none. */
+function pageInitiated(req: IncomingMessage): boolean {
+  return req.headers["sec-fetch-mode"] !== undefined || req.headers["sec-fetch-dest"] !== undefined;
+}
+
+function isNavigation(req: IncomingMessage): boolean {
+  return req.headers["sec-fetch-mode"] === "navigate" || req.headers["sec-fetch-dest"] === "document";
+}
+
+function splitAuthority(authority: string | undefined): { host: string; port: number } | null {
+  try {
+    const u = new URL(`http://${authority ?? ""}`);
+    return u.hostname ? { host: u.hostname, port: Number(u.port || 80) } : null;
+  } catch { return null; }
+}
 
 /**
- * Abort every request and WebSocket outside the target origin. `context.route()` only sees the first URL of a
- * redirect chain (Playwright: "The handler will only be called for the first url if the response is a redirect"), so
- * an allowed URL that 302s elsewhere would be followed unchecked. Every routed request is therefore fetched with
- * `maxRedirects: 0` and its hop walked here: each next URL is checked against the allowlist before it is fetched.
+ * The origin lock is a filtering HTTP proxy in front of Chromium (a route handler only sees the first URL of a
+ * redirect chain, so a browser-followed hop escaped it). Every request the browser makes, redirect hops included,
+ * passes through the allowlist, while the browser still owns redirect semantics, cookies and the final page
+ * URL/base URL. A route layer answers the page's direct off-origin loads quietly (an https one would otherwise
+ * CONNECT-fail and log a console error); redirect hops, which the route layer never sees, are refused by the proxy.
  */
-export async function lockOrigin(
-  context: Pick<BrowserContext, "route" | "routeWebSocket" | "cookies">, targetOrigin: string,
-): Promise<OriginLock> {
+export async function lockOrigin(targetOrigin: string): Promise<OriginLock> {
   let blocked = 0;
   const blockedUrls = new Set<string>();
+  const blockedNavigations = new Set<string>();
   const seenUrls = new Set<string>();
-  const block = (url: string) => { blocked++; blockedUrls.add(url); };
   const see = (url: string) => { seenUrls.add(url); return url; };
-  await context.route("**/*", async (route: Route) => {
-    const request = route.request();
-    const start = see(request.url());
-    if (!requestAllowed(start, targetOrigin)) { block(start); await abortRoute(route); return; }
-    let url = start;
-    // Browser redirect semantics: 303 and (for POST) 301/302 turn the request into a bodyless GET, 307/308
-    // preserve method and body. Overrides accumulate so a later hop sees the method the previous one produced.
-    let overrides: { method?: string; postData?: string | Buffer; headers?: Record<string, string> } = {};
-    let response: Awaited<ReturnType<Route["fetch"]>>;
-    try {
-      response = await route.fetch({ maxRedirects: 0 });
-    } catch {
-      // The request itself failed (server gone, aborted): leave it to the page's normal error handling.
-      await route.continue().catch(() => {});
+  const block = (url: string, navigation: boolean) => {
+    blocked++;
+    blockedUrls.add(url);
+    if (navigation) blockedNavigations.add(url);
+  };
+
+  const forward = (req: IncomingMessage, res: ServerResponse) => {
+    let u: URL;
+    try { u = new URL(req.url ?? ""); } catch { res.writeHead(400); res.end(); return; }
+    const url = see(u.href);
+    const navigation = isNavigation(req);
+    if (!requestAllowed(url, targetOrigin)) {
+      if (pageInitiated(req)) block(url, navigation);
+      refuse(res, navigation);
+      req.resume();
       return;
     }
-    for (let hop = 0; ; hop++) {
-      const status = response.status();
-      const location = response.headers()["location"];
-      if (status < 300 || status >= 400 || !location) break;
-      const next = see(new URL(location, url).href);
-      if (!requestAllowed(next, targetOrigin)) { block(next); await abortRoute(route); return; }
-      if (hop >= MAX_REDIRECTS) { block(next); await abortRoute(route); return; }
-      const method = overrides.method ?? request.method();
-      if (((status === 301 || status === 302) && method === "POST") || (status === 303 && method !== "GET" && method !== "HEAD")) {
-        const headers = { ...(overrides.headers ?? request.headers()) };
-        for (const h of ["content-encoding", "content-language", "content-length", "content-location", "content-type"]) delete headers[h];
-        overrides = { method: "GET", postData: "", headers };
-      }
-      url = next;
-      try {
-        // A hop fetch replays the original request's Cookie header, so a cookie an earlier hop set (the jar has
-        // it: route.fetch stores Set-Cookie) would never be sent. Recompute it per hop from the shared jar.
-        const headers: Record<string, string> = { ...(overrides.headers ?? request.headers()) };
-        const cookie = (await context.cookies(next)).map((c) => `${c.name}=${c.value}`).join("; ");
-        if (cookie) headers.cookie = cookie; else delete headers.cookie;
-        response = await route.fetch({ maxRedirects: 0, url: next, ...overrides, headers });
-      } catch {
-        await route.continue({ url }).catch(() => {});
-        return;
-      }
-    }
-    // Fulfilling sends the final response to the page; the cookies the hops set still reach the context jar.
-    await route.fulfill({ response }).catch(() => {});
-  });
-  await context.routeWebSocket(/.*/, async (ws: WebSocketRoute) => {
-    const url = see(ws.url());
-    if (requestAllowed(url, targetOrigin)) ws.connectToServer();
-    else { block(url); await ws.close(); }
-  });
-  return { blockedRequests: () => blocked, blockedUrls: () => blockedUrls, seenUrls: () => seenUrls };
-}
+    const headers: Record<string, string | string[] | undefined> = { ...req.headers, host: u.host };
+    delete headers["proxy-connection"];
+    const upstream = httpRequest({
+      hostname: u.hostname, port: u.port || 80, path: u.pathname + u.search, method: req.method, headers,
+    }, (up) => {
+      res.writeHead(up.statusCode ?? 502, up.headers);
+      up.pipe(res);
+    });
+    upstream.on("error", () => { if (!res.headersSent) res.writeHead(502); res.end(); });
+    req.pipe(upstream);
+  };
 
-/**
- * Refuse a blocked request without the console noise an `abort` makes: Chromium logs
- * "Failed to load resource: net::ERR_BLOCKED_BY_CLIENT" as a console error, which would fail the verdict for an app
- * that merely references a CDN font or analytics. An empty 204 is not a page failure, and the blocked counter is
- * the explicit record that something was refused.
- */
-async function abortRoute(route: Route): Promise<void> {
-  await route.fulfill({ status: 204, body: "" }).catch(() => route.abort("blockedbyclient"));
+  const server = createServer(forward);
+  // WebSockets are tunnelled with CONNECT: only the target origin may be reached.
+  server.on("connect", (req: IncomingMessage, socket: Socket, head: Buffer) => {
+    const authority = splitAuthority(req.url);
+    if (!authority || !requestAllowed(`http://${authority.host}:${authority.port}/`, targetOrigin)) {
+      socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+      return;
+    }
+    const upstream = netConnect(authority.port, authority.host, () => {
+      socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      if (head.length) upstream.write(head);
+      upstream.pipe(socket);
+      socket.pipe(upstream);
+    });
+    upstream.on("error", () => socket.destroy());
+    socket.on("error", () => upstream.destroy());
+  });
+  await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
+  const port = (server.address() as AddressInfo).port;
+  // The route layer sees the first URL of every page request (https included): answer off-origin ones locally,
+  // and let on-origin ones go on to the proxy, which checks every redirect hop below the browser.
+  const attach = async (context: Pick<BrowserContext, "route">) => {
+    await context.route("**/*", async (route) => {
+      const request = route.request();
+      const url = see(request.url());
+      const navigation = request.isNavigationRequest();
+      if (requestAllowed(url, targetOrigin)) { await route.continue().catch(() => {}); return; }
+      block(url, navigation);
+      if (navigation) {
+        await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: BLOCKED_PAGE }).catch(() => {});
+      } else {
+        await route.fulfill({ status: 204, body: "" }).catch(() => {});
+      }
+    });
+  };
+  return {
+    proxyUrl: `http://127.0.0.1:${port}`,
+    attach,
+    blockedRequests: () => blocked,
+    blockedUrls: () => blockedUrls,
+    blockedNavigations: () => blockedNavigations,
+    seenUrls: () => seenUrls,
+    close: () => new Promise<void>((done) => server.close(() => done())),
+  };
 }
 
 // ---- capture -------------------------------------------------------------------------------------------------
@@ -258,6 +307,12 @@ const MAX_ERROR_CHARS = 500;
 
 function pushCapped(list: string[], text: string): void {
   if (list.length < MAX_ERRORS) list.push(text.length > MAX_ERROR_CHARS ? `${text.slice(0, MAX_ERROR_CHARS)}…` : text);
+}
+
+/** Playwright errors carry a multi-line "Call log:" with ANSI colour; the verdict wants the one-line reason. */
+function cleanCallLog(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  return text.replace(/\u001b\[[0-9;]*m/g, "").split(/\n\s*Call log:/i)[0]!.trim();
 }
 
 const emptyDeterministic = (): DeterministicResult =>
@@ -273,10 +328,9 @@ async function capturePage(page: import("playwright-core").Page, input: CaptureI
     if (input.blockedUrls?.has(r.url())) return;
     pushCapped(deterministic.failedRequests, `${r.method()} ${r.url()}${r.failure()?.errorText ? ` (${r.failure()!.errorText})` : ""}`);
   });
-  // The route handler is the lock, but a redirect followed below it would only show up here: record it as a failure.
+  // The proxy is the lock, but a redirect followed below it would only show up here: record it as a failure.
   // A URL the lock saw (and refused) is the lock's doing; one it never saw is an escape. The lock records as it
-  // runs and a request event precedes its handler, so only the response event is judged (a refused request is
-  // always answered), deduped by URL.
+  // runs, so only the response event is judged (a refused request is always answered), deduped by URL.
   const judged = new Set<string>();
   const offOrigin = (url: string) => {
     if (judged.has(url)) return;
@@ -296,8 +350,14 @@ async function capturePage(page: import("playwright-core").Page, input: CaptureI
     deterministic.status = response?.status();
     if (spec.waitFor) await page.waitForSelector(spec.waitFor, { timeout: timeoutMs });
   } catch (e) {
-    error = input.signal?.aborted ? "aborted" : (e as Error).message;
-    errorKind = /timeout|aborted/i.test(error) ? "timeout" : "target-unreachable";
+    const blockedNav = [...(input.blockedNavigations?.() ?? [])];
+    if (blockedNav.length) {
+      // The lock answered the navigation itself; the target was reachable, the page tried to leave it.
+      error = `the page tried to navigate to ${blockedNav[0]}, outside ${target.origin}`;
+    } else {
+      error = input.signal?.aborted ? "aborted" : cleanCallLog((e as Error).message);
+      errorKind = /timeout|aborted/i.test(error) ? "timeout" : "target-unreachable";
+    }
   } finally {
     input.signal?.removeEventListener("abort", onAbort);
   }
@@ -307,6 +367,9 @@ async function capturePage(page: import("playwright-core").Page, input: CaptureI
     pushCapped(deterministic.offOriginRequests, finalUrl);
     error ??= `the page navigated to ${finalUrl}, outside ${target.origin}`;
   }
+  // A refused navigation is an escape attempt, not a CDN reference: it fails even though the lock answered it.
+  const blockedNav = [...(input.blockedNavigations?.() ?? [])];
+  if (blockedNav.length) error ??= `the page tried to navigate to ${blockedNav[0]}, outside ${target.origin}`;
   try {
     deterministic.title = await page.title();
     if (spec.expectText !== undefined) {
@@ -334,7 +397,8 @@ export interface VerifyVerdict { verdict: "pass" | "fail" | "error"; reasons: st
 /**
  * Deterministic verdict: HTTP error, console/page error, an off-origin request, or a missing expected text fails;
  * infrastructure errors hold. Blocked requests alone do not fail: the app may merely reference a CDN, and the count
- * is reported for the judge. The lock's refusals are fulfilled with an empty response, so they leave no console error.
+ * is reported for the judge (a blocked navigation arrives as outcome.error). The lock answers refusals locally, so
+ * they leave no console error.
  */
 export function assembleVerdict(
   outcome: CaptureOutcome, spec: Pick<BrowserVerifySpec, "expectText" | "allowConsoleErrors">,
@@ -384,7 +448,11 @@ export const playwrightDriver: BrowserDriver = {
     return chromium.launch({ executablePath, headless: true, args: opts.args, env: opts.env });
   },
   newContext(browser, opts) {
-    return browser.newContext({ viewport: opts.viewport, serviceWorkers: "block", acceptDownloads: false });
+    return browser.newContext({
+      viewport: opts.viewport, serviceWorkers: "block", acceptDownloads: false,
+      // Force even loopback through the origin-lock proxy (Chromium bypasses proxies for localhost by default).
+      ...(opts.proxy ? { proxy: { server: opts.proxy, bypass: "<-loopback>" } } : {}),
+    });
   },
   async capture(context, input) {
     const page = await context.newPage();
@@ -441,17 +509,19 @@ export async function runBrowserVerify(opts: VerifyRunOptions): Promise<VerifyRu
   }
   const profile = join(projectDataDir(opts.projectDir), "graphs", opts.graph, `browser-profile-${randomUUID()}`);
   let browser: Browser | undefined;
+  let lock: OriginLock | undefined;
   try {
     await mkdir(profile, { recursive: true, mode: 0o700 });
+    lock = await lockOrigin(target.origin);
     browser = await driver.launch({
       args: [...BASE_LAUNCH_ARGS],
       env: { PATH: process.env.PATH ?? "", HOME: profile, LANG: process.env.LANG ?? "C.UTF-8" },
     });
-    const context = await driver.newContext(browser, { viewport: opts.spec.viewport ?? DEFAULT_VIEWPORT });
-    const lock = await lockOrigin(context, target.origin);
+    const context = await driver.newContext(browser, { viewport: opts.spec.viewport ?? DEFAULT_VIEWPORT, proxy: lock.proxyUrl });
+    await lock.attach(context);
     const outcome = await driver.capture(context, {
-      target, spec: opts.spec, timeoutMs, blockedUrls: lock.blockedUrls(), seenUrls: lock.seenUrls,
-      ...(opts.signal ? { signal: opts.signal } : {}),
+      target, spec: opts.spec, timeoutMs, blockedUrls: lock.blockedUrls(), blockedNavigations: lock.blockedNavigations,
+      seenUrls: lock.seenUrls, ...(opts.signal ? { signal: opts.signal } : {}),
     });
     outcome.deterministic.blockedRequests = lock.blockedRequests();
     return { ...outcome, target, verdict: assembleVerdict(outcome, opts.spec) };
@@ -461,11 +531,12 @@ export async function runBrowserVerify(opts: VerifyRunOptions): Promise<VerifyRu
     const outcome: CaptureOutcome = {
       deterministic: emptyDeterministic(),
       ...(unavailable ? { errorKind: "browser-unavailable" as const } : {}),
-      error: (e as Error).message,
+      error: cleanCallLog((e as Error).message),
     };
     return { ...outcome, target, verdict: assembleVerdict(outcome, opts.spec) };
   } finally {
     await browser?.close().catch(() => {});
+    await lock?.close().catch(() => {});
     await rm(profile, { recursive: true, force: true }).catch(() => {});
   }
 }

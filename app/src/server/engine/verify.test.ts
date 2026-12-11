@@ -1,6 +1,7 @@
 // Browser verify helpers and the capture run, with a fake driver; one real-browser smoke test that skips without
 // a Chromium.
-import { createServer } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
+import { connect as netConnect, createServer as createTcpServer, type Socket } from "node:net";
 import type { AddressInfo } from "node:net";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -12,7 +13,7 @@ import type { LaneInspection } from "./podman.ts";
 import { projectDataDir } from "./paths.ts";
 import { sniffImage } from "../uploads.ts";
 import {
-  assembleVerdict, BASE_LAUNCH_ARGS, BrowserUnavailableError, findChromium, lockOrigin, MAX_REDIRECTS, normalizeVerifyPath,
+  assembleVerdict, BASE_LAUNCH_ARGS, BrowserUnavailableError, findChromium, lockOrigin, normalizeVerifyPath,
   requestAllowed, resolveTarget, runBrowserVerify, SWEEP_MIN_AGE_MS, sweepBrowserProfiles, verifyPathProblem,
   type BrowserDriver, type CaptureInput, type LaunchOptions,
 } from "./verify.ts";
@@ -40,15 +41,12 @@ const laneInspection = (published: LaneInspection["published"]): LaneInspection 
 // ---- fakes ---------------------------------------------------------------------------------------------------
 
 type Handler = (arg: never) => Promise<void> | void;
-function fakeContext(cookies: (url: string) => Array<{ name: string; value: string }> = () => []) {
+function fakeContext() {
   const routes: Handler[] = [];
-  const sockets: Handler[] = [];
   const ctx = {
     route: async (_url: unknown, h: Handler) => { routes.push(h); },
-    routeWebSocket: async (_url: unknown, h: Handler) => { sockets.push(h); },
-    cookies: async (url: string) => cookies(url),
-  } as unknown as Pick<BrowserContext, "route" | "routeWebSocket" | "cookies">;
-  return { ctx, routes, sockets };
+  } as unknown as Pick<BrowserContext, "route">;
+  return { ctx, routes };
 }
 
 function fakeDriver(over: Partial<BrowserDriver> = {}) {
@@ -182,154 +180,128 @@ describe("findChromium", () => {
 // ---- origin lock ---------------------------------------------------------------------------------------------
 
 describe("lockOrigin", () => {
-  const ok = { status: () => 200, headers: () => ({}) };
-  const redirect = (to: string, status = 302) => ({ status: () => status, headers: () => ({ location: to }) });
+  const listen = async (server: import("node:net").Server | import("node:http").Server) => {
+    await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
+    return (server.address() as AddressInfo).port;
+  };
+  const close = (server: import("node:net").Server | import("node:http").Server) =>
+    new Promise<void>((done) => server.close(() => done()));
 
-  it("continues the target origin and refuses everything else, counting blocks", async () => {
-    const { ctx, routes, sockets } = fakeContext();
-    const lock = await lockOrigin(ctx, "http://127.0.0.1:3000");
-    const calls: string[] = [];
-    const route = (url: string, response: unknown = ok) => ({
-      request: () => ({ url: () => url, method: () => "GET", postDataBuffer: () => null, headers: () => ({}) }),
-      fetch: async (o: { url?: string } = {}) => { calls.push(`fetch ${o.url ?? url}`); return response; },
-      fulfill: async (o: { status?: number; response?: unknown }) => { calls.push(o.response ? `fulfilled ${url}` : `refused ${url} ${o.status}`); },
-      continue: async () => { calls.push(`continue ${url}`); },
-      abort: async (code?: string) => { calls.push(`abort ${url} ${code}`); },
+  const requestThrough = (proxyUrl: string, url: string, headers: Record<string, string> = { "sec-fetch-mode": "no-cors" }) =>
+    new Promise<{ status: number; body: string }>((done, fail) => {
+      const proxy = new URL(proxyUrl);
+      const req = httpRequest({ hostname: proxy.hostname, port: proxy.port, path: url, method: "GET", headers }, (res) => {
+        let body = "";
+        res.on("data", (chunk) => { body += chunk; });
+        res.on("end", () => done({ status: res.statusCode ?? 0, body }));
+      });
+      req.on("error", fail);
+      req.end();
     });
-    await routes[0]!(route("http://127.0.0.1:3000/app.js") as never);
-    await routes[0]!(route("http://127.0.0.1:3001/other") as never);
-    await routes[0]!(route("http://169.254.169.254/latest") as never);
-    expect(calls).toEqual([
-      "fetch http://127.0.0.1:3000/app.js",
-      "fulfilled http://127.0.0.1:3000/app.js",
-      "refused http://127.0.0.1:3001/other 204",
-      "refused http://169.254.169.254/latest 204",
-    ]);
-    const ws = (url: string) => ({
-      url: () => url,
-      connectToServer: () => { calls.push(`connect ${url}`); },
-      close: async () => { calls.push(`close ${url}`); },
-    });
-    await sockets[0]!(ws("ws://127.0.0.1:3000/socket") as never);
-    await sockets[0]!(ws("ws://127.0.0.1:3001/socket") as never);
-    expect(calls.slice(4)).toEqual(["connect ws://127.0.0.1:3000/socket", "close ws://127.0.0.1:3001/socket"]);
-    expect(lock.blockedRequests()).toBe(3);
-    expect([...lock.blockedUrls()].sort()).toEqual(["http://127.0.0.1:3001/other", "http://169.254.169.254/latest", "ws://127.0.0.1:3001/socket"]);
-  });
 
-  it("walks a redirect chain and refuses the first hop off the origin", async () => {
-    const { ctx, routes } = fakeContext();
-    const lock = await lockOrigin(ctx, "http://127.0.0.1:3000");
-    const calls: string[] = [];
-    const hops: Record<string, unknown> = {
-      "http://127.0.0.1:3000/a": redirect("/b"),
-      "http://127.0.0.1:3000/b": redirect("http://127.0.0.1:3001/escape"),
-    };
-    const route = {
-      request: () => ({ url: () => "http://127.0.0.1:3000/a", method: () => "GET", postDataBuffer: () => null, headers: () => ({}) }),
-      fetch: async (o: { url?: string } = {}) => { const u = o.url ?? "http://127.0.0.1:3000/a"; calls.push(`fetch ${u}`); return hops[u]; },
-      fulfill: async (o: { status?: number; response?: unknown }) => { calls.push(o.response ? "fulfilled" : `refused ${o.status}`); },
-      continue: async (o: { url?: string } = {}) => { calls.push(`continue ${o.url}`); },
-      abort: async () => { calls.push("abort"); },
-    };
-    await routes[0]!(route as never);
-    expect(calls).toEqual(["fetch http://127.0.0.1:3000/a", "fetch http://127.0.0.1:3000/b", "refused 204"]);
-    expect(lock.blockedRequests()).toBe(1);
-    expect([...lock.blockedUrls()]).toEqual(["http://127.0.0.1:3001/escape"]);
-  });
-
-  it("recomputes the Cookie header per hop from the jar instead of replaying the original", async () => {
-    const jar: Record<string, Array<{ name: string; value: string }>> = {
-      "http://127.0.0.1:3000/a": [{ name: "first", value: "a" }],
-      "http://127.0.0.1:3000/b": [{ name: "first", value: "a" }, { name: "hop", value: "1" }],
-    };
-    const { ctx, routes } = fakeContext((url) => jar[url] ?? []);
-    await lockOrigin(ctx, "http://127.0.0.1:3000");
-    const hops: Record<string, unknown> = { "http://127.0.0.1:3000/a": redirect("/b"), "http://127.0.0.1:3000/b": ok };
-    const sent: Array<string | undefined> = [];
-    const route = {
-      request: () => ({ url: () => "http://127.0.0.1:3000/a", method: () => "GET", postDataBuffer: () => null, headers: () => ({ cookie: "first=a" }) }),
-      fetch: async (o: { url?: string; headers?: Record<string, string> } = {}) => {
-        const u = o.url ?? "http://127.0.0.1:3000/a";
-        sent.push(o.headers?.cookie);
-        return hops[u];
-      },
-      fulfill: async () => { /* done */ },
-      continue: async () => { /* not reached */ },
-      abort: async () => { /* fallback */ },
-    };
-    await routes[0]!(route as never);
-    expect(sent).toEqual([undefined, "first=a; hop=1"]);
-  });
-
-  it("fulfills the final response of an on-origin chain", async () => {
-    const { ctx, routes } = fakeContext();
-    await lockOrigin(ctx, "http://127.0.0.1:3000");
-    const calls: string[] = [];
-    const hops: Record<string, unknown> = { "http://127.0.0.1:3000/a": redirect("/done"), "http://127.0.0.1:3000/done": ok };
-    const route = {
-      request: () => ({ url: () => "http://127.0.0.1:3000/a", method: () => "GET", postDataBuffer: () => null, headers: () => ({}) }),
-      fetch: async (o: { url?: string } = {}) => hops[o.url ?? "http://127.0.0.1:3000/a"],
-      fulfill: async (o: { response?: unknown }) => { calls.push(o.response ? "fulfilled" : "refused"); },
-      continue: async () => { calls.push("continue"); },
-      abort: async () => { calls.push("abort"); },
-    };
-    await routes[0]!(route as never);
-    expect(calls).toEqual(["fulfilled"]);
-  });
-
-  it("turns a POST into a bodyless GET on 301/302/303, and keeps method and body on 307/308", async () => {
-    for (const status of [301, 302, 303, 307, 308]) {
-      const { ctx, routes } = fakeContext();
-      await lockOrigin(ctx, "http://127.0.0.1:3000");
-      const calls: string[] = [];
-      const hops: Record<string, unknown> = { "http://127.0.0.1:3000/a": redirect("/b", status), "http://127.0.0.1:3000/b": ok };
-      const route = {
-        request: () => ({
-          url: () => "http://127.0.0.1:3000/a", method: () => "POST",
-          postDataBuffer: () => Buffer.from("payload"), headers: () => ({ "content-type": "text/plain", "content-length": "7" }),
-        }),
-        fetch: async (o: { url?: string; method?: string; postData?: string | Buffer; headers?: Record<string, string> } = {}) => {
-          const u = o.url ?? "http://127.0.0.1:3000/a";
-          const method = o.method ?? "POST";
-          const body = o.postData !== undefined ? String(o.postData) : "payload";
-          const headers = o.headers ? Object.keys(o.headers).sort().join(",") || "(none)" : "original";
-          calls.push(`${u} ${method} ${body} ${headers}`);
-          return hops[u];
-        },
-        fulfill: async () => { calls.push("fulfilled"); },
-        continue: async () => { calls.push("continue"); },
-        abort: async () => { calls.push("abort"); },
-      };
-      await routes[0]!(route as never);
-      const keeps = status === 307 || status === 308;
-      expect(calls, String(status)).toEqual([
-        "http://127.0.0.1:3000/a POST payload original",
-        keeps ? "http://127.0.0.1:3000/b POST payload content-length,content-type" : "http://127.0.0.1:3000/b GET  (none)",
-        "fulfilled",
-      ]);
+  it("forwards the target origin and refuses everything else, counting blocks", async () => {
+    const hits: string[] = [];
+    const target = createServer((req, res) => { hits.push(req.url ?? ""); res.setHeader("content-type", "text/plain"); res.end(`ok ${req.url}`); });
+    const port = await listen(target);
+    const lock = await lockOrigin(`http://127.0.0.1:${port}`);
+    try {
+      expect(await requestThrough(lock.proxyUrl, `http://127.0.0.1:${port}/app.js`)).toEqual({ status: 200, body: "ok /app.js" });
+      expect((await requestThrough(lock.proxyUrl, "http://127.0.0.1:3001/other")).status).toBe(204);
+      expect(hits).toEqual(["/app.js"]);
+      expect(lock.blockedRequests()).toBe(1);
+      expect([...lock.blockedUrls()]).toEqual(["http://127.0.0.1:3001/other"]);
+    } finally {
+      await lock.close();
+      await close(target);
     }
   });
 
-  it("refuses a redirect chain longer than MAX_REDIRECTS", async () => {
+  it("answers a refused navigation with a small page and records it", async () => {
+    const lock = await lockOrigin("http://127.0.0.1:3000");
+    try {
+      const out = await requestThrough(lock.proxyUrl, "http://169.254.169.254/latest/meta-data", { "sec-fetch-mode": "navigate" });
+      expect(out.status).toBe(200);
+      expect(out.body).toMatch(/blocked/i);
+      expect([...lock.blockedNavigations()]).toEqual(["http://169.254.169.254/latest/meta-data"]);
+      expect(lock.blockedRequests()).toBe(1);
+    } finally {
+      await lock.close();
+    }
+  });
+
+  it("tunnels CONNECT only to the target origin", async () => {
+    const echo = createTcpServer((socket) => socket.pipe(socket));
+    const echoPort = await listen(echo);
+    const lock = await lockOrigin(`http://127.0.0.1:${echoPort}`);
+    try {
+      const tunnel = (authority: string) => new Promise<{ status: string; socket: Socket }>((done, fail) => {
+        const proxy = new URL(lock.proxyUrl);
+        const socket = netConnect(Number(proxy.port), proxy.hostname);
+        socket.on("error", fail);
+        socket.on("connect", () => socket.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`));
+        socket.once("data", (chunk) => done({ status: chunk.toString().split("\r\n")[0]!, socket }));
+      });
+      const allowed = await tunnel(`127.0.0.1:${echoPort}`);
+      expect(allowed.status).toContain("200");
+      const echoed = await new Promise<string>((done) => { allowed.socket.once("data", (chunk) => done(chunk.toString())); allowed.socket.write("ping"); });
+      expect(echoed).toBe("ping");
+      allowed.socket.destroy();
+      const denied = await tunnel("127.0.0.1:1");
+      expect(denied.status).toContain("403");
+      denied.socket.destroy();
+    } finally {
+      await lock.close();
+      await close(echo);
+    }
+  });
+
+  it("attaches a route layer that answers off-origin loads quietly", async () => {
     const { ctx, routes } = fakeContext();
-    const lock = await lockOrigin(ctx, "http://127.0.0.1:3000");
-    let fetched = 0;
-    const route = {
-      request: () => ({ url: () => "http://127.0.0.1:3000/r0", method: () => "GET", postDataBuffer: () => null, headers: () => ({}) }),
-      fetch: async (o: { url?: string } = {}) => {
-        fetched++;
-        const n = Number(new URL(o.url ?? "http://127.0.0.1:3000/r0").pathname.slice(2));
-        return redirect(`/r${n + 1}`);
-      },
-      fulfill: async () => { /* refused */ },
-      continue: async () => { /* not reached */ },
-      abort: async () => { /* fallback */ },
-    };
-    await routes[0]!(route as never);
-    expect(fetched).toBe(MAX_REDIRECTS + 1);
-    expect(lock.blockedRequests()).toBe(1);
-    expect([...lock.blockedUrls()]).toEqual([`http://127.0.0.1:3000/r${MAX_REDIRECTS + 1}`]);
+    const lock = await lockOrigin("http://127.0.0.1:3000");
+    try {
+      await lock.attach(ctx);
+      const calls: string[] = [];
+      const route = (url: string, navigation = false) => ({
+        request: () => ({ url: () => url, isNavigationRequest: () => navigation }),
+        continue: async () => { calls.push(`continue ${url}`); },
+        fulfill: async (o: { status?: number }) => { calls.push(`fulfilled ${url} ${o.status}`); },
+      });
+      await routes[0]!(route("http://127.0.0.1:3000/app.js") as never);
+      await routes[0]!(route("https://cdn.example/x.css") as never);
+      await routes[0]!(route("http://127.0.0.1:3001/redirect", true) as never);
+      expect(calls).toEqual([
+        "continue http://127.0.0.1:3000/app.js",
+        "fulfilled https://cdn.example/x.css 204",
+        "fulfilled http://127.0.0.1:3001/redirect 200",
+      ]);
+      expect([...lock.blockedNavigations()]).toEqual(["http://127.0.0.1:3001/redirect"]);
+      expect(lock.blockedRequests()).toBe(2);
+    } finally {
+      await lock.close();
+    }
+  });
+
+  it("lets the browser follow an on-origin redirect while checking every hop", async () => {
+    const hits: string[] = [];
+    const target = createServer((req, res) => {
+      hits.push(req.url ?? "");
+      if (req.url === "/a") { res.statusCode = 302; res.setHeader("location", "/b"); res.end(); return; }
+      res.setHeader("content-type", "text/plain");
+      res.end("done");
+    });
+    const port = await listen(target);
+    const lock = await lockOrigin(`http://127.0.0.1:${port}`);
+    try {
+      const out = await requestThrough(lock.proxyUrl, `http://127.0.0.1:${port}/a`);
+      expect(out).toEqual({ status: 302, body: "" });
+      // The proxy does not replay the redirect: the browser asks for /b itself, so it is checked too.
+      expect(await requestThrough(lock.proxyUrl, `http://127.0.0.1:${port}/b`)).toEqual({ status: 200, body: "done" });
+      expect(hits).toEqual(["/a", "/b"]);
+      expect(lock.blockedRequests()).toBe(0);
+    } finally {
+      await lock.close();
+      await close(target);
+    }
   });
 });
 
@@ -462,8 +434,9 @@ describe("real browser smoke", () => {
     }
   }, 60_000);
 
-  // The finding this guards: context.route() only sees the first URL of a redirect chain, so a 302 from the
-  // allowed origin to a second origin used to be followed. With the hop walk, the second origin is never contacted.
+  // The finding this guards: a route handler only sees the first URL of a redirect chain, so a 302 from the
+  // allowed origin to a second origin used to be followed. With the filtering proxy, the second origin is never
+  // contacted, and the refusal is a clean verdict reason rather than an ERR_ABORTED call log.
   it.skipIf(!realChromium)("does not follow a 302 from the target origin to another origin", async () => {
     const hits: string[] = [];
     const elsewhere = createServer((req, res) => {
@@ -491,9 +464,43 @@ describe("real browser smoke", () => {
       expect(out.deterministic.blockedRequests).toBe(1);
       expect(out.deterministic.title).not.toBe("elsewhere");
       expect(out.verdict.verdict).toBe("fail");
+      expect(out.errorKind).toBeUndefined();
+      const reasons = out.verdict.reasons.join("\n");
+      expect(reasons).not.toMatch(/\u001b\[/);
+      expect(reasons).not.toMatch(/net::ERR_ABORTED/);
+      expect(reasons).toMatch(new RegExp(`tried to navigate to http://127\\.0\\.0\\.1:${elsewherePort}/landed`));
     } finally {
       await new Promise<void>((done) => target.close(() => done()));
       await new Promise<void>((done) => elsewhere.close(() => done()));
+    }
+  }, 60_000);
+
+  // The finding this guards: replaying the redirect in Node fulfilled the final response at the original URL, so
+  // the page's base URL and title stayed at the requested path. The browser now performs the redirect.
+  it.skipIf(!realChromium)("follows an on-origin redirect so relative URLs and the title use the final URL", async () => {
+    const hits: string[] = [];
+    const target = createServer((req, res) => {
+      const url = req.url ?? "";
+      hits.push(url);
+      if (url === "/") { res.statusCode = 302; res.setHeader("location", "/app/"); res.end(); return; }
+      if (url === "/app/") {
+        res.setHeader("content-type", "text/html");
+        res.end("<title></title><img src=\"logo.png\"><script>document.title = location.pathname</script>");
+        return;
+      }
+      res.setHeader("content-type", "image/png");
+      res.end(PNG);
+    });
+    await new Promise<void>((ready) => target.listen(0, "127.0.0.1", ready));
+    const port = (target.address() as AddressInfo).port;
+    try {
+      const out = await runBrowserVerify({ projectDir: dir, graph: "graph-a", scope: { kind: "host" }, spec: { port } });
+      expect(out.finalUrl).toBe(`http://127.0.0.1:${port}/app/`);
+      expect(out.deterministic.title).toBe("/app/");
+      expect(hits).toContain("/app/logo.png");
+      expect(out.verdict.verdict).toBe("pass");
+    } finally {
+      await new Promise<void>((done) => target.close(() => done()));
     }
   }, 60_000);
 
@@ -518,8 +525,24 @@ describe("real browser smoke", () => {
     }
   }, 60_000);
 
-  // A hop fetch replays the original request's Cookie header, so a cookie a redirect hop set never reached the
-  // next hop even though the context jar had it.
+  it.skipIf(!realChromium)("an off-origin https CDN reference does not fail the verdict", async () => {
+    const target = createServer((_req, res) => {
+      res.setHeader("content-type", "text/html");
+      res.end('<html><head><link rel="stylesheet" href="https://127.0.0.1:45999/x.css"></head><body>hello</body></html>');
+    });
+    await new Promise<void>((ready) => target.listen(0, "127.0.0.1", ready));
+    const port = (target.address() as AddressInfo).port;
+    try {
+      const out = await runBrowserVerify({ projectDir: dir, graph: "graph-a", scope: { kind: "host" }, spec: { port, expectText: "hello" } });
+      expect(out.deterministic.consoleErrors).toEqual([]);
+      expect(out.deterministic.blockedRequests).toBe(1);
+      expect(out.verdict).toEqual({ verdict: "pass", reasons: [] });
+    } finally {
+      await new Promise<void>((done) => target.close(() => done()));
+    }
+  }, 60_000);
+
+  // The browser owns the redirect chain and its cookie jar, so a cookie a hop sets reaches the next hop.
   it.skipIf(!realChromium)("sends a cookie set by a redirect hop to the next hop", async () => {
     let landed: string | undefined;
     const target = createServer((req, res) => {
@@ -538,17 +561,19 @@ describe("real browser smoke", () => {
     });
     await new Promise<void>((ready) => target.listen(0, "127.0.0.1", ready));
     const port = (target.address() as AddressInfo).port;
+    const lock = await lockOrigin(`http://127.0.0.1:${port}`);
     const browser = await chromium.launch({ executablePath: findChromium() ?? chromium.executablePath(), headless: true, args: [...BASE_LAUNCH_ARGS] });
     try {
-      const context = await browser.newContext();
+      const context = await browser.newContext({ proxy: { server: lock.proxyUrl, bypass: "<-loopback>" } });
       await context.addCookies([{ name: "first", value: "a", domain: "127.0.0.1", path: "/" }]);
-      await lockOrigin(context, `http://127.0.0.1:${port}`);
+      await lock.attach(context);
       const page = await context.newPage();
       await page.goto(`http://127.0.0.1:${port}/start`, { waitUntil: "networkidle" });
       expect(landed).toContain("first=a");
       expect(landed).toContain("hop=1");
     } finally {
       await browser.close();
+      await lock.close();
       await new Promise<void>((done) => target.close(() => done()));
     }
   }, 60_000);

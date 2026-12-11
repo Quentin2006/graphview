@@ -877,7 +877,7 @@ function ModelsTab({ settings, models, onSettings, onChanged, focusAccount = nul
         )}
         {settings && models.length > 0 && ROLES.slice(0, 2).map(renderRole)}
         {settings && models.length > 0 && (
-          <details className="set-run-advanced"><summary>Advanced</summary>{renderRole(ROLES[2]!)}</details>
+          <details className="set-run-advanced"><summary>Advanced</summary>{ROLES.slice(2).map(renderRole)}</details>
         )}
       </div>
       <div id="settings-models-endpoints" className="set-model-subsec">

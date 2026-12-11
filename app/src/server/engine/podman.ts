@@ -16,12 +16,13 @@ const execFileAsync = promisify(execFile);
 const OUTPUT_TAIL = 64 * 1024;
 
 export interface CliResult { ok: boolean; code: number; stdout: string; stderr: string }
+export type OutputStream = "stdout" | "stderr";
 export type CliRunner = (args: string[], opts: {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
   timeoutMs?: number;
-  onOutput?: (chunk: string) => void;
+  onOutput?: (chunk: string, stream?: OutputStream) => void;
 }) => Promise<CliResult>;
 
 /** Production runner: `podman` with an args array, killable on timeout/abort, 64 KB output tail. */
@@ -54,7 +55,7 @@ export const systemPodmanRunner: CliRunner = (args, opts = {}) =>
       const prior = target === "out" ? out : err;
       const next = prior.length === 0 ? Buffer.from(bytes) : Buffer.concat([prior, bytes]).subarray(-OUTPUT_TAIL);
       if (target === "out") out = next; else err = next;
-      if (opts.onOutput && target === "out") opts.onOutput(chunk.toString("utf8"));
+      opts.onOutput?.(chunk.toString("utf8"), target === "out" ? "stdout" : "stderr");
     };
     const finish = (ok: boolean, code: number, extra = "") => {
       if (settled) return;
@@ -336,7 +337,7 @@ export function containerFingerprint(input: BuildRunArgsInput, envFileContent?: 
 export interface ExecOptions {
   timeoutMs: number;
   signal?: AbortSignal;
-  onOutput?: (chunk: string) => void;
+  onOutput?: (chunk: string, stream?: OutputStream) => void;
   cmd: string[];
   cwd?: string;
 }
@@ -350,6 +351,11 @@ export interface LaneInspection {
   processes: Array<Record<string, string>>;
   listening: Array<{ port: number; address: string; process: string; reachable: boolean }>;
   published: Array<{ containerPort: number; hostPort: number | null; hostIp: string }>;
+  /** Worker the lane runs on; absent = local. */
+  workerId?: string;
+  workerLabel?: string;
+  /** True when the worker could not be reached (the rest of the fields are a stub). */
+  offline?: boolean;
 }
 export interface LaneHandle {
   name: string;
@@ -391,9 +397,10 @@ function makeHandle(name: string, runner: CliRunner): LaneHandle {
       const result = await runner(args, {
         timeoutMs: opts.timeoutMs,
         signal: opts.signal,
-        onOutput: (chunk) => {
-          streamed = (streamed + chunk).slice(-OUTPUT_TAIL);
-          opts.onOutput?.(chunk);
+        onOutput: (chunk, stream) => {
+          // `streamed` is only the stdout fallback for `result.stdout`; stderr is in result.stderr.
+          if (stream !== "stderr") streamed = (streamed + chunk).slice(-OUTPUT_TAIL);
+          opts.onOutput?.(chunk, stream);
         },
       });
       const killed = result.code === 137 || /\b(timed out|aborted)\b/i.test(result.stderr) ||
@@ -450,6 +457,8 @@ export interface RunEphemeralCheckArgs {
   runner?: CliRunner;
   name?: string;
   labels?: Record<string, string>;
+  /** Extra mounts (e.g. host-installed deps the candidate tree symlinks to), at their host paths. */
+  mounts?: NodeMount[];
 }
 
 export interface EphemeralCheckResult {
@@ -462,13 +471,13 @@ export interface EphemeralCheckResult {
  * One-off, networkless container for a single check command, reusing the lane machinery
  * (buildRunArgs/startLaneContainer, so the rootless user mapping is the lanes': container
  * root maps to the host user and written files stay host-owned). `podman rm -f` always runs
- * once the container started, so a timeout/abort cannot orphan it. No ports, no extra
- * mounts, no env file: the candidate tree is the only host path inside.
+ * once the container started, so a timeout/abort cannot orphan it. No ports, no env
+ * file: the candidate tree (plus any seeded-dep mounts) is the only host path inside.
  */
 export async function runEphemeralCheck(args: RunEphemeralCheckArgs): Promise<EphemeralCheckResult> {
   const name = args.name ?? `gv-check-${randomUUID().slice(0, 12)}`;
   const started = await startLaneContainer({
-    name, image: args.image, laneDir: args.dir, workdir: args.dir, mounts: [],
+    name, image: args.image, laneDir: args.dir, workdir: args.dir, mounts: args.mounts ?? [],
     labels: { ...args.labels, "graphview.check": "1" },
     publishedPorts: [], network: "none",
     ...(args.runner ? { runner: args.runner } : {}),

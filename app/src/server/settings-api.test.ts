@@ -219,6 +219,28 @@ describe("isolation settings and Podman status", () => {
   });
 });
 
+describe("POST /settings/workers/probe", () => {
+  it("probes the given destination, reports failure with a status, and validates dest", async () => {
+    const seen: string[] = [];
+    mount({
+      probeWorker: async (dest: string) => {
+        seen.push(dest);
+        return dest === "good@host" ? { ok: true, version: "v", node: "n", uid: 1 } : { ok: false, error: "unreachable" };
+      },
+    });
+    const good = await call("POST", "/settings/workers/probe", { dest: "good@host" });
+    expect(good.status).toBe(200);
+    expect(good.body).toMatchObject({ ok: true, version: "v" });
+    const bad = await call("POST", "/settings/workers/probe", { dest: "bad@host" });
+    expect(bad.status).toBe(502);
+    expect(bad.body).toMatchObject({ ok: false, error: "unreachable" });
+    expect(seen).toEqual(["good@host", "bad@host"]);
+    for (const body of [{}, { dest: "-oProxyCommand=x" }, { dest: "host name" }, { dest: 3 }]) {
+      expect((await call("POST", "/settings/workers/probe", body)).status, JSON.stringify(body)).toBe(400);
+    }
+  });
+});
+
 describe("PUT /settings", () => {
   it("saves roles, null clears, bad input is a 400 with {errors}", async () => {
     await call("POST", "/endpoints", endpointBody({ keyless: true }));

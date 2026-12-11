@@ -6,13 +6,17 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
 import { setRunSettings } from "./settings.ts";
 import { nodeModels } from "../testing/nodemodels.ts";
-import { resetTestFakePodman, testFakePodman } from "./run.ts";
+import { resetTestFakePodman, RunDoc, testFakePodman } from "./run.ts";
 import * as gitflow from "./gitflow.ts";
 import { dockerfileHash, resetPodmanCache } from "./podman.ts";
+import { projectDataDir } from "./paths.ts";
 import { getNodeFileRoots, setNodeFileRoots, ConfineError, resolveInRoots } from "./confined.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
@@ -89,6 +93,19 @@ const waitDone = (name: string, timeout = 60_000) => until(`run ${name} done`, a
   const v = await view(name);
   return v && ["done", "attention"].includes(v.status) ? v : null;
 }, timeout);
+
+/** Read or rewrite a run doc while no engine owns the data dir. */
+async function withStoredRun<T>(fn: (harness: Harness) => Promise<T>): Promise<T> {
+  const { models } = nodeModels();
+  const storage = await openNodeSqliteStorage(join(projectDataDir(dir), "graphview.sqlite"));
+  const harness = await Harness.open(storage, { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+  try { return await fn(harness); }
+  finally { await harness.close(BACKGROUND_CONTEXT); await storage.close(BACKGROUND_CONTEXT).catch(() => {}); }
+}
+const storedRun = (name: string) => withStoredRun((harness) => harness.snapshot(RunDoc, name, BACKGROUND_CONTEXT));
+const editStoredRun = (name: string, mutate: (doc: any) => void) => withStoredRun(async (harness) => {
+  await harness.commit(async (tx) => { mutate(await tx.doc(RunDoc, name, name)); }, BACKGROUND_CONTEXT);
+});
 
 describe("lane engine", () => {
   it("a chain gets lane clones, a shared lane branch and an auto-commit on gv/<graph>/main", async () => {
@@ -651,6 +668,38 @@ it("rewinds a paused container lane to its attempt-start checkpoint, then retry 
   }, 60_000);
   expect(done.nodes.b.attempt).toBe(2);
   expect(git(["show", "gv/g/main:out.txt"])).toBe("modified");
+}, 90_000);
+
+it("rewind and retry discard a node's stale join merge state", async () => {
+  await setup({ name: "g", goal: "join state", version: 1, edges: [{ from: "a", to: "b", label: "b" }],
+    nodes: [
+      node("a", "WRITE out.txt|original; SUBMIT", ["out.txt"]),
+      node("b", "ASK before?; WRITE out.txt|modified; ASK pause?; SUBMIT", ["out.txt"]),
+    ] });
+  expect((await post("/api/graphs/g/run")).status).toBe(200);
+  const openQuestion = async (text: string) => (await view("g"))?.inbox.find((i) => i.kind === "question" && !i.resolved && i.node === "b" && i.text.includes(text));
+  const firstAsk = await until("b asks before", async () => openQuestion("before?"));
+  expect((await post("/api/graphs/g/nodes/b/answer", { taskId: firstAsk.taskId, text: "go" })).status).toBe(200);
+  await until("b asks pause", async () => openQuestion("pause?"));
+  expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+  const reopen = async () => {
+    engine = await createEngine({ projectDir: dir, models: nodeModels().models, onPropose: async () => ({ ok: true, text: "stub" }) });
+    app = createApp({ projectDir: dir, engine, defaultModel: { provider: "faux", modelId: "faux-1" } });
+  };
+  const seedJoinState = () => editStoredRun("g", (d) => {
+    d.joins.b = { source: "x", merged: [], branchFiles: { x: ["stale.txt"] }, bases: { x: "deadbeef" }, conflicts: [], picked: null, resolverStarted: false };
+  });
+  await engine!.close(); engine = undefined;
+  await seedJoinState();
+  await reopen();
+  expect((await post("/api/graphs/g/nodes/b/rewind")).status).toBe(200);
+  expect((await storedRun("g"))!.joins.b).toBeUndefined();
+  await engine!.close(); engine = undefined;
+  await seedJoinState();
+  await reopen();
+  expect((await post("/api/graphs/g/nodes/b/retry")).status).toBe(200);
+  await engine!.close(); engine = undefined;
+  expect((await storedRun("g"))!.joins.b).toBeUndefined();
 }, 90_000);
 
 it("refuses to rewind a done node (downstream may have built on it)", async () => {

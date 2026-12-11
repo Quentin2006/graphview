@@ -110,6 +110,7 @@ Settings -> Appearance offers four schemes: **System** follows your OS light/dar
   - `architectModel`: the Architect's model, as `provider/modelId`.
   - `defaultNodeModel`: the model nodes use unless a graph or node picks another.
   - `titleModel`: the model that names new graphs (falls back to `defaultNodeModel`, then `architectModel`).
+  - `subagentModel`: the model subagents use (falls back to the catalog's Savant, then the parent node's model, then `defaultNodeModel`).
   - `customEndpoints`: custom endpoints (`id`, `name`, `baseUrl`, `api`, `keyless`, and `models[]` with an optional `images` flag).
   - `prBackend`: the per-node PR backend, `auto`, `github` or `local` (default `auto`: GitHub PRs when the project has a GitHub remote and `gh` is signed in, otherwise PRs recorded locally).
   - `hostReview`: how a risky host command escalates, `ask` or `auto` (default `ask`: it waits for you; `auto` asks a reviewer model first).

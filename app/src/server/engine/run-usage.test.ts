@@ -7,10 +7,13 @@ import { join } from "node:path";
 import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
-import { tokenStopNote } from "./run.ts";
-import { setRunSettings } from "./settings.ts";
+import { emptyNodeUsage, RunDoc, tokenStopNote } from "./run.ts";
+import { setRunSettings, runSettings } from "./settings.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
 
@@ -175,6 +178,143 @@ describe("token usage mirror", () => {
     expect((await post("/api/graphs/g/run/pause")).status).toBe(409);
     const again = await view("g");
     expect(again?.notes?.filter((n) => n.startsWith("Token budget stop reached:"))).toHaveLength(1);
+  }, 60_000);
+
+  it("raising or disabling tokenStopAt releases the latched stop", async () => {
+    await setup(graphOf([
+      agent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]),
+      agent("b", "WRITE b.txt|B; SUBMIT", ["b.txt"]),
+    ], { parallelCap: 1, tokenStopAt: 1 }));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const paused = await until("run paused by token budget", async () => {
+      const v = await view("g");
+      return v?.status === "paused" ? v : null;
+    });
+    expect(paused.budget).toBe("stop");
+
+    // Raising the limit above the mirrored total: the latch belongs to the old limit.
+    setRunSettings({ tokenStopAt: (paused.nodes.a.usage?.totalTokens ?? 1) + 1 });
+    expect((await view("g"))?.budget).toBeUndefined();
+
+    // Disabling it and running to completion must not report a stop either.
+    setRunSettings({ tokenStopAt: 0 });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.status).toBe("done");
+    expect(done.budget).toBeUndefined();
+  }, 60_000);
+
+  it("refreshing unchanged usage opens no commit per node (pauseRun refreshes all nodes)", async () => {
+    // Seed a running doc whose nodes' usage mirror already equals archived + their
+    // (absent) conversation snapshots, before any engine owns the storage.
+    faux = directiveModels();
+    dir = mkdtempSync(join(tmpdir(), "graphview-usage-"));
+    const graph = graphOf([
+      agent("a", "SUBMIT", ["a.txt"]), agent("b", "SUBMIT", ["b.txt"]), agent("c", "SUBMIT", ["c.txt"]),
+    ]);
+    mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
+    writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify({ ...graph, defaultModel: `${faux.model.provider}/${faux.model.modelId}` }, null, 2));
+    const storage = await openNodeSqliteStorage(join(dataDir, "graphview.sqlite"));
+    const seeded = await Harness.open(storage, { models: faux.models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+    try {
+      await seeded.commit(async (tx) => {
+        const doc = await tx.doc(RunDoc, "g", "g") as any;
+        doc.status = "running";
+        doc.nodes = Object.fromEntries(["a", "b", "c"].map((id, i) => [id, {
+          status: "done", conversationId: 41001 + i, seq: 1, notifyKey: `node.${id}.1`, submitted: true,
+          usage: emptyNodeUsage(), usageArchived: emptyNodeUsage(),
+        }]));
+      }, BACKGROUND_CONTEXT);
+    } finally {
+      await seeded.close(BACKGROUND_CONTEXT);
+      await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+    }
+    engine = await createEngine({ projectDir: dir, dataDir, models: faux.models, onPropose: async () => ({ ok: true, text: "stub" }) });
+    app = createApp({ projectDir: dir, engine, defaultModel: faux.model });
+    // Harness is a namespace object; the instance class behind Harness.open is
+    // shared by the engine's harness, so spy on the prototype that owns commit.
+    let proto: any = Object.getPrototypeOf(seeded);
+    while (proto && !Object.prototype.hasOwnProperty.call(proto, "commit")) proto = Object.getPrototypeOf(proto);
+    const commits = vi.spyOn(proto, "commit");
+    expect((await engine.run.pauseRun("g")).ok).toBe(true); // pauseRun refreshes every node's usage first
+    // The pause itself (and its lock reconcile) may commit; one refresh commit per
+    // unchanged node on top of that is the bug.
+    expect(commits.mock.calls.length).toBeLessThanOrEqual(3);
+    const viewAfter = await view("g");
+    expect(viewAfter?.status).toBe("paused");
+    expect(viewAfter?.nodes.a.usage?.totalTokens).toBe(0);
+  }, 60_000);
+
+  it("a failing budget pause is retried until it lands instead of leaving the scheduler asleep", async () => {
+    await setup(graphOf([
+      agent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]),
+      agent("b", "WRITE b.txt|B; SUBMIT", ["b.txt"]),
+    ], { parallelCap: 1, tokenStopAt: 1 }));
+    const realPause = engine!.run.pauseRun.bind(engine!.run);
+    let fail = true;
+    vi.spyOn(engine!.run, "pauseRun").mockImplementation((name: string) => fail ? Promise.reject(new Error("pause failed")) : realPause(name));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("the token stop to latch", async () =>
+      (await view("g"))?.notes?.some((n) => n.startsWith("Token budget stop reached:")) ?? false);
+    // Let the fast attempts run out while the pause keeps failing: the schedule pass is asleep by then.
+    await sleep(300);
+    expect((await view("g"))?.status).toBe("running");
+    fail = false;
+    const paused = await until("the retried pause to land", async () => {
+      const v = await view("g");
+      return v?.status === "paused" ? v : null;
+    }, 10_000);
+    expect(paused.nodes.b.status).toBe("waiting");
+  }, 60_000);
+
+  it("a raised token limit wakes the scheduler instead of leaving it asleep", async () => {
+    await setup(graphOf([
+      agent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]),
+      agent("b", "WRITE b.txt|B; SUBMIT", ["b.txt"]),
+    ], { parallelCap: 1, tokenStopAt: 1 }));
+    vi.spyOn(engine!.run, "pauseRun").mockImplementation(() => Promise.reject(new Error("pause failed")));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("the token stop to latch", async () =>
+      (await view("g"))?.notes?.some((n) => n.startsWith("Token budget stop reached:")) ?? false);
+    // Let the fast attempts run out: the slow re-check is armed and the schedule pass is asleep.
+    await sleep(300);
+    expect((await view("g"))?.status).toBe("running");
+    setRunSettings({ ...runSettings(), tokenStopAt: 0 }); // the limit is raised
+    const done = await waitDone("g", 10_000);
+    expect(done.nodes.b.status).toBe("done");
+  }, 60_000);
+
+  it("close() stops an in-flight budget re-check from re-arming a timer", async () => {
+    await setup(graphOf([
+      agent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]),
+      agent("b", "WRITE b.txt|B; SUBMIT", ["b.txt"]),
+    ], { parallelCap: 1, tokenStopAt: 1 }));
+    let pauseCalls = 0;
+    let armingSlow = false;
+    let slowCb: (() => void) | undefined;
+    vi.spyOn(engine!.run, "pauseRun").mockImplementation(() => {
+      pauseCalls += 1;
+      if (pauseCalls === 3) armingSlow = true; // the next 1 s timer is the slow re-check
+      return Promise.reject(new Error("pause failed"));
+    });
+    const delays: number[] = [];
+    const realSetTimeout = globalThis.setTimeout;
+    vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: any, ms?: number, ...args: any[]) => {
+      delays.push(ms ?? 0);
+      if (ms === 1000 && armingSlow) { armingSlow = false; slowCb = () => fn(...args); }
+      return realSetTimeout(fn, ms, ...args);
+    }) as any);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("the token stop to latch", async () =>
+      (await view("g"))?.notes?.some((n) => n.startsWith("Token budget stop reached:")) ?? false);
+    await until("the slow re-check to be armed", () => slowCb, 5_000);
+    slowCb!(); // start the slow re-check...
+    await engine!.close(); // ...and close while it is in flight
+    engine = undefined;
+    const after = delays.length;
+    await sleep(150);
+    // Neither the fast (25 ms) nor the slow (1 s) budget timer may be re-armed after close().
+    expect(delays.slice(after).filter((ms) => ms === 25 || ms === 1000)).toEqual([]);
   }, 60_000);
 
   it("tokenWarnAt marks node and graph budgets without pausing", async () => {

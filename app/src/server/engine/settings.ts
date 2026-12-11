@@ -24,8 +24,25 @@ export function newestSonnet(models: Models): string | undefined {
   return best?.id;
 }
 
-export const formatModel = (m: ModelRef) => `${m.provider}/${m.modelId}`;
-export function parseModel(s: string): ModelRef {
+/** Providers the subagent default prefers, in order. */
+const SAVANT_PROVIDERS = ["opencode-go", "opencode"] as const;
+
+/**
+ * The Savant model to default subagents to: the first available model matching /savant/i, preferring
+ * opencode-go/opencode over any other provider. undefined when the catalog has none (the exact ref is
+ * install-specific, so it is discovered, never hard-coded).
+ */
+export async function savantModel(models: Models): Promise<ModelRef | undefined> {
+  const available = await models.getAvailable().catch(() => []);
+  const rank = (id: string) => { const i = (SAVANT_PROVIDERS as readonly string[]).indexOf(id); return i < 0 ? SAVANT_PROVIDERS.length : i; };
+  const hit = available
+    .map((m, i) => ({ m, i }))
+    .filter(({ m }) => /savant/i.test(m.id) || /savant/i.test(m.name ?? ""))
+    .sort((a, b) => rank(a.m.provider) - rank(b.m.provider) || a.i - b.i)[0]?.m;
+  return hit ? { provider: hit.provider, modelId: hit.id } : undefined;
+}
+
+export const formatModel = (m: ModelRef) => `${m.provider}/${m.modelId}`;export function parseModel(s: string): ModelRef {
   const i = s.indexOf("/");
   if (i <= 0 || i === s.length - 1) throw new Error(`model "${s}" must look like provider/modelId`);
   const provider = s.slice(0, i).trim();
@@ -56,6 +73,7 @@ export interface Settings {
   architectModel?: string;
   defaultNodeModel?: string;
   titleModel?: string;
+  subagentModel?: string;
   customEndpoints: EndpointConfig[];
   /** PR backend for the single graph PR; old settings.json files default to "auto". */
   prBackend?: PrBackend;
@@ -83,22 +101,29 @@ export function mergeRunSettings(overrides: Partial<RunSettings> | undefined): R
   return out;
 }
 
+/** Freeze a settings object (and its lists) so a reader can never change what every run-time limit sees. */
+function frozenRunSettings(settings: RunSettings): RunSettings {
+  for (const value of Object.values(settings)) if (Array.isArray(value)) Object.freeze(value);
+  return Object.freeze(settings);
+}
+
 /** Publish the settings every run-time limit reads. Called by SettingsService when it loads or changes them. */
 export function setRunSettings(overrides: Partial<RunSettings> | undefined): void {
-  currentRun = mergeRunSettings(overrides);
+  currentRun = frozenRunSettings(mergeRunSettings(overrides));
 }
 
 /**
- * The current run settings (a fresh copy, safe to mutate). Read this at USE time, not at import time: the user can change
- * the values while the server runs. Before a SettingsService exists it reads settings.json once, falling back to defaults.
+ * The current run settings: one shared, frozen object, never a copy. Read this at USE time, not at import time: the
+ * user can change the values while the server runs. Before a SettingsService exists it reads settings.json once,
+ * falling back to defaults. Callers that need to change values use setRunSettings() or mergeRunSettings().
  */
 export function runSettings(): RunSettings {
   if (!currentRun) {
     let overrides: Partial<RunSettings> | undefined;
     try { overrides = parseSettings(readFileSync(settingsPath(), "utf8")).settings.run; } catch { /* no file or unreadable: defaults */ }
-    currentRun = mergeRunSettings(overrides);
+    currentRun = frozenRunSettings(mergeRunSettings(overrides));
   }
-  return structuredClone(currentRun);
+  return currentRun;
 }
 
 /** Forget the cached run settings so the next runSettings() rereads settings.json (tests). */
@@ -464,6 +489,23 @@ export class SettingsService {
   resolveNodeModel(): Promise<ModelRef> { return this.#resolve(["defaultNodeModel", "architectModel"]); }
   resolveTitleModel(): Promise<ModelRef> { return this.#resolve(["titleModel", "defaultNodeModel", "architectModel"]); }
 
+  /**
+   * The model a spawned subagent uses: the explicit subagent role if usable -> the catalog's Savant ->
+   * the parent node's model -> the node model chain. A missing Savant merely falls through; it never
+   * fails a spawn that the node chain could serve.
+   */
+  async resolveSubagentModel(parentFallback?: ModelRef): Promise<ModelRef> {
+    const explicit = this.#data.subagentModel;
+    if (explicit) {
+      const ref = parseModel(explicit);
+      if (this.#usable(ref)) return ref;
+    }
+    const savant = await savantModel(this.#models);
+    if (savant) return savant;
+    if (parentFallback && this.#usable(parentFallback)) return parentFallback;
+    return this.#resolve(["subagentModel", "defaultNodeModel", "architectModel"]);
+  }
+
   /** What each role resolves to right now; null when nothing is configured. */
   async effective(): Promise<ModelSettings> {
     const one = async (f: () => Promise<ModelRef>) => { try { return formatModel(await f()); } catch { return null; } };
@@ -471,6 +513,7 @@ export class SettingsService {
       architectModel: await one(() => this.resolveArchitectModel()),
       defaultNodeModel: await one(() => this.resolveNodeModel()),
       titleModel: await one(() => this.resolveTitleModel()),
+      subagentModel: await one(() => this.resolveSubagentModel()),
     };
   }
 }

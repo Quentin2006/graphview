@@ -10,7 +10,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { createApp } from "../app.ts";
 import { nodeModels } from "../testing/nodemodels.ts";
 import { createEngine, type Engine } from "./engine.ts";
-import { RunDoc } from "./run.ts";
+import { RunDoc, normalizeRunDoc } from "./run.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
 
@@ -115,6 +115,24 @@ async function storedDoc(name: string): Promise<any> {
 }
 
 describe("legacy run docs", () => {
+  it("normalizes a pre-B19 doc: no replan, empty proposals, partial fields defaulted", () => {
+    const preB19 = {
+      runTaskId: 1, status: "running" as const, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {},
+      pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null,
+      baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [],
+    };
+    const doc = normalizeRunDoc(preB19)!;
+    expect(doc.replan).toBeUndefined();
+    expect(doc.nodeProposals).toEqual([]);
+    const partial = normalizeRunDoc({
+      ...preB19,
+      replan: { pending: [{ node: "a", seq: 3 }] } as any,
+      nodeProposals: [{ id: "p1", fromNode: "a", status: "pending" }] as any,
+    })!;
+    expect(partial.replan).toEqual({ pending: [{ node: "a", seq: 3 }], active: null, handled: {}, plans: 0, added: 0 });
+    expect(partial.nodeProposals).toHaveLength(1);
+  });
+
   it("runView and GET /api/graphs see an old done run; a never-run graph stays draft", async () => {
     mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
     writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify({ ...graph, defaultModel: `${model.provider}/${model.modelId}` }, null, 2));
@@ -151,11 +169,13 @@ describe("legacy run docs", () => {
 
     await startEngine();
     const migrated = await storedDoc(graph.name);
+    // A run that never started has no run id; the field is only minted with the run task.
+    expect(migrated.runId).toBeNull();
     expect(migrated.forks).toEqual({});
     expect(migrated.joins).toEqual({});
     expect(migrated.pendingJoins).toEqual([]);
     expect(migrated.cleanedJoins).toEqual([]);
-    expect(migrated.nodes.a).toMatchObject({ kind: "agent", workspace: "main", workspaceDir: dir, attempt: 1, maxAttempts: 5, exitCode: null, commandTaskId: null, reviewSnapshot: null });
+    expect(migrated.nodes.a).toMatchObject({ kind: "agent", workspace: "main", workspaceDir: dir, attempt: 1, maxAttempts: 5, exitCode: null, commandTaskId: null, reviewSnapshot: null, acceptedSha: null, defHash: null, origin: null });
     expect(migrated.nodes.a).not.toHaveProperty("pr");
     expect(migrated.nodes.a).not.toHaveProperty("reviewRounds");
     expect(migrated.nodes.b).toMatchObject({ kind: "agent", attempt: 1, maxAttempts: 5 });
@@ -166,6 +186,7 @@ describe("legacy run docs", () => {
       return v?.status === "done" ? v : null;
     }, 60_000);
     expect(Object.values(done.nodes).map((n) => n.status)).toEqual(["done", "done"]);
+    expect(done.runId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
     expect(done.nodes.b.conversationId).not.toBe(42); // a fresh node session, not the old one
     expect(done.nodes.b.summary).toMatch(/done:/);
   });

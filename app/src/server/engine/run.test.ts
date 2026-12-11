@@ -10,6 +10,7 @@ import { nodeModels } from "../testing/nodemodels.ts";
 import { startWorker, stopWorker } from "../testing/worker.ts";
 import { classify, resetRunDocReadsForTests, runDocReadsForTests } from "./run.ts";
 import { setRunSettings } from "./settings.ts";
+import { GlobalScheduler } from "./scheduler.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
 
@@ -131,6 +132,35 @@ const graph3 = (cap?: number): Graph => ({
 });
 
 describe("MVP run engine", () => {
+  it("keeps a server-wide cap across graphs and wakes a denied graph when a lease frees", async () => {
+    const { models, model } = nodeModels();
+    setRunSettings({ globalSchedulerEnabled: true, globalParallelCap: 1, parallelCap: 4, maxAttempts: 1 });
+    try {
+    const delayed = (name: string): Graph => ({
+      name, goal: "global scheduler", version: 1, defaultModel: `${model.provider}/${model.modelId}`,
+      nodes: [node("n", name, 'BASH node -e "setTimeout(() => process.exit(0), 5000)"; WRITE src/result.txt|ok; SUBMIT', ["src/result.txt"])], edges: [],
+    });
+    initProject(delayed("a"));
+    mkdirSync(join(dir, ".graph", "b"), { recursive: true });
+    writeFileSync(join(dir, ".graph", "b", "graph.json"), JSON.stringify(delayed("b"), null, 2) + "\n");
+    engine = await createEngine({ projectDir: dir, models, scheduler: new GlobalScheduler(), onPropose: async () => ({ ok: true, text: "stub" }) });
+    app = createApp({ projectDir: dir, engine, defaultModel: model });
+
+    expect((await post("/api/graphs/b/run")).status).toBe(200);
+    await until("graph b to hold the only global lease", async () => (await view("b"))?.nodes.n.status === "running");
+    expect((await post("/api/graphs/a/run")).status).toBe(200);
+    await until("graph a to wait for global capacity", async () => {
+      const a = await view("a");
+      return a?.status === "running" && a.nodes.n.status === "waiting";
+    });
+
+    await waitDone("b");
+    const aDone = await waitDone("a");
+    expect(aDone.nodes.n.status).toBe("done");
+    expect(existsSync(join(dir, "src/result.txt"))).toBe(true);
+    } finally { setRunSettings(undefined); }
+  }, 60_000);
+
   it("A→B and A→C with cap 2: B and C run together but their checks never overlap", async () => {
     await setup(graph3(2));
     expect((await post("/api/graphs/g/run")).status).toBe(200);

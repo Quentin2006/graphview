@@ -15,6 +15,7 @@ import { createEditTool, createReadTool, createWriteTool } from "@earendil-works
 import picomatch from "picomatch";
 import { OutputTail } from "./outputtail.ts";
 import { runSettings } from "./settings.ts";
+import { GlobalScheduler, type LeaseKey } from "./scheduler.ts";
 import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
 import { backEdges, effectiveIsolation, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
@@ -1189,6 +1190,10 @@ export async function drainNotifyWebhooksForTests(): Promise<void> {
 
 export interface RunEngineOptions {
   projectDir: string;
+  /** Shared server-wide admission broker. */
+  scheduler?: GlobalScheduler;
+  /** Stable project identity used in broker lease keys. */
+  projectId?: string;
   /** The engine's background context. */
   context: Context;
   /** Used to check that a node's model exists. Omitted in unit tests of the scheduler alone. */
@@ -1338,6 +1343,9 @@ export function createRunEngine(opts: RunEngineOptions): {
   api: RunApi;
 } {
   const { projectDir } = opts;
+  const scheduler = opts.scheduler ?? new GlobalScheduler();
+  const schedulerProjectId = opts.projectId ?? "standalone";
+  const schedulerUnregister = new Map<string, () => void>();
   const worktreeRoot = opts.worktreeRoot;
   const dataDir = opts.dataDir ?? worktreeRoot.replace(/[\\/]worktrees$/, "");
   const gitRunner = opts.gitRunner ?? systemGitRunner;
@@ -1699,6 +1707,21 @@ export function createRunEngine(opts: RunEngineOptions): {
     }, ctx);
   }
 
+  const graphLeaseKey = (graph: string, nodeId: string, seq: number): LeaseKey => ({
+    projectId: schedulerProjectId, graph, nodeId, seq,
+  });
+  const primeScheduler = (graph: string, doc: RunDocState | null | undefined): void => {
+    if (!doc) return;
+    if (!schedulerUnregister.has(graph)) {
+      schedulerUnregister.set(graph, scheduler.registerGraph(schedulerProjectId, graph, () => {
+        void wakeRun(graph).catch(() => {});
+      }));
+    }
+    scheduler.prime(schedulerProjectId, graph, Object.entries(doc.nodes)
+      .filter(([, rec]) => rec.status === "running")
+      .map(([nodeId, rec]) => ({ nodeId, seq: rec.seq })));
+  };
+
   /** Conversation ids aborted by an explicit Pause/Retry/Start fresh, whose in-flight failure is no longer relevant. */
   const requestedNodeAborts = new Set<number>();
   /**
@@ -1708,6 +1731,7 @@ export function createRunEngine(opts: RunEngineOptions): {
   const supersededSeqs = new Map<string, number>();
   const markSuperseded = (name: string, nodeId: string, seq: number): void => {
     supersededSeqs.set(`${name}/${nodeId}`, seq);
+    scheduler.release(graphLeaseKey(name, nodeId, seq));
   };
   const isSuperseded = (name: string, nodeId: string, seq: number): boolean =>
     (supersededSeqs.get(`${name}/${nodeId}`) ?? -1) >= seq;
@@ -5153,6 +5177,7 @@ Do the work now.`;
           await runtime.commit(() => ({ status: "terminal" as const, outcome: { status: "failed" as const, error: { message: "graph.json or the run state is gone" } } }), context);
           return;
         }
+        primeScheduler(name, doc);
 
         const poke = RunPoke.key(`poke.${doc.pokeSeq}`);
         const checkpoint: RunTaskCheckpoint = { phase: "schedule", name };
@@ -5276,6 +5301,8 @@ Do the work now.`;
         // per-node loop never re-reads the whole RunDoc.
         const liveStatus = new Map<string, NodeStatus>(graph.nodes.map((n) => [n.id, statusOf(n.id)]));
         const liveStatusOf = (id: string): NodeStatus => liveStatus.get(id) ?? "waiting";
+        const pendingStarts: Array<{ id: string; kind: NodeKind; lane: string }> = [];
+        const globalScheduling = runSettings().globalSchedulerEnabled;
         for (const id of routing.skip) if (liveStatus.get(id) === "waiting") liveStatus.set(id, "skipped");
         for (const node of graph.nodes) {
           if (slots <= 0) break;
@@ -5316,6 +5343,12 @@ Do the work now.`;
           // Pause/Retry/transient resumes already advanced the seq and notify key for their continuation.
           const seq = previous.resumeNote || previous.loopNote ? previous.seq : previous.seq + 1;
           const kind = nodeKind(node);
+          const globalAdmission = globalScheduling;
+          const lease = graphLeaseKey(name, node.id, seq);
+          if (globalAdmission && !scheduler.tryAcquire(lease, {
+            globalParallelCap: runSettings().globalParallelCap,
+            parallelCap: runSettings().parallelCap,
+          })) continue;
           const workspaceDir = previous?.lane ? previous.workspaceDir
             : kind === "milestone" ? projectDir : spaces.dirOf[node.id] ?? projectDir;
           await runtime.commit(async (tx) => {
@@ -5332,18 +5365,52 @@ Do the work now.`;
               exitCode: null, commandTaskId: null, route: null, routeReason: null,
             };
           }, context);
+          if (globalAdmission) {
+            const committed = await readRun(name, context);
+            const admitted = committed?.nodes[node.id];
+            if (admitted?.status !== "running" || admitted.seq !== seq) {
+              scheduler.release(lease);
+              continue;
+            }
+            liveStatus.set(node.id, "running");
+            slots -= 1;
+            pendingStarts.push({ id: node.id, kind, lane: admitted.lane ?? node.id });
+            continue;
+          }
           await startSafely(name, node.id, kind, Number(task.id), context);
           // A start can leave the node running, held, failed or (a join) done: refresh the map from
           // that one read instead of re-reading the doc for every waiting candidate.
           const afterStart = await readRun(name, context);
+          if (globalAdmission) primeScheduler(name, afterStart);
           for (const [id, r] of Object.entries(afterStart?.nodes ?? {})) liveStatus.set(id, r.status);
           if (liveStatusOf(node.id) === "running") slots -= 1;
+        }
+
+        if (pendingStarts.length) {
+          const pending = [...pendingStarts];
+          while (pending.length) {
+            const batch: typeof pending = [];
+            const lanes = new Set<string>();
+            for (let i = 0; i < pending.length && batch.length < 8;) {
+              if (lanes.has(pending[i]!.lane)) { i++; continue; }
+              const [item] = pending.splice(i, 1);
+              batch.push(item!);
+              lanes.add(item!.lane);
+            }
+            await Promise.all(batch.map(async ({ id, kind }) => {
+              await startSafely(name, id, kind, Number(task.id), context);
+              const afterStart = await readRun(name, context);
+              primeScheduler(name, afterStart);
+              for (const [nodeId, rec] of Object.entries(afterStart?.nodes ?? {})) liveStatus.set(nodeId, rec.status);
+            }));
+          }
         }
 
         // A node may have finished inside this same scheduler invocation: clean up before it terminates.
         await cleanupDoneJoins(name, graph, context);
         await dispatchRaises(name).catch(() => {});
         const now = await readRun(name, context);
+        if (globalScheduling) primeScheduler(name, now);
         if (process.env.GV_DEBUG_SCHEDULE) console.error("SCHED-END", JSON.stringify({ statuses: Object.fromEntries(Object.entries(now?.nodes ?? {}).map(([k, v]) => [k, v.status])), pendingJoins: now?.pendingJoins }));
         const allRunning = Object.entries(now?.nodes ?? {}).filter(([, r]) => r.status === "running" && r.notifyKey);
         const running = allRunning.filter(([, r]) => !r.resumeAt);
@@ -6507,6 +6574,9 @@ Do the work now.`;
       crashAfterCleanup();
       const latest = await readRun(name);
       if (latest) await retireRun(name, latest);
+      scheduler.releaseGraph(schedulerProjectId, name);
+      schedulerUnregister.get(name)?.();
+      schedulerUnregister.delete(name);
       evictGraphCaches(name);
     },
 
@@ -6678,9 +6748,16 @@ Do the work now.`;
         const name = d.name;
         try {
           const doc = await readRun(name);
+          primeScheduler(name, doc);
           // A crash between the irreversible cleanup and the status commit: finish it before anything
           // can resume a run whose lanes and branches are already gone.
-          if (doc?.cleanup) { await recoverCleanup(name, doc); continue; }
+          if (doc?.cleanup) {
+            await recoverCleanup(name, doc);
+            scheduler.releaseGraph(schedulerProjectId, name);
+            schedulerUnregister.get(name)?.();
+            schedulerUnregister.delete(name);
+            continue;
+          }
           const graph = await readGraph(name);
           for (const rec of Object.values(doc?.nodes ?? {})) if (rec.milestoneResolver) liveResolverDirs.add(rec.milestoneResolver.parentDir);
           // The Architect's background turn did not survive the restart: those raises are the user's now.
@@ -6733,6 +6810,7 @@ Do the work now.`;
               }
             }
             if (doc) await lockFor(name).reconcile(ctx);
+            primeScheduler(name, await readRun(name));
             continue;
           }
           await armResumes(name);
@@ -6761,6 +6839,7 @@ Do the work now.`;
           await lockFor(name).reconcile(ctx);
           if (recovered) await wakeRun(name);
           await reread(name);
+          primeScheduler(name, await readRun(name));
         } catch (e) {
           // The read threw before any of this graph's records were seen: fail closed.
           keepAllResolverDirs = true;

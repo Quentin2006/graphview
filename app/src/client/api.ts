@@ -1,5 +1,6 @@
 import type { Graph } from "../shared/types.ts";
 import type { LiveRunState } from "../shared/runstate.ts";
+import type { RunRecord } from "../shared/observability.ts";
 import type { ProjectSummary } from "../shared/projects.ts";
 import type { BrowseEntry, BrowseResult } from "../shared/browse.ts";
 import type { SkillProposal } from "../shared/skills.ts";
@@ -148,6 +149,9 @@ function makeProjectApi(projectId: string) {
   return {
     graphs: () => fetch(graphsPath).then((r) => json<GraphSummary[]>(r)),
     graph: (name: string, signal?: AbortSignal) => fetch(graphPath(name), { signal }).then((r) => json<GraphData>(r)),
+    runs: (name: string, signal?: AbortSignal) => fetch(`${graphPath(name)}/runs`, { signal }).then((r) => json<RunRecord[]>(r)),
+    getRun: (name: string, runId: string, signal?: AbortSignal) => fetch(`${graphPath(name)}/runs/${encodeURIComponent(runId)}`, { signal }).then((r) => json<RunRecord>(r)),
+    runDiff: (name: string, runId: string, against: string, signal?: AbortSignal) => fetch(`${graphPath(name)}/runs/${encodeURIComponent(runId)}/diff?${new URLSearchParams({ against })}`, { signal }).then((r) => json<{ before: RunRecord; after: RunRecord }>(r)),
     /** Replace graph.json (human edit). 409 while the run is actively running — pause it first. */
     putGraph: (name: string, graph: Graph) =>
       fetch(graphPath(name), { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(graph) })

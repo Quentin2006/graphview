@@ -45,6 +45,7 @@ import { fetchGraphFromUrl } from "./url-import.ts";
 import { defaultOmarchyThemeDir, readOmarchyTheme } from "./omarchy.ts";
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+const RUN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 let sidebarBuilds = 0;
 /** Test-only: sidebar entries rebuilt from disk since the last reset, to check the poll cache. */
@@ -438,6 +439,31 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
     });
 
     api.get("/graphs", async (c) => c.json(await listGraphs()));
+
+    api.get("/graphs/:name/runs", async (c) => {
+      const name = c.req.param("name");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+      if (!(await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")))) return c.json({ errors: ["no such graph"] }, 404);
+      return c.json(await engine.run.runHistory(name));
+    });
+    api.get("/graphs/:name/runs/:runId", async (c) => {
+      const { name, runId } = c.req.param();
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      if (!RUN_ID_RE.test(runId)) return c.json({ errors: ["bad run id"] }, 400);
+      if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+      const record = await engine.run.getRunRecord(name, runId);
+      return record ? c.json(record) : c.json({ errors: ["no such run"] }, 404);
+    });
+    api.get("/graphs/:name/runs/:runId/diff", async (c) => {
+      const { name, runId } = c.req.param(); const against = c.req.query("against");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      if (!RUN_ID_RE.test(runId) || !against || !RUN_ID_RE.test(against)) return c.json({ errors: ["bad run id"] }, 400);
+      if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+      const [before, after] = await Promise.all([engine.run.getRunRecord(name, against), engine.run.getRunRecord(name, runId)]);
+      if (!before || !after) return c.json({ errors: ["no such run"] }, 404);
+      return c.json({ before, after });
+    });
 
     api.get("/graphs/:name", async (c) => {
       const name = c.req.param("name");

@@ -57,6 +57,8 @@ function usageLine(live: LiveNode | undefined, limit: number): string | undefine
     // known=false means no usage snapshot was ever captured (old runs): say so instead of showing 0.
     u ? `usage: ${u.known ? `${u.totalTokens} tokens (in ${u.input}, out ${u.output}, cacheRead ${u.cacheRead}, cacheWrite ${u.cacheWrite})` : "unknown"}` : undefined,
     live.finishedAt ? `finishedAt: ${live.finishedAt}` : undefined,
+    u?.known ? `cost: $${u.costTotal.toFixed(6)}` : undefined,
+    live.segments?.length ? `active time: ${Math.round(live.segments.reduce((sum, s) => sum + Math.max(0, (Date.parse(s.endedAt ?? new Date().toISOString()) || Date.now()) - (Date.parse(s.startedAt) || Date.now())), 0) / 1000)}s` : undefined,
   ].filter((b): b is string => !!b);
   return bits.length ? head(bits.join(" "), limit) : undefined;
 }

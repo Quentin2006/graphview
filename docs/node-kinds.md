@@ -231,7 +231,7 @@ Removed settings: `reviewRounds`, `reviewModel`.
 ## 7. Legacy Compatibility
 
 Existing `graph.json` files open normally:
-- Fields `parallelCap`, `maxAttempts`, `review`, `milestone.approve`, `milestone.scope` are **silently ignored** on load. In-progress graphs honor stored values from run doc.
+- Fields `parallelCap`, `maxAttempts`, `review`, `milestone.approve`, `milestone.scope` are **silently ignored** on load. In-progress graphs read the current global Run settings for `maxAttempts` and `parallelCap`; a run doc's stored per-node `maxAttempts` is only a fallback for old docs that lack it.
 - Graphs containing a `command` node, `timeoutSec`, `exitCodes` or `match` are marked **LEGACY**: displayed read-only with persistent note; **never runnable** under new model.
 - `propose_graph` rejects every removed field above.
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Graph, GraphNode } from "../shared/types.ts";
-import { edgeShape, edgeShapeStyle, loopChannelX, loopEdgePath, nodeShape, pathCapAngles, shapeHalfWidth, shapePath, shapeTextInset, type EdgeShape, type NodeShape } from "./shapes.ts";
+import { edgeShape, edgeShapeStyle, LOOP_CHANNEL_GAP, LOOP_CHANNEL_STEP, LOOP_LABEL_HALF_W, LOOP_LABEL_MAX_W, loopChannelX, loopEdgePath, nodeShape, pathCapAngles, shapeHalfWidth, shapePath, shapeTextInset, type EdgeShape, type NodeShape } from "./shapes.ts";
 
 const n = (extra: Partial<GraphNode> = {}): GraphNode => ({
   id: "x", title: "X", prompt: "", input: { files: [] }, output: { files: [], summary: true }, ...extra,
@@ -129,11 +129,21 @@ describe("edge shapes", () => {
     expect(path).toMatch(/^M 240,270 H 306 Q 320,270 320,256 V 144 Q 320,130 306,130 L 240,130$/);
     expect([x, y]).toEqual([320, 200]); // label at channel midpoint
     // Channel sits clear of the rightmost card and steps per loop.
-    expect(loopChannelX(500, 0)).toBe(548);
-    expect(loopChannelX(500, 2)).toBe(500 + 48 + 88);
+    expect(loopChannelX(500, 0)).toBe(500 + LOOP_LABEL_HALF_W + LOOP_CHANNEL_GAP);
+    expect(loopChannelX(500, 2)).toBe(500 + LOOP_LABEL_HALF_W + LOOP_CHANNEL_GAP + 2 * LOOP_CHANNEL_STEP);
     // Entry is horizontal from the right, never the target's top handle.
     expect(path.endsWith("L 240,130")).toBe(true);
     expect(path).not.toContain("V 130");
+  });
+
+  it("spaces loop channels by the label width so adjacent labels cannot overlap", () => {
+    // Two loops with the same source/target mid-y put their centered labels at
+    // the same y, so only the horizontal channel gap keeps them apart.
+    const left = loopChannelX(500, 0), right = loopChannelX(500, 1);
+    expect(right - left).toBeGreaterThanOrEqual(LOOP_LABEL_MAX_W);
+    expect(left + LOOP_LABEL_HALF_W).toBeLessThan(right - LOOP_LABEL_HALF_W);
+    // The first centered label clears the rightmost card too.
+    expect(left - LOOP_LABEL_HALF_W).toBeGreaterThan(500);
   });
 
   it("derives cap angles from the path tangents, not the straight source-to-target line", () => {

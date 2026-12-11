@@ -57,15 +57,32 @@ export function pathCapAngles(path: string, sourceX: number, sourceY: number, ta
   };
 }
 
-/** Dedicated side channel for the nth loop edge: clear of the rightmost card. */
-export const loopChannelX = (rightEdge: number, index: number): number => rightEdge + 48 + index * 44;
+/**
+ * Outer width of a loop label: `.elabel { max-width: 220px }` in canvas.css
+ * (border-box, so padding and border are included). Keep the two in sync.
+ */
+export const LOOP_LABEL_MAX_W = 220;
+/** Half a label: the fit room a centered label needs past its channel. */
+export const LOOP_LABEL_HALF_W = LOOP_LABEL_MAX_W / 2;
+/** Clearance between a label and the card or the next label. */
+export const LOOP_CHANNEL_GAP = 8;
+/** Channel step, wider than a label so two loops at the same y cannot overlap. */
+export const LOOP_CHANNEL_STEP = LOOP_LABEL_MAX_W + LOOP_CHANNEL_GAP;
+
+/**
+ * Dedicated side channel for the nth loop edge. Labels are centered on their
+ * channel, so the first channel is half a label past the card and each next
+ * one is a full label apart: labels never cover a card or each other.
+ */
+export const loopChannelX = (rightEdge: number, index: number): number =>
+  rightEdge + LOOP_LABEL_HALF_W + LOOP_CHANNEL_GAP + index * LOOP_CHANNEL_STEP;
 
 /**
  * Right-side flow px a fit must reserve past the rightmost card so every loop
- * channel and its centered label stay on screen: the outermost channel plus 80
- * for the label. Zero without loops.
+ * channel and its centered label stay on screen: the outermost channel plus
+ * half a label. Zero without loops.
  */
-export const loopReserve = (loops: number): number => loops ? loopChannelX(0, loops - 1) + 80 : 0;
+export const loopReserve = (loops: number): number => loops ? loopChannelX(0, loops - 1) + LOOP_LABEL_HALF_W : 0;
 
 const n2 = (v: number) => Number(v.toFixed(2));
 

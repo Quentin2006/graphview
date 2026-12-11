@@ -142,6 +142,7 @@
    --rf-zoom (set in Canvas onMove) to keep it constant at every zoom. */
 .elabel {
   position: absolute; pointer-events: none;
+  /* shapes.ts LOOP_LABEL_MAX_W assumes this cap. */
   max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   padding: 0 6px; border-radius: var(--radius-xs);
   font-family: var(--font-mono); font-weight: 500; line-height: 1.45;

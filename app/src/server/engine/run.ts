@@ -824,7 +824,9 @@ const HOLD = /curl[^|;&]*\|\s*(sudo\s+)?(ba)?sh\b|wget[^|;&]*\|\s*(ba)?sh\b|\bnp
 // Recursive-force rm is held however the flags are split, ordered or spelled: `rm -rf`, `rm -r -f`,
 // `rm -Rf`, `rm -rfx`, `rm --recursive --force`. Words after `--` are operands, not flags.
 function rmRecursiveForce(command: string): boolean {
-  return command.split(/[;&|\n]/).some((segment) => {
+  // Wrappers are separators too, so `(rm …)`, `$(rm …)`, `{rm …}` and backticks are scanned inside;
+  // a redirection ends the flag token it is glued to, so `rm -rf>log` reads as `rm -rf` + redirect.
+  return command.replace(/[<>]+&?/g, " ").split(/[;&|\n(){}`]/).some((segment) => {
     const words = segment.trim().split(/\s+/).filter(Boolean);
     const at = words.findIndex((w) => /^(?:.*\/)?rm$/.test(w));
     if (at < 0) return false;

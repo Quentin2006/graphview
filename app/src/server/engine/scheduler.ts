@@ -22,6 +22,10 @@ export class GlobalScheduler {
   readonly #leases = new Map<string, LeaseKey>();
   readonly #wakers = new Map<string, () => void>();
   readonly #wakeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Graphs waiting for a lease, oldest first: the head is served before anyone else. */
+  readonly #waiters: string[] = [];
+  /** Graphs whose current pass was denied by the global cap (so they keep their place in the queue). */
+  readonly #passBlocked = new Set<string>();
 
   registerGraph(projectId: string, graph: string, wake: () => void): () => void {
     const id = `${projectId}\0${graph}`;
@@ -32,11 +36,34 @@ export class GlobalScheduler {
   tryAcquire(key: LeaseKey, limits: SchedulerLimits): boolean {
     const id = keyOf(key);
     if (this.#leases.has(id)) return true;
-    const graphLeases = [...this.#leases.values()].filter((lease) => graphOf(lease) === graphOf(key)).length;
+    const graphId = graphOf(key);
+    // Fair FIFO: a graph takes a new lease only when it is at the head of the queue, so a
+    // busy graph cannot re-acquire in a microtask before a woken graph's wake runs.
+    if (this.#waiters.length && this.#waiters[0] !== graphId) {
+      this.#enqueue(graphId);
+      return false;
+    }
+    const graphLeases = [...this.#leases.values()].filter((lease) => graphOf(lease) === graphId).length;
+    // A graph at its own cap cannot use a slot: it does not queue (it would block everyone else).
     if (graphLeases >= limits.parallelCap) return false;
-    if (this.#leases.size >= limits.globalParallelCap) return false;
+    if (this.#leases.size >= limits.globalParallelCap) {
+      this.#enqueue(graphId);
+      this.#passBlocked.add(graphId);
+      return false;
+    }
     this.#leases.set(id, key);
+    if (this.#waiters[0] === graphId) this.#waiters.shift();
     return true;
+  }
+
+  /** End of a graph's admission pass: a woken graph with nothing to admit yields its turn. */
+  endPass(projectId: string, graph: string): void {
+    const graphId = `${projectId}\0${graph}`;
+    if (this.#waiters[0] === graphId && !this.#passBlocked.has(graphId)) {
+      this.#waiters.shift();
+      this.#wakeGraphWaiters();
+    }
+    this.#passBlocked.delete(graphId);
   }
 
   release(key: LeaseKey): boolean {
@@ -53,15 +80,21 @@ export class GlobalScheduler {
     if (timer) clearTimeout(timer);
     this.#wakeTimers.delete(id);
     this.#wakers.delete(id);
+    for (let i = this.#waiters.length - 1; i >= 0; i--) if (this.#waiters[i] === id) this.#waiters.splice(i, 1);
+    this.#passBlocked.delete(id);
     if (released) this.#wakeGraphWaiters();
   }
 
-  prime(projectId: string, graph: string, running: Array<{ nodeId: string; seq: number }>): void {
+  prime(projectId: string, graph: string, running: Array<{ nodeId: string; seq: number; resumeAt?: string | null }>): void {
     const graphId = `${projectId}\0${graph}`;
-    const live = new Set(running.map((r) => keyOf({ projectId, graph, ...r })));
+    // Parked nodes (a future resumeAt: quota cooldown or transient resume) hold no slot: the
+    // local slot math excludes them, so a lease here would starve other graphs while they wait.
+    const now = Date.now();
+    const active = running.filter((r) => !(r.resumeAt && Date.parse(r.resumeAt) > now));
+    const live = new Set(active.map((r) => keyOf({ projectId, graph, ...r })));
     let released = false;
     for (const [id, key] of this.#leases) if (graphOf(key) === graphId && !live.has(id)) released = this.#leases.delete(id) || released;
-    for (const rec of running) {
+    for (const rec of active) {
       const key = { projectId, graph, ...rec };
       this.#leases.set(keyOf(key), key);
     }
@@ -80,9 +113,18 @@ export class GlobalScheduler {
     };
   }
 
+  #enqueue(graphId: string): void {
+    if (!this.#waiters.includes(graphId)) this.#waiters.push(graphId);
+  }
+
   #wakeGraphWaiters(): void {
-    for (const [id, wake] of this.#wakers) {
-      if (this.#wakeTimers.has(id)) continue;
+    while (this.#waiters.length && !this.#wakers.has(this.#waiters[0]!)) this.#waiters.shift();
+    // Under contention only the head is woken (fair FIFO); with nobody waiting, wake every
+    // registered graph as before so a release still pokes graphs that have not asked yet.
+    const targets = this.#waiters.length ? [this.#waiters[0]!] : [...this.#wakers.keys()];
+    for (const id of targets) {
+      const wake = this.#wakers.get(id);
+      if (!wake || this.#wakeTimers.has(id)) continue;
       const timer = setTimeout(() => {
         this.#wakeTimers.delete(id);
         this.#safeWake(wake);

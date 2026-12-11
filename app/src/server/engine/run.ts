@@ -1711,7 +1711,8 @@ export function createRunEngine(opts: RunEngineOptions): {
     projectId: schedulerProjectId, graph, nodeId, seq,
   });
   const primeScheduler = (graph: string, doc: RunDocState | null | undefined): void => {
-    if (!doc) return;
+    // Flag off: never register, prime or wake, so the legacy path stays byte-identical.
+    if (!doc || !runSettings().globalSchedulerEnabled) return;
     if (!schedulerUnregister.has(graph)) {
       schedulerUnregister.set(graph, scheduler.registerGraph(schedulerProjectId, graph, () => {
         void wakeRun(graph).catch(() => {});
@@ -1719,7 +1720,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     }
     scheduler.prime(schedulerProjectId, graph, Object.entries(doc.nodes)
       .filter(([, rec]) => rec.status === "running")
-      .map(([nodeId, rec]) => ({ nodeId, seq: rec.seq })));
+      .map(([nodeId, rec]) => ({ nodeId, seq: rec.seq, resumeAt: rec.resumeAt })));
   };
 
   /** Conversation ids aborted by an explicit Pause/Retry/Start fresh, whose in-flight failure is no longer relevant. */
@@ -1731,7 +1732,7 @@ export function createRunEngine(opts: RunEngineOptions): {
   const supersededSeqs = new Map<string, number>();
   const markSuperseded = (name: string, nodeId: string, seq: number): void => {
     supersededSeqs.set(`${name}/${nodeId}`, seq);
-    scheduler.release(graphLeaseKey(name, nodeId, seq));
+    if (runSettings().globalSchedulerEnabled) scheduler.release(graphLeaseKey(name, nodeId, seq));
   };
   const isSuperseded = (name: string, nodeId: string, seq: number): boolean =>
     (supersededSeqs.get(`${name}/${nodeId}`) ?? -1) >= seq;
@@ -5166,6 +5167,7 @@ Do the work now.`;
     phases: {
       schedule: async (task, runtime, context) => {
         const name = task.input.name;
+        try {
         const doc = await readRun(name, context);
         const graph = await readGraph(name);
         const unrunnable = graph && doc ? await unrunnableReason(name) : undefined;
@@ -5374,7 +5376,9 @@ Do the work now.`;
             }
             liveStatus.set(node.id, "running");
             slots -= 1;
-            pendingStarts.push({ id: node.id, kind, lane: admitted.lane ?? node.id });
+            // admitted.lane is still null here (prepareNodeLane runs in startSafely): resolve the lane
+            // the same way it will, so same-lane nodes are batched apart instead of every node alone.
+            pendingStarts.push({ id: node.id, kind, lane: admitted.lane ?? previous.lane ?? analyzeLanesCache(graph).laneOf[node.id] ?? node.id });
             continue;
           }
           await startSafely(name, node.id, kind, Number(task.id), context);
@@ -5444,6 +5448,10 @@ Do the work now.`;
           poke,
         ];
         await runtime.commit(() => ({ status: "sleeping" as const, checkpoint, signals }), context);
+        } finally {
+          // The pass is over: a graph woken for a slot it could not use yields to the next waiter.
+          if (runSettings().globalSchedulerEnabled) scheduler.endPass(schedulerProjectId, name);
+        }
       },
     },
     abort: async (_task, runtime, context) => {
@@ -6744,6 +6752,12 @@ Do the work now.`;
             if (rec.milestoneResolver) liveResolverDirs.add(rec.milestoneResolver.parentDir);
         } catch { keepAllResolverDirs = true; }
       };
+      // Prime every graph before any is woken: waking one graph mid-reconcile would let it
+      // admit against a partial view of the global cap and over-admit after a restart.
+      const woken: string[] = [];
+      for (const d of dirs.filter((x) => x.isDirectory())) {
+        try { primeScheduler(d.name, await readRun(d.name)); } catch { /* the main loop reports it */ }
+      }
       for (const d of dirs.filter((x) => x.isDirectory())) {
         const name = d.name;
         try {
@@ -6837,7 +6851,8 @@ Do the work now.`;
             }
           }
           await lockFor(name).reconcile(ctx);
-          if (recovered) await wakeRun(name);
+          // Wake only after every graph is primed and reconciled (see the priming pass above).
+          if (recovered) woken.push(name);
           await reread(name);
           primeScheduler(name, await readRun(name));
         } catch (e) {
@@ -6846,6 +6861,7 @@ Do the work now.`;
           console.warn(`[graphview] reconcile of graph "${name}" failed: ${(e as Error).message ?? String(e)}`);
         }
       }
+      for (const name of woken) await wakeRun(name);
       // Resolver worktrees are only referenced through a node's milestoneResolver record. A crash
       // between clearing that record and removing the worktree (or a parked commit that no-oped)
       // leaves an orphan directory: reap every one no live record points at.

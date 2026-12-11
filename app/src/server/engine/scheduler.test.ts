@@ -42,4 +42,53 @@ describe("GlobalScheduler", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(wake).toHaveBeenCalledOnce();
   });
+
+  it("does not hold leases for parked nodes with a future resumeAt", () => {
+    const scheduler = new GlobalScheduler();
+    scheduler.prime("p", "g", [{ nodeId: "n", seq: 1, resumeAt: new Date(Date.now() + 60_000).toISOString() }]);
+    expect(scheduler.stats(5).running).toBe(0);
+    // A due (or past) resume is active again.
+    scheduler.prime("p", "g", [{ nodeId: "n", seq: 2, resumeAt: new Date(Date.now() - 1).toISOString() }]);
+    expect(scheduler.stats(5).running).toBe(1);
+  });
+
+  it("primes every graph before admitting after a restart", () => {
+    const scheduler = new GlobalScheduler();
+    scheduler.prime("p", "a", [{ nodeId: "n", seq: 1 }]);
+    scheduler.prime("p", "b", [{ nodeId: "n", seq: 1 }]);
+    expect(scheduler.stats(2).running).toBe(2);
+    expect(scheduler.tryAcquire(lease("p", "c", "n"), { globalParallelCap: 2, parallelCap: 2 })).toBe(false);
+  });
+
+  it("serves waiting graphs in FIFO order so a busy graph cannot re-acquire first", async () => {
+    const scheduler = new GlobalScheduler();
+    const cap = { globalParallelCap: 1, parallelCap: 1 };
+    const wakeB = vi.fn();
+    scheduler.registerGraph("p", "b", wakeB);
+    const a1 = lease("p", "a", "one");
+    expect(scheduler.tryAcquire(a1, cap)).toBe(true);
+    expect(scheduler.tryAcquire(lease("p", "b", "one"), cap)).toBe(false); // b queues
+    scheduler.release(a1);
+    // The busy graph tries again before b's wake timer runs: b is ahead, so a is denied.
+    expect(scheduler.tryAcquire(lease("p", "a", "two"), cap)).toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(wakeB).toHaveBeenCalledOnce();
+    expect(scheduler.tryAcquire(lease("p", "b", "one"), cap)).toBe(true);
+  });
+
+  it("yields the queue when a woken graph has nothing to admit", () => {
+    const scheduler = new GlobalScheduler();
+    const cap = { globalParallelCap: 1, parallelCap: 1 };
+    scheduler.registerGraph("p", "b", () => {});
+    scheduler.registerGraph("p", "c", () => {});
+    const a = lease("p", "a", "one");
+    expect(scheduler.tryAcquire(a, cap)).toBe(true);
+    expect(scheduler.tryAcquire(lease("p", "b", "one"), cap)).toBe(false);
+    expect(scheduler.tryAcquire(lease("p", "c", "one"), cap)).toBe(false);
+    scheduler.endPass("p", "b"); // b's blocked pass ends: it keeps its place
+    scheduler.endPass("p", "c");
+    scheduler.release(a);
+    scheduler.endPass("p", "b"); // b is woken but admits nothing: c gets the turn
+    expect(scheduler.tryAcquire(lease("p", "c", "one"), cap)).toBe(true);
+  });
 });

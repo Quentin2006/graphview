@@ -161,6 +161,21 @@ describe("MVP run engine", () => {
     } finally { setRunSettings(undefined); }
   }, 60_000);
 
+  it("leaves the global scheduler untouched when server-wide scheduling is off", async () => {
+    const { models, model } = nodeModels();
+    setRunSettings({ globalSchedulerEnabled: false, parallelCap: 2, maxAttempts: 1 });
+    try {
+      const scheduler = new GlobalScheduler();
+      initProject({ ...graph3(2), defaultModel: `${model.provider}/${model.modelId}` });
+      engine = await createEngine({ projectDir: dir, models, scheduler, onPropose: async () => ({ ok: true, text: "stub" }) });
+      app = createApp({ projectDir: dir, engine, defaultModel: model });
+      expect((await post("/api/graphs/g/run")).status).toBe(200);
+      await waitDone("g");
+      // The flag-off path never registers, primes or releases: no lease ever existed.
+      expect(scheduler.stats(200)).toEqual({ running: 0, globalParallelCap: 200, graphs: 0 });
+    } finally { setRunSettings(undefined); }
+  }, 120_000);
+
   it("A→B and A→C with cap 2: B and C run together but their checks never overlap", async () => {
     await setup(graph3(2));
     expect((await post("/api/graphs/g/run")).status).toBe(200);
@@ -237,6 +252,23 @@ describe("MVP run engine", () => {
       if (before?.nodes?.a) expect(done.nodes.a.conversationId).toBe(before.nodes.a.conversationId);
       expect(done.nodes.b.outputFiles).toContain("src/b.ts");
       expect(startCount()).toBeGreaterThanOrEqual(2);
+    } finally { await stopWorker(second.proc); }
+  }, 180_000);
+
+  it("SIGKILL under server-wide scheduling: restart re-primes leases and finishes", async () => {
+    initProject({ ...graph3(2), defaultModel: "faux/faux-1" });
+    const configDir = mkdtempSync(join(tmpdir(), "graphview-runtest-config-"));
+    writeFileSync(join(configDir, "settings.json"), JSON.stringify({ run: { globalSchedulerEnabled: true, globalParallelCap: 1 } }));
+    const env = { GRAPHVIEW_CONFIG_DIR: configDir };
+    const first = await startRunWorker({ ...env, GV_TEST_CRASH_AT: "before-done", GV_TEST_CRASH_NODE: "b" });
+    try {
+      expect((await postApi(first.port, "/api/graphs/g/run")).status).toBe(200);
+      await until("crashed worker to exit", () => first.proc.exitCode !== null || first.proc.signalCode !== null, 60_000);
+    } finally { await stopWorker(first.proc); }
+    const second = await startRunWorker(env);
+    try {
+      const done = await waitApiDone(second.port, "g", (v) => v.status === "done" || v.status === "attention");
+      expect(Object.values(done.nodes).map((n: any) => n.status)).toEqual(["done", "done", "done"]);
     } finally { await stopWorker(second.proc); }
   }, 180_000);
 

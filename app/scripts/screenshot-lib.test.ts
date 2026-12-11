@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { fsyncSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { fsyncSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
@@ -69,26 +69,6 @@ describe("publishScreenshot", () => {
     writeFileSync(temp, "png");
     publishScreenshot(temp, out);
     expect(readFileSync(out, "utf8")).toBe("png");
-  });
-
-  it("copies when temp and output are on different filesystems", (ctx) => {
-    const src = mkdtempSync(join(tmpdir(), "graphview-shot-src-"));
-    const dst = mkdtempSync(join(process.cwd(), ".graphview-shot-dst-"));
-    try {
-      // rename(2) only fails with EXDEV across filesystems; skip where there is one.
-      if (statSync(src).dev === statSync(dst).dev) {
-        ctx.skip();
-        return;
-      }
-      const temp = join(src, "shot.png");
-      const out = join(dst, "screenshot.png");
-      writeFileSync(temp, "png");
-      publishScreenshot(temp, out);
-      expect(readFileSync(out, "utf8")).toBe("png");
-    } finally {
-      rmSync(src, { recursive: true, force: true });
-      rmSync(dst, { recursive: true, force: true });
-    }
   });
 
   it("copies, fsyncs and renames into place when the first rename crosses filesystems", () => {

@@ -570,6 +570,43 @@ setTimeout(() => process.exit(0), 500);
       expect(classify(cmd).block, cmd).toBeUndefined();
   });
 
+  it("blocks git history behind any global git options (Q-151)", () => {
+    for (const cmd of [
+      "git commit -m x",
+      "git --no-pager commit -m x",
+      "git -p commit -m x",
+      "git -P commit -m x",
+      "git --paginate commit -m x",
+      "git --no-optional-locks commit -m x",
+      "git --no-replace-objects --no-lazy-fetch commit -m x",
+      "git --no-advice push",
+      "git -C . commit -m x",
+      "git -C. commit -m x",
+      'git -C "my dir" commit -m x',
+      "git -c core.pager=cat commit -m x",
+      "git -ccore.pager=cat commit -m x",
+      "git --git-dir=.git commit -m x",
+      "git --git-dir .git commit -m x",
+      "git --work-tree=. commit -m x",
+      "git --work-tree . commit -m x",
+      "git --namespace=ns commit -m x",
+      "git --namespace ns commit -m x",
+      "git --super-prefix=pfx/ commit -m x",
+      "git --config-env=core.pager=GIT_PAGER commit -m x",
+      "git --config-env core.pager=GIT_PAGER commit -m x",
+      "git --exec-path=/usr/lib/git commit -m x",
+      "git --no-pager -C . -c core.pager=cat --git-dir=.git commit -m x",
+      "git -C . --no-pager reset --hard",
+      'bash -c "git --no-pager commit -m x"',
+    ]) expect(classify(cmd).block, cmd).toMatch(/git history/);
+    // Read-only subcommands stay allowed even with global options / blocked words after them.
+    for (const cmd of [
+      "git status", "git --no-pager status", "git --no-pager log --oneline",
+      "git --no-pager log -1 commit", "git -C . diff", "git --git-dir=.git log commit",
+      "git -p fetch origin", "git --no-optional-locks fetch origin",
+    ]) expect(classify(cmd).block, cmd).toBeUndefined();
+  });
+
   it("checks raw and unwrapped commands for holds and locks, and holds a wrapped rm -rf", async () => {
     expect(classify('bash -c ":"; npm test').lock).toBe(true);
     expect(classify('bash -c ":"; rm -rf x').hold).toBe(true);

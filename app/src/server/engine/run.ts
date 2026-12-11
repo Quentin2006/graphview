@@ -887,7 +887,12 @@ export class LockManager {
 // CD_OUTSIDE is best effort too: a cd through $VAR, a script or a subshell is not tracked.
 
 // fetch is deliberately allowed: it only updates remote-tracking refs, never the user's branch or worktree.
-const GIT_BLOCK = /\bgit(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*\s+(commit|push|pull|reset|checkout|switch|branch|merge|rebase|restore|clean|worktree|update-ref|cherry-pick|revert|tag|am|apply|stash|gc|prune|reflog)\b/i;
+// Global options between `git` and the subcommand: value-taking ones (-C/-c and
+// --git-dir/--work-tree/--namespace/--super-prefix/--config-env, attached or separate,
+// quoted or not) consume their value; any other leading -option (--no-pager, -p,
+// --no-optional-locks, ...) is skipped as a bare token without consuming the next word,
+// so a read-only subcommand followed by a blocked word (git log commit) stays allowed.
+const GIT_BLOCK = /\bgit(?:\s+(?:-[Cc](?:\s+(?:"[^"]+"|'[^']+'|\S+))|--(?:git-dir|work-tree|namespace|super-prefix|config-env)(?:=(?:"[^"]+"|'[^']+'|\S+)|\s+(?:"[^"]+"|'[^']+'|\S+))|-\S+))*\s+(commit|push|pull|reset|checkout|switch|branch|merge|rebase|restore|clean|worktree|update-ref|cherry-pick|revert|tag|am|apply|stash|gc|prune|reflog)\b/i;
 // The attached -t alternative requires preceding whitespace so a path component
 // ending in "t" (my-project/, my-first/) is not mistaken for a -t flag token.
 const OUTSIDE_WRITE = /\b(rm|mv|cp|mkdir|touch|tee|ln)\b[^;&|]*(?:\s|--[A-Za-z][\w-]*=|-[A-Za-z]=|\s-[A-Za-z]*t)['"]*(\/|\.\.['"]*(?:\/|(?=$|[\s;&|)'"`])))/;

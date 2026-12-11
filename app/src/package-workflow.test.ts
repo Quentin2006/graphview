@@ -1,4 +1,7 @@
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 // Q-35: packaging verification must run on pull requests, not only after merge to main.
@@ -26,5 +29,34 @@ describe("package.yml timeouts (Q-137)", () => {
 
   it("bounds each readiness curl with --max-time", () => {
     expect(workflow).toMatch(/curl --fail --silent --max-time \d+ /);
+  });
+});
+
+// Q-114: the checksum was taken from the absolute runner path, so the published
+// .sha256 recorded a path that does not exist after download and
+// `sha256sum -c` failed with "No such file or directory".
+describe("package.yml checksum (Q-114)", () => {
+  it("records a bare filename, not an absolute path", () => {
+    const line = workflow.match(/.*sha256sum.*graphview\.tar\.gz\.sha256.*/)?.[0] ?? "";
+    expect(line).toContain("(cd \"$RUNNER_TEMP\" && sha256sum graphview.tar.gz > graphview.tar.gz.sha256)");
+  });
+
+  it("verifies after the tarball is moved away from where it was hashed", () => {
+    const source = mkdtempSync(join(tmpdir(), "graphview-sha-src-"));
+    const download = mkdtempSync(join(tmpdir(), "graphview-sha-dl-"));
+    try {
+      writeFileSync(join(source, "graphview.tar.gz"), "package bytes");
+      // Same command the workflow runs.
+      execFileSync("bash", ["-c", "sha256sum graphview.tar.gz > graphview.tar.gz.sha256"], { cwd: source });
+      for (const file of ["graphview.tar.gz", "graphview.tar.gz.sha256"]) {
+        copyFileSync(join(source, file), join(download, file));
+      }
+      rmSync(source, { recursive: true, force: true });
+      const output = execFileSync("sha256sum", ["--check", "graphview.tar.gz.sha256"], { cwd: download, encoding: "utf8" });
+      expect(output).toContain("graphview.tar.gz: OK");
+    } finally {
+      rmSync(source, { recursive: true, force: true });
+      rmSync(download, { recursive: true, force: true });
+    }
   });
 });

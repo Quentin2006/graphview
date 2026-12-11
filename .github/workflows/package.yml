@@ -53,7 +53,7 @@ jobs:
           The server is intentionally bound to loopback only.
           EOF
           tar -czf "$RUNNER_TEMP/graphview.tar.gz" -C "$RUNNER_TEMP" graphview-package
-          sha256sum "$RUNNER_TEMP/graphview.tar.gz" > "$RUNNER_TEMP/graphview.tar.gz.sha256"
+          (cd "$RUNNER_TEMP" && sha256sum graphview.tar.gz > graphview.tar.gz.sha256)
       - name: Verify package startup and HTTP response
         shell: bash
         run: |

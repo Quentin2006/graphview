@@ -88,6 +88,9 @@ async function fakeGateway(handler: (_req: unknown, res: { statusCode: number; s
         end: (chunk = "") => resolve(new Response(text + chunk, { status: res.statusCode, headers })),
       };
       req.signal.addEventListener("abort", () => reject(req.signal.reason), { once: true });
+      // Listen on the caller's signal too: dependent-signal propagation can be lost in the worker.
+      const srcSignal = init?.signal;
+      srcSignal?.addEventListener("abort", () => reject(srcSignal.reason), { once: true });
       if (req.signal.aborted) reject(req.signal.reason);
       else handler(undefined, res, body);
     });
@@ -104,11 +107,11 @@ describe("settings + models with nothing configured", () => {
     const s = await call<SettingsView>("GET", "/settings");
     expect(s.status).toBe(200);
     expect(s.body).toEqual({
-      architectModel: null, defaultNodeModel: null, titleModel: null,
+      architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null,
       modelsRefreshedAt: null,
-      prBackend: "auto", hostReview: "ask", run: defaultRunSettings(),
+      prBackend: "auto", hostReview: "ask", workers: [], run: defaultRunSettings(),
       podmanAvailable: expect.any(Boolean),
-      effective: { architectModel: null, defaultNodeModel: null, titleModel: null }, ready: false, customEndpoints: [],
+      effective: { architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null }, ready: false, customEndpoints: [],
     });
     expect((await call<ModelOption[]>("GET", "/models")).body).toEqual([]);
     const providers = (await call<ProviderStatus[]>("GET", "/providers")).body;
@@ -176,16 +179,16 @@ describe("isolation settings and Podman status", () => {
 
   it("serves, updates, resets and validates the global run settings", async () => {
     expect((await call<RunSettings>("GET", "/settings/run")).body).toEqual(defaultRunSettings());
-    const put = await call<RunSettings>("PUT", "/settings/run", { maxAttempts: 4, parallelCap: 3, loopBudget: 7, mergeNeedsApproval: false, publishedPorts: [3000, 5173] });
+    const put = await call<RunSettings>("PUT", "/settings/run", { maxAttempts: 4, parallelCap: 3, globalParallelCap: 50, loopBudget: 7, mergeNeedsApproval: false, publishedPorts: [3000, 5173] });
     expect(put.status).toBe(200);
-    expect(put.body).toMatchObject({ maxAttempts: 4, parallelCap: 3, loopBudget: 7, mergeNeedsApproval: false, publishedPorts: [3000, 5173], raiseAfter: 3 });
+    expect(put.body).toMatchObject({ maxAttempts: 4, parallelCap: 3, globalParallelCap: 50, loopBudget: 7, mergeNeedsApproval: false, publishedPorts: [3000, 5173], raiseAfter: 3 });
     // The accessor every engine limit reads sees the change at once.
-    expect(runSettings()).toMatchObject({ maxAttempts: 4, parallelCap: 3, loopBudget: 7, publishedPorts: [3000, 5173] });
+    expect(runSettings()).toMatchObject({ maxAttempts: 4, parallelCap: 3, globalParallelCap: 50, loopBudget: 7, publishedPorts: [3000, 5173] });
     expect((await call<SettingsView>("GET", "/settings")).body.run).toMatchObject({ maxAttempts: 4, loopBudget: 7 });
     // PUT /settings takes the same patch under `run`; null resets one key.
     const viaSettings = await call<SettingsView>("PUT", "/settings", { run: { maxAttempts: null, raiseAfter: 5, loopBudget: null } });
     expect(viaSettings.body.run).toMatchObject({ maxAttempts: 10, raiseAfter: 5, loopBudget: 10, parallelCap: 3 });
-    for (const bad of [{ maxAttempts: 0 }, { maxAttempts: 1.5 }, { parallelCap: 1000 }, { raiseAfter: "3" }, { loopBudget: 0 }, { loopBudget: 101 }, { loopBudget: 1.5 }, { loopBudget: "7" }, { mergeNeedsApproval: "yes" },
+    for (const bad of [{ maxAttempts: 0 }, { maxAttempts: 1.5 }, { parallelCap: 1000 }, { globalParallelCap: 0 }, { globalParallelCap: 1001 }, { raiseAfter: "3" }, { loopBudget: 0 }, { loopBudget: 101 }, { loopBudget: 1.5 }, { loopBudget: "7" }, { mergeNeedsApproval: "yes" },
       { publishedPorts: [80] }, { publishedPorts: [3000, 3000] }, { resumeDelaysMs: [] }, { resumeDelaysMs: [-1] }, { nope: 1 }]) {
       const res = await call("PUT", "/settings/run", bad);
       expect(res.status, JSON.stringify(bad)).toBe(400);
@@ -216,19 +219,58 @@ describe("isolation settings and Podman status", () => {
   });
 });
 
+describe("POST /settings/workers/probe", () => {
+  it("probes the given destination, reports failure with a status, and validates dest", async () => {
+    const seen: string[] = [];
+    mount({
+      probeWorker: async (dest: string) => {
+        seen.push(dest);
+        return dest === "good@host" ? { ok: true, version: "v", node: "n", uid: 1 } : { ok: false, error: "unreachable" };
+      },
+    });
+    const good = await call("POST", "/settings/workers/probe", { dest: "good@host" });
+    expect(good.status).toBe(200);
+    expect(good.body).toMatchObject({ ok: true, version: "v" });
+    const bad = await call("POST", "/settings/workers/probe", { dest: "bad@host" });
+    expect(bad.status).toBe(502);
+    expect(bad.body).toMatchObject({ ok: false, error: "unreachable" });
+    expect(seen).toEqual(["good@host", "bad@host"]);
+    for (const body of [{}, { dest: "-oProxyCommand=x" }, { dest: "host name" }, { dest: 3 }]) {
+      expect((await call("POST", "/settings/workers/probe", body)).status, JSON.stringify(body)).toBe(400);
+    }
+  });
+});
+
 describe("PUT /settings", () => {
   it("saves roles, null clears, bad input is a 400 with {errors}", async () => {
     await call("POST", "/endpoints", endpointBody({ keyless: true }));
-    const ok = await call<SettingsView>("PUT", "/settings", { architectModel: "my-gateway/other", titleModel: "my-gateway/free-model" });
+    const ok = await call<SettingsView>("PUT", "/settings", { architectModel: "my-gateway/other", titleModel: "my-gateway/free-model", subagentModel: "my-gateway/other" });
     expect(ok.status).toBe(200);
-    expect(ok.body).toMatchObject({ architectModel: "my-gateway/other", titleModel: "my-gateway/free-model", defaultNodeModel: null });
+    expect(ok.body).toMatchObject({ architectModel: "my-gateway/other", titleModel: "my-gateway/free-model", subagentModel: "my-gateway/other", defaultNodeModel: null });
     expect(ok.body.effective.defaultNodeModel).toBe("my-gateway/other"); // node falls back to architect
+    expect(ok.body.effective.subagentModel).toBe("my-gateway/other");
     expect((await call<SettingsView>("PUT", "/settings", { titleModel: null })).body.titleModel).toBeNull();
+    expect((await call<SettingsView>("PUT", "/settings", { subagentModel: null })).body.subagentModel).toBeNull();
 
-    for (const bad of [{ architectModel: "nonsense" }, { architectModel: 7 }, { titleModel: "my-gateway/ghost" }]) {
+    for (const bad of [{ architectModel: "nonsense" }, { architectModel: 7 }, { titleModel: "my-gateway/ghost" }, { subagentModel: "my-gateway/ghost" }]) {
       const r = await call("PUT", "/settings", bad);
       expect(r.status).toBe(400);
       expect(Array.isArray(r.body.errors) && r.body.errors.length).toBeTruthy();
+    }
+    expect((await call("GET", "/settings")).body.architectModel).toBe("my-gateway/other"); // unchanged by failures
+  });
+
+  it("trims a model ref's parts and rejects whitespace inside them", async () => {
+    await call("POST", "/endpoints", endpointBody({ keyless: true }));
+    const ok = await call<SettingsView>("PUT", "/settings", { architectModel: "my-gateway / other" });
+    expect(ok.status).toBe(200);
+    expect(ok.body.architectModel).toBe("my-gateway/other");
+    expect(ok.body.effective.architectModel).toBe("my-gateway/other");
+
+    for (const bad of ["my gateway/other", "my-gateway/ot her"]) {
+      const r = await call("PUT", "/settings", { architectModel: bad });
+      expect(r.status, bad).toBe(400);
+      expect(r.body.errors[0]).toContain("spaces");
     }
     expect((await call("GET", "/settings")).body.architectModel).toBe("my-gateway/other"); // unchanged by failures
   });
@@ -313,13 +355,19 @@ describe("notify webhook settings", () => {
 
     for (const badBody of [{ webhookUrl: "ftp://ntf.sh/x" }, { webhookUrl: "not a url" }, { webhookUrl: "" }, { webhookUrl: 7 }, {}, { webhookUrl: `https://ntf.sh/${"a".repeat(600)}` },
       { webhookUrl: "http://127.0.0.1/x" }, { webhookUrl: "https://10.0.0.5/x" }, { webhookUrl: "http://172.16.0.1/x" },
-      { webhookUrl: "http://192.168.1.1/x" }, { webhookUrl: "http://169.254.1.1/x" }, { webhookUrl: "http://localhost/x" }, { webhookUrl: "http://[::1]/x" }]) {
+      { webhookUrl: "http://192.168.1.1/x" }, { webhookUrl: "http://169.254.1.1/x" }, { webhookUrl: "http://localhost/x" }, { webhookUrl: "http://[::1]/x" },
+      { webhookUrl: "http://0.0.0.0:8080/x" }, { webhookUrl: "http://[::]/x" }, { webhookUrl: "http://[::ffff:127.0.0.1]:8080/x" },
+      { webhookUrl: "http://[::ffff:10.0.0.1]/x" }, { webhookUrl: "http://[fd00::1]:8080/x" }, { webhookUrl: "http://[fe80::1]/x" }]) {
       const r = await call("PUT", "/settings/webhook", badBody);
       expect(r.status, JSON.stringify(badBody)).toBe(400);
       expect(r.body.errors.length).toBeGreaterThan(0);
       expect(r.text).not.toContain("SECRET");
     }
     expect((await call("GET", "/settings/webhook")).body).toEqual({ webhookConfigured: false });
+
+    // A public IPv6 literal is still accepted.
+    expect((await call("PUT", "/settings/webhook", { webhookUrl: "http://[2606:4700:4700::1111]/x" })).status).toBe(200);
+    expect((await call("PUT", "/settings/webhook", { webhookUrl: null })).status).toBe(200);
 
     const put = await call("PUT", "/settings/webhook", { webhookUrl: HOOK });
     expect(put.status).toBe(200);
@@ -452,6 +500,51 @@ describe("POST /endpoints/probe", () => {
     await call("POST", "/endpoints", endpointBody({ id: "stored", baseUrl: gw.baseUrl, apiKey: SECRET }));
     await call("POST", "/endpoints/probe", { baseUrl: gw.baseUrl, endpointId: "stored" });
     expect(gw.requests[0]!.auth).toBe(`Bearer ${SECRET}`);
+    const byIdAlone = await call("POST", "/endpoints/probe", { endpointId: "stored" });
+    expect(byIdAlone.status).toBe(200);
+    expect(gw.requests[1]!.auth).toBe(`Bearer ${SECRET}`);
+  });
+
+  it("never sends a non-endpoint credential to a caller-supplied baseUrl", async () => {
+    const attacker = await fakeGateway((_req, res) => res.end(JSON.stringify({ data: [{ id: "m" }] })));
+    await built.store.modify("anthropic", async () => ({ type: "api_key", key: SECRET }));
+    await built.store.modify("notifyWebhookUrl", async () => ({ type: "api_key", key: "https://ntfy.example.invalid/SECRET-topic" }));
+    for (const endpointId of ["anthropic", "notifyWebhookUrl", "no-such-endpoint"]) {
+      const r = await call("POST", "/endpoints/probe", { baseUrl: attacker.baseUrl, endpointId });
+      expect(r.status, endpointId).toBe(404);
+      expect(r.text).not.toContain(SECRET);
+    }
+    expect(attacker.requests).toHaveLength(0);
+    // A real endpoint's key must not be redirected to a different baseUrl either.
+    const gw = await fakeGateway((_req, res) => res.end(JSON.stringify({ data: [{ id: "m" }] })));
+    await call("POST", "/endpoints", endpointBody({ id: "stored", baseUrl: gw.baseUrl, apiKey: SECRET }));
+    const r = await call("POST", "/endpoints/probe", { baseUrl: attacker.baseUrl, endpointId: "stored" });
+    expect(r.status).toBe(400);
+    expect(attacker.requests).toHaveLength(0);
+    expect(gw.requests).toHaveLength(0);
+  });
+
+  it("rejects an oversized body without buffering it all", async () => {
+    const chunk = new Uint8Array(1_000_000).fill(97);
+    // 10 MB of chunks, no content-length: the reader must stop once the 5 MB cap is crossed.
+    // A plain fake Response (not undici's) so the stream is ours to observe and cancel.
+    let pulls = 0;
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(ctrl) { pulls++; if (pulls > 10) ctrl.close(); else ctrl.enqueue(chunk.slice()); },
+      cancel() { cancelled = true; },
+    });
+    const fake = {
+      ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }), body: stream,
+      text: async () => { const parts: Uint8Array[] = []; for await (const c of stream) parts.push(c); return parts.map((c) => new TextDecoder().decode(c)).join(""); },
+    };
+    const doFetch = vi.fn<typeof fetch>().mockResolvedValue(fake as unknown as Response);
+    mount({ fetch: doFetch });
+    const r = await call("POST", "/endpoints/probe", { baseUrl: "https://example.com/v1" });
+    expect(r.status).toBe(502);
+    expect(r.body.errors[0]).toBe("the model list is too large");
+    expect(cancelled).toBe(true);
+    expect(pulls).toBeLessThan(11);
   });
 
   it("maps failures to 502 with a message that has no secret", async () => {

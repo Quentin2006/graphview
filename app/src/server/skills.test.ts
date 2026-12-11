@@ -211,6 +211,46 @@ describe(".agents/skills", () => {
     }
   });
 
+  it("does not follow project .agents symlinks out of the project", async () => {
+    const outside = mkdtempSync(join(tmpdir(), "graphview-skills-outside-"));
+    try {
+      makeAgentsSkill(outside, "leak", formatSkillMd(input("leak", { content: "OUTSIDE-SECRET-CONTENT" })));
+      mkdirSync(join(projectDir, ".agents", "skills"), { recursive: true });
+      symlinkSync(join(outside, "leak"), join(projectDir, ".agents", "skills", "leak"), "dir");
+      expect(await store.get("leak", projectDir)).toBeUndefined();
+      expect((await store.listScope("project", projectDir)).map((s) => s.name)).not.toContain("leak");
+
+      mkdirSync(join(projectDir, ".agents", "skills", "file-leak"));
+      symlinkSync(join(outside, "leak", "SKILL.md"), join(projectDir, ".agents", "skills", "file-leak", "SKILL.md"));
+      expect(await store.get("file-leak", projectDir)).toBeUndefined();
+
+      // Links that stay inside the project still work, for skill folders and SKILL.md files.
+      makeAgentsSkill(join(projectDir, ".agents", "skills"), "inside-target", formatSkillMd(input("inside", { content: "inside body" })));
+      symlinkSync(join(projectDir, ".agents", "skills", "inside-target"), join(projectDir, ".agents", "skills", "inside"), "dir");
+      expect((await store.get("inside", projectDir))?.content).toBe("inside body");
+
+      mkdirSync(join(projectDir, ".agents", "skills", "file-inside"));
+      symlinkSync(join(projectDir, ".agents", "skills", "inside-target", "SKILL.md"), join(projectDir, ".agents", "skills", "file-inside", "SKILL.md"));
+      expect((await store.get("file-inside", projectDir))?.content).toBe("inside body");
+
+      // The .agents/skills root itself is a symlink out of the project.
+      rmSync(join(projectDir, ".agents", "skills"), { recursive: true, force: true });
+      makeAgentsSkill(outside, "root-leak", formatSkillMd(input("root-leak", { content: "ROOT-OUTSIDE-CONTENT" })));
+      symlinkSync(outside, join(projectDir, ".agents", "skills"), "dir");
+      expect(await store.get("root-leak", projectDir)).toBeUndefined();
+    } finally { rmSync(outside, { recursive: true, force: true }); }
+  });
+
+  it("reads project .agents skills when the project path is a symlink", async () => {
+    const holder = mkdtempSync(join(tmpdir(), "graphview-skills-link-"));
+    try {
+      makeAgentsSkill(join(projectDir, ".agents", "skills"), "linked-project", formatSkillMd(input("linked-project", { content: "project link body" })));
+      const projectLink = join(holder, "project");
+      symlinkSync(projectDir, projectLink, "dir");
+      expect((await store.get("linked-project", projectLink))?.content).toBe("project link body");
+    } finally { rmSync(holder, { recursive: true, force: true }); }
+  });
+
   it("accepts long folded descriptions and extra frontmatter keys from .agents skills", async () => {
     const long = "x".repeat(400);
     makeAgentsSkill(agentsDir, "verbose", [
@@ -388,10 +428,10 @@ describe("architect skills", () => {
     expect((await store.defaults(projectDir)).map((s) => s.name)).toEqual(["normal"]);
     expect((await store.architectSkills(projectDir)).map((s) => s.name)).toEqual(["design"]);
     const app = createApp({ projectDir, skills: store });
-    expect((await call(app, "PUT", "/skills/design", { ...input("design"), default: true, architect: true })).status).toBe(400);
-    expect((await call(app, "PATCH", "/skills/design", { default: true })).status).toBe(400);
-    expect((await call(app, "PATCH", "/skills/design", { architect: true })).body).toMatchObject({ architect: true });
-    expect((await call(app, "GET", "/skills")).body.find((s: any) => s.name === "design")).toMatchObject({ architect: true });
+    expect((await call(app, "PUT", "/global/skills/design", { ...input("design"), default: true, architect: true })).status).toBe(400);
+    expect((await call(app, "PATCH", "/global/skills/design", { default: true })).status).toBe(400);
+    expect((await call(app, "PATCH", "/global/skills/design", { architect: true })).body).toMatchObject({ architect: true });
+    expect((await call(app, "GET", "/global/skills")).body.find((s: any) => s.name === "design")).toMatchObject({ architect: true });
   });
 });
 
@@ -420,11 +460,11 @@ describe("skill proposals", () => {
 describe("skills API", () => {
   it("serves global CRUD and project overrides through Hono", async () => {
     const app = createApp({ projectDir, skills: store });
-    expect(await call(app, "GET", "/skills")).toEqual({ status: 200, body: [] });
-    expect((await call(app, "PUT", "/skills/review", input("review", { default: true }))).status).toBe(200);
-    expect((await call(app, "GET", "/skills")).body.map((s: any) => s.name)).toEqual(["review"]);
-    expect((await call(app, "PATCH", "/skills/review", { default: false })).body.default).toBe(false);
-    expect((await call(app, "PUT", "/skills/Bad", input("Bad"))).status).toBe(400);
+    expect(await call(app, "GET", "/global/skills")).toEqual({ status: 200, body: [] });
+    expect((await call(app, "PUT", "/global/skills/review", input("review", { default: true }))).status).toBe(200);
+    expect((await call(app, "GET", "/global/skills")).body.map((s: any) => s.name)).toEqual(["review"]);
+    expect((await call(app, "PATCH", "/global/skills/review", { default: false })).body.default).toBe(false);
+    expect((await call(app, "PUT", "/global/skills/Bad", input("Bad"))).status).toBe(400);
 
     expect((await call(app, "PUT", "/projects/x/skills/review", input("review", { content: "local" }))).status).toBe(404);
     const pid = (await (await app.request("/api/projects")).json())[0].id;
@@ -435,7 +475,24 @@ describe("skills API", () => {
     expect(merged[0]).toMatchObject({ name: "review", scope: "project", overridesGlobal: true, content: "local" });
     expect((await call(app, "GET", `${base}/skills/project`)).body).toHaveLength(1);
     expect((await call(app, "DELETE", `${base}/skills/review`)).status).toBe(200);
-    expect((await call(app, "DELETE", "/skills/review")).status).toBe(200);
+    expect((await call(app, "DELETE", "/global/skills/review")).status).toBe(200);
+  });
+
+  it("legacy /api/skills is the default project, not the global list (Q-117)", async () => {
+    await store.save("global", input("glob-skill"));
+    await store.save("project", input("proj-skill"), projectDir);
+    const app = createApp({ projectDir, skills: store });
+    // Legacy mount = default project: merged project > global, with the project skill present.
+    const legacy = (await call(app, "GET", "/skills")).body;
+    expect(legacy.map((s: any) => s.name)).toEqual(["glob-skill", "proj-skill"]);
+    expect(legacy.find((s: any) => s.name === "proj-skill")).toMatchObject({ scope: "project" });
+    // Global list is only at /global/skills and does not include the project skill.
+    expect((await call(app, "GET", "/global/skills")).body.map((s: any) => s.name)).toEqual(["glob-skill"]);
+    // Writes on the legacy mount save to the project, not to global.
+    expect((await call(app, "PUT", "/skills/legacy-proj", input("legacy-proj"))).body).toMatchObject({ scope: "project" });
+    expect((await call(app, "GET", "/global/skills")).body.map((s: any) => s.name)).not.toContain("legacy-proj");
+    expect((await call(app, "DELETE", "/skills/legacy-proj")).status).toBe(200);
+    expect((await call(app, "GET", "/skills/project")).body.map((s: any) => s.name)).not.toContain("legacy-proj");
   });
 
   it("includes skill proposals in graph views and list, and notifies the Architect", async () => {
@@ -461,5 +518,17 @@ describe("skills API", () => {
     expect(notified[1]).toBe('The user rejected your proposed skill "note". Ask what to change.');
     expect(await store.get("note")).toBeUndefined();
     expect((await call(app, "POST", `/projects/${pid}/graphs/g/skill-proposals/${second.id}/approve`)).status).toBe(404);
+  });
+
+  it("answers 400, not 500, for an invalid graph name on approve and reject", async () => {
+    const app = createApp({ projectDir, skills: store });
+    const pid = (await (await app.request("/api/projects")).json())[0].id;
+    const id = "01234567-89ab-cdef-0123-456789abcdef";
+    for (const graph of ["bad.name", "..%2Fetc"]) {
+      for (const action of ["approve", "reject"]) {
+        const res = await call(app, "POST", `/projects/${pid}/graphs/${graph}/skill-proposals/${id}/${action}`);
+        expect({ graph, action, status: res.status }).toEqual({ graph, action, status: 400 });
+      }
+    }
   });
 });

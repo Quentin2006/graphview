@@ -1,5 +1,6 @@
-// HTTP routes for the graph library. The global router is mounted next to the global skills
-// router; the project routes are mounted onto the per-project graph router (with /api/projects/:pid).
+// HTTP routes for the graph library. The global router is mounted at /api/global next to
+// the global skills router; the project routes are mounted onto the per-project graph
+// router (with /api/projects/:pid).
 import { Hono, type Context } from "hono";
 import { isLibraryKind, type LibraryEntry, type LibraryKind } from "../shared/library.ts";
 import { SKILL_NAME_RE } from "../shared/skills.ts";

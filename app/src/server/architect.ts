@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { canonical, readJson, writeAtomic } from "./fsutil.ts";
+import { withGraphLock } from "./graphlock.ts";
 import { runSettings } from "./engine/settings.ts";
 import { validateGraph } from "../shared/validate.ts";
 import { diffGraph, diffSummaryLines } from "../shared/graphdiff.ts";
@@ -15,7 +16,9 @@ import { SkillStore } from "./skills.ts";
 import type { Graph, GraphEdge, GraphNode } from "../shared/types.ts";
 import type { ChatImage, Engine, ProposeResult } from "./engine/engine.ts";
 import { extensionOf, loadAsBase64, readUpload, writeBinaryAtomic } from "./uploads.ts";
-import { projectDataDir } from "./engine/paths.ts";
+import { projectDataDir, projectId } from "./engine/paths.ts";
+import { notifyDefault } from "./push.ts";
+import { pushEventUrl, type PushEvent } from "../shared/push.ts";
 import type { Models } from "@earendil-works/pi-ai";
 import { formatModel, type ModelRef, type SettingsService } from "./engine/settings.ts";
 import type { LiveRunState } from "../shared/runstate.ts";
@@ -64,23 +67,44 @@ const proposalPath = (projectDir: string, name: string) => join(stateGraphDir(pr
 export const readArchitect = (projectDir: string, name: string) => readJson<ArchitectMeta>(metaPath(projectDir, name));
 export const readProposal = (projectDir: string, name: string) => readJson<Proposal>(proposalPath(projectDir, name));
 
+/**
+ * The pending proposal for a decision path (apply, discard, run), with a corrupt proposal.json reported
+ * as an error instead of thrown: a hand-edited or truncated file must be a clean refusal or a discard,
+ * never an unhandled 500.
+ */
+export async function readProposalChecked(projectDir: string, name: string): Promise<{ proposal: Proposal | null; error: string | null }> {
+  try {
+    return { proposal: await readProposal(projectDir, name), error: null };
+  } catch (e) {
+    return { proposal: null, error: (e as Error).message };
+  }
+}
+
 export async function writeArchitect(projectDir: string, name: string, meta: ArchitectMeta): Promise<void> {
   await mkdir(stateGraphDir(projectDir, name), { recursive: true, mode: 0o700 });
   await writeAtomic(metaPath(projectDir, name), JSON.stringify(meta, null, 2) + "\n");
 }
 
+/** Every graph that has Architect state, names only: the graph list needs no meta read (drafts included). */
+export async function listArchitectNames(projectDir: string): Promise<string[]> {
+  try {
+    return (await readdir(join(projectDataDir(projectDir), "graphs"), { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => d.name);
+  } catch { return []; }
+}
+
 /** Every graph that has an Architect, as [name, meta], derived from the data dir (drafts included). */
 export async function listArchitects(projectDir: string): Promise<Array<[string, ArchitectMeta]>> {
-  let names: string[] = [];
-  try {
-    names = (await readdir(join(projectDataDir(projectDir), "graphs"), { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => d.name);
-  } catch { return []; }
   const out: Array<[string, ArchitectMeta]> = [];
-  for (const name of names) {
+  for (const name of await listArchitectNames(projectDir)) {
     const meta = await readArchitect(projectDir, name).catch(() => null);
     if (meta && typeof meta.conversationId === "number") out.push([name, meta]);
   }
   return out;
+}
+
+/** The Architect-side state files of one graph (meta, proposal), for cache invalidation. */
+export function architectStatePaths(projectDir: string, name: string): string[] {
+  return [metaPath(projectDir, name), proposalPath(projectDir, name)];
 }
 
 // ---- diff -----------------------------------------------------------------
@@ -99,6 +123,8 @@ export interface ProposeDeps {
   settings?: Pick<SettingsService, "resolveNodeModel">;
   /** When provided, node.skills names are checked against this store before a proposal is stored. */
   skills?: Pick<SkillStore, "list" | "listWithContent">;
+  /** Canonical-event sink for a stored graph proposal (design _11 PR2 seam 6); defaults to the file-backed notifier. */
+  onNotify?: (event: PushEvent) => void | Promise<void>;
 }
 
 /**
@@ -157,29 +183,57 @@ async function checkCandidate(
   return { ok: true, graph: result.graph };
 }
 
+// One queue per (project, graph) for every proposal.json mutation (propose / apply / discard /
+// delete-state): an apply can no longer delete a proposal stored after it read the pending one,
+// and a discard can no longer report discarding a proposal it never saw. Module-level so every
+// handler instance for the same projectDir shares it. The app's HTTP `keyed` lock still wraps
+// apply/discard for its other ops (PUT, delete, ...); this lock is what the engine-side propose
+// handler, which never enters `keyed`, must take.
+const proposalOps = new Map<string, Promise<unknown>>();
+function withProposalLock<T>(projectDir: string, name: string, fn: () => Promise<T>): Promise<T> {
+  const key = `${projectDir}\0${name}`;
+  const run = (proposalOps.get(key) ?? Promise.resolve()).catch(() => {}).then(fn);
+  proposalOps.set(key, run);
+  return run.finally(() => { if (proposalOps.get(key) === run) proposalOps.delete(key); });
+}
+
 /** Validate and store a proposal; never write graph.json. Errors go back to the Architect. */
 export function createProposeHandler(projectDir: string, log: (msg: string) => void = () => {}, deps: ProposeDeps = {}) {
   return async (conversationId: number, raw: unknown): Promise<ProposeResult> => {
     const found = (await listArchitects(projectDir)).find(([, m]) => m.conversationId === conversationId);
     if (!found) return { ok: false, text: `No graph folder owns conversation ${conversationId}; the proposal was not stored.` };
-    const [name, meta] = found;
+    const [name] = found;
     if (!isObj(raw)) return { ok: false, text: "graph must be an object" };
 
-    const base = await proposeBase(projectDir, name);
-    let current: Graph | null = null;
-    if (base.sha256 !== null) current = await readJson<Graph>(graphJsonPath(projectDir, name)).catch(() => null);
-    let nodeDefault = meta.model;
-    if (deps.settings) {
-      try { nodeDefault = formatModel(await deps.settings.resolveNodeModel()); } catch { /* keep the Architect's model */ }
-    }
-    const checked = await checkCandidate(projectDir, name, raw, current, nodeDefault, deps, "propose_graph");
-    if (!checked.ok) return checked;
-    const graph = checked.graph;
-    const diff = diffGraphs(current, graph);
-    const proposal: Proposal = { graph, diff, createdAt: new Date().toISOString(), base };
-    await writeAtomic(proposalPath(projectDir, name), JSON.stringify(proposal, null, 2) + "\n");
-    log(`proposal stored for "${name}" v${graph.version}: ${graph.nodes.length} nodes`);
-    return { ok: true, text: `proposal shown to the user (v${graph.version}, ${graph.nodes.length} nodes, ${graph.edges.length} edges). The user decides whether to apply it; do not propose again until they reply.` };
+    return withProposalLock(projectDir, name, async () => {
+      // Re-check inside the lock: the graph's state may have been deleted while we queued.
+      const meta = await readArchitect(projectDir, name);
+      if (!meta) return { ok: false, text: `No graph folder owns conversation ${conversationId}; the proposal was not stored.` };
+      // One read for both: a PUT between two reads would store a proposal whose base is already stale.
+      const { base, current } = await readGraphAndBase(projectDir, name);
+      let nodeDefault = meta.model;
+      if (deps.settings) {
+        try { nodeDefault = formatModel(await deps.settings.resolveNodeModel()); } catch { /* keep the Architect's model */ }
+      }
+      const checked = await checkCandidate(projectDir, name, raw, current, nodeDefault, deps, "propose_graph");
+      if (!checked.ok) return checked;
+      const graph = checked.graph;
+      const diff = diffGraphs(current, graph);
+      const proposal: Proposal = { graph, diff, createdAt: new Date().toISOString(), base };
+      await writeAtomic(proposalPath(projectDir, name), JSON.stringify(proposal, null, 2) + "\n");
+      log(`proposal stored for "${name}" v${graph.version}: ${graph.nodes.length} nodes`);
+      // Proposal stored (design _11 seam 6): fire-and-forget needs-you; the proposal file is
+      // the durable record, so a lost push is recovered by opening the app (no ledger/sweep).
+      try {
+        void Promise.resolve((deps.onNotify ?? notifyDefault)({
+          id: `${name}:proposal:${proposal.createdAt}`, kind: "needs-you" as const,
+          projectId: projectId(projectDir), graph: name,
+          title: "Graphview: proposal waiting", body: `${graph.nodes.length} nodes proposed for ${name}.`,
+          url: pushEventUrl({ projectId: projectId(projectDir), graph: name }), at: proposal.createdAt,
+        })).catch(() => {});
+      } catch { /* a notify failure never fails the stored proposal */ }
+      return { ok: true, text: `proposal shown to the user (v${graph.version}, ${graph.nodes.length} nodes, ${graph.edges.length} edges). The user decides whether to apply it; do not propose again until they reply.` };
+    });
   };
 }
 
@@ -204,27 +258,41 @@ export function createEditGraphHandler(projectDir: string, log: (msg: string) =>
     }
     const checked = await checkCandidate(projectDir, graphName, raw, current, current.defaultModel ?? "", deps, "edit_graph");
     if (!checked.ok) return checked;
-    // checkCandidate forced version = (stale read)+1 above; re-read at write time and bump exactly once from disk,
-    // so a concurrent writer's bump is not lost (PUT /graphs CAS must see this write).
-    const onDisk = await readJson<Graph>(graphJsonPath(projectDir, graphName)).catch(() => null);
-    const baseVersion = [onDisk?.version, current.version].find((v): v is number => Number.isInteger(v) && (v as number) >= 1) ?? 1;
-    const graph = { ...checked.graph, version: baseVersion + 1 };
-    const diff = diffGraphs(current, graph);
-    await writeAtomic(graphJsonPath(projectDir, graphName), JSON.stringify(graph, null, 2) + "\n");
-    log(`graph "${graphName}" edited by the Architect: v${graph.version}`);
-    return { ok: true, text: `graph edited (v${graph.version}, ${graph.nodes.length} nodes, ${graph.edges.length} edges)`, graph, diff };
+    // Final read+CAS+write under the shared per-graph lock (the same one PUT/Apply take in app.ts): the body
+    // was built from `current`, so if the file moved since that read, writing it would silently drop the
+    // other writer's changes. Refuse instead and let the Architect re-read and call edit_graph again.
+    const versionOf = (g: Graph | null) => (g && Number.isInteger(g.version) && g.version >= 1 ? g.version : 1);
+    return withGraphLock(projectDir, graphName, async (): Promise<EditGraphResult> => {
+      const onDisk = await readJson<Graph>(graphJsonPath(projectDir, graphName)).catch(() => null);
+      if (!onDisk || versionOf(onDisk) !== versionOf(current)) {
+        return { ok: false, text: `graph "${graphName}" changed since you read it (you read v${versionOf(current)}, it is now v${onDisk ? versionOf(onDisk) : "missing"}): your edit was not applied. Re-read .graph/${graphName}/graph.json and call edit_graph again with the complete updated graph.` };
+      }
+      const graph = { ...checked.graph, version: versionOf(current) + 1 };
+      const diff = diffGraphs(onDisk, graph);
+      await writeAtomic(graphJsonPath(projectDir, graphName), JSON.stringify(graph, null, 2) + "\n");
+      log(`graph "${graphName}" edited by the Architect: v${graph.version}`);
+      return { ok: true, text: `graph edited (v${graph.version}, ${graph.nodes.length} nodes, ${graph.edges.length} edges)`, graph, diff };
+    });
   };
 }
 
 // ---- apply / discard ------------------------------------------------------
 
-/** graph.json content at propose time, as { version, sha256 }; null hash means no graph.json yet. */
-async function proposeBase(projectDir: string, name: string): Promise<ProposalBase> {
+/** graph.json and its { version, sha256 } base from a single read; null hash means no graph.json yet. */
+async function readGraphAndBase(projectDir: string, name: string): Promise<{ base: ProposalBase; current: Graph | null }> {
   const raw = await readFile(graphJsonPath(projectDir, name), "utf8").catch(() => null);
-  if (raw === null) return { version: 0, sha256: null };
+  if (raw === null) return { base: { version: 0, sha256: null }, current: null };
+  let current: Graph | null = null;
   let version = 0;
-  try { version = (JSON.parse(raw) as Graph).version ?? 0; } catch { /* unreadable graph.json still gets a hash */ }
-  return { version, sha256: createHash("sha256").update(raw).digest("hex") };
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (isObj(parsed)) { current = parsed as unknown as Graph; version = current.version ?? 0; }
+  } catch { /* unreadable graph.json still gets a hash */ }
+  return { base: { version, sha256: createHash("sha256").update(raw).digest("hex") }, current };
+}
+
+async function proposeBase(projectDir: string, name: string): Promise<ProposalBase> {
+  return (await readGraphAndBase(projectDir, name)).base;
 }
 
 export interface ApplyResult {
@@ -239,12 +307,20 @@ export type ApplyOutcome =
 
 /**
  * Apply the pending proposal: refuse if graph.json changed since the proposal was made, write it
- * atomically, drop the proposal and tell the Architect. Callers serialize per graph.
+ * atomically, drop the proposal and tell the Architect. Serialized per graph (see withProposalLock)
+ * so a concurrent propose cannot be deleted by the `rm` below.
  */
-export async function applyProposal(
+export function applyProposal(
   projectDir: string, name: string, engine: Engine | null, log: (msg: string) => void = (m) => console.warn(m),
 ): Promise<ApplyOutcome> {
-  const proposal = await readProposal(projectDir, name);
+  return withProposalLock(projectDir, name, () => applyProposalLocked(projectDir, name, engine, log));
+}
+
+async function applyProposalLocked(
+  projectDir: string, name: string, engine: Engine | null, log: (msg: string) => void = (m) => console.warn(m),
+): Promise<ApplyOutcome> {
+  const { proposal, error } = await readProposalChecked(projectDir, name);
+  if (error) return { ok: false, status: 400, error: `proposal is invalid: ${error}` };
   if (!proposal) return { ok: false, status: 409, error: "no pending proposal" };
   const base = await proposeBase(projectDir, name);
   if (base.sha256 !== (proposal.base?.sha256 ?? null)) {
@@ -273,7 +349,11 @@ export async function applyProposal(
   }
   if (meta && engine) {
     let message = `Proposal saved as v${graph.version}. Review your git diff and commit when you're ready.`;
-    if (refs?.saved.length) message += ` Reference screenshots are in the project: ${refs.saved.join(", ")}.`;
+    if (refs?.saved.length) {
+      // Cite the canonical project path: lane containers mount refs at the real path, not a symlinked alias.
+      const citedDir = await realpath(projectDir).catch(() => projectDir);
+      message += ` Reference screenshots are in the project: ${refs.saved.map((r) => join(citedDir, r)).join(", ")}. Cite those absolute paths in node prompts: nodes run in lane clones, not the project folder.`;
+    }
     if (refs?.problems.length) message += ` Some screenshots could not be saved (${refs.problems.join("; ")}); the node prompts must then describe them in words.`;
     await engine.note(meta.conversationId, message).catch(() => {});
   }
@@ -326,14 +406,19 @@ async function saveRefs(projectDir: string, name: string, attachments: readonly 
   return { saved, problems };
 }
 
-/** Drop the pending proposal and tell the Architect, which may then re-plan. */
-export async function discardProposal(projectDir: string, name: string, engine: Engine | null): Promise<boolean> {
-  const proposal = await readProposal(projectDir, name);
-  if (!proposal) return false;
+/** Drop the pending proposal and tell the Architect, which may then re-plan. Serialized per graph. */
+export function discardProposal(projectDir: string, name: string, engine: Engine | null): Promise<boolean> {
+  return withProposalLock(projectDir, name, () => discardProposalLocked(projectDir, name, engine));
+}
+
+async function discardProposalLocked(projectDir: string, name: string, engine: Engine | null): Promise<boolean> {
+  const { proposal, error } = await readProposalChecked(projectDir, name);
+  // A corrupt proposal is still pending state the user must be able to drop: delete the file too.
+  if (!proposal && !error) return false;
   await rm(proposalPath(projectDir, name), { force: true });
   const meta = await readArchitect(projectDir, name);
   if (meta && engine) {
-    await engine.notify(meta.conversationId, `The user discarded your proposal${proposal.graph ? ` (v${proposal.graph.version})` : ""}. Ask what to change, or propose an updated graph.`).catch(() => {});
+    await engine.notify(meta.conversationId, `The user discarded your proposal${proposal?.graph ? ` (v${proposal.graph.version})` : ""}. Ask what to change, or propose an updated graph.`).catch(() => {});
   }
   return true;
 }
@@ -344,11 +429,15 @@ export async function discardProposal(projectDir: string, name: string, engine: 
  */
 export async function deleteGraphState(projectDir: string, name: string, engine: Engine | null): Promise<void> {
   const meta = await readArchitect(projectDir, name).catch(() => null);
+  // Forget the engine side outside the proposal lock: aborting the Architect conversation waits for a
+  // propose tool call that may itself be queued on this lock, which would deadlock.
   if (engine) await engine.forgetGraph(name, meta && typeof meta.conversationId === "number" ? meta.conversationId : null);
-  const root = join(projectDataDir(projectDir), "graphs");
-  const dir = stateGraphDir(projectDir, name);
-  if (dirname(dir) !== root || basename(dir) !== name) throw new Error("refusing to delete outside the graph state folder");
-  await rm(dir, { recursive: true, force: true });
+  await withProposalLock(projectDir, name, async () => {
+    const root = join(projectDataDir(projectDir), "graphs");
+    const dir = stateGraphDir(projectDir, name);
+    if (dirname(dir) !== root || basename(dir) !== name) throw new Error("refusing to delete outside the graph state folder");
+    await rm(dir, { recursive: true, force: true });
+  });
 }
 
 /**
@@ -370,11 +459,13 @@ async function attachUploads(projectDir: string, name: string, meta: ArchitectMe
   }
   const next: ArchitectMeta = { ...meta, attachments: known };
   if (known.length !== (meta.attachments?.length ?? 0)) await writeArchitect(projectDir, name, next);
+  // Canonical project path: the refs mount inside lane containers is at the real path.
+  const citedDir = await realpath(projectDir).catch(() => projectDir);
   for (const att of announced) {
     const base = att.name.replace(/\.[a-z]+$/, "");
     await engine.note(
       meta.conversationId,
-      `Screenshot ${base} is attached below. After the user applies a proposal it is saved at .graph/${name}/refs/${att.name} in the project; node agents can look at image files with their read tool when their model supports images, so cite that path in the prompts of the nodes that build or verify the UI, AND still transcribe the key details in words.`,
+      `Screenshot ${base} is attached below. After the user applies a proposal it is saved at .graph/${name}/refs/${att.name} in the project (absolute: ${join(citedDir, ".graph", name, "refs", att.name)}); node agents can look at image files with their read tool when their model supports images, so cite the absolute path in the prompts of the nodes that build or verify the UI, AND still transcribe the key details in words.`,
     ).catch(() => {});
   }
   return { meta: next, images };

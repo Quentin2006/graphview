@@ -36,7 +36,7 @@ import { addWorktree, gitInfo, linkDeps, removeWorktree, snapshot, unlinkDeps } 
 import { reopenSkipped, routeNames, routeInstructions, routingPass } from "./condition.ts";
 import {
   attachLaneClone, commitAll, createCheckpointCommit, deleteGraphBranches, fetchToHost,
-  mergeInLane, mergeIntoTarget, rewindLane, stashLane, syncRemoteBranch, systemGitRunner, type GitRunner,
+  mergeInLane, mergeIntoTarget, restoreLane, rewindLane, stashLane, syncRemoteBranch, systemGitRunner, type GitRunner,
 } from "./gitflow.ts";
 import { detectUnsavedWork, type UnsavedItem } from "./finish-guard.ts";
 import { ensureLaneDeps } from "./deps-cache.ts";
@@ -5795,8 +5795,35 @@ Do the work now.`;
         await wakeRun(name).catch(() => {});
         return { ok: false, error: `node "${node}" changed while rewind was starting; nothing was rewound. Pause the run and try again.` };
       }
+      // The reset below is irreversible, but the record commit after it can still lose a race (a Run
+      // started in between bumps seq/status). Snapshot HEAD + tree first so a lost commit can put the
+      // lane back instead of leaving a live conversation running on a silently rewound tree.
+      const laneHead = await gitRunner(["rev-parse", "HEAD"], rec.workspaceDir, undefined, { lane: true });
+      const snapshot = laneHead.ok && laneHead.stdout.trim()
+        ? await createCheckpointCommit({ laneDir: rec.workspaceDir, message: `graphview pre-rewind: ${name}/${node}`, runner: gitRunner })
+        : null;
+      if (!snapshot || !snapshot.ok) {
+        unmarkSuperseded();
+        await wakeRun(name).catch(() => {});
+        const why = snapshot ? snapshot.error : laneHead.stderr.trim() || "git rev-parse HEAD failed";
+        return { ok: false, error: `node "${node}" could not be rewound: the lane snapshot failed (${why}); nothing was rewound.` };
+      }
+      const headBefore = laneHead.stdout.trim();
+      // A node that finished or failed in the window may have committed its own work on top:
+      // never clobber that. Anything still running/waiting is the live conversation this restores for.
+      const undoRewind = async (): Promise<{ ok: true } | { ok: false; error: string }> => {
+        const now = (await readRun(name))?.nodes[node];
+        if (now && !["running", "waiting", "held"].includes(now.status))
+          return { ok: false, error: `the node is now ${now.status}, so its lane was left as the run left it` };
+        return restoreLane({ laneDir: rec.workspaceDir, head: headBefore, tree: snapshot.sha, runner: gitRunner });
+      };
       const rewound = await rewindLane({ laneDir: rec.workspaceDir, sha: startSha, runner: gitRunner });
-      if (!rewound.ok) { unmarkSuperseded(); await wakeRun(name).catch(() => {}); return { ok: false, error: rewound.error }; }
+      if (!rewound.ok) {
+        const undone = await undoRewind();
+        unmarkSuperseded();
+        await wakeRun(name).catch(() => {});
+        return { ok: false, error: undone.ok ? rewound.error : `${rewound.error} (${undone.error})` };
+      }
       const folded = rec.conversationId !== null ? await foldedArchivedUsage(name, node, rec.conversationId) : null;
       const committed = await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
@@ -5831,9 +5858,12 @@ Do the work now.`;
         return true;
       }, ctx);
       if (!committed) {
+        const undone = await undoRewind();
         unmarkSuperseded();
         await wakeRun(name).catch(() => {});
-        return { ok: false, error: `node "${node}" changed while rewinding; the rewind was not recorded.` };
+        return { ok: false, error: undone.ok
+          ? `node "${node}" changed while rewinding; nothing was rewound. Pause the run and try again.`
+          : `node "${node}" changed while rewinding; the rewind was not recorded (${undone.error}).` };
       }
       return { ok: true };
     },

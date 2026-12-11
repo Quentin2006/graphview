@@ -398,6 +398,32 @@ export async function rewindLane(args: {
 }
 
 /**
+ * Put a lane back exactly as `createCheckpointCommit` captured it: HEAD at `head`
+ * (branch and index too), worktree at the snapshot `tree`. Used to compensate a
+ * rewind whose record update lost a race, so a live conversation never keeps
+ * running on a silently reset tree. Files created since the snapshot are left
+ * alone: they are untracked at `head`, and a hard reset never removes those.
+ */
+export async function restoreLane(args: {
+  laneDir: string; head: string; tree: string; runner?: GitRunner;
+}): Promise<{ ok: true } | ErrorResult> {
+  const { laneDir, head, tree, runner = systemGitRunner } = args;
+  const scrubbed = await scrubLaneConfig(laneDir, runner);
+  if (scrubbed) return scrubbed;
+  const target = await revParse(head, laneDir, runner, true);
+  if (!target) return fail(`Commit ${head} does not resolve in ${laneDir}.`);
+  const snapshot = await revParse(tree, laneDir, runner, true);
+  if (!snapshot) return fail(`Snapshot ${tree} does not resolve to a commit in ${laneDir}.`);
+  // reset --hard moves the branch to the snapshot and restores its tree (removals included);
+  // the mixed reset then points branch and index back at `head` without touching the worktree.
+  for (const argv of [["reset", "--hard", snapshot], ["reset", "--mixed", target]] as const) {
+    const result = await runner([...argv], laneDir, undefined, { lane: true });
+    if (!result.ok) return fail(gitError([...argv], laneDir, result));
+  }
+  return { ok: true };
+}
+
+/**
  * Fetch a node branch from its lane clone into the host repo and record it under a
  * durable `refs/graphview/...` ref. The graph name is taken from the branch name.
  */

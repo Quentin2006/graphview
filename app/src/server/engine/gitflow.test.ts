@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { attachLaneClone, commitAll, createCheckpointCommit, deleteGraphBranches, ensureGraphBranch, fetchToHost,
-  mergeInLane, mergeIntoTarget, rewindLane, stashLane, systemGitRunner, type GitRunner } from "./gitflow.ts";
+  mergeInLane, mergeIntoTarget, restoreLane, rewindLane, stashLane, systemGitRunner, type GitRunner } from "./gitflow.ts";
 
 const run = promisify(execFile);
 const git = (dir: string, ...args: string[]) => run("git", args, { cwd: dir });
@@ -269,6 +269,37 @@ describe("lane checkpoints", () => {
     await expect(git(a.laneDir, "show", `${checkpoint.sha}:ignored-dir/keep.txt`)).rejects.toThrow();
     expect(await rewindLane({ laneDir: a.laneDir, sha: checkpoint.sha })).toMatchObject({ ok: true });
     expect(await read(a.laneDir, "ignored-dir/keep.txt")).toBe("keep\n");
+  });
+
+  it("restores HEAD, the branch and the exact worktree after a rewind", async () => {
+    const a = lane("r");
+    expect(await attachLaneClone(a)).toEqual({ ok: true });
+    await write(a.laneDir, "gone.txt", "gone\n");
+    await git(a.laneDir, "add", "gone.txt");
+    await git(a.laneDir, "commit", "-qm", "extra tracked file");
+    const start = await createCheckpointCommit({ laneDir: a.laneDir, message: "attempt start" });
+    expect(start.ok).toBe(true);
+    if (!start.ok) return;
+    const headBefore = await head(a.laneDir);
+    // The work a rewind would destroy: a tracked edit, a deletion and an untracked file.
+    await write(a.laneDir, "base.txt", "dirty\n");
+    await rm(join(a.laneDir, "gone.txt"));
+    await write(a.laneDir, "untracked.txt", "mine\n");
+    const snapshot = await createCheckpointCommit({ laneDir: a.laneDir, message: "pre-rewind" });
+    expect(snapshot.ok).toBe(true);
+    if (!snapshot.ok) return;
+    expect(await rewindLane({ laneDir: a.laneDir, sha: start.sha })).toMatchObject({ ok: true });
+    expect(await read(a.laneDir, "base.txt")).not.toBe("dirty\n");
+    expect(existsSync(join(a.laneDir, "gone.txt"))).toBe(true);
+    expect(existsSync(join(a.laneDir, "untracked.txt"))).toBe(false);
+
+    expect(await restoreLane({ laneDir: a.laneDir, head: headBefore, tree: snapshot.sha })).toEqual({ ok: true });
+    expect(await read(a.laneDir, "base.txt")).toBe("dirty\n");
+    expect(existsSync(join(a.laneDir, "gone.txt"))).toBe(false);
+    expect(await read(a.laneDir, "untracked.txt")).toBe("mine\n");
+    expect(await head(a.laneDir)).toBe(headBefore);
+    const status = (await git(a.laneDir, "status", "--porcelain")).stdout.split("\n").filter(Boolean).sort();
+    expect(status).toEqual([" D gone.txt", " M base.txt", "?? untracked.txt"]);
   });
 });
 

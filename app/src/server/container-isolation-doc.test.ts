@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 
 // Q-10: docs/container-isolation.md must describe the lane/graph-PR model in the code,
 // not the removed per-node PR + reviewer-rounds model.
+// Q-11: it must not describe command nodes, `isolation`/`mounts` on command nodes, or
+// milestone `approve`/`scope` options — the validator rejects/removes all of those.
 const doc = readFileSync(new URL("../../../docs/container-isolation.md", import.meta.url), "utf8");
 const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), "utf8");
 
@@ -31,6 +33,32 @@ describe("container-isolation spec vs the code", () => {
     expect(doc).toMatch(/file ownership/i);
     // Finish/Reopen remains the manual case.
     expect(doc).toMatch(/Finish\/Reopen[^.]*not\s+automated/i);
+  });
+
+  it("does not describe host ports as remembered (Q-70)", () => {
+    const readme = read("../../../README.md");
+    const troubleshooting = read("../../../docs/troubleshooting.md");
+    // Host ports are assigned by the kernel and re-read from `podman port` on every inspection.
+    for (const text of [readme, doc, troubleshooting])
+      expect(text).not.toMatch(/remembered host port|remembered number/i);
+    expect(readme).toContain("published host port is in use");
+    expect(troubleshooting).toContain("in-use host port");
+  });
+
+  it("does not document command nodes or fields the validator rejects", () => {
+    expect(doc).not.toMatch(/agent, command and join/);
+    expect(doc).not.toMatch(/agent\/command\/join/);
+    expect(doc).not.toMatch(/command-node command/);
+    expect(doc).not.toMatch(/`commandTask`,/);
+    // The current per-kind field limits, as in validate.ts.
+    expect(doc).toContain("`isolation: \"host\"` (agent nodes only)");
+    expect(doc).toContain("(agent only, default");
+    expect(doc).toContain("(agent and join; max 10)");
+    expect(doc).not.toMatch(/isolation: "host"` \(agent and command/);
+    // Milestones have no options; approve/scope may only appear as removed/legacy fields.
+    expect(doc).toContain("A milestone has no options");
+    expect(doc).not.toMatch(/milestone\.(approve|scope)/);
+    expect(doc).not.toMatch(/approve` defaults/);
   });
 
   it("matches the shared sources it cites", () => {

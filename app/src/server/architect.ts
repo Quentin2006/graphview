@@ -16,7 +16,9 @@ import { SkillStore } from "./skills.ts";
 import type { Graph, GraphEdge, GraphNode } from "../shared/types.ts";
 import type { ChatImage, Engine, ProposeResult } from "./engine/engine.ts";
 import { extensionOf, loadAsBase64, readUpload, writeBinaryAtomic } from "./uploads.ts";
-import { projectDataDir } from "./engine/paths.ts";
+import { projectDataDir, projectId } from "./engine/paths.ts";
+import { notifyDefault } from "./push.ts";
+import { pushEventUrl, type PushEvent } from "../shared/push.ts";
 import type { Models } from "@earendil-works/pi-ai";
 import { formatModel, type ModelRef, type SettingsService } from "./engine/settings.ts";
 import type { LiveRunState } from "../shared/runstate.ts";
@@ -113,6 +115,8 @@ export interface ProposeDeps {
   settings?: Pick<SettingsService, "resolveNodeModel">;
   /** When provided, node.skills names are checked against this store before a proposal is stored. */
   skills?: Pick<SkillStore, "list" | "listWithContent">;
+  /** Canonical-event sink for a stored graph proposal (design _11 PR2 seam 6); defaults to the file-backed notifier. */
+  onNotify?: (event: PushEvent) => void | Promise<void>;
 }
 
 /**
@@ -210,6 +214,16 @@ export function createProposeHandler(projectDir: string, log: (msg: string) => v
       const proposal: Proposal = { graph, diff, createdAt: new Date().toISOString(), base };
       await writeAtomic(proposalPath(projectDir, name), JSON.stringify(proposal, null, 2) + "\n");
       log(`proposal stored for "${name}" v${graph.version}: ${graph.nodes.length} nodes`);
+      // Proposal stored (design _11 seam 6): fire-and-forget needs-you; the proposal file is
+      // the durable record, so a lost push is recovered by opening the app (no ledger/sweep).
+      try {
+        void Promise.resolve((deps.onNotify ?? notifyDefault)({
+          id: `${name}:proposal:${proposal.createdAt}`, kind: "needs-you" as const,
+          projectId: projectId(projectDir), graph: name,
+          title: "Graphview: proposal waiting", body: `${graph.nodes.length} nodes proposed for ${name}.`,
+          url: pushEventUrl({ projectId: projectId(projectDir), graph: name }), at: proposal.createdAt,
+        })).catch(() => {});
+      } catch { /* a notify failure never fails the stored proposal */ }
       return { ok: true, text: `proposal shown to the user (v${graph.version}, ${graph.nodes.length} nodes, ${graph.edges.length} edges). The user decides whether to apply it; do not propose again until they reply.` };
     });
   };

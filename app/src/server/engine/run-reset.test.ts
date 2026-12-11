@@ -68,6 +68,31 @@ const post = (path: string, body?: unknown) => json(path, {
 const view = async (name: string) => (await json(`/api/graphs/${name}`)).body.live as LiveRunState | null;
 
 describe("resetRun", () => {
+  it("keeps graph history and invalidates completed nodes after a graph edit", async () => {
+    await setup({
+      name: "g", goal: "history and invalidation", version: 1,
+      nodes: [node("a", "A", "WRITE src/a.ts|a; SUBMIT", ["src/a.ts"]), node("b", "B", "WRITE src/b.ts|b; SUBMIT", ["src/b.ts"], ["src/a.ts"])],
+      edges: [{ from: "a", to: "b", label: "a output" }],
+    });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("run to finish", async () => {
+      const state = await view("g");
+      return state && state.status === "done" ? state : null;
+    });
+
+    const previous = JSON.parse(readFileSync(join(dir, ".graph", "g", "graph.json"), "utf8"));
+    const edited = structuredClone(previous);
+    edited.nodes.find((n: GraphNode) => n.id === "a").prompt += " Updated definition.";
+    const saved = await json("/api/graphs/g", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(edited) });
+    expect(saved.status).toBe(200);
+    expect(existsSync(join(dir, ".graph", "g", "history", "v1.json"))).toBe(true);
+    expect(JSON.parse(readFileSync(join(dir, ".graph", "g", "history", "v1.json"), "utf8"))).toEqual(previous);
+
+    const live = await view("g");
+    expect(live?.nodes.a?.status).toBe("waiting");
+    expect(live?.nodes.b?.status).toBe("waiting");
+  });
+
   it("refuses to reset while a run is still running", async () => {
     await setup({
       name: "g", goal: "simple", version: 1, 

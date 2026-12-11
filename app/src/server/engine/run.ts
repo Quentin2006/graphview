@@ -30,6 +30,22 @@ import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, Li
 import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../../shared/push.ts";
 import type { NodeOrigin, RunLineage } from "../../shared/lineage.ts";
+import { diffNodes } from "../../shared/graphdiff.ts";
+
+/** Forward dependency closure reset when a node's inputs or definition change. */
+function invalidateFrom(graph: Graph, roots: string[]): string[] {
+  const reset = [...new Set(roots)];
+  const seen = new Set(reset);
+  for (let i = 0; i < reset.length; i++) {
+    for (const edge of graph.edges) {
+      if (edge.from === reset[i] && !seen.has(edge.to)) {
+        seen.add(edge.to);
+        reset.push(edge.to);
+      }
+    }
+  }
+  return reset;
+}
 
 export { sendNotifyWebhook, drainNotifyWebhooksForTests, clipNotifyText, type NotifyWebhookPayload } from "../push.ts";
 import type { CredentialStore, Models } from "@earendil-works/pi-ai";
@@ -1310,7 +1326,7 @@ export interface RunApi {
    */
   sendNodeMessage(name: string, node: string, text: string, mode?: "queue" | "interrupt"): Promise<{ ok: true } | { ok: false; reason: "unknown" | "not_running" | "question" | "held"; error: string }>;
   /** Architect: a complete graph.json was just written by edit_graph. Cancels running nodes that were deleted and schedules new ones. */
-  syncGraph(name: string): Promise<{ removed: string[]; added: string[] }>;
+  syncGraph(name: string, previous?: Graph): Promise<{ removed: string[]; added: string[] }>;
   /** Architect: let a held (or needs-user) node continue in its own conversation. Refused for any other status. */
   releaseNode(name: string, node: string): Promise<{ ok: true } | { ok: false; error: string }>;
   /** Architect: tell the user. Hands the node's raise items to the user and adds a needs-you notice. */
@@ -5935,11 +5951,9 @@ Do the work now.`;
       if (doc.status === "finished") return { ok: false, error: `node "${node}" cannot be run from here now` };
       // Transitive downstream closure over forward edges (back edges are loops, not downstream).
       const forward = withoutBackEdges(graph);
-      const reset = child ? child.nodes.filter((id) => doc!.nodes[id]) : [node];
+      const reset = invalidateFrom(forward, child ? child.nodes.filter((id) => doc!.nodes[id]) : [node]);
       if (!reset.length) return { ok: false, error: `subgraph "${node}" has no run records to reset` };
       const seen = new Set(reset);
-      for (let i = 0; i < reset.length; i++)
-        for (const e of forward.edges) if (e.from === reset[i] && !seen.has(e.to)) { seen.add(e.to); reset.push(e.to); }
       // A Run can start while the folds below await (another client, the Architect, an automation).
       // Snapshot every record the commit may rewrite so it can refuse instead of resetting a node
       // the scheduler already restarted (rewindNode does the same).
@@ -6251,7 +6265,7 @@ Do the work now.`;
       return { ok: true };
     },
 
-    async syncGraph(name) {
+    async syncGraph(name, previous) {
       const flattened = await readFlattened(name);
       const graph = flattened?.graph;
       const doc = await readRun(name);
@@ -6259,15 +6273,61 @@ Do the work now.`;
       const inGraph = new Set(graph.nodes.map((n) => n.id));
       const removed = Object.keys(doc.nodes).filter((id) => !inGraph.has(id));
       const added = graph.nodes.filter((n) => !doc.nodes[n.id]).map((n) => n.id);
+      const changedRoots = new Set<string>();
+      if (previous) {
+        const oldGraph = flattenGraph(previous).graph;
+        const oldNodes = new Map(oldGraph.nodes.map((n) => [n.id, n]));
+        const newNodes = new Map(graph.nodes.map((n) => [n.id, n]));
+        for (const [id, oldNode] of oldNodes) {
+          const nextNode = newNodes.get(id);
+          if (nextNode && diffNodes(oldNode, nextNode).length > 0 && doc.nodes[id]?.status === "done") changedRoots.add(id);
+        }
+        const edgeKey = (edge: GraphEdge) => `${edge.from}\0${edge.to}\0${edge.label}\0${edge.route ?? ""}\0${Boolean(edge.fork)}`;
+        const oldEdges = new Map(oldGraph.edges.map((e) => [edgeKey(e), e]));
+        const newEdges = new Map(graph.edges.map((e) => [edgeKey(e), e]));
+        for (const [key, edge] of oldEdges) if (!newEdges.has(key) && doc.nodes[edge.to]?.status === "done") changedRoots.add(edge.to);
+        for (const [key, edge] of newEdges) if (!oldEdges.has(key) && doc.nodes[edge.to]?.status === "done") changedRoots.add(edge.to);
+      }
+      const invalidated = [...new Set(invalidateFrom(withoutBackEdges(graph), [...changedRoots]))]
+        .filter((id) => doc.nodes[id] && !removed.includes(id));
       // Stop deleted nodes first so none finishes into a node that no longer exists.
       for (const id of removed) {
         markSuperseded(name, id, doc.nodes[id]!.seq);
         await abortConversation(doc.nodes[id]!);
       }
+      const invalidationFolds = new Map<string, { conv: number; usage: NodeUsage }>();
+      for (const id of invalidated) {
+        const rec = doc.nodes[id]!;
+        if (rec.conversationId !== null) {
+          markSuperseded(name, id, rec.seq);
+          await abortConversation(rec);
+          invalidationFolds.set(id, { conv: rec.conversationId, usage: await foldedArchivedUsage(name, id, rec.conversationId) });
+        }
+      }
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         d.subgraphs = flattened.subgraphs;
         await removeNodes(tx, d, removed);
+        for (const id of invalidated) {
+          const rec = d.nodes[id];
+          if (!rec) continue;
+          closeSegment(rec, "superseded");
+          rec.status = "waiting";
+          rec.route = null; rec.routeReason = null; rec.loopPending = false; rec.submitted = false;
+          rec.seq = (rec.seq ?? 0) + 1;
+          rec.notifyKey = `node.${id}.${rec.seq}`;
+          const fold = invalidationFolds.get(id);
+          if (fold && rec.conversationId === fold.conv) { rec.usageArchived = fold.usage; rec.usage = fold.usage; }
+          reuseConversation(rec, null);
+          rec.freshNext = true;
+          rec.resumeAt = null; rec.resumes = 0; rec.quotaResumes = 0; rec.quotaParkedMs = 0; rec.quotaParked = false;
+          rec.lastModelError = null; rec.attempt = 0; rec.checkpointStartSha = null; rec.checkpointLastSha = null;
+          rec.lastCheckFailSha = null; rec.noProgressChecks = 0; rec.commandTaskId = null; rec.failure = null;
+          rec.finishedAt = null; rec.summary = null; rec.outputFiles = null; rec.nextNotes = null; rec.resumeNote = null;
+          clearProvenance(rec); rec.inputsMerged = false; rec.mergeConflict = null; rec.reviewSnapshot = null;
+          delete d.joins[id];
+          for (const item of d.inbox) if (item.node === id && !item.resolved) item.resolved = true;
+        }
         for (const node of graph.nodes) {
           const rec = d.nodes[node.id];
           if (!rec) { d.nodes[node.id] = newNodeRec(node); continue; }

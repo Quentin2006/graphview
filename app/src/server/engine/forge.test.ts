@@ -68,10 +68,14 @@ describe("parseForgeOrigin", () => {
     expect(parseForgeOrigin("https://user:secret@gitlab.com/group/sub/repo/", "gitlab")?.project).toBe("group/sub/repo");
   });
 
-  it("keeps a Gitea subpath but only owner/repo as the project", () => {
+  it("keeps a Gitea subpath but only owner/repo as the project, dropping the SSH port", () => {
     expect(parseForgeOrigin("ssh://git@gitea.example.com:2222/gitea/owner/repo.git", "gitea")).toEqual({
-      kind: "gitea", authority: "gitea.example.com:2222", webBase: "https://gitea.example.com:2222/gitea",
-      apiBase: "https://gitea.example.com:2222/gitea/api/v1", project: "owner/repo",
+      kind: "gitea", authority: "gitea.example.com", webBase: "https://gitea.example.com/gitea",
+      apiBase: "https://gitea.example.com/gitea/api/v1", project: "owner/repo",
+    });
+    // An explicit http(s) remote keeps its port: that one is the API port.
+    expect(parseForgeOrigin("http://gitea.example.com:3000/owner/repo.git", "gitea")).toMatchObject({
+      authority: "gitea.example.com:3000", apiBase: "http://gitea.example.com:3000/api/v1",
     });
   });
 
@@ -206,6 +210,21 @@ describe("forgeRequest", () => {
     expect(await forgeRequest({ fetch: fake.fetch, url: "https://forge.example.com/x", maxBytes: 5 })).toEqual({ ok: false, error: "forge response is too large" });
   });
 
+  it("stops reading a stream once it exceeds the cap", async () => {
+    let pulls = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls++;
+        if (pulls >= 100) controller.close();
+        else controller.enqueue(new TextEncoder().encode("123456"));
+      },
+    });
+    const fetch = (async () => new Response(stream)) as ForgeFetch;
+    expect(await forgeRequest({ fetch, url: "https://forge.example.com/x", maxBytes: 5 })).toEqual({ ok: false, error: "forge response is too large" });
+    // The whole stream would take 100 pulls; the cap must stop it early.
+    expect(pulls).toBeLessThan(5);
+  });
+
   it("reports timeouts", async () => {
     const timeoutFetch = (async () => { const err = new Error("aborted"); err.name = "TimeoutError"; throw err; }) as unknown as ForgeFetch;
     const result = await forgeRequest({ fetch: timeoutFetch, url: "https://forge.example.com/x", timeoutMs: 10 });
@@ -322,26 +341,67 @@ describe("Gitea backend", () => {
     expect(fake.calls).toHaveLength(1);
   });
 
-  it("recovers a merged sha from the base tip only when the head is an ancestor", async () => {
+  it("recovers the merge commit that introduced this PR's head", async () => {
     const tip = "9".repeat(40);
+    const before = "8".repeat(40);
     const gitCalls: string[][] = [];
     const git: GitRunner = async (args) => {
       gitCalls.push(args);
       if (args[0] === "fetch") return { ok: true, code: 0, stdout: "", stderr: "" };
       if (args[0] === "rev-parse") return { ok: true, code: 0, stdout: `${tip}\n`, stderr: "" };
-      if (args[0] === "merge-base") return args.includes("--is-ancestor") && args[3] === tip
-        ? { ok: true, code: 0, stdout: "", stderr: "" }
-        : { ok: false, code: 1, stdout: "", stderr: "" };
+      if (args[0] === "rev-list" && args.includes("--ancestry-path")) return { ok: true, code: 0, stdout: `${tip}\n`, stderr: "" };
+      if (args[0] === "rev-list") return { ok: true, code: 0, stdout: `${tip} ${before} ${SHA}\n`, stderr: "" };
       throw new Error(`unexpected git call: ${args.join(" ")}`);
     };
     const fake = fakeFetch(() => ({ body: JSON.stringify({ number: 10, merged: true, head: { sha: SHA }, base: { ref: "main" } }) }));
     const backend = createGiteaBackend({ origin, token: "tok", fetch: fake.fetch, hostRepo: HOST, gitRunner: git });
     expect(await backend.waitMergeable({ number: 10, sha: SHA })).toEqual({ ok: true, merged: tip });
     expect(gitCalls).toEqual([
-      ["fetch", "origin", "main"],
-      ["rev-parse", "origin/main"],
-      ["merge-base", "--is-ancestor", SHA, tip],
+      ["fetch", "origin", "refs/heads/main:refs/remotes/origin/main"],
+      ["rev-parse", "refs/remotes/origin/main"],
+      ["rev-list", "--ancestry-path", "--merges", "--reverse", `${SHA}..${tip}`],
+      ["rev-list", "--parents", "-n", "1", tip],
     ]);
+  });
+
+  it("does not recover when the base tip belongs to another PR", async () => {
+    const tip = "9".repeat(40);
+    const otherHead = "7".repeat(40);
+    const git: GitRunner = async (args) => {
+      if (args[0] === "fetch") return { ok: true, code: 0, stdout: "", stderr: "" };
+      if (args[0] === "rev-parse") return { ok: true, code: 0, stdout: `${tip}\n`, stderr: "" };
+      if (args[0] === "rev-list" && args.includes("--ancestry-path")) return { ok: true, code: 0, stdout: `${tip}\n`, stderr: "" };
+      if (args[0] === "rev-list") return { ok: true, code: 0, stdout: `${tip} ${"8".repeat(40)} ${otherHead}\n`, stderr: "" };
+      throw new Error(`unexpected git call: ${args.join(" ")}`);
+    };
+    const fake = fakeFetch(() => ({ body: JSON.stringify({ number: 11, merged: true, head: { sha: SHA }, base: { ref: "main" } }) }));
+    const backend = createGiteaBackend({ origin, token: "tok", fetch: fake.fetch, hostRepo: HOST, gitRunner: git });
+    expect(await backend.waitMergeable({ number: 11, sha: SHA })).toMatchObject({ ok: false, error: expect.stringMatching(/without reporting a merge commit/) });
+  });
+
+  it("does not recover from a squash merge with no merge commit", async () => {
+    const tip = "9".repeat(40);
+    const git: GitRunner = async (args) => {
+      if (args[0] === "fetch") return { ok: true, code: 0, stdout: "", stderr: "" };
+      if (args[0] === "rev-parse") return { ok: true, code: 0, stdout: `${tip}\n`, stderr: "" };
+      if (args[0] === "rev-list") return { ok: true, code: 0, stdout: "", stderr: "" };
+      throw new Error(`unexpected git call: ${args.join(" ")}`);
+    };
+    const fake = fakeFetch(() => ({ body: JSON.stringify({ number: 12, merged: true, head: { sha: SHA }, base: { ref: "main" } }) }));
+    const backend = createGiteaBackend({ origin, token: "tok", fetch: fake.fetch, hostRepo: HOST, gitRunner: git });
+    expect(await backend.waitMergeable({ number: 12, sha: SHA })).toMatchObject({ ok: false });
+  });
+
+  it("never hands an unsafe forge-supplied base ref to git", async () => {
+    const gitCalls: string[][] = [];
+    const git: GitRunner = async (args) => {
+      gitCalls.push(args);
+      throw new Error("git should not run");
+    };
+    const fake = fakeFetch(() => ({ body: JSON.stringify({ number: 13, merged: true, head: { sha: SHA }, base: { ref: "--upload-pack=evil" } }) }));
+    const backend = createGiteaBackend({ origin, token: "tok", fetch: fake.fetch, hostRepo: HOST, gitRunner: git });
+    expect(await backend.waitMergeable({ number: 13, sha: SHA })).toMatchObject({ ok: false });
+    expect(gitCalls).toEqual([]);
   });
 });
 

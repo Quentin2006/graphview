@@ -27,6 +27,17 @@ type GiteaPr = {
   base?: { ref?: unknown } | null;
 };
 
+/**
+ * A branch name safe to hand to git: the check-ref-format rules, so a forge
+ * cannot inject an option or a revision expression into argv.
+ */
+export function isValidRefName(ref: string): boolean {
+  if (!ref || ref === "@" || ref.startsWith("-") || ref.startsWith("/") || ref.endsWith("/") || ref.endsWith(".")) return false;
+  if (ref.includes("..") || ref.includes("//") || ref.includes("@{") || ref.includes("\\") || ref.includes("[")) return false;
+  if (/[\u0000-\u0020\u007f~^:?*]/.test(ref)) return false;
+  return ref.split("/").every((part) => part.length > 0 && !part.startsWith(".") && !part.endsWith(".lock"));
+}
+
 function toGraphPr(pr: GiteaPr, origin: ForgeOrigin): GraphPullRequest | null {
   const number = forgeNumber(pr.number);
   const url = forgeUrl(pr.html_url, origin.webBase);
@@ -88,18 +99,30 @@ export function createGiteaBackend(args: {
     return { ok: false, error: `Gitea did not report PR #${number} as merged (mergeable: ${String(last.mergeable)}).` };
   };
 
-  // Gitea can report merged without a merge SHA; only trust the base tip when
-  // the PR head is an ancestor of it.
+  // Gitea can report merged without a merge SHA. The base tip may already
+  // contain other PRs, so record only the merge commit that actually introduced
+  // this PR's head; fail closed when there is no such commit (for example a
+  // squash merge).
   const recoverMergedSha = async (pr: GiteaPr, number: number): Promise<{ ok: true; sha: string } | ErrorResult> => {
     const baseRef = typeof pr.base?.ref === "string" ? pr.base.ref : null;
     const head = forgeSha(pr.head?.sha);
-    if (hostRepo && baseRef && head) {
-      const fetched = await gitRunner(["fetch", "origin", baseRef], hostRepo);
-      const tip = fetched.ok ? await gitRunner(["rev-parse", `origin/${baseRef}`], hostRepo) : fetched;
+    if (hostRepo && baseRef && head && isValidRefName(baseRef)) {
+      const tracked = `refs/remotes/origin/${baseRef}`;
+      const fetched = await gitRunner(["fetch", "origin", `refs/heads/${baseRef}:${tracked}`], hostRepo);
+      const tip = fetched.ok ? await gitRunner(["rev-parse", tracked], hostRepo) : fetched;
       const tipSha = tip.ok ? forgeSha(tip.stdout.trim()) : null;
       if (tipSha) {
-        const ancestor = await gitRunner(["merge-base", "--is-ancestor", head, tipSha], hostRepo);
-        if (ancestor.ok) return { ok: true, sha: tipSha };
+        // Walk the merges on the ancestry path from head to tip and take the one
+        // that actually has head as a parent; a later merge of another PR is not
+        // this PR's merge commit.
+        const merges = await gitRunner(["rev-list", "--ancestry-path", "--merges", "--reverse", `${head}..${tipSha}`], hostRepo);
+        for (const raw of merges.ok ? merges.stdout.trim().split("\n") : []) {
+          const candidate = forgeSha(raw);
+          if (!candidate) continue;
+          const parents = await gitRunner(["rev-list", "--parents", "-n", "1", candidate], hostRepo);
+          const shas = parents.ok ? parents.stdout.trim().split(/\s+/).slice(1) : [];
+          if (shas.includes(head)) return { ok: true, sha: candidate };
+        }
       }
     }
     return { ok: false, error: `Gitea merged PR #${number} without reporting a merge commit; retry to pick it up from the base branch.` };

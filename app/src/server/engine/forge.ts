@@ -58,10 +58,13 @@ function parseRemote(url: string): { scheme: "http" | "https"; authority: string
   try { parsed = new URL(trimmed); } catch { return null; }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:" && parsed.protocol !== "ssh:") return null;
   if (!parsed.hostname) return null;
+  // An ssh:// port is the SSH port, not the forge's HTTP port: drop it and use the
+  // scheme's default (443/80). An explicit http(s) remote keeps its port.
+  const keepPort = parsed.protocol !== "ssh:" && parsed.port;
   // URL.hostname drops userinfo, so an embedded password can never reach the result.
   return {
     scheme: parsed.protocol === "http:" ? "http" : "https",
-    authority: parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname,
+    authority: keepPort ? `${parsed.hostname}:${parsed.port}` : parsed.hostname,
     path: parsed.pathname,
   };
 }
@@ -97,6 +100,31 @@ export type ForgeHttpResult =
 function scrubToken(text: string, token?: string): string {
   const out = token ? text.split(token).join("[redacted]") : text;
   return out.length > 500 ? `${out.slice(0, 500)}…` : out;
+}
+
+/** Read a body while enforcing the byte cap, so an endless response cannot be buffered. */
+async function readCapped(response: Response, maxBytes: number): Promise<{ ok: true; text: string } | ErrorResult> {
+  if (!response.body) return { ok: true, text: "" };
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const parts: string[] = [];
+  let bytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > maxBytes) {
+        await reader.cancel();
+        return { ok: false, error: "forge response is too large" };
+      }
+      parts.push(decoder.decode(value, { stream: true }));
+    }
+    parts.push(decoder.decode());
+    return { ok: true, text: parts.join("") };
+  } catch (err) {
+    return { ok: false, error: `cannot read the forge response: ${err instanceof Error ? err.message : String(err)}` };
+  }
 }
 
 /**
@@ -146,8 +174,8 @@ export async function forgeRequest(args: {
     return { ok: false, status: response.status, error: `forge redirected (HTTP ${response.status}); redirects are not followed` };
   }
   if (!response.ok) {
-    let detail = "";
-    try { detail = (await response.text()).slice(0, 300); } catch { /* body is optional */ }
+    const read = await readCapped(response, args.maxBytes ?? FORGE_MAX_BODY);
+    const detail = read.ok ? read.text.slice(0, 300) : "";
     const base = response.status === 401 || response.status === 403 || response.status === 404
       ? `forge rejected the request (HTTP ${response.status}); check the token and its scopes`
       : response.status === 429 || response.status >= 500
@@ -155,11 +183,9 @@ export async function forgeRequest(args: {
         : `forge request failed (HTTP ${response.status})`;
     return { ok: false, status: response.status, error: scrubToken(detail ? `${base}: ${detail}` : base, args.token) };
   }
-  let text: string;
-  try { text = await response.text(); }
-  catch (err) { return { ok: false, error: scrubToken(`cannot read the forge response: ${err instanceof Error ? err.message : String(err)}`, args.token) }; }
-  if (text.length > (args.maxBytes ?? FORGE_MAX_BODY)) return { ok: false, error: "forge response is too large" };
-  return { ok: true, status: response.status, text };
+  const body = await readCapped(response, args.maxBytes ?? FORGE_MAX_BODY);
+  if (!body.ok) return { ok: false, error: scrubToken(body.error, args.token) };
+  return { ok: true, status: response.status, text: body.text };
 }
 
 export function forgeJson(result: { text: string }, what: string): { ok: true; value: unknown } | ErrorResult {

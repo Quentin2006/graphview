@@ -32,6 +32,7 @@ describe("node and Architect controls", () => {
     const failedReport = render({ checks: [], outputs: [output], reports: [{ path: "r.json", kind: "vitest", tests: 4, passed: 3, failed: 1 }], verified: true });
     expect(failedReport).toContain("unverified");
     expect(failedReport).toContain("1 failed");
+    expect(render({ checks: [], outputs: [output], reports: [], verified: true, notes: ["r.xml: report skipped"] })).toContain("r.xml: report skipped");
   });
 
   it("shows a running condition agent's conversation and Start fresh control", () => {

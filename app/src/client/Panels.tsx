@@ -1627,6 +1627,7 @@ function EvidenceBundle({ node, live }: { node: GraphNode; live?: LiveNode | nul
         return <div key={path}>{path}: {output?.sha256 ?? "unverified"}</div>;
       })}
       {evidence?.reports.map((report) => <div key={report.path}>{report.path}: {report.passed}/{report.tests} passed, {report.failed} failed{report.failed > 0 ? " · failed" : ""}</div>)}
+      {evidence?.notes?.map((note) => <div key={note} className="cmeta">{note}</div>)}
       {!evidence && <div>Evidence is missing.</div>}
     </div>
   </section>;

@@ -313,6 +313,9 @@ describe("MVP run engine", () => {
       expect(Object.values(done.nodes).map((n: any) => n.status)).toEqual(["done", "done", "done"]);
       // A stayed done from before the kill; B re-ran its check and reached done after the restart.
       expect(before.nodes.a.conversationId).toBe(done.nodes.a.conversationId);
+      // The bundle written before the SIGKILL survived the restart: A did not rerun, so it must be byte-identical.
+      expect(before.nodes.a.evidence?.outputs).toContainEqual({ path: "src/a.ts", sha256: expect.stringMatching(/^[a-f0-9]{64}$/) });
+      expect(done.nodes.a.evidence).toEqual(before.nodes.a.evidence);
       expect(done.nodes.b.outputFiles).toContain("src/b.ts");
       expect(done.nodes.b.evidence?.verified).toBe(true);
       expect(done.nodes.b.evidence?.checks.length).toBeGreaterThanOrEqual(1);

@@ -205,6 +205,35 @@ describe("phone access URLs (accessUrls)", () => {
     expect(info.authEnabled).toBe(false);
   });
 
+  it("advertises the bracketed IPv6 loopback for a ::1 bind, and treats it as local", () => {
+    for (const bindHost of ["::1", "[::1]"]) {
+      const info = accessUrls(bindHost, 4317, off, fakeInterfaces);
+      expect(info.urls).toEqual([{ url: "http://[::1]:4317/", kind: "local", loopback: true }]);
+      expect(info.warning).toBeNull();
+    }
+    expect(decideHost(off, "[::1]:4317", undefined)).toEqual({ kind: "local" });
+    expect(decideHost(remoteOn, "::1", undefined)).toEqual({ kind: "local" });
+  });
+
+  it("advertises an IPv4-mapped loopback bind bracketed, not as plain 127.0.0.1", () => {
+    for (const bindHost of ["::ffff:127.0.0.1", "[::ffff:127.0.0.1]", "::ffff:7f00:1"]) {
+      const info = accessUrls(bindHost, 4317, off, fakeInterfaces);
+      expect(info.urls).toEqual([{ url: `http://${bindHost.startsWith("[") ? bindHost : `[${bindHost}]`}:4317/`, kind: "local", loopback: true }]);
+    }
+    expect(decideHost(off, "[::ffff:127.0.0.1]:4317", undefined)).toEqual({ kind: "local" });
+  });
+
+  it("lists both loopback families for the :: wildcard", () => {
+    const info = accessUrls("::", 4317, off, fakeInterfaces);
+    expect(info.urls.map((u) => u.url)).toEqual([
+      "http://127.0.0.1:4317/",
+      "http://[::1]:4317/",
+      "http://192.0.2.10:4317/",
+      "http://198.51.100.7:4317/",
+    ]);
+    expect(info.urls[1]).toMatchObject({ kind: "local", loopback: true });
+  });
+
   it("adds the tailnet phone URL when remote access is on and a host is known", () => {
     const info = accessUrls("127.0.0.1", 4317, remoteOn, fakeInterfaces);
     expect(info.urls.map((u) => u.url)).toEqual(["http://127.0.0.1:4317/", `https://${HOST}/`]);

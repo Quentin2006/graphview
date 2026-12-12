@@ -910,6 +910,45 @@ describe("exec timeout and abort", () => {
     }
   });
 
+  it.skipIf(process.platform === "win32")("kills the whole process group on abort, not just the direct child", async () => {
+    const bin = await temp();
+    const pidFile = join(bin, "grandchild.pid");
+    const fake = join(bin, "podman");
+    await writeFile(fake, `#!/bin/sh\nsleep 60 &\nprintf %s "$!" > "$GV_TEST_PIDFILE"\nwait\n`, "utf8");
+    await chmod(fake, 0o755);
+    vi.stubEnv("PATH", `${bin}:${process.env.PATH ?? ""}`);
+    const alive = (pid: number): boolean => {
+      try { process.kill(pid, 0); return true; }
+      catch (e) { return (e as NodeJS.ErrnoException).code !== "ESRCH"; }
+    };
+    let grandchild: number | undefined;
+    try {
+      const controller = new AbortController();
+      const promise = systemPodmanRunner(["build", "-t", "x"], {
+        timeoutMs: 60_000, signal: controller.signal, env: { GV_TEST_PIDFILE: pidFile },
+      });
+      for (let i = 0; i < 200 && grandchild === undefined; i++) {
+        try { grandchild = Number(await readFile(pidFile, "utf8")); if (!grandchild) grandchild = undefined; }
+        catch { await new Promise((r) => setTimeout(r, 10)); }
+      }
+      expect(grandchild).toBeGreaterThan(0);
+      expect(alive(grandchild!)).toBe(true);
+      controller.abort();
+      const result = await promise;
+      expect(result.ok).toBe(false);
+      // The grandchild shares the group: group SIGTERM must have taken it down too.
+      let dead = false;
+      for (let i = 0; i < 200 && !dead; i++) {
+        dead = !alive(grandchild!);
+        if (!dead) await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(dead).toBe(true);
+    } finally {
+      if (grandchild !== undefined && alive(grandchild)) { try { process.kill(grandchild, "SIGKILL"); } catch {} }
+      vi.unstubAllEnvs();
+    }
+  }, 30_000);
+
   it("kills on timeout and returns only a 64 KiB tail", async () => {
     const calls: string[][] = [];
     const runner: CliRunner = async (args, opts) => {

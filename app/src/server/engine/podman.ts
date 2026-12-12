@@ -40,6 +40,8 @@ export function makeSystemRunner(binary: "podman" | "docker", opts: MakeSystemRu
     new Promise((resolve) => {
       const child = spawn(binary, args, {
         cwd: callOpts.cwd,
+        // Own process group (POSIX) so abort/timeout signals the whole build tree, not just podman.
+        detached: process.platform !== "win32",
         // The runtime itself needs HOME/XDG_RUNTIME_DIR for rootless storage; no host environment
         // reaches the container (the run args never use --env, only an optional --env-file).
         env: {
@@ -83,11 +85,18 @@ export function makeSystemRunner(binary: "podman" | "docker", opts: MakeSystemRu
         stdout = stdout.slice(start);
         resolve({ ok, code, stdout, stderr: err.subarray(-OUTPUT_TAIL).toString("utf8") });
       };
+      const signalChild = (sig: NodeJS.Signals) => {
+        if (!child.pid) return;
+        if (process.platform !== "win32") {
+          try { process.kill(-child.pid, sig); return; } catch { /* group gone: fall through to the direct pid */ }
+        }
+        try { child.kill(sig); } catch {}
+      };
       const stop = () => {
         killed = true;
         if (!child.pid) { finish(false, 137); return; }
-        try { child.kill("SIGTERM"); } catch {}
-        if (!forceKill) forceKill = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 2000);
+        signalChild("SIGTERM");
+        if (!forceKill) forceKill = setTimeout(() => signalChild("SIGKILL"), 2000);
         if (!closeWait) closeWait = setTimeout(() => finish(false, 137, killed ? `\n${binary} command timed out or was aborted` : ""), 4000);
       };
       child.stdout?.on("data", (c: Buffer) => append("out", c));
@@ -432,7 +441,7 @@ export interface PrewarmState {
 }
 
 const PREWARM_MAX_LINES = 200;
-let prewarmJob: { state: PrewarmState; controller: AbortController } | null = null;
+let prewarmJob: { state: PrewarmState; controller: AbortController; settled: Promise<StartPrewarmResult> | null } | null = null;
 
 /** Snapshot of the last/current prewarm (a copy; the client polls it). */
 export function prewarmState(): PrewarmState {
@@ -453,6 +462,23 @@ export function cancelPrewarm(): boolean {
   return true;
 }
 
+/** Abort a running prewarm and wait briefly for the runner to settle (its TERM→KILL grace). Server shutdown uses this so the build is not orphaned. */
+export async function shutdownPrewarm(timeoutMs = 5_000): Promise<void> {
+  const job = prewarmJob;
+  if (!job || job.state.status !== "running") return;
+  job.controller.abort();
+  if (!job.settled) return;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      job.settled.catch(() => undefined),
+      new Promise<void>((r) => { timer = setTimeout(r, timeoutMs); }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export type StartPrewarmResult =
   | { ok: true; state: PrewarmState }
   | { ok: false; reason: "running" | "unavailable"; error: string };
@@ -463,64 +489,74 @@ export type StartPrewarmResult =
  * streams into the job state and the build can be cancelled. A missing/unusable Podman is a
  * graceful `unavailable` result (recorded as an error state), never a throw.
  */
-export async function startPrewarm(args: {
+export function startPrewarm(args: {
   projectDir: string;
   bundledDockerfile: string;
   dataDir: string;
   runner?: CliRunner;
 }): Promise<StartPrewarmResult> {
   if (prewarmJob?.state.status === "running") {
-    return { ok: false, reason: "running", error: "An image prewarm is already running." };
+    return Promise.resolve({ ok: false, reason: "running", error: "An image prewarm is already running." });
   }
   const runner = args.runner ?? systemPodmanRunner;
   // Claim the single job slot before the first await, so a concurrent start sees it running.
   const controller = new AbortController();
-  const job: { state: PrewarmState; controller: AbortController } = {
+  const job: { state: PrewarmState; controller: AbortController; settled: Promise<StartPrewarmResult> | null } = {
     state: { status: "running", lines: [] },
     controller,
+    settled: null,
   };
   prewarmJob = job;
-  const detection = await detectPodman(runner);
-  if (!detection.available) {
-    const error = `Podman is not available: ${detection.error ?? "unknown error"}`;
-    job.state = { status: "error", lines: [], error };
-    return { ok: false, reason: "unavailable", error };
-  }
-  const pushLine = (line: string) => {
-    job.state.lines.push(line);
-    if (job.state.lines.length > PREWARM_MAX_LINES) job.state.lines.splice(0, job.state.lines.length - PREWARM_MAX_LINES);
-  };
-  pushLine("Preparing the container image: pulling the base image and building (first run can take a while)…");
-  let partial = "";
-  const onOutput = (chunk: string, stream?: OutputStream) => {
-    if (stream === "stderr") return; // build progress is on stdout; stderr surfaces via the result error
-    partial += chunk;
-    let at: number;
-    while ((at = partial.indexOf("\n")) >= 0) {
-      const line = partial.slice(0, at).replace(/\r$/, "").trimEnd();
-      partial = partial.slice(at + 1);
-      if (line.trim()) pushLine(line);
+  const run = async (): Promise<StartPrewarmResult> => {
+    const detection = await detectPodman(runner);
+    if (!detection.available) {
+      const error = `Podman is not available: ${detection.error ?? "unknown error"}`;
+      job.state = { status: "error", lines: [], error };
+      return { ok: false, reason: "unavailable", error };
     }
+    const pushLine = (line: string) => {
+      job.state.lines.push(line);
+      if (job.state.lines.length > PREWARM_MAX_LINES) job.state.lines.splice(0, job.state.lines.length - PREWARM_MAX_LINES);
+    };
+    pushLine("Preparing the container image: pulling the base image and building (first run can take a while)…");
+    if (controller.signal.aborted) {
+      job.state = { status: "cancelled", lines: job.state.lines };
+      pushLine("Prewarm cancelled.");
+      return { ok: true, state: prewarmState() };
+    }
+    let partial = "";
+    const onOutput = (chunk: string, stream?: OutputStream) => {
+      if (stream === "stderr") return; // build progress is on stdout; stderr surfaces via the result error
+      partial += chunk;
+      let at: number;
+      while ((at = partial.indexOf("\n")) >= 0) {
+        const line = partial.slice(0, at).replace(/\r$/, "").trimEnd();
+        partial = partial.slice(at + 1);
+        if (line.trim()) pushLine(line);
+      }
+    };
+    const result = await ensureImage({
+      projectDir: args.projectDir,
+      bundledDockerfile: args.bundledDockerfile,
+      dataDir: args.dataDir,
+      runner,
+      signal: controller.signal,
+      onOutput,
+    });
+    if (partial.trim()) pushLine(partial.replace(/\r$/, "").trimEnd());
+    if (controller.signal.aborted) {
+      job.state = { status: "cancelled", lines: job.state.lines };
+      pushLine("Prewarm cancelled.");
+    } else if (result.ok) {
+      job.state = { status: "done", lines: job.state.lines, imageTag: result.tag };
+      pushLine(result.rebuilt ? `Image built: ${result.tag}` : `Image already present: ${result.tag}`);
+    } else {
+      job.state = { status: "error", lines: job.state.lines, error: result.error };
+    }
+    return { ok: true, state: prewarmState() };
   };
-  const result = await ensureImage({
-    projectDir: args.projectDir,
-    bundledDockerfile: args.bundledDockerfile,
-    dataDir: args.dataDir,
-    runner,
-    signal: controller.signal,
-    onOutput,
-  });
-  if (partial.trim()) pushLine(partial.replace(/\r$/, "").trimEnd());
-  if (result.ok) {
-    job.state = { status: "done", lines: job.state.lines, imageTag: result.tag };
-    pushLine(result.rebuilt ? `Image built: ${result.tag}` : `Image already present: ${result.tag}`);
-  } else if (controller.signal.aborted) {
-    job.state = { status: "cancelled", lines: job.state.lines };
-    pushLine("Prewarm cancelled.");
-  } else {
-    job.state = { status: "error", lines: job.state.lines, error: result.error };
-  }
-  return { ok: true, state: prewarmState() };
+  job.settled = run();
+  return job.settled;
 }
 
 export function laneContainerName(shortProjectHash: string, graph: string, lane: string): string {

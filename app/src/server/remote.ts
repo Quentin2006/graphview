@@ -52,6 +52,11 @@ export function execTailscaleStatus(timeoutMs = 5_000): Promise<TailscaleSelf> {
 const splitList = (raw: string | undefined) =>
   (raw ?? "").split(",").map((s) => s.trim().toLowerCase().replace(/\.$/, "")).filter(Boolean);
 
+/** Loopback names with brackets/IPv4-mapped forms normalised away: `::1`, `[::1]`, `::ffff:127.0.0.1`, … */
+const LOOPBACK_NAMES = new Set(["127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1", "::ffff:7f00:1", "::ffff:7f00:0001"]);
+const bareHostName = (v: string) => v.trim().toLowerCase().replace(/\.$/, "").replace(/^\[/, "").replace(/\]$/, "");
+const isLoopbackName = (v: string): boolean => LOOPBACK_NAMES.has(bareHostName(v));
+
 /**
  * Builds the remote-access config from the environment. `detect` is injectable so tests never run the real binary.
  * Logs through `log` (defaults to console.warn) when detection fails or no users are allowed.
@@ -83,8 +88,12 @@ export async function loadRemoteConfig(
   return config;
 }
 
-/** Hostname of a Host header value without the port. IPv6 literals are not expected here. */
-export const hostName = (value: string | undefined) => (value ?? "").replace(/:\d+$/, "").toLowerCase();
+/** Hostname of a Host header value without the port; bracketed/bare IPv6 literals stay whole. */
+export const hostName = (value: string | undefined): string => {
+  const v = (value ?? "").trim().toLowerCase();
+  if (v.startsWith("[")) { const end = v.indexOf("]"); return end >= 0 ? v.slice(0, end + 1) : v; }
+  return v.split(":").length > 2 ? v : v.replace(/:\d+$/, "");
+};
 
 export type HostDecision =
   | { kind: "local" }
@@ -100,12 +109,12 @@ export function decideHost(config: RemoteConfig, host: string | undefined, userL
   const login = (userLogin ?? "").trim().toLowerCase();
   // A proxy that rewrote Host to a local name but forwards an allowed remote host is still a remote request.
   const forwarded = (forwardedHost ?? "").split(",")[0]!.trim().toLowerCase().replace(/:\d+$/, "");
-  const proxiedRemote = forwarded !== "" && config.enabled && config.hosts.includes(forwarded) && (name === "127.0.0.1" || name === "localhost");
+  const proxiedRemote = forwarded !== "" && config.enabled && config.hosts.includes(forwarded) && isLoopbackName(name);
   // `tailscale serve` forwards the client-supplied Host unchanged, so a local-looking Host proves nothing
   // once the proxy has added its identity header: any request carrying one is remote and must pass the
   // allowlist below. A missing Host counts as local only with remote access off and no identity, so
   // in-process callers that send no Host (Hono `app.request()` in tests) keep working.
-  if (!proxiedRemote && login === "" && (name === "127.0.0.1" || name === "localhost" || (name === "" && !config.enabled))) return { kind: "local" };
+  if (!proxiedRemote && login === "" && (isLoopbackName(name) || (name === "" && !config.enabled))) return { kind: "local" };
   const target = proxiedRemote ? forwarded : name;
   if (!config.enabled || !config.hosts.includes(target)) return { kind: "refuse", status: 403, reason: "forbidden host" };
   if (config.users.length === 0) return { kind: "refuse", status: 403, reason: "remote access: no allowed users configured" };
@@ -136,9 +145,8 @@ export function phoneUrl(config: RemoteConfig): string | undefined {
 
 export interface InterfaceAddress { address: string; family: string; internal: boolean }
 
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const WILDCARD_HOSTS = new Set(["0.0.0.0", "::", "*", ""]);
-const loopbackHost = (host: string): boolean => LOOPBACK_HOSTS.has(host.trim().toLowerCase().replace(/\.$/, ""));
+const loopbackHost = (host: string): boolean => isLoopbackName(host);
 const urlFor = (host: string, port: number): string => {
   const h = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
   return `http://${h}:${port}/`;
@@ -161,18 +169,22 @@ export function accessUrls(
   const push = (url: string, kind: AccessUrl["kind"], loopback: boolean) => {
     if (!urls.some((u) => u.url === url)) urls.push({ url, kind, loopback });
   };
-  if (WILDCARD_HOSTS.has(host)) {
+  if (WILDCARD_HOSTS.has(bareHostName(host))) {
     push(urlFor("127.0.0.1", port), "local", true);
+    // `::` may be v6-only: advertise the IPv6 loopback too (urlFor brackets it).
+    if (bareHostName(host) === "::") push(urlFor("::1", port), "local", true);
     for (const list of Object.values(interfaces)) {
       for (const iface of list ?? []) {
         if (iface.internal) continue;
         const addr = iface.address.toLowerCase();
         if (addr.startsWith("fe80:") || addr.startsWith("fe80.")) continue; // link-local: not routable to a phone
-        push(urlFor(iface.address, port), "network", LOOPBACK_HOSTS.has(addr));
+        push(urlFor(iface.address, port), "network", isLoopbackName(addr));
       }
     }
   } else if (loopbackHost(host)) {
-    push(urlFor("127.0.0.1", port), "local", true);
+    // Advertise the actual bind family: a `::1`/mapped socket need not listen on 127.0.0.1.
+    const bare = bareHostName(host);
+    push(urlFor(bare === "localhost" ? "127.0.0.1" : bare, port), "local", true);
   } else {
     push(urlFor(host, port), "network", false);
   }

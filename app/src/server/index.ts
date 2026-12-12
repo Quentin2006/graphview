@@ -12,6 +12,7 @@ import { createGraphviewModels } from "./engine/models.ts";
 import { initializeModelsRefreshedAt, refreshAllModels } from "./engine/model-refresh.ts";
 import { createProjects } from "./projects.ts";
 import { loadRemoteConfig, phoneUrl } from "./remote.ts";
+import { shutdownPrewarm } from "./engine/podman.ts";
 import { TokenStore } from "./api-tokens.ts";
 import { GlobalScheduler } from "./engine/scheduler.ts";
 
@@ -120,6 +121,7 @@ async function shutdown(signal: string) {
   console.log(`\n${signal}: closing the engines…`);
   server.close();
   automations.close();
+  await shutdownPrewarm().catch((e: unknown) => console.error(String(e)));
   await projects.close().catch((e: unknown) => console.error(String(e)));
   process.exit(0);
 }

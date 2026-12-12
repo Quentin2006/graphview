@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "./app.ts";
-import { cancelPrewarm, resetPodmanCache, resetPrewarm, type CliRunner, type CliResult } from "./engine/podman.ts";
+import { cancelPrewarm, resetPodmanCache, resetPrewarm, shutdownPrewarm, type CliRunner, type CliResult } from "./engine/podman.ts";
 
 const ok = (stdout = ""): CliResult => ({ ok: true, code: 0, stdout, stderr: "" });
 const fail = (stderr: string): CliResult => ({ ok: false, code: 1, stdout: "", stderr });
@@ -98,6 +98,21 @@ describe("container image prewarm API", () => {
       return s.status === "cancelled" ? s : undefined;
     }, "prewarm cancelled");
     expect(cancelled.lines.join("\n")).toContain("Prewarm cancelled.");
+  });
+
+  it("shutdownPrewarm aborts a running build and waits for it to settle (not orphaned)", async () => {
+    mount(fakeRunner({ hangBuild: true }));
+    const first = await app.request("/api/podman/prewarm", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+    expect(first.status).toBe(202);
+    await until(async () => ((await prewarm()).lines.some((l) => l.includes("Pulling")) ? true : undefined), "build output streamed");
+    const started = Date.now();
+    await shutdownPrewarm(2_000);
+    expect(Date.now() - started).toBeLessThan(2_000);
+    const settled = await prewarm();
+    expect(settled.status).toBe("cancelled");
+    expect(settled.lines.join("\n")).toContain("Prewarm cancelled.");
+    // No running job left: a second shutdown is a no-op.
+    await shutdownPrewarm(100);
   });
 
   it("answers 503 gracefully when podman is missing (no crash, no job started)", async () => {

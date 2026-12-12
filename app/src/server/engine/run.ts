@@ -2812,7 +2812,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         .map(([id]) => id);
       const handle = await opts.onRaise({
         graph: name, node: item.node, nodeTitle: (graph && nodeOf(graph, item.node)?.title) || item.node,
-        kind: (item.reason ?? "node-failed") as RaiseKind, details: item.text, itemId: item.id,
+        kind: (item.reason ?? "node-failed") as RaiseKind, details: redactKnownSecretValues(item.text), itemId: item.id,
         ...(scope.length ? { scope } : {}),
       }).catch(() => false as const);
       if (handle === false) {
@@ -2840,13 +2840,17 @@ export function createRunEngine(opts: RunEngineOptions): {
       const rec = d.nodes[nodeId];
       if (rec?.status !== "running" || rec.seq !== seq || isSuperseded(name, nodeId, seq)) return;
       if (rejectedReview) {
-        rec.rejectedReview = rejectedReview;
-        rec.reviewHistory = [...(rec.reviewHistory ?? []), rejectedReview];
+        // Model text: scrub known secrets before it is stored (and later handed to the reviewer).
+        const safeReview = { ...rejectedReview, details: redactKnownSecretValues(rejectedReview.details) };
+        rec.rejectedReview = safeReview;
+        rec.reviewHistory = [...(rec.reviewHistory ?? []), safeReview];
       }
       const rounds = rec.reviewHistory ?? [];
       // Enough changes rounds in a row: stop the review loop and hand the decision to the user.
       const escalate = kind === "changes-requested" && rounds.length >= REVIEW_ESCALATE_AFTER;
-      const text = escalate ? escalationText(rounds, details) : details;
+      // Redact the whole escalation text too: stored rounds may predate this scrub, and the
+      // escalate path overwrites the inbox item raise() already redacted.
+      const text = redactKnownSecretValues(escalate ? escalationText(rounds, details) : details);
       // A held node is parked, not working: its timing stops here and a release opens a new segment.
       closeSegment(rec, "needs-user");
       raise(d, nodeId, kind, text);
@@ -4865,7 +4869,7 @@ Do the work now.`;
     }, ctx);
     const message = graphPrMessage({ graph, node, patch: review.patch, base: refs.base, head: refs.head,
       approval: runSettings().mergeNeedsApproval, summaries: (await upstreamHandoffs(graph, nodeId)).handoffs,
-      history: rec.reviewHistory });
+      history: rec.reviewHistory.map((r) => ({ ...r, details: redactKnownSecretValues(r.details) })) });
     await startConversation(name, nodeId, runTaskId, {
       instructions: graphPrInstructions(baseNodePrompt(node, undefined, false, refsDir(name))), tools: milestoneTools,
       firstMessage: message, resumeMessage: message,

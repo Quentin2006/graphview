@@ -6,6 +6,7 @@ import { basename, join, resolve } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readdir, rename, rm, stat, utimes } from "node:fs/promises";
 import { loadGraph, NODE_ID_RE, stripGlobalRunSettings, validateGraph } from "../shared/validate.ts";
+import { diffGraph } from "../shared/graphdiff.ts";
 import type { Graph } from "../shared/types.ts";
 import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runstate.ts";
 import { readJson, writeAtomic } from "./fsutil.ts";
@@ -1321,10 +1322,22 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         if (graph.version !== currentVersion) return c.json({ errors: ["graph changed elsewhere — reopen to edit the latest version"] }, 409);
         const next = { ...graph, version: currentVersion + 1 };
         await mkdir(graphDir, { recursive: true });
+        const diff = diffGraph(onDisk, next);
+        // diffGraph's graph-level summary skips defaultModel; a default-model-only edit still affects runs.
+        const hasChanges = diff.graph.length > 0 || (onDisk.defaultModel ?? "") !== (next.defaultModel ?? "")
+          || diff.nodes.some((node) => node.status !== "unchanged") || diff.edges.some((edge) => edge.status !== "unchanged");
+        if (hasChanges) {
+          const historyDir = join(graphDir, "history");
+          await mkdir(historyDir, { recursive: true });
+          await writeAtomic(join(historyDir, `v${currentVersion}.json`), JSON.stringify(onDisk, null, 2) + "\n");
+          const history = (await readdir(historyDir)).filter((file) => /^v\d+\.json$/.test(file))
+            .sort((a, b) => Number(a.slice(1, -5)) - Number(b.slice(1, -5)));
+          for (const old of history.slice(0, Math.max(0, history.length - 20))) await rm(join(historyDir, old), { force: true });
+        }
         await writeAtomic(join(graphDir, "graph.json"), JSON.stringify(next, null, 2) + "\n");
         // Mirror the Architect's edit_graph path: reconcile run records with the new node set. syncGraph
         // no-ops when there is no run yet, so this is safe for never-started graphs.
-        if (engine && typeof engine.run.syncGraph === "function") await engine.run.syncGraph(name);
+        if (engine && typeof engine.run.syncGraph === "function") await engine.run.syncGraph(name, onDisk);
         return c.json({ graph: next, live });
       });
     });

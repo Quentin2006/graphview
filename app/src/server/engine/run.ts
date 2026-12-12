@@ -1619,6 +1619,8 @@ export interface RaiseEvent {
   details: string;
   /** The inbox item of the raise. */
   itemId: string;
+  /** Subgraph design ids from the root to the deepest one containing the node (only when it came from a child). */
+  scope?: string[];
 }
 
 /** An action of the Architect to record and announce. */
@@ -1661,8 +1663,11 @@ export interface RunApi {
   syncGraph(name: string): Promise<{ removed: string[]; added: string[] }>;
   /** Architect: let a held (or needs-user) node continue in its own conversation. Refused for any other status. */
   releaseNode(name: string, node: string): Promise<{ ok: true } | { ok: false; error: string }>;
-  /** Architect: tell the user. Hands the node's raise items to the user and adds a needs-you notice. */
-  notifyUser(name: string, node: string | null, message: string): Promise<{ ok: true; node: string } | { ok: false; error: string }>;
+  /**
+   * Architect: tell the user. Hands the node's raise items to the user and adds a needs-you notice.
+   * `scope` (a child Architect's subtree) limits the default target when no node is given.
+   */
+  notifyUser(name: string, node: string | null, message: string, scope?: ReadonlySet<string>): Promise<{ ok: true; node: string } | { ok: false; error: string }>;
   /** Append an entry to the action log and emit it to action listeners. */
   recordAction(name: string, action: ActionInput): Promise<ArchitectAction>;
   /** Live action events of one graph (in-memory; the log itself is durable in the run state). */
@@ -2692,9 +2697,16 @@ export function createRunEngine(opts: RunEngineOptions): {
         return true;
       }, ctx);
       if (!claimed) continue;
+      // The subtree that contains the node, root first: a child Architect is preferred for its own raises.
+      // Exact membership, never a prefix: a parent node named "<subgraph>--x" is not in that subtree.
+      const scope = Object.entries(doc.subgraphs ?? {})
+        .filter(([, info]) => info.nodes.includes(item.node))
+        .sort((a, b) => a[1].depth - b[1].depth)
+        .map(([id]) => id);
       const handle = await opts.onRaise({
         graph: name, node: item.node, nodeTitle: (graph && nodeOf(graph, item.node)?.title) || item.node,
         kind: (item.reason ?? "node-failed") as RaiseKind, details: item.text, itemId: item.id,
+        ...(scope.length ? { scope } : {}),
       }).catch(() => false as const);
       if (handle === false) {
         await harness.commit(async (tx) => {
@@ -7061,12 +7073,14 @@ Do the work now.`;
       return api.retryNode(name, node);
     },
 
-    async notifyUser(name, node, message) {
+    async notifyUser(name, node, message, scope) {
       const doc = await readRun(name);
       if (!doc) return { ok: false, error: "this graph has no run state yet" };
-      const target = node ?? doc.inbox.find((i) => i.kind === "raise" && !i.resolved && i.to === "architect")?.node
-        ?? Object.entries(doc.nodes).find(([, r]) => ["held", "needs-user", "failed"].includes(r.status))?.[0]
-        ?? Object.keys(doc.nodes)[0];
+      // A child Architect's default target stays in its subtree; an explicit node is checked by the caller.
+      const inScope = (id: string) => !scope || scope.has(id);
+      const target = node ?? doc.inbox.find((i) => i.kind === "raise" && !i.resolved && i.to === "architect" && inScope(i.node))?.node
+        ?? Object.entries(doc.nodes).find(([id, r]) => inScope(id) && ["held", "needs-user", "failed"].includes(r.status))?.[0]
+        ?? Object.keys(doc.nodes).find(inScope);
       if (!target || !doc.nodes[target]) return { ok: false, error: `no such node "${target ?? node}" in the run` };
       const firedKind = doc.nodes[target].kind;
       let noticeId = "";

@@ -125,6 +125,27 @@ it("loops in a real lane, compacts before re-prompting, and takes the forward ro
   expect(events.indexOf("build:loop")).toBeGreaterThan(events.indexOf("compact"));
 });
 
+it("accepts a no-change abstention after a loop pass against the new attempt marker", async () => {
+  const events: string[] = [];
+  const base = runModel(events);
+  const { run, view } = await setup(loop, ({ messages }) => {
+    const sys = getSystemMessageText(messages.find((m) => m.role === "system")! as any);
+    const id = /Role: (\w+)/.exec(sys)?.[1] ?? "";
+    const user = messages.findLastIndex((m) => m.role === "user");
+    const second = content(messages[user]).includes("# Loop feedback");
+    const tail = messages.slice(user + 1).filter((m) => m.role === "toolResult");
+    // The build already wrote its output on pass one: on the loop pass abstain instead of rewriting it.
+    if (id === "build" && second && !tail.length)
+      return call("submit_output", { files: ["build.txt"], summary: "nothing left to change", noChange: true });
+    return base({ messages });
+  }, true);
+  expect((await run.startRun(loop.name)).ok).toBe(true);
+  // The gate may keep looping to its budget; the assertion is that the pass-two claim was accepted.
+  await vi.waitFor(async () => expect((await view())!.nodes.build).toMatchObject({
+    status: "done", noChange: true,
+  }), { timeout: 10_000 });
+}, 20_000);
+
 it("takes a forward edge that shares a looping route instead of dropping it", async () => {
   const events: string[] = [];
   setRunSettings({ loopBudget: 2, parallelCap: 2 });

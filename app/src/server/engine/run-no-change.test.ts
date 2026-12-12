@@ -1,9 +1,11 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { agent, deliveryFixture, graphOf } from "../testing/delivery.ts";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { agent, deliveryFixture, graphOf, until } from "../testing/delivery.ts";
 import { setRunSettings } from "./settings.ts";
 
 let fixture: ReturnType<typeof deliveryFixture>;
-afterEach(async () => { await fixture?.dispose(); vi.unstubAllEnvs(); });
+afterEach(async () => { await fixture?.dispose(); vi.unstubAllEnvs(); setRunSettings({ raiseAfter: 3, maxAttempts: 10, loopBudget: 10 }); });
 
 // The repo fixture starts with tracked.txt = "initial". A no-change node declares it and submits
 // without editing anything: the engine verifies the workspace still matches the start marker.
@@ -66,4 +68,96 @@ it("raises the contract when a no-change claim leaves declared outputs missing",
   expect(run.inbox.find((i) => i.kind === "raise" && i.node === "a")).toMatchObject({
     reason: "contract", text: expect.stringContaining("missing.txt"),
   });
+});
+
+// Finding: the marker must include ignored files, which status/diff never show.
+it("rejects a no-change claim after an ignored file changed", async () => {
+  fixture = deliveryFixture(graphOf([noChangeAgent("BASH printf 'changed-longer' > ignored.txt; NOCHANGE Edited an ignored file; SUBMIT")]));
+  writeFileSync(join(fixture.repo, ".gitignore"), "ignored.txt\n");
+  writeFileSync(join(fixture.repo, "ignored.txt"), "one\n");
+  fixture.git(["add", ".gitignore"]);
+  fixture.git(["commit", "-qm", "ignore artifact"]);
+  await fixture.open();
+  await fixture.start();
+  const run = await fixture.done();
+  expect(run.status).toBe("done");
+  expect(run.nodes.a.noChange ?? false).toBe(false);
+});
+
+// Finding: a check with side effects must not make a genuine abstention impossible.
+it("accepts a no-change claim when the check itself writes a file", async () => {
+  fixture = deliveryFixture(graphOf([noChangeAgent("NOCHANGE Verified: the check only writes its own artifact; SUBMIT", {
+    output: { files: ["tracked.txt"], summary: true, check: "touch check-artifact.txt" },
+  })]));
+  await fixture.open();
+  await fixture.start();
+  const run = await fixture.done();
+  expect(run.nodes.a).toMatchObject({ status: "done", noChange: true });
+});
+
+// Finding: after a failed check the re-prompt must not offer an abstention the check will reject.
+it("does not offer noChange in the no-progress check re-prompt", async () => {
+  setRunSettings({ raiseAfter: 2 });
+  fixture = deliveryFixture(graphOf([noChangeAgent("NOCHANGE first; NOCHANGE second", {
+    output: { files: ["tracked.txt"], summary: true, check: "false" },
+  })]));
+  await fixture.open();
+  await fixture.start();
+  const notes = await until("no-progress re-prompt", async () => {
+    const node = await fixture.engine.run.nodeRecordForTests!("delivery", "a");
+    return node && node.noProgressChecks >= 1 ? node.nextNotes ?? "" : undefined;
+  });
+  expect(notes).not.toContain("noChange: true");
+  expect(notes).toContain("check must pass");
+});
+
+// Finding: a retry starts a new attempt, so the claim is judged against its marker, not the old one.
+it("re-captures the start marker on retry", async () => {
+  setRunSettings({ maxAttempts: 1, raiseAfter: 10 });
+  fixture = deliveryFixture(graphOf([noChangeAgent("WRITE tracked.txt|changed; SUBMIT", {
+    output: { files: ["tracked.txt"], summary: true, check: "false" },
+  })]));
+  await fixture.open();
+  await fixture.start();
+  const m1 = await until("first attempt marker", async () => {
+    const node = await fixture.engine.run.nodeRecordForTests!("delivery", "a");
+    return node?.status === "needs-user" ? node.startMarker : undefined;
+  });
+  expect(m1).toBeTruthy();
+  expect((await fixture.engine.run.retryNode("delivery", "a")).ok).toBe(true);
+  const m2 = await until("retried attempt marker", async () => {
+    const node = await fixture.engine.run.nodeRecordForTests!("delivery", "a");
+    return node?.startMarker && node.startMarker !== m1 ? node.startMarker : undefined;
+  });
+  expect(m2).not.toBe(m1);
+});
+
+// Finding: a noChange node still hands its result to downstream nodes.
+it("feeds a downstream node from an accepted no-change node", async () => {
+  fixture = deliveryFixture(graphOf([
+    noChangeAgent("NOCHANGE Verified: nothing to change"),
+    agent("b", "WRITE b.txt|downstream; SUBMIT", ["b.txt"]),
+  ], [{ from: "a", to: "b", label: "work" }]));
+  await fixture.open();
+  await fixture.start();
+  const run = await fixture.done();
+  expect(run.status).toBe("done");
+  expect(run.nodes.a).toMatchObject({ status: "done", noChange: true });
+  expect(run.nodes.b.status).toBe("done");
+});
+
+// Finding: run-from reopens the attempt, so a stale start marker must not survive it.
+it("re-captures the start marker after run-from-here", async () => {
+  fixture = deliveryFixture(graphOf([agent("a", "WRITE tracked.txt|changed; SUBMIT", ["tracked.txt"])]));
+  await fixture.open();
+  await fixture.start();
+  await fixture.done();
+  const m1 = (await fixture.engine.run.nodeRecordForTests!("delivery", "a"))!.startMarker;
+  expect(m1).toBeTruthy();
+  expect((await fixture.engine.run.runFromNode("delivery", "a")).ok).toBe(true);
+  const m2 = await until("run-from attempt", async () => {
+    const node = await fixture.engine.run.nodeRecordForTests!("delivery", "a");
+    return node?.startMarker && node.startMarker !== m1 ? node.startMarker : undefined;
+  });
+  expect(m2).not.toBe(m1);
 });

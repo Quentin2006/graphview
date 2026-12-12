@@ -1687,7 +1687,8 @@ export interface RunApi {
   /** Test-only: sizes of the process-lifetime caches, for the leak regression tests. */
   cacheStatsForTests?(): { lanes: number; hooks: number; superseded: number };
   /** Test-only: internal fields of one node's run record that the live view does not expose. */
-  nodeRecordForTests?(name: string, node: string): Promise<{ seq: number; notifyKey: string | null; rewinding: boolean } | null>;
+  nodeRecordForTests?(name: string, node: string): Promise<{ seq: number; notifyKey: string | null; rewinding: boolean;
+    status: string; startMarker: string | null; nextNotes: string | null; noProgressChecks: number } | null>;
   setHarness(h: Harness): void;
   /** Podman-backed lanes for one graph, inspected fresh on every call. */
   containers(name: string): Promise<LaneInspection[] | null>;
@@ -2001,14 +2002,17 @@ export function createRunEngine(opts: RunEngineOptions): {
   }
 
   /**
-   * Stable fingerprint of a workspace tree: HEAD tree + diff vs HEAD + untracked file
-   * contents. A checkpoint commit sha alone is timestamped (stash create) and misses
-   * untracked files, so it cannot prove "nothing changed" between two failed checks.
+   * Stable fingerprint of a workspace tree: HEAD tree + diff vs HEAD + untracked and
+   * ignored entries + non-normal index flags. A checkpoint commit sha alone is
+   * timestamped (stash create) and misses untracked files, so it cannot prove
+   * "nothing changed" between two failed checks.
    * Null when dir is not a git worktree or any git command fails — an unknown digest
    * must never look like "no progress", so callers stay on the conservative path.
    * shortcut: untracked contents are capped at 64MB per file and 64MB in total;
-   * beyond the cap a file contributes only its size, so raise the caps if a node
-   * legitimately edits huge untracked files between failed checks.
+   * ignored entries contribute path+size+mtime for the first 20000 only. A content
+   * edit that keeps both size and mtime, an edit under an assume-unchanged flag, or
+   * a changed global excludes file is still invisible. Raise the caps if a node
+   * legitimately changes ignored artifacts between failed checks.
    */
   async function workspaceMarker(dir: string): Promise<string | null> {
     try {
@@ -2062,6 +2066,25 @@ export function createRunEngine(opts: RunEngineOptions): {
           }
         } catch { h.update("unreadable"); }
       }
+      // Ignored files are invisible to status and diff above: a node could edit .env or a
+      // generated artifact and still claim noChange. ls-files lists them individually (status
+      // collapses an ignored directory to the directory itself), and metadata keeps this
+      // bounded on node_modules-sized trees.
+      const ignored = await gitRunner(["ls-files", "-o", "-i", "--exclude-standard", "-z"], dir, undefined, opts);
+      if (!ignored.ok) return null;
+      const ignoredPaths = ignored.stdout.split("\0").filter(Boolean);
+      const MAX_IGNORED = 20_000;
+      for (const [n, path] of ignoredPaths.entries()) {
+        if (n >= MAX_IGNORED) { h.update(`ignored-truncated:${ignoredPaths.length}`); break; }
+        try {
+          const st = await lstat(join(dir, path));
+          h.update(`ignored:${path}:${st.size}:${st.mtimeMs}`);
+        } catch { h.update(`ignored:${path}:unreadable`); }
+      }
+      // assume-unchanged / skip-worktree flags hide edits from status and diff; include them.
+      const flags = await gitRunner(["ls-files", "-v", "-z"], dir, undefined, opts);
+      if (!flags.ok) return null;
+      for (const entry of flags.stdout.split("\0")) if (entry && !entry.startsWith("H ")) h.update(`flag:${entry}`);
       return h.digest("hex");
     } catch { return null; }
   }
@@ -2095,7 +2118,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         ? `${why}\nNo progress: the last ${r.noProgressChecks} check failures made no file changes (workspace unchanged since the previous failed check).`
         : why;
       r.nextNotes = noProgress && !escalate
-        ? `The output check failed and your last submission made no file changes. Edit the project files to repair the problem, then call submit_output again. If you are confident the workspace is already correct, submit with noChange: true and your evidence in the summary instead.\n${why}`
+        ? `The output check failed and your last submission made no file changes. The check must pass before a noChange claim can be accepted, so edit the project files to repair the problem, then call submit_output again.\n${why}`
         : `The output check failed. Repair the problem and call submit_output again.\n${why}`;
       if (forceHold || escalate || r.checkFailures % runSettings().raiseAfter === 0) raiseHeld(d, nodeId, "check-failed", detail);
       else if (r.conversationId !== null) {
@@ -7267,7 +7290,8 @@ Do the work now.`;
 
     nodeRecordForTests: async (name, node) => {
       const r = (await readRun(name))?.nodes[node];
-      return r ? { seq: r.seq, notifyKey: r.notifyKey, rewinding: Boolean(r.rewinding) } : null;
+      return r ? { seq: r.seq, notifyKey: r.notifyKey, rewinding: Boolean(r.rewinding), status: r.status,
+        startMarker: r.startMarker ?? null, nextNotes: r.nextNotes ?? null, noProgressChecks: r.noProgressChecks ?? 0 } : null;
     },
 
     async close() {

@@ -646,21 +646,23 @@ export class NodeToolService {
       }
       const files = validated.files;
 
-      if (node.output.check) {
-        // An aborted conversation kills the check child; the await below keeps the lock until it exits.
-        const check = await execForNode(name, where.node, node.output.check, checkTimeoutMs(), context.abortSignal);
-        const failure = checkFailure(node.output.check, check);
-        if (failure) return failCheck(failure, check.groupAlive);
-      }
-
       // B24: a no-change claim is verified, not trusted. The declared outputs already passed the
-      // contract check above and the check (if any) passed; the workspace must also be exactly as
-      // this start left it, or the node would be recording an abstention over its own edits.
+      // contract check above; the workspace must also be exactly as this start left it, or the node
+      // would be recording an abstention over its own edits. Compare before the check: a check with
+      // side effects (formatter, codegen, test artifacts) changes the workspace too, and the claim is
+      // about the node's edits, not the check's. The check still runs and can still fail the submit.
       const noChange = args.noChange === true;
       if (noChange) {
         const marker = await workspaceMarker(rec.workspaceDir ?? projectDir);
         if (rec.startMarker == null || marker === null || marker !== rec.startMarker)
           return text("noChange was not accepted: the workspace changed since this attempt started (or could not be read). Submit your changes normally, or revert them, and explain in the summary what you verified.", true);
+      }
+
+      if (node.output.check) {
+        // An aborted conversation kills the check child; the await below keeps the lock until it exits.
+        const check = await execForNode(name, where.node, node.output.check, checkTimeoutMs(), context.abortSignal);
+        const failure = checkFailure(node.output.check, check);
+        if (failure) return failCheck(failure, check.groupAlive);
       }
 
       // Test-only: die after the check but before the durable completion commit.

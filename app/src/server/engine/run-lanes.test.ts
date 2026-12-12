@@ -1158,8 +1158,12 @@ it("a retry that loses to a rewind claim drops its supersede mark", async () => 
   if (!retried.ok) expect(retried.error).toMatch(/being rewound/);
   // A stale mark would make the next submission at the rolled-back seq look superseded.
   expect(engine!.run.cacheStatsForTests!().superseded).toBe(0);
+  // The rewound attempt's start marker must not survive: the restored tree is a new baseline.
+  const beforeRewind = (await engine!.run.nodeRecordForTests!("g", "b"))!.startMarker;
+  expect(beforeRewind).toBeTruthy();
   releaseGate();
   expect((await rewindPromise).ok).toBe(true);
+  expect((await engine!.run.nodeRecordForTests!("g", "b"))!.startMarker).toBeNull();
 }, 60_000);
 
 it("a rewind that loses its final commit says what really happened to the tree", async () => {

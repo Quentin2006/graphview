@@ -22,6 +22,7 @@ import { THEME_PREFS, useTheme, type ThemePref } from "./theme.ts";
 import type { Skill, SkillInput, SkillScope } from "../shared/skills.ts";
 import { SKILL_NAME_RE } from "../shared/skills.ts";
 import { globalSkills, projectSkills, skillsErrText, type ProjectSkillsApi } from "./skillsApi.ts";
+import { getNotifyPrefs, mergeQuietHours, setNotifyPrefs, type NotifyPrefs, type QuietHours } from "./notifications.ts";
 import { projectKnowledge, knowledgeErrText, type KnowledgeEntry, type KnowledgeInput } from "./knowledgeApi.ts";
 import "./settings.css";
 
@@ -343,7 +344,67 @@ function AppearanceTab({ onViewPrefChange }: {
           </div>
         </div>
       </div>
+      <NotificationsPrefs />
     </section>
+  );
+}
+
+/** Quiet hours, the escalation ladder and the waiting budget: this browser's notification prefs. */
+function NotificationsPrefs() {
+  const [prefs, setPrefs] = useState(() => getNotifyPrefs());
+  const save = (patch: Partial<NotifyPrefs>) => setPrefs(setNotifyPrefs(patch));
+  const saveQuiet = (patch: Partial<QuietHours>) => save({ quietHours: mergeQuietHours(prefs.quietHours, patch) });
+  const minutes = (v: string, fallback: number) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+  };
+  return (
+    <>
+      <div className="set-row">
+        <div className="set-row-label">
+          <div className="set-row-name">Quiet hours</div>
+          <div className="set-help">Hold notifications during this window and release a summary when it ends. Needs you / failure still wake a snoozed graph, but not quiet hours.</div>
+        </div>
+        <div className="set-row-ctl">
+          <div className="set-segment" role="group" aria-label="Quiet hours">
+            {([false, true] as const).map((v) => (
+              <button key={String(v)} type="button" aria-pressed={prefs.quietHours.enabled === v} className={prefs.quietHours.enabled === v ? "on" : undefined}
+                onClick={() => saveQuiet({ enabled: v })}>{v ? "On" : "Off"}</button>
+            ))}
+          </div>
+        </div>
+      </div>
+      {prefs.quietHours.enabled && (
+        <div className="set-row">
+          <div className="set-row-label"><div className="set-row-name">Quiet from / to</div></div>
+          <div className="set-row-ctl set-inline">
+            <input className="txt" type="time" aria-label="Quiet hours start" value={prefs.quietHours.start} onChange={(e) => saveQuiet({ start: e.target.value })} />
+            <span aria-hidden="true">→</span>
+            <input className="txt" type="time" aria-label="Quiet hours end" value={prefs.quietHours.end} onChange={(e) => saveQuiet({ end: e.target.value })} />
+          </div>
+        </div>
+      )}
+      <div className="set-row">
+        <div className="set-row-label">
+          <div className="set-row-name">Re-notify unanswered items</div>
+          <div className="set-help">Minutes before a needs-you item is announced again (up to 3 times). 0 turns it off.</div>
+        </div>
+        <div className="set-row-ctl">
+          <input className="txt" type="number" min={0} step={5} style={{ width: 80 }} aria-label="Re-notify after minutes"
+            value={prefs.escalateAfterMin} onChange={(e) => save({ escalateAfterMin: minutes(e.target.value, prefs.escalateAfterMin) })} />
+        </div>
+      </div>
+      <div className="set-row">
+        <div className="set-row-label">
+          <div className="set-row-name">Waiting budget</div>
+          <div className="set-help">Minutes a run may wait for you before it is paused (never answered for you). 0 turns it off.</div>
+        </div>
+        <div className="set-row-ctl">
+          <input className="txt" type="number" min={0} step={5} style={{ width: 80 }} aria-label="Waiting budget minutes"
+            value={prefs.waitBudgetMin} onChange={(e) => save({ waitBudgetMin: minutes(e.target.value, prefs.waitBudgetMin) })} />
+        </div>
+      </div>
+    </>
   );
 }
 

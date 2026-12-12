@@ -597,8 +597,8 @@ function FlowCapture({ target }: { target: { current: FlowInstance | null } }) {
 }
 
 /** Renders nothing; mounts the notifier only once the first full load is done (the first diff is a silent baseline). */
-function Notifier({ snapshots, onOpen }: { snapshots: GraphSnapshot[]; onOpen: (key: string) => void }) {
-  useNotifier(snapshots, onOpen);
+function Notifier({ snapshots, onOpen, onWaitBudget }: { snapshots: GraphSnapshot[]; onOpen: (key: string) => void; onWaitBudget: (key: string) => Promise<boolean> }) {
+  useNotifier(snapshots, onOpen, onWaitBudget);
   return null;
 }
 
@@ -1975,8 +1975,18 @@ export function App() {
   const snapshots = useMemo<GraphSnapshot[]>(() => Object.entries(mergedGraphs).flatMap(([pid, list]) =>
     (list ?? []).filter((g) => !g.invalid).map((g) => ({
       key: `${pid}/${g.name}`, name: graphTitle(g.name, g.title), status: g.status, needYou: g.needYou, failed: g.counts.failed ?? 0,
+      snoozeUntil: g.snoozeUntil ?? null,
       maxAttemptRaises: g.maxAttemptRaises, userItems: g.userItems, actions: g.actions,
     }))), [mergedGraphs]);
+  // Waiting-run budget (G2): a run that waits for the user past the budget is paused, never auto-answered.
+  const onWaitBudget = useCallback((key: string): Promise<boolean> => {
+    const slash = key.indexOf("/");
+    const pid = key.slice(0, slash), graphName = key.slice(slash + 1);
+    if (!pid || !graphName) return Promise.resolve(false);
+    return projectApi(pid).pause(graphName)
+      .then(() => { announce(`Paused ${graphName}: it waited for you past the budget`); void refreshProjectGraphs(pid); return true; })
+      .catch(() => false); // already paused or gone: let the budget retry instead of silently consuming it
+  }, [announce, refreshProjectGraphs]);
   /** Header badge total: sidebar needYou sums while closed; the fetched fleet count while open. */
   const fleetCount = fleetOpen && fleetItems ? fleetItems.length : snapshots.reduce((sum, g) => sum + g.needYou, 0);
   useEffect(() => {
@@ -2400,7 +2410,7 @@ export function App() {
       )}
       {content}
       {notifierReady && (
-        <Notifier key={pollKey} snapshots={snapshots} onOpen={(k) => openFromNotificationRef.current(k)} />
+        <Notifier key={pollKey} snapshots={snapshots} onOpen={(k) => openFromNotificationRef.current(k)} onWaitBudget={onWaitBudget} />
       )}
       {fleetOpen && <FleetInbox items={fleetItems ?? []} actions={fleetActions} />}
       {settingsOpen && <SettingsDialog projectId={projectId} initialTab={settingsTab} invoker={settingsInvoker} focusAccount={settingsFocusAccount} scrollToId={settingsScrollTo} onClose={closeSettings}

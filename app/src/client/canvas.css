@@ -207,6 +207,7 @@
 /* fork edges: accent-tinted line (class hook); dashing is set inline by the
    source status, so a fork edge is dashed only while its source is not done. */
 .elabel.fork { color: color-mix(in srgb, var(--accent-text) 78%, var(--muted)); }
+.elabel.failure { color: var(--attention); }
 .node .kg { color: var(--accent-text); }
 .node.skipped .kg { color: var(--muted); }
 

@@ -55,6 +55,7 @@
         "join": { "$ref": "#/$defs/joinSpec" },
         "condition": { "$ref": "#/$defs/conditionSpec" },
         "subgraph": { "$ref": "#/$defs/subgraphSpec" },
+        "when": { "enum": ["settled"], "description": "Collector mode (agent nodes only): run once every parent settled (done/skipped/failed/needs-user), receiving each parent's outcome. Requires an incoming edge (validator rules)." },
         "skills": {
           "type": "array",
           "maxItems": 20,
@@ -261,7 +262,8 @@
         "to": { "type": "string" },
         "label": { "type": "string" },
         "fork": { "type": "boolean" },
-        "route": { "type": "string", "description": "Only on edges leaving a condition node; must name one of that condition's routes (validator rule)." }
+        "route": { "type": "string", "description": "Only on edges leaving a condition node; must name one of that condition's routes (validator rule)." },
+        "on": { "enum": ["failure"], "description": "Failure edge: live only when the source had a failure outcome (failed or needs-user). Cannot carry a route, be a fork edge, or leave a subgraph node (validator rules)." }
       },
       "description": "Extra fields on an edge are ignored by the validator. There is no egress/network field on edges (nodes have one)."
     }

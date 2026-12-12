@@ -113,6 +113,11 @@ export interface GraphNode {
   condition?: ConditionSpec;
   /** Required on subgraph nodes, forbidden elsewhere. */
   subgraph?: SubgraphSpec;
+  /**
+   * Collector mode (agent nodes only): run once every parent has settled (done, skipped or failed)
+   * instead of only when a live edge reaches the node. Each parent's outcome is in the prompt.
+   */
+  when?: "settled";
   /** Extra skills for this node, on top of the default skills. Agent, condition and join nodes; at most 20 distinct names. */
   skills?: string[];
   /**
@@ -143,6 +148,8 @@ export interface GraphEdge {
   fork?: boolean;
   /** Route an edge leaving a condition belongs to; forbidden on other edges. */
   route?: string;
+  /** "failure" makes the edge live only when `from` failed; omitted means the normal success edge. */
+  on?: "failure";
 }
 
 /** Preset services a graph may declare. Only these two kinds exist; no image, port or password fields. */

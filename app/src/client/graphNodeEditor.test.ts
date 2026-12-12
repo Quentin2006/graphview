@@ -94,3 +94,12 @@ describe("GraphNodeEditor runtime resolution", () => {
     expect(saved.nodes[0]!.isolation).toBeUndefined();
   });
 });
+
+// Merged from this branch's GraphNodeEditor.test.ts (same name modulo casing, which tsc rejects):
+// the collector checkbox must name every settling outcome, needs-user included.
+describe("GraphNodeEditor collector label", () => {
+  it("names needs-user as a settling outcome", async () => {
+    await render(graph(), node({ when: "settled" }));
+    expect(container!.textContent).toContain("done, skipped, failed or needs-user");
+  });
+});

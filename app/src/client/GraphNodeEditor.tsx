@@ -11,6 +11,7 @@ import { AccessList, EdgeChanges, FieldList } from "./ProposalDiff.tsx";
 import { kindLabel } from "./kinds.ts";
 import { accessFlags, diffCountsText } from "./proposalDiff.ts";
 import { createDraftPersist, type DraftPersist } from "./draftPersist.ts";
+import { edgeForGraph, shapeIncident } from "./editorDraft.ts";
 import "./proposal-diff.css";
 
 const lines = (xs: string[]): string[] => xs.map((s) => s.trim()).filter(Boolean);
@@ -38,16 +39,7 @@ function readEditorDraft(key: string, node: GraphNode, origIncident: GraphEdge[]
   if (d.condition !== undefined && !isPlainObj(d.condition)) delete d.condition;
   if (isPlainObj(d.condition) && !Array.isArray((d.condition as Record<string, unknown>).routes)) delete d.condition;
   if (d.join !== undefined && !isPlainObj(d.join)) delete d.join;
-  const incident = Array.isArray(parsed.incident)
-    ? parsed.incident.filter(
-        (e): e is Record<string, unknown> => isPlainObj(e) && typeof e.from === "string" && typeof e.to === "string")
-      .map((e) => ({
-        from: e.from as string, to: e.to as string,
-        label: typeof e.label === "string" ? e.label : "",
-        ...(e.fork === true ? { fork: true } : {}),
-        ...(typeof e.route === "string" && e.route ? { route: e.route } : {}),
-      }))
-    : origIncident;
+  const incident = shapeIncident(parsed.incident, origIncident);
   return { draft, incident };
 }
 
@@ -86,6 +78,7 @@ function cleanDraft(draft: GraphNode, orig?: GraphNode): GraphNode {
     if (check) d.output.check = check; else delete d.output.check;
   }
   if (kind !== "agent") delete d.isolation;
+  if (kind !== "agent") delete d.when;
   // Skills/mounts/secrets are agent+join only (validate.ts); dedupe skills, trim mounts, drop empty rows/fields.
   if (kind !== "agent" && kind !== "join") { delete d.skills; delete d.mounts; delete d.secrets; }
   else {
@@ -255,7 +248,7 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
   const externalRuntime = runtime !== "pi";
   /** Advanced disclosure starts open iff a runtime field is already non-default at mount. */
   const [advOpen, setAdvOpen] = useState(() =>
-    draft.isolation === "host" || !!draft.model?.trim() || (!!draft.runtime && draft.runtime !== "pi") || (!!graph.defaultRuntime && graph.defaultRuntime !== "pi")
+    draft.isolation === "host" || !!draft.model?.trim() || draft.when === "settled" || (!!draft.runtime && draft.runtime !== "pi") || (!!graph.defaultRuntime && graph.defaultRuntime !== "pi")
     || (Array.isArray(draft.skills) && draft.skills.length > 0)
     || (Array.isArray(draft.mounts) && draft.mounts.length > 0)
     || (Array.isArray(draft.secrets) && draft.secrets.length > 0));
@@ -317,14 +310,7 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
     if (effectiveRuntime(cleaned, graph, settingsRuntime) !== "pi") delete cleaned.isolation;
     const nodes = new Map(graph.nodes.map((n) => [n.id, n]));
     nodes.set(cleaned.id, cleaned);
-    const toEdge = (e: GraphEdge): GraphEdge => {
-      const src = nodes.get(e.from);
-      const isCond = !!src && nodeKind(src) === "condition";
-      const out: GraphEdge = { from: e.from, to: e.to, label: e.label };
-      if (e.fork && !isCond) out.fork = true;
-      if (isCond && e.route) out.route = e.route;
-      return out;
-    };
+    const toEdge = (e: GraphEdge): GraphEdge => edgeForGraph(e, nodes.get(e.from));
     return {
       ...graph,
       nodes: graph.nodes.map((n) => (n.id === cleaned.id ? cleaned : n)),
@@ -379,9 +365,14 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
         </select>
         <input className="txt" aria-label="Edge label" placeholder="label" value={e.label}
           onChange={(ev) => editEdge(i, { label: ev.target.value })} />
-        <label className="edge-fork"><input type="checkbox" checked={e.fork ?? false} disabled={isCond}
+        <label className="edge-fork"><input type="checkbox" checked={e.fork ?? false} disabled={isCond || e.on === "failure"}
           onChange={(ev) => editEdge(i, { fork: ev.target.checked ? true : undefined })} />Fork</label>
-        {isCond && (
+        <select aria-label="Edge outcome" value={e.on ?? ""}
+          onChange={(ev) => editEdge(i, ev.target.value === "failure" ? { on: "failure", fork: undefined, route: undefined } : { on: undefined })}>
+          <option value="">On success</option>
+          <option value="failure">On failure</option>
+        </select>
+        {isCond && e.on !== "failure" && (
           <select aria-label="Route" value={e.route ?? ""}
             onChange={(ev) => editEdge(i, { route: ev.target.value || undefined })}>
             <option value="">(no route)</option>
@@ -516,6 +507,11 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
               <option value="container">Container</option><option value="host">Host</option>
             </select>
             {draft.isolation === "host" && !externalRuntime && <span className="warn host-warn">Runs on the real machine with the host command gate instead of a container.</span>}
+          </label>}
+          {kind === "agent" && <label className="f check-row">
+            <input type="checkbox" checked={draft.when === "settled"}
+              onChange={(e) => editDraft((d) => { const nd = { ...d }; if (e.target.checked) nd.when = "settled"; else delete nd.when; return nd; })} />
+            Collector: run when every parent settles (done, skipped, failed or needs-user)
           </label>}
         {(kind === "agent" || kind === "join") && (offeredSkills.length > 0 || orphanSkills.length > 0) && <div className="f"><span>Skills</span>
           {offeredSkills.map((s) => (

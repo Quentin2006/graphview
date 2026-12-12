@@ -33,6 +33,7 @@ A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate
 | `isolation` | `"host"\|"container"` | no | **Agent nodes only**; default `"container"` |
 | `mounts` | `NodeMount[]` | no | **Agent and join nodes only**; host-path binds for container mode; see NodeMount below |
 | `egress` | `Egress` | no | Network policy: `{ "mode": "open" }` (default), `{ "mode": "offline" }`, or `{ "mode": "allowlist", "hosts": string[], "why": string }` (1–20 hosts). Agent and join nodes only; a non-open policy requires container isolation. A lane takes the most restrictive policy of its nodes: offline if any node is offline, else the union of allowlist hosts, else open. Hosts are `host`, `host:port`, `*.host` or `*.host:port` (no scheme, path, IP literal or localhost; no duplicates after normalisation). |
+| `when` | `"settled"` | no | **Agent nodes only.** Collector mode: runs once every parent settles (done, skipped, failed or needs-user), instead of only when a live edge reaches it. Each parent's outcome is listed in its first message. Requires at least one incoming edge. |
 
 **Removed fields (new proposals rejected):** `command`, `timeoutSec`, `exitCodes`, `match`, `review`, `maxAttempts`, `parallelCap`, `milestone.approve`, `milestone.scope`.
 
@@ -96,12 +97,13 @@ Reviews the completed graph branch against the base, then opens/updates the grap
 ### Edges
 
 ```jsonc
-{ "from": string, "to": string, "label": string, "fork": boolean?, "route": string? }
+{ "from": string, "to": string, "label": string, "fork": boolean?, "route": string?, "on": "failure"? }
 ```
 - `label` is a required string (may be `""`); validation rejects a missing or non-string `label`, and neither `loadGraph` nor graphdiff defaults one in — do not rely on omission being filled.
 - Plain edges: sequential or converging paths.
 - Fork edges: create diverging lanes; paired with a join.
 - Route edges: leave a condition; `route` must match a name in that condition's spec.
+- Failure edges: `on: "failure"` makes the edge live only when the source node had a **failure outcome** (`failed`, or `needs-user` after the attempt limit). A failure edge cannot carry a `route` or be a `fork` edge, and may not leave a subgraph node (its exits are separate nodes). One edge per node pair, as for any edge. A `held` node is not settled: releasing it continues the same node, so neither a failure edge nor a collector acts on it yet.
 - Cycles allowed only when a condition's route edge points back to an ancestor inside the same fork scope (§3).
 
 ---
@@ -127,7 +129,11 @@ A node receives one handoff per DONE upstream node: the edge that delivered the 
 
 ### Routing pass
 
-At every scheduler tick: edge is **live** when source is `done` and either has no `route` or chosen route matches edge's `route`. A condition whose chosen route has no matching edge ends that path and completes normally (no node starts via that route); its lane — including upstream nodes' commits — is published to the graph branch so the work is not stranded on the lane branch. A failed condition's lane is published the same way. Nodes reachable only via unchosen routes become `skipped`. Nodes whose every incoming path is dead also become `skipped`.
+At every scheduler tick: a success edge is **live** when source is `done` and either has no `route` or chosen route matches edge's `route`; a failure edge is **live** when source had a failure outcome (`failed` or `needs-user`). A condition whose chosen route has no matching edge ends that path and completes normally (no node starts via that route); its lane — including upstream nodes' commits — is published to the graph branch so the work is not stranded on the lane branch. A failed condition's lane is published the same way. Nodes reachable only via unchosen routes become `skipped`. Nodes whose every incoming path is dead also become `skipped`. A `when: "settled"` collector is never skipped by this pass: once every parent is done, skipped, failed or needs-user it starts and receives each parent's outcome.
+
+A node starts only when every parent settled **and** its outcome is usable: a parent with a failure outcome counts only through a taken failure edge; a collector accepts any settled outcome. So an ordinary converging node keeps waiting for a failed parent (as before failure edges existed) instead of running with its output missing, and a join keeps waiting for a failed branch instead of merging only the surviving ones. A failure handler gets the failed parent's committed work merged into its lane (the engine commits and publishes that lane first), so it can repair it.
+
+A failure with a failure edge is **handled**: its raise is resolved, it no longer blocks milestones, and it does not keep the run in `attention` once everything else finished. Without a failure edge the run still ends in `attention`. Retrying a failed node reopens the failure branch and settled collectors that consumed its old outcome, so their results and the collector's first message describe the new run.
 
 ### Loop rules
 
@@ -211,7 +217,7 @@ All numeric bounds live in **Run settings** (`settings.json`, global, not per-pr
 
 The complete list of Run settings with their defaults is in §6.
 
-When `maxAttempts` reached: node stops with `needs-user` status, desktop notification fires, node is raised. Automatic resume after crash/rate-limit stays active.
+When `maxAttempts` reached: node stops with `needs-user` status, desktop notification fires, node is raised. Automatic resume after crash/rate-limit stays active. For edges and collectors `needs-user` counts as a failure outcome (a failure edge fires, a collector settles); if a failure edge handles it, its raise is resolved and the run may complete. `held` (a raise waiting for the Architect or user) is not settled: releasing it continues the node.
 
 ---
 

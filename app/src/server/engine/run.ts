@@ -54,7 +54,7 @@ import {
 import { branchRoots, branchChanges, emptyJoinState, groupForJoin, joinInstructions, joinSummary, mergeBranch, pickerFirstMessage, resolverFirstMessage, type JoinState } from "./join.ts";
 import { escalationText, graphPrBody, graphPrInstructions, graphPrMessage, reviewSnapshot, REVIEW_ESCALATE_AFTER, type ReviewHistoryEntry, type ReviewSnapshot } from "./milestone.ts";
 import { addWorktree, gitInfo, linkDeps, removeWorktree, snapshot, unlinkDeps } from "./worktree.ts";
-import { reopenSkipped, routeNames, routeInstructions, routingPass } from "./condition.ts";
+import { edgeTaken, failureOutcome, parentReady, reopenConsumed, reopenSkipped, routeNames, routeInstructions, routingPass } from "./condition.ts";
 import {
   attachLaneClone, commitAll, createCheckpointCommit, deleteGraphBranches, fetchToHost,
   ensureGraphBranchAt, mergeInLane, mergeIntoTarget, preserveRef, pruneRunRefs, rewindLane, stashLane, syncRemoteBranch, systemGitRunner, type GitRunner,
@@ -200,6 +200,11 @@ export function quotaCooldownMs(quotaResumes: number, text?: string, rand: () =>
 /** Delay before a transient resume, floored so a zero Retry-After or a configured 0 ms delay never tight-loops. */
 export function resumeWaitMs(resumes: number, retryAfterMs: number | null = null, rand: () => number = Math.random): number {
   return Math.max(MIN_RETRY_AFTER_MS, retryAfterMs ?? jitteredDelayMs(resumeDelay(resumes), rand));
+}
+
+/** The worktree a failed node's lane may be committed from; the host checkout is never a lane. */
+export function failedLaneDir(workspaceDir: string | undefined, projectDir: string): string | null {
+  return workspaceDir && resolve(workspaceDir) !== resolve(projectDir) ? workspaceDir : null;
 }
 
 // ---- durable shapes -----------------------------------------------------------------
@@ -1605,9 +1610,12 @@ export function upstreamHandoffEntries(graph: Graph, nodeId: string, doc: RunDoc
 }
 
 /** The node's first message: its input contract, upstream summaries, and repair notes on a retry. */
-export function nodeFirstMessage(graph: Graph, node: GraphNode, upstreamSummaries: string[], attempt: number, notes?: string, skippedUpstream: string[] = []): string {
+export function nodeFirstMessage(graph: Graph, node: GraphNode, upstreamSummaries: string[], attempt: number, notes?: string, skippedUpstream: string[] = [], outcomes: string[] = []): string {
   const skippedNote = skippedUpstream.length
-    ? `\n\n# Skipped upstream nodes\nThe following upstream nodes were skipped because their route did not run: ${skippedUpstream.join(", ")}. Their declared files may be missing. Continue without them and do not fail just because they are absent.`
+    ? `\n\n# Skipped upstream nodes\nThe following upstream nodes were skipped because an upstream path did not run: ${skippedUpstream.join(", ")}. Their declared files may be missing. Continue without them and do not fail just because they are absent.`
+    : "";
+  const outcomesNote = outcomes.length
+    ? `\n\n# Parent outcomes\n${outcomes.join("\n")}`
     : "";
   const byId = new Map(graph.nodes.map((n) => [n.id, n]));
   const neighbor = (edge: GraphEdge, otherId: string): string => {
@@ -1636,7 +1644,7 @@ ${plan}
 ${node.input.files.length ? node.input.files.map((f) => `- ${f}`).join("\n") : "- (none: work from the repository and your instructions)"}
 
 # Upstream handoffs
-${upstreamSummaries.length ? upstreamSummaries.join("\n\n") : "- (none: you have no upstream nodes)"}
+${upstreamSummaries.length ? upstreamSummaries.join("\n\n") : "- (none: you have no upstream nodes)"}${outcomesNote}
 
 # Your output contract
 ${node.output.files.map((f) => `- ${f}`).join("\n")}
@@ -2938,8 +2946,11 @@ export function createRunEngine(opts: RunEngineOptions): {
   function incomingHeads(graph: Graph, id: string, doc: RunDocState): string[] {
     return [...new Set(withoutBackEdges(graph).edges.filter((e) => e.to === id).flatMap((e) => {
       const parent = doc.nodes[e.from];
-      return parent?.status === "done" && (e.route === undefined || e.route === parent.route) && parent.branch
-        ? [headRef(parent.branch)] : [];
+      if (!parent?.branch) return [];
+      if (parent.status === "done" && (e.route === undefined || e.route === parent.route)) return [headRef(parent.branch)];
+      // A failure handler receives the failed parent's committed work, like a done parent's.
+      if (e.on === "failure" && failureOutcome(parent.status)) return [headRef(parent.branch)];
+      return [];
     }))];
   }
 
@@ -3055,6 +3066,12 @@ export function createRunEngine(opts: RunEngineOptions): {
     const lane = rec.lane ?? analyzeLanesCache(graph).laneOf[nodeId] ?? nodeId;
     const dir = doc.lanes[lane]?.dir ?? laneDir(dataDir, projectDir, name, lane);
     const group = nodeKind(node) === "join" ? groupForJoin(spacesFor(graph, name), nodeId) : undefined;
+    // A failure handler gets the failed parent's work: commit and publish that lane before merging inputs.
+    if (!group) for (const e of withoutBackEdges(graph).edges) {
+      if (e.to !== nodeId || e.on !== "failure") continue;
+      const parent = doc.nodes[e.from];
+      if (parent && failureOutcome(parent.status)) await publishFailedLane(name, e.from, parent);
+    }
     const parentHeads = group ? (doc.nodes[group.source]?.branch ? [headRef(doc.nodes[group.source]!.branch!)] : []) : incomingHeads(graph, nodeId, doc);
     const base = (parentHeads[0] ? await tip(parentHeads[0]) : null) ?? doc.graphStart ?? headRef(graphBranchOf(name));
     const previousOwner = priorLaneOwner(doc, lane);
@@ -3346,6 +3363,18 @@ export function createRunEngine(opts: RunEngineOptions): {
       if (!merged.ok) return { ...merged, error: [merged.error, ...merged.conflicted].join("\n"), conflict: true };
     }
     return { ok: true as const };
+  }
+
+  /**
+   * A failed node never submits, so its last work is uncommitted on the lane. Commit it and publish
+   * the head before its failure handler starts, so the handler can merge what the failed parent did.
+   * Best-effort: a handler still runs (with only the failure text) when this cannot be done.
+   */
+  async function publishFailedLane(name: string, nodeId: string, rec: NodeRunRec): Promise<void> {
+    const dir = failedLaneDir(rec.workspaceDir, projectDir);
+    if (!rec.lane || !rec.branch || !dir) return;
+    await commitAll({ laneDir: dir, message: `Graphview: ${name}/${nodeId} (failed)\n\n${rec.failure ?? ""}`, runner: gitRunner }).catch(() => undefined);
+    await publishLaneHead(name, nodeId, rec).catch(() => undefined);
   }
 
   /**
@@ -4136,9 +4165,29 @@ export function createRunEngine(opts: RunEngineOptions): {
   }
 
   /** Handoff text of every DONE upstream node, from the edge that actually delivered it.
-   *  Skipped parents are named separately in the first message. */
-  async function upstreamHandoffs(graph: Graph, nodeId: string): Promise<{ handoffs: string[]; skipped: string[] }> {
-    return upstreamHandoffEntries(graph, nodeId, await readRun(graph.name));
+   *  Skipped parents are named separately in the first message. Settled collectors and failure-edge
+   *  handlers also get each parent's outcome (route not taken, skipped, failed/needs-user). */
+  async function upstreamHandoffs(graph: Graph, nodeId: string): Promise<{ handoffs: string[]; skipped: string[]; outcomes: string[] }> {
+    const docNow = await readRun(graph.name);
+    const { handoffs, skipped } = upstreamHandoffEntries(graph, nodeId, docNow);
+    const collector = nodeOf(graph, nodeId)?.when === "settled";
+    const outcomes: string[] = [];
+    for (const e of withoutBackEdges(graph).edges.filter((e) => e.to === nodeId)) {
+      const u = nodeOf(graph, e.from);
+      if (!u) continue;
+      const r = docNow?.nodes[u.id];
+      const status = r?.status ?? "waiting";
+      const routeMatches = e.route === undefined || r?.route === e.route;
+      if (status === "done") {
+        if (!routeMatches && collector) outcomes.push(`- Node "${u.id}" (${u.title}): done, but route "${e.route}" was not taken`);
+      } else if (status === "skipped") {
+        if (collector) outcomes.push(`- Node "${u.id}" (${u.title}): skipped`);
+      } else if (failureOutcome(status) && (collector || e.on === "failure")) {
+        const merged = e.on === "failure" ? "; its committed work is merged into your workspace" : "";
+        outcomes.push(`- Node "${u.id}" (${u.title}): ${status === "needs-user" ? "needs-user (attempt limit reached)" : "failed"}${r?.failure ? ` — ${r.failure}` : ""}${merged}`);
+      }
+    }
+    return { handoffs, skipped, outcomes };
   }
 
   /**
@@ -4206,6 +4255,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       inputFiles: node.input.files, outputFiles: node.output.files, check: node.output.check ?? null,
       join: node.join ? { mode: node.join.mode, pickBy: node.join.pickBy ?? null, criteria: node.join.criteria ?? null } : null,
       condition: node.condition ? { routes: node.condition.routes.map((r) => ({ name: r.name, description: r.description })), default: node.condition.default ?? null } : null,
+      when: node.when ?? null,
       isolation: nodeIsolation(node),
       mounts: (node.mounts ?? []).map((m) => ({ path: m.path, mode: m.mode })),
       secrets: [...(node.secrets ?? [])].sort(),
@@ -4442,7 +4492,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     const handoffs = await upstreamHandoffs(graph, nodeId);
     let firstMessage = !created && rec.conversationStarted && convId !== null && !rec.freshNext
       ? resumedMessage
-      : (opts.firstMessage ?? nodeFirstMessage(graph, node, handoffs.handoffs, rec.seq, rec.nextNotes ?? undefined, handoffs.skipped));
+      : (opts.firstMessage ?? nodeFirstMessage(graph, node, handoffs.handoffs, rec.seq, rec.nextNotes ?? undefined, handoffs.skipped, handoffs.outcomes));
     if ((created || !rec.conversationStarted) && opts.firstMessage && rec.nextNotes && !firstMessage.includes(rec.nextNotes)) firstMessage += `\n\n${rec.nextNotes}`;
     if (rec.loopNote) firstMessage += `\n\n${rec.loopNote}\n\n# Fresh upstream handoffs\n${handoffs.handoffs.join("\n") || "(none)"}`;
     const conv = await harness.conversation(convId as never, ctx);
@@ -4968,11 +5018,12 @@ Do the work now.`;
     const node = graph && nodeOf(graph, nodeId);
     const rec = (await readRun(name))?.nodes[nodeId];
     if (!graph || !node?.condition || !rec) return;
-    const { handoffs, skipped } = await upstreamHandoffs(graph, nodeId);
+    const { handoffs, skipped, outcomes } = await upstreamHandoffs(graph, nodeId);
     const message = `Condition "${nodeId}" — ${node.title} — of graph "${name}".\n` +
       `# Input files\n${node.input.files.join("\n") || "(none declared)"}\n\n` +
       `# Upstream handoffs\n${handoffs.join("\n") || "(none)"}\n` +
       (skipped.length ? `Skipped: ${skipped.join(", ")}\n` : "") +
+      (outcomes.length ? `# Parent outcomes\n${outcomes.join("\n")}\n` : "") +
       "Inspect the current evidence and finish with submit_route(route, reason).";
     await startConversation(name, nodeId, runTaskId, {
       tools: [confinedReadTool, submitRoute], firstMessage: message, resumeMessage: message,
@@ -5576,12 +5627,20 @@ Do the work now.`;
   }
 
   function milestoneReady(graph: Graph, id: string, statusOf: (id: string) => NodeStatus, reach: Map<string, Set<string>>): boolean {
-    const settled = (n: string) => ["done", "skipped"].includes(statusOf(n));
+    const settled = (n: string) => ["done", "skipped"].includes(statusOf(n)) || failureHandled(graph, n, statusOf);
     const barriers = graph.nodes.filter((n) => nodeKind(n) === "milestone" && !settled(n.id));
     if (barriers.some((n) => n.id !== id && ["running", "held"].includes(statusOf(n.id)))) return false;
     const later = new Set<string>();
     for (const n of barriers) for (const reached of reach.get(n.id) ?? [n.id]) later.add(reached);
     return graph.nodes.every((n) => settled(n.id) || later.has(n.id));
+  }
+
+  /**
+   * A failure outcome with a failure edge: the handler took over, so the failure is handled and no
+   * longer blocks completion or milestones. The source keeps its failed/needs-user status for display.
+   */
+  function failureHandled(graph: Graph, id: string, statusOf: (id: string) => NodeStatus): boolean {
+    return failureOutcome(statusOf(id)) && graph.edges.some((e) => e.from === id && e.on === "failure");
   }
 
   const runTask: RunTaskDef = defineTask({
@@ -5693,6 +5752,14 @@ Do the work now.`;
             }
           }, context);
         }
+        // A handled failure is no longer the user's problem: its failure edge took over, so its raise is resolved.
+        const withRaises = graph.nodes.map((n) => n.id).filter((id) =>
+          failureOutcome(statusOf(id)) && graph.edges.some((e) => e.from === id && e.on === "failure")
+          && afterFails.inbox.some((i) => i.node === id && !i.resolved));
+        if (withRaises.length) await runtime.commit(async (tx) => {
+          const d = await runDoc(tx, name);
+          for (const id of withRaises) resolveFailItems(d, id);
+        }, context);
         // The quiet rule: while a group's snapshot waits for its source workspace, start nothing new there.
         const frozen = new Set([...pendingForks].map((source) => spaces.workspaceOf[source] ?? "main"));
         // Index pending joins by workspace once instead of scanning pendingJoins for every node.
@@ -5758,10 +5825,10 @@ Do the work now.`;
           }
           const incoming = forwardIncoming.get(node.id) ?? [];
           if (incoming.length) {
-            const allSettled = incoming.every((e) => ["done", "skipped"].includes(liveStatusOf(e.from)) || deadSources.has(e.from));
-            const anyLive = incoming.some((e) =>
-              liveStatusOf(e.from) === "done" && (e.route === undefined || (afterFails.nodes[e.from]?.route ?? null) === e.route));
-            if (!allSettled || !anyLive) continue;
+            const collector = node.when === "settled";
+            const allReady = incoming.every((e) => parentReady(e, liveStatusOf(e.from), afterFails.nodes[e.from]?.route ?? undefined, collector));
+            const anyTaken = incoming.some((e) => edgeTaken(e, liveStatusOf(e.from), afterFails.nodes[e.from]?.route ?? undefined));
+            if (!allReady || (!collector && !anyTaken)) continue;
           }
           // Legacy test worktrees are prepared lazily by the scheduler.
           if (legacyHostTests()) {
@@ -5852,10 +5919,18 @@ Do the work now.`;
           return;
         }
         const nowStatus = (id: string): NodeStatus => now?.nodes[id]?.status ?? "waiting";
-        const hasRunnable = waiting.some((n) => !now?.nodes[n.id]?.stopped && (nodeKind(n) !== "milestone" || !now || milestoneReady(graph, n.id, nowStatus, milestoneReachByNode)) &&
-          (forwardIncoming.get(n.id) ?? []).every((e) => ["done", "skipped"].includes(nowStatus(e.from)) || deadSources.has(e.from)));
+        const runnable = (n: GraphNode): boolean => {
+          if (now?.nodes[n.id]?.stopped) return false;
+          if (nodeKind(n) === "milestone" && now && !milestoneReady(graph, n.id, nowStatus, milestoneReachByNode)) return false;
+          const incoming = forwardIncoming.get(n.id) ?? [];
+          if (!incoming.length) return true;
+          const collector = n.when === "settled";
+          if (!incoming.every((e) => parentReady(e, nowStatus(e.from), now?.nodes[e.from]?.route ?? undefined, collector))) return false;
+          return collector || incoming.some((e) => edgeTaken(e, nowStatus(e.from), now?.nodes[e.from]?.route ?? undefined));
+        };
+        const hasRunnable = waiting.some(runnable);
         if (allRunning.length === 0 && !hasRunnable) {
-          const allDone = graph.nodes.every((n) => ["done", "skipped"].includes(now?.nodes[n.id]?.status ?? "waiting"));
+          const allDone = graph.nodes.every((n) => ["done", "skipped"].includes(now?.nodes[n.id]?.status ?? "waiting") || failureHandled(graph, n.id, nowStatus));
           let completed = false;
           let terminalPoke: number | null = null;
           await runtime.commit(async (tx) => {
@@ -6780,6 +6855,28 @@ Do the work now.`;
           }
           const statuses = Object.fromEntries(Object.entries(d.nodes).map(([id, entry]) => [id, entry.status]));
           for (const id of reopenSkipped(graph, roots, statuses)) { const reopened = d.nodes[id]; if (reopened) { reopened.status = "waiting"; reopened.stopped = false; } }
+          // The failure branch and settled collectors consumed the old outcome: rerun them so their
+          // results and the collector's first message describe the retried run, not the stale one.
+          for (const id of reopenConsumed(graph, node, statuses)) {
+            const consumed = d.nodes[id];
+            if (!consumed || consumed.status !== "done" || consumed.loopPending) continue;
+            consumed.status = "waiting";
+            consumed.stopped = false;
+            consumed.route = null;
+            consumed.routeReason = null;
+            consumed.summary = null;
+            consumed.outputFiles = null;
+            consumed.finishedAt = null;
+            consumed.failure = null;
+            reuseConversation(consumed, null);
+            consumed.seq += 1;
+            consumed.notifyKey = `node.${id}.${consumed.seq}`;
+            consumed.submitted = false;
+            consumed.inputsMerged = false;
+            consumed.mergeConflict = null;
+            resolveFailItems(d, id);
+            clearProvenance(consumed);
+          }
         }
         r.status = "waiting";
         r.stopped = false;

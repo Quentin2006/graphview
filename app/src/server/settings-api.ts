@@ -20,9 +20,10 @@ import { readNotifyWebhookUrl, writeNotifyWebhookUrl } from "./engine/credential
 import { resetSlotHealth } from "./engine/pool.ts";
 import type { GlobalScheduler } from "./engine/scheduler.ts";
 
-/** Loopback, private, link-local and unspecified/this-network IPv4 ranges. */
+/** Loopback, private, link-local, CGNAT and unspecified/this-network IPv4 ranges. */
 function isPrivateIpv4(a: number, b: number): boolean {
   return a === 0 || a === 10 || a === 127
+    || (a === 100 && b >= 64 && b <= 127)
     || (a === 169 && b === 254)
     || (a === 172 && b >= 16 && b <= 31)
     || (a === 192 && b === 168);
@@ -63,14 +64,16 @@ function isPrivateIpv6(g: number[]): boolean {
 }
 
 export function isPrivateHost(host: string): boolean {
-  if (host === "localhost") return true;
-  const family = isIP(host);
+  // Normalise a trailing root dot and treat localhost (and RFC 6761 *.localhost) as loopback.
+  const h = host.toLowerCase().replace(/\.$/, "");
+  if (h === "localhost" || h.endsWith(".localhost")) return true;
+  const family = isIP(h);
   if (family === 4) {
-    const [a, b] = host.split(".").map(Number);
+    const [a, b] = h.split(".").map(Number);
     return isPrivateIpv4(a, b);
   }
   if (family === 6) {
-    const groups = ipv6Groups(host);
+    const groups = ipv6Groups(h);
     return groups !== null && isPrivateIpv6(groups);
   }
   return false;

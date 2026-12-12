@@ -4,7 +4,7 @@
 // (`Promise.allSettled`): one throwing transport never blocks the other. Fire-and-forget:
 // notify() never throws, and every leg is tracked in the shared pending set tests drain.
 
-import { createHash } from "node:crypto";
+import { createECDH, createHash } from "node:crypto";
 import { chmod, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 import { generateVAPIDKeys, sendNotification } from "web-push";
@@ -12,6 +12,7 @@ import { redactSecrets } from "./export.ts";
 import { FileCredentialStore, readNotifyWebhookUrl } from "./engine/credentials.ts";
 import { acquireFileLock } from "./engine/filelock.ts";
 import { pushPath } from "./engine/paths.ts";
+import { isPrivateHost } from "./settings-api.ts";
 import type { NodeKind } from "../shared/types.ts";
 import type { PushEvent } from "../shared/push.ts";
 
@@ -169,11 +170,63 @@ export function notifyDefault(event: PushEvent): void {
 // ---- Web Push transport (design _11 PR3) ------------------------------------------------
 
 export const MAX_PUSH_SUBSCRIPTIONS = 20;
+export const MAX_PUSH_ENDPOINT_CHARS = 2048;
 export const DEFAULT_VAPID_SUBJECT = "mailto:graphview@localhost";
+/** The configured VAPID subject, read fresh so an env change applies without regenerating keys.
+ *  Blank counts as unset: an empty subject is invalid and must never be persisted. */
+export const vapidSubject = (): string => process.env.GRAPHVIEW_VAPID_SUBJECT?.trim() || DEFAULT_VAPID_SUBJECT;
+const P256DH_BYTES = 65;
+const AUTH_BYTES = 16;
+const VAPID_PRIVATE_BYTES = 32;
 
 export interface PushKeys {
   p256dh: string;
   auth: string;
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+const decodedBytes = (value: unknown): Buffer | null => {
+  if (typeof value !== "string" || !/^[A-Za-z0-9_-]+={0,2}$/.test(value)) return null;
+  return Buffer.from(value, "base64url");
+};
+
+/** True for a 65-byte uncompressed point that actually lies on P-256 (computeSecret rejects off-curve). */
+function isP256PublicKey(value: unknown): boolean {
+  const bytes = decodedBytes(value);
+  if (!bytes || bytes.length !== P256DH_BYTES || bytes[0] !== 0x04) return false;
+  try {
+    const ecdh = createECDH("prime256v1");
+    ecdh.generateKeys();
+    ecdh.computeSecret(bytes);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Returns the checked keys, or an error message. p256dh is a point on P-256, auth 16 bytes. */
+export function checkPushKeys(keys: unknown): PushKeys | string {
+  if (!isRecord(keys)) return "keys must be an object with p256dh and auth";
+  if (!isP256PublicKey(keys.p256dh)) return `keys.p256dh must be a ${P256DH_BYTES}-byte uncompressed P-256 public key`;
+  if (decodedBytes(keys.auth)?.length !== AUTH_BYTES) return `keys.auth must be a ${AUTH_BYTES}-byte secret`;
+  return { p256dh: keys.p256dh as string, auth: keys.auth as string };
+}
+
+/** Structural endpoint check (no DNS): https, bounded, no credentials, not a private/local literal. */
+export function checkPushEndpointShape(endpoint: unknown): string | null {
+  if (typeof endpoint !== "string" || !endpoint) return "endpoint must be a non-empty string";
+  if (endpoint.length > MAX_PUSH_ENDPOINT_CHARS) return `endpoint is too long (max ${MAX_PUSH_ENDPOINT_CHARS} characters)`;
+  let parsed: URL;
+  try {
+    parsed = new URL(endpoint);
+  } catch {
+    return "endpoint must be a valid https URL";
+  }
+  if (parsed.protocol !== "https:") return "endpoint must be a valid https URL";
+  if (parsed.username || parsed.password) return "endpoint must not carry URL credentials";
+  if (isPrivateHost(parsed.hostname.replace(/^\[|\]$/g, ""))) return "endpoint must not point to a private, loopback or link-local address";
+  return null;
 }
 
 export interface PushSubscriptionRecord {
@@ -207,6 +260,22 @@ const emptyPushData = (): PushData => ({ version: 1, subscriptions: [] });
 /** Stable, non-reversible subscription id: the endpoint is a secret and never appears in a log. */
 export const pushSubscriptionId = (endpoint: string): string => createHash("sha256").update(endpoint).digest("hex").slice(0, 16);
 
+/** A stored subscription is only as trustworthy as the file: re-check shape, id and keys on read. */
+const isStoredSubscription = (v: unknown): v is PushSubscriptionRecord => {
+  if (!isRecord(v)) return false;
+  if (typeof v.endpoint !== "string" || checkPushEndpointShape(v.endpoint)) return false;
+  if (typeof v.id !== "string" || v.id !== pushSubscriptionId(v.endpoint)) return false;
+  if (typeof checkPushKeys(v.keys) === "string") return false;
+  if (typeof v.createdAt !== "string" || typeof v.lastSeenAt !== "string") return false;
+  return [v.userLogin, v.originHost, v.ua].every((x) => x === undefined || typeof x === "string");
+};
+
+/** The key pair is what must survive: an empty/absent subject is repaired by the next vapid() call. */
+const isStoredVapid = (v: unknown): v is PushVapid => isRecord(v)
+  && isP256PublicKey(v.publicKey)
+  && decodedBytes(v.privateKey)?.length === VAPID_PRIVATE_BYTES
+  && (v.subject === undefined || typeof v.subject === "string");
+
 /**
  * File-backed Web Push state: ~/.config/graphview/push.json (0600, dir 0700), shared by every
  * project engine in this config dir. Writes are serialized in-process and across processes by
@@ -230,11 +299,16 @@ export class PushStore {
       throw error;
     }
     try {
-      const v = JSON.parse(raw) as Partial<PushData>;
+      const parsed: unknown = JSON.parse(raw);
+      const v = isRecord(parsed) ? parsed : {};
+      // A legacy/blank subject keeps the key pair (regenerating it would silently invalidate every
+      // subscription); vapid() rewrites the subject on the next call.
+      const vapid = isStoredVapid(v.vapid) ? { ...v.vapid, subject: v.vapid.subject ?? "" } : undefined;
+      // Drop entries a hand-edited/corrupt file could carry (off-curve keys retry forever, private hosts leak).
       return {
         version: 1,
-        ...(v.vapid ? { vapid: v.vapid } : {}),
-        subscriptions: Array.isArray(v.subscriptions) ? v.subscriptions : [],
+        ...(vapid ? { vapid } : {}),
+        subscriptions: Array.isArray(v.subscriptions) ? v.subscriptions.filter(isStoredSubscription) : [],
       };
     } catch {
       // Corrupt file: recover empty and let the next write replace it. Contents are never logged (secrets).
@@ -295,12 +369,13 @@ export class PushStore {
     return this.#load();
   }
 
-  /** VAPID keys, generated and persisted on first use. Subject follows GRAPHVIEW_VAPID_SUBJECT. */
+  /** VAPID keys, generated and persisted once; the configured subject is refreshed when it changes. */
   async vapid(): Promise<PushVapid> {
-    const subject = process.env.GRAPHVIEW_VAPID_SUBJECT ?? DEFAULT_VAPID_SUBJECT;
+    const subject = vapidSubject();
+    const stored = (await this.#load()).vapid;
+    if (stored?.subject === subject) return stored;
     return this.#modify((data) => {
-      if (!data.vapid) data.vapid = { ...generateVAPIDKeys(), subject };
-      else if (data.vapid.subject !== subject) data.vapid.subject = subject;
+      data.vapid = { ...(data.vapid ?? generateVAPIDKeys()), subject };
       return data.vapid;
     });
   }
@@ -382,14 +457,17 @@ export function pushPayloadFor(event: PushEvent): PushPayload {
 export type PushSender = (
   sub: PushSubscriptionRecord,
   payload: string,
-  options: { TTL: number; urgency: "high" | "normal"; topic: string; vapidDetails: PushVapid },
+  options: { TTL: number; urgency: "high" | "normal"; topic: string; vapidDetails: PushVapid; timeout: number },
 ) => Promise<unknown>;
+
+export const DEFAULT_PUSH_TIMEOUT_MS = 10_000;
 
 export interface PushSendOptions {
   store?: PushStore;
   send?: PushSender;
   sleep?: (ms: number) => Promise<void>;
   retryDelaysMs?: number[];
+  timeoutMs?: number;
   warn?: (message: string) => void;
 }
 
@@ -414,7 +492,7 @@ export async function sendPushEvent(event: PushEvent, opts: PushSendOptions = {}
   const send: PushSender = opts.send ?? ((sub, payload, options) => sendNotification(
     { endpoint: sub.endpoint, keys: sub.keys },
     payload,
-    { TTL: options.TTL, urgency: options.urgency, topic: options.topic, vapidDetails: options.vapidDetails },
+    { TTL: options.TTL, urgency: options.urgency, topic: options.topic, vapidDetails: options.vapidDetails, timeout: options.timeout },
   ));
   const sleep = opts.sleep ?? defaultSleep;
   const delays = opts.retryDelaysMs ?? [5_000, 30_000, 120_000];
@@ -425,7 +503,9 @@ export async function sendPushEvent(event: PushEvent, opts: PushSendOptions = {}
     urgency: (event.kind === "needs-you" ? "high" : "normal") as "high" | "normal",
     // Undelivered duplicates of one event collapse in the push service.
     topic: createHash("sha256").update(event.id).digest("hex").slice(0, 16),
-    vapidDetails: data.vapid,
+    vapidDetails: { ...data.vapid, subject: vapidSubject() },
+    // Bounded socket timeout: a hung push service is a transient failure, not a 135 s stall per attempt.
+    timeout: opts.timeoutMs ?? DEFAULT_PUSH_TIMEOUT_MS,
   };
   for (const sub of data.subscriptions) {
     for (let attempt = 0; ; attempt++) {

@@ -1,14 +1,20 @@
 // ServerNotifier (design _11 PR2): canonical-event → webhook payload mapping, leg isolation,
 // and the notifiedKeys ledger claim. Web Push transport/store/sender (PR3) below.
-import { mkdtemp, stat, writeFile } from "node:fs/promises";
+import { createECDH } from "node:crypto";
+import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
-  MAX_PUSH_SUBSCRIPTIONS, PushStore, PushStoreError, ServerNotifier, claimNotifiedKey, claimThenDispatch,
-  drainServerNotifiesForTests, pushPayloadFor, sendPushEvent, webhookPayloadFor,
+  DEFAULT_VAPID_SUBJECT, MAX_PUSH_SUBSCRIPTIONS, PushStore, PushStoreError, ServerNotifier, claimNotifiedKey, claimThenDispatch,
+  drainServerNotifiesForTests, pushPayloadFor, pushSubscriptionId, sendPushEvent, webhookPayloadFor,
 } from "./push.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../shared/push.ts";
+
+// A real uncompressed P-256 point: stored subscriptions are re-validated on read.
+const P256DH = createECDH("prime256v1").generateKeys().toString("base64url");
+const AUTH = Buffer.alloc(16, 2).toString("base64url");
+const offCurveP256dh = () => Buffer.concat([Buffer.from([4]), Buffer.alloc(64, 1)]).toString("base64url");
 
 const event = (over: Partial<PushEvent> = {}): PushEvent => ({
   id: "ask-7", kind: "needs-you", projectId: "proj-1", graph: "g", node: "a", itemId: "ask-7",
@@ -107,7 +113,7 @@ describe("claimNotifiedKey", () => {
 });
 
 describe("PushStore (design _11 PR3)", () => {
-  const sub = (endpoint = "https://push.example.com/abc") => ({ endpoint, keys: { p256dh: "p".repeat(87), auth: "a".repeat(22) } });
+  const sub = (endpoint = "https://push.example.com/abc") => ({ endpoint, keys: { p256dh: P256DH, auth: AUTH } });
   const tempStore = async () => {
     const dir = await mkdtemp(join(tmpdir(), "gv-push-"));
     return { dir, path: join(dir, "push.json"), store: new PushStore(join(dir, "push.json")) };
@@ -121,17 +127,79 @@ describe("PushStore (design _11 PR3)", () => {
     const vapid = await store.vapid();
     expect(vapid.publicKey).toBeTruthy();
     expect(vapid.privateKey).toBeTruthy();
+    const ino = (await stat(path)).ino;
     expect((await store.vapid()).publicKey).toBe(vapid.publicKey); // generated once
+    expect((await stat(path)).ino).toBe(ino); // and not rewritten on later reads
     expect(await store.status()).toEqual({ configured: true, devices: 1 });
     expect((await stat(path)).mode & 0o777).toBe(0o600);
     expect((await stat(dir)).mode & 0o777).toBe(0o700);
     expect(await store.remove(sub().endpoint)).toBe(0);
   });
 
+  it("applies a changed VAPID subject without regenerating keys", async () => {
+    const { store } = await tempStore();
+    try {
+      vi.stubEnv("GRAPHVIEW_VAPID_SUBJECT", "mailto:first@localhost");
+      const first = await store.vapid();
+      expect(first.subject).toBe("mailto:first@localhost");
+      vi.stubEnv("GRAPHVIEW_VAPID_SUBJECT", "mailto:second@localhost");
+      const second = await store.vapid();
+      expect(second.subject).toBe("mailto:second@localhost");
+      expect(second.publicKey).toBe(first.publicKey);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("never persists an empty VAPID subject: an empty env keeps the same key pair on the next read", async () => {
+    const { path, store } = await tempStore();
+    try {
+      vi.stubEnv("GRAPHVIEW_VAPID_SUBJECT", "");
+      const first = await store.vapid();
+      expect(first.subject).toBe(DEFAULT_VAPID_SUBJECT);
+      expect(JSON.parse(await readFile(path, "utf8")).vapid.subject).toBe(DEFAULT_VAPID_SUBJECT);
+      const second = await store.vapid();
+      expect(second.publicKey).toBe(first.publicKey);
+      expect(second.privateKey).toBe(first.privateKey);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("repairs a stored empty subject without regenerating the key pair", async () => {
+    const { path, store } = await tempStore();
+    const first = await store.vapid();
+    const raw = JSON.parse(await readFile(path, "utf8"));
+    raw.vapid.subject = "";
+    await writeFile(path, JSON.stringify(raw));
+    const second = await store.vapid();
+    expect(second.subject).toBe(DEFAULT_VAPID_SUBJECT);
+    expect(second.publicKey).toBe(first.publicKey);
+    expect(second.privateKey).toBe(first.privateKey);
+  });
+
   it("caps subscriptions", async () => {
     const { store } = await tempStore();
     for (let i = 0; i < MAX_PUSH_SUBSCRIPTIONS; i++) await store.add(sub(`https://push.example.com/${i}`));
     await expect(store.add(sub("https://push.example.com/over"))).rejects.toBeInstanceOf(PushStoreError);
+  });
+
+  it("drops invalid stored entries on read (off-curve keys, private endpoint, wrong id, bad VAPID)", async () => {
+    const { path, store } = await tempStore();
+    await store.add(sub("https://push.example.com/ok"));
+    const raw = JSON.parse(await readFile(path, "utf8"));
+    const good = raw.subscriptions[0];
+    const extra = (endpoint: string, keys = good.keys) => ({
+      ...good, endpoint, id: pushSubscriptionId(endpoint), keys,
+    });
+    raw.subscriptions.push(
+      extra("https://push.example.com/off-curve", { p256dh: offCurveP256dh(), auth: AUTH }),
+      extra("https://localhost/private"),
+      { ...extra("https://push.example.com/wrong-id"), id: "deadbeef" },
+    );
+    raw.vapid = { publicKey: "bad", privateKey: "bad", subject: "mailto:x@localhost" };
+    await writeFile(path, JSON.stringify(raw));
+    expect(await store.status()).toEqual({ configured: false, devices: 1 });
   });
 
   it("recovers from a corrupt file instead of throwing", async () => {
@@ -150,7 +218,7 @@ describe("PushStore (design _11 PR3)", () => {
 });
 
 describe("sendPushEvent (design _11 PR3)", () => {
-  const sub = (endpoint: string) => ({ endpoint, keys: { p256dh: "p".repeat(87), auth: "a".repeat(22) } });
+  const sub = (endpoint: string) => ({ endpoint, keys: { p256dh: P256DH, auth: AUTH } });
   const withStore = async () => {
     const store = new PushStore(join(await mkdtemp(join(tmpdir(), "gv-push-")), "push.json"));
     await store.vapid();
@@ -208,6 +276,38 @@ describe("sendPushEvent (design _11 PR3)", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+
+  it("passes a bounded timeout and retries a timed-out send as transient", async () => {
+    const store = await withStore();
+    await store.add(sub("https://push.example.com/slow"));
+    const seenTimeouts: number[] = [];
+    let calls = 0;
+    const result = await sendPushEvent(event(), {
+      store,
+      timeoutMs: 1234,
+      send: async (_s, _p, options) => {
+        seenTimeouts.push(options.timeout);
+        if (++calls === 1) throw new Error("Socket timeout");
+      },
+      sleep: async () => {},
+      retryDelaysMs: [5],
+    });
+    expect(seenTimeouts).toEqual([1234, 1234]);
+    expect(result).toEqual({ sent: 1, pruned: 0, failed: 0 });
+  });
+
+  it("uses the configured VAPID subject at send time", async () => {
+    const store = await withStore();
+    await store.add(sub("https://push.example.com/ok"));
+    const subjects: string[] = [];
+    try {
+      vi.stubEnv("GRAPHVIEW_VAPID_SUBJECT", "mailto:changed@localhost");
+      await sendPushEvent(event(), { store, send: async (_s, _p, options) => { subjects.push(options.vapidDetails.subject); } });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(subjects).toEqual(["mailto:changed@localhost"]);
   });
 
   it("is a no-op without subscriptions or VAPID keys", async () => {

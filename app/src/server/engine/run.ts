@@ -20,13 +20,13 @@ import {
   type Materialization, type ParentFp,
 } from "./fingerprint.ts";
 import {
-  NodeToolService, askOptionIds, normalizeAskOptions,
+  NodeToolService, askOptionIds, normalizeAskOptions, resolveCheckCwd,
   type NodeToolContext, type NodeToolHost, type ToolResult,
 } from "./tools-core.ts";
 import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
 import { backEdges, effectiveIsolation, flattenGraph, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NamedCheck, NodeKind, NodeMount } from "../../shared/types.ts";
-import { checkCwdSegments, normalizeChecks } from "../../shared/types.ts";
+import { normalizeChecks } from "../../shared/types.ts";
 import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NamedCheckResult, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
 import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../../shared/push.ts";
@@ -1489,9 +1489,10 @@ export function createRunEngine(opts: RunEngineOptions): {
     return m ? `${id.slice(0, m.index)}.${m[1]}${m[2] ? `.${m[2]}` : ""}` : id;
   };
 
-  /** Bind a held check gate to the exact command shown on its card: a wake re-reads graph.json, so an
-   *  edited check must park again (new key, new card) instead of reusing an allowance for another command. */
-  const checkGateSuffix = (command: string): string => createHash("sha256").update(command).digest("hex").slice(0, 32);
+  /** Bind a held check gate to the exact command+cwd shown on its card: a wake re-reads graph.json, so an
+   *  edited check must park again (new key, new card) instead of reusing an allowance for another command/cwd. */
+  const checkGateSuffix = (command: string, cwd?: string): string =>
+    createHash("sha256").update(cwd ? `${command}\0${cwd}` : command).digest("hex").slice(0, 32);
 
   /** Terminal failures still go to the shared inbox. A failed condition has no live route. */
   function failNode(state: RunDocState, nodeId: string, why: string): void {
@@ -1530,6 +1531,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       closeSegment(r, "failed");
       r.attempt += 1;
       // The next attempt checkpoints afresh at its start; the old attempt's points are spent.
+      r.checks = null;
       r.checkpointStartSha = null;
       r.checkpointLastSha = null;
       r.lastCheckFailSha = null;
@@ -2492,13 +2494,6 @@ export function createRunEngine(opts: RunEngineOptions): {
     }
   }
 
-  /** Join a validated relative check cwd onto a root; an invalid/escaping cwd falls back to the root
-   *  (graph validation rejects those, so this only guards hand-edited state). */
-  function checkCwdJoin(root: string, rel?: string): string {
-    const segs = rel ? checkCwdSegments(rel) : [];
-    return segs && segs.length ? join(root, ...segs) : root;
-  }
-
   /** Record named-check outcomes for the panel; seq/status-guarded like recordCheckFailure. */
   async function recordCheckResults(name: string, nodeId: string, seq: number, results: NamedCheckResult[]): Promise<void> {
     if (!results.length) return;
@@ -2515,7 +2510,9 @@ export function createRunEngine(opts: RunEngineOptions): {
     onOutput?: (chunk: string) => void, cwd?: string): Promise<{ ok: boolean; out: string; code: number; killed: boolean; groupAlive: boolean; pid?: number }> {
     const rec = (await readRun(name))?.nodes[nodeId];
     if (rec?.isolation !== "container" || !rec.lane) {
-      const r = await runShell(command, timeoutMs, signal, checkCwdJoin(rec?.workspaceDir ?? projectDir, cwd));
+      const resolved = resolveCheckCwd(rec?.workspaceDir ?? projectDir, cwd);
+      if (!resolved) return { ok: false, out: `Check cwd escapes the workspace: ${cwd}`, code: 125, killed: false, groupAlive: false };
+      const r = await runShell(command, timeoutMs, signal, resolved);
       return { ...r, killed: r.killed };
     }
     let handle: LaneHandle;
@@ -2533,7 +2530,9 @@ export function createRunEngine(opts: RunEngineOptions): {
     }
     signal?.throwIfAborted();
     const argv = ["bash", "-lc", command];
-    const execute = (container: LaneHandle) => container.exec(argv, { cmd: argv, timeoutMs, signal, onOutput, cwd: checkCwdJoin(rec.workspaceDir, cwd) });
+    const resolvedCwd = resolveCheckCwd(rec.workspaceDir, cwd);
+    if (!resolvedCwd) return { ok: false, out: `Check cwd escapes the workspace: ${cwd}`, code: 125, killed: false, groupAlive: false };
+    const execute = (container: LaneHandle) => container.exec(argv, { cmd: argv, timeoutMs, signal, onOutput, cwd: resolvedCwd });
     let result = await execute(handle);
     if (result.code === 125 && !result.killed && /container state improper|no (?:such )?container|container .*not running/i.test(result.out)) {
       // Podman never started this command: the container stopped between the probe and exec.
@@ -2583,7 +2582,9 @@ export function createRunEngine(opts: RunEngineOptions): {
     try {
       await addWorktree(projectDir, dir, head);
       await seedCheckDeps(dir);
-      return await runShell(command, checkTimeoutMs(), signal, checkCwdJoin(dir, cwd));
+      const resolved = resolveCheckCwd(dir, cwd);
+      if (!resolved) return { ok: false, out: `Check cwd escapes the workspace: ${cwd}`, code: 125, killed: false, groupAlive: false };
+      return await runShell(command, checkTimeoutMs(), signal, resolved);
     } catch (err) {
       signal?.throwIfAborted();
       return { ok: false, out: (err as Error).message, code: 125, killed: false, groupAlive: false };
@@ -2605,8 +2606,10 @@ export function createRunEngine(opts: RunEngineOptions): {
         ...(dockerfileText !== undefined ? { dockerfileText } : {}),
       });
       if (!image.ok) return { ok: false, out: image.error, code: 125, killed: false, groupAlive: false, containerUnavailable: image.error };
+      const resolvedCwd = cwd ? resolveCheckCwd(dir, cwd) : undefined;
+      if (cwd && !resolvedCwd) return { ok: false, out: `Check cwd escapes the workspace: ${cwd}`, code: 125, killed: false, groupAlive: false };
       const checked = await runEphemeralCheck({
-        image: image.tag, dir, command, timeoutMs: checkTimeoutMs(), signal, runner: podmanRunner, mounts, cwd: cwd ? checkCwdJoin(dir, cwd) : undefined,
+        image: image.tag, dir, command, timeoutMs: checkTimeoutMs(), signal, runner: podmanRunner, mounts, cwd: resolvedCwd ?? undefined,
         labels: {
           "graphview.project": shortHash, "graphview.server": opts.serverId ?? "graphview",
           ...(meta?.graph ? { "graphview.graph": meta.graph } : {}),
@@ -4295,6 +4298,7 @@ Do the work now.`;
     r.routeReason = null;
     r.loopPending = false;
     r.loopCompactionId = null;
+    r.checks = null;
     r.inputsMerged = false;
     r.mergeConflict = null;
     r.milestoneResolver = null;
@@ -5150,7 +5154,7 @@ Do the work now.`;
       notifyKey: null, nextNotes: null,
       kind: nodeKind(node), workspace: "main", workspaceDir: projectDir,
       attempt: 0, maxAttempts: runSettings().maxAttempts, exitCode: null, commandTaskId: null,
-      route: null, routeReason: null, loopPasses: {}, loopPending: false, loopNote: null, loopCompactionId: null, checkFailures: 0,
+      route: null, routeReason: null, loopPasses: {}, loopPending: false, loopNote: null, loopCompactionId: null, checkFailures: 0, checks: null,
       lastCheckFailSha: null, noProgressChecks: 0,
 
       resumes: 0, quotaResumes: 0, quotaParkedMs: 0, quotaParked: false, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
@@ -5921,6 +5925,7 @@ Do the work now.`;
         // A manual Retry grants one more attempt beyond the automatic budget.
         if (!(rec.status === "held" && rec.nextNotes && !opts?.fresh)) {
           r.attempt = (r.attempt ?? 0) + 1;
+          r.checks = null;
           // A new attempt checkpoints afresh at its start (a held continuation does not).
           r.checkpointStartSha = null;
           r.checkpointLastSha = null;
@@ -6027,7 +6032,7 @@ Do the work now.`;
           r.status = "waiting";
           r.route = null; r.routeReason = null; r.loopPending = false; r.submitted = false;
           // Fresh budget and handoff, like resetLoop: stale raise counts would trip the next pass.
-          r.loopPasses = {}; r.checkFailures = 0; r.loopNote = null; r.loopCompactionId = null;
+          r.loopPasses = {}; r.checkFailures = 0; r.checks = null; r.loopNote = null; r.loopCompactionId = null;
           r.seq = (r.seq ?? 0) + 1;
           r.notifyKey = `node.${id}.${r.seq}`;
           const folded = folds.get(id);
@@ -6149,6 +6154,7 @@ Do the work now.`;
         r.mergeConflict = null;
         // The rewound attempt's fingerprints describe work that no longer exists.
         clearProvenance(r);
+        r.checks = null;
         r.checkpointLastSha = rewound.sha;
         r.lastCheckFailSha = null;
         r.noProgressChecks = 0;
@@ -6325,7 +6331,7 @@ Do the work now.`;
             // rerun ancestor could be merged into the child lane on top of the stale seeded branch.
             if (seededOutputsCovered(node, rec.outputFiles) && !downgraded.some((id) => reachesFrom(id, node.id))) continue;
             downgraded.push(node.id);
-            rec.status = "waiting"; rec.finishedAt = null; rec.summary = null; rec.outputFiles = null;
+            rec.status = "waiting"; rec.finishedAt = null; rec.summary = null; rec.outputFiles = null; rec.checks = null;
             rec.route = null; rec.routeReason = null; rec.branch = null; rec.acceptedSha = null; rec.origin = null;
             changed = true;
           }

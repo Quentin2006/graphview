@@ -7,8 +7,9 @@
 // for external CLIs reuses the same methods, so validation, checks and the completion commit are
 // never re-implemented per runtime.
 import { withoutAbortSignal, type Context } from "@earendil-works/chord/context";
+import { realpathSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import type { Graph, GraphNode, NamedCheck, NodeKind, NodeMount } from "../../shared/types.ts";
 import { checkCwdSegments, normalizeChecks } from "../../shared/types.ts";
 import type { AskOption, GraphPrInfo, NamedCheckResult, NodeUsage, RunSegment } from "../../shared/runstate.ts";
@@ -33,6 +34,32 @@ export type ToolResult = { text: string; isError?: boolean } | { park: unknown[]
 
 const text = (t: string, isError = false): ToolResult => ({ text: t, ...(isError ? { isError: true } : {}) });
 const park = (signals: unknown[]): ToolResult => ({ park: signals });
+
+/** Resolve a check cwd inside its root, following symlinks (a lane can plant one mid-run): the
+ *  nearest existing ancestor must realpath inside the root's realpath, else null (fail closed —
+ *  never spawn the check). Nonexistent tail segments hold no links, so they append lexically. */
+export function resolveCheckCwd(root: string, rel?: string): string | null {
+  const segs = rel ? checkCwdSegments(rel) : [];
+  if (segs === null) return null;
+  if (!segs.length) return root;
+  let realRoot: string;
+  try { realRoot = realpathSync(root); } catch { return null; }
+  const joined = join(root, ...segs);
+  let candidate = joined;
+  const rest: string[] = [];
+  for (;;) {
+    try {
+      const real = realpathSync(candidate);
+      const resolved = rest.length ? join(real, ...rest) : real;
+      return resolved === realRoot || resolved.startsWith(realRoot + sep) ? joined : null;
+    } catch {
+      const parent = dirname(candidate);
+      if (parent === candidate) return null;
+      rest.unshift(basename(candidate));
+      candidate = parent;
+    }
+  }
+}
 
 /** The slice of the durable task api the cores use; the Pi tool api satisfies it structurally. */
 export interface ToolApi {
@@ -128,7 +155,7 @@ export interface NodeToolHost {
   runShell(command: string, timeoutMs: number, signal?: AbortSignal, cwd?: string, loginOutput?: (chunk: string) => void): Promise<CheckResult & { timedOut: boolean }>;
   runCheckInContainer(command: string, dir: string, signal?: AbortSignal, meta?: { graph?: string; node?: string; dockerfileRefs?: string[] }, mounts?: NodeMount[], cwd?: string): Promise<MilestoneCheckResult>;
   seedCheckDeps(dir: string): Promise<{ mounts: NodeMount[]; linked: string[] }>;
-  checkGateSuffix(command: string): string;
+  checkGateSuffix(command: string, cwd?: string): string;
   runMilestoneCheck(command: string, head: string, signal?: AbortSignal, meta?: { graph?: string; node?: string; dockerfileRefs?: string[] }, cwd?: string): Promise<MilestoneCheckResult>;
   runMilestoneCheckOnHost(command: string, head: string, signal?: AbortSignal, cwd?: string): Promise<MilestoneCheckResult>;
   checkFailure(command: string, result: CheckResult): string | null;
@@ -306,6 +333,8 @@ export class NodeToolService {
     const checks = normalizeChecks(node.output.check);
     const isArrayCheck = Array.isArray(node.output.check);
     const cwdJoin = (root: string, rel?: string) => { const s = rel ? checkCwdSegments(rel) : []; return s && s.length ? join(root, ...s) : root; };
+    /** Held-gate card text: the approval must show (and bind) the cwd the check will run in. */
+    const gateText = (c: NamedCheck) => c.cwd ? `${c.command} (cwd: ${c.cwd})` : c.command;
     const namedFailure = (c: NamedCheck, r: CheckResult) => {
       const f = checkFailure(c.command, r);
       return f && isArrayCheck ? f.replace("Check command failed", `Check "${c.name}" failed`) : f;
@@ -321,7 +350,7 @@ export class NodeToolService {
       const cls = classify(c.command);
       if (cls.block) return holdCheck(`Check command blocked: ${cls.block} (${c.command})`);
       if (cls.hold) {
-        const suffix = checkGateSuffix(c.command);
+        const suffix = checkGateSuffix(c.command, c.cwd);
         const key = `held-check.${api.taskId}.${suffix}`;
         const state = await api.readSignal(GateDecision, key, context);
         if (state?.kind === "value" && !state.value.allow) return holdCheck(`The user denied the check command: ${c.command}`);
@@ -350,10 +379,10 @@ export class NodeToolService {
               pushInbox(doc, {
                 id: `held-check-${api.taskId}-${suffix}`, kind: "held", node: where.node,
                 conversationId: Number(api.conversationId), taskId: Number(api.taskId),
-                text: c.command, reason: "risky check command", resolved: false,
+                text: gateText(c), reason: "risky check command", resolved: false,
               });
             }, context);
-            this.host.fireHeld(name, where.node, `held-check-${api.taskId}-${suffix}`, c.command, Number(api.taskId));
+            this.host.fireHeld(name, where.node, `held-check-${api.taskId}-${suffix}`, gateText(c), Number(api.taskId));
             return park([GateDecision.key(key)]);
           }
         }
@@ -388,7 +417,7 @@ export class NodeToolService {
               // Same fail-closed fallback as the milestone check, but its OWN gate: an Allow of the
               // risky-check gate above (user or auto-reviewer) never counts as consent to run
               // candidate code on the host — this fallback is always presented separately.
-              const suffix = checkGateSuffix(c.command);
+              const suffix = checkGateSuffix(c.command, c.cwd);
               const key = `held-check-host.${api.taskId}.${suffix}`;
               const gate = await api.readSignal(GateDecision, key, context);
               if (gate?.kind === "value" && !gate.value.allow)
@@ -399,13 +428,15 @@ export class NodeToolService {
                   pushInbox(doc, {
                     id: `held-check-host-${api.taskId}-${suffix}`, kind: "held", node: where.node,
                     conversationId: Number(api.conversationId), taskId: Number(api.taskId),
-                    text: c.command, reason: "run milestone check on host (container unavailable)", resolved: false,
+                    text: gateText(c), reason: "run milestone check on host (container unavailable)", resolved: false,
                   });
                 }, context);
-                this.host.fireHeld(name, where.node, `held-check-host-${api.taskId}-${suffix}`, c.command, Number(api.taskId));
+                this.host.fireHeld(name, where.node, `held-check-host-${api.taskId}-${suffix}`, gateText(c), Number(api.taskId));
                 return park([GateDecision.key(key)]);
               }
-              result = await trackCheck(Number(api.conversationId), runShell(c.command, checkTimeoutMs(), context.abortSignal, cwdJoin(dir, c.cwd)));
+              const resolved = resolveCheckCwd(dir, c.cwd);
+              result = resolved ? await trackCheck(Number(api.conversationId), runShell(c.command, checkTimeoutMs(), context.abortSignal, resolved))
+                : { ok: false, out: `Check cwd escapes the workspace: ${c.cwd}`, code: 125, killed: false, groupAlive: false };
             }
             pushResult(c, result);
             const failure = namedFailure(c, result);
@@ -515,7 +546,7 @@ export class NodeToolService {
             // Fail closed: candidate code must not run on the host because Podman/a container
             // happened to be unavailable. The host fallback has its OWN gate: a risky-check
             // Allow above (user or auto-reviewer) never counts as consent for the host run.
-            const suffix = checkGateSuffix(c.command);
+            const suffix = checkGateSuffix(c.command, c.cwd);
             const key = `held-check-host.${api.taskId}.${suffix}`;
             const state = await api.readSignal(GateDecision, key, context);
             if (state?.kind === "value" && !state.value.allow)
@@ -526,10 +557,10 @@ export class NodeToolService {
                 pushInbox(doc, {
                   id: `held-check-host-${api.taskId}-${suffix}`, kind: "held", node: where.node,
                   conversationId: Number(api.conversationId), taskId: Number(api.taskId),
-                  text: c.command, reason: "run milestone check on host (container unavailable)", resolved: false,
+                  text: gateText(c), reason: "run milestone check on host (container unavailable)", resolved: false,
                 });
               }, context);
-              this.host.fireHeld(name, where.node, `held-check-host-${api.taskId}-${suffix}`, c.command, Number(api.taskId));
+              this.host.fireHeld(name, where.node, `held-check-host-${api.taskId}-${suffix}`, gateText(c), Number(api.taskId));
               return park([GateDecision.key(key)]);
             }
             result = await trackCheck(Number(api.conversationId), runMilestoneCheckOnHost(c.command, reviewed.head, context.abortSignal, c.cwd));

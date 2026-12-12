@@ -28,6 +28,7 @@ import { formatModel, parseModel, type ModelRef, type SettingsService } from "./
 import { humanizeGraphId } from "../shared/graphTitle.ts";
 import { generateGraphTitle, isReservedGraphName, sanitizeName, uniqueName, unreservedSlug } from "./engine/titles.ts";
 import { createSettingsApi, type SettingsApiDeps } from "./settings-api.ts";
+import { createPushApi, type PushApiDeps } from "./push-api.ts";
 import { SkillStore, skillProposalsPath } from "./skills.ts";
 import type { SkillProposal } from "../shared/skills.ts";
 import { createGlobalSkillsApi, mountProjectSkills } from "./skills-api.ts";
@@ -102,6 +103,8 @@ export interface AppOptions {
   projects?: Projects;
   /** Providers/settings API (/api/settings, /models, /providers, /logins, /endpoints). Omitted: those routes are not mounted. */
   settings?: SettingsApiDeps;
+  /** Web Push API (/api/push). Omitted: a file-backed store under the config dir. */
+  push?: PushApiDeps;
   /** Skill store; a new SkillStore() (global config dir) is used when omitted. */
   skills?: SkillStore;
   /** Library store; a new LibraryStore() (global config dir) is used when omitted. */
@@ -154,6 +157,10 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
     // One write per graph at a time: an approve, PUT or run cannot land between another's checks and write.
     // Shared with the Architect's edit_graph (graphlock.ts), which runs in the engine outside this router.
     const keyed = <T>(name: string, fn: () => Promise<T>): Promise<T> => withGraphLock(projectDir, name, fn);
+    const keyedPair = <T>(a: string, b: string, fn: () => Promise<T>): Promise<T> => {
+      const [first, second] = [a, b].sort();
+      return withGraphLock(projectDir, first!, () => withGraphLock(projectDir, second!, fn));
+    };
     // Name allocation and the destination write are one critical section: uniqueName() reads the
     // name list, so two requests locked on different source names could otherwise choose the same
     // destination and silently overwrite one graph.
@@ -290,7 +297,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
     };
     type SidebarFiles = {
       title?: string; pin: boolean; snoozeUntil: string | null; sample: boolean;
-      graph: Graph | null; legacy?: string; meta: ArchitectMeta | null;
+      graph: Graph | null; legacy?: string; continuedFrom?: unknown; meta: ArchitectMeta | null;
       proposal: Proposal | null; skillProposals: SkillProposal[]; lastActivity: string;
     };
     const sidebarCache = new Map<string, { stamp: string; files: SidebarFiles | null }>();
@@ -300,14 +307,15 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       const hit = sidebarCache.get(name);
       if (hit?.stamp === stamp) return hit.files;
       sidebarBuilds += 1;
-      const { title, pin, snoozeUntil, sample } = metaFields(await readMeta(name));
+      const graphMeta = await readMeta(name);
+      const { title, pin, snoozeUntil, sample } = metaFields(graphMeta);
       const loaded = await readLoaded(name);
       const graph = loaded?.graph ?? null;
       const meta = await readArchitect(projectDir, name);
       const proposal = await readProposal(projectDir, name).catch(() => null);
       const skillProposals = await skills.listSkillProposals(projectDir, name).catch(() => []);
       const files = graph || meta ? {
-        title, pin, snoozeUntil, sample, graph, ...(loaded?.legacy ? { legacy: loaded.legacy } : {}), meta, proposal, skillProposals,
+        title, pin, snoozeUntil, sample, graph, ...(typeof graphMeta.lineage === "object" ? { continuedFrom: graphMeta.lineage } : {}), ...(loaded?.legacy ? { legacy: loaded.legacy } : {}), meta, proposal, skillProposals,
         lastActivity: await lastActivity(name, proposal?.createdAt),
       } : null;
       sidebarCache.set(name, { stamp, files });
@@ -326,7 +334,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
           const files = await readSidebarFiles(name);
           if (!files) continue; // not a graph folder
           ({ title, pin, snoozeUntil } = files);
-          const { graph, meta, proposal, skillProposals, sample, legacy } = files;
+          const { graph, meta, proposal, skillProposals, sample, legacy, continuedFrom } = files;
           const live = await liveOf(name, true);
           if (!graph) {
             if (!meta) continue;
@@ -349,6 +357,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
             ...(open.length ? { userItems: open.map((i) => ({ id: i.id, node: i.node, ...(i.reason ? { reason: i.reason } : {}), text: i.text.slice(0, 300) })) } : {}),
             ...(recentActions.length ? { actions: recentActions } : {}),
             model: graph.defaultModel ?? meta?.model, draft: false,
+            ...(continuedFrom ? { continuedFrom } : {}),
             ...(legacy ? { legacy } : {}),
             lastActivity: files.lastActivity,
           });
@@ -454,9 +463,11 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
           if (!meta) return c.json({ errors: ["no such graph"] }, 404);
           return c.json({ graph: draftGraph(name, meta.goal, meta.model), title, live: null, proposal, skillProposals, draft: true, architect: true, architectModel: meta.model, ...(sample ? { sample: true } : {}) });
         }
+        const graphMeta = await readMeta(name);
         return c.json({
           graph, title, live: await liveOf(name), proposal, skillProposals, draft: false, architect: meta !== null,
           architectModel: meta?.model ?? graph.defaultModel ?? "",
+          ...(typeof graphMeta.lineage === "object" ? { lineage: graphMeta.lineage } : {}),
           ...(sample ? { sample: true } : {}),
           // Set when the graph uses removed features: shown read-only, never started or resumed.
           ...(loaded?.legacy ? { legacy: loaded.legacy } : {}),
@@ -632,6 +643,60 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
             return c.json({ errors: [`could not save the duplicated graph: ${(e as Error).message}`] }, 500);
           }
           return c.json({ name: newName, title, source: name }, 201);
+        });
+      });
+    });
+
+    api.post("/graphs/:name/continue", async (c) => {
+      const name = c.req.param("name");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+      let body: unknown = {};
+      try { body = await c.req.json(); } catch { /* defaults */ }
+      const input = (body && typeof body === "object" ? body : {}) as { newName?: unknown; fromNode?: unknown; start?: unknown };
+      if (input.newName !== undefined && input.newName !== null && (typeof input.newName !== "string" || (input.newName.trim() !== "" && !NAME_RE.test(input.newName.trim()))))
+        return c.json({ errors: ["newName must be a simple identifier (letters, digits, - _)"] }, 400);
+      if (typeof input.newName === "string" && isReservedGraphName(input.newName.trim())) return c.json({ errors: ["newName is reserved for Graphview project data"] }, 400);
+      if (input.fromNode !== undefined && (typeof input.fromNode !== "string" || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(input.fromNode)))
+        return c.json({ errors: ["fromNode must be a node id"] }, 400);
+      if (input.start !== undefined && typeof input.start !== "boolean") return c.json({ errors: ["start must be a boolean"] }, 400);
+      return allocate(async () => {
+        const wanted = typeof input.newName === "string" && input.newName.trim() ? input.newName.trim() : `${name}-continued`;
+        const newName = uniqueName(wanted, await graphNames());
+        return keyedPair(name, newName, async () => {
+        const source = await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")).catch(() => null);
+        if (!source) return c.json({ errors: ["no such graph"] }, 404);
+        const loaded = validateGraph(source);
+        if (!loaded.ok || !loaded.graph) return c.json({ errors: loaded.ok ? ["invalid source graph"] : loaded.errors }, 400);
+        if (input.fromNode && !source.nodes.some((n) => n.id === input.fromNode)) return c.json({ errors: [`unknown node "${input.fromNode}"`] }, 404);
+        const from = await engine.run.runView(name).catch(() => null);
+        if (!from) return c.json({ errors: ["the source graph has no run state"] }, 409);
+        if (from.status !== "paused" && from.status !== "finished") return c.json({ errors: ["continue is available for paused or finished source graphs"] }, 409);
+        if (from.runId === "legacy") return c.json({ errors: ["legacy runs cannot be continued"] }, 409);
+          const checked = validateGraph({ ...source, name: newName });
+          if (!checked.ok || !checked.graph) return c.json({ errors: checked.ok ? ["invalid source graph"] : checked.errors }, 400);
+          const childDir = join(projectDir, ".graph", newName);
+          let created = false;
+          try {
+            await mkdir(join(projectDir, ".graph"), { recursive: true });
+            await mkdir(childDir); // non-recursive: an existing destination is an error, never an overwrite
+            created = true;
+            await writeAtomic(join(childDir, "graph.json"), JSON.stringify(checked.graph, null, 2) + "\n");
+            const lineage = { parent: { graph: name, runId: from.runId, ...(input.fromNode ? { fromNode: input.fromNode } : {}) } };
+            await writeAtomic(metaPath(newName), JSON.stringify({ title: humanizeGraphId(newName), lineage }, null, 2) + "\n");
+            const seeded = await engine.run.continueGraph(name, newName, input.fromNode as string | undefined);
+            if (!seeded.ok) { await rm(childDir, { recursive: true, force: true }); return c.json({ errors: [seeded.error] }, 409); }
+            let started = false;
+            if (input.start === true) {
+              const result = await engine.run.startRun(newName);
+              if (!result.ok) return c.json({ errors: [result.error], name: newName, seeded: seeded.seeded, dropped: seeded.dropped }, 409);
+              started = true;
+            }
+            return c.json({ name: newName, seeded: seeded.seeded, dropped: seeded.dropped, started, lineage }, 201);
+          } catch (e) {
+            if (created) await rm(childDir, { recursive: true, force: true }).catch(() => {});
+            return c.json({ errors: [`could not continue the graph: ${(e as Error).message}`] }, 500);
+          }
         });
       });
     });
@@ -1591,7 +1656,7 @@ async function mapV1Error(c: Context<AppEnv>): Promise<void> {
   c.res = c.json({ error: { code: v1ErrorCode(res.status), message, ...(body.errors.length > 1 ? { details: body.errors.slice(1) } : {}) } }, res.status as V1Status);
 }
 
-export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, skills = new SkillStore(), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, tokens }: AppOptions): GraphviewApp {
+export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, push, skills = new SkillStore(), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, tokens }: AppOptions): GraphviewApp {
   const app = new Hono<AppEnv>() as GraphviewApp;
 
   // Local-only by default: refuse requests addressed to any other host name (DNS rebinding).
@@ -1627,6 +1692,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   app.use("/api/*", (c, next) => (c.req.method === "POST" && UPLOAD_POST_PATH.test(c.req.path) ? uploadLimit()(c, next) : jsonLimit(c, next)));
 
   const settingsApi = settings ? createSettingsApi(settings) : undefined;
+  const pushApi = createPushApi(push ?? {});
   const resolveArchitectModel = settings ? () => settings.settings.resolveArchitectModel() : undefined;
   const models = settings?.models;
   const runtimeSettings = settings?.settings;
@@ -1789,6 +1855,9 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
 
   // Providers, models and settings (only when the server was given a settings service).
   if (settingsApi) app.route("/api", settingsApi);
+
+  // Web Push (design _11 PR3): mounted before the default project's /api so /api/push is global.
+  app.route("/api", pushApi);
 
   // Global skills live in the config dir, under /api/global. They must not share the
   // legacy /api prefix: that is the default project's mount below, so /api/skills there

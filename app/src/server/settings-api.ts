@@ -60,7 +60,7 @@ function isPrivateIpv6(g: number[]): boolean {
   return false;
 }
 
-function isPrivateHost(host: string): boolean {
+export function isPrivateHost(host: string): boolean {
   if (host === "localhost") return true;
   const family = isIP(host);
   if (family === 4) {

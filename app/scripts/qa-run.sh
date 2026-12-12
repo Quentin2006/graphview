@@ -7,6 +7,10 @@ mkdir -p "$OUT"
 MODE="${1:-all}"
 case "$MODE" in typecheck|coverage|build|chromium|visual|all) ;; *) echo "usage: $0 [all|typecheck|coverage|build|chromium|visual]" >&2; exit 2;; esac
 [[ $# -le 1 ]] || { echo "single suite only" >&2; exit 2; }
+# Optional CI sharding: QA_VITEST_SHARD=i/n, QA_PLAYWRIGHT_SHARD=i/n (invalid values fail the suite).
+# Sharded coverage caps workers at 2: a shard concentrates heavy spawn-bound test files, and at full parallelism the podman spawn-probe test exceeds Vitest's 5s default timeout under CI load (see bugqueue ticket).
+vitest_args=(); [[ -n "${QA_VITEST_SHARD:-}" ]] && vitest_args=(--shard="$QA_VITEST_SHARD" --maxWorkers=2)
+playwright_args=(); [[ -n "${QA_PLAYWRIGHT_SHARD:-}" ]] && playwright_args=(--shard="$QA_PLAYWRIGHT_SHARD")
 
 fail=0
 build_rc=0
@@ -36,7 +40,7 @@ if [[ "$MODE" == all || "$MODE" == typecheck ]]; then
   printf '{"status":"%s"}\n' "$([[ ${entries[-1]} == 0 ]] && echo pass || echo fail)" > "$OUT/typecheck.json"
 fi
 if [[ "$MODE" == all || "$MODE" == coverage ]]; then
-  run coverage "$OUT/vitest.json" npx vitest run --coverage --reporter=json --outputFile="$OUT/vitest.json"
+  run coverage "$OUT/vitest.json" npx vitest run --coverage --reporter=json --outputFile="$OUT/vitest.json" "${vitest_args[@]}"
 fi
 if [[ "$MODE" == all || "$MODE" == build || "$MODE" == chromium || "$MODE" == visual ]]; then
   run build "$OUT/build.json" npm run build
@@ -49,12 +53,12 @@ if [[ "$MODE" == all || "$MODE" == chromium || "$MODE" == visual ]]; then
   else
     if [[ "${QA_SKIP_BROWSER_INSTALL:-0}" != 1 ]]; then npx playwright install chromium >>"$OUT/browser-install.log" 2>&1 || fail=1; fi
     if [[ "$MODE" == visual ]]; then
-      run visual "$OUT/playwright-visual.json" env PLAYWRIGHT_JSON_OUTPUT_NAME="$OUT/visual-raw.json" npx playwright test --config=e2e/playwright.config.ts --grep @visual --reporter=json
+      run visual "$OUT/playwright-visual.json" env PLAYWRIGHT_JSON_OUTPUT_NAME="$OUT/visual-raw.json" npx playwright test --config=e2e/playwright.config.ts --grep @visual --reporter=json "${playwright_args[@]}"
     else
       # @visual captures belong to the visual suite only; `all` still runs them once because it has no separate visual pass.
       chromium_grep=()
       [[ "$MODE" == chromium ]] && chromium_grep=(--grep-invert @visual)
-      run chromium "$OUT/playwright.json" env PLAYWRIGHT_JSON_OUTPUT_NAME="$OUT/chromium-raw.json" npx playwright test --config=e2e/playwright.config.ts "${chromium_grep[@]}" --reporter=json
+      run chromium "$OUT/playwright.json" env PLAYWRIGHT_JSON_OUTPUT_NAME="$OUT/chromium-raw.json" npx playwright test --config=e2e/playwright.config.ts "${chromium_grep[@]}" --reporter=json "${playwright_args[@]}"
     fi
   fi
 fi

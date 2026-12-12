@@ -27,10 +27,11 @@ import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
 import { backEdges, effectiveIsolation, flattenGraph, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
 import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
-import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
+import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, pushNotifyLeg, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../../shared/push.ts";
 import type { NodeOrigin, RunLineage } from "../../shared/lineage.ts";
 import { diffNodes } from "../../shared/graphdiff.ts";
+import { selectSeedSet, seededOutputsCovered, type SeedNodeRecord } from "./lineage.ts";
 
 /** Forward dependency closure reset when a node's inputs or definition change. */
 function invalidateFrom(graph: Graph, roots: string[]): string[] {
@@ -66,7 +67,7 @@ import { addWorktree, gitInfo, linkDeps, removeWorktree, snapshot, unlinkDeps } 
 import { reopenSkipped, routeNames, routeInstructions, routingPass } from "./condition.ts";
 import {
   attachLaneClone, commitAll, createCheckpointCommit, deleteGraphBranches, fetchToHost,
-  mergeInLane, mergeIntoTarget, preserveRef, pruneRunRefs, rewindLane, stashLane, syncRemoteBranch, systemGitRunner, type GitRunner,
+  ensureGraphBranchAt, mergeInLane, mergeIntoTarget, preserveRef, pruneRunRefs, rewindLane, stashLane, syncRemoteBranch, systemGitRunner, type GitRunner,
 } from "./gitflow.ts";
 import { detectUnsavedWork, type UnsavedItem } from "./finish-guard.ts";
 import { ensureLaneDeps } from "./deps-cache.ts";
@@ -162,10 +163,6 @@ let graphReads = 0;
 export function graphReadsForTests(): number { return graphReads; }
 export function resetGraphReadsForTests(): void { graphReads = 0; }
 
-/** Cap for a provider-supplied Retry-After and for the escalating quota cooldown. */
-export const MAX_PROVIDER_COOLDOWN_MS = 3_600_000;
-/** Floor for a provider-supplied Retry-After: zero/past values must never tight-loop. */
-export const MIN_RETRY_AFTER_MS = 1_000;
 /** Consecutive quota parks per attempt before falling back to the normal failure path. */
 export const MAX_QUOTA_RESUMES = 5;
 /** Total wall-clock quota parking per attempt before falling back to the normal failure path. */
@@ -183,51 +180,12 @@ export function quotaParkLimitExceeded(quotaResumes: number, quotaParkedMs: numb
   return quotaResumes >= MAX_QUOTA_RESUMES || quotaParkedMs >= MAX_QUOTA_PARK_MS;
 }
 
-const FATAL_MODEL_FAILURE = [
-  /context (?:window|length) (?:overflow|exceeded)/, /maximum context length/, /prompt is too long/,
-  /token limit/, /input.*too long/, /invalid (?:request|api key|authentication)/,
-  /\b401\b/, /\b403\b/, /unauthorized/, /forbidden/, /permission[_ -]?denied/,
-  /model (?:not found|does not exist|is not available|unknown)/, /unknown model/,
-];
-
-/** Quota/balance exhaustion: waiting out a cooldown may heal it, but burning attempts/resumes cannot. */
-const QUOTA_MODEL_FAILURE = [
-  /insufficient (?:quota|balance|credits?)/, /insufficient_quota/, /quota[_ -]?(?:exceeded|exhausted|limit(?:ed|ing)?)/,
-  /(?:exceeded|exhausted|exhausting)[^.]{0,24}quota/, /quota[^.]{0,24}(?:exceeded|exhausted)/,
-  /billing (?:quota|limit|exceeded|error)/, /credits? (?:exhausted|depleted|insufficient|balance)/,
-  /balance (?:exhausted|insufficient|too low|depleted)/, /out of (?:credits?|quota|balance)/,
-  /usage limit[^.]{0,24}(?:reached|exceeded)/, /rate limit[^.]{0,24}(?:quota|billing|credit)/,
-];
-
-const TRANSIENT_MODEL_FAILURE = [
-  /\btimeout\b|timed?[ -]?out/, /\bETIMEDOUT\b/i, /\bECONN(?:RESET|REFUSED|ABORTED)\b/i,
-  /\bE(?:HOST|AI)_?NOTFOUND\b/i, /\bENOTFOUND\b/i, /\bEAI_AGAIN\b/i, /\bESOCKETTIMEDOUT\b/i,
-  /\bUND_ERR_[A-Z0-9_]+\b/i, /socket hang up/i, /connection (?:reset|refused|closed|lost)/i,
-  /network|connect(?:ion)? (?:error|failed)/i, /\bHTTP\s*(?:408|409|425|429|[5]\d\d)\b/i,
-  /overload/i, /rate limit/i, /throttl/i, /service unavailable/i, /bad gateway/i,
-  /temporar(?:y|ily)/i, /retry(?:able| later)/i,
-];
-
-/**
- * A Retry-After carried in error text, in ms, capped at MAX_PROVIDER_COOLDOWN_MS. Accepts
- * `Retry-After: 120`, `retry_after=120`, `retry after 120s`, and HTTP-date values; null when absent.
- */
-export function parseRetryAfterMs(text: string | undefined, now = Date.now()): number | null {
-  if (!text) return null;
-  const cap = (ms: number) => Math.min(MAX_PROVIDER_COOLDOWN_MS, Math.max(MIN_RETRY_AFTER_MS, Math.floor(ms)));
-  const numeric = /retry[-_ ]?after\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(ms|millis(?:econd)?s?|s|sec(?:ond)?s?|m|min(?:ute)?s?)?/i.exec(text);
-  if (numeric) {
-    const n = Number(numeric[1]);
-    const unit = (numeric[2] ?? "s").toLowerCase();
-    return cap(n * (unit.startsWith("m") && !unit.startsWith("ms") && unit !== "millis" && !unit.startsWith("millis") ? 60_000 : unit.startsWith("ms") || unit.startsWith("millis") ? 1 : 1_000));
-  }
-  const dated = /retry[-_ ]?after\s*[:=]\s*([^\r\n,;]+(?:,[^\r\n;]+)?)/i.exec(text);
-  if (dated) {
-    const at = Date.parse(dated[1]!.trim().replace(/\s+(?:\(|\[).*$/, ""));
-    if (Number.isFinite(at)) return cap(at - now);
-  }
-  return null;
-}
+// The model-failure classifier lives in model-errors.ts so the account pool shares one implementation.
+export {
+  MAX_PROVIDER_COOLDOWN_MS, MIN_RETRY_AFTER_MS, classifyModelFailure, classifyModelFailureKind, isAuthModelFailure,
+  isQuotaModelFailure, parseRetryAfterMs, type ModelFailureClassification,
+} from "./model-errors.ts";
+import { MAX_PROVIDER_COOLDOWN_MS, MIN_RETRY_AFTER_MS, classifyModelFailureKind, isAuthModelFailure, parseRetryAfterMs } from "./model-errors.ts";
 
 /** Delay plus up to 25% jitter; the rand source is injectable for tests. */
 export function jitteredDelayMs(baseMs: number, rand: () => number = Math.random): number {
@@ -252,52 +210,6 @@ export function quotaCooldownMs(quotaResumes: number, text?: string, rand: () =>
 /** Delay before a transient resume, floored so a zero Retry-After or a configured 0 ms delay never tight-loops. */
 export function resumeWaitMs(resumes: number, retryAfterMs: number | null = null, rand: () => number = Math.random): number {
   return Math.max(MIN_RETRY_AFTER_MS, retryAfterMs ?? jitteredDelayMs(resumeDelay(resumes), rand));
-}
-
-export type ModelFailureClassification =
-  | { kind: "transient"; text: string }
-  | { kind: "quota"; text: string };
-
-/**
- * Classify a settled model error. Fatal auth/context/model/invalid-request errors return null (terminal, as
- * before). Quota exhaustion and rate limits carrying a Retry-After are "quota": the node parks for a provider
- * cooldown without spending an attempt or a resume. Short transients (including a bare 429) keep the resume path.
- */
-export function classifyModelFailureKind(reason: string | undefined, detail: string | undefined): ModelFailureClassification | null {
-  const text = `${reason ?? ""} ${detail ?? ""}`;
-  const lower = text.toLowerCase();
-  const shown = detail || reason || "model error";
-  // Quota/credit exhaustion first: providers often report it with a 401/403 or an
-  // "invalid request" wrapper, and the fatal check would burn attempts on it. Waiting may heal it.
-  if (QUOTA_MODEL_FAILURE.some((re) => re.test(lower))) return { kind: "quota", text: shown };
-  if (FATAL_MODEL_FAILURE.some((re) => re.test(lower))) return null;
-  if (/\b429\b/.test(text) && /rate.?limit|throttl|too many requests/i.test(text) && parseRetryAfterMs(text) !== null)
-    return { kind: "quota", text: shown };
-  return TRANSIENT_MODEL_FAILURE.some((re) => re.test(text) || re.test(lower)) ? { kind: "transient", text: shown } : null;
-}
-
-export function isQuotaModelFailure(reason: string | undefined, detail: string | undefined): boolean {
-  return classifyModelFailureKind(reason, detail)?.kind === "quota";
-}
-
-/** Short-transient text for the resume path, or null for fatal and quota (cooldown) failures. */
-export function classifyModelFailure(reason: string | undefined, detail: string | undefined): string | null {
-  const c = classifyModelFailureKind(reason, detail);
-  return c?.kind === "transient" ? c.text : null;
-}
-
-/**
- * Conservative auth-failure match (401/403 status or a credential word tied to invalid/missing/rejected):
- * retrying can never fix a bad API key, so these fail terminally instead of consuming attempts.
- */
-export function isAuthModelFailure(reason: string | undefined, detail: string | undefined): boolean {
-  const lower = `${reason ?? ""} ${detail ?? ""}`.toLowerCase();
-  return [
-    /\b401\b/, /\b403\b/, /unauthori[sz]ed/,
-    /invalid (?:api[_ -]?key|authentication|credentials?)/, /invalid_credential/,
-    /(?:api[_ -]?key|authentication|credentials?) (?:is )?(?:invalid|missing|expired|rejected|incorrect)/,
-    /authentication (?:failed|error)/,
-  ].some((re) => re.test(lower));
 }
 
 // ---- durable shapes -----------------------------------------------------------------
@@ -1300,6 +1212,8 @@ export type ActionInput = Omit<ArchitectAction, "id" | "time">;
 
 export interface RunApi {
   startRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
+  seedRecords(name: string, seeds: Array<{ node: string; summary: string | null; outputFiles: string[] | null; route: string | null; routeReason: string | null; sha: string; defHash: string; usageArchived?: NodeUsage }>, lineage: RunLineage, base?: { baseBranch: string | null; baseCommit: string | null; graphStart: string | null }, dropped?: string[]): Promise<{ ok: true } | { ok: false; error: string }>;
+  continueGraph(source: string, child: string, fromNode?: string): Promise<{ ok: true; seeded: string[]; dropped: string[] } | { ok: false; error: string }>;
   pauseRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
   runView(name: string): Promise<LiveRunState | null>;
   /** Same view, kept current by a document watch: a poll of every graph costs no snapshot read. Optional so fakes without it fall back to runView. */
@@ -2180,6 +2094,7 @@ export function createRunEngine(opts: RunEngineOptions): {
   const notifier = opts.notifier ?? new ServerNotifier({
     readWebhookUrl: () => readNotifyWebhookUrl(notifyStore),
     webhookFetch: notifyFetch,
+    legs: [pushNotifyLeg()],
   });
   function fireNotifyWebhook(payload: NotifyWebhookPayload): void {
     // Legacy lifecycle fires (node-done/node-failed) keep their exact payloads; canonical
@@ -5578,6 +5493,90 @@ Do the work now.`;
       for (const l of locks.values()) l.harness = h;
     },
 
+    async seedRecords(name, seeds, lineage, base, dropped = []) {
+      if ((await readRun(name))?.runTaskId) return { ok: false, error: "the child graph already has a run" };
+      const graph = await readGraph(name);
+      if (!graph) return { ok: false, error: `no such graph "${name}"` };
+      // No seeds matches every tip; a seeded run with nothing to merge is refused instead.
+      const tips = [...new Set(seeds.map((s) => s.sha))];
+      if (!tips.length && seeds.length) return { ok: false, error: "the source run has no usable base commit" };
+      const rootSha = tips[0] ?? base?.graphStart ?? base?.baseCommit;
+      if (!rootSha || !/^[0-9a-f]{40,64}$/.test(rootSha)) return { ok: false, error: "the source run has no usable base commit" };
+      const created: string[] = [];
+      // The doc is committed only after the refs and seeds are complete, and seed refs are undone on a
+      // failure: a later graph of the same name must never inherit them, nor a half-seeded run doc.
+      // The graph branch is merged once all tips exist. Only the refs this call made are discarded.
+      const discard = async () => {
+        for (const ref of created.splice(0)) {
+          const removed = await gitRunner(["update-ref", "-d", ref], projectDir);
+          if (!removed.ok) console.warn(`[graphview] graph "${name}": could not remove ${ref} after a failed continue: ${removed.stderr.trim() || removed.stdout.trim()}`);
+        }
+      };
+      try {
+        for (const seed of seeds) {
+          const branch = `gv/${name}/seed/${seed.node}`;
+          const made = await gitRunner(["branch", "--force", branch, seed.sha], projectDir);
+          if (!made.ok) { await discard(); return { ok: false, error: `could not create seed branch for "${seed.node}": ${made.stderr.trim() || made.stdout.trim()}` }; }
+          created.push(headRef(branch));
+        }
+        // Parallel seeded branches leave sibling work out of any single tip: start the graph branch
+        // from the base and merge every seed tip into it.
+        const started = await ensureGraphBranchAt({ hostRepo: projectDir, graph: name, sha: rootSha, runner: gitRunner });
+        if (!started.ok) { await discard(); return started; }
+        created.push(headRef(started.branch));
+        for (const sha of tips) {
+          const merged = await mergeIntoTarget({ hostRepo: projectDir, head: sha, target: started.branch, runner: gitRunner });
+          if (!merged.ok) { await discard(); return { ok: false, error: `could not seed the graph branch from ${sha.slice(0, 12)}: ${[merged.error, ...merged.conflicted].join("\n")}` }; }
+        }
+        await harness.commit(async (tx) => {
+          const doc = await runDoc(tx, name);
+          if (doc.runTaskId) throw new Error("the child graph already has a run");
+          doc.lineage = plain(lineage);
+          doc.graphBranch = graphBranchOf(name);
+          doc.baseBranch = base?.baseBranch ?? null;
+          doc.baseCommit = base?.baseCommit ?? rootSha;
+          doc.graphStart = rootSha;
+          for (const seed of seeds) {
+            const node = graph.nodes.find((n) => n.id === seed.node);
+            if (!node) continue;
+            const rec = newNodeRec(node);
+            rec.status = "done"; rec.finishedAt = new Date().toISOString(); rec.summary = seed.summary;
+            rec.outputFiles = seed.outputFiles; rec.route = seed.route; rec.routeReason = seed.routeReason;
+            if (seed.usageArchived) rec.usageArchived = plain(seed.usageArchived);
+            rec.acceptedSha = seed.sha; rec.defHash = seed.defHash; rec.branch = `gv/${name}/seed/${seed.node}`;
+            rec.origin = { kind: "continued", graph: lineage.parent!.graph, runId: lineage.parent!.runId, node: seed.node, sha: seed.sha };
+            doc.nodes[seed.node] = rec;
+          }
+          if (dropped.length) doc.notes.push(`Continue seeded ${seeds.length} node(s); dropped after the first incomplete or edited result: ${dropped.join(", ")}.`);
+        }, ctx);
+      } catch (e) {
+        await discard();
+        throw e;
+      }
+      forgetSidebarMiss(name);
+      return { ok: true };
+    },
+
+    async continueGraph(source, child, fromNode) {
+      const sourceGraph = await readGraph(source);
+      const sourceDoc = await readRun(source);
+      if (!sourceGraph || !sourceDoc) return { ok: false, error: "the source graph has no run state" };
+      if (sourceDoc.runId === null) return { ok: false, error: "legacy runs cannot be continued" };
+      if (sourceDoc.status !== "paused" && sourceDoc.status !== "finished") return { ok: false, error: "continue is available for paused or finished source graphs" };
+      const selected = selectSeedSet(sourceGraph, sourceDoc.nodes as Record<string, SeedNodeRecord>, fromNode);
+      if (selected.error) return { ok: false, error: selected.error };
+      const seeds = selected.seeds.map(({ node, rec, sha }) => ({
+        node: node.id, summary: rec.summary ?? null, outputFiles: rec.outputFiles ?? null,
+        route: rec.route ?? null, routeReason: rec.routeReason ?? null, sha,
+        defHash: rec.defHash!, usageArchived: rec.usage ?? rec.usageArchived,
+      }));
+      const seeded = await api.seedRecords(child, seeds, { parent: { graph: source, runId: sourceDoc.runId!, ...(fromNode ? { fromNode } : {}) } }, {
+        baseBranch: sourceDoc.baseBranch, baseCommit: sourceDoc.baseCommit, graphStart: sourceDoc.graphStart,
+      }, selected.dropped);
+      if (!seeded.ok) return seeded;
+      return { ok: true, seeded: seeds.map((s) => s.node), dropped: selected.dropped };
+    },
+
     async startRun(name) {
       forgetSidebarMiss(name);
       const unrunnable = await unrunnableReason(name);
@@ -6282,6 +6281,19 @@ Do the work now.`;
       const removed = Object.keys(doc.nodes).filter((id) => !inGraph.has(id));
       const added = graph.nodes.filter((n) => !doc.nodes[n.id]).map((n) => n.id);
       const changedRoots = new Set<string>();
+      const downgraded: string[] = [];
+      const loops = new Set(backEdges(graph));
+      const reachesFrom = (ancestor: string, id: string): boolean => {
+        if (ancestor === id) return false;
+        const seen = new Set<string>();
+        const visit = (at: string): boolean => {
+          if (at === ancestor) return true;
+          if (seen.has(at)) return false;
+          seen.add(at);
+          return graph.edges.some((e) => !loops.has(e) && e.to === at && visit(e.from));
+        };
+        return visit(id);
+      };
       if (previous) {
         const oldGraph = flattenGraph(previous).graph;
         const oldNodes = new Map(oldGraph.nodes.map((n) => [n.id, n]));
@@ -6318,6 +6330,7 @@ Do the work now.`;
         const d = await runDoc(tx, name);
         d.subgraphs = flattened.subgraphs;
         await removeNodes(tx, d, removed);
+        for (const node of graph.nodes) if (!d.nodes[node.id]) d.nodes[node.id] = newNodeRec(node);
         for (const id of invalidated) {
           const rec = d.nodes[id];
           if (!rec) continue;
@@ -6326,12 +6339,28 @@ Do the work now.`;
           delete d.joins[id];
           for (const item of d.inbox) if (item.node === id && !item.resolved) item.resolved = true;
         }
+        // Repeat until nothing changes: one pass only sees downgrades made earlier in author order,
+        // so with nodes [b, a] and edge a -> b, b would stay done while a is downgraded.
+        let again = true;
+        while (again) {
+          again = false;
+          for (const node of graph.nodes) {
+            const rec = d.nodes[node.id]!;
+            if (rec.status !== "done" || rec.origin?.kind !== "continued") continue;
+            // The run is auto-woken after a downgrade, so a seeded descendant must not be left done: its
+            // rerun ancestor could be merged into the child lane on top of the stale seeded branch.
+            if (seededOutputsCovered(node, rec.outputFiles) && !downgraded.some((id) => reachesFrom(id, node.id))) continue;
+            downgraded.push(node.id);
+            rec.status = "waiting"; rec.finishedAt = null; rec.summary = null; rec.outputFiles = null;
+            rec.route = null; rec.routeReason = null; rec.branch = null; rec.acceptedSha = null; rec.origin = null;
+            again = true;
+          }
+        }
         for (const node of graph.nodes) {
-          const rec = d.nodes[node.id];
-          if (!rec) { d.nodes[node.id] = newNodeRec(node); continue; }
+          const rec = d.nodes[node.id]!;
           if (rec.status === "waiting" && rec.conversationId === null) rec.kind = nodeKind(node); // an edit may change the kind of a node that has not started
         }
-        if (changed && (d.status === "done" || d.status === "attention")) d.status = "running";
+        if ((changed || downgraded.length > 0) && (d.status === "done" || d.status === "attention")) d.status = "running";
       }, ctx);
       // Mounts drive the container file tools' confinement roots: apply the edited graph to running
       // conversations now, not only at their next start (a removed rw mount must stop being writable).
@@ -6343,7 +6372,7 @@ Do the work now.`;
       }
       if (removed.length) await lockFor(name).reconcile(ctx);
       const after = await readRun(name);
-      if (changed && after && ["running"].includes(after.status)) await wakeRun(name);
+      if ((changed || downgraded.length > 0) && after && ["running"].includes(after.status)) await wakeRun(name);
       return { removed, added };
     },
 

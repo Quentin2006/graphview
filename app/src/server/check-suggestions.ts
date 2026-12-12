@@ -21,14 +21,17 @@ export async function suggestCheckCommands(root: string): Promise<string[]> {
   }
   if (names.has("Cargo.toml")) { add("cargo test"); add("cargo clippy -- -D warnings"); }
   if (names.has("go.mod")) { add("go test ./..."); add("go vet ./..."); }
-  if (names.has("pyproject.toml") || names.has("setup.cfg") || names.has("tox.ini")) {
-    const py = ["pyproject.toml", "setup.cfg", "tox.ini"].filter((n) => names.has(n));
+  const pythonMetadata = ["pyproject.toml", "setup.cfg", "setup.py", "requirements.txt", "tox.ini", "pytest.ini", "mypy.ini", ".ruff.toml", "ruff.toml"];
+  if (pythonMetadata.some((n) => names.has(n))) {
+    const py = ["pyproject.toml", "setup.cfg", "tox.ini", "pytest.ini", "mypy.ini", ".ruff.toml", "ruff.toml"].filter((n) => names.has(n));
     const text = (await Promise.all(py.map(read))).join("\n");
-    if (/pytest|\[tool\.pytest|\[pytest\]/i.test(text) || names.has("tox.ini")) add("pytest");
-    if (/ruff/i.test(text)) add("ruff check .");
-    if (/mypy/i.test(text)) add("mypy .");
+    if (/pytest|\[tool\.pytest|\[pytest\]/i.test(text) || ["tox.ini", "pytest.ini", "setup.py", "requirements.txt"].some((n) => names.has(n))) add("pytest");
+    if (/ruff/i.test(text) || names.has(".ruff.toml") || names.has("ruff.toml")) add("ruff check .");
+    if (/mypy/i.test(text) || names.has("mypy.ini")) add("mypy .");
   }
-  if (names.has("build.gradle") || names.has("build.gradle.kts") || names.has("gradlew")) add("./gradlew test");
-  if (names.has("pom.xml") || names.has("mvnw")) add("./mvnw test");
+  if (names.has("gradlew")) add("./gradlew test");
+  else if (names.has("build.gradle") || names.has("build.gradle.kts")) add("gradle test");
+  if (names.has("mvnw")) add("./mvnw test");
+  else if (names.has("pom.xml")) add("mvn test");
   return suggestions;
 }

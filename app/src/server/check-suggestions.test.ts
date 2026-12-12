@@ -13,9 +13,16 @@ async function fixture(files: Record<string, string>) {
 afterEach(async () => { await Promise.all(roots.splice(0).map((p) => rm(p, { recursive: true, force: true }))); });
 
 describe("suggestCheckCommands", () => {
-  it("uses package scripts and honors the detected lockfile", async () => {
-    const dir = await fixture({ "package.json": JSON.stringify({ scripts: { test: "vitest", typecheck: "tsc", lint: "eslint .", build: "vite build" } }), "pnpm-lock.yaml": "" });
-    expect(await suggestCheckCommands(dir)).toEqual(["pnpm run test", "pnpm run typecheck", "pnpm run lint", "pnpm run build"]);
+  it("selects npm, yarn, bun, and pnpm from their lockfiles", async () => {
+    const pkg = JSON.stringify({ scripts: { test: "vitest" } });
+    for (const [lock, manager] of [["package-lock.json", "npm"], ["yarn.lock", "yarn"], ["bun.lock", "bun"], ["bun.lockb", "bun"], ["pnpm-lock.yaml", "pnpm"]]) {
+      const dir = await fixture({ "package.json": pkg, [lock]: "" });
+      expect(await suggestCheckCommands(dir), lock).toEqual([`${manager} run test`]);
+    }
+  });
+  it("ignores malformed package metadata and empty projects", async () => {
+    expect(await suggestCheckCommands(await fixture({ "package.json": "{" }))).toEqual([]);
+    expect(await suggestCheckCommands(await fixture({}))).toEqual([]);
   });
   it("detects common Make, Rust, Go, Python, Gradle and Maven checks", async () => {
     const cases: Array<[Record<string, string>, string[]]> = [
@@ -23,8 +30,17 @@ describe("suggestCheckCommands", () => {
       [{ "Cargo.toml": "" }, ["cargo test", "cargo clippy -- -D warnings"]],
       [{ "go.mod": "module example.invalid/x" }, ["go test ./...", "go vet ./..."]],
       [{ "pyproject.toml": "[tool.pytest]\n[tool.ruff]\n[tool.mypy]" }, ["pytest", "ruff check .", "mypy ."]],
-      [{ "build.gradle.kts": "" }, ["./gradlew test"]],
-      [{ "pom.xml": "" }, ["./mvnw test"]],
+      [{ "pytest.ini": "[pytest]" }, ["pytest"]],
+      [{ "mypy.ini": "[mypy]" }, ["mypy ."]],
+      [{ ".ruff.toml": "" }, ["ruff check ."]],
+      [{ "ruff.toml": "" }, ["ruff check ."]],
+      [{ "setup.py": "" }, ["pytest"]],
+      [{ "requirements.txt": "" }, ["pytest"]],
+      [{ "tox.ini": "" }, ["pytest"]],
+      [{ "build.gradle.kts": "" }, ["gradle test"]],
+      [{ "gradlew": "", "build.gradle": "" }, ["./gradlew test"]],
+      [{ "pom.xml": "" }, ["mvn test"]],
+      [{ "mvnw": "", "pom.xml": "" }, ["./mvnw test"]],
     ];
     for (const [files, expected] of cases) expect(await suggestCheckCommands(await fixture(files))).toEqual(expected);
   });

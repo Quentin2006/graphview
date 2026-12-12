@@ -43,7 +43,7 @@ jobs:
           stage="$RUNNER_TEMP/graphview-package"
           project="$stage/project"
           mkdir -p "$stage/app" "$project"
-          cp -a app/dist app/src app/package.json app/package-lock.json "$stage/app/"
+          cp -a app/dist app/src app/skills app/library app/docker app/package.json app/package-lock.json "$stage/app/"
           cat > "$stage/README.txt" <<'EOF'
           Graphview packaged build
 
@@ -75,6 +75,12 @@ jobs:
           done
           test -s "$RUNNER_TEMP/package-response.html"
           grep -qi '<html' "$RUNNER_TEMP/package-response.html"
+          # Built-in assets resolve next to the server modules; a missing dir reads as empty.
+          test -s docker/Dockerfile
+          curl --fail --silent http://127.0.0.1:4317/api/skills -o "$RUNNER_TEMP/package-skills.json"
+          grep -q 'graphview-architect' "$RUNNER_TEMP/package-skills.json"
+          curl --fail --silent http://127.0.0.1:4317/api/library -o "$RUNNER_TEMP/package-library.json"
+          grep -q 'linear-handoff' "$RUNNER_TEMP/package-library.json"
       - name: Upload package and SHA-256 checksum
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

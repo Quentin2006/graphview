@@ -453,6 +453,47 @@ describe("lane engine", () => {
     expect(JSON.stringify(entries)).not.toContain(A);
   }, 90_000);
 
+  it("redacts a secret from a clean join's delivery failure handed to the resolver", async () => {
+    const A = "sk-test-EXAMPLE-deliver-121212";
+    const realGit = gitflow.systemGitRunner;
+    let failed = false;
+    vi.spyOn(gitflow, "systemGitRunner").mockImplementation(async (args, cwd, env, opts) => {
+      // Fail only the join lane's publish fetch (fetchToHost) once, with the secret in stderr:
+      // that error reaches cleanJoinFinish as delivered.error, an unredacted return pre-fix.
+      if (!failed && args[0] === "fetch" && args.includes("--atomic") && args.join(" ").includes("/l/join")) {
+        failed = true;
+        return { ok: false, code: 128, stdout: "", stderr: `fatal: cannot fetch ${A}` };
+      }
+      return realGit(args, cwd, env, opts);
+    });
+    const fake = await setup({ name: "g", goal: "join delivery secret", version: 1,
+      edges: [{ from: "root", to: "left", label: "left", fork: true }, { from: "root", to: "right", label: "right", fork: true },
+        { from: "left", to: "join", label: "join" }, { from: "right", to: "join", label: "join2" }],
+      nodes: [
+        node("root", "WRITE root.txt|root; SUBMIT", ["root.txt"]),
+        node("left", "WRITE left.txt|L; SUBMIT", ["left.txt"]),
+        node("right", "WRITE right.txt|R; SUBMIT", ["right.txt"]),
+        node("join", "WRITE joined.txt|J; SUBMIT", [], {
+          kind: "join", join: { mode: "merge-all" },
+          output: { files: [], summary: true, check: "true" },
+        }),
+      ] });
+    void fake;
+    setSecret(dir, "A_ONLY", A);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(failed).toBe(true);
+    expect(done.nodes.join.status).toBe("done");
+    expect(done.nodes.join.conversationId).not.toBeNull();
+    const entries = await withStoredRun(async (harness) => {
+      const conv = await harness.conversation(done.nodes.join.conversationId! as never, BACKGROUND_CONTEXT);
+      const page = await conv!.entries({} as any, 100, undefined, BACKGROUND_CONTEXT);
+      return page.items as unknown[];
+    });
+    expect(JSON.stringify(entries)).not.toContain(A);
+    expect(JSON.stringify(entries)).toContain("[redacted]");
+  }, 90_000);
+
   it("redacts a held command and the stored last command at the write site", async () => {
     const A = "sk-test-EXAMPLE-held-777777";
     await setup({ name: "g", goal: "held secret", version: 1, edges: [], nodes: [
@@ -465,6 +506,22 @@ describe("lane engine", () => {
     const stored = (await storedRun("g"))!;
     expect(stored.nodes.h!.lastCommand).toBeTruthy();
     expect(stored.nodes.h!.lastCommand).not.toContain(A);
+    expect(JSON.stringify(stored.inbox)).not.toContain(A);
+  }, 90_000);
+
+  it("redacts a secret from an Architect notice in the stored inbox", async () => {
+    const A = "sk-test-EXAMPLE-notice-999999";
+    await setup({ name: "g", goal: "notice secret", version: 1, edges: [], nodes: [
+      node("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]),
+    ] });
+    setSecret(dir, "A_ONLY", A);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("node a exists", async () => (await view("g"))?.nodes.a);
+    expect(await engine!.run.notifyUser("g", "a", `heads up: ${A}`)).toMatchObject({ ok: true, node: "a" });
+    // The stored doc, not only the redacted view/push, never carries the literal.
+    const stored = (await storedRun("g"))!;
+    const notice = stored.inbox.find((i) => i.reason === "architect-notice");
+    expect(notice?.text).toBe("heads up: [redacted]");
     expect(JSON.stringify(stored.inbox)).not.toContain(A);
   }, 90_000);
 

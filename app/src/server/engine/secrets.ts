@@ -233,7 +233,9 @@ function encodings(value: string): string[] {
     forms.add(url);
     forms.add(url.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase()));
   } catch { /* lone surrogates: raw still covers it */ }
-  forms.add(Buffer.from(value, "utf8").toString("hex"));
+  const hex = Buffer.from(value, "utf8").toString("hex");
+  forms.add(hex);
+  forms.add(hex.toUpperCase());
   forms.add(value.split("").map((c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`).join(""));
   // A shell pipeline rarely base64-encodes the bare value: `echo $TOKEN | base64` includes the
   // newline, and context (`Bearer <value>`, `user:<value>`) changes the whole blob. The trailing

@@ -4462,7 +4462,9 @@ export function createRunEngine(opts: RunEngineOptions): {
         await raiseNode(name, node.id, "conflict", delivered.error, rec.seq);
         return null;
       }
-      return delivered.error;
+      // Same contract as the check-failure return above: this string becomes the resolver's
+      // first message and is stored, so it may only leave here in redacted form.
+      return redactKnownSecretValues(delivered.error);
     }
     const materialization = await materializationFor(name, node.id, { summary: joinSummary(state), files: validated.files, picked: state.picked ?? null });
     const captured = await outputEvidence(rec.workspaceDir ?? projectDir, validated.files);
@@ -7274,10 +7276,12 @@ Do the work now.`;
         for (const item of d.inbox) if (item.kind === "raise" && !item.resolved && item.node === target && item.to === "architect") item.to = "user";
         noticeId = `notice-${randomUUID()}`;
         noticeStatus = d.nodes[target]?.status;
-        d.inbox = [...d.inbox, {
+        // Through pushInbox, the redacting choke point: the stored notice must not carry a
+        // secret the model copied into its message (the push below is scrubbed separately).
+        pushInbox(d, {
           id: noticeId, kind: "raise", node: target, conversationId: d.nodes[target]?.conversationId ?? 0,
           taskId: null, reason: "architect-notice", text: message, resolved: false, to: "user",
-        }];
+        });
       }, ctx);
       // The inbox item landed: this is the needs-you fire point (spawn-and-forget).
       void firePushEvent(pushEvent({

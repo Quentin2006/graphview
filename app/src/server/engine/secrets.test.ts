@@ -155,7 +155,7 @@ describe("known-secret redaction", () => {
     expect(out.match(/\[redacted\]/g)?.length).toBeGreaterThanOrEqual(5);
   });
 
-  it("scrubs newline, unpadded and embedded base64, hex, lowercase URL and unicode escapes", () => {
+  it("scrubs newline, unpadded and embedded base64, hex (both cases), lowercase URL and unicode escapes", () => {
     const SHORT = "abcd";
     setSecret(projectDir, "TOKEN", VALUE);
     setSecret(projectDir, "SHORT", SHORT);
@@ -166,6 +166,7 @@ describe("known-secret redaction", () => {
       b64(`Bearer ${VALUE}`), // a secret inside a larger encoded string
       Buffer.from(`user:${VALUE}`, "utf8").toString("base64url"),
       Buffer.from(VALUE, "utf8").toString("hex"),
+      Buffer.from(VALUE, "utf8").toString("hex").toUpperCase(),
       encodeURIComponent(VALUE).replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase()),
       VALUE.split("").map((c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`).join(""),
       Buffer.from(SHORT, "utf8").toString("base64url"), // a short value's 6-char encoding

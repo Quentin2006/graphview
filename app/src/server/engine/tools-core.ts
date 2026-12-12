@@ -27,6 +27,7 @@ import { runSettings } from "./settings.ts";
 import type { Materialization } from "./fingerprint.ts";
 import { MAX_CHECKS, outputEvidence, outputTail } from "./evidence.ts";
 import { redactSecrets } from "../export.ts";
+import { redactKnownSecretValues } from "./secrets.ts";
 
 /** What a core returns: the text to hand back to the model, or the signal keys to park on. */
 export type ToolResult = { text: string; isError?: boolean } | { park: unknown[] };
@@ -240,7 +241,9 @@ export class NodeToolService {
         return text("This submission is no longer active.", true);
       if (r.route !== null) return text(`Already recorded route ${r.route}. Stop here.`);
       r.route = route;
-      r.routeReason = args.reason;
+      // Stored verbatim this outlives every redacted read and flows into handoffs: scrub at the
+      // write, like submit summaries in markDone.
+      r.routeReason = redactKnownSecretValues(String(args.reason));
       return text(`Accepted route ${route}. Stop here.`);
     }, context);
   }

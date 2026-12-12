@@ -4908,8 +4908,9 @@ Do the work now.`;
       if (doc.nodes[joinId]?.status !== "done") continue;
       const attempts = info.nodes.filter((n) => n !== joinId);
       // A retried attempt is live again: keep its lane until it settles, even though the
-      // already-published race join is done.
-      if (attempts.some((a) => !["done", "failed", "skipped"].includes(doc.nodes[a]?.status ?? ""))) continue;
+      // already-published race join is done. A needs-user (max-attempts) loser already counts
+      // as settled for the join (raceSettled), so it must not strand its lane here either.
+      if (attempts.some((a) => !["done", "failed", "skipped", "needs-user"].includes(doc.nodes[a]?.status ?? ""))) continue;
       for (const a of attempts) {
         const rec = doc.nodes[a];
         if (!rec) continue;

@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { Graph, GraphNode } from "../shared/types.ts";
-import type { LiveInboxItem, NodeUsage } from "../shared/runstate.ts";
+import { maxAttemptRaiseIds, type LiveInboxItem, type LiveRunState, type NodeUsage } from "../shared/runstate.ts";
 import { nodeKind, analyzeWorkspaces } from "../shared/validate.ts";
 import { askOptionsFor, attemptLabel, branchTint, conditionChoice, conditionRouteEdges, conditionRoutesLabel, edgeStroke, formatTokenCount, hasExtraCardLine, joinModeLabel, kindCardDetail, kindGlyph, kindLabel, loopPassLabel, milestoneSpecLabel, outputTail, ownerNodeId, panelInbox, parseCommitRequest, pickByLabel, pickQuestionOptions, questionOptions, routeEdgeState, routeEdgeStyle, shortFileLabel, shortHash, usageAmountLabel, usageLabel, usageTitle } from "./kinds.ts";
-import { displayStatus, finishedCount, isFinishedStatus, ST } from "./status.ts";
+import { displayStatus, finishedCount, heldByArchitect, isFinishedStatus, ST } from "./status.ts";
 
 const n = (extra: Partial<GraphNode> = {}): GraphNode => ({
   id: "x", title: "X", prompt: "", input: { files: [] }, output: { files: [], summary: true }, ...extra,
@@ -44,6 +44,37 @@ describe("kind helpers", () => {
     expect(ownerNodeId(graph, "work--r2")).toBe("work");
     expect(ownerNodeId(graph, "work--racejoin")).toBe("work");
     expect(ownerNodeId(graph, "other")).toBeUndefined();
+  });
+
+  it("resolves race attempt ids through the rollup for max-attempts stops and held-by-architect", () => {
+    // Live nodes are rollup-keyed: "work" is done (join published) while its r2 attempt sits needs-user.
+    const nodes: LiveRunState["nodes"] = {
+      work: {
+        status: "done", conversationId: null,
+        race: {
+          attempts: [
+            { id: "work--r1", status: "failed", checkPassed: false },
+            { id: "work--r2", status: "needs-user", checkPassed: false },
+          ],
+          picked: "work--r2",
+        },
+      },
+    };
+    const raise = (id: string, node: string, extra: Partial<LiveInboxItem> = {}): LiveInboxItem =>
+      ({ id, kind: "raise", node, conversationId: 1, taskId: null, text: id, reason: "max-attempts", ...extra });
+    const inbox: LiveInboxItem[] = [
+      raise("raise-r2", "work--r2"),
+      raise("raise-r1", "work--r1"),
+      raise("raise-join", "work--racejoin"),
+      raise("raise-arch", "work--r2", { to: "architect" }),
+      raise("raise-done", "work--r2", { resolved: true }),
+    ];
+    const run: LiveRunState = { status: "done", nodes, inbox };
+    // Only the needs-user attempt counts as a stopped node, not the failed attempt, the done join, or an architect-held raise.
+    expect(maxAttemptRaiseIds(run)).toEqual(["raise-r2"]);
+    // Canvas checks design ids: both the attempt's and the join's architect-held raises land on "work".
+    expect([...heldByArchitect(inbox, nodes)]).toEqual(["work"]);
+    expect([...heldByArchitect([raise("raise-join-arch", "work--racejoin", { to: "architect" })], nodes)]).toEqual(["work"]);
   });
 
   it("condition card lists route names and reserves a detail line", () => {

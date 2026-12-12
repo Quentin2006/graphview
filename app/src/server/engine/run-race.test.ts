@@ -32,6 +32,8 @@ async function until<T>(what: string, fn: () => Promise<T | undefined | null | f
 let attemptContents: Record<string, string> = {};
 /** Attempt suffix that submits without its declared output, to park it on a contract raise. */
 let attemptSkipOutput: string | null = null;
+/** Attempt suffix that ends its session without submitting, burning its attempts to needs-user. */
+let attemptNoSubmit: string | null = null;
 
 function raceModels() {
   const faux = fauxProvider();
@@ -63,6 +65,7 @@ function raceModels() {
     const nodeId = /Node "([^"]+)"/.exec(both)?.[1] ?? "node";
     const outputs = outputsOf(first);
     const suffix = /--(r\d+)$/.exec(nodeId)?.[1];
+    if (suffix && suffix === attemptNoSubmit) return fauxAssistantMessage("I did not submit.");
     if (toolResults.length < outputs.length) {
       const path = outputs[toolResults.length]!;
       // The designated attempt writes elsewhere, so its declared output is missing at submit time.
@@ -89,6 +92,7 @@ beforeEach(() => {
   resetPodmanCache();
   attemptContents = {};
   attemptSkipOutput = null;
+  attemptNoSubmit = null;
   dataDir = mkdtempSync(join(tmpdir(), "graphview-race-data-"));
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
 });
@@ -258,6 +262,22 @@ describe("race (best-of-N) runs", () => {
     expect(again.status).toBe("done");
     expect(again.nodes.work.race?.picked).toBe("work--r3");
     expect(mainFile("out.txt").trim()).toBe("ok");
+    expect(git("for-each-ref", "--format=%(refname)", "refs/graphview/gv/g/f/")).toBe("");
+  }, 180_000);
+
+  it("cleans up every lane after a max-attempts (needs-user) loser while another attempt wins", async () => {
+    attemptContents = { r2: "ok", r3: "bad" };
+    attemptNoSubmit = "r1";
+    setRunSettings({ ...runSettings(), maxAttempts: 1 });
+    await setup(raceGraph("grep -qx ok out.txt"));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const v = await waitDone("g");
+    expect(v.status).toBe("done");
+    expect(v.nodes.work.race?.picked).toBe("work--r2");
+    expect(v.nodes.work.race?.attempts.map((a) => a.status)).toEqual(["needs-user", "done", "failed"]);
+    // The needs-user loser settled the join, so its lane is cleaned like every other attempt's.
+    for (const a of v.nodes.work.race!.attempts) expect(existsSync(a.workspaceDir!)).toBe(false);
+    expect(git("branch", "--list", "gv/g/f/work--r*")).toBe("");
     expect(git("for-each-ref", "--format=%(refname)", "refs/graphview/gv/g/f/")).toBe("");
   }, 180_000);
 });

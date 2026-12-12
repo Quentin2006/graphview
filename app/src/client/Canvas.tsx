@@ -253,7 +253,7 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
   const loops = useMemo(() => inDiff ? diffBackEdges(current!, proposed!, shown) : backEdges(shown), [inDiff, current, proposed, shown]);
   const loopIndices = useMemo(() => new Map(loops.map((edge, index) => [edge, index])), [loops]);
   const decorations = useMemo(() => new Map(changes?.nodes.map((n) => [n.id, nodeDecoration(n)])), [changes]);
-  const architectHeld = heldByArchitect(live?.inbox);
+  const architectHeld = heldByArchitect(live?.inbox, live?.nodes);
   // Workspace line only on the lane root: first node per workspace in topo order.
   const laneRoots = useMemo(() => laneRootIds(shown.nodes, shown.edges, loopIndices, workspaces?.workspaceOf ?? {}),
     [shown, loopIndices, workspaces]);

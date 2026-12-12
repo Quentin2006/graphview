@@ -88,11 +88,12 @@ const allKindsGraph = {
     node({ id: "start" }),
     node({ id: "gate", kind: "condition", prompt: "", input: { files: ["a.md"] },
       output: { files: [], summary: true },
-      condition: { routes: [{ name: "yes-route", description: "yes" }, { name: "no-route", description: "no" }], default: "yes-route" } }),
+      condition: { routes: [{ name: "yes-route", description: "yes", when: { exitCode: 0 } }, { name: "no-route", description: "no", when: { matches: "no" } }], default: "yes-route" } }),
     node({ id: "left", input: { files: ["a.md"] }, output: { files: ["left.md"], summary: true }, mounts: [{ path: "/tmp/example-data", mode: "ro", why: "needs the example dataDir" }] }),
     node({ id: "right", input: { files: ["a.md"] }, output: { files: ["right.md"], summary: true } }),
     node({ id: "merge", kind: "join", prompt: "", input: { files: [] }, output: { files: [], summary: true }, join: { mode: "pick-one", pickBy: "agent", criteria: "smallest diff" } }),
     node({ id: "review", kind: "milestone", prompt: "", input: { files: [] }, output: { files: [], summary: true } }),
+    node({ id: "lint", kind: "task", prompt: "", input: { files: [] }, output: { files: [], summary: true }, task: { command: "npm test" } }),
   ],
   edges: [
     { from: "start", to: "gate", label: "x" },
@@ -112,13 +113,13 @@ describe("JSON schemas vs code", () => {
   it("graph schema lists exactly the node kinds in validate.ts/types.ts", () => {
     const kindSchema = graphSchema.$defs.node.properties.kind;
     const kinds = kindSchema.anyOf[0].enum;
-    expect(kinds).toEqual(["agent", "condition", "join", "milestone", "subgraph"]);
+    expect(kinds).toEqual(["agent", "condition", "join", "milestone", "subgraph", "task"]);
     // Extension kinds stay permissive: namespaced ids are validated by parseExtKind, not enumerated here.
     expect(kindSchema.anyOf[1].pattern).toContain("^ext:");
     const validate = src("./validate.ts");
     for (const k of kinds) expect(validate).toContain(`"${k}"`);
     expect(src("./types.ts")).toContain(`export type NodeKind = ${kinds.map((k: string) => `"${k}"`).join(" | ")}`);
-    expect(src("./validate.ts")).toContain('kind must be one of "agent", "condition", "join", "milestone", "subgraph"');
+    expect(src("./validate.ts")).toContain('kind must be one of "agent", "condition", "join", "milestone", "subgraph", "task"');
   });
 
   it("accepts an extension kind with config and a graph extension pin", () => {

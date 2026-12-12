@@ -108,6 +108,7 @@ const SHAPES: Record<NodeKind, NodeShape> = {
   join: "funnel",
   milestone: "flag",
   subgraph: "square",
+  task: "square",
 };
 
 export function nodeShape(kind: NodeKindId | GraphNode): NodeShape {

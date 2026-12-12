@@ -16,7 +16,7 @@ export interface OutputContract {
   check?: string | null;
 }
 
-export type NodeKind = "agent" | "condition" | "join" | "milestone" | "subgraph";
+export type NodeKind = "agent" | "condition" | "join" | "milestone" | "subgraph" | "task";
 
 /** One way out of a subgraph node: a child node (optionally through one of its condition routes). */
 export interface SubgraphExit {
@@ -42,14 +42,50 @@ export interface ConditionRoute {
   name: string;
   /** Shown to an upstream agent so it knows when to pick this route. */
   description: string;
+  /**
+   * Deterministic predicate: when every route of the condition has one, the engine picks the
+   * first matching route with no LLM. Fields are ANDed; each is tested against direct upstream nodes.
+   */
+  when?: RoutePredicate;
+}
+
+/** A jq-like lookup into an upstream JSON file: `path` is dot segments with optional [index]. */
+export interface RouteJsonPredicate {
+  /** Repo-relative file in this condition's workspace (upstream outputs are merged into it). */
+  file: string;
+  /** e.g. "status" or "tests[0].ok". */
+  path: string;
+  /** Expected value (deep equal). Omitted means "the value exists and is not false/null/0/empty". */
+  equals?: unknown;
+}
+
+/** Deterministic route predicate, evaluated by the engine against direct upstream nodes. */
+export interface RoutePredicate {
+  /** Matches when any direct upstream node finished with this exit code. */
+  exitCode?: number;
+  /** ECMAScript regex tested against upstream summaries and output file paths. */
+  matches?: string;
+  /** JSON value check in a file from this condition's workspace. */
+  json?: RouteJsonPredicate;
 }
 
 /** Routing rules for a condition node. The route is chosen by the agent that ends the conversation with submit_route. */
 export interface ConditionSpec {
   /** At least two routes. */
   routes: ConditionRoute[];
-  /** Name of one of the routes, used when no route is chosen. */
+  /** Name of one of the routes, used when no route is chosen (or no predicate matches). */
   default?: string;
+}
+
+/** A deterministic node: runs one shell command with no LLM conversation. */
+export interface TaskSpec {
+  /** Shell command run in the node's lane workspace. */
+  command: string;
+  /**
+   * When true, a non-zero exit still completes the node (with its exit code recorded) so a
+   * downstream predicate condition can route on it. Default false: non-zero is a retryable failure.
+   */
+  continueOnError?: boolean;
 }
 
 export interface JoinSpec {
@@ -93,7 +129,7 @@ export type Isolation = "container" | "host";
 export interface GraphNode {
   id: string;
   title: string;
-  /** Required by the type; use "" for join/milestone nodes that need no prompt (join: resolver/picker guidance; milestone: review guidance). */
+  /** Required by the type; use "" for join/milestone/task nodes that need no prompt (join: resolver/picker guidance; milestone: review guidance; task: the command is the work). */
   prompt: string;
   input: InputContract;
   output: OutputContract;
@@ -109,6 +145,8 @@ export interface GraphNode {
   condition?: ConditionSpec;
   /** Required on subgraph nodes, forbidden elsewhere. */
   subgraph?: SubgraphSpec;
+  /** Required on task nodes, forbidden elsewhere. */
+  task?: TaskSpec;
   /** Extra skills for this node, on top of the default skills. Agent, condition and join nodes; at most 20 distinct names. */
   skills?: string[];
   /** Default "container". Agent nodes only. */

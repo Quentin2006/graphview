@@ -76,7 +76,7 @@ function cleanDraft(draft: GraphNode, orig?: GraphNode): GraphNode {
   if (kind === "condition") {
     delete d.output.check;
     if (d.condition) d.condition = {
-      routes: (Array.isArray(d.condition.routes) ? d.condition.routes : []).map((r) => ({ name: r?.name ?? "", description: r?.description ?? "" })),
+      routes: (Array.isArray(d.condition.routes) ? d.condition.routes : []).map((r) => ({ name: r?.name ?? "", description: r?.description ?? "", ...(r?.when ? { when: r.when } : {}) })),
       ...(d.condition.default ? { default: d.condition.default } : {}),
     };
   }

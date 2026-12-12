@@ -25,10 +25,11 @@ A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate
 | `output.files` | `string[]` | no | Output contract globs; declared `check` commands see them pre-submission |
 | `output.summary` | boolean | **yes** | Must be `true` |
 | `output.check` | string \| null | no | Shell command run before `submit_output` accepts result |
-| `kind` | `"agent"\|"condition"\|"join"\|"milestone"\|"subgraph"` | no | Default `"agent"` when omitted |
+| `kind` | `"agent"\|"condition"\|"join"\|"milestone"\|"subgraph"\|"task"` | no | Default `"agent"` when omitted |
 | `model` | string | no | Per-node model override; falls back to graph then engine default |
 | `join` | JoinSpec | cond. yes | Required on join nodes |
 | `condition` | ConditionSpec | cond. yes | Required on condition nodes |
+| `task` | TaskSpec | cond. yes | Required on task nodes |
 | `skills` | `string[]` | no | Extra skill slugs for this node's conversation |
 | `isolation` | `"host"\|"container"` | no | **Agent nodes only**; default `"container"` |
 | `mounts` | `NodeMount[]` | no | **Agent and join nodes only**; host-path binds for container mode; see NodeMount below |
@@ -64,11 +65,36 @@ Condition spec:
 ```jsonc
 "condition": {
   "routes": [{ "name": string,   // ^[a-z0-9][a-z0-9-]{0,31}$; 2+ required; unique
-                "description": string }],
-  "default": string?   // route name; used only if LLM omits a route
+                "description": string,
+                "when": {       // optional; see predicate routes below
+                  "exitCode": integer,
+                  "matches": string,          // ECMAScript regex
+                  "json": { "file": string, "path": string, "equals": any }
+                } }],
+  "default": string?   // route name; used when the LLM (or every predicate) chooses nothing
 }
 ```
-Invariants: `output.files` must be `[]`. Every outgoing edge from a condition carries a `route` field matching one route name. A condition always has at least one incoming edge from an agent or another condition.
+Invariants: `output.files` must be `[]`. Every outgoing edge from a condition carries a `route` field matching one route name. A condition always has at least one incoming edge from an agent, another condition, a subgraph or a task.
+
+**Predicate routes (no LLM).** When **every** route has a `when` predicate the condition is deterministic: the engine picks the first matching route and never starts a conversation (`conversationId` stays null). A condition with some predicated and some plain routes is rejected. Each predicate field is ANDed, and each is tested against the condition's **direct upstream nodes** and its own lane workspace:
+
+- `exitCode`: matches when any direct upstream node finished with that code (task nodes record one).
+- `matches`: ECMAScript regex tested against the upstream summaries and output file paths joined by newlines.
+- `json`: reads `file` (repo-relative, in this condition's workspace, where upstream outputs have been merged), walks `path` (`a.b[0].c`) and compares it to `equals` (deep equal). Without `equals` the value must simply be truthy.
+
+If no predicate matches, `default` is used; with no default the condition fails (its downstream paths are skipped). The chosen route and the matching reason are recorded on the run (`route`, `routeReason`).
+
+#### Task node (deterministic, no LLM)
+
+Runs one shell command in its lane with **no LLM conversation** (`conversationId` stays null):
+```jsonc
+"task": { "command": string, "continueOnError": boolean? }   // default false
+```
+- The command runs in the node's lane workspace (container isolation by default, like an agent; host in tests/host mode, where the usual command classification applies).
+- Exit 0: the declared `output.files` are validated, the lane work is committed and published, and the node is done. Its summary is `exit 0` plus the command's output tail, and its exit code is recorded on the run.
+- Non-zero exit: a retryable failure (the attempt counter applies) unless `continueOnError` is true, in which case the node completes with that exit code so a downstream predicate condition can route on it.
+- `output.check`, `model`, `skills`, mounts and egress are not allowed on a task; the command's exit code is the check.
+- The scheduler waits for the command (bounded by `checkTimeoutSec`), and a crash mid-command re-runs it on the next pass (at-least-once).
 
 #### Join node
 
@@ -111,11 +137,12 @@ Reviews the completed graph branch against the base, then opens/updates the grap
 | Kind | Conversation | Tool model | Finishes with | Special |
 |---|---|---|---|---|
 | `agent` (default) | Yes | Read-write lane | `submit_output(files, summary)` | Normal lifecycle |
-| `condition` | Yes | Read-only default | `submit_route(route, reason)` | Pure routing; no files |
+| `condition` | Yes, or none with predicates | Read-only default | `submit_route(route, reason)` | Pure routing; no files |
 | `join` | Yes (if conflict/pick) | Read-write merged | `submit_output(files, summary)` | Git merge; resolver |
 | `milestone` | Yes | Read-only diff | `submit_output([], summary, verdict)` | Opens graph PR; raises on drift |
+| `task` | **No** | One shell command | exit code | Deterministic; records exit code |
 
-Canvas: agents = rounded rect, conditions = hexagon, joins = funnel, milestones = flag. Engine paints `route` labels on condition edges and branch twigs on fork edges.
+Canvas: agents = rounded rect, conditions = hexagon, joins = funnel, milestones = flag, tasks = square. Engine paints `route` labels on condition edges and branch twigs on fork edges.
 
 ---
 
@@ -287,6 +314,8 @@ Legacy notes appear in canvas metadata panel; run button disabled for legacy gra
 | Linear pipeline | Chain of agent nodes, plain edges |
 | Parallel work | Fork from agent → multiple agents → join |
 | Branch selection | Agent → condition (routes) → branching agents |
+| Deterministic gate | Task (or agent) → condition whose routes all have `when` predicates |
+| Run a command | Task node (`task.command`), optionally `continueOnError` before a predicate gate |
 | Iteration / feedback | Condition route back to ancestor inside same fork scope |
 | Final review + PR | Milestone on main tree after all leaf nodes |
 | Gate before PR | Condition with `approved`/`changes` routes feeding milestone or another condition |

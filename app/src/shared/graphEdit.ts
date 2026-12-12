@@ -48,6 +48,7 @@ export function minimalNode(kind: NodeKind, id: string): GraphNode {
       },
     };
   if (kind === "join") return { ...node, join: { mode: "merge-all" } };
+  if (kind === "task") return { ...node, task: { command: `echo "${id}"` } };
   if (kind === "subgraph") {
     const child = minimalNode("agent", "step");
     return {

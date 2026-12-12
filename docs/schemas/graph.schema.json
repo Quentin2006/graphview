@@ -43,7 +43,7 @@
         "model": { "type": "string" },
         "kind": {
           "anyOf": [
-            { "enum": ["agent", "condition", "join", "milestone", "subgraph"] },
+            { "enum": ["agent", "condition", "join", "milestone", "subgraph", "task"] },
             { "type": "string", "pattern": "^ext:[a-z0-9][a-z0-9-]{0,63}:[a-z0-9][a-z0-9-]{0,31}$" }
           ],
           "description": "Missing means agent. An extension kind is namespaced ext:<extId>:<kindName> and must be declared by an installed extension (validator rule)."
@@ -55,6 +55,7 @@
         "join": { "$ref": "#/$defs/joinSpec" },
         "condition": { "$ref": "#/$defs/conditionSpec" },
         "subgraph": { "$ref": "#/$defs/subgraphSpec" },
+        "task": { "$ref": "#/$defs/taskSpec" },
         "skills": {
           "type": "array",
           "maxItems": 20,
@@ -79,7 +80,7 @@
               "prompt": { "type": "string", "pattern": "\\S" },
               "output": { "type": "object", "required": ["files", "summary"], "properties": { "files": { "type": "array", "minItems": 1 } } }
             },
-            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["subgraph"] }] }
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["subgraph"] }, { "required": ["task"] }] }
           }
         },
         {
@@ -94,14 +95,14 @@
                 ]
               }
             },
-            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["egress"] }, { "required": ["skills"] }, { "required": ["subgraph"] }] }
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["egress"] }, { "required": ["skills"] }, { "required": ["subgraph"] }, { "required": ["task"] }] }
           }
         },
         {
           "if": { "properties": { "kind": { "const": "join" } }, "required": ["kind"] },
           "then": {
             "description": "join is optional here, matching validate.ts: when omitted the runtime defaults to {\"mode\":\"merge-all\"}. When present it must satisfy joinSpec.",
-            "not": { "anyOf": [{ "required": ["condition"] }, { "required": ["isolation"] }, { "required": ["subgraph"] }] }
+            "not": { "anyOf": [{ "required": ["condition"] }, { "required": ["isolation"] }, { "required": ["subgraph"] }, { "required": ["task"] }] }
           }
         },
         {
@@ -110,7 +111,7 @@
             "properties": {
               "output": { "type": "object", "required": ["files", "summary"], "properties": { "files": { "const": [] } } }
             },
-            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["egress"] }, { "required": ["skills"] }, { "required": ["subgraph"] }] }
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["egress"] }, { "required": ["skills"] }, { "required": ["subgraph"] }, { "required": ["task"] }] }
           }
         },
         {
@@ -120,7 +121,17 @@
             "properties": {
               "output": { "allOf": [{ "properties": { "check": { "type": "null", "description": "Validator forbids a non-null check on subgraph nodes." } } }] }
             },
-            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["skills"] }] }
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["skills"] }, { "required": ["task"] }] }
+          }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "task" } }, "required": ["kind"] },
+          "then": {
+            "required": ["task"],
+            "properties": {
+              "output": { "allOf": [{ "properties": { "check": { "type": "null", "description": "Validator forbids a non-null check on task nodes (the command's exit code is the check)." } } }] }
+            },
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["subgraph"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["egress"] }, { "required": ["skills"] }] }
           }
         }
       ]
@@ -213,7 +224,37 @@
       "additionalProperties": false,
       "properties": {
         "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,31}$" },
-        "description": { "type": "string" }
+        "description": { "type": "string" },
+        "when": { "$ref": "#/$defs/routePredicate" }
+      }
+    },
+    "taskSpec": {
+      "type": "object",
+      "required": ["command"],
+      "additionalProperties": false,
+      "properties": {
+        "command": { "type": "string", "minLength": 1, "description": "Shell command run in the node's lane workspace; no LLM conversation. At most 20000 characters (validator rule)." },
+        "continueOnError": { "type": "boolean", "description": "Non-zero exit still completes the node with its exit code recorded, so a predicate condition can route on it. Default false." }
+      }
+    },
+    "routePredicate": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "When every route of a condition has one, the engine routes with no LLM. Fields are ANDed. At least one field is required (validator rule).",
+      "properties": {
+        "exitCode": { "type": "integer", "description": "Matches when any direct upstream node finished with this exit code." },
+        "matches": { "type": "string", "description": "ECMAScript regex tested against upstream summaries and output file paths (must compile: validator rule)." },
+        "json": { "$ref": "#/$defs/routeJsonPredicate" }
+      }
+    },
+    "routeJsonPredicate": {
+      "type": "object",
+      "required": ["file", "path"],
+      "additionalProperties": false,
+      "properties": {
+        "file": { "type": "string", "minLength": 1, "description": "Repo-relative file in the condition's workspace (safe relative path: validator rule)." },
+        "path": { "type": "string", "pattern": "^[A-Za-z0-9_$-]+(?:\\.(?:[A-Za-z0-9_$-]+|\\[\\d+\\])|\\[\\d+\\])*$", "description": "Dot segments with optional [index], e.g. tests[0].ok." },
+        "equals": { "description": "Expected JSON value (deep equal). Omitted means truthy." }
       }
     },
     "mount": {

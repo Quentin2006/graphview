@@ -1,6 +1,6 @@
 // Pure routing / skip logic for condition nodes. No engine, database or shell access: the run scheduler
 // (run.ts) supplies durable statuses and commits the decisions these helpers make.
-import type { Graph, GraphEdge, GraphNode } from "../../shared/types.ts";
+import type { Graph, GraphEdge, GraphNode, RoutePredicate } from "../../shared/types.ts";
 import type { NodeStatus } from "../../shared/runstate.ts";
 import { withoutBackEdges, nodeKind } from "../../shared/validate.ts";
 
@@ -57,6 +57,73 @@ export function routingPass(graph: Graph, statuses: Statuses, routes: Record<str
 /** Names of all routes a condition can choose, in declaration order. */
 export function routeNames(condition: GraphNode): string[] {
   return (nodeKind(condition) === "condition" ? condition.condition?.routes ?? [] : []).map((r) => r.name);
+}
+
+/** True when every route has a predicate: the engine then routes without an LLM. */
+export function isPredicateCondition(node: GraphNode): boolean {
+  const routes = nodeKind(node) === "condition" ? node.condition?.routes ?? [] : [];
+  return routes.length >= 2 && routes.every((r) => r.when !== undefined);
+}
+
+/** Evidence a predicate is evaluated against: direct upstream nodes plus the condition's workspace. */
+export interface RouteEvidence {
+  /** Exit codes of direct upstream nodes, in edge order (null when a node recorded none). */
+  exitCodes: Array<number | null>;
+  /** Upstream summaries and output file paths, joined for the regex predicate. */
+  text: string;
+  /** Parsed JSON of a repo-relative workspace file; undefined when it is missing or invalid. */
+  json: (file: string) => unknown;
+}
+
+/** A JSON value at a dot path with [index] segments; undefined when any step is missing. */
+export function jsonAt(value: unknown, path: string): unknown {
+  let cur = value;
+  for (const step of path.match(/[^.[\]]+|\[\d+\]/g) ?? []) {
+    if (step.startsWith("[")) {
+      const i = Number(step.slice(1, -1));
+      if (!Array.isArray(cur) || i >= cur.length) return undefined;
+      cur = cur[i];
+    } else {
+      if (cur === null || typeof cur !== "object" || !(step in (cur as object))) return undefined;
+      cur = (cur as Record<string, unknown>)[step];
+    }
+  }
+  return cur;
+}
+
+/** Why this predicate matched (one line per field), or null when it did not. Fields are ANDed. */
+export function predicateMatches(when: RoutePredicate, evidence: RouteEvidence): string | null {
+  const reasons: string[] = [];
+  if (when.exitCode !== undefined) {
+    if (!evidence.exitCodes.includes(when.exitCode)) return null;
+    reasons.push(`exit code ${when.exitCode}`);
+  }
+  if (when.matches !== undefined) {
+    let re: RegExp;
+    try { re = new RegExp(when.matches); } catch { return null; } // the validator rejects this; never route on it
+    if (!re.test(evidence.text)) return null;
+    reasons.push(`matched /${when.matches}/`);
+  }
+  if (when.json !== undefined) {
+    const value = jsonAt(evidence.json(when.json.file), when.json.path);
+    const ok = when.json.equals === undefined
+      ? Boolean(value)
+      : JSON.stringify(value) === JSON.stringify(when.json.equals);
+    if (!ok) return null;
+    reasons.push(`${when.json.file}:${when.json.path} = ${JSON.stringify(value) ?? "undefined"}`);
+  }
+  return reasons.length ? reasons.join("; ") : null;
+}
+
+/** The first route whose predicate matches, else the default route. route null means the condition fails. */
+export function predicateRoute(node: GraphNode, evidence: RouteEvidence): { route: string; reason: string } | { route: null; reason: string } {
+  for (const r of node.condition?.routes ?? []) {
+    if (!r.when) continue;
+    const why = predicateMatches(r.when, evidence);
+    if (why) return { route: r.name, reason: `predicate: ${why}` };
+  }
+  if (node.condition?.default) return { route: node.condition.default, reason: "predicate: no route matched; default route" };
+  return { route: null, reason: "No route predicate matched and no default route is set." };
 }
 
 /** Instructions for the condition's own conversation. */

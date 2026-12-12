@@ -93,6 +93,7 @@ describe("lifecycle hooks", () => {
     writeRecorder();
     expect(await startRun()).toBe(200);
     await waitDone();
+    await until("run_started hook", async () => existsSync(join(dir, "hook-run_started.json")) ? true : null);
     const started = JSON.parse(readFileSync(join(dir, "hook-run_started.json"), "utf8"));
     expect(started).toMatchObject({ event: "run_started", graph: "g", status: "running" });
     expect((await engine!.run.finishGraph("g", true)).ok).toBe(true);

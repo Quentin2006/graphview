@@ -15,7 +15,7 @@ import { buildItems, createItemBuildState, diffItems, SYSTEM_TURN, takeNewEntrie
 import { architectPrompt, listAvailableModels } from "./prompt.ts";
 import { projectDataDir, projectId } from "./paths.ts";
 import type { GlobalScheduler } from "./scheduler.ts";
-import { createRunEngine, type RaiseEvent, type RunApi } from "./run.ts";
+import { GateDecision, createRunEngine, heldGateKey, type RaiseEvent, type RunApi } from "./run.ts";
 import type { GitRunner } from "./gitflow.ts";
 import type { CliRunner } from "./podman.ts";
 import { capReport, formatNodeDetail, formatRunOverview, formatUnknownNode } from "./inspect.ts";
@@ -27,7 +27,8 @@ import type { EditGraphResult } from "../architect.ts";
 import { readJson } from "../fsutil.ts";
 import type { Graph } from "../../shared/types.ts";
 import { loadGraph, NODE_ID_RE, ROUTE_NAME_RE } from "../../shared/validate.ts";
-import { formatModel, type ModelRef, type SettingsService } from "./settings.ts";
+import { formatModel, runSettings, type ModelRef, type SettingsService } from "./settings.ts";
+import type { ArchitectControlTool } from "../../shared/settings.ts";
 
 const ctx = BACKGROUND_CONTEXT;
 
@@ -451,15 +452,42 @@ Do not write a chat reply for the user unless you need to say something that not
     const name = await opts.graphOfConversation(Number(api.conversationId));
     return name ? { name } : { error: `no graph is owned by conversation ${api.conversationId}` };
   }
-  /** One run-control tool: resolves the graph, runs `act`, and logs the action it returns (or an error text). */
-  const controlTool = (name: string, description: string, parameters: any, act: (g: string, a: any) => Promise<{ title: string; details: string; reply: string } | { error: string }>) =>
+  /** What the user sees on an approval card: the action's arguments, without the reasoning line already shown. */
+  const actionSummary = (a: Record<string, unknown>): string => {
+    const s = Object.entries(a).filter(([k]) => k !== "reasoning")
+      .map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`).join("\n");
+    return s.length > 2000 ? `${s.slice(0, 2000)}…` : s;
+  };
+  /**
+   * One run-control tool: resolves the graph, applies the user's autonomy dial (auto / ask / never), runs `act`,
+   * and logs the action it returns (or an error text). "ask" parks the call on the same gate as a held command.
+   */
+  const controlTool = (name: ArchitectControlTool, description: string, parameters: any, act: (g: string, a: any) => Promise<{ title: string; details: string; reply: string } | { error: string }>) =>
     defineTool({
       name, description, parameters,
       replay: "unsafe",
-      execute: async (a: any, api: any) => {
+      execute: async (a: any, api: any, context: any) => {
         try {
           const g = await graphOfArchitect(api);
           if ("error" in g) return text(`error: ${g.error}`, true);
+          const dial = runSettings().architectAutonomy[name] ?? "auto";
+          if (dial === "never") return text(`error: the user set ${name} to "never" (Architect autonomy), so it cannot be used. Do not retry it: explain what you need with notify_user or in chat.`, true);
+          if (dial === "ask") {
+            const key = heldGateKey(`held-architect-${api.taskId}`);
+            const state = await api.readSignal(GateDecision, key, context);
+            if (state?.kind === "value") {
+              if (!state.value.allow) return text(`The user denied ${name}. Do not retry the same action; ask the user what to do instead.`, true);
+            } else if (state !== undefined) {
+              return text("no answer came", true);
+            } else {
+              const approval = await run.api.requestControlApproval(
+                g.name, String(a.node ?? "") || null,
+                `${name}${a.reasoning ? `: ${String(a.reasoning)}` : ""}\n\n${actionSummary(a)}`,
+                Number(api.taskId), Number(api.conversationId));
+              if (!approval.ok) return text(`error: ${approval.error}`, true);
+              return { kind: "sleep", signals: [GateDecision.key(key)] } as any;
+            }
+          }
           const done = await act(g.name, a);
           if ("error" in done) return text(`error: ${done.error}`, true);
           await run.api.recordAction(g.name, { tool: name, title: done.title, reasoning: String(a.reasoning ?? "").trim(), details: done.details });

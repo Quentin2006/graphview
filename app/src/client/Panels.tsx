@@ -1403,7 +1403,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
     </>;
   } else if (held) {
     composer = <div className="card attn">
-      <div className="chead"><I.Shield /><h4>{held.reason === "graph PR merge" ? "Wants to merge the graph PR" : "Wants to run a command"}</h4></div>
+      <div className="chead"><I.Shield /><h4>{held.reason === "graph PR merge" ? "Wants to merge the graph PR" : held.reason === "architect control" ? "Architect wants your approval" : "Wants to run a command"}</h4></div>
       <pre className="cmd"><code>{held.text}</code></pre>
       <div className="cactions">
         <button className="primary sm" disabled={busy} onClick={() => void act(() => client.decideHeld(graph.name, held.node, held.taskId!, true))}>Allow once</button>

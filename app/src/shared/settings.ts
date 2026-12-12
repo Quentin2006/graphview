@@ -209,6 +209,15 @@ export const DEFAULT_PUBLISHED_PORTS: readonly number[] = [3000, 3001, 4000, 417
 export const RESUME_DELAYS_BOUNDS = { minCount: 1, maxCount: 20, min: 0, max: 3_600_000 } as const;
 export const PUBLISHED_PORTS_BOUNDS = { maxCount: 50, min: 1024, max: 65535 } as const;
 
+/** How much freedom the Architect has with one run-control tool: act at once, ask the user first, or never. */
+export type ArchitectAutonomy = "auto" | "ask" | "never";
+export const ARCHITECT_AUTONOMY: readonly ArchitectAutonomy[] = ["auto", "ask", "never"];
+/** The Architect's run-control tools a dial can apply to. */
+export const ARCHITECT_CONTROL_TOOLS = ["pause_run", "resume_run", "edit_graph", "restart_node", "message_node", "release_node", "notify_user"] as const;
+export type ArchitectControlTool = (typeof ARCHITECT_CONTROL_TOOLS)[number];
+/** Only the dials the user changed are stored; a missing tool is "auto". */
+export type ArchitectAutonomySettings = Partial<Record<ArchitectControlTool, ArchitectAutonomy>>;
+
 /** The global run settings. One object, one accessor (runSettings() on the server). */
 export type RunSettings = { [K in RunNumberKey]: number } & {
   /** A merge into the base branch waits for the user in the inbox. */
@@ -225,9 +234,11 @@ export type RunSettings = { [K in RunNumberKey]: number } & {
   publishedPorts: number[];
   /** Run Postgres/Redis sidecars for graphs that declare services. Default false in PR1. */
   serviceSidecars: boolean;
+  /** Per run-control tool: auto, ask or never. A missing tool is "auto". */
+  architectAutonomy: ArchitectAutonomySettings;
 };
 
-export const RUN_SETTINGS_KEYS: readonly (keyof RunSettings)[] = [...RUN_NUMBER_KEYS, "mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled", "resumeDelaysMs", "publishedPorts", "serviceSidecars"];
+export const RUN_SETTINGS_KEYS: readonly (keyof RunSettings)[] = [...RUN_NUMBER_KEYS, "mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled", "resumeDelaysMs", "publishedPorts", "serviceSidecars", "architectAutonomy"];
 
 export function defaultRunSettings(): RunSettings {
   const out: Record<string, unknown> = {};
@@ -239,6 +250,7 @@ export function defaultRunSettings(): RunSettings {
   out.resumeDelaysMs = [...DEFAULT_RESUME_DELAYS_MS];
   out.publishedPorts = [...DEFAULT_PUBLISHED_PORTS];
   out.serviceSidecars = false;
+  out.architectAutonomy = {};
   return out as unknown as RunSettings;
 }
 
@@ -249,6 +261,14 @@ export const RUN_BOOLEAN_KEYS: readonly (keyof RunSettings)[] = ["mergeNeedsAppr
 export function runSettingProblem(key: keyof RunSettings, value: unknown): string | null {
   if ((RUN_BOOLEAN_KEYS as readonly string[]).includes(key)) return typeof value === "boolean" ? null : `${key} must be true or false`;
   if (key === "serviceSidecars") return typeof value === "boolean" ? null : `${key} must be true or false`;
+  if (key === "architectAutonomy") {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return `${key} must be an object of tool: auto, ask or never`;
+    for (const [tool, dial] of Object.entries(value)) {
+      if (!(ARCHITECT_CONTROL_TOOLS as readonly string[]).includes(tool)) return `${key} has unknown tool "${tool}"`;
+      if (!(ARCHITECT_AUTONOMY as readonly string[]).includes(dial as string)) return `${key}.${tool} must be auto, ask or never`;
+    }
+    return null;
+  }
   if (key === "resumeDelaysMs") {
     const b = RESUME_DELAYS_BOUNDS;
     if (!Array.isArray(value) || value.length < b.minCount || value.length > b.maxCount || value.some((n) => !Number.isInteger(n) || n < b.min || n > b.max))

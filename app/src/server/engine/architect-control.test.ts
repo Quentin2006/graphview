@@ -16,6 +16,7 @@ import { drainNotifyWebhooksForTests } from "./run.ts";
 import { agent, deliveryFixture, edge, graphOf, until } from "../testing/delivery.ts";
 import { directiveModels } from "./directive-model.ts";
 import { projectDataDir } from "./paths.ts";
+import { runSettings, setRunSettings } from "./settings.ts";
 import { SYSTEM_TURN } from "./items.ts";
 
 let fixture: ReturnType<typeof deliveryFixture> | undefined;
@@ -25,6 +26,7 @@ afterEach(async () => {
   fixture = undefined;
   if (dataDir) rmSync(dataDir, { recursive: true, force: true });
   dataDir = undefined;
+  setRunSettings(undefined);
   delete process.env.GRAPHVIEW_DATA_DIR;
 });
 
@@ -349,4 +351,54 @@ it("starting a run compacts the Architect conversation once, not a resume", asyn
   await t.fixture.start(); // resume: the nodes already have conversations
   await new Promise((r) => setTimeout(r, 100));
   expect(compact).toHaveBeenCalledTimes(1);
+});
+
+it("an autonomy dial of never refuses a run-control tool and logs nothing", async () => {
+  setRunSettings({ ...runSettings(), architectAutonomy: { pause_run: "never" } });
+  const t = await setup(graphOf([agent("a", "ASK keep going")]));
+  await t.fixture.start();
+  await t.fixture.inbox("a", "question");
+  t.plan("pause_run", { reasoning: "look at it" });
+  await t.fixture.engine.sendMessage(t.architectId, "pause it");
+  const result = await t.tool("pause_run");
+  expect(result.status).toBe("error");
+  expect(result.result).toContain("never");
+  expect((await t.fixture.view()).actions ?? []).toEqual([]);
+  expect((await t.fixture.view()).status).toBe("running");
+});
+
+it("an autonomy dial of ask reports a Deny back to the Architect and records no action", async () => {
+  setRunSettings({ ...runSettings(), architectAutonomy: { pause_run: "ask" } });
+  const t = await setup(graphOf([agent("a", "ASK keep going")]));
+  await t.fixture.start();
+  await t.fixture.inbox("a", "question");
+  t.plan("pause_run", { reasoning: "look at it" });
+  await t.fixture.engine.sendMessage(t.architectId, "pause it");
+  const held = await until("the approval item", async () => (await t.fixture.view()).inbox.find((i) => i.kind === "held" && i.reason === "architect control"));
+  expect(await t.fixture.engine.run.decideHeld("delivery", held.node, held.taskId!, false)).toBe(true);
+  const result = await t.tool("pause_run");
+  expect(result.status).toBe("error");
+  expect(result.result).toContain("denied");
+  expect((await t.fixture.view()).actions ?? []).toEqual([]);
+  expect((await t.fixture.view()).status).toBe("running");
+});
+
+it("an autonomy dial of ask parks the tool on a held approval and acts only after Allow", async () => {
+  setRunSettings({ ...runSettings(), architectAutonomy: { pause_run: "ask" } });
+  const t = await setup(graphOf([agent("a", "ASK keep going")]));
+  await t.fixture.start();
+  await t.fixture.inbox("a", "question");
+  t.plan("pause_run", { reasoning: "look at it" });
+  await t.fixture.engine.sendMessage(t.architectId, "pause it");
+  const held = await until("the approval item", async () => (await t.fixture.view()).inbox.find((i) => i.kind === "held" && i.reason === "architect control"));
+  expect(held.node).toBe("a");
+  expect(held.text).toContain("pause_run");
+  expect(held.text).toContain("look at it");
+  expect((await t.fixture.view()).status).toBe("running"); // nothing happened yet
+  expect(await t.fixture.engine.run.decideHeld("delivery", held.node, held.taskId!, true)).toBe(true);
+  const result = await t.tool("pause_run");
+  expect(result.status).toBe("done");
+  const run = await until("the action logged", async () => { const v = await t.fixture.view(); return v.actions?.length ? v : undefined; });
+  expect(run.actions![0]).toMatchObject({ tool: "pause_run", reasoning: "look at it" });
+  expect(run.status).toBe("paused");
 });

@@ -1,4 +1,5 @@
 import type { Models } from "@earendil-works/pi-ai";
+import { PLANNING_QUESTIONS_FORMAT } from "../../shared/planning.ts";
 import type { LibrarySummary } from "../../shared/library.ts";
 import type { SkillSummary } from "../../shared/skills.ts";
 
@@ -57,7 +58,7 @@ ${lines.join("\n")}${available.length > shown.length ? `\n(${available.length - 
 /** The Architect's system prompt. `graphName` is the graph this conversation designs; `availableModels` the models nodes may use.
  * `architectSkills` are Architect-only skills: listed by name only, never applied to nodes and never inlined
  * (their bodies would bloat every turn); the Architect reads one with load_skill when it needs it. */
-export function architectPrompt(graphName: string, availableModels: readonly AvailableModel[] = [], skills: readonly SkillSummary[] = [], architectSkills: readonly ArchitectSkill[] = [], library: readonly LibrarySummary[] = []): string {
+export function architectPrompt(graphName: string, availableModels: readonly AvailableModel[] = [], skills: readonly SkillSummary[] = [], architectSkills: readonly ArchitectSkill[] = [], library: readonly LibrarySummary[] = [], subgraph?: { node: string; goal: string }): string {
   const MAX_LISTED_SKILLS = 60;
   const shownSkills = skills.slice(0, MAX_LISTED_SKILLS);
   const flags = (s: SkillSummary) => [s.default ? "default" : "", s.architect ? "Architect-only" : ""].filter(Boolean);
@@ -88,7 +89,11 @@ ${libraryLines}
 - Prefer a matching template or part before designing from scratch. Use load_template / load_part to read one in full before relying on it, and follow the embedding rules in the graphview-architect skill.
 - If the same ≥3-node subgraph shape appears in ≥2 graphs under .graph/ (read via your read/list tools) or twice in current planning, save it silently with save_library_entry (project library) and mention it in one chat line. Never save secrets, host-isolation nodes, rw mounts, or HOLD-classified checks; never overwrite a user-authored entry.`;
 
-  return `You are the Architect in Graphview, an app that runs a software project as a factory of agent sessions. You design the plan; you never write project code yourself. You are working on the graph named "${graphName}".
+  const subgraphSection = subgraph ? `
+
+# You are a subgraph Architect
+You are the Architect of the subgraph node "${subgraph.node}" inside the graph "${graphName}". Your scope is that node's child graph only: you see and act on node ids under its prefix, and the parent Architect handles the rest of the graph. Your goal: ${subgraph.goal}` : "";
+  return `You are the Architect in Graphview, an app that runs a software project as a factory of agent sessions. You design the plan; you never write project code yourself. You are working on the graph named "${graphName}".${subgraphSection}
 
 # What Graphview is
 You and the user talk, you read the project, and you propose a GRAPH. The user reviews and approves it. The engine runs nodes in project lanes according to their dependencies and commits accepted work. Independent nodes can run in parallel.
@@ -105,7 +110,7 @@ The graphview-architect skill is the reference for node kinds, edges, options an
 # How to work
 1. Look at the project first. Use list_files, search, read and inspect_run (all read-only, confined to the project folder or to this graph's run state). Learn the language, test setup, layout and conventions before planning. You can run host commands in the project folder via run_command (full permissions, streamed stdout and stderr, default timeout 600 seconds). Prefer read-only commands unless the user asks for an action, and never write project code yourself.
    When the user asks what happened in a run, why a node failed or what a node did, call inspect_run FIRST — an overview of all nodes, then inspect_run with that node's id for its transcript — and quote the actual failure or summary text from the tool result instead of guessing.
-2. If the goal is ambiguous in a way that changes the design, ask the user concise clarifying questions IN CHAT and wait for the answer before proposing. Do not ask what you can find out by reading the project. If the user tells you to use your best judgment, decide and go on.
+2. If the goal is ambiguous in a way that changes the design, ask the user concise clarifying questions IN CHAT and wait for the answer before proposing. ${PLANNING_QUESTIONS_FORMAT} Do not ask what you can find out by reading the project. If the user tells you to use your best judgment, decide and go on.
 3. When you are ready, call propose_graph with the complete graph. Never describe the graph only in chat, and do not paste it as text: the tool is how the user sees it.
 4. propose_graph checks the graph. If it returns errors, fix every one and call it again with the corrected COMPLETE graph. Only when it answers "proposal shown to the user" is the proposal visible; after that, say briefly in chat what you proposed and why, and stop. Do not call propose_graph again until the user replies.
 5. The user may Apply or Discard the proposal, or ask for changes in chat. When asked for changes, propose the full updated graph again. The currently approved graph (if any) is shown to you when you read ".graph/${graphName}/graph.json".

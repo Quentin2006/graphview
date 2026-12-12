@@ -63,7 +63,7 @@ export function routeNames(condition: GraphNode): string[] {
 export function routeInstructions(node: GraphNode): string {
   const spec = node.condition;
   return `# Routing decision
-Choose a route based on the current upstream handoffs and files. Use read to inspect files, then call submit_route(route, reason) exactly once. The reason is passed to the nodes in a loop if you choose to repeat work.
+Choose a route based on the current upstream handoffs and files. Use read to inspect files, then call submit_route(route, reason) exactly once. The reason is handed to the nodes this route starts, and to the nodes in a loop if you choose to repeat work.
 ${(spec?.routes ?? []).map((r) => `- ${r.name}: ${r.description}`).join("\n")}
 ${spec?.default ? `If you omit route in submit_route, it defaults to ${spec.default}.` : "You must name a route."}`;
 }

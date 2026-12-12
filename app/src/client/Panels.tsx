@@ -16,7 +16,8 @@ import { displayStatus, isHeldStatus, ST, type RunNodeStatus } from "./status.ts
 import { Markdown } from "./Markdown.tsx";
 import { AttachButton, AttachmentStrip, ChatImages, pasteImages, useAttachments, useDropZone } from "./Attachments.tsx";
 import { ActionCard, DiffView, RaisedMarker, StepsGroup } from "./Timeline.tsx";
-import { raisedMarkers, statusNote, weaveActions, type Block, type StepsBlock } from "./timeline.ts";
+import { formatDuration, raisedMarkers, statusNote, weaveActions, type Block, type StepsBlock } from "./timeline.ts";
+import { nodeTiming } from "../shared/runTiming.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { GraphNodeEditor } from "./GraphNodeEditor.tsx";
 import { getSettings, useModels, type ModelOption } from "./settingsApi.ts";
@@ -1372,6 +1373,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
   const containerLabel = hasContainer ? `Container ${containerShortName(live!.lane!)} · mounts ${node.mounts?.length ?? 0}` : "";
   const notRunYet = !hasSession && !legacyCommand && !isHeldStatus(status) && status !== "skipped" && status !== "done"
     && status !== "failed" && !failed && !editing;
+  const timing = live ? nodeTiming(live, Date.now()) : null;
   let composer: ReactNode;
   if (readOnly) {
     const pending = question ?? raised ?? held ?? failed;
@@ -1470,6 +1472,9 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
           {kind === "milestone" && <span className="kindmode metapart">{milestoneSpecLabel(node)}</span>}
           {kind === "condition" && <span className="kindmode metapart">{conditionRoutesLabel(node, true)}</span>}
           {usage && <span className={"kindusage metapart" + (live?.budget === "warn" ? " warn" : live?.budget === "stop" ? " stop" : "")} title={usageTitle(live?.usage)}>{usage}</span>}
+          {timing && <span className="kindtime metapart" title={`Time this step spent working vs waiting (queued, paused, held)${timing.approximate ? "; older timing was dropped, so active is a lower bound" : ""}`}>
+            {timing.approximate ? "≥" : ""}active {formatDuration(timing.activeMs)} · waiting {formatDuration(timing.waitingMs)}
+          </span>}
           {live?.workspace && live.workspace !== "main" && <span className="kindws metapart">{live.workspace}</span>}
           {legacyTimeout !== undefined && <span className="metapart">timeout {legacyTimeout}s</span>}
           {!node.model && modelEditable && graph.defaultModel && <span className="metapart">default {modelShort(graph.defaultModel, models)}</span>}

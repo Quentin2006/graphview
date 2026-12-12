@@ -196,6 +196,8 @@ All numeric bounds live in **Run settings** (`settings.json`, global, not per-pr
 | `loopBudget` | 10 |
 | `parallelCap` | 2 |
 | `checkTimeoutSec` | 600 |
+| `nodeStallMin` | 30 (raise a running node after this many minutes with no activity; 0 = off) |
+| `nodeDeadlineMin` | 0 (raise a node after this many minutes of work; waiting and resume parks do not count; 0 = off) |
 | `mergeNeedsApproval` | true |
 | `resumeDelaysMs` | `[10s, 30s, 60s, 120s, 300s]` |
 | `publishedPorts` | `[3000,3001,4000,4173,5000,5173,8000,8080,8888]` |
@@ -239,6 +241,7 @@ All run-time constants move to **Settings tab → Run** (`settings.json`, global
 ```jsonc
 {
   "maxAttempts": 10, "raiseAfter": 3, "loopBudget": 10, "parallelCap": 2, "globalParallelCap": 200, "globalSchedulerEnabled": false, "checkTimeoutSec": 600,
+  "nodeStallMin": 30, "nodeDeadlineMin": 0,
   "mergeNeedsApproval": true, "replanOnDone": false, "allowNodeProposals": false, "serviceSidecars": false,
   "resumeDelaysMs": [10000, 30000, 60000, 120000, 300000],
   "publishedPorts": [3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888],

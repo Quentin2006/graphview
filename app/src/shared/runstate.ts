@@ -70,7 +70,7 @@ export type RunSegment = {
   startedAt: string;
   /** ISO; absent while the segment is still open. */
   endedAt?: string;
-  endReason?: "done" | "failed" | "needs-user" | "paused" | "superseded" | "interrupted";
+  endReason?: "done" | "failed" | "needs-user" | "paused" | "superseded" | "interrupted" | "parked";
   conversationId?: number | null;
 };
 
@@ -84,6 +84,8 @@ export interface LiveNode {
   segments?: RunSegment[];
   /** True when the segment cap dropped older segments. */
   segmentsTruncated?: boolean;
+  /** ISO of the last observed activity (live conversation change) while running; drives the stall watchdog and the "idle" hint. */
+  lastHeartbeatAt?: string;
   finishedAt?: string;
   summary?: string;
   /** Files the node's declared outputs resolved to, recorded at completion. */

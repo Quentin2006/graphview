@@ -38,7 +38,7 @@ describe("built-in graphview-architect skill", () => {
     const prompt = architectPrompt("guide-test", [], [], [{ name: parsed.input.name, description: parsed.input.description }]);
     expect(prompt).toContain(`- ${parsed.input.name} — ${parsed.input.description}`);
     expect(prompt).not.toContain(parsed.input.content.trim());
-    expect(prompt).toContain("The graphview-architect skill below is the reference");
+    expect(prompt).toContain("The graphview-architect skill is the reference");
   });
 
   it("explains when to use the unrestricted host shell", () => {

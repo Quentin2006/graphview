@@ -309,6 +309,8 @@ export interface ProviderRefresh { id: string; name: string; status: ProviderRef
 export interface ModelsRefreshResult { refreshedAt: string; providers: ProviderRefresh[] }
 
 export interface SettingsView extends ModelSettings, Partial<IsolationSettings> {
+  extensionsEnabled?: boolean;
+  allowHostExtensions?: boolean;
   modelsRefreshedAt: string | null;
   effective: ModelSettings;
   /** Whether Podman is installed and usable (see GET /podman/status). */
@@ -324,6 +326,8 @@ export interface SettingsView extends ModelSettings, Partial<IsolationSettings> 
 
 /** Body of PUT /settings. null clears a role, undefined leaves it. */
 export interface SettingsPatch extends Partial<IsolationSettings> {
+  extensionsEnabled?: boolean;
+  allowHostExtensions?: boolean;
   /** Partial run settings; null on a key resets it to its default. */
   run?: { [K in keyof RunSettings]?: RunSettings[K] | null };
   /** The whole workers list (absent leaves it untouched). */

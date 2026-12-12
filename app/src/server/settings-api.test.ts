@@ -121,6 +121,7 @@ describe("settings + models with nothing configured", () => {
       architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null, verifyModel: null,
       modelsRefreshedAt: null,
       prBackend: "auto", hostReview: "ask", workers: [], run: defaultRunSettings(),
+      extensionsEnabled: false, allowHostExtensions: false,
       podmanAvailable: expect.any(Boolean),
       effective: { architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null, verifyModel: null }, ready: false, customEndpoints: [],
     });
@@ -216,6 +217,20 @@ describe("isolation settings and Podman status", () => {
     writeFileSync(built.settings.path, JSON.stringify({ reviewRounds: 4, reviewModel: "a/b", run: { maxAttempts: 2, raiseAfter: 0, bogus: 1 } }));
     const parsed = parseSettings(readFileSync(built.settings.path, "utf8"));
     expect(parsed.settings).toEqual({ customEndpoints: [], run: { maxAttempts: 2 } });
+  });
+
+  it("round-trips extensionsEnabled and allowHostExtensions through a restart", async () => {
+    const put = await call<SettingsView>("PUT", "/settings", { extensionsEnabled: true, allowHostExtensions: true });
+    expect(put.status).toBe(200);
+    expect(put.body).toMatchObject({ extensionsEnabled: true, allowHostExtensions: true });
+    const stored = parseSettings(readFileSync(built.settings.path, "utf8")).settings;
+    expect(stored).toMatchObject({ extensionsEnabled: true, allowHostExtensions: true });
+    // A new service on the same file re-parses them instead of silently resetting to false.
+    const { settings: fresh } = built;
+    const { SettingsService } = await import("./engine/settings.ts");
+    const restarted = new SettingsService({ models: built.models, store: built.store, path: fresh.path });
+    expect(restarted.get()).toMatchObject({ extensionsEnabled: true, allowHostExtensions: true });
+    expect((await call("PUT", "/settings", { extensionsEnabled: "yes" })).status).toBe(400);
   });
 
   it("reports Podman availability and setup instructions", async () => {

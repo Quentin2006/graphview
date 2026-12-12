@@ -39,6 +39,8 @@ import { createGlobalKnowledgeApi, mountProjectKnowledge } from "./knowledge-api
 import type { KnowledgeProposal } from "../shared/knowledge.ts";
 import type { SkillProposal } from "../shared/skills.ts";
 import { createGlobalSkillsApi, mountProjectSkills } from "./skills-api.ts";
+import { ExtensionStore } from "./extensions.ts";
+import { createExtensionsApi } from "./extensions-api.ts";
 import { LibraryError, LibraryStore } from "./library.ts";
 import { createGlobalLibraryApi, mountProjectLibrary } from "./library-api.ts";
 import { buildExportBundle } from "./export.ts";
@@ -91,6 +93,7 @@ interface ProjectContext {
   settings?: SettingsService;
   /** Skills on disk; the same store is shared by every project router. */
   skills: SkillStore;
+  extensions: ExtensionStore;
   knowledge: KnowledgeStore;
   /** Graph library on disk; the same store is shared by every project router. */
   library: LibraryStore;
@@ -117,6 +120,8 @@ export interface AppOptions {
   push?: PushApiDeps;
   /** Skill store; a new SkillStore() (global config dir) is used when omitted. */
   skills?: SkillStore;
+  /** Read-only extension discovery and project trust store. */
+  extensions?: ExtensionStore;
   /** Project knowledge store for a project directory; one under the data dir is used when omitted. */
   knowledge?: (projectDir: string) => KnowledgeStore;
   /** Library store; a new LibraryStore() (global config dir) is used when omitted. */
@@ -169,7 +174,7 @@ const sampleGraph = (name: string): Graph => ({
 });
 
 /** The graph routes of one project, relative to its mount point (/graphs, /graphs/:name/...). */
-function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultModel, resolveArchitectModel, models, settings, skills, knowledge, library, automations, importFetch }: ProjectContext): Hono {
+function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultModel, resolveArchitectModel, models, settings, skills, extensions, knowledge, library, automations, importFetch }: ProjectContext): Hono {
     // One write per graph at a time: an approve, PUT or run cannot land between another's checks and write.
     // Shared with the Architect's edit_graph (graphlock.ts), which runs in the engine outside this router.
     const keyed = <T>(name: string, fn: () => Promise<T>): Promise<T> => withGraphLock(projectDir, name, fn);
@@ -392,6 +397,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
 
     const api = new Hono();
     mountProjectSkills(api, { projectDir, store: skills, engine });
+    api.route("/", createExtensionsApi(extensions, projectDir, () => settings?.get().extensionsEnabled === true));
     mountProjectKnowledge(api, { projectDir, store: knowledge, engine });
     mountProjectLibrary(api, { projectDir, store: library });
 
@@ -1841,7 +1847,7 @@ async function mapV1Error(c: Context<AppEnv>): Promise<void> {
   c.res = c.json({ error: { code: v1ErrorCode(res.status), message, ...(body.errors.length > 1 ? { details: body.errors.slice(1) } : {}) } }, res.status as V1Status);
 }
 
-export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, push, skills = new SkillStore(), knowledge = (dir) => sharedKnowledgeStore({ projectDir: dir }), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, doctor, tokens, devServers = new DevServerStore() }: AppOptions): GraphviewApp {
+export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, push, skills = new SkillStore(), extensions = new ExtensionStore(), knowledge = (dir) => sharedKnowledgeStore({ projectDir: dir }), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, doctor, tokens, devServers = new DevServerStore() }: AppOptions): GraphviewApp {
   const app = new Hono<AppEnv>() as GraphviewApp;
 
   // Local-only by default: refuse requests addressed to any other host name (DNS rebinding).
@@ -1881,7 +1887,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   const resolveArchitectModel = settings ? () => settings.settings.resolveArchitectModel() : undefined;
   const models = settings?.models;
   const runtimeSettings = settings?.settings;
-  const defaultApi = buildGraphApi({ projectId: projectId(projectDir), projectDir, engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, knowledge: knowledge(projectDir), library, automations, importFetch });
+  const defaultApi = buildGraphApi({ projectId: projectId(projectDir), projectDir, engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, extensions, knowledge: knowledge(projectDir), library, automations, importFetch });
 
   // Without a registry (tests), the single project is the one given.
   const registry: Pick<Projects, "list" | "add" | "remove"> & { get(id: string): Promise<{ summary: ProjectSummary; projectDir: string; engine: Engine | null } | null> } = projects ?? (() => {
@@ -2083,7 +2089,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
       } else {
         let entry = subApps.get(pid);
         if (!entry || entry.engine !== handle.engine || entry.dir !== handle.projectDir) {
-          entry = { engine: handle.engine, dir: handle.projectDir, app: buildGraphApi({ projectId: pid, projectDir: handle.projectDir, engine: handle.engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, knowledge: knowledge(handle.projectDir), library, automations, importFetch }) };
+          entry = { engine: handle.engine, dir: handle.projectDir, app: buildGraphApi({ projectId: pid, projectDir: handle.projectDir, engine: handle.engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, extensions, knowledge: knowledge(handle.projectDir), library, automations, importFetch }) };
           subApps.set(pid, entry);
         }
         sub = entry.app;

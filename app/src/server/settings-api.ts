@@ -235,6 +235,8 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
       subagentModel: s.subagentModel ?? null,
       verifyModel: s.verifyModel ?? null,
       ...settings.isolation(),
+      extensionsEnabled: s.extensionsEnabled ?? false,
+      allowHostExtensions: s.allowHostExtensions ?? false,
       run: settings.run(),
       workers: settings.workers(),
       podmanAvailable: (await detectPodman()).available,
@@ -258,7 +260,7 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
     const b = await body(c);
     if (!b) return bad(c, "body must be a JSON object");
     const patch: Partial<Record<(typeof MODEL_ROLES)[number], string | null>> & {
-      prBackend?: string; hostReview?: string; workers?: unknown; run?: Record<string, unknown>;
+      prBackend?: string; hostReview?: string; workers?: unknown; run?: Record<string, unknown>; extensionsEnabled?: boolean; allowHostExtensions?: boolean;
     } = {};
     const errors: string[] = [];
     for (const role of MODEL_ROLES) {
@@ -276,6 +278,12 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
       if (typeof b.hostReview !== "string" || !(HOST_REVIEWS as readonly string[]).includes(b.hostReview))
         errors.push("hostReview must be ask or auto");
       else patch.hostReview = b.hostReview as import("../shared/settings.ts").HostReview;
+    }
+    for (const key of ["extensionsEnabled", "allowHostExtensions"] as const) {
+      if (b[key] !== undefined) {
+        if (typeof b[key] !== "boolean") errors.push(`${key} must be true or false`);
+        else patch[key] = b[key];
+      }
     }
     if (b.run !== undefined) {
       const checked = checkRunPatch(b.run);

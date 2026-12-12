@@ -1,0 +1,7 @@
+{
+  "apiVersion": 1,
+  "id": "sample",
+  "version": "1.0.0",
+  "title": "Sample Extension",
+  "kinds": [{ "name": "lint", "base": "agent", "label": "Lint check", "tools": [] }]
+}

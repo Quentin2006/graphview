@@ -84,6 +84,8 @@ export interface Settings {
   hostReview?: HostReview;
   /** Remote worker machines; absent/empty = local only (today's behaviour). */
   workers?: WorkerConfig[];
+  extensionsEnabled?: boolean;
+  allowHostExtensions?: boolean;
   /** Overrides of the global run settings; a missing key means the default. */
   run?: Partial<RunSettings>;
   /** Non-secret metadata of provider accounts (labels, enabled); credentials live in credentials.json. */
@@ -222,6 +224,10 @@ export function parseSettings(text: string): { settings: Settings; migrated: boo
   if (typeof raw.hostReview === "string" && (HOST_REVIEWS as readonly string[]).includes(raw.hostReview))
     settings.hostReview = raw.hostReview as HostReview;
   else if (raw.hostReview !== undefined) console.warn(`[graphview] ignoring invalid hostReview in settings.json: ${String(raw.hostReview)}`);
+  for (const key of ["extensionsEnabled", "allowHostExtensions"] as const) {
+    if (typeof raw[key] === "boolean") settings[key] = raw[key];
+    else if (raw[key] !== undefined) console.warn(`[graphview] ignoring invalid ${key} in settings.json: ${String(raw[key])}`);
+  }
   // Workers are additive: a bad entry is dropped with a warning, never blocks startup.
   if (raw.workers !== undefined) {
     const checked = checkWorkers(raw.workers);
@@ -374,7 +380,7 @@ export class SettingsService {
    * undefined leaves a field untouched.
    */
   update(patch: Partial<Record<ModelRole, string | null>> & Partial<{
-    prBackend: PrBackend; hostReview: HostReview; workers: WorkerConfig[]; run: { [K in keyof RunSettings]?: RunSettings[K] | null };
+    prBackend: PrBackend; hostReview: HostReview; workers: WorkerConfig[]; extensionsEnabled: boolean; allowHostExtensions: boolean; run: { [K in keyof RunSettings]?: RunSettings[K] | null };
   }>): Promise<Settings> {
     return this.#serial(async () => {
       const next: Settings = { ...this.#data };
@@ -397,6 +403,12 @@ export class SettingsService {
         const checked = checkWorkers(patch.workers);
         if (!checked.ok) errors.push(...checked.errors);
         else if (checked.value.length) next.workers = checked.value; else delete next.workers;
+      }
+      for (const key of ["extensionsEnabled", "allowHostExtensions"] as const) {
+        if (patch[key] !== undefined) {
+          if (typeof patch[key] !== "boolean") errors.push(`${key} must be true or false`);
+          else next[key] = patch[key];
+        }
       }
       if (patch.run !== undefined) {
         const checked = checkRunPatch(patch.run);

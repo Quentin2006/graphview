@@ -112,7 +112,98 @@ const editStoredRun = (name: string, mutate: (doc: any) => void) => withStoredRu
   await harness.commit(async (tx) => { mutate(await tx.doc(RunDoc, name, name)); }, BACKGROUND_CONTEXT);
 });
 
+describe("continue seeding", () => {
+  it("merges every seed tip into the graph branch, so parallel sibling work is kept", async () => {
+    await setup({ name: "child", goal: "continue", version: 1, edges: [], nodes: [
+      node("x", "SUBMIT", ["x.txt"]), node("y", "SUBMIT", ["y.txt"]),
+    ] });
+    // Two divergent accepted tips, as parallel branches of a source run leave them.
+    writeFileSync(join(dir, "x.txt"), "x\n");
+    git(["add", "-A"]); git(["commit", "-qm", "x"]);
+    const xTip = git(["rev-parse", "HEAD"]);
+    git(["checkout", "-q", "-b", "side", "HEAD~1"]);
+    writeFileSync(join(dir, "y.txt"), "y\n");
+    git(["add", "-A"]); git(["commit", "-qm", "y"]);
+    const yTip = git(["rev-parse", "HEAD"]);
+    git(["checkout", "-q", "main"]);
+    const seeded = await engine!.run.seedRecords("child", [
+      { node: "x", summary: "x", outputFiles: ["x.txt"], route: null, routeReason: null, sha: xTip, defHash: "h" },
+      { node: "y", summary: "y", outputFiles: ["y.txt"], route: null, routeReason: null, sha: yTip, defHash: "h" },
+    ], { parent: { graph: "source", runId: "run-1" } });
+    expect(seeded).toEqual({ ok: true });
+    // Both tips are ancestors of gv/child/main, not only the last topological seed.
+    for (const tip of [xTip, yTip]) expect(() => git(["merge-base", "--is-ancestor", tip, "gv/child/main"])).not.toThrow();
+    expect(git(["ls-tree", "--name-only", "gv/child/main"]).split("\n")).toEqual(expect.arrayContaining(["x.txt", "y.txt"]));
+    expect((await storedRun("child"))!.nodes.x).toMatchObject({ status: "done", origin: { kind: "continued", graph: "source", node: "x", sha: xTip } });
+    expect(git(["branch", "--list", "gv/child/seed/*"]).split("\n").filter(Boolean)).toHaveLength(2);
+  }, 60_000);
+
+  it("leaves no seed refs behind when the graph branch cannot be seeded", async () => {
+    await setup({ name: "child", goal: "continue", version: 1, edges: [], nodes: [
+      node("x", "SUBMIT", ["x.txt"]), node("y", "SUBMIT", ["y.txt"]),
+    ] });
+    // Two tips that edit the same file differently: merging both into gv/child/main conflicts.
+    writeFileSync(join(dir, "shared.txt"), "one\n");
+    git(["add", "-A"]); git(["commit", "-qm", "x"]);
+    const xTip = git(["rev-parse", "HEAD"]);
+    git(["checkout", "-q", "-b", "side", "HEAD~1"]);
+    writeFileSync(join(dir, "shared.txt"), "two\n");
+    git(["add", "-A"]); git(["commit", "-qm", "y"]);
+    const yTip = git(["rev-parse", "HEAD"]);
+    git(["checkout", "-q", "main"]);
+    const failed = await engine!.run.seedRecords("child", [
+      { node: "x", summary: null, outputFiles: null, route: null, routeReason: null, sha: xTip, defHash: "h" },
+      { node: "y", summary: null, outputFiles: null, route: null, routeReason: null, sha: yTip, defHash: "h" },
+    ], { parent: { graph: "source", runId: "run-1" } });
+    expect(failed).toMatchObject({ ok: false });
+    // A later graph with the same name must not inherit the seed refs (or the graph branch) of the failure.
+    expect(git(["branch", "--list", "gv/child/*"])).toBe("");
+    // Nor a half-seeded run doc pointing at refs that were discarded.
+    expect(await storedRun("child")).toBeUndefined();
+  }, 60_000);
+});
+
 describe("lane engine", () => {
+  it("downgrades a seeded descendant when an ancestor's output contract no longer covers it", async () => {
+    await setup({ name: "g", goal: "downgrade", version: 1, edges: [{ from: "a", to: "b", label: "b" }], nodes: [
+      node("a", "SUBMIT", ["a/**"]), node("b", "SUBMIT", ["b/**"]),
+    ] });
+    const tip = git(["rev-parse", "HEAD"]);
+    expect(await engine!.run.seedRecords("g", [
+      { node: "a", summary: "a", outputFiles: ["a/one.txt"], route: null, routeReason: null, sha: tip, defHash: "h" },
+      { node: "b", summary: "b", outputFiles: ["b/two.txt"], route: null, routeReason: null, sha: tip, defHash: "h" },
+    ], { parent: { graph: "source", runId: "run-1" } })).toEqual({ ok: true });
+    // a's declared outputs shrink to a/only/**: its seeded file no longer fits, so b must not stay done.
+    const graphPath = join(dir, ".graph", "g", "graph.json");
+    const g = JSON.parse(readFileSync(graphPath, "utf8")) as Graph;
+    g.nodes = g.nodes.map((n) => n.id === "a" ? { ...n, output: { files: ["a/only/**"], summary: true } } : n);
+    writeFileSync(graphPath, JSON.stringify(g, null, 2));
+    await engine!.run.syncGraph("g");
+    const doc = (await storedRun("g"))!;
+    expect(doc.nodes.a).toMatchObject({ status: "waiting", origin: null });
+    expect(doc.nodes.b).toMatchObject({ status: "waiting", origin: null });
+  }, 60_000);
+
+  it("downgrades a seeded descendant listed before its ancestor", async () => {
+    // Author order [b, a] with edge a -> b: one pass would see b first and leave it done.
+    await setup({ name: "g", goal: "downgrade-order", version: 1, edges: [{ from: "a", to: "b", label: "b" }], nodes: [
+      node("b", "SUBMIT", ["b/**"]), node("a", "SUBMIT", ["a/**"]),
+    ] });
+    const tip = git(["rev-parse", "HEAD"]);
+    expect(await engine!.run.seedRecords("g", [
+      { node: "a", summary: "a", outputFiles: ["a/one.txt"], route: null, routeReason: null, sha: tip, defHash: "h" },
+      { node: "b", summary: "b", outputFiles: ["b/two.txt"], route: null, routeReason: null, sha: tip, defHash: "h" },
+    ], { parent: { graph: "source", runId: "run-1" } })).toEqual({ ok: true });
+    const graphPath = join(dir, ".graph", "g", "graph.json");
+    const g = JSON.parse(readFileSync(graphPath, "utf8")) as Graph;
+    g.nodes = g.nodes.map((n) => n.id === "a" ? { ...n, output: { files: ["a/only/**"], summary: true } } : n);
+    writeFileSync(graphPath, JSON.stringify(g, null, 2));
+    await engine!.run.syncGraph("g");
+    const doc = (await storedRun("g"))!;
+    expect(doc.nodes.a).toMatchObject({ status: "waiting", origin: null });
+    expect(doc.nodes.b).toMatchObject({ status: "waiting", origin: null });
+  }, 60_000);
+
   it("a chain gets lane clones, a shared lane branch and an auto-commit on gv/<graph>/main", async () => {
     const fake = await setup({ name: "g", goal: "chain", version: 1,  edges: [{ from: "a", to: "b", label: "b" }],
       nodes: [node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"]), node("b", "WRITE src/b.ts|B; SUBMIT", ["src/b.ts"])] });

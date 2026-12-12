@@ -41,6 +41,7 @@ import { decideHost, originAllowed, type RemoteConfig } from "./remote.ts";
 import { hostRiskyNodeIds, projectIdOfPath, requiredScope, scopeAllows, type TokenPrincipal, type TokenStore } from "./api-tokens.ts";
 import { setIsolationSettingsProvider } from "./engine/run.ts";
 import { systemGitRunner } from "./engine/gitflow.ts";
+import { suggestCheckCommands } from "./check-suggestions.ts";
 import { analyzeLanes } from "../shared/lanes.ts";
 import { fetchGraphFromUrl } from "./url-import.ts";
 import { defaultOmarchyThemeDir, readOmarchyTheme } from "./omarchy.ts";
@@ -372,6 +373,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
     };
 
     const api = new Hono();
+    api.get("/check-suggestions", async (c) => c.json({ suggestions: await suggestCheckCommands(projectDir) }));
     mountProjectSkills(api, { projectDir, store: skills, engine });
     mountProjectLibrary(api, { projectDir, store: library });
 

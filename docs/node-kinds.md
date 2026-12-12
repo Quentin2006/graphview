@@ -348,3 +348,9 @@ Every payload is a JSON object carrying an `event` field plus:
 - Notification hook stdout/stderr (last ~2k chars) is recorded as a `hook` entry in the run's action log when a
   handler produced output or failed; failures also warn on the server console. A `tool_pre` denial reason reaches the
   model directly as the blocked tool result.
+# Check commands
+
+Agent output checks can be selected from the node editor's **Suggest** control. Suggestions are inferred from
+project metadata (package scripts and lockfiles, Makefile targets, and common Rust, Go, Python, Gradle, and Maven
+files). Graphview reads those files only; it does not run suggested commands until a graph node runs its check.
+The Architect also receives the detected commands as planning context and should use only relevant checks.

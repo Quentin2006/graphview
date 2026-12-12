@@ -149,6 +149,7 @@ function makeProjectApi(projectId: string) {
   const graphPath = (name: string) => `${graphsPath}/${encodeURIComponent(name)}`;
   const nodePath = (name: string, node: string) => `${graphPath(name)}/nodes/${encodeURIComponent(node)}`;
   return {
+    suggestCheckCommands: () => fetch(`${base}/check-suggestions`).then((r) => json<{ suggestions: string[] }>(r)),
     graphs: () => fetch(graphsPath).then((r) => json<GraphSummary[]>(r)),
     graph: (name: string, signal?: AbortSignal) => fetch(graphPath(name), { signal }).then((r) => json<GraphData>(r)),
     /** Replace graph.json (human edit). 409 while the run is actively running — pause it first. */

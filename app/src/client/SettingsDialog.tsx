@@ -259,8 +259,9 @@ function StorageTab() {
     finally { setBusy(false); }
   };
   const confirmCleanup = async () => {
+    if (!preview) return;
     setBusy(true);
-    try { setReport(await cleanOrphanedStorage(false)); setPreview(null); setError(""); }
+    try { setReport(await cleanOrphanedStorage(false, preview.cleanup.map((item) => item.id))); setPreview(null); setError(""); }
     catch (e) { setError(settingsErrText(e)); }
     finally { setBusy(false); }
   };
@@ -274,7 +275,7 @@ function StorageTab() {
   ] as const;
   return <section className="set-sec">
     <h3>Storage usage</h3>
-    <p className="set-note">Usage across projects. Cleanup previews data for missing project folders; saved databases and lane checkpoints are always kept.</p>
+    <p className="set-note">Usage across projects. Cleanup previews unregistered project folders; registered projects and saved databases and lane checkpoints are kept.</p>
     {error && <div className="errors" role="alert">{error}</div>}
     <dl className="set-storage-list">{rows.map(([label, bytes]) => <div key={label}><dt>{label}</dt><dd>{bytes === undefined ? "Loading…" : humanizeBytes(bytes)}</dd></div>)}</dl>
     {!!report?.graphs.length && <div className="set-storage-graphs"><strong>Lane worktrees by graph</strong>

@@ -56,11 +56,13 @@ export const putRunSettings = (patch: NonNullable<SettingsPatch["run"]>) =>
 export interface StorageReport {
   bytes: { lanes: number; uploads: number; images: number; checkpoints: number; databases: number; orphanedProjects: number; total: number };
   cleanup: { id: string; bytes: number }[];
+  removed: { id: string; bytes: number }[];
+  errors: { id: string; error: string }[];
   graphs: { projectId: string; graph: string; bytes: number }[];
 }
 export const getStorageReport = (signal?: AbortSignal) => send("GET", "/api/storage", undefined, signal).then((r) => json<StorageReport>(r));
-export const cleanOrphanedStorage = (dryRun: boolean) =>
-  send("POST", "/api/storage/cleanup", { dryRun }).then((r) => json<StorageReport>(r));
+export const cleanOrphanedStorage = (dryRun: boolean, ids?: string[]) =>
+  send("POST", "/api/storage/cleanup", { dryRun, ...(ids ? { ids } : {}) }).then((r) => json<StorageReport>(r));
 /** Server-side notify webhook status; the URL itself is never returned. */
 export const getWebhookStatus = (signal?: AbortSignal) => send("GET", "/api/settings/webhook", undefined, signal).then((r) => json<WebhookStatus>(r));
 /** Set (`url`) or clear (`null`) the server-side notify webhook URL. */

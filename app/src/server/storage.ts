@@ -41,15 +41,16 @@ async function hasPersistedRunData(path: string): Promise<boolean> {
 export async function storageReport(projects: Pick<Projects, "list">): Promise<StorageReport> {
   const root = dataRoot();
   const registered = await projects.list();
-  const liveProjectIds = new Set(registered.filter((p) => !p.missing).map((p) => p.id));
+  // A missing directory remains registered and must never be treated as an orphan.
+  const registeredProjectIds = new Set(registered.map((p) => p.id));
   let lanes = 0;
   let checkpoints = 0;
   let uploads = 0, images = 0, databases = 0;
   const graphs: StorageReport["graphs"] = [];
   for (const p of registered) {
-    // A missing project's data dir is counted once as orphaned below, not again per category.
-    if (p.missing) continue;
-    const base = projectDataDir(p.path);
+    // For a temporarily missing/moved source folder, use the stable registered id to find its
+    // data directory. This also avoids projectDataDir's realpath fallback changing symlink ids.
+    const base = p.missing ? join(root, p.id) : projectDataDir(p.path);
     const laneRoot = join(base, "lanes", p.id);
     lanes += await dirBytes(laneRoot) + await dirBytes(join(base, "worktrees"));
     for (const graphDir of await immediateDirs(laneRoot)) {
@@ -67,7 +68,7 @@ export async function storageReport(projects: Pick<Projects, "list">): Promise<S
   let orphanedProjects = 0;
   for (const dir of await immediateDirs(root)) {
     const id = dir.slice(dir.lastIndexOf("/") + 1);
-    if (!/^[0-9a-f]{16}$/.test(id) || liveProjectIds.has(id)) continue;
+    if (!/^[0-9a-f]{16}$/.test(id) || registeredProjectIds.has(id)) continue;
     const bytes = await dirBytes(dir);
     orphanedProjects += bytes;
     // An engine holds this lock while it can be running. Persisted databases or lane trees can
@@ -85,11 +86,12 @@ export async function storageReport(projects: Pick<Projects, "list">): Promise<S
 }
 
 const isRegistered = async (projects: Pick<Projects, "list">, id: string): Promise<boolean> =>
-  (await projects.list()).some((p) => p.id === id && !p.missing);
+  (await projects.list()).some((p) => p.id === id);
 
 export async function collectOrphanedProjectData(
   projects: Pick<Projects, "list">,
   dryRun: boolean,
+  previewedIds: readonly string[] = [],
   log: (message: string) => void = (message) => console.log(`[graphview] ${message}`),
 ): Promise<StorageReport> {
   const before = await storageReport(projects);
@@ -97,7 +99,10 @@ export async function collectOrphanedProjectData(
   const errors: StorageReport["errors"] = [];
   if (!dryRun) {
     const root = dataRoot();
-    for (const item of before.cleanup) {
+    // Confirm is constrained to the ids shown by the dry-run preview. Recompute their current
+    // eligibility, but never add newly eligible directories to the deletion set.
+    const previewed = new Set(previewedIds);
+    for (const item of before.cleanup.filter(({ id }) => previewed.has(id))) {
       const path = join(root, item.id);
       // Recheck the registry per item: a project can be re-added while cleanup runs.
       if (await isRegistered(projects, item.id)) continue;

@@ -46,9 +46,9 @@ describe("storage manager", () => {
     expect(before.bytes).toMatchObject({ lanes: 5, uploads: 3, images: 2, checkpoints: 7, databases: 4, orphanedProjects: 38 });
     expect(before.graphs).toEqual([{ projectId: projectRow.id, graph: "graph", bytes: 5 }]);
     expect(before.cleanup).toEqual([{ id: "aaaaaaaaaaaaaaaa", bytes: 11 }]);
-    await collectOrphanedProjectData(projects, true);
+    const preview = await collectOrphanedProjectData(projects, true);
     expect(existsSync(orphan)).toBe(true);
-    const after = await collectOrphanedProjectData(projects, false);
+    const after = await collectOrphanedProjectData(projects, false, preview.cleanup.map(({ id }) => id));
     expect(after.bytes.orphanedProjects).toBe(27);
     expect(existsSync(orphan)).toBe(false);
     expect(existsSync(join(locked, "held.bin"))).toBe(true);
@@ -57,16 +57,21 @@ describe("storage manager", () => {
     expect(existsSync(checkpoint)).toBe(true);
   });
 
-  it("counts a missing registered project once, as orphaned", async () => {
+  it("preserves a missing registered project's data and counts it only once", async () => {
     process.env.GRAPHVIEW_DATA_DIR = root;
     const upload = join(root, projectRow.id, "uploads", "upload.png");
     mkdirSync(join(upload, ".."), { recursive: true });
     writeFileSync(upload, Buffer.alloc(10));
 
-    const report = await storageReport({ list: async () => [{ ...projectRow, missing: true }] });
-    expect(report.bytes.uploads).toBe(0);
-    expect(report.bytes.orphanedProjects).toBe(10);
+    const missingProject = { list: async () => [{ ...projectRow, path: join(root, "moved-project"), missing: true }] };
+    const report = await storageReport(missingProject);
+    expect(report.bytes.uploads).toBe(10);
+    expect(report.bytes.orphanedProjects).toBe(0);
     expect(report.bytes.total).toBe(10);
+    expect(report.cleanup).toEqual([]);
+
+    await collectOrphanedProjectData(missingProject, false, []);
+    expect(existsSync(upload)).toBe(true);
   });
 
   it("returns and logs what cleanup removed", async () => {
@@ -76,7 +81,7 @@ describe("storage manager", () => {
     writeFileSync(orphan, Buffer.alloc(11));
     const logs: string[] = [];
 
-    const after = await collectOrphanedProjectData(projects, false, (message) => logs.push(message));
+    const after = await collectOrphanedProjectData(projects, false, ["aaaaaaaaaaaaaaaa"], (message) => logs.push(message));
     expect(after.removed).toEqual([{ id: "aaaaaaaaaaaaaaaa", bytes: 11 }]);
     expect(after.errors).toEqual([]);
     expect(logs).toEqual([expect.stringContaining("aaaaaaaaaaaaaaaa (11 bytes)")]);
@@ -97,7 +102,7 @@ describe("storage manager", () => {
       },
     };
 
-    const after = await collectOrphanedProjectData(racing, false, () => {});
+    const after = await collectOrphanedProjectData(racing, false, [id], () => {});
     expect(after.removed).toEqual([]);
     expect(existsSync(file)).toBe(true);
   });
@@ -119,7 +124,7 @@ describe("storage manager", () => {
     };
 
     try {
-      const after = await collectOrphanedProjectData(racing, false, () => {});
+      const after = await collectOrphanedProjectData(racing, false, [id], () => {});
       expect(after.removed).toEqual([]);
       expect(existsSync(file)).toBe(true);
     } finally {
@@ -138,11 +143,29 @@ describe("storage manager", () => {
     writeFileSync(good, Buffer.alloc(3));
 
     try {
-      const after = await collectOrphanedProjectData(projects, false, () => {});
+      const after = await collectOrphanedProjectData(projects, false, ["aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"], () => {});
       expect(after.errors).toEqual([{ id: "aaaaaaaaaaaaaaaa", error: expect.any(String) }]);
       expect(after.removed).toEqual([{ id: "bbbbbbbbbbbbbbbb", bytes: 3 }]);
     } finally {
       chmodSync(blocked, 0o700);
     }
+  });
+
+  it("deletes only the orphan ids shown in the preview", async () => {
+    process.env.GRAPHVIEW_DATA_DIR = root;
+    const previewed = join(root, "aaaaaaaaaaaaaaaa", "uploads", "shown.png");
+    mkdirSync(join(previewed, ".."), { recursive: true });
+    writeFileSync(previewed, "previewed");
+    const preview = await storageReport(projects);
+    expect(preview.cleanup.map(({ id }) => id)).toEqual(["aaaaaaaaaaaaaaaa"]);
+
+    const unpreviewed = join(root, "bbbbbbbbbbbbbbbb", "uploads", "new.png");
+    mkdirSync(join(unpreviewed, ".."), { recursive: true });
+    writeFileSync(unpreviewed, "arrived after preview");
+    const after = await collectOrphanedProjectData(projects, false, preview.cleanup.map(({ id }) => id), () => {});
+
+    expect(after.removed.map(({ id }) => id)).toEqual(["aaaaaaaaaaaaaaaa"]);
+    expect(existsSync(previewed)).toBe(false);
+    expect(existsSync(unpreviewed)).toBe(true);
   });
 });

@@ -1705,7 +1705,12 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
     if (typeof body !== "object" || body === null || typeof (body as { dryRun?: unknown }).dryRun !== "boolean") {
       return c.json({ errors: ["dryRun must be a boolean"] }, 400);
     }
-    return c.json(await collectOrphanedProjectData(registry, (body as { dryRun: boolean }).dryRun));
+    const request = body as { dryRun: boolean; ids?: unknown };
+    if (request.dryRun) return c.json(await collectOrphanedProjectData(registry, true));
+    if (!Array.isArray(request.ids) || request.ids.some((id) => typeof id !== "string" || !/^[0-9a-f]{16}$/.test(id))) {
+      return c.json({ errors: ["ids must be an array of previewed project ids"] }, 400);
+    }
+    return c.json(await collectOrphanedProjectData(registry, false, request.ids));
   });
 
   // Podman status is global: the cached detection is refreshed on demand.

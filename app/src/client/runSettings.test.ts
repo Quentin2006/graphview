@@ -13,7 +13,7 @@ describe("run settings form", () => {
     expect(new Set(rendered).size).toBe(rendered.length);
     expect([...rendered].sort()).toEqual(
       RUN_SETTINGS_KEYS.filter((k) => !(RUN_HIDDEN_KEYS as readonly string[]).includes(k)).sort());
-    expect(RUN_GROUPS.map((g) => g.title)).toEqual(["Scheduling & approval", "Self-extending graphs", "Budgets", "Crash recovery & preview ports"]);
+    expect(RUN_GROUPS.map((g) => g.title)).toEqual(["Scheduling & approval", "Auto-pilot approvals", "Self-extending graphs", "Budgets", "Crash recovery & preview ports"]);
     expect(RUN_ADVANCED_GROUPS.map((g) => [g.title, g.keys.length])).toEqual([
       ["File tools", 7], ["Inspect file counts", 2], ["Timeline", 1], ["Uploads", 2], ["Automations", 1], ["Subagents", 2], ["Warm containers", 1], ["Steward", 2], ["Workers", 1], ["Browser verify", 2],
     ]);
@@ -56,6 +56,19 @@ describe("run settings form", () => {
     expect(runSettingProblem("maxAttempts", parseRunInput("maxAttempts", ""))).not.toBeNull();
     expect(runSettingProblem("resumeDelaysMs", parseRunInput("resumeDelaysMs", "0, 1000,"))).not.toBeNull();
     expect(parseRunInput("resumeDelaysMs", "0, 1000")).toEqual([0, 1000]);
+  });
+  it("parses and validates the auto-pilot allowlist", () => {
+    expect(parseRunInput("autopilotAllowlist", " rm -rf scratch , npm publish ")).toEqual(["rm -rf scratch", "npm publish"]);
+    expect(runSettingProblem("autopilotAllowlist", ["rm -rf scratch"])).toBeNull();
+    expect(runSettingProblem("autopilotAllowlist", [""])).not.toBeNull();
+    expect(runSettingProblem("autopilotAllowlist", ["x", " x "])).not.toBeNull();
+    expect(runSettingProblem("autopilotAllowlist", Array.from({ length: 21 }, (_, i) => `p${i}`))).not.toBeNull();
+    expect(runSettingProblem("autopilotAllowlist", ["x".repeat(201)])).not.toBeNull();
+    expect(runSettingProblem("autopilotEnabled", "yes")).not.toBeNull();
+    // Help must describe the exact-argv match, not the old substring behaviour.
+    expect(runFieldInfo("autopilotAllowlist").help).toContain("whole argv exactly matches");
+    expect(runFieldInfo("autopilotAllowlist").help).not.toContain("substring");
+    expect(defaultRunSettings()).toMatchObject({ autopilotEnabled: false, autopilotMilestone: false, autopilotAllowlist: [], autopilotMaxPerRun: 10 });
   });
   it("keeps a newer save when an overlapping save's older full response resolves last", () => {
     const base = defaultRunSettings();

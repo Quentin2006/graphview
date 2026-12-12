@@ -7,7 +7,8 @@ import type { LibrarySummary } from "../shared/library.ts";
 import { diffGraph, lineDiff } from "../shared/graphdiff.ts";
 import { graphAccessFlags, type AccessFlag } from "./proposalDiff.ts";
 import { PlanDiagram } from "./PlanDiagram.tsx";
-import type { ArchitectAction, GraphPrInfo, LiveInboxItem, LiveNode, NodeEvidence } from "../shared/runstate.ts";
+import type { ArchitectAction, AutopilotRec, GraphPrInfo, LiveInboxItem, LiveNode, NodeEvidence } from "../shared/runstate.ts";
+import { autopilotUndoable } from "../shared/runstate.ts";
 import { nodeKind, validateGraph } from "../shared/validate.ts";
 import { duplicateNode as duplicateNodeOp, removeNodes } from "../shared/graphEdit.ts";
 import { attemptLabel, conditionChoice, conditionRoutesLabel, joinModeLabel, kindLabel, milestoneSpecLabel, outputTail, pickByLabel, pickQuestionOptions, usageLabel, usageTitle, type LiveConditionFields } from "./kinds.ts";
@@ -1208,7 +1209,7 @@ const NODE_TABS: { id: NodePanelTab; label: string }[] = [
  * Node chat. The header shows the node's model: editable (auto = graph default) for waiting/failed nodes,
  * read-only (node.model ?? graph.defaultModel) otherwise. A change calls client.setNodeModel, then `onAction`.
  */
-export function NodePanel({ client, graph, node, status, live, graphPr, providerCooldowns, inbox, onAction, onBack, onDismissToCanvas, onAnnounce, onRunGraph, onOpenSettings, readOnly = false, graphRunning, graphKey, hidden = false }: {
+export function NodePanel({ client, graph, node, status, live, graphPr, providerCooldowns, inbox, autopilot, onAction, onBack, onDismissToCanvas, onAnnounce, onRunGraph, onOpenSettings, readOnly = false, graphRunning, graphKey, hidden = false }: {
   client: ProjectApi;
   graph: Graph; node: GraphNode; status: RunNodeStatus; live: (LiveNode & LiveConditionFields) | null;
   readOnly?: boolean;
@@ -1218,6 +1219,8 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
   /** Active per-provider quota cooldown ends (ISO), keyed by model ref. */
   providerCooldowns?: Record<string, string>;
   inbox: LiveInboxItem[]; onAction: () => void; onBack: () => void;
+  /** Auto-pilot approvals for this node (LiveRunState.autopilot filtered by node). */
+  autopilot?: AutopilotRec[];
   /** Phone sheet swipe-down target (back to the canvas); absent falls back to onBack. */
   onDismissToCanvas?: () => void;
   /** Announce via the App polite live region (e.g. "Saved" after the editor saves). */
@@ -1667,7 +1670,15 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
             )}
           </div>)}
       </div></div>
-      {!editing && (composer || (!readOnly && status === "running") || errors.length > 0) && <div className="dock" hidden={nodeTab !== "run"}><div className="col">
+      {!editing && (composer || (!readOnly && status === "running") || errors.length > 0 || (autopilot?.length ?? 0) > 0) && <div className="dock" hidden={nodeTab !== "run"}><div className="col">
+        {!!autopilot?.length && <div className="card">
+          <div className="chead"><I.Shield /><h4>Auto-pilot approvals</h4></div>
+          <div className="cbody">{autopilot.map((a) => <div key={a.id}>
+            <span>{a.rule} — {a.text}{a.undoneAt ? " (undone)" : ""}</span>
+            {!readOnly && autopilotUndoable(a) && <button className="sm" disabled={busy}
+              onClick={() => void act(() => client.undoAutopilot(graph.name, a.id))}>Undo</button>}
+          </div>)}</div>
+        </div>}
         {composer}
         {!readOnly && status === "running" && <div className="cactions">
           <button className="sm" disabled={busy} title="Restart in a new conversation. Uncommitted lane changes are saved in a recoverable stash."

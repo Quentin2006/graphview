@@ -204,6 +204,10 @@ All numeric bounds live in **Run settings** (`settings.json`, global, not per-pr
 | `parallelCap` | 2 |
 | `checkTimeoutSec` | 600 |
 | `mergeNeedsApproval` | true |
+| `autopilotEnabled` | false |
+| `autopilotMilestone` | false |
+| `autopilotMaxPerRun` | 10 |
+| `autopilotAllowlist` | `[]` |
 | `resumeDelaysMs` | `[10s, 30s, 60s, 120s, 300s]` |
 | `publishedPorts` | `[3000,3001,4000,4173,5000,5173,8000,8080,8888]` |
 | File-tool limits (read bytes/lines, list, walk, search matches/file size/files) | `readMaxBytes` 50 000, `readMaxLines` 2000, `listMaxFiles` 500, `walkMaxFiles` 20 000, `searchMaxMatches` 100, `searchMaxFileBytes` 1 000 000, `searchMaxFiles` 5000 |
@@ -231,7 +235,7 @@ When `maxAttempts` reached: node stops with `needs-user` status, desktop notific
 
 1. Upstream and ungated work reaches `done` or `skipped`. Nodes gated by milestones can still be waiting.
 2. The milestone starts a visible conversation with the full `gv/<graph>/main` diff against the base. It submits an `approve` or `changes` verdict with its summary.
-3. On approve: the engine opens or updates the single graph PR. If `mergeNeedsApproval` is on, merge waits in the inbox. A later milestone opens a new PR once the previous one has merged.
+3. On approve: the engine opens or updates the single graph PR. If `mergeNeedsApproval` is on, merge waits in the inbox — unless auto-pilot is on with `autopilotMilestone`, which approves it instead (bounded by `autopilotMaxPerRun`, logged in the run; a local merge can be undone from the node panel while the base tip is unchanged). A later milestone opens a new PR once the previous one has merged.
 4. On changes: milestone raised **once** with feedback; never re-reviewed on unchanged diff.
 5. Before opening PR, engine checks whether remote base has commits the graph branch lacks; if so, **raises** instead of attempting unmergeable PR.
 
@@ -247,6 +251,7 @@ All run-time constants move to **Settings tab → Run** (`settings.json`, global
 {
   "maxAttempts": 10, "raiseAfter": 3, "loopBudget": 10, "parallelCap": 2, "globalParallelCap": 200, "globalSchedulerEnabled": false, "checkTimeoutSec": 600,
   "mergeNeedsApproval": true, "replanOnDone": false, "allowNodeProposals": false, "serviceSidecars": false,
+  "autopilotEnabled": false, "autopilotMilestone": false, "autopilotMaxPerRun": 10, "autopilotAllowlist": [],
   "resumeDelaysMs": [10000, 30000, 60000, 120000, 300000],
   "publishedPorts": [3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888],
 

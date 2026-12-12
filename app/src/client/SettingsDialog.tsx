@@ -1038,7 +1038,7 @@ function RunField({ setting, value, onSaved, onDraft, warning }: {
   const showHelp = !rangeOnly || modified;
   const describedBy = [showHelp ? `${id}-help` : "", error ? `${id}-error` : "", warning ? `${id}-warn` : ""].filter(Boolean).join(" ");
   // Display-only humanized hints, computed from the stored value (inputs keep the stored format).
-  const hint = setting === "resumeDelaysMs" && Array.isArray(value) && value.length ? humanizeResumeDelays(value)
+  const hint = setting === "resumeDelaysMs" && Array.isArray(value) && value.length ? humanizeResumeDelays(value as number[])
     : setting === "uploadMaxBytes" && typeof value === "number" ? humanizeBytes(value)
     : setting === "checkTimeoutSec" && typeof value === "number" && value >= 60 && value % 60 === 0 ? `(${value / 60} min)`
     : undefined;

@@ -10,7 +10,7 @@
 | `qa-stable-run` | Independent `stable` completion and `held` check failure/retry behavior converge at `review`. |
 | `qa-question` | `asker` asks **“Which colour?”** with `blue` / `red` options and writes `ask.md`; `answer` writes Markdown. |
 | `qa-retry` | Fixed marker output check fails once and passes after retry. |
-| `qa-loop` | `gate` routes `pass → finish` or `again → build` (back edge); the deterministic default is `pass`. |
+| `qa-loop` | `gate` routes `again → build` (back edge) once, then `pass → finish`; the looped `build` plan replays on the second pass. |
 | `qa-skip-convergence` | `gate` routes `pass → finish` or `skip → converge`; `seed` and the optional result converge. |
 | `qa-merge-all` | Two seed-forked branches converge through `merge` (`merge-all`). |
 | `qa-pick` | Two fork groups exercise `agent-pick` (criteria: prefer concise candidate) and `user-pick`; separate candidate files avoid cross-branch path collisions. |
@@ -23,7 +23,7 @@ Condition nodes choose from declared route names; `default` is deterministic whe
 
 ## Responders and action protocol
 
-`models.ts` exposes `SCENARIO_MODELS`, `scenarioModel`, `responderFor`, `defaultModelRef`, and `scenarioPlans`. Agent-only scenarios use `directiveModels`; conditions and output-check retries use `nodeModels`. Plans are semicolon-separated directives. `WRITE path|content` writes only fixed relative `.md` outputs; `ASKOPT question|a,b` presents fixed choices; `SUBMIT_ROUTE name` selects a known route; `SUBMIT ON RETRY` waits for the check-retry prompt before submitting. No fixture asks the model to run a shell command.
+The e2e server registers `directiveModels`, so every scenario runs against the same deterministic responders. Plans are semicolon-separated directives. `WRITE path|content` writes only fixed relative `.md` outputs; `ASKOPT question|a,b` presents fixed choices; `SUBMIT_ROUTE name` selects a known route; `SUBMIT ON RETRY` waits for the check-retry prompt before submitting. No fixture asks the model to run a shell command.
 
 ## Non-runnable contracts
 
@@ -31,4 +31,4 @@ Condition nodes choose from declared route names; `default` is deterministic whe
 
 `qaInvalid` deliberately includes duplicate IDs, a dangling edge, a route from a non-condition, a milestone with files, and a pick-one join without `pickBy`. It should fail `validateGraph`; it is only for rejection behavior.
 
-`validateScenarios()` returns validation status for every entry in `VALID_SCENARIOS`. These scenario templates are expected to pass `validateGraph`; raw contracts are intentionally excluded.
+Every entry in `VALID_SCENARIOS` is expected to pass `validateGraph`; `scenarios.spec.ts` enforces that. Raw contracts are intentionally excluded.

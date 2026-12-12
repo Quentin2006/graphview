@@ -16,6 +16,10 @@ import picomatch from "picomatch";
 import { OutputTail } from "./outputtail.ts";
 import { runSettings } from "./settings.ts";
 import {
+  FP_MAX_OUTPUT_FILES, FP_VERSION, inputFingerprint, outputFingerprint, specFingerprint, textSha,
+  type Materialization, type ParentFp,
+} from "./fingerprint.ts";
+import {
   NodeToolService, askOptionIds, normalizeAskOptions,
   type NodeToolContext, type NodeToolHost, type ToolResult,
 } from "./tools-core.ts";
@@ -26,6 +30,7 @@ import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, Li
 import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../../shared/push.ts";
 import type { NodeOrigin, RunLineage } from "../../shared/lineage.ts";
+import { selectSeedSet, seededOutputsCovered, type SeedNodeRecord } from "./lineage.ts";
 
 export { sendNotifyWebhook, drainNotifyWebhooksForTests, clipNotifyText, type NotifyWebhookPayload } from "../push.ts";
 import type { CredentialStore, Models } from "@earendil-works/pi-ai";
@@ -46,7 +51,7 @@ import { addWorktree, gitInfo, linkDeps, removeWorktree, snapshot, unlinkDeps } 
 import { reopenSkipped, routeNames, routeInstructions, routingPass } from "./condition.ts";
 import {
   attachLaneClone, commitAll, createCheckpointCommit, deleteGraphBranches, fetchToHost,
-  mergeInLane, mergeIntoTarget, preserveRef, pruneRunRefs, rewindLane, stashLane, syncRemoteBranch, systemGitRunner, type GitRunner,
+  ensureGraphBranchAt, mergeInLane, mergeIntoTarget, preserveRef, pruneRunRefs, rewindLane, stashLane, syncRemoteBranch, systemGitRunner, type GitRunner,
 } from "./gitflow.ts";
 import { detectUnsavedWork, type UnsavedItem } from "./finish-guard.ts";
 import { ensureLaneDeps } from "./deps-cache.ts";
@@ -142,10 +147,6 @@ let graphReads = 0;
 export function graphReadsForTests(): number { return graphReads; }
 export function resetGraphReadsForTests(): void { graphReads = 0; }
 
-/** Cap for a provider-supplied Retry-After and for the escalating quota cooldown. */
-export const MAX_PROVIDER_COOLDOWN_MS = 3_600_000;
-/** Floor for a provider-supplied Retry-After: zero/past values must never tight-loop. */
-export const MIN_RETRY_AFTER_MS = 1_000;
 /** Consecutive quota parks per attempt before falling back to the normal failure path. */
 export const MAX_QUOTA_RESUMES = 5;
 /** Total wall-clock quota parking per attempt before falling back to the normal failure path. */
@@ -163,51 +164,12 @@ export function quotaParkLimitExceeded(quotaResumes: number, quotaParkedMs: numb
   return quotaResumes >= MAX_QUOTA_RESUMES || quotaParkedMs >= MAX_QUOTA_PARK_MS;
 }
 
-const FATAL_MODEL_FAILURE = [
-  /context (?:window|length) (?:overflow|exceeded)/, /maximum context length/, /prompt is too long/,
-  /token limit/, /input.*too long/, /invalid (?:request|api key|authentication)/,
-  /\b401\b/, /\b403\b/, /unauthorized/, /forbidden/, /permission[_ -]?denied/,
-  /model (?:not found|does not exist|is not available|unknown)/, /unknown model/,
-];
-
-/** Quota/balance exhaustion: waiting out a cooldown may heal it, but burning attempts/resumes cannot. */
-const QUOTA_MODEL_FAILURE = [
-  /insufficient (?:quota|balance|credits?)/, /insufficient_quota/, /quota[_ -]?(?:exceeded|exhausted|limit(?:ed|ing)?)/,
-  /(?:exceeded|exhausted|exhausting)[^.]{0,24}quota/, /quota[^.]{0,24}(?:exceeded|exhausted)/,
-  /billing (?:quota|limit|exceeded|error)/, /credits? (?:exhausted|depleted|insufficient|balance)/,
-  /balance (?:exhausted|insufficient|too low|depleted)/, /out of (?:credits?|quota|balance)/,
-  /usage limit[^.]{0,24}(?:reached|exceeded)/, /rate limit[^.]{0,24}(?:quota|billing|credit)/,
-];
-
-const TRANSIENT_MODEL_FAILURE = [
-  /\btimeout\b|timed?[ -]?out/, /\bETIMEDOUT\b/i, /\bECONN(?:RESET|REFUSED|ABORTED)\b/i,
-  /\bE(?:HOST|AI)_?NOTFOUND\b/i, /\bENOTFOUND\b/i, /\bEAI_AGAIN\b/i, /\bESOCKETTIMEDOUT\b/i,
-  /\bUND_ERR_[A-Z0-9_]+\b/i, /socket hang up/i, /connection (?:reset|refused|closed|lost)/i,
-  /network|connect(?:ion)? (?:error|failed)/i, /\bHTTP\s*(?:408|409|425|429|[5]\d\d)\b/i,
-  /overload/i, /rate limit/i, /throttl/i, /service unavailable/i, /bad gateway/i,
-  /temporar(?:y|ily)/i, /retry(?:able| later)/i,
-];
-
-/**
- * A Retry-After carried in error text, in ms, capped at MAX_PROVIDER_COOLDOWN_MS. Accepts
- * `Retry-After: 120`, `retry_after=120`, `retry after 120s`, and HTTP-date values; null when absent.
- */
-export function parseRetryAfterMs(text: string | undefined, now = Date.now()): number | null {
-  if (!text) return null;
-  const cap = (ms: number) => Math.min(MAX_PROVIDER_COOLDOWN_MS, Math.max(MIN_RETRY_AFTER_MS, Math.floor(ms)));
-  const numeric = /retry[-_ ]?after\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(ms|millis(?:econd)?s?|s|sec(?:ond)?s?|m|min(?:ute)?s?)?/i.exec(text);
-  if (numeric) {
-    const n = Number(numeric[1]);
-    const unit = (numeric[2] ?? "s").toLowerCase();
-    return cap(n * (unit.startsWith("m") && !unit.startsWith("ms") && unit !== "millis" && !unit.startsWith("millis") ? 60_000 : unit.startsWith("ms") || unit.startsWith("millis") ? 1 : 1_000));
-  }
-  const dated = /retry[-_ ]?after\s*[:=]\s*([^\r\n,;]+(?:,[^\r\n;]+)?)/i.exec(text);
-  if (dated) {
-    const at = Date.parse(dated[1]!.trim().replace(/\s+(?:\(|\[).*$/, ""));
-    if (Number.isFinite(at)) return cap(at - now);
-  }
-  return null;
-}
+// The model-failure classifier lives in model-errors.ts so the account pool shares one implementation.
+export {
+  MAX_PROVIDER_COOLDOWN_MS, MIN_RETRY_AFTER_MS, classifyModelFailure, classifyModelFailureKind, isAuthModelFailure,
+  isQuotaModelFailure, parseRetryAfterMs, type ModelFailureClassification,
+} from "./model-errors.ts";
+import { MAX_PROVIDER_COOLDOWN_MS, MIN_RETRY_AFTER_MS, classifyModelFailureKind, isAuthModelFailure, parseRetryAfterMs } from "./model-errors.ts";
 
 /** Delay plus up to 25% jitter; the rand source is injectable for tests. */
 export function jitteredDelayMs(baseMs: number, rand: () => number = Math.random): number {
@@ -232,52 +194,6 @@ export function quotaCooldownMs(quotaResumes: number, text?: string, rand: () =>
 /** Delay before a transient resume, floored so a zero Retry-After or a configured 0 ms delay never tight-loops. */
 export function resumeWaitMs(resumes: number, retryAfterMs: number | null = null, rand: () => number = Math.random): number {
   return Math.max(MIN_RETRY_AFTER_MS, retryAfterMs ?? jitteredDelayMs(resumeDelay(resumes), rand));
-}
-
-export type ModelFailureClassification =
-  | { kind: "transient"; text: string }
-  | { kind: "quota"; text: string };
-
-/**
- * Classify a settled model error. Fatal auth/context/model/invalid-request errors return null (terminal, as
- * before). Quota exhaustion and rate limits carrying a Retry-After are "quota": the node parks for a provider
- * cooldown without spending an attempt or a resume. Short transients (including a bare 429) keep the resume path.
- */
-export function classifyModelFailureKind(reason: string | undefined, detail: string | undefined): ModelFailureClassification | null {
-  const text = `${reason ?? ""} ${detail ?? ""}`;
-  const lower = text.toLowerCase();
-  const shown = detail || reason || "model error";
-  // Quota/credit exhaustion first: providers often report it with a 401/403 or an
-  // "invalid request" wrapper, and the fatal check would burn attempts on it. Waiting may heal it.
-  if (QUOTA_MODEL_FAILURE.some((re) => re.test(lower))) return { kind: "quota", text: shown };
-  if (FATAL_MODEL_FAILURE.some((re) => re.test(lower))) return null;
-  if (/\b429\b/.test(text) && /rate.?limit|throttl|too many requests/i.test(text) && parseRetryAfterMs(text) !== null)
-    return { kind: "quota", text: shown };
-  return TRANSIENT_MODEL_FAILURE.some((re) => re.test(text) || re.test(lower)) ? { kind: "transient", text: shown } : null;
-}
-
-export function isQuotaModelFailure(reason: string | undefined, detail: string | undefined): boolean {
-  return classifyModelFailureKind(reason, detail)?.kind === "quota";
-}
-
-/** Short-transient text for the resume path, or null for fatal and quota (cooldown) failures. */
-export function classifyModelFailure(reason: string | undefined, detail: string | undefined): string | null {
-  const c = classifyModelFailureKind(reason, detail);
-  return c?.kind === "transient" ? c.text : null;
-}
-
-/**
- * Conservative auth-failure match (401/403 status or a credential word tied to invalid/missing/rejected):
- * retrying can never fix a bad API key, so these fail terminally instead of consuming attempts.
- */
-export function isAuthModelFailure(reason: string | undefined, detail: string | undefined): boolean {
-  const lower = `${reason ?? ""} ${detail ?? ""}`.toLowerCase();
-  return [
-    /\b401\b/, /\b403\b/, /unauthori[sz]ed/,
-    /invalid (?:api[_ -]?key|authentication|credentials?)/, /invalid_credential/,
-    /(?:api[_ -]?key|authentication|credentials?) (?:is )?(?:invalid|missing|expired|rejected|incorrect)/,
-    /authentication (?:failed|error)/,
-  ].some((re) => re.test(lower));
 }
 
 // ---- durable shapes -----------------------------------------------------------------
@@ -456,6 +372,21 @@ export type NodeRunRec = {
   checkpointLastSha: string | null;
   /** Last terminal lifecycle hook fired for this node (persisted dedupe across restarts); null/absent = none. */
   terminalHook?: { seq: number; event: string } | null;
+  // --- incremental re-run provenance (additive; null/empty on legacy records, fpVersion 0) ---
+  specFp?: string | null;
+  inputFp?: string | null;
+  outputFp?: string | null;
+  /** Fingerprint definition version the recorded fps were made with; 0 = never fingerprinted. */
+  fpVersion?: number;
+  /** The accepted result's materialization record; null until a fingerprinted acceptance. */
+  materialization?: Materialization | null;
+  /** "executed" when this result ran, "materialized" when it was reused; null until one of those. */
+  cacheState?: "executed" | "materialized" | null;
+  /** Downstream candidate for re-run: kept record, waiting status. */
+  invalidated?: boolean;
+  /** Reason codes for the invalidation, for the UI and the architect (never paths or text). */
+  staleReasons?: string[];
+  materializedAt?: string | null;
   /** Accepted tree preserved under refs/graphview/runs/... and the definition hash it was accepted for. */
   acceptedSha: string | null;
   defHash: string | null;
@@ -811,6 +742,15 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     checkpointLastSha: r.checkpointLastSha ?? null,
     terminalHook: r.terminalHook && typeof r.terminalHook === "object" && typeof r.terminalHook.seq === "number"
       ? { seq: r.terminalHook.seq, event: String(r.terminalHook.event ?? "") } : null,
+    specFp: r.specFp ?? null,
+    inputFp: r.inputFp ?? null,
+    outputFp: r.outputFp ?? null,
+    fpVersion: r.fpVersion ?? 0,
+    materialization: r.materialization ?? null,
+    cacheState: r.cacheState ?? null,
+    invalidated: r.invalidated ?? false,
+    staleReasons: r.staleReasons ?? [],
+    materializedAt: r.materializedAt ?? null,
     acceptedSha: typeof r.acceptedSha === "string" ? r.acceptedSha : null,
     defHash: typeof r.defHash === "string" ? r.defHash : null,
     origin: r.origin && (r.origin.kind === "continued" || r.origin.kind === "grafted") && typeof r.origin.sha === "string" ? r.origin : null,
@@ -821,6 +761,26 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     segmentsTruncated: r.segmentsTruncated === true,
     route: kind === "condition" ? r.route ?? null : null,
   };
+}
+
+/**
+ * Drop every recorded or pending fingerprint. A node that is reset or starts a new attempt must
+ * never inherit the provenance of an earlier one; callers clear it in the same commit.
+ */
+export function clearProvenance(r: NodeRunRec): void {
+  r.specFp = null;
+  r.inputFp = null;
+  r.outputFp = null;
+  r.materialization = null;
+  r.cacheState = null;
+  clearInvalidation(r);
+  r.materializedAt = null;
+}
+
+/** Why a kept result can no longer be reused. Cleared whenever the node runs again. */
+export function clearInvalidation(r: NodeRunRec): void {
+  r.invalidated = false;
+  r.staleReasons = [];
 }
 
 export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, projectDir = ""): RunDocState | undefined {
@@ -1247,6 +1207,8 @@ export type ActionInput = Omit<ArchitectAction, "id" | "time">;
 
 export interface RunApi {
   startRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
+  seedRecords(name: string, seeds: Array<{ node: string; summary: string | null; outputFiles: string[] | null; route: string | null; routeReason: string | null; sha: string; defHash: string; usageArchived?: NodeUsage }>, lineage: RunLineage, base?: { baseBranch: string | null; baseCommit: string | null; graphStart: string | null }, dropped?: string[]): Promise<{ ok: true } | { ok: false; error: string }>;
+  continueGraph(source: string, child: string, fromNode?: string): Promise<{ ok: true; seeded: string[]; dropped: string[] } | { ok: false; error: string }>;
   pauseRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
   runView(name: string): Promise<LiveRunState | null>;
   /** Same view, kept current by a document watch: a poll of every graph costs no snapshot read. Optional so fakes without it fall back to runView. */
@@ -1590,6 +1552,12 @@ export function createRunEngine(opts: RunEngineOptions): {
       r.quotaParkedMs = 0;
       r.quotaParked = false;
       r.resumeNote = null;
+      // A failed attempt leaves no reusable result: drop its pending fingerprints with the resume state.
+      // A conversation that continues keeps its spec fp: the next attempt resumes it under the spec it was
+      // created with, and fingerprinting it again under a newer graph would misattribute its output.
+      const keptSpecFp = r.conversationId !== null && !r.freshNext ? r.specFp ?? null : null;
+      clearProvenance(r);
+      r.specFp = keptSpecFp;
       resolveFailItems(d, nodeId);
     } else failNode(d, nodeId, why);
   }
@@ -1708,8 +1676,8 @@ export function createRunEngine(opts: RunEngineOptions): {
     for (const i of doc.inbox) if (i.node === nodeId && (i.kind === "failed" || i.kind === "raise") && !i.resolved) i.resolved = true;
   };
 
-  /** The completion boundary: status, summary and recorded files land in ONE commit. */
-  const markDone = (doc: RunDocState, nodeId: string, summary: string, files: string[]): void => {
+  /** The completion boundary: status, summary, recorded files and the materialization land in ONE commit. */
+  const markDone = (doc: RunDocState, nodeId: string, summary: string, files: string[], materialization?: Materialization | null): void => {
     const rec = doc.nodes[nodeId];
     if (!rec) return;
     closeSegment(rec, "done");
@@ -1720,6 +1688,14 @@ export function createRunEngine(opts: RunEngineOptions): {
     rec.resumeNote = null;
     rec.lastCheckFailSha = null;
     rec.noProgressChecks = 0;
+    if (materialization) {
+      rec.fpVersion = materialization.fpVersion;
+      rec.outputFp = materialization.outputFp;
+      rec.materialization = materialization;
+      rec.cacheState = "executed";
+      rec.materializedAt = null;
+      clearInvalidation(rec);
+    }
     resolveFailItems(doc, nodeId);
     if (rec.kind === "join") doc.pendingJoins = doc.pendingJoins.filter((id) => id !== nodeId);
   };
@@ -2896,7 +2872,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     readGraph, readRun, runDoc, nodeOf, isSuperseded, spacesFor, graphBranchOf, headRef, tip, contains,
     serialize, checkTimeoutMs, classify, nodeIsolation, legacyHostTests, testMode, nap, plain, isolationSettings,
     normalizeNodeUsage, recUsageView,
-    recordFailure, recordCheckFailure, markDone, pushInbox, pushHeld, fireHeld, fireQuestion, closeSegment,
+    recordFailure, recordCheckFailure, markDone, materializationFor, pushInbox, pushHeld, fireHeld, fireQuestion, closeSegment,
     raiseNode, wakeRun, fireLifecycleHook, reuseConversation, lockFor, activeChecks, trackCheck, requestedNodeAborts,
     execForNode, runShell, runCheckInContainer, runMilestoneCheck, runMilestoneCheckOnHost, checkFailure,
     seedCheckDeps, checkGateSuffix,
@@ -3571,6 +3547,151 @@ export function createRunEngine(opts: RunEngineOptions): {
     return `${instructions}\n\n${section}\n- Use the load_skill tool to list skills or read one in full.`;
   }
 
+  // ---- incremental re-run fingerprints (recording only in this PR; see fingerprint.ts) -------------------
+  // Everything here is best-effort provenance: a failure logs and records nothing, never fails the node.
+
+  /** The model ref a node's spec fingerprint covers; null when it did not resolve (uncacheable). */
+  async function fingerprintModel(node: GraphNode, graph: Graph): Promise<string | null> {
+    const model = await resolveModelFor(node, graph);
+    return typeof model === "string" ? null : formatModel(model);
+  }
+
+  /** Skill bodies (hashed, never stored), unknown names and Architect-only names, resolved like withSkills does for the prompt. */
+  async function fingerprintSkills(node: GraphNode): Promise<{ skills: { name: string; sha256: string }[]; unknownSkills: string[]; architectSkills: string[] }> {
+    const store = opts.skills;
+    if (!store || nodeKind(node) === "milestone" || nodeKind(node) === "condition") return { skills: [], unknownSkills: [], architectSkills: [] };
+    const defaults = await store.defaults(projectDir);
+    const resolved = node.skills?.length ? await store.resolveWithUnknown(node.skills, projectDir) : { skills: [], unknown: [] as string[] };
+    const seen = new Set<string>();
+    const all = [...defaults, ...resolved.skills].filter((s) => !s.architect && !seen.has(s.name) && !!seen.add(s.name));
+    // Architect-only skills are never applied to a node, but load_skill can list and read them, so their names are part of its effective skill set.
+    const architectSkills = (await store.list(projectDir)).filter((s) => s.architect).map((s) => s.name);
+    return { skills: all.map((s) => ({ name: s.name, sha256: textSha(s.content) })), unknownSkills: resolved.unknown, architectSkills };
+  }
+
+  /** Container context: image identity plus digests of the Dockerfile text and the env file (never their bytes). */
+  async function fingerprintContainer(doc: RunDocState, rec: NodeRunRec, node: GraphNode): Promise<{ image: string; dockerfile: string; envFile: string } | null> {
+    if (nodeIsolation(node) !== "container" || !rec.lane) return null;
+    const dir = rec.workspaceDir ?? projectDir;
+    let dockerfile = "";
+    for (const candidate of [join(dir, ".graph", "Dockerfile"), join(projectDir, ".graph", "Dockerfile")]) {
+      try { dockerfile = textSha(await readFile(candidate, "utf8")); break; } catch { /* try the next location */ }
+    }
+    let envFile = "";
+    try { envFile = textSha(await readFile(join(projectDir, ".graph", "container.env"), "utf8")); } catch { /* no env file */ }
+    return { image: doc.lanes[rec.lane]?.imageHash ?? "", dockerfile, envFile };
+  }
+
+  async function fingerprintSpec(doc: RunDocState, graph: Graph, node: GraphNode, rec: NodeRunRec) {
+    return specFingerprint({
+      kind: nodeKind(node), title: node.title, prompt: node.prompt ?? "",
+      inputFiles: node.input.files, outputFiles: node.output.files, check: node.output.check ?? null,
+      join: node.join ? { mode: node.join.mode, pickBy: node.join.pickBy ?? null, criteria: node.join.criteria ?? null } : null,
+      condition: node.condition ? { routes: node.condition.routes.map((r) => ({ name: r.name, description: r.description })), default: node.condition.default ?? null } : null,
+      isolation: nodeIsolation(node),
+      mounts: (node.mounts ?? []).map((m) => ({ path: m.path, mode: m.mode })),
+      model: await fingerprintModel(node, graph),
+      ...(await fingerprintSkills(node)),
+      container: await fingerprintContainer(doc, rec, node),
+    });
+  }
+
+  /** Inputs as the node receives them: its spec plus each parent's pre-merge published head tree, in edge order. */
+  async function fingerprintInputs(doc: RunDocState, graph: Graph, node: GraphNode, specFp: string) {
+    const parents: ParentFp[] = [];
+    for (const edge of withoutBackEdges(graph).edges.filter((e) => e.to === node.id)) {
+      const parent = doc.nodes[edge.from];
+      const status = parent?.status ?? "waiting";
+      const route = edge.route ?? null;
+      if (status === "skipped") {
+        parents.push({ from: edge.from, route, status, treeSha: "skipped", outputFp: null, summarySha: null });
+        continue;
+      }
+      if (status !== "done") return { ok: false as const, reason: "parent-unsettled" };
+      let treeSha: string | null = null;
+      if (parent?.branch) {
+        const out = await gitRunner(["rev-parse", "--verify", `${headRef(parent.branch)}^{tree}`], projectDir);
+        if (out.ok) treeSha = out.stdout.trim();
+      } else if (parent?.workspaceDir) {
+        const out = await gitRunner(["rev-parse", "--verify", "HEAD^{tree}"], parent.workspaceDir, undefined, { lane: true });
+        if (out.ok) treeSha = out.stdout.trim();
+      }
+      if (!treeSha) return { ok: false as const, reason: "parent-tree" };
+      parents.push({ from: edge.from, route, status, treeSha, outputFp: parent?.outputFp ?? null, summarySha: parent?.summary != null ? textSha(parent.summary) : null });
+    }
+    return inputFingerprint({ graph: graph.name, specFp, parents });
+  }
+
+  /**
+   * Record this start's spec/input fingerprints, seq-guarded. Acceptance fields from a previous
+   * attempt are dropped: they never describe this start. Milestones are skipped (never restorable).
+   */
+  async function recordStartFingerprints(name: string, nodeId: string, graph: Graph, node: GraphNode, seq: number): Promise<void> {
+    try {
+      const doc = await readRun(name);
+      const rec = doc?.nodes[nodeId];
+      if (!doc || !rec || rec.seq !== seq || rec.status !== "running") return;
+      // A resumed conversation keeps the spec it was created with (instructions and skills are resolved
+      // once, at creation). Recomputing here would fingerprint a graph this conversation never saw; with
+      // no stored spec fp it stays uncacheable rather than being fingerprinted under a newer graph.
+      const continuing = rec.conversationId !== null && rec.conversationStarted && !rec.freshNext;
+      const spec = continuing ? null : await fingerprintSpec(doc, graph, node, rec);
+      const input = spec?.ok ? await fingerprintInputs(doc, graph, node, spec.fp) : null;
+      await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const r = d.nodes[nodeId];
+        if (!r || r.seq !== seq || r.status !== "running") return;
+        // It runs again now, so the previous pass's invalidation no longer describes it.
+        clearProvenance(r);
+        r.fpVersion = FP_VERSION;
+        r.specFp = continuing ? rec.specFp ?? null : spec?.ok ? spec.fp : null;
+        r.inputFp = continuing ? rec.inputFp ?? null : input?.ok ? input.fp : null;
+      }, ctx);
+    } catch (e) {
+      console.warn(`[graphview] graph "${name}": fingerprinting node "${nodeId}" at start failed: ${(e as Error).message}`);
+    }
+  }
+
+  /**
+   * The materialization record of an accepted result: accepted commit/tree, output blobs, route and the
+   * fingerprints it satisfied. Null when git or a cap makes it unrecordable; never throws.
+   */
+  async function materializationFor(name: string, nodeId: string, part: {
+    summary: string; files: string[]; route?: string | null; routeReason?: string | null; picked?: string | null;
+  }): Promise<Materialization | null> {
+    try {
+      const doc = await readRun(name);
+      const rec = doc?.nodes[nodeId];
+      if (!doc || !rec) return null;
+      const dir = rec.workspaceDir ?? projectDir;
+      const commit = rec.branch ? await tip(headRef(rec.branch)) : await tip("HEAD", dir);
+      if (!commit) return null;
+      const treeOut = await gitRunner(["rev-parse", "--verify", `${commit}^{tree}`], projectDir);
+      if (!treeOut.ok || !treeOut.stdout.trim()) return null;
+      const tree = treeOut.stdout.trim();
+      if (part.files.length > FP_MAX_OUTPUT_FILES) return null;
+      const outputBlobs: { path: string; blobSha: string }[] = [];
+      for (const file of [...part.files].sort()) {
+        const out = await gitRunner(["hash-object", "--", file], dir, undefined, dir !== projectDir ? { lane: true } : undefined);
+        if (!out.ok || !out.stdout.trim()) return null;
+        outputBlobs.push({ path: file, blobSha: out.stdout.trim() });
+      }
+      const route = part.route ?? rec.route ?? null;
+      const routeReason = part.routeReason ?? rec.routeReason ?? null;
+      const output = outputFingerprint({ tree, summary: part.summary, files: outputBlobs, route, routeReason, picked: part.picked ?? null });
+      if (!output.ok) return null;
+      return {
+        fpVersion: FP_VERSION, specFp: rec.specFp ?? null, inputFp: rec.inputFp ?? null, outputFp: output.fp,
+        commit, tree, outputBlobs, attempt: rec.attempt, route, routeReason,
+        containerFp: rec.lane ? doc.lanes[rec.lane]?.fingerprint ?? null : null,
+        recordedAt: new Date().toISOString(),
+      };
+    } catch (e) {
+      console.warn(`[graphview] graph "${name}": recording the materialization of node "${nodeId}" failed: ${(e as Error).message}`);
+      return null;
+    }
+  }
+
   async function startConversation(name: string, nodeId: string, runTaskId: number, opts: {
     instructions?: string;
     extension?: Extension;
@@ -3783,10 +3904,11 @@ export function createRunEngine(opts: RunEngineOptions): {
       }
       return delivered.error;
     }
+    const materialization = await materializationFor(name, node.id, { summary: joinSummary(state), files: validated.files, picked: state.picked ?? null });
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
       d.joins[node.id] = plain(state);
-      markDone(d, node.id, joinSummary(state), validated.files);
+      markDone(d, node.id, joinSummary(state), validated.files, materialization);
     }, ctx);
     await fireLifecycleHook("node_done", name, node.id);
     await wakeRun(name); // no conversation settles, so the scheduler needs an explicit poke
@@ -4259,6 +4381,7 @@ Do the work now.`;
     r.lastModelError = null;
     r.nextNotes = null;
     r.resumeNote = null;
+    clearProvenance(r);
     resolveFailItems(d, id);
   }
 
@@ -4340,6 +4463,9 @@ Do the work now.`;
     // with no matching edge ends the path, so its lane (carrying upstream work) is terminal: force it in.
     // A route that also fans out forward needs the same publish even when a back edge matches.
     const accepted = !backs.length || forwards.length ? await publishLaneHead(name, id, rec, !matching.length) : null;
+    const materialization = !backs.length && accepted?.ok
+      ? await materializationFor(name, id, { summary: rec.routeReason ?? "", files: [], route: rec.route, routeReason: rec.routeReason })
+      : null;
     // The deferred path marks the condition done only to let its forward targets start, then resets it:
     // that is not a terminal completion, so it must not fire the node_done hook.
     let deferred = false;
@@ -4352,7 +4478,7 @@ Do the work now.`;
       if (accepted && !accepted.ok) {
         raiseHeld(d, id, "conflict" in accepted && accepted.conflict ? "conflict" : "node-failed", accepted.error);
       } else if (!backs.length) {
-        markDone(d, id, r.routeReason ?? "", []);
+        markDone(d, id, r.routeReason ?? "", [], materialization);
       } else {
         const limit = runSettings().loopBudget;
         const raised: string[] = [];
@@ -4439,6 +4565,7 @@ Do the work now.`;
           await wakeRun(name);
           return;
         }
+        await recordStartFingerprints(name, nodeId, graph, node, rec.seq);
       }
     }
     if (kind === "condition") await startCondition(name, nodeId, runTaskId);
@@ -5109,7 +5236,10 @@ Do the work now.`;
       resumes: 0, quotaResumes: 0, quotaParkedMs: 0, quotaParked: false, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
       isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
       lane: null, branch: null, inputsMerged: false, mergeConflict: null, usage: null, usageArchived: emptyNodeUsage(), reviewSnapshot: null, rejectedReview: null, milestoneResolver: null,
-      checkpointStartSha: null, checkpointLastSha: null, terminalHook: null, acceptedSha: null, defHash: null, origin: null, startHookSeq: null, workerRequeues: 0,
+      checkpointStartSha: null, checkpointLastSha: null, terminalHook: null, startHookSeq: null, workerRequeues: 0,
+      specFp: null, inputFp: null, outputFp: null, fpVersion: 0, materialization: null,
+      cacheState: null, invalidated: false, staleReasons: [], materializedAt: null,
+      acceptedSha: null, defHash: null, origin: null,
       startedAt: null, segments: [], segmentsTruncated: false,
     };
   }
@@ -5248,6 +5378,8 @@ Do the work now.`;
         ...(r.lastModelError ? { lastModelError: r.lastModelError } : {}), ...(r.status !== "running" && r.conversationId !== null ? { resumable: true } : {}),
         ...(r.isolation ? { isolation: r.isolation } : {}), ...(r.lane ? { lane: r.lane } : {}),
         ...(r.checkpointStartSha ? { checkpointStartSha: r.checkpointStartSha } : {}), ...(r.checkpointLastSha ? { checkpointLastSha: r.checkpointLastSha } : {}),
+        ...(r.specFp ? { specFp: r.specFp } : {}), ...(r.inputFp ? { inputFp: r.inputFp } : {}), ...(r.outputFp ? { outputFp: r.outputFp } : {}),
+        ...(r.cacheState === "materialized" ? { cached: true } : {}), ...(r.staleReasons?.length ? { staleReasons: r.staleReasons } : {}),
         ...(r.origin ? { origin: r.origin } : {}), ...(usage ? { usage } : {}),
         ...(usage && budgetSettings.tokenWarnAt > 0 && usage.totalTokens > budgetSettings.tokenWarnAt ? { budget: "warn" as const } : {}),
       }];
@@ -5430,6 +5562,90 @@ Do the work now.`;
     setHarness(h: Harness): void {
       harness = h;
       for (const l of locks.values()) l.harness = h;
+    },
+
+    async seedRecords(name, seeds, lineage, base, dropped = []) {
+      if ((await readRun(name))?.runTaskId) return { ok: false, error: "the child graph already has a run" };
+      const graph = await readGraph(name);
+      if (!graph) return { ok: false, error: `no such graph "${name}"` };
+      // No seeds matches every tip; a seeded run with nothing to merge is refused instead.
+      const tips = [...new Set(seeds.map((s) => s.sha))];
+      if (!tips.length && seeds.length) return { ok: false, error: "the source run has no usable base commit" };
+      const rootSha = tips[0] ?? base?.graphStart ?? base?.baseCommit;
+      if (!rootSha || !/^[0-9a-f]{40,64}$/.test(rootSha)) return { ok: false, error: "the source run has no usable base commit" };
+      const created: string[] = [];
+      // The doc is committed only after the refs and seeds are complete, and seed refs are undone on a
+      // failure: a later graph of the same name must never inherit them, nor a half-seeded run doc.
+      // The graph branch is merged once all tips exist. Only the refs this call made are discarded.
+      const discard = async () => {
+        for (const ref of created.splice(0)) {
+          const removed = await gitRunner(["update-ref", "-d", ref], projectDir);
+          if (!removed.ok) console.warn(`[graphview] graph "${name}": could not remove ${ref} after a failed continue: ${removed.stderr.trim() || removed.stdout.trim()}`);
+        }
+      };
+      try {
+        for (const seed of seeds) {
+          const branch = `gv/${name}/seed/${seed.node}`;
+          const made = await gitRunner(["branch", "--force", branch, seed.sha], projectDir);
+          if (!made.ok) { await discard(); return { ok: false, error: `could not create seed branch for "${seed.node}": ${made.stderr.trim() || made.stdout.trim()}` }; }
+          created.push(headRef(branch));
+        }
+        // Parallel seeded branches leave sibling work out of any single tip: start the graph branch
+        // from the base and merge every seed tip into it.
+        const started = await ensureGraphBranchAt({ hostRepo: projectDir, graph: name, sha: rootSha, runner: gitRunner });
+        if (!started.ok) { await discard(); return started; }
+        created.push(headRef(started.branch));
+        for (const sha of tips) {
+          const merged = await mergeIntoTarget({ hostRepo: projectDir, head: sha, target: started.branch, runner: gitRunner });
+          if (!merged.ok) { await discard(); return { ok: false, error: `could not seed the graph branch from ${sha.slice(0, 12)}: ${[merged.error, ...merged.conflicted].join("\n")}` }; }
+        }
+        await harness.commit(async (tx) => {
+          const doc = await runDoc(tx, name);
+          if (doc.runTaskId) throw new Error("the child graph already has a run");
+          doc.lineage = plain(lineage);
+          doc.graphBranch = graphBranchOf(name);
+          doc.baseBranch = base?.baseBranch ?? null;
+          doc.baseCommit = base?.baseCommit ?? rootSha;
+          doc.graphStart = rootSha;
+          for (const seed of seeds) {
+            const node = graph.nodes.find((n) => n.id === seed.node);
+            if (!node) continue;
+            const rec = newNodeRec(node);
+            rec.status = "done"; rec.finishedAt = new Date().toISOString(); rec.summary = seed.summary;
+            rec.outputFiles = seed.outputFiles; rec.route = seed.route; rec.routeReason = seed.routeReason;
+            if (seed.usageArchived) rec.usageArchived = plain(seed.usageArchived);
+            rec.acceptedSha = seed.sha; rec.defHash = seed.defHash; rec.branch = `gv/${name}/seed/${seed.node}`;
+            rec.origin = { kind: "continued", graph: lineage.parent!.graph, runId: lineage.parent!.runId, node: seed.node, sha: seed.sha };
+            doc.nodes[seed.node] = rec;
+          }
+          if (dropped.length) doc.notes.push(`Continue seeded ${seeds.length} node(s); dropped after the first incomplete or edited result: ${dropped.join(", ")}.`);
+        }, ctx);
+      } catch (e) {
+        await discard();
+        throw e;
+      }
+      forgetSidebarMiss(name);
+      return { ok: true };
+    },
+
+    async continueGraph(source, child, fromNode) {
+      const sourceGraph = await readGraph(source);
+      const sourceDoc = await readRun(source);
+      if (!sourceGraph || !sourceDoc) return { ok: false, error: "the source graph has no run state" };
+      if (sourceDoc.runId === null) return { ok: false, error: "legacy runs cannot be continued" };
+      if (sourceDoc.status !== "paused" && sourceDoc.status !== "finished") return { ok: false, error: "continue is available for paused or finished source graphs" };
+      const selected = selectSeedSet(sourceGraph, sourceDoc.nodes as Record<string, SeedNodeRecord>, fromNode);
+      if (selected.error) return { ok: false, error: selected.error };
+      const seeds = selected.seeds.map(({ node, rec, sha }) => ({
+        node: node.id, summary: rec.summary ?? null, outputFiles: rec.outputFiles ?? null,
+        route: rec.route ?? null, routeReason: rec.routeReason ?? null, sha,
+        defHash: rec.defHash!, usageArchived: rec.usage ?? rec.usageArchived,
+      }));
+      const seeded = await api.seedRecords(child, seeds, { parent: { graph: source, runId: sourceDoc.runId!, ...(fromNode ? { fromNode } : {}) } }, {
+        baseBranch: sourceDoc.baseBranch, baseCommit: sourceDoc.baseCommit, graphStart: sourceDoc.graphStart,
+      }, selected.dropped);
+      if (!seeded.ok) return seeded;
+      return { ok: true, seeded: seeds.map((s) => s.node), dropped: selected.dropped };
     },
 
     async startRun(name) {
@@ -5749,6 +5965,7 @@ Do the work now.`;
             child.inputsMerged = false;
             child.mergeConflict = null;
             resolveFailItems(d, e.to);
+            clearProvenance(child);
             roots.push(e.to);
           }
           const statuses = Object.fromEntries(Object.entries(d.nodes).map(([id, entry]) => [id, entry.status]));
@@ -5767,6 +5984,8 @@ Do the work now.`;
         // A retry is a new submission even in the same conversation.
         r.seq = rec.seq + 1;
         r.notifyKey = `node.${node}.${rec.seq + 1}`;
+        // A retry is a new attempt: the previous attempt's fingerprints never describe it.
+        clearProvenance(r);
         reuseConversation(r, fresh && r.kind !== "milestone" ? null : conv);
         if (foldedMain && discardConv !== null && r.conversationId === null) {
           r.usageArchived = foldedMain;
@@ -5905,6 +6124,7 @@ Do the work now.`;
           r.commandTaskId = null; r.failure = null; r.finishedAt = null;
           r.summary = null; r.outputFiles = null;
           r.nextNotes = null; r.resumeNote = null;
+          clearProvenance(r);
           r.inputsMerged = false; r.mergeConflict = null;
           r.reviewSnapshot = null;
           delete d.joins[id];
@@ -6007,6 +6227,8 @@ Do the work now.`;
         r.nextNotes = `Rewound to checkpoint before attempt ${Math.max(1, rec.attempt)}; files restored.`;
         r.resumeNote = null;
         r.mergeConflict = null;
+        // The rewound attempt's fingerprints describe work that no longer exists.
+        clearProvenance(r);
         r.checkpointLastSha = rewound.sha;
         r.lastCheckFailSha = null;
         r.noProgressChecks = 0;
@@ -6148,6 +6370,19 @@ Do the work now.`;
       const inGraph = new Set(graph.nodes.map((n) => n.id));
       const removed = Object.keys(doc.nodes).filter((id) => !inGraph.has(id));
       const added = graph.nodes.filter((n) => !doc.nodes[n.id]).map((n) => n.id);
+      const downgraded: string[] = [];
+      const loops = new Set(backEdges(graph));
+      const reachesFrom = (ancestor: string, id: string): boolean => {
+        if (ancestor === id) return false;
+        const seen = new Set<string>();
+        const visit = (at: string): boolean => {
+          if (at === ancestor) return true;
+          if (seen.has(at)) return false;
+          seen.add(at);
+          return graph.edges.some((e) => !loops.has(e) && e.to === at && visit(e.from));
+        };
+        return visit(id);
+      };
       // Stop deleted nodes first so none finishes into a node that no longer exists.
       for (const id of removed) {
         markSuperseded(name, id, doc.nodes[id]!.seq);
@@ -6157,12 +6392,29 @@ Do the work now.`;
         const d = await runDoc(tx, name);
         d.subgraphs = flattened.subgraphs;
         await removeNodes(tx, d, removed);
+        for (const node of graph.nodes) if (!d.nodes[node.id]) d.nodes[node.id] = newNodeRec(node);
+        // Repeat until nothing changes: one pass only sees downgrades made earlier in author order,
+        // so with nodes [b, a] and edge a -> b, b would stay done while a is downgraded.
+        let changed = true;
+        while (changed) {
+          changed = false;
+          for (const node of graph.nodes) {
+            const rec = d.nodes[node.id]!;
+            if (rec.status !== "done" || rec.origin?.kind !== "continued") continue;
+            // The run is auto-woken after a downgrade, so a seeded descendant must not be left done: its
+            // rerun ancestor could be merged into the child lane on top of the stale seeded branch.
+            if (seededOutputsCovered(node, rec.outputFiles) && !downgraded.some((id) => reachesFrom(id, node.id))) continue;
+            downgraded.push(node.id);
+            rec.status = "waiting"; rec.finishedAt = null; rec.summary = null; rec.outputFiles = null;
+            rec.route = null; rec.routeReason = null; rec.branch = null; rec.acceptedSha = null; rec.origin = null;
+            changed = true;
+          }
+        }
         for (const node of graph.nodes) {
-          const rec = d.nodes[node.id];
-          if (!rec) { d.nodes[node.id] = newNodeRec(node); continue; }
+          const rec = d.nodes[node.id]!;
           if (rec.status === "waiting" && rec.conversationId === null) rec.kind = nodeKind(node); // an edit may change the kind of a node that has not started
         }
-        if ((removed.length || added.length) && (d.status === "done" || d.status === "attention")) d.status = "running";
+        if ((removed.length || added.length || downgraded.length) && (d.status === "done" || d.status === "attention")) d.status = "running";
       }, ctx);
       // Mounts drive the container file tools' confinement roots: apply the edited graph to running
       // conversations now, not only at their next start (a removed rw mount must stop being writable).
@@ -6174,7 +6426,7 @@ Do the work now.`;
       }
       if (removed.length) await lockFor(name).reconcile(ctx);
       const after = await readRun(name);
-      if ((removed.length || added.length) && after && ["running"].includes(after.status)) await wakeRun(name);
+      if ((removed.length || added.length || downgraded.length) && after && ["running"].includes(after.status)) await wakeRun(name);
       return { removed, added };
     },
 

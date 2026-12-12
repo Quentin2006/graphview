@@ -1002,3 +1002,42 @@ it("refuses to rewind a host node", async () => {
   expect(rewound.status).toBe(409);
   expect(rewound.body.errors[0]).toMatch(/container/);
 }, 90_000);
+
+it("incremental re-run restores an unchanged downstream node instead of running it again", async () => {
+  await setup({ name: "g", goal: "reuse", version: 1,
+    edges: [{ from: "a", to: "b", label: "b" }, { from: "b", to: "c", label: "c" }],
+    nodes: [node("a", "WRITE out/a.txt|a; SUBMIT", ["out/a.txt"]), node("b", "WRITE out/b.txt|b; SUBMIT", ["out/b.txt"]), node("c", "WRITE out/c.txt|c; SUBMIT", ["out/c.txt"])] });
+  try {
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const first = await waitDone("g");
+    const cConv = first.nodes.c.conversationId;
+    expect(cConv).toBeTruthy();
+    // Seed the state a Run-from-here on b leaves behind: c waiting + invalidated, record kept.
+    await engine!.close();
+    engine = undefined;
+    await editStoredRun("g", (doc) => {
+      const c = doc.nodes.c;
+      c.status = "waiting";
+      c.invalidated = true;
+      c.staleReasons = ["upstream"];
+      c.seq += 1;
+      c.notifyKey = `node.c.${c.seq}`;
+      c.attempt = 0;
+      c.inputsMerged = false;
+    });
+    const { models } = nodeModels();
+    engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
+    app = createApp({ projectDir: dir, engine, defaultModel: { provider: "faux", modelId: "faux-1" } });
+    setRunSettings({ incrementalRerun: true });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const restored = await until("c restored", async () => {
+      const v = await view("g");
+      return v?.nodes.c?.status === "done" && v.nodes.c.cached === true ? v : null;
+    });
+    // No conversation was started: the recorded result was materialized as-is.
+    expect(restored.nodes.c.conversationId).toBe(cConv);
+    expect(restored.nodes.c.staleReasons).toBeUndefined();
+  } finally {
+    setRunSettings({ incrementalRerun: false });
+  }
+}, 120_000);

@@ -496,6 +496,55 @@ export async function syncRemoteBranch(args: {
 /** Run refs live under refs/graphview/runs/<graph>/..., outside every cleanup prefix deleteGraphBranches touches. */
 export const runRefPrefix = (graph: string): string => `refs/graphview/runs/${cleanRef(graph)}/`;
 
+/** Materialization pins: refs/graphview/cache/<graph>/<node>/<inputFp[0:16]> -> accepted commit. */
+export const cacheRefPrefix = (graph: string): string => `refs/graphview/cache/${cleanRef(graph)}/`;
+
+const cacheRef = (graph: string, node: string, inputFp: string): string =>
+  `${cacheRefPrefix(graph)}${cleanRef(node)}/${inputFp.slice(0, 16)}`;
+
+/**
+ * Pin an accepted commit under its graph/node/input fingerprint so GC cannot prune it while a record
+ * may still restore it. Best-effort by contract: a failed pin only means the record never restores.
+ */
+export async function pinMaterialization(args: {
+  hostRepo: string; graph: string; node: string; inputFp: string; commit: string; runner?: GitRunner;
+}): Promise<{ ok: true; ref: string } | ErrorResult> {
+  const { hostRepo, graph, node, inputFp, commit, runner = systemGitRunner } = args;
+  if (!/^[0-9a-f]{40,64}$/.test(commit)) return fail(`pinMaterialization: commit ${JSON.stringify(commit)} is not a hex commit id`);
+  if (!/^[0-9a-f]{16,64}$/.test(inputFp)) return fail(`pinMaterialization: input fingerprint is not a hex digest`);
+  const ref = cacheRef(graph, node, inputFp);
+  const set = await runner(["update-ref", ref, commit], hostRepo);
+  if (!set.ok) return fail(gitError(["update-ref", ref], hostRepo, set));
+  return { ok: true, ref };
+}
+
+/** The commit pinned for this node and input fingerprint, or null when there is no pin. */
+export async function readMaterialization(args: {
+  hostRepo: string; graph: string; node: string; inputFp: string; runner?: GitRunner;
+}): Promise<string | null> {
+  const { hostRepo, graph, node, inputFp, runner = systemGitRunner } = args;
+  const out = await runner(["rev-parse", "--verify", "--quiet", cacheRef(graph, node, inputFp)], hostRepo);
+  return out.ok ? out.stdout.trim() || null : null;
+}
+
+/** Delete every materialization pin of one graph (finish/reset/forget: pins die with the run). */
+export async function pruneCacheRefs(args: {
+  hostRepo: string; graph: string; runner?: GitRunner;
+}): Promise<{ ok: true; deleted: string[] } | ErrorResult> {
+  const { hostRepo, graph, runner = systemGitRunner } = args;
+  const prefix = cacheRefPrefix(graph);
+  const listed = await runner(["for-each-ref", "--format=%(refname)", prefix], hostRepo);
+  if (!listed.ok) return fail(gitError(["for-each-ref", "--format=%(refname)", prefix], hostRepo, listed));
+  const deleted: string[] = [];
+  const warnings: string[] = [];
+  for (const ref of listed.stdout.split("\n").map((l) => l.trim()).filter(Boolean)) {
+    const removed = await runner(["update-ref", "-d", ref], hostRepo);
+    if (removed.ok) deleted.push(ref);
+    else warnings.push(`Kept ${ref}: ${removed.stderr.trim() || removed.stdout.trim()}`);
+  }
+  return warnings.length ? fail(warnings.join("\n")) : { ok: true, deleted };
+}
+
 export interface RunRef { graph: string; runId: string; node: string; ref: string }
 
 /** Every preserved run ref of one graph, oldest ref name first (callers order by their own rule). */

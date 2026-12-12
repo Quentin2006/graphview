@@ -775,6 +775,35 @@ describe("node conversation resume", () => {
     expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
   });
 
+  it("run-from-here with incremental re-run keeps downstream records as restore candidates", async () => {
+    const graph = graphOf([
+      agent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]),
+      agent("b", "BASH sleep 2; WRITE b.txt|B; SUBMIT", ["b.txt"]),
+      agent("c", "WRITE c.txt|C; SUBMIT", ["c.txt"]),
+    ]);
+    graph.edges = [{ from: "a", to: "b", label: "a.txt" }, { from: "b", to: "c", label: "b.txt" }];
+    await setup(graph, 0, true);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    const bConv = done.nodes.b.conversationId;
+    const cConv = done.nodes.c.conversationId;
+    setRunSettings({ incrementalRerun: true });
+    try {
+      expect((await post("/api/graphs/g/nodes/b/run-from-here", {})).status).toBe(200);
+      // b is still sleeping: c is a restore candidate, not reset, so its record survives for reuse.
+      const stored = await storedNode("g", "c");
+      expect(stored).toMatchObject({ status: "waiting", invalidated: true });
+      expect(stored.conversationId).toBe(cConv);
+      expect(stored.summary).toBeTruthy();
+      await until("b re-ran", async () => (await view("g"))?.nodes.b?.conversationId !== bConv ? true : null);
+      const again = await waitDone("g");
+      expect(again.nodes.b.conversationId).not.toBe(bConv);
+      expect(again.nodes.c.status).toBe("done");
+    } finally {
+      setRunSettings({ incrementalRerun: false });
+    }
+  }, 60_000);
+
   it("run-from-here on a never-run graph behaves like Run", async () => {
     await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])]));
     const res = await post("/api/graphs/g/nodes/a/run-from-here", {});

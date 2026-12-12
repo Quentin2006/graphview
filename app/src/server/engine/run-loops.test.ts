@@ -15,6 +15,9 @@ import { setRunSettings } from "./settings.ts";
 // A whole engine run (start, model passes, loop re-prompt, compaction, publish) can take far
 // longer than a few seconds on a loaded CI runner, so every wait shares one generous budget.
 const RUN_WAIT = { timeout: 30_000 } as const;
+// RUN_WAIT is useless if the test itself is killed first: raise this file's timeout above it
+// (Vitest's default is 5s).
+vi.setConfig({ testTimeout: 60_000 });
 
 let engine: Engine | undefined;
 const tempDirs: string[] = [];
@@ -129,7 +132,7 @@ it("loops in a real lane, compacts before re-prompting, and takes the forward ro
   expect(events.indexOf("build:loop")).toBeGreaterThan(events.indexOf("compact"));
 });
 
-it("waits out a slow model pass instead of timing out after three seconds", { timeout: 30_000 }, async () => {
+it("waits out a slow model pass instead of timing out after three seconds", async () => {
   const graph: Graph = { ...loop, name: "slow", nodes: [agent("build"), agent("review")], edges: [
     { label: "", from: "build", to: "review" },
   ] };

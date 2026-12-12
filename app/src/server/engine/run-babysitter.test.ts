@@ -33,6 +33,10 @@ let ghCalls: string[][];
 let prPayload: Record<string, unknown>;
 let inlinePayload: unknown[];
 let enabled: boolean;
+let flipOffDuringFetch: boolean;
+let ghDelayMs: number;
+let ghActive: number;
+let ghMaxActive: number;
 let hangModel: { provider: string; modelId: string };
 
 beforeEach(async () => {
@@ -40,15 +44,26 @@ beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), "graphview-babysitter-"));
   ghCalls = [];
   enabled = false;
+  flipOffDuringFetch = false;
+  ghDelayMs = 0;
+  ghActive = 0;
+  ghMaxActive = 0;
   inlinePayload = [];
   prPayload = {
-    state: "OPEN", headRefOid: "abc", reviews: [],
-    comments: [{ author: { login: "human" }, body: "old feedback", createdAt: "2026-01-01T00:02:00Z" }],
+    state: "OPEN", headRefOid: "abc", createdAt: "2025-12-31T00:00:00Z", reviews: [],
+    // predates PR creation: seeded on first poll, never delivered
+    comments: [{ author: { login: "human" }, body: "old feedback", createdAt: "2025-12-01T00:02:00Z" }],
     statusCheckRollup: [],
   };
   const ghRunner: GhRunner = async (argv) => {
     ghCalls.push(argv);
-    return { ok: true, code: 0, stdout: JSON.stringify(argv[0] === "api" ? inlinePayload : prPayload), stderr: "" };
+    ghActive++;
+    ghMaxActive = Math.max(ghMaxActive, ghActive);
+    try {
+      if (ghDelayMs) await sleep(ghDelayMs);
+      if (flipOffDuringFetch) { flipOffDuringFetch = false; enabled = false; }
+      return { ok: true, code: 0, stdout: JSON.stringify(argv[0] === "api" ? inlinePayload : prPayload), stderr: "" };
+    } finally { ghActive--; }
   };
   const { models, model } = nodeModels();
   hangModel = model;
@@ -125,34 +140,37 @@ describe("run-level PR babysitter", () => {
     const first = await poll("g");
     expect(ghCalls.length).toBeGreaterThan(0);
     expect(first).toMatchObject({ delivered: 0, seeded: 1 });
-    expect(await ledgerKeys("g")).toEqual(["pr-babysitter:baseline:42", expect.stringMatching(/^pr-babysitter:comment:/)]);
+    expect(await ledgerKeys("g")).toEqual([expect.stringMatching(/^pr-babysitter:42:comment:/)]);
 
     (prPayload.comments as unknown[]).push({ author: { login: "human2" }, body: "new feedback", createdAt: "2026-01-01T00:09:00Z" });
     const refused = await poll("g");
     expect(refused.delivered).toBe(0);
     expect(refused.error).toContain("refused");
     expect(refused.error).toContain("will be retried on the next poll");
-    expect(await ledgerKeys("g")).toHaveLength(2); // new event unclaimed durably, not lost
+    expect(await ledgerKeys("g")).toHaveLength(1); // new event unclaimed durably, not lost
     const retried = await poll("g");
     expect(retried.delivered).toBe(0);
     expect(retried.error).toContain("refused");
-    expect(await ledgerKeys("g")).toHaveLength(2);
+    expect(await ledgerKeys("g")).toHaveLength(1);
   });
 
-  it("prunes pr-babysitter ledger keys (only those) once the graph PR is no longer open", async () => {
+  it("prunes only the closed PR's pr-babysitter ledger keys (per-PR number) once it is no longer open", async () => {
     enabled = true;
     await seed("g", {
       pr: { ...openGithubPr(7), state: "merged" },
       keys: {
         "pr-babysitter:baseline:7": "2026-01-01T00:00:00.000Z",
-        "pr-babysitter:review:abc": "2026-01-01T00:00:00.000Z",
+        "pr-babysitter:7:review:abc": "2026-01-01T00:00:00.000Z",
+        "pr-babysitter:review:abc": "2026-01-01T00:00:00.000Z", // legacy unnumbered key: pruned too
+        "pr-babysitter:8:comment:xyz": "2026-01-01T00:00:00.000Z", // successor PR: must survive
+        "pr-babysitter:baseline:8": "2026-01-01T00:00:00.000Z",
         "push:event-1": "2026-01-01T00:00:00.000Z",
       },
     });
     const result = await poll("g");
     expect(result.error).toContain("no open GitHub graph PR");
     expect(ghCalls).toHaveLength(0);
-    expect(await ledgerKeys("g")).toEqual(["push:event-1"]);
+    expect(await ledgerKeys("g")).toEqual(["pr-babysitter:8:comment:xyz", "pr-babysitter:baseline:8", "push:event-1"]);
   });
 
   it("delivers new feedback to the running milestone as external evidence, without the user-steering prefix or a user entry", async () => {
@@ -195,5 +213,27 @@ describe("run-level PR babysitter", () => {
     expect(result.delivered).toBe(0);
     expect(result.error).toContain("closed");
     expect(ghCalls).toHaveLength(callsBeforeClose);
+  });
+
+  it("flipping the setting off during a pending fetch claims nothing, delivers nothing, and writes no ledger keys", async () => {
+    enabled = true;
+    flipOffDuringFetch = true;
+    await seed("g");
+    const result = await poll("g");
+    expect(ghCalls.length).toBeGreaterThan(0); // the fetch really was in flight when it flipped
+    expect(result.delivered).toBe(0);
+    expect(result.error).toContain("stopped before delivery");
+    expect(await ledgerKeys("g")).toEqual([]);
+  });
+
+  it("concurrent manual polls are serialized by the shared single-flight queue (gh calls never overlap)", async () => {
+    enabled = true;
+    ghDelayMs = 80;
+    await seed("g");
+    const [a, b] = await Promise.all([poll("g"), poll("g")]);
+    expect(ghMaxActive).toBe(1);
+    expect(a.delivered + b.delivered).toBe(0);
+    // exactly one of the two polls seeded the pre-creation event; the other found it claimed
+    expect((a.seeded ?? 0) + (b.seeded ?? 0)).toBe(1);
   });
 });

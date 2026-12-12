@@ -6158,37 +6158,52 @@ Do the work now.`;
   // the owning milestone node's conversation as external evidence (sendNodeMessage "external"
   // mode: queued at its next turn boundary, no user-steering prefix or user entry). Dedupe claims
   // live in the run doc's notifiedKeys ledger, so a delivered item is never re-sent after a
-  // restart; a refused delivery unclaims. First sight of a PR only seeds the ledger. Off unless
-  // the prBabysitter setting is on: disabled (and closed) means no gh calls from any entry point.
-  // Read-only toward GitHub: it never merges or pushes.
+  // restart; a refused delivery unclaims. Events at/before PR creation are only seeded (counted
+  // and logged); feedback landing between PR creation and the first poll is delivered. Off unless
+  // the prBabysitter setting is on: disabled (and closed) means no gh calls from any entry point
+  // and no in-flight claim/delivery once flipped off. Read-only toward GitHub: never merges/pushes.
   let babysitter: { stop(): Promise<void>; pollNow(): Promise<void> } | undefined;
   let babysitterClosed = false;
-  const pruneBabysitterKeys = async (graph: string): Promise<void> => {
+  // Legacy keys (`pr-babysitter:<kind>:<hash>`, pre per-PR-number format) carry no PR number, so a
+  // per-PR prune removes them too; successor PRs only ever write numbered keys.
+  const babysitterPruneMatches = (key: string, number?: number): boolean => {
+    if (!key.startsWith("pr-babysitter:")) return false;
+    if (number === undefined) return true;
+    return key === `pr-babysitter:baseline:${number}`
+      || key.startsWith(`pr-babysitter:${number}:`)
+      || /^pr-babysitter:(review|comment|review-comment|ci-failure):[0-9a-f]+$/.test(key);
+  };
+  const pruneBabysitterKeys = async (graph: string, number?: number): Promise<void> => {
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, graph);
       if (!d.notifiedKeys) return;
-      for (const key of Object.keys(d.notifiedKeys)) if (key.startsWith("pr-babysitter:")) delete d.notifiedKeys[key];
+      for (const key of Object.keys(d.notifiedKeys)) if (babysitterPruneMatches(key, number)) delete d.notifiedKeys[key];
     }, ctx);
   };
   const babysitterDeps = {
     fetchEvents: (t: PrBabysitterTarget) => fetchPrBabysitterEvents({ hostRepo: projectDir, number: t.number, runner: ghRunner }),
+    // No catch: a failed ledger commit must throw so the poll aborts/releases (see pollPrBabysitter)
+    // instead of masquerading as an already-claimed duplicate.
     claim: (t: PrBabysitterTarget, key: string) => harness.commit(async (tx) => {
       const d = await runDoc(tx, t.graph);
       d.notifiedKeys ??= {};
       return claimNotifiedKey(d.notifiedKeys, key, new Date().toISOString());
-    }, ctx).catch(() => false),
+    }, ctx),
     unclaim: async (t: PrBabysitterTarget, key: string) => {
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, t.graph);
         if (d.notifiedKeys) delete d.notifiedKeys[key];
       }, ctx);
     },
-    prune: (t: PrBabysitterTarget) => pruneBabysitterKeys(t.graph),
-    cancelled: () => babysitterClosed,
+    prune: (t: PrBabysitterTarget) => pruneBabysitterKeys(t.graph, t.number),
+    cancelled: () => babysitterClosed || isolationSettings().prBabysitter !== true,
     deliver: async (t: PrBabysitterTarget, message: string): Promise<boolean> => {
-      if (babysitterClosed) return false;
+      if (babysitterDeps.cancelled()) return false;
       const owner = await babysitterOwner(t.graph);
       if (!owner) return false;
+      // Recheck closed/disabled immediately before sending: the owner lookup above is async, and
+      // a flip landing during it must still not deliver.
+      if (babysitterDeps.cancelled()) return false;
       const sent = await api.sendNodeMessage(t.graph, owner, message, "external");
       return sent.ok;
     },
@@ -6214,13 +6229,24 @@ Do the work now.`;
       } else if (doc && Object.keys(doc.notifiedKeys ?? {}).some((k) => k.startsWith("pr-babysitter:"))) {
         // The PR is no longer open in the doc (e.g. merged through Graphview between polls, so
         // no fetch-based prune ever runs): drop its babysitter ledger keys once, here.
-        await pruneBabysitterKeys(d.name).catch((e: unknown) =>
+        await pruneBabysitterKeys(d.name, pr.number).catch((e: unknown) =>
           console.warn(`[graphview] PR babysitter for ${d.name}: could not prune ledger keys: ${e instanceof Error ? e.message : String(e)}`));
       }
     }
     return out;
   }
-  const babysitterPollTarget = (t: PrBabysitterTarget) => pollPrBabysitter(babysitterDeps, t);
+  // Single-flight queue shared by the loop and manual polls: polls never overlap, so a stale
+  // poll for a just-closed PR cannot prune or claim alongside a successor PR's poll. A poll
+  // dequeued after close/disable is refused before any gh call.
+  let babysitterQueue: Promise<unknown> = Promise.resolve();
+  const babysitterPollTarget = (t: PrBabysitterTarget) => {
+    const p = babysitterQueue.then(async () => {
+      if (babysitterDeps.cancelled()) return { delivered: 0, skipped: 0, seeded: 0, error: "poll stopped before delivery; claimed events will be retried on the next poll" };
+      return pollPrBabysitter(babysitterDeps, t);
+    });
+    babysitterQueue = p.catch(() => {});
+    return p;
+  };
   function startBabysitterOnce(): void {
     if (!babysitter) babysitterClosed = false;
     babysitter ??= startPrBabysitter({
@@ -6231,6 +6257,9 @@ Do the work now.`;
       unclaim: babysitterDeps.unclaim,
       prune: babysitterDeps.prune,
       deliver: babysitterDeps.deliver,
+      cancelled: babysitterDeps.cancelled,
+      pollTarget: babysitterPollTarget,
+      onSeeded: (t, seeded) => console.warn(`[graphview] PR babysitter for ${t.graph} PR #${t.number}: seeded ${seeded} pre-creation event(s) without delivering`),
       onPollError: (t, error) => console.warn(`[graphview] PR babysitter for ${t.graph} PR #${t.number}: ${error}`),
     });
   }

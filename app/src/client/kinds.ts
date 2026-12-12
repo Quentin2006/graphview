@@ -12,6 +12,7 @@ const KIND_LABELS: Record<NodeKind, string> = {
   milestone: "Milestone",
   condition: "Condition",
   subgraph: "Subgraph",
+  task: "Task",
 };
 
 /** Human label for a node's effective kind. */
@@ -26,6 +27,7 @@ export function kindGlyph(n: GraphNode): string {
     case "join": return "⑃";
     case "milestone": return "⚑";
     case "condition": return "◇";
+    case "task": return "⚙";
     default: return "";
   }
 }
@@ -36,6 +38,7 @@ export function kindCardDetail(n: GraphNode): string {
   if (kind === "join") return n.join?.mode === "pick-one" ? "pick one" : "merge all";
   if (kind === "milestone") return "graph PR";
   if (kind === "condition") return conditionRoutesLabel(n);
+  if (kind === "task") return (n.task?.command ?? "").split("\n")[0]!.slice(0, 28);
   return "";
 }
 
@@ -51,6 +54,7 @@ export function conditionRoutesLabel(n: GraphNode, full = false): string {
 export function hasExtraCardLine(n: GraphNode): boolean {
   const kind = nodeKind(n);
   if (kind === "condition") return !!conditionRoutesLabel(n);
+  if (kind === "task") return !!kindCardDetail(n);
   return false;
 }
 

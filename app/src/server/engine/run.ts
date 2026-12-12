@@ -2,7 +2,7 @@
 // the inbox are session document families of the same SQLite file, so a restart resumes the schedule.
 // Agents share durable lane clones along sequential paths. Only milestones deliver the graph to its base.
 import { spawn } from "node:child_process";
-import { constants, existsSync, lstatSync, realpathSync } from "node:fs";
+import { constants, existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readFile, readlink, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { withoutAbortSignal, type Context } from "@earendil-works/chord/context";
@@ -49,7 +49,7 @@ import {
 import { branchRoots, branchChanges, emptyJoinState, groupForJoin, joinInstructions, joinSummary, mergeBranch, pickerFirstMessage, resolverFirstMessage, type JoinState } from "./join.ts";
 import { escalationText, graphPrBody, graphPrInstructions, graphPrMessage, reviewSnapshot, REVIEW_ESCALATE_AFTER, type ReviewHistoryEntry, type ReviewSnapshot } from "./milestone.ts";
 import { addWorktree, gitInfo, linkDeps, removeWorktree, snapshot, unlinkDeps } from "./worktree.ts";
-import { reopenSkipped, routeNames, routeInstructions, routingPass } from "./condition.ts";
+import { isPredicateCondition, predicateRoute, reopenSkipped, routeNames, routeInstructions, routingPass } from "./condition.ts";
 import {
   attachLaneClone, commitAll, createCheckpointCommit, deleteGraphBranches, fetchToHost,
   ensureGraphBranchAt, mergeInLane, mergeIntoTarget, preserveRef, pruneRunRefs, rewindLane, stashLane, syncRemoteBranch, systemGitRunner, type GitRunner,
@@ -607,7 +607,7 @@ export function pruneRunDocHistory(state: Pick<RunDocState, "inbox" | "notes">):
   state.notes = notes.reverse();
 }
 
-const NODE_KINDS = new Set<NodeKind>(["agent", "join", "milestone", "condition", "subgraph"]);
+const NODE_KINDS = new Set<NodeKind>(["agent", "join", "milestone", "condition", "subgraph", "task"]);
 
 /** Content hash of a node definition (canonical JSON): the identity a preserved result was accepted for. */
 export const nodeDefHash = (node: GraphNode): string => createHash("sha256").update(canonical(node)).digest("hex");
@@ -1950,12 +1950,14 @@ export function createRunEngine(opts: RunEngineOptions): {
     raise(state, nodeId, kind, details);
   }
 
-  const retryableKinds = new Set<NodeKind>(["agent", "join", "condition"]);
+  const retryableKinds = new Set<NodeKind>(["agent", "join", "condition", "task"]);
   const finishTool = (kind: NodeKind) => kind === "condition" ? "submit_route" : "submit_output";
   const repairNotes = (why: string, kind: NodeKind) =>
     `Your previous attempt failed${why ? `: ${why}` : ""}. ` + (kind === "condition"
       ? "Review your inputs and call submit_route again."
-      : "Inspect the files you already wrote in the project folder, repair them, then call submit_output again.");
+      : kind === "task"
+        ? "The task command runs again on the next attempt; fix the command or the project files it works on."
+        : "Inspect the files you already wrote in the project folder, repair them, then call submit_output again.");
 
   function recordFailure(d: RunDocState, nodeId: string, why: string): void {
     const r = d.nodes[nodeId];
@@ -4720,6 +4722,7 @@ Do the work now.`;
     const node = graph && nodeOf(graph, nodeId);
     const rec = (await readRun(name))?.nodes[nodeId];
     if (!graph || !node?.condition || !rec) return;
+    if (isPredicateCondition(node)) { await routeByPredicate(name, graph, node, rec); return; }
     const { handoffs, skipped } = await upstreamHandoffs(graph, nodeId);
     const message = `Condition "${nodeId}" — ${node.title} — of graph "${name}".\n` +
       `# Input files\n${node.input.files.join("\n") || "(none declared)"}\n\n` +
@@ -4729,6 +4732,160 @@ Do the work now.`;
     await startConversation(name, nodeId, runTaskId, {
       tools: [confinedReadTool, submitRoute], firstMessage: message, resumeMessage: message,
     });
+  }
+
+  /**
+   * A condition whose routes all carry predicates runs with no LLM: evaluate them against the
+   * direct upstream records (exit codes, summaries, output paths) and JSON files in this lane,
+   * then commit the route and finalize exactly like a submitted one.
+   */
+  async function routeByPredicate(name: string, graph: Graph, node: GraphNode, rec: NodeRunRec): Promise<void> {
+    const doc = await readRun(name);
+    const parents = graph.edges.filter((e) => e.to === node.id).map((e) => e.from);
+    const evidence = {
+      exitCodes: parents.map((id) => doc?.nodes[id]?.exitCode ?? null),
+      text: parents.flatMap((id) => {
+        const p = doc?.nodes[id];
+        return [p?.summary ?? "", ...(p?.outputFiles ?? [])];
+      }).join("\n"),
+      json: (file: string) => {
+        try {
+          // The route is project-owner data, but a symlink in the lane must not read outside it.
+          const root = resolve(rec.workspaceDir ?? projectDir);
+          const abs = realpathSync(join(root, file));
+          if (abs !== root && !abs.startsWith(root + sep)) return undefined;
+          if (!lstatSync(abs).isFile() || lstatSync(abs).size > 1_000_000) return undefined;
+          return JSON.parse(readFileSync(abs, "utf8"));
+        } catch { return undefined; }
+      },
+    };
+    const choice = predicateRoute(node, evidence);
+    if (choice.route === null) {
+      await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const r = d.nodes[node.id];
+        if (r?.status === "running" && r.seq === rec.seq) failNode(d, node.id, choice.reason);
+      }, ctx);
+      await fireLifecycleHook("node_failed", name, node.id);
+      await wakeRun(name);
+      return;
+    }
+    await harness.commit(async (tx) => {
+      const d = await runDoc(tx, name);
+      const r = d.nodes[node.id];
+      if (!r || r.status !== "running" || r.seq !== rec.seq) return;
+      r.route = choice.route;
+      r.routeReason = choice.reason;
+    }, ctx);
+    const after = (await readRun(name))?.nodes[node.id];
+    if (after?.status === "running" && after.seq === rec.seq) await finalizeRoute(name, graph, node.id, after);
+  }
+
+  /**
+   * A deterministic node: run one command in the lane, no LLM and no conversation. Like a clean
+   * join it runs inside the schedule pass; shortcut: the pass waits for the command (bounded by
+   * checkTimeoutSec) and a crash mid-command re-runs it on the next pass (at-least-once).
+   */
+  async function startTask(name: string, nodeId: string, runTaskId: number, context: Context = ctx): Promise<void> {
+    const graph = await readGraph(name);
+    const node = graph && nodeOf(graph, nodeId);
+    const rec = (await readRun(name))?.nodes[nodeId];
+    if (!graph || !node?.task || !rec || rec.status !== "running" || rec.submitted) return;
+    if (rec.mergeConflict) {
+      await raiseNode(name, nodeId, "conflict",
+        `Merging your inputs conflicted in: ${rec.mergeConflict.files.join(", ")}. A task node has no conversation to resolve it; resolve the merge in the lane and retry.`, rec.seq);
+      return;
+    }
+    const command = node.task.command;
+    const signal = context.abortSignal;
+    // Host commands are classified like a bash tool call; container commands run unclassified there too.
+    const cls = nodeIsolation(node) === "host" ? classify(command) : {};
+    if (cls.block) {
+      await failUnimplemented(name, nodeId, `Task command blocked: ${cls.block} (${command})`);
+      await wakeRun(name);
+      return;
+    }
+    if (cls.hold) {
+      // A task has no conversation to park on a gate, so a risky host command is refused, never run unapproved.
+      await failUnimplemented(name, nodeId, `Task command needs Allow (${command}); a task node has no conversation to approve it. Use an agent node for this command, or run it in container isolation.`);
+      await wakeRun(name);
+      return;
+    }
+    let lockHeld = false;
+    if (cls.lock) {
+      // Poll the graph lock instead of blocking a queue entry: the pass already runs this command.
+      for (const end = Date.now() + checkTimeoutMs(); ;) {
+        const lock = await lockFor(name).acquire(runTaskId, `lock.task.${nodeId}.${rec.seq}`, context);
+        if (lock.granted) { lockHeld = true; break; }
+        const now = (await readRun(name))?.nodes[nodeId];
+        if (signal?.aborted || now?.status !== "running" || now.seq !== rec.seq || Date.now() > end) {
+          // Drop the queue entry: a stale waiter would take the lock for a task nobody runs.
+          await lockFor(name).release(runTaskId, withoutAbortSignal(ctx)).catch(() => {});
+          return;
+        }
+        await nap(250);
+      }
+    }
+    try {
+      const result = await execForNode(name, nodeId, command, checkTimeoutMs(), signal);
+      if (signal?.aborted) return; // Pause already reset the node
+      const out = result.out.trim();
+      const summary = `exit ${result.code}${out ? `\n${out.slice(-4_000)}` : ""}`;
+      const fatal = result.killed || result.groupAlive || (result.code !== 0 && !node.task.continueOnError);
+      if (fatal) {
+        const why = result.killed
+          ? `The task command was killed or timed out after ${checkTimeoutMs() / 1000}s (${command})`
+          : `The task command failed (exit ${result.code}): ${command}${out ? `\n${out}` : ""}`;
+        await harness.commit(async (tx) => {
+          const d = await runDoc(tx, name);
+          const r = d.nodes[nodeId];
+          if (!r || r.status !== "running" || r.seq !== rec.seq) return;
+          r.exitCode = result.code;
+          recordFailure(d, nodeId, why);
+        }, context);
+        await wakeRun(name);
+        return;
+      }
+      const validated = await validateOutputs(rec.workspaceDir ?? projectDir, node);
+      if (!validated.ok && !node.task.continueOnError) {
+        await harness.commit(async (tx) => {
+          const d = await runDoc(tx, name);
+          const r = d.nodes[nodeId];
+          if (!r || r.status !== "running" || r.seq !== rec.seq) return;
+          r.exitCode = result.code;
+          recordFailure(d, nodeId, validated.why);
+        }, context);
+        await wakeRun(name);
+        return;
+      }
+      const delivered = await afterNodeAccepted(name, nodeId, summary);
+      if (!delivered.ok) {
+        await harness.commit(async (tx) => {
+          const d = await runDoc(tx, name);
+          const r = d.nodes[nodeId];
+          if (!r || r.status !== "running" || r.seq !== rec.seq) return;
+          r.exitCode = result.code;
+          recordFailure(d, nodeId, delivered.error);
+        }, context);
+        await wakeRun(name);
+        return;
+      }
+      const files = validated.ok ? validated.files : [];
+      const materialization = await materializationFor(name, nodeId, { summary, files });
+      await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const r = d.nodes[nodeId];
+        if (!r || r.status !== "running" || r.seq !== rec.seq || isSuperseded(name, nodeId, rec.seq)) return;
+        r.exitCode = result.code;
+        // continueOnError: the command's result stands even when it missed its output contract.
+        if (!validated.ok) r.failure = validated.why;
+        markDone(d, nodeId, summary, files, materialization);
+      }, context);
+      await fireLifecycleHook("node_done", name, nodeId);
+      await wakeRun(name); // no conversation settles, so the scheduler needs an explicit poke
+    } finally {
+      if (lockHeld) await lockFor(name).release(runTaskId, withoutAbortSignal(ctx)).catch(() => {});
+    }
   }
 
   /** A parked resolver a loop reset dropped: its worktree, and the conversation/seq it was parked with. */
@@ -4755,6 +4912,7 @@ Do the work now.`;
     r.status = "waiting";
     r.stopped = false;
     r.submitted = false;
+    r.exitCode = null; // a new loop iteration must not route on the old one's exit code
     r.finishedAt = null;
     r.failure = null;
     r.summary = null;
@@ -4961,6 +5119,7 @@ Do the work now.`;
     if (kind === "condition") await startCondition(name, nodeId, runTaskId);
     else if (kind === "join") await startJoin(name, nodeId, runTaskId, context);
     else if (kind === "milestone") await startMilestone(name, nodeId, runTaskId);
+    else if (kind === "task") await startTask(name, nodeId, runTaskId, context);
     else await startNodeSubmission(name, nodeId, runTaskId);
   };
 
@@ -5438,6 +5597,7 @@ Do the work now.`;
               if (r && r.status === "waiting") {
                 r.status = "skipped";
                 r.stopped = false;
+                r.exitCode = null; // a later loop reset must not route on this run's exit code
                 r.finishedAt = new Date().toISOString();
                 r.summary = "skipped: upstream route was not taken";
               }
@@ -6288,6 +6448,7 @@ Do the work now.`;
         r.status = "skipped";
         r.stopped = false;
         r.submitted = false;
+        r.exitCode = null;
         r.resumeAt = null;
         r.seq = (r.seq ?? 0) + 1;
         r.notifyKey = `node.${node}.${r.seq}`;
@@ -6301,7 +6462,7 @@ Do the work now.`;
         for (const id of routingPass(graph, statuses, routes).skip) {
           const s = d.nodes[id];
           if (s && s.status === "waiting") {
-            s.status = "skipped"; s.stopped = false; s.finishedAt = now;
+            s.status = "skipped"; s.stopped = false; s.exitCode = null; s.finishedAt = now;
             s.summary = "skipped: upstream node was skipped";
             for (const item of d.inbox) if (item.node === id && !item.resolved) item.resolved = true;
             skipped.push(id);
@@ -6518,7 +6679,7 @@ Do the work now.`;
             roots.push(e.to);
           }
           const statuses = Object.fromEntries(Object.entries(d.nodes).map(([id, entry]) => [id, entry.status]));
-          for (const id of reopenSkipped(graph, roots, statuses)) { const reopened = d.nodes[id]; if (reopened) { reopened.status = "waiting"; reopened.stopped = false; } }
+          for (const id of reopenSkipped(graph, roots, statuses)) { const reopened = d.nodes[id]; if (reopened) { reopened.status = "waiting"; reopened.stopped = false; reopened.exitCode = null; } }
         }
         r.status = "waiting";
         r.stopped = false;

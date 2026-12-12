@@ -14,13 +14,13 @@ const graph = (nodes: GraphNode[], edges: GraphEdge[] = []): Graph => ({ name: "
 describe("minimalNode", () => {
   it("builds validator-satisfying defaults for every kind", () => {
     const g = graph([]);
-    for (const kind of ["agent", "milestone", "subgraph"] as const) {
+    for (const kind of ["agent", "milestone", "subgraph", "task"] as const) {
       const r = addNode(g, minimalNode(kind, `${kind}-1`));
       expect(r.errors).toEqual([]);
     }
     // a condition needs an incoming edge, a join needs parents (branches of a fork group)
     expect(addNode(g, minimalNode("condition", "c")).errors).toEqual([
-      'node "c": a condition needs an incoming edge from an agent, another condition or a subgraph',
+      'node "c": a condition needs an incoming edge from an agent, another condition, a subgraph or a task',
     ]);
     expect(addNode(g, minimalNode("join", "j")).errors).toEqual(['node "j": a join must have parents (branches of a fork group)']);
     const withAgent = addNode(addNode(g, minimalNode("condition", "c")).graph, minimalNode("agent", "a"));

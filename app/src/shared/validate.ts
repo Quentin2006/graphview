@@ -80,6 +80,9 @@ export function kindCapabilities(n: GraphNode, kinds?: KindRegistry): KindCapabi
 /** Route name syntax: lowercase letters/digits/hyphens, 1..32 characters. */
 export const ROUTE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
+/** JSON lookup path for a deterministic route predicate: dot segments with optional [index]. */
+export const JSON_PATH_RE = /^[A-Za-z0-9_$-]+(?:\.(?:[A-Za-z0-9_$-]+|\[\d+\])|\[\d+\])*$/;
+
 /** The condition child of an agent node, if any. */
 export function conditionOf(g: Graph, nodeId: string): GraphNode | undefined {
   return g.nodes.find((n) => nodeKind(n) === "condition" && g.edges.some((e) => e.from === nodeId && e.to === n.id));
@@ -473,7 +476,7 @@ function checkServices(value: unknown, errors: string[]): void {
 }
 
 // ---- shape ---------------------------------------------------------------
-const KIND_FIELDS = ["join", "condition", "subgraph"] as const;
+const KIND_FIELDS = ["join", "condition", "subgraph", "task"] as const;
 
 /** Node fields that no longer exist. New proposals using them are rejected; old graph.json files are cleaned by loadGraph. */
 export const REMOVED_NODE_FIELDS = ["command", "timeoutSec", "maxAttempts", "review", "milestone"] as const;
@@ -556,8 +559,8 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
         if (def) kind = def.base;
         else errors.push(`${w}: kind "${kindId}" is not an installed extension kind`);
       } else if (n.kind !== undefined) {
-        if (n.kind !== "agent" && n.kind !== "join" && n.kind !== "milestone" && n.kind !== "condition" && n.kind !== "subgraph")
-          errors.push(`${w}: kind must be one of "agent", "condition", "join", "milestone", "subgraph"${n.kind === "command" ? " (command nodes were removed)" : ""}`);
+        if (n.kind !== "agent" && n.kind !== "join" && n.kind !== "milestone" && n.kind !== "condition" && n.kind !== "subgraph" && n.kind !== "task")
+          errors.push(`${w}: kind must be one of "agent", "condition", "join", "milestone", "subgraph", "task"${n.kind === "command" ? " (command nodes were removed; use a task node)" : ""}`);
         else kind = n.kind;
       }
       // Options are only meaningful for a known extension kind.
@@ -573,13 +576,14 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
         }
       }
       // Fields that belong to exactly one kind are errors on every other kind.
-      const owner: Record<string, NodeKind> = { join: "join", condition: "condition", subgraph: "subgraph" };
+      const owner: Record<string, NodeKind> = { join: "join", condition: "condition", subgraph: "subgraph", task: "task" };
       for (const f of KIND_FIELDS) {
         if (n[f] === undefined) continue;
         if (kind !== owner[f]) errors.push(`${w}: "${f}" is only allowed on ${owner[f]} nodes (kind is "${kindId}")`);
       }
       if (n.model !== undefined && kind === "milestone") errors.push(`${w}: model is not allowed on milestone nodes`);
       if (n.model !== undefined && kind === "subgraph") errors.push(`${w}: model is not allowed on subgraph nodes`);
+      if (n.model !== undefined && kind === "task") errors.push(`${w}: model is not allowed on task nodes (a task runs a command, not a model)`);
       if (n.isolation !== undefined && kind !== "agent")
         errors.push(`${w}: isolation is only allowed on agent nodes (kind is "${kindId}")`);
       if (n.mounts !== undefined && kind !== "agent" && kind !== "join")
@@ -632,6 +636,7 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
         if (n.output.check != null && typeof n.output.check !== "string") errors.push(`${w}: output.check must be a string or null`);
         if (n.output.check != null && kind === "condition") errors.push(`${w}: output.check is not allowed on condition nodes`);
         if (n.output.check != null && kind === "subgraph") errors.push(`${w}: output.check is not allowed on subgraph nodes`);
+        if (n.output.check != null && kind === "task") errors.push(`${w}: output.check is not allowed on task nodes (the task command's exit code is the check)`);
         if (kind === "condition" && !noOutputs) errors.push(`${w}: condition output.files must be []`);
       }
       if (kind === "condition") {
@@ -643,6 +648,7 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
           else if (c.routes.length < 2) errors.push(`${w}: condition.routes must have at least 2 routes`);
           else {
             const names = new Set<string>();
+            let predicates = 0;
             for (const [i, r] of (c.routes as unknown[]).entries()) {
               const at = `${w}: condition.routes[${i}]`;
               if (!isObj(r)) { errors.push(`${at} must be an object`); continue; }
@@ -651,11 +657,39 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
               else if (names.has(r.name)) errors.push(`${w}: duplicate route name "${r.name}"`);
               else names.add(r.name);
               if (typeof r.description !== "string") errors.push(`${at}.description must be a string`);
+              if (r.when !== undefined) {
+                predicates++;
+                if (!isObj(r.when)) errors.push(`${at}.when must be an object`);
+                else {
+                  const when = r.when;
+                  if (Object.keys(when).length === 0) errors.push(`${at}.when must set exitCode, matches or json`);
+                  for (const k of Object.keys(when))
+                    if (k !== "exitCode" && k !== "matches" && k !== "json") errors.push(`${at}.when: unknown field "${k}"`);
+                  if (when.exitCode !== undefined && !Number.isInteger(when.exitCode))
+                    errors.push(`${at}.when.exitCode must be an integer`);
+                  if (when.matches !== undefined) {
+                    if (typeof when.matches !== "string") errors.push(`${at}.when.matches must be a string`);
+                    else { try { new RegExp(when.matches); } catch { errors.push(`${at}.when.matches is not a valid regular expression`); } }
+                  }
+                  if (when.json !== undefined) {
+                    if (!isObj(when.json)) errors.push(`${at}.when.json must be an object`);
+                    else {
+                      const j = when.json;
+                      for (const k of Object.keys(j)) if (k !== "file" && k !== "path" && k !== "equals") errors.push(`${at}.when.json: unknown field "${k}"`);
+                      if (typeof j.file !== "string" || !j.file.trim()) errors.push(`${at}.when.json.file must be a non-empty string`);
+                      else { const pr = pathProblem(j.file); if (pr) errors.push(`${at}.when.json.file "${j.file}" ${pr}`); }
+                      if (typeof j.path !== "string" || !JSON_PATH_RE.test(j.path)) errors.push(`${at}.when.json.path must look like "a.b[0].c"`);
+                    }
+                  }
+                }
+              }
               for (const k of Object.keys(r)) {
-                if (k === "exitCodes" || k === "match") errors.push(`${at}: "${k}" was removed: a condition's route is chosen by the agent, not by a command`);
-                else if (k !== "name" && k !== "description") errors.push(`${at}: unknown field "${k}" in route`);
+                if (k === "exitCodes" || k === "match") errors.push(`${at}: "${k}" was removed: use "when" (exitCode, matches or json) on the route`);
+                else if (k !== "name" && k !== "description" && k !== "when") errors.push(`${at}: unknown field "${k}" in route`);
               }
             }
+            if (predicates > 0 && predicates < (c.routes as unknown[]).length)
+              errors.push(`${w}: condition.routes must all have a "when" predicate or none (${predicates} of ${(c.routes as unknown[]).length} do)`);
           }
           if (c.default !== undefined) {
             if (typeof c.default !== "string") errors.push(`${w}: condition.default must be a string`);
@@ -677,6 +711,17 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
               errors.push(`${w}: subgraph.exits[${i}] must be { node, route? } with string node`);
             else for (const k of Object.keys(x)) if (k !== "node" && k !== "route") errors.push(`${w}: subgraph.exits[${i}]: unknown field "${k}"`);
           });
+        }
+      }
+      if (kind === "task") {
+        const t = n.task;
+        if (t === undefined) errors.push(`${w}: task is required on task nodes`);
+        else if (!isObj(t)) errors.push(`${w}: task must be an object`);
+        else {
+          for (const k of Object.keys(t)) if (k !== "command" && k !== "continueOnError") errors.push(`${w}: unknown field "${k}" in task`);
+          if (typeof t.command !== "string" || !t.command.trim()) errors.push(`${w}: task.command must be a non-empty string`);
+          else if (t.command.length > 20_000) errors.push(`${w}: task.command must be at most 20000 characters`);
+          if (t.continueOnError !== undefined && typeof t.continueOnError !== "boolean") errors.push(`${w}: task.continueOnError must be a boolean`);
         }
       }
     });
@@ -808,8 +853,8 @@ function validateGraphBase(input: unknown, opts: ValidateOptions = {}): Validati
 
   for (const c of conditions) {
     const ps = parents.get(c.id)!;
-    if (!ps.some((id) => ["agent", "condition", "subgraph"].includes(baseKind(byId.get(id)!, kinds))))
-      errors.push(`node "${c.id}": a condition needs an incoming edge from an agent, another condition or a subgraph`);
+    if (!ps.some((id) => ["agent", "condition", "subgraph", "task"].includes(baseKind(byId.get(id)!, kinds))))
+      errors.push(`node "${c.id}": a condition needs an incoming edge from an agent, another condition, a subgraph or a task`);
     const names = routeNamesOf(c);
     const routesAllowed = kindCapabilities(c, kinds).routes;
     for (const e of edgesFrom.get(c.id)!) {

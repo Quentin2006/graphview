@@ -343,7 +343,7 @@ describe("node kinds and fork edges", () => {
 
   it("rejects the removed command kind and every removed node field in new proposals", () => {
     const g = base([withKind(node("c", [], []), { kind: "command" } as any)], []);
-    expect(errs(g).join("\n")).toMatch(/kind must be one of "agent", "condition", "join", "milestone", "subgraph" \(command nodes were removed\)/);
+    expect(errs(g).join("\n")).toMatch(/kind must be one of "agent", "condition", "join", "milestone", "subgraph", "task" \(command nodes were removed; use a task node\)/);
     for (const [field, value] of [["command", "echo x"], ["timeoutSec", 5], ["maxAttempts", 2], ["review", false], ["milestone", {}], ["milestone", { approve: true }]] as const) {
       const n = withKind(node("n", [], ["n.md"]), { [field]: value } as any);
       expect(errs(base([n], [])).join("\n"), field).toMatch(new RegExp(`"${field}" was removed`));
@@ -916,6 +916,77 @@ describe("condition nodes", () => {
     expect(errs(g)).toEqual([]);
     expect(validateGraph(g).ok && analyzeWorkspaces(g).workspaceOf["branch-check"]).toBe("a/b1");
     expect(validateGraph(g).ok && analyzeWorkspaces(g).workspaceOf["branch-after"]).toBe("a/b1");
+  });
+});
+
+describe("task nodes and predicate routes", () => {
+  const taskN = (id: string, task: any, input: string[] = [], output: string[] = []): GraphNode => ({
+    id, title: id, prompt: "", input: { files: input }, output: { files: output, summary: true }, kind: "task", task,
+  } as GraphNode);
+
+  it("accepts a task feeding a deterministic condition", () => {
+    const g = mkGraph([
+      taskN("build", { command: "npm test" }),
+      condN("check", { routes: [
+        { name: "pass", description: "ok", when: { exitCode: 0 } },
+        { name: "fail", description: "bad", when: { matches: "FAIL", json: { file: "out.json", path: "tests[0].ok", equals: false } } },
+      ] }),
+      node("after", [], ["after.md"]),
+    ], [mkEdge("build", "check"), route("check", "after", "pass")]);
+    expect(errs(g)).toEqual([]);
+  });
+
+  it("requires a valid task spec and rejects fields of other kinds", () => {
+    expect(errs(mkGraph([taskN("t", undefined)], [])).join("\n")).toMatch(/task is required on task nodes/);
+    expect(errs(mkGraph([taskN("t", { command: "  " })], [])).join("\n")).toMatch(/task.command must be a non-empty string/);
+    expect(errs(mkGraph([taskN("t", { command: "x", timeout: 3 })], [])).join("\n")).toMatch(/unknown field "timeout" in task/);
+    expect(errs(mkGraph([taskN("t", { command: "x", continueOnError: "yes" })], [])).join("\n")).toMatch(/continueOnError must be a boolean/);
+    for (const [patch, re] of [
+      [{ model: "provider/model" }, /model is not allowed on task nodes/],
+      [{ skills: ["review"] }, /skills are only allowed on agent and join nodes/],
+      [{ isolation: "host" }, /isolation is only allowed on agent nodes/],
+      [{ output: { files: [], summary: true, check: "x" } }, /output.check is not allowed on task nodes/],
+      [{ join: { mode: "merge-all" } }, /"join" is only allowed on join nodes/],
+    ] as Array<[Partial<GraphNode>, RegExp]>) {
+      expect(errs(mkGraph([{ ...taskN("t", { command: "x" }), ...patch } as GraphNode], [])).join("\n"), JSON.stringify(patch)).toMatch(re);
+    }
+  });
+
+  it("rejects a condition whose routes mix predicated and plain routes", () => {
+    const g = mkGraph([
+      taskN("t", { command: "x" }),
+      condN("c", { routes: [{ name: "a", description: "d", when: { exitCode: 0 } }, { name: "b", description: "d" }] }),
+    ], [mkEdge("t", "c")]);
+    expect(errs(g).join("\n")).toMatch(/must all have a "when" predicate or none/);
+  });
+
+  it("validates each when field", () => {
+    const cases: Array<[any, RegExp]> = [
+      [{ exitCode: "0" }, /when.exitCode must be an integer/],
+      [{ matches: "(" }, /when.matches is not a valid regular expression/],
+      [{ matches: 3 }, /when.matches must be a string/],
+      [{ json: { file: "", path: "a" } }, /when.json.file must be a non-empty string/],
+      [{ json: { file: "/etc/passwd", path: "a" } }, /when.json.file "\/etc\/passwd"/],
+      [{ json: { file: "a.json", path: "a b" } }, /when.json.path must look like/],
+      [{ json: { file: "a.json", path: "a", extra: 1 } }, /when.json: unknown field "extra"/],
+      [{ nope: true }, /when: unknown field "nope"/],
+      [{}, /when must set exitCode, matches or json/],
+    ];
+    for (const [when, re] of cases) {
+      const g = mkGraph([
+        taskN("t", { command: "x" }),
+        condN("c", { routes: [{ name: "a", description: "d", when }, { name: "b", description: "d", when: { matches: "." } }] }),
+      ], [mkEdge("t", "c")]);
+      expect(errs(g).join("\n"), JSON.stringify(when)).toMatch(re);
+    }
+  });
+
+  it("keeps a task graph runnable (not legacy) and accepts it as a condition parent", () => {
+    const g = mkGraph([
+      taskN("t", { command: "x" }),
+      condN("c", { routes: [{ name: "a", description: "d", when: { exitCode: 0 } }, { name: "b", description: "d", when: { exitCode: 1 } }] }),
+    ], [mkEdge("t", "c")]);
+    expect(loadGraph(g).legacy).toBeUndefined();
   });
 });
 

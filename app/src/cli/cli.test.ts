@@ -8,7 +8,8 @@ import {
   ApiClient, buildEnvelope, CliError, EXIT, exitCodeFor, exitReasonFor, loadConfig, resolveProjectId, settled, waitForProposal, waitForRun,
   type GraphResponse,
 } from "./client.ts";
-import { createDemoEnvironment, parseTaskId, waitForDemoChild, withDemoTempDir } from "./main.ts";
+import { execFileSync } from "node:child_process";
+import { createDemoEnvironment, initializeDemoRepo, main, parseTaskId, waitForDemoChild, withDemoTempDir } from "./main.ts";
 import { projectId } from "../server/engine/paths.ts";
 import { registerDirectiveModels } from "../server/engine/directive-model.ts";
 import type { LiveRunState } from "../shared/runstate.ts";
@@ -112,6 +113,34 @@ describe("demo mode", () => {
     expect(() => signals.emit("SIGTERM")).toThrow("forced");
     expect(forceExit).toHaveBeenCalledWith(143);
     child.emit("exit", null);
+  });
+
+  it("persists a git identity readable with no global git identity", async () => {
+    await withDemoTempDir(async (dir) => {
+      // Minimal parent env: isolated HOME holds no ~/.gitconfig and no GIT_* identity vars.
+      const { env } = createDemoEnvironment(dir, { PATH: process.env.PATH });
+      initializeDemoRepo(dir, env);
+      const gitConfig = (key: string) => execFileSync("git", ["config", key], { cwd: dir, env, encoding: "utf8" }).trim();
+      expect(gitConfig("user.name")).toBe("Graphview Demo");
+      expect(gitConfig("user.email")).toBe("demo@example.invalid");
+    });
+  });
+
+  it("gives --help and explicit subcommands precedence over --demo", async () => {
+    const written: string[] = [];
+    const stdout = vi.spyOn(process.stdout, "write").mockImplementation(((chunk: unknown) => { written.push(String(chunk)); return true; }) as never);
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation((() => true) as never);
+    try {
+      await expect(main(["--demo", "--help"])).resolves.toBe(EXIT.ok);
+      await expect(main(["--demo", "help"])).resolves.toBe(EXIT.ok);
+      expect(written.join("")).toContain("graphview --demo");
+      written.length = 0;
+      // validate (no file) is a fast usage error; starting the demo server instead would hang.
+      await expect(main(["--demo", "validate"])).resolves.toBe(EXIT.usage);
+    } finally {
+      stdout.mockRestore();
+      stderr.mockRestore();
+    }
   });
 
   it("registers the scripted faux provider only when demo mode is enabled", () => {

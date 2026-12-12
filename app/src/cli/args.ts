@@ -40,7 +40,7 @@ const OPTIONS = {
 
 export function parseCliArgs(argv: string[]): CliArgs {
   const { values, positionals } = parseArgs({ args: argv, options: OPTIONS, allowPositionals: true, strict: true });
-  const [command = "help", maybeSub, ...rest] = positionals;
+  const [command = "", maybeSub, ...rest] = positionals;
   const isToken = command === "token";
   return {
     command,

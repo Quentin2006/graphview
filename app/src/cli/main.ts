@@ -48,6 +48,17 @@ export function createDemoEnvironment(isolatedDir: string, parentEnv: NodeJS.Pro
   return { env, configDir, dataDir };
 }
 
+/** Init the demo repo with a persisted local identity, so lane commits work with no global git config. */
+export function initializeDemoRepo(isolatedDir: string, env: NodeJS.ProcessEnv = process.env): void {
+  const git = (args: string[]) => spawnSync("git", args, { env, stdio: "ignore" });
+  if (git(["init", "--quiet", isolatedDir]).status !== 0) throw new Error("could not initialize the temporary demo project");
+  for (const argv of [
+    ["-C", isolatedDir, "config", "user.name", "Graphview Demo"],
+    ["-C", isolatedDir, "config", "user.email", "demo@example.invalid"],
+    ["-C", isolatedDir, "commit", "--allow-empty", "-m", "Initialize demo project"],
+  ]) if (git(argv).status !== 0) throw new Error("could not prepare the temporary demo project");
+}
+
 /** Keep the temporary demo project alive for the child and always remove it when the child exits. */
 export async function withDemoTempDir<T>(run: (isolatedDir: string) => Promise<T>): Promise<T> {
   const isolatedDir = await mkdtemp(join(tmpdir(), "graphview-demo-"));
@@ -439,10 +450,7 @@ async function commandServe(args: CliArgs): Promise<number> {
     const { env, configDir } = createDemoEnvironment(isolated, process.env, port);
     await mkdir(configDir, { recursive: true });
     await writeFile(join(configDir, "settings.json"), JSON.stringify({ architectModel: "faux/faux-1", defaultNodeModel: "faux/faux-1", customEndpoints: [] }, null, 2) + "\n");
-    const initialized = spawnSync("git", ["init", "--quiet", isolated], { stdio: "ignore" });
-    if (initialized.status !== 0) throw new Error("could not initialize the temporary demo project");
-    const committed = spawnSync("git", ["-C", isolated, "-c", "user.name=Graphview Demo", "-c", "user.email=demo@example.invalid", "commit", "--allow-empty", "-m", "Initialize demo project"], { stdio: "ignore" });
-    if (committed.status !== 0) throw new Error("could not prepare the temporary demo project");
+    initializeDemoRepo(isolated, env);
     out("Graphview DEMO mode: faux model, no API key; all project and run data is temporary.");
     const child = spawn(process.execPath, [entry], { stdio: "inherit", env });
     return waitForDemoChild(child);
@@ -450,8 +458,9 @@ async function commandServe(args: CliArgs): Promise<number> {
 }
 
 async function dispatch(args: CliArgs): Promise<number> {
-  if (args.values.demo === true) return commandServe(args);
   if (args.values.help === true || args.command === "help") { out(HELP); return EXIT.ok; }
+  if (args.values.demo === true && (args.command === "" || args.command === "serve")) return commandServe(args);
+  if (args.command === "") { out(HELP); return EXIT.ok; }
   switch (args.command) {
     case "run": return commandRun(args);
     case "wait": return commandWait(args);

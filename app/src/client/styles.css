@@ -338,6 +338,7 @@ button.iconbtn.danger:hover:not(:disabled) { background: color-mix(in srgb, var(
   color: var(--muted); background: var(--bg-hover); white-space: nowrap; font-variant-numeric: tabular-nums;
 }
 .pill.ok { color: var(--done); background: color-mix(in srgb, var(--done) 12%, transparent); }
+.pill.bad { color: var(--you); background: color-mix(in srgb, var(--you) 12%, transparent); }
 .tag { font-size: 11px; padding: 0 6px; border-radius: var(--radius-xs); color: var(--muted); background: var(--bg-hover); }
 code { font: 12px var(--font-mono); background: var(--bg-active); padding: 1px 5px; border-radius: var(--radius-xs); }
 
@@ -451,6 +452,8 @@ button.sb-scope .chev svg.ic { width: 7px; height: 7px; }
 .project-menu .pm-main > svg.ic:last-child { color: var(--accent); }
 .project-menu .pm-item.missing .pm-main { color: var(--muted); }
 .project-menu .pm-item.missing .pname { text-decoration: line-through; }
+.project-menu .pm-preview { display: flex; align-items: center; gap: 4px; padding: 4px 6px 6px; }
+.project-menu .pm-preview-port { flex: 1; min-width: 0; width: 6ch; }
 .project-menu .pm-sep { height: 1px; margin: 4px 2px; background: var(--line-soft); }
 .project-menu .pm-add {
   justify-content: flex-start; gap: 7px; min-height: 28px; padding: 5px 6px;

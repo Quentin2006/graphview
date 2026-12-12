@@ -6271,9 +6271,12 @@ Do the work now.`;
           await harness.commit(async (tx) => {
             const d = await runDoc(tx, name);
             d.graphBranch = setup.branch;
-            d.baseCommit ??= base ? base.sha : baseHead?.ok ? baseHead.stdout.trim() : setup.head;
+            // An explicit base wins over any stale seeded baseCommit: the branch was created at base.sha.
+            if (base) d.baseCommit = base.sha;
+            else d.baseCommit ??= baseHead?.ok ? baseHead.stdout.trim() : setup.head;
             if (setup.created || !d.graphStart) d.graphStart = setup.head;
-            d.baseBranch = d.baseBranch ?? (base ? base.branch : baseRef.ok ? baseRef.stdout.trim() || "HEAD" : "HEAD");
+            if (base) d.baseBranch = base.branch;
+            else d.baseBranch = d.baseBranch ?? (baseRef.ok ? baseRef.stdout.trim() || "HEAD" : "HEAD");
             d.notes = [...new Set([...(d.notes ?? []), ...setup.notes])];
           }, ctx);
           // Cache handles for other lanes; the active lane is probed and started by dispatch.

@@ -1364,28 +1364,31 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
     api.post("/graphs/:name/run", async (c) => {
       const name = c.req.param("name");
       if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      // Optional base: resolve it (gh + git fetch, network-bound) BEFORE the per-graph lock so a
+      // slow origin cannot stall every other operation on this graph.
+      let body: { fromBranch?: unknown; fromPr?: unknown } = {};
+      try { body = await c.req.json(); } catch { /* no base */ }
+      if (body?.fromBranch !== undefined && typeof body.fromBranch !== "string") return c.json({ errors: ["fromBranch must be a branch name"] }, 400);
+      if (body?.fromPr !== undefined && typeof body.fromPr !== "number" && typeof body.fromPr !== "string") return c.json({ errors: ["fromPr must be a PR number or URL"] }, 400);
+      if (body?.fromBranch !== undefined && body?.fromPr !== undefined) return c.json({ errors: ["choose a branch or a pull request, not both"] }, 400);
+      let base: { sha: string; branch: string; label: string } | null = null;
+      if (engine && (body?.fromBranch !== undefined || body?.fromPr !== undefined)) {
+        const origin = typeof body.fromPr === "string" ? await githubOrigin(projectDir, systemGitRunner) : null;
+        const resolved = await resolveBase({
+          projectDir,
+          origin,
+          ...(body.fromBranch !== undefined ? { branch: body.fromBranch as string } : { pr: body.fromPr as string | number }),
+          ...(ghRunner ? { ghRunner } : {}),
+        });
+        if (!resolved.ok) return c.json({ errors: [resolved.error] }, 400);
+        base = resolved.value;
+      }
       return keyed(name, async () => {
         if (!engine) return (await legacyRefusal(c, name)) ?? c.json({ errors: ["the engine is not running"] }, 503);
         if (!(await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")))) return c.json({ errors: ["no such graph"] }, 404);
         const { proposal, error } = await readProposalChecked(projectDir, name);
         if (error) return c.json({ errors: [`the pending proposal is unreadable (${error}) — discard it first`] }, 409);
         if (proposal) return c.json({ errors: ["there is a pending proposal — apply or discard it first"] }, 409);
-        // Optional base: start the graph from an existing branch or PR head instead of HEAD.
-        let body: { fromBranch?: unknown; fromPr?: unknown } = {};
-        try { body = await c.req.json(); } catch { /* no base */ }
-        if (body?.fromBranch !== undefined && typeof body.fromBranch !== "string") return c.json({ errors: ["fromBranch must be a branch name"] }, 400);
-        if (body?.fromPr !== undefined && typeof body.fromPr !== "number" && typeof body.fromPr !== "string") return c.json({ errors: ["fromPr must be a PR number or URL"] }, 400);
-        if (body?.fromBranch !== undefined && body?.fromPr !== undefined) return c.json({ errors: ["choose a branch or a pull request, not both"] }, 400);
-        let base: { sha: string; branch: string; label: string } | null = null;
-        if (body?.fromBranch !== undefined || body?.fromPr !== undefined) {
-          const resolved = await resolveBase({
-            projectDir,
-            ...(body.fromBranch !== undefined ? { branch: body.fromBranch as string } : { pr: body.fromPr as string | number }),
-            ...(ghRunner ? { ghRunner } : {}),
-          });
-          if (!resolved.ok) return c.json({ errors: [resolved.error] }, 400);
-          base = resolved.value;
-        }
         const before = await engine.run.runView(name).catch(() => null);
         const started = await engine.run.startRun(name, base ? { base } : undefined);
         if (!started.ok) return c.json({ errors: [started.error] }, 409);

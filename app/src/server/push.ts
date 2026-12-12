@@ -4,8 +4,14 @@
 // (`Promise.allSettled`): one throwing transport never blocks the other. Fire-and-forget:
 // notify() never throws, and every leg is tracked in the shared pending set tests drain.
 
+import { createHash } from "node:crypto";
+import { chmod, mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { dirname } from "node:path";
+import { generateVAPIDKeys, sendNotification } from "web-push";
 import { redactSecrets } from "./export.ts";
 import { FileCredentialStore, readNotifyWebhookUrl } from "./engine/credentials.ts";
+import { acquireFileLock } from "./engine/filelock.ts";
+import { pushPath } from "./engine/paths.ts";
 import type { NodeKind } from "../shared/types.ts";
 import type { PushEvent } from "../shared/push.ts";
 
@@ -149,12 +155,307 @@ export class ServerNotifier {
   }
 }
 
-/** Default file-backed notifier (webhook leg only until PR3), for seams outside the run
+/** Default file-backed notifier (webhook + Web Push legs), for seams outside the run
  *  engine (proposal stored in architect.ts). Singleton: legs are stateless, URL re-read per fire. */
 let defaultNotifier: ServerNotifier | undefined;
 export function notifyDefault(event: PushEvent): void {
   defaultNotifier ??= new ServerNotifier({
     readWebhookUrl: () => readNotifyWebhookUrl(new FileCredentialStore()),
+    legs: [pushNotifyLeg()],
   });
   void defaultNotifier.notify(event);
+}
+
+// ---- Web Push transport (design _11 PR3) ------------------------------------------------
+
+export const MAX_PUSH_SUBSCRIPTIONS = 20;
+export const DEFAULT_VAPID_SUBJECT = "mailto:graphview@localhost";
+
+export interface PushKeys {
+  p256dh: string;
+  auth: string;
+}
+
+export interface PushSubscriptionRecord {
+  /** sha256(endpoint)[0:16]; the only subscription identifier ever logged or returned. */
+  id: string;
+  endpoint: string;
+  keys: PushKeys;
+  createdAt: string;
+  lastSeenAt: string;
+  userLogin?: string;
+  originHost?: string;
+  ua?: string;
+}
+
+export interface PushVapid {
+  publicKey: string;
+  privateKey: string;
+  subject: string;
+}
+
+export interface PushData {
+  version: 1;
+  vapid?: PushVapid;
+  subscriptions: PushSubscriptionRecord[];
+}
+
+export class PushStoreError extends Error {}
+
+const emptyPushData = (): PushData => ({ version: 1, subscriptions: [] });
+
+/** Stable, non-reversible subscription id: the endpoint is a secret and never appears in a log. */
+export const pushSubscriptionId = (endpoint: string): string => createHash("sha256").update(endpoint).digest("hex").slice(0, 16);
+
+/**
+ * File-backed Web Push state: ~/.config/graphview/push.json (0600, dir 0700), shared by every
+ * project engine in this config dir. Writes are serialized in-process and across processes by
+ * the same lock/atomic-rename pattern as FileCredentialStore. Endpoints and keys are secrets:
+ * callers get them only to send, the API returns counts.
+ */
+export class PushStore {
+  #chain: Promise<unknown> = Promise.resolve();
+  readonly path: string;
+
+  constructor(path = pushPath()) {
+    this.path = path;
+  }
+
+  async #load(): Promise<PushData> {
+    let raw: string;
+    try {
+      raw = await readFile(this.path, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return emptyPushData();
+      throw error;
+    }
+    try {
+      const v = JSON.parse(raw) as Partial<PushData>;
+      return {
+        version: 1,
+        ...(v.vapid ? { vapid: v.vapid } : {}),
+        subscriptions: Array.isArray(v.subscriptions) ? v.subscriptions : [],
+      };
+    } catch {
+      // Corrupt file: recover empty and let the next write replace it. Contents are never logged (secrets).
+      console.warn("[graphview] push.json is corrupt; starting with no push subscriptions");
+      return emptyPushData();
+    }
+  }
+
+  async #withLock<T>(fn: () => Promise<T>): Promise<T> {
+    const dir = dirname(this.path);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await chmod(dir, 0o700);
+    const release = await acquireFileLock(`${this.path}.lock`, { waitMs: 30_000 });
+    try {
+      return await fn();
+    } finally {
+      await release();
+    }
+  }
+
+  #serial<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.#chain.then(() => this.#withLock(fn));
+    this.#chain = run.catch(() => undefined);
+    return run;
+  }
+
+  async #save(data: PushData): Promise<void> {
+    const tmp = `${this.path}.${process.pid}.tmp`;
+    try {
+      const handle = await open(tmp, "w", 0o600);
+      try {
+        await handle.writeFile(`${JSON.stringify(data, null, 2)}\n`);
+        await handle.chmod(0o600);
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await rename(tmp, this.path);
+      const dirHandle = await open(dirname(this.path), "r");
+      await dirHandle.sync().catch(() => undefined);
+      await dirHandle.close();
+    } catch (error) {
+      await rm(tmp, { force: true });
+      throw error;
+    }
+  }
+
+  async #modify<T>(fn: (data: PushData) => T | Promise<T>): Promise<T> {
+    return this.#serial(async () => {
+      const data = await this.#load();
+      const result = await fn(data);
+      await this.#save(data);
+      return result;
+    });
+  }
+
+  async read(): Promise<PushData> {
+    return this.#load();
+  }
+
+  /** VAPID keys, generated and persisted on first use. Subject follows GRAPHVIEW_VAPID_SUBJECT. */
+  async vapid(): Promise<PushVapid> {
+    const subject = process.env.GRAPHVIEW_VAPID_SUBJECT ?? DEFAULT_VAPID_SUBJECT;
+    return this.#modify((data) => {
+      if (!data.vapid) data.vapid = { ...generateVAPIDKeys(), subject };
+      else if (data.vapid.subject !== subject) data.vapid.subject = subject;
+      return data.vapid;
+    });
+  }
+
+  async status(): Promise<{ configured: boolean; devices: number }> {
+    const data = await this.#load();
+    return { configured: !!data.vapid, devices: data.subscriptions.length };
+  }
+
+  /** Idempotent upsert by endpoint; throws PushStoreError past the device cap. Returns the device count. */
+  async add(input: { endpoint: string; keys: PushKeys; userLogin?: string; originHost?: string; ua?: string }, now = new Date()): Promise<number> {
+    return this.#modify((data) => {
+      const at = now.toISOString();
+      const existing = data.subscriptions.find((s) => s.endpoint === input.endpoint);
+      if (existing) {
+        existing.keys = input.keys;
+        existing.lastSeenAt = at;
+        if (input.userLogin) existing.userLogin = input.userLogin;
+        if (input.originHost) existing.originHost = input.originHost;
+        if (input.ua) existing.ua = input.ua;
+        return data.subscriptions.length;
+      }
+      if (data.subscriptions.length >= MAX_PUSH_SUBSCRIPTIONS)
+        throw new PushStoreError(`too many devices (max ${MAX_PUSH_SUBSCRIPTIONS})`);
+      data.subscriptions.push({
+        id: pushSubscriptionId(input.endpoint),
+        endpoint: input.endpoint,
+        keys: input.keys,
+        createdAt: at,
+        lastSeenAt: at,
+        ...(input.userLogin ? { userLogin: input.userLogin } : {}),
+        ...(input.originHost ? { originHost: input.originHost } : {}),
+        ...(input.ua ? { ua: input.ua } : {}),
+      });
+      return data.subscriptions.length;
+    });
+  }
+
+  async remove(endpoint: string): Promise<number> {
+    return this.#modify((data) => {
+      data.subscriptions = data.subscriptions.filter((s) => s.endpoint !== endpoint);
+      return data.subscriptions.length;
+    });
+  }
+}
+
+export interface PushPayload {
+  id: string;
+  kind: PushEvent["kind"];
+  projectId: string;
+  graph: string;
+  node?: string;
+  itemId?: string;
+  title: string;
+  body: string;
+  url: string;
+  actions?: PushEvent["actions"];
+  at: string;
+}
+
+/** What the service worker shows. Event content only: no endpoint, keys or other secrets. */
+export function pushPayloadFor(event: PushEvent): PushPayload {
+  return {
+    id: event.id,
+    kind: event.kind,
+    projectId: event.projectId,
+    graph: event.graph,
+    ...(event.node ? { node: event.node } : {}),
+    ...(event.itemId ? { itemId: event.itemId } : {}),
+    title: event.title,
+    body: clipNotifyText(event.body),
+    url: event.url,
+    ...(event.actions?.length ? { actions: event.actions } : {}),
+    at: event.at,
+  };
+}
+
+/** The one web-push call; injectable so tests never touch a real push service. */
+export type PushSender = (
+  sub: PushSubscriptionRecord,
+  payload: string,
+  options: { TTL: number; urgency: "high" | "normal"; topic: string; vapidDetails: PushVapid },
+) => Promise<unknown>;
+
+export interface PushSendOptions {
+  store?: PushStore;
+  send?: PushSender;
+  sleep?: (ms: number) => Promise<void>;
+  retryDelaysMs?: number[];
+  warn?: (message: string) => void;
+}
+
+const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+const pushStatus = (error: unknown): number | undefined => {
+  const code = (error as { statusCode?: unknown } | null)?.statusCode;
+  return typeof code === "number" ? code : undefined;
+};
+const PRUNE_PUSH_STATUS = new Set([404, 410]);
+const retryPushStatus = (status: number): boolean => status === 403 || status === 429 || status >= 500;
+
+/**
+ * Push one event to every stored subscription. 404/410 prunes the subscription; 403/429/5xx
+ * retries in memory (5s→30s→2m) then drops. Logs the subscription id and status only.
+ */
+export async function sendPushEvent(event: PushEvent, opts: PushSendOptions = {}): Promise<{ sent: number; pruned: number; failed: number }> {
+  const store = opts.store ?? new PushStore();
+  const data = await store.read();
+  const result = { sent: 0, pruned: 0, failed: 0 };
+  if (!data.vapid || data.subscriptions.length === 0) return result;
+  const send: PushSender = opts.send ?? ((sub, payload, options) => sendNotification(
+    { endpoint: sub.endpoint, keys: sub.keys },
+    payload,
+    { TTL: options.TTL, urgency: options.urgency, topic: options.topic, vapidDetails: options.vapidDetails },
+  ));
+  const sleep = opts.sleep ?? defaultSleep;
+  const delays = opts.retryDelaysMs ?? [5_000, 30_000, 120_000];
+  const warn = opts.warn ?? ((message: string) => console.warn(message));
+  const payload = JSON.stringify(pushPayloadFor(event));
+  const options = {
+    TTL: event.kind === "finished" ? 600 : 3_600,
+    urgency: (event.kind === "needs-you" ? "high" : "normal") as "high" | "normal",
+    // Undelivered duplicates of one event collapse in the push service.
+    topic: createHash("sha256").update(event.id).digest("hex").slice(0, 16),
+    vapidDetails: data.vapid,
+  };
+  for (const sub of data.subscriptions) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await send(sub, payload, options);
+        result.sent++;
+        break;
+      } catch (error) {
+        const status = pushStatus(error);
+        if (status !== undefined && PRUNE_PUSH_STATUS.has(status)) {
+          await store.remove(sub.endpoint).catch(() => undefined);
+          result.pruned++;
+          break;
+        }
+        if ((status === undefined || retryPushStatus(status)) && attempt < delays.length) {
+          await sleep(delays[attempt]!);
+          continue;
+        }
+        result.failed++;
+        warn(`[graphview] push ${sub.id} failed: ${status === undefined ? "network error" : `HTTP ${status}`}`);
+        break;
+      }
+    }
+  }
+  return result;
+}
+
+/** ServerNotifier leg: push every stored subscription. Never throws by itself (the notifier isolates legs). */
+export function pushNotifyLeg(opts: PushSendOptions = {}): (event: PushEvent) => Promise<void> {
+  return async (event) => {
+    await sendPushEvent(event, opts);
+  };
 }

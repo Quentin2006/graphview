@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { diffGraph, diffGraphAccess, diffNodes, diffSummaryLines, lineDiff, stableStringify, type GraphDiff } from "./graphdiff.ts";
+import { diffGraph, diffGraphAccess, diffNodes, diffServices, diffSummaryLines, lineDiff, stableStringify, type GraphDiff } from "./graphdiff.ts";
 import type { Graph, GraphEdge, GraphNode } from "./types.ts";
 
 const node = (id: string, title: string, extra: Partial<GraphNode> = {}): GraphNode => ({
@@ -273,5 +273,17 @@ describe("isolation, review and mount diff", () => {
   it("reports access changes on old graphs without any new fields", () => {
     const g = graph([node("a", "A")], []);
     expect(diffGraphAccess(diffGraph(null, g))).toEqual([]);
+  });
+});
+
+describe("diffServices", () => {
+  it("reports added, removed and seed changes by kind", () => {
+    expect(diffServices(undefined, [{ kind: "postgres", seed: "a.sql" }]))
+      .toEqual([{ status: "added", kind: "postgres", after: { kind: "postgres", seed: "a.sql" } }]);
+    expect(diffServices([{ kind: "redis" }], undefined))
+      .toEqual([{ status: "removed", kind: "redis", before: { kind: "redis" } }]);
+    expect(diffServices([{ kind: "postgres", seed: "a.sql" }], [{ kind: "postgres", seed: "b.sql" }]))
+      .toEqual([{ status: "changed", kind: "postgres", before: { kind: "postgres", seed: "a.sql" }, after: { kind: "postgres", seed: "b.sql" } }]);
+    expect(diffServices([{ kind: "postgres" }], [{ kind: "postgres" }])).toEqual([]);
   });
 });

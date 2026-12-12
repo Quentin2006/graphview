@@ -354,6 +354,28 @@ export interface ModelOption {
   custom?: boolean;
 }
 
+/** Health of one provider account slot, as GET /providers reports it. */
+export type AccountHealth = "ok" | "cooling" | "auth" | "quota";
+
+/** One credential slot of a provider. The primary slot keeps the bare provider id; extras are `provider~<12 hex>`. */
+export interface AccountStatus {
+  slot: string;
+  label: string;
+  authType?: "oauth" | "api_key";
+  /** Where the credential comes from: "stored credential", "OAuth", an env var name, ... */
+  source?: string;
+  configured: boolean;
+  enabled: boolean;
+  health: AccountHealth;
+  /** ISO timestamp while cooling down. */
+  cooldownUntil?: string;
+  /** The failure kind that last affected this account. */
+  lastErrorKind?: "auth" | "quota" | "rate";
+  /** ISO timestamp of the last turn that used this account. */
+  lastUsedAt?: string;
+  isPrimary: boolean;
+}
+
 /** An entry of GET /providers. */
 export interface ProviderStatus {
   id: string;
@@ -372,6 +394,10 @@ export interface ProviderStatus {
   custom?: boolean;
   /** Custom endpoints only. */
   keyless?: boolean;
+  /** Credential slots of this provider (multi-account pool). */
+  accounts?: AccountStatus[];
+  /** Pool summary: accounts currently healthy out of the total. */
+  pool?: { healthy: number; total: number };
 }
 
 export type LoginType = "oauth" | "api_key";

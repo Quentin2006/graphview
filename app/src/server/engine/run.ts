@@ -361,6 +361,8 @@ export type NodeRunRec = {
   resumeNote: string | null;
   /** Start the next submission in a brand-new conversation (context overflow, missing/changed model, fresh Retry). */
   freshNext: boolean;
+  /** A compaction handoff is written but its fresh conversation has not consumed it: a restart re-seeds from the file. */
+  handoffPending: boolean;
   // --- lane/container isolation (all additive, null on legacy records) ---
   /** Effective isolation chosen for the current node start. */
   isolation: "container" | "host";
@@ -539,7 +541,7 @@ export type NodeProposalRec = {
 };
 
 /** Current stored RunDoc shape. Bump when normalizeRunDoc learns a default so old docs are upgraded exactly once. */
-const RUN_DOC_SCHEMA = 4;
+const RUN_DOC_SCHEMA = 5;
 
 export const RunDoc = defineDocFamily<RunDocState, string>({
   kind: "gv.run", version: 1, scope: "session", family: true,
@@ -798,6 +800,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     conversationModel: r.conversationModel ?? null,
     resumeNote: r.resumeNote ?? null,
     freshNext: r.freshNext ?? false,
+    handoffPending: r.handoffPending ?? false,
     routeReason: r.routeReason ?? null,
     loopPasses: r.loopPasses ?? {},
     loopPending: r.loopPending ?? false,
@@ -4307,6 +4310,7 @@ Check command: ${node.output.check ?? "(none)"}`;
    * commit has no in-memory handoff, and the fresh conversation must not start without one.
    */
   async function persistedHandoff(rec: NodeRunRec): Promise<string | null> {
+    if (!rec.handoffPending) return null;
     const last = [...rec.compactions].reverse().find((c) => c.status === "done" && c.attempt === rec.attempt && c.handoffFile);
     if (!last?.handoffFile) return null;
     try {
@@ -4416,6 +4420,7 @@ Check command: ${node.output.check ?? "(none)"}`;
       r.usage = folded;
       r.conversationId = null;
       r.freshNext = true;
+      r.handoffPending = true;
       c.status = "done";
       c.handoffFile = handoffFile;
       kept = true;
@@ -4501,9 +4506,9 @@ Check command: ${node.output.check ?? "(none)"}`;
     }
     // A restart or pause in the window after the discard commit leaves no in-memory handoff: re-read the
     // last done compaction's file so the fresh conversation is seeded instead of starting from nothing.
-    if (contextHandoff === null && (convId === null || !rec.conversationStarted || rec.freshNext)) {
-      contextHandoff = await persistedHandoff(rec);
-    }
+    // Only a pending handoff counts: a rewind or model-change discard also clears the conversation and
+    // sets freshNext, but its handoff (if any) described files that discard just removed.
+    if (contextHandoff === null) contextHandoff = await persistedHandoff(rec);
     if (convId === null) {
       if (typeof model === "string") {
         // The node cannot start: fail it with a readable message instead of leaving it stuck "running".
@@ -4579,6 +4584,10 @@ Your previous conversation was compacted because it approached the model's conte
 ${contextHandoff}${node.output.check ? `\n\n# Check command (re-injected)\n${node.output.check}` : ""}`;
     const conv = await harness.conversation(convId as never, ctx);
     if (!conv) { dropConversationRoots(convId); return; }
+    // A crash between a failed handoff and its modelTools restore can leave an empty offering persisted.
+    // Graphview never sets modelTools itself, so a normal turn clears the leftover instead of inheriting it.
+    const offered = await conv.agent(ctx).catch(() => null);
+    if (offered && offered.tools.length === 0) await conv.configure({ modelTools: null }, ctx).catch(() => {});
     // node_start: startConversation is the single choke point every kind's conversation passes through
     // (milestone excluded inside fireLifecycleHook). Deduped per seq there (persisted, so a crash-heal
     // restart of the same seq doesn't re-fire), so continuations don't re-fire.
@@ -4599,6 +4608,7 @@ ${contextHandoff}${node.output.check ? `\n\n# Check command (re-injected)\n${nod
       r.nextNotes = null;
       r.resumeNote = null;
       r.freshNext = false;
+      r.handoffPending = false;
     }, ctx);
   }
 
@@ -6055,7 +6065,7 @@ Do the work now.`;
       route: null, routeReason: null, loopPasses: {}, loopPending: false, loopNote: null, loopCompactionId: null, checkFailures: 0,
       lastCheckFailSha: null, noProgressChecks: 0, lastCommand: null, sameCommandCount: 0,
 
-      resumes: 0, quotaResumes: 0, quotaParkedMs: 0, quotaParked: false, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
+      resumes: 0, quotaResumes: 0, quotaParkedMs: 0, quotaParked: false, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false, handoffPending: false,
       isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
       lane: null, branch: null, inputsMerged: false, mergeConflict: null, compactions: [], usage: null, usageArchived: emptyNodeUsage(), reviewSnapshot: null, rejectedReview: null, reviewHistory: [], milestoneResolver: null,
       checkpointStartSha: null, checkpointLastSha: null, terminalHook: null, startHookSeq: null, workerRequeues: 0,
@@ -7186,6 +7196,7 @@ Do the work now.`;
           reuseConversation(r, null);
           if (folded) { r.usageArchived = folded; r.usage = folded; }
           r.freshNext = true;
+          r.handoffPending = false;
           r.resumeAt = null;
           r.resumes = 0;
           r.lastModelError = null;
@@ -7247,6 +7258,7 @@ Do the work now.`;
             r.checkpointStartSha = null;
             r.checkpointLastSha = null;
             r.freshNext = true;
+            r.handoffPending = false;
             for (const item of d.inbox) if (item.node === node && !item.resolved) item.resolved = true;
           }, ctx).catch(() => {});
         }

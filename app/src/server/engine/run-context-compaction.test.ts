@@ -120,6 +120,19 @@ async function editRunDoc(dataDir: string, models: ReturnType<typeof createModel
   }
 }
 
+/** Persist an empty modelTools filter on a conversation while no engine owns the storage. */
+async function clearModelTools(dataDir: string, models: ReturnType<typeof createModels>, conversationId: number): Promise<void> {
+  const storage = await openNodeSqliteStorage(join(dataDir, "graphview.sqlite"));
+  const harness = await Harness.open(storage, { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+  try {
+    const conv = await harness.conversation(conversationId as never, BACKGROUND_CONTEXT);
+    if (conv) await conv.configure({ modelTools: [] }, BACKGROUND_CONTEXT);
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+    await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+  }
+}
+
 it("compacts a continuing conversation into a handoff and seeds a fresh one", async () => {
   setRunSettings({ contextCompactPercent: 1 });
   const events: Events = { handoffs: 0, seeded: false };
@@ -130,6 +143,9 @@ it("compacts a continuing conversation into a handoff and seeds a fresh one", as
 
   expect((await fixture.run.retryNode(graph.name, "work")).ok).toBe(true);
   await settle(fixture.view);
+  // The node turning done is not the end of the bookkeeping: the settled submission's usage refresh
+  // happens in a later scheduler pass. Snapshot only once the run itself closed.
+  await vi.waitFor(async () => expect((await fixture.view())!.status).toBe("done"), { timeout: 5_000 });
 
   const v = (await fixture.view())!;
   const secondConv = v.nodes.work.conversationId;
@@ -210,6 +226,7 @@ it("re-seeds the handoff from its file after a restart in the discard window", a
     r.status = "running";
     r.conversationId = null;
     r.freshNext = true;
+    r.handoffPending = true;
     r.conversationStarted = false;
     r.submitted = false;
     r.finishedAt = null;
@@ -224,6 +241,59 @@ it("re-seeds the handoff from its file after a restart in the discard window", a
 
   expect(events.seeded).toBe(true);
   expect(events.seededWith).toContain(SECRET);
+});
+
+it("does not re-seed a handoff after a rewind discards the conversation", async () => {
+  setRunSettings({ contextCompactPercent: 1 });
+  const events: Events = { handoffs: 0, seeded: false };
+  const fixture = await setup(worker(events));
+  expect((await fixture.run.startRun(graph.name)).ok).toBe(true);
+  await settle(fixture.view);
+  expect((await fixture.run.retryNode(graph.name, "work")).ok).toBe(true);
+  await settle(fixture.view);
+  expect(events.handoffs).toBe(1);
+  expect(events.seeded).toBe(true);
+
+  // A rewind keeps the attempt, discards the conversation and restores the files: the earlier
+  // handoff describes work the rewind just removed, so the next start must not be seeded with it.
+  await fixture.close();
+  await editRunDoc(fixture.dataDir, fixture.models, (d) => {
+    d.status = "paused";
+    const r = d.nodes.work;
+    r.status = "running";
+    r.conversationId = null;
+    r.freshNext = true;
+    r.conversationStarted = false;
+    r.submitted = false;
+    r.finishedAt = null;
+    r.seq += 1;
+    r.notifyKey = `node.work.${r.seq}`;
+  });
+  events.seeded = false;
+  events.seededWith = undefined;
+  await fixture.reopen();
+  expect((await fixture.run.startRun(graph.name)).ok).toBe(true);
+  await vi.waitFor(async () => expect((await fixture.view())?.nodes.work.status).toBe("done"), { timeout: 5_000 });
+
+  expect(events.seeded).toBe(false);
+});
+
+it("clears an empty modelTools filter left by a crashed handoff", async () => {
+  setRunSettings({ contextCompactPercent: 0 });
+  const events: Events = { handoffs: 0, seeded: false };
+  const fixture = await setup(worker(events));
+  expect((await fixture.run.startRun(graph.name)).ok).toBe(true);
+  await settle(fixture.view);
+  const conv = (await fixture.view())!.nodes.work.conversationId!;
+
+  // The crash window: the handoff persisted modelTools: [] and the process died before the restore.
+  await fixture.close();
+  await clearModelTools(fixture.dataDir, fixture.models, conv);
+  await fixture.reopen();
+
+  expect((await fixture.run.retryNode(graph.name, "work")).ok).toBe(true);
+  await settle(fixture.view);
+  expect(events.nodeTools).toEqual(expect.arrayContaining(["write", "submit_output"]));
 });
 
 it("keeps host paths out of compaction errors", async () => {

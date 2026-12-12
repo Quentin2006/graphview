@@ -28,14 +28,15 @@ import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
 import { outputEvidence, outputTail } from "./evidence.ts";
 import { backEdges, effectiveIsolation, flattenGraph, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
-import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeEvidence, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
+import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeCompaction, NodeEvidence, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
 import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, pushNotifyLeg, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../../shared/push.ts";
 import type { NodeOrigin, RunLineage } from "../../shared/lineage.ts";
 import { selectSeedSet, seededOutputsCovered, type SeedNodeRecord } from "./lineage.ts";
 
 export { sendNotifyWebhook, drainNotifyWebhooksForTests, clipNotifyText, type NotifyWebhookPayload } from "../push.ts";
-import type { CredentialStore, Models } from "@earendil-works/pi-ai";
+import type { CredentialStore, Message, Models } from "@earendil-works/pi-ai";
+import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { createHash, randomUUID } from "node:crypto";
 import { STEER_PREFIX, USER_WITH_IMAGES, buildItems, type EntryLike } from "./items.ts";
 import { formatModel, parseModel, type ModelRef } from "./settings.ts";
@@ -97,6 +98,13 @@ const checkTimeoutMs = (): number => runSettings().checkTimeoutSec * 1000;
 /** Loop compaction: bound the idle wait and the compaction task so a hung model call cannot freeze the scheduler. */
 const LOOP_COMPACTION_IDLE_TIMEOUT_MS = 5 * 60_000;
 const LOOP_COMPACTION_TASK_TIMEOUT_MS = 10 * 60_000;
+
+/** Proactive context compaction: cap per attempt (so a failing or thrashing compaction never loops) and handoff bounds. */
+const MAX_CONTEXT_COMPACTIONS_PER_ATTEMPT = 2;
+const CONTEXT_HANDOFF_TIMEOUT_MS = 5 * 60_000;
+const CONTEXT_HANDOFF_MAX_CHARS = 20_000;
+/** The model must start its handoff with this marker; without it the reply is not a usable handoff. */
+const HANDOFF_MARKER = "# Context handoff";
 /** A raise escalates to the user when the Architect's background turn has not settled within this long (in-memory timer; reconcile() hands architect raises back after a restart). */
 const ARCHITECT_TURN_TIMEOUT_MS = 30 * 60_000;
 
@@ -364,6 +372,8 @@ export type NodeRunRec = {
   inputsMerged: boolean;
   /** Pending non-join merge conflict deferred to this node's conversation; null when none. */
   mergeConflict?: { files: string[] } | null;
+  /** Proactive context compactions (threshold crossings), oldest first; the per-attempt cap counts these. */
+  compactions: NodeCompaction[];
   /** Mirrored usage: usageArchived + the current conversation's UsageDoc snapshot (absolute-set). Null until first captured. */
   usage: NodeUsage | null;
   /** Usage folded in from discarded conversations (fresh retry, model change, ...), so totals never drop. */
@@ -529,7 +539,7 @@ export type NodeProposalRec = {
 };
 
 /** Current stored RunDoc shape. Bump when normalizeRunDoc learns a default so old docs are upgraded exactly once. */
-const RUN_DOC_SCHEMA = 3;
+const RUN_DOC_SCHEMA = 4;
 
 export const RunDoc = defineDocFamily<RunDocState, string>({
   kind: "gv.run", version: 1, scope: "session", family: true,
@@ -642,6 +652,24 @@ export function normalizeNodeUsage(raw: unknown): NodeUsage {
   if (r.byModel && typeof r.byModel === "object")
     for (const [key, m] of Object.entries(r.byModel)) byModel[key] = normalizeModelUsage(m);
   return { ...normalizeModelUsage(r), byModel, known: r.known === true };
+}
+
+/** Stored proactive compactions, normalized and capped: an old or hand-edited doc never crashes the panel. */
+export function normalizeCompactions(raw: unknown): NodeCompaction[] {
+  if (!Array.isArray(raw)) return [];
+  const out: NodeCompaction[] = [];
+  for (const item of raw) {
+    const c = (item && typeof item === "object" ? item : {}) as Record<string, unknown>;
+    out.push({
+      id: String(c.id ?? ""), at: String(c.at ?? ""), seq: Number(c.seq ?? 0), attempt: Number(c.attempt ?? 0),
+      tokens: Number(c.tokens ?? 0), contextWindow: Number(c.contextWindow ?? 0),
+      status: c.status === "done" || c.status === "failed" ? c.status : "running",
+      ...(c.handoffFile ? { handoffFile: String(c.handoffFile) } : {}),
+      ...(c.handoff ? { handoff: String(c.handoff) } : {}),
+      ...(c.error ? { error: String(c.error) } : {}),
+    });
+  }
+  return out.slice(-20);
 }
 
 /** Field-wise sum with per-model merge; `known` sticks once either side was captured from a snapshot. */
@@ -761,6 +789,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     branch: r.branch ?? null,
     inputsMerged: r.inputsMerged ?? Boolean(r.branch),
     mergeConflict: r.mergeConflict ?? null,
+    compactions: normalizeCompactions(r.compactions),
     usage: r.usage ? normalizeNodeUsage(r.usage) : null,
     usageArchived: normalizeNodeUsage(r.usageArchived),
     reviewSnapshot: r.reviewSnapshot ?? null,
@@ -4208,6 +4237,146 @@ export function createRunEngine(opts: RunEngineOptions): {
     }
   }
 
+  /** Last assistant text of a context: the handoff reply lives there (tool results are not assistant). */
+  function lastAssistantText(messages: readonly Message[]): string | null {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i]!;
+      if (m.role !== "assistant") continue;
+      const text = typeof m.content === "string" ? m.content
+        : m.content.filter((p) => p.type === "text").map((p) => p.text).join("\n");
+      if (text.trim()) return text.trim();
+    }
+    return null;
+  }
+
+  /** The prompt that asks the model for a handoff. Constraints are listed so it can quote them, but the fresh
+   *  conversation re-injects them from the graph: a wrong summary can never widen the contract. */
+  function contextHandoffPrompt(node: GraphNode): string {
+    return `# Context handoff requested
+You are approaching this model's context window, so this conversation will be replaced by a fresh one seeded with your handoff.
+
+Write a handoff for the model that continues your work. Reply with ONLY the handoff markdown, starting with the line "${HANDOFF_MARKER}", and do not call any tools. Use exactly these sections:
+## Goal
+## Constraints (quote the node prompt, input contract, declared outputs and check command verbatim)
+## Decisions made
+## Files touched
+## Open TODOs
+## Failing checks
+
+Node: ${node.id} (${node.title})
+Input contract: ${node.input.files.join(", ") || "(none)"}
+Declared outputs: ${node.output.files.join(", ") || "(none)"}
+Check command: ${node.output.check ?? "(none)"}`;
+  }
+
+  /** Record a finished (failed) handoff attempt; guarded so a superseded node is never touched. */
+  async function finishCompaction(name: string, nodeId: string, seq: number, id: string,
+    patch: Pick<NodeCompaction, "status"> & Partial<Pick<NodeCompaction, "error">>, context: Context): Promise<void> {
+    await harness.commit(async (tx) => {
+      const r = (await runDoc(tx, name)).nodes[nodeId];
+      if (!r || r.seq !== seq) return;
+      const c = r.compactions.find((x) => x.id === id);
+      if (!c || c.status !== "running") return;
+      Object.assign(c, patch);
+    }, context).catch(() => {});
+  }
+
+  /**
+   * Proactive context compaction (run setting `contextCompactPercent`): when a node's continuing conversation is
+   * near its model's window, ask the model for a handoff, save it in the lane, and discard the conversation so
+   * startConversation seeds a fresh one with the original node prompt + the handoff. The compaction entry is
+   * recorded BEFORE the handoff turn, so a restart (same request id) or a failure can never loop: the per-attempt
+   * cap counts it. Returns the handoff text when the conversation was replaced, null otherwise.
+   */
+  async function compactContextIfNeeded(name: string, nodeId: string, rec: NodeRunRec, node: GraphNode,
+    convId: number, model: ModelRef | string, context: Context): Promise<string | null> {
+    const percent = runSettings().contextCompactPercent;
+    if (percent <= 0 || typeof model === "string") return null;
+    const contextWindow = opts.models?.getModel(model.provider, model.modelId)?.contextWindow;
+    if (!contextWindow || contextWindow <= 0) return null;
+    const conv = await harness.conversation(convId as never, context).catch(() => undefined);
+    if (!conv) return null;
+    let tokens: number;
+    try { tokens = estimateContextTokens((await conv.context(context)).messages).tokens; } catch { return null; }
+    if (tokens < Math.floor(contextWindow * percent / 100)) return null;
+    const mine = rec.compactions.filter((c) => c.attempt === rec.attempt);
+    // A running entry is an interrupted handoff (crash/restart): reuse its id so the same request is
+    // admitted again (pi-durable dedupes by request id) instead of spending another cap slot.
+    const running = mine.find((c) => c.status === "running");
+    if (!running && mine.length >= MAX_CONTEXT_COMPACTIONS_PER_ATTEMPT) return null;
+    const parsed = running ? Number(running.id.split(".").pop()) : NaN;
+    const ordinal = Number.isFinite(parsed) && parsed > 0 ? parsed : mine.length + 1;
+    const id = running && Number.isFinite(parsed) && parsed > 0 ? running.id : `${rec.seq}.${ordinal}`;
+    if (!running) {
+      const at = new Date().toISOString();
+      let kept = false;
+      await harness.commit(async (tx) => {
+        const r = (await runDoc(tx, name)).nodes[nodeId];
+        if (!r || r.seq !== rec.seq || r.status !== "running" || r.conversationId !== convId) return;
+        if (r.compactions.some((c) => c.id === id)) { kept = true; return; }
+        r.compactions.push({ id, at, seq: rec.seq, attempt: rec.attempt, tokens, contextWindow, status: "running" });
+        r.compactions = r.compactions.slice(-20);
+        kept = true;
+      }, context);
+      if (!kept) return null;
+    }
+    const requestId = `node.${nodeId}.${rec.seq}.handoff.${ordinal}`;
+    try {
+      // Same request id after a restart: pi-durable returns the existing submission instead of a second turn.
+      await conv.submit({ type: "input", content: contextHandoffPrompt(node), requestId }, context);
+    } catch (e) {
+      await finishCompaction(name, nodeId, rec.seq, id, { status: "failed", error: (e as Error).message }, context);
+      return null;
+    }
+    if (await raceTimeout(conv.waitForIdle(context), CONTEXT_HANDOFF_TIMEOUT_MS) === null) {
+      await finishCompaction(name, nodeId, rec.seq, id, { status: "failed", error: "handoff timed out" }, context);
+      return null;
+    }
+    let handoff: string | null = null;
+    try {
+      const text = lastAssistantText((await conv.context(context)).messages);
+      const at = text?.indexOf(HANDOFF_MARKER) ?? -1;
+      if (text && at >= 0) handoff = text.slice(at, at + CONTEXT_HANDOFF_MAX_CHARS).trim();
+    } catch { /* unreadable context: treat as no handoff */ }
+    if (!handoff) {
+      await finishCompaction(name, nodeId, rec.seq, id, { status: "failed", error: "the model did not return a handoff" }, context);
+      return null;
+    }
+    const handoffFile = `.graph/${name}/handoff/${nodeId}.md`;
+    try {
+      const dir = join(rec.workspaceDir, ".graph", name, "handoff");
+      await mkdir(dir, { recursive: true });
+      // Keep handoffs out of lane commits and output globs (projectFiles also skips .graph).
+      await writeFile(join(dir, ".gitignore"), "*\n");
+      await writeFile(join(dir, `${nodeId}.md`), `${handoff}\n`);
+    } catch (e) {
+      await finishCompaction(name, nodeId, rec.seq, id, { status: "failed", error: `cannot write the handoff file: ${(e as Error).message}` }, context);
+      return null;
+    }
+    const outgoing = convId;
+    const folded = await foldedArchivedUsage(name, nodeId, outgoing);
+    let kept = false;
+    await harness.commit(async (tx) => {
+      const r = (await runDoc(tx, name)).nodes[nodeId];
+      const c = r?.compactions.find((x) => x.id === id);
+      if (!r || !c || r.seq !== rec.seq || r.status !== "running" || r.conversationId !== outgoing) return;
+      r.usageArchived = folded;
+      r.usage = folded;
+      r.conversationId = null;
+      r.freshNext = true;
+      c.status = "done";
+      c.handoff = handoff!; // non-null: checked above
+      c.handoffFile = handoffFile;
+      kept = true;
+    }, context);
+    await releaseIfDiscarded(name, nodeId, outgoing);
+    if (!kept) {
+      await finishCompaction(name, nodeId, rec.seq, id, { status: "failed", error: "the node moved on during the handoff" }, context);
+      return null;
+    }
+    return handoff;
+  }
+
   async function startConversation(name: string, nodeId: string, runTaskId: number, opts: {
     instructions?: string;
     extension?: Extension;
@@ -4271,6 +4440,13 @@ export function createRunEngine(opts: RunEngineOptions): {
         r.conversationId = null;
       }, ctx);
       await releaseIfDiscarded(name, nodeId, outgoing);
+    }
+    // Proactive compaction: only a continuing conversation can be near its window, and a milestone
+    // conversation is engine-driven (its resolver worktree may vanish) so it keeps the overflow path.
+    let contextHandoff: string | null = null;
+    if (convId !== null && rec.conversationStarted && !rec.freshNext && nodeKind(node) !== "milestone") {
+      contextHandoff = await compactContextIfNeeded(name, nodeId, rec, node, convId, model, ctx);
+      if (contextHandoff !== null) convId = null;
     }
     if (convId === null) {
       if (typeof model === "string") {
@@ -4342,6 +4518,9 @@ export function createRunEngine(opts: RunEngineOptions): {
       : (opts.firstMessage ?? nodeFirstMessage(graph, node, handoffs.handoffs, rec.seq, rec.nextNotes ?? undefined, handoffs.skipped));
     if ((created || !rec.conversationStarted) && opts.firstMessage && rec.nextNotes && !firstMessage.includes(rec.nextNotes)) firstMessage += `\n\n${rec.nextNotes}`;
     if (rec.loopNote) firstMessage += `\n\n${rec.loopNote}\n\n# Fresh upstream handoffs\n${handoffs.handoffs.join("\n") || "(none)"}`;
+    if (contextHandoff) firstMessage += `\n\n# Handoff from your previous context
+Your previous conversation was compacted because it approached the model's context window. The node prompt and the contracts above were re-injected from the graph and are authoritative; the handoff below describes your own work and may be incomplete.
+${contextHandoff}${node.output.check ? `\n\n# Check command (re-injected)\n${node.output.check}` : ""}`;
     const conv = await harness.conversation(convId as never, ctx);
     if (!conv) { dropConversationRoots(convId); return; }
     // node_start: startConversation is the single choke point every kind's conversation passes through
@@ -5822,7 +6001,7 @@ Do the work now.`;
 
       resumes: 0, quotaResumes: 0, quotaParkedMs: 0, quotaParked: false, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
       isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
-      lane: null, branch: null, inputsMerged: false, mergeConflict: null, usage: null, usageArchived: emptyNodeUsage(), reviewSnapshot: null, rejectedReview: null, reviewHistory: [], milestoneResolver: null,
+      lane: null, branch: null, inputsMerged: false, mergeConflict: null, compactions: [], usage: null, usageArchived: emptyNodeUsage(), reviewSnapshot: null, rejectedReview: null, reviewHistory: [], milestoneResolver: null,
       checkpointStartSha: null, checkpointLastSha: null, terminalHook: null, startHookSeq: null, workerRequeues: 0,
       specFp: null, inputFp: null, outputFp: null, fpVersion: 0, materialization: null,
       cacheState: null, invalidated: false, staleReasons: [], materializedAt: null,
@@ -5968,7 +6147,7 @@ Do the work now.`;
         ...(r.checkpointStartSha ? { checkpointStartSha: r.checkpointStartSha } : {}), ...(r.checkpointLastSha ? { checkpointLastSha: r.checkpointLastSha } : {}),
         ...(r.specFp ? { specFp: r.specFp } : {}), ...(r.inputFp ? { inputFp: r.inputFp } : {}), ...(r.outputFp ? { outputFp: r.outputFp } : {}),
         ...(r.cacheState === "materialized" ? { cached: true } : {}), ...(r.staleReasons?.length ? { staleReasons: r.staleReasons } : {}),
-        ...(r.origin ? { origin: r.origin } : {}), ...(usage ? { usage } : {}),
+        ...(r.origin ? { origin: r.origin } : {}), ...(r.compactions.length ? { compactions: r.compactions } : {}), ...(usage ? { usage } : {}),
         ...(usage && budgetSettings.tokenWarnAt > 0 && usage.totalTokens > budgetSettings.tokenWarnAt ? { budget: "warn" as const } : {}),
       }];
     }));

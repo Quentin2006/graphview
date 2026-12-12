@@ -146,6 +146,7 @@ export const RUN_NUMBER_SPECS = {
   maxAttempts: { default: 10, min: 1, max: 100, label: "Max attempts per node" },
   raiseAfter: { default: 3, min: 1, max: 50, label: "Raise to the Architect after N failures" },
   loopBudget: { default: 10, min: 1, max: 100, label: "Stop a loop after N passes" },
+  contextCompactPercent: { default: 75, min: 0, max: 100, unit: "%", label: "Compact node context at % of model window (0 = off)" },
   parallelCap: { default: 2, min: 1, max: 256, label: "Nodes running at once" },
   globalParallelCap: { default: 200, min: 1, max: 1000, label: "Nodes running at once (all graphs)" },
   checkTimeoutSec: { default: 600, min: 1, max: 3600, unit: "seconds", label: "Check command: timeout" },

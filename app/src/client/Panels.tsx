@@ -1546,6 +1546,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
           {kind === "milestone" && <span className="kindmode metapart">{milestoneSpecLabel(node)}</span>}
           {kind === "condition" && <span className="kindmode metapart">{conditionRoutesLabel(node, true)}</span>}
           {usage && <span className={"kindusage metapart" + (live?.budget === "warn" ? " warn" : live?.budget === "stop" ? " stop" : "")} title={usageTitle(live?.usage)}>{usage}</span>}
+          {!!live?.compactions?.length && <span className="metapart" title={live.compactions.map((c) => `${c.at}: ${c.status}${c.handoffFile ? ` → ${c.handoffFile}` : c.error ? ` (${c.error})` : ""}`).join("\n")}>compacted ×{live.compactions.filter((c) => c.status === "done").length}</span>}
           {live?.workspace && live.workspace !== "main" && <span className="kindws metapart">{live.workspace}</span>}
           {legacyTimeout !== undefined && <span className="metapart">timeout {legacyTimeout}s</span>}
           {!node.model && modelEditable && graph.defaultModel && <span className="metapart">default {modelShort(graph.defaultModel, models)}</span>}

@@ -1,8 +1,13 @@
 // The watchdog's pure decisions: what counts as activity, what counts as parked, and when to raise.
-import { expect, it } from "vitest";
-import { heartbeatSignature, liveParked, normalizeNodeRec, watchdogVerdict } from "./run.ts";
+import { afterEach, expect, it } from "vitest";
+import { agent, deliveryFixture, graphOf, until } from "../testing/delivery.ts";
+import { resetRunSettings, setRunSettings } from "./settings.ts";
+import { heartbeatSignature, liveParked, normalizeNodeRec, openSegment, watchdogVerdict } from "./run.ts";
 
 const MIN = 60_000;
+
+let fixture: ReturnType<typeof deliveryFixture>;
+afterEach(async () => { resetRunSettings(); await fixture?.dispose(); });
 
 it("the heartbeat signature moves with the generation, tools and compactions", () => {
   const base = { run: {}, generation: { attempt: 1, message: { role: "assistant", content: [{ type: "text", text: "hi" }] } }, tools: [], nestedTools: [], compactions: [] };
@@ -18,6 +23,10 @@ it("a conversation parked on a person or a retry is not a stall", () => {
   const now = 1_000_000;
   expect(liveParked({ tools: [{ callId: "c", status: "waiting" }] }, now)).toBe(true);
   expect(liveParked({ tools: [{ callId: "c", status: "sleeping" }] }, now)).toBe(true);
+  expect(liveParked({ nestedTools: [{ taskId: 1, status: "waiting" }] }, now)).toBe(true);
+  expect(liveParked({ nestedTools: [{ taskId: 1, status: "sleeping" }] }, now)).toBe(true);
+  expect(liveParked({ compactions: [{ taskId: 1, attempt: 1, retry: { at: now + 1 } }] }, now)).toBe(true);
+  expect(liveParked({ compactions: [{ taskId: 1, attempt: 1, retry: { at: now - 1 } }] }, now)).toBe(false);
   expect(liveParked({ generation: { retry: { at: now + 1 } } }, now)).toBe(true);
   expect(liveParked({ generation: { deferred: { pollAt: now + 1 } } }, now)).toBe(true);
   expect(liveParked({ generation: { retry: { at: now - 1 } }, tools: [{ status: "running" }] }, now)).toBe(false);
@@ -51,3 +60,19 @@ it("old docs normalize the heartbeat fields to null", () => {
   expect(rec.lastHeartbeatAt).toBeNull();
   expect(rec.heartbeatSig).toBeNull();
 });
+
+it("wiring: a stalled running node is aborted, raised and held with a raise inbox item", async () => {
+  fixture = deliveryFixture(graphOf([agent("a", "BASH sleep 5; SUBMIT")]));
+  await fixture.open();
+  setRunSettings({ nodeStallMin: 0.001 }); // 60 ms of no activity
+  await fixture.start();
+  const held = await until("stalled node raised", async () => {
+    const v = await fixture.view();
+    const item = v?.inbox.find((i) => i.node === "a" && i.kind === "raise" && !i.resolved);
+    return item && v.nodes.a.status === "held" ? v : undefined;
+  }, 15_000);
+  expect(held.nodes.a.status).toBe("held");
+  expect(held.inbox.find((i) => i.node === "a" && i.kind === "raise")!.reason).toBe("node-failed");
+  expect(held.nodes.a.segments?.at(-1)?.endReason).toBe("needs-user");
+  expect(openSegment({ segments: held.nodes.a.segments! })).toBeUndefined();
+}, 30_000);

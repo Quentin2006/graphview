@@ -1194,6 +1194,8 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
   const [nodeTab, setNodeTab] = useState<NodePanelTab>("run");
   const [outputSeg, setOutputSeg] = useState<"preview" | "changes">("preview");
   const [containerOpen, setContainerOpen] = useState(false);
+  // Timing keeps growing while the panel is open: a waiting/held node gets no live update to re-render it.
+  const now = useNow(!!live && !live.finishedAt);
   useEffect(() => { setEditing(false); setRewindArm(false); setStopArm(false); setSkipArm(false); setDeleteArmed(false); setRetryBlocked(false); setNodeTab("run"); setOutputSeg("preview"); setContainerOpen(false); }, [node.id]);
   const panelRef = useRef<HTMLElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
@@ -1373,7 +1375,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
   const containerLabel = hasContainer ? `Container ${containerShortName(live!.lane!)} · mounts ${node.mounts?.length ?? 0}` : "";
   const notRunYet = !hasSession && !legacyCommand && !isHeldStatus(status) && status !== "skipped" && status !== "done"
     && status !== "failed" && !failed && !editing;
-  const timing = live ? nodeTiming(live, Date.now()) : null;
+  const timing = live ? nodeTiming(live, now) : null;
   let composer: ReactNode;
   if (readOnly) {
     const pending = question ?? raised ?? held ?? failed;

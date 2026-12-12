@@ -602,7 +602,9 @@ export function heartbeatSignature(live: unknown): string {
 /** True while a live conversation is parked on a person or a retry/poll, so it must never look stalled. */
 export function liveParked(live: unknown, now: number): boolean {
   const l = (live ?? {}) as any;
-  if ((l.tools ?? []).some((t: any) => t.status === "waiting" || t.status === "sleeping")) return true;
+  const held = (t: any) => t.status === "waiting" || t.status === "sleeping";
+  if ((l.tools ?? []).some(held) || (l.nestedTools ?? []).some(held)) return true;
+  if ((l.compactions ?? []).some((c: any) => (c.retry?.at ?? 0) > now)) return true;
   return (l.generation?.retry?.at ?? 0) > now || (l.generation?.deferred?.pollAt ?? 0) > now;
 }
 
@@ -5325,6 +5327,12 @@ Do the work now.`;
 
   /** In-process timer: wake the run when the next stall/deadline check is due (a pass does the check). */
   const watchdogTimers = new Map<string, NodeJS.Timeout>();
+  /**
+   * Nodes the last watchdog pass found parked (a tool waiting on a person, a retry/poll backoff).
+   * They hold no watchdog timer: a parked node is never raised, and re-arming on its stale
+   * heartbeat would wake the run over and over for the whole park. The park's own settle wakes us.
+   */
+  const watchdogParked = new Map<string, Set<string>>();
   function armWatchdog(name: string, doc: RunDocState | undefined): void {
     const key = `${name}/__watchdog__`;
     const existing = watchdogTimers.get(key);
@@ -5334,15 +5342,18 @@ Do the work now.`;
     const deadlineMs = s.nodeDeadlineMin * 60_000;
     if (!doc || (stallMs <= 0 && deadlineMs <= 0)) return;
     const now = Date.now();
+    const parked = watchdogParked.get(name);
     let due = Number.POSITIVE_INFINITY;
     for (const [id, r] of Object.entries(doc.nodes)) {
       if (r.status !== "running" || r.conversationId === null || r.resumeAt) continue;
       if (doc.inbox.some((i) => !i.resolved && i.node === id)) continue;
+      if (parked?.has(id)) continue;
       if (stallMs > 0) due = Math.min(due, (r.lastHeartbeatAt ? Date.parse(r.lastHeartbeatAt) : now) + stallMs);
       if (deadlineMs > 0) due = Math.min(due, now + Math.max(1, deadlineMs - activeSegmentMs(r.segments, now)));
     }
     if (!Number.isFinite(due)) return;
-    const timer = setTimeout(() => { watchdogTimers.delete(key); void wakeRun(name).catch(() => {}); }, Math.min(Math.max(1, due - now), 2_147_483_647));
+    // At least 1s: a due-in-the-past node must not re-arm a ~1 ms timer and spin the run loop.
+    const timer = setTimeout(() => { watchdogTimers.delete(key); void wakeRun(name).catch(() => {}); }, Math.min(Math.max(1_000, due - now), 2_147_483_647));
     timer.unref();
     watchdogTimers.set(key, timer);
   }
@@ -5374,6 +5385,8 @@ Do the work now.`;
       if (!live || (live as { run?: unknown }).run === undefined) continue;
       probes.push({ id, rec, live, sig: heartbeatSignature(live), parked: liveParked(live, now) });
     }
+    // Parked probes hold no watchdog timer until they settle (see armWatchdog).
+    watchdogParked.set(name, new Set(probes.filter((p) => p.parked).map((p) => p.id)));
     if (!probes.length) return;
     // Heartbeats first, in one commit: a node that moved must not be declared stalled by the same pass.
     const beats = probes.filter((p) => !p.parked && stallMs > 0 && p.sig !== p.rec.heartbeatSig);
@@ -5398,13 +5411,16 @@ Do the work now.`;
       });
       if (!verdict || verdict.action === "heartbeat") continue;
       await abortConversation(p.rec).catch(() => {});
-      await harness.commit(async (tx) => {
+      const raised = await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         const r = d.nodes[p.id];
-        if (!r || r.status !== "running" || r.seq !== p.rec.seq || r.conversationId !== p.rec.conversationId) return;
+        if (!r || r.status !== "running" || r.seq !== p.rec.seq || r.conversationId !== p.rec.conversationId) return false;
         raiseHeld(d, p.id, "node-failed", verdict.why);
-      }, context).catch(() => {});
-      await fireLifecycleHook("node_failed", name, p.id).catch(() => {});
+        return true;
+      }, context).catch(() => false);
+      // The hook describes a raise that actually landed: a node that finished or was retried between
+      // the probe and this commit must not report node_failed.
+      if (raised) await fireLifecycleHook("node_failed", name, p.id).catch(() => {});
     }
   }
 
@@ -5716,6 +5732,8 @@ Do the work now.`;
         await cleanupDoneJoins(name, graph, context);
         await dispatchRaises(name).catch(() => {});
         const now = await readRun(name, context);
+        // Nodes that started in this pass only exist now: arm the watchdog on the latest doc, not the pass's first read.
+        armWatchdog(name, now);
         if (globalScheduling) primeScheduler(name, now);
         if (process.env.GV_DEBUG_SCHEDULE) console.error("SCHED-END", JSON.stringify({ statuses: Object.fromEntries(Object.entries(now?.nodes ?? {}).map(([k, v]) => [k, v.status])), pendingJoins: now?.pendingJoins }));
         const allRunning = Object.entries(now?.nodes ?? {}).filter(([, r]) => r.status === "running" && r.notifyKey);

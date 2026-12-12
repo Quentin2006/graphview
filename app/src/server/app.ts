@@ -22,6 +22,7 @@ import { projectId } from "./engine/paths.ts";
 import { browseDir } from "./browse.ts";
 import { withGraphLock } from "./graphlock.ts";
 import type { ProjectSummary } from "../shared/projects.ts";
+import { buildDigest } from "../shared/digest.ts";
 import type { Models } from "@earendil-works/pi-ai";
 import { formatModel, parseModel, type ModelRef, type SettingsService } from "./engine/settings.ts";
 import { humanizeGraphId } from "../shared/graphTitle.ts";
@@ -1713,6 +1714,35 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   if (settings) setIsolationSettingsProvider(() => settings.settings.isolation());
 
   app.get("/api/projects", async (c) => c.json(await registry.list()));
+
+  // Cross-project activity digest for the resume banner and notification clients.
+  app.get("/api/digest", async (c) => {
+    const now = new Date();
+    const rawSince = c.req.query("since");
+    const since = rawSince ? new Date(rawSince) : new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    const rawUntil = c.req.query("until");
+    const until = rawUntil ? new Date(rawUntil) : now;
+    if (!Number.isFinite(since.getTime()) || !Number.isFinite(until.getTime()) || since > until)
+      return c.json({ errors: ["since and until must be valid ISO timestamps with since <= until"] }, 400);
+    const snapshots: Array<{ project: string; graph: string; live: LiveRunState | null }> = [];
+    for (const project of await registry.list()) {
+      if (project.missing) continue;
+      let handle: Awaited<ReturnType<typeof registry.get>>;
+      try { handle = await registry.get(project.id); } catch { continue; }
+      if (!handle?.engine) continue;
+      let names: string[] = [];
+      try {
+        names = (await readdir(join(handle.projectDir, ".graph"), { withFileTypes: true }))
+          .filter((entry) => entry.isDirectory() && !isReservedGraphName(entry.name) && NAME_RE.test(entry.name))
+          .map((entry) => entry.name);
+      } catch { continue; }
+      for (const graph of names) {
+        try { snapshots.push({ project: project.name, graph, live: await handle.engine.run.runView(graph) }); }
+        catch { snapshots.push({ project: project.name, graph, live: null }); }
+      }
+    }
+    return c.json({ since: since.toISOString(), until: until.toISOString(), events: buildDigest(snapshots, since, until) });
+  });
 
   // Read-only folder browser for the "add project" dialog.
   app.get("/api/fs/dirs", async (c) => {

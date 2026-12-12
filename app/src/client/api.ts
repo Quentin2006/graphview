@@ -2,6 +2,7 @@ import type { Graph } from "../shared/types.ts";
 import type { LiveRunState } from "../shared/runstate.ts";
 import type { RunLineage } from "../shared/lineage.ts";
 import type { ProjectSummary } from "../shared/projects.ts";
+import type { DigestEvent } from "../shared/digest.ts";
 import type { BrowseEntry, BrowseResult } from "../shared/browse.ts";
 import type { SkillProposal } from "../shared/skills.ts";
 import type { PartEntry, TemplateEntry } from "../shared/library.ts";
@@ -127,6 +128,7 @@ const projectPath = (id: string) => `/api/projects/${encodeURIComponent(id)}`;
 /** Project-level calls (not tied to one project's graphs). */
 export const api = {
   projects: () => fetch("/api/projects").then((r) => json<ProjectSummary[]>(r)),
+  digest: (since: string) => fetch(`/api/digest?${new URLSearchParams({ since })}`).then((r) => json<{ since: string; until: string; events: DigestEvent[] }>(r)),
   addProject: (path: string) => post("/api/projects", { path }).then((r) => json<ProjectSummary>(r)),
   /** List sub-folders of an absolute path (home directory when omitted). */
   browse: (path?: string, hidden?: boolean, signal?: AbortSignal) => {

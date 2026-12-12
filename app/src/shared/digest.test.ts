@@ -1,0 +1,30 @@
+import { describe, expect, it } from "vitest";
+import { buildDigest } from "./digest.ts";
+import type { LiveRunState } from "./runstate.ts";
+
+const live = (overrides: Partial<LiveRunState>): LiveRunState => ({ status: "done", nodes: {}, inbox: [], ...overrides });
+
+describe("buildDigest", () => {
+  it("summarizes windowed node results, completed runs, merges, milestones, and open questions", () => {
+    const from = "2026-12-11T08:00:00.000Z";
+    const to = "2026-12-11T09:00:00.000Z";
+    const events = buildDigest([{ project: "alpha", graph: "release", live: live({
+      finishedAt: to,
+      nodes: {
+        build: { status: "done", kind: "agent", conversationId: null, finishedAt: to, mergedBranches: ["a"] },
+        review: { status: "done", kind: "milestone", conversationId: null, finishedAt: to },
+        lint: { status: "failed", conversationId: null, finishedAt: from },
+        old: { status: "done", conversationId: null, finishedAt: "2026-12-11T07:59:59.000Z" },
+      },
+      inbox: [{ id: "q1", kind: "question", node: "build", conversationId: 1, taskId: 2, text: "Approve deploy?" }],
+    }) }], new Date(from), new Date(to));
+    expect(events.map((event) => event.kind)).toEqual(["question", "node-failed", "node-finished", "merge", "milestone", "run-completed"]);
+    expect(events.find((event) => event.kind === "question")?.title).toContain("Approve deploy?");
+  });
+
+  it("returns no events for a run outside the requested window", () => {
+    expect(buildDigest([{ project: "p", graph: "g", live: live({
+      status: "done", finishedAt: "2026-12-11T10:00:00Z", nodes: {}, inbox: [],
+    }) }], new Date("2026-12-11T08:00:00Z"), new Date("2026-12-11T09:00:00Z"))).toEqual([]);
+  });
+});

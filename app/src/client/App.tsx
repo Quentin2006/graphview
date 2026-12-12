@@ -31,6 +31,8 @@ import { panelInbox, usageAmountLabel, usageTitle } from "./kinds.ts";
 import { isNeverRunGraph, pruneProjectLists, searchGraphs, splitFlatGraphs } from "./sidebarOrder.ts";
 import type { LibrarySummary, PartEntry } from "../shared/library.ts";
 import type { Graph } from "../shared/types.ts";
+import type { DigestEvent } from "../shared/digest.ts";
+import { shouldRenderDigestBanner, shouldShowReturnDigest } from "../shared/resume.ts";
 
 const LS_CURRENT = "graphview:current";
 const LS_PANEL_W = "graphview:panel-w";
@@ -38,6 +40,8 @@ const LS_SB_W = "graphview:sidebar-w";
 const LS_SIDEBAR = "graphview:sidebar-collapsed";
 const LS_MINIMAP = "graphview:minimap";
 const LS_EDGE_LABELS = "graphview:edgelabels";
+const LS_LAST_ACTIVE = "graphview:last-active";
+const LS_DIGEST_DISMISSED = "graphview:digest-dismissed";
 type MinimapPref = "auto" | "on" | "off";
 type OnOff = "on" | "off";
 const HIDDEN_POLL_MS = 10_000;
@@ -592,6 +596,41 @@ function Notifier({ snapshots, onOpen }: { snapshots: GraphSnapshot[]; onOpen: (
 
 export function App() {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [digestEvents, setDigestEvents] = useState<DigestEvent[] | null>(null);
+  const [digestDismissed, setDigestDismissed] = useState(false);
+  const [digestKey, setDigestKey] = useState("");
+  useEffect(() => {
+    let dead = false;
+    const checkReturn = () => {
+      const now = Date.now();
+      if (document.visibilityState !== "visible") {
+        lsSet(LS_LAST_ACTIVE, String(now));
+        return;
+      }
+      const previous = Number(lsGet(LS_LAST_ACTIVE));
+      lsSet(LS_LAST_ACTIVE, String(now));
+      if (!shouldShowReturnDigest(previous, now)) return;
+      const key = String(previous);
+      if (lsGet(LS_DIGEST_DISMISSED) === key) return;
+      setDigestKey(key);
+      setDigestDismissed(false);
+      void api.digest(new Date(previous).toISOString()).then((result) => {
+        if (!dead) setDigestEvents(result.events);
+      }).catch(() => { if (!dead) setDigestEvents([]); });
+    };
+    checkReturn();
+    window.addEventListener("focus", checkReturn);
+    window.addEventListener("pointerdown", checkReturn, { passive: true });
+    window.addEventListener("keydown", checkReturn);
+    document.addEventListener("visibilitychange", checkReturn);
+    return () => {
+      dead = true;
+      window.removeEventListener("focus", checkReturn);
+      window.removeEventListener("pointerdown", checkReturn);
+      window.removeEventListener("keydown", checkReturn);
+      document.removeEventListener("visibilitychange", checkReturn);
+    };
+  }, []);
   const [projectsLoaded, setProjectsLoaded] = useState(false);
   const [current, setCurrent] = useState<Current | null>(null);
   /** The launch deep link is consumed by the first projects load; later loads keep the current selection. */
@@ -1931,6 +1970,13 @@ export function App() {
 
   const errorBar = (
     <>
+      {shouldRenderDigestBanner(digestEvents?.length ?? 0, digestDismissed) && <div className="since-left-banner" role="status" aria-label="Since you left">
+        <strong>Since you left</strong>
+        <ul>{digestEvents?.slice(0, 8).map((event) => <li key={event.id}>{event.title}</li>)}</ul>
+        {(digestEvents?.length ?? 0) > 8 && <span>and {(digestEvents?.length ?? 0) - 8} more…</span>}
+        <button type="button" className="iconbtn" aria-label="Dismiss since you left" title="Dismiss"
+          onClick={() => { setDigestDismissed(true); lsSet(LS_DIGEST_DISMISSED, digestKey); }}>×</button>
+      </div>}
       {!missingDismissed && projects.filter((p) => p.missing).map((p) => (
         <div className="missing-banner" role="alert" key={p.id}>
           <span>{p.name} isn't at {p.path} — Move it back to that folder and reload.</span>

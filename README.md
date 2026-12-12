@@ -33,6 +33,7 @@ It is standalone: it never reads `~/.pi`, and keeps its own credentials, setting
   - **Navigation.** Projects and graphs in a sidebar with an Activity list (failed first, then running, then a collapsed done list). Finished graphs sort to the very bottom, dimmed, and their menu offers Reopen/Reset instead of Finish. Cmd/Ctrl+B collapses the sidebar. The right panel is resizable.
   - **Top bar and Settings.** The top bar shows `project / graph name` and run controls. **Settings** covers Models (provider sign-in, accounts and custom endpoints), Run limits, Runtime & Git (Podman status/setup and the PR backend), Skills, Automations, and Appearance. Model-list refresh documentation refers to a client cache reload unless a server refresh endpoint is explicitly available.
   - **Notifications.** Optional (bell in the sidebar footer): browser notifications and a tab-title badge when a graph needs you, fails or finishes, also from a background tab.
+  - **Return digest.** After 30 minutes away, Graphview shows a dismissible summary of recent node results, completed runs, merges, milestones and open questions across projects. Notification clients can request the same window with `GET /api/digest?since=<ISO timestamp>&until=<ISO timestamp>`; `until` defaults to now and `since` defaults to the previous 24 hours.
 
 ## Containers, branches and review
 

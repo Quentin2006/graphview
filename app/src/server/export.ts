@@ -7,6 +7,7 @@
 import type { Graph } from "../shared/types.ts";
 import type { LiveRunState } from "../shared/runstate.ts";
 import { SECRET_PATTERNS } from "./library.ts";
+import { redactKnownSecretValues } from "./engine/secrets.ts";
 
 /** Total bundle cap; past it the oldest transcript items are dropped (see enforceCap). */
 export const MAX_EXPORT_BYTES = 8 * 1024 * 1024;
@@ -39,18 +40,20 @@ const SECRET_RES = SECRET_PATTERNS.map(([, re]) =>
 /**
  * Extra value patterns the library list misses, applied before it (they keep their label/host):
  * whole PEM blocks including the base64 body (plus an unterminated BEGIN-to-end fallback, since a
- * truncated block's body is still secret), Bearer tokens, passwords embedded in URLs, and
+ * truncated block's body is still secret), Bearer tokens, credentials embedded in URLs (user:pass
+ * or a token-only userinfo), and
  * assignment-free prose secrets (`the password is hunter2`, `token: abc…`) where only the value
  * is replaced. The library's own `label[:=]value` pattern remains as a backstop afterwards.
  */
 const PEM_RE = /-----BEGIN [A-Z][A-Z0-9 ]*-----[\s\S]*?-----END [A-Z][A-Z0-9 ]*-----/g;
 const PEM_OPEN_RE = /-----BEGIN [A-Z][A-Z0-9 ]*-----[\s\S]*$/g;
-const URL_CREDENTIALS_RE = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/:@]+:[^\s/@]+@/gi;
+const URL_CREDENTIALS_RE = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi;
 const BEARER_RE = /\b(Bearer\s+)\S+/gi;
 const PROSE_SECRET_RE = /\b(passwords?|passwd|secrets?|tokens?|credentials?|api[_ -]?key)(\s+is\s+|\s*[:=]\s*)(\S{4,})/gi;
 
 const redactString = (s: string): string => {
-  let out = s
+  // Injected project secret values (and their encodings) first: a pattern list cannot know them.
+  let out = redactKnownSecretValues(s)
     .replace(PEM_RE, REDACTED)
     .replace(PEM_OPEN_RE, REDACTED)
     .replace(URL_CREDENTIALS_RE, `$1${REDACTED}@`)

@@ -64,9 +64,11 @@ export async function setupGraph(args: {
   dataDir: string;
   gitRunner?: GitRunner;
   podmanRunner?: CliRunner;
+  /** Start the graph branch at this commit instead of the project's HEAD. */
+  base?: { sha: string; label: string };
 }): Promise<GraphSetup> {
   const { graph, projectDir, dataDir } = args;
-  const git = await ensureGraphBranch({ hostRepo: projectDir, graph: graph.name, ...(args.gitRunner ? { runner: args.gitRunner } : {}) });
+  const git = await ensureGraphBranch({ hostRepo: projectDir, graph: graph.name, ...(args.gitRunner ? { runner: args.gitRunner } : {}), ...(args.base ? { base: args.base } : {}) });
   if (!git.ok) return git;
   const notes: string[] = [];
   if (git.dirty) notes.push(`Uncommitted changes in the user's checkout were left out of ${git.branch}.`);

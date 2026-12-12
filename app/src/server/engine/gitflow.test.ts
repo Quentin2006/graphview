@@ -106,6 +106,30 @@ describe("ensureGraphBranch", () => {
     expect(result.head).toBe(await head(host));
   });
 
+  it("refuses a lost branch-create race when the winner started from a different base", async () => {
+    const first = await head(host);
+    await write(host, "base.txt", "second\n");
+    await git(host, "add", "-A");
+    await git(host, "commit", "-qm", "second");
+    const second = await head(host);
+    // The other starter creates gv/demo/main at HEAD (second); we asked for first.
+    let raced = false;
+    const racingRunner: GitRunner = async (args, cwd, env, opts) => {
+      if (!raced && args[0] === "branch") {
+        raced = true;
+        expect(await systemGitRunner(["branch", args[1]!, second], cwd, env, opts)).toMatchObject({ ok: true });
+        return { ok: false, code: 128, stdout: "", stderr: `fatal: a branch named '${args[1]}' already exists` };
+      }
+      return systemGitRunner(args, cwd, env, opts);
+    };
+    const result = await ensureGraphBranch({
+      hostRepo: host, graph: "demo", runner: racingRunner,
+      base: { sha: first, label: "earlier commit" },
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain("already exists at");
+  });
+
   it("fails clearly for a non-git directory", async () => {
     const plain = join(root, "plain");
     await mkdir(plain, { recursive: true });

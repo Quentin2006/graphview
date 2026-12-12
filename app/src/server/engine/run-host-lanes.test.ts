@@ -233,4 +233,15 @@ describe("host-lane engine", () => {
     expect(log).toMatch(/g\/a/);
     expect(log).toMatch(/g\/b/);
   }, 90_000);
+
+  it("refuses to start a host-isolated node when the settings default runtime is external", async () => {
+    await setup({ name: "g", goal: "runtime", version: 1, edges: [], nodes: [hostNode("a", "WRITE a.txt|A; SUBMIT", ["a.txt"])] });
+    // The graph declares no runtime, so only the settings default makes it external.
+    setIsolationSettingsProvider(() => ({ prBackend: "local", defaultNodeRuntime: "codex" }));
+    const started = await post("/api/graphs/g/run");
+    expect(started.status).toBe(409);
+    expect(started.body.errors.join(" ")).toMatch(/external runtime with host isolation/);
+    expect(await view("g")).toBeNull(); // nothing started
+    setIsolationSettingsProvider(() => ({ prBackend: "auto", hostReview: "ask" }));
+  }, 90_000);
 });

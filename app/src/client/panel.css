@@ -362,3 +362,16 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
   text-align: center; font: 10px/16px var(--font-mono); border-radius: 8px;
   color: var(--accent-fg); background: var(--accent);
 }
+
+/* Structured planning interview + proposal history (C7). */
+.panel .planning-form .planning-q { border: 0; margin: 0 0 10px; padding: 0; min-width: 0; }
+.panel .planning-form .planning-q legend { font-weight: 600; padding: 0; margin-bottom: 6px; }
+.panel .planning-form .planning-choice { display: flex; align-items: center; gap: 8px; margin: 4px 0; cursor: pointer; }
+.panel .planning-form .planning-text { width: 100%; margin-top: 4px; }
+.panel .planning-form .planning-missing { color: var(--you); font-size: 12px; margin: 6px 0; }
+.panel .proposal-history-row { display: flex; align-items: center; gap: 8px; margin: 4px 0; cursor: pointer; }
+.panel .proposal-compare { border-top: 1px solid var(--line-soft); margin-top: 8px; padding-top: 8px; }
+.panel .proposal-compare-node h5 { margin: 10px 0 4px; }
+/* GitHub issue intake row above the New graph composer. */
+.panel .issue-row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+.panel .issue-row .txt { flex: 1; min-width: 0; }

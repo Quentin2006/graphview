@@ -209,9 +209,10 @@ export function requiredScope(method: string, path: string): TokenScope {
   if (method === "GET" || method === "HEAD") return rest.endsWith("/export") ? "run" : "read";
   if (method === "DELETE") return "admin";
   if (rest === "/graphs" || rest === "/graphs/sample") return "admin"; // goal-create runs the Architect on the host
+  if (rest === "/github/issue") return "admin"; // fetches arbitrary repos with the server's gh credentials
   if (rest.endsWith("/proposal/approve")) return "admin"; // auto-approve
   if (rest.endsWith("/finish") || rest.endsWith("/run/reset")) return "admin";
-  if (rest.startsWith("/tokens") || rest.startsWith("/projects") || rest.startsWith("/settings")) return "admin";
+  if (rest.startsWith("/tokens") || rest.startsWith("/projects") || rest.startsWith("/settings") || rest.startsWith("/secrets")) return "admin";
   if (rest.startsWith("/automations")) return "admin"; // the scheduler starts runs (host work) without a request
   return "run";
 }

@@ -303,16 +303,21 @@ describe("MVP run engine", () => {
     let before: any;
     try {
       expect((await postApi(first.port, "/api/graphs/g/run")).status).toBe(200);
+      // Snapshot from the live worker: A is done well before B's check finishes and the crash fires.
+      before = await waitApiDone(first.port, "g", (v) => v.nodes?.a?.status === "done", 60_000);
       await until("crashed worker to exit", () => first.proc.exitCode !== null || first.proc.signalCode !== null, 60_000);
-      before = (await api(first.port, "/api/graphs/g").catch(() => ({ body: {} }))).body?.live;
     } finally { await stopWorker(first.proc); }
     const second = await startRunWorker();
     try {
       const done = await waitApiDone(second.port, "g", (v) => v.status === "done" || v.status === "attention");
       expect(Object.values(done.nodes).map((n: any) => n.status)).toEqual(["done", "done", "done"]);
       // A stayed done from before the kill; B re-ran its check and reached done after the restart.
-      if (before?.nodes?.a) expect(done.nodes.a.conversationId).toBe(before.nodes.a.conversationId);
+      expect(before.nodes.a.conversationId).toBe(done.nodes.a.conversationId);
       expect(done.nodes.b.outputFiles).toContain("src/b.ts");
+      expect(done.nodes.b.evidence?.verified).toBe(true);
+      expect(done.nodes.b.evidence?.checks.length).toBeGreaterThanOrEqual(1);
+      expect(done.nodes.b.evidence?.checks.every((c: NonNullable<LiveRunState["nodes"][string]["evidence"]>["checks"][number]) => c.command === "npm test" && c.exitCode === 0 && c.durationMs >= 0 && typeof c.outputTail === "string")).toBe(true);
+      expect(done.nodes.b.evidence?.outputs).toContainEqual({ path: "src/b.ts", sha256: expect.stringMatching(/^[a-f0-9]{64}$/) });
       expect(startCount()).toBeGreaterThanOrEqual(2);
     } finally { await stopWorker(second.proc); }
   }, 180_000);
@@ -693,9 +698,72 @@ setTimeout(() => process.exit(0), 500);
       "git pull origin main", "git pull --rebase", "git cherry-pick HEAD~1", "git revert HEAD",
       "git tag -d v1", "git gc --prune=now", "git am x.patch", "git apply x.patch", "git stash",
       "git prune", "git reflog expire --expire=now --all",
+      // These write objects / commit-graph files, so block them deliberately, not by commit* accident.
+      "git commit-tree HEAD^{tree} -m x", "git commit-graph write",
     ]) expect(classify(cmd).block, cmd).toMatch(/git history/);
     // fetch only moves remote-tracking refs; status/log/diff are read-only.
     for (const cmd of ["git fetch origin", "git status", "git log --oneline", "git diff"])
+      expect(classify(cmd).block, cmd).toBeUndefined();
+  });
+
+  it("blocks git history behind any global git options (Q-151)", () => {
+    for (const cmd of [
+      "git commit -m x",
+      "git --no-pager commit -m x",
+      "git -p commit -m x",
+      "git -P commit -m x",
+      "git --paginate commit -m x",
+      "git --no-optional-locks commit -m x",
+      "git --no-replace-objects --no-lazy-fetch commit -m x",
+      "git --no-advice push",
+      "git -C . commit -m x",
+      "git -C. commit -m x",
+      'git -C "my dir" commit -m x',
+      "git -c core.pager=cat commit -m x",
+      "git -ccore.pager=cat commit -m x",
+      "git --git-dir=.git commit -m x",
+      "git --git-dir .git commit -m x",
+      "git --work-tree=. commit -m x",
+      "git --work-tree . commit -m x",
+      "git --namespace=ns commit -m x",
+      "git --namespace ns commit -m x",
+      "git --super-prefix=pfx/ commit -m x",
+      "git --config-env=core.pager=GIT_PAGER commit -m x",
+      "git --config-env core.pager=GIT_PAGER commit -m x",
+      "git --exec-path=/usr/lib/git commit -m x",
+      "git --no-pager -C . -c core.pager=cat --git-dir=.git commit -m x",
+      "git -C . --no-pager reset --hard",
+      'bash -c "git --no-pager commit -m x"',
+      // Full shell quoting: attached values, backslash escapes and single quotes.
+      'git --git-dir="my dir" commit -m x',
+      "git --git-dir='my dir' commit -m x",
+      "git --work-tree=my\\ dir commit -m x",
+      "git -C my\\ dir commit -m x",
+      "git -c core.pager='my cat' commit -m x",
+    ]) expect(classify(cmd).block, cmd).toMatch(/git history/);
+    // Read-only subcommands stay allowed even with global options / blocked words after them.
+    for (const cmd of [
+      "git status", "git --no-pager status", "git --no-pager log --oneline",
+      "git --no-pager log -1 commit", "git -C . diff", "git --git-dir=.git log commit",
+      "git -p fetch origin", "git --no-optional-locks fetch origin",
+      // --version/--help print and exit; the trailing word is never a subcommand.
+      "git --version commit", "git --help commit", "git -v commit", "git -h commit",
+    ]) expect(classify(cmd).block, cmd).toBeUndefined();
+  });
+
+  it("stays fast on long global-option runs and blocks every value-taking option (Q-151 review)", () => {
+    // Overlapping unbounded alternatives used to backtrack exponentially here (~4 s at 26 tokens).
+    const start = Date.now();
+    expect(classify(`git ${"--git-dir=a ".repeat(26)}status`).block).toBeUndefined();
+    expect(Date.now() - start).toBeLessThan(1000);
+    // --attr-source and --shallow-file take a separate value too; skipping it let the next word hide the subcommand.
+    for (const cmd of [
+      "git --attr-source=HEAD commit -m x",
+      "git --attr-source HEAD commit -m x",
+      "git --shallow-file=.git/shallow commit -m x",
+      "git --shallow-file .git/shallow commit -m x",
+    ]) expect(classify(cmd).block, cmd).toMatch(/git history/);
+    for (const cmd of ["git --attr-source=HEAD status", "git --shallow-file=.git/shallow log --oneline"])
       expect(classify(cmd).block, cmd).toBeUndefined();
   });
 

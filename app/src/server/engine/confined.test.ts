@@ -1,9 +1,9 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { rename, symlink, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { ConfineError, editAnchorHint, listFilesTool, nodeEditFile, nodeReadFile, nodeReadFileOrImage, nodeWriteFile, readFileTool, resolveInRoots, resolveInside, searchTool, setNodeFileRoots, writeNoFollow } from "./confined.ts";
 import { runSettings } from "./settings.ts";
 
@@ -65,6 +65,12 @@ describe("Architect tool confinement", () => {
   it("rejects an absolute path", async () => {
     await rejects(() => readFileTool(dir, "/etc/passwd"), /absolute/);
     await rejects(() => resolveInside(dir, "/etc/passwd"), /absolute/);
+  });
+
+  it('treats "/" as the root of every absolute path', async () => {
+    // Regression: root + sep was "//", which no path starts with, so a project at "/" was unreadable.
+    expect((await resolveInside("/", relative("/", dir))).abs).toBe(realpathSync(dir));
+    expect(await resolveInRoots(["/"], dir)).toBe(realpathSync(dir));
   });
 
   it("rejects a symlink that escapes the project", async () => {

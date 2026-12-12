@@ -3,7 +3,7 @@ import { cpSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } fr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "./app.ts";
-import { TokenStore } from "./api-tokens.ts";
+import { requiredScope, TokenStore } from "./api-tokens.ts";
 import { apiTokensPath, projectId } from "./engine/paths.ts";
 import type { RemoteConfig } from "./remote.ts";
 
@@ -131,6 +131,22 @@ describe("v1 auth", () => {
     expect((await exp(run)).status).toBe(200);
   });
 
+  it("requires admin scope to write project secrets, like every other settings write", async () => {
+    const read = (await store.create({ name: "read", scopes: ["read"] })).token;
+    const run = (await store.create({ name: "run", scopes: ["run"] })).token;
+    const admin = (await store.create({ name: "admin", scopes: ["admin"] })).token;
+    const put = (token: string, name = "DEPLOY_TOKEN") => mount().request(`/api/v1/projects/${pid()}/secrets/${name}`, {
+      method: "PUT", headers: { ...bearer(token), "content-type": "application/json" }, body: JSON.stringify({ value: "sk-test-EXAMPLE-1234567890" }),
+    });
+    expect((await put(run)).status).toBe(403);
+    expect((await put(read)).status).toBe(403);
+    expect((await put(admin)).status).toBe(200);
+    // Reads (names only) stay available to read scope.
+    const list = await mount().request(`/api/v1/projects/${pid()}/secrets`, { headers: bearer(read) });
+    expect(list.status).toBe(200);
+    expect(JSON.stringify(await list.json())).not.toContain("sk-test");
+  });
+
   it("confines a project-limited token to its project allowlist", async () => {
     const { token } = await store.create({ name: "ci", scopes: ["read"], projects: ["0000000000000000"] });
     expect((await mount().request(`/api/v1/projects/${pid()}/graphs`, { headers: bearer(token) })).status).toBe(403);
@@ -185,6 +201,22 @@ describe("v1 auth", () => {
       expect((await start(path, run)).status).toBe(403);
       expect((await start(path, admin)).status).toBe(503); // gate passed; no engine in this test
     }
+  });
+
+  it("requires admin for GitHub issue intake, which wields the server's gh credentials", async () => {
+    expect(requiredScope("POST", `/api/v1/projects/${pid()}/github/issue`)).toBe("admin");
+    const run = (await store.create({ name: "run", scopes: ["run"] })).token;
+    const admin = (await store.create({ name: "admin", scopes: ["admin"] })).token;
+    const app = mount({
+      ghRunner: async () => ({ ok: false, code: 1, stdout: "", stderr: "no gh in test" }),
+      intakeFetch: async () => new Response("{}", { status: 404 }),
+    });
+    const post = (token: string) => app.request(`/api/v1/projects/${pid()}/github/issue`, {
+      method: "POST", headers: { ...bearer(token), "content-type": "application/json" },
+      body: JSON.stringify({ issue: "https://github.com/o/r/issues/1" }),
+    });
+    expect((await post(run)).status).toBe(403);
+    expect((await post(admin)).status).not.toBe(403);
   });
 
   it("keeps run scope for the steering routes that start no execution", async () => {

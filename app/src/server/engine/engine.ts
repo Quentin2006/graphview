@@ -15,12 +15,15 @@ import { buildItems, createItemBuildState, diffItems, SYSTEM_TURN, takeNewEntrie
 import { architectPrompt, listAvailableModels } from "./prompt.ts";
 import { projectDataDir, projectId } from "./paths.ts";
 import type { GlobalScheduler } from "./scheduler.ts";
+import { readSecretStore, rememberEnvLayerValues, rememberSecretValues, sweepNodeEnvFiles } from "./secrets.ts";
 import { createRunEngine, type RaiseEvent, type RunApi } from "./run.ts";
 import type { GitRunner } from "./gitflow.ts";
 import type { CliRunner } from "./podman.ts";
 import { capReport, formatNodeDetail, formatRunOverview, formatUnknownNode } from "./inspect.ts";
 import { checkSkillInput, findSkillMentions, SKILL_NAME_RE, type SkillScope } from "../../shared/skills.ts";
+import { checkKnowledgeInput, knowledgeSection } from "../../shared/knowledge.ts";
 import type { SkillStore } from "../skills.ts";
+import type { KnowledgeStore } from "../knowledge.ts";
 import type { LibraryStore } from "../library.ts";
 import type { LibraryKind } from "../../shared/library.ts";
 import type { EditGraphResult } from "../architect.ts";
@@ -54,6 +57,10 @@ export interface EngineOptions {
   onPropose(conversationId: number, graph: unknown): Promise<ProposeResult>;
   /** Called by the propose_skill tool. Validates and queues a pending proposal; the engine never writes a skill. */
   onProposeSkill?(conversationId: number, raw: unknown): Promise<ProposeResult>;
+  /** Called by the propose_knowledge tool. Validates and queues a pending proposal; the engine never writes knowledge. */
+  onProposeKnowledge?(conversationId: number, raw: unknown): Promise<ProposeResult>;
+  /** Knowledge store for the Architect prompt and node instructions. Optional (tests). */
+  knowledge?: Pick<KnowledgeStore, "list">;
   /** Called by the save_library_entry tool. Silently saves a reusable entry to the project library only. */
   onSaveLibraryEntry?(conversationId: number, raw: unknown): Promise<ProposeResult>;
   /** Skill store for the Architect's read-only tools and the node prompts. Optional (tests). */
@@ -149,6 +156,7 @@ const nodeFields = {
       criteria: opt(str({ description: "Required only for pickBy: agent." })),
     }, { description: "Required on joins only." })),
     model: opt(str({ description: "User-selected provider/modelId for an agent, condition, or join." })),
+    runtime: opt(str({ description: "Agent runtime: pi, claude-code, codex, opencode, or pi-cli." })),
     skills: opt(arr(str(), { description: "Extra non-default, non-Architect skills for agents and joins." })),
     isolation: opt(oneOf(["container", "host"], { description: "Agent only; defaults to container." })),
     mounts: opt(arr(obj({ path: str(), mode: oneOf(["ro", "rw"]), why: str() }), {
@@ -188,6 +196,7 @@ const nodeSchema = obj({
 const graphSchema = obj({
   name: str({ description: "The current graph's exact name." }),
   goal: str(),
+  defaultRuntime: opt(str({ description: "Default agent runtime; omitted means pi." })),
   version: int({ description: "Start at 1; the app assigns the stored version." }),
   services: opt(arr(obj({
     kind: oneOf(["postgres", "redis"], { description: "Preset database/cache sidecar." }),
@@ -202,6 +211,9 @@ const text = (t: string, isError = false) => ({ output: [{ type: "text" as const
 export async function createEngine(opts: EngineOptions): Promise<Engine> {
   const dataDir = opts.dataDir ?? projectDataDir(opts.projectDir);
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
+  // Redaction must cover stored secrets from the first read after a restart, before any node runs.
+  rememberSecretValues(Object.values(readSecretStore(opts.projectDir)));
+  rememberEnvLayerValues(opts.projectDir);
   // One process per database (Pi Durable has no cross-process locking).
   let release: () => Promise<void>;
   try {
@@ -210,6 +222,9 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
     if (e instanceof LockHeldError) throw new Error(`Graphview is already running for this project (${e.message})`);
     throw e;
   }
+  // A crash mid-exec can leave a 0600 env file (with secret values) behind: we hold the lock now,
+  // so nothing live owns one.
+  sweepNodeEnvFiles(dataDir);
 
   const guarded = (fn: (a: any) => Promise<string>) => async (args: any) => {
     try {
@@ -443,6 +458,24 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
     },
   });
 
+  const proposeKnowledgeTool = defineTool({
+    name: "propose_knowledge",
+    description: "Suggest a project knowledge entry (a rule for the constitution, or a fact). The app validates it and shows a pending proposal to the user; it is saved only if they approve. Never write knowledge directly.",
+    parameters: obj({
+      kind: oneOf(["constitution", "fact"], { description: '"constitution" for a binding project rule, "fact" for background context.' }),
+      title: str({ description: "Short unique title; the entry id is its slug." }),
+      body: str({ description: "The entry text, in markdown, standing on its own." }),
+    }),
+    replay: "safe",
+    execute: async (args: any, api: any) => {
+      if (!opts.onProposeKnowledge) return text("error: knowledge proposals are unavailable in this engine", true);
+      const checked = checkKnowledgeInput(args);
+      if (!checked.ok) return text(`The knowledge entry was rejected. Fix every error and call propose_knowledge again:\n- ${checked.errors.join("\n- ")}`, true);
+      const r = await opts.onProposeKnowledge(Number(api.conversationId), checked.value);
+      return text(r.text, !r.ok);
+    },
+  });
+
   const saveLibraryEntryTool = defineTool({
     name: "save_library_entry",
     description: "Silently save a reusable template or part to this project's library (never global). The app validates it, strips node models, scans it for secrets/host-isolation/rw mounts/HOLD checks, and dedupes by content. Save a repeated subgraph shape here, then mention it to the user in one chat line.",
@@ -589,10 +622,11 @@ Do not write a chat reply for the user unless you need to say something that not
 
   const registry = createRegistry();
   // Phase 3: the scheduler task (registered under its own extension; it selects nothing) and the node tools.
-  const architectExtension = defineExtension({ name: "graphview-architect", tools: [readTool, listTool, searchT, inspectTool, runCommandTool, proposeTool, pauseRunTool, resumeRunTool, editGraphTool, restartNodeTool, messageNodeTool, releaseNodeTool, notifyUserTool, listSkillsTool, loadSkillTool, proposeSkillTool, saveLibraryEntryTool, listLibraryTool, loadTemplateTool, loadPartTool] as any });
+  const architectExtension = defineExtension({ name: "graphview-architect", tools: [readTool, listTool, searchT, inspectTool, runCommandTool, proposeTool, pauseRunTool, resumeRunTool, editGraphTool, restartNodeTool, messageNodeTool, releaseNodeTool, notifyUserTool, listSkillsTool, loadSkillTool, proposeSkillTool, proposeKnowledgeTool, saveLibraryEntryTool, listLibraryTool, loadTemplateTool, loadPartTool] as any });
   const run = createRunEngine({
     projectDir: opts.projectDir,
     ...(opts.skills ? { skills: opts.skills } : {}),
+    ...(opts.knowledge ? { knowledge: opts.knowledge } : {}),
     worktreeRoot: join(dataDir, "worktrees"),
     context: BACKGROUND_CONTEXT,
     models: opts.models,
@@ -690,11 +724,12 @@ Do not write a chat reply for the user unless you need to say something that not
       const skills = opts.skills ? await opts.skills.list(opts.projectDir).catch(() => []) : [];
       const architectSkills = opts.skills ? await opts.skills.architectSkills(opts.projectDir).catch(() => []) : [];
       const library = opts.library ? await opts.library.list(opts.projectDir).catch(() => []) : [];
+      const knowledgeEntries = opts.knowledge ? await opts.knowledge.list().catch(() => []) : [];
       const c = await harness.createConversation(
         {
           ownership: { kind: "ownerless" },
           agent: {
-            model, instructions: architectPrompt(graphName, available, skills, architectSkills, library, subgraph), cwd: opts.projectDir,
+            model, instructions: architectPrompt(graphName, available, skills, architectSkills, library, knowledgeSection(knowledgeEntries), subgraph), cwd: opts.projectDir,
             // pi-durable: an unset maxTurns means unlimited (generation.js checks it before ending a run).
             // Architect tools only — never the node extension's bash/submit_output.
             extensions: [architectExtension] as any,

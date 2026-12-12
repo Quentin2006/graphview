@@ -1,5 +1,6 @@
 // Shared (browser + server) types of the settings API. Pure types and small helpers only.
 // No route here ever carries a secret: API keys and tokens go in, never out.
+import type { RuntimeId } from "./runtime.ts";
 
 /** The chat APIs a custom endpoint can speak. */
 export type EndpointApi = "openai-completions" | "anthropic-messages" | "openai-responses";
@@ -309,6 +310,7 @@ export interface ProviderRefresh { id: string; name: string; status: ProviderRef
 export interface ModelsRefreshResult { refreshedAt: string; providers: ProviderRefresh[] }
 
 export interface SettingsView extends ModelSettings, Partial<IsolationSettings> {
+  defaultNodeRuntime?: RuntimeId;
   modelsRefreshedAt: string | null;
   effective: ModelSettings;
   /** Whether Podman is installed and usable (see GET /podman/status). */
@@ -324,6 +326,7 @@ export interface SettingsView extends ModelSettings, Partial<IsolationSettings> 
 
 /** Body of PUT /settings. null clears a role, undefined leaves it. */
 export interface SettingsPatch extends Partial<IsolationSettings> {
+  defaultNodeRuntime?: RuntimeId | null;
   /** Partial run settings; null on a key resets it to its default. */
   run?: { [K in keyof RunSettings]?: RunSettings[K] | null };
   /** The whole workers list (absent leaves it untouched). */
@@ -363,6 +366,15 @@ export interface ModelOption {
 
 /** Health of one provider account slot, as GET /providers reports it. */
 export type AccountHealth = "ok" | "cooling" | "auth" | "quota";
+
+/** Non-secret metadata of one provider account slot, kept in settings.json. */
+export interface ProviderAccountMeta {
+  /** Public slot id: the bare provider id for the primary, `provider~<12 hex>` for extras. */
+  slot: string;
+  label: string;
+  enabled: boolean;
+  createdAt: string;
+}
 
 /** One credential slot of a provider. The primary slot keeps the bare provider id; extras are `provider~<12 hex>`. */
 export interface AccountStatus {

@@ -5,7 +5,7 @@
 import { runSettings } from "./settings.ts";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { readFileSync, realpathSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
@@ -209,7 +209,55 @@ export interface RuntimeDetection extends PodmanDetection {
 
 const detectionCache = new Map<ContainerRuntime, RuntimeDetection>();
 
-export function resetPodmanCache(): void { detectionCache.clear(); }
+// Rootless hosts only get the cgroup controllers delegated to the user's slice, and asking the
+// runtime for a cap it cannot enforce makes `run` fail, so caps are gated on delegation.
+const delegatedCgroups: { probed: boolean; controllers?: ReadonlySet<string> } = { probed: false };
+let skippedCapsWarned = false;
+
+/**
+ * Controllers this process can actually hand to a child cgroup in `dir`, or undefined when the
+ * cgroup is not delegated to us. `cgroup.controllers` only lists what the PARENT's subtree_control
+ * makes available: in a root-owned cgroup (CI runner, systemd system service) it lists everything
+ * while we cannot create children or set limits, so ownership decides delegation. Root (`uid` 0)
+ * owning the cgroup is real delegation.
+ */
+export function delegatedControllers(dir: string, uid: number | undefined = process.getuid?.()): ReadonlySet<string> | undefined {
+  try {
+    if (uid === undefined || statSync(dir).uid !== uid) return undefined;
+    return new Set(readFileSync(join(dir, "cgroup.controllers"), "utf8").split(/\s+/).filter(Boolean));
+  } catch { return undefined; }
+}
+
+/** cgroup v2 controllers delegated to this process, probed once; undefined on cgroup v1 or when
+ *  unreadable or not delegated. Our own cgroup's `cgroup.controllers` is what the runtime can hand
+ *  a container (it may be narrower than Podman's own slice, which only ever skips a cap, never
+ *  breaks one). */
+export function delegatedCgroupControllers(): ReadonlySet<string> | undefined {
+  if (!delegatedCgroups.probed) {
+    delegatedCgroups.probed = true;
+    try {
+      const unified = readFileSync("/proc/self/cgroup", "utf8").split("\n").find((line) => line.startsWith("0::"));
+      if (unified) {
+        const relative = unified.slice(3).replace(/^\/+|\/+$/g, "");
+        delegatedCgroups.controllers = delegatedControllers(join("/sys/fs/cgroup", relative));
+      }
+    } catch { /* no cgroup v2 hierarchy: unknown, so no cap is passed */ }
+  }
+  return delegatedCgroups.controllers;
+}
+
+/** Test seam: pin the delegated controllers (null probes the real hierarchy on next use). */
+export function setDelegatedCgroupControllers(controllers: ReadonlySet<string> | null): void {
+  delegatedCgroups.probed = controllers !== null;
+  delegatedCgroups.controllers = controllers ?? undefined;
+}
+
+export function resetPodmanCache(): void {
+  detectionCache.clear();
+  delegatedCgroups.probed = false;
+  delegatedCgroups.controllers = undefined;
+  skippedCapsWarned = false;
+}
 export function cachedPodman(): PodmanDetection | undefined { return detectionCache.get("podman"); }
 export function cachedRuntime(runtime: ContainerRuntime): RuntimeDetection | undefined { return detectionCache.get(runtime); }
 
@@ -528,9 +576,19 @@ export function resolveCanonicalMounts(
   return { ok: true, mounts: [...byPath.values()] };
 }
 
+/**
+ * The only capabilities a lane keeps after `--cap-drop=ALL`: what apt/dpkg and ordinary
+ * build tools need (file ownership, setuid helpers, process signals, chroot, device nodes).
+ * NET_RAW, SETPCAP and AUDIT_WRITE are deliberately not granted.
+ */
+export const LANE_CAPABILITIES: readonly string[] = [
+  "CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "MKNOD", "SETFCAP", "SETGID", "SETUID", "SYS_CHROOT",
+];
+
 /** Pure arg builder. Least privilege: a path shared by nodes is rw only if one of them asks for rw. */
 export function buildRunArgs(input: BuildRunArgsInput): string[] {
   const profile = input.profile ?? PODMAN_PROFILE;
+  const run = runSettings();
   const args = ["run", "-d", "--name", input.name];
   // Rootful Docker only: keep files the lane writes host-owned and give tools a writable HOME.
   if (profile.userArgs) args.push(...profile.userArgs);
@@ -558,7 +616,28 @@ export function buildRunArgs(input: BuildRunArgsInput): string[] {
   }
   args.push("-w", input.workdir);
   // An empty host port makes the kernel choose a free one; Graphview never stores the choice.
-  for (const port of input.publishedPorts ?? runSettings().publishedPorts) args.push("-p", `127.0.0.1::${port}`);
+  for (const port of input.publishedPorts ?? run.publishedPorts) args.push("-p", `127.0.0.1::${port}`);
+  // Hardened defaults: no setuid escalation, and only the capabilities a build/dev lane needs.
+  args.push("--security-opt", "no-new-privileges", "--cap-drop", "ALL");
+  for (const cap of LANE_CAPABILITIES) args.push("--cap-add", cap);
+  // Per-lane resource caps; 0 turns one off (the runtime's default then applies). A cap the
+  // host does not delegate is skipped: passing it would make `run` fail for the whole lane.
+  const controllers = delegatedCgroupControllers();
+  const requestedCaps: Array<[requested: boolean, controller: string, flag: string, value: string]> = [
+    [run.laneMemoryMb > 0, "memory", "--memory", `${run.laneMemoryMb}m`],
+    [run.laneCpus > 0, "cpu", "--cpus", String(run.laneCpus)],
+    [run.lanePidsLimit > 0, "pids", "--pids-limit", String(run.lanePidsLimit)],
+  ];
+  const skipped: string[] = [];
+  for (const [requested, controller, flag, value] of requestedCaps) {
+    if (!requested) continue;
+    if (controllers?.has(controller)) args.push(flag, value);
+    else skipped.push(`${flag} (${controller})`);
+  }
+  if (skipped.length && !skippedCapsWarned) {
+    skippedCapsWarned = true;
+    console.warn(`[graphview] lane caps skipped: ${skipped.join(", ")}: the host does not delegate these cgroup controllers to the user (rootless without systemd delegation, or cgroup v1), so \`run\` would fail. Lanes run without them; set them to 0 under Run limits to silence this.`);
+  }
   args.push("--init", input.image, "sleep", "infinity");
   return args;
 }

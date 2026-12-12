@@ -1,11 +1,11 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { runSettings } from "./settings.ts";
+import { runSettings, setRunSettings } from "./settings.ts";
 import { chmod, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   attachLaneContainer,
   buildRunArgs,
@@ -13,6 +13,7 @@ import {
   cachedRuntime,
   canonicalMountPath,
   containerFingerprint,
+  delegatedControllers,
   DOCKER_PROFILE,
   DOCKER_SETUP,
   detectPodman,
@@ -23,6 +24,7 @@ import {
   inspectLane,
   type LaneHandle,
   laneContainerName,
+  LANE_CAPABILITIES,
   listGraphviewContainers,
   makeSystemRunner,
   parseListening,
@@ -35,6 +37,7 @@ import {
   resolveRuntime,
   runEphemeralCheck,
   runtimeProfile,
+  setDelegatedCgroupControllers,
   startLaneContainer,
   systemPodmanRunner,
   type CliResult,
@@ -53,6 +56,8 @@ afterEach(async () => {
   resetPodmanCache();
   for (const dir of tempDirs.splice(0)) await rm(dir, { recursive: true, force: true });
 });
+// The caps depend on the host's cgroup delegation: pin full delegation for the unit suite.
+beforeEach(() => setDelegatedCgroupControllers(new Set(["cpu", "memory", "pids"])));
 
 const ok = (stdout = "", stderr = ""): CliResult => ({ ok: true, code: 0, stdout, stderr });
 const fail = (stderr: string, code = 125): CliResult => ({ ok: false, code, stdout: "", stderr });
@@ -70,6 +75,18 @@ function fakeRunner(results: Array<CliResult | ((args: string[], opts: Parameter
   };
 }
 const inUse = fail("Error response from daemon: port is already allocated: failed to bind 127.0.0.1::3000");
+
+/** The hardening + resource args every lane carries, from the current run settings. */
+const laneLimits = (): string[] => {
+  const run = runSettings();
+  return [
+    "--security-opt", "no-new-privileges", "--cap-drop", "ALL",
+    ...LANE_CAPABILITIES.flatMap((c) => ["--cap-add", c]),
+    ...(run.laneMemoryMb > 0 ? ["--memory", `${run.laneMemoryMb}m`] : []),
+    ...(run.laneCpus > 0 ? ["--cpus", String(run.laneCpus)] : []),
+    ...(run.lanePidsLimit > 0 ? ["--pids-limit", String(run.lanePidsLimit)] : []),
+  ];
+};
 
 describe("buildRunArgs", () => {
   it("uses the same lane path, sorted labels, env-file, mounts, ports with empty host ports", () => {
@@ -95,6 +112,7 @@ describe("buildRunArgs", () => {
       "-v", "/home/u/private:/home/u/private:rw",
       "-w", "/tmp/lane",
       ...runSettings().publishedPorts.flatMap((p) => ["-p", `127.0.0.1::${p}`]),
+      ...laneLimits(),
       "--init", "graphview-abc", "sleep", "infinity",
     ]);
     expect(args.filter((a) => a === "--env")).toEqual([]);
@@ -121,6 +139,80 @@ describe("buildRunArgs", () => {
     expect(args.join(" ")).not.toContain("/lane:/lane:ro");
   });
 
+  it("hardens every lane and applies per-lane caps from run settings", () => {
+    const base = { name: "n", image: "i", laneDir: "/l", workdir: "/l", mounts: [], labels: {}, publishedPorts: [] };
+    const defaults = buildRunArgs(base).join(" ");
+    expect(defaults).toContain("--security-opt no-new-privileges");
+    expect(defaults).toContain("--cap-drop ALL");
+    expect(defaults).not.toContain("--privileged");
+    for (const cap of LANE_CAPABILITIES) expect(defaults).toContain(`--cap-add ${cap}`);
+    expect(defaults).not.toContain("--cap-add NET_RAW");
+    const defaultFingerprint = containerFingerprint(base);
+    setRunSettings({ laneMemoryMb: 1024, laneCpus: 3, lanePidsLimit: 256 });
+    try {
+      const capped = buildRunArgs(base).join(" ");
+      expect(capped).toContain("--memory 1024m");
+      expect(capped).toContain("--cpus 3");
+      expect(capped).toContain("--pids-limit 256");
+      expect(containerFingerprint(base)).not.toBe(defaultFingerprint);
+    } finally { setRunSettings(undefined); }
+    setRunSettings({ laneMemoryMb: 0, laneCpus: 0, lanePidsLimit: 0 });
+    try {
+      const off = buildRunArgs(base).join(" ");
+      expect(off).not.toContain("--memory");
+      expect(off).not.toContain("--cpus");
+      expect(off).not.toContain("--pids-limit");
+    } finally { setRunSettings(undefined); }
+  });
+
+  it("skips a cap the host does not delegate, warning once about what was skipped", () => {
+    const base = { name: "n", image: "i", laneDir: "/l", workdir: "/l", mounts: [], labels: {}, publishedPorts: [] };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      setDelegatedCgroupControllers(new Set(["memory"]));
+      const args = buildRunArgs(base).join(" ");
+      expect(args).toContain("--memory 4096m");
+      expect(args).not.toContain("--cpus");
+      expect(args).not.toContain("--pids-limit");
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]?.[0])).toMatch(/--cpus \(cpu\), --pids-limit \(pids\)/);
+      // One warning per process, not one per container.
+      buildRunArgs(base);
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally { warn.mockRestore(); }
+  });
+
+  it("passes no cap arguments when nothing is delegated", () => {
+    setDelegatedCgroupControllers(new Set());
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const args = buildRunArgs({ name: "n", image: "i", laneDir: "/l", workdir: "/l", mounts: [], labels: {}, publishedPorts: [] });
+      expect(args).not.toContain("--memory");
+      expect(args).not.toContain("--cpus");
+      expect(args).not.toContain("--pids-limit");
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally { warn.mockRestore(); }
+  });
+
+  it("treats a root-owned cgroup as not delegated, however many controllers it lists", async () => {
+    const dir = await temp();
+    await writeFile(join(dir, "cgroup.controllers"), "cpu memory pids\n");
+    const uid = process.getuid?.();
+    // Availability inherited from the parent is not delegation: another owner cannot hand it down.
+    expect(delegatedControllers(dir, (uid ?? 0) + 1)).toBeUndefined();
+    if (uid !== undefined) expect(delegatedControllers(dir, uid)).toEqual(new Set(["cpu", "memory", "pids"]));
+    // The non-delegated path skips every cap with the usual warning.
+    setDelegatedCgroupControllers(delegatedControllers(dir, (uid ?? 0) + 1) ?? new Set());
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const args = buildRunArgs({ name: "n", image: "i", laneDir: "/l", workdir: "/l", mounts: [], labels: {}, publishedPorts: [] });
+      expect(args).not.toContain("--memory");
+      expect(args).not.toContain("--cpus");
+      expect(args).not.toContain("--pids-limit");
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally { warn.mockRestore(); }
+  });
+
   it("threads --network only when set, so default lane args are unchanged", () => {
     const base = { name: "n", image: "i", laneDir: "/l", workdir: "/l", mounts: [], labels: {}, publishedPorts: [] };
     expect(buildRunArgs({ ...base, network: "none" })).toContain("--network=none");
@@ -130,7 +222,7 @@ describe("buildRunArgs", () => {
 
   it("honors an explicit port list and builds stable lane names", () => {
     expect(buildRunArgs({ name: "n", image: "i", laneDir: "/l", workdir: "/l", mounts: [], labels: {}, publishedPorts: [3000] }))
-      .toEqual(["run", "-d", "--name", "n", "--label", "graphview.runtime=podman", "-v", "/l:/l:rw", "-w", "/l", "-p", "127.0.0.1::3000", "--init", "i", "sleep", "infinity"]);
+      .toEqual(["run", "-d", "--name", "n", "--label", "graphview.runtime=podman", "-v", "/l:/l:rw", "-w", "/l", "-p", "127.0.0.1::3000", ...laneLimits(), "--init", "i", "sleep", "infinity"]);
     expect(laneContainerName("abc123", "my graph", "lane/1")).toBe("gv-abc123-my-graph-lane-1");
   });
 });
@@ -981,6 +1073,8 @@ integration("podman integration (GV_PODMAN_TESTS=1)", () => {
   beforeAll(async () => {
     if (!await podmanAvailable()) throw new Error("GV_PODMAN_TESTS=1 but Podman is not available (podman version failed); install Podman or unset GV_PODMAN_TESTS");
   });
+  // Real containers: use this host's actual cgroup delegation, not the unit suite's pin.
+  beforeEach(() => setDelegatedCgroupControllers(null));
   it("two lane containers serve port 3000 simultaneously and are reachable through fresh host ports", async () => {
     const root = await temp();
     const data = join(root, "data");

@@ -154,6 +154,10 @@ export const RUN_NUMBER_SPECS = {
   subagentMaxSteps: { default: 20, min: 1, max: 200, label: "Subagent: max steps" },
   // warm container lanes kept ready for the next node (0 = off)
   warmPoolSize: { default: 4, min: 0, max: 64, label: "Warm container lanes kept ready" },
+  // per-lane container caps (0 = no limit)
+  laneMemoryMb: { default: 4096, min: 0, max: 262144, unit: "MB", label: "Container lane: memory limit" },
+  laneCpus: { default: 2, min: 0, max: 128, label: "Container lane: CPU limit" },
+  lanePidsLimit: { default: 2048, min: 0, max: 1048576, label: "Container lane: process limit" },
   // file tools (confined read/list/search)
   readMaxBytes: { default: 50_000, min: 1_000, max: 5_000_000, unit: "bytes", label: "Read tool: max bytes per call" },
   readMaxLines: { default: 2000, min: 10, max: 100_000, label: "Read tool: max lines per call" },

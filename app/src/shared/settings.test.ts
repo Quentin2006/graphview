@@ -6,7 +6,7 @@ import {
 describe("run settings defaults and bounds", () => {
   it("has the contract's defaults", () => {
     const d = defaultRunSettings();
-    expect(d).toMatchObject({ maxAttempts: 10, raiseAfter: 3, loopBudget: 10, parallelCap: 2, globalParallelCap: 200, subagentTimeoutSec: 120, subagentMaxSteps: 20, warmPoolSize: 4, checkTimeoutSec: 600, mergeNeedsApproval: true });
+    expect(d).toMatchObject({ maxAttempts: 10, raiseAfter: 3, loopBudget: 10, parallelCap: 2, globalParallelCap: 200, subagentTimeoutSec: 120, subagentMaxSteps: 20, warmPoolSize: 4, checkTimeoutSec: 600, mergeNeedsApproval: true, laneMemoryMb: 4096, laneCpus: 2, lanePidsLimit: 2048 });
     expect(RUN_NUMBER_SPECS.loopBudget).toEqual({ default: 10, min: 1, max: 100, label: "Stop a loop after N passes" });
     expect(RUN_NUMBER_SPECS.parallelCap.max).toBe(256);
     expect(RUN_NUMBER_SPECS.globalParallelCap).toMatchObject({ default: 200, min: 1, max: 1000 });

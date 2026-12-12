@@ -83,7 +83,7 @@ The old v1 — with per-node worktrees, the app's own git workflow, checkpoints,
 
 - Node >= 22.19
 - A git repository to work in. Every graph needs one because each lane is a clone; a non-git project is blocked at run start with instructions to run `git init`. Your uncommitted changes are left out of the graph branch and never touched.
-- Podman (rootless) for container-isolated nodes; see [Containers, branches and review](#containers-branches-and-review). Host-only graphs can run without it.
+- Podman (rootless) for container-isolated nodes; see [Containers, branches and review](#containers-branches-and-review). Host-only graphs can run without it. Lane containers run with `no-new-privileges` and a minimal capability set, and are capped per lane (memory, CPU, processes) by default; adjust the caps in Settings → Run limits → Advanced → Container lanes.
 
 ## Setup
 

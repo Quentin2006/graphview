@@ -467,8 +467,30 @@ export function buildRunArgs(input: BuildRunArgsInput): string[];
 Output args, in order: `["run", "-d", "--name", name, "--label", "k=v", ...]` (sorted label
 keys, each as one `--label k=v` pair), `--env-file <path>` only when supplied, `-v <laneDir>:<laneDir>:rw`,
 one `-v <path>:<path>:<mode>` per mount sorted by path, `-w <workdir>`,
-`-p 127.0.0.1::<port>` for each published port, `--init`, `<image>`, `sleep`, `infinity`.
+`-p 127.0.0.1::<port>` for each published port, the hardening and resource flags below,
+`--init`, `<image>`, `sleep`, `infinity`.
 No `--env`, no host env except PATH for Podman itself; no Docker.
+
+**Hardened defaults and per-lane caps.** Every lane (and ephemeral check) container runs with
+`--security-opt no-new-privileges` and `--cap-drop ALL` plus a minimal allowlist
+(`LANE_CAPABILITIES`: CHOWN, DAC_OVERRIDE, FOWNER, FSETID, KILL, MKNOD, SETFCAP, SETGID, SETUID,
+SYS_CHROOT) so apt/dpkg and ordinary build tools keep working while NET_RAW, SETPCAP and
+AUDIT_WRITE are not granted. The run settings `laneMemoryMb` (default 4096), `laneCpus` (default 2)
+and `lanePidsLimit` (default 2048) become `--memory <n>m`, `--cpus <n>` and `--pids-limit <n>`;
+0 omits that flag (no limit from Graphview). They live under Settings → Run limits → Advanced →
+Container lanes and apply to every lane, including warm-pool and remote-worker lanes. Disk quotas
+and a read-only rootfs are not enforced yet.
+
+A cap is only passed when the host delegates its cgroup controller (`memory`, `cpu`, `pids`) to
+the user: on cgroup v2 that is the controller list in this process's own
+`cgroup.controllers`, but only when that cgroup is owned by the process's uid (read once per
+process, like the runtime detection). A root-owned cgroup (CI runner, systemd system service)
+lists every controller while delegating none, so it counts as no delegation. On cgroup v1 or an
+unreadable hierarchy nothing is assumed. A cap the runtime cannot enforce makes `podman run` fail
+for the whole lane, so undelegated caps are skipped instead, with one warning per process listing
+what was skipped and why (common on rootless hosts without systemd delegation, and on CI runners
+with no user manager). Lanes then run with the runtime's defaults for those resources. Set a cap
+to 0 to silence its warning.
 
 ### 3.5 Handles and start/attach
 

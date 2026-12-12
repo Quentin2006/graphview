@@ -28,6 +28,8 @@ export const RUN_ADVANCED_GROUPS: ReadonlyArray<{ title: string; help: string; k
     keys: ["subagentTimeoutSec", "subagentMaxSteps"] },
   { title: "Warm containers", help: "Keep container lanes ready for the next node. 0 turns warming off.",
     keys: ["warmPoolSize"] },
+  { title: "Container lanes", help: "Per-lane CPU, memory and process caps. 0 turns a cap off. Lanes also run with no-new-privileges and a minimal capability set.",
+    keys: ["laneMemoryMb", "laneCpus", "lanePidsLimit"] },
   { title: "Steward", help: "Limit how often the repo steward scans and how long its turn may run.",
     keys: ["stewardMaxScansPerDay", "stewardTimeoutSec"] },
   { title: "Workers", help: "Remote worker machines: how often a lost worker may re-queue its lane.",
@@ -67,6 +69,9 @@ export function runFieldInfo(key: Key): { label: string; help: string } {
   if (key === "subagentTimeoutSec") return { label: "Subagent step timeout", help: `A subagent step stops after this long. ${range}` };
   if (key === "subagentMaxSteps") return { label: "Subagent max steps", help: `A subagent run stops after this many steps. ${range}` };
   if (key === "warmPoolSize") return { label: "Warm container lanes", help: `Lanes kept ready for the next node. 0 turns warming off. ${range}` };
+  if (key === "laneMemoryMb") return { label: "Memory limit (MB)", help: `Per lane container. 0 = no limit. ${range}` };
+  if (key === "laneCpus") return { label: "CPU limit", help: `Per lane container. 0 = no limit. ${range}` };
+  if (key === "lanePidsLimit") return { label: "Process limit", help: `Per lane container. 0 = no limit. ${range}` };
   if (key === "checkTimeoutSec") return { label: "Check commands time out after (seconds)", help: `For agent, join and milestone output.check commands. ${range}` };
   if (key === "tokenWarnAt") return { label: "Warn at (tokens, 0 = off)", help: `0 = off. Totals cover node conversations (not the Architect); the stop limit takes effect at settle boundaries — in-flight generation is not interrupted. ${range}` };
   if (key === "tokenStopAt") return { label: "Stop run at (tokens, 0 = off)", help: `0 = off. Totals cover node conversations (not the Architect); the stop limit takes effect at settle boundaries — in-flight generation is not interrupted. ${range}` };

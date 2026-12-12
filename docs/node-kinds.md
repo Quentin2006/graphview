@@ -264,6 +264,7 @@ All run-time constants move to **Settings tab → Run** (`settings.json`, global
   "automationMaxRunsPerDay": 20,
   "stewardMaxScansPerDay": 4, "stewardTimeoutSec": 900,
   "subagentTimeoutSec": 120, "subagentMaxSteps": 20, "warmPoolSize": 4,
+  "laneMemoryMb": 4096, "laneCpus": 2, "lanePidsLimit": 2048,
   "tokenWarnAt": 0, "tokenStopAt": 0,
 
   "maxReplansPerRun": 12, "maxAddedNodesPerReplan": 3, "maxAddedNodesPerRun": 10,
@@ -273,6 +274,7 @@ All run-time constants move to **Settings tab → Run** (`settings.json`, global
 ```
 
 Every key here is a member of `RUN_SETTINGS_KEYS` and every value is its default from `RUN_NUMBER_SPECS`, `DEFAULT_RESUME_DELAYS_MS` or `DEFAULT_PUBLISHED_PORTS` (`app/src/shared/settings.ts`).
+The three lane caps accept `0` = no limit; their bounds are memory 0–262144 MB, CPUs 0–128 and PIDs 0–1048576.
 Removed settings: `reviewRounds`, `reviewModel`.
 
 ---

@@ -19,12 +19,12 @@ export function upsertRunRecord(runs: RunRecord[] | undefined, record: RunRecord
 /** Providers whose catalog cost must never be shown (subscription-billed; their cost.total is not a bill). */
 const COST_SUPPRESSED_PROVIDERS = new Set(["openai-codex", "github-copilot"]);
 
-/** Catalog cost the UI may show: subscription providers are filtered per model, never summed into a total. */
+/** Catalog cost the UI may show: subscription providers are filtered per model, never summed into a total.
+ *  Without a per-model breakdown there is no way to filter them, so no cost is shown (as in the UI). */
 export function visibleCost(usage: NodeUsage | undefined): number {
   if (!usage?.known) return 0;
-  const entries = Object.entries(usage.byModel ?? {});
-  if (!entries.length) return Number.isFinite(usage.costTotal) ? usage.costTotal : 0;
-  return entries.filter(([ref]) => !COST_SUPPRESSED_PROVIDERS.has(ref.split("/")[0]!))
+  return Object.entries(usage.byModel ?? {})
+    .filter(([ref]) => !COST_SUPPRESSED_PROVIDERS.has(ref.split("/")[0]!))
     .reduce((sum, [, m]) => sum + (Number.isFinite(m.costTotal) ? m.costTotal : 0), 0);
 }
 

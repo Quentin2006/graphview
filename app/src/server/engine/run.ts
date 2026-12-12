@@ -1471,6 +1471,13 @@ export function createRunEngine(opts: RunEngineOptions): {
     catch (e) { console.warn(`[graphview] graph "${name}": sealing the run history failed: ${(e as Error).message}`); }
   }
 
+  /** Resuming a terminal run is a new lifetime: a fresh id keeps the sealed record of the finished one. */
+  function beginLifetime(d: RunDocState): void {
+    if (d.status !== "done" && d.status !== "attention") return;
+    d.runId = randomUUID();
+    d.startedAt = new Date().toISOString();
+  }
+
   /** Re-seal a terminal run whose history record is missing or older than the doc: the crash window
    *  between the terminal status commit and the seal commit. Running/paused docs are never sealed. */
   async function resealIfStale(name: string, doc: RunDocState | undefined): Promise<void> {
@@ -5117,6 +5124,9 @@ Do the work now.`;
             return { status: "terminal" as const, outcome: { status: "completed" as const, result: { graph: name, done: allDone } } };
           }, context);
           if (terminalPoke !== null) {
+            // Archive this lifetime now: a later retry, reopen or reset overwrites the doc, and the
+            // record would otherwise be lost. Best-effort: reconcile re-seals a stale run on restart.
+            await sealSafely(name, await readRun(name, context));
             // Post-commit terminal fire (once per terminal poke, via the notifiedKeys ledger):
             // finished when allDone; on attention only when no unresolved inbox item explains it
             // (the item's own needs-you fire, or the Architect's in-flight raise/handBack, covers it).
@@ -5194,6 +5204,7 @@ Do the work now.`;
         doc.runId = randomUUID();
         doc.startedAt ??= new Date().toISOString();
       }
+      beginLifetime(doc);
       doc.status = "running";
       // Expired cooldowns are history; keep only ones still in force.
       doc.providerCooldowns = Object.fromEntries(Object.entries(doc.providerCooldowns ?? {}).filter(([, v]) => Date.parse(v) > Date.now()));
@@ -5493,6 +5504,7 @@ Do the work now.`;
     }
     const latest = await readRun(name);
     if (latest) await retireRun(name, latest, intent.kind === "forget");
+    else if (intent.kind === "forget") await harness.commit(async (tx) => { await tx.retireDoc(RunHistoryDocFamily, name); }, ctx);
   }
 
   const api: RunApi = {
@@ -5963,7 +5975,7 @@ Do the work now.`;
         delete d.joins[node];
         for (const item of d.inbox) if (item.node === node && !item.resolved &&
           !(rec.rejectedReview && item.kind === "raise" && item.reason === "changes-requested")) item.resolved = true;
-        if (d.status === "attention" || d.status === "done") d.status = "running";
+        if (d.status === "attention" || d.status === "done") { beginLifetime(d); d.status = "running"; }
       }, ctx);
       for (const resolver of abandonedResolver) {
         await removeWorktree(projectDir, resolver.dir).catch(() => {});
@@ -6080,7 +6092,7 @@ Do the work now.`;
           if (d.nodes[id]) d.nodes[id].status = "waiting";
           if (!seen.has(id)) { seen.add(id); reset.push(id); }
         }
-        if (d.status === "attention" || d.status === "done") d.status = "running";
+        if (d.status === "attention" || d.status === "done") { beginLifetime(d); d.status = "running"; }
         return true;
       }, ctx);
       if (!committed) {
@@ -6359,7 +6371,7 @@ Do the work now.`;
           const rec = d.nodes[node.id]!;
           if (rec.status === "waiting" && rec.conversationId === null) rec.kind = nodeKind(node); // an edit may change the kind of a node that has not started
         }
-        if ((removed.length || added.length || downgraded.length) && (d.status === "done" || d.status === "attention")) d.status = "running";
+        if ((removed.length || added.length || downgraded.length) && (d.status === "done" || d.status === "attention")) { beginLifetime(d); d.status = "running"; }
       }, ctx);
       // Mounts drive the container file tools' confinement roots: apply the edited graph to running
       // conversations now, not only at their next start (a removed rw mount must stop being writable).

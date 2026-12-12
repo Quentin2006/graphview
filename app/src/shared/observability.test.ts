@@ -55,6 +55,8 @@ describe("usage and timing helpers", () => {
     expect(visibleCost(usage(10, 0.5, "openai-codex/gpt"))).toBe(0);
     expect(visibleCost(usage(10, 0.5, "github-copilot/gpt"))).toBe(0);
     expect(visibleCost(usage(10, 0.5, "anthropic/claude", false))).toBe(0);
+    // No per-model breakdown: nothing can be filtered, so no cost is shown (the UI shows none either).
+    expect(visibleCost({ ...usage(10, 0.5), byModel: {} })).toBe(0);
   });
 });
 

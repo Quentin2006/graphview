@@ -225,7 +225,8 @@ describe("run history", () => {
       await lane.open();
       await lane.start();
       const done = await lane.done();
-      expect(await lane.engine.run.runHistory("delivery")).toEqual([]);
+      // The natural terminal commit seals the lifetime, before any reset.
+      expect(await lane.engine.run.runHistory("delivery")).toHaveLength(1);
 
       expect((await lane.post("/run/reset", { force: true })).status).toBe(200);
       const history = await lane.engine.run.runHistory("delivery");
@@ -269,7 +270,8 @@ describe("run history", () => {
       process.env.GV_TEST_CRASH_AT = "after-cleanup";
       await expect(lane.engine.run.finishGraph("delivery", true)).rejects.toThrow(/test crash/);
       delete process.env.GV_TEST_CRASH_AT;
-      expect(await lane.engine.run.runHistory("delivery")).toEqual([]);
+      // The done lifetime was already sealed; the crashed finish has not replaced it yet.
+      expect(await lane.engine.run.runHistory("delivery")).toHaveLength(1);
 
       await lane.close();
       await lane.open();
@@ -310,8 +312,7 @@ describe("run history", () => {
       await lane.open();
       await lane.start();
       await lane.done();
-      // Finish seals the run, so the forgot run does have history to purge.
-      expect(await lane.engine.run.finishGraph("delivery", true)).toMatchObject({ ok: true });
+      // The natural terminal commit seals the run, so the forgot run has history to purge.
       expect(await lane.engine.run.runHistory("delivery")).toHaveLength(1);
 
       process.env.GV_TEST_CRASH_AT = "after-cleanup";
@@ -325,5 +326,44 @@ describe("run history", () => {
       await lane.engine.run.reconcile();
       expect(await lane.engine.run.runHistory("delivery")).toEqual([]);
     } finally { delete process.env.GV_TEST_CRASH_AT; await lane.dispose(); vi.unstubAllEnvs(); }
+  });
+
+  it("keeps both lifetimes when a finished run is reopened and finished again", async () => {
+    const lane = deliveryFixture(oneNode());
+    try {
+      await lane.open();
+      await lane.start();
+      const first = await lane.done();
+      expect(await lane.engine.run.finishGraph("delivery", true)).toMatchObject({ ok: true });
+      expect(await lane.engine.run.reopenGraph("delivery")).toMatchObject({ ok: true });
+
+      await lane.start();
+      const second = await lane.done();
+      expect(second.runId).not.toBe(first.runId);
+      expect(await lane.engine.run.finishGraph("delivery", true)).toMatchObject({ ok: true });
+
+      const history = await lane.engine.run.runHistory("delivery");
+      expect(history).toHaveLength(2);
+      expect(history.map((r) => r.runId)).toEqual(expect.arrayContaining([first.runId, second.runId]));
+    } finally { await lane.dispose(); vi.unstubAllEnvs(); }
+  });
+
+  it("keeps a completed lifetime when a done run is retried", async () => {
+    const lane = deliveryFixture(oneNode());
+    try {
+      await lane.open();
+      await lane.start();
+      const first = await lane.done();
+      expect(await lane.engine.run.runHistory("delivery")).toHaveLength(1);
+
+      expect(await lane.engine.run.retryNode("delivery", "a")).toMatchObject({ ok: true });
+      const second = await lane.done();
+      expect(second.runId).not.toBe(first.runId);
+      expect(await lane.engine.run.finishGraph("delivery", true)).toMatchObject({ ok: true });
+
+      const history = await lane.engine.run.runHistory("delivery");
+      expect(history).toHaveLength(2);
+      expect(history.map((r) => r.runId)).toEqual(expect.arrayContaining([first.runId, second.runId]));
+    } finally { await lane.dispose(); vi.unstubAllEnvs(); }
   });
 });

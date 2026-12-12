@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { createApp } from "./app.ts";
-import { createProposeHandler, readArchitect, readProposal, writeArchitect } from "./architect.ts";
+import { createProposeHandler, createProposeSpecHandler, readArchitect, readProposal, readSpec, readSpecProposal, writeArchitect } from "./architect.ts";
 import { FileCredentialStore } from "./engine/credentials.ts";
 import { createEngine, type Engine } from "./engine/engine.ts";
 import { createGraphviewModels } from "./engine/models.ts";
@@ -226,6 +226,7 @@ describe("graph creation, Architect model switch and node models over HTTP", () 
     engine = await createEngine({
       projectDir: dir, models: built.models, settings: built.settings,
       onPropose: createProposeHandler(dir, () => {}, { models: built.models, settings: built.settings }),
+      onProposeSpec: createProposeSpecHandler(dir),
     });
     app = createApp({ projectDir: dir, engine, settings: { models: built.models, store: built.store, settings: built.settings } });
   });
@@ -243,6 +244,28 @@ describe("graph creation, Architect model switch and node models over HTTP", () 
     return { status: res.status, body: (await res.json()) as any };
   };
   const createGraph = (body: Record<string, unknown>) => call("POST", "/api/graphs", body);
+
+  it("requires a reviewed spec before compilation and stores a task-traceable graph proposal", async () => {
+    const created = await createGraph({ name: "spec-guide", goal: "Write a guide", specFirst: true });
+    expect(created.status).toBe(201);
+    const meta = await readArchitect(dir, "spec-guide");
+    expect(meta?.specFirst).toBe(true);
+    const spec = {
+      requirements: [{ id: "R1", text: "Write a guide" }], design: ["Use one file"],
+      tasks: [{ id: "T1", title: "Draft", description: "Write the guide", requirements: ["R1"], dependsOn: [], outputs: ["guide.md"] }],
+    };
+    expect(await createProposeSpecHandler(dir)(meta!.conversationId, spec)).toMatchObject({ ok: true });
+    expect(await readSpecProposal(dir, "spec-guide")).toEqual(spec);
+    const approved = await call("POST", "/api/graphs/spec-guide/spec/approve");
+    expect(approved.status).toBe(200);
+    expect(await readSpec(dir, "spec-guide")).toEqual(spec);
+    const graphView = await call("GET", "/api/graphs/spec-guide");
+    expect(graphView.body.proposal.graph.nodes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "t1", taskIds: ["T1"] }),
+      expect.objectContaining({ id: "spec-coverage", kind: "milestone" }),
+    ]));
+    expect(graphView.body.coverage).toEqual([{ requirement: "R1", tasks: ["T1"], nodes: ["t1"], result: "pending" }]);
+  });
 
   describe("POST /graphs", () => {
     it("generates a name from the goal with the title model, and makes it unique", async () => {

@@ -4,6 +4,7 @@ import type { RunLineage } from "../shared/lineage.ts";
 import type { ProjectSummary } from "../shared/projects.ts";
 import type { BrowseEntry, BrowseResult } from "../shared/browse.ts";
 import type { SkillProposal } from "../shared/skills.ts";
+import type { ProjectSpec, RequirementCoverage } from "../shared/spec.ts";
 import type { PartEntry, TemplateEntry } from "../shared/library.ts";
 import { projectSkills } from "./skillsApi.ts";
 import { projectLibrary } from "./libraryApi.ts";
@@ -56,6 +57,10 @@ export interface GraphData {
   title?: string;
   live?: LiveRunState | null;
   proposal?: Proposal | null;
+  specFirst?: boolean;
+  spec?: ProjectSpec | null;
+  specProposal?: ProjectSpec | null;
+  coverage?: RequirementCoverage[];
   draft?: boolean;
   architect?: boolean;
   /** The Architect's current model ("provider/id"); "" when unknown. */
@@ -157,13 +162,14 @@ function makeProjectApi(projectId: string) {
         .then((r) => json<{ graph: Graph; live: LiveRunState | null }>(r)),
     /** Create a graph from a goal. Without `name` the server generates one; without `model` it uses the Architect default.
      *  With `template`, the server notes the Architect to load that library template and substitute the goal before proposing. */
-    createGraph: (goal: string, opts?: { name?: string; model?: string; template?: string; attachments?: string[] }) =>
+    createGraph: (goal: string, opts?: { name?: string; model?: string; template?: string; attachments?: string[]; specFirst?: boolean }) =>
       post(graphsPath, {
         goal,
         ...(opts?.name ? { name: opts.name } : {}),
         ...(opts?.model ? { model: opts.model } : {}),
         ...(opts?.template ? { template: opts.template } : {}),
         ...(opts?.attachments?.length ? { attachments: opts.attachments } : {}),
+        ...(opts?.specFirst ? { specFirst: true } : {}),
       })
         .then((r) => json<{ name: string; title: string; goal: string; model: string }>(r)),
     /** Switch the Architect's model (same conversation). 409 while it is answering. */
@@ -226,6 +232,8 @@ function makeProjectApi(projectId: string) {
     architectStream: (name: string) => `${graphPath(name)}/architect/stream`,
     approve: (name: string) => post(`${graphPath(name)}/proposal/approve`).then((r) => json<{ graph: Graph }>(r)),
     discard: (name: string) => post(`${graphPath(name)}/proposal/discard`).then((r) => json<{ ok: true }>(r)),
+    approveSpec: (name: string) => post(`${graphPath(name)}/spec/approve`).then((r) => json<{ ok: true; proposal: true }>(r)),
+    rejectSpec: (name: string) => post(`${graphPath(name)}/spec/reject`).then((r) => json<{ ok: true }>(r)),
     run: (name: string) => post(`${graphPath(name)}/run`).then((r) => json<{ ok: true }>(r)),
     pause: (name: string) => post(`${graphPath(name)}/run/pause`).then((r) => json<{ ok: true }>(r)),
     /** Stop = pause server-side (run task aborted, status paused, completed nodes kept; Resume restarts it). */

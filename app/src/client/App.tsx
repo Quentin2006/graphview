@@ -2069,6 +2069,7 @@ export function App() {
             graphKey={curKey ?? undefined} hidden={activeTab !== "chat"}
             actions={effLive?.actions ?? []} raises={inbox.filter((i) => i.kind === "raise" && i.to === "architect")}
             skillProposals={data.skillProposals ?? []}
+            specFirst={data.specFirst} specProposal={data.specProposal} coverage={data.coverage ?? []}
             hasArchitect={data.architect !== false} architectModel={data.architectModel || graph.defaultModel}
             referencedNodes={referencedIds.flatMap((id) => { const n = graph.nodes.find((x) => x.id === id); return n ? [{ id: n.id, title: n.title }] : []; })}
             onRemoveReferenced={(id) => setRefsState((prev) => ({ ...prev, ids: prev.ids.filter((x) => x !== id) }))}

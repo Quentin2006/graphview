@@ -2,6 +2,7 @@ import "./panel.css";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent, type ReactNode, type TouchEvent as ReactTouchEvent } from "react";
 import type { Graph, GraphNode } from "../shared/types.ts";
 import type { SkillProposal, SkillSummary } from "../shared/skills.ts";
+import type { ProjectSpec, RequirementCoverage } from "../shared/spec.ts";
 import type { LibrarySummary } from "../shared/library.ts";
 import { diffGraph, lineDiff } from "../shared/graphdiff.ts";
 import { graphAccessFlags, type AccessFlag } from "./proposalDiff.ts";
@@ -528,7 +529,7 @@ export function PanelTabs({ tab, hasNode, onChange }: { tab: PanelTab; hasNode: 
  * Architect chat. Props: `architectModel` is GraphData.architectModel (falls back to graph.defaultModel);
  * `onRefresh` is also called after the model was changed.
  */
-export function ArchitectPanel({ client, graph, proposal, actions, raises, skillProposals = [], hasArchitect, architectModel, referencedNodes, onRemoveReferenced, onClearReferenced, onReview, onJumpToNode, onApprove, onDiscard, onRefresh, onOpenSettings, readOnly = false, graphKey, hidden = false, inProposed = false }: {
+export function ArchitectPanel({ client, graph, proposal, actions, raises, skillProposals = [], specProposal, specFirst = false, coverage = [], hasArchitect, architectModel, referencedNodes, onRemoveReferenced, onClearReferenced, onReview, onJumpToNode, onApprove, onDiscard, onRefresh, onOpenSettings, readOnly = false, graphKey, hidden = false, inProposed = false }: {
   client: ProjectApi;
   graph: Graph;
   proposal: Proposal | null;
@@ -538,6 +539,9 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
   raises?: LiveInboxItem[];
   /** Pending skill edits from the Architect (GraphData.skillProposals). */
   skillProposals?: SkillProposal[];
+  specProposal?: ProjectSpec | null;
+  specFirst?: boolean;
+  coverage?: RequirementCoverage[];
   hasArchitect: boolean;
   readOnly?: boolean;
   architectModel?: string;
@@ -708,6 +712,22 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
           <Conversation items={items} actions={actions} raises={raises} locals={queue.visible} uploadUrl={client.uploadUrl} skillNames={skillNames} />
           {skillProposals.map((p) => <SkillProposalCard key={p.id} proposal={p} busy={acting || readOnly}
             onDecide={(approve) => decideSkill(p, approve)} />)}
+          {specFirst && specProposal && <div className="card arch spec-proposal" aria-label="Spec proposal">
+            <div className="chead"><I.Graph /><h4>Spec proposal — review before graph compilation</h4></div>
+            <ul>{specProposal.requirements.map((r) => <li key={r.id}><strong>{r.id}</strong> {r.text}</li>)}</ul>
+            <div><strong>Design notes</strong><ul>{specProposal.design.map((note, i) => <li key={i}>{note}</li>)}</ul></div>
+            <div><strong>Tasks</strong><ul>{specProposal.tasks.map((t) => <li key={t.id}><strong>{t.id}: {t.title}</strong> — {t.description}<div className="meta">Requirements: {t.requirements.join(", ")} · Depends on: {t.dependsOn.join(", ") || "none"} · Outputs: {t.outputs.join(", ")}</div></li>)}</ul></div>
+            <div className="cactions">
+              <button className="primary sm" disabled={acting || readOnly} onClick={() => void act(async () => { await client.approveSpec(graph.name); onRefresh(); }, "Spec approved and compiled into a graph proposal.")}>Approve spec and compile graph</button>
+              <button className="sm" disabled={acting || readOnly} onClick={() => void act(async () => { await client.rejectSpec(graph.name); onRefresh(); }, "Spec proposal rejected.")}>Reject</button>
+            </div>
+          </div>}
+          {specFirst && coverage.length > 0 && <div className="card arch spec-coverage">
+            <div className="chead"><I.Flag /><h4>Requirement coverage</h4></div>
+            <table><thead><tr><th>Requirement</th><th>Tasks</th><th>Nodes</th><th>Result</th></tr></thead><tbody>
+              {coverage.map((row) => <tr key={row.requirement}><td>{row.requirement}</td><td>{row.tasks.join(", ") || "—"}</td><td>{row.nodes.join(", ") || "—"}</td><td className={`coverage-${row.result}`}>{row.result.toUpperCase()}</td></tr>)}
+            </tbody></table>
+          </div>}
           {proposal && (
             <div className="card arch">
               <PlanDiagram graph={proposal.graph} />
@@ -814,6 +834,7 @@ export function NewGraphPanel({ client, onCreated, onCreatedAndDraft, onOpenSett
   /** Library templates for the picker's "" = "No template" default. */
   const [templates, setTemplates] = useState<LibrarySummary[]>([]);
   const [template, setTemplate] = useState(initialTemplate ?? "");
+  const [specFirst, setSpecFirst] = useState(false);
   const [templatesFailed, setTemplatesFailed] = useState(false);
   const { models, loading: modelsLoading, error: modelsError } = useModels();
   const noModel = !modelsLoading && !modelsError && models.length === 0;
@@ -857,7 +878,7 @@ export function NewGraphPanel({ client, onCreated, onCreatedAndDraft, onOpenSett
     const gen = genRef.current;
     setPending(goal); setText(""); setError("");
     try {
-      const created = await client.createGraph(goal, { ...(choice ? { model: choice } : {}), ...(template ? { template } : {}), ...(ids.length ? { attachments: ids } : {}) });
+      const created = await client.createGraph(goal, { ...(choice ? { model: choice } : {}), ...(template ? { template } : {}), ...(ids.length ? { attachments: ids } : {}), ...(specFirst ? { specFirst: true } : {}) });
       const stale = gen !== genRef.current;
       if (dispatch && onCreatedAndDraft) {
         // Dispatch: only start the fresh draft while still current; a stale dispatch
@@ -914,6 +935,9 @@ export function NewGraphPanel({ client, onCreated, onCreatedAndDraft, onOpenSett
             ))}
         </div>
         {templatesFailed && <div className="phmodel-err">Couldn't load templates — freeform creation still works.</div>}
+        <label className="toggle-line"><input type="checkbox" checked={specFirst} disabled={creating} onChange={(e) => setSpecFirst(e.currentTarget.checked)} />
+          <span><strong>Spec-first mode</strong><small>Approve requirements and tasks before the Architect builds the graph.</small></span>
+        </label>
         {modelsError && <div className="phmodel-err" role="alert">Couldn't load models: {humanError(modelsError)}</div>}
         {noModel && <div className="no-model-line" role="note">{NO_MODEL_REASON}{" "}
           <button type="button" className="sm primary"

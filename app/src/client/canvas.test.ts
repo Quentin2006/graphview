@@ -54,7 +54,7 @@ describe("Q-29 canvas render cost", () => {
   });
   it("dagre layout keys on structural detail rows, not the live status word", () => {
     expect(canvas).toContain("const layoutDetailRows");
-    expect(canvas).toContain("[shown, layoutDetailKey, loopIndices]");
+    expect(canvas).toContain("[shown, layoutDetailKey, loopIndices, layoutKey, inDiff]");
     expect(canvas).not.toContain("[shown, detailKey, loopIndices]");
   });
   it("edge anchors are computed from a memoized rect index, not rescanned per render", () => {
@@ -66,6 +66,28 @@ describe("Q-29 canvas render cost", () => {
     expect(canvas).toContain('budget === "warn" ? "budget" : "budget stop"');
     expect(canvas).not.toContain('"token budget"');
     expect(canvas).not.toContain('"token stop"');
+  });
+});
+
+describe("canvas find review fixes", () => {
+  const canvas = readFileSync(new URL("./Canvas.tsx", import.meta.url), "utf8");
+  const css = readFileSync(new URL("./canvas.css", import.meta.url), "utf8");
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+
+  it("find box drops below the diff-mode toggle instead of covering it", () => {
+    expect(canvas).toContain('diff && onModeChange ? " below-diff-bar" : ""');
+    const top = Number(css.match(/\.canvas-find\.below-diff-bar\s*\{\s*top:\s*(\d+)px/)?.[1]);
+    const diffTop = Number(css.match(/\.diff-bar\s*\{[^}]*?top:\s*(\d+)px/)?.[1]);
+    expect(top).toBeGreaterThan(diffTop + 40); // clear of the toggle row (incl. tall mobile buttons)
+  });
+
+  it("incremental layout places new nodes against drag overrides, keeping pure positions for reset", () => {
+    expect(canvas).toContain("stableLayout(next, { ...prev.positions, ...effectiveOverrides }, shown, layoutDetailRows)");
+    expect(canvas).toContain("settled[id] = { ...prev.positions[id]! }");
+  });
+
+  it("shortcuts reference lists Cmd/Ctrl+F find in the Canvas group", () => {
+    expect(app).toContain('["⌘/Ctrl+F", "Find node (canvas focused); Esc closes"]');
   });
 });
 

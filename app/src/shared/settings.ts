@@ -176,6 +176,9 @@ export const RUN_NUMBER_SPECS = {
   toolResultChars: { default: 4000, min: 100, max: 500_000, unit: "chars", label: "Timeline: tool result length" },
   commandChars: { default: 2000, min: 100, max: 100_000, unit: "chars", label: "Timeline: shell command length" },
   diffSourceChars: { default: 300_000, min: 1_000, max: 10_000_000, unit: "chars", label: "Timeline: largest file diffed" },
+  // browser verification (output.verify)
+  verifyTimeoutSec: { default: 60, min: 5, max: 300, unit: "seconds", label: "Browser verify: capture timeout" },
+  verifyKeepPerNode: { default: 10, min: 1, max: 100, label: "Browser verify: evidence kept per node" },
   // uploads (screenshots)
   uploadMaxBytes: { default: 8 * 1024 * 1024, min: 1024, max: 100 * 1024 * 1024, unit: "bytes", label: "Screenshot upload: max size" },
   maxAttachments: { default: 5, min: 1, max: 20, label: "Screenshots per Architect message" },
@@ -294,9 +297,11 @@ export interface ModelSettings {
   defaultNodeModel: ModelRefString | null;
   titleModel: ModelRefString | null;
   subagentModel: ModelRefString | null;
+  /** The vision judge of browser verification (falls back to the node, then the Architect model). */
+  verifyModel: ModelRefString | null;
 }
 export type ModelRole = keyof ModelSettings;
-export const MODEL_ROLES: readonly ModelRole[] = ["architectModel", "defaultNodeModel", "titleModel", "subagentModel"];
+export const MODEL_ROLES: readonly ModelRole[] = ["architectModel", "defaultNodeModel", "titleModel", "subagentModel", "verifyModel"];
 
 /**
  * GET /settings. `effective` is what each role resolves to right now (null when no model is configured).
@@ -331,6 +336,7 @@ export interface SettingsPatch extends Partial<IsolationSettings> {
   defaultNodeModel?: ModelRefString | null;
   titleModel?: ModelRefString | null;
   subagentModel?: ModelRefString | null;
+  verifyModel?: ModelRefString | null;
 }
 
 /** GET /podman/status: cached availability plus setup instructions when missing. */
@@ -361,6 +367,15 @@ export interface ModelOption {
 
 /** Health of one provider account slot, as GET /providers reports it. */
 export type AccountHealth = "ok" | "cooling" | "auth" | "quota";
+
+/** Non-secret metadata of one provider account slot, kept in settings.json. */
+export interface ProviderAccountMeta {
+  /** Public slot id: the bare provider id for the primary, `provider~<12 hex>` for extras. */
+  slot: string;
+  label: string;
+  enabled: boolean;
+  createdAt: string;
+}
 
 /** One credential slot of a provider. The primary slot keeps the bare provider id; extras are `provider~<12 hex>`. */
 export interface AccountStatus {

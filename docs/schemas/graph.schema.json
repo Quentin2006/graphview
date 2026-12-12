@@ -29,7 +29,7 @@
   "$defs": {
     "globalOnlyField": {
       "description": "A global Run setting (or the old resumeDelays alias). It belongs in settings.json, never on a graph or node.",
-      "enum": ["maxAttempts", "raiseAfter", "loopBudget", "parallelCap", "globalParallelCap", "checkTimeoutSec", "subagentTimeoutSec", "subagentMaxSteps", "warmPoolSize", "readMaxBytes", "readMaxLines", "listMaxFiles", "walkMaxFiles", "searchMaxMatches", "searchMaxFileBytes", "searchMaxFiles", "reportMaxChars", "failureChars", "summaryChars", "detailChars", "transcriptTextChars", "overviewMaxFiles", "detailMaxFiles", "reasoningChars", "toolOutputChars", "toolResultChars", "commandChars", "diffSourceChars", "uploadMaxBytes", "maxAttachments", "automationMaxRunsPerDay", "stewardMaxScansPerDay", "stewardTimeoutSec", "tokenWarnAt", "tokenStopAt", "costWarnAt", "costStopAt", "maxReplansPerRun", "maxAddedNodesPerReplan", "maxAddedNodesPerRun", "maxNodeProposalsPerNode", "maxNodeProposalsPerRun", "workerLossMaxRequeues", "mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled", "resumeDelaysMs", "publishedPorts", "serviceSidecars", "resumeDelays"]
+      "enum": ["maxAttempts", "raiseAfter", "loopBudget", "parallelCap", "globalParallelCap", "checkTimeoutSec", "subagentTimeoutSec", "subagentMaxSteps", "warmPoolSize", "readMaxBytes", "readMaxLines", "listMaxFiles", "walkMaxFiles", "searchMaxMatches", "searchMaxFileBytes", "searchMaxFiles", "reportMaxChars", "failureChars", "summaryChars", "detailChars", "transcriptTextChars", "overviewMaxFiles", "detailMaxFiles", "reasoningChars", "toolOutputChars", "toolResultChars", "commandChars", "diffSourceChars", "verifyTimeoutSec", "verifyKeepPerNode", "uploadMaxBytes", "maxAttachments", "automationMaxRunsPerDay", "stewardMaxScansPerDay", "stewardTimeoutSec", "tokenWarnAt", "tokenStopAt", "costWarnAt", "costStopAt", "maxReplansPerRun", "maxAddedNodesPerReplan", "maxAddedNodesPerRun", "maxNodeProposalsPerNode", "maxNodeProposalsPerRun", "workerLossMaxRequeues", "mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled", "resumeDelaysMs", "publishedPorts", "serviceSidecars", "resumeDelays"]
     },
     "node": {
       "type": "object",
@@ -120,7 +120,7 @@
             "properties": {
               "output": { "allOf": [{ "properties": { "check": { "type": "null", "description": "Validator forbids a non-null check on subgraph nodes." } } }] }
             },
-            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["skills"] }] }
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["egress"] }, { "required": ["skills"] }] }
           }
         }
       ]

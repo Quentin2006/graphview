@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import "./canvas.css";
 import {
-  Background, BackgroundVariant, BaseEdge, Controls, EdgeLabelRenderer, Handle, MiniMap, Position, ReactFlow, getBezierPath, getSmoothStepPath,
+  Background, BackgroundVariant, BaseEdge, Controls, EdgeLabelRenderer, Handle, MiniMap, Position, ReactFlow, ViewportPortal, getBezierPath, getSmoothStepPath,
   type EdgeProps, type NodeChangeset, type NodeProps, type Edge, type Node, type ReactFlowInstance, type Viewport,
 } from "@xyflow/react";
 import type { Graph, GraphNode } from "../shared/types.ts";
 import type { GraphPrInfo, LiveInboxItem, LiveNode } from "../shared/runstate.ts";
 import { backEdges, nodeKind } from "../shared/validate.ts";
 import type { GraphDiff } from "../shared/graphdiff.ts";
-import { NODE_W, edgeLabelAnchor, estimateNodeHeight, laneRootIds, layoutGraph, makeRectIndex } from "./layout.ts";
+import { NODE_W, edgeLabelAnchor, estimateNodeHeight, laneRootIds, layoutGraph, makeRectIndex, stableLayout } from "./layout.ts";
+import { findNodes, nextFindIndex } from "./canvasFind.ts";
+import { computeBands, type BandGroup } from "./bands.ts";
 import { edgeShape, edgeShapeStyle, loopChannelX, loopEdgePath, loopReserve, nodeShape, pathCapAngles, shapePath, type EdgeShape, type NodeShape } from "./shapes.ts";
 import { ST, displayStatus, heldByArchitect, isHeldStatus, statusShort, type DisplayStatus, type RunNodeStatus } from "./status.ts";
 import { attemptLabel, branchTint, conditionChoice, edgeStroke, loopPassLabel, kindGlyph, kindLabel, routeEdgeState, routeEdgeStyle, safeWorkspaces, shortFileLabel, usageTitle, type LiveConditionFields } from "./kinds.ts";
@@ -25,6 +27,8 @@ interface NodeData extends Record<string, unknown> {
   diffStatus?: DiffStatus; diffTag?: string; diffDetail?: string;
   /** Isolation badge shown on host-isolation nodes. */
   isolation?: "container" | "host";
+  /** Canvas find highlight. */
+  find?: "match" | "active";
 }
 interface EdgeData extends Record<string, unknown> {
   label: string; dashed: boolean; hot: boolean; fork: boolean; shape: EdgeShape; diffStatus?: DiffStatus;
@@ -50,7 +54,7 @@ function GNode({ data }: NodeProps<Node<NodeData>>) {
   const diff = data.diffStatus;
   const shaped = data.shape !== "rounded";
   return (
-    <div className={"node kind-" + data.shape + " " + data.status + (data.selected ? " sel" : "") + (data.tint ? " tinted" : "") + (diff ? " diff-" + diff : "")}
+    <div className={"node kind-" + data.shape + " " + data.status + (data.selected ? " sel" : "") + (data.tint ? " tinted" : "") + (diff ? " diff-" + diff : "") + (data.find ? " find-" + data.find : "")}
       style={data.tint ? { "--branch": data.tint } as React.CSSProperties : undefined}>
       {shaped && (
         <svg className="shape" viewBox={`0 0 ${NODE_W} ${SHAPE_VIEW_H}`} preserveAspectRatio="none" aria-hidden="true">
@@ -298,13 +302,6 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
     return [n.id, Number(structural) + Number(inDiff && !!decorations.get(n.id)?.detail)] as const;
   }));
   const layoutDetailKey = JSON.stringify([...layoutDetailRows]);
-  const positions = useMemo(() => layoutGraph(shown, layoutDetailRows, shown.edges.filter((e) => !loopIndices.has(e))),
-    [shown, layoutDetailKey, loopIndices]);
-  const rightEdge = Math.max(0, ...Object.values(positions).map(({ x }) => x + NODE_W));
-  const selId = selection.type === "node" ? selection.id : null;
-  const refSet = new Set(referencedIds);
-  const status = (id: string): RunNodeStatus => statuses[id] ?? "waiting";
-
   // Dragged positions are a per-browser view preference: merged over layoutGraph(),
   // persisted under graphKey, never written into the Graph. Locked in diff mode,
   // on legacy graphs, and while any node is running.
@@ -337,6 +334,31 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
       else localStorage.setItem(storageKey, JSON.stringify(pruned));
     } catch { /* storage unavailable: overrides stay in memory */ }
   }, [overrides, shownIds, storageKey, inDiff]);
+
+  // Incremental layout: keep nodes that were already on screen where they were
+  // when the graph gains or loses a node, instead of re-laying out everything.
+  const layoutKey = `${graphKey ?? shown.name}|${inDiff ? "diff" : "current"}`;
+  const prevLayout = useRef<{ key: string; positions: Record<string, XY> }>({ key: "", positions: {} });
+  const positions = useMemo(() => {
+    const next = layoutGraph(shown, layoutDetailRows, shown.edges.filter((e) => !loopIndices.has(e)));
+    const prev = prevLayout.current;
+    const useStable = !inDiff && prev.key === layoutKey && Object.keys(prev.positions).length > 0;
+    // Place new nodes against where cards actually are (drag overrides merged in),
+    // then restore pre-existing nodes to their pure layout spots: overrides stay an
+    // overlay, so Reset layout / diff mode still fall back to layoutGraph positions.
+    const placed = useStable
+      ? stableLayout(next, { ...prev.positions, ...effectiveOverrides }, shown, layoutDetailRows) : next;
+    const settled = useStable ? { ...placed } : placed;
+    if (useStable) for (const id of Object.keys(effectiveOverrides)) {
+      if (prev.positions[id]) settled[id] = { ...prev.positions[id]! };
+    }
+    prevLayout.current = { key: layoutKey, positions: settled };
+    return settled;
+  }, [shown, layoutDetailKey, loopIndices, layoutKey, inDiff]); // eslint-disable-line react-hooks/exhaustive-deps
+  const rightEdge = Math.max(0, ...Object.values(positions).map(({ x }) => x + NODE_W));
+  const selId = selection.type === "node" ? selection.id : null;
+  const refSet = new Set(referencedIds);
+  const status = (id: string): RunNodeStatus => statuses[id] ?? "waiting";
 
   // React Flow 13 drops the handle bounds when a controlled node is replaced without its
   // measurements. Carry them forward so status and selection updates don't erase edges.
@@ -510,6 +532,20 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
     return () => mq.removeEventListener("change", onChange);
   }, []);
   const rfRef = useRef<ReactFlowInstance<Node<NodeData>, Edge<EdgeData>> | null>(null);
+  // Canvas find (Cmd/Ctrl+F): matches node id, title, kind and status.
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findIndex, setFindIndex] = useState(-1);
+  const findInputRef = useRef<HTMLInputElement>(null);
+  const findList = useMemo(() => shown.nodes.map((n) => ({
+    id: n.id, title: n.title, kind: kindLabel(n),
+    status: inDiff ? "waiting" : displayStatus(status(n.id), attention?.[n.id]),
+  })), [shown, statuses, attention, inDiff]); // eslint-disable-line react-hooks/exhaustive-deps
+  const matches = useMemo(() => findNodes(findList, findQuery), [findList, findQuery]);
+  // -1 until the first Enter: every match is highlighted, none is active yet.
+  const activeIndex = matches.length && findIndex >= 0 ? ((findIndex % matches.length) + matches.length) % matches.length : -1;
+  const activeMatch = activeIndex >= 0 ? matches[activeIndex]! : null;
+  const matchSet = new Set(matches);
   const nodes: Node<NodeData>[] = shown.nodes.map((n: GraphNode) => {
     const workspace = workspaces?.workspaceOf[n.id] ?? "main";
     const choice = !inDiff && n.kind === "condition" ? conditionChoice(live?.nodes[n.id]) : null;
@@ -526,6 +562,7 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
         tint: inDiff ? "" : branchTint(workspace, workspaces),
         diffStatus: deco?.status, diffTag: deco?.tag, diffDetail: deco?.detail,
         isolation: effectiveIsolation(n) === "host" ? "host" : undefined,
+        find: activeMatch === n.id ? "active" : matchSet.has(n.id) ? "match" : undefined,
       },
       initialWidth: NODE_W, initialHeight: estimateNodeHeight(n.title, detailRows.get(n.id), n),
       measured: measurements[n.id], draggable: dragEnabled, connectable: false,
@@ -554,6 +591,43 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
     }
     return anchors;
   }, [shown, loopIndices, rectById, rectIndex]);
+  const centerOn = useCallback((id: string) => {
+    const r = rectById.get(id);
+    const inst = rfRef.current;
+    if (!r || !inst) return;
+    void inst.setCenter(r.x + r.w / 2, r.y + r.h / 2, { zoom: Math.max(inst.getZoom(), 0.8), duration: camDuration });
+  }, [rectById, camDuration]);
+  const cycleFind = useCallback((direction: number) => {
+    if (!matches.length) return;
+    const next = nextFindIndex(findIndex, matches.length, direction);
+    setFindIndex(next);
+    centerOn(matches[next]!);
+  }, [matches, findIndex, centerOn]);
+  const closeFind = useCallback(() => {
+    setFindOpen(false);
+    setFindQuery("");
+    setFindIndex(-1);
+    canvasRef.current?.focus({ preventScroll: true });
+  }, []);
+  // Faint background bands: one per non-main lane, one per fork group.
+  const bandGroups = useMemo<BandGroup[]>(() => {
+    const groups: BandGroup[] = [];
+    const forkWorkspaces = new Set<string>();
+    for (const g of workspaces?.groups ?? []) for (const b of g.branches) forkWorkspaces.add(b.workspace);
+    const byWorkspace = new Map<string, string[]>();
+    for (const n of shown.nodes) {
+      const ws = workspaces?.workspaceOf[n.id] ?? "main";
+      if (ws === "main" || forkWorkspaces.has(ws)) continue;
+      byWorkspace.set(ws, [...(byWorkspace.get(ws) ?? []), n.id]);
+    }
+    for (const [ws, ids] of byWorkspace) groups.push({ key: `lane:${ws}`, label: ws.split("/").at(-1) ?? ws, nodeIds: ids });
+    for (const g of workspaces?.groups ?? []) {
+      const source = shown.nodes.find((n) => n.id === g.source);
+      groups.push({ key: `fork:${g.source}`, label: `fork: ${source?.title ?? g.source}`, nodeIds: g.branches.flatMap((b) => b.nodes) });
+    }
+    return groups;
+  }, [shown, workspaces]);
+  const bands = useMemo(() => computeBands(bandGroups, rectById), [bandGroups, rectById]);
   const minimapShown = minimapPref === "on" || (minimapPref === "auto" && shown.nodes.length > 6);
   const fitPadding = canvasFitPadding(narrow, loops.length, minimapShown);
   // Seam: RF 13 Controls has no aria-hidden passthrough (buttons carry their own
@@ -635,6 +709,14 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
   return (
     <div id="canvas" ref={canvasRef} tabIndex={-1}
       onKeyDown={(e) => {
+        // Canvas find stays inside the canvas: elsewhere the browser's own find wins.
+        if ((e.metaKey || e.ctrlKey) && !e.altKey && (e.key === "f" || e.key === "F")) {
+          e.preventDefault();
+          setFindOpen(true);
+          requestAnimationFrame(() => findInputRef.current?.focus());
+          return;
+        }
+        if (e.key === "Escape" && findOpen) { e.preventDefault(); closeFind(); return; }
         // Canvas zoom keys (only when focus is inside the canvas and not typing).
         if (e.metaKey || e.ctrlKey || e.altKey) return;
         const t = e.target as HTMLElement;
@@ -653,6 +735,21 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
         rfRef.current?.fitView({ padding: fitPadding, maxZoom: 1, duration: camDuration });
       }}>
       {legacy && <div className="legacy-banner" role="note" title={legacy}>Legacy graph: display only</div>}
+      {findOpen && (
+        <div className={`canvas-find${diff && onModeChange ? " below-diff-bar" : ""}`} role="search">
+          <input ref={findInputRef} value={findQuery} aria-label="Find node"
+            placeholder="Find node: id, title, kind or status"
+            onChange={(e) => { setFindQuery(e.target.value); setFindIndex(-1); }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") { e.stopPropagation(); closeFind(); }
+              else if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); cycleFind(e.shiftKey ? -1 : 1); }
+            }} />
+          <span className="canvas-find-count" aria-live="polite">
+            {matches.length ? `${activeIndex + 1}/${matches.length}` : "0/0"}
+          </span>
+          <button type="button" className="sm" aria-label="Close find" onClick={closeFind}>×</button>
+        </div>
+      )}
       {diff && onModeChange && (
         <div className="diff-bar">
           <div className="segmented" role="group" aria-label="Graph view">
@@ -685,6 +782,14 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
         onNodeMouseEnter={(_e, n) => setHoverId(n.id)}
         onNodeMouseLeave={(_e, n) => setHoverId((cur) => cur === n.id ? null : cur)}
         onPaneClick={() => { onSelect({ type: "architect" }); canvasRef.current?.focus({ preventScroll: true }); }}>
+        <ViewportPortal>
+          {bands.map((b) => (
+            <div key={b.key} className="canvas-band" aria-hidden="true"
+              style={{ transform: `translate(${b.x}px, ${b.y}px)`, width: b.w, height: b.h }}>
+              <span className="canvas-band-label">{b.label}</span>
+            </div>
+          ))}
+        </ViewportPortal>
         <Background variant={BackgroundVariant.Dots} gap={22} size={1} color="var(--dot)" />
         <Controls showInteractive={false} position="bottom-right" fitViewOptions={{ padding: fitPadding, maxZoom: 1, duration: camDuration }} />
         {minimapShown && <MiniMap position="bottom-right" pannable zoomable />}

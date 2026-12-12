@@ -249,7 +249,8 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
   const inheritedRuntime: RuntimeId = graph.defaultRuntime ?? settingsRuntime ?? "pi";
   /** The runtime the node actually runs with (matches the engine): node -> graph -> settings -> pi. */
   const runtime = effectiveRuntime(draft, graph, settingsRuntime);
-  const externalRuntime = runtime !== "pi";
+  // runtime is agent-only: other kinds keep the normal model path whatever the graph/settings default.
+  const externalRuntime = kind === "agent" && runtime !== "pi";
   /** Advanced disclosure starts open iff a runtime field is already non-default at mount. */
   const [advOpen, setAdvOpen] = useState(() =>
     draft.isolation === "host" || !!draft.model?.trim() || (!!draft.runtime && draft.runtime !== "pi") || (!!graph.defaultRuntime && graph.defaultRuntime !== "pi")
@@ -499,7 +500,7 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
               onChange={(e) => editDraft((d) => { const nd: GraphNode = { ...d, runtime: e.target.value as RuntimeId }; if (nd.runtime !== "pi" && nd.isolation === "host") delete nd.isolation; if (nd.runtime === inheritedRuntime) delete nd.runtime; return nd; })}>
               {RUNTIME_IDS.map((id) => <option key={id} value={id}>{RUNTIME_LABELS[id]}</option>)}
             </select>
-            {externalRuntime && <span className="set-help">External runtimes require container isolation and may not be available yet.</span>}
+            {externalRuntime && <span className="set-help">External runtimes require container isolation. Adapters are not implemented yet: until one lands, nodes run on the built-in Pi agent even when another runtime is selected.</span>}
           </label>}
           <div className="f"><span>Model</span>
             {externalRuntime ? <input aria-label="Runtime model" value={draft.model ?? ""} disabled={locked} placeholder="CLI default" onChange={(e) => editDraft((d) => { const nd = { ...d }; if (e.target.value.trim()) nd.model = e.target.value; else delete nd.model; return nd; })} /> : <ModelPicker compact allowAuto autoLabel="Auto (use my default model)" value={draft.model ?? null} models={models}

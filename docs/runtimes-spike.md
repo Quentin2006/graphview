@@ -52,6 +52,10 @@ image-pinned version and record results here or in adapter-specific fixture
 notes. A missing MCP tool, unexpected interactive approval, unparseable stream,
 or non-resumable session blocks that adapter. Do not silently fall back to Pi.
 
+Until an adapter lands, every external runtime selection runs on the built-in
+Pi agent (nothing reads `node.runtime` at execution time yet); the node editor
+and settings say so. The adapter work is tracked by issue #365.
+
 ## References
 
 - [Claude Code CLI reference](https://docs.anthropic.com/en/docs/claude-code/cli-reference)

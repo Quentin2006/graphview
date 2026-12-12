@@ -25,7 +25,7 @@ A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate
 | `output.check` | string \| null | no | Shell command run before `submit_output` accepts result |
 | `kind` | `"agent"\|"condition"\|"join"\|"milestone"\|"subgraph"` | no | Default `"agent"` when omitted |
 | `model` | string | no | Per-node model override; falls back to graph then engine default |
-| `runtime` | `"pi"\|"claude-code"\|"codex"\|"opencode"\|"pi-cli"` | no | **Agent nodes only**; effective runtime is node → graph (`defaultRuntime`) → settings → `pi`. External runtimes require container isolation |
+| `runtime` | `"pi"\|"claude-code"\|"codex"\|"opencode"\|"pi-cli"` | no | **Agent nodes only**; effective runtime is node → graph (`defaultRuntime`) → settings → `pi`. External runtimes require container isolation, and until their adapters are implemented they run on the built-in Pi agent |
 | `join` | JoinSpec | cond. yes | Required on join nodes |
 | `condition` | ConditionSpec | cond. yes | Required on condition nodes |
 | `skills` | `string[]` | no | Extra skill slugs for this node's conversation |

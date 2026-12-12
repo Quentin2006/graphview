@@ -1146,7 +1146,7 @@ function ContainersTab({ settings, onSettings }: {
       {!settings && <div className="set-note">Loading settings…</div>}
       {settings && <>
         <div className="set-row" id="settings-default-runtime">
-          <div className="set-row-label"><div className="set-row-name">Default agent runtime</div><div className="set-help">Agent nodes with no runtime of their own use this. Pi is the fallback when unset; external runtimes require container isolation.</div></div>
+          <div className="set-row-label"><div className="set-row-name">Default agent runtime</div><div className="set-help">Agent nodes with no runtime of their own use this. Pi is the fallback when unset; external runtimes require container isolation and run on the built-in Pi agent until their adapters are implemented.</div></div>
           <div className="set-row-ctl"><select aria-label="Default agent runtime" value={settings.defaultNodeRuntime ?? "pi"} disabled={!!saving}
             onChange={(e) => void save({ defaultNodeRuntime: e.target.value as RuntimeId })}>
             {RUNTIME_IDS.map((id) => <option key={id} value={id}>{RUNTIME_LABELS[id]}</option>)}

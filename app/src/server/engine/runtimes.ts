@@ -4,8 +4,11 @@
 //
 // The external CLIs actually execute inside lane containers (a later PR installs them in the lane
 // image and adds in-container detection). Until then this probes the server's own PATH, so a CLI
-// that is only present in the lane image reports unavailable here; a runtime that is unavailable
-// can be selected in a graph but never silently falls back to Pi when it runs.
+// that is only present in the lane image reports unavailable here.
+//
+// Adapters are not implemented yet: nothing consumes node.runtime at execution time, so a node
+// selected as an external runtime runs on the built-in Pi agent (the start gate refuses only the
+// external-runtime + host-isolation combination). Callers must not imply otherwise.
 import { execFile } from "node:child_process";
 import { RUNTIME_IDS, RUNTIME_LABELS, type RuntimeId } from "../../shared/runtime.ts";
 

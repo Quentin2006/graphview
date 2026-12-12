@@ -87,6 +87,13 @@ describe("GraphNodeEditor runtime resolution", () => {
     expect(saved.nodes[0]!.runtime).toBe("pi");
   });
 
+  it("keeps the ModelPicker on a join node under an external graph default", async () => {
+    const g = graph({ defaultRuntime: "codex" });
+    await render(g, node({ kind: "join", join: { mode: "merge-all" } }));
+    expect(container!.querySelector('button[aria-label="Node model"]')).not.toBeNull();
+    expect(container!.querySelector('input[aria-label="Runtime model"]')).toBeNull();
+  });
+
   it("drops host isolation when the effective runtime stays external", async () => {
     const g = graph({ defaultRuntime: "codex" });
     const { save } = await render(g, node({ isolation: "host" }));

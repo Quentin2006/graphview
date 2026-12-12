@@ -86,8 +86,8 @@ function cleanDraft(draft: GraphNode, orig?: GraphNode): GraphNode {
     if (check) d.output.check = check; else delete d.output.check;
   }
   if (kind !== "agent") delete d.isolation;
-  // Skills/mounts are agent+join only (validate.ts); dedupe skills, trim mounts, drop empty rows/fields.
-  if (kind !== "agent" && kind !== "join") { delete d.skills; delete d.mounts; }
+  // Skills/mounts/secrets are agent+join only (validate.ts); dedupe skills, trim mounts, drop empty rows/fields.
+  if (kind !== "agent" && kind !== "join") { delete d.skills; delete d.mounts; delete d.secrets; }
   else {
     const skills = [...new Set((Array.isArray(d.skills) ? d.skills : []).map((s) => s.trim()).filter(Boolean))];
     if (skills.length) d.skills = skills; else delete d.skills;
@@ -95,6 +95,8 @@ function cleanDraft(draft: GraphNode, orig?: GraphNode): GraphNode {
       .map((m) => ({ path: (m?.path ?? "").trim(), mode: m?.mode === "rw" ? "rw" as const : "ro" as const, why: (m?.why ?? "").trim() }))
       .filter((m) => m.path || m.why);
     if (mounts.length) d.mounts = mounts; else delete d.mounts;
+    const secrets = [...new Set((Array.isArray(d.secrets) ? d.secrets : []).map((s) => s.trim()).filter(Boolean))];
+    if (secrets.length) d.secrets = secrets; else delete d.secrets;
   }
   if (typeof d.model === "string" && !d.model.trim()) delete d.model;
   if (kind === "join" && d.join) {
@@ -230,6 +232,7 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
   /** Selected names with no offerable row (architect-only or deleted skills): shown checked so they are never silently dropped. */
   const orphanSkills = selectedSkills.filter((s) => !offeredNames.has(s));
   const mounts = Array.isArray(draft.mounts) ? draft.mounts : [];
+  const secrets = Array.isArray(draft.secrets) ? draft.secrets : [];
   const routes = Array.isArray(draft.condition?.routes) ? draft.condition.routes : [];
   /** Route names this condition's incident edges still use — those routes cannot be removed. */
   const usedRoutes = new Set(incident.filter((e) => e.from === node.id && e.route).map((e) => e.route));
@@ -254,7 +257,8 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
   const [advOpen, setAdvOpen] = useState(() =>
     draft.isolation === "host" || !!draft.model?.trim() || (!!draft.runtime && draft.runtime !== "pi") || (!!graph.defaultRuntime && graph.defaultRuntime !== "pi")
     || (Array.isArray(draft.skills) && draft.skills.length > 0)
-    || (Array.isArray(draft.mounts) && draft.mounts.length > 0));
+    || (Array.isArray(draft.mounts) && draft.mounts.length > 0)
+    || (Array.isArray(draft.secrets) && draft.secrets.length > 0));
   const usedIn = new Set(incident.filter((e) => e.to === node.id).map((e) => e.from));
   const usedOut = new Set(incident.filter((e) => e.from === node.id).map((e) => e.to));
   /** Declared route names of `src` (the draft node when it is the source, else the graph node). */
@@ -560,6 +564,14 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
           {mounts.some((m) => m?.mode === "rw") && <span className="warn">A writable (rw) mount lets this node modify that host path.</span>}
           <div><button type="button" className="sm" onClick={() => editDraft((d) => ({ ...d, mounts: [...mounts, { path: "", mode: "ro", why: "" }] }))}>Add mount</button></div>
         </div>}
+        {(kind === "agent" || kind === "join") && <label className="f">Secrets
+          <input className="txt" aria-label="Node secrets" placeholder="NAME, OTHER_NAME" value={secrets.join(", ")}
+            onChange={(e) => editDraft((d) => {
+              const next = [...new Set(e.target.value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean))];
+              const nd = { ...d }; if (next.length) nd.secrets = next; else delete nd.secrets; return nd;
+            })} />
+          <span className="hint">Names from Settings → Secrets. Only these are injected into this node's process (env layers still apply).</span>
+        </label>}
           </div>
         </details>}
         <div className="f edges"><span>Edges</span>

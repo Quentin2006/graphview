@@ -1121,6 +1121,19 @@ describe("isolation and mounts", () => {
       expect(errs(base([n], [])).join()).toMatch(re);
     }
   });
+
+  it("validates node secrets: env names, count, duplicates and kinds", () => {
+    expect(errs(withField({ secrets: ["DEPLOY_TOKEN", "_X1"] }))).toEqual([]);
+    expect(errs(withField({ secrets: ["1BAD"] })).join()).toMatch(/environment variable names/);
+    expect(errs(withField({ secrets: ["A-B"] })).join()).toMatch(/environment variable names/);
+    expect(errs(withField({ secrets: ["A", "A"] })).join()).toMatch(/duplicates/);
+    expect(errs(withField({ secrets: Array.from({ length: 33 }, (_, i) => `S${i}`) })).join()).toMatch(/at most 32/);
+    expect(errs(withField({ secrets: "A" as any })).join()).toMatch(/secrets must be an array/);
+    for (const patch of [{ kind: "milestone" as const }, { kind: "condition" as const, condition: { routes: [{ name: "a", description: "d" }, { name: "b", description: "d" }] } }]) {
+      const n = withKind(node("n", [], []), { ...patch, secrets: ["A"] });
+      expect(errs(base([n], [])).join()).toMatch(/secrets are only allowed on agent and join nodes/);
+    }
+  });
 });
 
 // ---- egress --------------------------------------------------------------

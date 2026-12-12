@@ -55,6 +55,7 @@ import { analyzeLanes } from "../shared/lanes.ts";
 import { fetchGraphFromUrl } from "./url-import.ts";
 import { collectFleetInbox } from "./fleet-inbox.ts";
 import { defaultOmarchyThemeDir, readOmarchyTheme } from "./omarchy.ts";
+import { removeSecret, secretNames, setSecret } from "./engine/secrets.ts";
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
@@ -1785,6 +1786,22 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       const conversationId = await engine.run.nodeConversation(name, node);
       if (conversationId === null) return c.json({ errors: ["this node has no session yet"] }, 404);
       return openStream(c, async (emit) => engine.watch(conversationId, (e) => emit(e.type, e)));
+    });
+
+    // Project secrets: names only on read; values are write-only (never echoed back).
+    api.get("/secrets", async (c) => c.json({ names: secretNames(projectDir) }));
+    api.put("/secrets/:name", async (c) => {
+      const name = c.req.param("name");
+      let body: unknown;
+      try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
+      const value = (body as { value?: unknown } | null)?.value;
+      const problem = setSecret(projectDir, name, typeof value === "string" ? value : "");
+      if (problem) return c.json({ errors: [problem] }, 400);
+      return c.json({ name });
+    });
+    api.delete("/secrets/:name", async (c) => {
+      if (!removeSecret(projectDir, c.req.param("name"))) return c.json({ errors: ["no such secret"] }, 404);
+      return c.json({ ok: true });
     });
 
   return api;

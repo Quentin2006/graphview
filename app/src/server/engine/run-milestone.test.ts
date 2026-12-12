@@ -8,11 +8,12 @@ import { agent, deliveryFixture, edge, graphOf, milestone, until } from "../test
 import { directiveModels } from "./directive-model.ts";
 import { RunDoc } from "./run.ts";
 import { setRunSettings } from "./settings.ts";
+import { forgetSecretValues, rememberSecretValues } from "./secrets.ts";
 import { systemGitRunner, type GitRunner } from "./gitflow.ts";
 import type { CliRunner } from "./podman.ts";
 
 let fixture: ReturnType<typeof deliveryFixture>;
-afterEach(async () => { await fixture?.dispose(); vi.unstubAllEnvs(); });
+afterEach(async () => { await fixture?.dispose(); forgetSecretValues(); vi.unstubAllEnvs(); });
 
 const withReview = (review = milestone("m")) => graphOf([agent("a", "WRITE a.txt|visible diff; SUBMIT", ["a.txt"]), review], [edge("a", "m")]);
 
@@ -205,6 +206,50 @@ it("re-reviews only after a repaired upstream lane changes the patch", async () 
   const thirdUser = (await fixture.engine.items(third.conversationId)).items.find((i) => i.kind === "user");
   expect(thirdUser && "text" in thirdUser && thirdUser.text).toContain("# Prior review rounds");
   expect(thirdUser && "text" in thirdUser && thirdUser.text).toContain("Round 2: C2: Add the missing tests");
+});
+
+it("redacts a known secret from the stored milestone rejection and the reviewer handoff", async () => {
+  const SECRET = "sk-test-EXAMPLE-milestone-987654";
+  rememberSecretValues([SECRET]);
+  fixture = deliveryFixture(withReview(milestone("m", "changes", `C2: still leaking ${SECRET} everywhere`)));
+  await fixture.open(); await fixture.start();
+  const first = await fixture.inbox("m", "raise");
+  const done = await fixture.done();
+  const lane = done.nodes.a.workspaceDir!;
+  const branch = "refs/heads/gv/delivery/l/a";
+  // Two repair rounds, as in the escalation test above; the third is told both prior rounds and escalates.
+  let excluded = first.id;
+  for (const file of ["test.txt", "test2.txt"]) {
+    writeFileSync(join(lane, file), "fix");
+    fixture.git(["add", file], lane);
+    fixture.git(["commit", "-qm", `repair ${file}`], lane);
+    fixture.git(["fetch", lane, `${branch}:${branch}`]);
+    expect((await fixture.post("/nodes/m/retry")).status).toBe(200);
+    excluded = (await fixture.inbox("m", "raise", excluded)).id;
+  }
+  const run = await fixture.view();
+  const third = run.inbox.find((i) => i.kind === "raise" && i.node === "m" && !i.resolved)!;
+  expect(third.to).toBe("user");
+  const conversationId = third.conversationId;
+  await fixture.close();
+  // The live view and transcript reads redact on read: assert on the raw stored doc and raw entries.
+  const { doc, priorRounds } = await storedMilestoneRejection(conversationId);
+  const rec = doc.nodes.m;
+  expect(rec.rejectedReview.details).toContain("[redacted]");
+  expect(rec.rejectedReview.details).not.toContain(SECRET);
+  expect(rec.reviewHistory).toHaveLength(3);
+  for (const round of rec.reviewHistory) {
+    expect(round.details).toContain("[redacted]");
+    expect(round.details).not.toContain(SECRET);
+  }
+  const item = doc.inbox.find((i: any) => i.id === third.id);
+  expect(item.text).toContain("Escalated");
+  expect(item.text).toContain("[redacted]");
+  expect(item.text).not.toContain(SECRET);
+  // What the reviewer model was actually handed for round 3.
+  expect(priorRounds).toContain("Round 2:");
+  expect(priorRounds).toContain("[redacted]");
+  expect(priorRounds).not.toContain(SECRET);
 });
 
 it("resolves a milestone-parent merge conflict in a parked resolver worktree, then reviews", async () => {
@@ -926,6 +971,25 @@ async function seedLoopPendingGate(): Promise<void> {
     }, BACKGROUND_CONTEXT);
   } finally {
     await harness.close(BACKGROUND_CONTEXT);
+    await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+  }
+}
+
+/** The raw stored run doc and the reviewer entry carrying prior rounds, read while no engine owns the storage. */
+async function storedMilestoneRejection(conversationId: number): Promise<{ doc: any; priorRounds: string }> {
+  const { models } = directiveModels();
+  const storage = await openNodeSqliteStorage(join(fixture.dataDir, "graphview.sqlite"));
+  const harness = await Harness.open(storage, { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+  try {
+    const doc = await harness.snapshot(RunDoc, "delivery", BACKGROUND_CONTEXT) as any;
+    const conv = await harness.conversation(conversationId as never, BACKGROUND_CONTEXT);
+    const page = await conv!.entries({} as any, 100, undefined, BACKGROUND_CONTEXT);
+    const priorRounds = (page.items as unknown[])
+      .filter((e) => JSON.stringify(e).includes("Prior review rounds"))
+      .map((e) => JSON.stringify(e)).join("\n");
+    return { doc, priorRounds };
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT).catch(() => {});
     await storage.close(BACKGROUND_CONTEXT).catch(() => {});
   }
 }

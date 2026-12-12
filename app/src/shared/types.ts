@@ -115,6 +115,11 @@ export interface GraphNode {
   subgraph?: SubgraphSpec;
   /** Extra skills for this node, on top of the default skills. Agent, condition and join nodes; at most 20 distinct names. */
   skills?: string[];
+  /**
+   * Project secret names this node needs. Only these are injected into its process (agent and join
+   * nodes; at most 32). Values live outside the repo in the per-project data dir.
+   */
+  secrets?: string[];
   /** Default "container". Agent nodes only. */
   isolation?: Isolation;
   /**

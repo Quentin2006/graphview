@@ -3,6 +3,7 @@ import type { ArchDiff, ArchItem, StreamEvent, ToolKind } from "../../shared/arc
 import { editDiff, splitLines, writeDiff } from "./diff.ts";
 import { UPLOAD_ID_RE } from "../uploads.ts";
 import { runSettings } from "./settings.ts";
+import { redactKnownSecretValuesDeep } from "./secrets.ts";
 
 export type { ArchDiff, ArchItem, StreamEvent, ToolKind } from "../../shared/arch.ts";
 
@@ -338,7 +339,8 @@ export function buildItems(entries: readonly EntryLike[], live: any, inbox?: Inb
       out.push({ id, kind: "user", text, ...(images ? { images } : {}), queued: true });
     }
   }
-  return out;
+  // Every transcript read goes through here: injected secret values never reach the UI, the API or an export.
+  return redactKnownSecretValuesDeep(out);
 }
 
 /**

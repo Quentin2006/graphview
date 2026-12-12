@@ -7,6 +7,7 @@
 import type { Graph } from "../shared/types.ts";
 import type { LiveRunState } from "../shared/runstate.ts";
 import { SECRET_PATTERNS } from "./library.ts";
+import { redactKnownSecretValues } from "./engine/secrets.ts";
 
 /** Total bundle cap; past it the oldest transcript items are dropped (see enforceCap). */
 export const MAX_EXPORT_BYTES = 8 * 1024 * 1024;
@@ -51,7 +52,8 @@ const BEARER_RE = /\b(Bearer\s+)\S+/gi;
 const PROSE_SECRET_RE = /\b(passwords?|passwd|secrets?|tokens?|credentials?|api[_ -]?key)(\s+is\s+|\s*[:=]\s*)(\S{4,})/gi;
 
 const redactString = (s: string): string => {
-  let out = s
+  // Injected project secret values (and their encodings) first: a pattern list cannot know them.
+  let out = redactKnownSecretValues(s)
     .replace(PEM_RE, REDACTED)
     .replace(PEM_OPEN_RE, REDACTED)
     .replace(URL_CREDENTIALS_RE, `$1${REDACTED}@`)

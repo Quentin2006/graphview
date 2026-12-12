@@ -42,6 +42,7 @@ import { STEER_PREFIX, USER_WITH_IMAGES, buildItems, type EntryLike } from "./it
 import { formatModel, parseModel, type ModelRef } from "./settings.ts";
 import { readJson, canonical } from "../fsutil.ts";
 import { redactSecrets } from "../export.ts";
+import { nodeEnvFor, parseEnv, readSecretStore, redactKnownSecretValues, redactKnownSecretValuesDeep, rememberSecretValues } from "./secrets.ts";
 import type { SkillStore } from "../skills.ts";
 import type { KnowledgeStore } from "../knowledge.ts";
 import { knowledgeSection } from "../../shared/knowledge.ts";
@@ -2009,7 +2010,8 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   const pushInbox = (state: RunDocState, item: InboxRec): void => {
     if (state.inbox.some((i) => i.id === item.id)) return; // replay-safe dedupe
-    state.inbox = [...state.inbox, item];
+    // Stored verbatim, this outlives every redacted read: scrub at the write site.
+    state.inbox = [...state.inbox, redactKnownSecretValuesDeep(item)];
   };
 
   const pushHeld = (state: RunDocState, item: Omit<InboxRec, "kind" | "resolved">): void =>
@@ -2072,8 +2074,8 @@ export function createRunEngine(opts: RunEngineOptions): {
       r.sameCommandCount = 0;
       r.status = "waiting";
       r.stopped = false;
-      r.failure = why;
-      r.nextNotes = repairNotes(why, r.kind);
+      r.failure = redactKnownSecretValues(why);
+      r.nextNotes = repairNotes(redactKnownSecretValues(why), r.kind);
       r.submitted = false;
       r.freshNext = r.conversationId === null || /context (?:window|length)|maximum context length|prompt is too long/i.test(why);
       r.resumes = 0;
@@ -2182,12 +2184,13 @@ export function createRunEngine(opts: RunEngineOptions): {
         r.noProgressChecks = noProgress ? (r.noProgressChecks ?? 0) + 1 : 0;
       }
       const escalate = noProgress && r.noProgressChecks >= 2;
+      const safeWhy = redactKnownSecretValues(why);
       const detail = escalate
-        ? `${why}\nNo progress: the last ${r.noProgressChecks} check failures made no file changes (workspace unchanged since the previous failed check).`
-        : why;
+        ? `${safeWhy}\nNo progress: the last ${r.noProgressChecks} check failures made no file changes (workspace unchanged since the previous failed check).`
+        : safeWhy;
       r.nextNotes = noProgress && !escalate
-        ? `The output check failed and your last submission made no file changes. Edit the project files to repair the problem, then call submit_output again.\n${why}`
-        : `The output check failed. Repair the problem and call submit_output again.\n${why}`;
+        ? `The output check failed and your last submission made no file changes. Edit the project files to repair the problem, then call submit_output again.\n${safeWhy}`
+        : `The output check failed. Repair the problem and call submit_output again.\n${safeWhy}`;
       if (forceHold || escalate || r.checkFailures % runSettings().raiseAfter === 0) raiseHeld(d, nodeId, "check-failed", detail);
       else if (r.conversationId !== null) {
         // The attempt continues in a new stretch: this one ends at the failed check, not across the wait.
@@ -2195,7 +2198,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         r.status = "waiting";
         r.stopped = false;
         r.submitted = false;
-        r.failure = why;
+        r.failure = safeWhy;
       }
     }, ctx);
     await wakeRun(name);
@@ -2213,7 +2216,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     closeSegment(rec, "done");
     rec.status = "done";
     rec.stopped = false;
-    rec.summary = summary;
+    rec.summary = redactKnownSecretValues(summary);
     rec.outputFiles = files;
     rec.evidence ??= { checks: [], outputs: [], reports: [], verified: false };
     rec.finishedAt = new Date().toISOString();
@@ -2663,9 +2666,10 @@ export function createRunEngine(opts: RunEngineOptions): {
     webhookFetch: notifyFetch,
     legs: [pushNotifyLeg()],
   });
-  function fireNotifyWebhook(payload: NotifyWebhookPayload): void {
+  function fireNotifyWebhook(input: NotifyWebhookPayload): void {
     // Legacy lifecycle fires (node-done/node-failed) keep their exact payloads; canonical
-    // seams go through firePushEvent below.
+    // seams go through firePushEvent below. Both leave the server, so both are scrubbed.
+    const payload = redactKnownSecretValuesDeep(input);
     trackServerNotify((async () => {
       const url = await readNotifyWebhookUrl(notifyStore);
       if (!url) return;
@@ -2686,7 +2690,8 @@ export function createRunEngine(opts: RunEngineOptions): {
   });
   /** Post-commit canonical fire, claimed in the run doc's notifiedKeys ledger first so a
    *  tool replay or restart cannot re-fire the same durable item. Never throws to callers. */
-  async function firePushEvent(event: PushEvent): Promise<void> {
+  async function firePushEvent(input: PushEvent): Promise<void> {
+    const event = redactKnownSecretValuesDeep(input);
     await claimThenDispatch(
       () => harness.commit(async (tx) => {
         const d = await runDoc(tx, event.graph);
@@ -2810,7 +2815,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         .map(([id]) => id);
       const handle = await opts.onRaise({
         graph: name, node: item.node, nodeTitle: (graph && nodeOf(graph, item.node)?.title) || item.node,
-        kind: (item.reason ?? "node-failed") as RaiseKind, details: item.text, itemId: item.id,
+        kind: (item.reason ?? "node-failed") as RaiseKind, details: redactKnownSecretValues(item.text), itemId: item.id,
         ...(scope.length ? { scope } : {}),
       }).catch(() => false as const);
       if (handle === false) {
@@ -2838,13 +2843,17 @@ export function createRunEngine(opts: RunEngineOptions): {
       const rec = d.nodes[nodeId];
       if (rec?.status !== "running" || rec.seq !== seq || isSuperseded(name, nodeId, seq)) return;
       if (rejectedReview) {
-        rec.rejectedReview = rejectedReview;
-        rec.reviewHistory = [...(rec.reviewHistory ?? []), rejectedReview];
+        // Model text: scrub known secrets before it is stored (and later handed to the reviewer).
+        const safeReview = { ...rejectedReview, details: redactKnownSecretValues(rejectedReview.details) };
+        rec.rejectedReview = safeReview;
+        rec.reviewHistory = [...(rec.reviewHistory ?? []), safeReview];
       }
       const rounds = rec.reviewHistory ?? [];
       // Enough changes rounds in a row: stop the review loop and hand the decision to the user.
       const escalate = kind === "changes-requested" && rounds.length >= REVIEW_ESCALATE_AFTER;
-      const text = escalate ? escalationText(rounds, details) : details;
+      // Redact the whole escalation text too: stored rounds may predate this scrub, and the
+      // escalate path overwrites the inbox item raise() already redacted.
+      const text = redactKnownSecretValues(escalate ? escalationText(rounds, details) : details);
       // A held node is parked, not working: its timing stops here and a release opens a new segment.
       closeSegment(rec, "needs-user");
       raise(d, nodeId, kind, text);
@@ -2892,6 +2901,8 @@ export function createRunEngine(opts: RunEngineOptions): {
       const envFile = join(projectDir, ".graph", "container.env");
       const hasEnv = existsSync(envFile);
       const envContent = hasEnv ? await readFile(envFile).catch(() => undefined) : undefined;
+      // container.env reaches every exec in the lane, so its values are remembered for redaction.
+      if (envContent) rememberSecretValues(Object.values(parseEnv(String(envContent)).values));
       const runInput: BuildRunArgsInput = {
         name: containerName, image: image.tag, laneDir: dir, workdir: dir, mounts: laneMounts(graph, lane),
         ...(hasEnv ? { envFile } : {}),
@@ -3091,50 +3102,69 @@ export function createRunEngine(opts: RunEngineOptions): {
     }
   }
 
-  /** Every shell execution for a container node goes through `podman exec`; host nodes keep runShell. */
+  /** Every shell execution for a container node goes through `podman exec`; host nodes keep runShell.
+   *  A node's env is scoped here: layered env files plus only the project secrets it declares. The
+   *  container gets them through a 0600 host env file (never written into the lane clone). */
   async function execForNode(name: string, nodeId: string, command: string, timeoutMs: number, signal?: AbortSignal,
     onOutput?: (chunk: string) => void): Promise<{ ok: boolean; out: string; code: number; killed: boolean; groupAlive: boolean; pid?: number }> {
     const rec = (await readRun(name))?.nodes[nodeId];
+    const graph = await readGraph(name).catch(() => null);
+    const nodeEnv = nodeEnvFor(projectDir, graph, graph?.nodes.find((n) => n.id === nodeId));
     if (rec?.isolation !== "container" || !rec.lane) {
-      const r = await runShell(command, timeoutMs, signal, rec?.workspaceDir ?? projectDir);
+      const r = await runShell(command, timeoutMs, signal, rec?.workspaceDir ?? projectDir, undefined, { ...nodeShellEnv(), ...nodeEnv.vars });
       return { ...r, killed: r.killed };
     }
-    let handle: LaneHandle;
+    let envFile: string | undefined;
     try {
-      const graph = await readGraph(name);
-      if (!graph) throw new Error("The graph is unreadable.");
-      handle = await ensureLaneRunning(name, graph, rec.lane, rec.workspaceDir);
-      // The lane's mount set was just (re)resolved and the container recreated on a change: keep
-      // the file tools' roots in step with it (a mount can be added or removed mid-run). Re-read
-      // the graph after the await: a concurrent syncGraph may have removed a mount meanwhile, and
-      // installing the pre-await roots would re-grant it.
-      await refreshNodeFileRoots(name, nodeId, rec);
-    } catch (err) {
-      return { ok: false, out: (err as Error).message, code: 125, killed: false, groupAlive: false };
-    }
-    signal?.throwIfAborted();
-    const argv = ["bash", "-lc", command];
-    const execute = (container: LaneHandle) => container.exec(argv, { cmd: argv, timeoutMs, signal, onOutput, cwd: rec.workspaceDir });
-    let result = await execute(handle);
-    if (result.code === 125 && !result.killed && /container state improper|no (?:such )?container|container .*not running/i.test(result.out)) {
-      // Podman never started this command: the container stopped between the probe and exec.
-      // Do not retry command failures or aborts, which may already have changed the working tree.
-      const graph = await readGraph(name);
-      if (graph && !signal?.aborted) {
-        try {
-          const retry = await ensureLaneRunning(name, graph, rec.lane, rec.workspaceDir);
-          // The retry may have recreated the container from a changed mount set: refresh the
-          // file tools' roots too, otherwise a removed rw mount stays writable. Re-read the graph
-          // after the await (as above): a concurrent syncGraph may have removed a mount meanwhile,
-          // and installing the pre-await roots would re-grant it.
-          await refreshNodeFileRoots(name, nodeId, rec);
-          result = await execute(retry);
-        }
-        catch { /* return the original exec failure */ }
+      if (Object.keys(nodeEnv.vars).length) {
+        const envDir = join(dataDir, "node-env");
+        await mkdir(envDir, { recursive: true, mode: 0o700 });
+        // Assigned before the write: a partial 0600 file from a failed write is removed by the finally.
+        envFile = join(envDir, `${process.pid}-${randomUUID()}.env`);
+        await writeFile(envFile, Object.entries(nodeEnv.vars).map(([k, v]) => `${k}=${v}`).join("\n") + "\n", { mode: 0o600 });
       }
+      let handle: LaneHandle;
+      try {
+        if (!graph) throw new Error("The graph is unreadable.");
+        handle = await ensureLaneRunning(name, graph, rec.lane, rec.workspaceDir);
+        // The lane's mount set was just (re)resolved and the container recreated on a change: keep
+        // the file tools' roots in step with it (a mount can be added or removed mid-run). Re-read
+        // the graph after the await: a concurrent syncGraph may have removed a mount meanwhile, and
+        // installing the pre-await roots would re-grant it.
+        await refreshNodeFileRoots(name, nodeId, rec);
+      } catch (err) {
+        return { ok: false, out: (err as Error).message, code: 125, killed: false, groupAlive: false };
+      }
+      signal?.throwIfAborted();
+      const argv = ["bash", "-lc", command];
+      const execute = (container: LaneHandle) => container.exec(argv, { cmd: argv, timeoutMs, signal, onOutput, cwd: rec.workspaceDir, ...(envFile ? { envFile } : {}) });
+      let result = await execute(handle);
+      if (result.code === 125 && !result.killed && /container state improper|no (?:such )?container|container .*not running/i.test(result.out)) {
+        // Podman never started this command: the container stopped between the probe and exec.
+        // Do not retry command failures or aborts, which may already have changed the working tree.
+        const retryGraph = await readGraph(name);
+        if (retryGraph && !signal?.aborted) {
+          try {
+            const retry = await ensureLaneRunning(name, retryGraph, rec.lane, rec.workspaceDir);
+            // The retry may have recreated the container from a changed mount set: refresh the
+            // file tools' roots too, otherwise a removed rw mount stays writable. Re-read the graph
+            // after the await (as above): a concurrent syncGraph may have removed a mount meanwhile,
+            // and installing the pre-await roots would re-grant it.
+            await refreshNodeFileRoots(name, nodeId, rec);
+            result = await execute(retry);
+          }
+          catch { /* return the original exec failure */ }
+        }
+      }
+      return { ok: result.ok, out: result.out, code: result.code, killed: result.killed, groupAlive: false };
+    } finally {
+      // The env file exists only for this exec: no secret is left on disk after the command.
+      if (envFile) await rm(envFile, { force: true }).catch((e) => {
+        console.warn(`[graphview] could not remove the per-exec env file: ${(e as Error).message}`);
+      });
     }
-    return { ok: result.ok, out: result.out, code: result.code, killed: result.killed, groupAlive: false };
   }
+
 
   interface MilestoneCheckResult {
     ok: boolean; out: string; code: number; killed: boolean; groupAlive: boolean;
@@ -3430,12 +3460,14 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (!name || !nodeId || seq === undefined) return "";
     const rec = (await readRun(name))?.nodes[nodeId];
     if (!rec || rec.seq !== seq) return "";
-    const same = isFailure && rec.lastCommand === command;
+    // Stored in the run doc (and read back by the view), so the stored form is the redacted one.
+    const safeCommand = redactKnownSecretValues(command);
+    const same = isFailure && rec.lastCommand === safeCommand;
     const count = same ? rec.sameCommandCount + 1 : isFailure ? 1 : 0;
     await harness.commit(async (tx) => {
       const r = (await runDoc(tx, name)).nodes[nodeId];
       if (!r || r.seq !== seq) return;
-      r.lastCommand = command;
+      r.lastCommand = safeCommand;
       r.sameCommandCount = count;
     }, ctx).catch(() => {});
     return count >= REPEAT_COMMAND_LIMIT
@@ -3530,8 +3562,11 @@ export function createRunEngine(opts: RunEngineOptions): {
       }
       const env = api.env;
       if (!env) return text("no shell environment", true);
+      // Host bash gets the same per-node env as container bash (layered files + declared secrets).
+      const graph = where ? await readGraph(where.graph).catch(() => null) : null;
+      const nodeEnv = nodeEnvFor(projectDir, graph, graph?.nodes.find((n) => n.id === where?.node));
       const result = await env.exec(command, {
-        cwd: env.cwd, env: nodeShellEnv(), inheritEnv: false,
+        cwd: env.cwd, env: { ...nodeShellEnv(), ...nodeEnv.vars }, inheritEnv: false,
         timeout: timeoutSec ?? 600,
         onOutput: (chunk: string, _c: Context, _info: { stream: string }) => { void Promise.resolve(api.output(chunk)).catch(() => {}); },
       }, context);
@@ -3989,18 +4024,22 @@ export function createRunEngine(opts: RunEngineOptions): {
           }));
           return deny ? { block: `Blocked by a tool_pre hook: ${deny}` } : undefined;
         },
-        afterTool: async (call, _result, api, context) => {
-          if (call.name !== "bash" && call.name !== "submit_output") return undefined;
-          if (await isContainerConversation(Number(api.conversationId))) return undefined;
+        afterTool: async (call, result, api, context) => {
+          // Write-time redaction: a tool result is stored after this hook, so scrub injected secrets here.
+          const safe = redactKnownSecretValuesDeep(result);
+          const changed = JSON.stringify(safe) !== JSON.stringify(result);
+          const done = () => (changed ? safe : undefined);
+          if (call.name !== "bash" && call.name !== "submit_output") return done();
+          if (await isContainerConversation(Number(api.conversationId))) return done();
           const command = String((call.arguments as { command?: string }).command ?? "");
-          if (call.name !== "submit_output" && !classify(command).lock) return undefined;
+          if (call.name !== "submit_output" && !classify(command).lock) return done();
           const where = await lookupNode(api.conversationId);
           if (where) {
             // afterTool also runs on abort: wait for the tracked check before handing off its lock.
             await activeChecks.get(Number(api.conversationId))?.catch(() => {});
             await lockFor(where.graph).release(Number(api.taskId), withoutAbortSignal(context)).catch(() => {});
           }
-          return undefined;
+          return done();
         },
       }),
     ],
@@ -4109,6 +4148,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       condition: node.condition ? { routes: node.condition.routes.map((r) => ({ name: r.name, description: r.description })), default: node.condition.default ?? null } : null,
       isolation: nodeIsolation(node),
       mounts: (node.mounts ?? []).map((m) => ({ path: m.path, mode: m.mode })),
+      secrets: [...(node.secrets ?? [])].sort(),
       model: await fingerprintModel(node, graph),
       ...(await fingerprintSkills(node)),
       container: await fingerprintContainer(doc, rec, node),
@@ -4391,11 +4431,11 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (node.output.check) {
       const containerJoin = rec.isolation === "container";
       const cls = containerJoin ? {} : classify(node.output.check);
-      if (cls.block) return `Check command blocked: ${cls.block} (${node.output.check})`;
-      if (cls.hold) return `Check command needs Allow (${node.output.check}); the resolver conversation can run it with bash`;
+      if (cls.block) return redactKnownSecretValues(`Check command blocked: ${cls.block} (${node.output.check})`);
+      if (cls.hold) return redactKnownSecretValues(`Check command needs Allow (${node.output.check}); the resolver conversation can run it with bash`);
       const lock = containerJoin ? { granted: true as const }
         : await lockFor(name).acquire(runTaskId, `lock.join-check.${node.id}.${rec.seq}`, ctx);
-      if (!lock.granted) return `Check command waited for the graph lock (${node.output.check}); retry after the lock is free`;
+      if (!lock.granted) return redactKnownSecretValues(`Check command waited for the graph lock (${node.output.check}); retry after the lock is free`);
       // Pause aborts this schedule invocation (and joins register a controller pauseRun aborts directly):
       // either signal kills the check, unlike the engine-wide background signal it used to run under.
       const key = joinCheckKey(name, node.id);
@@ -4410,12 +4450,13 @@ export function createRunEngine(opts: RunEngineOptions): {
           const current = (await runDoc(tx, name)).nodes[node.id];
           if (!current || current.seq !== rec.seq) return;
           current.evidence ??= { checks: [], outputs: [], reports: [], verified: false };
-          current.evidence.checks.push({ command: node.output.check!, exitCode: result.code, durationMs: Math.max(0, Date.now() - checkStarted), outputTail: outputTail(result.out) });
+          current.evidence.checks.push({ command: redactKnownSecretValues(node.output.check!), exitCode: result.code, durationMs: Math.max(0, Date.now() - checkStarted), outputTail: redactKnownSecretValues(outputTail(result.out)) });
         }, ctx);
         const failure = checkFailure(node.output.check, result);
         if (failure) {
           await recordCheckFailure(name, node.id, rec.seq, failure, result.groupAlive);
-          return (await readRun(name))?.nodes[node.id]?.status === "running" ? failure : null;
+          // This string is submitted as the resolver's first message and stored: never hand back the raw form.
+          return (await readRun(name))?.nodes[node.id]?.status === "running" ? redactKnownSecretValues(failure) : null;
         }
       } finally {
         if (joinCheckAborts.get(key) === checkAbort) joinCheckAborts.delete(key);
@@ -4428,7 +4469,9 @@ export function createRunEngine(opts: RunEngineOptions): {
         await raiseNode(name, node.id, "conflict", delivered.error, rec.seq);
         return null;
       }
-      return delivered.error;
+      // Same contract as the check-failure return above: this string becomes the resolver's
+      // first message and is stored, so it may only leave here in redacted form.
+      return redactKnownSecretValues(delivered.error);
     }
     const materialization = await materializationFor(name, node.id, { summary: joinSummary(state), files: validated.files, picked: state.picked ?? null });
     const captured = await outputEvidence(rec.workspaceDir ?? projectDir, validated.files);
@@ -4436,7 +4479,9 @@ export function createRunEngine(opts: RunEngineOptions): {
       const d = await runDoc(tx, name);
       const current = d.nodes[node.id];
       const checks = current.evidence?.checks ?? [];
-      current.evidence = { checks, ...captured, verified: captured.verified && (!node.output.check || (checks.length > 0 && checks.at(-1)?.command === node.output.check && checks.at(-1)?.exitCode === 0)) };
+      // The stored check is redacted, so compare it to the redacted form of the raw check.
+      const storedCheck = node.output.check ? redactKnownSecretValues(node.output.check) : null;
+      current.evidence = { checks, ...captured, verified: captured.verified && (!storedCheck || (checks.length > 0 && checks.at(-1)?.command === storedCheck && checks.at(-1)?.exitCode === 0)) };
       d.joins[node.id] = plain(state);
       markDone(d, node.id, joinSummary(state), validated.files, materialization);
     }, ctx);
@@ -4827,7 +4872,7 @@ Do the work now.`;
     }, ctx);
     const message = graphPrMessage({ graph, node, patch: review.patch, base: refs.base, head: refs.head,
       approval: runSettings().mergeNeedsApproval, summaries: (await upstreamHandoffs(graph, nodeId)).handoffs,
-      history: rec.reviewHistory });
+      history: rec.reviewHistory.map((r) => ({ ...r, details: redactKnownSecretValues(r.details) })) });
     await startConversation(name, nodeId, runTaskId, {
       instructions: graphPrInstructions(baseNodePrompt(node, undefined, false, refsDir(name))), tools: milestoneTools,
       firstMessage: message, resumeMessage: message,
@@ -5995,7 +6040,7 @@ Do the work now.`;
           : usage && budgetSettings.tokenWarnAt > 0 && usage.totalTokens > budgetSettings.tokenWarnAt ? { budget: "warn" as const } : {}),
         subgraph: { depth: info.depth, counts } };
     }
-    return {
+    return redactKnownSecretValuesDeep({
       status: doc.status,
       ...(doc.runId ? { runId: doc.runId } : {}),
       ...(doc.startedAt ? { startedAt: doc.startedAt } : {}),
@@ -6016,7 +6061,7 @@ Do the work now.`;
       ...(doc.nodeProposals?.length ? { proposalCounts: { pending: doc.nodeProposals.filter((p) => p.status === "pending").length } } : {}),
       ...(Object.keys(doc.providerCooldowns ?? {}).filter((k) => Date.parse(doc.providerCooldowns[k]!) > Date.now()).length
         ? { providerCooldowns: Object.fromEntries(Object.entries(doc.providerCooldowns).filter(([, v]) => Date.parse(v) > Date.now())) } : {}),
-    };
+    }) as LiveRunState;
   };
 
   /**
@@ -7242,10 +7287,12 @@ Do the work now.`;
         for (const item of d.inbox) if (item.kind === "raise" && !item.resolved && item.node === target && item.to === "architect") item.to = "user";
         noticeId = `notice-${randomUUID()}`;
         noticeStatus = d.nodes[target]?.status;
-        d.inbox = [...d.inbox, {
+        // Through pushInbox, the redacting choke point: the stored notice must not carry a
+        // secret the model copied into its message (the push below is scrubbed separately).
+        pushInbox(d, {
           id: noticeId, kind: "raise", node: target, conversationId: d.nodes[target]?.conversationId ?? 0,
           taskId: null, reason: "architect-notice", text: message, resolved: false, to: "user",
-        }];
+        });
       }, ctx);
       // The inbox item landed: this is the needs-you fire point (spawn-and-forget).
       void firePushEvent(pushEvent({

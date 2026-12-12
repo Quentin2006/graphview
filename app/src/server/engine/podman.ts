@@ -578,6 +578,8 @@ export interface ExecOptions {
   onOutput?: (chunk: string, stream?: OutputStream) => void;
   cmd: string[];
   cwd?: string;
+  /** Host env file (0600, outside the repo) passed to `exec --env-file`: per-node scoping. */
+  envFile?: string;
 }
 export interface ExecResult { ok: boolean; code: number; out: string; killed: boolean }
 export interface LaneInspection {
@@ -631,8 +633,8 @@ function makeHandle(name: string, runner: CliRunner, profile: RuntimeProfile = P
   return {
     name,
     async exec(cmd, opts) {
-      // The CLI stops parsing its own options at the container name: -w must come before it.
-      const args = ["exec", ...(opts.cwd ? ["-w", opts.cwd] : []), name, ...cmd];
+      // The CLI stops parsing its own options at the container name: -w/--env-file must come before it.
+      const args = ["exec", ...(opts.envFile ? ["--env-file", opts.envFile] : []), ...(opts.cwd ? ["-w", opts.cwd] : []), name, ...cmd];
       let streamed = "";
       const result = await runner(args, {
         timeoutMs: opts.timeoutMs,

@@ -58,6 +58,8 @@ const isObj = (v: unknown): v is Record<string, unknown> =>
 
 /** Simple, safe node ids: no dots, slashes, tildes, carets or spaces. */
 export const NODE_ID_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+/** Secrets are env names: the store keys and the names a node declares. */
+export const SECRET_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /**
  * The node's kind id as written: an absent `kind` means "agent", and an extension kind keeps its
@@ -617,6 +619,15 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
           errors.push(`${w}: skills must be an array of at most 20 skill names matching ^[a-z0-9][a-z0-9-]{0,63}$`);
         } else if (new Set(n.skills).size !== n.skills.length) {
           errors.push(`${w}: skills must not contain duplicates`);
+        }
+      }
+
+      if (n.secrets !== undefined) {
+        if (kind !== "agent" && kind !== "join") errors.push(`${w}: secrets are only allowed on agent and join nodes (kind is "${kindId}")`);
+        if (!Array.isArray(n.secrets) || n.secrets.length > 32 || n.secrets.some((s: unknown) => typeof s !== "string" || !SECRET_NAME_RE.test(s))) {
+          errors.push(`${w}: secrets must be an array of at most 32 environment variable names matching ^[A-Za-z_][A-Za-z0-9_]*$`);
+        } else if (new Set(n.secrets).size !== n.secrets.length) {
+          errors.push(`${w}: secrets must not contain duplicates`);
         }
       }
 

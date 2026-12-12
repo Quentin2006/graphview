@@ -278,7 +278,7 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
     const pr = !inDiff && n.kind === "milestone" ? live?.graphPr?.state : undefined;
     if (pr) items.push({ t: `PR ${pr}`, cls: `pr-tag pr-${pr}`, title: `Pull request: ${pr}` });
     const budget = inDiff ? undefined : live?.nodes[n.id]?.budget;
-    if (budget) items.push({ t: budget === "warn" ? "token budget" : "token stop", cls: `pr-tag budget-${budget}`, title: usageTitle(live?.nodes[n.id]?.usage) || undefined });
+    if (budget) items.push({ t: budget === "warn" ? "budget" : "budget stop", cls: `pr-tag budget-${budget}`, title: usageTitle(live?.nodes[n.id]?.usage) || undefined });
     return items;
   };
   const metaById = new Map(shown.nodes.map((n) => [n.id, metaOf(n)]));

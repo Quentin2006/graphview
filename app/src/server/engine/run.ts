@@ -484,8 +484,10 @@ export type RunDocState = {
   costStopLatched?: boolean;
   /** The costStopAt the latch fired at. */
   costStopLatchedAt?: number;
-  /** The Architect conversation's mirrored usage, so graph totals and budgets cover the whole graph. */
+  /** The Architect conversation's mirrored usage since this run started, so graph totals and budgets cover the whole graph. */
   architectUsage?: NodeUsage;
+  /** The Architect conversation's lifetime usage when the run first started; the mirror counts only the delta after it. */
+  architectUsageBase?: NodeUsage;
   /** Coalesced auto-replan batches (optional; older docs have none). */
   replan?: {
     /** One entry per completed node batch waiting for an Architect turn. */
@@ -656,6 +658,24 @@ export function sumNodeUsage(a: NodeUsage, b: NodeUsage): NodeUsage {
     input: a.input + b.input, output: a.output + b.output, cacheRead: a.cacheRead + b.cacheRead,
     cacheWrite: a.cacheWrite + b.cacheWrite, totalTokens: a.totalTokens + b.totalTokens, costTotal: a.costTotal + b.costTotal,
     byModel, known: a.known || b.known,
+  };
+}
+
+/** Field-wise a - b, clamped at zero: a replaced conversation can move usage backwards. */
+export function subNodeUsage(a: NodeUsage, b: NodeUsage): NodeUsage {
+  const d = (x: number, y: number) => Math.max(0, x - y);
+  const byModel: Record<string, ModelUsage> = {};
+  for (const [key, m] of Object.entries(a.byModel ?? {})) {
+    const n = b.byModel?.[key] ?? normalizeModelUsage({});
+    byModel[key] = {
+      input: d(m.input, n.input), output: d(m.output, n.output), cacheRead: d(m.cacheRead, n.cacheRead),
+      cacheWrite: d(m.cacheWrite, n.cacheWrite), totalTokens: d(m.totalTokens, n.totalTokens), costTotal: d(m.costTotal, n.costTotal),
+    };
+  }
+  return {
+    input: d(a.input, b.input), output: d(a.output, b.output), cacheRead: d(a.cacheRead, b.cacheRead),
+    cacheWrite: d(a.cacheWrite, b.cacheWrite), totalTokens: d(a.totalTokens, b.totalTokens), costTotal: d(a.costTotal, b.costTotal),
+    byModel, known: a.known,
   };
 }
 
@@ -845,8 +865,9 @@ export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, pr
       ?? (Number(/\(limit (\d+)\)/.exec((doc.notes ?? []).find((n) => n.startsWith("Token budget stop reached:")) ?? "")?.[1]) || undefined),
     costStopLatched: doc.costStopLatched ?? (doc.notes ?? []).some((n) => n.startsWith("Cost budget stop reached:")),
     costStopLatchedAt: doc.costStopLatchedAt
-      ?? (Number(/\(limit ([\d.]+)\)/.exec((doc.notes ?? []).find((n) => n.startsWith("Cost budget stop reached:")) ?? "")?.[1]) || undefined),
+      ?? (Number(/\(limit \$([\d.]+)\)/.exec((doc.notes ?? []).find((n) => n.startsWith("Cost budget stop reached:")) ?? "")?.[1]) || undefined),
     architectUsage: doc.architectUsage ? normalizeNodeUsage(doc.architectUsage) : undefined,
+    architectUsageBase: doc.architectUsageBase ? normalizeNodeUsage(doc.architectUsageBase) : undefined,
     replan: doc.replan ? {
       pending: doc.replan.pending ?? [],
       active: doc.replan.active ?? null,
@@ -5003,18 +5024,30 @@ Do the work now.`;
     }, ctx);
   };
 
-  /** Mirror the Architect conversation's usage onto the run doc, so graph totals and budgets cover it. */
-  const refreshArchitectUsage = async (name: string): Promise<void> => {
+  /** The Architect conversation id for this graph, or null when the Architect never ran. */
+  const architectConversation = async (name: string): Promise<number | null> => {
     const meta = await readJson<{ conversationId?: unknown }>(join(projectDataDir(projectDir), "graphs", name, "architect.json")).catch(() => null);
-    const conv = typeof meta?.conversationId === "number" ? meta.conversationId : null;
+    return typeof meta?.conversationId === "number" ? meta.conversationId : null;
+  };
+
+  /** The Architect conversation's lifetime usage, or undefined when it has none yet. */
+  const architectLifetimeUsage = async (name: string): Promise<NodeUsage | undefined> => {
+    const conv = await architectConversation(name);
+    return conv === null ? undefined : snapshotConversationUsage(conv);
+  };
+
+  /** Mirror the Architect conversation's usage since run start onto the run doc, so graph totals and budgets cover it. */
+  const refreshArchitectUsage = async (name: string): Promise<void> => {
+    const conv = await architectConversation(name);
     if (conv === null) return;
     const current = await snapshotConversationUsage(conv);
     const doc = await readRun(name);
     if (!doc) return;
-    if (doc.architectUsage && JSON.stringify(normalizeNodeUsage(doc.architectUsage)) === JSON.stringify(current)) return;
+    const delta = subNodeUsage(current, normalizeNodeUsage(doc.architectUsageBase));
+    if (doc.architectUsage && JSON.stringify(normalizeNodeUsage(doc.architectUsage)) === JSON.stringify(delta)) return;
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
-      d.architectUsage = current;
+      d.architectUsage = delta;
     }, ctx);
   };
 
@@ -5703,6 +5736,9 @@ Do the work now.`;
   }
 
   async function createRunTask(name: string): Promise<boolean> {
+    // The Architect conversation survives reset/reopen, so record its lifetime usage at run start
+    // and mirror only the delta: a budget applies to this run, not to earlier Architect spend.
+    const architectBase = await architectLifetimeUsage(name);
     const created = await harness.commit(async (tx) => {
       const doc = await runDoc(tx, name);
       // A run that finished between the caller's check and this commit must not leave `finished`
@@ -5715,6 +5751,10 @@ Do the work now.`;
       if (doc.runId === null) {
         doc.runId = randomUUID();
         doc.startedAt ??= new Date().toISOString();
+      }
+      if (!doc.architectUsageBase && architectBase) {
+        doc.architectUsageBase = architectBase;
+        doc.architectUsage = emptyNodeUsage();
       }
       doc.status = "running";
       // Expired cooldowns are history; keep only ones still in force.
@@ -5825,7 +5865,7 @@ Do the work now.`;
       || (doc.costStopLatched && budgetSettings.costStopAt > 0 && doc.costStopLatchedAt === budgetSettings.costStopAt);
     const graphBudget = budgetLevel(graphUsage, budgetSettings, latchedStop);
     const viewNodes: LiveRunState["nodes"] = Object.fromEntries(Object.entries(doc.nodes).map(([id, r]) => {
-      const j = doc.joins[id]; const usage = recUsageView(r);
+      const j = doc.joins[id]; const usage = recUsageView(r); const level = budgetLevel(usage, budgetSettings);
       return [id, { status: r.status, conversationId: r.conversationId, ...(r.startedAt ? { startedAt: r.startedAt } : {}),
         ...(r.segments.length ? { segments: r.segments } : {}), ...(r.segmentsTruncated ? { segmentsTruncated: true } : {}),
         finishedAt: r.finishedAt ?? undefined, summary: r.summary ?? undefined,
@@ -5846,7 +5886,7 @@ Do the work now.`;
         ...(r.specFp ? { specFp: r.specFp } : {}), ...(r.inputFp ? { inputFp: r.inputFp } : {}), ...(r.outputFp ? { outputFp: r.outputFp } : {}),
         ...(r.cacheState === "materialized" ? { cached: true } : {}), ...(r.staleReasons?.length ? { staleReasons: r.staleReasons } : {}),
         ...(r.origin ? { origin: r.origin } : {}), ...(usage ? { usage } : {}),
-        ...(budgetLevel(usage, budgetSettings) === "warn" ? { budget: "warn" as const } : {}),
+        ...(level ? { budget: level } : {}),
       }];
     }));
     for (const [id, info] of Object.entries(doc.subgraphs ?? {})) {

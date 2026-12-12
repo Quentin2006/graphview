@@ -12,7 +12,7 @@ import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
-import { emptyNodeUsage, budgetLevel, costStopNote, graphNodeUsage, normalizeRunDoc, RunDoc, tokenStopNote } from "./run.ts";
+import { emptyNodeUsage, budgetLevel, costStopNote, graphNodeUsage, normalizeRunDoc, RunDoc, subNodeUsage, tokenStopNote } from "./run.ts";
 import { setRunSettings, runSettings } from "./settings.ts";
 import { projectDataDir } from "./paths.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
@@ -130,6 +130,20 @@ describe("token usage mirror", () => {
     expect(budgetLevel(null, limits)).toBeUndefined();
   });
 
+  it("derives the cost latch limit from a stop note written before the flag existed", () => {
+    const doc = normalizeRunDoc({ notes: [costStopNote(12.345, 10)] }, "/home/user");
+    expect(doc!.costStopLatched).toBe(true);
+    expect(doc!.costStopLatchedAt).toBe(10);
+  });
+
+  it("counts only the Architect usage after the run's baseline", () => {
+    const base = { ...emptyNodeUsage(), known: true, totalTokens: 20, costTotal: 2 };
+    const current = { ...emptyNodeUsage(), known: true, totalTokens: 35, costTotal: 3.5 };
+    expect(subNodeUsage(current, base)).toMatchObject({ totalTokens: 15, costTotal: 1.5, known: true });
+    // A replaced conversation can read lower than the baseline; counters never go negative.
+    expect(subNodeUsage(base, current)).toMatchObject({ totalTokens: 0, costTotal: 0 });
+  });
+
   it("graph totals include the Architect conversation", () => {
     const doc = normalizeRunDoc({
       nodes: { a: { status: "done", usage: { ...emptyNodeUsage(), known: true, totalTokens: 10, costTotal: 1 } } as any },
@@ -140,7 +154,7 @@ describe("token usage mirror", () => {
     expect(graphNodeUsage(normalizeRunDoc({ nodes: doc!.nodes })!)).toMatchObject({ totalTokens: 10, costTotal: 1 });
   });
 
-  it("mirrors the Architect conversation into the graph usage", async () => {
+  it("excludes Architect spend from before the run from the graph usage", async () => {
     await setup(graphOf([agent("a", "WRITE result.txt|ok; SUBMIT", ["result.txt"])]));
     const architectId = await engine!.createArchitect({ graphName: "g", model: faux.model });
     const metaDir = join(projectDataDir(dir), "graphs", "g");
@@ -154,7 +168,8 @@ describe("token usage mirror", () => {
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     const done = await waitDone("g");
     expect(done.nodes.a.status).toBe("done");
-    expect(done.usage!.totalTokens).toBeGreaterThan(done.nodes.a.usage!.totalTokens);
+    // The Architect turn happened before the run: its spend is the baseline, not part of this run's envelope.
+    expect(done.usage!.totalTokens).toBe(done.nodes.a.usage!.totalTokens);
   }, 60_000);
 
   it("mirrors nonzero faux usage onto the done node and the graph totals", async () => {
@@ -216,6 +231,7 @@ describe("token usage mirror", () => {
     });
     expect(paused.nodes.a.status).toBe("done");
     expect(paused.nodes.a.usage!.totalTokens).toBeGreaterThan(1);
+    expect(paused.nodes.a.budget).toBe("stop");
     expect(paused.nodes.b.status).toBe("waiting");
     expect(paused.budget).toBe("stop");
     expect(paused.notes?.some((n) => n.startsWith("Token budget stop reached:") && /aborted/.test(n))).toBe(true);

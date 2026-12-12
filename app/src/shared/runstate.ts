@@ -242,7 +242,7 @@ export interface LiveRunState {
   previousStatus?: GraphStatus;
   /** What the Architect did to this run, oldest first. */
   actions?: ArchitectAction[];
-  /** Token usage summed across all nodes (Architect conversations are not counted in v1). */
+  /** Token, cache and cost usage summed across all nodes, subgraphs and the Architect conversation. */
   usage?: NodeUsage;
   /** Graph budget: warn past tokenWarnAt/costWarnAt, stop past tokenStopAt/costStopAt (0 = off). */
   budget?: "warn" | "stop";

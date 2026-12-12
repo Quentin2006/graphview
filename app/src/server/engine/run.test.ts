@@ -420,11 +420,13 @@ const end = () => { fs.appendFileSync(log, 'AEND ' + process.pid + '\\n'); proce
 process.on('SIGTERM', () => setTimeout(end, 3000));
 setTimeout(end, 30000);
 `);
+    // Probe the exact pid A logged, not a process-name count: parallel test files run the same script.
     writeFileSync(join(dir, "bcheck.js"), `const fs = require('fs');
-const cp = require('child_process');
-let n = 0;
-try { n = Number(cp.execSync("ps -eo args | grep -c '[l]ongcheck.js' || true").toString().trim()) || 0; } catch {}
-fs.appendFileSync(process.env.GV_CHECK_LOG, 'BSTART ' + process.pid + ' ' + n + '\\n');
+const log = process.env.GV_CHECK_LOG;
+const pid = Number((/^ASTART (\\d+)$/m.exec(fs.readFileSync(log, 'utf8')) ?? [])[1]);
+let alive = 0;
+try { process.kill(pid, 0); alive = 1; } catch {}
+fs.appendFileSync(log, 'BSTART ' + process.pid + ' ' + alive + '\\n');
 `);
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     await until("A's check to start", () => readFileSync(process.env.GV_CHECK_LOG!, "utf8").includes("ASTART"), 30_000);

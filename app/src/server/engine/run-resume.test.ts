@@ -463,6 +463,35 @@ describe("node conversation resume", () => {
     expect(done.nodes.a.modelSwitches).toHaveLength(1);
   }, 60_000);
 
+  it("A3: the per-provider breaker keys a kept conversation on its switched model, not the chain primary", async () => {
+    const { fallback } = await chainSetup();
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const switched = await untilSwitched();
+    const id = switched.nodes.a.conversationId!;
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200);
+    // The kept conversation now runs on the fallback; cool the fallback provider down.
+    // (Pause clears cooldowns, so inject this one directly into the paused run doc,
+    // with no engine owning the doc, then reopen the engine.)
+    await engine!.close();
+    await withRunDoc("g", (doc: any) => {
+      doc.providerCooldowns = { [fallback]: new Date(Date.now() + 30_000).toISOString() };
+    });
+    engine = await createEngine({ projectDir: dir, dataDir, models: flaky.models, onPropose: async () => ({ ok: true, text: "stub" }) });
+    app = createApp({ projectDir: dir, engine, defaultModel: flaky.model });
+    expect((await view("g"))!.providerCooldowns).toEqual({ [fallback]: expect.any(String) });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await sleep(2_000); // a breaker keyed on the primary would have started the node by now
+    const held = (await view("g"))!;
+    expect(held.nodes.a.status).toBe("waiting");
+    expect(held.nodes.a.conversationId).toBe(id);
+    expect((await post("/api/graphs/g/run/pause")).status).toBe(200); // pause drops the cooldown
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.a.status).toBe("done");
+    expect(done.nodes.a.conversationId).toBe(id);
+    expect(done.nodes.a.model).toBe(fallback);
+  }, 60_000);
+
   it("A3: a Pause between the switch commit and configure rolls the switch back off the record", async () => {
     process.env.GV_TEST_SWITCH_HOLD_MS = "3000";
     const { primary, fallback } = await chainSetup("WRITE result.txt|ok; SUBMIT");

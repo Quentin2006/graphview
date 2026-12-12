@@ -5731,8 +5731,18 @@ Do the work now.`;
           if (previous.rewinding && rewindingInFlight.has(`${name}/${node.id}`)) continue;
           // Per-provider circuit breaker: a node on a cooling-down provider/model waits; others start normally.
           if (LLM_KINDS.has(nodeKind(node)) && Object.keys(afterFails.providerCooldowns ?? {}).length) {
-            const model = await resolveModelFor(node, graph).catch(() => null);
-            const key = model && typeof model !== "string" ? formatModel(model) : null;
+            // A kept conversation runs on its switched model, not the chain primary: key on
+            // conversationModel (or the chain entry at modelChainIndex for older records).
+            let key: string | null = null;
+            if (previous.conversationId !== null && previous.conversationModel) key = previous.conversationModel;
+            else if (previous.conversationId !== null) {
+              const chain = await resolveModelChainFor(node, graph).catch(() => null);
+              if (Array.isArray(chain) && chain.length) key = formatModel(chain[Math.min(previous.modelChainIndex ?? 0, chain.length - 1)]!);
+            }
+            if (!key) {
+              const model = await resolveModelFor(node, graph).catch(() => null);
+              key = model && typeof model !== "string" ? formatModel(model) : null;
+            }
             const until = key ? afterFails.providerCooldowns[key] : undefined;
             if (until && Date.parse(until) > Date.now()) continue;
           }

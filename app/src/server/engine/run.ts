@@ -3375,7 +3375,7 @@ export function createRunEngine(opts: RunEngineOptions): {
           const deny = hookDenyReason(await fireHooks(projectDir, "tool_pre", {
             event: "tool_pre", graph: where.graph, node: where.node, tool: call.name,
             input: (call.arguments ?? {}) as Record<string, unknown>, attempt: rec.attempt, ...checkExtra,
-          }));
+          }, notifyStore));
           return deny ? { block: `Blocked by a tool_pre hook: ${deny}` } : undefined;
         },
         afterTool: async (call, _result, api, context) => {

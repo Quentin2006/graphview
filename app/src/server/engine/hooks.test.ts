@@ -71,6 +71,32 @@ describe("extended lifecycle hooks", () => {
     }
   });
 
+  it("redacts +-encoded, double-JSON-escaped and base64-substring echoes of a header secret", async () => {
+    const secret = 't3"st\\secret value';
+    const user = `user:${secret}`;
+    const forms = {
+      plusEncoded: new URLSearchParams([["x", secret]]).toString().slice(2),
+      doubleJson: JSON.stringify(JSON.stringify(secret)).slice(2, -2),
+      basicAuth: Buffer.from(user).toString("base64"),
+    };
+    const server = createServer((req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ decision: "deny", reason: [forms.plusEncoded, forms.doubleJson, forms.basicAuth].join(" ") }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("missing test server address");
+      const dir = project({ events: { tool_pre: [{ url: `http://127.0.0.1:${address.port}/`, headers: { authorization: { secret: "hook-token" } } }] } });
+      const results = await fireHooks(dir, "tool_pre", { event: "tool_pre" }, { read: async () => ({ type: "api_key" as const, key: secret }) });
+      const deny = results[0]?.deny ?? "";
+      for (const form of Object.values(forms)) expect(deny).not.toContain(form);
+      expect(deny.match(/\[redacted\]/g)).toHaveLength(3);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it("drops header names and values carrying control characters", async () => {
     const dir = project({ events: { tool_pre: [{ url: "https://example.invalid/hook", headers: {
       "x-good": "fine",

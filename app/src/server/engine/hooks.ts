@@ -42,18 +42,47 @@ const tail = (s: string, cap = CAPTURE_CAP): string => (s.length > cap ? s.slice
 const HEADER_VALUE_CTL = /[\u0000-\u0008\u000A-\u001F\u007F]/;
 const headerValueOk = (v: string): boolean => !HEADER_VALUE_CTL.test(v);
 
-/** Replace a secret and the encodings it commonly comes back in. */
+/** Base64 chars fully determined by `bytes` when it sits at byte offset `align` in a larger buffer (Basic auth, etc.). */
+function base64Core(bytes: Buffer, align: number): string {
+  const encoded = Buffer.concat([Buffer.alloc(align), bytes]).toString("base64");
+  const start = Math.ceil((8 * align) / 6);
+  const end = Math.floor((8 * (align + bytes.length)) / 6);
+  return encoded.slice(start, end);
+}
+
+/** A secret plus the encodings it commonly comes back in, composed up to twice (double JSON, base64 inside a larger string...). */
+function secretForms(secret: string): string[] {
+  const forms = new Set<string>([secret]);
+  let frontier = [secret];
+  for (let depth = 0; depth < 2; depth++) {
+    const next = new Set<string>();
+    for (const s of frontier) {
+      const bytes = Buffer.from(s, "utf8");
+      const params = new URLSearchParams([["x", s]]);
+      const uri = encodeURIComponent(s);
+      const form = params.toString().slice(2); // form encoding: space comes back as "+"
+      const lowerHex = (v: string): string => v.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase());
+      const candidates = [
+        JSON.stringify(s).slice(1, -1), uri, lowerHex(uri), form, lowerHex(form),
+        bytes.toString("base64"), bytes.toString("base64url"),
+        ...[0, 1, 2].flatMap((align) => {
+          const core = base64Core(bytes, align);
+          return [core, core.replace(/\+/g, "-").replace(/\//g, "_")];
+        }),
+      ];
+      for (const c of candidates) if (c.length >= 4 && !forms.has(c)) { forms.add(c); next.add(c); }
+    }
+    frontier = [...next];
+  }
+  return [...forms].sort((a, b) => b.length - a.length);
+}
+
+/** Replace a secret and the encodings it commonly comes back in (longest form first, so nested encodings win). */
 function redactSecrets(text: string, secrets: string[]): string {
   let out = text;
   for (const secret of secrets) {
     if (!secret) continue;
-    const forms = new Set([
-      secret, JSON.stringify(secret).slice(1, -1), encodeURIComponent(secret),
-      Buffer.from(secret, "utf8").toString("base64"), Buffer.from(secret, "utf8").toString("base64url"),
-    ]);
-    for (const form of [...forms].sort((a, b) => b.length - a.length)) {
-      if (form) out = out.split(form).join("[redacted]");
-    }
+    for (const form of secretForms(secret)) out = out.split(form).join("[redacted]");
   }
   return out;
 }

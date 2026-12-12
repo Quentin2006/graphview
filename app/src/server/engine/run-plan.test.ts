@@ -75,16 +75,23 @@ describe("plan-first nodes", () => {
     expect((await f.view())?.nodes.a?.planApproved).toBe(true);
 
     expect((await f.post("/run/pause")).status).toBe(200);
+    // A second valid model on the same provider: the node's resolved model changes, so the
+    // conversation is discarded for a model change (not because the model is unavailable).
+    const provider = f.models.getProvider("faux")!;
+    const base = provider.getModels()[0]!;
+    const twoModels = () => [base, { ...base, id: "faux-2" }];
+    f.models.setProvider({ ...provider, getModels: twoModels, getAllModels: twoModels } as typeof provider);
     const path = join(f.repo, ".graph", "delivery", "graph.json");
     const graph = JSON.parse(readFileSync(path, "utf8"));
-    graph.nodes[0].model = "faux/not-a-model";
+    graph.nodes[0].model = "faux/faux-2";
     writeFileSync(path, JSON.stringify(graph));
     expect((await f.post("/run")).status).toBe(200);
-    await f.done();
 
-    const view = await f.view();
-    expect(view?.nodes.a?.plan).toBeUndefined();
-    expect(view?.nodes.a?.planApproved).toBeUndefined();
+    // The fresh conversation replays the plan directive: a new question proves the node is alive
+    // on the new model, and the old approval is gone.
+    const replanned = await f.inbox("a", "question", plan.id);
+    expect((await f.view())?.nodes.a?.planApproved).toBeFalsy();
+    expect(replanned.text).toContain("ship it");
   }, 60_000);
 
   it("submit_plan trusts the run record when the graph no longer says plan-first", async () => {

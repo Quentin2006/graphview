@@ -58,7 +58,7 @@ export function deliveryFixture(graph: Graph, built = directiveModels()) {
     ...(body === undefined ? {} : { body: JSON.stringify(body), headers: { "content-type": "application/json" } }) });
   const view = async () => (await active!.run.runView(graph.name))!;
   return {
-    root, repo, dataDir, graph, git, podman, close, view, post, branch: `gv/${graph.name}/main`,
+    root, repo, dataDir, graph, git, podman, close, view, post, branch: `gv/${graph.name}/main`, models: built.models,
     get engine() { return active!; },
     async open(extra: Partial<EngineOptions> = {}) {
       active = await createEngine({ projectDir: repo, dataDir, models: built.models, onPropose: async () => ({ ok: true, text: "stub" }), ...extra });

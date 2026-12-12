@@ -1494,7 +1494,7 @@ export function App() {
       else if (st === "done") doneRows.push(row("done", ""));
     }
   }
-  const skillCount = data?.skillProposals?.length ?? 0;
+  const skillCount = (data?.skillProposals?.length ?? 0) + (data?.knowledgeProposals?.length ?? 0);
   const proposalWarnings = graphDiff ? graphAccessFlags(graphDiff).filter((f) => f.severity === "warning").length : 0;
   const proposalRows: ActivityRow[] = graph && proposal ? [{
     key: "proposal", group: "proposal", title: `Architect proposal v${proposal.graph.version}`,
@@ -1502,7 +1502,7 @@ export function App() {
     selected: sel.type === "architect", onClick: () => { select({ type: "architect" }); if (graphDiff) setCanvasMode("proposed"); },
   }] : [];
   if (skillCount) proposalRows.push({
-    key: "skill-proposals", group: "proposal", title: "Skill proposals",
+    key: "skill-proposals", group: "proposal", title: "Skill and knowledge proposals",
     text: `${skillCount} waiting on you: review in Architect`, badge: skillCount,
     selected: sel.type === "architect", onClick: () => select({ type: "architect" }),
   });
@@ -1525,7 +1525,7 @@ export function App() {
           maxAttemptRaises: g.legacy || data.legacy ? [] : maxAttemptRaiseIds(live),
           userItems: g.legacy || data.legacy ? [] : live.inbox.filter(needsUser).map((i) => ({ id: i.id, node: i.node, reason: i.reason, text: i.text })),
           actions: (live.actions ?? []).slice(-10).map((a) => ({ id: a.id, tool: a.tool, title: a.title, reasoning: a.reasoning })),
-          needYou: g.legacy || data.legacy ? 0 : countRunAttention(live) + (data.proposal ? 1 : 0) + (data.skillProposals?.length ?? 0),
+          needYou: g.legacy || data.legacy ? 0 : countRunAttention(live) + (data.proposal ? 1 : 0) + (data.skillProposals?.length ?? 0) + (data.knowledgeProposals?.length ?? 0),
         };
       });
     }
@@ -2068,6 +2068,7 @@ export function App() {
             graphKey={curKey ?? undefined} hidden={activeTab !== "chat"}
             actions={effLive?.actions ?? []} raises={inbox.filter((i) => i.kind === "raise" && i.to === "architect")}
             skillProposals={data.skillProposals ?? []}
+            knowledgeProposals={data.knowledgeProposals ?? []}
             hasArchitect={data.architect !== false} architectModel={data.architectModel || graph.defaultModel}
             referencedNodes={referencedIds.flatMap((id) => { const n = graph.nodes.find((x) => x.id === id); return n ? [{ id: n.id, title: n.title }] : []; })}
             onRemoveReferenced={(id) => setRefsState((prev) => ({ ...prev, ids: prev.ids.filter((x) => x !== id) }))}

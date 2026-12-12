@@ -31,7 +31,7 @@ It is standalone: it never reads `~/.pi`, and keeps its own credentials, setting
   - **Steering.** A message sent while an agent is busy is queued (shown dimmed) for its next turn. The Architect and *running* nodes accept this; a node that is not running does not.
   - **Screenshots.** Paste, drag or attach images in the Architect chat (png, jpeg, webp or gif; by default up to 5 per message, 8 MB each — both limits are in Settings → Run limits) for vision models.
   - **Navigation.** Projects and graphs in a sidebar with an Activity list (failed first, then running, then a collapsed done list). Finished graphs sort to the very bottom, dimmed, and their menu offers Reopen/Reset instead of Finish. Cmd/Ctrl+B collapses the sidebar. The right panel is resizable.
-  - **Top bar and Settings.** The top bar shows `project / graph name` and run controls. **Settings** covers Models (provider sign-in, accounts and custom endpoints), Run limits, Runtime & Git (Podman status/setup and the PR backend), Skills, Automations, and Appearance. Model-list refresh documentation refers to a client cache reload unless a server refresh endpoint is explicitly available.
+  - **Top bar and Settings.** The top bar shows `project / graph name` and run controls. **Settings** covers Models (provider sign-in, accounts and custom endpoints), Run limits, Runtime & Git (Podman status/setup and the PR backend), Skills, Knowledge, Automations, and Appearance. Model-list refresh documentation refers to a client cache reload unless a server refresh endpoint is explicitly available.
   - **Notifications.** Optional (bell in the sidebar footer): browser notifications and a tab-title badge when a graph needs you, fails or finishes, also from a background tab.
 
 ## Containers, branches and review
@@ -148,6 +148,7 @@ Check commands run in their own process groups. Pause, timeout and normal server
 - `docs/schemas/graph.schema.json` / `docs/schemas/hooks.schema.json` — JSON Schemas (draft 2020-12) for `graph.json` and `.graph/hooks.json`, for editor autocomplete via the `$schema` field
 - `docs/container-isolation.md` — the container/branch/PR specification, including verified implementation deviations
 - `docs/skills.md` — reusable instructions: SKILL.md format, global/project skills, read-only `.agents/skills`, defaults, per-node skills and proposal diffs
+- `docs/knowledge.md` — project knowledge and the constitution: approved rules and facts injected into every Architect prompt and node, Architect proposals, and importing AGENTS.md/CLAUDE.md
 - `docs/plan.md` — the current MVP plan and the original design notes
 - `v1-full` — git tag with the old, full v1
 

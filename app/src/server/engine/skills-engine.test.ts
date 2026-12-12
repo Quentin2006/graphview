@@ -10,6 +10,9 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 import { createEngine, type Engine } from "./engine.ts";
 import { createProposeHandler, createProposeSkillHandler, writeArchitect } from "../architect.ts";
 import { SkillStore } from "../skills.ts";
+import { KnowledgeStore } from "../knowledge.ts";
+import { createProposeKnowledgeHandler } from "../architect.ts";
+import type { KnowledgeProposal } from "../../shared/knowledge.ts";
 import type { Graph } from "../../shared/types.ts";
 
 const textOf = (c: unknown): string => typeof c === "string" ? c
@@ -291,4 +294,53 @@ describe("Architect skill tools", () => {
     const userIdx = all.findIndex((x) => x.kind === "user" && String(x.text).includes("@review"));
     expect(userIdx).toBeGreaterThan(all.findIndex((x) => x === note));
   }, 60_000);
+});
+
+describe("project knowledge in conversations", () => {
+  it("puts approved rules and facts in the Architect prompt and in every node's instructions", async () => {
+    const knowledge = new KnowledgeStore({ dir: dataDir });
+    await knowledge.save({ kind: "fact", title: "Test runner", body: "Tests run with vitest." });
+    await knowledge.save({ kind: "constitution", title: "No emojis", body: "Never use emojis in code." });
+    const { models, model } = modelsFor([{ name: "propose_knowledge", args: { kind: "constitution", title: "Use tabs", body: "Indent with tabs." } }]);
+    const ref = `${model.provider}/${model.modelId}`;
+    const graphName = "knowledge-graph";
+    const g = graph(ref, [node("agent", "PLAIN_NODE")]);
+    g.name = graphName;
+    execFileSync("git", ["init", "-q"], { cwd: projectDir });
+    mkdirSync(join(projectDir, ".graph", graphName), { recursive: true });
+    writeFileSync(join(projectDir, ".graph", graphName, "graph.json"), JSON.stringify(g));
+    engine = await createEngine({
+      projectDir, models, knowledge, onPropose: async () => ({ ok: true, text: "stub" }),
+      onProposeKnowledge: createProposeKnowledgeHandler(projectDir, knowledge),
+      graphOfConversation: async () => graphName,
+    });
+    const architectId = await engine.createArchitect({ graphName, model });
+    await writeArchitect(projectDir, graphName, { conversationId: architectId, goal: "knowledge", model: ref });
+    await engine.sendMessage(architectId, "propose a rule");
+    let proposals: KnowledgeProposal[] = [];
+    for (let i = 0; i < 400; i++) {
+      proposals = await knowledge.listProposals(projectDir, graphName);
+      if (proposals.length) break;
+      await sleep(50);
+    }
+    // The Architect proposed, the entry is not saved without approval.
+    expect(proposals.map((p) => p.entry.title)).toEqual(["Use tabs"]);
+    expect(await knowledge.get("use-tabs")).toBeUndefined();
+    const archSystem = capturedSystems.find((s) => s.includes("You are the Architect")) ?? "";
+    expect(archSystem).toContain("# Project knowledge (approved by the user)");
+    expect(archSystem).toContain("Rule: No emojis");
+    expect(archSystem).toContain("Fact: Test runner");
+    expect(archSystem.indexOf("Rule: No emojis")).toBeLessThan(archSystem.indexOf("Fact: Test runner"));
+
+    expect(await engine.run.startRun(graphName)).toEqual({ ok: true });
+    for (let i = 0; i < 400; i++) {
+      const v = await engine.run.runView(graphName);
+      if (v?.status === "done" || v?.status === "attention") break;
+      await sleep(50);
+    }
+    const nodeSystem = capturedSystems.find((s) => s.includes("PLAIN_NODE")) ?? "";
+    expect(nodeSystem).toContain("# Project knowledge (approved by the user)");
+    expect(nodeSystem).toContain("Never use emojis in code.");
+    expect(nodeSystem).toContain("Tests run with vitest.");
+  }, 90_000);
 });

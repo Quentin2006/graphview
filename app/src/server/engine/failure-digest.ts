@@ -7,6 +7,7 @@ import { redactSecrets } from "../export.ts";
 export const FAILURE_DIGEST_MAX_CHARS = 2_000;
 const CHECK_TAIL_MAX_CHARS = 1_200;
 const ERROR_MAX_CHARS = 240;
+const FILE_MAX_CHARS = 120;
 const MAX_FILES = 12;
 const MAX_ERRORS = 3;
 
@@ -71,7 +72,7 @@ export interface FailureDigestInput {
 export function buildFailureDigest(input: FailureDigestInput): string {
   const lines = [`Previous attempt${input.attempt ? ` ${input.attempt}${input.maxAttempts ? `/${input.maxAttempts}` : ""}` : ""} failed: ${input.failureClass}`];
   if (input.checkFailures) lines.push(`check failures: ${input.checkFailures}${input.noProgressChecks ? ` (${input.noProgressChecks} with no file changes)` : ""}`);
-  const files = [...new Set((input.files ?? []).map((f) => f.trim()).filter(Boolean))].slice(0, MAX_FILES);
+  const files = [...new Set((input.files ?? []).map((f) => tailCap(redact(f.trim()), FILE_MAX_CHARS)).filter(Boolean))].slice(0, MAX_FILES);
   if (files.length) lines.push(`files touched (${files.length}): ${files.join(", ")}`);
   const why = tailCap(redact(input.why ?? ""), CHECK_TAIL_MAX_CHARS).trim();
   if (why) lines.push("last failing output (tail):", why);

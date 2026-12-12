@@ -29,6 +29,7 @@ import { outputEvidence, outputTail } from "./evidence.ts";
 import { backEdges, effectiveIsolation, flattenGraph, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
 import type { ArchitectAction, AskOption, FailureClass, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeEvidence, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
+import { FAILURE_CLASSES } from "../../shared/runstate.ts";
 import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, pushNotifyLeg, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../../shared/push.ts";
 import type { NodeOrigin, RunLineage } from "../../shared/lineage.ts";
@@ -72,7 +73,7 @@ import {
 } from "./confined.ts";
 import { projectId } from "./paths.ts";
 import { raise, type RaiseKind } from "./raise.ts";
-import { buildFailureDigest, classifyFailure } from "./failure-digest.ts";
+import { buildFailureDigest, classifyFailure, FAILURE_DIGEST_MAX_CHARS } from "./failure-digest.ts";
 import { fireHooks, hookDenyReason, hookOutputText, type HookEvent } from "./hooks.ts";
 import { analyzeLanes } from "../../shared/lanes.ts";
 import { fakeGh as fakeGhFactory, fakePodman as fakePodmanFactory } from "../testing/fakeruntime.ts";
@@ -721,6 +722,10 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
   const r = rec ?? {};
   const status = r.status ?? "waiting";
   const kind = r.kind && NODE_KINDS.has(r.kind) ? r.kind : "agent";
+  // Stored triage fields are untrusted (corrupt/hand-edited docs): only a known class and a bounded
+  // string digest survive, so the panel and prompt injection can never crash or run unbounded.
+  const failureClass = (FAILURE_CLASSES as readonly string[]).includes(r.failureClass ?? "") ? r.failureClass as FailureClass : null;
+  const failureDigest = typeof r.failureDigest === "string" ? r.failureDigest.slice(0, FAILURE_DIGEST_MAX_CHARS) : null;
   return {
     status,
     conversationId: r.conversationId ?? null,
@@ -730,8 +735,8 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     outputFiles: r.outputFiles ?? null,
     evidence: normalizeEvidence(r.evidence),
     failure: r.failure ?? null,
-    failureClass: r.failureClass ?? null,
-    failureDigest: r.failureDigest ?? null,
+    failureClass,
+    failureDigest,
     seq: r.seq ?? 0,
     notifyKey: r.notifyKey ?? null,
     submitted: r.submitted ?? false,
@@ -4942,6 +4947,8 @@ Do the work now.`;
     r.submitted = false;
     r.finishedAt = null;
     r.failure = null;
+    r.failureClass = null;
+    r.failureDigest = null;
     r.summary = null;
     r.outputFiles = null;
     r.evidence = null;
@@ -5722,7 +5729,7 @@ Do the work now.`;
             if (d.status !== "running" || prev?.status !== "waiting" || prev.seq !== previous.seq) return;
             d.nodes[node.id] = {
               ...prev,
-              failure: null, status: "running", submitted: false, stopped: false, seq, rewinding: false,
+              failure: null, failureClass: null, failureDigest: null, status: "running", submitted: false, stopped: false, seq, rewinding: false,
               notifyKey: `node.${node.id}.${seq}`,
               kind, workspace, workspaceDir,
               attempt: Math.max(1, prev.attempt), maxAttempts: runSettings().maxAttempts,
@@ -6482,6 +6489,8 @@ Do the work now.`;
         r.finishedAt = now;
         r.summary = "skipped: user skipped this node";
         r.failure = null;
+        r.failureClass = null;
+        r.failureDigest = null;
         for (const item of d.inbox) if (item.node === node && !item.resolved) item.resolved = true;
         // Same settle as route skipping: downstream whose incoming are all settled-dead becomes skipped.
         const statuses = Object.fromEntries(Object.entries(d.nodes).map(([id, e]) => [id, e.status]));
@@ -6692,6 +6701,8 @@ Do the work now.`;
             child.summary = null;
             child.finishedAt = null;
             child.failure = null;
+            child.failureClass = null;
+            child.failureDigest = null;
             const childFold = childFolds.get(e.to);
             if (childFold) { child.usageArchived = childFold; child.usage = childFold; }
             reuseConversation(child, null);
@@ -6749,6 +6760,8 @@ Do the work now.`;
         }
         r.commandTaskId = null;
         r.failure = null;
+        r.failureClass = null;
+        r.failureDigest = null;
         r.finishedAt = null;
         r.nextNotes = [notes, freshNote].filter(Boolean).join("\n");
         r.resumeNote = fresh ? null : notes;
@@ -6872,7 +6885,7 @@ Do the work now.`;
           r.attempt = id === node ? (r.attempt > 0 ? r.attempt + 1 : 0) : 0;
           r.checkpointStartSha = null; r.checkpointLastSha = null;
           r.lastCheckFailSha = null; r.noProgressChecks = 0; r.lastCommand = null; r.sameCommandCount = 0;
-          r.commandTaskId = null; r.failure = null; r.finishedAt = null;
+          r.commandTaskId = null; r.failure = null; r.failureClass = null; r.failureDigest = null; r.finishedAt = null;
           r.summary = null; r.outputFiles = null; r.evidence = null;
           r.nextNotes = null; r.resumeNote = null;
           clearProvenance(r);
@@ -7003,6 +7016,8 @@ Do the work now.`;
           r.lastModelError = null;
           r.commandTaskId = null;
           r.failure = null;
+          r.failureClass = null;
+          r.failureDigest = null;
           r.finishedAt = null;
           r.nextNotes = `Rewound to checkpoint before attempt ${Math.max(1, rec.attempt)}; files restored.`;
           r.resumeNote = null;

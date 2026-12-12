@@ -9,12 +9,15 @@ export function raise(run: RunDocState, nodeId: string, kind: RaiseKind, details
   if (!node) return;
   node.status = "held";
   node.failure = details;
-  // A raise that reaches here without a classified failure (merge conflict, contract, limit) gets one now;
-  // the digest is deterministic and needs no model call.
-  if (!node.failureClass) {
-    node.failureClass = classifyFailure({ why: details, lastModelError: node.lastModelError, reason: kind });
-    node.failureDigest ??= buildFailureDigest({
-      failureClass: node.failureClass, why: details, attempt: node.attempt, maxAttempts: node.maxAttempts,
+  // Recompute the class for THIS failure: a stale class/digest from an earlier, different failure must
+  // not survive under the new text. When the class matches (e.g. recordCheckFailure just built the
+  // check_failed digest, files included), keep that digest; otherwise rebuild it deterministically.
+  const failureClass = classifyFailure({ why: details, lastModelError: node.lastModelError, reason: kind });
+  const stale = node.failureClass !== failureClass;
+  if (stale) node.failureClass = failureClass;
+  if (stale || !node.failureDigest) {
+    node.failureDigest = buildFailureDigest({
+      failureClass, why: details, attempt: node.attempt, maxAttempts: node.maxAttempts,
       checkFailures: node.checkFailures, noProgressChecks: node.noProgressChecks, recentErrors: [node.lastModelError],
     });
   }

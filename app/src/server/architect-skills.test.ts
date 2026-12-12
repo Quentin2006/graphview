@@ -1,4 +1,4 @@
-// Architect-only skills: full bodies in every Architect prompt, never in node instructions.
+// Architect-only skills: listed by name in the Architect prompt, never in node instructions.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -53,7 +53,7 @@ afterEach(async () => {
   for (const d of [projectDir, configDir, dataDir]) rmSync(d, { recursive: true, force: true });
 });
 
-function modelsFor(proposals: unknown[] = []) {
+function modelsFor(proposals: unknown[] = [], architectCalls: Array<{ name: string; args: Record<string, unknown> }> = []) {
   const faux = fauxProvider();
   const models = createModels();
   models.setProvider(faux.provider);
@@ -63,6 +63,8 @@ function modelsFor(proposals: unknown[] = []) {
     capturedSystems.push(sys);
     const results = ctx.messages.filter((m) => m.role === "toolResult").length;
     if (sys.includes("You are the Architect")) {
+      const call = architectCalls[results];
+      if (call) return fauxAssistantMessage(fauxToolCall(call.name, call.args as any), { stopReason: "toolUse" });
       const proposal = proposals[results];
       return proposal
         ? fauxAssistantMessage(fauxToolCall("propose_graph", { graph: proposal as any }), { stopReason: "toolUse" })
@@ -85,17 +87,35 @@ const graph = (model: string): Graph => ({
 });
 
 describe("Architect-only skills in prompts", () => {
-  it("puts full Architect skill bodies in the Architect prompt and marks them Architect-only", () => {
+  it("lists Architect skills by name only and marks them Architect-only", () => {
     const p = architectPrompt("g", [], [
       { name: "design-guide", description: "Design guide", default: false, architect: true, scope: "global" },
       { name: "normal", description: "Normal", default: true, scope: "global" },
-    ], [{ name: "design-guide", description: "Design guide", content: "SECRET ARCHITECT BODY: use every node kind." }]);
+    ], [{ name: "design-guide", description: "Design guide" }]);
     expect(p).toContain("# Architect skills (for you only)");
-    expect(p).toContain("SECRET ARCHITECT BODY: use every node kind.");
-    expect(p).toContain("- design-guide — Design guide [Architect-only]");
+    expect(p).toContain("- design-guide — Design guide");
+    expect(p).toContain("Call load_skill with a name below before relying on one");
     expect(p).toContain("- normal — Normal [default]");
     expect(p).toContain("never put their names in a node's \"skills\" field");
   });
+
+  it("loads an Architect-only skill through the Architect's load_skill", async () => {
+    await store.save("global", skillInput("design-guide", { architect: true }));
+    const graphName = "arch-load";
+    const { models, model } = modelsFor([], [{ name: "load_skill", args: { name: "design-guide" } }]);
+    engine = await createEngine({ projectDir, models, skills: store, onPropose: async () => ({ ok: true, text: "stub" }) });
+    const id = await engine.createArchitect({ graphName, model });
+    await writeArchitect(projectDir, graphName, { conversationId: id, goal: "g", model: `${model.provider}/${model.modelId}` });
+    await engine.sendMessage(id, "read your design guide");
+    const loaded = await until("architect load_skill result", async () => {
+      const items = (await engine!.items(id)).items as any[];
+      return items.find((x) => x.kind === "tool" && x.name === "load_skill" && x.status === "done");
+    });
+    expect(loaded.result).toContain("Full design-guide instructions.");
+    const architectSystem = capturedSystems.find((s) => s.includes("You are the Architect"))!;
+    expect(architectSystem).toContain("- design-guide — Use design-guide carefully");
+    expect(architectSystem).not.toContain("Full design-guide instructions.");
+  }, 60_000);
 
   it("never includes architect skill bodies in a node's instructions or defaults", async () => {
     await store.save("global", skillInput("design-guide", { architect: true }));

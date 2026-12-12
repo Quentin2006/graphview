@@ -286,7 +286,7 @@ export class SkillStore {
     return all.filter((s) => s.default && !s.architect);
   }
 
-  /** Effective Architect-only skills with their full bodies, for the Architect's system prompt. */
+  /** Effective Architect-only skills with their full bodies (the Architect loads one with load_skill on demand). */
   async architectSkills(projectDir: string): Promise<Skill[]> {
     return (await this.listWithContent(projectDir)).filter((s) => s.architect);
   }

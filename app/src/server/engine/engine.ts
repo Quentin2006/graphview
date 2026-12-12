@@ -57,7 +57,7 @@ export interface EngineOptions {
   /** Called by the save_library_entry tool. Silently saves a reusable entry to the project library only. */
   onSaveLibraryEntry?(conversationId: number, raw: unknown): Promise<ProposeResult>;
   /** Skill store for the Architect's read-only tools and the node prompts. Optional (tests). */
-  skills?: Pick<SkillStore, "defaults" | "resolve" | "resolveWithUnknown" | "list" | "listScopeSummaries" | "get" | "listSkillProposals" | "architectSkills">;
+  skills?: Pick<SkillStore, "defaults" | "resolve" | "resolveWithUnknown" | "list" | "listScopeSummaries" | "get" | "listSkillProposals">;
   /** Library store for the Architect's read-only template/part tools and prompt catalog. Optional (tests). */
   library?: Pick<LibraryStore, "list" | "get" | "listEntries">;
   /** Graph owned by an Architect conversation, for inspect_run's scope check. Optional (tests without Architects). */
@@ -686,7 +686,8 @@ Do not write a chat reply for the user unless you need to say something that not
     async createArchitect({ graphName, model, subgraph }) {
       const available = await listAvailableModels(opts.models);
       const skills = opts.skills ? await opts.skills.list(opts.projectDir).catch(() => []) : [];
-      const architectSkills = opts.skills ? await opts.skills.architectSkills(opts.projectDir).catch(() => []) : [];
+      // Names only: Architect skill bodies load on demand with load_skill, not into every prompt.
+      const architectSkills = skills.filter((s) => s.architect).map((s) => ({ name: s.name, description: s.description }));
       const library = opts.library ? await opts.library.list(opts.projectDir).catch(() => []) : [];
       const c = await harness.createConversation(
         {

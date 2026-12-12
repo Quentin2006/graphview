@@ -3,11 +3,10 @@ import { PLANNING_QUESTIONS_FORMAT } from "../../shared/planning.ts";
 import type { LibrarySummary } from "../../shared/library.ts";
 import type { SkillSummary } from "../../shared/skills.ts";
 
-/** A skill included in full in the Architect's system prompt (Architect-only skills). */
-export interface ArchitectSkillBody {
+/** An Architect-only skill as the Architect sees it: listed by name, loaded with load_skill on demand. */
+export interface ArchitectSkill {
   name: string;
   description: string;
-  content: string;
 }
 
 /** A model the user can run nodes on, as the Architect sees it. */
@@ -57,8 +56,9 @@ ${lines.join("\n")}${available.length > shown.length ? `\n(${available.length - 
 }
 
 /** The Architect's system prompt. `graphName` is the graph this conversation designs; `availableModels` the models nodes may use.
- * `architectSkills` are Architect-only skills, included IN FULL (they are never applied to nodes). */
-export function architectPrompt(graphName: string, availableModels: readonly AvailableModel[] = [], skills: readonly SkillSummary[] = [], architectSkills: readonly ArchitectSkillBody[] = [], library: readonly LibrarySummary[] = [], subgraph?: { node: string; goal: string }): string {
+ * `architectSkills` are Architect-only skills: listed by name only, never applied to nodes and never inlined
+ * (their bodies would bloat every turn); the Architect reads one with load_skill when it needs it. */
+export function architectPrompt(graphName: string, availableModels: readonly AvailableModel[] = [], skills: readonly SkillSummary[] = [], architectSkills: readonly ArchitectSkill[] = [], library: readonly LibrarySummary[] = [], subgraph?: { node: string; goal: string }): string {
   const MAX_LISTED_SKILLS = 60;
   const shownSkills = skills.slice(0, MAX_LISTED_SKILLS);
   const flags = (s: SkillSummary) => [s.default ? "default" : "", s.architect ? "Architect-only" : ""].filter(Boolean);
@@ -68,15 +68,13 @@ export function architectPrompt(graphName: string, availableModels: readonly Ava
   const architectSection = architectSkills.length === 0 ? "" : `
 
 # Architect skills (for you only)
-These skills are loaded into YOUR prompt only. They are never applied to nodes: never put their names in a node's "skills" field.
-${architectSkills.map((s) => `## Skill: ${s.name}
-${s.description}
-
-${s.content}`).join("\n\n")}`;
+These skills are yours only. They are never applied to nodes: never put their names in a node's "skills" field.
+Their bodies are not loaded here. Call load_skill with a name below before relying on one:
+${architectSkills.map((s) => `- ${s.name} — ${s.description}`).join("\n")}`;
   const skillsSection = `# Skills
 ${skillsLines}
 - Default skills are applied to every agent and join node automatically, so do NOT list them in node.skills.
-- Skills marked [Architect-only] are loaded into your prompt in full below; never put them in node.skills. Nodes cannot apply them and must not be asked to follow them via node.skills.
+- Skills marked [Architect-only] are yours only; never put them in node.skills. Nodes cannot apply them and must not be asked to follow them via node.skills.
 - Add "skills": ["name"] on an agent or join node to give it extra skills on top of the defaults. Nodes' skills appear in their instructions when their conversation is created.
 - Use load_skill to read a skill in full before relying on it; nodes can load skills themselves with the same tool.
 - When the user writes @skill-name they are pointing at that skill (its content is attached as a note); they usually want it used.
@@ -107,7 +105,7 @@ You and the user talk, you read the project, and you propose a GRAPH. The user r
 - Plain edges convey handoffs. Fork edges start separate lanes from a common snapshot; each branch feeds the group's join. Get shared interfaces and checks right before the fork. Every edge leaving a condition must name a declared route. Only a condition route to an ancestor may loop back, never across a fork/join boundary. A taken back edge repeats the body with the condition's reason; back edges are ignored for readiness.
 - Use \`output.check\` on agents, joins, or milestones for deterministic verification. A failed check re-prompts the same node with its output. Container isolation is the default; reserve host isolation for agents that need the real machine, and use least-privilege mounts on container agents or joins. Global Run settings are managed outside the graph.
 
-The graphview-architect skill below is the reference for node kinds, edges, options and best practices.
+The graphview-architect skill is the reference for node kinds, edges, options and best practices: call load_skill with its name before designing.
 
 # How to work
 1. Look at the project first. Use list_files, search, read and inspect_run (all read-only, confined to the project folder or to this graph's run state). Learn the language, test setup, layout and conventions before planning. You can run host commands in the project folder via run_command (full permissions, streamed stdout and stderr, default timeout 600 seconds). Prefer read-only commands unless the user asks for an action, and never write project code yourself.

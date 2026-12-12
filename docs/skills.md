@@ -100,12 +100,13 @@ toggle "Use on every node" to flip this flag without editing the markdown.
 
 ## Architect skills
 
-A skill with `architect: true` is loaded **in full** into the system prompt of
-the Architect of every graph conversation, under the heading "Architect skills
-(for you only)". It is never applied to nodes: `withSkills` never adds it, it
-cannot be a default skill, and putting its name in a node's `skills` field is a
-validation error when the Architect proposes a graph. The Architect can still
-read it with `load_skill`, and Settings marks it with an **Architect** pill.
+A skill with `architect: true` is listed by name and description in the system
+prompt of the Architect of every graph conversation, under the heading "Architect
+skills (for you only)"; its full instructions are loaded on demand with the
+Architect's `load_skill` tool, so they do not weigh on every turn. It is never
+applied to nodes: `withSkills` never adds it, it cannot be a default skill, and
+putting its name in a node's `skills` field is a validation error when the
+Architect proposes a graph. Settings marks it with an **Architect** pill.
 Use the "Load for the Architect" toggle in Settings → Skills; it is mutually
 exclusive with "Use on every node". Architect skills shipped by Graphview live
 in `app/skills/<name>/SKILL.md`; the first one, `graphview-architect`, documents

@@ -18,7 +18,7 @@ export interface SkillInput {
   description: string;
   /** Applied to every agent and join node of every graph. Default false. */
   default?: boolean;
-  /** Loaded in full into the Architect's prompt of every graph. Default false; mutually exclusive with default. */
+  /** Listed in the Architect's prompt and loaded on demand with load_skill. Default false; mutually exclusive with default. */
   architect?: boolean;
   /** Markdown instructions. */
   content: string;
@@ -29,7 +29,7 @@ export interface SkillSummary {
   name: string;
   description: string;
   default: boolean;
-  /** Architect-only skill: shown in the Architect's prompt, never applied to nodes. Default false. */
+  /** Architect-only skill: listed in the Architect's prompt, never applied to nodes. Default false. */
   architect?: boolean;
   scope: SkillScope;
   /** True when a project skill replaces a global skill of the same name. */

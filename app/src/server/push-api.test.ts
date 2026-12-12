@@ -41,6 +41,13 @@ describe("push input validation", () => {
     expect(await checkPushEndpoint(ENDPOINT, async () => [])).toContain("resolve");
   });
 
+  it("bounds the host length and the resolution time", async () => {
+    expect(await checkPushEndpoint(`https://${"a".repeat(250)}.example.com/x`, publicResolve)).toContain("host is too long");
+    const started = Date.now();
+    expect(await checkPushEndpoint(ENDPOINT, () => new Promise(() => {}), 10)).toContain("timed out");
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
   it("requires a 65-byte uncompressed point on P-256 and a 16-byte auth secret", () => {
     expect(checkPushKeys({ p256dh: P256DH, auth: AUTH })).toEqual({ p256dh: P256DH, auth: AUTH });
     expect(checkPushKeys({ p256dh: Buffer.alloc(65).toString("base64url"), auth: AUTH })).toContain("uncompressed");

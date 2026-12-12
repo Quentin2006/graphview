@@ -172,6 +172,8 @@ export function notifyDefault(event: PushEvent): void {
 export const MAX_PUSH_SUBSCRIPTIONS = 20;
 export const MAX_PUSH_ENDPOINT_CHARS = 2048;
 export const DEFAULT_VAPID_SUBJECT = "mailto:graphview@localhost";
+/** The configured VAPID subject, read fresh so an env change applies without regenerating keys. */
+export const vapidSubject = (): string => process.env.GRAPHVIEW_VAPID_SUBJECT ?? DEFAULT_VAPID_SUBJECT;
 const P256DH_BYTES = 65;
 const AUTH_BYTES = 16;
 const VAPID_PRIVATE_BYTES = 32;
@@ -362,12 +364,13 @@ export class PushStore {
     return this.#load();
   }
 
-  /** VAPID keys, generated and persisted once. The stored value is returned as-is (no rewrite per request). */
+  /** VAPID keys, generated and persisted once; the configured subject is refreshed when it changes. */
   async vapid(): Promise<PushVapid> {
+    const subject = vapidSubject();
     const stored = (await this.#load()).vapid;
-    if (stored) return stored;
+    if (stored?.subject === subject) return stored;
     return this.#modify((data) => {
-      data.vapid ??= { ...generateVAPIDKeys(), subject: process.env.GRAPHVIEW_VAPID_SUBJECT ?? DEFAULT_VAPID_SUBJECT };
+      data.vapid = { ...(data.vapid ?? generateVAPIDKeys()), subject };
       return data.vapid;
     });
   }
@@ -495,7 +498,7 @@ export async function sendPushEvent(event: PushEvent, opts: PushSendOptions = {}
     urgency: (event.kind === "needs-you" ? "high" : "normal") as "high" | "normal",
     // Undelivered duplicates of one event collapse in the push service.
     topic: createHash("sha256").update(event.id).digest("hex").slice(0, 16),
-    vapidDetails: data.vapid,
+    vapidDetails: { ...data.vapid, subject: vapidSubject() },
     // Bounded socket timeout: a hung push service is a transient failure, not a 135 s stall per attempt.
     timeout: opts.timeoutMs ?? DEFAULT_PUSH_TIMEOUT_MS,
   };

@@ -25,23 +25,43 @@ export type HostResolver = (host: string) => Promise<string[]>;
 const defaultResolve: HostResolver = async (host) =>
   (await lookup(host, { all: true, verbatim: true })).map((address) => address.address);
 
+/** Longest legal DNS name; longer "hosts" are rejected before any lookup. */
+export const MAX_PUSH_HOST_CHARS = 253;
+/** A resolver that hangs must not hold the subscription request open. */
+export const PUSH_RESOLVE_TIMEOUT_MS = 5_000;
+
 export { checkPushKeys };
 
 /**
  * Returns an error message, or null when the endpoint is acceptable. Beyond the structural check,
- * the host is resolved: a public-looking name that resolves to a private address is rejected too.
- * (The connection resolves again later, so this is best-effort against DNS rebinding.)
+ * the host is resolved (bounded in length and time): a public-looking name that resolves to a
+ * private address is rejected too. (The connection resolves again later, so this is best-effort
+ * against DNS rebinding.)
  */
-export async function checkPushEndpoint(endpoint: unknown, resolve: HostResolver = defaultResolve): Promise<string | null> {
+export async function checkPushEndpoint(
+  endpoint: unknown,
+  resolve: HostResolver = defaultResolve,
+  timeoutMs = PUSH_RESOLVE_TIMEOUT_MS,
+): Promise<string | null> {
   const shape = checkPushEndpointShape(endpoint);
   if (shape) return shape;
   const host = new URL(endpoint as string).hostname.replace(/^\[|\]$/g, "");
   if (isIP(host)) return null;
+  if (host.length > MAX_PUSH_HOST_CHARS) return "endpoint host is too long";
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   let addresses: string[];
   try {
-    addresses = await resolve(host);
+    addresses = await Promise.race([
+      resolve(host),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => { timedOut = true; reject(new Error("resolve timeout")); }, timeoutMs);
+      }),
+    ]);
   } catch {
-    return "endpoint host could not be resolved";
+    return timedOut ? "endpoint host resolution timed out" : "endpoint host could not be resolved";
+  } finally {
+    clearTimeout(timer);
   }
   if (addresses.length === 0) return "endpoint host could not be resolved";
   if (addresses.some(isPrivateHost)) return "endpoint must not point to a private, loopback or link-local address";

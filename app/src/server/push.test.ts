@@ -136,6 +136,21 @@ describe("PushStore (design _11 PR3)", () => {
     expect(await store.remove(sub().endpoint)).toBe(0);
   });
 
+  it("applies a changed VAPID subject without regenerating keys", async () => {
+    const { store } = await tempStore();
+    try {
+      vi.stubEnv("GRAPHVIEW_VAPID_SUBJECT", "mailto:first@localhost");
+      const first = await store.vapid();
+      expect(first.subject).toBe("mailto:first@localhost");
+      vi.stubEnv("GRAPHVIEW_VAPID_SUBJECT", "mailto:second@localhost");
+      const second = await store.vapid();
+      expect(second.subject).toBe("mailto:second@localhost");
+      expect(second.publicKey).toBe(first.publicKey);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("caps subscriptions", async () => {
     const { store } = await tempStore();
     for (let i = 0; i < MAX_PUSH_SUBSCRIPTIONS; i++) await store.add(sub(`https://push.example.com/${i}`));
@@ -253,6 +268,19 @@ describe("sendPushEvent (design _11 PR3)", () => {
     });
     expect(seenTimeouts).toEqual([1234, 1234]);
     expect(result).toEqual({ sent: 1, pruned: 0, failed: 0 });
+  });
+
+  it("uses the configured VAPID subject at send time", async () => {
+    const store = await withStore();
+    await store.add(sub("https://push.example.com/ok"));
+    const subjects: string[] = [];
+    try {
+      vi.stubEnv("GRAPHVIEW_VAPID_SUBJECT", "mailto:changed@localhost");
+      await sendPushEvent(event(), { store, send: async (_s, _p, options) => { subjects.push(options.vapidDetails.subject); } });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(subjects).toEqual(["mailto:changed@localhost"]);
   });
 
   it("is a no-op without subscriptions or VAPID keys", async () => {

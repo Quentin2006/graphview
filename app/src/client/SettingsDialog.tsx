@@ -11,6 +11,7 @@ import {
 import type { AutomationRecord, AutomationSchedule } from "../shared/automations.ts";
 import { checkAutomation } from "../shared/automations.ts";
 import { HOST_REVIEWS, MODEL_ROLES, PR_BACKENDS, RUN_NUMBER_SPECS, runSettingProblem, type RunSettings } from "../shared/settings.ts";
+import { RUNTIME_IDS, RUNTIME_LABELS, type RuntimeId } from "../shared/runtime.ts";
 import { RUN_ADVANCED_GROUPS, RUN_GROUPS, humanizeBytes, humanizeResumeDelays, mergeSavedRunSetting, parseRunInput, runFieldInfo } from "./runSettings.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
 import { useEscapeClose } from "./modalEscape.ts";
@@ -1144,6 +1145,13 @@ function ContainersTab({ settings, onSettings }: {
       <PodmanCard />
       {!settings && <div className="set-note">Loading settings…</div>}
       {settings && <>
+        <div className="set-row" id="settings-default-runtime">
+          <div className="set-row-label"><div className="set-row-name">Default agent runtime</div><div className="set-help">New and unconfigured agent nodes use Pi by default.</div></div>
+          <div className="set-row-ctl"><select aria-label="Default agent runtime" value={settings.defaultNodeRuntime ?? "pi"} disabled={!!saving}
+            onChange={(e) => void save({ defaultNodeRuntime: e.target.value as RuntimeId })}>
+            {RUNTIME_IDS.map((id) => <option key={id} value={id}>{RUNTIME_LABELS[id]}</option>)}
+          </select></div>
+        </div>
         <div className="set-row" id="settings-pr-backend" style={{ scrollMarginTop: 12 }}>
           <div className="set-row-label">
             <div className="set-row-name">PR backend</div>

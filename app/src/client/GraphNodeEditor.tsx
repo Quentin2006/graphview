@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import type { Graph, GraphEdge, GraphNode, JoinSpec } from "../shared/types.ts";
 import type { SkillSummary } from "../shared/skills.ts";
-import { nodeKind, validateGraph } from "../shared/validate.ts";
+import { nodeKind, effectiveRuntime, validateGraph } from "../shared/validate.ts";
 import { diffGraph, diffGraphAccess, type FieldChange, type GraphDiff } from "../shared/graphdiff.ts";
 import { ApiError, type ProjectApi } from "./api.ts";
 import { ModelPicker } from "./ModelPicker.tsx";
-import type { ModelOption } from "./settingsApi.ts";
+import { RUNTIME_IDS, RUNTIME_LABELS, type RuntimeId } from "../shared/runtime.ts";
+import { getSettings, type ModelOption } from "./settingsApi.ts";
 import { AccessList, EdgeChanges, FieldList } from "./ProposalDiff.tsx";
 import { kindLabel } from "./kinds.ts";
 import { accessFlags, diffCountsText } from "./proposalDiff.ts";
@@ -210,6 +211,13 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
     }).catch(() => { if (!dead) setSkillsLoaded(true); /* selected names still render below */ });
     return () => { dead = true; };
   }, [client]);
+  // The settings' default runtime is the last level of the effective runtime (node -> graph -> settings -> pi).
+  const [settingsRuntime, setSettingsRuntime] = useState<RuntimeId | undefined>();
+  useEffect(() => {
+    const ac = new AbortController();
+    getSettings(ac.signal).then((s) => setSettingsRuntime(s.defaultNodeRuntime)).catch(() => { /* keep pi */ });
+    return () => ac.abort();
+  }, []);
   const kind = nodeKind(draft);
   const errText = errors.join(" ").toLowerCase();
   const titleInvalid = errText.includes("title");
@@ -237,9 +245,14 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
   const others = graph.nodes.filter((n) => n.id !== node.id);
   const byId = new Map(graph.nodes.map((n) => [n.id, n]));
   const incomingCount = incident.filter((e) => e.to === node.id && e.from !== node.id).length;
+  /** What the node inherits when it has no runtime of its own: graph -> settings -> pi. */
+  const inheritedRuntime: RuntimeId = graph.defaultRuntime ?? settingsRuntime ?? "pi";
+  /** The runtime the node actually runs with (matches the engine): node -> graph -> settings -> pi. */
+  const runtime = effectiveRuntime(draft, graph, settingsRuntime);
+  const externalRuntime = runtime !== "pi";
   /** Advanced disclosure starts open iff a runtime field is already non-default at mount. */
   const [advOpen, setAdvOpen] = useState(() =>
-    draft.isolation === "host" || !!draft.model?.trim()
+    draft.isolation === "host" || !!draft.model?.trim() || (!!draft.runtime && draft.runtime !== "pi") || (!!graph.defaultRuntime && graph.defaultRuntime !== "pi")
     || (Array.isArray(draft.skills) && draft.skills.length > 0)
     || (Array.isArray(draft.mounts) && draft.mounts.length > 0));
   const usedIn = new Set(incident.filter((e) => e.to === node.id).map((e) => e.from));
@@ -295,6 +308,9 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
   /** Draft graph as sent: non-incident edges preserved in order, then the edited incident edges. */
   const buildGraph = (): Graph => {
     const cleaned = cleanDraft(draft, node);
+    // External runtimes are container-only: the isolation select is disabled and shows Container,
+    // so the saved node must match it (validate.ts rejects the combination anyway).
+    if (effectiveRuntime(cleaned, graph, settingsRuntime) !== "pi") delete cleaned.isolation;
     const nodes = new Map(graph.nodes.map((n) => [n.id, n]));
     nodes.set(cleaned.id, cleaned);
     const toEdge = (e: GraphEdge): GraphEdge => {
@@ -324,7 +340,7 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
     if (kind === "agent" && (typeof draft.prompt !== "string" || !draft.prompt.trim())) localErrors.push("Prompt can't be blank");
     if (localErrors.length) { setErrors(localErrors); setPreview(null); return; }
     const draftGraph = buildGraph();
-    const result = validateGraph(draftGraph);
+    const result = validateGraph(draftGraph, { defaultRuntime: settingsRuntime });
     if (!result.ok) { setErrors(result.errors); setPreview(null); return; }
     setErrors([]);
     setPreview({ draftGraph, diff: diffGraph(graph, draftGraph), version: graph.version });
@@ -478,17 +494,24 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
         {kind !== "milestone" && <details className="adv-fold" open={advOpen} onToggle={(e) => setAdvOpen(e.currentTarget.open)}>
           <summary>Advanced</summary>
           <div className="adv-body">
+          {kind === "agent" && <label className="f">Runtime
+            <select aria-label="Node runtime" value={runtime} disabled={locked}
+              onChange={(e) => editDraft((d) => { const nd: GraphNode = { ...d, runtime: e.target.value as RuntimeId }; if (nd.runtime !== "pi" && nd.isolation === "host") delete nd.isolation; if (nd.runtime === inheritedRuntime) delete nd.runtime; return nd; })}>
+              {RUNTIME_IDS.map((id) => <option key={id} value={id}>{RUNTIME_LABELS[id]}</option>)}
+            </select>
+            {externalRuntime && <span className="set-help">External runtimes require container isolation and may not be available yet.</span>}
+          </label>}
           <div className="f"><span>Model</span>
-            <ModelPicker compact allowAuto autoLabel="Auto (use my default model)" value={draft.model ?? null} models={models}
+            {externalRuntime ? <input aria-label="Runtime model" value={draft.model ?? ""} disabled={locked} placeholder="CLI default" onChange={(e) => editDraft((d) => { const nd = { ...d }; if (e.target.value.trim()) nd.model = e.target.value; else delete nd.model; return nd; })} /> : <ModelPicker compact allowAuto autoLabel="Auto (use my default model)" value={draft.model ?? null} models={models}
               label="Node model" placeholder="Auto (use my default model)" disabled={locked}
-              onChange={(r) => editDraft((d) => { const nd = { ...d }; if (r) nd.model = r; else delete nd.model; return nd; })} />
+              onChange={(r) => editDraft((d) => { const nd = { ...d }; if (r) nd.model = r; else delete nd.model; return nd; })} />}
           </div>
           {kind === "agent" && <label className="f">Isolation
-            <select value={draft.isolation ?? "container"}
+            <select value={externalRuntime ? "container" : draft.isolation ?? "container"} disabled={locked || externalRuntime}
               onChange={(e) => editDraft((d) => { const nd = { ...d }; if (e.target.value === "host") nd.isolation = "host"; else delete nd.isolation; return nd; })}>
               <option value="container">Container</option><option value="host">Host</option>
             </select>
-            {draft.isolation === "host" && <span className="warn host-warn">Runs on the real machine with the host command gate instead of a container.</span>}
+            {draft.isolation === "host" && !externalRuntime && <span className="warn host-warn">Runs on the real machine with the host command gate instead of a container.</span>}
           </label>}
         {(kind === "agent" || kind === "join") && (offeredSkills.length > 0 || orphanSkills.length > 0) && <div className="f"><span>Skills</span>
           {offeredSkills.map((s) => (

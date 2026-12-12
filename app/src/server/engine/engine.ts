@@ -140,6 +140,7 @@ const nodeSchema = obj({
       criteria: opt(str({ description: "Required only for pickBy: agent." })),
     }, { description: "Required on joins only." })),
     model: opt(str({ description: "User-selected provider/modelId for an agent, condition, or join." })),
+    runtime: opt(str({ description: "Agent runtime: pi, claude-code, codex, opencode, or pi-cli." })),
     skills: opt(arr(str(), { description: "Extra non-default, non-Architect skills for agents and joins." })),
     isolation: opt(oneOf(["container", "host"], { description: "Agent only; defaults to container." })),
     mounts: opt(arr(obj({ path: str(), mode: oneOf(["ro", "rw"]), why: str() }), {
@@ -158,6 +159,7 @@ const edgeSchema = obj({
 const graphSchema = obj({
   name: str({ description: "The current graph's exact name." }),
   goal: str(),
+  defaultRuntime: opt(str({ description: "Default agent runtime; omitted means pi." })),
   version: int({ description: "Start at 1; the app assigns the stored version." }),
   nodes: arr(nodeSchema),
   edges: arr(edgeSchema),

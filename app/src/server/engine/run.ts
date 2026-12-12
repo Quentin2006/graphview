@@ -24,8 +24,9 @@ import {
   type NodeToolContext, type NodeToolHost, type ToolResult,
 } from "./tools-core.ts";
 import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
-import { backEdges, effectiveIsolation, flattenGraph, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
+import { backEdges, effectiveIsolation, effectiveRuntime, flattenGraph, hostExternalRuntime, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
+import type { RuntimeId } from "../../shared/runtime.ts";
 import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
 import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, pushNotifyLeg, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../../shared/push.ts";
@@ -204,12 +205,12 @@ export const Grant = defineSignal({ name: "gv.grant", version: 1, schema: obj({ 
 export const RunPoke = defineSignal({ name: "gv.poke", version: 1, schema: obj({ ok: bool() }) });
 export const PickDone = defineSignal({ name: "gv.pick-done", version: 1, schema: obj({ branch: str(), changed: arr(str()), conflicts: arr(str()) }) });
 /** Runtime isolation settings. Tests set a provider directly; the server sets it from SettingsService. */
-export interface IsolationRuntimeSettings { prBackend: "auto" | "github" | "local"; hostReview?: "ask" | "auto" }
+export interface IsolationRuntimeSettings { prBackend: "auto" | "github" | "local"; hostReview?: "ask" | "auto"; defaultNodeRuntime?: RuntimeId }
 let settingsProvider: () => IsolationRuntimeSettings = () => ({ prBackend: "auto", hostReview: "ask" });
 export function setIsolationSettingsProvider(fn: () => IsolationRuntimeSettings): void { settingsProvider = fn; }
 const isolationSettings = (): IsolationRuntimeSettings & { hostReview: "ask" | "auto" } => {
   const s = settingsProvider();
-  return { prBackend: s.prBackend, hostReview: s.hostReview ?? "ask" };
+  return { prBackend: s.prBackend, hostReview: s.hostReview ?? "ask", ...(s.defaultNodeRuntime ? { defaultNodeRuntime: s.defaultNodeRuntime } : {}) };
 };
 
 /** One host-gate escalation sent to the auto-reviewer. `command`/transcript text is untrusted agent output. */
@@ -862,8 +863,10 @@ const testMode = () => process.env.NODE_ENV === "test" || Boolean(process.env.VI
  * repo or Podman. Set GV_TEST_HOST_ISOLATION=0 (or inject a fake container runtime) to exercise lanes.
  */
 const legacyHostTests = () => testMode() && process.env.GV_TEST_HOST_ISOLATION !== "0";
-const nodeIsolation = (node: GraphNode): "container" | "host" =>
+const nodeIsolation = (node: GraphNode, graph?: Graph | null): "container" | "host" =>
   nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host"
+    // External runtimes are container-only: never host, even from a graph saved outside the editor.
+    : effectiveRuntime(node, graph, settingsProvider().defaultNodeRuntime) !== "pi" ? "container"
     : legacyHostTests() ? "host" : effectiveIsolation(node);
 
 /** One durable command-lock queue per graph: install/test/build and submit checks take turns. */
@@ -2403,7 +2406,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (legacyHostTests()) return { ok: true };
     const doc = (await readRun(name))!;
     const rec = doc.nodes[nodeId]!;
-    const isolation = nodeIsolation(node);
+    const isolation = nodeIsolation(node, graph);
     // Saved lane identity takes precedence even if the graph layout has changed since the old engine.
     const lane = rec.lane ?? analyzeLanesCache(graph).laneOf[nodeId] ?? nodeId;
     const dir = doc.lanes[lane]?.dir ?? laneDir(dataDir, projectDir, name, lane);
@@ -5137,7 +5140,7 @@ Do the work now.`;
   };
 
   /** The initial run record of a node that has never started. */
-  function newNodeRec(node: GraphNode): NodeRunRec {
+  function newNodeRec(node: GraphNode, graph?: Graph | null): NodeRunRec {
     return {
       status: "waiting", conversationId: null, conversationStarted: false, submitted: false, seq: 0,
       finishedAt: null, summary: null, outputFiles: null, failure: null,
@@ -5148,7 +5151,7 @@ Do the work now.`;
       lastCheckFailSha: null, noProgressChecks: 0,
 
       resumes: 0, quotaResumes: 0, quotaParkedMs: 0, quotaParked: false, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
-      isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
+      isolation: nodeIsolation(node, graph),
       lane: null, branch: null, inputsMerged: false, mergeConflict: null, usage: null, usageArchived: emptyNodeUsage(), reviewSnapshot: null, rejectedReview: null, milestoneResolver: null,
       checkpointStartSha: null, checkpointLastSha: null, terminalHook: null, startHookSeq: null, workerRequeues: 0,
       specFp: null, inputFp: null, outputFp: null, fpVersion: 0, materialization: null,
@@ -5176,7 +5179,7 @@ Do the work now.`;
       // Expired cooldowns are history; keep only ones still in force.
       doc.providerCooldowns = Object.fromEntries(Object.entries(doc.providerCooldowns ?? {}).filter(([, v]) => Date.parse(v) > Date.now()));
       for (const node of graph?.nodes ?? []) {
-        if (!doc.nodes[node.id]) doc.nodes[node.id] = newNodeRec(node);
+        if (!doc.nodes[node.id]) doc.nodes[node.id] = newNodeRec(node, graph);
       }
       doc.runTaskId = Number(await tx.createTask(runTask, { name }, { ownership: { kind: "conversation" }, conversationId: ROOT_CONVERSATION_ID }));
       return true;
@@ -5575,6 +5578,9 @@ Do the work now.`;
       if (graphForGit) {
         const unsafe = unsafeGraphMount(graphForGit);
         if (unsafe) return { ok: false, error: `This graph declares an unsafe mount (${unsafe}); fix it in the graph before running.` };
+        // The settings default is part of the effective runtime, so a graph saved before it changed must not start on the host.
+        const externalOnHost = hostExternalRuntime(graphForGit, settingsProvider().defaultNodeRuntime);
+        if (externalOnHost) return { ok: false, error: `Node "${externalOnHost}" would run an external runtime with host isolation. External runtimes require container isolation: set the node's runtime to Pi or its isolation to container, then start again.` };
         if (legacyHostTests()) {
           // Historical test mode: plain folders without git, no containers, no setup.
           const git = await legacyRequireGit(graphForGit, projectDir);
@@ -6306,7 +6312,7 @@ Do the work now.`;
         const d = await runDoc(tx, name);
         d.subgraphs = flattened.subgraphs;
         await removeNodes(tx, d, removed);
-        for (const node of graph.nodes) if (!d.nodes[node.id]) d.nodes[node.id] = newNodeRec(node);
+        for (const node of graph.nodes) if (!d.nodes[node.id]) d.nodes[node.id] = newNodeRec(node, graph);
         // Repeat until nothing changes: one pass only sees downgrades made earlier in author order,
         // so with nodes [b, a] and edge a -> b, b would stay done while a is downgraded.
         let changed = true;

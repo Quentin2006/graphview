@@ -37,6 +37,7 @@ import { buildExportBundle } from "./export.ts";
 import { AutomationError, type AutomationService } from "./automations.ts";
 import { OMARCHY_THEME_PATH } from "../shared/omarchy.ts";
 import { detectPodman, PODMAN_SETUP } from "./engine/podman.ts";
+import { runtimeStatuses } from "./engine/runtimes.ts";
 import { decideHost, originAllowed, type RemoteConfig } from "./remote.ts";
 import { hostRiskyNodeIds, projectIdOfPath, requiredScope, scopeAllows, type TokenPrincipal, type TokenStore } from "./api-tokens.ts";
 import { setIsolationSettingsProvider } from "./engine/run.ts";
@@ -1126,7 +1127,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       }
       let body: unknown;
       try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
-      const result = validateGraph(body);
+      const result = validateGraph(body, { defaultRuntime: settings?.get().defaultNodeRuntime });
       if (!result.ok) return c.json({ errors: result.errors }, 400);
       const graph = result.graph;
       if (graph.name !== name) return c.json({ errors: [`graph.name must be "${name}"`] }, 400);
@@ -1714,7 +1715,12 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
     });
   });
 
-  if (settings) setIsolationSettingsProvider(() => settings.settings.isolation());
+  app.get("/api/runtimes", async (c) => c.json({ runtimes: await runtimeStatuses(c.req.query("refresh") === "1") }));
+
+  if (settings) setIsolationSettingsProvider(() => {
+    const runtime = settings.settings.nodeRuntime();
+    return { ...settings.settings.isolation(), ...(runtime ? { defaultNodeRuntime: runtime } : {}) };
+  });
 
   app.get("/api/projects", async (c) => c.json(await registry.list()));
 

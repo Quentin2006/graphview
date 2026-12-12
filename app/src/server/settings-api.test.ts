@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createProvider } from "@earendil-works/pi-ai/models";
@@ -10,6 +10,8 @@ import { createGraphviewModels } from "./engine/models.ts";
 import { endpointModels } from "./engine/providers.ts";
 import { parseSettings, runSettings } from "./engine/settings.ts";
 import { defaultRunSettings, type RunSettings } from "../shared/settings.ts";
+import { setRuntimeProbe } from "./engine/runtimes.ts";
+import { RUNTIME_IDS } from "../shared/runtime.ts";
 import type {
   CustomEndpoint, LoginState, ModelOption, ProbeResult, ProviderStatus, SettingsView, TestResult,
 } from "../shared/settings.ts";
@@ -109,7 +111,7 @@ describe("settings + models with nothing configured", () => {
     expect(s.body).toEqual({
       architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null,
       modelsRefreshedAt: null,
-      prBackend: "auto", hostReview: "ask", workers: [], run: defaultRunSettings(),
+      prBackend: "auto", hostReview: "ask", defaultNodeRuntime: "pi", workers: [], run: defaultRunSettings(),
       podmanAvailable: expect.any(Boolean),
       effective: { architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null }, ready: false, customEndpoints: [],
     });
@@ -175,6 +177,62 @@ describe("isolation settings and Podman status", () => {
     expect((await call("PUT", "/settings", { hostReview: "nope" })).status).toBe(400);
     expect((await call("PUT", "/settings", { hostReview: 3 })).status).toBe(400);
     expect((await call<SettingsView>("GET", "/settings")).body).toMatchObject({ hostReview: "auto" });
+  });
+
+  it("round-trips the default node runtime and rejects unknown runtimes", async () => {
+    expect((await call<SettingsView>("GET", "/settings")).body).toMatchObject({ defaultNodeRuntime: "pi" });
+    const updated = await call<SettingsView>("PUT", "/settings", { defaultNodeRuntime: "codex" });
+    expect(updated.status).toBe(200);
+    expect(updated.body).toMatchObject({ defaultNodeRuntime: "codex" });
+    expect((await call("PUT", "/settings", { defaultNodeRuntime: "unknown" })).status).toBe(400);
+    expect((await call<SettingsView>("PUT", "/settings", { defaultNodeRuntime: null })).body).toMatchObject({ defaultNodeRuntime: "pi" });
+  });
+
+  it("lists every runtime, probing external CLIs and always offering Pi", async () => {
+    const probed: string[] = [];
+    setRuntimeProbe(async (binary) => {
+      probed.push(binary);
+      return binary === "codex" ? { ok: true, stdout: "codex 0.2.1\nextra\n" } : { ok: false, stdout: "", error: `${binary} is not installed` };
+    });
+    try {
+      const r = await call<{ runtimes: Array<{ id: string; label: string; available: boolean; version?: string; error?: string }> }>("GET", "/runtimes");
+      expect(r.status).toBe(200);
+      expect(r.body.runtimes.map((x) => x.id)).toEqual([...RUNTIME_IDS]);
+      const by = Object.fromEntries(r.body.runtimes.map((x) => [x.id, x]));
+      expect(by.pi).toMatchObject({ available: true });
+      expect(by.pi!.error).toBeUndefined();
+      expect(by.codex).toMatchObject({ available: true, version: "codex 0.2.1" });
+      expect(by.codex!.error).toBeUndefined();
+      for (const id of ["claude-code", "opencode", "pi-cli"]) {
+        expect(by[id]).toMatchObject({ available: false });
+        expect(by[id]!.error).toEqual(expect.any(String));
+      }
+      expect(probed.sort()).toEqual(["claude", "codex", "opencode", "pi"]);
+      // Cached per process: a second call probes nothing again; refresh=1 re-probes.
+      const before = probed.length;
+      await call("GET", "/runtimes");
+      expect(probed.length).toBe(before);
+      await call("GET", "/runtimes?refresh=1");
+      expect(probed.length).toBe(before + 4);
+    } finally { setRuntimeProbe(undefined); }
+  });
+
+  it("refuses to save a host-isolated node when the settings default runtime is external", async () => {
+    await call("PUT", "/settings", { defaultNodeRuntime: "codex" });
+    const graph = {
+      name: "rt", goal: "runtime", version: 1, edges: [],
+      nodes: [{ id: "a", title: "A", prompt: "p", input: { files: [] }, output: { files: ["a.md"], summary: true }, isolation: "host" }],
+    };
+    mkdirSync(join(projectDir, ".graph", "rt"), { recursive: true });
+    writeFileSync(join(projectDir, ".graph", "rt", "graph.json"), JSON.stringify(graph));
+    const refused = await call("PUT", "/graphs/rt", graph);
+    expect(refused.status).toBe(400);
+    expect(refused.body.errors.join(" ")).toMatch(/external runtimes require container isolation/);
+    // A node-level Pi override is the way out without changing the settings default.
+    const override = { ...graph, nodes: [{ ...graph.nodes[0]!, runtime: "pi" }] };
+    expect((await call("PUT", "/graphs/rt", override)).status).toBe(200);
+    // And the settings default is not persisted into the graph.
+    expect(JSON.parse(readFileSync(join(projectDir, ".graph", "rt", "graph.json"), "utf8")).defaultRuntime).toBeUndefined();
   });
 
   it("serves, updates, resets and validates the global run settings", async () => {

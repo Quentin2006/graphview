@@ -108,13 +108,16 @@ describe("environment doctor", () => {
     await app.close();
   });
 
-  it("redacts credentials embedded in the origin remote URL", async () => {
+  it.each([
+    { label: "user:pass", remote: "https://user:ghp_supersecret@github.com/example/repo.git" },
+    { label: "token-only", remote: "https://ghp_supersecret@github.com/example/repo.git" },
+  ])("redacts $label credentials embedded in the origin remote URL", async ({ remote }) => {
     const report = await runDoctor({
       projectDir, port: 4317, nodeVersion: "v22.19.0",
       exec: fakeExec({
         "git --version": { ok: true, stdout: "git version 2.45.2\n" },
         [`git -C ${projectDir} rev-parse --is-inside-work-tree`]: { ok: true, stdout: "true\n" },
-        [`git -C ${projectDir} remote get-url origin`]: { ok: true, stdout: "https://user:ghp_supersecret@github.com/example/repo.git\n" },
+        [`git -C ${projectDir} remote get-url origin`]: { ok: true, stdout: `${remote}\n` },
         "podman info --format {{.Host.Security.Rootless}}": { ok: true, stdout: "true\n" },
       }),
       podman: availablePodman,

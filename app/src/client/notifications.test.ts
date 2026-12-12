@@ -2,15 +2,23 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type GraphSnapshot,
   claimEvent,
-  type NotificationEvent,
-  diffSnapshots,
+  dueEscalations,
+  escalated,
+  flushHeld,
+  getNotifyPrefs,
+  heldCount,
+  heldUntil,
+  inQuietHours,
   disableNotifications,
   enableNotifications,
-  getNotifyPrefs,
+  type NotificationEvent,
+  diffSnapshots,
   notifyPermission,
   notifySupported,
+  quietEndsAt,
   setNotifyPrefs,
   showNotification,
+  summarizeHeld,
   updateTabAttention,
 } from "./notifications.ts";
 
@@ -181,28 +189,119 @@ describe("prefs", () => {
   beforeEach(() => void 0);
   afterEach(() => vi.unstubAllGlobals());
 
-  it("defaults to disabled, onlyWhenHidden", () => {
+  it("defaults to disabled, onlyWhenHidden, quiet hours off", () => {
     stubStorage();
-    expect(getNotifyPrefs()).toEqual({ enabled: false, onlyWhenHidden: true });
+    expect(getNotifyPrefs()).toMatchObject({
+      enabled: false, onlyWhenHidden: true,
+      quietHours: { enabled: false, start: "22:00", end: "08:00" },
+      escalateAfterMin: 15, waitBudgetMin: 0,
+    });
   });
 
   it("round-trips and merges patches", () => {
     const store = stubStorage();
     setNotifyPrefs({ enabled: true });
     setNotifyPrefs({ onlyWhenHidden: false });
-    expect(getNotifyPrefs()).toEqual({ enabled: true, onlyWhenHidden: false });
-    expect(JSON.parse(store.get("graphview:notify")!)).toEqual({ enabled: true, onlyWhenHidden: false });
+    expect(getNotifyPrefs()).toMatchObject({ enabled: true, onlyWhenHidden: false });
+    expect(JSON.parse(store.get("graphview:notify")!)).toMatchObject({ enabled: true, onlyWhenHidden: false });
   });
 
   it("tolerates corrupt or unavailable storage", () => {
     stubStorage({ "graphview:notify": "{nope" });
-    expect(getNotifyPrefs()).toEqual({ enabled: false, onlyWhenHidden: true });
+    expect(getNotifyPrefs()).toMatchObject({ enabled: false, onlyWhenHidden: true });
     vi.stubGlobal("localStorage", {
       getItem: () => { throw new Error("denied"); },
       setItem: () => { throw new Error("denied"); },
     });
     expect(getNotifyPrefs().enabled).toBe(false);
     expect(() => setNotifyPrefs({ enabled: true })).not.toThrow();
+  });
+
+  it("keeps a valid quiet window and drops an invalid one", () => {
+    stubStorage({ "graphview:notify": JSON.stringify({ quietHours: { enabled: true, start: "23:30", end: "07:15" } }) });
+    expect(getNotifyPrefs().quietHours).toEqual({ enabled: true, start: "23:30", end: "07:15" });
+    stubStorage({ "graphview:notify": JSON.stringify({ quietHours: { enabled: true, start: "25:00", end: "nope" } }) });
+    expect(getNotifyPrefs().quietHours).toEqual({ enabled: true, start: "22:00", end: "08:00" });
+  });
+});
+
+describe("quiet hours", () => {
+  const at = (h: number, m = 0) => new Date(2026, 0, 5, h, m);
+
+  it("handles a window that wraps midnight", () => {
+    const q = { enabled: true, start: "22:00", end: "08:00" };
+    expect(inQuietHours(at(23), q)).toBe(true);
+    expect(inQuietHours(at(2), q)).toBe(true);
+    expect(inQuietHours(at(8), q)).toBe(false);
+    expect(inQuietHours(at(12), q)).toBe(false);
+  });
+
+  it("handles a same-day window, and is off when disabled or empty", () => {
+    const q = { enabled: true, start: "09:00", end: "17:00" };
+    expect(inQuietHours(at(8, 59), q)).toBe(false);
+    expect(inQuietHours(at(9), q)).toBe(true);
+    expect(inQuietHours(at(17), q)).toBe(false);
+    expect(inQuietHours(at(12), { ...q, enabled: false })).toBe(false);
+    expect(inQuietHours(at(12), { ...q, start: "12:00", end: "12:00" })).toBe(false);
+  });
+
+  it("returns when the window ends, next day when it wraps", () => {
+    const q = { enabled: true, start: "22:00", end: "08:00" };
+    expect(quietEndsAt(at(23), q)).toBe(new Date(2026, 0, 6, 8).getTime());
+    expect(quietEndsAt(at(2), q)).toBe(at(8).getTime());
+    expect(quietEndsAt(at(12), q)).toBeNull();
+  });
+
+  it("holds events during quiet hours and a snooze, but a needs-you event wakes a snooze", () => {
+    const prefs = getNotifyPrefs();
+    const quiet = { ...prefs, quietHours: { enabled: true, start: "22:00", end: "08:00" } };
+    const now = at(23).getTime();
+    expect(heldUntil(now, quiet)).toBe(new Date(2026, 0, 6, 8).getTime());
+    const snooze = new Date(now + 3_600_000).toISOString();
+    expect(heldUntil(now, prefs, snooze, "done")).toBe(now + 3_600_000);
+    expect(heldUntil(now, prefs, snooze, "needs-you")).toBeNull();
+    expect(heldUntil(now, prefs, new Date(now - 1000).toISOString())).toBeNull();
+  });
+
+  it("releases held notifications as one summary when the hold ends", () => {
+    stubStorage({ "graphview:notify": JSON.stringify({ enabled: true, onlyWhenHidden: false, quietHours: { enabled: true, start: "22:00", end: "08:00" } }) });
+    const { created } = stubNotification("granted");
+    const ev = (id: string, key: string): NotificationEvent => ({ id, kind: "done", key, title: id, body: id });
+    const now = at(23).getTime();
+    expect(showNotification(ev("done:p/a", "p/a"), () => {}, { now })).toBe(false);
+    expect(showNotification(ev("done:p/b", "p/b"), () => {}, { now })).toBe(false);
+    expect(heldCount()).toBe(2);
+    expect(flushHeld(now)).toBe(0);
+    expect(flushHeld(at(8).setDate(6))).toBe(2);
+    expect(heldCount()).toBe(0);
+    expect(created).toHaveLength(1);
+    expect(created[0]!.title).toBe("2 updates while you were away");
+    expect(created[0]!.opts?.body).toContain("a, b");
+    vi.unstubAllGlobals();
+  });
+
+  it("summarizes nothing when nothing is held", () => {
+    expect(summarizeHeld([])).toBeNull();
+    expect(summarizeHeld([{ id: "x", kind: "failed", key: "p/a", title: "t", body: "b" }])).toMatchObject({ kind: "digest", key: "p/a", title: "1 update while you were away" });
+  });
+});
+
+describe("escalation ladder", () => {
+  const ev = (id = "i1"): NotificationEvent => ({ id, kind: "needs-you", key: "p/a", title: "a needs you", body: "b", sticky: true });
+
+  it("is due once per level, capped, and off at 0 minutes", () => {
+    const pending = new Map([["i1", { at: 0, level: 0, ev: ev() }]]);
+    expect(dueEscalations(pending, 10 * 60_000, 10)).toEqual([{ id: "i1", level: 1 }]);
+    expect(dueEscalations(pending, 10 * 60_000, 0)).toEqual([]);
+    pending.set("i1", { at: 0, level: 3, ev: ev() });
+    expect(dueEscalations(pending, 100 * 60_000, 10)).toEqual([]);
+  });
+
+  it("re-announces with the wait and the original title", () => {
+    const e = escalated(ev(), 2, 10);
+    expect(e.title).toBe("Still waiting (20 min): a needs you");
+    expect(e.body).toBe("No answer yet · b");
+    expect(e.id).toBe("i1");
   });
 });
 

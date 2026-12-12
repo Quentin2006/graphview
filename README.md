@@ -32,7 +32,7 @@ It is standalone: it never reads `~/.pi`, and keeps its own credentials, setting
   - **Screenshots.** Paste, drag or attach images in the Architect chat (png, jpeg, webp or gif; by default up to 5 per message, 8 MB each — both limits are in Settings → Run limits) for vision models.
   - **Navigation.** Projects and graphs in a sidebar with an Activity list (failed first, then running, then a collapsed done list). Finished graphs sort to the very bottom, dimmed, and their menu offers Reopen/Reset instead of Finish. Cmd/Ctrl+B collapses the sidebar. The right panel is resizable.
   - **Top bar and Settings.** The top bar shows `project / graph name` and run controls. **Settings** covers Models (provider sign-in, accounts and custom endpoints), Run limits, Runtime & Git (Podman status/setup and the PR backend), Skills, Automations, and Appearance. Model-list refresh documentation refers to a client cache reload unless a server refresh endpoint is explicitly available.
-  - **Notifications.** Optional (bell in the sidebar footer): browser notifications and a tab-title badge when a graph needs you, fails or finishes, also from a background tab.
+  - **Notifications.** Optional (bell in the sidebar footer): browser notifications and a tab-title badge when a graph needs you, fails or finishes, also from a background tab. Quiet hours hold them into one summary, unanswered items are re-announced, a waiting budget can pause a run that waits for you, and snoozing a graph holds its calmer notifications until it wakes.
 
 ## Containers, branches and review
 

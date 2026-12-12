@@ -63,6 +63,10 @@
         },
         "isolation": { "enum": ["container", "host"] },
         "mounts": { "type": "array", "maxItems": 10, "items": { "$ref": "#/$defs/mount" } },
+        "bugbot": {
+          "description": "Milestone only (validator rule): run the Bugbot reviewer and security pass before the merge approval. true uses the milestone's resolved model; {model} pins one.",
+          "anyOf": [{ "type": "boolean" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 } }, "additionalProperties": false }]
+        },
         "egress": { "$ref": "#/$defs/egress" },
         "command": false,
         "timeoutSec": false,
@@ -79,7 +83,7 @@
               "prompt": { "type": "string", "pattern": "\\S" },
               "output": { "type": "object", "required": ["files", "summary"], "properties": { "files": { "type": "array", "minItems": 1 } } }
             },
-            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["subgraph"] }] }
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["subgraph"] }, { "required": ["bugbot"] }] }
           }
         },
         {
@@ -94,14 +98,14 @@
                 ]
               }
             },
-            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["egress"] }, { "required": ["skills"] }, { "required": ["subgraph"] }] }
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["egress"] }, { "required": ["skills"] }, { "required": ["subgraph"] }, { "required": ["bugbot"] }] }
           }
         },
         {
           "if": { "properties": { "kind": { "const": "join" } }, "required": ["kind"] },
           "then": {
             "description": "join is optional here, matching validate.ts: when omitted the runtime defaults to {\"mode\":\"merge-all\"}. When present it must satisfy joinSpec.",
-            "not": { "anyOf": [{ "required": ["condition"] }, { "required": ["isolation"] }, { "required": ["subgraph"] }] }
+            "not": { "anyOf": [{ "required": ["condition"] }, { "required": ["isolation"] }, { "required": ["subgraph"] }, { "required": ["bugbot"] }] }
           }
         },
         {
@@ -120,7 +124,7 @@
             "properties": {
               "output": { "allOf": [{ "properties": { "check": { "type": "null", "description": "Validator forbids a non-null check on subgraph nodes." } } }] }
             },
-            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["egress"] }, { "required": ["skills"] }] }
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["egress"] }, { "required": ["skills"] }, { "required": ["bugbot"] }] }
           }
         }
       ]

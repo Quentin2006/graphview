@@ -45,6 +45,34 @@ describe("API", () => {
     expect(entry.counts).toEqual({ failed: 1 });
   });
 
+  it("routes Bugbot Fix and Dismiss to the engine and reports refusals", async () => {
+    const calls: string[] = [];
+    const fake = { run: {
+      fixBugbotFinding: async (name: string, node: string, id: string) => {
+        calls.push(`fix ${name}/${node}/${id}`);
+        return { ok: true, target: "a", delivered: "continued" };
+      },
+      dismissBugbotFinding: async (name: string, node: string, id: string) => {
+        calls.push(`dismiss ${name}/${node}/${id}`);
+        return id === "missing" ? { ok: false, error: "no such Bugbot finding" } : { ok: true };
+      },
+    } };
+    app = createApp({ projectDir: dir, engine: fake as any });
+    const base = "/api/graphs/recipe-app-v1/nodes/m/bugbot";
+    const fix = await app.request(`${base}/bugbot-1/fix`, { method: "POST" });
+    expect(fix.status).toBe(200);
+    expect(await fix.json()).toMatchObject({ ok: true, target: "a" });
+    expect((await app.request(`${base}/bugbot-2/dismiss`, { method: "POST" })).status).toBe(200);
+    const missing = await app.request(`${base}/missing/dismiss`, { method: "POST" });
+    expect(missing.status).toBe(409);
+    expect((await missing.json()).errors).toEqual(["no such Bugbot finding"]);
+    expect(calls).toEqual([
+      "fix recipe-app-v1/m/bugbot-1",
+      "dismiss recipe-app-v1/m/bugbot-2",
+      "dismiss recipe-app-v1/m/missing",
+    ]);
+  });
+
   it("serves the sidebar from a cache: a poll with unchanged files rebuilds nothing", async () => {
     const list = async () => (await get("/api/graphs")).json();
     resetSidebarBuildsForTests();

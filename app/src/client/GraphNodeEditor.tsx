@@ -85,6 +85,7 @@ function cleanDraft(draft: GraphNode, orig?: GraphNode): GraphNode {
     if (check) d.output.check = check; else delete d.output.check;
   }
   if (kind !== "agent") delete d.isolation;
+  if (kind !== "milestone") delete d.bugbot;
   // Skills/mounts are agent+join only (validate.ts); dedupe skills, trim mounts, drop empty rows/fields.
   if (kind !== "agent" && kind !== "join") { delete d.skills; delete d.mounts; }
   else {
@@ -394,6 +395,15 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
         <div className="hint">{kindLabel(draft)} node · Lane “{draft.id}”</div>
         <label className="f">Title<input className="txt" aria-invalid={titleInvalid || undefined} value={draft.title ?? ""}
           onChange={(e) => editDraft((d) => ({ ...d, title: e.target.value }))} /></label>
+        {kind === "milestone" && <label className="f check-row"><input type="checkbox"
+          checked={draft.bugbot !== undefined && draft.bugbot !== false}
+          onChange={(e) => editDraft((d) => {
+            const nd = { ...d };
+            if (!e.target.checked) delete nd.bugbot;
+            else nd.bugbot = typeof d.bugbot === "object" && d.bugbot ? d.bugbot : true;
+            return nd;
+          })} /> Run Bugbot review before approval
+          {typeof draft.bugbot === "object" && draft.bugbot?.model && <span className="hint"> · {draft.bugbot.model}</span>}</label>}
         {kind !== "milestone" && <label className="f">Prompt<textarea rows={6} aria-invalid={promptInvalid || undefined} value={draft.prompt ?? ""}
           onChange={(e) => editDraft((d) => ({ ...d, prompt: e.target.value }))} /></label>}
         <div className="f"><span className="edge-sub">Files</span><span className="hint">Summary always required</span>

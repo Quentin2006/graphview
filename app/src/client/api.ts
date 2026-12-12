@@ -256,6 +256,12 @@ function makeProjectApi(projectId: string) {
     /** Retry a failed node. By default the existing conversation resumes; `fresh` starts a new one. */
     retryNode: (name: string, node: string, opts?: { fresh?: boolean }) =>
       post(`${nodePath(name, node)}/retry`, opts?.fresh ? { fresh: true } : undefined).then((r) => json<{ ok: true }>(r)),
+    /** Route a Bugbot finding to the node that owns its file (steers a running node, continues a finished one). */
+    fixBugbotFinding: (name: string, node: string, findingId: string) =>
+      post(`${nodePath(name, node)}/bugbot/${encodeURIComponent(findingId)}/fix`).then((r) => json<{ ok: true; target: string; delivered: "steered" | "continued" }>(r)),
+    /** Hide a Bugbot finding from the milestone panel. */
+    dismissBugbotFinding: (name: string, node: string, findingId: string) =>
+      post(`${nodePath(name, node)}/bugbot/${encodeURIComponent(findingId)}/dismiss`).then((r) => json<{ ok: true }>(r)),
     /** Stop ONE running node; it waits until Retry/Resume. 404 unknown, 409 when not running. */
     stopNode: (name: string, node: string) =>
       post(`${nodePath(name, node)}/stop`, {}).then((r) => json<{ ok: true; live: LiveRunState | null }>(r)),

@@ -32,6 +32,7 @@ A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate
 | `skills` | `string[]` | no | Extra skill slugs for this node's conversation |
 | `isolation` | `"host"\|"container"` | no | **Agent nodes only**; default `"container"` |
 | `mounts` | `NodeMount[]` | no | **Agent and join nodes only**; host-path binds for container mode; see NodeMount below |
+| `bugbot` | `boolean \| { model?: string }` | no | **Milestone nodes only.** Run a Bugbot review + security pass of the combined graph diff before the merge approval. `true` uses the milestone's resolved model; `{ "model": "provider/model" }` pins one. |
 | `egress` | `Egress` | no | Network policy: `{ "mode": "open" }` (default), `{ "mode": "offline" }`, or `{ "mode": "allowlist", "hosts": string[], "why": string }` (1–20 hosts). Agent and join nodes only; a non-open policy requires container isolation. A lane takes the most restrictive policy of its nodes: offline if any node is offline, else the union of allowlist hosts, else open. Hosts are `host`, `host:port`, `*.host` or `*.host:port` (no scheme, path, IP literal or localhost; no duplicates after normalisation). |
 
 **Removed fields (new proposals rejected):** `command`, `timeoutSec`, `exitCodes`, `match`, `review`, `maxAttempts`, `parallelCap`, `milestone.approve`, `milestone.scope`.
@@ -89,6 +90,7 @@ Reviews the completed graph branch against the base, then opens/updates the grap
 - Milestones sit on the main tree. Each reviews the work completed so far after upstream and ungated work settles; later stages can be gated by earlier milestones.
 - Reviews the full `gv/<graph>/main` diff in a visible conversation.
 - On approve: engine opens/updates the single graph PR. If `mergeNeedsApproval` is on (default), merge holds in user inbox.
+- With `bugbot: true`, a separate review conversation reads the same combined diff before the approval is raised and returns structured findings (severity, file, line, title, explanation, suggested fix), including a security pass (injection, path traversal, secrets, auth). Findings appear in the milestone panel: **Fix** routes one to the node that owns the file (steer a running node, continue a finished one) and **Dismiss** hides it. The approval lists unresolved high-severity findings; malformed reviewer output shows "Bugbot failed" but never blocks the approval silently. The review is cached per diff.
 - If base branch moved ahead (unmergeable): engine **raises** instead of opening a broken PR.
 - On changes: raised **once**; never re-reviewed on unchanged diff. The feedback must cite a numbered review contract clause (C1–C6), prior rounds are passed into the next review, and three changes rounds in a row escalate to the user.
 - Retry/pause/abort must leave it restartable — no persisted verdict state.

@@ -1676,6 +1676,23 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         : c.json({ errors: ["no held action for that node and taskId"] }, 404);
     });
 
+    // Bugbot findings on a milestone: Fix routes the finding to the owning node, Dismiss hides it.
+    for (const action of ["fix", "dismiss"] as const) {
+      api.post(`/graphs/:name/nodes/:node/bugbot/:findingId/${action}`, async (c) => {
+        const name = c.req.param("name");
+        const node = c.req.param("node");
+        const findingId = c.req.param("findingId");
+        if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+        if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+        const fn = action === "fix" ? engine.run.fixBugbotFinding : engine.run.dismissBugbotFinding;
+        if (typeof fn !== "function") return c.json({ errors: ["Bugbot is not available"] }, 409);
+        return keyed(name, async () => {
+          const result = await fn.call(engine.run, name, node, findingId);
+          return result.ok ? c.json(result) : c.json({ errors: [result.error] }, 409);
+        });
+      });
+    }
+
     api.post("/graphs/:name/nodes/:node/retry", async (c) => {
       const name = c.req.param("name");
       const node = c.req.param("node");

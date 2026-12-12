@@ -1118,12 +1118,44 @@ function SkippedNote() {
   </div>;
 }
 
-/** Milestone outcome and review summary. */
-function MilestoneResult({ live }: { live: LiveNode | null }) {
-  return <div className="card kind-result">
-    <div className="chead"><I.Flag /><h4>Graph review</h4></div>
-    {live?.summary && <div className="cbody"><Markdown text={live.summary} /></div>}
-  </div>;
+/** Milestone outcome, review summary and Bugbot findings (each with Fix / Dismiss). */
+function MilestoneResult({ client, graph, node, live, onAction }: {
+  client: ProjectApi; graph: string; node: GraphNode; live: LiveNode | null; onAction?: () => void;
+}) {
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState("");
+  const bugbot = live?.bugbot;
+  const open = (bugbot?.findings ?? []).filter((f) => !f.dismissed && !f.fixed);
+  const act = async (id: string, fn: () => Promise<unknown>) => {
+    setBusy(id); setError("");
+    try { await fn(); onAction?.(); } catch (e) { setError(errText(e)); } finally { setBusy(null); }
+  };
+  return <>
+    <div className="card kind-result">
+      <div className="chead"><I.Flag /><h4>Graph review</h4></div>
+      {live?.summary && <div className="cbody"><Markdown text={live.summary} /></div>}
+    </div>
+    {bugbot && <div className="card kind-result bugbot">
+      <div className="chead"><I.Shield /><h4>Bugbot</h4>
+        <span className="cmeta">{bugbot.status === "failed" ? "failed" : `${open.length} open · ${bugbot.findings.length} total`}</span>
+      </div>
+      {bugbot.status === "failed" && <div className="cbody bugbot-failed">{bugbot.error ?? "Bugbot failed."} The approval still works; review the diff yourself.</div>}
+      {open.map((f) => <div key={f.id} className={`bugbot-finding ${f.severity}`}>
+        <div className="bf-head"><span className={`pill ${f.severity}`}>{f.severity}</span>
+          <code>{f.file}{f.line ? `:${f.line}` : ""}</code> <b>{f.title}</b></div>
+        <div className="cbody">{f.explanation}</div>
+        {f.suggestedFix && <div className="cbody bf-fix"><b>Fix:</b> {f.suggestedFix}</div>}
+        <div className="cactions">
+          <button className="sm" disabled={busy !== null}
+            onClick={() => void act(`${f.id}-fix`, () => client.fixBugbotFinding(graph, node.id, f.id))}>{busy === `${f.id}-fix` ? "Sending…" : "Fix"}</button>
+          <button className="sm" disabled={busy !== null}
+            onClick={() => void act(`${f.id}-dismiss`, () => client.dismissBugbotFinding(graph, node.id, f.id))}>Dismiss</button>
+        </div>
+      </div>)}
+      {bugbot.status === "ok" && !open.length && <div className="cbody">No open findings.</div>}
+      {error && <div className="cbody bugbot-failed">{error}</div>}
+    </div>}
+  </>;
 }
 
 /**
@@ -1634,7 +1666,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
             </details>)}
           {isCondition && <ConditionResult node={node} live={live} />}
           {nodeKind(node) === "join" && <JoinResult node={node} live={live} />}
-          {nodeKind(node) === "milestone" && <MilestoneResult live={live} />}
+          {nodeKind(node) === "milestone" && <MilestoneResult client={client} graph={graph.name} node={node} live={live} onAction={onAction} />}
           {status === "done" && <EvidenceBundle node={node} live={live} />}
           {legacyCommand && <LegacyTaskDetails node={node} live={live} />}
           {status === "skipped" && <SkippedNote />}

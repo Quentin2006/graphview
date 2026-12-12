@@ -580,6 +580,17 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
       }
       if (n.model !== undefined && kind === "milestone") errors.push(`${w}: model is not allowed on milestone nodes`);
       if (n.model !== undefined && kind === "subgraph") errors.push(`${w}: model is not allowed on subgraph nodes`);
+      if (n.bugbot !== undefined) {
+        if (kind !== "milestone") errors.push(`${w}: bugbot is only allowed on milestone nodes (kind is "${kindId}")`);
+        else if (typeof n.bugbot !== "boolean") {
+          if (!isObj(n.bugbot)) errors.push(`${w}: bugbot must be true, false or {model: "provider/model"}`);
+          else {
+            for (const k of Object.keys(n.bugbot)) if (k !== "model") errors.push(`${w}: unknown field "${k}" in bugbot`);
+            const model = (n.bugbot as { model?: unknown }).model;
+            if (model !== undefined && (typeof model !== "string" || !model.trim())) errors.push(`${w}: bugbot.model must be a non-empty "provider/model" string`);
+          }
+        }
+      }
       if (n.isolation !== undefined && kind !== "agent")
         errors.push(`${w}: isolation is only allowed on agent nodes (kind is "${kindId}")`);
       if (n.mounts !== undefined && kind !== "agent" && kind !== "join")

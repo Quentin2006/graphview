@@ -74,6 +74,32 @@ export type RunSegment = {
   conversationId?: number | null;
 };
 
+/** Severity Bugbot assigns to a finding. */
+export type BugbotSeverity = "high" | "medium" | "low";
+
+/** One Bugbot finding on a milestone's combined diff. `id` is stable for the life of the review. */
+export type BugbotFinding = {
+  id: string;
+  severity: BugbotSeverity;
+  file: string;
+  line: number | null;
+  title: string;
+  explanation: string;
+  suggestedFix: string;
+  /** The user dismissed it from the milestone panel. */
+  dismissed?: boolean;
+  /** A Fix was routed to the owning node. */
+  fixed?: boolean;
+};
+
+/** Bugbot's review of one milestone diff: keyed by the diff so an unchanged patch is never re-reviewed. */
+export type BugbotState = {
+  diffKey: string;
+  status: "ok" | "failed";
+  findings: BugbotFinding[];
+  /** Why the review failed (malformed output, timeout, model error), shown in the panel. */
+  error?: string;
+};
 export type NodeEvidence = {
   checks: Array<{ command: string; exitCode: number; durationMs: number; outputTail: string }>;
   outputs: Array<{ path: string; sha256: string }>;
@@ -172,6 +198,8 @@ export interface LiveNode {
   staleReasons?: string[];
   /** Set when this node's result was seeded from a continued run or a grafted donor. */
   origin?: NodeOrigin;
+  /** Milestone only: the Bugbot review of the current graph diff, when the node opts in. */
+  bugbot?: BugbotState;
 }
 
 export type LiveInboxKind = "question" | "held" | "failed" | "raise";

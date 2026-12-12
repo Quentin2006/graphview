@@ -109,6 +109,11 @@ export interface GraphNode {
   condition?: ConditionSpec;
   /** Required on subgraph nodes, forbidden elsewhere. */
   subgraph?: SubgraphSpec;
+  /**
+   * Milestone only: run a Bugbot review of the combined graph diff before the merge approval.
+   * `true` uses the milestone's resolved model; `{ model }` pins a model ("provider/model").
+   */
+  bugbot?: boolean | { model?: string };
   /** Extra skills for this node, on top of the default skills. Agent, condition and join nodes; at most 20 distinct names. */
   skills?: string[];
   /** Default "container". Agent nodes only. */

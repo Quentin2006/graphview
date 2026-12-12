@@ -6209,6 +6209,7 @@ Do the work now.`;
         const d = await runDoc(tx, name);
         const r = d.nodes[node];
         if (!r || r.status !== "running" || r.seq !== rec.seq) return false;
+        closeSegment(r, "paused");
         r.status = "waiting";
         r.stopped = true;
         r.submitted = false;
@@ -6225,6 +6226,9 @@ Do the work now.`;
       }, ctx);
       if (!committed) return { ok: false, error: `node "${node}" changed while it was being stopped` };
       await abortConversation(rec);
+      // A clean join has no conversation: stop its check child and wait for it to exit before checkpointing.
+      joinCheckAborts.get(joinCheckKey(name, node))?.abort();
+      await activeChecks.get(joinCheckKey(name, node))?.catch(() => {});
       await checkpointLane(name, node, "pause");
       await recordAction(name, { tool: "stop_node", title: `Stopped node ${node}`, reasoning: "", details: "" });
       await wakeRun(name).catch(() => {});

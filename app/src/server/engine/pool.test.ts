@@ -1,8 +1,17 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { fauxAssistantMessage, fauxProvider, type Provider } from "@earendil-works/pi-ai";
+import { createModels } from "@earendil-works/pi-ai/models";
+import type { ProviderAccountMeta } from "../../shared/settings.ts";
+import { FileCredentialStore } from "./credentials.ts";
+import { createGraphviewModels } from "./models.ts";
 import {
-  COOLDOWN_BASE_MS, COOLDOWN_MAX_MS, accountHealth, cooldownMs, newAccountState, observeAccount,
+  COOLDOWN_BASE_MS, COOLDOWN_MAX_MS, PooledModels, PoolRegistry, accountHealth, cooldownMs, newAccountState, observeAccount,
   pickAccount, rememberSession, resetAccount, type AccountPoolState,
 } from "./pool.ts";
+import { checkAccountLabel, parseProviderAccounts } from "./settings.ts";
 
 const all = (slots: string[], hasCredential: (slot: string) => boolean = () => true) => (slot: string) =>
   ({ enabled: slots.includes(slot), hasCredential: hasCredential(slot) });
@@ -136,5 +145,114 @@ describe("rememberSession", () => {
     expect(sticky.get("s1")).toBe("p~c");
     rememberSession(sticky, "", "p", 2);
     expect(sticky.size).toBe(2);
+  });
+});
+
+// ---------------------------------------------------------------- registry + facade
+
+const EXTRA = "faux~aaaaaaaaaaaa";
+const CREATED = "2024-01-01T00:00:00.000Z";
+
+async function poolFixture() {
+  const store = new FileCredentialStore(join(mkdtempSync(join(tmpdir(), "gv-pool-")), "credentials.json"));
+  const faux = fauxProvider({ provider: "faux" });
+  // A provider whose auth reports the stored key, so each synthetic can be checked independently.
+  const base: Provider = {
+    ...faux.provider,
+    auth: { apiKey: { name: "Test", resolve: async ({ credential }) => (credential?.key ? { auth: { apiKey: credential.key } } : undefined) } },
+  };
+  const accounts: Record<string, ProviderAccountMeta[]> = {
+    faux: [
+      { slot: "faux", label: "Primary", enabled: true, createdAt: CREATED },
+      { slot: EXTRA, label: "Extra", enabled: true, createdAt: CREATED },
+    ],
+  };
+  let now = 1_000;
+  const inner = createModels({ credentials: store });
+  const registry = new PoolRegistry({
+    inner, store,
+    settings: { accounts: () => structuredClone(accounts), saveAccounts: async (provider, list) => { accounts[provider] = list; } },
+    now: () => now,
+  });
+  const pooled = new PooledModels(registry);
+  pooled.setProvider(base);
+  await store.modify("faux", async () => ({ type: "api_key", key: "A" }));
+  await store.modify(EXTRA, async () => ({ type: "api_key", key: "B" }));
+  await registry.sync();
+  return { store, inner, registry, pooled, accounts, fauxModels: faux.models, advance: (ms: number) => { now += ms; } };
+}
+
+describe("PoolRegistry", () => {
+  it("registers one synthetic per slot and each resolves its own credential", async () => {
+    const { registry, inner } = await poolFixture();
+    expect(registry.slots("faux").map((s) => s.slot)).toEqual(["faux", EXTRA]);
+    expect((await inner.getAuth("faux"))?.auth.apiKey).toBe("A");
+    expect((await inner.getAuth(EXTRA))?.auth.apiKey).toBe("B");
+  });
+
+  it("exposes one public provider and deduped models with the public id", async () => {
+    const { pooled, fauxModels } = await poolFixture();
+    expect(pooled.getProviders().map((p) => p.id)).toEqual(["faux"]);
+    const available = await pooled.getAvailable("faux");
+    expect(available).toHaveLength(fauxModels.length);
+    expect(available.every((m) => m.provider === "faux")).toBe(true);
+  });
+
+  it("moves a session to another account after an auth failure", async () => {
+    const { registry } = await poolFixture();
+    const first = registry.pick("faux", "s1");
+    registry.observeMessage(first, fauxAssistantMessage("x", { stopReason: "error", errorMessage: "401 unauthorized" }));
+    expect(registry.state(first)?.authFailed).toBe(true);
+    expect(registry.pick("faux", "s1")).not.toBe(first);
+  });
+
+  it("promotes the most recently used extra when the primary is deleted", async () => {
+    const { registry, store, accounts } = await poolFixture();
+    registry.state(EXTRA)!.lastUsedAt = 5_000;
+    await registry.removeAccount("faux");
+    expect((await store.read("faux"))?.key).toBe("B");
+    expect(await store.read(EXTRA)).toBeUndefined();
+    expect(accounts.faux).toHaveLength(1);
+    expect(accounts.faux[0]).toMatchObject({ slot: "faux", label: "Extra" });
+  });
+});
+
+describe("pool wiring", () => {
+  it("is opt-in behind GRAPHVIEW_PROVIDER_POOL", () => {
+    const dir = mkdtempSync(join(tmpdir(), "gv-pool-flag-"));
+    const make = () => createGraphviewModels(new FileCredentialStore(join(dir, "credentials.json")), join(dir, "settings.json")).models;
+    const previous = process.env.GRAPHVIEW_PROVIDER_POOL;
+    try {
+      delete process.env.GRAPHVIEW_PROVIDER_POOL;
+      expect(make()).not.toBeInstanceOf(PooledModels);
+      process.env.GRAPHVIEW_PROVIDER_POOL = "1";
+      expect(make()).toBeInstanceOf(PooledModels);
+    } finally {
+      if (previous === undefined) delete process.env.GRAPHVIEW_PROVIDER_POOL; else process.env.GRAPHVIEW_PROVIDER_POOL = previous;
+    }
+  });
+});
+
+describe("provider account metadata", () => {
+  it("drops invalid entries and keeps the first of duplicate slots", () => {
+    const parsed = parseProviderAccounts({
+      faux: [
+        { slot: "faux", label: " Primary ", enabled: true, createdAt: CREATED },
+        { slot: EXTRA, label: "bad\u0000label", enabled: true, createdAt: CREATED },
+        { slot: "other~bbbbbbbbbbbb", label: "Wrong provider", enabled: true, createdAt: CREATED },
+        { slot: "faux", label: "Duplicate", enabled: true, createdAt: CREATED },
+      ],
+      "bad~provider": [{ slot: "bad~provider~cccccccccccc", label: "x", enabled: true, createdAt: CREATED }],
+    });
+    expect(Object.keys(parsed)).toEqual(["faux"]);
+    expect(parsed.faux).toHaveLength(1);
+    expect(parsed.faux![0]!.label).toBe("Primary");
+  });
+
+  it("validates labels", () => {
+    expect(checkAccountLabel(" Work ")).toBe("Work");
+    expect(checkAccountLabel("x".repeat(41))).toBeUndefined();
+    expect(checkAccountLabel("two\nlines")).toBeUndefined();
+    expect(checkAccountLabel("")).toBeUndefined();
   });
 });

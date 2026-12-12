@@ -262,6 +262,41 @@ describe("lane engine", () => {
     expect(existsSync(lane.dir)).toBe(false);
   }, 90_000);
 
+  it("records the lane before setup, so a failed setup is still torn down on finish", async () => {
+    await setup({ name: "g", goal: "lane setup failure", version: 1, edges: [], nodes: [
+      node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"]),
+    ] });
+    const teardownLog = join(dir, "teardown.log");
+    writeFileSync(join(dir, ".graph", "lanes.json"), JSON.stringify({
+      setup: "exit 7",
+      teardown: `printf 'down' >> '${teardownLog}'`,
+    }));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const stopped = await waitDone("g");
+    expect(stopped.nodes.a.status).toBe("failed");
+    expect(Object.keys(stopped.lanes ?? {})).toHaveLength(1);
+    expect((await post("/api/graphs/g/finish", { force: true })).status).toBe(200);
+    expect(readFileSync(teardownLog, "utf8")).toBe("down");
+  }, 90_000);
+
+  it("records the lane before setup, so a failed setup is still torn down on finish", async () => {
+    await setup({ name: "g", goal: "lane setup failure", version: 1, edges: [], nodes: [
+      node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"]),
+    ] });
+    const teardownLog = join(dir, "teardown.log");
+    writeFileSync(join(dir, ".graph", "lanes.json"), JSON.stringify({
+      setup: "echo boom >&2; exit 7",
+      teardown: `printf 'down' >> '${teardownLog}'`,
+    }));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const stopped = await waitDone("g");
+    expect(stopped.nodes.a.status).toBe("failed");
+    // Setup failed, but the lane is already in the run doc: cleanup must be able to tear it down.
+    expect(Object.keys(stopped.lanes ?? {})).toHaveLength(1);
+    expect((await post("/api/graphs/g/finish", { force: true })).status).toBe(200);
+    expect(readFileSync(teardownLog, "utf8")).toBe("down");
+  }, 90_000);
+
   it("refills both slots when a node finishes during slow startup of another lane", async () => {
     setRunSettings({ parallelCap: 2 });
     let notifyClone!: () => void;

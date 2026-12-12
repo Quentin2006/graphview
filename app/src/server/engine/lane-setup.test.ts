@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -36,7 +36,9 @@ describe("lane setup config", () => {
     expect(laneSeedPath(".env.local")).toBe(".env.local");
     expect(laneSeedPath("config/local.json")).toBe("config/local.json");
     for (const bad of ["/etc/passwd", "../secret", "a/../../b", ".git/config", "", 42]) expect(laneSeedPath(bad)).toBeNull();
-    const config = parseLaneConfig({ setup: "echo hi", seed: [".env.local", "/etc/passwd", ".env.local"], timeoutMs: 10 ** 9 });
+    // gitignore cannot represent these: trailing whitespace is stripped and a newline splits the line.
+    for (const bad of ["config/x ", "config/x\t", "config/x\n", "config/\nx", "x\u0000y"]) expect(laneSeedPath(bad)).toBeNull();
+    const config = parseLaneConfig({ setup: "echo hi", seed: [".env.local", "/etc/passwd", ".env.local", "config/x\n"], timeoutMs: 10 ** 9 });
     expect(config).toMatchObject({ setup: "echo hi", seed: [".env.local"], timeoutMs: 600_000 });
   });
 
@@ -70,6 +72,17 @@ describe("lane seeding", () => {
     expect(existsSync(join(dir, "untracked.txt"))).toBe(false);
     const exclude = readFileSync(join(dir, ".git", "info", "exclude"), "utf8");
     expect(exclude).toContain("/ignored/fresh.txt");
+  });
+
+  it("excludes a seeded path before the file appears in the lane", async () => {
+    const project = repo();
+    const dir = lane();
+    writeFileSync(join(project, ".env.local"), "SECRET=1\n");
+    // Make the exclude write fail: the copy must not happen first, or the secret would sit
+    // untracked and unignored in the lane after the failure.
+    mkdirSync(join(dir, ".git", "info", "exclude"), { recursive: true });
+    await expect(seedLaneFiles({ projectDir: project, laneDir: dir, files: [".env.local"] })).rejects.toThrow();
+    expect(existsSync(join(dir, ".env.local"))).toBe(false);
   });
 });
 

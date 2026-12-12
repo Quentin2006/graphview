@@ -3,7 +3,7 @@
 // `bash -lc` on the HOST, in the lane clone, inheriting the server's environment.
 import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { copyFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, normalize, sep } from "node:path";
 import { promisify } from "node:util";
 
@@ -27,8 +27,11 @@ const tail = (s: string): string => (s.length > CAPTURE_CAP ? s.slice(-CAPTURE_C
 /** A safe project-relative seed path, or null. Never absolute, never escaping, never inside .git. */
 export function laneSeedPath(value: unknown): string | null {
   if (typeof value !== "string") return null;
-  const raw = value.trim();
-  if (!raw || raw.includes("\0") || isAbsolute(raw)) return null;
+  // A gitignore line cannot carry control characters, and git strips trailing whitespace: reject
+  // both (and never silently trim) so an accepted path is exactly the one that gets excluded.
+  if (/[\u0000-\u001f\u007f]/.test(value) || value !== value.trim()) return null;
+  const raw = value;
+  if (!raw || isAbsolute(raw)) return null;
   const path = normalize(raw);
   if (path === "." || path === ".." || path.startsWith(`..${sep}`)) return null;
   if (path.split(sep).includes(".git")) return null;
@@ -79,14 +82,26 @@ async function ignored(dir: string, path: string): Promise<boolean> {
 const gitignoreLine = (path: string): string => `/${path.replace(/[\\*?[\]!#]/g, (c) => `\\${c}`)}`;
 
 /** Add the seeded path to the lane's local exclude file so no lane commit can ever record it. */
-async function excludeFromLane(laneDir: string, path: string): Promise<void> {
+async function excludeFromLane(laneDir: string, path: string): Promise<boolean> {
   const file = join(laneDir, ".git", "info", "exclude");
   let text = "";
   try { text = await readFile(file, "utf8"); } catch { /* no exclude file yet */ }
   const line = gitignoreLine(path);
-  if (text.split(/\r?\n/).includes(line)) return;
+  if (text.split(/\r?\n/).includes(line)) return false;
   await mkdir(dirname(file), { recursive: true });
   await writeFile(file, `${text}${text && !text.endsWith("\n") ? "\n" : ""}${line}\n`);
+  return true;
+}
+
+/** Undo excludeFromLane for a path whose copy failed, so a failed seed leaves no residue. */
+async function unexcludeFromLane(laneDir: string, path: string): Promise<void> {
+  const file = join(laneDir, ".git", "info", "exclude");
+  const line = gitignoreLine(path);
+  try {
+    const text = await readFile(file, "utf8");
+    if (!text.split(/\r?\n/).includes(line)) return;
+    await writeFile(file, text.split(/\r?\n/).filter((l) => l !== line).join("\n"));
+  } catch { /* nothing to undo */ }
 }
 
 /**
@@ -110,8 +125,16 @@ export async function seedLaneFiles(args: { projectDir: string; laneDir: string;
     } catch { /* missing: seed it */ }
     const target = join(args.laneDir, path);
     await mkdir(dirname(target), { recursive: true });
-    await copyFile(source, target);
-    await excludeFromLane(args.laneDir, path);
+    // Exclude first: a crash or failed copy must never leave an unignored copy of a secret in the
+    // lane, where the next node's `git add -A` could commit it.
+    const excluded = await excludeFromLane(args.laneDir, path);
+    try {
+      await copyFile(source, target);
+    } catch (e) {
+      await rm(target, { force: true });
+      if (excluded) await unexcludeFromLane(args.laneDir, path);
+      throw e;
+    }
     seeded.push(path);
   }
   return seeded;

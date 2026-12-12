@@ -2859,8 +2859,6 @@ export function createRunEngine(opts: RunEngineOptions): {
     const branch = rec.branch ?? previousOwner?.branch ?? (graph.edges.some((e) => e.fork && e.to === nodeId) ? `gv/${name}/f/${nodeId}` : `gv/${name}/l/${lane}`);
     const attached = await attachLaneClone({ hostRepo: projectDir, laneDir: dir, branch, from: base, runner: gitRunner, reattach: Boolean(rec.branch || previousOwner?.branch) });
     if (!attached.ok) return attached;
-    const preparedLane = await setupLane({ projectDir, laneDir: dir, graph: name, lane });
-    if (!preparedLane.ok) return preparedLane;
 
     const prior = doc.lanes[lane];
     try {
@@ -2877,6 +2875,10 @@ export function createRunEngine(opts: RunEngineOptions): {
         const r = d.nodes[nodeId]!;
         r.isolation = isolation; r.lane = lane; r.branch = branch; r.workspaceDir = dir;
       }, ctx);
+      // Setup runs only after the lane is recorded: cleanupRun tears down every lane in the run
+      // doc, so a failed (or crashed) setup must never leave the lane invisible to it.
+      const preparedLane = await setupLane({ projectDir, laneDir: dir, graph: name, lane });
+      if (!preparedLane.ok) return preparedLane;
       if (isolation === "container") await ensureLaneRunning(name, graph, lane, dir, { dockerfileText });
     } catch (err) { return { ok: false, error: (err as Error).message }; }
 

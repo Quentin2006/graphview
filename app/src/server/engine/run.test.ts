@@ -619,6 +619,10 @@ setTimeout(() => process.exit(0), 500);
     const failed = await waitDone("g");
     expect(failed.nodes.a.status).toBe("held");
     expect(failed.nodes.a.failure).toMatch(/Check command failed.*exit 1.*intentional check failure/s);
+    // The failure is classified and distilled for the node panel and the next attempt.
+    expect(failed.nodes.a.failureClass).toBe("check_failed");
+    expect(failed.nodes.a.failureDigest).toContain("Previous attempt");
+    expect(failed.nodes.a.failureDigest).toContain("intentional check failure");
 
     // Fix the check in the same folder; no git branch to bring up to date.
     await until("the failed conversation to become idle", async () => !(await engine!.items(failed.nodes.a.conversationId!)).busy);
@@ -633,6 +637,9 @@ setTimeout(() => process.exit(0), 500);
     // A9: the superseded conversation was told why it stopped, at the start of the continued run.
     const supersededNote = items.find((i) => i.kind === "sys" && /superseded by a Retry/.test(i.text ?? ""));
     expect(supersededNote?.text).toContain("Graphview restarts this node");
+    // Retry carries the digest of the failed attempt, not just the raw check text.
+    expect(continuation?.text).toContain("Previous attempt");
+    expect(continuation?.text).toContain("intentional check failure");
   }, 120_000);
 
   it("fails a node whose literal output is missing", async () => {

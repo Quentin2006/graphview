@@ -517,11 +517,15 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
     "merge-denied": "the user denied the merge",
   };
   function raiseTurnText(e: RaiseEvent): string {
+    const triage = [
+      e.failureClass ? `Failure class: ${e.failureClass}` : "",
+      e.failureDigest ? `Previous-attempt digest:\n${e.failureDigest}` : "",
+    ].filter(Boolean).join("\n");
     return `[Graphview background event — this is NOT a message from the user]
 Graph "${e.graph}": node "${e.node}" (${e.nodeTitle}) was raised: ${e.kind} — ${KIND_MEANING[e.kind] ?? "needs attention"}.
 
 Details:
-${e.details}
+${e.details}${triage ? `\n\n${triage}` : ""}
 
 The node is held until you resolve it; the other nodes keep running. Look at it with inspect_run (pass the node id), then resolve it with ONE action: restart_node (continue its conversation, or fresh: true for a new one), release_node (let the held node continue), message_node (steer a running node), edit_graph (change the graph; the goal cannot change), pause_run / resume_run. Give a short "reasoning" with each action.
 If you cannot fix it, call notify_user with a clear explanation: that puts it in the user's inbox and sends a desktop notification. If this turn ends without resolving it, it is handed to the user automatically.

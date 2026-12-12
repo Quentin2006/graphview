@@ -1,4 +1,5 @@
 import type { RunDocState } from "./run.ts";
+import { buildFailureDigest, classifyFailure } from "./failure-digest.ts";
 
 export type RaiseKind = "node-failed" | "check-failed" | "loop-exhausted" | "max-attempts" | "conflict" | "contract" | "changes-requested" | "base-moved" | "merge-denied";
 
@@ -8,6 +9,15 @@ export function raise(run: RunDocState, nodeId: string, kind: RaiseKind, details
   if (!node) return;
   node.status = "held";
   node.failure = details;
+  // A raise that reaches here without a classified failure (merge conflict, contract, limit) gets one now;
+  // the digest is deterministic and needs no model call.
+  if (!node.failureClass) {
+    node.failureClass = classifyFailure({ why: details, lastModelError: node.lastModelError, reason: kind });
+    node.failureDigest ??= buildFailureDigest({
+      failureClass: node.failureClass, why: details, attempt: node.attempt, maxAttempts: node.maxAttempts,
+      checkFailures: node.checkFailures, noProgressChecks: node.noProgressChecks, recentErrors: [node.lastModelError],
+    });
+  }
   if (run.inbox.some((item) => item.node === nodeId && item.kind === "raise" && item.reason === kind && !item.resolved)) return;
   run.inbox = [...run.inbox, {
     id: `raise-${nodeId}.${node.seq}.${kind}`, kind: "raise", node: nodeId,

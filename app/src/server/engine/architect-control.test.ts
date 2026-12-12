@@ -81,6 +81,10 @@ it("a raise queues a hidden background turn to the Architect and holds only that
   expect(told).toContain('node "bad"');
   expect(told).toContain("contract");
   expect(told).toContain("NOT a message from the user");
+  // The raise turn carries the classification and the bounded digest for triage.
+  expect(told).toContain("Failure class: contract_violation");
+  expect(told).toContain("Previous-attempt digest:");
+  expect(told).toContain("Previous attempt");
   const run = await t.fixture.done();
   expect(run.nodes.bad.status).toBe("held");
   expect(run.nodes.ok.status).toBe("done"); // the other node kept running

@@ -28,7 +28,7 @@ import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
 import { outputEvidence, outputTail } from "./evidence.ts";
 import { backEdges, effectiveIsolation, flattenGraph, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
-import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeEvidence, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
+import type { ArchitectAction, AskOption, FailureClass, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeEvidence, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
 import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, pushNotifyLeg, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../../shared/push.ts";
 import type { NodeOrigin, RunLineage } from "../../shared/lineage.ts";
@@ -72,6 +72,7 @@ import {
 } from "./confined.ts";
 import { projectId } from "./paths.ts";
 import { raise, type RaiseKind } from "./raise.ts";
+import { buildFailureDigest, classifyFailure } from "./failure-digest.ts";
 import { fireHooks, hookDenyReason, hookOutputText, type HookEvent } from "./hooks.ts";
 import { analyzeLanes } from "../../shared/lanes.ts";
 import { fakeGh as fakeGhFactory, fakePodman as fakePodmanFactory } from "../testing/fakeruntime.ts";
@@ -299,6 +300,10 @@ export type NodeRunRec = {
   outputFiles: string[] | null;
   evidence: NodeEvidence | null;
   failure: string | null;
+  /** Fixed triage class of the last failed attempt; null until one fails. */
+  failureClass: FailureClass | null;
+  /** Compact, redacted, bounded digest of the last failed attempt; null until one fails. */
+  failureDigest: string | null;
   /** Increments per (re)start; the submission notify key `node.<id>.<seq>` derives from it. */
   seq: number;
   /** Fresh per (re)start: a Pi signal key serves at most one sleep. */
@@ -725,6 +730,8 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     outputFiles: r.outputFiles ?? null,
     evidence: normalizeEvidence(r.evidence),
     failure: r.failure ?? null,
+    failureClass: r.failureClass ?? null,
+    failureDigest: r.failureDigest ?? null,
     seq: r.seq ?? 0,
     notifyKey: r.notifyKey ?? null,
     submitted: r.submitted ?? false,
@@ -1710,6 +1717,9 @@ export interface RaiseEvent {
   itemId: string;
   /** Subgraph design ids from the root to the deepest one containing the node (only when it came from a child). */
   scope?: string[];
+  /** Classified failure and its digest, so the Architect can triage without inspecting the node first. */
+  failureClass?: FailureClass | null;
+  failureDigest?: string | null;
 }
 
 /** An action of the Architect to record and announce. */
@@ -2049,10 +2059,20 @@ export function createRunEngine(opts: RunEngineOptions): {
   function recordFailure(d: RunDocState, nodeId: string, why: string): void {
     const r = d.nodes[nodeId];
     if (!r || r.status !== "running") return;
+    // Captured before the field is cleared: the digest still describes this attempt's last model error.
+    const lastModelError = r.lastModelError;
     r.maxAttempts = runSettings().maxAttempts;
     r.resumeAt = null;
     r.lastModelError = null;
-    if (r.attempt >= r.maxAttempts) {
+    const atLimit = r.attempt >= r.maxAttempts;
+    const failureClass = classifyFailure({ why, lastModelError, reason: atLimit ? "max-attempts" : undefined });
+    const digest = buildFailureDigest({
+      failureClass, why, attempt: r.attempt, maxAttempts: r.maxAttempts,
+      checkFailures: r.checkFailures, noProgressChecks: r.noProgressChecks, recentErrors: [lastModelError],
+    });
+    r.failureClass = failureClass;
+    r.failureDigest = digest;
+    if (atLimit) {
       raiseHeld(d, nodeId, "max-attempts", `Attempt ${r.attempt} reached the limit (${r.maxAttempts}). ${why}`);
       r.status = "needs-user";
       r.stopped = false;
@@ -2070,7 +2090,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       r.status = "waiting";
       r.stopped = false;
       r.failure = why;
-      r.nextNotes = repairNotes(why, r.kind);
+      r.nextNotes = [repairNotes(why, r.kind), digest].join("\n\n");
       r.submitted = false;
       r.freshNext = r.conversationId === null || /context (?:window|length)|maximum context length|prompt is too long/i.test(why);
       r.resumes = 0;
@@ -2154,14 +2174,29 @@ export function createRunEngine(opts: RunEngineOptions): {
     } catch { return null; }
   }
 
+  /** Files changed in a node's own lane since its attempt start; [] when unknown (no base, host workspace). */
+  async function touchedFiles(dir: string, base: string): Promise<string[]> {
+    try {
+      const diff = await gitRunner(["diff", "--name-only", base, "--"], dir, undefined, { lane: true });
+      if (!diff.ok) return [];
+      const untracked = await gitRunner(["ls-files", "--others", "--exclude-standard"], dir, undefined, { lane: true });
+      const names = [...diff.stdout.split("\n"), ...(untracked.ok ? untracked.stdout.split("\n") : [])];
+      return [...new Set(names.map((n) => n.trim()).filter(Boolean))].slice(0, 12);
+    } catch { return []; }
+  }
+
   /** Count check failures independently. The next submission is a continuation of the same attempt. */
   async function recordCheckFailure(name: string, nodeId: string, seq: number, why: string, forceHold = false): Promise<void> {
     const before = (await readRun(name))?.nodes[nodeId];
     let marker: string | null = null;
+    let files: string[] = [];
     if (before && before.status === "running" && before.seq === seq) {
       // No checkpoint-sha fallback: stash-create shas are timestamped and can be stale,
       // so an unknown marker stays null and takes the conservative (never-escalate) path.
-      marker = await workspaceMarker(before.milestoneResolver?.dir ?? before.workspaceDir);
+      const dir = before.milestoneResolver?.dir ?? before.workspaceDir;
+      marker = await workspaceMarker(dir);
+      // Only a lane is the node's own workspace; the host workspace is the user's checkout.
+      if (before.lane && before.checkpointStartSha) files = await touchedFiles(dir, before.checkpointStartSha);
     }
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
@@ -2182,9 +2217,17 @@ export function createRunEngine(opts: RunEngineOptions): {
       const detail = escalate
         ? `${why}\nNo progress: the last ${r.noProgressChecks} check failures made no file changes (workspace unchanged since the previous failed check).`
         : why;
-      r.nextNotes = noProgress && !escalate
+      const failureClass: FailureClass = "check_failed";
+      const digest = buildFailureDigest({
+        failureClass, why: detail, attempt: r.attempt, maxAttempts: r.maxAttempts,
+        checkFailures: r.checkFailures, noProgressChecks: r.noProgressChecks, files,
+        recentErrors: [r.lastModelError],
+      });
+      r.failureClass = failureClass;
+      r.failureDigest = digest;
+      r.nextNotes = [noProgress && !escalate
         ? `The output check failed and your last submission made no file changes. Edit the project files to repair the problem, then call submit_output again.\n${why}`
-        : `The output check failed. Repair the problem and call submit_output again.\n${why}`;
+        : `The output check failed. Repair the problem and call submit_output again.\n${why}`, digest].join("\n\n");
       if (forceHold || escalate || r.checkFailures % runSettings().raiseAfter === 0) raiseHeld(d, nodeId, "check-failed", detail);
       else if (r.conversationId !== null) {
         // The attempt continues in a new stretch: this one ends at the failed check, not across the wait.
@@ -2805,10 +2848,12 @@ export function createRunEngine(opts: RunEngineOptions): {
         .filter(([, info]) => info.nodes.includes(item.node))
         .sort((a, b) => a[1].depth - b[1].depth)
         .map(([id]) => id);
+      const rec = doc.nodes[item.node];
       const handle = await opts.onRaise({
         graph: name, node: item.node, nodeTitle: (graph && nodeOf(graph, item.node)?.title) || item.node,
         kind: (item.reason ?? "node-failed") as RaiseKind, details: item.text, itemId: item.id,
         ...(scope.length ? { scope } : {}),
+        failureClass: rec?.failureClass ?? null, failureDigest: rec?.failureDigest ?? null,
       }).catch(() => false as const);
       if (handle === false) {
         await harness.commit(async (tx) => {
@@ -5813,7 +5858,7 @@ Do the work now.`;
   function newNodeRec(node: GraphNode): NodeRunRec {
     return {
       status: "waiting", conversationId: null, conversationStarted: false, submitted: false, seq: 0,
-      finishedAt: null, summary: null, outputFiles: null, evidence: null, failure: null,
+      finishedAt: null, summary: null, outputFiles: null, evidence: null, failure: null, failureClass: null, failureDigest: null,
       notifyKey: null, nextNotes: null,
       kind: nodeKind(node), workspace: "main", workspaceDir: projectDir,
       attempt: 0, maxAttempts: runSettings().maxAttempts, exitCode: null, commandTaskId: null,
@@ -5952,7 +5997,9 @@ Do the work now.`;
       return [id, { status: r.status, conversationId: r.conversationId, ...(r.startedAt ? { startedAt: r.startedAt } : {}),
         ...(r.segments.length ? { segments: r.segments } : {}), ...(r.segmentsTruncated ? { segmentsTruncated: true } : {}),
         finishedAt: r.finishedAt ?? undefined, summary: r.summary ?? undefined,
-        outputFiles: r.outputFiles ?? undefined, evidence: normalizeEvidence(r.evidence) ?? undefined, failure: r.failure ?? undefined, ...(r.kind ? { kind: r.kind } : {}),
+        outputFiles: r.outputFiles ?? undefined, evidence: normalizeEvidence(r.evidence) ?? undefined, failure: r.failure ?? undefined,
+        ...(r.failureClass ? { failureClass: r.failureClass } : {}), ...(r.failureDigest ? { failureDigest: r.failureDigest } : {}),
+        ...(r.kind ? { kind: r.kind } : {}),
         ...(r.attempt ? { attempt: r.attempt, maxAttempts: runSettings().maxAttempts } : {}), ...(r.workspace ? { workspace: r.workspace } : {}),
         ...(r.workspaceDir ? { workspaceDir: r.workspaceDir } : {}), ...(r.exitCode != null ? { exitCode: r.exitCode } : {}),
         ...(r.route ? { route: r.route } : {}), ...(r.routeReason ? { routeReason: r.routeReason } : {}),
@@ -6585,7 +6632,7 @@ Do the work now.`;
           return { ok: true };
         }
       }
-      const notes = rec.nextNotes ?? repairNotes(rec.failure ?? "", rec.kind);
+      const notes = rec.nextNotes ?? [repairNotes(rec.failure ?? "", rec.kind), rec.failureDigest].filter(Boolean).join("\n\n");
       const graphNode = graph && nodeOf(graph, node);
       const model = graphNode && graph ? await resolveModelFor(graphNode, graph) : null;
       let conv = rec.conversationId;

@@ -98,6 +98,19 @@ is the node held and raised to the Architect/inbox.
   on shutdown); a hard server crash can leave one running — inspect and
   stop the leftover process (`ps`, `pgrep -f <command>`) before restarting.
 
+### Failure class and previous-attempt digest
+
+Every failed attempt is classified into one fixed class (`check_failed`,
+`provider_error`, `timeout_limit`, `contract_violation`, `merge_conflict`,
+`crash`, `unknown`) and distilled into a compact digest: the class, the tail
+of the last failing check output, the files the attempt touched and the last
+few errors. The digest is redacted with the same redaction as a run export,
+capped in size, and needs no extra model call. Both the automatic retry and a
+manual **Retry** receive it as part of the repair notes, and the Architect's
+raise turn shows the class and digest so it can triage before inspecting the
+node. The node panel shows the same information under the failure card; the
+digest is a summary, so the full failure text stays the source of truth.
+
 ## Container / Podman missing
 
 Container-isolated nodes are blocked when Podman is unavailable; host-only

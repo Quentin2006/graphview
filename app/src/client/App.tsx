@@ -32,7 +32,7 @@ import { isNeverRunGraph, pruneProjectLists, searchGraphs, splitFlatGraphs } fro
 import type { LibrarySummary, PartEntry } from "../shared/library.ts";
 import type { Graph } from "../shared/types.ts";
 import type { DigestEvent } from "../shared/digest.ts";
-import { shouldRenderDigestBanner, shouldShowReturnDigest } from "../shared/resume.ts";
+import { createReturnDigestTracker, shouldRenderDigestBanner } from "../shared/resume.ts";
 
 const LS_CURRENT = "graphview:current";
 const LS_PANEL_W = "graphview:panel-w";
@@ -599,24 +599,22 @@ export function App() {
   const [digestEvents, setDigestEvents] = useState<DigestEvent[] | null>(null);
   const [digestDismissed, setDigestDismissed] = useState(false);
   const [digestKey, setDigestKey] = useState("");
-  useEffect(() => {
-    let dead = false;
-    const checkReturn = () => {
-      const now = Date.now();
-      if (document.visibilityState !== "visible") {
-        lsSet(LS_LAST_ACTIVE, String(now));
-        return;
-      }
-      const previous = Number(lsGet(LS_LAST_ACTIVE));
-      lsSet(LS_LAST_ACTIVE, String(now));
-      if (!shouldShowReturnDigest(previous, now)) return;
-      const key = String(previous);
-      if (lsGet(LS_DIGEST_DISMISSED) === key) return;
+  const digestTracker = useRef<ReturnType<typeof createReturnDigestTracker> | null>(null);
+  if (!digestTracker.current) digestTracker.current = createReturnDigestTracker({
+    readLastActive: () => lsGet(LS_LAST_ACTIVE),
+    writeLastActive: (value) => lsSet(LS_LAST_ACTIVE, value),
+    isDismissed: (key) => lsGet(LS_DIGEST_DISMISSED) === key,
+    request: async (since) => {
+      const key = String(Date.parse(since));
       setDigestKey(key);
       setDigestDismissed(false);
-      void api.digest(new Date(previous).toISOString()).then((result) => {
-        if (!dead) setDigestEvents(result.events);
-      }).catch(() => { if (!dead) setDigestEvents([]); });
+      try { setDigestEvents((await api.digest(since)).events); }
+      catch { setDigestEvents([]); }
+    },
+  });
+  useEffect(() => {
+    const checkReturn = () => {
+      digestTracker.current?.check(Date.now(), document.visibilityState === "visible");
     };
     checkReturn();
     window.addEventListener("focus", checkReturn);
@@ -624,7 +622,6 @@ export function App() {
     window.addEventListener("keydown", checkReturn);
     document.addEventListener("visibilitychange", checkReturn);
     return () => {
-      dead = true;
       window.removeEventListener("focus", checkReturn);
       window.removeEventListener("pointerdown", checkReturn);
       window.removeEventListener("keydown", checkReturn);

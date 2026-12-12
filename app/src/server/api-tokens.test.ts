@@ -92,6 +92,30 @@ describe("TokenStore", () => {
 });
 
 describe("v1 auth", () => {
+  it("authenticates the digest, applies token project allowlists, and uses the cached run view", async () => {
+    const run = {
+      runView: async () => { throw new Error("digest must not use uncached runView"); },
+      sidebarView: async () => ({
+        status: "done", startedAt: "2026-01-01T00:00:00.000Z", finishedAt: "2026-01-01T01:00:00.000Z",
+        nodes: {}, inbox: [],
+      }),
+    };
+    const app = mount({ engine: { run } as any });
+    process.env.GRAPHVIEW_REQUIRE_API_TOKEN = "1";
+    expect((await app.request("/api/v1/digest?since=2025-12-31T00:00:00.000Z")).status).toBe(401);
+    expect((await app.request("/api/digest?since=2025-12-31T00:00:00.000Z")).status).toBe(404);
+
+    const denied = await store.create({ name: "none", scopes: ["read"], projects: [] });
+    const deniedResponse = await app.request("/api/v1/digest?since=2025-12-31T00:00:00.000Z", { headers: bearer(denied.token) });
+    expect(deniedResponse.status).toBe(200);
+    expect((await deniedResponse.json()).events).toEqual([]);
+
+    const allowed = await store.create({ name: "one project", scopes: ["read"], projects: [pid()] });
+    const allowedResponse = await app.request("/api/v1/digest?since=2025-12-31T00:00:00.000Z", { headers: bearer(allowed.token) });
+    expect(allowedResponse.status).toBe(200);
+    expect((await allowedResponse.json()).events.filter((event: { kind: string }) => event.kind === "run-completed")).toHaveLength(2);
+  });
+
   it("serves health publicly", async () => {
     const res = await mount().request("/api/v1/health");
     expect(res.status).toBe(200);

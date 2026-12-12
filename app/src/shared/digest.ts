@@ -42,8 +42,10 @@ export function buildDigest(runs: DigestRun[], since: Date, until = new Date()):
         title: `${project} · ${graph} completed`, time: live.finishedAt });
     }
     for (const item of live.inbox) {
-      if (!item.resolved && item.kind === "question") events.push({ id: `${project}/${graph}/question/${item.id}`,
-        project, graph, kind: "question", title: `${project} · ${graph} · ${item.text}` });
+      // Inbox items do not carry their own timestamp. Use the run start as the best
+      // available timestamp so historical windows do not include today's questions.
+      if (!item.resolved && item.kind === "question" && inWindow(live.startedAt)) events.push({ id: `${project}/${graph}/question/${item.id}`,
+        project, graph, kind: "question", title: `${project} · ${graph} · ${item.text}`, time: live.startedAt });
     }
   }
   return events.sort((a, b) => (a.time ?? "").localeCompare(b.time ?? "") || a.id.localeCompare(b.id));

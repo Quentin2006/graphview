@@ -1715,8 +1715,8 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
 
   app.get("/api/projects", async (c) => c.json(await registry.list()));
 
-  // Cross-project activity digest for the resume banner and notification clients.
-  app.get("/api/digest", async (c) => {
+  // Cross-project digest is v1-only so it inherits API authentication and the read scope.
+  app.get("/api/v1/digest", async (c) => {
     const now = new Date();
     const rawSince = c.req.query("since");
     const since = rawSince ? new Date(rawSince) : new Date(now.getTime() - 24 * 60 * 60 * 1000);
@@ -1725,7 +1725,9 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
     if (!Number.isFinite(since.getTime()) || !Number.isFinite(until.getTime()) || since > until)
       return c.json({ errors: ["since and until must be valid ISO timestamps with since <= until"] }, 400);
     const snapshots: Array<{ project: string; graph: string; live: LiveRunState | null }> = [];
+    const principal = c.get("apiToken") ?? LOCAL_PRINCIPAL;
     for (const project of await registry.list()) {
+      if (principal.projects !== null && !principal.projects.includes(project.id)) continue;
       if (project.missing) continue;
       let handle: Awaited<ReturnType<typeof registry.get>>;
       try { handle = await registry.get(project.id); } catch { continue; }
@@ -1737,7 +1739,10 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
           .map((entry) => entry.name);
       } catch { continue; }
       for (const graph of names) {
-        try { snapshots.push({ project: project.name, graph, live: await handle.engine.run.runView(graph) }); }
+        try {
+          const run = handle.engine.run;
+          snapshots.push({ project: project.name, graph, live: await (run.sidebarView ? run.sidebarView(graph) : run.runView(graph)) });
+        }
         catch { snapshots.push({ project: project.name, graph, live: null }); }
       }
     }

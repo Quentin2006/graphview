@@ -9,6 +9,7 @@ describe("buildDigest", () => {
     const from = "2026-12-11T08:00:00.000Z";
     const to = "2026-12-11T09:00:00.000Z";
     const events = buildDigest([{ project: "alpha", graph: "release", live: live({
+      startedAt: to,
       finishedAt: to,
       nodes: {
         build: { status: "done", kind: "agent", conversationId: null, finishedAt: to, mergedBranches: ["a"] },
@@ -18,7 +19,7 @@ describe("buildDigest", () => {
       },
       inbox: [{ id: "q1", kind: "question", node: "build", conversationId: 1, taskId: 2, text: "Approve deploy?" }],
     }) }], new Date(from), new Date(to));
-    expect(events.map((event) => event.kind)).toEqual(["question", "node-failed", "node-finished", "merge", "milestone", "run-completed"]);
+    expect(events.map((event) => event.kind)).toEqual(["node-failed", "node-finished", "merge", "question", "milestone", "run-completed"]);
     expect(events.find((event) => event.kind === "question")?.title).toContain("Approve deploy?");
   });
 
@@ -26,5 +27,13 @@ describe("buildDigest", () => {
     expect(buildDigest([{ project: "p", graph: "g", live: live({
       status: "done", finishedAt: "2026-12-11T10:00:00Z", nodes: {}, inbox: [],
     }) }], new Date("2026-12-11T08:00:00Z"), new Date("2026-12-11T09:00:00Z"))).toEqual([]);
+  });
+
+  it("excludes open questions when the run started outside the requested window", () => {
+    const events = buildDigest([{ project: "p", graph: "g", live: live({
+      startedAt: "2026-12-11T10:00:00Z",
+      inbox: [{ id: "q", kind: "question", node: "build", conversationId: 1, taskId: 2, text: "Later?" }],
+    }) }], new Date("2026-12-11T08:00:00Z"), new Date("2026-12-11T09:00:00Z"));
+    expect(events).toEqual([]);
   });
 });

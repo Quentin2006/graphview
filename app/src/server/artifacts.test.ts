@@ -1,0 +1,85 @@
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { beforeEach, describe, expect, it } from "vitest";
+import { createApp } from "./app.ts";
+import type { Engine } from "./engine/engine.ts";
+import { projectId } from "./engine/paths.ts";
+
+let project: string;
+let lane: string;
+let outside: string;
+const nodeId = "worker";
+const base = () => `/api/projects/${projectId(project)}/graphs/g/nodes/${nodeId}/outputs`;
+
+function graph(isolation: "host" | "container" = "host") {
+  return { name: "g", goal: "test", version: 1, nodes: [{ id: nodeId, title: "Worker", prompt: "", isolation,
+    input: { files: [] }, output: { files: ["out/**"], summary: true } }], edges: [] };
+}
+function engine(workspaceDir: string, isolation: "host" | "container" = "container") {
+  return { run: { runView: async () => ({ status: "done", nodes: { [nodeId]: {
+    status: "done", conversationId: 1, lane: "worker-lane", workspaceDir, isolation, outputFiles: ["out/note.md"],
+  } }, lanes: { "worker-lane": { id: "worker-lane", dir: workspaceDir, isolation } }, inbox: [] }) } } as unknown as Engine;
+}
+
+beforeEach(() => {
+  project = mkdtempSync(join(tmpdir(), "graphview-artifact-project-"));
+  lane = mkdtempSync(join(tmpdir(), "graphview-artifact-lane-"));
+  outside = mkdtempSync(join(tmpdir(), "graphview-artifact-outside-"));
+  mkdirSync(join(project, ".graph", "g"), { recursive: true });
+  writeFileSync(join(project, ".graph", "g", "graph.json"), JSON.stringify(graph()));
+  mkdirSync(join(lane, "out"), { recursive: true });
+  writeFileSync(join(lane, "out", "note.md"), "# Lane note");
+  mkdirSync(join(project, "out"), { recursive: true });
+  writeFileSync(join(project, "out", "note.md"), "project file must not be served");
+  writeFileSync(join(outside, "secret.md"), "outside secret");
+});
+
+describe("node output artifact endpoint", () => {
+  it("serves declared artifacts with safe MIME and download headers", async () => {
+    const files: Array<[string, string, string]> = [
+      ["note.md", "text/markdown; charset=utf-8", "# markdown"],
+      ["data.json", "application/json; charset=utf-8", "{}"],
+      ["rows.csv", "text/csv; charset=utf-8", "a,b"],
+      ["plot.png", "image/png", "PNG"], ["guide.pdf", "application/pdf", "PDF"],
+      ["page.html", "text/plain; charset=utf-8", "<script>bad()</script>"],
+      ["icon.svg", "text/plain; charset=utf-8", "<svg></svg>"], ["source.ts", "text/plain; charset=utf-8", "plain"],
+    ];
+    for (const [name, mime, content] of files) writeFileSync(join(lane, "out", name), content);
+    const graphWithTypes = graph();
+    graphWithTypes.nodes[0]!.output.files = ["out/**"];
+    writeFileSync(join(project, ".graph", "g", "graph.json"), JSON.stringify(graphWithTypes));
+    const app = createApp({ projectDir: project, engine: engine(lane) });
+    for (const [name, mime, content] of files) {
+      const res = await app.request(`${base()}/out/${name}`);
+      expect(res.status, name).toBe(200);
+      expect(res.headers.get("content-type"), name).toBe(mime);
+      expect(res.headers.get("content-disposition"), name).toMatch(/^inline; filename=/);
+      expect(res.headers.get("x-content-type-options"), name).toBe("nosniff");
+      expect(await res.text(), name).toBe(content);
+    }
+  });
+
+  it("rejects traversal, symlink escapes and files outside the node lane", async () => {
+    symlinkSync(join(outside, "secret.md"), join(lane, "out", "escape.md"));
+    const app = createApp({ projectDir: project, engine: engine(lane) });
+    for (const suffix of ["..%2fsecret.md", "%2e%2e%2fsecret.md", "out%2f..%2f..%2fsecret.md"]) {
+      const response = await app.request(`${base()}/${suffix}`);
+      expect([400, 403], suffix).toContain(response.status);
+    }
+    expect((await app.request(`${base()}/out/escape.md`)).status).toBe(403);
+    expect((await app.request(`${base()}/out/note.md`)).status).toBe(200);
+    // The same declared path in projectDir is not an allowed root for this container node.
+    const noLane = createApp({ projectDir: project, engine: engine(join(project, "missing")) });
+    expect((await noLane.request(`${base()}/out/note.md`)).status).toBe(404);
+  });
+
+  it("rejects a valid but undeclared path", async () => {
+    const only = graph();
+    only.nodes[0]!.output.files = ["out/note.md"];
+    writeFileSync(join(project, ".graph", "g", "graph.json"), JSON.stringify(only));
+    writeFileSync(join(lane, "out", "private.md"), "private");
+    const app = createApp({ projectDir: project, engine: engine(lane) });
+    expect((await app.request(`${base()}/out/private.md`)).status).toBe(403);
+  });
+});

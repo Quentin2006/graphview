@@ -22,7 +22,7 @@ import { getSettings, useModels, type ModelOption } from "./settingsApi.ts";
 import { FRESH_RETRY_TITLE, lastModelErrorLine, providerCooldownLines, resumeNotice, retryLabels } from "./resume.ts";
 import { filterMentions, insertMention, mentionQueryAt, splitMentions, type MentionQuery } from "./mentions.ts";
 import { ContainerView, PrChip } from "./ContainerView.tsx";
-import { HtmlPreview } from "./HtmlPreview.tsx";
+import { ArtifactViewer } from "./ArtifactViewer.tsx";
 import { containerShortName, effectiveIsolation } from "./container.ts";
 import { createDraftPersist, type DraftPersist } from "./draftPersist.ts";
 
@@ -1359,10 +1359,9 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
   };
 
   const questionOpts = question ? pickQuestionOptions(node, graph, question.text, question.options) : [];
-  // Embedded preview: the node's .html outputs — live resolved files first, else the declared contract.
-  const htmlOutputs = (live?.outputFiles?.length ? live.outputFiles : node.output.files)
-    .filter((f) => /\.html?$/i.test(f));
-  const previewFiles = htmlOutputs.map((f) => ({ name: f, url: client.previewUrl(graph.name, f, node.id) }));
+  // Live resolved output paths are preferred, with the declared contract available before execution.
+  const outputFiles = [...new Set(live?.outputFiles?.length ? live.outputFiles : node.output.files)];
+  const artifactFiles = outputFiles.map((f) => ({ name: f, url: client.artifactUrl(graph.name, node.id, f) }));
   // Container disclosure in the Run tab: only once a lane/container exists (pre-run it would just
   // be the "starts when the node runs" empty state, which the not-run line already says).
   const hasContainer = !!live?.lane && (live?.isolation ?? effectiveIsolation(node)) !== "host";
@@ -1555,21 +1554,21 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
         </div>
         {!editing && nodeTab === "output" && (
           <div id="node-panel-output" role="tabpanel" aria-labelledby="node-tab-output">
-            {previewFiles.length > 0 && (
+            {artifactFiles.length > 0 && (
               <div className="segmented node-output-seg" role="group" aria-label="Output">
                 <button type="button" aria-pressed={outputSeg === "preview"} className={outputSeg === "preview" ? "active" : undefined}
-                  onClick={() => setOutputSeg("preview")}>Preview</button>
+                  onClick={() => setOutputSeg("preview")}>Files</button>
                 <button type="button" aria-pressed={outputSeg === "changes"} className={outputSeg === "changes" ? "active" : undefined}
                   onClick={() => setOutputSeg("changes")}>Changes</button>
               </div>)}
-            {previewFiles.length === 0 || outputSeg === "changes" ? (
+            {artifactFiles.length === 0 || outputSeg === "changes" ? (
               <LaneDiffCard key={`${graph.name}:${node.id}`} client={client} graph={graph.name} node={node}
                 running={status === "running" || live?.status === "running"} />
             ) : (
               <div className="card">
-                <div className="chead"><I.Graph /><h4>Preview</h4></div>
+                <div className="chead"><I.Graph /><h4>Output</h4></div>
                 <div className="cbody">
-                  <HtmlPreview key={node.id} files={previewFiles} title={node.title} />
+                  <ArtifactViewer key={node.id} files={artifactFiles} />
                 </div>
               </div>
             )}

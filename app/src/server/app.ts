@@ -16,6 +16,8 @@ import {
 } from "./architect.ts";
 import { maxUploadBytes, missingUpload, readUpload, saveUpload, UPLOAD_ID_RE, UploadError } from "./uploads.ts";
 import { isPreviewAsset, previewHeaders, readPreviewFile } from "./preview.ts";
+import { artifactHeaders, readArtifactFile } from "./artifacts.ts";
+import picomatch from "picomatch";
 import type { Engine } from "./engine/engine.ts";
 import type { Projects } from "./projects.ts";
 import { projectId } from "./engine/paths.ts";
@@ -950,6 +952,35 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       const out = await readPreviewFile([...new Set(roots)], relpath);
       if (!out.ok) return c.json({ errors: [out.error] }, out.status);
       return new Response(out.bytes as unknown as BodyInit, { headers: previewHeaders(out.mime, out.bytes.length) });
+    });
+
+    // Output artifact reads are node scoped: unlike the HTML preview asset route, every requested
+    // file must match that node's output contract and is resolved only within its own lane/root.
+    api.get("/graphs/:name/nodes/:node/outputs/*", async (c) => {
+      const name = c.req.param("name");
+      const nodeId = c.req.param("node");
+      if (!NAME_RE.test(name) || !NAME_RE.test(nodeId)) return c.json({ errors: ["bad graph or node name"] }, 400);
+      const loaded = await readLoaded(name).catch(() => null);
+      const node = loaded?.graph.nodes.find((n) => n.id === nodeId);
+      if (!node) return c.json({ errors: [`no such node "${nodeId}"`] }, 404);
+      const pathname = new URL(c.req.url).pathname;
+      const marker = `/nodes/${nodeId}/outputs/`;
+      const at = pathname.indexOf(marker);
+      const relpath = at >= 0 ? pathname.slice(at + marker.length) : "";
+      const live = await liveOf(name);
+      const rec = live?.nodes[nodeId];
+      const isolation = rec?.isolation ?? node.isolation ?? "container";
+      const laneDir = rec?.lane ? live?.lanes?.[rec.lane]?.dir : undefined;
+      const workspace = rec?.workspaceDir && resolve(rec.workspaceDir) !== resolve(projectDir) ? rec.workspaceDir : laneDir;
+      const root = isolation === "host" ? (workspace ?? projectDir) : workspace;
+      if (!root) return c.json({ errors: [`node "${nodeId}" has no output lane`] }, 404);
+      const out = await readArtifactFile(root, relpath, node.output.files, (pattern, path) => {
+        try { return picomatch(pattern, { dot: true })(path); } catch { return false; }
+      });
+      if (!out.ok) return c.json({ errors: [out.error] }, out.status);
+      return new Response(out.bytes as unknown as BodyInit, {
+        headers: artifactHeaders(out.mime, out.bytes.length, out.filename),
+      });
     });
 
     api.get("/graphs/:name/architect/stream", async (c) => {

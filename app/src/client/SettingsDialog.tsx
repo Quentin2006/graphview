@@ -1321,8 +1321,8 @@ function EndpointForm({ initial, onChanged, onClose }: { initial: CustomEndpoint
   return (
     <form className="set-sec set-form" onSubmit={(e) => void save(e)}>
       <h3>{initial ? `Edit ${initial.name}` : "Add endpoint"}</h3>
-      {/* Presets overwrite name, URL and keyless mode, so only offer them for a new endpoint. */}
-      {!initial && (
+      {/* Presets overwrite name, URL and keyless mode, so only offer them before the form is bound to an endpoint. */}
+      {!id && (
         <div className="set-field">
           <span>Local server</span>
           <div className="set-actions">

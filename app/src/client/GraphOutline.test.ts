@@ -218,6 +218,24 @@ describe("GraphOutline component", () => {
     expect(row("review").tabIndex).toBe(-1);
   });
 
+  it("deselect then reselect the same node re-syncs the roving row to it", async () => {
+    const onSelect = vi.fn();
+    root = createRoot(container!);
+    const el = (statuses: Record<string, string>, sel: string | null) =>
+      createElement(GraphOutline, { graph, statuses: statuses as never, selectedId: sel, onSelect });
+    await act(async () => { root!.render(el({ plan: "done" }, "build")); });
+    await act(async () => { row("review").focus(); });
+    // Poll refresh with the same selection must not steal the roving row.
+    await act(async () => { root!.render(el({ plan: "running", build: "done" }, "build")); });
+    expect(row("review").tabIndex).toBe(0);
+    expect(row("build").tabIndex).toBe(-1);
+    // Deselect, then reselect the same node: the roving row moves back to it.
+    await act(async () => { root!.render(el({ plan: "running", build: "done" }, null)); });
+    await act(async () => { root!.render(el({ plan: "running", build: "done" }, "build")); });
+    expect(row("build").tabIndex).toBe(0);
+    expect(row("review").tabIndex).toBe(-1);
+  });
+
   it("status changes update the row text and announce through the live region", async () => {
     const onSelect = vi.fn();
     root = createRoot(container!);

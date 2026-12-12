@@ -193,8 +193,9 @@ export function GraphOutline({ graph, statuses = {}, attention, selectedId, onSe
   // that arrives before its row (graph reload) still syncs when the row appears.
   const syncedSelected = useRef<string | null | undefined>(undefined);
   useEffect(() => {
+    if (!selectedId) { syncedSelected.current = null; return; }
     if (selectedId === syncedSelected.current) return;
-    if (!selectedId || !byKey.has(selectedId)) return;
+    if (!byKey.has(selectedId)) return;
     syncedSelected.current = selectedId;
     setFocusedKey((prev) => {
       const cur = byKey.get(prev);

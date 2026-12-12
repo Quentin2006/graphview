@@ -4344,6 +4344,31 @@ Do the work now.`;
     resolver: NonNullable<NodeRunRec["milestoneResolver"]>;
   };
 
+  /** Clear one node record for a fresh attempt. Shared by run-from-here and graph-edit invalidation so the two never drift. */
+  function resetNodeRecord(r: NodeRunRec, id: string, opts: { attempt: number; fold?: NodeUsage }): void {
+    closeSegment(r, "superseded");
+    r.status = "waiting";
+    r.route = null; r.routeReason = null; r.loopPending = false; r.submitted = false;
+    // Fresh loop budget and handoff: stale raise counts would trip the next pass.
+    r.loopPasses = {}; r.checkFailures = 0; r.loopNote = null; r.loopCompactionId = null;
+    r.seq = (r.seq ?? 0) + 1;
+    r.notifyKey = `node.${id}.${r.seq}`;
+    // Apply a fold only while the record still points at the conversation it was computed for.
+    if (opts.fold) { r.usageArchived = opts.fold; r.usage = opts.fold; }
+    reuseConversation(r, null);
+    r.freshNext = true;
+    r.resumeAt = null; r.resumes = 0; r.quotaResumes = 0; r.quotaParkedMs = 0; r.quotaParked = false; r.lastModelError = null;
+    r.attempt = opts.attempt;
+    r.checkpointStartSha = null; r.checkpointLastSha = null;
+    r.lastCheckFailSha = null; r.noProgressChecks = 0;
+    r.commandTaskId = null; r.failure = null; r.finishedAt = null;
+    r.summary = null; r.outputFiles = null;
+    r.nextNotes = null; r.resumeNote = null;
+    clearProvenance(r);
+    r.inputsMerged = false; r.mergeConflict = null;
+    r.reviewSnapshot = null;
+  }
+
   /** Reset one node for a new loop pass: the body's next attempt starts from its loop note. */
   function resetLoopNode(d: RunDocState, id: string, condition: string, reason: string | null, inBody: boolean): void {
     const r = d.nodes[id];
@@ -6006,30 +6031,13 @@ Do the work now.`;
         for (const id of reset) {
           const r = d.nodes[id];
           if (!r) continue;
-          closeSegment(r, "superseded");
-          r.status = "waiting";
-          r.route = null; r.routeReason = null; r.loopPending = false; r.submitted = false;
-          // Fresh budget and handoff, like resetLoop: stale raise counts would trip the next pass.
-          r.loopPasses = {}; r.checkFailures = 0; r.loopNote = null; r.loopCompactionId = null;
-          r.seq = (r.seq ?? 0) + 1;
-          r.notifyKey = `node.${id}.${r.seq}`;
           const folded = folds.get(id);
-          // Apply a fold only while the record still points at the conversation it was computed for.
-          if (folded && r.conversationId === folded.conv) { r.usageArchived = folded.usage; r.usage = folded.usage; }
-          reuseConversation(r, null);
-          r.freshNext = true;
-          r.resumeAt = null; r.resumes = 0; r.quotaResumes = 0; r.quotaParkedMs = 0; r.quotaParked = false; r.lastModelError = null;
           // Target mirrors retryNode (attempt+1, only if it had attempts); downstream nodes are
           // invalidated by the upstream re-run, so their attempt count restarts at 0.
-          r.attempt = id === node ? (r.attempt > 0 ? r.attempt + 1 : 0) : 0;
-          r.checkpointStartSha = null; r.checkpointLastSha = null;
-          r.lastCheckFailSha = null; r.noProgressChecks = 0;
-          r.commandTaskId = null; r.failure = null; r.finishedAt = null;
-          r.summary = null; r.outputFiles = null;
-          r.nextNotes = null; r.resumeNote = null;
-          clearProvenance(r);
-          r.inputsMerged = false; r.mergeConflict = null;
-          r.reviewSnapshot = null;
+          resetNodeRecord(r, id, {
+            attempt: id === node ? (r.attempt > 0 ? r.attempt + 1 : 0) : 0,
+            fold: folded && r.conversationId === folded.conv ? folded.usage : undefined,
+          });
           delete d.joins[id];
           for (const item of d.inbox) if (item.node === id && !item.resolved) item.resolved = true;
         }
@@ -6290,6 +6298,8 @@ Do the work now.`;
       }
       const invalidated = [...new Set(invalidateFrom(withoutBackEdges(graph), [...changedRoots]))]
         .filter((id) => doc.nodes[id] && !removed.includes(id));
+      // Invalidation alone (a PUT that only edits a done node) must also reopen a finished run.
+      const changed = removed.length > 0 || added.length > 0 || invalidated.length > 0;
       // Stop deleted nodes first so none finishes into a node that no longer exists.
       for (const id of removed) {
         markSuperseded(name, id, doc.nodes[id]!.seq);
@@ -6311,20 +6321,8 @@ Do the work now.`;
         for (const id of invalidated) {
           const rec = d.nodes[id];
           if (!rec) continue;
-          closeSegment(rec, "superseded");
-          rec.status = "waiting";
-          rec.route = null; rec.routeReason = null; rec.loopPending = false; rec.submitted = false;
-          rec.seq = (rec.seq ?? 0) + 1;
-          rec.notifyKey = `node.${id}.${rec.seq}`;
           const fold = invalidationFolds.get(id);
-          if (fold && rec.conversationId === fold.conv) { rec.usageArchived = fold.usage; rec.usage = fold.usage; }
-          reuseConversation(rec, null);
-          rec.freshNext = true;
-          rec.resumeAt = null; rec.resumes = 0; rec.quotaResumes = 0; rec.quotaParkedMs = 0; rec.quotaParked = false;
-          rec.lastModelError = null; rec.attempt = 0; rec.checkpointStartSha = null; rec.checkpointLastSha = null;
-          rec.lastCheckFailSha = null; rec.noProgressChecks = 0; rec.commandTaskId = null; rec.failure = null;
-          rec.finishedAt = null; rec.summary = null; rec.outputFiles = null; rec.nextNotes = null; rec.resumeNote = null;
-          clearProvenance(rec); rec.inputsMerged = false; rec.mergeConflict = null; rec.reviewSnapshot = null;
+          resetNodeRecord(rec, id, { attempt: 0, fold: fold && rec.conversationId === fold.conv ? fold.usage : undefined });
           delete d.joins[id];
           for (const item of d.inbox) if (item.node === id && !item.resolved) item.resolved = true;
         }
@@ -6333,7 +6331,7 @@ Do the work now.`;
           if (!rec) { d.nodes[node.id] = newNodeRec(node); continue; }
           if (rec.status === "waiting" && rec.conversationId === null) rec.kind = nodeKind(node); // an edit may change the kind of a node that has not started
         }
-        if ((removed.length || added.length) && (d.status === "done" || d.status === "attention")) d.status = "running";
+        if (changed && (d.status === "done" || d.status === "attention")) d.status = "running";
       }, ctx);
       // Mounts drive the container file tools' confinement roots: apply the edited graph to running
       // conversations now, not only at their next start (a removed rw mount must stop being writable).
@@ -6345,7 +6343,7 @@ Do the work now.`;
       }
       if (removed.length) await lockFor(name).reconcile(ctx);
       const after = await readRun(name);
-      if ((removed.length || added.length) && after && ["running"].includes(after.status)) await wakeRun(name);
+      if (changed && after && ["running"].includes(after.status)) await wakeRun(name);
       return { removed, added };
     },
 

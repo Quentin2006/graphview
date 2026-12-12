@@ -1,6 +1,6 @@
 // Reset-run tests: resetRun retires state while keeping graph.json and Architect conversation.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../app.ts";
@@ -81,16 +81,56 @@ describe("resetRun", () => {
     });
 
     const previous = JSON.parse(readFileSync(join(dir, ".graph", "g", "graph.json"), "utf8"));
+    expect(readFileSync(join(dir, "src/a.ts"), "utf8")).toBe("a");
     const edited = structuredClone(previous);
-    edited.nodes.find((n: GraphNode) => n.id === "a").prompt += " Updated definition.";
+    edited.nodes.find((n: GraphNode) => n.id === "a").prompt = "DIRECTIVE: WRITE src/a.ts|a2; SUBMIT";
     const saved = await json("/api/graphs/g", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(edited) });
     expect(saved.status).toBe(200);
     expect(existsSync(join(dir, ".graph", "g", "history", "v1.json"))).toBe(true);
     expect(JSON.parse(readFileSync(join(dir, ".graph", "g", "history", "v1.json"), "utf8"))).toEqual(previous);
 
-    const live = await view("g");
-    expect(live?.nodes.a?.status).toBe("waiting");
-    expect(live?.nodes.b?.status).toBe("waiting");
+    // The edit reopens the finished run and it resumes: the invalidated nodes run again and finish.
+    const resumed = await until("run to resume and finish after the edit", async () => {
+      const state = await view("g");
+      return state && state.status === "done" && readFileSync(join(dir, "src/a.ts"), "utf8") === "a2" ? state : null;
+    });
+    expect(resumed.nodes.a?.status).toBe("done");
+    expect(resumed.nodes.b?.status).toBe("done");
+  }, 30_000);
+
+  it("records history for a default-model-only edit", async () => {
+    await setup({
+      name: "g", goal: "default model", version: 1,
+      nodes: [node("a", "A", "WRITE src/a.ts|a; SUBMIT", ["src/a.ts"])], edges: [],
+    });
+    const graph = JSON.parse(readFileSync(join(dir, ".graph", "g", "graph.json"), "utf8"));
+    graph.defaultModel = "faux/another-model";
+    const saved = await json("/api/graphs/g", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(graph) });
+    expect(saved.status).toBe(200);
+    expect(existsSync(join(dir, ".graph", "g", "history", "v1.json"))).toBe(true);
+  });
+
+  it("prunes graph history to the last 20 versions", async () => {
+    await setup({
+      name: "g", goal: "pruning", version: 1,
+      nodes: [node("a", "A", "WRITE src/a.ts|a; SUBMIT", ["src/a.ts"])], edges: [],
+    });
+    const graphPath = join(dir, ".graph", "g", "graph.json");
+    const historyDir = join(dir, ".graph", "g", "history");
+    const graph = JSON.parse(readFileSync(graphPath, "utf8"));
+    mkdirSync(historyDir, { recursive: true });
+    for (let v = 1; v <= 21; v++) writeFileSync(join(historyDir, `v${v}.json`), "{}\n");
+    graph.version = 21;
+    writeFileSync(graphPath, JSON.stringify(graph, null, 2) + "\n");
+    graph.goal = "pruning edited";
+
+    const saved = await json("/api/graphs/g", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(graph) });
+    expect(saved.status).toBe(200);
+    const history = readdirSync(historyDir).filter((file) => /^v\d+\.json$/.test(file))
+      .sort((a, b) => Number(a.slice(1, -5)) - Number(b.slice(1, -5)));
+    expect(history).toHaveLength(20);
+    expect(history).not.toContain("v1.json");
+    expect(history).toContain("v21.json");
   });
 
   it("refuses to reset while a run is still running", async () => {

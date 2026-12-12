@@ -1086,7 +1086,9 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         const next = { ...graph, version: currentVersion + 1 };
         await mkdir(graphDir, { recursive: true });
         const diff = diffGraph(onDisk, next);
-        const hasChanges = diff.graph.length > 0 || diff.nodes.some((node) => node.status !== "unchanged") || diff.edges.some((edge) => edge.status !== "unchanged");
+        // diffGraph's graph-level summary skips defaultModel; a default-model-only edit still affects runs.
+        const hasChanges = diff.graph.length > 0 || (onDisk.defaultModel ?? "") !== (next.defaultModel ?? "")
+          || diff.nodes.some((node) => node.status !== "unchanged") || diff.edges.some((edge) => edge.status !== "unchanged");
         if (hasChanges) {
           const historyDir = join(graphDir, "history");
           await mkdir(historyDir, { recursive: true });

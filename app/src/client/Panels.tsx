@@ -2,6 +2,7 @@ import "./panel.css";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent, type ReactNode, type TouchEvent as ReactTouchEvent } from "react";
 import type { Graph, GraphNode } from "../shared/types.ts";
 import type { SkillProposal, SkillSummary } from "../shared/skills.ts";
+import type { KnowledgeProposal } from "../shared/knowledge.ts";
 import type { LibrarySummary } from "../shared/library.ts";
 import { diffGraph, lineDiff } from "../shared/graphdiff.ts";
 import { graphAccessFlags, type AccessFlag } from "./proposalDiff.ts";
@@ -23,6 +24,7 @@ import { getSettings, useModels, type ModelOption } from "./settingsApi.ts";
 import { FRESH_RETRY_TITLE, lastModelErrorLine, providerCooldownLines, resumeNotice, retryLabels } from "./resume.ts";
 import { filterMentions, insertMention, mentionQueryAt, splitMentions, type MentionQuery } from "./mentions.ts";
 import { ContainerView, PrChip } from "./ContainerView.tsx";
+import { ArtifactViewer } from "./ArtifactViewer.tsx";
 import { HtmlPreview } from "./HtmlPreview.tsx";
 import { containerShortName, effectiveIsolation } from "./container.ts";
 import { createDraftPersist, type DraftPersist } from "./draftPersist.ts";
@@ -452,6 +454,32 @@ function Chip({ color, label, spin }: { color: string; label: string; spin?: boo
   </span>;
 }
 
+/** A knowledge entry proposed by the Architect, with a diff for updates and approve/reject actions. */
+function KnowledgeProposalCard({ proposal, busy, onDecide }: {
+  proposal: KnowledgeProposal; busy: boolean; onDecide: (approve: boolean) => Promise<void>;
+}) {
+  const diff = proposal.previous ? lineDiff(proposal.previous.body, proposal.entry.body) : null;
+  return (
+    <div className="card arch skill-proposal">
+      <div className="chead"><I.Graph /><h4>Knowledge proposal: {proposal.entry.title}</h4></div>
+      <div className="cbody">
+        <span className="pill">{proposal.entry.kind === "constitution" ? "constitution" : "fact"}</span>{" "}
+        <span className="pill">{proposal.previous ? "update" : "new"}</span>
+      </div>
+      <details className="fold" open>
+        <summary>{diff ? "Changes" : "Entry"}<span className="cmeta">{proposal.entry.title}</span></summary>
+        {diff ? (
+          <pre className="skill-diff"><code>{diff.map((l, i) => <span key={i} className={`dl-${l.op}`}>{l.op === "same" ? "  " : l.op === "add" ? "+ " : "- "}{l.text}{"\n"}</span>)}</code></pre>
+        ) : <pre className="cmd"><code>{proposal.entry.body}</code></pre>}
+      </details>
+      <div className="cactions">
+        <button className="primary sm" disabled={busy} onClick={() => void onDecide(true)}>Approve</button>
+        <button className="sm" disabled={busy} onClick={() => void onDecide(false)}>Reject</button>
+      </div>
+    </div>
+  );
+}
+
 /** A skill edit proposed by the Architect, with a line diff for updates and approve/reject actions. */
 function SkillProposalCard({ proposal, busy, onDecide }: {
   proposal: SkillProposal; busy: boolean; onDecide: (approve: boolean) => Promise<void>;
@@ -530,7 +558,7 @@ export function PanelTabs({ tab, hasNode, onChange }: { tab: PanelTab; hasNode: 
  * Architect chat. Props: `architectModel` is GraphData.architectModel (falls back to graph.defaultModel);
  * `onRefresh` is also called after the model was changed.
  */
-export function ArchitectPanel({ client, graph, proposal, actions, raises, skillProposals = [], hasArchitect, architectModel, referencedNodes, onRemoveReferenced, onClearReferenced, onReview, onJumpToNode, onApprove, onDiscard, onRefresh, onOpenSettings, readOnly = false, graphKey, hidden = false, inProposed = false }: {
+export function ArchitectPanel({ client, graph, proposal, actions, raises, skillProposals = [], knowledgeProposals = [], hasArchitect, architectModel, referencedNodes, onRemoveReferenced, onClearReferenced, onReview, onJumpToNode, onApprove, onDiscard, onRefresh, onOpenSettings, readOnly = false, graphKey, hidden = false, inProposed = false }: {
   client: ProjectApi;
   graph: Graph;
   proposal: Proposal | null;
@@ -540,6 +568,8 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
   raises?: LiveInboxItem[];
   /** Pending skill edits from the Architect (GraphData.skillProposals). */
   skillProposals?: SkillProposal[];
+  /** Pending knowledge entries from the Architect (GraphData.knowledgeProposals). */
+  knowledgeProposals?: KnowledgeProposal[];
   hasArchitect: boolean;
   readOnly?: boolean;
   architectModel?: string;
@@ -609,6 +639,17 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
       else await client.rejectSkillProposal(graph.name, proposal.id);
       setNotice(approve ? `Skill "${proposal.skill.name}" saved.` : "Skill proposal discarded.");
       refreshSkills(); // an approved skill may now be mentionable
+      onRefresh();
+    } catch (e) { setError(errText(e)); }
+    finally { setActing(false); }
+  };
+  const decideKnowledge = async (proposal: KnowledgeProposal, approve: boolean) => {
+    if (readOnly) return;
+    setActing(true); setNotice(""); setError("");
+    try {
+      if (approve) await client.approveKnowledgeProposal(graph.name, proposal.id);
+      else await client.rejectKnowledgeProposal(graph.name, proposal.id);
+      setNotice(approve ? `Knowledge "${proposal.entry.title}" saved.` : "Knowledge proposal discarded.");
       onRefresh();
     } catch (e) { setError(errText(e)); }
     finally { setActing(false); }
@@ -737,6 +778,8 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
             }} />}
           {skillProposals.map((p) => <SkillProposalCard key={p.id} proposal={p} busy={acting || readOnly}
             onDecide={(approve) => decideSkill(p, approve)} />)}
+          {knowledgeProposals.map((p) => <KnowledgeProposalCard key={p.id} proposal={p} busy={acting || readOnly}
+            onDecide={(approve) => decideKnowledge(p, approve)} />)}
           {proposal && (
             <div className="card arch">
               <PlanDiagram graph={proposal.graph} />
@@ -1392,10 +1435,13 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
   };
 
   const questionOpts = question ? pickQuestionOptions(node, graph, question.text, question.options) : [];
-  // Embedded preview: the node's .html outputs — live resolved files first, else the declared contract.
-  const htmlOutputs = (live?.outputFiles?.length ? live.outputFiles : node.output.files)
-    .filter((f) => /\.html?$/i.test(f));
-  const previewFiles = htmlOutputs.map((f) => ({ name: f, url: client.previewUrl(graph.name, f, node.id) }));
+  // Live resolved output paths are preferred, with the declared contract available before execution.
+  const outputFiles = [...new Set(live?.outputFiles?.length ? live.outputFiles : node.output.files)];
+  // .html keeps the embedded sandboxed preview it always had; every other type goes to the viewer.
+  const isHtml = (f: string) => /\.html?$/i.test(f);
+  const previewFiles = outputFiles.filter(isHtml).map((f) => ({ name: f, url: client.previewUrl(graph.name, f, node.id) }));
+  const artifactFiles = outputFiles.filter((f) => !isHtml(f)).map((f) => ({ name: f, url: client.artifactUrl(graph.name, node.id, f) }));
+  const hasOutputs = previewFiles.length > 0 || artifactFiles.length > 0;
   // Container disclosure in the Run tab: only once a lane/container exists (pre-run it would just
   // be the "starts when the node runs" empty state, which the not-run line already says).
   const hasContainer = !!live?.lane && (live?.isolation ?? effectiveIsolation(node)) !== "host";
@@ -1600,21 +1646,22 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
         </div>
         {!editing && nodeTab === "output" && (
           <div id="node-panel-output" role="tabpanel" aria-labelledby="node-tab-output">
-            {previewFiles.length > 0 && (
+            {hasOutputs && (
               <div className="segmented node-output-seg" role="group" aria-label="Output">
                 <button type="button" aria-pressed={outputSeg === "preview"} className={outputSeg === "preview" ? "active" : undefined}
                   onClick={() => setOutputSeg("preview")}>Preview</button>
                 <button type="button" aria-pressed={outputSeg === "changes"} className={outputSeg === "changes" ? "active" : undefined}
                   onClick={() => setOutputSeg("changes")}>Changes</button>
               </div>)}
-            {previewFiles.length === 0 || outputSeg === "changes" ? (
+            {!hasOutputs || outputSeg === "changes" ? (
               <LaneDiffCard key={`${graph.name}:${node.id}`} client={client} graph={graph.name} node={node}
                 running={status === "running" || live?.status === "running"} />
             ) : (
               <div className="card">
                 <div className="chead"><I.Graph /><h4>Preview</h4></div>
                 <div className="cbody">
-                  <HtmlPreview key={node.id} files={previewFiles} title={node.title} />
+                  {previewFiles.length > 0 && <HtmlPreview key={node.id} files={previewFiles} title={node.title} />}
+                  {artifactFiles.length > 0 && <ArtifactViewer key={node.id} files={artifactFiles} />}
                 </div>
               </div>
             )}

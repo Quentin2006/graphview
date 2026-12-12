@@ -281,6 +281,27 @@ describe("lockOrigin", () => {
     }
   });
 
+  it("drops the upstream request when the client resets", async () => {
+    let upstreamClosed: () => void = () => {};
+    const gone = new Promise<void>((done) => { upstreamClosed = done; });
+    const target = createServer((req) => { req.socket.once("close", upstreamClosed); });
+    const port = await listen(target);
+    const lock = await lockOrigin(`http://127.0.0.1:${port}`);
+    try {
+      const proxy = new URL(lock.proxyUrl);
+      const req = httpRequest({ hostname: proxy.hostname, port: proxy.port, path: `http://127.0.0.1:${port}/slow`, headers: { "sec-fetch-mode": "no-cors" } });
+      req.on("error", () => {});
+      req.end();
+      await new Promise((done) => setTimeout(done, 50));
+      req.destroy();
+      await Promise.race([gone, new Promise((_, fail) => setTimeout(() => fail(new Error("the upstream request stayed open")), 1000))]);
+    } finally {
+      await lock.close();
+      target.closeAllConnections();
+      await close(target);
+    }
+  });
+
   it("attaches a route layer that answers off-origin loads quietly", async () => {
     const { ctx, routes } = fakeContext();
     const lock = await lockOrigin("http://127.0.0.1:3000");

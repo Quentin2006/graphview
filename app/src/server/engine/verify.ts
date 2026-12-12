@@ -262,6 +262,8 @@ export async function lockOrigin(targetOrigin: string, opts: OriginLockOptions =
       up.pipe(res);
     });
     upstream.on("error", () => { if (!res.headersSent) res.writeHead(502); res.end(); });
+    // A client that resets mid-request must not leave the upstream request open.
+    res.on("close", () => upstream.destroy());
     req.pipe(upstream);
   };
 

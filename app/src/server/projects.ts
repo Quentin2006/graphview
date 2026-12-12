@@ -5,9 +5,10 @@ import { basename, isAbsolute, join, resolve } from "node:path";
 import type { Models } from "@earendil-works/pi-ai";
 import type { SettingsService } from "./engine/settings.ts";
 import type { ProjectSummary } from "../shared/projects.ts";
-import { createEditGraphHandler, createProposeHandler, createProposeSkillHandler, createSaveLibraryEntryHandler, listArchitects, readArchitect } from "./architect.ts";
+import { createEditGraphHandler, createProposeHandler, createProposeKnowledgeHandler, createProposeSkillHandler, createSaveLibraryEntryHandler, ensureSubgraphArchitect, listArchitectNames, listArchitects, listChildArchitects, readArchitect, readChildArchitect } from "./architect.ts";
 import { SkillStore } from "./skills.ts";
 import { LibraryStore } from "./library.ts";
+import { sharedKnowledgeStore, type KnowledgeStore } from "./knowledge.ts";
 import { createEngine, type Engine } from "./engine/engine.ts";
 import { configDir, projectId } from "./engine/paths.ts";
 import { readJson, writeAtomic } from "./fsutil.ts";
@@ -28,6 +29,8 @@ export interface ProjectsOptions {
   skills?: SkillStore;
   /** Library store shared by every project's engine and API. */
   library?: LibraryStore;
+  /** Project knowledge store per project directory (it is project-scoped data). */
+  knowledge?: (projectDir: string) => KnowledgeStore;
 }
 
 export interface ProjectHandle { summary: ProjectSummary; projectDir: string; engine: Engine }
@@ -55,21 +58,37 @@ export function createProjects(opts: ProjectsOptions): Projects {
   const defaultId = projectId(defaultDir);
   const skills = opts.skills ?? new SkillStore();
   const library = opts.library ?? new LibraryStore();
-  const makeEngine = opts.makeEngine ?? ((projectDir: string) =>
-    createEngine({
+  const knowledgeFor = opts.knowledge ?? ((projectDir: string) => sharedKnowledgeStore({ projectDir }));
+  const makeEngine = opts.makeEngine ?? ((projectDir: string) => {
+    const knowledge = knowledgeFor(projectDir); // one store for the engine and the propose handler
+    // The engine needs itself for lazy child-Architect creation; the ref is set once createEngine resolves.
+    let self: Engine | undefined;
+    const created = createEngine({
       projectDir,
       models: opts.models,
       ...(opts.settings ? { settings: opts.settings } : {}),
       ...(opts.scheduler ? { scheduler: opts.scheduler } : {}),
       skills,
       library,
+      knowledge,
       onPropose: createProposeHandler(projectDir, log, { models: opts.models, skills, ...(opts.settings ? { settings: opts.settings } : {}) }),
       onProposeSkill: createProposeSkillHandler(projectDir, skills),
+      onProposeKnowledge: createProposeKnowledgeHandler(projectDir, knowledge),
       onSaveLibraryEntry: createSaveLibraryEntryHandler(projectDir, library, skills),
       graphOfConversation: async (id) => (await listArchitects(projectDir)).find(([, m]) => m.conversationId === id)?.[0] ?? null,
       conversationOfGraph: async (name) => (await readArchitect(projectDir, name))?.conversationId ?? null,
+      conversationOfSubgraph: async (name, node) => (await readChildArchitect(projectDir, name, node).catch(() => null))?.conversationId ?? null,
+      ensureSubgraphArchitect: async (name, node) => self ? (await ensureSubgraphArchitect(projectDir, name, node, self))?.conversationId ?? null : null,
+      subgraphOfConversation: async (id) => {
+        for (const name of await listArchitectNames(projectDir)) {
+          for (const [node, meta] of await listChildArchitects(projectDir, name)) if (meta.conversationId === id) return { graph: name, node };
+        }
+        return null;
+      },
       onEditGraph: createEditGraphHandler(projectDir, log, { models: opts.models, skills, ...(opts.settings ? { settings: opts.settings } : {}) }),
-    }));
+    });
+    return created.then((engine) => { self = engine; return engine; });
+  });
 
   // Extra (registered) projects: id -> real path, in insertion order.
   let extras: Map<string, string> | null = null;

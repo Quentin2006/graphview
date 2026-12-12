@@ -303,16 +303,21 @@ describe("MVP run engine", () => {
     let before: any;
     try {
       expect((await postApi(first.port, "/api/graphs/g/run")).status).toBe(200);
+      // Snapshot from the live worker: A is done well before B's check finishes and the crash fires.
+      before = await waitApiDone(first.port, "g", (v) => v.nodes?.a?.status === "done", 60_000);
       await until("crashed worker to exit", () => first.proc.exitCode !== null || first.proc.signalCode !== null, 60_000);
-      before = (await api(first.port, "/api/graphs/g").catch(() => ({ body: {} }))).body?.live;
     } finally { await stopWorker(first.proc); }
     const second = await startRunWorker();
     try {
       const done = await waitApiDone(second.port, "g", (v) => v.status === "done" || v.status === "attention");
       expect(Object.values(done.nodes).map((n: any) => n.status)).toEqual(["done", "done", "done"]);
       // A stayed done from before the kill; B re-ran its check and reached done after the restart.
-      if (before?.nodes?.a) expect(done.nodes.a.conversationId).toBe(before.nodes.a.conversationId);
+      expect(before.nodes.a.conversationId).toBe(done.nodes.a.conversationId);
       expect(done.nodes.b.outputFiles).toContain("src/b.ts");
+      expect(done.nodes.b.evidence?.verified).toBe(true);
+      expect(done.nodes.b.evidence?.checks.length).toBeGreaterThanOrEqual(1);
+      expect(done.nodes.b.evidence?.checks.every((c: NonNullable<LiveRunState["nodes"][string]["evidence"]>["checks"][number]) => c.command === "npm test" && c.exitCode === 0 && c.durationMs >= 0 && typeof c.outputTail === "string")).toBe(true);
+      expect(done.nodes.b.evidence?.outputs).toContainEqual({ path: "src/b.ts", sha256: expect.stringMatching(/^[a-f0-9]{64}$/) });
       expect(startCount()).toBeGreaterThanOrEqual(2);
     } finally { await stopWorker(second.proc); }
   }, 180_000);
@@ -625,6 +630,9 @@ setTimeout(() => process.exit(0), 500);
     const items = (await engine!.items(done.nodes.a.conversationId!)).items as any[];
     const continuation = items.find((i) => i.kind === "user" && /The output check failed/.test(i.text ?? ""));
     expect(continuation?.text).toMatch(/repair/is);
+    // A9: the superseded conversation was told why it stopped, at the start of the continued run.
+    const supersededNote = items.find((i) => i.kind === "sys" && /superseded by a Retry/.test(i.text ?? ""));
+    expect(supersededNote?.text).toContain("Graphview restarts this node");
   }, 120_000);
 
   it("fails a node whose literal output is missing", async () => {

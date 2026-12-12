@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
-import { validateGraph } from "./validate.ts";
+import { checkShape, validateGraph } from "./validate.ts";
 import { RUN_SETTINGS_KEYS } from "./settings.ts";
 
 // Guards docs/schemas/{graph,hooks}.schema.json against rotting away from
@@ -198,6 +198,27 @@ describe("JSON schemas vs code", () => {
     // The topology above is only a schema sample; conditions/forks have graph-wide
     // rules validateGraph owns. The mount path must be validator-safe too:
     expect(validateGraph(allKindsGraph).ok).toBe(false); // left/right are not fork branches feeding a join
+  });
+
+  it("agrees with the validator on which node kinds allow egress", () => {
+    const child = { name: "child", goal: "g", version: 1, nodes: [node({ id: "leaf" })], edges: [] };
+    const perKind: Record<string, Record<string, unknown>> = {
+      agent: {},
+      condition: { kind: "condition", prompt: "", output: { files: [], summary: true },
+        condition: { routes: [{ name: "yes-route", description: "yes" }, { name: "no-route", description: "no" }], default: "yes-route" } },
+      join: { kind: "join", prompt: "", output: { files: [], summary: true } },
+      milestone: { kind: "milestone", prompt: "", output: { files: [], summary: true } },
+      subgraph: { kind: "subgraph", prompt: "", output: { files: [], summary: true },
+        subgraph: { graph: child, exits: [{ node: "leaf" }] } },
+    };
+    for (const [kind, over] of Object.entries(perKind)) {
+      const g = { name: "t", goal: "g", version: 1, nodes: [node({ id: "n", ...over, egress: { mode: "open" } })], edges: [] };
+      const allowed = kind === "agent" || kind === "join";
+      const errs: string[] = [];
+      const valOk = checkShape(g, errs);
+      expect({ kind, schemaOk: schemaErrs(graphSchema, g).length === 0, valOk }).toEqual({ kind, schemaOk: allowed, valOk: allowed });
+      if (!allowed) expect(errs.join("\n")).toMatch(/egress is only allowed on agent and join nodes/);
+    }
   });
 
   it("rejects shape errors the validator also rejects", () => {

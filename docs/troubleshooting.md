@@ -3,6 +3,25 @@
 The most common failure modes, in the order you are likely to hit them.
 New here? Start with the [quickstart](quickstart.md) instead.
 
+## Environment doctor
+
+**Settings → Doctor** (or `GET /api/doctor`) checks the machine Graphview is
+running on in one place and marks each row OK, Warning or Failed:
+
+- **Node.js** — at least 22.19, the version Graphview supports.
+- **Git** — installed and on `PATH`.
+- **Podman** — installed, and whether it runs rootless.
+- **Server port** — the port that answered this request.
+- **Directories** — the config dir and data dir exist and are writable.
+- **Project repository** — the project folder exists, is a git repository,
+  and has an `origin` remote.
+- **Tailscale** — optional, only needed for phone access.
+
+A failed row blocks normal use; a warning row means an optional feature (or
+one only some graphs use) is unavailable. The panel has a **Re-check** button
+that also re-probes Podman (`/api/doctor?refresh=1`). Fix the item named in
+the row's hint, then re-check.
+
 ## Server not reachable in the browser
 
 The server binds `127.0.0.1` only — it is never exposed to the network.

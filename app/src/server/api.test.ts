@@ -26,6 +26,14 @@ const put = (name: string, body: unknown) =>
   app.request(`/api/graphs/${name}`, { method: "PUT", body: JSON.stringify(body), headers: { "content-type": "application/json" } });
 
 describe("API", () => {
+  it("runs database housekeeping for the selected project", async () => {
+    const fake = { maintainStorage: async () => ({ optimized: true, vacuumed: true, bytesBefore: 100, bytesAfter: 40 }) };
+    app = createApp({ projectDir: dir, engine: fake as any });
+    const response = await app.request("/api/storage/housekeeping", { method: "POST" });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ optimized: true, vacuumed: true, bytesBefore: 100, bytesAfter: 40 });
+  });
+
   it("lists the project's graphs in a simple switcher", async () => {
     const list = await (await get("/api/graphs")).json();
     expect(list.map((g: any) => g.name)).toEqual(["add-dark-mode", "recipe-app-v1"]);

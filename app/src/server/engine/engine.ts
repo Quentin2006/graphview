@@ -27,6 +27,7 @@ import { readJson } from "../fsutil.ts";
 import type { Graph } from "../../shared/types.ts";
 import { loadGraph, NODE_ID_RE, ROUTE_NAME_RE } from "../../shared/validate.ts";
 import { formatModel, type ModelRef, type SettingsService } from "./settings.ts";
+import { maintainSqliteDatabase, maintainSqliteDatabaseOnStartup } from "./sqlite-housekeeping.ts";
 
 const ctx = BACKGROUND_CONTEXT;
 
@@ -72,6 +73,8 @@ export interface EngineOptions {
 
 export interface Engine {
   readonly dataDir: string;
+  /** Compact this project's durable SQLite database; explicit requests bypass the startup throttle. */
+  maintainStorage(): Promise<{ optimized: true; vacuumed: boolean; bytesBefore: number; bytesAfter: number }>;
   createArchitect(opts: { graphName: string; model: ModelRef }): Promise<number>;
   /**
    * Switch an existing Architect conversation to another model (Pi Durable `configure({ model })`): the transcript
@@ -557,6 +560,8 @@ Do not write a chat reply for the user unless you need to say something that not
     await release();
     throw e;
   }
+  // Do not delay server startup. VACUUM is attempted only when the database has substantial free pages.
+  void maintainSqliteDatabaseOnStartup(dataDir).catch((e) => console.warn(`[graphview] SQLite housekeeping failed: ${(e as Error).message}`));
   try {
     run.api.setHarness(harness);
     await harness.root(ctx); // the run task's owner conversation
@@ -604,6 +609,7 @@ Do not write a chat reply for the user unless you need to say something that not
 
   return {
     dataDir,
+    maintainStorage: () => maintainSqliteDatabase(join(dataDir, "graphview.sqlite")),
     activeWatches: () => watches.size,
     run: run.api,
     async createArchitect({ graphName, model }) {

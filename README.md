@@ -121,6 +121,8 @@ Settings -> Appearance offers four schemes: **System** follows your OS light/dar
 - `~/.config/graphview/projects.json`: the extra projects you added.
 - `~/.local/share/graphview/<project id>/`: the run database, screenshot uploads, and per-lane git clones (`lanes/`), outside the repo and synced folders — copying a live SQLite file can corrupt it. Lane clones and labelled containers are removed when you Finish a graph or forget it.
 
+Graphview runs SQLite `PRAGMA optimize` on startup, at most once per project per day. It runs `VACUUM` only when at least 32 MiB and 20% of a database are free pages. To request maintenance immediately, send `POST /api/storage/housekeeping` for the default project or `POST /api/projects/<project id>/storage/housekeeping` for a registered project. The response includes the file size before and after maintenance.
+
 ### Screenshots
 
 Uploads are stored in the per-project data dir (`~/.local/share/graphview/<project id>/uploads/`), never in your repo. The Architect and the node agents can open image files in the project with their read tool, **when the model supports images** (for a custom endpoint, tick "images" on the model). Screenshots attached while designing are copied to `.graph/<name>/refs/shot-<n>.<ext>` when you Apply, so nodes can look at them; this is the one thing Apply writes besides `graph.json`. Node agents run in lane clones under the data dir, so that refs folder is added to their read roots and mounted read-only into lane containers at the same project path: cite the absolute path (`<project>/.graph/<name>/refs/shot-<n>.<ext>`) in node prompts. A model without vision gets only the written description.

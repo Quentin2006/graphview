@@ -369,6 +369,14 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
     };
 
     const api = new Hono();
+    api.post("/storage/housekeeping", async (c) => {
+      if (!engine) return c.json({ errors: ["storage maintenance requires the project engine"] }, 503);
+      try { return c.json(await engine.maintainStorage()); }
+      catch (e) {
+        console.error(`[graphview] SQLite housekeeping failed: ${(e as Error).message ?? String(e)}`);
+        return c.json({ errors: ["SQLite housekeeping failed"] }, 500);
+      }
+    });
     mountProjectSkills(api, { projectDir, store: skills, engine });
     mountProjectLibrary(api, { projectDir, store: library });
 

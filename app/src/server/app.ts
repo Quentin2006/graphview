@@ -5,7 +5,7 @@ import { serveStatic } from "@hono/node-server/serve-static";
 import { basename, join, resolve } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readdir, rename, rm, stat, utimes } from "node:fs/promises";
-import { loadGraph, NODE_ID_RE, stripGlobalRunSettings, validateGraph } from "../shared/validate.ts";
+import { covers, loadGraph, NODE_ID_RE, nodeKind, stripGlobalRunSettings, validateGraph } from "../shared/validate.ts";
 import type { Graph } from "../shared/types.ts";
 import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runstate.ts";
 import { readJson, writeAtomic } from "./fsutil.ts";
@@ -1557,6 +1557,83 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         diff = cut.slice(0, cut.lastIndexOf("\n") + 1) || cut;
       }
       return c.json({ diff, truncated, ref });
+    });
+
+    // Diff comment (D4): the user clicks a diff line and writes a comment; it is sent as steering to the
+    // node that owns the file. On a milestone's diff the owner is the node whose declared outputs cover
+    // the file (the latest finisher when several do); with no candidate – or no finishedAt to break a
+    // tie – the caller must name `targetNode`. A running owner gets a queued steer; any other owner is
+    // reopened through retryNode with the comment as its continuation note (the steer/continue path).
+    api.post("/graphs/:name/nodes/:node/diff-comments", async (c) => {
+      const name = c.req.param("name");
+      const node = c.req.param("node");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+      let body: unknown;
+      try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
+      const b = (body && typeof body === "object" ? body : {}) as { file?: unknown; text?: unknown; lineStart?: unknown; lineEnd?: unknown; hunk?: unknown; targetNode?: unknown };
+      const file = typeof b.file === "string" ? b.file.trim() : "";
+      const text = typeof b.text === "string" ? b.text.trim() : "";
+      if (!file || file.length > 512 || /[\u0000-\u001f\u007f]/.test(file)) return c.json({ errors: ["file must be a path string"] }, 400);
+      if (!text) return c.json({ errors: ["text must be a non-empty string"] }, 400);
+      if (text.length > 10_000) return c.json({ errors: ["text is too long (max 10000 characters)"] }, 400);
+      const line = (v: unknown, at: string): number | null | string =>
+        v === undefined || v === null ? null : typeof v === "number" && Number.isInteger(v) && v >= 1 ? v : `${at} must be a positive integer`;
+      const lineStart = line(b.lineStart, "lineStart");
+      if (typeof lineStart === "string") return c.json({ errors: [lineStart] }, 400);
+      const lineEnd = line(b.lineEnd, "lineEnd");
+      if (typeof lineEnd === "string") return c.json({ errors: [lineEnd] }, 400);
+      if (lineStart !== null && lineEnd !== null && lineEnd < lineStart) return c.json({ errors: ["lineEnd must be >= lineStart"] }, 400);
+      if (b.hunk !== undefined && typeof b.hunk !== "string") return c.json({ errors: ["hunk must be a string"] }, 400);
+      if (typeof b.targetNode !== "string" && b.targetNode !== undefined && b.targetNode !== null) return c.json({ errors: ["targetNode must be a node id"] }, 400);
+      const wanted = typeof b.targetNode === "string" && b.targetNode.trim() ? b.targetNode.trim() : null;
+      return keyed(name, async () => {
+        let graph: Graph | null;
+        try { graph = (await readLoaded(name))?.graph ?? null; }
+        catch (e) { return c.json({ errors: [`graph files are unreadable: ${(e as Error).message}`] }, 422); }
+        if (!graph) return c.json({ errors: ["no such graph"] }, 404);
+        const routeNode = graph.nodes.find((n) => n.id === node);
+        if (!routeNode) return c.json({ errors: [`no such node "${node}"`] }, 404);
+        let targetId: string | null = wanted;
+        if (targetId && !graph.nodes.some((n) => n.id === targetId)) return c.json({ errors: [`no such node "${targetId}"`] }, 404);
+        if (!targetId) {
+          if (nodeKind(routeNode) !== "milestone") targetId = node;
+          else {
+            // Only the milestone's upstream ancestors can have put the file into this diff; a
+            // later-finishing node on a parallel branch must not win the tie-break below.
+            const ancestors = new Set<string>();
+            const stack = [node];
+            while (stack.length) {
+              const cur = stack.pop()!;
+              for (const e of graph.edges) if (e.to === cur && !ancestors.has(e.from)) { ancestors.add(e.from); stack.push(e.from); }
+            }
+            const candidates = graph.nodes.filter((n) => n.id !== node && ancestors.has(n.id) && n.output.files.some((f) => covers(f, file))).map((n) => n.id);
+            if (candidates.length === 1) targetId = candidates[0];
+            else {
+              const live = await liveOf(name);
+              const finished = candidates
+                .map((id) => ({ id, at: live?.nodes[id]?.finishedAt }))
+                .filter((x): x is { id: string; at: string } => !!x.at)
+                .sort((x, y) => y.at.localeCompare(x.at));
+              if (finished.length) targetId = finished[0].id;
+              else return c.json({ errors: [`which node should get this comment on ${file}? Pick one (candidates: ${candidates.join(", ") || "none"})`], needsNode: true, candidates }, 409);
+            }
+          }
+        }
+        const where = file + (lineStart ? `:${lineStart}${lineEnd && lineEnd !== lineStart ? `-${lineEnd}` : ""}` : "");
+        const hunk = typeof b.hunk === "string" ? b.hunk.slice(0, 2000).trim() : "";
+        const message = `Diff comment on ${where}:\n${hunk ? `${hunk}\n` : ""}${text}\nAddress this comment, then finish with your usual submit call.`;
+        if (typeof engine!.run.sendNodeMessage === "function") {
+          const sent = await engine!.run.sendNodeMessage(name, targetId, message, "queue");
+          if (sent.ok) return c.json({ ok: true, node: targetId, delivered: "steered" });
+          if (sent.reason === "unknown") return c.json({ errors: [sent.error] }, 404);
+          if (sent.reason === "question" || sent.reason === "held") return c.json({ errors: [sent.error] }, 409);
+          // not_running: fall through and reopen the node below.
+        }
+        const retried = await engine!.run.retryNode(name, targetId, { note: message });
+        if (!retried.ok) return c.json({ errors: [retried.error] }, 409);
+        return c.json({ ok: true, node: targetId, delivered: "continued" });
+      });
     });
 
     api.post("/graphs/:name/run/pause", async (c) => {

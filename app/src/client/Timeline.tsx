@@ -14,8 +14,9 @@ function SummaryText({ label }: { label: string }) {
 }
 const Spinner = () => <span className="tl-spin" role="img" aria-label="running" />;
 
-/** Syntax-free diff: lines are prefixed "+", "-" or " " (" …" marks skipped context). */
-export function DiffView({ diff }: { diff: ArchDiff }) {
+/** Syntax-free diff: lines are prefixed "+", "-" or " " (" …" marks skipped context).
+ *  With `onLineComment`, a line click (or Enter/Space on a focused line) asks for a comment on it (D4). */
+export function DiffView({ diff, onLineComment }: { diff: ArchDiff; onLineComment?: (lineIndex: number) => void }) {
   return (
     <div className="tl-diff">
       <div className="tl-diff-scroll">
@@ -23,7 +24,13 @@ export function DiffView({ diff }: { diff: ArchDiff }) {
           {diff.lines.map((l, i) => {
             const p = l[0] ?? " ";
             if (p === " " && l.trim() === "…") return <div key={i} className="tl-df gap"><span className="tl-dp">⋯</span></div>;
-            return <div key={i} className={"tl-df " + (p === "+" ? "add" : p === "-" ? "del" : "ctx")}>
+            const clickable = !!onLineComment;
+            return <div key={i} className={"tl-df " + (p === "+" ? "add" : p === "-" ? "del" : "ctx") + (clickable ? " commentable" : "")}
+              {...(clickable ? {
+                role: "button", tabIndex: 0, title: "Comment on this line",
+                onClick: () => onLineComment(i),
+                onKeyDown: (e: { key: string; preventDefault: () => void }) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onLineComment(i); } },
+              } : {})}>
               <span className="tl-dp">{p === " " ? "" : p}</span><span className="tl-dt">{l.slice(1) || " "}</span>
             </div>;
           })}

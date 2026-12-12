@@ -369,6 +369,34 @@ describe("POST /graphs/:name/nodes/:node/messages", () => {
     expect((await nodeItems("g", "run")).some((i) => i.kind === "user" && i.text === "too late")).toBe(false);
   }, 180_000);
 
+  it("D4: a diff comment on a finished node reopens it and lands in its conversation as the continuation note", async () => {
+    await setupNodes({
+      name: "g", goal: "diff comment", version: 1, nodes: [
+        node("w", "WRITE src/w.ts|one; SUBMIT", ["src/w.ts"]),
+      ], edges: [],
+    });
+    const url = (n: string) => `/api/graphs/g/nodes/${n}/diff-comments`;
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await until("w done", async () => {
+      const v = await view("g");
+      return v?.nodes.w?.status === "done" ? v : null;
+    }, 60_000);
+    expect(done.nodes.w?.attempt).toBe(1);
+
+    const res = await post(url("w"), { file: "src/w.ts", text: "please rename this export", lineStart: 1, lineEnd: 1, hunk: "@@ -1,1 +1,1 @@\n+one" });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ ok: true, node: "w", delivered: "continued" });
+
+    // The node is reopened (a new attempt) and the formatted comment reaches its conversation.
+    await until("w reopened with the comment delivered", async () => {
+      const v = await view("g");
+      if (!v || (v.nodes.w?.attempt ?? 0) < 2) return null;
+      const items = await nodeItems("g", "w");
+      const hit = items.find((i) => i.kind === "user" && ((i as { text?: string }).text ?? "").includes("Diff comment on src/w.ts:1")) as { text: string } | undefined;
+      return hit && hit.text.includes("please rename this export") && hit.text.includes("@@ -1,1 +1,1 @@") ? true : null;
+    }, 90_000);
+  }, 180_000);
+
   it("mode=interrupt kills the in-flight sleep, delivers the steer at once, spends no attempt; invalid mode 400; held gate refused", async () => {
     await setupNodes({
       name: "g", goal: "steer interrupt", version: 1, nodes: [

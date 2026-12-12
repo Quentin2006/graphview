@@ -116,6 +116,12 @@
 .tl-df.del { background: color-mix(in srgb, var(--del) 14%, transparent); color: var(--text); }
 .tl-df.del .tl-dp { color: var(--del); }
 .tl-df.gap { opacity: .6; }
+.tl-df.commentable { cursor: pointer; }
+.tl-df.commentable:hover, .tl-df.commentable:focus-visible { outline: 1px solid var(--border); background: color-mix(in srgb, var(--accent, var(--muted)) 12%, transparent); }
+.diff-comment { margin-top: .5rem; display: grid; gap: .4rem; }
+.diff-comment-head { font-size: .85em; color: var(--muted); }
+.diff-comment textarea { width: 100%; box-sizing: border-box; }
+.diff-comment-actions { display: flex; gap: .4rem; }
 .tl-note { padding: 3px 10px 4px; font-size: 11px; color: var(--muted); border-top: 1px solid var(--line); }
 
 @media (prefers-reduced-motion: reduce) {

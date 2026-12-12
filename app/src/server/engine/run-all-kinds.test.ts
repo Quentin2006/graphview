@@ -137,7 +137,8 @@ describe("one graph with every node kind and edge type", () => {
     engine = await createEngine({ projectDir: dir, dataDir, models, knowledge, onPropose: async () => ({ ok: true, text: "stub" }) });
     app = createApp({ projectDir: dir, engine, defaultModel: model });
 
-    expect((await app.request("/api/graphs/all-kinds/run", { method: "POST" })).status).toBe(200);
+    // force: this fixture deliberately leaves unrelated.txt uncommitted (dirty-tree warn).
+    expect((await app.request("/api/graphs/all-kinds/run", { method: "POST", body: JSON.stringify({ force: true }), headers: { "content-type": "application/json" } })).status).toBe(200);
     const question = await until("user pick question", async () => {
       const v = await view();
       return v?.inbox.find((i) => i.node === "userPick" && i.kind === "question" && !i.resolved);

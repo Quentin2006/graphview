@@ -54,7 +54,7 @@ async function setup(graph: Graph) {
   const { models, model } = nodeModels();
   initProject({ ...graph, defaultModel: `${model.provider}/${model.modelId}` });
   engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
-  app = createApp({ projectDir: dir, engine, defaultModel: model });
+  app = createApp({ projectDir: dir, engine, defaultModel: model, preflight: async () => ({ ok: true, items: [] }) });
   return model;
 }
 

@@ -133,7 +133,7 @@ async function setup(graph: Graph, failFirst = 0, git = false, errorText: string
     gitCmd("commit", "-q", "-m", "initial");
   }
   engine = await createEngine({ projectDir: dir, dataDir, models: flaky.models, onPropose: async () => ({ ok: true, text: "stub" }) });
-  app = createApp({ projectDir: dir, engine, defaultModel: flaky.model });
+  app = createApp({ projectDir: dir, engine, defaultModel: flaky.model, preflight: async () => ({ ok: true, items: [] }) });
 }
 const json = async (path: string, init?: RequestInit) => {
   const res = await app!.request(path, init);
@@ -330,7 +330,7 @@ describe("node conversation resume", () => {
     }
     resetGraphReadsForTests();
     engine = await createEngine({ projectDir: dir, dataDir, models: flaky.models, onPropose: async () => ({ ok: true, text: "stub" }) });
-    app = createApp({ projectDir: dir, engine, defaultModel: flaky.model });
+    app = createApp({ projectDir: dir, engine, defaultModel: flaky.model, preflight: async () => ({ ok: true, items: [] }) });
     await until("all dead resumes settled", async () => {
       const v = await view(graph.name);
       return v && Object.values(v.nodes).every((n) => n.status !== "running") ? v : null;
@@ -615,7 +615,7 @@ describe("node conversation resume", () => {
       doc.nodes.a.materialization = { fpVersion: 1, specFp: "old", inputFp: "old", outputFp: "old", commit: "c", tree: "t", outputBlobs: [], attempt: 1, route: null, routeReason: null, containerFp: null, recordedAt: "now" };
     });
     engine = await createEngine({ projectDir: dir, dataDir, models: flaky.models, onPropose: async () => ({ ok: true, text: "stub" }) });
-    app = createApp({ projectDir: dir, engine, defaultModel: flaky.model });
+    app = createApp({ projectDir: dir, engine, defaultModel: flaky.model, preflight: async () => ({ ok: true, items: [] }) });
     expect((await view("g"))?.nodes.a?.staleReasons).toEqual(["upstream"]);
     expect((await post("/api/graphs/g/run")).status).toBe(200);
     // Starting clears the previous pass's invalidation asynchronously (after the running status commits),

@@ -64,7 +64,7 @@ async function setup(g: Graph, gitRepo = false): Promise<void> {
     execFileSync("git", ["commit", "-qm", "initial"], { cwd: dir });
   }
   engine = await createEngine({ projectDir: dir, dataDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
-  app = createApp({ projectDir: dir, engine, defaultModel: model });
+  app = createApp({ projectDir: dir, engine, defaultModel: model, preflight: async () => ({ ok: true, items: [] }) });
 }
 
 const view = async (name: string): Promise<LiveRunState | null> =>

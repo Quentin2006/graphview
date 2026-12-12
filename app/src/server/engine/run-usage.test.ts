@@ -89,7 +89,7 @@ async function setup(graph: Graph) {
   mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
   writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify({ ...graph, defaultModel: `${faux.model.provider}/${faux.model.modelId}` }, null, 2));
   engine = await createEngine({ projectDir: dir, dataDir, models: faux.models, onPropose: async () => ({ ok: true, text: "stub" }) });
-  app = createApp({ projectDir: dir, engine, defaultModel: faux.model });
+  app = createApp({ projectDir: dir, engine, defaultModel: faux.model, preflight: async () => ({ ok: true, items: [] }) });
 }
 const json = async (path: string, init?: RequestInit) => {
   const res = await app!.request(path, init);
@@ -230,7 +230,7 @@ describe("token usage mirror", () => {
       await storage.close(BACKGROUND_CONTEXT).catch(() => {});
     }
     engine = await createEngine({ projectDir: dir, dataDir, models: faux.models, onPropose: async () => ({ ok: true, text: "stub" }) });
-    app = createApp({ projectDir: dir, engine, defaultModel: faux.model });
+    app = createApp({ projectDir: dir, engine, defaultModel: faux.model, preflight: async () => ({ ok: true, items: [] }) });
     // Harness is a namespace object; the instance class behind Harness.open is
     // shared by the engine's harness, so spy on the prototype that owns commit.
     let proto: any = Object.getPrototypeOf(seeded);

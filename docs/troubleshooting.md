@@ -160,6 +160,19 @@ For editor autocomplete while hand-editing, add
 `graph.json` (path relative to `.graph/<name>/graph.json`); the app itself
 ignores that field. Full contract: [node-kinds.md](node-kinds.md).
 
+## Run blocked or warned by preflight
+
+Pressing Run shows a preflight sheet before anything starts: git state
+(dirty tree, merge/rebase in progress, divergence from upstream), the
+container runtime (when a node needs isolation), mount paths, the token
+budget against a rough per-graph estimate, and whether each selected
+model is available and has enough context. Each row carries a one-line
+fix. **Fail** rows block the start until fixed; **Warning** rows (dirty
+tree, diverged branch, over-budget estimate) can be overridden with
+**Start anyway**. The same checks back `GET /api/graphs/:name/run/preflight`,
+and `POST /run` refuses to start past a failure (or past a warning
+without `{force: true}`). Resuming or attaching to an already-started run is not gated on warnings — only failures block it. Scheduled automations are not preflight-gated; other direct engine starts bypass this gate too.
+
 ## Run blocked: "not a git repository"
 
 Every graph needs a git repo because each lane is a clone. Run

@@ -118,7 +118,7 @@ async function setup(graph: Graph) {
   gitCmd("add", "seed.txt");
   gitCmd("commit", "-q", "-m", "initial");
   engine = await createEngine({ projectDir: dir, dataDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
-  app = createApp({ projectDir: dir, engine, defaultModel: model });
+  app = createApp({ projectDir: dir, engine, defaultModel: model, preflight: async () => ({ ok: true, items: [] }) });
 }
 const json = async (path: string, init?: RequestInit) => {
   const res = await app!.request(path, init);
@@ -139,7 +139,7 @@ const restart = async () => {
   await engine!.close();
   const { models, model } = joinModels();
   engine = await createEngine({ projectDir: dir, dataDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
-  app = createApp({ projectDir: dir, engine, defaultModel: model });
+  app = createApp({ projectDir: dir, engine, defaultModel: model, preflight: async () => ({ ok: true, items: [] }) });
 };
 
 function forkGraph(roots: GraphNode[], join: GraphNode, source = "up"): Graph {
@@ -185,7 +185,8 @@ const group = cp.execFileSync('ps', ['-o', 'pgid=', '-p', String(process.pid)]).
 fs.writeFileSync('joincheck.pid', group);
 setTimeout(() => process.exit(0), 30000);
 `);
-    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    // force: longjoincheck.js is deliberately left uncommitted (dirty-tree warn).
+    expect((await post("/api/graphs/g/run", { force: true })).status).toBe(200);
     await until("the clean join's check", () => existsSync(join(dir, "joincheck.pid")), 30_000);
     const group = Number(readFileSync(join(dir, "joincheck.pid"), "utf8"));
     const paused = post("/api/graphs/g/run/pause");

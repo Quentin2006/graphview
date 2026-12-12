@@ -71,7 +71,7 @@ async function setup(graph: Graph, opts: { git?: boolean; initial?: Record<strin
     if (Object.keys(opts.initial ?? {}).length) { gc("add", "-A"); gc("commit", "-qm", "initial"); }
   }
   engine = await createEngine({ projectDir: dir, dataDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
-  app = createApp({ projectDir: dir, engine, defaultModel: model });
+  app = createApp({ projectDir: dir, engine, defaultModel: model, preflight: async () => ({ ok: true, items: [] }) });
 }
 const post = (path: string, body?: unknown) => app!.request(path, {
   method: "POST", headers: { "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -125,7 +125,8 @@ describe("fork edge cases", () => {
     // Uncommitted deletion + untracked binary file in the fork source's workspace.
     await rm(pathJoin(dir, "gone.txt"));
     writeFileSync(pathJoin(dir, "bin.dat"), Buffer.from([0, 1, 2, 255]));
-    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    // force: this fixture deliberately leaves uncommitted edits (dirty-tree warn).
+    expect((await post("/api/graphs/g/run", { force: true })).status).toBe(200);
     const v = await waitDone("g");
     expect(v.status).toBe("done");
     expect(read("out.md")).toBe("spaced\n");

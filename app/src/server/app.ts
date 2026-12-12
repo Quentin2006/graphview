@@ -45,6 +45,8 @@ import { buildExportBundle } from "./export.ts";
 import { AutomationError, type AutomationService } from "./automations.ts";
 import { OMARCHY_THEME_PATH } from "../shared/omarchy.ts";
 import { detectPodman, PODMAN_SETUP } from "./engine/podman.ts";
+import { runPreflight, type PreflightModel } from "./engine/preflight.ts";
+import type { PreflightResult } from "../shared/preflight.ts";
 import { runDoctor, type DoctorSeams } from "./doctor.ts";
 import { decideHost, originAllowed, type RemoteConfig } from "./remote.ts";
 import { hostRiskyNodeIds, projectIdOfPath, requiredScope, scopeAllows, type TokenPrincipal, type TokenStore } from "./api-tokens.ts";
@@ -98,6 +100,8 @@ interface ProjectContext {
   automations?: AutomationService | null;
   /** Fetch used by import-from-URL; tests inject a stub. Default: global fetch. */
   importFetch?: typeof fetch;
+  /** Run-preflight override (tests); default runs the real checks in engine/preflight.ts. */
+  preflight?: (projectDir: string, graph: Graph) => Promise<PreflightResult>;
 }
 
 export interface AppOptions {
@@ -131,6 +135,8 @@ export interface AppOptions {
   omarchyThemeDir?: string;
   /** Fetch used by import-from-URL; tests inject a stub. Default: global fetch. */
   importFetch?: typeof fetch;
+  /** Run-preflight override (tests); default runs the real checks in engine/preflight.ts. */
+  preflight?: (projectDir: string, graph: Graph) => Promise<PreflightResult>;
   /** Per-project dev server ports for the /preview proxy. Default: the global config-dir store. */
   devServers?: DevServerStore;
   /** Command/detector overrides for GET /api/doctor; tests inject stubs so no real binaries run. */
@@ -169,7 +175,7 @@ const sampleGraph = (name: string): Graph => ({
 });
 
 /** The graph routes of one project, relative to its mount point (/graphs, /graphs/:name/...). */
-function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultModel, resolveArchitectModel, models, settings, skills, knowledge, library, automations, importFetch }: ProjectContext): Hono {
+function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultModel, resolveArchitectModel, models, settings, skills, knowledge, library, automations, importFetch, preflight: preflightHook }: ProjectContext): Hono {
     // One write per graph at a time: an approve, PUT or run cannot land between another's checks and write.
     // Shared with the Architect's edit_graph (graphlock.ts), which runs in the engine outside this router.
     const keyed = <T>(name: string, fn: () => Promise<T>): Promise<T> => withGraphLock(projectDir, name, fn);
@@ -185,6 +191,19 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       const run = allocating.catch(() => {}).then(fn);
       allocating = run;
       return run;
+    };
+
+    /** Run preflight for one graph: the injected hook in tests, otherwise the real checks. */
+    const preflightFor = async (graph: Graph): Promise<PreflightResult> => {
+      if (preflightHook) return preflightHook(projectDir, graph);
+      const resolvedDefaultModel = settings
+        ? await settings.resolveNodeModel().then(formatModel).catch(() => null)
+        : defaultModel ? formatModel(defaultModel) : null;
+      return runPreflight({
+        graph, projectDir, resolvedDefaultModel, runSettings: settings?.run(),
+        // pi's Model has heterogeneously-typed compat shapes; the preflight reads a narrow slice.
+        ...(models ? { models: { getAvailable: async () => (await models.getAvailable()) as unknown as PreflightModel[] } } : {}),
+      });
     };
 
     const graphNames = async (): Promise<string[]> => {
@@ -1364,16 +1383,41 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       });
     };
 
+    // Run preflight sheet (A4): the UI fetches this when Run is pressed, shows pass/warn/fail
+    // items with fixes, and only then POSTs /run (with force when warnings were overridden).
+    api.get("/graphs/:name/run/preflight", async (c) => {
+      const name = c.req.param("name");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      const graph = await readJson<Graph>(join(projectDir, ".graph", name, "graph.json"));
+      if (!graph) return c.json({ errors: ["no such graph"] }, 404);
+      return c.json(await preflightFor(graph));
+    });
+
     api.post("/graphs/:name/run", async (c) => {
       const name = c.req.param("name");
       if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
       return keyed(name, async () => {
         if (!engine) return (await legacyRefusal(c, name)) ?? c.json({ errors: ["the engine is not running"] }, 503);
-        if (!(await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")))) return c.json({ errors: ["no such graph"] }, 404);
+        const graph = await readJson<Graph>(join(projectDir, ".graph", name, "graph.json"));
+        if (!graph) return c.json({ errors: ["no such graph"] }, 404);
         const { proposal, error } = await readProposalChecked(projectDir, name);
         if (error) return c.json({ errors: [`the pending proposal is unreadable (${error}) — discard it first`] }, 409);
         if (proposal) return c.json({ errors: ["there is a pending proposal — apply or discard it first"] }, 409);
+        // Preflight gate: fails always block; warnings block unless force (the sheet's "start anyway").
+        // Not a new start: attaching to a running run skips the probes entirely, and a plain
+        // resume (paused/attention) is only blocked by hard fails, never by warnings.
+        const body = await c.req.json<{ force?: boolean }>().catch(() => ({} as { force?: boolean }));
+        if (body?.force !== undefined && typeof body.force !== "boolean") return c.json({ errors: ["force must be a boolean"] }, 400);
         const before = await engine.run.runView(name).catch(() => null);
+        if (before?.status !== "running") {
+          const resuming = before?.status === "paused" || before?.status === "attention";
+          const preflight = await preflightFor(graph);
+          const fails = preflight.items.filter((i) => i.status === "fail");
+          if (fails.length) return c.json({ errors: fails.map((i) => `${i.label}: ${i.detail}`), preflight }, 409);
+          if (!resuming && preflight.items.some((i) => i.status === "warn") && body.force !== true) {
+            return c.json({ errors: ["preflight warnings — review the sheet and start anyway to override"], preflight }, 409);
+          }
+        }
         const started = await engine.run.startRun(name);
         if (!started.ok) return c.json({ errors: [started.error] }, 409);
         // The run starts: the Architect carries a compact summary of the plan, the goal and what the user wants into supervising it.
@@ -1841,7 +1885,7 @@ async function mapV1Error(c: Context<AppEnv>): Promise<void> {
   c.res = c.json({ error: { code: v1ErrorCode(res.status), message, ...(body.errors.length > 1 ? { details: body.errors.slice(1) } : {}) } }, res.status as V1Status);
 }
 
-export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, push, skills = new SkillStore(), knowledge = (dir) => sharedKnowledgeStore({ projectDir: dir }), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, doctor, tokens, devServers = new DevServerStore() }: AppOptions): GraphviewApp {
+export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, push, skills = new SkillStore(), knowledge = (dir) => sharedKnowledgeStore({ projectDir: dir }), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, doctor, tokens, preflight, devServers = new DevServerStore() }: AppOptions): GraphviewApp {
   const app = new Hono<AppEnv>() as GraphviewApp;
 
   // Local-only by default: refuse requests addressed to any other host name (DNS rebinding).
@@ -1881,7 +1925,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   const resolveArchitectModel = settings ? () => settings.settings.resolveArchitectModel() : undefined;
   const models = settings?.models;
   const runtimeSettings = settings?.settings;
-  const defaultApi = buildGraphApi({ projectId: projectId(projectDir), projectDir, engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, knowledge: knowledge(projectDir), library, automations, importFetch });
+  const defaultApi = buildGraphApi({ projectId: projectId(projectDir), projectDir, engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, knowledge: knowledge(projectDir), library, automations, importFetch, preflight });
 
   // Without a registry (tests), the single project is the one given.
   const registry: Pick<Projects, "list" | "add" | "remove"> & { get(id: string): Promise<{ summary: ProjectSummary; projectDir: string; engine: Engine | null } | null> } = projects ?? (() => {
@@ -2083,7 +2127,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
       } else {
         let entry = subApps.get(pid);
         if (!entry || entry.engine !== handle.engine || entry.dir !== handle.projectDir) {
-          entry = { engine: handle.engine, dir: handle.projectDir, app: buildGraphApi({ projectId: pid, projectDir: handle.projectDir, engine: handle.engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, knowledge: knowledge(handle.projectDir), library, automations, importFetch }) };
+          entry = { engine: handle.engine, dir: handle.projectDir, app: buildGraphApi({ projectId: pid, projectDir: handle.projectDir, engine: handle.engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, knowledge: knowledge(handle.projectDir), library, automations, importFetch, preflight }) };
           subApps.set(pid, entry);
         }
         sub = entry.app;

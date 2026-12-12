@@ -66,7 +66,7 @@ async function setup(graph: Graph, git: boolean, opts: { gitRunner?: GitRunner }
     gitCmd("commit", "-q", "-m", "initial");
   }
   engine = await createEngine({ projectDir: dir, dataDir, models, onPropose: async () => ({ ok: true, text: "stub" }), ...(opts.gitRunner ? { gitRunner: opts.gitRunner } : {}) });
-  app = createApp({ projectDir: dir, engine, defaultModel: model });
+  app = createApp({ projectDir: dir, engine, defaultModel: model, preflight: async () => ({ ok: true, items: [] }) });
 }
 const json = async (path: string, init?: RequestInit) => {
   const res = await app!.request(path, init);
@@ -86,7 +86,7 @@ const restart = async (before?: () => Promise<void>) => {
   await before?.();
   const { models, model } = nodeModels();
   engine = await createEngine({ projectDir: dir, dataDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
-  app = createApp({ projectDir: dir, engine, defaultModel: model });
+  app = createApp({ projectDir: dir, engine, defaultModel: model, preflight: async () => ({ ok: true, items: [] }) });
 };
 
 /** Read or rewrite a run doc while no engine owns the data dir. */

@@ -294,7 +294,7 @@ async function setupNodes(graph: Graph) {
   writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "tiny", version: "1.0.0" }));
   writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify({ ...graph, defaultModel: `${model.provider}/${model.modelId}` }, null, 2) + "\n");
   engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
-  app = createApp({ projectDir: dir, engine, defaultModel: model });
+  app = createApp({ projectDir: dir, engine, defaultModel: model, preflight: async () => ({ ok: true, items: [] }) });
 }
 
 const nodeItems = async (name: string, id: string) => {
@@ -457,7 +457,7 @@ describe("POST /graphs/:name/nodes/:node/messages", () => {
     await engine!.close();
     const { models, model } = nodeModels();
     engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
-    app = createApp({ projectDir: dir, engine, defaultModel: model });
+    app = createApp({ projectDir: dir, engine, defaultModel: model, preflight: async () => ({ ok: true, items: [] }) });
     const finished = await until("int done after restart", async () => {
       const v = await view("g");
       return v?.nodes.int?.status === "done" ? v : null;
@@ -513,7 +513,7 @@ describe("POST /graphs/:name/nodes/:node/messages", () => {
     const fake: any = { run: {}, items: async () => ({ items: [], busy: false }) };
     dir = mkdtempSync(join(tmpdir(), "graphview-chat-"));
     mkdirSync(join(dir, ".graph"), { recursive: true });
-    const a = createApp({ projectDir: dir, engine: fake, defaultModel: { provider: "faux", modelId: "m" } });
+    const a = createApp({ projectDir: dir, engine: fake, defaultModel: { provider: "faux", modelId: "m" }, preflight: async () => ({ ok: true, items: [] }) });
     const res = await a.request("/api/graphs/g/nodes/n/messages", {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "hi" }),
     });
@@ -633,7 +633,7 @@ describe("Architect: a message sent while busy", () => {
     engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
     const cid = await engine.createArchitect({ graphName: "g", model });
     await writeArchitect(dir, "g", { conversationId: cid, goal: "g", model: `${model.provider}/${model.modelId}` });
-    app = createApp({ projectDir: dir, engine, defaultModel: model });
+    app = createApp({ projectDir: dir, engine, defaultModel: model, preflight: async () => ({ ok: true, items: [] }) });
 
     const bad = await post("/api/graphs/g/architect/messages", { text: "hi", mode: "bogus" });
     expect(bad.status).toBe(400);

@@ -57,7 +57,7 @@ async function setup(directive: string, hooks: unknown, check?: string): Promise
   writeFileSync(join(dir, ".graph", "g", "graph.json"), JSON.stringify({ ...graph, defaultModel: `${model.provider}/${model.modelId}` }, null, 2));
   writeFileSync(join(dir, ".graph", "hooks.json"), typeof hooks === "string" ? hooks : JSON.stringify(hooks));
   engine = await createEngine({ projectDir: dir, dataDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
-  app = createApp({ projectDir: dir, engine, defaultModel: model });
+  app = createApp({ projectDir: dir, engine, defaultModel: model, preflight: async () => ({ ok: true, items: [] }) });
 }
 
 /** A hook script in the project: record the stdin payload to `hook-<event>.json` in the project dir. */
@@ -121,7 +121,7 @@ describe("lifecycle hooks", () => {
     // New engine instance on the same project/data dirs: starting the (already done) run must not re-fire.
     const { models, model } = nodeModels();
     engine = await createEngine({ projectDir: dir, dataDir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
-    app = createApp({ projectDir: dir, engine, defaultModel: model });
+    app = createApp({ projectDir: dir, engine, defaultModel: model, preflight: async () => ({ ok: true, items: [] }) });
     resetHooksCacheForTests();
     expect(await startRun()).toBe(200);
     await waitDone();

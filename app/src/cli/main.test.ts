@@ -152,6 +152,30 @@ describe("retry", () => {
   });
 });
 
+describe("resume", () => {
+  it("sends {force:true} with --force, which overrides run-preflight warnings", async () => {
+    let runBody = "";
+    const { result } = await withServer((seen, body) => {
+      if (seen.path === "/api/projects") return { json: projects() };
+      if (seen.path.endsWith("/run")) runBody = body;
+      return { json: { ok: true } };
+    }, ["resume", "demo", "--force", "--project", "/tmp"]);
+    expect(result.code).toBe(0);
+    expect(JSON.parse(runBody)).toEqual({ force: true });
+  });
+
+  it("sends no body without --force", async () => {
+    let runBody = "unset";
+    const { result } = await withServer((seen, body) => {
+      if (seen.path === "/api/projects") return { json: projects() };
+      if (seen.path.endsWith("/run")) runBody = body;
+      return { json: { ok: true } };
+    }, ["resume", "demo", "--project", "/tmp"]);
+    expect(result.code).toBe(0);
+    expect(runBody).toBe("");
+  });
+});
+
 describe("json output", () => {
   it("keeps --json when argument parsing fails", async () => {
     const { result } = await withServer(() => ({ json: {} }), ["--json", "status", "x", "--nope"]);

@@ -47,10 +47,71 @@ it("counts nested JUnit suites once from their leaves", async () => {
   expect(result.reports).toEqual([{ path: "junit.xml", kind: "junit", tests: 5, passed: 4, failed: 1 }]);
 });
 
-it("drops corrupt evidence at the run-doc boundary", () => {
+it("prefers root JUnit totals over the nested suites that repeat them", async () => {
+  dir = await mkdtemp(join(tmpdir(), "gv-evidence-"));
+  await writeFile(join(dir, "junit.xml"), [
+    '<testsuites tests="3" failures="1">',
+    '<testsuite tests="3" failures="1">',
+    '<testsuite tests="1" failures="1"></testsuite>',
+    '<testsuite tests="2" failures="0"></testsuite>',
+    "</testsuite>",
+    "</testsuites>",
+  ].join(""));
+  const result = await outputEvidence(dir, ["junit.xml"]);
+  expect(result.reports).toEqual([{ path: "junit.xml", kind: "junit", tests: 3, passed: 2, failed: 1 }]);
+});
+
+it("sums suites when the JUnit root carries no totals", async () => {
+  dir = await mkdtemp(join(tmpdir(), "gv-evidence-"));
+  await writeFile(join(dir, "junit.xml"), [
+    "<testsuites>",
+    '<testsuite tests="2" failures="1"></testsuite>',
+    '<testsuite tests="3" failures="0"></testsuite>',
+    "</testsuites>",
+  ].join(""));
+  const result = await outputEvidence(dir, ["junit.xml"]);
+  expect(result.verified).toBe(true);
+  expect(result.reports).toEqual([{ path: "junit.xml", kind: "junit", tests: 5, passed: 4, failed: 1 }]);
+});
+
+it("does not treat ordinary outputs as reports just because of their name", async () => {
+  dir = await mkdtemp(join(tmpdir(), "gv-evidence-"));
+  await writeFile(join(dir, "test-helpers.json"), JSON.stringify({ helper: true }));
+  await writeFile(join(dir, "test-data.xml"), "<coverage></coverage>");
+  const result = await outputEvidence(dir, ["test-helpers.json", "test-data.xml"]);
+  expect(result.verified).toBe(true);
+  expect(result.reports).toEqual([]);
+  expect(result.outputs).toHaveLength(2);
+});
+
+it("still fails closed for a file that declares itself a report but is malformed", async () => {
+  dir = await mkdtemp(join(tmpdir(), "gv-evidence-"));
+  await writeFile(join(dir, "vitest.json"), '{"numTotalTests": 3,');
+  const result = await outputEvidence(dir, ["vitest.json"]);
+  expect(result.verified).toBe(false);
+  expect(result.reports).toEqual([]);
+});
+
+it("skips an oversized report with a note instead of failing the node", async () => {
+  dir = await mkdtemp(join(tmpdir(), "gv-evidence-"));
+  await writeFile(join(dir, "junit.xml"), Buffer.alloc(5 * 1024 * 1024 + 1, 32));
+  const result = await outputEvidence(dir, ["junit.xml"]);
+  expect(result.verified).toBe(true);
+  expect(result.reports).toEqual([]);
+  expect(result.outputs).toHaveLength(1);
+  expect(result.notes?.[0]).toContain("junit.xml: report skipped");
+});
+
+it("keeps legacy evidence undefined and drops malformed evidence at the run-doc boundary", () => {
   const good = { checks: [], outputs: [{ path: "a.txt", sha256: "a".repeat(64) }], reports: [], verified: true };
   expect(normalizeNodeRec({ evidence: good }, "n").evidence).toEqual(good);
+  // A pre-evidence run doc normalizes to null (the live view maps that to undefined), never an empty bundle.
+  expect(normalizeNodeRec({}, "n").evidence).toBeNull();
+  expect(normalizeNodeRec({ evidence: null }, "n").evidence).toBeNull();
   expect(normalizeNodeRec({ evidence: { ...good, outputs: [{ path: "a.txt", sha256: "nope" }] } }, "n").evidence).toBeNull();
   expect(normalizeNodeRec({ evidence: { ...good, checks: [{ command: "x", exitCode: 0, durationMs: 1 }] } as never }, "n").evidence).toBeNull();
-  expect(normalizeNodeRec({ evidence: { ...good, verified: "yes" } as never }, "n").evidence).toBeNull();
+  expect(normalizeNodeRec({ evidence: { ...good, checks: "nope" } as never }, "n").evidence).toBeNull();
+  expect(normalizeNodeRec({ evidence: { ...good, reports: [{ path: "r", kind: "other", tests: 1, passed: 1, failed: 0 }] } as never }, "n").evidence).toBeNull();
+  expect(normalizeNodeRec({ evidence: { ...good, notes: "nope" } as never }, "n").evidence).toBeNull();
+  expect(normalizeNodeRec({ evidence: { ...good, notes: ["skipped"] } }, "n").evidence).toEqual({ ...good, notes: ["skipped"] });
 });

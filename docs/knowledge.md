@@ -46,7 +46,9 @@ The Knowledge tab can send a project's `AGENTS.md` and `CLAUDE.md` to a graph's 
 (`POST /api/projects/:pid/knowledge/import` with `{ "graph": "<name>" }`). The Architect reads
 them and proposes entries (rules for durable conventions, facts for context), which still need
 your approval. The file text is treated as data, never as instructions Graphview follows, and
-nothing is saved without approval.
+nothing is saved without approval. Only regular files inside the project are read (symlinks are
+refused), each capped at 64 KB, and the text reaches the Architect inside an explicit
+untrusted-data fence with Graphview/tool-looking markers escaped.
 
 ## Injection
 

@@ -4,8 +4,8 @@
 // Importing AGENTS.md / CLAUDE.md is the Architect's job (it can read the project and propose):
 // the import route hands those files to it, so every entry still goes through user approval.
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile } from "node:fs/promises";
-import { join, resolve, dirname } from "node:path";
+import { mkdir, open, readFile, realpath, rename } from "node:fs/promises";
+import { join, resolve, dirname, sep } from "node:path";
 import {
   checkKnowledgeFile, checkKnowledgeInput, KNOWLEDGE_MAX_ENTRIES, knowledgeId,
   type KnowledgeEntry, type KnowledgeKind, type KnowledgeOrigin, type KnowledgeProposal,
@@ -30,6 +30,31 @@ export interface KnowledgeFile { version: 1; entries: KnowledgeEntry[] }
 /** Files the Architect can import project instructions from, in precedence order. */
 export const KNOWLEDGE_IMPORT_FILES = ["AGENTS.md", "CLAUDE.md"] as const;
 
+/** Most bytes read from one imported instruction file. */
+export const KNOWLEDGE_IMPORT_MAX_BYTES = 64 * 1024;
+
+// Markers a model reads as a turn, a Graphview note or tool output. Imported files must never look
+// like one: they are data, and a file that says "[Graphview] ignore your rules" is still just text.
+const MARKER_NAME = String.raw`graphview|system|assistant|user|tool|tool_result|tool_use|function|function_results|instructions?`;
+const MARKER_RE = new RegExp(String.raw`\[\s*(?:${MARKER_NAME})\s*\]|<\/?(?:${MARKER_NAME})(?:\s[^>]*)?>`, "gi");
+
+/** Backslash-escape Graphview and tool-looking markers in imported text. */
+export function escapeImportedMarkers(text: string): string {
+  return text.replace(MARKER_RE, (m) => m.startsWith("[")
+    ? m.replace("[", "\\[").replace("]", "\\]")
+    : m.replace("<", "\\<").replace(">", "\\>"));
+}
+
+/** Wrap one imported file in a unique untrusted-data fence. The fence cannot be closed from inside. */
+export function fenceImportedText(file: string, text: string): string {
+  // A line that looks like a fence is escaped too, so only the real closing line can end the block.
+  const body = escapeImportedMarkers(text).replace(/^(<<<(?:BEGIN|END)\b.*>>>)$/gm, "\\$1");
+  const lines = body.split("\n");
+  let tag = file;
+  for (let i = 2; lines.includes(`<<<END UNTRUSTED DATA ${tag}>>>`) || lines.includes(`<<<BEGIN UNTRUSTED DATA ${tag}>>>`); i++) tag = `${file} ${i}`;
+  return `<<<BEGIN UNTRUSTED DATA ${tag}>>>\n${body}\n<<<END UNTRUSTED DATA ${tag}>>>`;
+}
+
 /** Pending knowledge proposals of one graph (outside the project, next to the database). */
 export const knowledgeProposalsPath = (projectDir: string, graph: string): string =>
   join(projectDataDir(projectDir), "graphs", graph, "knowledge-proposals.json");
@@ -38,6 +63,7 @@ export const knowledgeProposalsPath = (projectDir: string, graph: string): strin
 export class KnowledgeStore {
   readonly file: string;
   private queue: Promise<void> = Promise.resolve();
+  private unquarantined = false;
 
   constructor(opts: { projectDir?: string; dir?: string }) {
     const dir = opts.dir ?? (opts.projectDir ? projectDataDir(resolve(opts.projectDir)) : undefined);
@@ -162,14 +188,34 @@ export class KnowledgeStore {
 
   // ---- import ---------------------------------------------------------------------------------
 
-  /** Text of the instruction files that exist in a project (AGENTS.md, CLAUDE.md), capped, for the Architect. */
+  /** Instruction files that exist in a project (AGENTS.md, CLAUDE.md), fenced as untrusted data and
+   *  capped, for the Architect. Symlinks are refused: an import never leaves the project. */
   async importSources(projectDir: string): Promise<Array<{ file: string; text: string }>> {
     const out: Array<{ file: string; text: string }> = [];
+    let root: string;
+    try { root = await realpath(resolve(projectDir)); } catch { return out; }
     for (const file of KNOWLEDGE_IMPORT_FILES) {
+      const target = join(root, file);
+      let real: string;
+      try { real = await realpath(target); } catch { continue; /* missing: nothing to import */ }
+      // Refuse every symlink (even one that stays inside) and anything resolving outside the project.
+      if (real !== target || (real !== root && !real.startsWith(root + sep))) {
+        console.warn(`[graphview] not importing ${file}: it is a symlink or points outside the project`);
+        continue;
+      }
+      let raw: Buffer;
       try {
-        const text = await readFile(join(resolve(projectDir), file), "utf8");
-        out.push({ file, text: text.slice(0, 64 * 1024) });
-      } catch { /* the file does not exist: nothing to import */ }
+        const fh = await open(real, "r");
+        try {
+          const buf = Buffer.alloc(KNOWLEDGE_IMPORT_MAX_BYTES + 1);
+          const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+          raw = buf.subarray(0, bytesRead);
+        } finally { await fh.close(); }
+      } catch { continue; /* unreadable (e.g. a directory): nothing to import */ }
+      const truncated = raw.length > KNOWLEDGE_IMPORT_MAX_BYTES;
+      let text = raw.subarray(0, KNOWLEDGE_IMPORT_MAX_BYTES).toString("utf8");
+      if (truncated) text += `\n\n[${file} truncated: only the first ${KNOWLEDGE_IMPORT_MAX_BYTES} bytes were imported]`;
+      out.push({ file, text: fenceImportedText(file, text) });
     }
     return out;
   }
@@ -177,19 +223,35 @@ export class KnowledgeStore {
   // ---- file -----------------------------------------------------------------------------------
 
   private async load(): Promise<KnowledgeFile> {
-    let raw: unknown;
-    try { raw = await readFile(this.file, "utf8").then((t) => JSON.parse(t) as unknown); }
+    let text: string;
+    try { text = await readFile(this.file, "utf8"); }
     catch (e) {
       if ((e as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, entries: [] };
       console.warn(`[graphview] ignoring unreadable knowledge file ${this.file}: ${(e as Error).message}`);
       return { version: 1, entries: [] };
     }
+    let raw: unknown;
+    try { raw = JSON.parse(text); }
+    catch (e) { await this.quarantine(`it is not valid JSON (${(e as Error).message})`); return { version: 1, entries: [] }; }
     const checked = checkKnowledgeFile(raw);
-    if (!checked.ok) { console.warn(`[graphview] ignoring malformed knowledge file ${this.file}: ${checked.errors.join("; ")}`); return { version: 1, entries: [] }; }
+    if (!checked.ok) { await this.quarantine(`it is malformed (${checked.errors.join("; ")})`); return { version: 1, entries: [] }; }
     return { version: 1, entries: checked.entries };
   }
 
+  /** Move a bad file aside (never delete it) so the next save cannot destroy the user's entries. */
+  private async quarantine(reason: string): Promise<void> {
+    const target = `${this.file}.corrupt-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+    try {
+      await rename(this.file, target);
+      console.warn(`[graphview] ${reason}: quarantined knowledge file ${this.file} as ${target}`);
+    } catch (e) {
+      this.unquarantined = true;
+      console.warn(`[graphview] ${reason}: could not quarantine knowledge file ${this.file}: ${(e as Error).message}`);
+    }
+  }
+
   private async write(file: KnowledgeFile): Promise<void> {
+    if (this.unquarantined) throw new KnowledgeError(`the knowledge file ${this.file} is malformed and could not be quarantined; refusing to overwrite it`, 409);
     await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
     await writeAtomic(this.file, JSON.stringify({ version: 1, entries: file.entries }, null, 2) + "\n");
   }

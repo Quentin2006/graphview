@@ -1,11 +1,16 @@
 import { lstat, readdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { acquireFileLock } from "./engine/filelock.ts";
 import { dataRoot, projectDataDir } from "./engine/paths.ts";
 import type { Projects } from "./projects.ts";
 
 export interface StorageReport {
   bytes: { lanes: number; uploads: number; images: number; checkpoints: number; databases: number; orphanedProjects: number; total: number };
   cleanup: { id: string; bytes: number }[];
+  /** Orphan directories actually removed by a non-dry-run cleanup. */
+  removed: { id: string; bytes: number }[];
+  /** Orphan directories a cleanup could not remove, with the reason. */
+  errors: { id: string; error: string }[];
   graphs: { projectId: string; graph: string; bytes: number }[];
 }
 
@@ -42,6 +47,8 @@ export async function storageReport(projects: Pick<Projects, "list">): Promise<S
   let uploads = 0, images = 0, databases = 0;
   const graphs: StorageReport["graphs"] = [];
   for (const p of registered) {
+    // A missing project's data dir is counted once as orphaned below, not again per category.
+    if (p.missing) continue;
     const base = projectDataDir(p.path);
     const laneRoot = join(base, "lanes", p.id);
     lanes += await dirBytes(laneRoot) + await dirBytes(join(base, "worktrees"));
@@ -71,23 +78,53 @@ export async function storageReport(projects: Pick<Projects, "list">): Promise<S
     if (!locked && !persistedRunData) cleanup.push({ id, bytes });
   }
   const byteTotals = { lanes, uploads, images, checkpoints, databases, orphanedProjects };
-  return { bytes: { ...byteTotals, total: Object.values(byteTotals).reduce((a, b) => a + b, 0) }, cleanup, graphs };
+  return {
+    bytes: { ...byteTotals, total: Object.values(byteTotals).reduce((a, b) => a + b, 0) },
+    cleanup, removed: [], errors: [], graphs,
+  };
 }
 
-export async function collectOrphanedProjectData(projects: Pick<Projects, "list">, dryRun: boolean): Promise<StorageReport> {
+const isRegistered = async (projects: Pick<Projects, "list">, id: string): Promise<boolean> =>
+  (await projects.list()).some((p) => p.id === id && !p.missing);
+
+export async function collectOrphanedProjectData(
+  projects: Pick<Projects, "list">,
+  dryRun: boolean,
+  log: (message: string) => void = (message) => console.log(`[graphview] ${message}`),
+): Promise<StorageReport> {
   const before = await storageReport(projects);
+  const removed: StorageReport["removed"] = [];
+  const errors: StorageReport["errors"] = [];
   if (!dryRun) {
     const root = dataRoot();
-    const existing = new Set((await projects.list()).filter((p) => !p.missing).map((p) => p.id));
     for (const item of before.cleanup) {
-      if (existing.has(item.id)) continue;
       const path = join(root, item.id);
-      // Recheck the lock and persistent run data immediately before deleting.
-      try { await stat(join(path, "graphview.lock")); continue; } catch {}
-      if (await hasPersistedRunData(path)) continue;
+      // Recheck the registry per item: a project can be re-added while cleanup runs.
+      if (await isRegistered(projects, item.id)) continue;
       const s = await lstat(path).catch(() => null);
-      if (s?.isDirectory() && !s.isSymbolicLink()) await rm(path, { recursive: true, force: true });
+      if (!s?.isDirectory() || s.isSymbolicLink()) continue;
+      let release: (() => Promise<void>) | null = null;
+      try {
+        // Hold the project's engine lock so a run cannot start between these checks and rm.
+        release = await acquireFileLock(join(path, "graphview.lock"), { waitMs: 0 });
+      } catch {
+        continue; // an engine holds the lock
+      }
+      try {
+        // Recheck under the lock: add() or an engine start may have raced the first check.
+        if (await isRegistered(projects, item.id)) continue;
+        if (await hasPersistedRunData(path)) continue;
+        await rm(path, { recursive: true, force: true });
+        removed.push(item);
+        log(`removed orphaned project data ${item.id} (${item.bytes} bytes)`);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        errors.push({ id: item.id, error: message });
+        log(`could not remove orphaned project data ${item.id}: ${message}`);
+      } finally {
+        await release();
+      }
     }
   }
-  return storageReport(projects);
+  return { ...(await storageReport(projects)), removed, errors };
 }

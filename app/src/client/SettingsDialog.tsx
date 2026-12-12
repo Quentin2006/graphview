@@ -2,12 +2,13 @@ import "./attachments.css";
 import { useCallback, useEffect, useId, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import type { FormEvent } from "react";
 import type {
-  CustomEndpoint, EndpointApi, EndpointModel, HostReview, LoginState, LoginType, ModelOption, ModelRole, PodmanStatus, PrBackend, ProviderStatus, SettingsView,
+  AccessInfo, CustomEndpoint, EndpointApi, EndpointModel, HostReview, LoginState, LoginType, ModelOption, ModelRole, PodmanStatus, PrBackend, PrewarmState, ProviderStatus, SettingsView,
 } from "./settingsApi.ts";
 import {
-  answerLogin, cancelLogin, createAutomation, createEndpoint, deleteAutomation, deleteEndpoint, deleteProviderCredential, getDoctor, getLogin, getPodmanStatus, getProviders, getSettings, getWebhookStatus,
-  endpointProbeInput, listAutomationTemplates, listAutomations, probeEndpoint, putProviderKey, putRunSettings, putSettings, putWebhookUrl, refreshModels, runAutomationNow, setAutomationEnabled, settingsErrText, startLogin, testEndpoint, updateAutomation, updateEndpoint, useModels,
+  answerLogin, cancelLogin, cancelPrewarm, createAutomation, createEndpoint, deleteAutomation, deleteEndpoint, deleteProviderCredential, getAccess, getDoctor, getLogin, getPodmanStatus, getPrewarm, getProviders, getSettings, getWebhookStatus,
+  endpointProbeInput, listAutomationTemplates, listAutomations, probeEndpoint, putProviderKey, putRunSettings, putSettings, putWebhookUrl, refreshModels, runAutomationNow, setAutomationEnabled, settingsErrText, startLogin, startPrewarm, testEndpoint, updateAutomation, updateEndpoint, useModels,
 } from "./settingsApi.ts";
+import { qrMatrix } from "./qr.ts";
 import type { AutomationRecord, AutomationSchedule } from "../shared/automations.ts";
 import type { DoctorReport } from "../shared/doctor.ts";
 import { checkAutomation } from "../shared/automations.ts";
@@ -1086,10 +1087,68 @@ function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) 
   return <button type="button" className="sm" disabled={!navigator.clipboard} onClick={() => void copy()} title={text}>{copied ? "Copied" : label}</button>;
 }
 
+/** QR code for a URL, drawn as inline SVG from the dependency-free encoder (no external service). */
+function QrCode({ value }: { value: string }) {
+  const matrix = qrMatrix(value);
+  if (!matrix) return null;
+  const quiet = 2;
+  const size = matrix.length + quiet * 2;
+  let path = "";
+  matrix.forEach((row, y) => row.forEach((dark, x) => { if (dark) path += `M${x + quiet} ${y + quiet}h1v1h-1z`; }));
+  return (
+    <svg className="phone-qr" viewBox={`0 0 ${size} ${size}`} role="img" aria-label={`QR code for ${value}`}>
+      <rect width={size} height={size} fill="#fff" />
+      <path d={path} fill="#000" />
+    </svg>
+  );
+}
+
+/** URLs the server is actually reachable on, each with a QR code for opening on a phone. */
+function PhoneAccessCard() {
+  const [info, setInfo] = useState<AccessInfo | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let dead = false;
+    getAccess().then((r) => { if (!dead) setInfo(r); })
+      .catch((e) => { if (!dead) setError(settingsErrText(e)); });
+    return () => { dead = true; };
+  }, []);
+  return (
+    <div className="set-card phone-access-card">
+      <div className="set-card-head">
+        <div className="set-card-title" style={{ marginRight: 0 }}>Phone access</div>
+        {info && <span className={`pill${info.authEnabled ? " ok" : ""}`}>{info.authEnabled ? "Sign-in required" : "No sign-in"}</span>}
+      </div>
+      <div className="set-help">
+        Scan a QR code with your phone to open Graphview there. Codes are generated in your
+        browser from the addresses this server is actually bound on — nothing is sent to an
+        external QR service.
+      </div>
+      {info?.warning && <div className="set-warn" role="alert">{info.warning}</div>}
+      {error && <div className="errors">{error}</div>}
+      {!info && !error && <div className="set-note">Loading…</div>}
+      <div className="phone-access-urls">
+        {info?.urls.map((u) => (
+          <div className="phone-access-url" key={u.url}>
+            <QrCode value={u.url} />
+            <div className="phone-access-meta">
+              <span className="pill">{u.kind === "phone" ? "Phone (Tailscale)" : u.kind === "network" ? "Network address" : "This computer"}</span>
+              <code className="phone-access-link">{u.url}</code>
+              <span><CopyButton text={u.url} label="Copy link" /></span>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function PodmanCard() {
   const [status, setStatus] = useState<PodmanStatus | null>(null);
   const [error, setError] = useState("");
   const [checking, setChecking] = useState(false);
+  const [prewarm, setPrewarm] = useState<PrewarmState | null>(null);
+  const [prewarmBusy, setPrewarmBusy] = useState(false);
   const check = async (refresh = false) => {
     if (checking) return;
     setChecking(true); setError("");
@@ -1098,6 +1157,34 @@ function PodmanCard() {
     finally { setChecking(false); }
   };
   useEffect(() => { void check(); }, []);
+  // Reattach to any prewarm already running on the server, then poll it while it runs.
+  useEffect(() => { getPrewarm().then(setPrewarm).catch(() => {}); }, []);
+  const prewarming = prewarm?.status === "running";
+  useEffect(() => {
+    if (!prewarming) return;
+    let dead = false;
+    const t = setInterval(() => {
+      getPrewarm().then((s) => { if (!dead) setPrewarm(s); }).catch(() => {});
+    }, 1000);
+    return () => { dead = true; clearInterval(t); };
+  }, [prewarming]);
+  const startPrewarmClick = async () => {
+    if (prewarmBusy || prewarming) return;
+    setPrewarmBusy(true); setError("");
+    try { setPrewarm(await startPrewarm()); }
+    catch (e) {
+      setError(settingsErrText(e));
+      getPrewarm().then(setPrewarm).catch(() => {});
+    }
+    finally { setPrewarmBusy(false); }
+  };
+  const cancelPrewarmClick = async () => {
+    if (prewarmBusy) return;
+    setPrewarmBusy(true);
+    try { setPrewarm(await cancelPrewarm()); }
+    catch (e) { setError(settingsErrText(e)); }
+    finally { setPrewarmBusy(false); }
+  };
   return (
     <div className={`set-card podman-card${status?.available ? " ok" : ""}`}>
       <div className="set-card-head">
@@ -1110,6 +1197,24 @@ function PodmanCard() {
       <div className="set-help">
         Nodes run in rootless Podman containers by default. Without Podman, only host-isolation graphs can run.
       </div>
+      {status?.available && (
+        <div className="set-actions">
+          <button type="button" className="sm" disabled={prewarmBusy || prewarming} onClick={() => void startPrewarmClick()}>
+            {prewarming ? "Prewarming…" : "Prewarm container image"}
+          </button>
+          {prewarming && (
+            <button type="button" className="sm" disabled={prewarmBusy} onClick={() => void cancelPrewarmClick()}>Cancel</button>
+          )}
+        </div>
+      )}
+      {prewarm && prewarm.status !== "idle" && (
+        <div aria-live="polite">
+          {prewarm.lines.slice(-6).map((line, i) => <div key={i} className="set-progress prewarm-line">{line}</div>)}
+          {prewarm.status === "done" && <div className="set-ok">Container image ready{prewarm.imageTag ? `: ${prewarm.imageTag}` : ""}.</div>}
+          {prewarm.status === "cancelled" && <div className="set-note">Prewarm cancelled.</div>}
+          {prewarm.status === "error" && <div className="errors">{prewarm.error ?? "Prewarm failed."}</div>}
+        </div>
+      )}
       {status && !status.available && (
         <div className="set-warn">
           {status.error ? <div>{status.error}</div> : null}
@@ -1145,6 +1250,7 @@ function ContainersTab({ settings, onSettings }: {
       <h3>Runtime &amp; Git</h3>
       <ScopeCaption text="Server · all projects" />
       <p className="set-help">Changes are saved immediately. Nodes run in isolated containers unless a graph asks for host execution.</p>
+      <PhoneAccessCard />
       <PodmanCard />
       {!settings && <div className="set-note">Loading settings…</div>}
       {settings && <>

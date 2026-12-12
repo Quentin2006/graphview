@@ -3,6 +3,8 @@
 // tailnet and reverse-proxies to it. Tailnet membership is not enough (devices can be shared in from other users),
 // so every remote request must also carry a Tailscale identity header whose login is in the allowed list.
 import { execFile } from "node:child_process";
+import { networkInterfaces } from "node:os";
+import type { AccessInfo, AccessUrl } from "../shared/settings.ts";
 
 export interface RemoteConfig {
   enabled: boolean;
@@ -130,4 +132,60 @@ export function originAllowed(config: RemoteConfig, origin: string, host: string
 /** The URL to open on the phone, when remote access is on and a host is known. */
 export function phoneUrl(config: RemoteConfig): string | undefined {
   return config.enabled && config.hosts[0] ? `https://${config.hosts[0]}/` : undefined;
+}
+
+export interface InterfaceAddress { address: string; family: string; internal: boolean }
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const WILDCARD_HOSTS = new Set(["0.0.0.0", "::", "*", ""]);
+const loopbackHost = (host: string): boolean => LOOPBACK_HOSTS.has(host.trim().toLowerCase().replace(/\.$/, ""));
+const urlFor = (host: string, port: number): string => {
+  const h = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  return `http://${h}:${port}/`;
+};
+
+/**
+ * The URLs the server is genuinely reachable on, for the phone-access panel: its actual bind
+ * address (`bindHost`, as passed to the HTTP server) plus the tailnet phone URL under
+ * `tailscale serve`. A loopback bind never invents LAN addresses; a wildcard bind enumerates
+ * the non-internal interface addresses. `interfaces` is injectable for tests.
+ */
+export function accessUrls(
+  bindHost: string,
+  port: number,
+  remote: RemoteConfig,
+  interfaces: Record<string, InterfaceAddress[] | undefined> = networkInterfaces(),
+): AccessInfo {
+  const host = bindHost.trim().toLowerCase();
+  const urls: AccessUrl[] = [];
+  const push = (url: string, kind: AccessUrl["kind"], loopback: boolean) => {
+    if (!urls.some((u) => u.url === url)) urls.push({ url, kind, loopback });
+  };
+  if (WILDCARD_HOSTS.has(host)) {
+    push(urlFor("127.0.0.1", port), "local", true);
+    for (const list of Object.values(interfaces)) {
+      for (const iface of list ?? []) {
+        if (iface.internal) continue;
+        const addr = iface.address.toLowerCase();
+        if (addr.startsWith("fe80:") || addr.startsWith("fe80.")) continue; // link-local: not routable to a phone
+        push(urlFor(iface.address, port), "network", LOOPBACK_HOSTS.has(addr));
+      }
+    }
+  } else if (loopbackHost(host)) {
+    push(urlFor("127.0.0.1", port), "local", true);
+  } else {
+    push(urlFor(host, port), "network", false);
+  }
+  const phone = phoneUrl(remote);
+  if (phone) push(phone, "phone", false);
+
+  const authEnabled = remote.enabled && remote.users.length > 0;
+  const nonLoopback = urls.filter((u) => !u.loopback);
+  let warning: string | null = null;
+  if (nonLoopback.some((u) => u.kind === "network")) {
+    warning = "This address is reachable from other devices and Graphview has no sign-in for direct connections: anyone who can reach it can use the app. Only expose it on a trusted network.";
+  } else if (nonLoopback.length > 0 && !authEnabled) {
+    warning = "Phone access is on but no Tailscale users are allowed, so phone requests are refused. Set GRAPHVIEW_ALLOWED_USERS (or fix Tailscale detection) to let your phone in.";
+  }
+  return { urls, authEnabled, warning };
 }

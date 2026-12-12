@@ -3,7 +3,7 @@ import { cpSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "./app.ts";
-import { decideHost, loadRemoteConfig, originAllowed, parseTailscaleStatus, phoneUrl, type RemoteConfig } from "./remote.ts";
+import { accessUrls, decideHost, loadRemoteConfig, originAllowed, parseTailscaleStatus, phoneUrl, type RemoteConfig } from "./remote.ts";
 
 const HOST = "myhost.tailnet.ts.net";
 const ME = "me@example.com";
@@ -184,5 +184,64 @@ describe("remote access: detection", () => {
     expect(cfg.users).toEqual([]);
     expect(cfg.problem).toBeDefined();
     expect(logs.some((m) => m.includes("boom"))).toBe(true);
+  });
+});
+
+describe("phone access URLs (accessUrls)", () => {
+  const fakeInterfaces = {
+    lo: [{ address: "127.0.0.1", family: "IPv4", internal: true }],
+    eth0: [
+      { address: "192.0.2.10", family: "IPv4", internal: false },
+      { address: "fe80::1", family: "IPv6", internal: false },
+    ],
+    wlan0: [{ address: "198.51.100.7", family: "IPv4", internal: false }],
+  };
+  const off: RemoteConfig = { enabled: false, hosts: [], users: [] };
+
+  it("lists only loopback for a loopback bind (never invents LAN addresses)", () => {
+    const info = accessUrls("127.0.0.1", 4317, off, fakeInterfaces);
+    expect(info.urls).toEqual([{ url: "http://127.0.0.1:4317/", kind: "local", loopback: true }]);
+    expect(info.warning).toBeNull();
+    expect(info.authEnabled).toBe(false);
+  });
+
+  it("adds the tailnet phone URL when remote access is on and a host is known", () => {
+    const info = accessUrls("127.0.0.1", 4317, remoteOn, fakeInterfaces);
+    expect(info.urls.map((u) => u.url)).toEqual(["http://127.0.0.1:4317/", `https://${HOST}/`]);
+    expect(info.urls[1]).toMatchObject({ kind: "phone", loopback: false });
+    expect(info.authEnabled).toBe(true);
+    expect(info.warning).toBeNull();
+  });
+
+  it("warns when phone access is on with no allowed users (auth off)", () => {
+    const info = accessUrls("127.0.0.1", 4317, { enabled: true, hosts: [HOST], users: [] }, fakeInterfaces);
+    expect(info.authEnabled).toBe(false);
+    expect(info.warning).toMatch(/no Tailscale users are allowed/);
+  });
+
+  it("enumerates non-internal interface addresses only for a wildcard bind, with a no-sign-in warning", () => {
+    const info = accessUrls("0.0.0.0", 4317, off, fakeInterfaces);
+    expect(info.urls.map((u) => u.url)).toEqual([
+      "http://127.0.0.1:4317/",
+      "http://192.0.2.10:4317/",
+      "http://198.51.100.7:4317/",
+    ]);
+    expect(info.urls[1]).toMatchObject({ kind: "network", loopback: false });
+    expect(info.warning).toMatch(/no sign-in for direct connections/);
+  });
+
+  it("lists a specific non-loopback bind and warns", () => {
+    const info = accessUrls("192.0.2.10", 4317, off, fakeInterfaces);
+    expect(info.urls).toEqual([{ url: "http://192.0.2.10:4317/", kind: "network", loopback: false }]);
+    expect(info.warning).toMatch(/no sign-in for direct connections/);
+  });
+
+  it("serves the same via GET /api/access from the configured bind, not request headers", async () => {
+    app = createApp({ projectDir: dir, bind: { host: "127.0.0.1", port: 4317 }, remote: remoteOn });
+    const res = await app.request("/api/access", { headers: { host: "127.0.0.1:4317" } });
+    expect(res.status).toBe(200);
+    const body = await res.json() as { urls: Array<{ url: string }>; warning: string | null };
+    expect(body.urls.map((u) => u.url)).toEqual(["http://127.0.0.1:4317/", `https://${HOST}/`]);
+    expect(body.warning).toBeNull();
   });
 });

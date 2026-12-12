@@ -1556,6 +1556,28 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       });
     });
 
+    api.post("/graphs/:name/run/gate", async (c) => {
+      const name = c.req.param("name");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      if (!engine) return c.json({ errors: ["the engine is not running"] }, 503);
+      let body: unknown;
+      try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
+      const { stepMode, breakpoints } = (body ?? {}) as { stepMode?: unknown; breakpoints?: unknown };
+      if (stepMode !== undefined && typeof stepMode !== "boolean") return c.json({ errors: ["stepMode must be a boolean"] }, 400);
+      if (breakpoints !== undefined && (!Array.isArray(breakpoints) || breakpoints.some((id) => typeof id !== "string")))
+        return c.json({ errors: ["breakpoints must be an array of node ids"] }, 400);
+      if (stepMode === undefined && breakpoints === undefined) return c.json({ errors: ["stepMode or breakpoints is required"] }, 400);
+      return keyed(name, async () => {
+        if (!(await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")))) return c.json({ errors: ["no such graph"] }, 404);
+        const result = await engine.run.setRunGate(name, {
+          ...(stepMode !== undefined ? { stepMode: stepMode as boolean } : {}),
+          ...(breakpoints !== undefined ? { breakpoints: breakpoints as string[] } : {}),
+        });
+        if (!result.ok) return c.json({ errors: [result.error] }, 409);
+        return c.json({ ok: true });
+      });
+    });
+
     // Stop a run: RunApi has no distinct stop primitive, so this reuses pauseRun — which already aborts
     // the running node conversations AND the scheduler run task and checkpoints lanes, leaving status
     // "paused" (completed nodes kept). Resume (POST /run) recreates the run task and continues where it stopped.

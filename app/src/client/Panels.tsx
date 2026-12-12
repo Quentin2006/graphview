@@ -1135,12 +1135,14 @@ const NODE_TABS: { id: NodePanelTab; label: string }[] = [
  * Node chat. The header shows the node's model: editable (auto = graph default) for waiting/failed nodes,
  * read-only (node.model ?? graph.defaultModel) otherwise. A change calls client.setNodeModel, then `onAction`.
  */
-export function NodePanel({ client, graph, node, status, live, graphPr, providerCooldowns, inbox, onAction, onBack, onDismissToCanvas, onAnnounce, onRunGraph, onOpenSettings, readOnly = false, graphRunning, graphKey, hidden = false }: {
+export function NodePanel({ client, graph, node, status, live, graphPr, providerCooldowns, inbox, onAction, onBack, onDismissToCanvas, onAnnounce, onRunGraph, onOpenSettings, readOnly = false, graphRunning, graphKey, hidden = false, runGate }: {
   client: ProjectApi;
   graph: Graph; node: GraphNode; status: RunNodeStatus; live: (LiveNode & LiveConditionFields) | null;
   readOnly?: boolean;
   /** The whole graph is running: hide Edit (an already-open editor still relies on the server 409 backstop). */
   graphRunning?: boolean;
+  /** Current step mode and breakpoints from the run, for the gate controls. */
+  runGate?: { stepMode: boolean; breakpoints: string[] };
   graphPr?: GraphPrInfo;
   /** Active per-provider quota cooldown ends (ISO), keyed by model ref. */
   providerCooldowns?: Record<string, string>;
@@ -1312,6 +1314,13 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
     setSkipArm(false);
     void act(() => client.skipNode(graph.name, node.id));
   };
+  // Breakpoint: hold this node before it starts on the next run pass, or remove the hold.
+  const isBreakpoint = !!runGate?.breakpoints.includes(node.id);
+  const toggleBreakpoint = () => {
+    if (!runGate) return;
+    const next = isBreakpoint ? runGate.breakpoints.filter((id) => id !== node.id) : [...runGate.breakpoints, node.id];
+    void act(() => client.setRunGate(graph.name, { breakpoints: next }));
+  };
   // Two-click inline confirm: the first click arms the button ("Confirm rewind?") for 3 s.
   const rewind = () => {
     if (rewindUnavailable || busy) return;
@@ -1378,10 +1387,14 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
     composer = pending ? <div className="card"><div className="cbody"><Markdown text={pending.text} /></div></div>
       : nodeKind(node) === "agent" && live?.summary ? <div className="msg ai done"><Markdown text={live.summary} /></div> : null;
   } else if (isHeldStatus(status) && raised?.to !== "architect") {
-    const details = raised?.text ?? live?.failure;
+    // A held item with no taskId is a start gate (step mode / breakpoint), not a command gate.
+    const startGate = held && held.taskId === null ? held : undefined;
+    const details = startGate?.text ?? raised?.text ?? live?.failure;
     composer = <div className="card attn">
-      <div className="chead"><I.Alert /><h4>{status === "needs-user" ? "Needs your help" : "Held"}</h4></div>
+      <div className="chead"><I.Alert /><h4>{startGate ? "Approval gate" : status === "needs-user" ? "Needs your help" : "Held"}</h4></div>
       <div className="cbody">{details ? <Markdown text={details} /> : statusNote(status)}</div>
+      {startGate && <div className="cactions"><button className="primary sm" disabled={busy}
+        onClick={() => retryNode()}>Approve start</button></div>}
       {raised && <div className="cactions"><button className="sm" disabled={busy}
         onClick={() => retryNode()}>Retry</button></div>}
     </div>;
@@ -1484,7 +1497,10 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
         </div>}
         {modelError && <div className="phmodel-err" role="alert">{modelError}</div>}
         {modelsError && <div className="phmodel-err" role="alert">Couldn't load models: {humanError(modelsError)}</div>}
-        {!readOnly && !legacyCommand && !editing && (canEdit || !rewindUnavailable) && <div className="node-edit-bar">
+        {!readOnly && !legacyCommand && !editing && (canEdit || !rewindUnavailable || !!runGate) && <div className="node-edit-bar">
+          {runGate && kind !== "subgraph" && <button className="sm" aria-pressed={isBreakpoint} disabled={busy}
+            title="Hold this node before it starts until you approve it"
+            onClick={toggleBreakpoint}>{isBreakpoint ? "Remove breakpoint" : "Breakpoint"}</button>}
           {canEdit && <button className="sm" onClick={() => { setEditing(true); setNodeTab("run"); }}>Edit</button>}
           {!rewindUnavailable && <button className="sm" disabled={busy}
             title="Restore this node's lane files to the checkpoint from the start of this attempt and discard its conversation"

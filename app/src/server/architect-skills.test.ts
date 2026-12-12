@@ -85,14 +85,14 @@ const graph = (model: string): Graph => ({
 });
 
 describe("Architect-only skills in prompts", () => {
-  it("puts full Architect skill bodies in the Architect prompt and marks them Architect-only", () => {
+  it("lists Architect skills by name only and marks them Architect-only", () => {
     const p = architectPrompt("g", [], [
       { name: "design-guide", description: "Design guide", default: false, architect: true, scope: "global" },
       { name: "normal", description: "Normal", default: true, scope: "global" },
-    ], [{ name: "design-guide", description: "Design guide", content: "SECRET ARCHITECT BODY: use every node kind." }]);
+    ], [{ name: "design-guide", description: "Design guide" }]);
     expect(p).toContain("# Architect skills (for you only)");
-    expect(p).toContain("SECRET ARCHITECT BODY: use every node kind.");
-    expect(p).toContain("- design-guide — Design guide [Architect-only]");
+    expect(p).toContain("- design-guide — Design guide");
+    expect(p).toContain("Call load_skill with a name below before relying on one");
     expect(p).toContain("- normal — Normal [default]");
     expect(p).toContain("never put their names in a node's \"skills\" field");
   });

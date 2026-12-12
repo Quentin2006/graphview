@@ -617,7 +617,10 @@ Do not write a chat reply for the user unless you need to say something that not
     async createArchitect({ graphName, model }) {
       const available = await listAvailableModels(opts.models);
       const skills = opts.skills ? await opts.skills.list(opts.projectDir).catch(() => []) : [];
-      const architectSkills = opts.skills ? await opts.skills.architectSkills(opts.projectDir).catch(() => []) : [];
+      // Names only: Architect skill bodies load on demand with load_skill, not into every prompt.
+      const architectSkills = opts.skills
+        ? (await opts.skills.architectSkills(opts.projectDir).catch(() => [])).map((s) => ({ name: s.name, description: s.description }))
+        : [];
       const library = opts.library ? await opts.library.list(opts.projectDir).catch(() => []) : [];
       const c = await harness.createConversation(
         {

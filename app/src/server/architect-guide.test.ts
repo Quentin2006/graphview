@@ -34,9 +34,10 @@ describe("built-in graphview-architect skill", () => {
     }
   });
 
-  it("is included in full in the assembled Architect prompt", () => {
-    const prompt = architectPrompt("guide-test", [], [], [{ name: parsed.input.name, description: parsed.input.description, content: parsed.input.content }]);
-    expect(prompt).toContain(parsed.input.content.trim());
+  it("is listed by name in the assembled Architect prompt and loads in full with load_skill", () => {
+    const prompt = architectPrompt("guide-test", [], [], [{ name: parsed.input.name, description: parsed.input.description }]);
+    expect(prompt).toContain(`- ${parsed.input.name} — ${parsed.input.description}`);
+    expect(prompt).not.toContain(parsed.input.content.trim());
     expect(prompt).toContain("The graphview-architect skill below is the reference");
   });
 

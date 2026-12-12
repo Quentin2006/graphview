@@ -18,7 +18,7 @@ import { maxUploadBytes, missingUpload, readUpload, saveUpload, UPLOAD_ID_RE, Up
 import { isPreviewAsset, previewHeaders, readPreviewFile } from "./preview.ts";
 import type { Engine } from "./engine/engine.ts";
 import type { Projects } from "./projects.ts";
-import { projectId } from "./engine/paths.ts";
+import { dataRoot, projectId } from "./engine/paths.ts";
 import { browseDir } from "./browse.ts";
 import { withGraphLock } from "./graphlock.ts";
 import type { ProjectSummary } from "../shared/projects.ts";
@@ -36,9 +36,9 @@ import { createGlobalLibraryApi, mountProjectLibrary } from "./library-api.ts";
 import { buildExportBundle } from "./export.ts";
 import { AutomationError, type AutomationService } from "./automations.ts";
 import { OMARCHY_THEME_PATH } from "../shared/omarchy.ts";
-import { detectPodman, PODMAN_SETUP } from "./engine/podman.ts";
+import { cancelPrewarm, detectPodman, prewarmState, startPrewarm, PODMAN_SETUP, type CliRunner } from "./engine/podman.ts";
 import { runDoctor, type DoctorSeams } from "./doctor.ts";
-import { decideHost, originAllowed, type RemoteConfig } from "./remote.ts";
+import { accessUrls, decideHost, originAllowed, type RemoteConfig } from "./remote.ts";
 import { hostRiskyNodeIds, projectIdOfPath, requiredScope, scopeAllows, type TokenPrincipal, type TokenStore } from "./api-tokens.ts";
 import { setIsolationSettingsProvider } from "./engine/run.ts";
 import { systemGitRunner } from "./engine/gitflow.ts";
@@ -122,6 +122,16 @@ export interface AppOptions {
   importFetch?: typeof fetch;
   /** Command/detector overrides for GET /api/doctor; tests inject stubs so no real binaries run. */
   doctor?: DoctorSeams;
+  /** The address the HTTP server actually binds (index.ts passes a holder it fills in with the
+   *  listening port). Defaults to loopback on PORT/4317; only a non-loopback bind makes
+   *  /api/access list network URLs. */
+  bind?: { host: string; port: number };
+  /** Container CLI for image prewarm; tests inject a fake runner. Default: the system podman. */
+  prewarmRunner?: CliRunner;
+  /** Dockerfile used by prewarm when the project has none; defaults to the bundled one. */
+  bundledDockerfile?: string;
+  /** Image stamp/cache root for prewarm; defaults to dataRoot(). */
+  dataDir?: string;
 }
 
 /** A steering message to a node is at most this long. */
@@ -1795,7 +1805,7 @@ async function mapV1Error(c: Context<AppEnv>): Promise<void> {
   c.res = c.json({ error: { code: v1ErrorCode(res.status), message, ...(body.errors.length > 1 ? { details: body.errors.slice(1) } : {}) } }, res.status as V1Status);
 }
 
-export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, push, skills = new SkillStore(), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, doctor, tokens }: AppOptions): GraphviewApp {
+export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, push, skills = new SkillStore(), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, doctor, tokens, bind, prewarmRunner, bundledDockerfile, dataDir }: AppOptions): GraphviewApp {
   const app = new Hono<AppEnv>() as GraphviewApp;
 
   // Local-only by default: refuse requests addressed to any other host name (DNS rebinding).
@@ -1852,6 +1862,36 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
         : { ok: false as const, status: 404 as const, error: "no such project" },
     };
   })();
+
+  // Phone-access panel data: only URLs the server is actually bound on (plus the tailnet
+  // phone URL when tailscale serve access is configured). Never derived from request headers.
+  app.get("/api/access", (c) => c.json(accessUrls(
+    bind?.host ?? "127.0.0.1",
+    bind?.port ?? Number(process.env.PORT ?? 4317),
+    remote,
+  )));
+
+  // Container-image prewarm: build the default project's image in the background (pulls the
+  // base image) with streamed lines the Settings panel polls; cancellable. Podman missing is
+  // a recorded error state (503), not a crash.
+  const prewarmDockerfile = bundledDockerfile ?? new URL("../../docker/Dockerfile", import.meta.url).pathname;
+  app.get("/api/podman/prewarm", (c) => c.json(prewarmState()));
+  app.post("/api/podman/prewarm", async (c) => {
+    if (prewarmState().status === "running") return c.json({ errors: ["An image prewarm is already running."] }, 409);
+    const detection = await detectPodman(prewarmRunner);
+    if (!detection.available) {
+      return c.json({ errors: [`Podman is not available: ${detection.error ?? "unknown error"}`] }, 503);
+    }
+    void startPrewarm({
+      projectDir, bundledDockerfile: prewarmDockerfile, dataDir: dataDir ?? dataRoot(),
+      ...(prewarmRunner ? { runner: prewarmRunner } : {}),
+    }).catch((e: unknown) => console.warn(`[graphview] image prewarm failed: ${(e as Error).message}`));
+    return c.json(prewarmState(), 202);
+  });
+  app.post("/api/podman/prewarm/cancel", (c) => {
+    cancelPrewarm();
+    return c.json(prewarmState());
+  });
 
   // Podman status is global: the cached detection is refreshed on demand.
   app.get("/api/podman/status", async (c) => {

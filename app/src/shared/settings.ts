@@ -335,6 +335,27 @@ export interface SettingsPatch extends Partial<IsolationSettings> {
   verifyModel?: ModelRefString | null;
 }
 
+/** One URL the server is actually reachable on (GET /access). `phone` is the tailnet
+ *  (tailscale serve) URL; `network` is a non-loopback bind address; `local` is loopback. */
+export interface AccessUrl { url: string; kind: "local" | "network" | "phone"; loopback: boolean }
+/** GET /access: reachable URLs for the phone-access panel, plus an auth warning when a
+ *  non-loopback URL is exposed without a sign-in/allowlist gate. */
+export interface AccessInfo {
+  urls: AccessUrl[];
+  /** True when remote requests must pass the Tailscale allowed-users list. */
+  authEnabled: boolean;
+  warning: string | null;
+}
+
+export type PrewarmStatus = "idle" | "running" | "done" | "error" | "cancelled";
+/** GET /podman/prewarm: background container-image build state with streamed build lines. */
+export interface PrewarmState {
+  status: PrewarmStatus;
+  lines: string[];
+  error?: string;
+  imageTag?: string;
+}
+
 /** GET /podman/status: cached availability plus setup instructions when missing. */
 export interface PodmanStatus {
   available: boolean;

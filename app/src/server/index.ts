@@ -67,6 +67,8 @@ const automations = new AutomationService({
 await automations.start().catch((e: unknown) => console.warn(`[graphview] automations could not start: ${(e as Error).message}`));
 
 const port = Number(process.env.PORT ?? 4317);
+/** Actual bind for GET /access; the port is corrected to the listening port below. */
+const bind = { host: "127.0.0.1", port };
 // Tailnet access is off unless GRAPHVIEW_TAILSCALE=1 (see remote.ts). The socket stays on 127.0.0.1 either way:
 // `tailscale serve` is what reaches it.
 const remote = await loadRemoteConfig();
@@ -85,10 +87,12 @@ const app = createApp({
   settings: { models, store, settings, modelsStore, scheduler },
   remote,
   tokens,
+  bind,
 });
 
 // 127.0.0.1 only: no login, never exposed to the network.
 const server = serve({ fetch: app.fetch, hostname: "127.0.0.1", port }, (info) => {
+  bind.port = info.port;
   console.log(`Graphview server on http://127.0.0.1:${info.port}  project: ${projectDir}`);
   if (remote.enabled) {
     const url = phoneUrl(remote);

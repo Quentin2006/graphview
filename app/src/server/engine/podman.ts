@@ -372,6 +372,10 @@ export async function ensureImage(args: {
   dockerfileText?: string;
   /** Defaults to Podman. */
   profile?: RuntimeProfile;
+  /** Aborts the build (the runner kills the child); used by image prewarm cancellation. */
+  signal?: AbortSignal;
+  /** Streams build output chunks as they arrive (prewarm progress). */
+  onOutput?: (chunk: string, stream?: OutputStream) => void;
 }): Promise<EnsureImageResult> {
   const profile = args.profile ?? PODMAN_PROFILE;
   const runner = args.runner ?? (profile.runtime === "podman" ? systemPodmanRunner : makeSystemRunner(profile.binary, { forwardDockerEnv: true }));
@@ -407,7 +411,7 @@ export async function ensureImage(args: {
       const dockerfile = join(stampDir, "Dockerfile");
       if (source !== null) await copyFile(source, dockerfile);
       else await writeFile(dockerfile, text, "utf8");
-      const build = await runner(["build", "-t", tag, "-f", dockerfile, stampDir], { timeoutMs: 20 * 60_000 });
+      const build = await runner(["build", "-t", tag, "-f", dockerfile, stampDir], { timeoutMs: 20 * 60_000, signal: args.signal, onOutput: args.onOutput });
       if (!build.ok) return { ok: false, error: `${profile.binary} build failed: ${build.stderr.trim() || build.stdout.trim()}` };
       await writeFile(stamp, `${tag}\n`, "utf8");
       return { ok: true, tag, hash, rebuilt: true };
@@ -415,6 +419,108 @@ export async function ensureImage(args: {
       return { ok: false, error: `cannot ensure image ${tag}: ${(err as Error).message}` };
     }
   });
+}
+
+/* ---- Container-image prewarm: one background ensureImage build with streamed lines + cancel ---- */
+
+export type PrewarmStatus = "idle" | "running" | "done" | "error" | "cancelled";
+export interface PrewarmState {
+  status: PrewarmStatus;
+  lines: string[];
+  error?: string;
+  imageTag?: string;
+}
+
+const PREWARM_MAX_LINES = 200;
+let prewarmJob: { state: PrewarmState; controller: AbortController } | null = null;
+
+/** Snapshot of the last/current prewarm (a copy; the client polls it). */
+export function prewarmState(): PrewarmState {
+  if (!prewarmJob) return { status: "idle", lines: [] };
+  const { status, lines, error, imageTag } = prewarmJob.state;
+  return { status, lines: [...lines], ...(error ? { error } : {}), ...(imageTag ? { imageTag } : {}) };
+}
+
+export function resetPrewarm(): void {
+  prewarmJob?.controller.abort();
+  prewarmJob = null;
+}
+
+/** Cancel the running prewarm build, if any. Returns whether one was running. */
+export function cancelPrewarm(): boolean {
+  if (!prewarmJob || prewarmJob.state.status !== "running") return false;
+  prewarmJob.controller.abort();
+  return true;
+}
+
+export type StartPrewarmResult =
+  | { ok: true; state: PrewarmState }
+  | { ok: false; reason: "running" | "unavailable"; error: string };
+
+/**
+ * Start (or refuse, when one is already running) a background build of the project's
+ * container image — the same ensureImage a lane run does lazily, except the build output
+ * streams into the job state and the build can be cancelled. A missing/unusable Podman is a
+ * graceful `unavailable` result (recorded as an error state), never a throw.
+ */
+export async function startPrewarm(args: {
+  projectDir: string;
+  bundledDockerfile: string;
+  dataDir: string;
+  runner?: CliRunner;
+}): Promise<StartPrewarmResult> {
+  if (prewarmJob?.state.status === "running") {
+    return { ok: false, reason: "running", error: "An image prewarm is already running." };
+  }
+  const runner = args.runner ?? systemPodmanRunner;
+  // Claim the single job slot before the first await, so a concurrent start sees it running.
+  const controller = new AbortController();
+  const job: { state: PrewarmState; controller: AbortController } = {
+    state: { status: "running", lines: [] },
+    controller,
+  };
+  prewarmJob = job;
+  const detection = await detectPodman(runner);
+  if (!detection.available) {
+    const error = `Podman is not available: ${detection.error ?? "unknown error"}`;
+    job.state = { status: "error", lines: [], error };
+    return { ok: false, reason: "unavailable", error };
+  }
+  const pushLine = (line: string) => {
+    job.state.lines.push(line);
+    if (job.state.lines.length > PREWARM_MAX_LINES) job.state.lines.splice(0, job.state.lines.length - PREWARM_MAX_LINES);
+  };
+  pushLine("Preparing the container image: pulling the base image and building (first run can take a while)…");
+  let partial = "";
+  const onOutput = (chunk: string, stream?: OutputStream) => {
+    if (stream === "stderr") return; // build progress is on stdout; stderr surfaces via the result error
+    partial += chunk;
+    let at: number;
+    while ((at = partial.indexOf("\n")) >= 0) {
+      const line = partial.slice(0, at).replace(/\r$/, "").trimEnd();
+      partial = partial.slice(at + 1);
+      if (line.trim()) pushLine(line);
+    }
+  };
+  const result = await ensureImage({
+    projectDir: args.projectDir,
+    bundledDockerfile: args.bundledDockerfile,
+    dataDir: args.dataDir,
+    runner,
+    signal: controller.signal,
+    onOutput,
+  });
+  if (partial.trim()) pushLine(partial.replace(/\r$/, "").trimEnd());
+  if (result.ok) {
+    job.state = { status: "done", lines: job.state.lines, imageTag: result.tag };
+    pushLine(result.rebuilt ? `Image built: ${result.tag}` : `Image already present: ${result.tag}`);
+  } else if (controller.signal.aborted) {
+    job.state = { status: "cancelled", lines: job.state.lines };
+    pushLine("Prewarm cancelled.");
+  } else {
+    job.state = { status: "error", lines: job.state.lines, error: result.error };
+  }
+  return { ok: true, state: prewarmState() };
 }
 
 export function laneContainerName(shortProjectHash: string, graph: string, lane: string): string {

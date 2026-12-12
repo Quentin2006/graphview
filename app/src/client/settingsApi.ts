@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import type {
-  CustomEndpoint, EndpointApi, EndpointInput, EndpointPatch, HostReview, LoginAnswer, LoginStarted, LoginState, LoginType, ModelOption, ModelsRefreshResult,
-  PodmanStatus, PrBackend, ProbeInput, ProbeResult, ProviderStatus, SettingsPatch, SettingsView, TestResult, RunSettings, WebhookStatus,
+  AccessInfo, CustomEndpoint, EndpointApi, EndpointInput, EndpointPatch, HostReview, LoginAnswer, LoginStarted, LoginState, LoginType, ModelOption, ModelsRefreshResult,
+  PodmanStatus, PrBackend, PrewarmState, ProbeInput, ProbeResult, ProviderStatus, SettingsPatch, SettingsView, TestResult, RunSettings, WebhookStatus,
 } from "../shared/settings.ts";
 import type { AutomationCreateInput, AutomationPatch, AutomationRecord } from "../shared/automations.ts";
 import type { DoctorReport } from "../shared/doctor.ts";
@@ -10,8 +10,8 @@ import type { LibraryListResult } from "./libraryApi.ts";
 export type { AutomationCreateInput, AutomationPatch, AutomationRecord } from "../shared/automations.ts";
 
 export type {
-  CustomEndpoint, EndpointInput, EndpointPatch, HostReview, LoginAnswer, LoginState, LoginType, ModelOption,
-  PodmanStatus, PrBackend, ProbeInput, ProbeResult, ProviderStatus, SettingsPatch, SettingsView, TestResult, WebhookStatus,
+  AccessInfo, CustomEndpoint, EndpointInput, EndpointPatch, HostReview, LoginAnswer, LoginState, LoginType, ModelOption,
+  PodmanStatus, PrBackend, PrewarmState, ProbeInput, ProbeResult, ProviderStatus, SettingsPatch, SettingsView, TestResult, WebhookStatus,
 };
 export type {
   EndpointApi, EndpointModel, LoginEvent, LoginPrompt, ModelRole, ModelSettings,
@@ -72,6 +72,12 @@ export const getDoctor = (projectId?: string | null, refresh = false, signal?: A
   const query = q.toString();
   return send("GET", `/api/doctor${query ? `?${query}` : ""}`, undefined, signal).then((r) => json<DoctorReport>(r));
 };
+/** URLs the server is actually reachable on (loopback bind + tailnet phone URL), for QR display. */
+export const getAccess = (signal?: AbortSignal) => send("GET", "/api/access", undefined, signal).then((r) => json<AccessInfo>(r));
+/** Background container-image build state with streamed lines; poll while running. */
+export const getPrewarm = (signal?: AbortSignal) => send("GET", "/api/podman/prewarm", undefined, signal).then((r) => json<PrewarmState>(r));
+export const startPrewarm = () => send("POST", "/api/podman/prewarm", {}).then((r) => json<PrewarmState>(r));
+export const cancelPrewarm = () => send("POST", "/api/podman/prewarm/cancel", {}).then((r) => json<PrewarmState>(r));
 export const getProviders = (signal?: AbortSignal) => send("GET", "/api/providers", undefined, signal).then((r) => json<ProviderStatus[]>(r));
 export const putProviderKey = (id: string, key: string) =>
   send("PUT", `/api/providers/${enc(id)}/key`, { key }).then((r) => json<ProviderStatus & { warning?: string }>(r));

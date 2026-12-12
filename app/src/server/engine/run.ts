@@ -373,6 +373,8 @@ export type NodeRunRec = {
   checkpointLastSha: string | null;
   /** Last terminal lifecycle hook fired for this node (persisted dedupe across restarts); null/absent = none. */
   terminalHook?: { seq: number; event: string } | null;
+  /** User stopped this one running node: it waits (scheduler must not restart it) until Retry/Resume clears it. */
+  stopped?: boolean;
   // --- incremental re-run provenance (additive; null/empty on legacy records, fpVersion 0) ---
   specFp?: string | null;
   inputFp?: string | null;
@@ -743,6 +745,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     checkpointLastSha: r.checkpointLastSha ?? null,
     terminalHook: r.terminalHook && typeof r.terminalHook === "object" && typeof r.terminalHook.seq === "number"
       ? { seq: r.terminalHook.seq, event: String(r.terminalHook.event ?? "") } : null,
+    stopped: r.stopped ?? false,
     specFp: r.specFp ?? null,
     inputFp: r.inputFp ?? null,
     outputFp: r.outputFp ?? null,
@@ -1230,6 +1233,10 @@ export interface RunApi {
   seedRecords(name: string, seeds: Array<{ node: string; summary: string | null; outputFiles: string[] | null; route: string | null; routeReason: string | null; sha: string; defHash: string; usageArchived?: NodeUsage }>, lineage: RunLineage, base?: { baseBranch: string | null; baseCommit: string | null; graphStart: string | null }, dropped?: string[]): Promise<{ ok: true } | { ok: false; error: string }>;
   continueGraph(source: string, child: string, fromNode?: string): Promise<{ ok: true; seeded: string[]; dropped: string[] } | { ok: false; error: string }>;
   pauseRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
+  /** Stop ONE running node cooperatively (pauseRun's per-node path): it waits stopped until retry clears it. */
+  stopNode(name: string, node: string): Promise<{ ok: true } | { ok: false; error: string; unknown?: boolean }>;
+  /** Skip a waiting/held/needs-user node; dead downstream settles as skipped via routingPass. */
+  skipNode(name: string, node: string): Promise<{ ok: true; skipped: string[] } | { ok: false; error: string; unknown?: boolean }>;
   runView(name: string): Promise<LiveRunState | null>;
   /** Same view, kept current by a document watch: a poll of every graph costs no snapshot read. Optional so fakes without it fall back to runView. */
   sidebarView?(name: string): Promise<LiveRunState | null>;
@@ -1529,6 +1536,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     const rec = state.nodes[nodeId];
     closeSegment(rec, "failed");
     rec.status = "failed";
+    rec.stopped = false;
     rec.finishedAt = new Date().toISOString();
   }
 
@@ -1555,6 +1563,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (r.attempt >= r.maxAttempts) {
       raiseHeld(d, nodeId, "max-attempts", `Attempt ${r.attempt} reached the limit (${r.maxAttempts}). ${why}`);
       r.status = "needs-user";
+      r.stopped = false;
       r.finishedAt = new Date().toISOString();
     } else if (retryableKinds.has(r.kind)) {
       closeSegment(r, "failed");
@@ -1565,6 +1574,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       r.lastCheckFailSha = null;
       r.noProgressChecks = 0;
       r.status = "waiting";
+      r.stopped = false;
       r.failure = why;
       r.nextNotes = repairNotes(why, r.kind);
       r.submitted = false;
@@ -1686,6 +1696,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         // The attempt continues in a new stretch: this one ends at the failed check, not across the wait.
         closeSegment(r, "failed");
         r.status = "waiting";
+        r.stopped = false;
         r.submitted = false;
         r.failure = why;
       }
@@ -1704,6 +1715,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (!rec) return;
     closeSegment(rec, "done");
     rec.status = "done";
+    rec.stopped = false;
     rec.summary = summary;
     rec.outputFiles = files;
     rec.finishedAt = new Date().toISOString();
@@ -3998,6 +4010,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         if (d.nodes[nodeId]?.status === "running") {
           closeSegment(d.nodes[nodeId], "paused");
           d.nodes[nodeId].status = "waiting";
+          d.nodes[nodeId].stopped = false;
           d.nodes[nodeId].submitted = false;
           d.nodes[nodeId].resumeAt = null;
           // A deferred join keeps an existing conversation: no transcript is thrown away.
@@ -4314,6 +4327,7 @@ Do the work now.`;
     // The loop starts a new stretch of work for every node it reopens.
     closeSegment(r, "superseded");
     r.status = "waiting";
+    r.stopped = false;
     r.submitted = false;
     r.finishedAt = null;
     r.failure = null;
@@ -4997,6 +5011,7 @@ Do the work now.`;
               const r = d.nodes[id];
               if (r && r.status === "waiting") {
                 r.status = "skipped";
+                r.stopped = false;
                 r.finishedAt = new Date().toISOString();
                 r.summary = "skipped: upstream route was not taken";
               }
@@ -5053,7 +5068,7 @@ Do the work now.`;
           // one incoming edge is live. Roots (no incoming edges) start unconditionally.
           if (nodeKind(node) === "milestone" && !milestoneReady(graph, node.id, liveStatusOf, milestoneReachByNode)) continue;
           const previous = afterFails.nodes[node.id];
-          if (afterFails.status !== "running" || !previous || liveStatusOf(node.id) !== "waiting") continue;
+          if (afterFails.status !== "running" || !previous || liveStatusOf(node.id) !== "waiting" || previous.stopped) continue;
           // Per-provider circuit breaker: a node on a cooling-down provider/model waits; others start normally.
           if (LLM_KINDS.has(nodeKind(node)) && Object.keys(afterFails.providerCooldowns ?? {}).length) {
             const model = await resolveModelFor(node, graph).catch(() => null);
@@ -5094,7 +5109,7 @@ Do the work now.`;
             if (d.status !== "running" || prev?.status !== "waiting" || prev.seq !== previous.seq) return;
             d.nodes[node.id] = {
               ...prev,
-              failure: null, status: "running", submitted: false, seq,
+              failure: null, status: "running", submitted: false, stopped: false, seq,
               notifyKey: `node.${node.id}.${seq}`,
               kind, workspace, workspaceDir,
               attempt: Math.max(1, prev.attempt), maxAttempts: runSettings().maxAttempts,
@@ -5161,7 +5176,7 @@ Do the work now.`;
           return;
         }
         const nowStatus = (id: string): NodeStatus => now?.nodes[id]?.status ?? "waiting";
-        const hasRunnable = waiting.some((n) => (nodeKind(n) !== "milestone" || !now || milestoneReady(graph, n.id, nowStatus, milestoneReachByNode)) &&
+        const hasRunnable = waiting.some((n) => !now?.nodes[n.id]?.stopped && (nodeKind(n) !== "milestone" || !now || milestoneReady(graph, n.id, nowStatus, milestoneReachByNode)) &&
           (forwardIncoming.get(n.id) ?? []).every((e) => ["done", "skipped"].includes(nowStatus(e.from)) || deadSources.has(e.from)));
         if (allRunning.length === 0 && !hasRunnable) {
           const allDone = graph.nodes.every((n) => ["done", "skipped"].includes(now?.nodes[n.id]?.status ?? "waiting"));
@@ -5381,6 +5396,7 @@ Do the work now.`;
         ...(r.resumes || r.lastModelError ? { maxResumes: maxResumes() } : {}), ...(r.resumeAt ? { resumeAt: r.resumeAt } : {}),
         ...(r.lastModelError ? { lastModelError: r.lastModelError } : {}), ...(r.status !== "running" && r.conversationId !== null ? { resumable: true } : {}),
         ...(r.isolation ? { isolation: r.isolation } : {}), ...(r.lane ? { lane: r.lane } : {}),
+        ...(r.stopped ? { stopped: true } : {}),
         ...(r.checkpointStartSha ? { checkpointStartSha: r.checkpointStartSha } : {}), ...(r.checkpointLastSha ? { checkpointLastSha: r.checkpointLastSha } : {}),
         ...(r.specFp ? { specFp: r.specFp } : {}), ...(r.inputFp ? { inputFp: r.inputFp } : {}), ...(r.outputFp ? { outputFp: r.outputFp } : {}),
         ...(r.cacheState === "materialized" ? { cached: true } : {}), ...(r.staleReasons?.length ? { staleReasons: r.staleReasons } : {}),
@@ -5703,6 +5719,12 @@ Do the work now.`;
       const doc = await readRun(name);
       if (doc?.runTaskId && (await taskState(doc.runTaskId)) === "live") return { ok: true };
       await reconcileSubgraphDoc(name);
+      // Resume run: clear user-stopped nodes so the new scheduler restarts them. Not in createRunTask:
+      // wakeRun (used by stopNode itself) recreates the scheduler and must not un-stop a node.
+      await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        for (const r of Object.values(d.nodes)) if (r.status === "waiting") r.stopped = false;
+      }, ctx);
       if (!(await createRunTask(name))) return { ok: false, error: FINISHED_START_ERROR };
       return { ok: true };
     },
@@ -5754,6 +5776,7 @@ Do the work now.`;
             cur.freshNext = true;
           }
           cur.submitted = false;
+          cur.stopped = false;
           cur.resumeAt = null;
           markSuperseded(name, id, cur.seq);
           // A fresh requestId/notify key: pi-durable keys a submission once, and the old key already settled on abort.
@@ -5779,6 +5802,91 @@ Do the work now.`;
       // Aborted tool tasks may have died holding the graph's command lock; hand it to the live tasks.
       await lockFor(name).reconcile(ctx);
       return { ok: true };
+    },
+
+    // One-node version of pauseRun's node path: supersede+abort, leave the node waiting+stopped so the
+    // scheduler (still running for other nodes) does not restart it. Retry/Resume clears `stopped`.
+    async stopNode(name, node) {
+      const graph = await readGraph(name);
+      if (!graph) return { ok: false, error: `no such graph "${name}"`, unknown: true };
+      if (!nodeOf(graph, node)) return { ok: false, error: `no such node "${node}"`, unknown: true };
+      const doc = await readRun(name);
+      const rec = doc?.nodes[node];
+      if (!doc || !rec) return { ok: false, error: `node "${node}" has no run yet`, unknown: true };
+      if (rec.status !== "running") return { ok: false, error: `node "${node}" is not running` };
+      markSuperseded(name, node, rec.seq);
+      const committed = await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const r = d.nodes[node];
+        if (!r || r.status !== "running" || r.seq !== rec.seq) return false;
+        r.status = "waiting";
+        r.stopped = true;
+        r.submitted = false;
+        r.resumeAt = null;
+        r.seq = rec.seq + 1;
+        r.notifyKey = `node.${node}.${rec.seq + 1}`;
+        if (r.kind === "milestone") {
+          const folded = recUsageView(r) ?? normalizeNodeUsage(r.usageArchived);
+          r.usageArchived = folded; r.usage = folded; r.conversationId = null; r.freshNext = true;
+        }
+        r.resumeNote = `[Graphview] This node was stopped by the user. When it is resumed, continue where you left off, keep your existing work intact and finish with ${finishTool(r.kind)}.`;
+        d.inbox = d.inbox.map((i) => (i.node === node && !i.resolved && i.kind !== "raise" ? { ...i, resolved: true } : i));
+        return true;
+      }, ctx);
+      if (!committed) return { ok: false, error: `node "${node}" changed while it was being stopped` };
+      await abortConversation(rec);
+      await checkpointLane(name, node, "pause");
+      await recordAction(name, { tool: "stop_node", title: `Stopped node ${node}`, reasoning: "", details: "" });
+      await wakeRun(name).catch(() => {});
+      return { ok: true };
+    },
+
+    async skipNode(name, node) {
+      const graph = await readGraph(name);
+      if (!graph) return { ok: false, error: `no such graph "${name}"`, unknown: true };
+      if (!nodeOf(graph, node)) return { ok: false, error: `no such node "${node}"`, unknown: true };
+      const doc = await readRun(name);
+      const rec = doc?.nodes[node];
+      if (!doc || !rec) return { ok: false, error: `node "${node}" has no run yet`, unknown: true };
+      if (!["waiting", "held", "needs-user"].includes(rec.status))
+        return { ok: false, error: `node "${node}" is ${rec.status} and cannot be skipped` };
+      markSuperseded(name, node, rec.seq);
+      await abortConversation(rec);
+      let skipped: string[] = [node];
+      const committed = await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const r = d.nodes[node];
+        if (!r || !["waiting", "held", "needs-user"].includes(r.status)) return false;
+        const now = new Date().toISOString();
+        r.status = "skipped";
+        r.stopped = false;
+        r.submitted = false;
+        r.resumeAt = null;
+        r.seq = (r.seq ?? 0) + 1;
+        r.notifyKey = `node.${node}.${r.seq}`;
+        r.finishedAt = now;
+        r.summary = "skipped: user skipped this node";
+        r.failure = null;
+        for (const item of d.inbox) if (item.node === node && !item.resolved) item.resolved = true;
+        // Same settle as route skipping: downstream whose incoming are all settled-dead becomes skipped.
+        const statuses = Object.fromEntries(Object.entries(d.nodes).map(([id, e]) => [id, e.status]));
+        const routes = Object.fromEntries(Object.entries(d.nodes).map(([id, e]) => [id, e.route ?? undefined]));
+        for (const id of routingPass(graph, statuses, routes).skip) {
+          const s = d.nodes[id];
+          if (s && s.status === "waiting") {
+            s.status = "skipped"; s.stopped = false; s.finishedAt = now;
+            s.summary = "skipped: upstream node was skipped";
+            for (const item of d.inbox) if (item.node === id && !item.resolved) item.resolved = true;
+            skipped.push(id);
+          }
+        }
+        if (d.status === "attention" || d.status === "done") d.status = "running";
+        return true;
+      }, ctx);
+      if (!committed) return { ok: false, error: `node "${node}" changed while it was being skipped` };
+      await recordAction(name, { tool: "skip_node", title: `Skipped node ${node}`, reasoning: "", details: skipped.length > 1 ? `also skipped: ${skipped.slice(1).join(", ")}` : "" });
+      await wakeRun(name).catch(() => {});
+      return { ok: true, skipped };
     },
 
     async runView(name) { return toView(await readRun(name)); },
@@ -5956,6 +6064,7 @@ Do the work now.`;
             const child = d.nodes[e.to];
             if (e.from !== node || child?.kind !== "condition" || child.status === "running" || child.loopPending) continue;
             child.status = "waiting";
+            child.stopped = false;
             child.route = null;
             child.routeReason = null;
             child.summary = null;
@@ -5975,9 +6084,10 @@ Do the work now.`;
             roots.push(e.to);
           }
           const statuses = Object.fromEntries(Object.entries(d.nodes).map(([id, entry]) => [id, entry.status]));
-          for (const id of reopenSkipped(graph, roots, statuses)) d.nodes[id].status = "waiting";
+          for (const id of reopenSkipped(graph, roots, statuses)) { const reopened = d.nodes[id]; if (reopened) { reopened.status = "waiting"; reopened.stopped = false; } }
         }
         r.status = "waiting";
+        r.stopped = false;
         r.route = null;
         r.routeReason = null;
         r.loopPending = false;
@@ -6111,6 +6221,7 @@ Do the work now.`;
           if (!r) continue;
           closeSegment(r, "superseded");
           r.status = "waiting";
+          r.stopped = false;
           r.route = null; r.routeReason = null; r.loopPending = false; r.submitted = false;
           // Fresh budget and handoff, like resetLoop: stale raise counts would trip the next pass.
           r.loopPasses = {}; r.checkFailures = 0; r.loopNote = null; r.loopCompactionId = null;
@@ -6138,7 +6249,7 @@ Do the work now.`;
         }
         // Routes reopened by resetting a condition in the closure (retryNode does the same).
         for (const id of reopenSkipped(graph, reset, statuses)) {
-          if (d.nodes[id]) d.nodes[id].status = "waiting";
+          if (d.nodes[id]) { d.nodes[id].status = "waiting"; d.nodes[id].stopped = false; }
           if (!seen.has(id)) { seen.add(id); reset.push(id); }
         }
         if (d.status === "attention" || d.status === "done") d.status = "running";
@@ -6215,6 +6326,7 @@ Do the work now.`;
         // retry-ready, and the next start is a first message carrying the rewind note. The
         // attempt is NOT advanced here — Retry (or Run) composes with the restored tree.
         r.status = "waiting";
+        r.stopped = false;
         r.route = null;
         r.routeReason = null;
         r.loopPending = false;

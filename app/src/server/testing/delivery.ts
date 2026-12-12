@@ -1,7 +1,6 @@
 import { expect, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
@@ -10,6 +9,7 @@ import { createEngine, type Engine, type EngineOptions } from "../engine/engine.
 import { resetTestFakePodman, testFakePodman } from "../engine/run.ts";
 import { resetPodmanCache } from "../engine/podman.ts";
 import { directiveModels } from "../engine/directive-model.ts";
+import { tmpDir } from "./tmp.ts";
 
 export async function until<T>(label: string, read: () => T | Promise<T>, ms = 12_000): Promise<NonNullable<T>> {
   const end = Date.now() + ms;
@@ -30,7 +30,7 @@ export const edge = (from: string, to: string) => ({ from, to, label: "work" });
 export const graphOf = (nodes: GraphNode[], edges: Graph["edges"] = []): Graph => ({ name: "delivery", goal: "Delivery tests", version: 1, nodes, edges });
 
 export function deliveryFixture(graph: Graph, built = directiveModels()) {
-  const root = mkdtempSync(join(tmpdir(), "gv-delivery-"));
+  const root = tmpDir("gv-delivery-");
   const repo = join(root, "repo");
   const dataDir = join(root, "data");
   mkdirSync(repo);

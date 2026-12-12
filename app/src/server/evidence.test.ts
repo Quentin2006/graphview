@@ -1,9 +1,9 @@
 // Evidence store: outside the repo, PNG-only, owner-only modes, retention prune and the startup orphan sweep.
-import { mkdtempSync, readdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { evidenceDir, pruneNodeEvidence, readEvidence, SWEEP_MIN_AGE_MS, sweepOrphanEvidence, writeEvidence } from "./evidence.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
 const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10]), Buffer.from("JFIF\0rest")]);
@@ -11,8 +11,8 @@ const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10]), Buff
 let dir: string;
 let dataDir: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "graphview-evidence-"));
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-evidence-data-"));
+  dir = tmpDir("graphview-evidence-");
+  dataDir = tmpDir("graphview-evidence-data-");
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
 });
 afterEach(() => { delete process.env.GRAPHVIEW_DATA_DIR; });

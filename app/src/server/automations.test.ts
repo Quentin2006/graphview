@@ -1,13 +1,13 @@
 // Automations core: pure scheduling helpers plus the service against a fake engine/library,
 // a temp config dir and an injected clock (no real timers fire: every nextRunAt is minutes ahead).
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AutomationService, type AutomationEngineHandle } from "./automations.ts";
 import { checkAutomation, nextRunAfter, type AutomationRecord } from "../shared/automations.ts";
 import type { LiveRunState } from "../shared/runstate.ts";
 import type { Graph } from "../shared/types.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
 const MON = (h = 9, m = 0, s = 0) => new Date(2026, 0, 5, h, m, s); // Monday 2026-01-05, server-local
 
@@ -18,8 +18,8 @@ let services: AutomationService[] = [];
 
 beforeEach(() => {
   now = MON();
-  configDir = mkdtempSync(join(tmpdir(), "gv-automations-"));
-  projectDir = mkdtempSync(join(tmpdir(), "gv-automations-project-"));
+  configDir = tmpDir("gv-automations-");
+  projectDir = tmpDir("gv-automations-project-");
   services = [];
 });
 afterEach(() => { for (const s of services) s.close(); });
@@ -431,7 +431,7 @@ describe("AutomationService firing", () => {
   it("template: a planted symlink instance dir is refused, not followed", async () => {
     const fake = fakeFor();
     const svc = makeService();
-    const outside = mkdtempSync(join(tmpdir(), "gv-automations-outside-"));
+    const outside = tmpDir("gv-automations-outside-");
     writeFileSync(join(outside, "graph.json"), "sentinel");
     mkdirSync(join(projectDir, ".graph"), { recursive: true });
     symlinkSync(outside, join(projectDir, ".graph", "nightly"), "dir");
@@ -446,7 +446,7 @@ describe("AutomationService firing", () => {
   it("template: a symlinked .graph dir is refused, nothing written outside the project", async () => {
     const fake = fakeFor();
     const svc = makeService();
-    const outside = mkdtempSync(join(tmpdir(), "gv-automations-outside-"));
+    const outside = tmpDir("gv-automations-outside-");
     symlinkSync(outside, join(projectDir, ".graph"), "dir");
     const rec = await svc.create(graphInput({ target: { kind: "template", name: "nightly" } }));
     const done = await svc.runNow(rec.id);

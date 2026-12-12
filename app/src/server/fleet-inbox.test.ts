@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createApp } from "./app.ts";
 import { TokenStore } from "./api-tokens.ts";
@@ -8,8 +7,9 @@ import { createProjects, type Projects } from "./projects.ts";
 import { projectDataDir } from "./engine/paths.ts";
 import type { Engine } from "./engine/engine.ts";
 import type { LiveRunState } from "../shared/runstate.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
-const tmp = (prefix: string) => realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+const tmp = (prefix: string) => realpathSync(tmpDir(prefix));
 const model = { provider: "faux", modelId: "m" };
 
 let defaultDir: string, otherDir: string, configDir: string, dataDir: string;

@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { realpathSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createApp } from "./app.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
 const graph = {
   name: "source", goal: "Build a result", version: 1,
@@ -14,7 +14,7 @@ let app: ReturnType<typeof createApp>;
 let started: string[];
 
 beforeEach(async () => {
-  dir = realpathSync(await mkdtemp(join(tmpdir(), "graphview-continue-api-")));
+  dir = realpathSync(tmpDir("graphview-continue-api-"));
   await mkdir(join(dir, ".graph", "source"), { recursive: true });
   await writeFile(join(dir, ".graph", "source", "graph.json"), JSON.stringify(graph));
   await writeFile(join(dir, ".graph", "source", "meta.json"), JSON.stringify({ title: "Source" }));

@@ -1,7 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -11,6 +10,7 @@ import { diffSnapshots, type GraphSnapshot } from "../../client/notifications.ts
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import { createEngine, type Engine } from "./engine.ts";
 import { setRunSettings } from "./settings.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 let engine: Engine | undefined;
 const tempDirs: string[] = [];
@@ -43,8 +43,8 @@ const content = (m: Message | undefined) => typeof m?.content === "string" ? m.c
 const call = (name: string, args: Parameters<typeof fauxToolCall>[1]) => fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" });
 
 async function setup(graph: Graph, respond: FauxResponseFactory, git = false) {
-  const projectDir = mkdtempSync(join(tmpdir(), "gv-loop-project-"));
-  const dataDir = mkdtempSync(join(tmpdir(), "gv-loop-data-"));
+  const projectDir = tmpDir("gv-loop-project-");
+  const dataDir = tmpDir("gv-loop-data-");
   tempDirs.push(projectDir, dataDir);
   vi.stubEnv("GRAPHVIEW_DATA_DIR", dataDir);
   if (git) vi.stubEnv("GV_TEST_HOST_ISOLATION", "0");

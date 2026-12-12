@@ -1,13 +1,13 @@
 // ServerNotifier (design _11 PR2): canonical-event → webhook payload mapping, leg isolation,
 // and the notifiedKeys ledger claim. Web Push transport/store/sender (PR3) below.
-import { mkdtemp, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   MAX_PUSH_SUBSCRIPTIONS, PushStore, PushStoreError, ServerNotifier, claimNotifiedKey, claimThenDispatch,
   drainServerNotifiesForTests, pushPayloadFor, sendPushEvent, webhookPayloadFor,
 } from "./push.ts";
+import { tmpDir } from "./testing/tmp.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../shared/push.ts";
 
 const event = (over: Partial<PushEvent> = {}): PushEvent => ({
@@ -109,7 +109,7 @@ describe("claimNotifiedKey", () => {
 describe("PushStore (design _11 PR3)", () => {
   const sub = (endpoint = "https://push.example.com/abc") => ({ endpoint, keys: { p256dh: "p".repeat(87), auth: "a".repeat(22) } });
   const tempStore = async () => {
-    const dir = await mkdtemp(join(tmpdir(), "gv-push-"));
+    const dir = tmpDir("gv-push-");
     return { dir, path: join(dir, "push.json"), store: new PushStore(join(dir, "push.json")) };
   };
 
@@ -152,7 +152,7 @@ describe("PushStore (design _11 PR3)", () => {
 describe("sendPushEvent (design _11 PR3)", () => {
   const sub = (endpoint: string) => ({ endpoint, keys: { p256dh: "p".repeat(87), auth: "a".repeat(22) } });
   const withStore = async () => {
-    const store = new PushStore(join(await mkdtemp(join(tmpdir(), "gv-push-")), "push.json"));
+    const store = new PushStore(join(tmpDir("gv-push-"), "push.json"));
     await store.vapid();
     return store;
   };
@@ -211,7 +211,7 @@ describe("sendPushEvent (design _11 PR3)", () => {
   });
 
   it("is a no-op without subscriptions or VAPID keys", async () => {
-    const store = new PushStore(join(await mkdtemp(join(tmpdir(), "gv-push-")), "push.json"));
+    const store = new PushStore(join(tmpDir("gv-push-"), "push.json"));
     const send = vi.fn(async () => {});
     expect(await sendPushEvent(event(), { store, send })).toEqual({ sent: 0, pruned: 0, failed: 0 });
     expect(send).not.toHaveBeenCalled();

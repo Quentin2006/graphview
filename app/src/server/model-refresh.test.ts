@@ -1,5 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "./app.ts";
@@ -8,6 +7,7 @@ import { FileModelsStore } from "./engine/models-cache.ts";
 import { createGraphviewModels } from "./engine/models.ts";
 import { listAvailableModels } from "./engine/prompt.ts";
 import type { ModelsRefreshResult, ModelOption, SettingsView } from "../shared/settings.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
 const secret = "sk-refresh-SECRET-0123456789";
 const item = {
@@ -21,7 +21,7 @@ let failOpenAI: boolean;
 let fetcher: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "model-refresh-"));
+  dir = tmpDir("model-refresh-");
   for (const name of ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "OPENCODE_API_KEY", "COPILOT_GITHUB_TOKEN"]) vi.stubEnv(name, "");
   failOpenAI = false;
   fetcher = vi.fn(async (input: string | URL | Request) => {

@@ -1,5 +1,4 @@
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ExecutionError, err } from "@earendil-works/pi-durable/env";
 import { Harness } from "@earendil-works/pi-durable";
@@ -9,6 +8,7 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 import { afterEach, expect, it, vi } from "vitest";
 import { createEngine, type Engine } from "./engine/engine.ts";
 import { runSettings } from "./engine/settings.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
 const MAX_OUTPUT_CHARS = runSettings().toolOutputChars;
 import type { Graph } from "../shared/types.ts";
@@ -30,7 +30,7 @@ afterEach(async () => {
 });
 
 async function setup() {
-  dir = realpathSync(mkdtempSync(join(tmpdir(), "graphview-run-command-")));
+  dir = realpathSync(tmpDir("graphview-run-command-"));
   const projectDir = dir;
   const faux = fauxProvider();
   const models = createModels();

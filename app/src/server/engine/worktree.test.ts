@@ -1,6 +1,5 @@
 import { execFile } from "node:child_process";
-import { chmod, lstat, mkdtemp, mkdir, readFile, readlink, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, lstat, mkdir, readFile, readlink, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -16,6 +15,7 @@ import {
   snapshot,
   unlinkDeps,
 } from "./worktree.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const run = promisify(execFile);
 const git = (dir: string, ...args: string[]) => run("git", args, { cwd: dir });
@@ -30,7 +30,7 @@ let root: string;
 let repo: string;
 
 beforeEach(async () => {
-  root = await mkdtemp(join(tmpdir(), "graphview-wt-test-"));
+  root = tmpDir("graphview-wt-test-");
   repo = join(root, "repo");
   await mkdir(repo, { recursive: true });
   await git(repo, "init", "-q");

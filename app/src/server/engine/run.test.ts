@@ -1,7 +1,7 @@
 // Run-engine tests: a deterministic faux model in a plain temp folder (no git repo required).
 // Spawned workers make SIGKILL real: the process holding SQLite really dies and a second one resumes.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../app.ts";
@@ -13,6 +13,7 @@ import { setRunSettings } from "./settings.ts";
 import { GlobalScheduler } from "./scheduler.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until<T>(what: string, fn: () => Promise<T | undefined | null | false> | T | undefined | null | false, ms = 30_000): Promise<T> {
@@ -38,7 +39,7 @@ let engine: Engine | undefined;
 let app: ReturnType<typeof createApp> | undefined;
 
 beforeEach(() => {
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-runtest-data-"));
+  dataDir = tmpDir("graphview-runtest-data-");
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
 });
 afterEach(async () => {
@@ -52,8 +53,8 @@ afterEach(async () => {
 
 /** A tiny Node package in a plain temp folder — deliberately NOT a git repo. */
 function initProject(graph: Graph): void {
-  dir = mkdtempSync(join(tmpdir(), "graphview-runtest-"));
-  process.env.GV_CHECK_LOG = join(tmpdir(), `graphview-checks-${process.pid}-${Date.now()}.log`);
+  dir = tmpDir("graphview-runtest-");
+  process.env.GV_CHECK_LOG = join(tmpDir("graphview-checks-"), "checks.log");
   writeFileSync(process.env.GV_CHECK_LOG, "");
   mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
   writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "tiny", version: "1.0.0", scripts: { test: "node check.js" } }, null, 2));
@@ -324,7 +325,7 @@ describe("MVP run engine", () => {
 
   it("SIGKILL under server-wide scheduling: restart re-primes leases and finishes", async () => {
     initProject({ ...graph3(2), defaultModel: "faux/faux-1" });
-    const configDir = mkdtempSync(join(tmpdir(), "graphview-runtest-config-"));
+    const configDir = tmpDir("graphview-runtest-config-");
     writeFileSync(join(configDir, "settings.json"), JSON.stringify({ run: { globalSchedulerEnabled: true, globalParallelCap: 1 } }));
     const env = { GRAPHVIEW_CONFIG_DIR: configDir };
     const first = await startRunWorker({ ...env, GV_TEST_CRASH_AT: "before-done", GV_TEST_CRASH_NODE: "b" });

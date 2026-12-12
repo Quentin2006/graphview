@@ -1,8 +1,7 @@
 // Transient model-error resumes, pause/resume, manual Retry and milestone tool-filter preservation.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -16,6 +15,7 @@ import { classifyModelFailure, classifyModelFailureKind, clearProviderCooldowns,
 import { setRunSettings } from "./settings.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const CONNECT_TIMEOUT = "Connect Timeout Error (attempted address: opencode.ai:443, timeout: 10000ms) (UND_ERR_CONNECT_TIMEOUT)";
 /** Pi Durable retries the CONNECT_TIMEOUT text itself; this UND error settles at once but is still transient to us. */
@@ -96,7 +96,7 @@ let app: ReturnType<typeof createApp> | undefined;
 let flaky: ReturnType<typeof flakyModels>;
 
 beforeEach(() => {
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-resume-data-"));
+  dataDir = tmpDir("graphview-resume-data-");
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
   process.env.GV_RESUME_DELAYS_MS = "[10,10,10,10,10]";
 });
@@ -116,7 +116,7 @@ const graphOf = (nodes: GraphNode[], cap = 2): Graph => { setRunSettings({ maxAt
 
 async function setup(graph: Graph, failFirst = 0, git = false, errorText: string | string[] = MODEL_ERROR, onlyWhenPrompt?: RegExp) {
   flaky = flakyModels(failFirst, errorText, onlyWhenPrompt);
-  dir = mkdtempSync(join(tmpdir(), "graphview-resume-"));
+  dir = tmpDir("graphview-resume-");
   mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
   writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify({ ...graph, defaultModel: `${flaky.model.provider}/${flaky.model.modelId}` }, null, 2));
   if (git) {
@@ -307,7 +307,7 @@ describe("node conversation resume", () => {
     const nodes = Array.from({ length: width }, (_, i) => agent(`n${i}`, "SUBMIT", []));
     const graph = graphOf(nodes, width);
     setRunSettings({ maxAttempts: 1, parallelCap: width });
-    dir = mkdtempSync(join(tmpdir(), "graphview-resume-"));
+    dir = tmpDir("graphview-resume-");
     mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
     writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify({ ...graph, defaultModel: `${flaky.model.provider}/${flaky.model.modelId}` }, null, 2));
     // Seed a running doc whose due resumes all point at a conversation that no longer exists: submitResumes

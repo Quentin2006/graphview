@@ -1,9 +1,8 @@
 // Focused engine edge cases found while auditing docs/node-kinds.md against run.ts.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join as pathJoin } from "node:path";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
@@ -12,6 +11,7 @@ import { setRunSettings } from "./settings.ts";
 import { shellNode } from "../testing/shellnode.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until<T>(what: string, fn: () => Promise<T | undefined | null | false> | T | undefined | null | false, ms = 30_000): Promise<T> {
@@ -30,7 +30,7 @@ let engine: Engine | undefined;
 let app: ReturnType<typeof createApp> | undefined;
 
 beforeEach(() => {
-  dataDir = mkdtempSync(pathJoin(tmpdir(), "graphview-audit-data-"));
+  dataDir = tmpDir("graphview-audit-data-");
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
 });
 afterEach(async () => {
@@ -52,7 +52,7 @@ const edge = (from: string, to: string, label = from) => ({ from, to, label });
 
 async function setup(graph: Graph, opts: { git?: boolean; initial?: Record<string, string>; identity?: boolean } = {}) {
   const { models, model } = directiveModels();
-  dir = mkdtempSync(pathJoin(tmpdir(), "graphview-audit-"));
+  dir = tmpDir("graphview-audit-");
   mkdirSync(pathJoin(dir, ".graph", graph.name), { recursive: true });
   writeFileSync(pathJoin(dir, ".graph", graph.name, "graph.json"), JSON.stringify({ ...graph, defaultModel: `${model.provider}/${model.modelId}` }, null, 2));
   const env = { ...process.env, GIT_AUTHOR_NAME: "Example", GIT_AUTHOR_EMAIL: "example@example.invalid", GIT_COMMITTER_NAME: "Example", GIT_COMMITTER_EMAIL: "example@example.invalid" };

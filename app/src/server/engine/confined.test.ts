@@ -1,11 +1,11 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { rename, symlink, unlink } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConfineError, editAnchorHint, listFilesTool, nodeEditFile, nodeReadFile, nodeReadFileOrImage, nodeWriteFile, readFileTool, resolveInRoots, resolveInside, searchTool, setNodeFileRoots, writeNoFollow } from "./confined.ts";
 import { runSettings } from "./settings.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 // Lets a test swap a directory for a symlink in the window between resolveInRoots and mkdir.
 const swapState = vi.hoisted(() => ({ from: null as string | null, to: null as string | null }));
@@ -39,7 +39,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 let dir: string;
 
 beforeAll(() => {
-  dir = mkdtempSync(join(tmpdir(), "graphview-confined-"));
+  dir = tmpDir("graphview-confined-");
   mkdirSync(join(dir, "src"));
   writeFileSync(join(dir, "src/app.ts"), "export const answer = 42;\n");
   writeFileSync(join(dir, "README.md"), "hello\n");
@@ -93,8 +93,8 @@ describe("Architect tool confinement", () => {
   // check and the open must never redirect the read/write. The assertion is the invariant
   // (never OUTSIDE), so it holds regardless of how the races interleave.
   it("never reads or writes outside when a subdir is swapped for a symlink mid-operation", async () => {
-    const ws = mkdtempSync(join(tmpdir(), "graphview-confined-race-ws-"));
-    const outside = mkdtempSync(join(tmpdir(), "graphview-confined-race-out-"));
+    const ws = tmpDir("graphview-confined-race-ws-");
+    const outside = tmpDir("graphview-confined-race-out-");
     mkdirSync(join(ws, "sub"));
     writeFileSync(join(ws, "sub", "secret.txt"), "INSIDE\n");
     writeFileSync(join(outside, "secret.txt"), "OUTSIDE\n");
@@ -150,8 +150,8 @@ describe("Architect tool confinement", () => {
   // a subdir swapped for an outside symlink must never list the outside directory's names.
   it("never lists outside names when a subdir is swapped for a symlink mid-read", async () => {
     if (process.platform !== "linux") return; // fd-based listing is Linux-only; other platforms keep the path fallback
-    const ws = mkdtempSync(join(tmpdir(), "graphview-confined-listing-ws-"));
-    const outside = mkdtempSync(join(tmpdir(), "graphview-confined-listing-out-"));
+    const ws = tmpDir("graphview-confined-listing-ws-");
+    const outside = tmpDir("graphview-confined-listing-out-");
     mkdirSync(join(ws, "sub"));
     writeFileSync(join(ws, "sub", "inside-name.txt"), "INSIDE\n");
     writeFileSync(join(outside, "outside-secret-name.txt"), "OUTSIDE\n");
@@ -195,7 +195,7 @@ describe("Architect tool confinement", () => {
   // Regression (Q-165 review): a restart after an in-root symlink must not hand back the
   // pre-symlink directory handle just because the resolved and walked segment counts match.
   it("follows an in-root symlink to a sibling file and keeps trailing segments", async () => {
-    const ws = mkdtempSync(join(tmpdir(), "graphview-confined-symlink-"));
+    const ws = tmpDir("graphview-confined-symlink-");
     mkdirSync(join(ws, "a"));
     writeFileSync(join(ws, "b.txt"), "B\n");
     writeFileSync(join(ws, "README.md"), "root-file\n");
@@ -207,7 +207,7 @@ describe("Architect tool confinement", () => {
 
   // Regression (Q-165 review): a symlink loop is a loop (ELOOP), not an escape from the root.
   it("reports a symlink loop as a loop, not an escape", async () => {
-    const ws = mkdtempSync(join(tmpdir(), "graphview-confined-loop-"));
+    const ws = tmpDir("graphview-confined-loop-");
     mkdirSync(join(ws, "a"));
     symlinkSync("loop2", join(ws, "a", "loop1"));
     symlinkSync("loop1", join(ws, "a", "loop2"));
@@ -240,7 +240,7 @@ describe("Architect tool confinement", () => {
   });
 
   it("does not suggest names reached through a symlinked parent escaping the root", async () => {
-    const outside = mkdtempSync(join(tmpdir(), "graphview-outside-"));
+    const outside = tmpDir("graphview-outside-");
     writeFileSync(join(outside, "secret-outside.txt"), "secret\n");
     symlinkSync(outside, join(dir, "out-link"));
     const msg = await readFileTool(dir, "out-link/secret-outsid.txt").catch((e: Error) => e.message);
@@ -249,7 +249,7 @@ describe("Architect tool confinement", () => {
   });
 
   it("does not suggest a deleted-but-tracked file", async () => {
-    const repo = mkdtempSync(join(tmpdir(), "graphview-git-"));
+    const repo = tmpDir("graphview-git-");
     execFileSync("git", ["init", "-q"], { cwd: repo });
     writeFileSync(join(repo, "deleted-target.txt"), "gone soon\n");
     writeFileSync(join(repo, "keep.txt"), "keep\n");
@@ -299,17 +299,17 @@ describe("Architect tool confinement", () => {
   });
 
   it("resolveInRoots suggests from the containing root, else the best-scoring root", async () => {
-    const rootA = mkdtempSync(join(tmpdir(), "graphview-roots-a-"));
-    const rootB = mkdtempSync(join(tmpdir(), "graphview-roots-b-"));
+    const rootA = tmpDir("graphview-roots-a-");
+    const rootB = tmpDir("graphview-roots-b-");
     mkdirSync(join(rootA, "src"));
     writeFileSync(join(rootA, "src/app.ts"), "x\n");
     writeFileSync(join(rootB, "apx.ts"), "x\n"); // exact basename match, but in the wrong root
     // Target lives under rootA and rootB is listed first: rootA's near match must win.
     await expect(resolveInRoots([rootB, rootA], join(rootA, "src/apx.ts"))).rejects.toThrow(/Did you mean "src\/app\.ts"/);
     // Target under neither root: the best basename score wins over first-with-any-hit.
-    const weak = mkdtempSync(join(tmpdir(), "graphview-roots-weak-"));
+    const weak = tmpDir("graphview-roots-weak-");
     writeFileSync(join(weak, "apz.ts"), "x\n");
-    const outside = mkdtempSync(join(tmpdir(), "graphview-roots-outside-"));
+    const outside = tmpDir("graphview-roots-outside-");
     await expect(resolveInRoots([weak, rootB], join(outside, "apx.ts"))).rejects.toThrow(/Did you mean "apx\.ts"/);
   });
 
@@ -324,7 +324,7 @@ describe("Architect tool confinement", () => {
   });
 
   it("refuses writes through a dangling symlink (final or intermediate component)", async () => {
-    const base = mkdtempSync(join(tmpdir(), "graphview-confined-write-"));
+    const base = tmpDir("graphview-confined-write-");
     const ws = join(base, "ws"), outside = join(base, "outside");
     mkdirSync(ws); mkdirSync(outside);
     symlinkSync(join(outside, "pwned.txt"), join(ws, "evil")); // dangling: target does not exist
@@ -342,7 +342,7 @@ describe("Architect tool confinement", () => {
   });
 
   it("still writes and edits ordinary files inside the write roots", async () => {
-    const base = mkdtempSync(join(tmpdir(), "graphview-confined-write-"));
+    const base = tmpDir("graphview-confined-write-");
     const ws = join(base, "ws");
     mkdirSync(ws);
     setNodeFileRoots(9902, { readRoots: [ws], writeRoots: [ws] });
@@ -359,7 +359,7 @@ describe("Architect tool confinement", () => {
   // Regression (round-2 review): readHandle must loop on short reads, or nodeEditFile's
   // read-modify-write truncates the file after the first short read.
   it("edits the whole file when a read returns short", async () => {
-    const base = mkdtempSync(join(tmpdir(), "graphview-confined-short-"));
+    const base = tmpDir("graphview-confined-short-");
     const ws = join(base, "ws");
     mkdirSync(ws);
     writeFileSync(join(ws, "f.txt"), "0123456789\nTARGET\n");
@@ -375,7 +375,7 @@ describe("Architect tool confinement", () => {
   });
 
   it("writeNoFollow refuses a symlink final component even when resolve is bypassed", async () => {
-    const base = mkdtempSync(join(tmpdir(), "graphview-confined-write-"));
+    const base = tmpDir("graphview-confined-write-");
     const ws = join(base, "ws"), outside = join(base, "outside");
     mkdirSync(ws); mkdirSync(outside);
     writeFileSync(join(outside, "pwned.txt"), "orig\n");
@@ -385,7 +385,7 @@ describe("Architect tool confinement", () => {
   });
 
   it("never redirects a write outside when an intermediate dir is swapped for a symlink during mkdir", async () => {
-    const base = mkdtempSync(join(tmpdir(), "graphview-confined-write-"));
+    const base = tmpDir("graphview-confined-write-");
     const ws = join(base, "ws"), outside = join(base, "outside");
     mkdirSync(join(ws, "a"), { recursive: true }); mkdirSync(outside);
     setNodeFileRoots(9903, { readRoots: [ws], writeRoots: [ws] });
@@ -398,7 +398,7 @@ describe("Architect tool confinement", () => {
   });
 
   it("returns a roots-confined image to a vision model and text to a blind one", async () => {
-    const base = mkdtempSync(join(tmpdir(), "graphview-confined-read-"));
+    const base = tmpDir("graphview-confined-read-");
     const ws = join(base, "ws");
     mkdirSync(ws);
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01, 0x02]);
@@ -416,7 +416,7 @@ describe("Architect tool confinement", () => {
   });
 
   it("refuses images outside the roots and over the size limit", async () => {
-    const base = mkdtempSync(join(tmpdir(), "graphview-confined-read-"));
+    const base = tmpDir("graphview-confined-read-");
     const ws = join(base, "ws"), outside = join(base, "outside");
     mkdirSync(ws); mkdirSync(outside);
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);

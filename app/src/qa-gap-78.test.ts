@@ -1,13 +1,13 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtemp, readFile, readdir, rm, writeFile, mkdir } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, readdir, rm, writeFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { acquireFileLock, LockHeldError } from "./server/engine/filelock.ts";
 import { classifyModelFailure, normalizeNodeRec } from "./server/engine/run.ts";
+import { tmpDir } from "./server/testing/tmp.ts";
 
 const dirs: string[] = [];
 async function fixture() {
-  const dir = await mkdtemp(join(tmpdir(), "gv-gap78-"));
+  const dir = tmpDir("gv-gap78-");
   dirs.push(dir);
   return dir;
 }

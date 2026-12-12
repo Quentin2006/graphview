@@ -1,7 +1,6 @@
 // Reset-run tests: resetRun retires state while keeping graph.json and Architect conversation.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
@@ -9,6 +8,7 @@ import { nodeModels } from "../testing/nodemodels.ts";
 import { agent, deliveryFixture, graphOf } from "../testing/delivery.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until<T>(what: string, fn: () => Promise<T | undefined | null | false> | T | undefined | null | false, ms = 30_000): Promise<T> {
@@ -27,7 +27,7 @@ let engine: Engine | undefined;
 let app: ReturnType<typeof createApp> | undefined;
 
 beforeEach(() => {
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-resettest-data-"));
+  dataDir = tmpDir("graphview-resettest-data-");
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
 });
 afterEach(async () => {
@@ -39,7 +39,7 @@ afterEach(async () => {
 
 /** A tiny Node package in a plain temp folder — deliberately NOT a git repo. */
 function initProject(graph: Graph): void {
-  dir = mkdtempSync(join(tmpdir(), "graphview-resettest-"));
+  dir = tmpDir("graphview-resettest-");
   mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
   writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "tiny", version: "1.0.0" }, null, 2));
   writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify(graph, null, 2) + "\n");

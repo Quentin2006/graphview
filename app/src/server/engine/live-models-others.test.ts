@@ -1,5 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -10,9 +9,10 @@ import { FileCredentialStore } from "./credentials.ts";
 import { FileModelsStore } from "./models-cache.ts";
 import { dynamicCatalogProvider, parseEndpointModelList, refreshEndpointModels } from "./live-models-others.ts";
 import { SettingsService } from "./settings.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const dirs: string[] = [];
-const temp = () => { const dir = mkdtempSync(join(tmpdir(), "other-models-")); dirs.push(dir); return dir; };
+const temp = () => { const dir = tmpDir("other-models-"); dirs.push(dir); return dir; };
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); vi.unstubAllGlobals(); });
 const dev = {
   anthropic: { models: { "claude-sonnet-9": { modalities: { input: ["text", "image"], output: ["text"] }, limit: { context: 200000, output: 42000 }, reasoning: true } } },

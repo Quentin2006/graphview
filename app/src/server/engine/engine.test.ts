@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createApp } from "../app.ts";
 import { createProposeHandler, readArchitect } from "../architect.ts";
@@ -9,6 +8,7 @@ import { createEngine, type Engine } from "./engine.ts";
 import { proposalModels } from "../testing/faux.ts";
 import { nodeModels } from "../testing/nodemodels.ts";
 import { startWorker, stopWorker } from "../testing/worker.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -29,9 +29,9 @@ let app: ReturnType<typeof createApp>;
 let modelRef: { provider: string; modelId: string };
 
 beforeEach(async () => {
-  dir = mkdtempSync(join(tmpdir(), "graphview-engine-"));
+  dir = tmpDir("graphview-engine-");
   mkdirSync(join(dir, ".graph"), { recursive: true });
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-data-"));
+  dataDir = tmpDir("graphview-data-");
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
   const { models, model } = proposalModels("g");
   modelRef = model;
@@ -343,9 +343,9 @@ describe("deleting a graph", () => {
 
 describe("restart with a proposal pending", () => {
   it("survives SIGKILL: proposal and transcript are still there", async () => {
-    const project = mkdtempSync(join(tmpdir(), "graphview-restart-"));
+    const project = tmpDir("graphview-restart-");
     mkdirSync(join(project, ".graph"), { recursive: true });
-    const data = mkdtempSync(join(tmpdir(), "graphview-restart-data-"));
+    const data = tmpDir("graphview-restart-data-");
 
     const first = await startRestartWorker(project, data);
     const proposalPath = stateFile(data, "g", "proposal.json");

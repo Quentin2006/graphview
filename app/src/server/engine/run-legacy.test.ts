@@ -1,8 +1,7 @@
 // Legacy run docs: versions of Graphview before kind/workspace/join support stored a smaller RunDoc shape.
 // pi-durable does NOT merge initial() into an existing doc, so reads must normalize and startup must migrate.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
@@ -13,6 +12,7 @@ import { createEngine, type Engine } from "./engine.ts";
 import { normalizeRunDoc, resetRunDocNormalizedNodesForTests, runDocNormalizedNodesForTests, RunDoc } from "./run.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until<T>(what: string, fn: () => Promise<T | undefined | null | false> | T | undefined | null | false, ms = 30_000): Promise<T> {
@@ -33,9 +33,9 @@ let models: ReturnType<typeof nodeModels>["models"];
 let model: ReturnType<typeof nodeModels>["model"];
 
 beforeEach(() => {
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-legacy-data-"));
+  dataDir = tmpDir("graphview-legacy-data-");
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
-  dir = mkdtempSync(join(tmpdir(), "graphview-legacy-"));
+  dir = tmpDir("graphview-legacy-");
   mkdirSync(join(dir, ".graph"), { recursive: true });
   const nm = nodeModels();
   models = nm.models;

@@ -1,14 +1,14 @@
 // Embedded HTML preview route: confined serving of a node's output files (entry page + assets)
 // under its lane workspace or the project dir, with a strict CSP/nosniff/no-store header set.
 import { beforeEach, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createApp } from "./app.ts";
 import type { Engine } from "./engine/engine.ts";
 import { projectId } from "./engine/paths.ts";
 import { normalizeNodeRec } from "./engine/run.ts";
 import { PREVIEW_CSP, PREVIEW_MAX_BYTES, readPreviewFile } from "./preview.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
 let dir: string;
 let outside: string;
@@ -18,7 +18,7 @@ let laneDir2: string;
 const base = () => `/api/projects/${projectId(dir)}/graphs/g/files`;
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "graphview-preview-"));
+  dir = tmpDir("graphview-preview-");
   mkdirSync(join(dir, ".graph", "g"), { recursive: true });
   writeFileSync(join(dir, ".graph", "g", "graph.json"), JSON.stringify({ name: "g" }));
   writeFileSync(join(dir, "index.html"), "<h1>project page</h1><link href=\"style.css\"><script src=\"app.js\"></script>");
@@ -30,17 +30,17 @@ beforeEach(() => {
   writeFileSync(join(dir, "sub", "page.html"), "<p>nested</p>");
   writeFileSync(join(dir, "big.html"), Buffer.alloc(PREVIEW_MAX_BYTES + 1, "x"));
 
-  outside = mkdtempSync(join(tmpdir(), "graphview-preview-outside-"));
+  outside = tmpDir("graphview-preview-outside-");
   writeFileSync(join(outside, "secret.html"), "<p>secret</p>");
   symlinkSync(join(outside, "secret.html"), join(dir, "link.html"));
   symlinkSync(outside, join(dir, "escape-dir"));
 
-  laneDir = mkdtempSync(join(tmpdir(), "graphview-preview-lane-"));
+  laneDir = tmpDir("graphview-preview-lane-");
   writeFileSync(join(laneDir, "index.html"), "<h1>lane page</h1>");
   mkdirSync(join(laneDir, "sub"), { recursive: true });
   writeFileSync(join(laneDir, "sub", "style.css"), "body { color: blue; }");
 
-  laneDir2 = mkdtempSync(join(tmpdir(), "graphview-preview-lane2-"));
+  laneDir2 = tmpDir("graphview-preview-lane2-");
   writeFileSync(join(laneDir2, "index.html"), "<h1>lane2 page</h1>");
   writeFileSync(join(laneDir2, "only-b.html"), "<p>lane B only</p>");
 });
@@ -287,7 +287,7 @@ describe("preview route (lane workspace roots)", () => {
 
   it("falls back to the graph node's isolation=host when the live record has none", async () => {
     writeFileSync(join(dir, ".graph", "g", "graph.json"), JSON.stringify({ name: "g", nodes: [{ id: "h1", isolation: "host" }] }));
-    const emptyWs = mkdtempSync(join(tmpdir(), "graphview-preview-empty-"));
+    const emptyWs = tmpDir("graphview-preview-empty-");
     const app = createApp({ projectDir: dir, engine: fakeEngine({ h1: emptyWs }) });
     const byNode = await app.request(`${base()}/index.html?node=h1`);
     expect(byNode.status).toBe(200);

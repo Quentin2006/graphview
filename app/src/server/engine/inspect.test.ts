@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
@@ -13,6 +12,7 @@ import type { LiveRunState } from "../../shared/runstate.ts";
 import {
   capReport, formatNodeDetail, formatRunOverview, formatUnknownNode,
 } from "./inspect.ts";
+import { tmpDir } from "../testing/tmp.ts";
 import { runSettings } from "./settings.ts";
 
 const node = (id: string, kind?: GraphNode["kind"]): GraphNode => ({
@@ -223,8 +223,8 @@ const textOf = (c: unknown): string => typeof c === "string" ? c
 
 describe("inspect_run wiring", () => {
   it("is offered only to the Architect and returns real run info", async () => {
-    const projectDir = mkdtempSync(join(tmpdir(), "graphview-inspect-"));
-    process.env.GRAPHVIEW_DATA_DIR = mkdtempSync(join(tmpdir(), "graphview-inspect-data-"));
+    const projectDir = tmpDir("graphview-inspect-");
+    process.env.GRAPHVIEW_DATA_DIR = tmpDir("graphview-inspect-data-");
     const g: Graph = {
       name: "g", goal: "test", version: 1, 
       nodes: [{ id: "a", title: "A", prompt: "DIRECTIVE: SUBMIT", input: { files: [] }, output: { files: ["out.txt"], summary: true } }],

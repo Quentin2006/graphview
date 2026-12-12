@@ -1,8 +1,7 @@
 // Fork/workspace tests: a real git repo in a temp folder plus the deterministic faux node model.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
@@ -16,6 +15,7 @@ import { runSettings, setRunSettings } from "./settings.ts";
 import { systemGitRunner, type GitRunner } from "./gitflow.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until<T>(what: string, fn: () => Promise<T | undefined | null | false> | T | undefined | null | false, ms = 90_000): Promise<T> {
@@ -34,7 +34,7 @@ let engine: Engine | undefined;
 let app: ReturnType<typeof createApp> | undefined;
 
 beforeEach(() => {
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-fork-data-"));
+  dataDir = tmpDir("graphview-fork-data-");
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
 });
 afterEach(async () => {
@@ -50,7 +50,7 @@ function agent(id: string, directive: string, outputs: string[], inputs: string[
 async function setup(graph: Graph, git: boolean, opts: { gitRunner?: GitRunner } = {}) {
   setRunSettings({ ...runSettings(), parallelCap: 4 });
   const { models, model } = nodeModels();
-  dir = mkdtempSync(join(tmpdir(), "graphview-fork-"));
+  dir = tmpDir("graphview-fork-");
   mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
   writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify({ ...graph, defaultModel: `${model.provider}/${model.modelId}` }, null, 2));
   if (git) {

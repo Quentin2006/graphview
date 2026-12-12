@@ -22,6 +22,7 @@ export default defineConfig({
     include: ["src/**/*.test.ts", "scripts/**/*.test.ts", "bench/**/*.test.ts"],
     exclude: ["e2e/**", "**/e2e/**", "node_modules/**", "dist/**"],
     setupFiles: ["src/server/testing/setup.ts"],
+    globalSetup: ["src/server/testing/global-setup.ts"],
     coverage: {
       provider: "v8",
       include: ["src/**/*.ts", "src/**/*.tsx"],

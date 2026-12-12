@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
@@ -11,6 +10,7 @@ import { createEngine, type Engine } from "./engine.ts";
 import { normalizeRunDoc, RunDoc } from "./run.ts";
 import { setRunSettings } from "./settings.ts";
 import type { Graph, GraphEdge, GraphNode } from "../../shared/types.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until<T>(what: string, fn: () => Promise<T | undefined | null | false> | T | undefined | null | false, ms = 30_000): Promise<T> {
@@ -25,8 +25,8 @@ async function until<T>(what: string, fn: () => Promise<T | undefined | null | f
 
 let dir = "", dataDir = "", engine: Engine | undefined, app: ReturnType<typeof createApp> | undefined;
 beforeEach(() => {
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-subgraph-data-")); process.env.GRAPHVIEW_DATA_DIR = dataDir;
-  dir = mkdtempSync(join(tmpdir(), "graphview-subgraph-"));
+  dataDir = tmpDir("graphview-subgraph-data-"); process.env.GRAPHVIEW_DATA_DIR = dataDir;
+  dir = tmpDir("graphview-subgraph-");
 });
 afterEach(async () => {
   await engine?.close().catch(() => {});

@@ -1,12 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { tmpDir } from "../src/server/testing/tmp.ts";
 
 const script = fileURLToPath(new URL("./merge-coverage.mjs", import.meta.url));
-const dir = () => mkdtempSync(join(tmpdir(), "merge-coverage-"));
+const dir = () => tmpDir("merge-coverage-");
 
 // Istanbul file entry; only the maps and counters merge-coverage.mjs reads matter here.
 const entry = (counts: { s: Record<string, number>; f: Record<string, number>; b: Record<string, number[]> }, statementMap = { "0": { start: { line: 1, column: 0 }, end: { line: 1, column: 9 } } }) => ({

@@ -1,8 +1,7 @@
 // Lifecycle hooks (v1): project `.graph/hooks.json` fired by the run engine, exercised end-to-end with the faux model.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
@@ -11,6 +10,7 @@ import { resetHooksCacheForTests } from "./hooks.ts";
 import { startWorker, stopWorker } from "../testing/worker.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until<T>(what: string, fn: () => Promise<T | undefined | null | false>, ms = 60_000): Promise<T> {
@@ -29,7 +29,7 @@ let engine: Engine | undefined;
 let app: ReturnType<typeof createApp> | undefined;
 
 beforeEach(() => {
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-hooks-data-"));
+  dataDir = tmpDir("graphview-hooks-data-");
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
   resetHooksCacheForTests();
 });
@@ -48,7 +48,7 @@ const agent = (directive: string): GraphNode => ({
 
 /** Write a one-node graph, the given hooks.json body (object or raw string), and start an engine with the faux model. */
 async function setup(directive: string, hooks: unknown, check?: string): Promise<void> {
-  dir = mkdtempSync(join(tmpdir(), "graphview-hooks-"));
+  dir = tmpDir("graphview-hooks-");
   mkdirSync(join(dir, ".graph", "g"), { recursive: true });
   const a = agent(directive);
   if (check !== undefined) a.output.check = check;
@@ -130,7 +130,7 @@ describe("lifecycle hooks", () => {
   }, 120_000);
 
   it("node_start hook dedupe persists across a crash-heal restart (same seq does not re-fire)", async () => {
-    dir = mkdtempSync(join(tmpdir(), "graphview-hooks-"));
+    dir = tmpDir("graphview-hooks-");
     mkdirSync(join(dir, ".graph", "g"), { recursive: true });
     const { model } = nodeModels();
     const graph: Graph = { name: "g", goal: "hooks demo", version: 1, nodes: [agent("WRITE src/a.ts|ok; SUBMIT")], edges: [] };

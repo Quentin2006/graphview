@@ -1,19 +1,19 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createApp } from "./app.ts";
 import { runDoctor, type DoctorExec, type DoctorSeams } from "./doctor.ts";
 import type { PodmanDetection } from "./engine/podman.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
 let projectDir: string;
 let configDir: string;
 let dataDir: string;
 
 beforeEach(() => {
-  projectDir = mkdtempSync(join(tmpdir(), "graphview-doctor-proj-"));
-  configDir = mkdtempSync(join(tmpdir(), "graphview-doctor-config-"));
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-doctor-data-"));
+  projectDir = tmpDir("graphview-doctor-proj-");
+  configDir = tmpDir("graphview-doctor-config-");
+  dataDir = tmpDir("graphview-doctor-data-");
   process.env.GRAPHVIEW_CONFIG_DIR = configDir;
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
 });

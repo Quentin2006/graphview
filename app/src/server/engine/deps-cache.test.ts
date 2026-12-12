@@ -1,10 +1,10 @@
-import { chmod, mkdtemp, mkdir, readFile, readlink, readdir, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, readlink, readdir, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ensureLaneDeps, lockfileHash } from "./deps-cache.ts";
 import { acquireFileLock } from "./filelock.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -12,7 +12,7 @@ afterEach(async () => {
 });
 
 async function lane(lock = "lock-v1"): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), "gv-deps-lane-"));
+  const dir = tmpDir("gv-deps-lane-");
   roots.push(dir);
   await writeFile(join(dir, "package-lock.json"), lock);
   await writeFile(join(dir, "package.json"), '{"name":"example.invalid"}');
@@ -20,7 +20,7 @@ async function lane(lock = "lock-v1"): Promise<string> {
 }
 
 async function dataDir(): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), "gv-deps-data-"));
+  const dir = tmpDir("gv-deps-data-");
   roots.push(dir);
   return dir;
 }
@@ -90,7 +90,7 @@ describe("ensureLaneDeps", () => {
   it("no lockfile is a no-op; existing node_modules is left alone", async () => {
     const data = await dataDir();
     const counter = { n: 0 };
-    const bare = await mkdtemp(join(tmpdir(), "gv-deps-bare-"));
+    const bare = tmpDir("gv-deps-bare-");
     roots.push(bare);
     expect(await ensureLaneDeps({ laneDir: bare, dataDir: data, install: fakeInstall(counter) })).toEqual({ status: "none" });
 
@@ -139,7 +139,7 @@ describe("ensureLaneDeps", () => {
       await fakeInstall(counter)(d);
     };
     async function appLane(): Promise<string> {
-      const dir = await mkdtemp(join(tmpdir(), "gv-deps-app-"));
+      const dir = tmpDir("gv-deps-app-");
       roots.push(dir);
       await writeFile(join(dir, "package-lock.json"), '{"name":"example.invalid","packages":{}}');
       await mkdir(join(dir, "app"));
@@ -168,7 +168,7 @@ describe("ensureLaneDeps", () => {
   it("a lockfile with no matching package.json anywhere is a no-op, never an install", async () => {
     const data = await dataDir();
     const counter = { n: 0 };
-    const dir = await mkdtemp(join(tmpdir(), "gv-deps-nopkg-"));
+    const dir = tmpDir("gv-deps-nopkg-");
     roots.push(dir);
     await writeFile(join(dir, "package-lock.json"), '{"name":"example.invalid","packages":{}}');
     expect(await lockfileHash(dir)).toBeNull();

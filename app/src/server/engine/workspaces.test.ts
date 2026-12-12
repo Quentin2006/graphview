@@ -1,17 +1,17 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { projectId } from "./paths.ts";
 import { laneDir, removeGraphLanes } from "./workspaces.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "../../../..");
 const EXPANDED = "~/.local/share/graphview/<project id>/lanes/<project id>/<graph>/<lane>";
 
 describe("lane clone path (Q-13)", () => {
   it("laneDir joins dataDir (per-project dir), lanes, project id, graph, lane", () => {
-    const projectDir = mkdtempSync(join(tmpdir(), "graphview-q13-"));
+    const projectDir = tmpDir("graphview-q13-");
     const id = projectId(projectDir);
     // Production dataDir is projectDataDir(projectDir) = <dataRoot>/<id>.
     const dataDir = join("/home/user/.local/share/graphview", id);
@@ -32,8 +32,8 @@ describe("lane clone path (Q-13)", () => {
 
 describe("graph cleanup path (Q-192)", () => {
   it("removeGraphLanes deletes the real lane root and no exported helper targets <worktrees>/lanes/<graph>", async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), "graphview-q192-"));
-    const projectDir = mkdtempSync(join(tmpdir(), "graphview-q192-project-"));
+    const dataDir = tmpDir("graphview-q192-");
+    const projectDir = tmpDir("graphview-q192-project-");
     const realLane = laneDir(dataDir, projectDir, "my-graph", "lane-1");
     const decoy = join(dataDir, "worktrees", "lanes", "my-graph", "keep.txt");
     mkdirSync(realLane, { recursive: true });

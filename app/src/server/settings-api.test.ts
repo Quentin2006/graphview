@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createProvider } from "@earendil-works/pi-ai/models";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
@@ -14,6 +13,7 @@ import { defaultRunSettings, type RunSettings } from "../shared/settings.ts";
 import type {
   CustomEndpoint, LoginState, ModelOption, ProbeResult, ProviderStatus, SettingsView, TestResult,
 } from "../shared/settings.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
 let configDir: string;
 let projectDir: string;
@@ -34,8 +34,8 @@ const mount = (extra: Record<string, unknown> = {}) => {
 };
 
 beforeEach(() => {
-  configDir = realpathSync(mkdtempSync(join(tmpdir(), "graphview-sapi-")));
-  projectDir = realpathSync(mkdtempSync(join(tmpdir(), "graphview-sapi-proj-")));
+  configDir = realpathSync(tmpDir("graphview-sapi-"));
+  projectDir = realpathSync(tmpDir("graphview-sapi-proj-"));
   process.env.GRAPHVIEW_CONFIG_DIR = configDir;
   for (const name of AMBIENT) vi.stubEnv(name, "");
   gateways = new Map();

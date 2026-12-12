@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkLibraryEntry, type LibraryEntry, type PartEntry, type TemplateEntry } from "../shared/library.ts";
@@ -8,6 +7,7 @@ import { checkShape, validateGraph, validatePart } from "../shared/validate.ts";
 import type { GraphNode } from "../shared/types.ts";
 import { LibraryError, LibraryStore } from "./library.ts";
 import { createApp } from "./app.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
 let configDir: string;
 let dataDir: string;
@@ -42,10 +42,10 @@ const writeBuiltin = (kind: "template" | "part", entry: LibraryEntry): void => {
 };
 
 beforeEach(() => {
-  configDir = mkdtempSync(join(tmpdir(), "graphview-library-config-"));
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-library-data-"));
-  projectDir = mkdtempSync(join(tmpdir(), "graphview-library-project-"));
-  builtinDir = mkdtempSync(join(tmpdir(), "graphview-library-builtin-"));
+  configDir = tmpDir("graphview-library-config-");
+  dataDir = tmpDir("graphview-library-data-");
+  projectDir = tmpDir("graphview-library-project-");
+  builtinDir = tmpDir("graphview-library-builtin-");
   process.env.GRAPHVIEW_CONFIG_DIR = configDir;
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
   process.env.GRAPHVIEW_BUILTIN_LIBRARY_DIR = builtinDir;
@@ -225,7 +225,7 @@ describe("LibraryStore", () => {
   });
 
   it("never follows a symlink out of the library folder", async () => {
-    const outside = mkdtempSync(join(tmpdir(), "graphview-library-outside-"));
+    const outside = tmpDir("graphview-library-outside-");
     try {
       writeFileSync(join(outside, "evil.json"), `${JSON.stringify(templateEntry("evil"))}\n`);
       mkdirSync(join(configDir, "library", "templates"), { recursive: true });
@@ -237,7 +237,7 @@ describe("LibraryStore", () => {
   });
 
   it("refuses an ancestor symlink directory on read and save (project and global)", async () => {
-    const outside = mkdtempSync(join(tmpdir(), "graphview-library-outside-"));
+    const outside = tmpDir("graphview-library-outside-");
     try {
       writeFileSync(join(outside, "evil.json"), `${JSON.stringify(templateEntry("evil"))}\n`);
       // Project: .graph/library/templates is a symlink to the outside folder.

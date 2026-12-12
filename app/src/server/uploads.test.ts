@@ -2,8 +2,7 @@
 // screenshots that travel with the graph (.graph/<graph>/refs/), and the ModelOption/endpoint `images` flag.
 import { runSettings } from "./engine/settings.ts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
@@ -19,6 +18,7 @@ import { checkEndpointModels, endpointModels } from "./engine/providers.ts";
 import { nodePrompt } from "./engine/run.ts";
 import { loadAsBase64, readUpload, saveUpload, sniffImage, uploadsDir } from "./uploads.ts";
 import { validGraph } from "./testing/faux.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
 const PNG_B64 = PNG.toString("base64");
@@ -61,9 +61,9 @@ let dataDir: string;
 let engine: Engine | undefined;
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "graphview-uploads-"));
+  dir = tmpDir("graphview-uploads-");
   mkdirSync(join(dir, ".graph"), { recursive: true });
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-uploads-data-"));
+  dataDir = tmpDir("graphview-uploads-data-");
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
 });
 afterEach(async () => {
@@ -437,7 +437,7 @@ describe("confined image reading", () => {
   });
 
   it("refuses `..`, absolute paths and symlinks out of the project", async () => {
-    const outside = mkdtempSync(join(tmpdir(), "graphview-outside-"));
+    const outside = tmpDir("graphview-outside-");
     writeFileSync(join(outside, "secret.png"), PNG);
     symlinkSync(join(outside, "secret.png"), join(dir, "link.png"));
     symlinkSync(outside, join(dir, "linkdir"));
@@ -505,7 +505,7 @@ describe("the Architect's read tool", () => {
   });
 
   it("refuses a `..` escape and a symlink out of the project", async () => {
-    const outside = mkdtempSync(join(tmpdir(), "graphview-outside-"));
+    const outside = tmpDir("graphview-outside-");
     writeFileSync(join(outside, "x.png"), PNG);
     symlinkSync(join(outside, "x.png"), join(dir, "ref/escape.png"));
     const up = await readVia("seer", "../x.png");

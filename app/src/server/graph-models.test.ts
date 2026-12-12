@@ -1,7 +1,6 @@
 // Auto-named graphs, Architect model switching, per-node models and the Architect's model awareness.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { createApp } from "./app.ts";
@@ -14,6 +13,7 @@ import { generateGraphTitle, sanitizeName, slugFromGoal, uniqueName } from "./en
 import { validGraph } from "./testing/faux.ts";
 import { nodeModels } from "./testing/nodemodels.ts";
 import type { Graph } from "../shared/types.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until<T>(what: string, fn: () => Promise<T | undefined | null | false> | T | undefined | null | false, ms = 20_000): Promise<T> {
@@ -138,9 +138,9 @@ describe("propose_graph model checks", () => {
   let dir: string;
   let dataDir: string;
   beforeEach(() => {
-    dataDir = mkdtempSync(join(tmpdir(), "gm-data-"));
+    dataDir = tmpDir("gm-data-");
     process.env.GRAPHVIEW_DATA_DIR = dataDir;
-    dir = mkdtempSync(join(tmpdir(), "gm-proj-"));
+    dir = tmpDir("gm-proj-");
   });
   afterEach(() => { delete process.env.GRAPHVIEW_DATA_DIR; });
 
@@ -204,9 +204,9 @@ describe("graph creation, Architect model switch and node models over HTTP", () 
   let titles: ReturnType<typeof fauxProvider>;
 
   beforeEach(async () => {
-    dataDir = mkdtempSync(join(tmpdir(), "gm-data-"));
-    configDir = mkdtempSync(join(tmpdir(), "gm-config-"));
-    dir = mkdtempSync(join(tmpdir(), "gm-proj-"));
+    dataDir = tmpDir("gm-data-");
+    configDir = tmpDir("gm-config-");
+    dir = tmpDir("gm-proj-");
     process.env.GRAPHVIEW_DATA_DIR = dataDir;
     process.env.GRAPHVIEW_CONFIG_DIR = configDir;
     for (const k of ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN", "OPENAI_API_KEY", "OPENCODE_API_KEY"]) process.env[k] = "";
@@ -442,9 +442,9 @@ describe("running nodes picks the right model", () => {
   let engine: Engine | undefined;
 
   beforeEach(() => {
-    dataDir = mkdtempSync(join(tmpdir(), "gm-run-data-"));
+    dataDir = tmpDir("gm-run-data-");
     process.env.GRAPHVIEW_DATA_DIR = dataDir;
-    dir = mkdtempSync(join(tmpdir(), "gm-run-proj-"));
+    dir = tmpDir("gm-run-proj-");
   });
   afterEach(async () => {
     await engine?.close().catch(() => {});

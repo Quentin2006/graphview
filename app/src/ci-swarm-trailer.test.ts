@@ -1,8 +1,8 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { tmpDir } from "./server/testing/tmp.ts";
 
 const workflow = new URL("../../.github/workflows/ci.yml", import.meta.url);
 const guardScript = new URL("../../.github/scripts/reject-swarm-coauthor.sh", import.meta.url);
@@ -42,7 +42,7 @@ function commit(cwd: string, file: string, message: string): string {
 }
 
 function repo(): string {
-  const dir = mkdtempSync(join(tmpdir(), "swarm-trailer-"));
+  const dir = tmpDir("swarm-trailer-");
   tempDirs.push(dir);
   git(dir, "init", "-q");
   git(dir, "config", "user.email", "test@example.com");

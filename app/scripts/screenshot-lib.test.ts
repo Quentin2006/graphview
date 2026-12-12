@@ -1,10 +1,10 @@
 import { createServer } from "node:http";
-import { fsyncSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { fsyncSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { publishScreenshot, waitForServer } from "./screenshot-lib.ts";
+import { tmpDir } from "../src/server/testing/tmp.ts";
 
 // Wrap the two calls the cross-device fallback makes so the test can force the
 // first rename to fail with EXDEV and observe the fsync, whatever the filesystem.
@@ -72,7 +72,7 @@ describe("waitForServer", () => {
 
 describe("publishScreenshot", () => {
   it("moves a written screenshot into place", () => {
-    const dir = mkdtempSync(join(tmpdir(), "graphview-shot-lib-"));
+    const dir = tmpDir("graphview-shot-lib-");
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     const temp = join(dir, "shot.png");
     const out = join(dir, "screenshot.png");
@@ -82,7 +82,7 @@ describe("publishScreenshot", () => {
   });
 
   it("copies, fsyncs and renames into place when the first rename crosses filesystems", () => {
-    const dir = mkdtempSync(join(tmpdir(), "graphview-shot-lib-"));
+    const dir = tmpDir("graphview-shot-lib-");
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     const temp = join(dir, "shot.png");
     const out = join(dir, "screenshot.png");
@@ -104,7 +104,7 @@ describe("publishScreenshot", () => {
   });
 
   it("throws when Chrome wrote no screenshot", () => {
-    const dir = mkdtempSync(join(tmpdir(), "graphview-shot-lib-"));
+    const dir = tmpDir("graphview-shot-lib-");
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     expect(() => publishScreenshot(join(dir, "missing.png"), join(dir, "screenshot.png"))).toThrow("wrote no screenshot");
   });

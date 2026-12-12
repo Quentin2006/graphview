@@ -1,6 +1,5 @@
 // Finish-guard tests: detectUnsavedWork detects unmerged work on lanes and graph branches.
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { execFile } from "node:child_process";
@@ -9,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { detectUnsavedWork, type UnsavedItem } from "./finish-guard.ts";
 import { commitAll, attachLaneClone, ensureGraphBranch, fetchToHost, systemGitRunner } from "./gitflow.ts";
 import { projectId } from "./paths.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const run = promisify(execFile);
 const git = (dir: string, ...args: string[]) => run("git", args, { cwd: dir });
@@ -25,7 +25,7 @@ let dataDir: string;
 let pid: string;
 
 beforeEach(async () => {
-  root = await mkdtemp(join(tmpdir(), "graphview-gf-test-"));
+  root = tmpDir("graphview-gf-test-");
   host = join(root, "host");
   dataDir = join(root, "data");
   await mkdir(host, { recursive: true });

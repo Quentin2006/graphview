@@ -1,20 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createApp, resetSidebarBuildsForTests, sidebarBuildsForTests } from "./app.ts";
 import { sendArchitectMessage, writeArchitect } from "./architect.ts";
 import { projectId } from "./engine/paths.ts";
 import type { Graph } from "../shared/types.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
 let app: ReturnType<typeof createApp>;
 let dir: string;
 let dataDir: string;
 beforeEach(() => {
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-test-data-"));
+  dataDir = tmpDir("graphview-test-data-");
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
-  dir = mkdtempSync(join(tmpdir(), "graphview-test-"));
+  dir = tmpDir("graphview-test-");
   cpSync(new URL("../../fixtures/recipe-app", import.meta.url), dir, { recursive: true });
   app = createApp({ projectDir: dir });
 });
@@ -973,7 +973,7 @@ describe("container and finish routes", () => {
     expect(missing.status).toBe(404);
     expect((await missing.json()).errors).toEqual(['no lane for node "apitest"']);
 
-    const laneDir = mkdtempSync(join(tmpdir(), "graphview-lane-diff-"));
+    const laneDir = tmpDir("graphview-lane-diff-");
     const git = (...args: string[]) => execFileSync("git", args, { cwd: laneDir, encoding: "utf8" });
     git("init", "-q", "-b", "main");
     git("config", "user.email", "t@t"); git("config", "user.name", "T");

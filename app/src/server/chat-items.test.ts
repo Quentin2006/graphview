@@ -1,7 +1,6 @@
 // Rich chat items (reasoning, tool kinds, diffs), queued steering messages and the node messages route.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
@@ -13,6 +12,7 @@ import { buildItems, diffItems, STEER_PREFIX, type ArchItem, type EntryLike } fr
 import { nodeModels } from "./testing/nodemodels.ts";
 import type { Graph, GraphNode } from "../shared/types.ts";
 import type { LiveRunState } from "../shared/runstate.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until<T>(what: string, fn: () => Promise<T | undefined | null | false> | T | undefined | null | false, ms = 30_000): Promise<T> {
@@ -265,7 +265,7 @@ let engine: Engine | undefined;
 let app: ReturnType<typeof createApp> | undefined;
 
 beforeEach(() => {
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-chat-data-"));
+  dataDir = tmpDir("graphview-chat-data-");
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
 });
 afterEach(async () => {
@@ -289,7 +289,7 @@ const view = async (name: string) => (await json(`/api/graphs/${name}`)).body.li
 
 async function setupNodes(graph: Graph) {
   const { models, model } = nodeModels();
-  dir = mkdtempSync(join(tmpdir(), "graphview-chat-"));
+  dir = tmpDir("graphview-chat-");
   mkdirSync(join(dir, ".graph", graph.name), { recursive: true });
   writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "tiny", version: "1.0.0" }));
   writeFileSync(join(dir, ".graph", graph.name, "graph.json"), JSON.stringify({ ...graph, defaultModel: `${model.provider}/${model.modelId}` }, null, 2) + "\n");
@@ -511,7 +511,7 @@ describe("POST /graphs/:name/nodes/:node/messages", () => {
 
   it("a fake engine without sendNodeMessage answers 409", async () => {
     const fake: any = { run: {}, items: async () => ({ items: [], busy: false }) };
-    dir = mkdtempSync(join(tmpdir(), "graphview-chat-"));
+    dir = tmpDir("graphview-chat-");
     mkdirSync(join(dir, ".graph"), { recursive: true });
     const a = createApp({ projectDir: dir, engine: fake, defaultModel: { provider: "faux", modelId: "m" } });
     const res = await a.request("/api/graphs/g/nodes/n/messages", {
@@ -538,7 +538,7 @@ describe("Architect: a message sent while busy", () => {
     }) as any));
     const m = faux.getModel();
     const model = { provider: m.provider, modelId: m.id };
-    dir = mkdtempSync(join(tmpdir(), "graphview-chat-"));
+    dir = tmpDir("graphview-chat-");
     mkdirSync(join(dir, ".graph"), { recursive: true });
     engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
     const cid = await engine.createArchitect({ graphName: "g", model });
@@ -581,7 +581,7 @@ describe("Architect: a message sent while busy", () => {
     ]);
     const m = faux.getModel();
     const model = { provider: m.provider, modelId: m.id };
-    dir = mkdtempSync(join(tmpdir(), "graphview-chat-"));
+    dir = tmpDir("graphview-chat-");
     mkdirSync(join(dir, ".graph"), { recursive: true });
     engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
     const cid = await engine.createArchitect({ graphName: "g", model });
@@ -628,7 +628,7 @@ describe("Architect: a message sent while busy", () => {
     faux.setResponses([fauxAssistantMessage("route idle answer")]);
     const m = faux.getModel();
     const model = { provider: m.provider, modelId: m.id };
-    dir = mkdtempSync(join(tmpdir(), "graphview-chat-"));
+    dir = tmpDir("graphview-chat-");
     mkdirSync(join(dir, ".graph"), { recursive: true });
     engine = await createEngine({ projectDir: dir, models, onPropose: async () => ({ ok: true, text: "stub" }) });
     const cid = await engine.createArchitect({ graphName: "g", model });

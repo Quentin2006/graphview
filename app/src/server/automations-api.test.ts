@@ -2,11 +2,11 @@
 // Asserts the create -> list -> run-now -> delete flow and that records of another project are
 // invisible (and untouchable) through this project's routes.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { createApp } from "./app.ts";
 import { AutomationService } from "./automations.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
 let configDir: string;
 let dataDir: string;
@@ -20,9 +20,9 @@ const json = (method: string, body?: unknown): RequestInit => ({
 });
 
 beforeEach(async () => {
-  configDir = mkdtempSync(join(tmpdir(), "graphview-autocfg-"));
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-autodata-"));
-  projectDir = mkdtempSync(join(tmpdir(), "graphview-autoproj-"));
+  configDir = tmpDir("graphview-autocfg-");
+  dataDir = tmpDir("graphview-autodata-");
+  projectDir = tmpDir("graphview-autoproj-");
   process.env.GRAPHVIEW_CONFIG_DIR = configDir;
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
   started = [];

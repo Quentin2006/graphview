@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { cpSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { cpSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createApp } from "./app.ts";
 import { TokenStore } from "./api-tokens.ts";
 import { apiTokensPath, projectId } from "./engine/paths.ts";
 import type { RemoteConfig } from "./remote.ts";
+import { tmpDir } from "./testing/tmp.ts";
 
 const HOST = "myhost.tailnet.ts.net";
 const ME = "me@example.com";
@@ -18,9 +18,9 @@ let store: TokenStore;
 let now: Date;
 
 beforeEach(() => {
-  configDir = mkdtempSync(join(tmpdir(), "graphview-tokens-"));
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-tokens-data-"));
-  dir = mkdtempSync(join(tmpdir(), "graphview-tokens-proj-"));
+  configDir = tmpDir("graphview-tokens-");
+  dataDir = tmpDir("graphview-tokens-data-");
+  dir = tmpDir("graphview-tokens-proj-");
   cpSync(new URL("../../fixtures/recipe-app", import.meta.url), dir, { recursive: true });
   process.env.GRAPHVIEW_CONFIG_DIR = configDir;
   process.env.GRAPHVIEW_DATA_DIR = dataDir;

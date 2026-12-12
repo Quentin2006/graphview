@@ -1,8 +1,7 @@
 // Condition / route-end-to-end tests: deterministic faux agents that submit a route, in a temp folder.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createApp } from "../app.ts";
 import { createEngine, type Engine } from "./engine.ts";
@@ -12,6 +11,7 @@ import { nodeModels } from "../testing/nodemodels.ts";
 import { agent as laneAgent, deliveryFixture, edge as laneEdge, graphOf } from "../testing/delivery.ts";
 import type { Graph, GraphNode, ConditionSpec } from "../../shared/types.ts";
 import type { LiveRunState } from "../../shared/runstate.ts";
+import { tmpDir } from "../testing/tmp.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until<T>(what: string, fn: () => Promise<T | undefined | null | false> | T | undefined | null | false, ms = 60_000): Promise<T> {
@@ -30,7 +30,7 @@ let engine: Engine | undefined;
 let app: ReturnType<typeof createApp> | undefined;
 
 beforeEach(() => {
-  dataDir = mkdtempSync(join(tmpdir(), "graphview-cond-data-"));
+  dataDir = tmpDir("graphview-cond-data-");
   process.env.GRAPHVIEW_DATA_DIR = dataDir;
 });
 afterEach(async () => {
@@ -52,7 +52,7 @@ const fork = (from: string, to: string) => ({ from, to, label: from, fork: true 
 /** Write a graph and start an engine with the faux model. */
 async function setup(g: Graph, gitRepo = false): Promise<void> {
   setRunSettings({ ...runSettings(), parallelCap: 5 });
-  dir = mkdtempSync(join(tmpdir(), "graphview-cond-"));
+  dir = tmpDir("graphview-cond-");
   mkdirSync(join(dir, ".graph", g.name), { recursive: true });
   const { models, model } = nodeModels();
   writeFileSync(join(dir, ".graph", g.name, "graph.json"), JSON.stringify({ ...g, defaultModel: `${model.provider}/${model.modelId}` }, null, 2));

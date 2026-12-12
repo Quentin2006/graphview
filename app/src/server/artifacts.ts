@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { lstat, open, realpath } from "node:fs/promises";
+import { open, realpath, stat } from "node:fs/promises";
 import { extname, join, sep } from "node:path";
 import { EXCLUDED_OUTPUT_NAMES } from "./engine/run.ts";
 
@@ -19,17 +19,25 @@ export type ArtifactOutcome =
   | { ok: false; status: 400 | 403 | 404 | 413; error: string };
 
 /**
+ * Non-Linux fallback: the pre-open realpath was inside root, and the opened descriptor must
+ * still name that same inode, so a path component swapped between the check and the open is
+ * rejected. Exported so the fallback is testable on every platform.
+ */
+export async function openedInsideFallback(root: string, real: string, opened: { dev: number; ino: number }): Promise<boolean> {
+  if (!inside(root, real)) return false;
+  try { const now = await stat(real); return now.dev === opened.dev && now.ino === opened.ino; }
+  catch { return false; }
+}
+
+/**
  * True when the opened descriptor still resolves inside root. The path was opened with
  * O_NOFOLLOW, but an intermediate directory could have been swapped for a symlink first;
- * /proc/self/fd names the object actually opened, closing that window. Elsewhere, fall back
- * to requiring the path to still name the same inode.
+ * /proc/self/fd names the object actually opened, closing that window. Elsewhere, the
+ * fallback compares the descriptor's inode with the realpath'd path.
  */
-async function openedInside(root: string, fd: number, path: string, opened: { dev: number; ino: number }): Promise<boolean> {
+async function openedInside(root: string, fd: number, real: string, opened: { dev: number; ino: number }): Promise<boolean> {
   try { return inside(root, await realpath(`/proc/self/fd/${fd}`)); }
-  catch {
-    try { const now = await lstat(path); return now.dev === opened.dev && now.ino === opened.ino; }
-    catch { return false; }
-  }
+  catch { return openedInsideFallback(root, real, opened); }
 }
 
 /** Read a node output only when its relative path matches a declared literal or glob. */
@@ -48,7 +56,8 @@ export async function readArtifactFile(
   if (segments.includes("..")) return { ok: false, status: 403, error: "file path escapes the node output" };
   const path = segments.join("/");
   // Same notion of an output as the engine: .git/.graph/node_modules are never served.
-  if (segments.some((s) => EXCLUDED_OUTPUT_NAMES.has(s)))
+  // Lowercased because case-insensitive filesystems resolve .GIT to .git.
+  if (segments.some((s) => EXCLUDED_OUTPUT_NAMES.has(s.toLowerCase())))
     return { ok: false, status: 403, error: "file is not a declared node output" };
   if (!declared.some((pattern) => pattern === path || matches(pattern, path)))
     return { ok: false, status: 403, error: "file is not a declared node output" };
@@ -58,6 +67,10 @@ export async function readArtifactFile(
   let root: string;
   try { root = await realpath(rootRaw); } catch { return { ok: false, status: 404, error: "no such file" }; }
   const full = join(root, ...segments);
+  // Reject static intermediate-directory symlinks on every platform before opening.
+  let real: string;
+  try { real = await realpath(full); } catch { return { ok: false, status: 404, error: "no such file" }; }
+  if (!inside(root, real)) return { ok: false, status: 403, error: "file path escapes the node output" };
   let handle;
   // O_NONBLOCK so a swapped-in FIFO cannot hang the open; fstat rejects anything but a regular file.
   try { handle = await open(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
@@ -69,7 +82,7 @@ export async function readArtifactFile(
   try {
     const fileStat = await handle.stat();
     if (!fileStat.isFile()) return { ok: false, status: 404, error: "no such file" };
-    if (!(await openedInside(root, handle.fd, full, fileStat)))
+    if (!(await openedInside(root, handle.fd, real, fileStat)))
       return { ok: false, status: 403, error: "file path escapes the node output" };
     if (fileStat.size > ARTIFACT_MAX_BYTES) return { ok: false, status: 413, error: `the file is too large (max ${ARTIFACT_MAX_BYTES / 1024 / 1024} MB)` };
     const chunks: Buffer[] = [];

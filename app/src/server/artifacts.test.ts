@@ -1,9 +1,10 @@
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { constants, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { open, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { createApp } from "./app.ts";
-import { ARTIFACT_MAX_BYTES } from "./artifacts.ts";
+import { ARTIFACT_MAX_BYTES, openedInsideFallback } from "./artifacts.ts";
 import type { Engine } from "./engine/engine.ts";
 import { projectId } from "./engine/paths.ts";
 
@@ -84,7 +85,7 @@ describe("node output artifact endpoint", () => {
     mkdirSync(join(project, "node_modules", "pkg"), { recursive: true });
     writeFileSync(join(project, "node_modules", "pkg", "index.md"), "dep");
     const app = createApp({ projectDir: project, engine: engine(project, "host") });
-    for (const suffix of [".graph/g/graph.json", ".git/config", "node_modules/pkg/index.md"]) {
+    for (const suffix of [".graph/g/graph.json", ".git/config", "node_modules/pkg/index.md", ".GIT/config", ".Graph/g/graph.json"]) {
       expect((await app.request(`${base()}/${suffix}`)).status, suffix).toBe(403);
     }
   });
@@ -114,6 +115,25 @@ describe("node output artifact endpoint", () => {
     expect((await app.request(`${base()}/%2Fetc%2Fpasswd`)).status).toBe(400);
     expect((await app.request(`${base()}/out/note.md%00.md`)).status).toBe(400);
     expect((await app.request(`${base()}/linkdir/secret.md`)).status).toBe(403);
+  });
+
+  it("non-Linux fallback rejects an intermediate symlink and an inode swap", async () => {
+    symlinkSync(outside, join(lane, "linkdir"));
+    const root = await realpath(lane);
+    const insideHandle = await open(join(lane, "out", "note.md"), constants.O_RDONLY);
+    const outsideHandle = await open(join(outside, "secret.md"), constants.O_RDONLY);
+    try {
+      const insideStat = await insideHandle.stat();
+      const outsideStat = await outsideHandle.stat();
+      // Static intermediate symlink: the realpath is outside root even though dev/ino match.
+      expect(await openedInsideFallback(root, await realpath(join(lane, "linkdir", "secret.md")), outsideStat)).toBe(false);
+      // Swap-back race: the opened inode is no longer the one the path names.
+      expect(await openedInsideFallback(root, join(lane, "out", "note.md"), outsideStat)).toBe(false);
+      expect(await openedInsideFallback(root, join(lane, "out", "note.md"), insideStat)).toBe(true);
+    } finally {
+      await insideHandle.close();
+      await outsideHandle.close();
+    }
   });
 
   it("rejects a valid but undeclared path", async () => {

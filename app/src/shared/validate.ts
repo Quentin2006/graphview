@@ -586,6 +586,10 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
         errors.push(`${w}: mounts are only allowed on agent and join nodes (kind is "${kindId}")`);
       if (n.egress !== undefined && kind !== "agent" && kind !== "join")
         errors.push(`${w}: egress is only allowed on agent and join nodes (kind is "${kind}")`);
+      if (n.when !== undefined) {
+        if (n.when !== "settled") errors.push(`${w}: when must be "settled"`);
+        if (kind !== "agent") errors.push(`${w}: when is only allowed on agent nodes (kind is "${kindId}")`);
+      }
       if (n.egress !== undefined && n.isolation === "host" && isObj(n.egress) && n.egress.mode !== undefined && n.egress.mode !== "open")
         errors.push(`${w}: egress is only enforceable in containers; remove it or use container isolation`);
       if (n.skills !== undefined) {
@@ -690,6 +694,8 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
           errors.push(`edges[${i}]: fork must be a boolean`);
         if (e.route !== undefined && typeof e.route !== "string")
           errors.push(`edge ${e.from} → ${e.to}: route must be a string`);
+        if (e.on !== undefined && e.on !== "failure")
+          errors.push(`edge ${e.from} → ${e.to}: on must be "failure"`);
         for (const f of REMOVED_ROUTE_FIELDS)
           if ((e as Record<string, unknown>)[f] !== undefined)
             errors.push(`edge ${e.from} → ${e.to}: "${f}" was removed: ${REMOVED_HINT}`);
@@ -730,7 +736,7 @@ function validateGraphBase(input: unknown, opts: ValidateOptions = {}): Validati
     ids.add(n.id);
   }
 
-  // duplicate edges (a repeated dependency is never meaningful)
+  // duplicate edges (a repeated dependency is never meaningful; one edge per node pair)
   const seenEdges = new Set<string>();
   for (const e of g.edges) {
     const key = JSON.stringify([e.from, e.to]);
@@ -738,11 +744,19 @@ function validateGraphBase(input: unknown, opts: ValidateOptions = {}): Validati
     seenEdges.add(key);
   }
 
-  // dangling edges
+  // dangling edges and failure-edge shape
+  const CAN_FAIL = new Set<NodeKind>(["agent", "condition", "join", "milestone", "subgraph"]);
   for (const e of g.edges) {
     if (!ids.has(e.from)) errors.push(`edge ${e.from} → ${e.to}: unknown node "${e.from}"`);
     if (!ids.has(e.to)) errors.push(`edge ${e.from} → ${e.to}: unknown node "${e.to}"`);
     if (e.from === e.to) errors.push(`edge ${e.from} → ${e.to}: a node cannot depend on itself`);
+    if (e.on === "failure") {
+      if (e.route !== undefined) errors.push(`edge ${e.from} → ${e.to}: a failure edge cannot carry a route`);
+      if (e.fork === true) errors.push(`edge ${e.from} → ${e.to}: a failure edge cannot be a fork edge`);
+      const source = g.nodes.find((n) => n.id === e.from);
+      if (source && !CAN_FAIL.has(baseKind(source, kinds)))
+        errors.push(`edge ${e.from} → ${e.to}: kind "${nodeKind(source)}" cannot fail, so it needs no failure edge`);
+    }
   }
   if (errors.length) return { ok: false, errors };
 
@@ -781,6 +795,9 @@ function validateGraphBase(input: unknown, opts: ValidateOptions = {}): Validati
   const parents = new Map<string, string[]>(g.nodes.map((n) => [n.id, []]));
   for (const e of fwd) parents.get(e.to)!.push(e.from);
   const byId = new Map<string, GraphNode>(g.nodes.map((n) => [n.id, n]));
+  for (const n of g.nodes)
+    if (n.when === "settled" && !parents.get(n.id)!.length)
+      errors.push(`node "${n.id}": a settled collector needs at least one incoming edge`);
   for (const e of back) {
     if (nodeKind(byId.get(e.from)!) === "subgraph" || nodeKind(byId.get(e.to)!) === "subgraph")
       errors.push(`edge ${e.from} → ${e.to}: a back edge may not start or end on a subgraph node`);
@@ -814,6 +831,7 @@ function validateGraphBase(input: unknown, opts: ValidateOptions = {}): Validati
     const routesAllowed = kindCapabilities(c, kinds).routes;
     for (const e of edgesFrom.get(c.id)!) {
       if (e.fork === true) errors.push(`edge ${e.from} → ${e.to}: an edge leaving a condition may not be a fork edge`);
+      if (e.on === "failure") continue; // a failed condition takes its failure edges: no route is chosen
       if (e.route !== undefined && !routesAllowed)
         errors.push(`edge ${e.from} → ${e.to}: kind "${nodeKind(c)}" does not allow routes`);
       if (e.route === undefined) errors.push(`edge ${e.from} → ${e.to}: an edge leaving condition "${c.id}" must have a route`);
@@ -1486,6 +1504,7 @@ export function validatePart(
     const names = new Set((c.condition?.routes ?? []).map((r) => r.name));
     for (const e of edgesFrom.get(c.id)!) {
       if (e.fork === true) errors.push(`edge ${e.from} → ${e.to}: an edge leaving a condition may not be a fork edge`);
+      if (e.on === "failure") continue;
       if (e.route === undefined) errors.push(`edge ${e.from} → ${e.to}: an edge leaving condition "${c.id}" must have a route`);
       else if (!names.has(e.route)) errors.push(`edge ${e.from} → ${e.to}: route "${e.route}" is not one of condition "${c.id}"'s routes; declared routes: ${[...names].join(", ")}`);
     }

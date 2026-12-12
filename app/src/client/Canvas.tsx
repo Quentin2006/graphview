@@ -44,6 +44,8 @@ interface EdgeData extends Record<string, unknown> {
   labelX?: number; labelY?: number;
   /** Visual state of a route edge after the condition chose a route. */
   routeState?: "chosen" | "not-chosen" | "pending";
+  /** Failure edge: live only when the source failed. */
+  failure?: boolean;
 }
 
 /** SVG viewbox height for shaped outlines; preserveAspectRatio=none maps it to the real card height. */
@@ -141,7 +143,8 @@ function GEdge({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPosit
     ? edgeStroke(d.fork, d.hot)
     : routeEdgeStyle(d.routeState ?? "pending", d.hot, d.fork);
   const routeDim = d.routeState === "not-chosen";
-  const plainLabel = !d.hot && !d.fork && d.route === undefined && d.shape !== "loop" && !(d.diffStatus && d.diffStatus !== "unchanged");
+  const failure = d.failure === true && !d.hot;
+  const plainLabel = !d.hot && !d.fork && !d.failure && d.route === undefined && d.shape !== "loop" && !(d.diffStatus && d.diffStatus !== "unchanged");
   const diffColors: Record<DiffStatus, string> = {
     added: "var(--add)", removed: "var(--del)", changed: "var(--attention)", unchanged: "var(--edge)",
   };
@@ -149,9 +152,10 @@ function GEdge({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPosit
   // Pending routes read solid accent at rest (Canvas override; kinds.ts untouched,
   // hot/selection and diff states keep precedence). Loops are amber dashed.
   const pendingRoute = d.route !== undefined && d.routeState === "pending" && !d.hot && !diffStroke;
-  const stroke = diffStroke ?? (d.shape === "loop" ? "var(--attention)" : pendingRoute ? "var(--accent)" : style.stroke);
-  const width = diffStroke || d.shape === "loop" ? 1.8 : pendingRoute ? 1.5 : style.width;
+  const stroke = diffStroke ?? (d.shape === "loop" ? "var(--attention)" : failure ? "var(--attention)" : pendingRoute ? "var(--accent)" : style.stroke);
+  const width = diffStroke || d.shape === "loop" ? 1.8 : failure ? 1.5 : pendingRoute ? 1.5 : style.width;
   const dash = d.shape === "loop" && !diffStroke ? "5 4"
+    : failure ? "5 4"
     : pendingRoute ? undefined
     : (d.dashed || d.diffStatus === "removed") ? "4 4" : undefined;
   const opacity = d.diffStatus === "unchanged" ? 0.45 : "opacity" in style ? style.opacity : 1;
@@ -170,6 +174,7 @@ function GEdge({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPosit
       {d.showLabel !== false && (d.loopLabel || d.route !== undefined || d.label) && (
         <EdgeLabelRenderer>
           <div className={"elabel" + (plainLabel ? " plain" : "") + (d.hot ? " hot" : "") + (d.fork && !d.hot ? " fork" : "")
+            + (d.failure ? " failure" : "")
             + (d.route !== undefined ? " route" : "") + (d.routeState === "chosen" ? " chosen" : "") + (routeDim ? " dim" : "")
             + (d.shape === "loop" ? " loop" : "")
             + (d.diffStatus ? " diff-" + d.diffStatus : "")}
@@ -690,9 +695,9 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
     const fromRect = rectById.get(e.from), toRect = rectById.get(e.to);
     const anchor = labelAnchors.get(e) ?? null;
     return {
-      id: `${e.from}->${e.to}`, source: e.from, target: e.to, type: "g",
+      id: `${e.from}->${e.to}${e.on === "failure" ? ":failure" : ""}`, source: e.from, target: e.to, type: "g",
       data: { label: e.label ?? "", showLabel, dashed: !inDiff && status(e.from) !== "done", hot: isSel,
-        fork: e.fork === true, shape: edgeShape(e, shown, loopIndex !== undefined),
+        fork: e.fork === true, failure: e.on === "failure", shape: edgeShape(e, shown, loopIndex !== undefined),
         loopX: loopIndex === undefined ? undefined : loopChannelX(effRightEdge, loopIndex),
         loopFromX: loopIndex === undefined || !fromRect ? undefined : fromRect.x + NODE_W,
         loopFromY: loopIndex === undefined || !fromRect ? undefined : fromRect.y + fromRect.h / 2,

@@ -96,8 +96,8 @@ export function EdgeChanges({ edges }: { edges: EdgeDiff[] }) {
     <li key={e.key} className={e.status}>
       <span className="pdiff-estatus">{e.status === "added" ? "+" : e.status === "removed" ? "−" : "~"}</span>
       <code>{e.key}</code>
-      {e.status !== "added" && <span className="pdiff-edge-label">before: {e.before?.label ?? "—"}{e.before?.fork ? " (fork)" : ""}{e.before?.route ? ` (route: ${e.before.route})` : ""}</span>}
-      {e.status !== "removed" && <span className="pdiff-edge-label">after: {e.after?.label ?? "—"}{e.after?.fork ? " (fork)" : ""}{e.after?.route ? ` (route: ${e.after.route})` : ""}</span>}
+      {e.status !== "added" && <span className="pdiff-edge-label">before: {e.before?.label ?? "—"}{e.before?.fork ? " (fork)" : ""}{e.before?.on === "failure" ? " (on failure)" : ""}{e.before?.route ? ` (route: ${e.before.route})` : ""}</span>}
+      {e.status !== "removed" && <span className="pdiff-edge-label">after: {e.after?.label ?? "—"}{e.after?.fork ? " (fork)" : ""}{e.after?.on === "failure" ? " (on failure)" : ""}{e.after?.route ? ` (route: ${e.after.route})` : ""}</span>}
     </li>
   ))}</ul>;
 }

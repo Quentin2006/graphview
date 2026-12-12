@@ -183,7 +183,7 @@ export function diffGraph(before: Graph | null, after: Graph): GraphDiff {
     const key = edgeKey(e);
     const prev = oldEdges.get(key);
     if (!prev) edges.push({ key, status: "added", after: e });
-    else if (prev.label !== e.label || Boolean(prev.fork) !== Boolean(e.fork) || prev.route !== e.route) edges.push({ key, status: "changed", before: prev, after: e });
+    else if (prev.label !== e.label || Boolean(prev.fork) !== Boolean(e.fork) || prev.route !== e.route || prev.on !== e.on) edges.push({ key, status: "changed", before: prev, after: e });
     else edges.push({ key, status: "unchanged", before: prev, after: e });
   }
   if (hasBefore) {
@@ -266,7 +266,7 @@ export function diffSummaryLines(d: GraphDiff): string[] {
   // edges are a removal plus an addition, listed all additions before all removals.
   const readable = (e: EdgeDiff, side: "before" | "after"): string => {
     const edge = e[side]!;
-    return `${e.key}: ${edge.label}${edge.route ? ` (route: ${edge.route})` : ""}`;
+    return `${e.key}: ${edge.label}${edge.on === "failure" ? " (on failure)" : ""}${edge.route ? ` (route: ${edge.route})` : ""}`;
   };
   for (const e of d.edges) if (e.status === "added" || e.status === "changed") lines.push(`+ edge ${readable(e, "after")}`);
   for (const e of d.edges) if (e.status === "removed" || e.status === "changed") lines.push(`- edge ${readable(e, "before")}`);

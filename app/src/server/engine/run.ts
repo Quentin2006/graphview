@@ -49,7 +49,7 @@ import {
 import { branchRoots, branchChanges, emptyJoinState, groupForJoin, joinInstructions, joinSummary, mergeBranch, pickerFirstMessage, resolverFirstMessage, type JoinState } from "./join.ts";
 import { escalationText, graphPrBody, graphPrInstructions, graphPrMessage, reviewSnapshot, REVIEW_ESCALATE_AFTER, type ReviewHistoryEntry, type ReviewSnapshot } from "./milestone.ts";
 import { addWorktree, gitInfo, linkDeps, removeWorktree, snapshot, unlinkDeps } from "./worktree.ts";
-import { reopenSkipped, routeNames, routeInstructions, routingPass } from "./condition.ts";
+import { edgeSettled, edgeTaken, reopenSkipped, routeNames, routeInstructions, routingPass } from "./condition.ts";
 import {
   attachLaneClone, commitAll, createCheckpointCommit, deleteGraphBranches, fetchToHost,
   ensureGraphBranchAt, mergeInLane, mergeIntoTarget, preserveRef, pruneRunRefs, rewindLane, stashLane, syncRemoteBranch, systemGitRunner, type GitRunner,
@@ -1464,9 +1464,12 @@ export function milestoneResolverInstructions(node: GraphNode, dir: string, refs
 }
 
 /** The node's first message: its input contract, upstream summaries, and repair notes on a retry. */
-export function nodeFirstMessage(graph: Graph, node: GraphNode, upstreamSummaries: string[], attempt: number, notes?: string, skippedUpstream: string[] = []): string {
+export function nodeFirstMessage(graph: Graph, node: GraphNode, upstreamSummaries: string[], attempt: number, notes?: string, skippedUpstream: string[] = [], outcomes: string[] = []): string {
   const skippedNote = skippedUpstream.length
-    ? `\n\n# Skipped upstream nodes\nThe following upstream nodes were skipped because their route did not run: ${skippedUpstream.join(", ")}. Their declared files may be missing. Continue without them and do not fail just because they are absent.`
+    ? `\n\n# Skipped upstream nodes\nThe following upstream nodes were skipped because an upstream path did not run: ${skippedUpstream.join(", ")}. Their declared files may be missing. Continue without them and do not fail just because they are absent.`
+    : "";
+  const outcomesNote = outcomes.length
+    ? `\n\n# Parent outcomes\n${outcomes.join("\n")}`
     : "";
   const byId = new Map(graph.nodes.map((n) => [n.id, n]));
   const neighbor = (edge: GraphEdge, otherId: string): string => {
@@ -1495,7 +1498,7 @@ ${plan}
 ${node.input.files.length ? node.input.files.map((f) => `- ${f}`).join("\n") : "- (none: work from the repository and your instructions)"}
 
 # Upstream handoffs
-${upstreamSummaries.length ? upstreamSummaries.join("\n\n") : "- (none: you have no upstream nodes)"}
+${upstreamSummaries.length ? upstreamSummaries.join("\n\n") : "- (none: you have no upstream nodes)"}${outcomesNote}
 
 # Your output contract
 ${node.output.files.map((f) => `- ${f}`).join("\n")}
@@ -3946,22 +3949,30 @@ export function createRunEngine(opts: RunEngineOptions): {
     return ref;
   }
 
-  /** Handoff text of every DONE upstream node. Skipped parents are named separately in the first message. */
-  async function upstreamHandoffs(graph: Graph, nodeId: string): Promise<{ handoffs: string[]; skipped: string[] }> {
+  /** Handoff text of every DONE upstream node. Skipped parents and settled/failure outcomes are named separately. */
+  async function upstreamHandoffs(graph: Graph, nodeId: string): Promise<{ handoffs: string[]; skipped: string[]; outcomes: string[] }> {
     const docNow = await readRun(graph.name);
-    const upstream = withoutBackEdges(graph).edges.filter((e) => e.to === nodeId)
-      .filter((e) => e.route === undefined || docNow?.nodes[e.from]?.route === e.route || docNow?.nodes[e.from]?.status === "skipped")
-      .map((e) => nodeOf(graph, e.from)!).filter(Boolean);
+    const collector = nodeOf(graph, nodeId)?.when === "settled";
     const handoffs: string[] = [];
     const skipped: string[] = [];
-    for (const u of upstream) {
-      const status = docNow?.nodes[u.id]?.status ?? "waiting";
+    const outcomes: string[] = [];
+    for (const e of withoutBackEdges(graph).edges.filter((e) => e.to === nodeId)) {
+      const u = nodeOf(graph, e.from);
+      if (!u) continue;
+      const r = docNow?.nodes[u.id];
+      const status = r?.status ?? "waiting";
+      const routeMatches = e.route === undefined || r?.route === e.route;
       if (status === "done") {
-        const r = docNow?.nodes[u.id];
-        handoffs.push(`- Node "${u.id}" (${u.title})\n  summary: ${r?.summary ?? "(none)"}\n  files: ${(r?.outputFiles ?? u.output.files).join(", ")}`);
-      } else if (status === "skipped") skipped.push(`${u.id} (${u.title})`);
+        if (routeMatches) handoffs.push(`- Node "${u.id}" (${u.title})\n  summary: ${r?.summary ?? "(none)"}\n  files: ${(r?.outputFiles ?? u.output.files).join(", ")}`);
+        else if (collector) outcomes.push(`- Node "${u.id}" (${u.title}): done, but route "${e.route}" was not taken`);
+      } else if (status === "skipped") {
+        skipped.push(`${u.id} (${u.title})`);
+        if (collector) outcomes.push(`- Node "${u.id}" (${u.title}): skipped`);
+      } else if (status === "failed" && (collector || e.on === "failure")) {
+        outcomes.push(`- Node "${u.id}" (${u.title}): failed${r?.failure ? ` — ${r.failure}` : ""}`);
+      }
     }
-    return { handoffs, skipped };
+    return { handoffs, skipped, outcomes };
   }
 
   /**
@@ -4261,7 +4272,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     const handoffs = await upstreamHandoffs(graph, nodeId);
     let firstMessage = !created && rec.conversationStarted && convId !== null && !rec.freshNext
       ? resumedMessage
-      : (opts.firstMessage ?? nodeFirstMessage(graph, node, handoffs.handoffs, rec.seq, rec.nextNotes ?? undefined, handoffs.skipped));
+      : (opts.firstMessage ?? nodeFirstMessage(graph, node, handoffs.handoffs, rec.seq, rec.nextNotes ?? undefined, handoffs.skipped, handoffs.outcomes));
     if ((created || !rec.conversationStarted) && opts.firstMessage && rec.nextNotes && !firstMessage.includes(rec.nextNotes)) firstMessage += `\n\n${rec.nextNotes}`;
     if (rec.loopNote) firstMessage += `\n\n${rec.loopNote}\n\n# Fresh upstream handoffs\n${handoffs.handoffs.join("\n") || "(none)"}`;
     const conv = await harness.conversation(convId as never, ctx);
@@ -4771,11 +4782,12 @@ Do the work now.`;
     const node = graph && nodeOf(graph, nodeId);
     const rec = (await readRun(name))?.nodes[nodeId];
     if (!graph || !node?.condition || !rec) return;
-    const { handoffs, skipped } = await upstreamHandoffs(graph, nodeId);
+    const { handoffs, skipped, outcomes } = await upstreamHandoffs(graph, nodeId);
     const message = `Condition "${nodeId}" — ${node.title} — of graph "${name}".\n` +
       `# Input files\n${node.input.files.join("\n") || "(none declared)"}\n\n` +
       `# Upstream handoffs\n${handoffs.join("\n") || "(none)"}\n` +
       (skipped.length ? `Skipped: ${skipped.join(", ")}\n` : "") +
+      (outcomes.length ? `# Parent outcomes\n${outcomes.join("\n")}\n` : "") +
       "Inspect the current evidence and finish with submit_route(route, reason).";
     await startConversation(name, nodeId, runTaskId, {
       tools: [confinedReadTool, submitRoute], firstMessage: message, resumeMessage: message,
@@ -5560,10 +5572,9 @@ Do the work now.`;
           }
           const incoming = forwardIncoming.get(node.id) ?? [];
           if (incoming.length) {
-            const allSettled = incoming.every((e) => ["done", "skipped"].includes(liveStatusOf(e.from)) || deadSources.has(e.from));
-            const anyLive = incoming.some((e) =>
-              liveStatusOf(e.from) === "done" && (e.route === undefined || (afterFails.nodes[e.from]?.route ?? null) === e.route));
-            if (!allSettled || !anyLive) continue;
+            const allSettled = incoming.every((e) => edgeSettled(liveStatusOf(e.from)));
+            const anyTaken = incoming.some((e) => edgeTaken(e, liveStatusOf(e.from), afterFails.nodes[e.from]?.route ?? undefined));
+            if (!allSettled || (node.when !== "settled" && !anyTaken)) continue;
           }
           // Legacy test worktrees are prepared lazily by the scheduler.
           if (legacyHostTests()) {
@@ -5654,8 +5665,15 @@ Do the work now.`;
           return;
         }
         const nowStatus = (id: string): NodeStatus => now?.nodes[id]?.status ?? "waiting";
-        const hasRunnable = waiting.some((n) => !now?.nodes[n.id]?.stopped && (nodeKind(n) !== "milestone" || !now || milestoneReady(graph, n.id, nowStatus, milestoneReachByNode)) &&
-          (forwardIncoming.get(n.id) ?? []).every((e) => ["done", "skipped"].includes(nowStatus(e.from)) || deadSources.has(e.from)));
+        const runnable = (n: GraphNode): boolean => {
+          if (now?.nodes[n.id]?.stopped) return false;
+          if (nodeKind(n) === "milestone" && now && !milestoneReady(graph, n.id, nowStatus, milestoneReachByNode)) return false;
+          const incoming = forwardIncoming.get(n.id) ?? [];
+          if (!incoming.length) return true;
+          if (!incoming.every((e) => edgeSettled(nowStatus(e.from)))) return false;
+          return n.when === "settled" || incoming.some((e) => edgeTaken(e, nowStatus(e.from), now?.nodes[e.from]?.route ?? undefined));
+        };
+        const hasRunnable = waiting.some(runnable);
         if (allRunning.length === 0 && !hasRunnable) {
           const allDone = graph.nodes.every((n) => ["done", "skipped"].includes(now?.nodes[n.id]?.status ?? "waiting"));
           let completed = false;

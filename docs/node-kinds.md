@@ -33,6 +33,7 @@ A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate
 | `isolation` | `"host"\|"container"` | no | **Agent nodes only**; default `"container"` |
 | `mounts` | `NodeMount[]` | no | **Agent and join nodes only**; host-path binds for container mode; see NodeMount below |
 | `egress` | `Egress` | no | Network policy: `{ "mode": "open" }` (default), `{ "mode": "offline" }`, or `{ "mode": "allowlist", "hosts": string[], "why": string }` (1–20 hosts). Agent and join nodes only; a non-open policy requires container isolation. A lane takes the most restrictive policy of its nodes: offline if any node is offline, else the union of allowlist hosts, else open. Hosts are `host`, `host:port`, `*.host` or `*.host:port` (no scheme, path, IP literal or localhost; no duplicates after normalisation). |
+| `when` | `"settled"` | no | **Agent nodes only.** Collector mode: runs once every parent settles (done, skipped or failed), instead of only when a live edge reaches it. Each parent's outcome is listed in its first message. Requires at least one incoming edge. |
 
 **Removed fields (new proposals rejected):** `command`, `timeoutSec`, `exitCodes`, `match`, `review`, `maxAttempts`, `parallelCap`, `milestone.approve`, `milestone.scope`.
 
@@ -96,12 +97,13 @@ Reviews the completed graph branch against the base, then opens/updates the grap
 ### Edges
 
 ```jsonc
-{ "from": string, "to": string, "label": string, "fork": boolean?, "route": string? }
+{ "from": string, "to": string, "label": string, "fork": boolean?, "route": string?, "on": "failure"? }
 ```
 - `label` is a required string (may be `""`); validation rejects a missing or non-string `label`, and neither `loadGraph` nor graphdiff defaults one in — do not rely on omission being filled.
 - Plain edges: sequential or converging paths.
 - Fork edges: create diverging lanes; paired with a join.
 - Route edges: leave a condition; `route` must match a name in that condition's spec.
+- Failure edges: `on: "failure"` makes the edge live only when the source node **failed**. A failure edge cannot carry a `route` or be a `fork` edge. One edge per node pair, as for any edge.
 - Cycles allowed only when a condition's route edge points back to an ancestor inside the same fork scope (§3).
 
 ---
@@ -123,7 +125,7 @@ Canvas: agents = rounded rect, conditions = hexagon, joins = funnel, milestones 
 
 ### Routing pass
 
-At every scheduler tick: edge is **live** when source is `done` and either has no `route` or chosen route matches edge's `route`. A condition whose chosen route has no matching edge ends that path and completes normally (no node starts via that route); its lane — including upstream nodes' commits — is published to the graph branch so the work is not stranded on the lane branch. A failed condition's lane is published the same way. Nodes reachable only via unchosen routes become `skipped`. Nodes whose every incoming path is dead also become `skipped`.
+At every scheduler tick: a success edge is **live** when source is `done` and either has no `route` or chosen route matches edge's `route`; a failure edge is **live** when source is `failed`. A condition whose chosen route has no matching edge ends that path and completes normally (no node starts via that route); its lane — including upstream nodes' commits — is published to the graph branch so the work is not stranded on the lane branch. A failed condition's lane is published the same way. Nodes reachable only via unchosen routes become `skipped`. Nodes whose every incoming path is dead also become `skipped`. A `when: "settled"` collector is never skipped by this pass: once every parent is done, skipped or failed it starts and receives each parent's outcome.
 
 ### Loop rules
 

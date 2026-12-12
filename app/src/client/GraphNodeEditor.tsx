@@ -359,9 +359,14 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
         </select>
         <input className="txt" aria-label="Edge label" placeholder="label" value={e.label}
           onChange={(ev) => editEdge(i, { label: ev.target.value })} />
-        <label className="edge-fork"><input type="checkbox" checked={e.fork ?? false} disabled={isCond}
+        <label className="edge-fork"><input type="checkbox" checked={e.fork ?? false} disabled={isCond || e.on === "failure"}
           onChange={(ev) => editEdge(i, { fork: ev.target.checked ? true : undefined })} />Fork</label>
-        {isCond && (
+        <select aria-label="Edge outcome" value={e.on ?? ""}
+          onChange={(ev) => editEdge(i, ev.target.value === "failure" ? { on: "failure", fork: undefined, route: undefined } : { on: undefined })}>
+          <option value="">On success</option>
+          <option value="failure">On failure</option>
+        </select>
+        {isCond && e.on !== "failure" && (
           <select aria-label="Route" value={e.route ?? ""}
             onChange={(ev) => editEdge(i, { route: ev.target.value || undefined })}>
             <option value="">(no route)</option>

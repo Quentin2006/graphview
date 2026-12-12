@@ -12,19 +12,30 @@ export interface EdgeState {
   live: boolean;
 }
 
+/** A parent's outcome is settled once it can never change without a retry. */
+export function edgeSettled(status: NodeStatus | undefined): boolean {
+  return status === "done" || status === "skipped" || status === "failed";
+}
+
+/** Whether an edge carries a run: a success edge from a done source (route matching), or a failure edge from a failed source. */
+export function edgeTaken(edge: GraphEdge, status: NodeStatus | undefined, route: string | undefined): boolean {
+  if (status === "failed") return edge.on === "failure";
+  return status === "done" && edge.on !== "failure" && (edge.route === undefined || route === edge.route);
+}
+
 /**
  * Decide whether each edge is live, from the source node's durable status and chosen route.
- * - an edge is LIVE when its source is done and it has no route, or that route was chosen;
+ * - a success edge is LIVE when its source is done and it has no route, or that route was chosen;
+ * - a failure edge is LIVE when its source failed;
  * - an edge is DEAD when its source is skipped, it is a route edge whose route was not chosen, or the source
- *   is a failed condition (no route could be chosen);
- * - edges whose source is waiting/running/otherwise failed are pending: neither live nor dead.
+ *   is a failed condition (no route could be chosen) and the edge is not a failure edge;
+ * - edges whose source is waiting/running/otherwise held are pending: neither live nor dead.
  * A skipped source's chosen route is ignored: every edge leaving it is dead.
  */
 export function edgeStates(graph: Graph, statuses: Statuses, routes: Record<string, string | undefined>, deadSources: ReadonlySet<string> = new Set()): EdgeState[] {
   return graph.edges.map((edge) => {
     const status = statuses[edge.from] ?? "waiting";
-    const live = status === "done" && !deadSources.has(edge.from) &&
-      (edge.route === undefined || routes[edge.from] === edge.route);
+    const live = edgeTaken(edge, status, routes[edge.from]) && !(status === "done" && deadSources.has(edge.from));
     return { edge, live };
   });
 }
@@ -37,13 +48,14 @@ export function routingPass(graph: Graph, statuses: Statuses, routes: Record<str
     parents.push(state);
     incoming.set(state.edge.to, parents);
   }
+  const byId = new Map(graph.nodes.map((n) => [n.id, n]));
   const dead = new Set(deadSources);
-  const settled = (id: string) => statuses[id] === "done" || statuses[id] === "skipped" || dead.has(id);
+  const settled = (id: string) => edgeSettled(statuses[id]) || dead.has(id);
   const skip: string[] = [];
   for (let changed = true; changed;) {
     changed = false;
     for (const [id, parents] of incoming) {
-      if (statuses[id] !== "waiting" || dead.has(id)) continue;
+      if (statuses[id] !== "waiting" || dead.has(id) || byId.get(id)?.when === "settled") continue;
       if (parents.every(({ edge, live }) => settled(edge.from) && !live)) {
         dead.add(id);
         skip.push(id);

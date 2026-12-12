@@ -31,6 +31,7 @@ import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, se
 import { pushEventUrl, pushEventActions, type PushEvent } from "../../shared/push.ts";
 import type { NodeOrigin, RunLineage } from "../../shared/lineage.ts";
 import { selectSeedSet, seededOutputsCovered, type SeedNodeRecord } from "./lineage.ts";
+import type { StorageMaintenanceGate } from "./sqlite-housekeeping.ts";
 
 export { sendNotifyWebhook, drainNotifyWebhooksForTests, clipNotifyText, type NotifyWebhookPayload } from "../push.ts";
 import type { CredentialStore, Models } from "@earendil-works/pi-ai";
@@ -1178,6 +1179,8 @@ export interface RunEngineOptions {
   notifier?: ServerNotifier;
   /** Hook-dedup entries kept per graph; tests lower it to exercise eviction. Defaults to 1000. */
   hookFiredPerGraph?: number;
+  /** Shared with storage maintenance: run starts hold a start lease so VACUUM never overlaps a starting run. */
+  storageGate?: StorageMaintenanceGate;
 }
 
 /** What the Architect is told about a raise. */
@@ -5132,6 +5135,12 @@ Do the work now.`;
   }
 
   async function createRunTask(name: string): Promise<boolean> {
+    if (!opts.storageGate) return createRunTaskLocked(name);
+    const release = await opts.storageGate.acquireStart();
+    try { return await createRunTaskLocked(name); } finally { release(); }
+  }
+
+  async function createRunTaskLocked(name: string): Promise<boolean> {
     const created = await harness.commit(async (tx) => {
       const doc = await runDoc(tx, name);
       // A run that finished between the caller's check and this commit must not leave `finished`
@@ -5445,6 +5454,61 @@ Do the work now.`;
     if (latest) await retireRun(name, latest);
   }
 
+  async function startRunLocked(name: string): Promise<{ ok: true } | { ok: false; error: string }> {
+    forgetSidebarMiss(name);
+    const unrunnable = await unrunnableReason(name);
+    if (unrunnable) return { ok: false, error: unrunnable };
+    const pendingCleanup = (await readRun(name))?.cleanup;
+    if (pendingCleanup)
+      return { ok: false, error: `the graph is still finishing a ${pendingCleanup.kind} cleanup; restart the server to complete it` };
+    // Reopen is the only way out of `finished`: starting would leave finishedAt/previousStatus behind.
+    if ((await readRun(name))?.status === "finished") return { ok: false, error: FINISHED_START_ERROR };
+    const graphForGit = await readGraph(name);
+    if (graphForGit) {
+      const unsafe = unsafeGraphMount(graphForGit);
+      if (unsafe) return { ok: false, error: `This graph declares an unsafe mount (${unsafe}); fix it in the graph before running.` };
+      if (legacyHostTests()) {
+        // Historical test mode: plain folders without git, no containers, no setup.
+        const git = await legacyRequireGit(graphForGit, projectDir);
+        if (!git.ok) return git;
+      } else {
+        const baseRef = await gitRunner(["symbolic-ref", "--quiet", "--short", "HEAD"], projectDir);
+        // A milestone needs a named base branch (milestoneRefs rejects "HEAD" forever, and baseBranch is
+        // persisted with ??= below): refuse a detached-HEAD start rather than storing "HEAD". A graph that
+        // already started from a named branch keeps its persisted base and may resume from any HEAD.
+        const savedBase = (await readRun(name))?.baseBranch;
+        if (graphForGit.nodes.some((n) => nodeKind(n) === "milestone") && !(savedBase && savedBase !== "HEAD")
+          && (!baseRef.ok || !baseRef.stdout.trim()))
+          return { ok: false, error: "This graph has a milestone, which needs a named base branch, but the project is on a detached HEAD. Check out a branch (such as main) and start the graph again." };
+        const setup = await setupGraph({ graph: graphForGit, projectDir, dataDir, gitRunner, podmanRunner });
+        if (!setup.ok) return { ok: false, error: setup.error };
+        const baseHead = await gitRunner(["rev-parse", "HEAD"], projectDir);
+        await harness.commit(async (tx) => {
+          const d = await runDoc(tx, name);
+          d.graphBranch = setup.branch;
+          d.baseCommit ??= baseHead.ok ? baseHead.stdout.trim() : setup.head;
+          if (setup.created || !d.graphStart) d.graphStart = setup.head;
+          d.baseBranch = d.baseBranch ?? (baseRef.ok ? baseRef.stdout.trim() || "HEAD" : "HEAD");
+          d.notes = [...new Set([...(d.notes ?? []), ...setup.notes])];
+        }, ctx);
+        // Cache handles for other lanes; the active lane is probed and started by dispatch.
+        for (const c of await listGraphviewContainers(podmanRunner).catch(() => [])) {
+          if (c.labels["graphview.graph"] !== name || !ownProject(c) || c.labels["graphview.server"] !== (opts.serverId ?? "graphview")) continue;
+          const lane = c.labels["graphview.lane"];
+          if (lane && !laneHandles.has(laneKey(name, lane))) {
+            const handle = await attachLaneContainer(c.name, podmanRunner).catch(() => null);
+            if (handle) laneHandles.set(laneKey(name, lane), handle);
+          }
+        }
+      }
+    }
+    const doc = await readRun(name);
+    if (doc?.runTaskId && (await taskState(doc.runTaskId)) === "live") return { ok: true };
+    await reconcileSubgraphDoc(name);
+    if (!(await createRunTask(name))) return { ok: false, error: FINISHED_START_ERROR };
+    return { ok: true };
+  }
+
   const api: RunApi = {
     setHarness(h: Harness): void {
       harness = h;
@@ -5536,58 +5600,9 @@ Do the work now.`;
     },
 
     async startRun(name) {
-      forgetSidebarMiss(name);
-      const unrunnable = await unrunnableReason(name);
-      if (unrunnable) return { ok: false, error: unrunnable };
-      const pendingCleanup = (await readRun(name))?.cleanup;
-      if (pendingCleanup)
-        return { ok: false, error: `the graph is still finishing a ${pendingCleanup.kind} cleanup; restart the server to complete it` };
-      // Reopen is the only way out of `finished`: starting would leave finishedAt/previousStatus behind.
-      if ((await readRun(name))?.status === "finished") return { ok: false, error: FINISHED_START_ERROR };
-      const graphForGit = await readGraph(name);
-      if (graphForGit) {
-        const unsafe = unsafeGraphMount(graphForGit);
-        if (unsafe) return { ok: false, error: `This graph declares an unsafe mount (${unsafe}); fix it in the graph before running.` };
-        if (legacyHostTests()) {
-          // Historical test mode: plain folders without git, no containers, no setup.
-          const git = await legacyRequireGit(graphForGit, projectDir);
-          if (!git.ok) return git;
-        } else {
-          const baseRef = await gitRunner(["symbolic-ref", "--quiet", "--short", "HEAD"], projectDir);
-          // A milestone needs a named base branch (milestoneRefs rejects "HEAD" forever, and baseBranch is
-          // persisted with ??= below): refuse a detached-HEAD start rather than storing "HEAD". A graph that
-          // already started from a named branch keeps its persisted base and may resume from any HEAD.
-          const savedBase = (await readRun(name))?.baseBranch;
-          if (graphForGit.nodes.some((n) => nodeKind(n) === "milestone") && !(savedBase && savedBase !== "HEAD")
-            && (!baseRef.ok || !baseRef.stdout.trim()))
-            return { ok: false, error: "This graph has a milestone, which needs a named base branch, but the project is on a detached HEAD. Check out a branch (such as main) and start the graph again." };
-          const setup = await setupGraph({ graph: graphForGit, projectDir, dataDir, gitRunner, podmanRunner });
-          if (!setup.ok) return { ok: false, error: setup.error };
-          const baseHead = await gitRunner(["rev-parse", "HEAD"], projectDir);
-          await harness.commit(async (tx) => {
-            const d = await runDoc(tx, name);
-            d.graphBranch = setup.branch;
-            d.baseCommit ??= baseHead.ok ? baseHead.stdout.trim() : setup.head;
-            if (setup.created || !d.graphStart) d.graphStart = setup.head;
-            d.baseBranch = d.baseBranch ?? (baseRef.ok ? baseRef.stdout.trim() || "HEAD" : "HEAD");
-            d.notes = [...new Set([...(d.notes ?? []), ...setup.notes])];
-          }, ctx);
-          // Cache handles for other lanes; the active lane is probed and started by dispatch.
-          for (const c of await listGraphviewContainers(podmanRunner).catch(() => [])) {
-            if (c.labels["graphview.graph"] !== name || !ownProject(c) || c.labels["graphview.server"] !== (opts.serverId ?? "graphview")) continue;
-            const lane = c.labels["graphview.lane"];
-            if (lane && !laneHandles.has(laneKey(name, lane))) {
-              const handle = await attachLaneContainer(c.name, podmanRunner).catch(() => null);
-              if (handle) laneHandles.set(laneKey(name, lane), handle);
-            }
-          }
-        }
-      }
-      const doc = await readRun(name);
-      if (doc?.runTaskId && (await taskState(doc.runTaskId)) === "live") return { ok: true };
-      await reconcileSubgraphDoc(name);
-      if (!(await createRunTask(name))) return { ok: false, error: FINISHED_START_ERROR };
-      return { ok: true };
+      if (!opts.storageGate) return startRunLocked(name);
+      const release = await opts.storageGate.acquireStart();
+      try { return await startRunLocked(name); } finally { release(); }
     },
 
     async pauseRun(name) {

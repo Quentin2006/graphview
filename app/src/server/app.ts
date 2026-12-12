@@ -373,20 +373,25 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       if (!engine) return c.json({ errors: ["storage maintenance requires the project engine"] }, 503);
       // VACUUM is synchronous. Keep it away from every running or paused graph in this project;
       // startup deliberately does only PRAGMA optimize because restored runs resume immediately.
-      for (const name of await graphNames()) {
-        let live: LiveRunState | null;
-        try { live = await engine.run.runView(name); }
-        catch { return c.json({ errors: ["could not verify project run state"] }, 503); }
-        if (live?.status === "running" || live?.status === "paused" ||
-          Object.values(live?.nodes ?? {}).some((node) => node.status === "running")) {
-          return c.json({ errors: ["storage maintenance is unavailable while a graph run is running or paused"] }, 409);
+      // Hold the shared maintenance lease across the check and VACUUM: startRun waits while it
+      // is held, so the idle check cannot be raced by a run starting in an await gap.
+      const release = engine.acquireStorageMaintenance ? await engine.acquireStorageMaintenance() : null;
+      try {
+        for (const name of await graphNames()) {
+          let live: LiveRunState | null;
+          try { live = await engine.run.runView(name); }
+          catch { return c.json({ errors: ["could not verify project run state"] }, 503); }
+          if (live?.status === "running" || live?.status === "paused" ||
+            Object.values(live?.nodes ?? {}).some((node) => node.status === "running")) {
+            return c.json({ errors: ["storage maintenance is unavailable while a graph run is running or paused"] }, 409);
+          }
         }
-      }
-      try { return c.json(await engine.maintainStorage()); }
-      catch (e) {
-        console.error(`[graphview] SQLite housekeeping failed: ${(e as Error).message ?? String(e)}`);
-        return c.json({ errors: ["SQLite housekeeping failed"] }, 500);
-      }
+        try { return c.json(await engine.maintainStorage()); }
+        catch (e) {
+          console.error(`[graphview] SQLite housekeeping failed: ${(e as Error).message ?? String(e)}`);
+          return c.json({ errors: ["SQLite housekeeping failed"] }, 500);
+        }
+      } finally { release?.(); }
     });
     mountProjectSkills(api, { projectDir, store: skills, engine });
     mountProjectLibrary(api, { projectDir, store: library });

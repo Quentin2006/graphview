@@ -27,7 +27,7 @@ import { readJson } from "../fsutil.ts";
 import type { Graph } from "../../shared/types.ts";
 import { loadGraph, NODE_ID_RE, ROUTE_NAME_RE } from "../../shared/validate.ts";
 import { formatModel, type ModelRef, type SettingsService } from "./settings.ts";
-import { maintainSqliteDatabase, maintainSqliteDatabaseOnStartup } from "./sqlite-housekeeping.ts";
+import { createStorageMaintenanceGate, maintainSqliteDatabase, maintainSqliteDatabaseOnStartup } from "./sqlite-housekeeping.ts";
 
 const ctx = BACKGROUND_CONTEXT;
 
@@ -75,6 +75,8 @@ export interface Engine {
   readonly dataDir: string;
   /** Compact this project's durable SQLite database; explicit requests bypass the startup throttle. */
   maintainStorage(): Promise<{ optimized: true; vacuumed: boolean; bytesBefore: number; bytesAfter: number }>;
+  /** Exclusive lease shared with run starts: hold across the idle re-check and maintainStorage so no run can start in between. */
+  acquireStorageMaintenance(): Promise<() => void>;
   createArchitect(opts: { graphName: string; model: ModelRef }): Promise<number>;
   /**
    * Switch an existing Architect conversation to another model (Pi Durable `configure({ model })`): the transcript
@@ -522,7 +524,9 @@ Do not write a chat reply for the user unless you need to say something that not
   const registry = createRegistry();
   // Phase 3: the scheduler task (registered under its own extension; it selects nothing) and the node tools.
   const architectExtension = defineExtension({ name: "graphview-architect", tools: [readTool, listTool, searchT, inspectTool, runCommandTool, proposeTool, pauseRunTool, resumeRunTool, editGraphTool, restartNodeTool, messageNodeTool, releaseNodeTool, notifyUserTool, listSkillsTool, loadSkillTool, proposeSkillTool, saveLibraryEntryTool, listLibraryTool, loadTemplateTool, loadPartTool] as any });
+  const storageGate = createStorageMaintenanceGate();
   const run = createRunEngine({
+    storageGate,
     projectDir: opts.projectDir,
     ...(opts.skills ? { skills: opts.skills } : {}),
     worktreeRoot: join(dataDir, "worktrees"),
@@ -611,6 +615,7 @@ Do not write a chat reply for the user unless you need to say something that not
   return {
     dataDir,
     maintainStorage: () => maintainSqliteDatabase(join(dataDir, "graphview.sqlite")),
+    acquireStorageMaintenance: () => storageGate.acquireMaintenance(),
     activeWatches: () => watches.size,
     run: run.api,
     async createArchitect({ graphName, model }) {

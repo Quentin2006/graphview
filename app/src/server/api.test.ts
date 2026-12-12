@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { createApp, resetSidebarBuildsForTests, sidebarBuildsForTests } from "./app.ts";
 import { sendArchitectMessage, writeArchitect } from "./architect.ts";
 import { projectId } from "./engine/paths.ts";
+import { createStorageMaintenanceGate } from "./engine/sqlite-housekeeping.ts";
 import type { Graph } from "../shared/types.ts";
 
 let app: ReturnType<typeof createApp>;
@@ -35,6 +36,40 @@ describe("API", () => {
     const response = await app.request("/api/storage/housekeeping", { method: "POST" });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ optimized: true, vacuumed: true, bytesBefore: 100, bytesAfter: 40 });
+  });
+
+  it("does not let a run start overlap the housekeeping endpoint", async () => {
+    const gate = createStorageMaintenanceGate();
+    const order: string[] = [];
+    let finishMaintenance!: () => void;
+    const maintenanceDone = new Promise<void>((resolve) => { finishMaintenance = resolve; });
+    const fake = {
+      run: {
+        runView: async () => null,
+        startRun: async () => {
+          const release = await gate.acquireStart();
+          order.push("started");
+          release();
+          return { ok: true };
+        },
+      },
+      acquireStorageMaintenance: () => gate.acquireMaintenance(),
+      maintainStorage: async () => {
+        order.push("maintaining");
+        await maintenanceDone;
+        return { optimized: true, vacuumed: false, bytesBefore: 100, bytesAfter: 100 };
+      },
+    };
+    app = createApp({ projectDir: dir, engine: fake as any });
+    const responsePromise = app.request("/api/storage/housekeeping", { method: "POST" });
+    await vi.waitFor(() => expect(order).toContain("maintaining"));
+    const startPromise = fake.run.startRun();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(order).not.toContain("started");
+    finishMaintenance();
+    expect((await responsePromise).status).toBe(200);
+    await startPromise;
+    expect(order).toEqual(["maintaining", "started"]);
   });
 
   it("returns 503 when storage maintenance has no engine", async () => {

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
-import { maintainSqliteDatabase, maintainSqliteDatabaseOnStartup } from "./sqlite-housekeeping.ts";
+import { createStorageMaintenanceGate, maintainSqliteDatabase, maintainSqliteDatabaseOnStartup } from "./sqlite-housekeeping.ts";
 
 describe("SQLite housekeeping", () => {
   let dir = "";
@@ -45,6 +45,26 @@ describe("SQLite housekeeping", () => {
 
     unlinkSync(marker);
     expect(await maintainSqliteDatabaseOnStartup(dir)).toMatchObject({ optimized: true, vacuumed: false });
+  });
+
+  it("blocks run starts while maintenance is held, and maintenance while a start is held", async () => {
+    const gate = createStorageMaintenanceGate();
+    const tick = () => new Promise((r) => setTimeout(r, 10));
+    const releaseMaintenance = await gate.acquireMaintenance();
+    let started = false;
+    const start = gate.acquireStart().then((release) => { started = true; return release; });
+    await tick();
+    expect(started).toBe(false);
+    releaseMaintenance();
+    const releaseStart = await start;
+    expect(started).toBe(true);
+
+    let maintained = false;
+    const maintenance = gate.acquireMaintenance().then((release) => { maintained = true; return release; });
+    await tick();
+    expect(maintained).toBe(false);
+    releaseStart();
+    (await maintenance)();
   });
 
   it("does not vacuum databases without substantial reusable space", async () => {

@@ -43,6 +43,48 @@ async function databaseBytes(path: string): Promise<number> {
   return (await size(path)) + (await size(`${path}-wal`));
 }
 
+/**
+ * Per-project gate shared by run starts and storage maintenance: run starts hold a shared
+ * lease for their whole call, maintenance takes it exclusively. Holding the exclusive lease
+ * across the idle re-check and VACUUM makes that check atomic — a start that arrives while
+ * maintenance is held waits instead of slipping into the gap between check and VACUUM.
+ * No writer preference: a start already queued only waits for an active maintenance pass,
+ * so nested start leases (startRun → createRunTask) cannot deadlock against a waiter.
+ */
+export interface StorageMaintenanceGate {
+  acquireStart(): Promise<() => void>;
+  acquireMaintenance(): Promise<() => void>;
+}
+
+export function createStorageMaintenanceGate(): StorageMaintenanceGate {
+  let starts = 0;
+  let maintenanceActive = false;
+  const startWaiters: Array<() => void> = [];
+  const maintenanceWaiters: Array<() => void> = [];
+  const drain = (): void => {
+    if (maintenanceActive) return;
+    if (starts === 0 && maintenanceWaiters.length) {
+      maintenanceActive = true;
+      maintenanceWaiters.shift()!();
+    } else if (!maintenanceWaiters.length) {
+      while (startWaiters.length) { starts += 1; startWaiters.shift()!(); }
+    }
+  };
+  const lease = (release: () => void): (() => void) => {
+    let released = false;
+    return () => { if (!released) { released = true; release(); } };
+  };
+  return {
+    acquireStart: () => (maintenanceActive
+      ? new Promise<() => void>((resolve) => startWaiters.push(() => resolve(lease(() => { starts -= 1; drain(); }))))
+      : (starts += 1, Promise.resolve(lease(() => { starts -= 1; drain(); })))),
+    acquireMaintenance: () => (!maintenanceActive && starts === 0 && !maintenanceWaiters.length
+      ? (maintenanceActive = true, Promise.resolve(lease(() => { maintenanceActive = false; drain(); })))
+      : new Promise<() => void>((resolve) => maintenanceWaiters.push(
+        () => resolve(lease(() => { maintenanceActive = false; drain(); }))))),
+  };
+}
+
 const STARTUP_INTERVAL_MS = 24 * 60 * 60_000;
 const startupJobs = new Map<string, Promise<ReturnType<typeof maintainSqliteDatabase> extends Promise<infer T> ? T | null : never>>();
 

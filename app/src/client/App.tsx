@@ -1429,6 +1429,15 @@ export function App() {
       announce("Run stopped");
     } catch (e) { setError(humanError(e)); }
   };
+  /** Step mode / node breakpoints: the run holds a node before it starts until approved. */
+  const setRunGate = async (patch: { stepMode?: boolean; breakpoints?: string[] }) => {
+    if (legacy || !client || !name) return;
+    try {
+      await client.setRunGate(name, patch);
+      await refresh();
+      announce(patch.stepMode === undefined ? "Breakpoint updated" : patch.stepMode ? "Step mode on" : "Step mode off");
+    } catch (e) { setError(humanError(e)); }
+  };
   useEffect(() => {
     if (!stopArmed) return;
     const t = window.setTimeout(() => setStopArmed(false), 3000);
@@ -2060,6 +2069,7 @@ export function App() {
           {nodeForPanel && (
             <NodePanel key={projectId + graph.name + nodeForPanel.id} client={client} graph={graph} node={nodeForPanel} readOnly={!!legacy} graphRunning={graphRunning} status={statuses[nodeForPanel.id]!}
               graphKey={curKey ?? undefined} hidden={activeTab !== "node"}
+              runGate={{ stepMode: !!effLive?.stepMode, breakpoints: effLive?.breakpoints ?? [] }}
               live={effLive?.nodes[nodeForPanel.id] ?? null} graphPr={effLive?.graphPr} providerCooldowns={effLive?.providerCooldowns} inbox={panelInbox(nodeForPanel, graph, inbox)}
               onAction={() => void refresh()} onBack={() => select({ type: "architect" })} onDismissToCanvas={() => setPhoneView("canvas")} onAnnounce={announce} onRunGraph={() => void toggleRun()}
               onOpenSettings={(tab, invoker) => openSettings(tab, invoker)} />
@@ -2132,6 +2142,9 @@ export function App() {
             </div>
           )}
           {/* Exports live in the palette (>) actions — header keeps only the primary run action. */}
+          {isRunning && <button className="sm" aria-pressed={!!effLive?.stepMode} aria-label="Step mode"
+            title="Step mode: hold each node before it starts until you approve it"
+            onClick={() => void setRunGate({ stepMode: !effLive?.stepMode })}>Step</button>}
           {isRunning && <button className="sm" aria-label="Stop run" title="Stop the run (completed nodes are kept; Resume continues)"
             onClick={() => void stopRun()}>{stopArmed ? "Stop run? Completed nodes are kept" : "Stop"}</button>}
           {isRunning && <button className="sm" aria-label="Finish run" title="Finish the graph (stop its containers) — Undo available for a few seconds"

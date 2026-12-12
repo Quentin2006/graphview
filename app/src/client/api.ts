@@ -230,6 +230,9 @@ function makeProjectApi(projectId: string) {
     pause: (name: string) => post(`${graphPath(name)}/run/pause`).then((r) => json<{ ok: true }>(r)),
     /** Stop = pause server-side (run task aborted, status paused, completed nodes kept; Resume restarts it). */
     stop: (name: string) => post(`${graphPath(name)}/run/stop`).then((r) => json<{ ok: true; status: string }>(r)),
+    /** Step mode / breakpoints: a waiting node holds before it starts until the user approves it. */
+    setRunGate: (name: string, patch: { stepMode?: boolean; breakpoints?: string[] }) =>
+      post(`${graphPath(name)}/run/gate`, patch).then((r) => json<{ ok: true }>(r)),
     answer: (name: string, node: string, taskId: number, text: string) =>
       post(`${nodePath(name, node)}/answer`, { taskId, text }).then((r) => json<{ ok: true }>(r)),
     decideHeld: (name: string, node: string, taskId: number, allow: boolean) =>

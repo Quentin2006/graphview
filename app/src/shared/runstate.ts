@@ -242,6 +242,10 @@ export interface LiveRunState {
   previousStatus?: GraphStatus;
   /** What the Architect did to this run, oldest first. */
   actions?: ArchitectAction[];
+  /** Step mode: every node holds before it starts until the user approves. */
+  stepMode?: boolean;
+  /** Node ids that hold before they start until the user approves. */
+  breakpoints?: string[];
   /** Token usage summed across all nodes (Architect conversations are not counted in v1). */
   usage?: NodeUsage;
   /** Graph token budget: warn past tokenWarnAt, stop past tokenStopAt (both 0 = off). */

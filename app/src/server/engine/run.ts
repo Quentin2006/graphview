@@ -474,6 +474,12 @@ export type RunDocState = {
   previousStatus: GraphStatus | null;
   /** Action log of the Architect's run-control tools, oldest first (capped). */
   actions: ArchitectAction[];
+  /** Hold every node before it starts until the user approves (step mode). */
+  stepMode: boolean;
+  /** Node ids that hold before they start until the user approves. */
+  breakpoints: string[];
+  /** Node ids that already passed the start gate in this run, so they are never gated twice. */
+  startGatesPassed: string[];
   /** Latched once a token-budget stop has fired for this run doc, so the view stays "stop"
    *  even if the mirrored total later drops (e.g. an archived fold changes). */
   tokenStopLatched?: boolean;
@@ -520,11 +526,11 @@ export type NodeProposalRec = {
 };
 
 /** Current stored RunDoc shape. Bump when normalizeRunDoc learns a default so old docs are upgraded exactly once. */
-const RUN_DOC_SCHEMA = 3;
+const RUN_DOC_SCHEMA = 4;
 
 export const RunDoc = defineDocFamily<RunDocState, string>({
   kind: "gv.run", version: 1, scope: "session", family: true,
-  initial: () => ({ schemaVersion: RUN_DOC_SCHEMA, runTaskId: null, runId: null, status: "paused" as const, cleanup: null, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false, startedAt: null, providerCooldowns: {}, notifiedKeys: {}, subgraphs: {} }),
+  initial: () => ({ schemaVersion: RUN_DOC_SCHEMA, runTaskId: null, runId: null, status: "paused" as const, cleanup: null, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], stepMode: false, breakpoints: [], startGatesPassed: [], tokenStopLatched: false, startedAt: null, providerCooldowns: {}, notifiedKeys: {}, subgraphs: {} }),
   checkpointWhen: () => false,
 });
 
@@ -818,6 +824,9 @@ export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, pr
     finishedAt: doc.finishedAt ?? null,
     previousStatus: doc.previousStatus ?? null,
     actions: doc.actions ?? [],
+    stepMode: doc.stepMode === true,
+    breakpoints: Array.isArray(doc.breakpoints) ? doc.breakpoints.filter((id): id is string => typeof id === "string") : [],
+    startGatesPassed: Array.isArray(doc.startGatesPassed) ? doc.startGatesPassed.filter((id): id is string => typeof id === "string") : [],
     // Docs that hit a stop before this flag existed carry the note; derive the latch from it.
     tokenStopLatched: doc.tokenStopLatched ?? (doc.notes ?? []).some((n) => n.startsWith("Token budget stop reached:")),
     // The note names the limit, so a pre-flag latch can still go stale when the setting changes.
@@ -1626,6 +1635,8 @@ export interface RunApi {
   seedRecords(name: string, seeds: Array<{ node: string; summary: string | null; outputFiles: string[] | null; route: string | null; routeReason: string | null; sha: string; defHash: string; usageArchived?: NodeUsage }>, lineage: RunLineage, base?: { baseBranch: string | null; baseCommit: string | null; graphStart: string | null }, dropped?: string[]): Promise<{ ok: true } | { ok: false; error: string }>;
   continueGraph(source: string, child: string, fromNode?: string): Promise<{ ok: true; seeded: string[]; dropped: string[] } | { ok: false; error: string }>;
   pauseRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
+  /** Set step mode and/or the breakpoint list for a run: a waiting node holds before it starts. */
+  setRunGate(name: string, patch: { stepMode?: boolean; breakpoints?: string[] }): Promise<{ ok: true } | { ok: false; error: string }>;
   /** Stop ONE running node cooperatively (pauseRun's per-node path): it waits stopped until retry clears it. */
   stopNode(name: string, node: string): Promise<{ ok: true } | { ok: false; error: string; unknown?: boolean }>;
   /** Skip a waiting/held/needs-user node; dead downstream settles as skipped via routingPass. */
@@ -1914,6 +1925,22 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   const pushHeld = (state: RunDocState, item: Omit<InboxRec, "kind" | "resolved">): void =>
     pushInbox(state, { ...item, kind: "held", resolved: false });
+
+  /** Hold a waiting node before it starts (step mode or a breakpoint): the user approves it from the panel. */
+  function holdAtStart(d: RunDocState, nodeId: string): void {
+    const r = d.nodes[nodeId];
+    if (!r || r.status !== "waiting") return;
+    r.status = "held";
+    // A continuation note makes the approval a Retry of the same attempt, not a new one.
+    r.nextNotes = r.nextNotes ?? r.resumeNote ?? "Approved at the start gate.";
+    r.finishedAt = null;
+    d.startGatesPassed = [...new Set([...d.startGatesPassed, nodeId])];
+    d.breakpoints = d.breakpoints.filter((id) => id !== nodeId);
+    pushHeld(d, {
+      id: `held-start-${nodeId}`, node: nodeId, conversationId: r.conversationId ?? 0, taskId: null,
+      text: `Approval gate: "${nodeId}" is ready to start. Approve to run it.`,
+    });
+  }
 
   /** Gate signal key for a held inbox id: `held-check-7` → `held-check.7`, `held-check-host-7` → `held-check-host.7` (legacy `held-7` → `held.7`), so decideHeld resolves the gate the item was created for. */
   const heldSignalKey = (id: string): string => {
@@ -5486,6 +5513,18 @@ Do the work now.`;
               liveStatusOf(e.from) === "done" && (e.route === undefined || (afterFails.nodes[e.from]?.route ?? null) === e.route));
             if (!allSettled || !anyLive) continue;
           }
+          // Start gate: step mode or a breakpoint holds the node before it starts, until the user approves.
+          if ((afterFails.stepMode || afterFails.breakpoints.includes(node.id)) && !afterFails.startGatesPassed.includes(node.id)) {
+            let held = false;
+            await runtime.commit(async (tx) => {
+              const d = await runDoc(tx, name);
+              if (d.status !== "running" || d.nodes[node.id]?.status !== "waiting") return;
+              holdAtStart(d, node.id);
+              held = true;
+            }, context);
+            if (held) liveStatus.set(node.id, "held");
+            continue;
+          }
           // Legacy test worktrees are prepared lazily by the scheduler.
           if (legacyHostTests()) {
             const forkEdge = graph.edges.find((e) => e.to === node.id && e.fork);
@@ -5836,6 +5875,8 @@ Do the work now.`;
       ...(doc.finishedAt ? { finishedAt: doc.finishedAt } : {}),
       ...(doc.previousStatus ? { previousStatus: doc.previousStatus } : {}),
       ...(doc.actions.length ? { actions: doc.actions } : {}),
+      ...(doc.stepMode ? { stepMode: true } : {}),
+      ...(doc.breakpoints.length ? { breakpoints: doc.breakpoints } : {}),
       ...(graphUsage ? { usage: graphUsage } : {}),
       ...(graphBudget ? { budget: graphBudget } : {}),
       ...(doc.replan ? { replan: {
@@ -6200,6 +6241,28 @@ Do the work now.`;
       if (doc.runTaskId) await harness.abortTask(doc.runTaskId as never, ctx).catch(() => {});
       // Aborted tool tasks may have died holding the graph's command lock; hand it to the live tasks.
       await lockFor(name).reconcile(ctx);
+      return { ok: true };
+    },
+
+    async setRunGate(name, patch) {
+      const doc = await readRun(name);
+      if (!doc) return { ok: false, error: "this graph has no run state yet" };
+      if (doc.status === "finished") return { ok: false, error: "the run is finished" };
+      if (patch.breakpoints !== undefined) {
+        const known = new Set([...Object.keys(doc.nodes), ...Object.keys(doc.subgraphs ?? {})]);
+        const unknown = patch.breakpoints.find((id) => !known.has(id));
+        if (unknown) return { ok: false, error: `no such node "${unknown}" in the run` };
+      }
+      await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        if (patch.stepMode !== undefined) d.stepMode = patch.stepMode;
+        if (patch.breakpoints !== undefined) {
+          d.breakpoints = [...new Set(patch.breakpoints)];
+          // A node re-added as a breakpoint is gated again on its next start.
+          d.startGatesPassed = d.startGatesPassed.filter((id) => !d.breakpoints.includes(id));
+        }
+      }, ctx);
+      if (doc.status === "running") await wakeRun(name);
       return { ok: true };
     },
 

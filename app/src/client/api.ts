@@ -4,12 +4,14 @@ import type { RunLineage } from "../shared/lineage.ts";
 import type { ProjectSummary } from "../shared/projects.ts";
 import type { BrowseEntry, BrowseResult } from "../shared/browse.ts";
 import type { SkillProposal } from "../shared/skills.ts";
+import type { KnowledgeProposal } from "../shared/knowledge.ts";
 import type { PartEntry, TemplateEntry } from "../shared/library.ts";
 import type { DevServerConfig } from "../shared/preview.ts";
 import type { FleetItem } from "../shared/fleetInbox.ts";
 
 export type { FleetItem };
 import { projectSkills } from "./skillsApi.ts";
+import { projectKnowledge } from "./knowledgeApi.ts";
 import { projectLibrary } from "./libraryApi.ts";
 
 export type { ProjectSummary, BrowseEntry, BrowseResult };
@@ -68,6 +70,8 @@ export interface GraphData {
   legacy?: string;
   /** Skill edits proposed by the Architect, awaiting approval. */
   skillProposals?: SkillProposal[];
+  /** Knowledge entries proposed by the Architect, awaiting approval. */
+  knowledgeProposals?: KnowledgeProposal[];
   lineage?: RunLineage;
 }
 
@@ -150,6 +154,7 @@ function makeProjectApi(projectId: string) {
   const base = projectPath(projectId);
   /** Effective skills (project overrides global), plus proposal decisions. */
   const skills = projectSkills(base);
+  const knowledge = projectKnowledge(base);
   const library = projectLibrary(base);
   const graphsPath = `${base}/graphs`;
   const graphPath = (name: string) => `${graphsPath}/${encodeURIComponent(name)}`;
@@ -229,6 +234,11 @@ function makeProjectApi(projectId: string) {
       const rel = relpath.replace(/^\/+/, "").split("/").map(encodeURIComponent).join("/");
       return `${graphPath(graphName)}/files/${rel}${nodeId ? `?node=${encodeURIComponent(nodeId)}` : ""}`;
     },
+    /** URL of a node-scoped output artifact (the server enforces the node's output contract). */
+    artifactUrl: (graphName: string, nodeId: string, relpath: string) => {
+      const rel = relpath.replace(/^\/+/, "").split("/").map(encodeURIComponent).join("/");
+      return `${nodePath(graphName, nodeId)}/outputs/${rel}`;
+    },
     architectStream: (name: string) => `${graphPath(name)}/architect/stream`,
     /** Past proposals for this graph, newest first (the pending one included when present). */
     proposalHistory: (name: string) =>
@@ -278,6 +288,9 @@ function makeProjectApi(projectId: string) {
     removeSkill: skills.remove,
     approveSkillProposal: skills.approveProposal,
     rejectSkillProposal: skills.rejectProposal,
+    /** Approved project knowledge (rules and facts) and the Architect's pending knowledge proposals. */
+    approveKnowledgeProposal: knowledge.approveProposal,
+    rejectKnowledgeProposal: knowledge.rejectProposal,
     /** Library templates usable in this project (merged project > global > builtin), summaries only. */
     listTemplates: library.listTemplates,
     /** One full library part entry (GET /library/part/:name) for the insert splice. */

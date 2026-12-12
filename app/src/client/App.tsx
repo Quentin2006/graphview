@@ -900,7 +900,9 @@ export function App() {
       const wantProject = link?.project ?? saved?.projectId;
       const savedProject = wantProject ? list.find((p) => p.id === wantProject && !p.missing) : undefined;
       const pick = savedProject ?? list.find((p) => p.isDefault && !p.missing) ?? list.find((p) => !p.missing) ?? list[0];
-      const restoreName = link ? link.graph ?? null : saved && typeof saved.name === "string" ? saved.name : null;
+      // A graphless launch link (e.g. the /p/<project> URL this app writes when no graph
+      // is open) must not discard the saved graph of that same project on reload.
+      const restoreName = link?.graph ?? (saved && saved.projectId === wantProject && typeof saved.name === "string" ? saved.name : null);
       // A saved graph that no longer exists is handled by the 404 path of the graph loader.
       if (pick) setCurrent((cur) => (cur && list.some((p) => p.id === cur.projectId) ? cur : { projectId: pick.id, name: savedProject || !wantProject ? restoreName : null }));
       else setError("no projects available");

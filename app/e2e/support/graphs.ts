@@ -1,7 +1,6 @@
 // Deterministic validated e2e graph templates. Raw legacy/invalid examples deliberately stay
 // outside VALID_SCENARIOS so callers cannot accidentally run them.
 import type { Graph, GraphNode, GraphEdge, ConditionRoute } from "../../src/shared/types.ts";
-import { validateGraph } from "../../src/shared/validate.ts";
 
 const agent = (id: string, plan: string, files: string[], extra: Partial<GraphNode> = {}): GraphNode => ({
   id, title: id, prompt: `DIRECTIVE: ${plan.replaceAll("\n", "\\n")}`, input: { files: [] }, output: { files, summary: true }, ...extra,
@@ -104,12 +103,6 @@ export const qaInvalid: Record<string, unknown> = {
   ], edges: [{ from: "dup", to: "missing", label: "dangling" }, { from: "dup", to: "milestone", label: "wrong route", route: "not-a-condition" }],
 };
 
-export function validateScenarios(): Record<string, { ok: boolean; errors: string[] }> {
-  return Object.fromEntries(Object.entries(VALID_SCENARIOS).map(([name, g]) => {
-    const result = validateGraph(g);
-    return [name, result.ok ? { ok: true, errors: [] } : { ok: false, errors: result.errors }];
-  }));
-}
 export const VALID_SCENARIOS: Record<string, Graph> = {
   "qa-handoff": qaHandoff, "qa-stable-run": qaStableRun, "qa-question": qaQuestion, "qa-retry": qaRetry,
   "qa-loop": qaLoop, "qa-skip-convergence": qaSkipConvergence, "qa-merge-all": qaMergeAll, "qa-pick": qaPick,

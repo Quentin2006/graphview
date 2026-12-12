@@ -175,6 +175,8 @@ server console (`[graphview] hooks: ignoring …`). Check the console for
 that warning, validate the file against
 [`docs/schemas/hooks.schema.json`](schemas/hooks.schema.json) (add
 `"$schema": "../docs/schemas/hooks.schema.json"` for editor help), and
-remember only `node_start`, `node_done`, `node_failed` and `tool_pre`
-exist, each handler needs a non-empty `command` or `url`, and edits take
+remember lifecycle hooks support `node_start`, `node_done`, `node_failed`,
+`node_needs_input`, `run_started`, `run_paused`, `run_resumed`,
+`run_finished` and `tool_pre`; each handler needs a non-empty `command`
+or `url`, and edits take
 effect on the next event (re-stat'ed per fire, no restart needed).

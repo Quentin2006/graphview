@@ -5,11 +5,14 @@
 import { spawn } from "node:child_process";
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
+import type { CredentialStore } from "@earendil-works/pi-ai";
+import { FileCredentialStore } from "./credentials.ts";
 
-export type HookEvent = "node_start" | "node_done" | "node_failed" | "tool_pre";
+export type HookEvent = "node_start" | "node_done" | "node_failed" | "node_needs_input" | "run_started" | "run_paused" | "run_resumed" | "run_finished" | "tool_pre";
 
 /** One handler: `command` (shell) wins if both are present; otherwise `url` (HTTP POST). */
-export interface HookHandler { command?: string; url?: string; timeoutMs?: number }
+export type HookHeaderValue = string | { secret: string };
+export interface HookHandler { command?: string; url?: string; headers?: Record<string, HookHeaderValue>; timeoutMs?: number }
 export interface HookConfig { events: Partial<Record<HookEvent, HookHandler[]>> }
 export interface HookHandlerResult {
   event: HookEvent;
@@ -27,7 +30,7 @@ export interface HookHandlerResult {
 }
 
 const EMPTY: HookConfig = { events: {} };
-const EVENTS: HookEvent[] = ["node_start", "node_done", "node_failed", "tool_pre"];
+const EVENTS: HookEvent[] = ["node_start", "node_done", "node_failed", "node_needs_input", "run_started", "run_paused", "run_resumed", "run_finished", "tool_pre"];
 export const HOOK_TIMEOUT_DEFAULT_MS = 10_000;
 export const HOOK_TIMEOUT_MAX_MS = 60_000;
 const CAPTURE_CAP = 16_384;
@@ -35,6 +38,54 @@ const CAPTURE_CAP = 16_384;
 const clampTimeout = (v: unknown): number =>
   typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.min(v, HOOK_TIMEOUT_MAX_MS) : HOOK_TIMEOUT_DEFAULT_MS;
 const tail = (s: string, cap = CAPTURE_CAP): string => (s.length > cap ? s.slice(-cap) : s);
+/** Header values may not carry CR/LF/NUL or other C0 controls (tab is the one allowed whitespace). */
+const HEADER_VALUE_CTL = /[\u0000-\u0008\u000A-\u001F\u007F]/;
+const headerValueOk = (v: string): boolean => !HEADER_VALUE_CTL.test(v);
+
+/** Base64 chars fully determined by `bytes` when it sits at byte offset `align` in a larger buffer (Basic auth, etc.). */
+function base64Core(bytes: Buffer, align: number): string {
+  const encoded = Buffer.concat([Buffer.alloc(align), bytes]).toString("base64");
+  const start = Math.ceil((8 * align) / 6);
+  const end = Math.floor((8 * (align + bytes.length)) / 6);
+  return encoded.slice(start, end);
+}
+
+/** A secret plus the encodings it commonly comes back in, composed up to twice (double JSON, base64 inside a larger string...). */
+function secretForms(secret: string): string[] {
+  const forms = new Set<string>([secret]);
+  let frontier = [secret];
+  for (let depth = 0; depth < 2; depth++) {
+    const next = new Set<string>();
+    for (const s of frontier) {
+      const bytes = Buffer.from(s, "utf8");
+      const params = new URLSearchParams([["x", s]]);
+      const uri = encodeURIComponent(s);
+      const form = params.toString().slice(2); // form encoding: space comes back as "+"
+      const lowerHex = (v: string): string => v.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase());
+      const candidates = [
+        JSON.stringify(s).slice(1, -1), uri, lowerHex(uri), form, lowerHex(form),
+        bytes.toString("base64"), bytes.toString("base64url"),
+        ...[0, 1, 2].flatMap((align) => {
+          const core = base64Core(bytes, align);
+          return [core, core.replace(/\+/g, "-").replace(/\//g, "_")];
+        }),
+      ];
+      for (const c of candidates) if (c.length >= 4 && !forms.has(c)) { forms.add(c); next.add(c); }
+    }
+    frontier = [...next];
+  }
+  return [...forms].sort((a, b) => b.length - a.length);
+}
+
+/** Replace a secret and the encodings it commonly comes back in (longest form first, so nested encodings win). */
+function redactSecrets(text: string, secrets: string[]): string {
+  let out = text;
+  for (const secret of secrets) {
+    if (!secret) continue;
+    for (const form of secretForms(secret)) out = out.split(form).join("[redacted]");
+  }
+  return out;
+}
 const firstLine = (s: string): string => s.split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? "";
 
 // ---- config load: stat per fire, cached by (mtime,size); malformed warns once per file version ---------------
@@ -61,7 +112,16 @@ function parseConfig(raw: unknown, path: string): HookConfig {
       const command = typeof o.command === "string" && o.command ? o.command : undefined;
       const url = typeof o.url === "string" && o.url ? o.url : undefined;
       if (!command && !url) { dropped++; continue; }
-      handlers.push({ ...(command ? { command } : {}), ...(url && !command ? { url } : {}), timeoutMs: clampTimeout(o.timeoutMs) });
+      const headers: Record<string, HookHeaderValue> = {};
+      if (url && !command && o.headers && typeof o.headers === "object" && !Array.isArray(o.headers)) {
+        for (const [name, value] of Object.entries(o.headers as Record<string, unknown>)) {
+          if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)) { dropped++; continue; }
+          if (typeof value === "string") { if (!headerValueOk(value)) { dropped++; continue; } headers[name] = value; }
+          else if (value && typeof value === "object" && typeof (value as { secret?: unknown }).secret === "string" && (value as { secret: string }).secret) headers[name] = { secret: (value as { secret: string }).secret };
+          else dropped++;
+        }
+      }
+      handlers.push({ ...(command ? { command } : {}), ...(url && !command ? { url } : {}), ...(Object.keys(headers).length ? { headers } : {}), timeoutMs: clampTimeout(o.timeoutMs) });
     }
     if (handlers.length) out.events[ev] = handlers;
   }
@@ -139,11 +199,11 @@ function runShell(command: string, payloadJson: string, cwd: string, timeoutMs: 
 
 interface HttpOutcome { status?: number; body: string; error?: string; timedOut?: boolean }
 
-async function runHttp(url: string, payloadJson: string, timeoutMs: number, readBody: boolean): Promise<HttpOutcome> {
+async function runHttp(url: string, payloadJson: string, timeoutMs: number, readBody: boolean, headers: Record<string, string>): Promise<HttpOutcome> {
   try {
     const res = await fetch(url, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...headers },
       body: payloadJson,
       signal: AbortSignal.timeout(timeoutMs),
     });
@@ -162,7 +222,7 @@ async function runHttp(url: string, payloadJson: string, timeoutMs: number, read
  * (warn-logged), except an explicit tool_pre deny (shell exit 2 / HTTP `{decision:"deny"}`), which stops the
  * chain and lands in `result.deny`. Zero configured handlers = one stat, no work.
  */
-export async function fireHooks(projectDir: string, event: HookEvent, payload: Record<string, unknown>): Promise<HookHandlerResult[]> {
+export async function fireHooks(projectDir: string, event: HookEvent, payload: Record<string, unknown>, credentialStore: Pick<CredentialStore, "read"> = new FileCredentialStore()): Promise<HookHandlerResult[]> {
   const cfg = await loadHooks(projectDir).catch(() => EMPTY);
   const handlers = cfg.events[event] ?? [];
   if (!handlers.length) return [];
@@ -186,7 +246,23 @@ export async function fireHooks(projectDir: string, event: HookEvent, payload: R
           ...(r.timedOut ? { timedOut: true } : {}), ...(r.error ? { error: r.error } : {}), ...(deny ? { deny } : {}),
         };
       } else if (h.url) {
-        const r = await runHttp(h.url, payloadJson, timeoutMs, event === "tool_pre");
+        const headers: Record<string, string> = {};
+        const secrets: string[] = [];
+        for (const [name, value] of Object.entries(h.headers ?? {})) {
+          if (typeof value === "string") headers[name] = value;
+          else {
+            const credential = await credentialStore.read(value.secret).catch(() => undefined);
+            if (credential?.type !== "api_key" || !credential.key) throw new Error(`header secret "${value.secret}" is unavailable`);
+            if (!headerValueOk(credential.key)) throw new Error(`header secret "${value.secret}" contains invalid control characters`);
+            headers[name] = credential.key;
+            secrets.push(credential.key);
+          }
+        }
+        const r = await runHttp(h.url, payloadJson, timeoutMs, event === "tool_pre", headers);
+        for (const secret of secrets) {
+          r.body = redactSecrets(r.body, [secret]);
+          if (r.error) r.error = redactSecrets(r.error, [secret]);
+        }
         let deny: string | undefined;
         if (event === "tool_pre" && r.status === 200 && r.body) {
           try {
@@ -194,9 +270,10 @@ export async function fireHooks(projectDir: string, event: HookEvent, payload: R
             if (j && j.decision === "deny") deny = typeof j.reason === "string" && j.reason.trim() ? j.reason.trim() : "denied by tool_pre hook";
           } catch { /* a non-JSON 200 is not a deny */ }
         }
+        if (deny) deny = redactSecrets(deny, secrets);
         result = {
           event, index, kind: "http", ok: r.status !== undefined && r.status >= 200 && r.status < 300,
-          stdout: "", stderr: r.body && event === "tool_pre" ? tail(r.body) : "",
+          stdout: "", stderr: r.body && event === "tool_pre" && secrets.length === 0 ? tail(r.body) : "",
           ...(r.status !== undefined ? { status: r.status } : {}),
           ...(r.timedOut ? { timedOut: true } : {}), ...(r.error ? { error: r.error } : {}), ...(deny ? { deny } : {}),
         };

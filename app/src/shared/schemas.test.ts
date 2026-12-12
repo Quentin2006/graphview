@@ -60,12 +60,14 @@ function check(s: Schema, v: unknown, root: any, at = "$"): string[] {
     if (s.propertyNames !== undefined) for (const k of Object.keys(o)) errs.push(...check(s.propertyNames as Schema, k, root, `${at}.${k}`));
     const props = (s.properties ?? {}) as Record<string, Schema>;
     for (const [k, sub] of Object.entries(props)) if (k in o) errs.push(...check(sub, o[k], root, `${at}.${k}`));
-    if (s.additionalProperties === false)
+    if (s.additionalProperties === false) {
       for (const k of Object.keys(o)) if (!(k in props)) bad(`unknown field "${k}"`);
-    else if (s.additionalProperties && typeof s.additionalProperties === "object")
+    } else if (s.additionalProperties && typeof s.additionalProperties === "object") {
       for (const k of Object.keys(o)) if (!(k in props)) errs.push(...check(s.additionalProperties as Schema, o[k], root, `${at}.${k}`));
+    }
   }
   if (Array.isArray(s.allOf)) for (const sub of s.allOf) errs.push(...check(sub as Schema, v, root, at));
+  if (Array.isArray(s.oneOf) && s.oneOf.filter((sub: Schema) => !check(sub, v, root, at).length).length !== 1) bad("matches other than one oneOf branch");
   if (Array.isArray(s.anyOf) && !s.anyOf.some((sub) => !check(sub as Schema, v, root, at).length)) bad("matches no anyOf branch");
   if (s.not && !check(s.not as Schema, v, root, at).length) bad("matches forbidden schema");
   if (s.if !== undefined) {
@@ -244,10 +246,15 @@ describe("JSON schemas vs code", () => {
     const ok = { $schema: "../docs/schemas/hooks.schema.json", events: {
       node_start: [{ command: "echo start" }],
       node_done: [{ url: "https://example.invalid/hook", timeoutMs: 5000 }],
+      run_started: [{ url: "https://example.invalid/run", headers: { authorization: { secret: "hook-token" }, "x-source": "graphview" } }],
       tool_pre: [{ command: "check.sh", timeoutMs: 500 }],
     } };
     expect(schemaErrs(hooksSchema, ok)).toEqual([]);
     const bad = { events: { node_failed: [{ timeoutMs: 10 }] } };
     expect(schemaErrs(hooksSchema, bad).length).toBeGreaterThan(0);
+    const badHeader = { events: { run_started: [{ url: "https://example.invalid/run", headers: { "bad\rname": "ok", "x-bad": "one\ntwo" } }] } };
+    expect(schemaErrs(hooksSchema, badHeader).length).toBeGreaterThan(0);
+    const badSecretRef = { events: { run_started: [{ url: "https://example.invalid/run", headers: { authorization: { secret: "token\0id" } } }] } };
+    expect(schemaErrs(hooksSchema, badSecretRef).length).toBeGreaterThan(0);
   });
 });

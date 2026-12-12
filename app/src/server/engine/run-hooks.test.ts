@@ -83,6 +83,96 @@ const waitDone = () => until("run to finish", async () => {
 const startRun = async () => (await app!.request(`/api/graphs/g/run`, { method: "POST" })).status;
 
 describe("lifecycle hooks", () => {
+  it("fires run_started and run_finished with graph lifecycle payloads", async () => {
+    await setup("WRITE src/a.ts|ok; SUBMIT", {
+      events: {
+        run_started: [{ command: "node .graph/record.js" }],
+        run_finished: [{ command: "node .graph/record.js" }],
+      },
+    });
+    writeRecorder();
+    expect(await startRun()).toBe(200);
+    await waitDone();
+    await until("run_started hook", async () => existsSync(join(dir, "hook-run_started.json")) ? true : null);
+    const started = JSON.parse(readFileSync(join(dir, "hook-run_started.json"), "utf8"));
+    expect(started).toMatchObject({ event: "run_started", graph: "g", status: "running" });
+    expect((await engine!.run.finishGraph("g", true)).ok).toBe(true);
+    await until("run_finished hook", async () => existsSync(join(dir, "hook-run_finished.json")) ? true : null);
+    const finished = JSON.parse(readFileSync(join(dir, "hook-run_finished.json"), "utf8"));
+    expect(finished).toMatchObject({ event: "run_finished", graph: "g", status: "finished" });
+    expect(finished.finishedAt).toEqual(expect.any(String));
+  });
+
+  it("fires run_paused and run_resumed when a paused run is started again", async () => {
+    await setup("HANG; WRITE src/a.ts|ok; SUBMIT", {
+      events: {
+        run_paused: [{ command: "touch hook-run_paused.txt" }],
+        run_resumed: [{ command: "touch hook-run_resumed.txt" }],
+      },
+    });
+    writeRecorder();
+    expect(await startRun()).toBe(200);
+    await until("run running", async () => (await view())?.status === "running" ? true : null);
+    expect((await engine!.run.pauseRun("g")).ok).toBe(true);
+    await until("run_paused hook", async () => existsSync(join(dir, "hook-run_paused.txt")) ? true : null);
+    await until("run paused", async () => (await view())?.status === "paused" ? true : null);
+    expect(await startRun()).toBe(200);
+    await until("run_resumed hook", async () => existsSync(join(dir, "hook-run_resumed.txt")) ? true : null);
+    await engine!.run.pauseRun("g");
+  }, 120_000);
+
+  it("fires run_started, not run_resumed, after reopening a finished run", async () => {
+    await setup("WRITE src/a.ts|ok; SUBMIT", {
+      events: {
+        run_started: [{ command: "node .graph/record-run-event.js" }],
+        run_resumed: [{ command: "node .graph/record-run-event.js" }],
+      },
+    });
+    writeFileSync(join(dir, ".graph", "record-run-event.js"), `
+      const fs = require("fs");
+      let d = "";
+      process.stdin.on("data", (c) => { d += c; });
+      process.stdin.on("end", () => {
+        const p = JSON.parse(d);
+        fs.appendFileSync("hook-run-events.jsonl", JSON.stringify({ event: p.event, runId: p.runId }) + "\\n");
+      });
+    `);
+    const events = (): Array<{ event: string; runId: string }> => existsSync(join(dir, "hook-run-events.jsonl"))
+      ? readFileSync(join(dir, "hook-run-events.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+    expect(await startRun()).toBe(200);
+    await waitDone();
+    expect((await engine!.run.finishGraph("g", true)).ok).toBe(true);
+    expect((await engine!.run.reopenGraph("g")).ok).toBe(true);
+    expect(await startRun()).toBe(200);
+    await until("second run lifecycle hook", async () => events().length >= 2 ? true : null);
+    expect(events().map((e) => e.event)).toEqual(["run_started", "run_started"]);
+    expect(events()[0]!.runId).not.toBe(events()[1]!.runId);
+    await waitDone();
+  }, 120_000);
+
+  it("fires node_needs_input for multiple questions in one node seq", async () => {
+    await setup("ASK first?; ASK second?; WRITE src/a.ts|ok; SUBMIT", {
+      events: { node_needs_input: [{ command: "node .graph/record-needs-input.js" }] },
+    });
+    writeFileSync(join(dir, ".graph", "record-needs-input.js"), `
+      const fs = require("fs");
+      let d = "";
+      process.stdin.on("data", (c) => { d += c; });
+      process.stdin.on("end", () => fs.appendFileSync("hook-needs-input.jsonl", d.trim() + "\\n"));
+    `);
+    const events = (): any[] => existsSync(join(dir, "hook-needs-input.jsonl"))
+      ? readFileSync(join(dir, "hook-needs-input.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [];
+    expect(await startRun()).toBe(200);
+    for (const [index, question] of ["first?", "second?"].entries()) {
+      const item = await until(`question ${question}`, async () =>
+        (await view())?.inbox.find((i) => i.kind === "question" && !i.resolved && i.text.includes(question)));
+      await until(`needs-input hook ${question}`, async () => events().length > index ? true : null);
+      expect(await engine!.run.answerQuestion("g", "a", item.taskId!, "ready")).toBe(true);
+    }
+    expect(events().map((event) => event.event)).toEqual(["node_needs_input", "node_needs_input"]);
+    await waitDone();
+  }, 120_000);
+
   it("node_start and node_done shell hooks receive the node payload", async () => {
     await setup("WRITE src/a.ts|ok; SUBMIT", {
       events: {

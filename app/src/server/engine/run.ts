@@ -406,6 +406,8 @@ export type NodeRunRec = {
   origin: NodeOrigin | null;
   /** Seq whose node_start hook already fired (persisted dedupe across restarts, like terminalHook); null/absent = none. */
   startHookSeq?: number | null;
+  /** Needs-input hook ids already fired in the current seq, separate from terminalHook. */
+  needsInputHook?: { seq: number; keys: string[] } | null;
   /** Times a lost worker re-queued this node's lane (no attempt spent); capped by workerLossMaxRequeues. */
   workerRequeues: number;
   /** A rewind claimed this node (seq bumped) and is running its git ops; the scheduler must not start it. */
@@ -504,6 +506,8 @@ export type RunDocState = {
   nodeProposals?: NodeProposalRec[];
   /** ISO of the run's first start; null on old docs. */
   startedAt: string | null;
+  /** runId for which run_started already fired; a reopened run gets a new runId and so starts afresh. */
+  hookRunId?: string | null;
   /** Per-"provider/model" quota cooldown end (ISO), keyed by model ref; other providers keep running. */
   providerCooldowns: Record<string, string>;
   /** Canonical push-event ids already claimed for dispatch (event id → ISO), the PR2 dedupe ledger. */
@@ -533,7 +537,7 @@ const RUN_DOC_SCHEMA = 3;
 
 export const RunDoc = defineDocFamily<RunDocState, string>({
   kind: "gv.run", version: 1, scope: "session", family: true,
-  initial: () => ({ schemaVersion: RUN_DOC_SCHEMA, runTaskId: null, runId: null, status: "paused" as const, cleanup: null, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false, startedAt: null, providerCooldowns: {}, notifiedKeys: {}, subgraphs: {} }),
+  initial: () => ({ schemaVersion: RUN_DOC_SCHEMA, runTaskId: null, runId: null, status: "paused" as const, cleanup: null, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false, startedAt: null, hookRunId: null, providerCooldowns: {}, notifiedKeys: {}, subgraphs: {} }),
   checkpointWhen: () => false,
 });
 
@@ -785,6 +789,9 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     defHash: typeof r.defHash === "string" ? r.defHash : null,
     origin: r.origin && (r.origin.kind === "continued" || r.origin.kind === "grafted") && typeof r.origin.sha === "string" ? r.origin : null,
     startHookSeq: typeof r.startHookSeq === "number" ? r.startHookSeq : null,
+    needsInputHook: r.needsInputHook && typeof r.needsInputHook === "object" && typeof r.needsInputHook.seq === "number"
+      && Array.isArray(r.needsInputHook.keys)
+      ? { seq: r.needsInputHook.seq, keys: r.needsInputHook.keys.filter((key): key is string => typeof key === "string") } : null,
     workerRequeues: r.workerRequeues ?? 0,
     rewinding: r.rewinding ?? false,
     startedAt: typeof r.startedAt === "string" ? r.startedAt : null,
@@ -856,6 +863,7 @@ export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, pr
     } : undefined,
     nodeProposals: doc.nodeProposals ?? [],
     startedAt: typeof doc.startedAt === "string" ? doc.startedAt : null,
+    hookRunId: typeof doc.hookRunId === "string" ? doc.hookRunId : null,
     providerCooldowns: Object.fromEntries(Object.entries(doc.providerCooldowns ?? {}).filter(([, v]) => typeof v === "string")),
     notifiedKeys: Object.fromEntries(Object.entries(doc.notifiedKeys ?? {}).filter(([, v]) => typeof v === "string")),
     subgraphs: doc.subgraphs ?? {},
@@ -2694,12 +2702,14 @@ export function createRunEngine(opts: RunEngineOptions): {
     );
   }
   const fireHeld = (graph: string, node: string, itemId: string, text: string, taskId: number): void => {
+    void fireLifecycleHook("node_needs_input", graph, node, itemId);
     void firePushEvent(pushEvent({
       id: itemId, kind: "needs-you", graph, node, itemId, taskId,
       title: "Graphview: approval needed", body: clipNotifyText(text),
     })).catch(() => {});
   };
   const fireQuestion = (graph: string, node: string, taskId: number, question: string, options?: Array<string | AskOption>): void => {
+    void fireLifecycleHook("node_needs_input", graph, node, `ask-${taskId}`);
     void firePushEvent(pushEvent({
       id: `ask-${taskId}`, kind: "needs-you", graph, node, itemId: `ask-${taskId}`, taskId,
       title: "Graphview: question for you", body: clipNotifyText(question),
@@ -2707,21 +2717,24 @@ export function createRunEngine(opts: RunEngineOptions): {
     })).catch(() => {});
   };
 
-  async function fireLifecycleHook(event: Exclude<HookEvent, "tool_pre">, name: string, nodeId: string): Promise<void> {
+  async function fireLifecycleHook(event: Exclude<HookEvent, "tool_pre" | "run_started" | "run_paused" | "run_resumed" | "run_finished">, name: string, nodeId: string, eventId?: string): Promise<void> {
     try {
       const rec = (await readRun(name))?.nodes[nodeId];
       if (!rec) return;
       if (event === "node_start" && rec.kind === "milestone") return; // milestone starts are excluded in v1
       if (event === "node_done" && rec.status !== "done") return;
       if (event === "node_failed" && rec.status !== "failed") return;
-      const key = `${name}\0${nodeId}\0${event}\0${rec.seq}`;
+      const eventKey = event === "node_needs_input" ? eventId ?? "default" : "";
+      const key = `${name}\0${nodeId}\0${event}\0${rec.seq}\0${eventKey}`;
       if (hookFired.has(key)) return;
       // Every event persists its seq on the rec before firing, so a restart cannot re-fire it —
       // node_start included: a crash-heal restarts the same seq (submitted never committed, or
       // healStuckSteer kept it) with an empty in-memory set. That set stays the fast path meanwhile.
       const alreadyFired = event === "node_start"
         ? rec.startHookSeq === rec.seq
-        : rec.terminalHook?.seq === rec.seq && rec.terminalHook.event === event;
+        : event === "node_needs_input"
+          ? rec.needsInputHook?.seq === rec.seq && rec.needsInputHook.keys.includes(eventKey)
+          : rec.terminalHook?.seq === rec.seq && rec.terminalHook.event === event;
       if (alreadyFired) { markHookFired(key); return; }
       markHookFired(key);
       const persisted = await harness.commit(async (tx) => {
@@ -2730,6 +2743,10 @@ export function createRunEngine(opts: RunEngineOptions): {
         if (event === "node_start") {
           if (r.startHookSeq === rec.seq) return false;
           r.startHookSeq = rec.seq;
+        } else if (event === "node_needs_input") {
+          const keys = r.needsInputHook?.seq === rec.seq ? r.needsInputHook.keys : [];
+          if (keys.includes(eventKey)) return false;
+          r.needsInputHook = { seq: rec.seq, keys: [...keys, eventKey] };
         } else {
           if (r.terminalHook?.seq === rec.seq && r.terminalHook.event === event) return false;
           r.terminalHook = { seq: rec.seq, event };
@@ -2753,7 +2770,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         event, graph: name, node: nodeId, kind: rec.kind, status: rec.status, attempt: rec.attempt,
         ...(event === "node_done" ? { files: rec.outputFiles ?? [] } : {}),
         ...(event === "node_failed" && rec.failure ? { failure: rec.failure } : {}),
-      });
+      }, notifyStore);
       const out = hookOutputText(results);
       if (out) await recordAction(name, {
         tool: "hook", title: `Hook ${event}: ${nodeId}`, reasoning: `Lifecycle hook "${event}" for node "${nodeId}"`, details: out,
@@ -2761,6 +2778,17 @@ export function createRunEngine(opts: RunEngineOptions): {
     } catch (e) {
       console.warn(`[graphview] hooks: ${event} for ${name}/${nodeId} failed (fail-open): ${(e as Error).message}`);
     }
+  }
+
+  function fireRunHook(event: Extract<HookEvent, "run_started" | "run_paused" | "run_resumed" | "run_finished">, name: string): void {
+    trackServerNotify((async () => {
+      const doc = await readRun(name);
+      if (!doc) return;
+      const status = event === "run_paused" ? "paused" : event === "run_finished" ? "finished" : "running";
+      const results = await fireHooks(projectDir, event, { event, graph: name, status, runId: doc.runId, startedAt: doc.startedAt, ...(event === "run_finished" && doc.finishedAt ? { finishedAt: doc.finishedAt } : {}) }, notifyStore);
+      const out = hookOutputText(results);
+      if (out) await recordAction(name, { tool: "hook", title: `Hook ${event}`, reasoning: `Lifecycle hook "${event}" for graph "${name}"`, details: out }).catch(() => {});
+    })().catch((e) => console.warn(`[graphview] hooks: ${event} for ${name} failed (fail-open): ${(e as Error).message}`)));
   }
 
   /** The Architect's turn ended (or it was lost): a raise it did not resolve goes to the user. */
@@ -3983,7 +4011,7 @@ export function createRunEngine(opts: RunEngineOptions): {
           const deny = hookDenyReason(await fireHooks(projectDir, "tool_pre", {
             event: "tool_pre", graph: where.graph, node: where.node, tool: call.name,
             input: (call.arguments ?? {}) as Record<string, unknown>, attempt: rec.attempt, ...checkExtra,
-          }));
+          }, notifyStore));
           return deny ? { block: `Blocked by a tool_pre hook: ${deny}` } : undefined;
         },
         afterTool: async (call, _result, api, context) => {
@@ -5823,7 +5851,7 @@ Do the work now.`;
       resumes: 0, quotaResumes: 0, quotaParkedMs: 0, quotaParked: false, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
       isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
       lane: null, branch: null, inputsMerged: false, mergeConflict: null, usage: null, usageArchived: emptyNodeUsage(), reviewSnapshot: null, rejectedReview: null, reviewHistory: [], milestoneResolver: null,
-      checkpointStartSha: null, checkpointLastSha: null, terminalHook: null, startHookSeq: null, workerRequeues: 0,
+      checkpointStartSha: null, checkpointLastSha: null, terminalHook: null, startHookSeq: null, needsInputHook: null, workerRequeues: 0,
       specFp: null, inputFp: null, outputFp: null, fpVersion: 0, materialization: null,
       cacheState: null, invalidated: false, staleReasons: [], materializedAt: null,
       acceptedSha: null, defHash: null, origin: null,
@@ -5832,6 +5860,9 @@ Do the work now.`;
   }
 
   async function createRunTask(name: string): Promise<boolean> {
+    const before = await readRun(name);
+    // A reopened run gets a fresh runId, so it is a new logical run: run_started, not run_resumed.
+    const wasStarted = Boolean(before?.startedAt) && before?.runId != null && before.hookRunId === before.runId;
     const created = await harness.commit(async (tx) => {
       const doc = await runDoc(tx, name);
       // A run that finished between the caller's check and this commit must not leave `finished`
@@ -5845,6 +5876,7 @@ Do the work now.`;
         doc.runId = randomUUID();
         doc.startedAt ??= new Date().toISOString();
       }
+      doc.hookRunId = doc.runId;
       doc.status = "running";
       // Expired cooldowns are history; keep only ones still in force.
       doc.providerCooldowns = Object.fromEntries(Object.entries(doc.providerCooldowns ?? {}).filter(([, v]) => Date.parse(v) > Date.now()));
@@ -5855,6 +5887,7 @@ Do the work now.`;
       return true;
     }, ctx);
     if (!created) return false;
+    fireRunHook(wasStarted ? "run_resumed" : "run_started", name);
     harness.resume();
     return true;
   }
@@ -6139,6 +6172,9 @@ Do the work now.`;
         d.cleanup = null;
         if (!cleanup.ok) d.notes = [...d.notes, cleanup.error];
       }, ctx);
+      // The crash interrupted finish after its cleanup intent was committed but before/while the
+      // run_finished hook fired: this commit is the terminal transition, so fire it here too.
+      fireRunHook("run_finished", name);
       await lockFor(name).reconcile(ctx);
       return;
     }
@@ -6369,6 +6405,7 @@ Do the work now.`;
       if (doc.runTaskId) await harness.abortTask(doc.runTaskId as never, ctx).catch(() => {});
       // Aborted tool tasks may have died holding the graph's command lock; hand it to the live tasks.
       await lockFor(name).reconcile(ctx);
+      fireRunHook("run_paused", name);
       return { ok: true };
     },
 
@@ -7315,6 +7352,7 @@ Do the work now.`;
       releaseSchedulerGraph(name);
       // The run's conversations are no longer live: release their file roots (a reopen re-sets them on start).
       for (const rec of Object.values(current?.nodes ?? doc.nodes)) dropConversationRoots(rec.conversationId);
+      fireRunHook("run_finished", name);
       evictGraphCaches(name);
       return { ok: true, previousStatus: previous, ...(!cleanup.ok ? { warning: cleanup.error } : {}) };
     },

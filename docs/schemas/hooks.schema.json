@@ -11,9 +11,14 @@
         "node_start": { "$ref": "#/$defs/handlers" },
         "node_done": { "$ref": "#/$defs/handlers" },
         "node_failed": { "$ref": "#/$defs/handlers" },
+        "node_needs_input": { "$ref": "#/$defs/handlers" },
+        "run_started": { "$ref": "#/$defs/handlers" },
+        "run_paused": { "$ref": "#/$defs/handlers" },
+        "run_resumed": { "$ref": "#/$defs/handlers" },
+        "run_finished": { "$ref": "#/$defs/handlers" },
         "tool_pre": { "$ref": "#/$defs/handlers" }
       },
-      "description": "Only these four event names are recognized (HookEvent in hooks.ts). Unknown event names are ignored by the loader."
+      "description": "Recognized event names (HookEvent in hooks.ts). Unknown event names are ignored by the loader."
     }
   },
   "$defs": {
@@ -24,6 +29,17 @@
       "properties": {
         "command": { "type": "string", "minLength": 1, "description": "Shell command run with bash -lc on the host in the project dir, payload JSON on stdin. Wins over url when both are present." },
         "url": { "type": "string", "minLength": 1, "description": "HTTP POST endpoint receiving the payload as a JSON body." },
+        "headers": {
+          "type": "object",
+          "description": "Custom HTTP headers. Values are literal strings or {\"secret\": \"credential-id\"} references resolved from Graphview's credential store at send time. Secret values are never included in hook results or logs.",
+          "propertyNames": { "pattern": "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$" },
+          "additionalProperties": {
+            "oneOf": [
+              { "type": "string", "pattern": "^[^\\u0000-\\u0008\\u000A-\\u001F\\u007F]*$" },
+              { "type": "object", "required": ["secret"], "properties": { "secret": { "type": "string", "minLength": 1, "pattern": "^[^\\u0000-\\u0008\\u000A-\\u001F\\u007F]*$" } }, "additionalProperties": false }
+            ]
+          }
+        },
         "timeoutMs": {
           "type": "number",
           "exclusiveMinimum": 0,

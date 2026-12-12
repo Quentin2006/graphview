@@ -47,7 +47,8 @@ describe("kind helpers", () => {
   });
 
   it("resolves race attempt ids through the rollup for max-attempts stops and held-by-architect", () => {
-    // Live nodes are rollup-keyed: "work" is done (join published) while its r2 attempt sits needs-user.
+    // Live nodes are rollup-keyed, but toView keeps the synthetic attempt/join entries alongside the rollup:
+    // "work" is done (join published) while its r2 attempt sits needs-user.
     const nodes: LiveRunState["nodes"] = {
       work: {
         status: "done", conversationId: null,
@@ -59,6 +60,9 @@ describe("kind helpers", () => {
           picked: "work--r2",
         },
       },
+      "work--r1": { status: "failed", conversationId: null, kind: "agent" },
+      "work--r2": { status: "needs-user", conversationId: null, kind: "agent" },
+      "work--racejoin": { status: "done", conversationId: null, kind: "agent" },
     };
     const raise = (id: string, node: string, extra: Partial<LiveInboxItem> = {}): LiveInboxItem =>
       ({ id, kind: "raise", node, conversationId: 1, taskId: null, text: id, reason: "max-attempts", ...extra });

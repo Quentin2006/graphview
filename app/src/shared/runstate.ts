@@ -261,7 +261,9 @@ export const needsUser = (item: LiveInboxItem): boolean => !item.resolved && !(i
 
 /** Rollup/design id owning a synthetic race attempt (`<id>--rN`) or join id (`<id>--racejoin`) in the live view. */
 export function raceOwnerId(nodes: Readonly<Record<string, LiveNode | undefined>> | undefined, id: string): string | undefined {
-  if (!nodes || nodes[id]) return undefined;
+  if (!nodes) return undefined;
+  // The live view keeps the synthetic attempt/join entries next to the rollup, so an existing
+  // nodes[id] is no proof that id is a real design node: match the rollup's race mapping first.
   for (const [owner, n] of Object.entries(nodes)) {
     if (n?.race && (id === `${owner}--racejoin` || n.race.attempts.some((a) => a.id === id))) return owner;
   }

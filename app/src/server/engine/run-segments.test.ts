@@ -52,6 +52,25 @@ it("pause then resume produces two segments in one attempt and keeps the run id"
   expect((await fixture.done()).nodes.a.status).toBe("done");
 }, 60_000);
 
+it("stop closes the running node's segment so the resumed attempt starts a new one", async () => {
+  fixture = deliveryFixture(graphOf([agent("a", "BASH sleep 30; SUBMIT")]));
+  await fixture.open();
+  await fixture.start();
+  const running = await until("a running with an open segment", async () => {
+    const v = await fixture.view();
+    return v.nodes.a.status === "running" && openSegment({ segments: v.nodes.a.segments ?? [] }) ? v : undefined;
+  });
+  expect(running.nodes.a.segments).toHaveLength(1);
+
+  expect(await fixture.engine.run.stopNode("delivery", "a")).toEqual({ ok: true });
+  const stopped = await fixture.view();
+  expect(stopped.nodes.a).toMatchObject({ status: "waiting", stopped: true });
+  expect(stopped.nodes.a.segments).toHaveLength(1);
+  expect(stopped.nodes.a.segments![0]).toMatchObject({ attempt: 1, endReason: "paused" });
+  expect(stopped.nodes.a.segments![0]!.endedAt).toBeDefined();
+  expect(openSegment({ segments: stopped.nodes.a.segments ?? [] })).toBeUndefined();
+}, 60_000);
+
 it("renews the run id after Finish and after Reset", async () => {
   fixture = deliveryFixture(graphOf([agent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"])]));
   await fixture.open();

@@ -207,6 +207,39 @@ setTimeout(() => process.exit(0), 30000);
     expect(v.nodes.join.status).toBe("done");
   }, 120_000);
 
+  it("stop during a clean join's long check kills the check process and waits for it", async () => {
+    await setup(forkGraph([
+      agent("left", "WRITE left.txt|L; SUBMIT", ["left.txt"]),
+      agent("right", "WRITE right.txt|R; SUBMIT", ["right.txt"]),
+    ], joinNode("", { mode: "merge-all" }, [], "node longjoincheck.js")));
+    writeFileSync(join(dir, "longjoincheck.js"), `const fs = require('fs');
+const cp = require('child_process');
+process.on('SIGTERM', () => {});
+const group = cp.execFileSync('ps', ['-o', 'pgid=', '-p', String(process.pid)]).toString().trim();
+fs.writeFileSync('joincheck.pid', group);
+setTimeout(() => process.exit(0), 30000);
+`);
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await until("the clean join's check", () => existsSync(join(dir, "joincheck.pid")), 30_000);
+    const group = Number(readFileSync(join(dir, "joincheck.pid"), "utf8"));
+    const stopped = post("/api/graphs/g/nodes/join/stop");
+    await until("the join check's process group to exit", () => {
+      try { process.kill(-group, 0); return false; }
+      catch (e) { return (e as NodeJS.ErrnoException).code === "ESRCH"; }
+    }, 15_000);
+    expect((await stopped).status).toBe(200);
+    const stoppedView = await view("g");
+    expect(stoppedView!.nodes.join).toMatchObject({ status: "waiting", stopped: true });
+    // Resume without the check: the already-merged join finishes cleanly.
+    const path = join(dir, ".graph/g/graph.json");
+    const saved = JSON.parse(readFileSync(path, "utf8"));
+    delete saved.nodes.find((n: any) => n.id === "join").output.check;
+    writeFileSync(path, JSON.stringify(saved, null, 2));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const v = await waitDone("g");
+    expect(v.nodes.join.status).toBe("done");
+  }, 120_000);
+
   it("conflicting branches start the resolver, which resolves and passes the check", async () => {
     const check = "test \"$(cat shared.txt)\" = resolved";
     await setup(forkGraph([

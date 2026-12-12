@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
-  MAX_PUSH_SUBSCRIPTIONS, PushStore, PushStoreError, ServerNotifier, claimNotifiedKey, claimThenDispatch,
+  DEFAULT_VAPID_SUBJECT, MAX_PUSH_SUBSCRIPTIONS, PushStore, PushStoreError, ServerNotifier, claimNotifiedKey, claimThenDispatch,
   drainServerNotifiesForTests, pushPayloadFor, pushSubscriptionId, sendPushEvent, webhookPayloadFor,
 } from "./push.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../shared/push.ts";
@@ -149,6 +149,33 @@ describe("PushStore (design _11 PR3)", () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it("never persists an empty VAPID subject: an empty env keeps the same key pair on the next read", async () => {
+    const { path, store } = await tempStore();
+    try {
+      vi.stubEnv("GRAPHVIEW_VAPID_SUBJECT", "");
+      const first = await store.vapid();
+      expect(first.subject).toBe(DEFAULT_VAPID_SUBJECT);
+      expect(JSON.parse(await readFile(path, "utf8")).vapid.subject).toBe(DEFAULT_VAPID_SUBJECT);
+      const second = await store.vapid();
+      expect(second.publicKey).toBe(first.publicKey);
+      expect(second.privateKey).toBe(first.privateKey);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("repairs a stored empty subject without regenerating the key pair", async () => {
+    const { path, store } = await tempStore();
+    const first = await store.vapid();
+    const raw = JSON.parse(await readFile(path, "utf8"));
+    raw.vapid.subject = "";
+    await writeFile(path, JSON.stringify(raw));
+    const second = await store.vapid();
+    expect(second.subject).toBe(DEFAULT_VAPID_SUBJECT);
+    expect(second.publicKey).toBe(first.publicKey);
+    expect(second.privateKey).toBe(first.privateKey);
   });
 
   it("caps subscriptions", async () => {

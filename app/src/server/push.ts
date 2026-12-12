@@ -172,8 +172,9 @@ export function notifyDefault(event: PushEvent): void {
 export const MAX_PUSH_SUBSCRIPTIONS = 20;
 export const MAX_PUSH_ENDPOINT_CHARS = 2048;
 export const DEFAULT_VAPID_SUBJECT = "mailto:graphview@localhost";
-/** The configured VAPID subject, read fresh so an env change applies without regenerating keys. */
-export const vapidSubject = (): string => process.env.GRAPHVIEW_VAPID_SUBJECT ?? DEFAULT_VAPID_SUBJECT;
+/** The configured VAPID subject, read fresh so an env change applies without regenerating keys.
+ *  Blank counts as unset: an empty subject is invalid and must never be persisted. */
+export const vapidSubject = (): string => process.env.GRAPHVIEW_VAPID_SUBJECT?.trim() || DEFAULT_VAPID_SUBJECT;
 const P256DH_BYTES = 65;
 const AUTH_BYTES = 16;
 const VAPID_PRIVATE_BYTES = 32;
@@ -269,10 +270,11 @@ const isStoredSubscription = (v: unknown): v is PushSubscriptionRecord => {
   return [v.userLogin, v.originHost, v.ua].every((x) => x === undefined || typeof x === "string");
 };
 
+/** The key pair is what must survive: an empty/absent subject is repaired by the next vapid() call. */
 const isStoredVapid = (v: unknown): v is PushVapid => isRecord(v)
   && isP256PublicKey(v.publicKey)
   && decodedBytes(v.privateKey)?.length === VAPID_PRIVATE_BYTES
-  && typeof v.subject === "string" && v.subject.length > 0;
+  && (v.subject === undefined || typeof v.subject === "string");
 
 /**
  * File-backed Web Push state: ~/.config/graphview/push.json (0600, dir 0700), shared by every
@@ -299,10 +301,13 @@ export class PushStore {
     try {
       const parsed: unknown = JSON.parse(raw);
       const v = isRecord(parsed) ? parsed : {};
+      // A legacy/blank subject keeps the key pair (regenerating it would silently invalidate every
+      // subscription); vapid() rewrites the subject on the next call.
+      const vapid = isStoredVapid(v.vapid) ? { ...v.vapid, subject: v.vapid.subject ?? "" } : undefined;
       // Drop entries a hand-edited/corrupt file could carry (off-curve keys retry forever, private hosts leak).
       return {
         version: 1,
-        ...(isStoredVapid(v.vapid) ? { vapid: v.vapid } : {}),
+        ...(vapid ? { vapid } : {}),
         subscriptions: Array.isArray(v.subscriptions) ? v.subscriptions.filter(isStoredSubscription) : [],
       };
     } catch {

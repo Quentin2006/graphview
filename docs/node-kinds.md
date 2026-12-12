@@ -90,7 +90,7 @@ Reviews the completed graph branch against the base, then opens/updates the grap
 - Reviews the full `gv/<graph>/main` diff in a visible conversation.
 - On approve: engine opens/updates the single graph PR. If `mergeNeedsApproval` is on (default), merge holds in user inbox.
 - If base branch moved ahead (unmergeable): engine **raises** instead of opening a broken PR.
-- On changes: raised **once**; never re-reviewed on unchanged diff.
+- On changes: raised **once**; never re-reviewed on unchanged diff. The feedback must cite a numbered review contract clause (C1–C6), prior rounds are passed into the next review, and three changes rounds in a row escalate to the user.
 - Retry/pause/abort must leave it restartable — no persisted verdict state.
 
 ### Edges
@@ -253,6 +253,7 @@ All run-time constants move to **Settings tab → Run** (`settings.json`, global
   "diffSourceChars": 300000,
 
   "uploadMaxBytes": 8388608, "maxAttachments": 5,
+  "verifyTimeoutSec": 60, "verifyKeepPerNode": 10,
   "automationMaxRunsPerDay": 20,
   "stewardMaxScansPerDay": 4, "stewardTimeoutSec": 900,
   "subagentTimeoutSec": 120, "subagentMaxSteps": 20, "warmPoolSize": 4,

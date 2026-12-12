@@ -92,7 +92,7 @@ Reviews the completed graph branch against the base, then opens/updates the grap
 - Reviews the full `gv/<graph>/main` diff in a visible conversation.
 - On approve: engine opens/updates the single graph PR. If `mergeNeedsApproval` is on (default), merge holds in user inbox.
 - If base branch moved ahead (unmergeable): engine **raises** instead of opening a broken PR.
-- On changes: raised **once**; never re-reviewed on unchanged diff.
+- On changes: raised **once**; never re-reviewed on unchanged diff. The feedback must cite a numbered review contract clause (C1–C6), prior rounds are passed into the next review, and three changes rounds in a row escalate to the user.
 - Retry/pause/abort must leave it restartable — no persisted verdict state.
 
 ### Edges
@@ -118,6 +118,10 @@ Reviews the completed graph branch against the base, then opens/updates the grap
 | `milestone` | Yes | Read-only diff | `submit_output([], summary, verdict)` | Opens graph PR; raises on drift |
 
 Canvas: agents = rounded rect, conditions = hexagon, joins = funnel, milestones = flag. Engine paints `route` labels on condition edges and branch twigs on fork edges.
+
+### Handoffs
+
+A node receives one handoff per DONE upstream node: the edge that delivered the work (`route` and `label` when set), the condition's `route reason` when the source chose a route, the upstream node's summary and its recorded output files. Skipped upstream nodes are named separately. Every node writes its summary in a fixed shape so the next node can act on it without reading the upstream conversation: `## Done`, `## Decisions`, `## Files`, `## Next`, `## Open`.
 
 ---
 
@@ -150,6 +154,9 @@ When a back edge is taken:
 ### Checks
 
 Any agent, join or milestone may declare `output.check` — a shell command evaluated in the node's workspace before `submit_output` is accepted. A milestone check runs in an ephemeral networkless container over a fresh worktree of the reviewed head; the host checkout's installed `node_modules` are linked into that worktree and mounted read-only, so ordinary dependency-using checks (e.g. `npm test`) work without installing anything. Installing new dependencies and commands that need `.git` metadata are not available there.
+
+Completed nodes include a persisted evidence bundle in the node panel: check commands with exit code, duration and output tail; SHA-256 hashes for declared outputs; and summaries for declared JUnit XML or Vitest JSON outputs. Older runs, missing files, malformed reports, or incomplete evidence display as **unverified**. A successful node status does not imply its evidence bundle was verified.
+
 - Non-zero exit → engine **re-prompts the same node** with check output appended. Same attempt; no new attempt counted.
 - Node tracks a **check-failure counter** separate from loop counter.
 - Counter reaching `raiseAfter` (and every multiple) triggers raising. This limit applies to check failures only; loops use `loopBudget` instead.
@@ -255,6 +262,7 @@ All run-time constants move to **Settings tab → Run** (`settings.json`, global
   "diffSourceChars": 300000,
 
   "uploadMaxBytes": 8388608, "maxAttachments": 5,
+  "verifyTimeoutSec": 60, "verifyKeepPerNode": 10,
   "automationMaxRunsPerDay": 20,
   "stewardMaxScansPerDay": 4, "stewardTimeoutSec": 900,
   "subagentTimeoutSec": 120, "subagentMaxSteps": 20, "warmPoolSize": 4,

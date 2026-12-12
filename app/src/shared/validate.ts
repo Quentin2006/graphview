@@ -1,6 +1,7 @@
 import picomatch from "picomatch";
 import type { Graph, GraphEdge, GraphNode, Isolation, NodeKind, NodeMount, SubgraphExit } from "./types.ts";
 import { SKILL_NAME_RE } from "./skills.ts";
+import { RUN_SETTINGS_KEYS } from "./settings.ts";
 import { EXTENSION_CONFIG_MAX_CHARS, EXTENSION_ID_RE, isExtKind, parseExtKind, validateConfigValue, type KindRegistry } from "./extensions.ts";
 
 export type { ConditionRoute, ConditionSpec, NodeKind } from "./types.ts";
@@ -246,6 +247,9 @@ const PROTECTED_MOUNT_DIRS = [
 // authoritative mirror in server/engine/podman.ts, which applies them to the resolved path.
 export const PROTECTED_MOUNT_SUBTREES = [
   "/proc", "/sys", "/root",
+  // Host runtime state and sockets: session D-Bus, Wayland, keyring/gnupg agents, podman/libpod.
+  // "/var/run" is the legacy symlink to "/run"; the server canonicalises it, this lexical mirror lists it.
+  "/run", "/var/run",
   "/etc/ssh", "/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/sudoers.d", "/etc/ssl/private",
 ] as const;
 
@@ -347,6 +351,19 @@ const REMOVED_HINT = "limits and command execution are not part of the graph (li
 /** Command-based routing fields: removed from nodes, edges and condition routes. loadGraph keeps them for display. */
 const REMOVED_ROUTE_FIELDS = ["exitCodes", "match"] as const;
 
+/**
+ * Names that only belong to the global Run settings. None may appear on a graph or a node; the engine
+ * ignores them there and reads runSettings() instead. `resumeDelays` is the old name of `resumeDelaysMs`.
+ */
+export const GLOBAL_ONLY_FIELDS: readonly string[] = [...RUN_SETTINGS_KEYS, "resumeDelays"];
+
+/** Reject global Run-setting fields on `o`. `handled` names fields with a more specific error already. */
+function checkNoRunSettings(o: Record<string, unknown>, where: string, errors: string[], handled: readonly string[] = []): void {
+  for (const k of GLOBAL_ONLY_FIELDS)
+    if (!handled.includes(k) && o[k] !== undefined)
+      errors.push(`${where}: "${k}" is a global Run setting and cannot be set here (set it in Settings → Run)`);
+}
+
 export function checkShape(g: unknown, errors: string[], opts: ValidateOptions = {}): g is Graph {
   if (!isObj(g)) {
     errors.push("graph must be an object");
@@ -358,6 +375,7 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
   if (!Number.isInteger(g.version) || (g.version as number) < 1) errors.push("version must be a positive integer");
   if (g.defaultModel !== undefined && typeof g.defaultModel !== "string") errors.push("defaultModel must be a string");
   if (g.parallelCap !== undefined) errors.push(`parallelCap was removed: ${REMOVED_HINT}`);
+  checkNoRunSettings(g, "graph", errors, ["parallelCap"]);
   if (g.extensions !== undefined) {
     if (!Array.isArray(g.extensions)) errors.push("extensions must be an array");
     else {
@@ -387,6 +405,7 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
           errors.push(f === "milestone"
             ? `${w}: "milestone" was removed: a milestone has no options (it reviews the whole graph branch and opens the graph PR)`
             : `${w}: "${f}" was removed: ${REMOVED_HINT}`);
+      checkNoRunSettings(n, w, errors, REMOVED_NODE_FIELDS);
       for (const f of REMOVED_ROUTE_FIELDS)
         if (n[f] !== undefined) errors.push(`${w}: "${f}" was removed: ${REMOVED_HINT}`);
 
@@ -1460,7 +1479,7 @@ export interface LoadGraphOptions {
 
 /**
  * Turn a parsed graph.json into a Graph without validating it. Fields that were silently dropped from the
- * model (parallelCap, maxAttempts, review, milestone.approve/scope) are removed. Graphs that use command
+ * model (global Run settings, review, milestone.approve/scope) are removed. Graphs that use command
  * nodes, timeoutSec, exitCodes or match are flagged `legacy` with a reason: they are shown read-only and
  * must never be started or resumed. An ext: kind whose extension is not pinned, not available, has no
  * digest to verify, or whose digest changed is flagged the same way. The input is not modified.
@@ -1469,34 +1488,8 @@ export function loadGraph(raw: unknown, opts: LoadGraphOptions = {}): LoadedGrap
   const graph = structuredClone(raw) as Graph;
   if (!isObj(graph)) return { graph };
   const g = graph as unknown as Record<string, unknown>;
-  delete g.parallelCap;
   const found: string[] = [];
-  for (const n of Array.isArray(g.nodes) ? g.nodes : []) {
-    if (!isObj(n)) continue;
-    const id = typeof n.id === "string" ? n.id : "?";
-    delete n.maxAttempts;
-    delete n.review;
-    if (isObj(n.milestone)) {
-      delete n.milestone.approve;
-      delete n.milestone.scope;
-      if (Object.keys(n.milestone).length === 0) delete n.milestone;
-    }
-    if (n.kind === "command" || n.command !== undefined) found.push(`command node "${id}"`);
-    if (n.timeoutSec !== undefined) found.push(`timeoutSec on "${id}"`);
-    for (const f of REMOVED_ROUTE_FIELDS)
-      if (n[f] !== undefined) found.push(`${f} on "${id}"`);
-    const routes = isObj(n.condition) && Array.isArray(n.condition.routes) ? n.condition.routes : [];
-    for (const r of routes) {
-      if (!isObj(r)) continue;
-      if (r.exitCodes !== undefined) found.push(`exitCodes on route "${String(r.name)}" of "${id}"`);
-      if (r.match !== undefined) found.push(`match on route "${String(r.name)}" of "${id}"`);
-    }
-  }
-  for (const e of Array.isArray(g.edges) ? g.edges : []) {
-    if (!isObj(e)) continue;
-    for (const f of REMOVED_ROUTE_FIELDS)
-      if (e[f] !== undefined) found.push(`${f} on edge ${String(e.from)} → ${String(e.to)}`);
-  }
+  cleanGraph(g, found);
   const shown = found.slice(0, 4).join(", ") + (found.length > 4 ? `, and ${found.length - 4} more` : "");
   const legacy = found.length
     ? `This graph uses features that no longer exist (${shown}). It is shown read-only and cannot be run; ask the Architect to rebuild it.`
@@ -1525,4 +1518,53 @@ export function loadGraph(raw: unknown, opts: LoadGraphOptions = {}): LoadedGrap
   const shownExt = extProblems.slice(0, 4).join(", ") + (extProblems.length > 4 ? `, and ${extProblems.length - 4} more` : "");
   const extMessage = `This graph uses extensions that are not installed or enabled (${shownExt}). It is shown read-only and cannot be run; install or enable them, or ask the Architect to rebuild it.`;
   return { graph, legacy: legacy ? `${legacy} ${extMessage}` : extMessage };
+}
+
+/**
+ * Drop removed fields from a graph and its subgraph children, in place, recording legacy features in `found`.
+ * `full` also drops review and milestone.approve/scope; import and duplicate pass false so those still fail validation.
+ */
+function cleanGraph(g: Record<string, unknown>, found: string[], prefix = "", full = true): void {
+  for (const k of GLOBAL_ONLY_FIELDS) delete g[k];
+  for (const n of Array.isArray(g.nodes) ? g.nodes : []) {
+    if (!isObj(n)) continue;
+    const id = prefix + (typeof n.id === "string" ? n.id : "?");
+    for (const k of GLOBAL_ONLY_FIELDS) delete n[k];
+    if (full) {
+      delete n.review;
+      if (isObj(n.milestone)) {
+        delete n.milestone.approve;
+        delete n.milestone.scope;
+        if (Object.keys(n.milestone).length === 0) delete n.milestone;
+      }
+      if (n.kind === "command" || n.command !== undefined) found.push(`command node "${id}"`);
+      if (n.timeoutSec !== undefined) found.push(`timeoutSec on "${id}"`);
+      for (const f of REMOVED_ROUTE_FIELDS)
+        if (n[f] !== undefined) found.push(`${f} on "${id}"`);
+      const routes = isObj(n.condition) && Array.isArray(n.condition.routes) ? n.condition.routes : [];
+      for (const r of routes) {
+        if (!isObj(r)) continue;
+        if (r.exitCodes !== undefined) found.push(`exitCodes on route "${String(r.name)}" of "${id}"`);
+        if (r.match !== undefined) found.push(`match on route "${String(r.name)}" of "${id}"`);
+      }
+    }
+    if (isObj(n.subgraph) && isObj(n.subgraph.graph)) cleanGraph(n.subgraph.graph as Record<string, unknown>, found, `${id} › `, full);
+  }
+  if (!full) return;
+  for (const e of Array.isArray(g.edges) ? g.edges : []) {
+    if (!isObj(e)) continue;
+    for (const f of REMOVED_ROUTE_FIELDS)
+      if (e[f] !== undefined) found.push(`${f} on edge ${prefix}${String(e.from)} → ${String(e.to)}`);
+  }
+}
+
+/**
+ * Old-graph tolerance for import and duplicate: drop global Run-setting fields only, recursively, so a graph
+ * saved before the validator rejected them still imports. Other removed fields (review, milestone, command...)
+ * are left in place and still rejected by validateGraph.
+ */
+export function stripGlobalRunSettings<T>(graph: T): T {
+  const g = structuredClone(graph) as Record<string, unknown>;
+  if (isObj(g)) cleanGraph(g, [], "", false);
+  return g as T;
 }

@@ -1181,11 +1181,13 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
   const [steering, setSteering] = useState(false);
   const [editing, setEditing] = useState(false);
   const [rewindArm, setRewindArm] = useState(false);
+  const [stopArm, setStopArm] = useState(false);
+  const [skipArm, setSkipArm] = useState(false);
   const [deleteArmed, setDeleteArmed] = useState(false);
   const [nodeTab, setNodeTab] = useState<NodePanelTab>("run");
   const [outputSeg, setOutputSeg] = useState<"preview" | "changes">("preview");
   const [containerOpen, setContainerOpen] = useState(false);
-  useEffect(() => { setEditing(false); setRewindArm(false); setDeleteArmed(false); setRetryBlocked(false); setNodeTab("run"); setOutputSeg("preview"); setContainerOpen(false); }, [node.id]);
+  useEffect(() => { setEditing(false); setRewindArm(false); setStopArm(false); setSkipArm(false); setDeleteArmed(false); setRetryBlocked(false); setNodeTab("run"); setOutputSeg("preview"); setContainerOpen(false); }, [node.id]);
   const panelRef = useRef<HTMLElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const deepTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -1232,6 +1234,11 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
     const t = window.setTimeout(() => setDeleteArmed(false), 3000);
     return () => window.clearTimeout(t);
   }, [deleteArmed]);
+  useEffect(() => {
+    if (!stopArm && !skipArm) return;
+    const t = window.setTimeout(() => { setStopArm(false); setSkipArm(false); }, 3000);
+    return () => window.clearTimeout(t);
+  }, [stopArm, skipArm]);
   const runLocked = status === "running" || live?.status === "running";
   const canEdit = !readOnly && !legacyCommand && !runLocked && !graphRunning;
   const pageVisible = usePageVisible();
@@ -1285,6 +1292,19 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
     if (noModel) { setRetryBlocked(true); setErrors([]); return; }
     setRetryBlocked(false);
     void act(() => client.retryNode(graph.name, node.id, opts));
+  };
+  // Two-click confirms like Rewind: stop one running node / skip a waiting-held node.
+  const stopNode = () => {
+    if (busy || status !== "running") return;
+    if (!stopArm) { setStopArm(true); return; }
+    setStopArm(false);
+    void act(() => client.stopNode(graph.name, node.id));
+  };
+  const skipNode = () => {
+    if (busy || !["waiting", "held", "needs-user"].includes(status)) return;
+    if (!skipArm) { setSkipArm(true); return; }
+    setSkipArm(false);
+    void act(() => client.skipNode(graph.name, node.id));
   };
   // Two-click inline confirm: the first click arms the button ("Confirm rewind?") for 3 s.
   const rewind = () => {
@@ -1456,7 +1476,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
               // Phone: tap title opens the editor focused on Title (true inline edit would bypass the save path).
               if (window.matchMedia("(max-width: 759px)").matches) { setEditing(true); setNodeTab("run"); }
             } : undefined}>{node.title}</h2>
-          <Chip color={st.color} label={stKey === "waiting" ? "Waiting" : st.label} spin={status === "running"} />
+          <Chip color={st.color} label={live?.stopped ? "Stopped" : stKey === "waiting" ? "Waiting" : st.label} spin={status === "running"} />
           {nodeKind(node) === "milestone" && <PrChip pr={graphPr} />}
         </div>
         {!editing && <div className="kindrow">
@@ -1497,6 +1517,17 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
               title="Remove this node and its edges from the graph"
               onClick={deleteNode}>{deleteArmed ? "Confirm delete node?" : "Delete node"}</button>
           </>}
+        </div>}
+        {!readOnly && !legacyCommand && !editing && (status === "running" || (live && ["waiting", "held", "needs-user"].includes(status))) && <div className="node-edit-bar">
+          {status === "running" && <button className="sm danger" disabled={busy}
+            title="Stop only this node; other running nodes keep going. It waits until you resume it."
+            onClick={stopNode}>{stopArm ? "Confirm stop?" : "Stop node"}</button>}
+          {live?.stopped && status === "waiting" && <button className="sm primary" disabled={busy}
+            title="Resume this stopped node where it left off"
+            onClick={() => retryNode()}>{retry.primary}</button>}
+          {["waiting", "held", "needs-user"].includes(status) && !live?.stopped && <button className="sm danger" disabled={busy}
+            title="Skip this node; nodes downstream of it alone are skipped too"
+            onClick={skipNode}>{skipArm ? "Confirm skip?" : "Skip node"}</button>}
         </div>}
         {!editing && <details className="fold">
           <summary>Spec</summary>

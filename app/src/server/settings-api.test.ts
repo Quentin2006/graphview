@@ -8,6 +8,7 @@ import { createApp } from "./app.ts";
 import { FileCredentialStore } from "./engine/credentials.ts";
 import { createGraphviewModels } from "./engine/models.ts";
 import { endpointModels } from "./engine/providers.ts";
+import { GlobalScheduler } from "./engine/scheduler.ts";
 import { parseSettings, runSettings } from "./engine/settings.ts";
 import { defaultRunSettings, type RunSettings } from "../shared/settings.ts";
 import type {
@@ -103,6 +104,16 @@ const endpointBody = (over: Record<string, unknown> = {}) => ({
 });
 
 describe("settings + models with nothing configured", () => {
+  it("serves aggregate scheduler counts", async () => {
+    const scheduler = new GlobalScheduler();
+    scheduler.tryAcquire({ projectId: "project", graph: "graph", nodeId: "node", seq: 1 }, { globalParallelCap: 200, parallelCap: 2 });
+    mount({ scheduler });
+    expect(await call("GET", "/scheduler")).toMatchObject({
+      status: 200,
+      body: { enabled: false, running: 1, globalParallelCap: 200, graphs: 1 },
+    });
+  });
+
   it("serves GET /settings, /models, /providers so the user can open Settings and log in", async () => {
     const s = await call<SettingsView>("GET", "/settings");
     expect(s.status).toBe(200);

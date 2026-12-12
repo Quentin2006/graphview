@@ -5,6 +5,28 @@ export interface SpecTask { id: string; title: string; description: string; requ
 export interface ProjectSpec { requirements: SpecRequirement[]; design: string[]; tasks: SpecTask[] }
 export interface RequirementCoverage { requirement: string; tasks: string[]; nodes: string[]; result: "uncovered" | "pending" | "pass" | "fail" }
 
+/** Parse requirement outcomes from a milestone report, keeping each status scoped to its requirement ID. */
+export function parseRequirementResults(summary: string): { passed: string[]; evaluated: boolean } {
+  const passed = new Set<string>();
+  let evaluated = false;
+  const ids = [...summary.matchAll(/\b(R[0-9]+)\b/gi)];
+  for (let i = 0; i < ids.length; i++) {
+    const match = ids[i]!;
+    const start = match.index! + match[0].length;
+    const end = ids[i + 1]?.index ?? summary.length;
+    const status = summary.slice(start, end).match(/\b(PASS|FAIL)\b/i)?.[1]?.toUpperCase();
+    if (!status) continue;
+    evaluated = true;
+    if (status === "PASS") passed.add(match[1]!.toUpperCase());
+  }
+  return { passed: [...passed], evaluated };
+}
+
+/** Pending proposals describe future coverage; live outcomes always refer to the applied graph. */
+export function specCoverageGraph(applied: Graph, proposed: Graph | null, hasLiveRun: boolean): Graph {
+  return hasLiveRun ? applied : proposed ?? applied;
+}
+
 const ID = /^[A-Z]\d+$/;
 
 /** Validate a spec and its task dependency DAG before it is persisted or compiled. */
@@ -64,7 +86,7 @@ export function compileSpec(name: string, goal: string, spec: ProjectSpec): Grap
       input: { files: [] }, output: { files: [], summary: true as const },
     }],
     edges: [
-      ...tasks.flatMap((task) => task.dependsOn.map((from) => ({ from: from.toLowerCase(), to: task.id.toLowerCase(), label: task.outputs.join(", ") }))),
+      ...tasks.flatMap((task) => [...new Set(task.dependsOn)].map((from) => ({ from: from.toLowerCase(), to: task.id.toLowerCase(), label: task.outputs.join(", ") }))),
       ...tasks.filter((task) => !tasks.some((other) => other.dependsOn.includes(task.id))).map((task) => ({ from: task.id.toLowerCase(), to: "spec-coverage", label: task.outputs.join(", ") })),
     ],
   };

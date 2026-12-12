@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { compileSpec, specCoverage, validateSpec, type ProjectSpec } from "./spec.ts";
+import { compileSpec, parseRequirementResults, specCoverage, specCoverageGraph, validateSpec, type ProjectSpec } from "./spec.ts";
 import { validateGraph } from "./validate.ts";
 
 const spec: ProjectSpec = {
@@ -27,6 +27,13 @@ describe("spec-first", () => {
     expect(validateGraph(graph)).toMatchObject({ ok: true });
   });
 
+  it("compiles repeated task dependencies into one edge", () => {
+    const repeated = { ...spec, tasks: spec.tasks.map((task) => task.id === "T2" ? { ...task, dependsOn: ["T1", "T1"] } : task) };
+    const graph = compileSpec("guide", "Write and review", repeated);
+    expect(graph.edges.filter((edge) => edge.from === "t1" && edge.to === "t2")).toHaveLength(1);
+    expect(validateGraph(graph)).toMatchObject({ ok: true });
+  });
+
   it("reports mapped and uncovered requirements and milestone outcomes", () => {
     const graph = compileSpec("guide", "Write and review", spec);
     expect(specCoverage(spec, graph)).toEqual([
@@ -36,5 +43,17 @@ describe("spec-first", () => {
     expect(specCoverage(spec, graph, [], true)[1]?.result).toBe("fail");
     expect(specCoverage(spec, { ...graph, nodes: [] })[0]).toMatchObject({ nodes: [], result: "uncovered" });
     expect(specCoverage(spec, graph, ["R1"])[0]?.result).toBe("pass");
+  });
+
+  it("parses each requirement status independently on a shared line", () => {
+    expect(parseRequirementResults("R1: FAIL, R2: PASS")).toEqual({ passed: ["R2"], evaluated: true });
+    expect(parseRequirementResults("R1: PASS; R2: PASS")).toEqual({ passed: ["R1", "R2"], evaluated: true });
+  });
+
+  it("uses the applied graph for live coverage and the proposal graph before a run", () => {
+    const applied = compileSpec("guide", "Write and review", spec);
+    const proposed = { ...applied, nodes: [] };
+    expect(specCoverageGraph(applied, proposed, true)).toBe(applied);
+    expect(specCoverageGraph(applied, proposed, false)).toBe(proposed);
   });
 });

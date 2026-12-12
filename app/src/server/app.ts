@@ -25,7 +25,7 @@ import type { ProjectSummary } from "../shared/projects.ts";
 import type { Models } from "@earendil-works/pi-ai";
 import { formatModel, parseModel, type ModelRef, type SettingsService } from "./engine/settings.ts";
 import { humanizeGraphId } from "../shared/graphTitle.ts";
-import { compileSpec, specCoverage, validateSpec } from "../shared/spec.ts";
+import { compileSpec, parseRequirementResults, specCoverage, specCoverageGraph, validateSpec } from "../shared/spec.ts";
 import { generateGraphTitle, isReservedGraphName, sanitizeName, uniqueName, unreservedSlug } from "./engine/titles.ts";
 import { createSettingsApi, type SettingsApiDeps } from "./settings-api.ts";
 import { SkillStore, skillProposalsPath } from "./skills.ts";
@@ -464,9 +464,9 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
           if (node.kind !== "milestone" || liveState.nodes[node.id]?.status !== "done") continue;
           const summary = liveState.nodes[node.id]?.summary ?? "";
           for (const line of summary.split(/\r?\n/)) {
-            if (/\bR[0-9]+\b[^\r\n]*\b(?:PASS|FAIL)\b/i.test(line)) coverageEvaluated = true;
-            const match = line.match(/\b(R[0-9]+)\b[^\r\n]*\bPASS\b/i);
-            if (match) passedRequirements.add(match[1]!.toUpperCase());
+            const result = parseRequirementResults(line);
+            if (result.evaluated) coverageEvaluated = true;
+            for (const id of result.passed) passedRequirements.add(id);
           }
         }
         const skillProposals = await skills.listSkillProposals(projectDir, name).catch(() => []);
@@ -477,7 +477,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         }
         const graphMeta = await readMeta(name);
         return c.json({
-          graph, title, live: liveState, proposal, spec, specProposal, specFirst: meta?.specFirst === true, coverage: spec ? specCoverage(spec, proposal?.graph ?? graph, [...passedRequirements], coverageEvaluated) : [], skillProposals, draft: false, architect: meta !== null,
+          graph, title, live: liveState, proposal, spec, specProposal, specFirst: meta?.specFirst === true, coverage: spec ? specCoverage(spec, specCoverageGraph(graph, proposal?.graph ?? null, liveState !== null), [...passedRequirements], coverageEvaluated) : [], skillProposals, draft: false, architect: meta !== null,
           architectModel: meta?.model ?? graph.defaultModel ?? "",
           ...(typeof graphMeta.lineage === "object" ? { lineage: graphMeta.lineage } : {}),
           ...(sample ? { sample: true } : {}),
@@ -502,7 +502,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         const compiled = compileSpec(name, meta.goal, pending);
         const checked = validateGraph(compiled);
         if (!checked.ok) return c.json({ errors: checked.errors }, 422);
-        const propose = createProposeHandler(projectDir, () => {}, { ...(models ? { models } : {}), ...(skills ? { skills } : {}), ...(settings ? { settings } : {}) });
+        const propose = createProposeHandler(projectDir, () => {}, { specApproval: true, ...(models ? { models } : {}), ...(skills ? { skills } : {}), ...(settings ? { settings } : {}) });
         const result = await propose(meta.conversationId, checked.graph);
         if (!result.ok) return c.json({ errors: [result.text] }, 422);
         await writeAtomic(join(projectDir, ".graph", name, "spec.json"), JSON.stringify(pending, null, 2) + "\n");

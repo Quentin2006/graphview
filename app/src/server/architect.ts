@@ -137,6 +137,8 @@ export function diffGraphs(oldGraph: Graph | null, next: Graph): string[] {
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 export interface ProposeDeps {
+  /** Internal spec-approval route only: it has validated the pending spec before compiling its graph. */
+  specApproval?: boolean;
   /** The live model list; node.model is checked against it. Omitted: node models are not checked. */
   models?: Pick<Models, "getAvailable">;
   /** The default node model becomes graph.defaultModel. Omitted or failing: the Architect's own model. */
@@ -229,6 +231,9 @@ export function createProposeHandler(projectDir: string, log: (msg: string) => v
       // Re-check inside the lock: the graph's state may have been deleted while we queued.
       const meta = await readArchitect(projectDir, name);
       if (!meta) return { ok: false, text: `No graph folder owns conversation ${conversationId}; the proposal was not stored.` };
+      if (meta.specFirst && !deps.specApproval && !(await readSpec(projectDir, name).catch(() => null))) {
+        return { ok: false, text: "Spec-first mode requires an approved spec.json before proposing a graph. Ask the user to approve the pending spec first." };
+      }
       // One read for both: a PUT between two reads would store a proposal whose base is already stale.
       const { base, current } = await readGraphAndBase(projectDir, name);
       let nodeDefault = meta.model;
@@ -270,6 +275,10 @@ export interface EditGraphResult extends ProposeResult {
  */
 export function createEditGraphHandler(projectDir: string, log: (msg: string) => void = () => {}, deps: ProposeDeps = {}) {
   return async (graphName: string, raw: unknown): Promise<EditGraphResult> => {
+    const meta = await readArchitect(projectDir, graphName);
+    if (meta?.specFirst && !(await readSpec(projectDir, graphName).catch(() => null))) {
+      return { ok: false, text: "Spec-first mode requires an approved spec.json before editing the graph. Ask the user to approve the pending spec first." };
+    }
     if (!isObj(raw)) return { ok: false, text: "graph must be an object" };
     const current = await readJson<Graph>(graphJsonPath(projectDir, graphName)).catch(() => null);
     if (!current) return { ok: false, text: `Graph "${graphName}" has no applied graph.json yet: edit_graph changes a graph that was applied. Use propose_graph.` };

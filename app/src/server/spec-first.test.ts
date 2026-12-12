@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createProposeSpecHandler, readSpecProposal, writeArchitect } from "./architect.ts";
+import { createEditGraphHandler, createProposeHandler, createProposeSpecHandler, readProposal, readSpecProposal, writeArchitect } from "./architect.ts";
 
 let projectDir: string;
 beforeEach(() => {
@@ -31,5 +31,16 @@ describe("Architect spec proposals", () => {
     await writeArchitect(projectDir, "guide", { conversationId: 7, goal: "Write a guide", model: "provider/model" });
     expect(await createProposeSpecHandler(projectDir)(7, spec)).toMatchObject({ ok: false });
     expect(existsSync(join(projectDir, ".graph", "guide", "spec-proposal.json"))).toBe(false);
+  });
+
+  it("blocks graph proposals and edits until spec-first approval writes spec.json", async () => {
+    await writeArchitect(projectDir, "guide", { conversationId: 7, goal: "Write a guide", model: "provider/model", specFirst: true });
+    const proposal = await createProposeHandler(projectDir)(7, {});
+    expect(proposal).toMatchObject({ ok: false, text: expect.stringContaining("approved spec.json") });
+    expect(await readProposal(projectDir, "guide")).toBeNull();
+
+    const edit = await createEditGraphHandler(projectDir)("guide", {});
+    expect(edit).toMatchObject({ ok: false, text: expect.stringContaining("approved spec.json") });
+    expect(existsSync(join(projectDir, ".graph", "guide", "graph.json"))).toBe(false);
   });
 });

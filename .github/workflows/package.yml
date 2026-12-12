@@ -43,7 +43,7 @@ jobs:
           stage="$RUNNER_TEMP/graphview-package"
           project="$stage/project"
           mkdir -p "$stage/app" "$project"
-          cp -a app/dist app/src app/skills app/library app/docker app/package.json app/package-lock.json app/.npmrc "$stage/app/"
+          cp -a app/dist app/src app/skills app/library app/docker app/package.json app/package-lock.json "$stage/app/"
           cat > "$stage/README.txt" <<'EOF'
           Graphview packaged build
 

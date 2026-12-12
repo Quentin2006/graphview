@@ -38,7 +38,7 @@ trap cleanup EXIT
   npm run build
 )
 mkdir -p "$stage/app" "$project"
-cp -a app/dist app/src app/skills app/library app/docker app/package.json app/package-lock.json app/.npmrc "$stage/app/"
+cp -a app/dist app/src app/skills app/library app/docker app/package.json app/package-lock.json "$stage/app/"
 (
   cd "$stage/app"
   npm ci --omit=dev

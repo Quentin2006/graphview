@@ -11,12 +11,14 @@ import { LibraryStore } from "./library.ts";
 import { createEngine, type Engine } from "./engine/engine.ts";
 import { configDir, projectId } from "./engine/paths.ts";
 import { readJson, writeAtomic } from "./fsutil.ts";
+import type { GlobalScheduler } from "./engine/scheduler.ts";
 
 export interface ProjectsOptions {
   defaultProjectDir: string;
   models: Models;
   /** Runtime settings, given to every project's engine and propose handler. */
   settings?: SettingsService;
+  globalScheduler?: GlobalScheduler;
   /** Test seam; defaults to createEngine with the Architect propose handler. */
   makeEngine?: (projectDir: string) => Promise<Engine>;
   /** An already created engine for the default project, so it is not created twice. */
@@ -57,6 +59,7 @@ export function createProjects(opts: ProjectsOptions): Projects {
       projectDir,
       models: opts.models,
       ...(opts.settings ? { settings: opts.settings } : {}),
+      ...(opts.globalScheduler ? { globalScheduler: opts.globalScheduler } : {}),
       skills,
       library,
       onPropose: createProposeHandler(projectDir, log, { models: opts.models, skills, ...(opts.settings ? { settings: opts.settings } : {}) }),

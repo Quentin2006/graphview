@@ -15,6 +15,7 @@ import { createEditTool, createReadTool, createWriteTool } from "@earendil-works
 import picomatch from "picomatch";
 import { OutputTail } from "./outputtail.ts";
 import { runSettings } from "./settings.ts";
+import { GlobalScheduler, type LeaseKey } from "./scheduler.ts";
 import {
   FP_MAX_OUTPUT_FILES, FP_VERSION, inputFingerprint, outputFingerprint, specFingerprint, textSha,
   type Materialization, type ParentFp,
@@ -1143,6 +1144,9 @@ export async function validateOutputs(root: string, node: GraphNode): Promise<{ 
 
 export interface RunEngineOptions {
   projectDir: string;
+  /** Optional server-wide admission broker. Engines without one keep the historical per-graph scheduler. */
+  globalScheduler?: GlobalScheduler;
+  projectId?: string;
   /** The engine's background context. */
   context: Context;
   /** Used to check that a node's model exists. Omitted in unit tests of the scheduler alone. */
@@ -1296,6 +1300,9 @@ export function createRunEngine(opts: RunEngineOptions): {
   api: RunApi;
 } {
   const { projectDir } = opts;
+  const broker = opts.globalScheduler ?? new GlobalScheduler();
+  const schedulerProjectId = opts.projectId ?? projectId(projectDir);
+  const leaseKey = (graph: string, nodeId: string, seq: number): LeaseKey => ({ projectId: schedulerProjectId, graph, nodeId, seq });
   const worktreeRoot = opts.worktreeRoot;
   const dataDir = opts.dataDir ?? worktreeRoot.replace(/[\\/]worktrees$/, "");
   const gitRunner = opts.gitRunner ?? systemGitRunner;
@@ -1707,6 +1714,11 @@ export function createRunEngine(opts: RunEngineOptions): {
       if (result === "delivered" || result === "duplicate") d.pokeSeq += 1;
     }, ctx);
   }
+  const schedulerUnregister = new Map<string, () => void>();
+  const registerSchedulerGraph = (name: string): void => {
+    if (!broker || schedulerUnregister.has(name)) return;
+    schedulerUnregister.set(name, broker.register(schedulerProjectId, name, () => { void wakeRun(name).catch(() => {}); }));
+  };
 
   /** Conversation ids aborted by an explicit Pause/Retry/Start fresh, whose in-flight failure is no longer relevant. */
   const requestedNodeAborts = new Set<number>();
@@ -4964,6 +4976,13 @@ Do the work now.`;
           return;
         }
         const cap = runSettings().parallelCap;
+        registerSchedulerGraph(name);
+        const useGlobalScheduler = runSettings().globalSchedulerEnabled;
+        if (useGlobalScheduler) {
+          broker.prime(schedulerProjectId, name, Object.entries(afterFails.nodes)
+            .filter(([, rec]) => rec.status === "running")
+            .map(([nodeId, rec]) => ({ nodeId, seq: rec.seq })));
+        }
         // Parked nodes (quota cooldown or transient resume, resumeAt in the future) hold no
         // parallel slot: healthy providers must not starve behind a cooling-down node.
         const parkCutoff = Date.now();
@@ -4975,6 +4994,7 @@ Do the work now.`;
         // per-node loop never re-reads the whole RunDoc.
         const liveStatus = new Map<string, NodeStatus>(graph.nodes.map((n) => [n.id, statusOf(n.id)]));
         const liveStatusOf = (id: string): NodeStatus => liveStatus.get(id) ?? "waiting";
+        const admittedStarts: Array<{ id: string; kind: NodeKind; lane: string }> = [];
         for (const id of routing.skip) if (liveStatus.get(id) === "waiting") liveStatus.set(id, "skipped");
         for (const node of graph.nodes) {
           if (slots <= 0) break;
@@ -5017,6 +5037,10 @@ Do the work now.`;
           const kind = nodeKind(node);
           const workspaceDir = previous?.lane ? previous.workspaceDir
             : kind === "milestone" ? projectDir : spaces.dirOf[node.id] ?? projectDir;
+          const lease = leaseKey(name, node.id, seq);
+          const globallyAdmitted = !useGlobalScheduler || broker.tryAcquire(lease, cap, runSettings().globalParallelCap);
+          if (!globallyAdmitted) continue;
+          let committed = false;
           await runtime.commit(async (tx) => {
             const d = await runDoc(tx, name);
             const prev = d.nodes[node.id];
@@ -5031,13 +5055,39 @@ Do the work now.`;
               exitCode: null, commandTaskId: null, route: null, routeReason: null,
             };
             openSegmentFor(d.nodes[node.id]);
+            committed = true;
           }, context);
-          await startSafely(name, node.id, kind, Number(task.id), context);
-          // A start can leave the node running, held, failed or (a join) done: refresh the map from
-          // that one read instead of re-reading the doc for every waiting candidate.
-          const afterStart = await readRun(name, context);
-          for (const [id, r] of Object.entries(afterStart?.nodes ?? {})) liveStatus.set(id, r.status);
-          if (liveStatusOf(node.id) === "running") slots -= 1;
+          if (!committed) { if (useGlobalScheduler) broker.release(lease); continue; }
+          if (!useGlobalScheduler) {
+            await startSafely(name, node.id, kind, Number(task.id), context);
+            const afterStart = await readRun(name, context);
+            for (const [id, rec] of Object.entries(afterStart?.nodes ?? {})) liveStatus.set(id, rec.status);
+            if (liveStatusOf(node.id) === "running") slots -= 1;
+          } else {
+            liveStatus.set(node.id, "running");
+            slots -= 1;
+            admittedStarts.push({ id: node.id, kind, lane: afterFails.nodes[node.id]?.lane ?? workspace });
+          }
+        }
+
+        // Start admitted work concurrently across lanes, but never clone/start two nodes in one lane at once.
+        const startsByLane = new Map<string, typeof admittedStarts>();
+        for (const start of admittedStarts) {
+          const queue = startsByLane.get(start.lane);
+          if (queue) queue.push(start); else startsByLane.set(start.lane, [start]);
+        }
+        const laneQueues = [...startsByLane.values()];
+        let nextLane = 0;
+        const startWorker = async (): Promise<void> => {
+          while (nextLane < laneQueues.length) {
+            const queue = laneQueues[nextLane++];
+            for (const start of queue!) await startSafely(name, start.id, start.kind, Number(task.id), context);
+          }
+        };
+        await Promise.allSettled(Array.from({ length: Math.min(8, laneQueues.length) }, () => startWorker()));
+        if (admittedStarts.length) {
+          const afterStarts = await readRun(name, context);
+          for (const [id, rec] of Object.entries(afterStarts?.nodes ?? {})) liveStatus.set(id, rec.status);
         }
 
         // A node may have finished inside this same scheduler invocation: clean up before it terminates.
@@ -5657,6 +5707,7 @@ Do the work now.`;
       // Tools are stopped and the tree is stable: checkpoint each paused lane's work so far.
       for (const [id] of paused) await checkpointLane(name, id, "pause");
       if (doc.runTaskId) await harness.abortTask(doc.runTaskId as never, ctx).catch(() => {});
+      if (runSettings().globalSchedulerEnabled) broker.prime(schedulerProjectId, name, []);
       // Aborted tool tasks may have died holding the graph's command lock; hand it to the live tasks.
       await lockFor(name).reconcile(ctx);
       return { ok: true };
@@ -6369,6 +6420,9 @@ Do the work now.`;
       if (doc) {
         // Scheduler first, so it cannot start another node while the sessions are stopped.
         if (doc.runTaskId) await harness.abortTask(doc.runTaskId as never, ctx).catch(() => {});
+        schedulerUnregister.get(name)?.();
+        schedulerUnregister.delete(name);
+        if (runSettings().globalSchedulerEnabled) broker.prime(schedulerProjectId, name, []);
         for (const rec of Object.values(doc.nodes)) { await abortConversation(rec); }
         await beginCleanup(name, "forget", doc.status);
         doc = (await readRun(name)) ?? doc;
@@ -6499,6 +6553,8 @@ Do the work now.`;
     cacheStatsForTests: () => ({ lanes: laneCache.size, hooks: hookFired.size, superseded: supersededSeqs.size }),
 
     async close() {
+      for (const unregister of schedulerUnregister.values()) unregister();
+      schedulerUnregister.clear();
       for (const entry of sidebarViews.values()) void entry.stop();
       sidebarViews.clear();
       budgetPauseClosed = true;

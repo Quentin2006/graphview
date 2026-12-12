@@ -17,6 +17,8 @@ import { lastRefreshedAt, refreshAllModels } from "./engine/model-refresh.ts";
 import { checkBaseUrl, loginOptions } from "./engine/providers.ts";
 import { SettingsError, checkApiKey, type SettingsService } from "./engine/settings.ts";
 import { readNotifyWebhookUrl, writeNotifyWebhookUrl } from "./engine/credentials.ts";
+import type { GlobalScheduler } from "./engine/scheduler.ts";
+import { runSettings } from "./engine/settings.ts";
 
 /** Loopback, private, link-local and unspecified/this-network IPv4 ranges. */
 function isPrivateIpv4(a: number, b: number): boolean {
@@ -78,6 +80,7 @@ export interface SettingsApiDeps {
   models: MutableModels;
   store: CredentialStore;
   settings: SettingsService;
+  globalScheduler?: GlobalScheduler;
   modelsStore?: ModelsStore;
   /** For probe/test requests; tests inject a stub. Default: global fetch. */
   fetch?: typeof fetch;
@@ -300,6 +303,8 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
 
   // The global run settings (limits that shape a run). PUT takes a partial object; null resets a key to its default.
   api.get("/settings/run", (c) => c.json(settings.run()));
+
+  api.get("/scheduler", (c) => c.json(deps.globalScheduler?.counts(runSettings().globalParallelCap) ?? { running: 0, cap: runSettings().globalParallelCap }));
 
   api.put("/settings/run", async (c) => {
     const b = await body(c);

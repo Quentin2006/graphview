@@ -13,7 +13,7 @@ import { ConfineError, listFilesTool, readFileOrImage, searchTool } from "./conf
 import { acquireFileLock, LockHeldError } from "./filelock.ts";
 import { buildItems, createItemBuildState, diffItems, SYSTEM_TURN, takeNewEntries, USER_WITH_IMAGES, type ArchItem, type EntryLike, type StreamEvent } from "./items.ts";
 import { architectPrompt, listAvailableModels } from "./prompt.ts";
-import { projectDataDir } from "./paths.ts";
+import { projectDataDir, projectId } from "./paths.ts";
 import { createRunEngine, type RaiseEvent, type RunApi } from "./run.ts";
 import type { GitRunner } from "./gitflow.ts";
 import type { CliRunner } from "./podman.ts";
@@ -27,6 +27,7 @@ import { readJson } from "../fsutil.ts";
 import type { Graph } from "../../shared/types.ts";
 import { loadGraph, NODE_ID_RE, ROUTE_NAME_RE } from "../../shared/validate.ts";
 import { formatModel, type ModelRef, type SettingsService } from "./settings.ts";
+import type { GlobalScheduler } from "./scheduler.ts";
 
 const ctx = BACKGROUND_CONTEXT;
 
@@ -42,6 +43,7 @@ export interface ProposeResult { ok: boolean; text: string }
 
 export interface EngineOptions {
   projectDir: string;
+  globalScheduler?: GlobalScheduler;
   models: Models;
   /** Runtime settings: the default node model and the model list the Architect is told about. Optional (tests). */
   settings?: Pick<SettingsService, "resolveNodeModel">;
@@ -521,6 +523,7 @@ Do not write a chat reply for the user unless you need to say something that not
   const architectExtension = defineExtension({ name: "graphview-architect", tools: [readTool, listTool, searchT, inspectTool, runCommandTool, proposeTool, pauseRunTool, resumeRunTool, editGraphTool, restartNodeTool, messageNodeTool, releaseNodeTool, notifyUserTool, listSkillsTool, loadSkillTool, proposeSkillTool, saveLibraryEntryTool, listLibraryTool, loadTemplateTool, loadPartTool] as any });
   const run = createRunEngine({
     projectDir: opts.projectDir,
+    ...(opts.globalScheduler ? { globalScheduler: opts.globalScheduler, projectId: projectId(opts.projectDir) } : {}),
     ...(opts.skills ? { skills: opts.skills } : {}),
     worktreeRoot: join(dataDir, "worktrees"),
     context: BACKGROUND_CONTEXT,

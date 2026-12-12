@@ -223,9 +223,11 @@ export type RunSettings = { [K in RunNumberKey]: number } & {
   resumeDelaysMs: number[];
   /** Container ports published to the host (127.0.0.1, random host port). */
   publishedPorts: number[];
+  /** Run Postgres/Redis sidecars for graphs that declare services. Default false in PR1. */
+  serviceSidecars: boolean;
 };
 
-export const RUN_SETTINGS_KEYS: readonly (keyof RunSettings)[] = [...RUN_NUMBER_KEYS, "mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled", "resumeDelaysMs", "publishedPorts"];
+export const RUN_SETTINGS_KEYS: readonly (keyof RunSettings)[] = [...RUN_NUMBER_KEYS, "mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled", "resumeDelaysMs", "publishedPorts", "serviceSidecars"];
 
 export function defaultRunSettings(): RunSettings {
   const out: Record<string, unknown> = {};
@@ -236,6 +238,7 @@ export function defaultRunSettings(): RunSettings {
   out.globalSchedulerEnabled = false;
   out.resumeDelaysMs = [...DEFAULT_RESUME_DELAYS_MS];
   out.publishedPorts = [...DEFAULT_PUBLISHED_PORTS];
+  out.serviceSidecars = false;
   return out as unknown as RunSettings;
 }
 
@@ -245,6 +248,7 @@ export const RUN_BOOLEAN_KEYS: readonly (keyof RunSettings)[] = ["mergeNeedsAppr
 /** Why `value` is not a valid value of run setting `key`, or null. */
 export function runSettingProblem(key: keyof RunSettings, value: unknown): string | null {
   if ((RUN_BOOLEAN_KEYS as readonly string[]).includes(key)) return typeof value === "boolean" ? null : `${key} must be true or false`;
+  if (key === "serviceSidecars") return typeof value === "boolean" ? null : `${key} must be true or false`;
   if (key === "resumeDelaysMs") {
     const b = RESUME_DELAYS_BOUNDS;
     if (!Array.isArray(value) || value.length < b.minCount || value.length > b.maxCount || value.some((n) => !Number.isInteger(n) || n < b.min || n > b.max))

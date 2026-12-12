@@ -39,7 +39,7 @@ export const RUN_ADVANCED_GROUPS: ReadonlyArray<{ title: string; help: string; k
 /** Deliberately not rendered: kept in RUN_NUMBER_SPECS/server defaults, never PUT by the UI. */
 export const RUN_HIDDEN_KEYS: readonly Key[] = [
   "reportMaxChars", "failureChars", "summaryChars", "detailChars", "transcriptTextChars",
-  "reasoningChars", "toolOutputChars", "toolResultChars", "commandChars",
+  "reasoningChars", "toolOutputChars", "toolResultChars", "commandChars", "serviceSidecars",
 ];
 
 /** Advanced keys whose shared label prefix (e.g. "Read tool: ") is dropped under their subhead. */
@@ -56,6 +56,7 @@ export function runFieldInfo(key: Key): { label: string; help: string } {
   if (key === "globalSchedulerEnabled") return { label: "Enable server-wide scheduling", help: "Apply the global node cap across every graph and project. Off by default." };
   if (key === "resumeDelaysMs") return { label: "Resume delays after crash / rate limit", help: "Comma-separated milliseconds. Each entry is one resume after a crash or rate limit." };
   if (key === "publishedPorts") return { label: "Preview ports published from containers", help: "Comma-separated, distinct ports. Leave empty to publish none." };
+  if (key === "serviceSidecars") return { label: "Service sidecars", help: "Run Postgres/Redis sidecars for graphs that declare services." };
   const spec: NumberSpec = RUN_NUMBER_SPECS[key];
   const range = `${spec.min.toLocaleString()}–${spec.max.toLocaleString()}${spec.unit ? ` ${spec.unit}` : ""}.`;
   if (key === "maxAttempts") return { label: spec.label, help: `Retry a failed step up to this many times. ${range}` };

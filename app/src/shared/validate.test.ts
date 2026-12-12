@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
-import { analyzeWorkspaces, backEdges, conditionOf, covers, effectiveIsolation, loadGraph, loopBody, mountProblem, nodeKind, overlaps, routeEdges, SUBGRAPH_MAX_BYTES, validateGraph } from "./validate.ts";
-import type { Graph, GraphEdge, GraphNode, NodeMount } from "./types.ts";
+import { analyzeWorkspaces, backEdges, conditionOf, covers, effectiveEgress, effectiveIsolation, loadGraph, loopBody, mountProblem, nodeKind, normalizeEgressHost, overlaps, routeEdges, SUBGRAPH_MAX_BYTES, validateGraph } from "./validate.ts";
+import type { Egress, Graph, GraphEdge, GraphNode, NodeMount } from "./types.ts";
 import { RUN_SETTINGS_KEYS } from "./settings.ts";
 
 const node = (id: string, input: string[], output: string[]): GraphNode => ({
@@ -1044,6 +1044,32 @@ describe("isolation and mounts", () => {
     expect(errs(withField({ mounts: {} as any })).join()).toMatch(/mounts must be an array/);
   });
 
+  it("canonicalises equivalent mount spellings before the protected, duplicate and mode checks", () => {
+    vi.stubEnv("HOME", "/home/user");
+    try {
+      for (const [path, reason] of [
+        ["/etc/.", /protected system directory/],
+        ["/etc/./", /protected system directory/],
+        ["//etc", /protected system directory/],
+        ["/usr/.", /protected system directory/],
+        ["/home/user/.", /home directory or filesystem root/],
+        ["//home/user", /home directory or filesystem root/],
+        ["/home/user/./.ssh", /protected home directory/],
+        ["/.", /home directory or filesystem root/],
+        ["/etc/ssl/.", /parent of the protected/],
+        ["~/./.ssh/.", /protected home directory/],
+      ] as Array<[string, RegExp]>) {
+        expect(mountProblem(path), path).toMatch(reason);
+      }
+      expect(errs(withField({ mounts: [mount("/tmp/x"), mount("/tmp/./x")] })).join()).toMatch(/duplicate mount path/);
+      expect(errs(withField({ mounts: [mount("/tmp/x", "rw"), mount("/tmp/./x/y", "ro")] })).join()).toMatch(/different modes/);
+      expect(errs(withField({ mounts: [mount("~/x", "rw"), mount("/home/user/x", "ro")] })).join()).toMatch(/duplicate mount path/);
+      expect(errs(withField({ mounts: [mount("~/x", "rw"), mount("/home/user/./x/y", "ro")] })).join()).toMatch(/different modes/);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("rejects mounts on the wrong kinds", () => {
     for (const [patch, re] of [
       [{ kind: "milestone", mounts: [mount("/tmp/x")] }, /mounts are only allowed on agent and join nodes/],
@@ -1052,6 +1078,145 @@ describe("isolation and mounts", () => {
       const n = withKind(node("n", [], []), patch);
       expect(errs(base([n], [])).join()).toMatch(re);
     }
+  });
+});
+
+// ---- egress --------------------------------------------------------------
+describe("egress", () => {
+  const withField = (patch: Partial<GraphNode>): Graph => base([withKind(node("a", [], ["a.md"]), patch)], []);
+  const allow = (hosts: string[], why = "needs the package registry to install dependencies"): Egress => ({ mode: "allowlist", hosts, why });
+
+  it("accepts old graphs without egress and defaults to open", () => {
+    expect(errs(base([node("a", [], ["a.md"])], []))).toEqual([]);
+    expect(effectiveEgress(node("a", [], ["a.md"]))).toEqual({ mode: "open" });
+    expect(effectiveEgress({ ...node("a", [], ["a.md"]), egress: { mode: "offline" } })).toEqual({ mode: "offline" });
+  });
+
+  it("accepts open and offline on agent nodes", () => {
+    expect(errs(withField({ egress: { mode: "open" } }))).toEqual([]);
+    expect(errs(withField({ egress: { mode: "offline" } }))).toEqual([]);
+  });
+
+  it("accepts a valid allowlist and normalises hosts", () => {
+    expect(errs(withField({ egress: allow(["example.com", "*.example.org:8443", "API.Example.com:443"]) }))).toEqual([]);
+    expect(normalizeEgressHost("Example.COM")).toBe("example.com");
+    expect(normalizeEgressHost("*.Example.COM:0443")).toBe("*.example.com:443");
+    expect(normalizeEgressHost("a-b.example.com:65535")).toBe("a-b.example.com:65535");
+  });
+
+  it.each([
+    "", " example.com", "example.com ", "http://example.com", "example.com/path", "user@example.com",
+    "example.com?x", "*", "a.*.com", "foo*", "1.2.3.4", "127.0.0.1:80", "::1", "[::1]:80",
+    "127.1", "2130706433", "0x7f.1", "0177.0.0.1", "0x7f000001", "127.0.0.01", "1.2.3.4.5",
+    "localhost", "foo.localhost", "example.com:0", "example.com:65536", "example.com:abc", "exa mple.com",
+    "éxample.com", "-bad.example.com", "bad-.example.com", "bad..example.com",
+  ])("rejects the invalid host %j", (host) => {
+    expect(normalizeEgressHost(host)).toBeNull();
+    expect(errs(withField({ egress: allow([host]) })).join()).toMatch(/hosts\[0\]/);
+  });
+
+  it("keeps numeric labels that are part of a real name", () => {
+    expect(normalizeEgressHost("1.2.3.4.example.com")).toBe("1.2.3.4.example.com");
+    expect(normalizeEgressHost("123.example.com")).toBe("123.example.com");
+    expect(normalizeEgressHost("v1.2.example.com")).toBe("v1.2.example.com");
+  });
+
+  it("requires at least one host and rejects duplicates after normalisation", () => {
+    expect(errs(withField({ egress: allow([]) })).join()).toMatch(/at least one entry/);
+    expect(errs(withField({ egress: allow(["Example.com", "example.com"]) })).join()).toMatch(/duplicates "example.com"/);
+    expect(errs(withField({ egress: allow(["example.com", "api.example.com"]) }))).toEqual([]);
+  });
+
+  it("rejects overlong labels and names", () => {
+    expect(normalizeEgressHost(`${"a".repeat(64)}.example.com`)).toBeNull();
+    expect(normalizeEgressHost(`${"a".repeat(60)}.${"b".repeat(60)}.${"c".repeat(60)}.${"d".repeat(60)}.example.com`)).toBeNull();
+    expect(normalizeEgressHost(`${"a".repeat(63)}.example.com`)).not.toBeNull();
+  });
+
+  it("caps the allowlist at 20 hosts", () => {
+    expect(errs(withField({ egress: allow(Array.from({ length: 21 }, (_, i) => `h${i}.example.com`)) })).join()).toMatch(/at most 20/);
+    expect(errs(withField({ egress: allow(Array.from({ length: 20 }, (_, i) => `h${i}.example.com`)) }))).toEqual([]);
+  });
+
+  it("allows hosts and why only on allowlist", () => {
+    expect(errs(withField({ egress: { mode: "offline", hosts: ["example.com"] } as any })).join()).toMatch(/hosts is only allowed/);
+    expect(errs(withField({ egress: { mode: "open", why: "because it is open" } as any })).join()).toMatch(/why is only allowed/);
+  });
+
+  it("rejects unknown fields, bad modes and bad allowlist members", () => {
+    expect(errs(withField({ egress: { mode: "offline", nope: 1 } as any })).join()).toMatch(/unknown field "nope"/);
+    expect(errs(withField({ egress: { mode: "sometimes" } as any })).join()).toMatch(/mode must be/);
+    expect(errs(withField({ egress: { mode: "allowlist", hosts: "example.com", why: "needs the registry here" } as any })).join()).toMatch(/hosts must be an array/);
+    expect(errs(withField({ egress: allow(["example.com"], "short") })).join()).toMatch(/why must be a non-empty sentence/);
+    expect(errs(withField({ egress: "offline" as any })).join()).toMatch(/egress must be an object/);
+  });
+
+  it("rejects egress on condition and milestone nodes", () => {
+    for (const [patch, re] of [
+      [{ kind: "milestone", egress: { mode: "offline" } }, /egress is only allowed on agent and join nodes/],
+      [{ kind: "condition", condition: { routes: [{ name: "a", description: "d" }, { name: "b", description: "d" }] }, egress: { mode: "offline" } }, /egress is only allowed on agent and join nodes/],
+    ] as Array<[Partial<GraphNode>, RegExp]>) {
+      expect(errs(base([withKind(node("n", [], []), patch)], [])).join()).toMatch(re);
+    }
+  });
+
+  it("allows egress on join nodes", () => {
+    const j = fork2();
+    (j.nodes[3] as any).egress = { mode: "offline" };
+    expect(errs(j)).toEqual([]);
+  });
+
+  it("rejects a non-open egress on host isolation but allows open", () => {
+    expect(errs(withField({ isolation: "host", egress: { mode: "offline" } })).join()).toMatch(/only enforceable in containers/);
+    expect(errs(withField({ isolation: "host", egress: allow(["example.com"]) })).join()).toMatch(/only enforceable in containers/);
+    expect(errs(withField({ isolation: "host", egress: { mode: "open" } }))).toEqual([]);
+    expect(errs(withField({ isolation: "container", egress: { mode: "offline" } }))).toEqual([]);
+  });
+});
+
+// ---- services -------------------------------------------------------------
+describe("services", () => {
+  const svc = (kind: "postgres" | "redis", seed?: string) => ({ kind, ...(seed ? { seed } : {}) });
+  const withServices = (services: unknown, nodes: GraphNode[] = [node("a", [], ["a.md"])]): Graph =>
+    ({ ...base(nodes, []), services } as Graph);
+
+  it("accepts declared services on a container graph and old graphs without them", () => {
+    expect(errs(withServices([svc("postgres", "db/seed.sql"), svc("redis")]))).toEqual([]);
+    expect(errs(base([node("a", [], ["a.md"])], []))).toEqual([]);
+  });
+
+  it("accepts a join node as the container worker", () => {
+    expect(errs({ ...fork2(), services: [svc("redis")] })).toEqual([]);
+  });
+
+  it("rejects bad shape, kinds, duplicates and unknown fields", () => {
+    for (const [value, re] of [
+      [{}, /services must be an array/],
+      [[1], /services\[0\] must be an object/],
+      [[svc("postgres"), svc("postgres")], /duplicate service kind "postgres"/],
+      [[{ kind: "mysql" }], /kind must be "postgres" or "redis"/],
+      [[{ ...svc("redis"), image: "x" }], /unknown field "image"/],
+      [[svc("postgres"), svc("redis"), svc("redis")], /at most 2/],
+    ] as Array<[unknown, RegExp]>) expect(errs(withServices(value)).join("\n")).toMatch(re);
+  });
+
+  it("validates seed paths and the postgres suffix", () => {
+    expect(errs(withServices([svc("postgres", "/abs/seed.sql")])).join()).toMatch(/absolute path/);
+    expect(errs(withServices([svc("postgres", "a/../seed.sql")])).join()).toMatch(/\.\./);
+    expect(errs(withServices([svc("postgres", "seed.txt")])).join()).toMatch(/must end with \.sql/);
+    expect(errs(withServices([svc("redis", "redis/commands.txt")]))).toEqual([]);
+    expect(errs(withServices([{ kind: "redis", seed: 3 }])).join()).toMatch(/seed must be a string/);
+    // The seed is opened literally at lane start, so a glob or a directory is rejected here instead.
+    expect(errs(withServices([svc("postgres", "db/*.sql")])).join()).toMatch(/literal file path/);
+    expect(errs(withServices([svc("redis", "redis/")])).join()).toMatch(/name a file/);
+    expect(errs(withServices([svc("redis", ".")])).join()).toMatch(/name a file/);
+    expect(errs(withServices([svc("redis", "redis/.")])).join()).toMatch(/name a file/);
+  });
+
+  it("rejects services with host nodes or without a container agent/join", () => {
+    expect(errs(withServices([svc("redis")], [{ ...node("a", [], ["a.md"]), isolation: "host" }])).join()).toMatch(/not available to host nodes/);
+    const milestone = withKind(node("m", [], []), { kind: "milestone" });
+    expect(errs(withServices([svc("redis")], [milestone])).join()).toMatch(/at least one container agent or join node/);
   });
 });
 

@@ -399,6 +399,8 @@ export type NodeRunRec = {
   startHookSeq?: number | null;
   /** Times a lost worker re-queued this node's lane (no attempt spent); capped by workerLossMaxRequeues. */
   workerRequeues: number;
+  /** A rewind claimed this node (seq bumped) and is running its git ops; the scheduler must not start it. */
+  rewinding?: boolean;
   /** ISO of the first start (kept across retries); null until the node first runs. */
   startedAt: string | null;
   /** Timing segments, oldest first, capped at MAX_NODE_SEGMENTS. */
@@ -760,6 +762,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     origin: r.origin && (r.origin.kind === "continued" || r.origin.kind === "grafted") && typeof r.origin.sha === "string" ? r.origin : null,
     startHookSeq: typeof r.startHookSeq === "number" ? r.startHookSeq : null,
     workerRequeues: r.workerRequeues ?? 0,
+    rewinding: r.rewinding ?? false,
     startedAt: typeof r.startedAt === "string" ? r.startedAt : null,
     segments: normalizeSegments(r.segments),
     segmentsTruncated: r.segmentsTruncated === true,
@@ -923,26 +926,17 @@ export class LockManager {
 }
 
 // ---- command classification ------------------------------------------------------------
-// Best effort, not an sandbox: scripts, `node -e` and npm lifecycle scripts can still run git.
+// Best effort, not a sandbox: scripts, `node -e` and npm lifecycle scripts can still run git.
 // Both the raw command and the inside of `bash -c "…"` / `eval "…"` are checked.
-// shortcut: OUTSIDE_WRITE misses $VAR and ~/ outside paths, quoted attached flags
-// (e.g. -t"$DIR"/x), other writers (install/dd/rsync/…) and script indirection;
-// upgrade to shell parsing/a sandbox if those bypasses must be closed.
-// CD_OUTSIDE is best effort too: a cd through $VAR, a script or a subshell is not tracked.
+// shortcut: shell introspection stops at unknown variables ($DIR), aliases, functions,
+// `find -exec`, xargs arguments fed on stdin and script indirection. The cwd is tracked
+// conservatively: after a cd/pushd that may leave the project, every later relative write
+// counts as outside and it never returns (the project root is not known here).
+// `env -C /tmp rm x` is still not resolved; upgrade to a sandbox when those bypasses must
+// be closed.
 
 // fetch is deliberately allowed: it only updates remote-tracking refs, never the user's branch or worktree.
 const GIT_BLOCK = /\bgit(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*\s+(commit|push|pull|reset|checkout|switch|branch|merge|rebase|restore|clean|worktree|update-ref|cherry-pick|revert|tag|am|apply|stash|gc|prune|reflog)\b/i;
-// The attached -t alternative requires preceding whitespace so a path component
-// ending in "t" (my-project/, my-first/) is not mistaken for a -t flag token.
-const OUTSIDE_WRITE = /\b(rm|mv|cp|mkdir|touch|tee|ln)\b[^;&|]*(?:\s|--[A-Za-z][\w-]*=|-[A-Za-z]=|\s-[A-Za-z]*t)['"]*(\/|\.\.['"]*(?:\/|(?=$|[\s;&|)'"`])))/;
-// A cd/pushd to an absolute, parent or home path moves the working directory outside the project
-// for the rest of the command, so a later relative write lands outside without any path separator.
-const CD_OUTSIDE = /(?:^|[;&|]\s*)(?:builtin\s+)?(?:cd|pushd)\s+(?:--\s+)?['"]?(?:~|\/|\.\.(?:\/|['"]?(?:\s|$|[;&|])))/;
-const WRITE_CMD = /(?:^|[;&|]\s*)(?:[A-Za-z_][\w]*=\S*\s+)*(?:sudo\s+)?(?:rm|mv|cp|mkdir|touch|tee|ln|rmdir)\b/;
-const cdThenWrite = (command: string): boolean => {
-  const m = CD_OUTSIDE.exec(command);
-  return !!m && WRITE_CMD.test(command.slice(m.index + m[0].length));
-};
 // A single pipe (not `||`) into a shell or scripting interpreter runs whatever the left side prints,
 // whatever fetched it, so every source is held. Publishing is irreversible, so all package managers are.
 const HOLD = /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b|(?<!\|)\|(?!\|)\s*(?:sudo\s+)?(?:\S*\/)?(?:(?:ba|z|da|a|k)?sh|python[0-9.]*|node|deno|bun|perl|ruby|php)\b|\b(npm|pnpm|yarn|bun)\s+publish\b/;
@@ -985,13 +979,412 @@ function unwrap(command: string): string {
   return s;
 }
 
+type Token = { kind: "word" | "op"; value: string };
+
+/** Shell words and operators, plus the bodies of `$(…)` and backtick substitutions.
+ * Quotes are removed, comments are dropped, redirections stay separate, and heredoc bodies
+ * fed to an interpreter come back in `scripts`. */
+function shellTokens(command: string): { tokens: Token[]; substitutions: string[]; scripts: string[] } {
+  const tokens: Token[] = [];
+  const substitutions: string[] = [];
+  const scripts: string[] = [];
+  let heredocs: Array<{ delim: string; stripTabs: boolean; expand: boolean }> = [];
+  let segmentStart = 0;
+  let word = "";
+  let hasWord = false;
+  const push = () => { if (hasWord) { tokens.push({ kind: "word", value: word }); word = ""; hasWord = false; } };
+  const appendSubstitution = (start: number): number => {
+    const sub = readSubstitution(command, start);
+    if (!sub) return start;
+    substitutions.push(sub.inner);
+    hasWord = true;
+    word += command.slice(start, sub.end + 1);
+    return sub.end;
+  };
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i]!;
+    if (c === "#" && !hasWord) { // comment runs to the end of the line
+      while (i + 1 < command.length && command[i + 1] !== "\n") i++;
+      continue;
+    }
+    if (c === "'") {
+      hasWord = true;
+      // Single quotes are literal: keep $ and ~ from reading as expansions downstream.
+      for (i++; i < command.length && command[i] !== "'"; i++) word += command[i] === "$" || command[i] === "~" ? "\\" + command[i] : command[i]!;
+      continue;
+    }
+    if (c === '"') {
+      hasWord = true;
+      for (i++; i < command.length && command[i] !== '"'; i++) {
+        if (command[i] === "\\" && command[i + 1] === "\n") { i++; continue; } // line continuation
+        if (command[i] === "\\" && i + 1 < command.length) { word += command[i]! + command[i + 1]!; i++; continue; }
+        if (command[i] === "`" || (command[i] === "$" && command[i + 1] === "(")) i = appendSubstitution(i);
+        else word += command[i]!;
+      }
+      continue;
+    }
+    if (c === "`" || (c === "$" && command[i + 1] === "(")) { i = appendSubstitution(i); continue; }
+    if (c === "\\" && command[i + 1] === "\n") { i++; continue; } // line continuation joins the lines
+    if (c === "\\" && i + 1 < command.length) { hasWord = true; word += command[++i]!; continue; }
+    if (c === "\n") {
+      push();
+      const owner = tokens.slice(segmentStart).filter((t) => t.kind === "word").map((t) => t.value);
+      tokens.push({ kind: "op", value: ";" }); // newline ends a command
+      segmentStart = tokens.length;
+      if (heredocs.length > 0) {
+        const bodies: string[] = [];
+        i = skipHeredocBodies(command, i, heredocs, substitutions, bodies);
+        if (runsScript(owner)) scripts.push(...bodies); // a shell executes the body, a pager does not
+        heredocs = [];
+      }
+      continue;
+    }
+    if (/\s/.test(c)) { push(); continue; }
+    if (!";|&()<>".includes(c)) { hasWord = true; word += c; continue; }
+    // 2> / 2>> : the digits are a file descriptor, not an argument.
+    if (hasWord && /^\d+$/.test(word)) { word = ""; hasWord = false; } else push();
+    const next = command[i + 1];
+    let op = c;
+    if (c === "&" && next === ">") op = command[i + 2] === ">" ? "&>>" : "&>";
+    else if (c === "&" && next === "&") op = "&&";
+    else if (c === "&" && next === "|") op = "|&";
+    else if (c === "|" && next === "|") op = "||";
+    else if (c === "|" && next === "&") op = "|&";
+    else if (c === ">" && next === ">") op = ">>";
+    else if (c === ">" && next === "|") op = ">|";
+    else if (c === ">" && next === "&") op = ">&";
+    else if (c === "<" && next === "<") op = command[i + 2] === "-" ? "<<-" : command[i + 2] === "<" ? "<<<" : "<<";
+    else if (c === "<" && next === "&") op = "<&";
+    else if (c === "<" && next === ">") op = "<>";
+    i += op.length - 1;
+    tokens.push({ kind: "op", value: op });
+    if (SEPARATOR.has(op)) segmentStart = tokens.length;
+    if (op === "<<" || op === "<<-") { // the delimiter word names the body that follows
+      let j = i + 1;
+      while (j < command.length && (command[j] === " " || command[j] === "\t")) j++;
+      let delim = "";
+      let quoted = false;
+      while (j < command.length && !/[\s;|&()<>]/.test(command[j]!)) {
+        const d = command[j]!;
+        if (d === "'" || d === '"') {
+          quoted = true;
+          for (j++; j < command.length && command[j] !== d; j++) delim += command[j];
+          if (j < command.length) j++;
+        } else if (d === "\\" && j + 1 < command.length) { quoted = true; delim += command[j + 1]; j += 2; }
+        else { delim += d; j++; }
+      }
+      if (delim) heredocs.push({ delim, stripTabs: op === "<<-", expand: !quoted });
+      i = j - 1;
+    }
+  }
+  push();
+  return { tokens, substitutions, scripts };
+}
+
+/** End index of a `$(…)` or backtick substitution starting at `start`, honouring quotes. */
+function readSubstitution(s: string, start: number): { inner: string; end: number } | undefined {
+  if (s[start] === "`") {
+    let inner = "";
+    for (let i = start + 1; i < s.length; i++) {
+      if (s[i] === "\\" && i + 1 < s.length) { inner += s[i]! + s[i + 1]!; i++; continue; }
+      if (s[i] === "`") return { inner, end: i };
+      inner += s[i]!;
+    }
+    return undefined;
+  }
+  if (s[start] !== "$" || s[start + 1] !== "(") return undefined;
+  let depth = 1;
+  let inner = "";
+  for (let i = start + 2; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === "\\" && i + 1 < s.length) { inner += c + s[i + 1]!; i++; continue; }
+    if (c === "'" || c === '"') {
+      inner += c; i++;
+      while (i < s.length && s[i] !== c) {
+        if (c === '"' && s[i] === "\\" && i + 1 < s.length) { inner += s[i]! + s[i + 1]!; i += 2; continue; }
+        inner += s[i]; i++;
+      }
+      if (i < s.length) inner += s[i];
+      continue;
+    }
+    if (c === "(") depth++;
+    else if (c === ")") { depth--; if (depth === 0) return { inner, end: i }; }
+    inner += c;
+  }
+  return undefined;
+}
+
+/** Index of the last line of the heredoc bodies that start after `newline`.
+ * An unquoted delimiter still expands command substitutions in the body, so those are collected. */
+function skipHeredocBodies(command: string, newline: number, heredocs: Array<{ delim: string; stripTabs: boolean; expand: boolean }>, substitutions: string[], bodies: string[]): number {
+  let pos = newline + 1;
+  for (const h of heredocs) {
+    let body = "";
+    while (pos <= command.length) {
+      const end = command.indexOf("\n", pos);
+      const lineEnd = end === -1 ? command.length : end;
+      const line = h.stripTabs ? command.slice(pos, lineEnd).replace(/^\t+/, "") : command.slice(pos, lineEnd);
+      if (line === h.delim) { pos = end === -1 ? command.length + 1 : end; break; }
+      body += command.slice(pos, lineEnd) + "\n";
+      if (end === -1) { pos = command.length + 1; break; }
+      pos = end + 1;
+    }
+    bodies.push(body);
+    if (!h.expand) continue;
+    for (let j = 0; j < body.length; j++) {
+      if (body[j] !== "`" && !(body[j] === "$" && body[j + 1] === "(")) continue;
+      const sub = readSubstitution(body, j);
+      if (sub) { substitutions.push(sub.inner); j = sub.end; }
+    }
+  }
+  return pos - 1;
+}
+
+const SEPARATOR = new Set([";", ";;", "&&", "||", "|", "|&", "&", "(", ")"]);
+// Reserved words and braces delimit compound-command bodies, which are just more commands.
+const RESERVED = new Set(["if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "in", "select", "function", "{", "}", "!", "[[", "]]"]);
+const OUTPUT_REDIRECT = new Set([">", ">>", ">|", "&>", "&>>", ">&", "<>"]);
+
+/** A path that cannot be inside the project: absolute, escaping a relative path,
+ * home or $HOME, or any relative path when the cwd has already left the project. */
+function outsidePath(word: string, cwdOutside = false): boolean {
+  if (/^~(?:\/|$)/.test(word) || /^~[^/]/.test(word)) return true; // ~ and ~user are home directories
+  if (/^\$(?:HOME|\{HOME\})(?:\/|$)/.test(word)) return true;
+  if (word.startsWith("/")) return word !== "/dev/null" && word !== "/dev/stdout" && word !== "/dev/stderr";
+  let depth = 0; // lexical normalisation: a/../../b climbs above the starting point
+  for (const part of word.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") { if (--depth < 0) return true; } else depth++;
+  }
+  return cwdOutside;
+}
+
+/** Non-flag operands, skipping the separate values of flags listed in valueFlags. */
+function operands(args: string[], valueFlags: string[] = []): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--") { out.push(...args.slice(i + 1)); break; }
+    if (!a.startsWith("-") || a === "-") { out.push(a); continue; }
+    const eq = a.indexOf("=");
+    if (valueFlags.includes(eq < 0 ? a : a.slice(0, eq)) && eq < 0) i++;
+  }
+  return out;
+}
+
+/** The value of a flag, attached (`-t/x`, `--dir=/x`) or separate (`-t /x`). */
+function flagValue(args: string[], long: string, short: string): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === `--${long}`) return args[i + 1];
+    if (a.startsWith(`--${long}=`)) return a.slice(long.length + 3);
+    if (a === `-${short}`) return args[i + 1];
+    if (a.startsWith("-") && !a.startsWith("--")) {
+      const j = a.indexOf(short);
+      if (j > 0) return a.slice(j + 1) || args[i + 1];
+    }
+  }
+  return undefined;
+}
+
+function hasFlag(args: string[], long: string, short: string): boolean {
+  return args.some((a) => a === `--${long}` || a.startsWith(`--${long}=`) ||
+    (a.startsWith("-") && !a.startsWith("--") && a.slice(1).includes(short)));
+}
+
+/** The value of a long flag only (`--dir=/x` or `--dir /x`). */
+function longFlagValue(args: string[], long: string): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === `--${long}`) return args[i + 1];
+    if (a.startsWith(`--${long}=`)) return a.slice(long.length + 3);
+  }
+  return undefined;
+}
+
+// Commands that run another command: descend into what they wrap. Options that take a
+// separate value are skipped so the wrapped command is not mistaken for an option value.
+const WRAPPERS = new Set(["sudo", "doas", "pkexec", "env", "time", "nice", "nohup", "xargs", "command", "builtin", "exec", "timeout", "setsid", "stdbuf", "busybox", "ionice", "chrt", "taskset", "flock", "strace"]);
+const WRAPPER_VALUE_FLAGS: Record<string, Set<string>> = {
+  sudo: new Set(["-a", "-C", "-c", "-D", "-g", "-h", "-p", "-R", "-r", "-T", "-t", "-u", "-U", "--chdir", "--close-from", "--command-timeout", "--group", "--host", "--login-class", "--prompt", "--role", "--type", "--other-user", "--user"]),
+  doas: new Set(["-u", "-C"]),
+  pkexec: new Set(["--user"]),
+  env: new Set(["-u", "-C", "-S", "--unset", "--chdir", "--split-string"]),
+  time: new Set(["-f", "-o", "--format", "--output"]),
+  nice: new Set(["-n", "--adjustment"]),
+  xargs: new Set(["-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--arg-file", "--delimiter", "--eof", "--max-args", "--max-chars", "--max-lines", "--max-procs", "--process-slot-var", "--replace"]),
+  exec: new Set(["-a"]),
+  timeout: new Set(["-s", "-k", "--signal", "--kill-after"]),
+  stdbuf: new Set(["-i", "-o", "-e", "--input", "--output", "--error"]),
+  ionice: new Set(["-c", "-n", "-p", "--class", "--classdata", "--pid"]),
+  chrt: new Set(["-T", "-P", "-p"]),
+  taskset: new Set(["-p"]),
+  flock: new Set(["-w", "-E", "-c", "--timeout", "--conflict-exit-code", "--command"]),
+  strace: new Set(["-o", "-e", "-p", "-s", "-u", "-E", "-I", "-b", "-a", "-X", "--output", "--trace", "--attach", "--string-limit", "--user", "--inject", "--signal"]),
+};
+// Positional arguments a wrapper takes before the wrapped command: timeout DURATION,
+// taskset MASK, chrt PRIORITY, flock LOCKFILE.
+const WRAPPER_POSITIONALS: Record<string, number> = { timeout: 1, taskset: 1, chrt: 1, flock: 1 };
+
+// tar letters that consume the next argument; only f (archive) and C (directory) matter here.
+const TAR_VALUE = new Set(["b", "C", "f", "F", "g", "H", "I", "K", "L", "N", "T", "V", "X"]);
+
+/** tar's write targets, including the classic dashless option word (`tar czf …`). */
+function tarWritesOutside(args: string[], cwdOutside = false): boolean {
+  let create = false;
+  let extract = false;
+  let file: string | undefined;
+  let dir: string | undefined;
+  let classic = true;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--") continue;
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      const opt = eq < 0 ? a : a.slice(0, eq);
+      const inline = eq < 0 ? undefined : a.slice(eq + 1);
+      if (opt === "--extract" || opt === "--get") extract = true;
+      if (opt === "--create") create = true;
+      if (opt === "--file") file = inline ?? args[++i];
+      if (opt === "--directory") dir = inline ?? args[++i];
+      continue;
+    }
+    const bundle = a.startsWith("-") ? a.slice(1) : classic && /^[a-zA-Z]+$/.test(a) ? a : undefined;
+    if (bundle === undefined) continue;
+    classic = false;
+    for (const letter of bundle) {
+      const value = TAR_VALUE.has(letter) ? args[++i] : undefined;
+      if (letter === "c") create = true;
+      if (letter === "x") extract = true;
+      if (letter === "f") file = value;
+      if (letter === "C") dir = value;
+    }
+  }
+  return (extract && dir !== undefined && outsidePath(dir, cwdOutside)) || (create && file !== undefined && outsidePath(file, cwdOutside));
+}
+
+/** The words after leading assignments and launcher wrappers: the command that actually runs. */
+function commandWords(words: string[]): string[] {
+  let i = 0;
+  while (i < words.length) {
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]!)) { i++; continue; } // VAR=value prefix
+    const wrapper = words[i]!.split("/").pop()!;
+    if (!WRAPPERS.has(wrapper)) break;
+    i++;
+    const valueFlags = WRAPPER_VALUE_FLAGS[wrapper];
+    while (i < words.length && words[i]!.startsWith("-") && words[i] !== "-") {
+      const opt = words[i]!;
+      i++;
+      if (opt === "--") break;
+      if (!opt.includes("=") && valueFlags?.has(opt)) i++; // separate option value
+    }
+    i += WRAPPER_POSITIONALS[wrapper] ?? 0; // timeout's DURATION, taskset's MASK, ...
+  }
+  return words.slice(i);
+}
+
+/** Interpreters that execute a heredoc or here-string as a script. */
+const INTERPRETERS = new Set(["bash", "sh", "zsh", "dash", "ksh", "mksh", "ash", "fish", "python", "python3", "node", "deno", "bun", "perl", "ruby", "php"]);
+
+/** Whether these command words run an interpreter, so its stdin is a script rather than data. */
+function runsScript(words: string[]): boolean {
+  return INTERPRETERS.has((commandWords(words)[0] ?? "").split("/").pop()!);
+}
+
+/** Whether this simple command writes to a target outside the project. */
+function segmentWritesOutside(words: string[], cwdOutside = false): boolean {
+  const command = commandWords(words);
+  const name = (command[0] ?? "").split("/").pop()!;
+  const args = command.slice(1);
+  const out = (path: string) => outsidePath(path, cwdOutside);
+  const anyOutside = (paths: string[]) => paths.some(out);
+  switch (name) {
+    case "rm": case "rmdir": case "mkdir": case "touch": case "tee": case "shred": case "unlink":
+      return anyOutside(operands(args));
+    case "chmod": case "chown":
+      return anyOutside(operands(args).slice(1)); // mode/owner comes first
+    case "truncate":
+      return anyOutside(operands(args, ["-s", "--size"]));
+    case "cp": case "ln": case "install": {
+      const dir = flagValue(args, "target-directory", "t");
+      if (dir !== undefined) return out(dir);
+      const ops = operands(args);
+      return ops.length > 0 && out(ops[ops.length - 1]!); // destination is the last operand
+    }
+    case "mv": { // mv consumes its sources, so an outside source is deleted too
+      const dir = flagValue(args, "target-directory", "t");
+      return anyOutside(operands(args)) || (dir !== undefined && out(dir));
+    }
+    case "rsync": {
+      const dir = longFlagValue(args, "target-directory"); // rsync -t means times, not target-directory
+      if (dir !== undefined) return out(dir);
+      const ops = operands(args);
+      return ops.length > 0 && out(ops[ops.length - 1]!);
+    }
+    case "dd": {
+      const of = args.find((a) => a.startsWith("of="));
+      return of ? out(of.slice(3)) : false;
+    }
+    case "sed": {
+      if (!hasFlag(args, "in-place", "i")) return false;
+      return anyOutside(operands(args).slice(1)); // first operand is the script
+    }
+    case "tar":
+      return tarWritesOutside(args, cwdOutside);
+    default:
+      return false;
+  }
+}
+
+/** Whether any simple command, substitution or redirection in the line targets a path outside the project. */
+function outsideWrite(command: string): boolean {
+  const { tokens, substitutions, scripts } = shellTokens(command);
+  let words: string[] = [];
+  let redirects: string[] = [];
+  let cwdOutside = false; // a previous cd/pushd may have left the project; never returns
+  const flush = (): boolean => {
+    const outside = redirects.some((r) => outsidePath(r, cwdOutside)) || segmentWritesOutside(words, cwdOutside);
+    const cmd = commandWords(words);
+    const name = (cmd[0] ?? "").split("/").pop()!;
+    if (name === "cd" || name === "pushd") {
+      const target = operands(cmd.slice(1))[0];
+      // Bare cd goes home; `cd -` and `pushd +N` go somewhere unknown.
+      if (target === undefined || target === "-" || target.startsWith("+") || outsidePath(target, cwdOutside)) cwdOutside = true;
+    }
+    words = [];
+    redirects = [];
+    return outside;
+  };
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i]!;
+    if (t.kind === "word") {
+      // Reserved words only delimit a command at command position; elsewhere they are arguments.
+      if (RESERVED.has(t.value) && words.length === 0 && redirects.length === 0) continue;
+      words.push(t.value);
+      continue;
+    }
+    if (SEPARATOR.has(t.value)) { if (flush()) return true; continue; }
+    if (t.value === "<<<" && runsScript(words)) { // the here-string is the interpreter's script
+      const payload = tokens[i + 1];
+      if (payload?.kind === "word" && outsideWrite(payload.value)) return true;
+    }
+    const target = tokens[i + 1];
+    if (target?.kind === "word") {
+      i++;
+      const fdDup = (t.value === ">&" || t.value === "<&") && (/^\d+$/.test(target.value) || target.value === "-");
+      if (OUTPUT_REDIRECT.has(t.value) && !fdDup) redirects.push(target.value);
+    }
+  }
+  return flush() || substitutions.some(outsideWrite) || scripts.some(outsideWrite);
+}
+
 export interface Classified { block?: string; hold?: boolean; lock?: boolean }
 
 export function classify(command: string): Classified {
   const inner = unwrap(command);
   if (GIT_BLOCK.test(command) || GIT_BLOCK.test(inner))
     return { block: "the user owns git history; Graphview never commits, pushes, pulls, resets, checks out, branches, tags, cleans or edits worktrees/refs" };
-  if (OUTSIDE_WRITE.test(command) || OUTSIDE_WRITE.test(inner) || cdThenWrite(command) || cdThenWrite(inner))
+  if (outsideWrite(command) || outsideWrite(inner))
     return { block: "the command writes outside the project folder" };
   // Hold and lock are independent: an approved `npm publish` still waits for the graph's command lock.
   return {
@@ -1284,6 +1677,8 @@ export interface RunApi {
   close(): Promise<void>;
   /** Test-only: sizes of the process-lifetime caches, for the leak regression tests. */
   cacheStatsForTests?(): { lanes: number; hooks: number; superseded: number };
+  /** Test-only: internal fields of one node's run record that the live view does not expose. */
+  nodeRecordForTests?(name: string, node: string): Promise<{ seq: number; notifyKey: string | null; rewinding: boolean } | null>;
   setHarness(h: Harness): void;
   /** Podman-backed lanes for one graph, inspected fresh on every call. */
   containers(name: string): Promise<LaneInspection[] | null>;
@@ -1792,6 +2187,9 @@ export function createRunEngine(opts: RunEngineOptions): {
   };
   const isSuperseded = (name: string, nodeId: string, seq: number): boolean =>
     (supersededSeqs.get(`${name}/${nodeId}`) ?? -1) >= seq;
+  // Nodes with a rewind claim whose git ops are in flight in THIS process. The persisted `rewinding`
+  // flag alone would strand the node forever after a crash between claim and final commit.
+  const rewindingInFlight = new Set<string>();
 
   /** Abort every registered subagent/reviewer child spawned by this conversation, then drop its registry entry. */
   async function abortRegisteredChildren(parentConvId: number): Promise<void> {
@@ -2887,7 +3285,7 @@ export function createRunEngine(opts: RunEngineOptions): {
 
   const bashTool = defineTool({
     name: "bash",
-    description: "Run a shell command in the project folder. Git history commands and writes outside the project are blocked; risky commands wait for Allow/Deny; install/test/build commands wait for a per-graph lock.",
+    description: "Run a shell command in the project folder. Git history commands and writes outside the project (absolute, parent-relative, ~ or $HOME targets, including redirections) are blocked by a best-effort shell check, not a sandbox; risky commands wait for Allow/Deny; install/test/build commands wait for a per-graph lock.",
     parameters: obj({ command: str(), timeout: opt(num({ description: "Timeout in seconds" })) }),
     replay: "safe",
     outputLimits: { retain: "tail" },
@@ -5069,6 +5467,7 @@ Do the work now.`;
           if (nodeKind(node) === "milestone" && !milestoneReady(graph, node.id, liveStatusOf, milestoneReachByNode)) continue;
           const previous = afterFails.nodes[node.id];
           if (afterFails.status !== "running" || !previous || liveStatusOf(node.id) !== "waiting" || previous.stopped) continue;
+          if (previous.rewinding && rewindingInFlight.has(`${name}/${node.id}`)) continue;
           // Per-provider circuit breaker: a node on a cooling-down provider/model waits; others start normally.
           if (LLM_KINDS.has(nodeKind(node)) && Object.keys(afterFails.providerCooldowns ?? {}).length) {
             const model = await resolveModelFor(node, graph).catch(() => null);
@@ -5109,7 +5508,7 @@ Do the work now.`;
             if (d.status !== "running" || prev?.status !== "waiting" || prev.seq !== previous.seq) return;
             d.nodes[node.id] = {
               ...prev,
-              failure: null, status: "running", submitted: false, stopped: false, seq,
+              failure: null, status: "running", submitted: false, stopped: false, seq, rewinding: false,
               notifyKey: `node.${node.id}.${seq}`,
               kind, workspace, workspaceDir,
               attempt: Math.max(1, prev.attempt), maxAttempts: runSettings().maxAttempts,
@@ -5975,6 +6374,8 @@ Do the work now.`;
       // A quota-parked node is "running" only in name: Retry must be able to clear it (and its cooldown).
       if (!doc || !rec || (rec.status === "running" && !rec.resumeAt && !opts?.fresh) || doc.status === "finished")
         return { ok: false, error: `node "${node}" cannot be retried now` };
+      if (rec.rewinding && rewindingInFlight.has(`${name}/${node}`))
+        return { ok: false, error: `node "${node}" is being rewound — try again when it finishes` };
       if (rec.lane && Object.entries(doc.nodes).some(([id, r]) => id !== node && r.lane === rec.lane && r.status === "running"))
         return { ok: false, error: "Another running node is using this lane." };
       const graph = await readGraph(name);
@@ -5990,6 +6391,8 @@ Do the work now.`;
       }
       // Stop the old attempt (including parked tools) before changing the workspace.
       markSuperseded(name, node, rec.seq);
+      // Test-only: hold between the supersede mark and the abort so a test can land a rewind FIRST.
+      if (testMode() && process.env.GV_TEST_RETRY_HOLD_MS) await nap(Number(process.env.GV_TEST_RETRY_HOLD_MS) || 0);
       await abortConversation(rec);
       let freshNote: string | null = null;
       if (opts?.fresh && rec.lane && rec.branch && existsSync(join(rec.workspaceDir, ".git"))) {
@@ -6052,9 +6455,12 @@ Do the work now.`;
       // A parking commit can land between the snapshot above and this commit (the resolver is parked
       // asynchronously): retry supersedes it, so its worktree must be dropped, not left referenced.
       const abandonedResolver: Array<{ dir: string; parentDir: string }> = [];
-      await harness.commit(async (tx) => {
+      const committed = await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);
         const r = d.nodes[node];
+        // A rewind claimed this node while the folds above awaited (the early guard saw a stale
+        // snapshot): refuse inside the commit so the retry cannot clobber the claim token.
+        if (r.rewinding && rewindingInFlight.has(`${name}/${node}`)) return false;
         closeSegment(r, "superseded");
         // Manual Retry is the user overriding the breaker: clear this provider's stale cooldown.
         d.providerCooldowns = clearProviderCooldowns(d.providerCooldowns, [rec.conversationModel, retryModelKey]);
@@ -6135,7 +6541,15 @@ Do the work now.`;
         for (const item of d.inbox) if (item.node === node && !item.resolved &&
           !(rec.rejectedReview && item.kind === "raise" && item.reason === "changes-requested")) item.resolved = true;
         if (d.status === "attention" || d.status === "done") d.status = "running";
+        return true;
       }, ctx);
+      if (!committed) {
+        // Undo this retry's supersede mark: the rewind may roll the seq back, and a stale mark
+        // would make the node's next submission look superseded.
+        const key = `${name}/${node}`;
+        if (supersededSeqs.get(key) === rec.seq) supersededSeqs.delete(key);
+        return { ok: false, error: `node "${node}" is being rewound — try again when it finishes` };
+      }
       for (const resolver of abandonedResolver) {
         await removeWorktree(projectDir, resolver.dir).catch(() => {});
         await rm(resolver.parentDir, { recursive: true, force: true }).catch(() => {});
@@ -6160,6 +6574,8 @@ Do the work now.`;
       }
       if (doc.status === "running") return { ok: false, error: "the graph is running — pause it before running from here" };
       if (doc.status === "finished") return { ok: false, error: `node "${node}" cannot be run from here now` };
+      if (doc.nodes[node]?.rewinding && rewindingInFlight.has(`${name}/${node}`))
+        return { ok: false, error: `node "${node}" is being rewound — try again when it finishes` };
       // Transitive downstream closure over forward edges (back edges are loops, not downstream).
       const forward = withoutBackEdges(graph);
       const reset = child ? child.nodes.filter((id) => doc!.nodes[id]) : [node];
@@ -6289,79 +6705,151 @@ Do the work now.`;
       const startSha = rec.checkpointStartSha;
       if (!startSha)
         return { ok: false, error: `node "${node}" has no checkpoint for its current attempt yet` };
-      // Supersede + abort FIRST (like retryNode), then recheck seq/status before any git work: a Run
-      // started in the meantime (seq bump / running graph / lane-mate running) aborts the rewind
-      // with no lane touched. The final commit rechecks again before recording anything.
+      // Supersede + abort FIRST (like retryNode), then CLAIM the node in a guarded commit BEFORE any
+      // git work: seq bumps to the claim token and `rewinding` makes the scheduler skip the node, so
+      // a Run started during the git ops cannot start work on the lane underneath the reset. Losing
+      // the claim aborts with no lane touched; winning it means the final commit (guarded on the
+      // claim token) cannot lose to that Run.
       const seq0 = rec.seq;
       const status0 = rec.status;
+      const claimSeq = seq0 + 1;
+      const flightKey = `${name}/${node}`;
       // On any abort below, undo the supersede mark: a Run that started underneath us may be
       // reusing this very seq (resumeNote path), and a stale mark would strand it unsubmitted.
       const unmarkSuperseded = (): void => {
-        const key = `${name}/${node}`;
-        if (supersededSeqs.get(key) === seq0) supersededSeqs.delete(key);
+        if (supersededSeqs.get(flightKey) === seq0) supersededSeqs.delete(flightKey);
       };
       markSuperseded(name, node, seq0);
       await abortConversation(rec);
-      const recheck = async (): Promise<boolean> => {
-        const now = await readRun(name);
-        const r = now?.nodes[node];
-        if (!now || !r || r.seq !== seq0 || r.status !== status0) return false;
-        if (now.status === "running") return false;
-        if (r.lane && Object.entries(now.nodes).some(([id, x]) => id !== node && x.lane === r.lane && x.status === "running")) return false;
+      // Mark in-flight BEFORE the claim commits, so no scheduler pass can observe the persisted
+      // flag without the marker (the skip needs both).
+      rewindingInFlight.add(flightKey);
+      const claimed = await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const r = d.nodes[node];
+        if (!r || r.seq !== seq0 || r.status !== status0 || r.rewinding) return false;
+        if (d.status === "running") return false;
+        if (r.lane && Object.entries(d.nodes).some(([id, x]) => id !== node && x.lane === r.lane && x.status === "running")) return false;
+        r.seq = claimSeq;
+        r.notifyKey = `node.${node}.${claimSeq}`;
+        r.rewinding = true;
         return true;
-      };
-      if (!(await recheck())) {
+      }, ctx);
+      if (!claimed) {
+        rewindingInFlight.delete(flightKey);
         unmarkSuperseded();
         await wakeRun(name).catch(() => {});
         return { ok: false, error: `node "${node}" changed while rewind was starting; nothing was rewound. Pause the run and try again.` };
       }
-      const rewound = await rewindLane({ laneDir: rec.workspaceDir, sha: startSha, runner: gitRunner });
-      if (!rewound.ok) { unmarkSuperseded(); await wakeRun(name).catch(() => {}); return { ok: false, error: rewound.error }; }
-      const folded = rec.conversationId !== null ? await foldedArchivedUsage(name, node, rec.conversationId) : null;
-      const committed = await harness.commit(async (tx) => {
-        const d = await runDoc(tx, name);
-        const r = d.nodes[node];
-        if (!r || r.seq !== seq0 || r.status !== status0) return false;
-        // Fresh-retry handling: the conversation is discarded (usage folded), the node waits
-        // retry-ready, and the next start is a first message carrying the rewind note. The
-        // attempt is NOT advanced here — Retry (or Run) composes with the restored tree.
-        r.status = "waiting";
-        r.stopped = false;
-        r.route = null;
-        r.routeReason = null;
-        r.loopPending = false;
-        r.submitted = false;
-        r.seq = seq0 + 1;
-        r.notifyKey = `node.${node}.${seq0 + 1}`;
-        reuseConversation(r, null);
-        if (folded) { r.usageArchived = folded; r.usage = folded; }
-        r.freshNext = true;
-        r.resumeAt = null;
-        r.resumes = 0;
-        r.lastModelError = null;
-        r.commandTaskId = null;
-        r.failure = null;
-        r.finishedAt = null;
-        r.nextNotes = `Rewound to checkpoint before attempt ${Math.max(1, rec.attempt)}; files restored.`;
-        r.resumeNote = null;
-        r.mergeConflict = null;
-        // The rewound attempt's fingerprints describe work that no longer exists.
-        clearProvenance(r);
-        r.checkpointLastSha = rewound.sha;
-        r.lastCheckFailSha = null;
-        r.noProgressChecks = 0;
-        // The merge pass was discarded with the rest of the attempt: its bases/branchFiles no longer
-        // describe this workspace, and a retried join would diff from a commit that is not an ancestor.
-        delete d.joins[node];
-        for (const item of d.inbox) if (item.node === node && !item.resolved) item.resolved = true;
-        return true;
-      }, ctx);
-      if (!committed) {
+      // Drop this attempt's claim; guarded so a concurrent change is never clobbered. Restoring the
+      // pre-claim seq/notify key matters on every path: the claim key never receives a submission, so
+      // a node with `failure` would otherwise wait forever for a SubmissionSettled that never fires.
+      const endClaim = async (): Promise<void> => {
+        await harness.commit(async (tx) => {
+          const r = (await runDoc(tx, name)).nodes[node];
+          if (!r || r.seq !== claimSeq || !r.rewinding) return;
+          r.seq = seq0;
+          r.notifyKey = rec.notifyKey;
+          r.rewinding = false;
+        }, ctx).catch(() => {});
+      };
+      try {
+        const rewound = await rewindLane({ laneDir: rec.workspaceDir, sha: startSha, runner: gitRunner });
+        if (!rewound.ok) {
+          // Nothing was touched in the lane: roll the claim back so the node resumes as it was.
+          await endClaim();
+          unmarkSuperseded();
+          await wakeRun(name).catch(() => {});
+          return { ok: false, error: rewound.error };
+        }
+        const folded = rec.conversationId !== null ? await foldedArchivedUsage(name, node, rec.conversationId) : null;
+        const committed = await harness.commit(async (tx) => {
+          const d = await runDoc(tx, name);
+          const r = d.nodes[node];
+          if (!r || r.seq !== claimSeq || r.status !== status0 || !r.rewinding) return false;
+          // Fresh-retry handling: the conversation is discarded (usage folded), the node waits
+          // retry-ready, and the next start is a first message carrying the rewind note. The
+          // attempt is NOT advanced here — Retry (or Run) composes with the restored tree.
+          r.status = "waiting";
+          r.stopped = false;
+          r.rewinding = false;
+          r.route = null;
+          r.routeReason = null;
+          r.loopPending = false;
+          r.submitted = false;
+          reuseConversation(r, null);
+          if (folded) { r.usageArchived = folded; r.usage = folded; }
+          r.freshNext = true;
+          r.resumeAt = null;
+          r.resumes = 0;
+          r.lastModelError = null;
+          r.commandTaskId = null;
+          r.failure = null;
+          r.finishedAt = null;
+          r.nextNotes = `Rewound to checkpoint before attempt ${Math.max(1, rec.attempt)}; files restored.`;
+          r.resumeNote = null;
+          r.mergeConflict = null;
+          // The rewound attempt's fingerprints describe work that no longer exists.
+          clearProvenance(r);
+          r.checkpointLastSha = rewound.sha;
+          r.lastCheckFailSha = null;
+          r.noProgressChecks = 0;
+          // The merge pass was discarded with the rest of the attempt: its bases/branchFiles no longer
+          // describe this workspace, and a retried join would diff from a commit that is not an ancestor.
+          delete d.joins[node];
+          for (const item of d.inbox) if (item.node === node && !item.resolved) item.resolved = true;
+          return true;
+        }, ctx);
+        if (!committed) {
+          // The lane was already reset, so "nothing was rewound" would lie. Put the pre-rewind tree
+          // back when a later checkpoint holds it, clear the (now dead) claim and say what happened.
+          let restore: "restored" | "failed" | "unavailable" = "unavailable";
+          if (rec.checkpointLastSha && rec.checkpointLastSha !== startSha) {
+            const back = await rewindLane({ laneDir: rec.workspaceDir, sha: rec.checkpointLastSha, runner: gitRunner }).catch(() => ({ ok: false as const }));
+            restore = back.ok ? "restored" : "failed";
+          }
+          await endClaim();
+          unmarkSuperseded();
+          await wakeRun(name).catch(() => {});
+          const tree = restore === "restored" ? "the pre-rewind tree was restored"
+            : restore === "failed" ? "restoring the pre-rewind tree FAILED"
+            : "the lane now holds the attempt-start checkpoint (no later checkpoint exists to restore)";
+          return { ok: false, error: `node "${node}" changed while rewinding; the lane was already reset, ${tree}, and the rewind was not recorded. Pause the run and try again.` };
+        }
+        await wakeRun(name).catch(() => {}); // a Run started during the git ops is parked on this claim
+        return { ok: true };
+      } catch (e) {
+        // A throw can land after the lane was already reset. Put the pre-rewind checkpoint back (as
+        // the lost-commit path does); checkpointLane("start") would return the existing start sha,
+        // so it would NOT re-checkpoint and the node would resume its old conversation on a rewound
+        // tree. When no later checkpoint exists (or the restore fails), reset the node instead so
+        // its next start begins a fresh conversation from the lane's current tree.
+        let restored = false;
+        if (rec.checkpointLastSha && rec.checkpointLastSha !== startSha) {
+          const back = await rewindLane({ laneDir: rec.workspaceDir, sha: rec.checkpointLastSha, runner: gitRunner }).catch(() => ({ ok: false as const }));
+          restored = back.ok;
+        }
+        if (!restored) {
+          await harness.commit(async (tx) => {
+            const d = await runDoc(tx, name);
+            const r = d.nodes[node];
+            if (!r || r.seq !== claimSeq || !r.rewinding) return;
+            reuseConversation(r, null);
+            r.submitted = false;
+            r.checkpointStartSha = null;
+            r.checkpointLastSha = null;
+            r.freshNext = true;
+            for (const item of d.inbox) if (item.node === node && !item.resolved) item.resolved = true;
+          }, ctx).catch(() => {});
+        }
+        // Drop the claim and restore the pre-claim seq/notify key on every path.
+        await endClaim();
         unmarkSuperseded();
         await wakeRun(name).catch(() => {});
-        return { ok: false, error: `node "${node}" changed while rewinding; the rewind was not recorded.` };
+        throw e;
+      } finally {
+        rewindingInFlight.delete(flightKey);
       }
-      return { ok: true };
     },
 
     async nodeConversation(name, node) {
@@ -6732,6 +7220,11 @@ Do the work now.`;
 
     cacheStatsForTests: () => ({ lanes: laneCache.size, hooks: hookFired.size, superseded: supersededSeqs.size }),
 
+    nodeRecordForTests: async (name, node) => {
+      const r = (await readRun(name))?.nodes[node];
+      return r ? { seq: r.seq, notifyKey: r.notifyKey, rewinding: Boolean(r.rewinding) } : null;
+    },
+
     async close() {
       for (const entry of sidebarViews.values()) void entry.stop();
       sidebarViews.clear();
@@ -6813,6 +7306,24 @@ Do the work now.`;
             await handBack(name, item.id, "The server restarted before the Architect resolved this.").catch(() => {});
           }
           if (doc) {
+            // A rewind claim only means something while its rewind runs in this process. After a crash
+            // (or a lost final commit) nothing is in flight, so a persisted claim must not block the
+            // node forever: clear it and restore the pre-claim seq/notify key. The claim key never
+            // receives a submission, so leaving it would park a failed node on a SubmissionSettled
+            // signal that never fires.
+            const staleRewinds = Object.entries(doc.nodes)
+              .filter(([id, rec]) => rec.rewinding && !rewindingInFlight.has(`${name}/${id}`)).map(([id]) => id);
+            if (staleRewinds.length) await harness.commit(async (tx) => {
+              const d = await runDoc(tx, name);
+              for (const id of staleRewinds) {
+                const r = d.nodes[id];
+                if (!r?.rewinding) continue;
+                const prevSeq = Math.max(0, (r.seq ?? 0) - 1);
+                r.rewinding = false;
+                r.seq = prevSeq;
+                r.notifyKey = `node.${id}.${prevSeq}`;
+              }
+            }, ctx);
             const raw = await harness.snapshot(RunDoc, name, ctx);
             const obsolete = Object.entries(doc.nodes).filter(([id, rec]) => {
               const old = (raw?.nodes[id] as { pr?: { reviewKey?: string; approvalKey?: string } } | undefined)?.pr;

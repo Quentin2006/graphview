@@ -1,5 +1,5 @@
 import picomatch from "picomatch";
-import type { Graph, GraphEdge, GraphNode, Isolation, NodeKind, NodeMount, SubgraphExit } from "./types.ts";
+import type { Egress, Graph, GraphEdge, GraphNode, Isolation, NodeKind, NodeMount, SubgraphExit } from "./types.ts";
 import { SKILL_NAME_RE } from "./skills.ts";
 import { RUN_SETTINGS_KEYS } from "./settings.ts";
 import { EXTENSION_CONFIG_MAX_CHARS, EXTENSION_ID_RE, isExtKind, parseExtKind, validateConfigValue, type KindRegistry } from "./extensions.ts";
@@ -15,6 +15,11 @@ export interface ValidateOptions {
 /** The effective isolation of a node: omitted means container. */
 export function effectiveIsolation(node: GraphNode): Isolation {
   return node.isolation ?? "container";
+}
+
+/** The effective network egress of a node: omitted means open. */
+export function effectiveEgress(node: GraphNode): Egress {
+  return node.egress ?? { mode: "open" };
 }
 
 /** A fork group's computed workspace information. */
@@ -355,6 +360,84 @@ function checkMounts(value: unknown, w: string, errors: string[]): void {
   }
 }
 
+// ---- egress hosts --------------------------------------------------------
+/**
+ * True when a resolver would read the whole host as an IPv4 address: a strict dotted quad, or any
+ * inet_aton form (integer, octal, hex or abbreviated), like 2130706433, 0177.0.0.1, 0x7f.1 or 127.1.
+ * Every label being a number covers all of them, and a numeric-only name is never a real hostname.
+ */
+const isIpLiteral = (host: string): boolean => host.split(".").every((l) => /^(?:0x[0-9a-f]+|\d+)$/.test(l));
+
+/**
+ * Canonical form of an egress host entry: lowercase `host`, `host:port`, `*.host` or
+ * `*.host:port`, or null when invalid. No port means both 80 and 443. Rejects schemes,
+ * userinfo, paths, whitespace, bare or non-leading wildcards, IP literals and localhost.
+ * Shared with lanes.ts so a hand-edited graph is aggregated by the same grammar.
+ */
+export function normalizeEgressHost(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const s = raw.toLowerCase();
+  if (s !== s.trim() || /\s/.test(s)) return null;
+  if (/[/@[\]?#\\]/.test(s)) return null;
+  let hostPart = s;
+  let port: number | undefined;
+  const colon = s.indexOf(":");
+  if (colon !== -1) {
+    if (s.indexOf(":", colon + 1) !== -1) return null; // IPv6 literal or extra colon
+    hostPart = s.slice(0, colon);
+    const portStr = s.slice(colon + 1);
+    if (!/^\d{1,5}$/.test(portStr)) return null;
+    port = Number(portStr);
+    if (port < 1 || port > 65535) return null;
+  }
+  let wildcard = false;
+  if (hostPart.startsWith("*.")) {
+    wildcard = true;
+    hostPart = hostPart.slice(2);
+  } else if (hostPart.includes("*")) return null;
+  if (!hostPart || hostPart.length > 253) return null;
+  for (const label of hostPart.split(".")) {
+    if (label.length > 63 || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label)) return null;
+  }
+  if (isIpLiteral(hostPart)) return null;
+  if (hostPart === "localhost" || hostPart.endsWith(".localhost")) return null;
+  return `${wildcard ? "*." : ""}${hostPart}${port !== undefined ? `:${port}` : ""}`;
+}
+
+/** Validate the egress field of a node; returns errors in the same style as checkShape. */
+function checkEgress(value: unknown, w: string, errors: string[]): void {
+  const at = `${w}: egress`;
+  if (!isObj(value)) {
+    errors.push(`${at} must be an object`);
+    return;
+  }
+  for (const k of Object.keys(value)) if (k !== "mode" && k !== "hosts" && k !== "why") errors.push(`${at}: unknown field "${k}"`);
+  if (value.mode !== "open" && value.mode !== "offline" && value.mode !== "allowlist") {
+    errors.push(`${at}.mode must be "open", "offline" or "allowlist"`);
+    return;
+  }
+  if (value.mode !== "allowlist") {
+    if (value.hosts !== undefined) errors.push(`${at}.hosts is only allowed with mode "allowlist"`);
+    if (value.why !== undefined) errors.push(`${at}.why is only allowed with mode "allowlist"`);
+    return;
+  }
+  if (!Array.isArray(value.hosts)) errors.push(`${at}.hosts must be an array`);
+  else {
+    if (value.hosts.length === 0) errors.push(`${at}.hosts must have at least one entry`);
+    if (value.hosts.length > 20) errors.push(`${at}.hosts must have at most 20 entries`);
+    const seen = new Set<string>();
+    for (const [i, h] of value.hosts.entries()) {
+      const norm = normalizeEgressHost(h);
+      if (norm === null)
+        errors.push(`${at}.hosts[${i}] must be a host, host:port or *.host wildcard (no scheme, path or IP address)`);
+      else if (seen.has(norm)) errors.push(`${at}.hosts[${i}] duplicates "${norm}" after normalisation`);
+      else seen.add(norm);
+    }
+  }
+  if (typeof value.why !== "string" || value.why.trim().length < 8 || !value.why.trim().includes(" "))
+    errors.push(`${at}.why must be a non-empty sentence (at least 8 characters with a space)`);
+}
+
 /** Why a service seed is not a literal file path, or null. Existence is checked when the lane starts. */
 function seedProblem(p: string): string | null {
   if (!isLiteral(p)) return "must be a literal file path, not a glob";
@@ -463,6 +546,7 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
           errors.push(`${w}: isolation must be "container" or "host"`);
       }
       if (n.mounts !== undefined) checkMounts(n.mounts, w, errors);
+      if (n.egress !== undefined) checkEgress(n.egress, w, errors);
 
       // kind and per-kind fields
       const kindId = (n.kind ?? "agent") as string;
@@ -500,6 +584,10 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
         errors.push(`${w}: isolation is only allowed on agent nodes (kind is "${kindId}")`);
       if (n.mounts !== undefined && kind !== "agent" && kind !== "join")
         errors.push(`${w}: mounts are only allowed on agent and join nodes (kind is "${kindId}")`);
+      if (n.egress !== undefined && kind !== "agent" && kind !== "join")
+        errors.push(`${w}: egress is only allowed on agent and join nodes (kind is "${kind}")`);
+      if (n.egress !== undefined && n.isolation === "host" && isObj(n.egress) && n.egress.mode !== undefined && n.egress.mode !== "open")
+        errors.push(`${w}: egress is only enforceable in containers; remove it or use container isolation`);
       if (n.skills !== undefined) {
         if (kind !== "agent" && kind !== "join") errors.push(`${w}: skills are only allowed on agent and join nodes (kind is "${kindId}")`);
         if (!Array.isArray(n.skills) || n.skills.length > 20 || n.skills.some((s: unknown) => typeof s !== "string" || !SKILL_NAME_RE.test(s))) {

@@ -14,7 +14,7 @@ It is standalone: it never reads `~/.pi`, and keeps its own credentials, setting
   - **Condition** is an agent conversation that chooses a declared route via `submit_route(route, reason)`. It has no shell command mode; see "Conditions and route edges" below.
   - **Join** brings fork branches back into their parent workspace.
   - **Milestone** handles the graph-level merge/approval workflow.
-  - Failed nodes can be retried manually from the inbox after the cause is addressed. There is no per-node `maxAttempts` budget.
+  - Failed nodes can be retried manually from the inbox after the cause is addressed. Automatic retries are bounded by the global Run limit "Max attempts per node" (default 10); a node at the cap is held for manual retry from the inbox.
 - **Architect run control.** After you start a run the Architect stays on as operator. When a node is raised (limits, failures, conflicts, contract violations, milestone feedback, a moved base branch) it first tries to fix the problem itself: edit the graph (never the goal), restart or message a node, release a held node, pause or resume the run. Each action appears as a card with its reasoning in the Architect panel, and a desktop notification fires. Only a problem it can't fix reaches your "needs you" list. Held nodes read "held · Architect" on the canvas.
 - **Nodes and finishing.** Each node gets its prompt, input contract and upstream summaries. Independent nodes can run in parallel; concurrency is controlled by global Run settings, not a per-graph `parallelCap`. A node can `ask_user` and wait for your answer. `submit_output` checks that every declared literal output exists and every declared glob matches at least one file, runs the node's check command if it has one, then records status, summary and files in one atomic write.
 - **Fork edges and branches.** An edge with `"fork": true` starts a git branch and its own lane. Forks are created as `gv/<graph>/f/<root>` from the source's target branch at run start; each branch gets its own clone and container. Forks can nest. Branches are isolated from each other: one branch's edits do not appear elsewhere until its join.
@@ -111,15 +111,16 @@ Settings -> Appearance offers four schemes: **System** follows your OS light/dar
   - `defaultNodeModel`: the model nodes use unless a graph or node picks another.
   - `titleModel`: the model that names new graphs (falls back to `defaultNodeModel`, then `architectModel`).
   - `subagentModel`: the model subagents use (falls back to the catalog's Savant, then the parent node's model, then `defaultNodeModel`).
+  - `verifyModel`: the vision model that judges browser-verification screenshots (falls back to `defaultNodeModel`, then `architectModel`).
   - `customEndpoints`: custom endpoints (`id`, `name`, `baseUrl`, `api`, `keyless`, and `models[]` with an optional `images` flag).
   - `prBackend`: the per-node PR backend, `auto`, `github` or `local` (default `auto`: GitHub PRs when the project has a GitHub remote and `gh` is signed in, otherwise PRs recorded locally).
   - `hostReview`: how a risky host command escalates, `ask` or `auto` (default `ask`: it waits for you; `auto` asks a reviewer model first).
   - `workers`: remote worker machines (`id`, `label`, `dest` as `[user@]host`, `enabled`, `maxLanes` 1–8); absent or empty means local only.
-  - `run`: a partial object holding only the non-default global run settings (see Settings → Run limits); a key that is absent means its default.
+  - `run`: a partial object holding only the non-default global run settings (see Settings → Run limits), including browser verification's `verifyTimeoutSec` (capture timeout, default 60) and `verifyKeepPerNode` (evidence kept per node, default 10); a key that is absent means its default.
 
   The Settings dialog edits all of these (the model picks and custom endpoints under Models, `prBackend` under Runtime & Git, and `hostReview` and `run` under Run limits). A model you did not set falls back to the newest Claude Sonnet when Anthropic is signed in, otherwise to the first available model. An old `{"defaultModel": …}` file is migrated on load.
 - `~/.config/graphview/projects.json`: the extra projects you added.
-- `~/.local/share/graphview/<project id>/`: the run database, screenshot uploads, and per-lane git clones (`lanes/`), outside the repo and synced folders — copying a live SQLite file can corrupt it. Lane clones and labelled containers are removed when you Finish a graph or forget it.
+- `~/.local/share/graphview/<project id>/`: the run database, screenshot uploads, browser-verification evidence (`graphs/<graph>/evidence/`), and per-lane git clones (`lanes/`), outside the repo and synced folders — copying a live SQLite file can corrupt it. Lane clones and labelled containers are removed when you Finish a graph or forget it.
 
 ### Screenshots
 

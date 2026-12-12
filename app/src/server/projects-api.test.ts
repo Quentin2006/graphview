@@ -97,7 +97,10 @@ describe("projects API", () => {
     expect(previewReport.cleanup).toEqual([{ id: "eeeeeeeeeeeeeeee", bytes: 3 }]);
     expect(existsSync(orphan)).toBe(true);
     expect((await app.request("/api/storage/cleanup", json("POST", { dryRun: false }))).status).toBe(400);
-    await app.request("/api/storage/cleanup", json("POST", { dryRun: false, ids: previewReport.cleanup.map(({ id }: { id: string }) => id) }));
+    const staleToken = await app.request("/api/storage/cleanup", json("POST", { dryRun: false, cleanup: previewReport.cleanup, cleanupToken: "stale" }));
+    expect(staleToken.status).toBe(400);
+    expect(existsSync(orphan)).toBe(true);
+    await app.request("/api/storage/cleanup", json("POST", { dryRun: false, cleanup: previewReport.cleanup, cleanupToken: previewReport.cleanupToken }));
     expect(existsSync(orphan)).toBe(false);
   });
 

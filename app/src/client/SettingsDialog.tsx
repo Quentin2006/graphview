@@ -261,7 +261,7 @@ function StorageTab() {
   const confirmCleanup = async () => {
     if (!preview) return;
     setBusy(true);
-    try { setReport(await cleanOrphanedStorage(false, preview.cleanup.map((item) => item.id))); setPreview(null); setError(""); }
+    try { setReport(await cleanOrphanedStorage(false, preview)); setPreview(null); setError(""); }
     catch (e) { setError(settingsErrText(e)); }
     finally { setBusy(false); }
   };

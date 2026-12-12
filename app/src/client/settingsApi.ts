@@ -59,10 +59,11 @@ export interface StorageReport {
   removed: { id: string; bytes: number }[];
   errors: { id: string; error: string }[];
   graphs: { projectId: string; graph: string; bytes: number }[];
+  cleanupToken: string;
 }
 export const getStorageReport = (signal?: AbortSignal) => send("GET", "/api/storage", undefined, signal).then((r) => json<StorageReport>(r));
-export const cleanOrphanedStorage = (dryRun: boolean, ids?: string[]) =>
-  send("POST", "/api/storage/cleanup", { dryRun, ...(ids ? { ids } : {}) }).then((r) => json<StorageReport>(r));
+export const cleanOrphanedStorage = (dryRun: boolean, preview?: Pick<StorageReport, "cleanup" | "cleanupToken">) =>
+  send("POST", "/api/storage/cleanup", { dryRun, ...(preview ? { cleanup: preview.cleanup, cleanupToken: preview.cleanupToken } : {}) }).then((r) => json<StorageReport>(r));
 /** Server-side notify webhook status; the URL itself is never returned. */
 export const getWebhookStatus = (signal?: AbortSignal) => send("GET", "/api/settings/webhook", undefined, signal).then((r) => json<WebhookStatus>(r));
 /** Set (`url`) or clear (`null`) the server-side notify webhook URL. */

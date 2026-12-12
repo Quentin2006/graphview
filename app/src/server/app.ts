@@ -43,7 +43,7 @@ import { systemGitRunner } from "./engine/gitflow.ts";
 import { analyzeLanes } from "../shared/lanes.ts";
 import { fetchGraphFromUrl } from "./url-import.ts";
 import { defaultOmarchyThemeDir, readOmarchyTheme } from "./omarchy.ts";
-import { collectOrphanedProjectData, storageReport } from "./storage.ts";
+import { cleanupPlanToken, collectOrphanedProjectData, storageReport } from "./storage.ts";
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
@@ -1705,12 +1705,20 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
     if (typeof body !== "object" || body === null || typeof (body as { dryRun?: unknown }).dryRun !== "boolean") {
       return c.json({ errors: ["dryRun must be a boolean"] }, 400);
     }
-    const request = body as { dryRun: boolean; ids?: unknown };
+    const request = body as { dryRun: boolean; cleanup?: unknown; cleanupToken?: unknown };
     if (request.dryRun) return c.json(await collectOrphanedProjectData(registry, true));
-    if (!Array.isArray(request.ids) || request.ids.some((id) => typeof id !== "string" || !/^[0-9a-f]{16}$/.test(id))) {
-      return c.json({ errors: ["ids must be an array of previewed project ids"] }, 400);
+    const plan = request.cleanup;
+    const valid = Array.isArray(plan) && plan.every((item) => {
+      if (typeof item !== "object" || item === null) return false;
+      const { id, bytes } = item as { id?: unknown; bytes?: unknown };
+      return typeof id === "string" && /^[0-9a-f]{16}$/.test(id) && Number.isSafeInteger(bytes) && (bytes as number) >= 0;
+    }) && typeof request.cleanupToken === "string";
+    if (!valid) return c.json({ errors: ["cleanup must be the previewed ids and sizes with its token"] }, 400);
+    const cleanup = plan as { id: string; bytes: number }[];
+    if (cleanupPlanToken(cleanup) !== request.cleanupToken) {
+      return c.json({ errors: ["cleanup token does not match the previewed plan"] }, 400);
     }
-    return c.json(await collectOrphanedProjectData(registry, false, request.ids));
+    return c.json(await collectOrphanedProjectData(registry, false, { cleanup, cleanupToken: request.cleanupToken }));
   });
 
   // Podman status is global: the cached detection is refreshed on demand.

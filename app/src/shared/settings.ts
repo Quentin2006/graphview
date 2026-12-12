@@ -149,6 +149,10 @@ export const RUN_NUMBER_SPECS = {
   parallelCap: { default: 2, min: 1, max: 256, label: "Nodes running at once" },
   globalParallelCap: { default: 200, min: 1, max: 1000, label: "Nodes running at once (all graphs)" },
   checkTimeoutSec: { default: 600, min: 1, max: 3600, unit: "seconds", label: "Check command: timeout" },
+  // a running node that shows no activity for this long is raised (0 = off)
+  nodeStallMin: { default: 30, min: 0, max: 1440, unit: "minutes", label: "Node stall watchdog" },
+  // total active time one node may use before it is raised (0 = off)
+  nodeDeadlineMin: { default: 0, min: 0, max: 1440, unit: "minutes", label: "Node deadline" },
   // subagents (a node's spawn_subagent call)
   subagentTimeoutSec: { default: 120, min: 5, max: 3600, unit: "seconds", label: "Subagent: timeout" },
   subagentMaxSteps: { default: 20, min: 1, max: 200, label: "Subagent: max steps" },

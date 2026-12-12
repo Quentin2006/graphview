@@ -301,6 +301,26 @@ describe("node conversation resume", () => {
     expect(readFileSync(join(dir, "result.txt"), "utf8")).toBe("ok");
   }, 60_000);
 
+  it("a transient park closes the segment and a resume opens a new one", async () => {
+    await setup(graphOf([agent("a", "WRITE result.txt|ok; HANG; SUBMIT", ["result.txt"])]), 1);
+    process.env.GV_RESUME_DELAYS_MS = "[1500]";
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const parked = await until("node parked on a resume", async () => {
+      const v = await view("g");
+      const segs = v?.nodes.a?.segments ?? [];
+      return v?.nodes.a?.resumeAt && segs.length === 1 && segs[0]!.endReason === "parked" ? v : null;
+    });
+    expect(parked.nodes.a.segments![0]!.endedAt).toBeDefined();
+    const resumed = await until("resumed segment open", async () => {
+      const v = await view("g");
+      const segs = v?.nodes.a?.segments ?? [];
+      return segs.length === 2 && !segs[1]!.endedAt ? v : null;
+    });
+    expect(resumed.nodes.a.segments!.map((s) => s.attempt)).toEqual([1, 1]);
+    const done = await waitDone("g", 60_000);
+    expect(done.nodes.a.status).toBe("done");
+  }, 60_000);
+
   it("a resume storm reads graph.json once per submitResumes call, not once per resuming node", async () => {
     const width = 40;
     flaky = flakyModels(0);

@@ -71,6 +71,7 @@ import { projectId } from "./paths.ts";
 import { raise, type RaiseKind } from "./raise.ts";
 import { fireHooks, hookDenyReason, hookOutputText, type HookEvent } from "./hooks.ts";
 import { analyzeLanes } from "../../shared/lanes.ts";
+import { activeSegmentMs } from "../../shared/runTiming.ts";
 import { fakeGh as fakeGhFactory, fakePodman as fakePodmanFactory } from "../testing/fakeruntime.ts";
 
 const LLM_KINDS = new Set<NodeKind>(["agent", "join", "milestone", "condition"]);
@@ -405,6 +406,10 @@ export type NodeRunRec = {
   rewinding?: boolean;
   /** ISO of the first start (kept across retries); null until the node first runs. */
   startedAt: string | null;
+  /** ISO of the last observed activity while running; null before the first probe. */
+  lastHeartbeatAt: string | null;
+  /** Hash of the live conversation state that produced lastHeartbeatAt; null before the first probe. */
+  heartbeatSig: string | null;
   /** Timing segments, oldest first, capped at MAX_NODE_SEGMENTS. */
   segments: RunSegment[];
   /** True once the segment cap dropped older segments. */
@@ -534,7 +539,7 @@ export const RunDoc = defineDocFamily<RunDocState, string>({
 // shortcut: fixed cap, no setting. Raise it if long retry runs must stay fully visible in the Gantt.
 const MAX_NODE_SEGMENTS = 100;
 
-const SEGMENT_END_REASONS = new Set<NonNullable<RunSegment["endReason"]>>(["done", "failed", "needs-user", "paused", "superseded", "interrupted"]);
+const SEGMENT_END_REASONS = new Set<NonNullable<RunSegment["endReason"]>>(["done", "failed", "needs-user", "paused", "superseded", "interrupted", "parked"]);
 
 /** A stored segments list, normalized: malformed entries dropped, unknown end reasons treated as open. */
 export function normalizeSegments(raw: unknown): RunSegment[] {
@@ -562,6 +567,9 @@ export const openSegment = (rec: Pick<NodeRunRec, "segments">): RunSegment | und
 export function openSegmentFor(rec: NodeRunRec, at = new Date().toISOString()): void {
   if (openSegment(rec)) return;
   rec.startedAt ??= at;
+  // A new stretch of work restarts the watchdog baseline: an old heartbeat must not look like a stall.
+  rec.lastHeartbeatAt = at;
+  rec.heartbeatSig = null;
   rec.segments = [...(rec.segments ?? []), { attempt: Math.max(1, rec.attempt), startedAt: at, conversationId: rec.conversationId }];
   if (rec.segments.length > MAX_NODE_SEGMENTS) {
     rec.segments = rec.segments.slice(-MAX_NODE_SEGMENTS);
@@ -574,6 +582,57 @@ export function closeSegment(rec: NodeRunRec, endReason: NonNullable<RunSegment[
   rec.segments = (rec.segments ?? []).map((s) => (!s.endedAt
     ? { ...s, endedAt: at < s.startedAt ? s.startedAt : at, endReason, conversationId: s.conversationId ?? rec.conversationId }
     : s));
+}
+
+/**
+ * Hash of the parts of a live conversation that move while a node makes progress: the generation
+ * attempt and its committed partial, tool and nested-tool state/output lengths, compactions.
+ * Two probes with the same hash mean nothing changed, however long the gap.
+ */
+export function heartbeatSignature(live: unknown): string {
+  const l = (live ?? {}) as any;
+  const g = l.generation ?? {};
+  const tools = (l.tools ?? []).map((t: any) => `${t.callId}:${t.status}:${(t.output ?? "").length}`);
+  const nested = (l.nestedTools ?? []).map((t: any) => `${t.taskId}:${t.status}:${(t.output ?? "").length}`);
+  const compactions = (l.compactions ?? []).map((c: any) => `${c.taskId}:${c.attempt}`);
+  const message = g.message === undefined ? "" : JSON.stringify(g.message).length;
+  return createHash("sha256")
+    .update([g.attempt ?? "", message, g.deferred?.pollAt ?? "", g.retry?.at ?? "", tools.join(","), nested.join(","), compactions.join(",")].join("|"))
+    .digest("hex").slice(0, 16);
+}
+
+/** True while a live conversation is parked on a person or a retry/poll, so it must never look stalled. */
+export function liveParked(live: unknown, now: number): boolean {
+  const l = (live ?? {}) as any;
+  const held = (t: any) => t.status === "waiting" || t.status === "sleeping";
+  if ((l.tools ?? []).some(held) || (l.nestedTools ?? []).some(held)) return true;
+  if ((l.compactions ?? []).some((c: any) => (c.retry?.at ?? 0) > now)) return true;
+  return (l.generation?.retry?.at ?? 0) > now || (l.generation?.deferred?.pollAt ?? 0) > now;
+}
+
+export type WatchdogVerdict =
+  | { action: "heartbeat"; at: number; signature: string }
+  | { action: "stall" | "deadline"; why: string }
+  | null;
+
+/**
+ * Decide what the watchdog does for one running node: refresh its heartbeat when the live
+ * conversation moved, raise it when nothing moved for the stall window, or raise it when its
+ * total active time passed the deadline. A parked node gets no verdict.
+ */
+export function watchdogVerdict(input: {
+  now: number; stallMs: number; deadlineMs: number;
+  heartbeatAt: number | null; signature: string | null; liveSignature: string;
+  activeMs: number; parked: boolean;
+}): WatchdogVerdict {
+  if (input.parked) return null;
+  if (input.deadlineMs > 0 && input.activeMs >= input.deadlineMs)
+    return { action: "deadline", why: `Node deadline: this node used ${Math.round(input.deadlineMs / 60_000)} minutes of work (Run settings → Node deadline). It was stopped; Retry to continue or raise the limit.` };
+  if (input.stallMs > 0 && input.signature !== input.liveSignature)
+    return { action: "heartbeat", at: input.now, signature: input.liveSignature };
+  if (input.stallMs > 0 && input.heartbeatAt !== null && input.now - input.heartbeatAt >= input.stallMs)
+    return { action: "stall", why: `No activity for ${Math.round(input.stallMs / 60_000)} minutes (Run settings → Node stall watchdog). The node was stopped; Retry to continue or raise the limit.` };
+  return null;
 }
 
 /** History caps for the durable run doc, matching MAX_ACTIONS: resolved inbox items and notes are history. */
@@ -767,6 +826,8 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     workerRequeues: r.workerRequeues ?? 0,
     rewinding: r.rewinding ?? false,
     startedAt: typeof r.startedAt === "string" ? r.startedAt : null,
+    lastHeartbeatAt: typeof r.lastHeartbeatAt === "string" ? r.lastHeartbeatAt : null,
+    heartbeatSig: typeof r.heartbeatSig === "string" ? r.heartbeatSig : null,
     segments: normalizeSegments(r.segments),
     segmentsTruncated: r.segmentsTruncated === true,
     route: kind === "condition" ? r.route ?? null : null,
@@ -5132,6 +5193,8 @@ Do the work now.`;
           r.resumeAt = until;
           r.lastModelError = failure.text;
           r.submitted = false;
+          // The wait is not active work: close the stretch so timing and the deadline exclude it.
+          closeSegment(r, "parked");
           d.providerCooldowns = { ...d.providerCooldowns, [key]: until };
           r.resumeNote = `[Graphview] The previous model call hit a quota/rate limit (${failure.text}). Your work so far is intact: continue exactly where you left off and finish with ${finishTool(r.kind)}.`;
         }
@@ -5142,6 +5205,7 @@ Do the work now.`;
         r.resumeAt = new Date(Date.now() + delay).toISOString();
         r.lastModelError = transient;
         r.submitted = false;
+        closeSegment(r, "parked"); // the backoff wait is waiting time, not active work
         r.resumeNote = `[Graphview] The previous model call failed (${transient}). Your work so far is intact: continue exactly where you left off and finish with ${finishTool(r.kind)}.`;
       } else {
         r.resumeAt = null;
@@ -5226,6 +5290,7 @@ Do the work now.`;
         rec.resumeAt = null;
         rec.quotaParked = false;
         rec.submitted = false;
+        openSegmentFor(rec); // the resumed call is a new stretch of work, not the parked wait
         return { seq, notifyKey, content };
       }, ctx);
       if (!admitted) continue;
@@ -5284,6 +5349,106 @@ Do the work now.`;
       const timer = setTimeout(() => { resumeTimers.delete(cooldownKey); void wakeRun(name).catch(() => {}); }, Math.min(Math.max(1, earliest - Date.now()), 2_147_483_647));
       timer.unref();
       resumeTimers.set(cooldownKey, timer);
+    }
+    armWatchdog(name, doc);
+  }
+
+  /** In-process timer: wake the run when the next stall/deadline check is due (a pass does the check). */
+  const watchdogTimers = new Map<string, NodeJS.Timeout>();
+  /**
+   * Nodes the last watchdog pass found parked (a tool waiting on a person, a retry/poll backoff).
+   * They hold no watchdog timer: a parked node is never raised, and re-arming on its stale
+   * heartbeat would wake the run over and over for the whole park. The park's own settle wakes us.
+   */
+  const watchdogParked = new Map<string, Set<string>>();
+  function armWatchdog(name: string, doc: RunDocState | undefined): void {
+    const key = `${name}/__watchdog__`;
+    const existing = watchdogTimers.get(key);
+    if (existing) { clearTimeout(existing); watchdogTimers.delete(key); }
+    const s = runSettings();
+    const stallMs = s.nodeStallMin * 60_000;
+    const deadlineMs = s.nodeDeadlineMin * 60_000;
+    if (!doc || (stallMs <= 0 && deadlineMs <= 0)) return;
+    const now = Date.now();
+    const parked = watchdogParked.get(name);
+    let due = Number.POSITIVE_INFINITY;
+    for (const [id, r] of Object.entries(doc.nodes)) {
+      if (r.status !== "running" || r.conversationId === null || r.resumeAt) continue;
+      if (doc.inbox.some((i) => !i.resolved && i.node === id)) continue;
+      if (parked?.has(id)) continue;
+      if (stallMs > 0) due = Math.min(due, (r.lastHeartbeatAt ? Date.parse(r.lastHeartbeatAt) : now) + stallMs);
+      if (deadlineMs > 0) due = Math.min(due, now + Math.max(1, deadlineMs - activeSegmentMs(r.segments, now)));
+    }
+    if (!Number.isFinite(due)) return;
+    // At least 1s: a due-in-the-past node must not re-arm a ~1 ms timer and spin the run loop.
+    const timer = setTimeout(() => { watchdogTimers.delete(key); void wakeRun(name).catch(() => {}); }, Math.min(Math.max(1_000, due - now), 2_147_483_647));
+    timer.unref();
+    watchdogTimers.set(key, timer);
+  }
+
+  /**
+   * Heartbeats + stall watchdog + node deadline. A running conversation is probed only when its
+   * stall window (or deadline) is due; a changed live signature refreshes the heartbeat, an
+   * unchanged one past the window raises the node, and a node past its active-time deadline is
+   * raised too. Parked nodes (resumeAt, an open inbox item, a tool waiting on a person) are skipped.
+   */
+  async function checkWatchdogs(name: string, context: Context): Promise<void> {
+    const s = runSettings();
+    const stallMs = s.nodeStallMin * 60_000;
+    const deadlineMs = s.nodeDeadlineMin * 60_000;
+    if (stallMs <= 0 && deadlineMs <= 0) return;
+    const doc = await readRun(name, context);
+    if (!doc) return;
+    const now = Date.now();
+    const probes: { id: string; rec: NodeRunRec; live: unknown; sig: string; parked: boolean }[] = [];
+    for (const [id, rec] of Object.entries(doc.nodes)) {
+      if (rec.status !== "running" || rec.conversationId === null || rec.resumeAt) continue;
+      if (doc.inbox.some((i) => !i.resolved && i.node === id)) continue;
+      const hb = rec.lastHeartbeatAt ? Date.parse(rec.lastHeartbeatAt) : null;
+      const dueStall = stallMs > 0 && (hb === null || now - hb >= stallMs);
+      const dueDeadline = deadlineMs > 0 && activeSegmentMs(rec.segments, now) >= deadlineMs;
+      if (!dueStall && !dueDeadline) continue;
+      const live = await harness.snapshot(LiveDoc, rec.conversationId as never, context).catch(() => undefined);
+      // No live run: the conversation is settling, and the normal settle loop owns it.
+      if (!live || (live as { run?: unknown }).run === undefined) continue;
+      probes.push({ id, rec, live, sig: heartbeatSignature(live), parked: liveParked(live, now) });
+    }
+    // Parked probes hold no watchdog timer until they settle (see armWatchdog).
+    watchdogParked.set(name, new Set(probes.filter((p) => p.parked).map((p) => p.id)));
+    if (!probes.length) return;
+    // Heartbeats first, in one commit: a node that moved must not be declared stalled by the same pass.
+    const beats = probes.filter((p) => !p.parked && stallMs > 0 && p.sig !== p.rec.heartbeatSig);
+    if (beats.length) await harness.commit(async (tx) => {
+      const d = await runDoc(tx, name);
+      for (const p of beats) {
+        const r = d.nodes[p.id];
+        if (r?.status !== "running" || r.seq !== p.rec.seq || r.conversationId !== p.rec.conversationId) continue;
+        r.lastHeartbeatAt = new Date(now).toISOString();
+        r.heartbeatSig = p.sig;
+      }
+    }, context).catch(() => {});
+    for (const p of probes) {
+      const beat = beats.some((b) => b.id === p.id);
+      const verdict = watchdogVerdict({
+        now, stallMs, deadlineMs,
+        heartbeatAt: beat ? now : (p.rec.lastHeartbeatAt ? Date.parse(p.rec.lastHeartbeatAt) : null),
+        signature: beat ? p.sig : p.rec.heartbeatSig,
+        liveSignature: p.sig,
+        activeMs: activeSegmentMs(p.rec.segments, now),
+        parked: p.parked,
+      });
+      if (!verdict || verdict.action === "heartbeat") continue;
+      await abortConversation(p.rec).catch(() => {});
+      const raised = await harness.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const r = d.nodes[p.id];
+        if (!r || r.status !== "running" || r.seq !== p.rec.seq || r.conversationId !== p.rec.conversationId) return false;
+        raiseHeld(d, p.id, "node-failed", verdict.why);
+        return true;
+      }, context).catch(() => false);
+      // The hook describes a raise that actually landed: a node that finished or was retried between
+      // the probe and this commit must not report node_failed.
+      if (raised) await fireLifecycleHook("node_failed", name, p.id).catch(() => {});
     }
   }
 
@@ -5394,6 +5559,9 @@ Do the work now.`;
           }, context);
           await fireLifecycleHook("node_failed", name, id);
         }
+
+        // Heartbeats: raise a node that stopped making progress, or passed its active-time deadline.
+        await checkWatchdogs(name, context);
 
         // Re-arm durable resumes overdue after a restart, and submit those that are due now.
         await armResumes(name);
@@ -5592,6 +5760,8 @@ Do the work now.`;
         await cleanupDoneJoins(name, graph, context);
         await dispatchRaises(name).catch(() => {});
         const now = await readRun(name, context);
+        // Nodes that started in this pass only exist now: arm the watchdog on the latest doc, not the pass's first read.
+        armWatchdog(name, now);
         if (globalScheduling) primeScheduler(name, now);
         if (process.env.GV_DEBUG_SCHEDULE) console.error("SCHED-END", JSON.stringify({ statuses: Object.fromEntries(Object.entries(now?.nodes ?? {}).map(([k, v]) => [k, v.status])), pendingJoins: now?.pendingJoins }));
         const allRunning = Object.entries(now?.nodes ?? {}).filter(([, r]) => r.status === "running" && r.notifyKey);
@@ -5686,7 +5856,7 @@ Do the work now.`;
       specFp: null, inputFp: null, outputFp: null, fpVersion: 0, materialization: null,
       cacheState: null, invalidated: false, staleReasons: [], materializedAt: null,
       acceptedSha: null, defHash: null, origin: null,
-      startedAt: null, segments: [], segmentsTruncated: false,
+      startedAt: null, lastHeartbeatAt: null, heartbeatSig: null, segments: [], segmentsTruncated: false,
     };
   }
 
@@ -5810,6 +5980,7 @@ Do the work now.`;
       const j = doc.joins[id]; const usage = recUsageView(r);
       return [id, { status: r.status, conversationId: r.conversationId, ...(r.startedAt ? { startedAt: r.startedAt } : {}),
         ...(r.segments.length ? { segments: r.segments } : {}), ...(r.segmentsTruncated ? { segmentsTruncated: true } : {}),
+        ...(r.status === "running" && r.lastHeartbeatAt ? { lastHeartbeatAt: r.lastHeartbeatAt } : {}),
         finishedAt: r.finishedAt ?? undefined, summary: r.summary ?? undefined,
         outputFiles: r.outputFiles ?? undefined, failure: r.failure ?? undefined, ...(r.kind ? { kind: r.kind } : {}),
         ...(r.attempt ? { attempt: r.attempt, maxAttempts: runSettings().maxAttempts } : {}), ...(r.workspace ? { workspace: r.workspace } : {}),

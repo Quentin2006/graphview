@@ -303,15 +303,16 @@ describe("MVP run engine", () => {
     let before: any;
     try {
       expect((await postApi(first.port, "/api/graphs/g/run")).status).toBe(200);
+      // Snapshot from the live worker: A is done well before B's check finishes and the crash fires.
+      before = await waitApiDone(first.port, "g", (v) => v.nodes?.a?.status === "done", 60_000);
       await until("crashed worker to exit", () => first.proc.exitCode !== null || first.proc.signalCode !== null, 60_000);
-      before = (await api(first.port, "/api/graphs/g").catch(() => ({ body: {} }))).body?.live;
     } finally { await stopWorker(first.proc); }
     const second = await startRunWorker();
     try {
       const done = await waitApiDone(second.port, "g", (v) => v.status === "done" || v.status === "attention");
       expect(Object.values(done.nodes).map((n: any) => n.status)).toEqual(["done", "done", "done"]);
       // A stayed done from before the kill; B re-ran its check and reached done after the restart.
-      if (before?.nodes?.a) expect(done.nodes.a.conversationId).toBe(before.nodes.a.conversationId);
+      expect(before.nodes.a.conversationId).toBe(done.nodes.a.conversationId);
       expect(done.nodes.b.outputFiles).toContain("src/b.ts");
       expect(done.nodes.b.evidence?.verified).toBe(true);
       expect(done.nodes.b.evidence?.checks.length).toBeGreaterThanOrEqual(1);

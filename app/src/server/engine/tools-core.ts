@@ -25,7 +25,8 @@ import type {
 } from "./run.ts";
 import { runSettings } from "./settings.ts";
 import type { Materialization } from "./fingerprint.ts";
-import { outputEvidence, outputTail } from "./evidence.ts";
+import { MAX_CHECKS, outputEvidence, outputTail } from "./evidence.ts";
+import { redactSecrets } from "../export.ts";
 
 /** What a core returns: the text to hand back to the model, or the signal keys to park on. */
 export type ToolResult = { text: string; isError?: boolean } | { park: unknown[] };
@@ -303,7 +304,8 @@ export class NodeToolService {
         const r = d.nodes[where.node];
         if (!r || r.seq !== rec.seq) return;
         r.evidence ??= { checks: [], outputs: [], reports: [], verified: false };
-        r.evidence.checks.push({ command, exitCode: result.code, durationMs: Math.max(0, Date.now() - started), outputTail: outputTail(result.out) });
+        r.evidence.checks.push({ command, exitCode: result.code, durationMs: Math.max(0, Date.now() - started), outputTail: outputTail(String(redactSecrets(result.out))) });
+        if (r.evidence.checks.length > MAX_CHECKS) r.evidence.checks.splice(0, r.evidence.checks.length - MAX_CHECKS);
       }, context);
     };
 

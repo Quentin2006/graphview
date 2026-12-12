@@ -180,6 +180,10 @@ export type LiveInboxKind = "question" | "held" | "failed" | "raise";
 export type AskOption = {
   id: string;
   label: string;
+  /** Short consequence shown beneath the option in decision cards. */
+  consequence?: string;
+  /** The question's preferred option, at most one per question. */
+  recommended?: boolean;
 };
 
 export interface LiveInboxItem {

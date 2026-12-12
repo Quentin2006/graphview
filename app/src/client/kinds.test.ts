@@ -228,7 +228,8 @@ describe("kind helpers", () => {
     expect(askOptionsFor(null)).toEqual([]);
     expect(askOptionsFor([])).toEqual([]);
     expect(askOptionsFor(["pick-x"])).toEqual([{ id: "pick-x", label: "pick-x" }]);
-    expect(askOptionsFor([{ id: "a", label: "Alpha" }])).toEqual([{ id: "a", label: "Alpha" }]);
+    expect(askOptionsFor([{ id: "a", label: "Alpha", consequence: "Keeps the current plan", recommended: true }]))
+      .toEqual([{ id: "a", label: "Alpha", consequence: "Keeps the current plan", recommended: true }]);
     expect(askOptionsFor(["x", { id: "y", label: "Why" }])).toEqual([{ id: "x", label: "x" }, { id: "y", label: "Why" }]);
     expect(questionOptions("Which?", [{ id: "a", label: "Alpha" }, { id: "b", label: "Beta" }]))
       .toEqual([{ id: "a", label: "Alpha" }, { id: "b", label: "Beta" }]);

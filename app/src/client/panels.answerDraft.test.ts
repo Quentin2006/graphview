@@ -23,7 +23,8 @@ const noop = () => {};
 
 const runFromHere = vi.fn(async () => ({}));
 const answer = vi.fn(async () => ({}));
-const client = { runFromHere, answer, previewUrl: () => "", artifactUrl: () => "" } as unknown as ProjectApi;
+const architectMessage = vi.fn(async () => ({}));
+const client = { runFromHere, answer, architectMessage, previewUrl: () => "", artifactUrl: () => "" } as unknown as ProjectApi;
 
 let root: Root | null = null;
 let container: HTMLElement | null = null;
@@ -53,6 +54,7 @@ beforeEach(async () => {
   vi.stubGlobal("fetch", async () => ({ ok: true, status: 200, statusText: "OK", json: async () => [] }));
   runFromHere.mockClear();
   answer.mockClear();
+  architectMessage.mockClear();
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -84,5 +86,35 @@ describe("NodePanel answer draft", () => {
     await click(container!.querySelector('button[aria-label="Send"]')!);
     expect(answer).toHaveBeenCalledWith("graph", "ask", 7, "final answer");
     expect(textarea().value).toBe("");
+  });
+
+  it("shows consequences and a recommendation, and delegates to the Architect without answering the node", async () => {
+    await act(async () => {
+      root!.render(createElement(NodePanel, {
+        client, graph, node, status: "failed", live: null,
+        inbox: [{ ...question, options: [{ id: "keep", label: "Keep plan", consequence: "Fastest", recommended: true }] }], onAction: noop, onBack: noop,
+      }));
+    });
+    expect(container!.textContent).toContain("Recommended");
+    expect(container!.textContent).not.toContain("Architect recommends");
+    expect(container!.textContent).toContain("Fastest");
+    await click(button("Let the Architect handle it")!);
+    expect(architectMessage).toHaveBeenCalledWith("graph", expect.stringContaining("Which one?"), undefined, ["ask"]);
+    // A constrained question only accepts an option id, so the node stays parked until the Architect answers it.
+    expect(answer).not.toHaveBeenCalled();
+  });
+
+  it("sends a reasoned change request to the Architect without answering the node", async () => {
+    await act(async () => {
+      root!.render(createElement(NodePanel, {
+        client, graph, node, status: "failed", live: null,
+        inbox: [{ ...question, options: ["keep", "revise"] }], onAction: noop, onBack: noop,
+      }));
+    });
+    const reason = container!.querySelector<HTMLTextAreaElement>('[placeholder="What should change, and why?"]')!;
+    await type(reason, "Keep the interface accessible");
+    await click(button("Send feedback")!);
+    expect(architectMessage).toHaveBeenCalledWith("graph", expect.stringContaining("Keep the interface accessible"), undefined, ["ask"]);
+    expect(answer).not.toHaveBeenCalled();
   });
 });

@@ -155,13 +155,15 @@ const ASK_OPTION_LABEL_MAX = 120;
 /**
  * Validate ask_user `args.options`. Legacy string ids pass through unvalidated beyond non-empty/unique
  * (branch root ids and old callers may not match the typed id rule); typed {id,label} options must use
- * `^[a-z0-9][a-z0-9-]{0,63}$` ids with non-empty labels of at most 120 chars. At most 8 options in any form.
- * An empty/absent list means "no constraint" (free-text answer), matching the pre-options behaviour.
+ * `^[a-z0-9][a-z0-9-]{0,63}$` ids with non-empty labels of at most 120 chars. At most 8 options in any form,
+ * and at most one may be marked recommended. An empty/absent list means "no constraint" (free-text answer),
+ * matching the pre-options behaviour.
  */
 export function normalizeAskOptions(raw: unknown): { options?: Array<string | AskOption>; error?: string } {
   if (!Array.isArray(raw) || raw.length === 0) return {};
   if (raw.length > ASK_OPTION_MAX) return { error: `ask_user options: at most ${ASK_OPTION_MAX} options are allowed (got ${raw.length}). Retry with fewer options, or none for a free-text question.` };
   const seen = new Set<string>();
+  let recommendedSeen = false;
   const options: Array<string | AskOption> = [];
   for (const o of raw) {
     if (typeof o === "string") {
@@ -172,16 +174,24 @@ export function normalizeAskOptions(raw: unknown): { options?: Array<string | As
       continue;
     }
     if (!o || typeof o !== "object") return { error: "ask_user options: each option must be a string id or an {id, label} object." };
-    const { id, label } = o as { id?: unknown; label?: unknown };
+    const { id, label, consequence, recommended } = o as { id?: unknown; label?: unknown; consequence?: unknown; recommended?: unknown };
     if (typeof id !== "string" || !ASK_OPTION_ID_RE.test(id))
       return { error: `ask_user options: option id ${JSON.stringify(id ?? "")} is invalid; ids must match ^[a-z0-9][a-z0-9-]{0,63}$ (lowercase letters, digits, hyphens). Retry with a valid id.` };
     if (typeof label !== "string" || !label.trim())
       return { error: `ask_user options: option ${JSON.stringify(id)} needs a non-empty label.` };
     if (label.length > ASK_OPTION_LABEL_MAX)
       return { error: `ask_user options: option ${JSON.stringify(id)} label is ${label.length} characters; the limit is ${ASK_OPTION_LABEL_MAX}. Shorten the label and retry.` };
+    if (consequence !== undefined && (typeof consequence !== "string" || consequence.length > 500))
+      return { error: `ask_user options: option ${JSON.stringify(id)} consequence must be a string of at most 500 characters.` };
+    if (recommended !== undefined && typeof recommended !== "boolean")
+      return { error: `ask_user options: option ${JSON.stringify(id)} recommended must be a boolean.` };
+    if (recommended === true) {
+      if (recommendedSeen) return { error: `ask_user options: only one option may be marked recommended (option ${JSON.stringify(id)} is a second). Pick a single preferred option and retry.` };
+      recommendedSeen = true;
+    }
     if (seen.has(id)) return { error: `ask_user options: duplicate option id ${JSON.stringify(id)}.` };
     seen.add(id);
-    options.push({ id, label });
+    options.push({ id, label, ...(consequence !== undefined ? { consequence } : {}), ...(recommended !== undefined ? { recommended } : {}) });
   }
   return { options };
 }

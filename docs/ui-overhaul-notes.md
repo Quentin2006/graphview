@@ -40,7 +40,8 @@ Notes:
 
 ## Notifications
 
-- Click the bell in the sidebar footer. The browser asks for permission once; if you deny it, the bell stays off until you allow notifications for the site in the browser settings.
+- Click the bell in the sidebar footer to open the notification center: the last 50 events (kept across reloads), an unread badge, Clear, and the browser-notification toggle. The browser asks for permission once; if you deny it, the toggle stays blocked until you allow notifications for the site in the browser settings.
+- Conversation find and outline: Ctrl/Cmd+F while reading a conversation opens a find bar (match count, previous/next); the outline button jumps to any of your messages.
 - Events: a graph **needs you** (question or held command), a node **failed**, or a graph is **done**. The tab title is prefixed with `(n)` while something needs you, or `!` when only failures remain.
 - The app polls graph summaries every 5 s. In a background tab it keeps polling (every 10 s) **only while the bell is on**; with the bell off, background tabs stop polling.
 - Limits: browsers may throttle timers in background tabs (so a notification can arrive late, especially after a long idle), and the tab must stay open. Nothing is sent when the tab or the server is closed. Clicking a notification opens that graph.

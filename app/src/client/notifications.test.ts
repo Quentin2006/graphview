@@ -12,6 +12,13 @@ import {
   setNotifyPrefs,
   showNotification,
   updateTabAttention,
+  getHistory,
+  recordEvent,
+  clearHistory,
+  getReadAt,
+  markHistoryRead,
+  unreadCount,
+  historyTime,
 } from "./notifications.ts";
 
 const snap = (key: string, o: Partial<GraphSnapshot> = {}): GraphSnapshot => ({
@@ -284,6 +291,47 @@ describe("showNotification", () => {
     vi.stubGlobal("Notification", Boom);
     expect(() => showNotification(EV, vi.fn())).not.toThrow();
     expect(showNotification(EV, vi.fn())).toBe(false);
+  });
+});
+
+describe("in-app history", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("records newest first, dedupes by id and survives reload", () => {
+    stubStorage();
+    recordEvent({ ...EV, id: "a", title: "A" }, 1000);
+    recordEvent({ ...EV, id: "b", title: "B" }, 2000);
+    recordEvent({ ...EV, id: "a", title: "A again" }, 3000);
+    const list = getHistory();
+    expect(list.map((e) => e.id)).toEqual(["a", "b"]);
+    expect(list[0]).toMatchObject({ title: "A again", time: 3000 });
+  });
+
+  it("counts unread entries after the last read and clears", () => {
+    stubStorage();
+    recordEvent({ ...EV, id: "a" }, 1000);
+    recordEvent({ ...EV, id: "b" }, 2000);
+    expect(unreadCount()).toBe(2);
+    markHistoryRead(1500);
+    expect(getReadAt()).toBe(1500);
+    expect(unreadCount()).toBe(1);
+    clearHistory();
+    expect(getHistory()).toEqual([]);
+  });
+
+  it("ignores corrupt storage and entries with the wrong shape", () => {
+    stubStorage({ "graphview:notify-history": JSON.stringify([{ id: 1 }, { id: "ok", title: "T", time: 5, kind: "done", key: "p/a", body: "" }]) });
+    expect(getHistory().map((e) => e.id)).toEqual(["ok"]);
+    stubStorage({ "graphview:notify-history": "{nope" });
+    expect(getHistory()).toEqual([]);
+  });
+
+  it("formats relative times", () => {
+    const now = 1_000_000_000;
+    expect(historyTime(now - 5_000, now)).toBe("just now");
+    expect(historyTime(now - 5 * 60_000, now)).toBe("5m ago");
+    expect(historyTime(now - 3 * 3_600_000, now)).toBe("3h ago");
+    expect(historyTime(now - 2 * 86_400_000, now)).toBe("2d ago");
   });
 });
 

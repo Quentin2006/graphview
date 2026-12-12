@@ -136,6 +136,9 @@ const projectPath = (id: string) => `/api/projects/${encodeURIComponent(id)}`;
 export const api = {
   projects: () => fetch("/api/projects").then((r) => json<ProjectSummary[]>(r)),
   addProject: (path: string) => post("/api/projects", { path }).then((r) => json<ProjectSummary>(r)),
+  createProject: (parent: string, name: string, starter = true) => post("/api/projects/bootstrap", { parent, name, starter }).then((r) => json<ProjectSummary>(r)),
+  cloneProject: (source: string, parent: string, name: string) => post("/api/projects/clone", { source, parent, name }).then((r) => json<ProjectSummary>(r)),
+  setDefaultProject: (id: string) => post("/api/projects/default", { id }).then((r) => json<{ ok: true }>(r)),
   /** List sub-folders of an absolute path (home directory when omitted). */
   browse: (path?: string, hidden?: boolean, signal?: AbortSignal) => {
     const q = new URLSearchParams();

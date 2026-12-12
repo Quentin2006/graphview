@@ -1884,7 +1884,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   const defaultApi = buildGraphApi({ projectId: projectId(projectDir), projectDir, engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, knowledge: knowledge(projectDir), library, automations, importFetch });
 
   // Without a registry (tests), the single project is the one given.
-  const registry: Pick<Projects, "list" | "add" | "remove"> & { get(id: string): Promise<{ summary: ProjectSummary; projectDir: string; engine: Engine | null } | null> } = projects ?? (() => {
+  const registry: Pick<Projects, "list" | "add" | "create" | "clone" | "setDefault" | "remove"> & { get(id: string): Promise<{ summary: ProjectSummary; projectDir: string; engine: Engine | null } | null> } = projects ?? (() => {
     const summary = async (): Promise<ProjectSummary> => ({
       id: projectId(projectDir), name: basename(resolve(projectDir)), path: resolve(projectDir), isDefault: true,
       missing: !existsSync(projectDir),
@@ -1893,6 +1893,9 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
       list: async () => [await summary()],
       get: async (id: string) => { const s = await summary(); return id === s.id && !s.missing ? { summary: s, projectDir, engine } : null; },
       add: async () => ({ ok: false as const, status: 400 as const, error: "this server was started without a project registry" }),
+      create: async () => ({ ok: false as const, status: 400 as const, error: "this server was started without a project registry" }),
+      clone: async () => ({ ok: false as const, status: 400 as const, error: "this server was started without a project registry" }),
+      setDefault: async () => ({ ok: false as const, status: 400 as const, error: "this server was started without a project registry" }),
       remove: async (id: string) => id === projectId(projectDir)
         ? { ok: false as const, status: 409 as const, error: "the default project cannot be removed" }
         : { ok: false as const, status: 404 as const, error: "no such project" },
@@ -1985,6 +1988,33 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
     if (typeof path !== "string" || path.trim() === "") return c.json({ errors: ["path must be a non-empty string"] }, 400);
     const added = await registry.add(path);
     return added.ok ? c.json(added.project, 201) : c.json({ errors: [added.error] }, added.status);
+  });
+
+  app.post("/api/projects/bootstrap", async (c) => {
+    let body: unknown;
+    try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
+    const raw = (body ?? {}) as { parent?: unknown; name?: unknown; starter?: unknown };
+    if (typeof raw.parent !== "string" || typeof raw.name !== "string" || (raw.starter !== undefined && typeof raw.starter !== "boolean")) return c.json({ errors: ["parent, name, and optional starter are required"] }, 400);
+    const result = await registry.create(raw.parent, raw.name, raw.starter !== false);
+    return result.ok ? c.json(result.project, 201) : c.json({ errors: [result.error] }, result.status);
+  });
+
+  app.post("/api/projects/clone", async (c) => {
+    let body: unknown;
+    try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
+    const raw = (body ?? {}) as { source?: unknown; parent?: unknown; name?: unknown };
+    if (typeof raw.source !== "string" || typeof raw.parent !== "string" || typeof raw.name !== "string") return c.json({ errors: ["source, parent, and name are required"] }, 400);
+    const result = await registry.clone(raw.source, raw.parent, raw.name);
+    return result.ok ? c.json(result.project, 201) : c.json({ errors: [result.error] }, result.status);
+  });
+
+  app.post("/api/projects/default", async (c) => {
+    let body: unknown;
+    try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
+    const id = (body as { id?: unknown } | null)?.id;
+    if (typeof id !== "string") return c.json({ errors: ["id is required"] }, 400);
+    const result = await registry.setDefault(id);
+    return result.ok ? c.json({ ok: true }) : c.json({ errors: [result.error] }, result.status);
   });
 
   // One built graph router per project; rebuilt if the project's engine was replaced (removed, then added again).

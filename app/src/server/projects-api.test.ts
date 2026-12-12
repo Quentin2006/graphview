@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "./app.ts";
-import { createProjects, type Projects } from "./projects.ts";
+import { createProjects, type Projects, validGitSource } from "./projects.ts";
 import type { Engine } from "./engine/engine.ts";
 import type { ProjectSummary } from "../shared/projects.ts";
 
@@ -103,6 +104,94 @@ describe("projects API", () => {
 
     expect((await app.request("/api/projects", json("POST", { path: thirdDir }))).status).toBe(409);
     expect((await app.request("/api/projects", json("POST", { path: defaultDir }))).status).toBe(409);
+  });
+
+  it("bootstraps a folder with git and starter files, then registers it", async () => {
+    const res = await app.request("/api/projects/bootstrap", json("POST", { parent: thirdDir, name: "brand-new", starter: true }));
+    expect(res.status).toBe(201);
+    const project = await res.json() as ProjectSummary;
+    const target = join(thirdDir, "brand-new");
+    expect(project).toMatchObject({ path: target, isDefault: false, missing: false });
+    expect(existsSync(join(target, ".git"))).toBe(true);
+    expect(readFileSync(join(target, "README.md"), "utf8")).toBe("# brand-new\n");
+    expect(existsSync(join(target, ".gitignore"))).toBe(true);
+    expect((await (await app.request("/api/projects")).json() as ProjectSummary[]).some((p) => p.path === target)).toBe(true);
+    expect((await app.request("/api/projects/bootstrap", json("POST", { parent: thirdDir, name: "brand-new" }))).status).toBe(409);
+    expect((await app.request("/api/projects/bootstrap", json("POST", { parent: thirdDir, name: "../escape" }))).status).toBe(400);
+    const bare = await app.request("/api/projects/bootstrap", json("POST", { parent: thirdDir, name: "without-starter", starter: false }));
+    expect(bare.status).toBe(201);
+    expect(existsSync(join(thirdDir, "without-starter", ".git"))).toBe(true);
+    expect(existsSync(join(thirdDir, "without-starter", "README.md"))).toBe(false);
+  });
+
+  it("clones a local bare repository and registers it", async () => {
+    const source = join(thirdDir, "source.git");
+    const seed = join(thirdDir, "seed");
+    mkdirSync(seed);
+    execFileSync("git", ["init", "--", seed]);
+    writeFileSync(join(seed, "README.md"), "offline clone\n");
+    execFileSync("git", ["-C", seed, "add", "README.md"]);
+    execFileSync("git", ["-C", seed, "-c", "user.name=Graphview Test", "-c", "user.email=test@example.invalid", "commit", "-m", "initial"]);
+    execFileSync("git", ["init", "--bare", "--", source]);
+    execFileSync("git", ["-C", seed, "push", source, "HEAD:main"]);
+    execFileSync("git", ["--git-dir", source, "symbolic-ref", "HEAD", "refs/heads/main"]);
+    const res = await app.request("/api/projects/clone", json("POST", { source, parent: thirdDir, name: "cloned" }));
+    expect(res.status).toBe(201);
+    const project = await res.json() as ProjectSummary;
+    expect(project.path).toBe(join(thirdDir, "cloned"));
+    expect(readFileSync(join(project.path, "README.md"), "utf8")).toBe("offline clone\n");
+    expect((await (await app.request("/api/projects")).json() as ProjectSummary[]).some((p) => p.id === project.id)).toBe(true);
+  });
+
+  it("rejects dangerous Git transports and option-like URLs", async () => {
+    for (const bad of ["-oProxyCommand=bad", "user@example.com:-oProxyCommand=bad", "ext::sh -c evil", "file::/tmp/repo", "file:///tmp/repo", "git://example.com/repo", "http://example.com/repo", "ftp://example.com/repo"]) {
+      expect(validGitSource(bad), bad).toBe(false);
+      const response = await app.request("/api/projects/clone", json("POST", { source: bad, parent: thirdDir, name: "bad-clone" }));
+      expect(response.status, bad).toBe(400);
+    }
+    expect(validGitSource("https://example.com/org/repo.git")).toBe(true);
+    expect(validGitSource("ssh://git@example.com/org/repo.git")).toBe(true);
+    expect(validGitSource("git@example.com:org/repo.git")).toBe(true);
+    expect(validGitSource("ssh://-oProxyCommand=x/y")).toBe(false);
+    expect(validGitSource("git@-evil:repo")).toBe(false);
+  });
+
+  it("persists the selected default project", async () => {
+    expect((await app.request("/api/projects/default", json("POST", { id: otherId }))).status).toBe(200);
+    const list = await (await app.request("/api/projects")).json() as ProjectSummary[];
+    expect(list.find((p) => p.id === otherId)?.isDefault).toBe(true);
+    expect(list.find((p) => p.id === defaultId)?.isDefault).toBe(false);
+    expect((await app.request(`/api/projects/${otherId}`, json("DELETE"))).status).toBe(409);
+    expect(readFileSync(join(configDir, "projects.json"), "utf8")).toContain(otherDir);
+    const restarted = createProjects({ defaultProjectDir: defaultDir, models: {} as never, makeEngine: async () => fakeEngine().engine });
+    expect((await restarted.list()).find((p) => p.id === otherId)?.isDefault).toBe(true);
+    await restarted.close();
+  });
+
+  it("404s setDefault for an unknown project, and switching back to the built-in default drops defaultProject from the registry", async () => {
+    expect((await app.request("/api/projects/default", json("POST", { id: "nope" }))).status).toBe(404);
+    expect((await app.request("/api/projects/default", json("POST", { id: otherId }))).status).toBe(200);
+    expect(readFileSync(join(configDir, "projects.json"), "utf8")).toContain("defaultProject");
+    expect((await app.request("/api/projects/default", json("POST", { id: defaultId }))).status).toBe(200);
+    expect(readFileSync(join(configDir, "projects.json"), "utf8")).not.toContain("defaultProject");
+    const list = await (await app.request("/api/projects")).json() as ProjectSummary[];
+    expect(list.find((p) => p.id === defaultId)?.isDefault).toBe(true);
+    expect(list.find((p) => p.id === otherId)?.isDefault).toBe(false);
+  });
+
+  it("refuses to clone into an existing folder (409) and keeps it", async () => {
+    const target = join(thirdDir, "taken");
+    mkdirSync(target);
+    writeFileSync(join(target, "mine.txt"), "x");
+    const res = await app.request("/api/projects/clone", json("POST", { source: "https://example.com/org/repo.git", parent: thirdDir, name: "taken" }));
+    expect(res.status).toBe(409);
+    expect(readFileSync(join(target, "mine.txt"), "utf8")).toBe("x");
+  });
+
+  it("rolls back the folder it created when the clone fails", async () => {
+    const res = await app.request("/api/projects/clone", json("POST", { source: join(thirdDir, "no-such-repo.git"), parent: thirdDir, name: "half-cloned" }));
+    expect(res.status).toBe(400);
+    expect(existsSync(join(thirdDir, "half-cloned"))).toBe(false);
   });
 
   it("removes a project without touching its files; refuses the default; 404 when unknown", async () => {

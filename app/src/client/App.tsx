@@ -897,12 +897,15 @@ export function App() {
       // A launch deep link wins over the last-opened graph; it is consumed once, so Retry keeps the selection.
       const link = bootLinkRef.current;
       bootLinkRef.current = null;
-      const wantProject = link?.project ?? saved?.projectId;
-      const savedProject = wantProject ? list.find((p) => p.id === wantProject && !p.missing) : undefined;
-      const pick = savedProject ?? list.find((p) => p.isDefault && !p.missing) ?? list.find((p) => !p.missing) ?? list[0];
-      const restoreName = link ? link.graph ?? null : saved && typeof saved.name === "string" ? saved.name : null;
+      const savedProject = saved?.projectId ? list.find((p) => p.id === saved.projectId && !p.missing) : undefined;
+      const linkedProject = link?.project ? list.find((p) => p.id === link.project && !p.missing) : undefined;
+      const defaultProject = list.find((p) => p.isDefault && !p.missing);
+      // Precedence: launch deep link, then the last opened project, then the default project.
+      const pick = linkedProject ?? savedProject ?? defaultProject ?? list.find((p) => !p.missing) ?? list[0];
+      // A deep link graph wins; the saved graph is restored only for its own project and only when the link names no graph.
+      const restoreName = link?.graph ?? (saved && pick?.id === saved.projectId && typeof saved.name === "string" ? saved.name : null);
       // A saved graph that no longer exists is handled by the 404 path of the graph loader.
-      if (pick) setCurrent((cur) => (cur && list.some((p) => p.id === cur.projectId) ? cur : { projectId: pick.id, name: savedProject || !wantProject ? restoreName : null }));
+      if (pick) setCurrent((cur) => (cur && list.some((p) => p.id === cur.projectId) ? cur : { projectId: pick.id, name: pick.id === linkedProject?.id || pick.id === savedProject?.id ? restoreName : null }));
       else setError("no projects available");
       setProjectsLoaded(true);
     } catch (e) { const msg = humanError(e); setProjectsError(msg); setError(msg); }
@@ -1433,7 +1436,9 @@ export function App() {
   }, [draft, settingsOpen, paletteOpen, libraryOpen, shortcutsOpen, connectOpen, graphsByProject]);
   const projectAdded = (p: ProjectSummary) => {
     projectsSeq.current++;
-    setProjects((l) => (l.some((x) => x.id === p.id) ? l : [...l, p]));
+    setProjects((l) => l.some((x) => x.id === p.id) ? l.map((x) => x.id === p.id ? p : x) : [...l, p]);
+    openGraph(p.id, null);
+    void refreshProjectGraphs(p.id);
   };
   const projectRemoved = (id: string) => {
     projectsSeq.current++;
@@ -2087,6 +2092,7 @@ export function App() {
       onRetryLoad={retryLists}
       projects={projects} graphsByProject={mergedGraphs} current={current} query={query} onQueryChange={setQuery}
       onOpen={openGraph} onProjectAdded={projectAdded} onProjectRemoved={projectRemoved}
+      onDefaultChanged={() => { void refreshProjects(true); }}
       onGraphDeleted={graphDeleted} onNewGraph={(pid) => { setDrawerOpen(false); startDraft(pid); }} onGraphStatusChanged={graphStatusChanged}
       activity={graph && !draft ? { graph: curKey ?? graph.name, title, rows: activityRows, done: doneRows } : null}
       collapsed={isMobile ? false : collapsed} onToggleCollapsed={toggleCollapsed} railAlert={railAlert}

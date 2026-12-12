@@ -443,6 +443,7 @@ button.sb-scope .chev svg.ic { width: 7px; height: 7px; }
 .project-menu .pm-item { display: flex; align-items: center; gap: 2px; border-radius: var(--radius-sm); transition: background var(--t); }
 .project-menu .pm-item:hover { background: var(--bg-hover); }
 .project-menu .pm-item.active { background: var(--bg-active); }
+.project-menu .pm-actions { display: flex; flex: none; align-items: center; gap: 2px; padding-right: 3px; }
 .project-menu .pm-main {
   flex: 1; min-width: 0; justify-content: flex-start; gap: 7px; padding: 5px 6px; min-height: 28px;
   background: transparent; border-color: transparent; text-align: left; font-size: 13px;

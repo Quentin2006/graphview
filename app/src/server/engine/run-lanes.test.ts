@@ -512,6 +512,47 @@ describe("lane engine", () => {
     expect((await waitDone("g")).nodes.a.status).toBe("done");
   }, 90_000);
 
+  it("applies a tightened capability profile to a live conversation on syncGraph", async () => {
+    setRunSettings({ maxAttempts: 1 });
+    await setup({ name: "g", goal: "tighten live", version: 1, edges: [], nodes: [
+      node("a", "ASK ready?; WRITE x.txt|hi; SUBMIT", ["x.txt"]),
+    ] });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const ask = await until("question", async () => (await view("g"))?.inbox.find((i) => i.kind === "question"));
+    const graphPath = join(dir, ".graph", "g", "graph.json");
+    const g = JSON.parse(readFileSync(graphPath, "utf8")) as Graph;
+    g.nodes = g.nodes.map((n) => n.id === "a" ? { ...n, capabilities: "readOnly" } : n);
+    writeFileSync(graphPath, JSON.stringify(g, null, 2));
+    await engine!.run.syncGraph("g");
+    await engine!.run.answerQuestion("g", "a", ask.taskId!, "ready");
+    const settled = await until("node settled", async () => {
+      const v = await view("g");
+      const status = v?.nodes.a?.status;
+      return status && ["done", "failed", "held"].includes(status) ? v : null;
+    });
+    // The write tool is gone, so the declared output can never appear.
+    expect(settled.nodes.a.status).not.toBe("done");
+    expect(existsSync(join(dir, "x.txt"))).toBe(false);
+  }, 90_000);
+
+  it("a verify-only node writes nothing: no write tools, and its lane changes are not committed", async () => {
+    await setup({ name: "g", goal: "verify only", version: 1, edges: [], nodes: [
+      node("v", "WRITE v.txt|bad; BASH touch v-bash.txt; SUBMIT", [], {
+        output: { files: [], summary: true, check: "echo check > check-wrote.txt" },
+      }),
+    ] });
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const done = await waitDone("g");
+    expect(done.nodes.v.status).toBe("done");
+    expect(existsSync(join(dir, "v.txt"))).toBe(false);
+    expect(existsSync(join(dir, "v-bash.txt"))).toBe(false);
+    // The check ran in the lane, but a verify-only node never commits or publishes its changes.
+    const lane = done.lanes![Object.keys(done.lanes!)[0]!]!;
+    expect(git(["branch", "--list", "gv/g/l/v"], lane.dir)).toContain("gv/g/l/v");
+    expect(git(["ls-tree", "--name-only", "gv/g/l/v"], lane.dir)).not.toContain("check-wrote.txt");
+    if (git(["branch", "--list", "gv/g/main"])) expect(git(["ls-tree", "--name-only", "gv/g/main"])).not.toContain("check-wrote.txt");
+  }, 90_000);
+
   it("re-reads the graph after ensureLaneRunning before installing file roots", async () => {
     const mountDir = mkdtempSync(join(tmpdir(), "gv-mount-"));
     const fake = await setup({ name: "g", goal: "stale graph guard", version: 1, edges: [], nodes: [

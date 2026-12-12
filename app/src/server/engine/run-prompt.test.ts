@@ -1,6 +1,6 @@
 // Unit tests for the plan context in a node's first message (C1 / BUG-2).
-import { describe, expect, it } from "vitest";
-import { milestoneResolverInstructions, nodeFirstMessage } from "./run.ts";
+import { describe, expect, it, vi } from "vitest";
+import { capabilityProfile, milestoneResolverInstructions, nodeFirstMessage } from "./run.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 
 const node = (id: string, title = id, extra: Partial<GraphNode> = {}): GraphNode => ({
@@ -83,6 +83,15 @@ describe("nodeFirstMessage plan context", () => {
     const eoMsg = nodeFirstMessage(graph([editOnly]), editOnly, [], 1);
     expect(eoMsg).toContain("bash is unavailable");
     expect(eoMsg).not.toContain("this node produces no files");
+  });
+
+  it("fails closed to the most restrictive profile for an unknown capability value", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const unknown = node("u", "U", { capabilities: "root" as never });
+    expect(capabilityProfile(unknown)).toBe("readOnly");
+    expect(warn).toHaveBeenCalled();
+    expect(nodeFirstMessage(graph([unknown]), unknown, [], 1)).toContain("read-only");
+    warn.mockRestore();
   });
 
   it("handles a graph with no edges and no goal", () => {

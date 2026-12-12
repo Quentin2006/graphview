@@ -1455,6 +1455,28 @@ export function milestoneResolverInstructions(node: GraphNode, dir: string, refs
 - Call submit_output(files, summary) to finish this resolver phase. Afterwards Graphview restarts this milestone to review the updated graph diff in a new message.`;
 }
 
+/** True for agent-shaped kinds (builtin agent or an extension kind; not the other builtins). */
+const agentShaped = (node: GraphNode): boolean =>
+  !["join", "condition", "milestone", "subgraph"].includes(nodeKind(node));
+
+/**
+ * The capability profile a node runs with. Unknown values (an edited or hand-written graph) fail
+ * closed to the most restrictive profile instead of granting the full toolset.
+ */
+export function capabilityProfile(node: GraphNode): NonNullable<GraphNode["capabilities"]> {
+  const c = node.capabilities;
+  if (c === undefined || c === "full" || c === "editNoShell" || c === "readOnly") return c ?? "full";
+  console.warn(`[graphview] node "${node.id}": unknown capabilities ${JSON.stringify(c)}; using the most restrictive profile (readOnly)`);
+  return "readOnly";
+}
+
+/** An agent with no declared outputs, accepted by a check (or unable to write): a verify-only node. */
+export function isVerifyOnlyNode(node: GraphNode): boolean {
+  const profile = capabilityProfile(node);
+  return agentShaped(node) && (node.output.files ?? []).length === 0
+    && (profile === "readOnly" || (typeof node.output.check === "string" && node.output.check.trim() !== ""));
+}
+
 /** The node's first message: its input contract, upstream summaries, and repair notes on a retry. */
 export function nodeFirstMessage(graph: Graph, node: GraphNode, upstreamSummaries: string[], attempt: number, notes?: string, skippedUpstream: string[] = []): string {
   const skippedNote = skippedUpstream.length
@@ -1478,9 +1500,10 @@ export function nodeFirstMessage(graph: Graph, node: GraphNode, upstreamSummarie
     upstream.length ? `Upstream: ${upstream.join(", ")}` : "",
     downstream.length ? `Downstream: ${downstream.join(", ")}` : "",
   ].filter(Boolean).join("\n");
-  const capabilityNote = node.capabilities === "readOnly"
+  const capability = capabilityProfile(node);
+  const capabilityNote = capability === "readOnly"
     ? `\n\n# Capabilities\nThis node is read-only: write, edit and bash are unavailable. Inspect and verify only, then pass files: [] to submit_output.`
-    : node.capabilities === "editNoShell"
+    : capability === "editNoShell"
       ? `\n\n# Capabilities\nThis node cannot run shell commands (bash is unavailable); use the read, write and edit tools.`
       : "";
   return `Node "${node.id}" — ${node.title} — of graph "${graph.name}". This is run ${attempt}.${skippedNote}
@@ -3102,9 +3125,22 @@ export function createRunEngine(opts: RunEngineOptions): {
     return result.ok && result.code === 0 ? null : `Check command failed (${command}, exit ${result.code}):\n${result.out}`;
   }
 
+  /** Tools a node's capability profile (or verify-only contract) removes from its conversation. */
+  const capabilityToolsFor = (node: GraphNode): any[] => {
+    if (!agentShaped(node)) return [];
+    const profile = capabilityProfile(node);
+    const verifyOnly = (node.output.files ?? []).length === 0
+      && (profile === "readOnly" || (typeof node.output.check === "string" && node.output.check.trim() !== ""));
+    if (profile === "readOnly" || verifyOnly) return [confinedWriteTool, confinedEditTool, bashTool];
+    return profile === "editNoShell" ? [bashTool] : [];
+  };
+
   async function afterNodeAccepted(name: string, nodeId: string, summary: string) {
     const rec = (await readRun(name))?.nodes[nodeId];
     if (!rec?.lane || !rec.branch) return { ok: true as const };
+    // Verify-only nodes write nothing: never commit or publish their lane changes.
+    const node = (await readGraph(name))?.nodes.find((n) => n.id === nodeId);
+    if (node && isVerifyOnlyNode(node)) return { ok: true as const };
     const current = await gitRunner(["symbolic-ref", "--quiet", "HEAD"], rec.workspaceDir, undefined, { lane: true });
     if (!current.ok || current.stdout.trim() !== headRef(rec.branch))
       return { ok: false as const, error: `Return to your lane branch ${rec.branch} before submitting.` };
@@ -4122,6 +4158,8 @@ export function createRunEngine(opts: RunEngineOptions): {
       }, ctx);
       await releaseIfDiscarded(name, nodeId, outgoing);
     }
+    // Capability profiles physically remove tools from a conversation (never just prompt them away).
+    const capabilityTools = capabilityToolsFor(node);
     if (convId === null) {
       if (typeof model === "string") {
         // The node cannot start: fail it with a readable message instead of leaving it stuck "running".
@@ -4134,10 +4172,6 @@ export function createRunEngine(opts: RunEngineOptions): {
         return;
       }
       const workspaceDir = rec.workspaceDir && rec.workspaceDir !== projectDir ? rec.workspaceDir : undefined;
-      // Capability profiles physically remove tools from this conversation (never just prompt them away).
-      const capabilityTools = node.capabilities === "readOnly"
-        ? [confinedWriteTool, confinedEditTool, bashTool]
-        : node.capabilities === "editNoShell" ? [bashTool] : [];
       const conv = await harness.createConversation({
         ownership: { kind: "ownerless" },
         agent: {
@@ -4198,6 +4232,9 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (rec.loopNote) firstMessage += `\n\n${rec.loopNote}\n\n# Fresh upstream handoffs\n${handoffs.handoffs.join("\n") || "(none)"}`;
     const conv = await harness.conversation(convId as never, ctx);
     if (!conv) { dropConversationRoots(convId); return; }
+    // A reused conversation keeps the tools it was created with: re-apply the profile so a graph
+    // edit that tightens capabilities reaches it too. Removing an absent tool is a no-op.
+    if (!created && capabilityTools.length) await conv.configure({ tools: { remove: capabilityTools } }, ctx);
     // node_start: startConversation is the single choke point every kind's conversation passes through
     // (milestone excluded inside fireLifecycleHook). Deduped per seq there (persisted, so a crash-heal
     // restart of the same seq doesn't re-fire), so continuations don't re-fire.
@@ -7035,9 +7072,19 @@ Do the work now.`;
       // Mounts drive the container file tools' confinement roots: apply the edited graph to running
       // conversations now, not only at their next start (a removed rw mount must stop being writable).
       // Both container and host conversations get mount roots at start, so refresh both.
+      // A tightened capability profile must reach a live conversation the same way.
+      const live = new Set(["running", "needs-user", "held"]);
       for (const [id, rec] of Object.entries((await readRun(name))?.nodes ?? {})) {
         await refreshNodeFileRoots(name, id, rec, graph).catch((e) => {
           console.warn(`[graphview] graph "${name}": file roots for node "${id}" not refreshed: ${(e as Error).message ?? String(e)}`);
+        });
+        const node = graph.nodes.find((n) => n.id === id);
+        if (!node || rec.conversationId === null || !live.has(rec.status)) continue;
+        const remove = capabilityToolsFor(node);
+        if (!remove.length) continue;
+        const conv = await harness.conversation(rec.conversationId as never, ctx).catch(() => undefined);
+        await conv?.configure({ tools: { remove } }, ctx).catch((e) => {
+          console.warn(`[graphview] graph "${name}": capabilities for node "${id}" not applied: ${(e as Error).message ?? String(e)}`);
         });
       }
       if (removed.length) await lockFor(name).reconcile(ctx);

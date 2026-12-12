@@ -260,15 +260,19 @@ describe("MVP run engine", () => {
       nodes: [
         { ...node("ro", "RO", "WRITE ro.txt|nope; BASH touch ro-bash.txt; SUBMIT", []), capabilities: "readOnly" },
         { ...node("edit", "EDIT", "BASH touch edit-bash.txt; WRITE kept.txt|ok; SUBMIT", ["kept.txt"]), capabilities: "editNoShell" },
+        // Verify-only by its check alone: it keeps no write/edit/bash either.
+        node("verify", "VERIFY", "WRITE verify.txt|nope; BASH touch verify-bash.txt; SUBMIT", [], "true"),
       ],
       edges: [{ from: "ro", to: "edit", label: "ro" }],
     });
     expect((await post("/api/graphs/caps/run")).status).toBe(200);
     const done = await waitDone("caps");
-    expect(Object.values(done.nodes).map((n) => n.status)).toEqual(["done", "done"]);
+    expect(Object.values(done.nodes).map((n) => n.status)).toEqual(["done", "done", "done"]);
     expect(existsSync(join(dir, "ro.txt"))).toBe(false);
     expect(existsSync(join(dir, "ro-bash.txt"))).toBe(false);
     expect(existsSync(join(dir, "edit-bash.txt"))).toBe(false);
+    expect(existsSync(join(dir, "verify.txt"))).toBe(false);
+    expect(existsSync(join(dir, "verify-bash.txt"))).toBe(false);
     expect(readFileSync(join(dir, "kept.txt"), "utf8")).toBe("ok");
     expect(done.nodes.ro.outputFiles ?? []).toEqual([]);
   }, 60_000);

@@ -1,18 +1,18 @@
 /** Pure view-model helpers for showing a graph proposal as a visual diff. */
 import type { Graph, GraphEdge, GraphNode } from "../shared/types.ts";
-import type { EdgeDiff, FieldChange, GraphDiff, NodeDiff } from "../shared/graphdiff.ts";
+import type { EdgeDiff, FieldChange, GraphDiff, NodeDiff, ServiceChange } from "../shared/graphdiff.ts";
 import { backEdges } from "../shared/validate.ts";
-import { diffGraphAccess, type AccessChange, type MountChange } from "../shared/graphdiff.ts";
+import { diffGraphAccess, diffServices, type AccessChange, type MountChange } from "../shared/graphdiff.ts";
 
 export type DiffStatus = "added" | "removed" | "changed" | "unchanged";
 
 /** One rendered line in a collapsed prompt diff. */
 export type CollapsedLine = { op: "same" | "add" | "del" | "fold"; text: string; count?: number };
 
-/** Access facts worth showing prominently: a host-isolation node or a mount. */
+/** Access facts worth showing prominently: a host-isolation node, a mount or a service. */
 export interface AccessFlag {
   id: string;
-  kind: "isolation" | "mount";
+  kind: "isolation" | "mount" | "service";
   severity: "warning" | "quiet";
   text: string;
   detail: string;
@@ -169,6 +169,7 @@ export function fieldLabel(field: string): string {
     summary: "Summary",
     goal: "Goal", fork: "Fork", label: "Label", route: "Route",
     isolation: "Isolation", mounts: "Host mounts",
+    services: "Services",
   };
   return labels[field] ?? field;
 }
@@ -246,8 +247,30 @@ export function accessFlags(c: AccessChange & { afterIsolation?: GraphNode["isol
   return out;
 }
 
-/** All access flags of a proposed graph, in proposed-node order then removed nodes. */
+/** Human text for one service change, including its seed file when present. */
+export function serviceText(c: ServiceChange): string {
+  const side = c.status === "removed" ? c.before : c.after;
+  const seed = side?.seed ? ` (seed: ${side.seed})` : "";
+  return `${c.status === "added" ? "+" : c.status === "removed" ? "−" : "~"} ${c.kind} service${seed}`;
+}
+
+/** Service changes as warning flags: a sidecar runs in every lane with generated credentials. */
+export function serviceFlags(before: Graph["services"], after: Graph["services"]): AccessFlag[] {
+  return diffServices(before, after).map((c) => ({
+    id: `service:${c.kind}`, kind: "service", severity: "warning",
+    text: serviceText(c),
+    detail: c.status === "added" ? "A database/cache sidecar starts in every lane with generated credentials."
+      : c.status === "removed" ? "The sidecar is no longer started for this graph."
+        : "The seed file changed; an already-seeded lane keeps its data until Finish/Reopen or Reset.",
+  }));
+}
+
+/** All access flags of a proposed graph: service changes, then node access in proposed-node order. */
 export function graphAccessFlags(diff: GraphDiff): AccessFlag[] {
   const byId = new Map(diff.nodes.map((n) => [n.id, n.after?.isolation ?? n.before?.isolation]));
-  return diffGraphAccess(diff).flatMap((c) => accessFlags({ ...c, afterIsolation: byId.get(c.id) }));
+  const services = diff.graph.find((c) => c.field === "services");
+  return [
+    ...serviceFlags(services?.before as Graph["services"], services?.after as Graph["services"]),
+    ...diffGraphAccess(diff).flatMap((c) => accessFlags({ ...c, afterIsolation: byId.get(c.id) })),
+  ];
 }

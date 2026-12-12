@@ -1498,7 +1498,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
         {modelError && <div className="phmodel-err" role="alert">{modelError}</div>}
         {modelsError && <div className="phmodel-err" role="alert">Couldn't load models: {humanError(modelsError)}</div>}
         {!readOnly && !legacyCommand && !editing && (canEdit || !rewindUnavailable || !!runGate) && <div className="node-edit-bar">
-          {runGate && <button className="sm" aria-pressed={isBreakpoint} disabled={busy}
+          {runGate && kind !== "subgraph" && <button className="sm" aria-pressed={isBreakpoint} disabled={busy}
             title="Hold this node before it starts until you approve it"
             onClick={toggleBreakpoint}>{isBreakpoint ? "Remove breakpoint" : "Breakpoint"}</button>}
           {canEdit && <button className="sm" onClick={() => { setEditing(true); setNodeTab("run"); }}>Edit</button>}

@@ -79,13 +79,24 @@ describe("node and Architect controls", () => {
     expect(noCooldown).not.toContain("cooling down");
   });
 
-  it("shows the Breakpoint toggle only once a run exists", () => {
+  it("shows the Breakpoint toggle only once a run exists, and never on a subgraph container", () => {
     const render = (runGate?: { stepMode: boolean; breakpoints: string[] }) => renderToStaticMarkup(createElement(NodePanel, {
       client, graph, node, status: "waiting", live: null, inbox: [], onAction: noop, onBack: noop, runGate,
     }));
     expect(render()).not.toContain(">Breakpoint</button>");
     expect(render({ stepMode: false, breakpoints: [] })).toContain(">Breakpoint</button>");
     expect(render({ stepMode: false, breakpoints: [node.id] })).toContain(">Remove breakpoint</button>");
+
+    // A subgraph container is expanded in the run, so a breakpoint on it could never fire.
+    const sub: GraphNode = {
+      id: "sub", title: "Sub", kind: "subgraph", prompt: "", input: { files: [] }, output: { files: [], summary: true },
+      subgraph: { graph, exits: [] },
+    };
+    const subHtml = renderToStaticMarkup(createElement(NodePanel, {
+      client, graph: { ...graph, nodes: [sub] }, node: sub, status: "waiting", live: null, inbox: [], onAction: noop, onBack: noop,
+      runGate: { stepMode: false, breakpoints: [] },
+    }));
+    expect(subHtml).not.toContain(">Breakpoint</button>");
   });
 
   it("shows the Edit affordance for a waiting node, not when read-only or running", () => {

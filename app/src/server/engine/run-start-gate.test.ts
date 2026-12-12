@@ -100,3 +100,18 @@ it("rejects a breakpoint for an unknown node", async () => {
   await fixture.start();
   expect((await fixture.post("/run/gate", { breakpoints: ["nope"] })).status).toBe(409);
 }, 60_000);
+
+it("rejects a breakpoint on a subgraph container but accepts its flattened children", async () => {
+  const child = { ...graphOf([agent("leaf", "SUBMIT", [])]), name: "child" };
+  const sub = agent("sub", "", [], { kind: "subgraph", subgraph: { graph: child, exits: [{ node: "leaf" }] } });
+  fixture = deliveryFixture(graphOf([sub]));
+  await fixture.open();
+  await fixture.start();
+
+  const rejected = await fixture.post("/run/gate", { breakpoints: ["sub"] });
+  expect(rejected.status).toBe(409);
+  expect(await rejected.json()).toMatchObject({ errors: [expect.stringContaining("subgraph container")] });
+
+  // The scheduler visits the expanded child id, so a breakpoint there is valid.
+  expect((await fixture.post("/run/gate", { breakpoints: ["sub--leaf"] })).status).toBe(200);
+}, 60_000);

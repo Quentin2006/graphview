@@ -6253,9 +6253,15 @@ Do the work now.`;
       if (!doc) return { ok: false, error: "this graph has no run state yet" };
       if (doc.status === "finished") return { ok: false, error: "the run is finished" };
       if (patch.breakpoints !== undefined) {
-        const known = new Set([...Object.keys(doc.nodes), ...Object.keys(doc.subgraphs ?? {})]);
+        // Only nodes the scheduler actually visits: a subgraph container is expanded to its children
+        // in the flattened graph, so a breakpoint on the container id would never fire.
+        const known = new Set(Object.keys(doc.nodes));
         const unknown = patch.breakpoints.find((id) => !known.has(id));
-        if (unknown) return { ok: false, error: `no such node "${unknown}" in the run` };
+        if (unknown) {
+          return { ok: false, error: Object.hasOwn(doc.subgraphs ?? {}, unknown)
+            ? `"${unknown}" is a subgraph container; set a breakpoint on one of its nodes instead`
+            : `no such node "${unknown}" in the run` };
+        }
       }
       await harness.commit(async (tx) => {
         const d = await runDoc(tx, name);

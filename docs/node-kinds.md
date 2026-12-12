@@ -235,7 +235,7 @@ All run-time constants move to **Settings tab → Run** (`settings.json`, global
 
 ```jsonc
 {
-  "maxAttempts": 10, "raiseAfter": 3, "loopBudget": 10, "parallelCap": 2, "globalParallelCap": 200, "checkTimeoutSec": 600,
+  "maxAttempts": 10, "raiseAfter": 3, "loopBudget": 10, "parallelCap": 2, "globalParallelCap": 200, "globalSchedulerEnabled": false, "checkTimeoutSec": 600,
   "mergeNeedsApproval": true, "replanOnDone": false, "allowNodeProposals": false,
   "resumeDelaysMs": [10000, 30000, 60000, 120000, 300000],
   "publishedPorts": [3000, 3001, 4000, 4173, 5000, 5173, 8000, 8080, 8888],

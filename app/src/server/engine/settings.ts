@@ -214,6 +214,7 @@ export class SettingsService {
   readonly #store: CredentialStore;
   #data: Settings = { customEndpoints: [] };
   #chain: Promise<unknown> = Promise.resolve();
+  #runSettingsListeners = new Set<() => void>();
 
   constructor({ models, store, path = settingsPath() }: SettingsServiceOptions) {
     this.#models = models;
@@ -237,6 +238,12 @@ export class SettingsService {
   /** A copy of the current settings. */
   get(): Settings {
     return structuredClone(this.#data);
+  }
+
+  /** Subscribe to live run-setting changes (for server-wide admission wakeups). */
+  onRunSettingsChanged(listener: () => void): () => void {
+    this.#runSettingsListeners.add(listener);
+    return () => this.#runSettingsListeners.delete(listener);
   }
 
   endpoint(id: string): EndpointConfig | undefined {
@@ -326,6 +333,9 @@ export class SettingsService {
       this.#data = next;
       try { this.#write(); } catch (e) { this.#data = prev; throw e; }
       setRunSettings(next.run);
+      for (const listener of this.#runSettingsListeners) {
+        try { listener(); } catch { /* a listener must not fail a persisted settings update */ }
+      }
       return this.get();
     });
   }

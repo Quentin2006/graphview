@@ -355,6 +355,40 @@ function checkMounts(value: unknown, w: string, errors: string[]): void {
   }
 }
 
+/** Why a service seed is not a literal file path, or null. Existence is checked when the lane starts. */
+function seedProblem(p: string): string | null {
+  if (!isLiteral(p)) return "must be a literal file path, not a glob";
+  const last = p.split(/[\\/]/).at(-1) ?? "";
+  if (last === "" || last === "." || last === "..") return "must name a file, not a directory";
+  return null;
+}
+
+/** Validate the graph-level services field; returns errors in the same style as checkShape. */
+function checkServices(value: unknown, errors: string[]): void {
+  if (!Array.isArray(value)) {
+    errors.push("services must be an array");
+    return;
+  }
+  if (value.length > 2) errors.push("services must have at most 2 entries");
+  const kinds = new Set<string>();
+  for (const [i, raw] of value.entries()) {
+    const at = `services[${i}]`;
+    if (!isObj(raw)) { errors.push(`${at} must be an object`); continue; }
+    if (raw.kind !== "postgres" && raw.kind !== "redis") errors.push(`${at}.kind must be "postgres" or "redis"`);
+    else if (kinds.has(raw.kind)) errors.push(`services: duplicate service kind "${raw.kind}"`);
+    else kinds.add(raw.kind);
+    if (raw.seed !== undefined) {
+      if (typeof raw.seed !== "string") errors.push(`${at}.seed must be a string`);
+      else {
+        const problem = pathProblem(raw.seed) ?? seedProblem(raw.seed);
+        if (problem) errors.push(`${at}.seed ${problem}`);
+        else if (raw.kind === "postgres" && !raw.seed.endsWith(".sql")) errors.push(`${at}.seed must end with .sql for postgres`);
+      }
+    }
+    for (const k of Object.keys(raw)) if (k !== "kind" && k !== "seed") errors.push(`${at}: unknown field "${k}" in service`);
+  }
+}
+
 // ---- shape ---------------------------------------------------------------
 const KIND_FIELDS = ["join", "condition", "subgraph"] as const;
 
@@ -388,6 +422,7 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
   if (!Number.isInteger(g.version) || (g.version as number) < 1) errors.push("version must be a positive integer");
   if (g.defaultModel !== undefined && typeof g.defaultModel !== "string") errors.push("defaultModel must be a string");
   if (g.parallelCap !== undefined) errors.push(`parallelCap was removed: ${REMOVED_HINT}`);
+  if (g.services !== undefined) checkServices(g.services, errors);
   checkNoRunSettings(g, "graph", errors, ["parallelCap"]);
   if (g.extensions !== undefined) {
     if (!Array.isArray(g.extensions)) errors.push("extensions must be an array");
@@ -592,6 +627,14 @@ function validateGraphBase(input: unknown, opts: ValidateOptions = {}): Validati
   if (!checkShape(input, errors, opts)) return { ok: false, errors };
   const g = input;
   const kinds = opts.kinds;
+
+  // Services run as lane sidecars on a private network: host nodes cannot reach them.
+  if (g.services?.length) {
+    const workers = g.nodes.filter((n) => (n.kind ?? "agent") === "agent" || n.kind === "join");
+    const host = workers.filter((n) => effectiveIsolation(n) === "host");
+    if (host.length) errors.push(`services are not available to host nodes: ${host.map((n) => `"${n.id}"`).join(", ")} must run in a container`);
+    if (!workers.some((n) => effectiveIsolation(n) === "container")) errors.push("services require at least one container agent or join node");
+  }
 
   const ids = new Set<string>();
   for (const n of g.nodes) {

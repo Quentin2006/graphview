@@ -1,8 +1,9 @@
 // B6: plan-first phase per node (submit_plan -> approve -> same session edits).
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { agent, deliveryFixture, graphOf } from "../testing/delivery.ts";
+import { NodeToolService } from "./tools-core.ts";
 
 let fixture: ReturnType<typeof deliveryFixture> | undefined;
 afterEach(async () => { await fixture?.dispose(); fixture = undefined; vi.unstubAllEnvs(); });
@@ -64,6 +65,54 @@ describe("plan-first nodes", () => {
     await f.done();
     expect((await f.view())?.nodes.a?.status).toBe("done");
   }, 60_000);
+
+  it("clears plan approval when a model change discards the conversation", async () => {
+    const f = await setup([agent("a", "PLAN ship it; ASKOPT waiting|ok; SUBMIT")]);
+    await f.start();
+    const plan = await f.inbox("a", "question");
+    expect(await f.engine.run.answerQuestion("delivery", "a", plan.taskId!, "approve")).toBe(true);
+    await f.inbox("a", "question", plan.id);
+    expect((await f.view())?.nodes.a?.planApproved).toBe(true);
+
+    expect((await f.post("/run/pause")).status).toBe(200);
+    const path = join(f.repo, ".graph", "delivery", "graph.json");
+    const graph = JSON.parse(readFileSync(path, "utf8"));
+    graph.nodes[0].model = "faux/not-a-model";
+    writeFileSync(path, JSON.stringify(graph));
+    expect((await f.post("/run")).status).toBe(200);
+    await f.done();
+
+    const view = await f.view();
+    expect(view?.nodes.a?.plan).toBeUndefined();
+    expect(view?.nodes.a?.planApproved).toBeUndefined();
+  }, 60_000);
+
+  it("submit_plan trusts the run record when the graph no longer says plan-first", async () => {
+    // The edit gate reads rec.planFirst; submit_plan must read the same record or the node deadlocks.
+    const rec: any = { conversationId: 7, status: "running", seq: 1, planFirst: true, planApproved: false, plan: null };
+    const doc: any = { nodes: { a: rec }, inbox: [] };
+    const graph: any = { nodes: [{ id: "a", planFirst: false, kind: "agent" }] };
+    const host: any = {
+      readGraph: async () => graph,
+      readRun: async () => doc,
+      runDoc: async () => doc,
+      nodeOf: (g: any, id: string) => g.nodes.find((n: any) => n.id === id),
+      isSuperseded: () => false,
+      pushInbox: (d: any, item: any) => d.inbox.push(item),
+      fireQuestion: () => {},
+      signals: { AskAnswer: { key: (k: string) => k } },
+    };
+    const call = {
+      api: { conversationId: 7, taskId: 11, readSignal: async () => undefined, commit: async (fn: any) => fn({}) },
+      context: {},
+    };
+    const result = await new NodeToolService(host).submitPlan(
+      { graph: "g", node: "a", seq: 1, workspaceDir: "/tmp", kind: "agent" }, { plan: "do it" }, call as any,
+    );
+    expect(result).toEqual({ park: ["ask.11"] });
+    expect(doc.inbox).toHaveLength(1);
+    expect(doc.inbox[0].text).toContain("do it");
+  });
 
   it("refuses submit_plan on a node that is not plan-first", async () => {
     const f = await setup([agent("a", "PLAN ignored; SUBMIT")], false);

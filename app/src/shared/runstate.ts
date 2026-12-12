@@ -127,6 +127,10 @@ export interface LiveNode {
   /** Condition: the chosen route. */
   route?: string;
   routeReason?: string;
+  /** Plan-first: the last plan the node submitted; absent before the first one. */
+  plan?: string;
+  /** Plan-first: the user approved the plan, so editing tools are unlocked. */
+  planApproved?: boolean;
   /** Back-edge pass counts keyed by target node ID on the source condition. */
   loopPasses?: Record<string, number>;
   checkFailures?: number;

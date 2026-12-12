@@ -233,12 +233,13 @@ export class NodeToolService {
     const graph = await readGraph(where.graph);
     const node = graph && nodeOf(graph, where.node);
     if (!node) return text("This node is not in the graph any more.", true);
-    if (!node.planFirst) return text("This node is not plan-first: do the work and call submit_output.", true);
     const plan = String(args.plan ?? "").trim();
     if (!plan) return text("Write the plan first: what you will change, which files, and how you will verify it.", true);
     const rec = (await this.host.readRun(where.graph))?.nodes[where.node];
     if (!rec || rec.conversationId !== Number(api.conversationId) || rec.status !== "running" || isSuperseded(where.graph, where.node, rec.seq))
       return text("This submission is no longer active.", true);
+    // The run record is the same source the edit gate reads: a graph edit mid-run must not split the two.
+    if (!rec.planFirst) return text("This node is not plan-first: do the work and call submit_output.", true);
     if (rec.planApproved) return text("Your plan is already approved. Do the work and call submit_output when it is done.");
 
     const key = `ask.${api.taskId}`;

@@ -1849,6 +1849,12 @@ export function createRunEngine(opts: RunEngineOptions): {
     r.conversationId = next;
   }
 
+  /** The plan belongs to the conversation: a discarded conversation starts plan-first again. */
+  function clearPlan(r: { plan: string | null; planApproved: boolean }): void {
+    r.plan = null;
+    r.planApproved = false;
+  }
+
   /** A commit that drops a conversation may decline (guard): release its roots only once the stored record moved on. */
   async function releaseIfDiscarded(name: string, nodeId: string, outgoing: number | null): Promise<void> {
     if (outgoing === null) return;
@@ -4119,6 +4125,7 @@ export function createRunEngine(opts: RunEngineOptions): {
           r.usage = folded;
           r.conversationId = null;
           r.freshNext = true;
+          clearPlan(r);
         }, ctx);
         await releaseIfDiscarded(name, nodeId, outgoing);
       }
@@ -4133,6 +4140,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         r.usageArchived = folded;
         r.usage = folded;
         r.conversationId = null;
+        clearPlan(r);
       }, ctx);
       await releaseIfDiscarded(name, nodeId, outgoing);
     }
@@ -4147,6 +4155,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         r.usageArchived = folded;
         r.usage = folded;
         r.conversationId = null;
+        clearPlan(r);
       }, ctx);
       await releaseIfDiscarded(name, nodeId, outgoing);
     }
@@ -5822,6 +5831,7 @@ Do the work now.`;
         ...(r.attempt ? { attempt: r.attempt, maxAttempts: runSettings().maxAttempts } : {}), ...(r.workspace ? { workspace: r.workspace } : {}),
         ...(r.workspaceDir ? { workspaceDir: r.workspaceDir } : {}), ...(r.exitCode != null ? { exitCode: r.exitCode } : {}),
         ...(r.route ? { route: r.route } : {}), ...(r.routeReason ? { routeReason: r.routeReason } : {}),
+        ...(r.plan ? { plan: r.plan } : {}), ...(r.planApproved ? { planApproved: true } : {}),
         ...(Object.keys(r.loopPasses).length ? { loopPasses: r.loopPasses } : {}), ...(r.checkFailures ? { checkFailures: r.checkFailures } : {}),
         ...(r.lastCheckFailSha ? { lastCheckFailSha: r.lastCheckFailSha } : {}), ...(r.noProgressChecks ? { noProgressChecks: r.noProgressChecks } : {}),
         ...(j?.picked ? { picked: j.picked } : {}), ...(j?.merged.length ? { mergedBranches: j.merged } : {}), ...(j?.conflicts.length ? { conflicts: j.conflicts } : {}),
@@ -6545,7 +6555,7 @@ Do the work now.`;
         clearProvenance(r);
         reuseConversation(r, fresh && r.kind !== "milestone" ? null : conv);
         // The plan belongs to the conversation: a discarded conversation starts plan-first again.
-        if (r.conversationId === null) { r.plan = null; r.planApproved = false; }
+        if (r.conversationId === null) { clearPlan(r); }
         if (foldedMain && discardConv !== null && r.conversationId === null) {
           r.usageArchived = foldedMain;
           r.usage = foldedMain;
@@ -6684,7 +6694,7 @@ Do the work now.`;
           // Apply a fold only while the record still points at the conversation it was computed for.
           if (folded && r.conversationId === folded.conv) { r.usageArchived = folded.usage; r.usage = folded.usage; }
           reuseConversation(r, null);
-          r.plan = null; r.planApproved = false;
+          clearPlan(r);
           r.freshNext = true;
           r.resumeAt = null; r.resumes = 0; r.quotaResumes = 0; r.quotaParkedMs = 0; r.quotaParked = false; r.lastModelError = null;
           // Target mirrors retryNode (attempt+1, only if it had attempts); downstream nodes are
@@ -6816,7 +6826,7 @@ Do the work now.`;
           r.loopPending = false;
           r.submitted = false;
           reuseConversation(r, null);
-          r.plan = null; r.planApproved = false;
+          clearPlan(r);
           if (folded) { r.usageArchived = folded; r.usage = folded; }
           r.freshNext = true;
           r.resumeAt = null;
@@ -6874,7 +6884,7 @@ Do the work now.`;
             const r = d.nodes[node];
             if (!r || r.seq !== claimSeq || !r.rewinding) return;
             reuseConversation(r, null);
-            r.plan = null; r.planApproved = false;
+            clearPlan(r);
             r.submitted = false;
             r.checkpointStartSha = null;
             r.checkpointLastSha = null;
@@ -7379,7 +7389,7 @@ Do the work now.`;
                 const r = d.nodes[id]!;
                 const fold = obsoleteFolds.get(id);
                 if (fold && r.conversationId === rec.conversationId) { r.usageArchived = fold; r.usage = fold; }
-                reuseConversation(r, null); r.freshNext = true; r.submitted = false; r.resumeAt = null;
+                reuseConversation(r, null); r.freshNext = true; r.submitted = false; r.resumeAt = null; clearPlan(r);
                 r.seq = rec.seq + 1; r.notifyKey = `node.${id}.${r.seq}`;
                 r.resumeNote = "Graphview upgraded the review flow. Your lane work is intact.";
                 for (const item of d.inbox) if (item.node === id && !item.resolved) item.resolved = true;

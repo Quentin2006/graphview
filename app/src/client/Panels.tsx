@@ -1561,6 +1561,10 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
           {nodeKind(node) === "milestone" && <MilestoneResult live={live} />}
           {legacyCommand && <LegacyTaskDetails node={node} live={live} />}
           {status === "skipped" && <SkippedNote />}
+          {live?.plan && <div className="card kind-result">
+            <div className="chead"><I.Flag /><h4>Plan{live.planApproved ? " approved" : " awaiting approval"}</h4></div>
+            <div className="cbody"><Markdown text={live.plan} /></div>
+          </div>}
           {hasSession ? <>
             {stream.items.length === 0 && <div className="msg sys">{stream.connected ? "No conversation items yet." : "reconnecting…"}</div>}
             <Conversation items={stream.items} locals={queue.visible} uploadUrl={client.uploadUrl} />

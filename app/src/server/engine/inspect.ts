@@ -73,6 +73,7 @@ export function formatNode(node: GraphNode, live: LiveNode | undefined, detail: 
   ].filter((l): l is string => l !== undefined);
   if (live?.failure) lines.push(`failure:\n${head(live.failure, detail ? rs.detailChars : rs.failureChars)}`);
   if (live?.summary) lines.push(`summary:\n${head(live.summary, limit)}`);
+  if (detail && live?.plan) lines.push(`plan${live.planApproved ? " (approved)" : " (awaiting approval)"}:\n${head(live.plan, limit)}`);
   return lines.join("\n");
 }
 

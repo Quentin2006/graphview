@@ -111,6 +111,8 @@ export interface GraphNode {
   subgraph?: SubgraphSpec;
   /** Extra skills for this node, on top of the default skills. Agent, condition and join nodes; at most 20 distinct names. */
   skills?: string[];
+  /** Plan-first: the node submits a plan, the user approves it, and only then may it edit files or submit output. Agent nodes only. */
+  planFirst?: boolean;
   /** Default "container". Agent nodes only. */
   isolation?: Isolation;
   /**

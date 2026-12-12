@@ -1220,6 +1220,25 @@ describe("services", () => {
   });
 });
 
+describe("plan-first", () => {
+  it("accepts planFirst on an agent node", () => {
+    expect(errs(base([{ ...node("a", [], ["a.md"]), planFirst: true }], []))).toEqual([]);
+  });
+
+  it("rejects a non-boolean planFirst", () => {
+    expect(errs(base([{ ...node("a", [], ["a.md"]), planFirst: "yes" as any }], [])).join()).toMatch(/planFirst must be a boolean/);
+  });
+
+  it("rejects planFirst on every non-agent kind", () => {
+    const nodes: GraphNode[] = [
+      { ...node("j", [], []), kind: "join", join: { mode: "merge-all" }, planFirst: true },
+      { ...node("c", [], []), kind: "condition", condition: { routes: [{ name: "a", description: "d" }, { name: "b", description: "d" }] }, planFirst: true },
+      { ...node("m", [], []), kind: "milestone", planFirst: true },
+    ];
+    for (const n of nodes) expect(errs(base([n], [])).join(), n.id).toMatch(/planFirst is only allowed on agent nodes/);
+  });
+});
+
 // ---- loops: condition route edges back to an ancestor ----------------------
 /** write → review (agent) → verdict (condition): "approve" goes on to ship, "rework" loops back to write. */
 const loopGraph = (): Graph => mkGraph([

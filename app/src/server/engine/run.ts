@@ -305,6 +305,8 @@ export type NodeRunRec = {
   nextNotes: string | null;
   // Node-kind additions. All present (null where not applicable) so durable docs have a stable shape.
   kind: NodeKind;
+  /** Plan-first flag of the graph node, kept here so the editing gate needs no graph read per tool call. */
+  planFirst: boolean;
   workspace: string;
   workspaceDir: string;
   /** 1-based current attempt; incremented when the scheduler (re)starts the node. */
@@ -346,6 +348,10 @@ export type NodeRunRec = {
   resumeNote: string | null;
   /** Start the next submission in a brand-new conversation (context overflow, missing/changed model, fresh Retry). */
   freshNext: boolean;
+  /** Plan-first: the last plan the node submitted; null before the first one. */
+  plan: string | null;
+  /** Plan-first: the user approved the plan, so editing tools are unlocked. Reset with the conversation. */
+  planApproved: boolean;
   // --- lane/container isolation (all additive, null on legacy records) ---
   /** Effective isolation chosen for the current node start. */
   isolation: "container" | "host";
@@ -709,6 +715,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     submitted: r.submitted ?? false,
     nextNotes: r.nextNotes ?? null,
     kind,
+    planFirst: r.planFirst ?? false,
     workspace: r.workspace ?? "main",
     workspaceDir: r.workspaceDir ?? projectDir,
     // A node that ever started has at least one attempt; a never-started node has zero.
@@ -725,6 +732,8 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     conversationModel: r.conversationModel ?? null,
     resumeNote: r.resumeNote ?? null,
     freshNext: r.freshNext ?? false,
+    plan: r.plan ?? null,
+    planApproved: r.planApproved ?? false,
     routeReason: r.routeReason ?? null,
     loopPasses: r.loopPasses ?? {},
     loopPending: r.loopPending ?? false,
@@ -1402,7 +1411,17 @@ export function nodePrompt(node: GraphNode, workspaceDir?: string, refsDir?: str
   if (kind === "join") return joinInstructions(node, base);
   if (kind === "milestone") return graphPrInstructions(base);
   if (kind === "condition") return [node.prompt, routeInstructions(node)].filter(Boolean).join("\n\n");
+  if (node.planFirst) return `${base}\n\n${planFirstInstructions()}`;
   return base;
+}
+
+/** Rules of a plan-first node: approve the plan before editing, then keep working in this same session. */
+function planFirstInstructions(): string {
+  return `# Plan-first phase
+Before you change anything, call submit_plan(plan) with a short plan: what you will change, which files, and how you will verify it. The user reviews it in their inbox and approves or asks for changes.
+- While no plan is approved, write, edit, bash, pick_branch and submit_output are locked. read, list, walk, search, ask_user and load_skill work, so explore first.
+- On approval, continue in this same session: do the work and finish with submit_output.
+- If the user asks for changes, ask what should change (ask_user), revise the plan and call submit_plan again.`;
 }
 
 /** Render skills as the '# Skills' section appended to an agent/join node's instructions at creation.
@@ -3265,6 +3284,15 @@ export function createRunEngine(opts: RunEngineOptions): {
       piToolResult(await getNodeTools().askUser(await nodeToolCtx(Number(api.conversationId)), args, { api, context })),
   });
 
+  const submitPlan = defineTool({
+    name: "submit_plan",
+    description: "Plan-first nodes only: submit the plan for this work and wait for the user's approval. write, edit, bash, pick_branch and submit_output stay locked until the plan is approved. If changes are requested, ask what to change, revise the plan and submit it again.",
+    parameters: obj({ plan: str() }),
+    replay: "safe",
+    execute: async (args, api, context) =>
+      piToolResult(await getNodeTools().submitPlan(await nodeToolCtx(Number(api.conversationId)), args, { api, context })),
+  });
+
   const submitRoute = defineTool({
     name: "submit_route",
     description: "Finish this condition with its chosen route and explain why.",
@@ -3782,9 +3810,13 @@ export function createRunEngine(opts: RunEngineOptions): {
     },
   });
 
+  /** Tools a plan-first node may not use until the user approves its plan. */
+  const PLAN_LOCKED_TOOLS = new Set(["write", "edit", "bash", "pick_branch", "submit_output"]);
+  const PLAN_LOCKED_ERROR = "Plan-first node: call submit_plan and wait for the user to approve it. read, list, walk, search, ask_user and load_skill work while you plan; write, edit, bash, pick_branch and submit_output unlock after approval.";
+
   const nodeExtension = defineExtension({
     name: "graphview-node",
-    tools: [confinedReadTool, confinedWriteTool, confinedEditTool, bashTool, askUser, pickBranchTool, submitOutput, submitRoute, milestoneRead, spawnSubagent, submitSummary, ...(opts.skills ? [nodeLoadSkill] : [])] as any,
+    tools: [confinedReadTool, confinedWriteTool, confinedEditTool, bashTool, askUser, submitPlan, pickBranchTool, submitOutput, submitRoute, milestoneRead, spawnSubagent, submitSummary, ...(opts.skills ? [nodeLoadSkill] : [])] as any,
     hooks: [
       hook(ToolTask, {
         beforeTool: async (call, api) => {
@@ -3802,6 +3834,8 @@ export function createRunEngine(opts: RunEngineOptions): {
             (rec?.conversationId !== id || rec.status !== "running" || isSuperseded(where.graph, where.node, rec.seq))) {
             return { block: "This node is not running. Stop here and wait for Retry." };
           }
+          if (rec?.planFirst && !rec.planApproved && PLAN_LOCKED_TOOLS.has(call.name))
+            return { block: PLAN_LOCKED_ERROR };
           if (call.name === "bash" && rec?.isolation !== "container") {
             const block = classify(String((call.arguments as { command?: string }).command ?? "")).block;
             if (block) return { block };
@@ -5510,7 +5544,7 @@ Do the work now.`;
               ...prev,
               failure: null, status: "running", submitted: false, stopped: false, seq, rewinding: false,
               notifyKey: `node.${node.id}.${seq}`,
-              kind, workspace, workspaceDir,
+              kind, planFirst: node.planFirst === true, workspace, workspaceDir,
               attempt: Math.max(1, prev.attempt), maxAttempts: runSettings().maxAttempts,
               lastModelError: null,
               exitCode: null, commandTaskId: null, route: null, routeReason: null,
@@ -5646,12 +5680,13 @@ Do the work now.`;
       status: "waiting", conversationId: null, conversationStarted: false, submitted: false, seq: 0,
       finishedAt: null, summary: null, outputFiles: null, failure: null,
       notifyKey: null, nextNotes: null,
-      kind: nodeKind(node), workspace: "main", workspaceDir: projectDir,
+      kind: nodeKind(node), planFirst: node.planFirst === true, workspace: "main", workspaceDir: projectDir,
       attempt: 0, maxAttempts: runSettings().maxAttempts, exitCode: null, commandTaskId: null,
       route: null, routeReason: null, loopPasses: {}, loopPending: false, loopNote: null, loopCompactionId: null, checkFailures: 0,
       lastCheckFailSha: null, noProgressChecks: 0,
 
       resumes: 0, quotaResumes: 0, quotaParkedMs: 0, quotaParked: false, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
+      plan: null, planApproved: false,
       isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
       lane: null, branch: null, inputsMerged: false, mergeConflict: null, usage: null, usageArchived: emptyNodeUsage(), reviewSnapshot: null, rejectedReview: null, milestoneResolver: null,
       checkpointStartSha: null, checkpointLastSha: null, terminalHook: null, startHookSeq: null, workerRequeues: 0,
@@ -6509,6 +6544,8 @@ Do the work now.`;
         // A retry is a new attempt: the previous attempt's fingerprints never describe it.
         clearProvenance(r);
         reuseConversation(r, fresh && r.kind !== "milestone" ? null : conv);
+        // The plan belongs to the conversation: a discarded conversation starts plan-first again.
+        if (r.conversationId === null) { r.plan = null; r.planApproved = false; }
         if (foldedMain && discardConv !== null && r.conversationId === null) {
           r.usageArchived = foldedMain;
           r.usage = foldedMain;
@@ -6647,6 +6684,7 @@ Do the work now.`;
           // Apply a fold only while the record still points at the conversation it was computed for.
           if (folded && r.conversationId === folded.conv) { r.usageArchived = folded.usage; r.usage = folded.usage; }
           reuseConversation(r, null);
+          r.plan = null; r.planApproved = false;
           r.freshNext = true;
           r.resumeAt = null; r.resumes = 0; r.quotaResumes = 0; r.quotaParkedMs = 0; r.quotaParked = false; r.lastModelError = null;
           // Target mirrors retryNode (attempt+1, only if it had attempts); downstream nodes are
@@ -6778,6 +6816,7 @@ Do the work now.`;
           r.loopPending = false;
           r.submitted = false;
           reuseConversation(r, null);
+          r.plan = null; r.planApproved = false;
           if (folded) { r.usageArchived = folded; r.usage = folded; }
           r.freshNext = true;
           r.resumeAt = null;
@@ -6835,6 +6874,7 @@ Do the work now.`;
             const r = d.nodes[node];
             if (!r || r.seq !== claimSeq || !r.rewinding) return;
             reuseConversation(r, null);
+            r.plan = null; r.planApproved = false;
             r.submitted = false;
             r.checkpointStartSha = null;
             r.checkpointLastSha = null;

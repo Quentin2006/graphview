@@ -3,7 +3,7 @@ import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 
-/** DIRECTIVE: WRITE path|content; BASH command; ASKOPT question|a,b; PICK branch|reason; VERDICT approve|summary; SUBMIT. */
+/** DIRECTIVE: WRITE path|content; BASH command; ASKOPT question|a,b; PLAN text; PICK branch|reason; VERDICT approve|summary; SUBMIT. */
 export function directiveModels(architect?: (ctx: { messages: Message[] }) => ReturnType<typeof fauxAssistantMessage> | Promise<ReturnType<typeof fauxAssistantMessage>>) {
   const faux = fauxProvider();
   const models = createModels();
@@ -59,6 +59,7 @@ export function directiveModels(architect?: (ctx: { messages: Message[] }) => Re
       const [question, list] = pair(arg("ASKOPT "));
       return fauxAssistantMessage(fauxToolCall("ask_user", { question, options: list.split(",").map((s) => s.trim()) }), { stopReason: "toolUse" });
     }
+    if (action.startsWith("PLAN ")) return fauxAssistantMessage(fauxToolCall("submit_plan", { plan: arg("PLAN ") }), { stopReason: "toolUse" });
     if (action.startsWith("ROUTE ")) {
       const [route, reason] = pair(arg("ROUTE "));
       return fauxAssistantMessage(fauxToolCall("submit_route", { route, reason }), { stopReason: "toolUse" });

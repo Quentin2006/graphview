@@ -61,6 +61,7 @@
           "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,63}$" },
           "description": "At most 20 distinct skill names (uniqueness is a validator rule, not expressible here)."
         },
+        "planFirst": { "type": "boolean", "description": "The node must submit a plan and get it approved before it may edit files or submit output. Agent nodes only." },
         "isolation": { "enum": ["container", "host"] },
         "mounts": { "type": "array", "maxItems": 10, "items": { "$ref": "#/$defs/mount" } },
         "egress": { "$ref": "#/$defs/egress" },
@@ -94,14 +95,14 @@
                 ]
               }
             },
-            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["egress"] }, { "required": ["skills"] }, { "required": ["subgraph"] }] }
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["egress"] }, { "required": ["skills"] }, { "required": ["subgraph"] }, { "required": ["planFirst"] }] }
           }
         },
         {
           "if": { "properties": { "kind": { "const": "join" } }, "required": ["kind"] },
           "then": {
             "description": "join is optional here, matching validate.ts: when omitted the runtime defaults to {\"mode\":\"merge-all\"}. When present it must satisfy joinSpec.",
-            "not": { "anyOf": [{ "required": ["condition"] }, { "required": ["isolation"] }, { "required": ["subgraph"] }] }
+            "not": { "anyOf": [{ "required": ["condition"] }, { "required": ["isolation"] }, { "required": ["subgraph"] }, { "required": ["planFirst"] }] }
           }
         },
         {
@@ -110,7 +111,7 @@
             "properties": {
               "output": { "type": "object", "required": ["files", "summary"], "properties": { "files": { "const": [] } } }
             },
-            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["egress"] }, { "required": ["skills"] }, { "required": ["subgraph"] }] }
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["egress"] }, { "required": ["skills"] }, { "required": ["subgraph"] }, { "required": ["planFirst"] }] }
           }
         },
         {
@@ -120,7 +121,7 @@
             "properties": {
               "output": { "allOf": [{ "properties": { "check": { "type": "null", "description": "Validator forbids a non-null check on subgraph nodes." } } }] }
             },
-            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["skills"] }] }
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["skills"] }, { "required": ["planFirst"] }] }
           }
         }
       ]

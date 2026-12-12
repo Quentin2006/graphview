@@ -220,6 +220,61 @@ export class NodeToolService {
     return park([AskAnswer.key(key)]);
   }
 
+  /**
+   * Plan-first: submit the plan as an inbox question (approve / request changes) and park until the
+   * user answers. Approval is recorded on the node record, which unlocks its editing tools; a
+   * request for changes sends the node back to revise in the same conversation.
+   */
+  async submitPlan(nodeCtx: NodeToolContext | null, args: any, call: ToolCall): Promise<ToolResult> {
+    const { readGraph, runDoc, nodeOf, isSuperseded, pushInbox, fireQuestion, signals: { AskAnswer } } = this.host;
+    const { api, context } = call;
+    const where = nodeCtx && { graph: nodeCtx.graph, node: nodeCtx.node };
+    if (!where) return text("submit_plan is only available inside a running node.", true);
+    const graph = await readGraph(where.graph);
+    const node = graph && nodeOf(graph, where.node);
+    if (!node) return text("This node is not in the graph any more.", true);
+    if (!node.planFirst) return text("This node is not plan-first: do the work and call submit_output.", true);
+    const plan = String(args.plan ?? "").trim();
+    if (!plan) return text("Write the plan first: what you will change, which files, and how you will verify it.", true);
+    const rec = (await this.host.readRun(where.graph))?.nodes[where.node];
+    if (!rec || rec.conversationId !== Number(api.conversationId) || rec.status !== "running" || isSuperseded(where.graph, where.node, rec.seq))
+      return text("This submission is no longer active.", true);
+    if (rec.planApproved) return text("Your plan is already approved. Do the work and call submit_output when it is done.");
+
+    const key = `ask.${api.taskId}`;
+    const state = await api.readSignal(AskAnswer, key, context);
+    if (state !== undefined) {
+      if (state?.kind !== "value") return text("no answer came", true);
+      if (String(state.value.text ?? "").trim() !== "approve")
+        return text("The user asked for changes before approving. Ask what should change (ask_user), revise the plan and call submit_plan again.");
+      return api.commit(async (tx) => {
+        const d = await runDoc(tx, where.graph);
+        const r = d.nodes[where.node];
+        if (r?.conversationId !== Number(api.conversationId) || r.status !== "running" || isSuperseded(where.graph, where.node, r.seq))
+          return text("This submission is no longer active.", true);
+        r.plan = plan;
+        r.planApproved = true;
+        return text("Plan approved. Do the work now and finish with submit_output.");
+      }, context);
+    }
+
+    const options: AskOption[] = [{ id: "approve", label: "Approve plan" }, { id: "revise", label: "Request changes" }];
+    const question = `Plan for node "${where.node}":\n\n${plan}`;
+    await api.commit(async (tx) => {
+      const d = await runDoc(tx, where.graph);
+      const r = d.nodes[where.node];
+      if (r?.conversationId !== Number(api.conversationId) || r.status !== "running" || isSuperseded(where.graph, where.node, r.seq)) return;
+      r.plan = plan;
+      pushInbox(d, {
+        id: `ask-${api.taskId}`, kind: "question", node: where.node,
+        conversationId: Number(api.conversationId), taskId: Number(api.taskId),
+        text: question, reason: "awaiting plan approval", options, resolved: false,
+      });
+    }, context);
+    fireQuestion(where.graph, where.node, Number(api.taskId), question, options);
+    return park([AskAnswer.key(key)]);
+  }
+
   async submitRoute(nodeCtx: NodeToolContext | null, args: any, call: ToolCall): Promise<ToolResult> {
     const { readGraph, runDoc, nodeOf, isSuperseded } = this.host;
     const { api, context } = call;

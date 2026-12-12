@@ -281,6 +281,8 @@
   padding: 4px 6px 4px 4px;
   background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-sm);
 }
+/* With the diff-mode toggle above it, sit below the toggle instead of covering it. */
+.canvas-find.below-diff-bar { top: 58px; }
 .canvas-find input {
   width: 240px; max-width: 40vw; padding: 4px 6px;
   background: var(--bg); color: var(--text);

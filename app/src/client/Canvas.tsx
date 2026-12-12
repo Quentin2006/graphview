@@ -9,7 +9,7 @@ import type { GraphPrInfo, LiveInboxItem, LiveNode } from "../shared/runstate.ts
 import { backEdges, nodeKind } from "../shared/validate.ts";
 import type { GraphDiff } from "../shared/graphdiff.ts";
 import { NODE_W, edgeLabelAnchor, estimateNodeHeight, laneRootIds, layoutGraph, makeRectIndex, stableLayout } from "./layout.ts";
-import { findNodes } from "./canvasFind.ts";
+import { findNodes, nextFindIndex } from "./canvasFind.ts";
 import { computeBands, type BandGroup } from "./bands.ts";
 import { edgeShape, edgeShapeStyle, loopChannelX, loopEdgePath, loopReserve, nodeShape, pathCapAngles, shapePath, type EdgeShape, type NodeShape } from "./shapes.ts";
 import { ST, displayStatus, heldByArchitect, isHeldStatus, statusShort, type DisplayStatus, type RunNodeStatus } from "./status.ts";
@@ -302,23 +302,6 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
     return [n.id, Number(structural) + Number(inDiff && !!decorations.get(n.id)?.detail)] as const;
   }));
   const layoutDetailKey = JSON.stringify([...layoutDetailRows]);
-  // Incremental layout: keep nodes that were already on screen where they were
-  // when the graph gains or loses a node, instead of re-laying out everything.
-  const layoutKey = `${graphKey ?? shown.name}|${inDiff ? "diff" : "current"}`;
-  const prevLayout = useRef<{ key: string; positions: Record<string, XY> }>({ key: "", positions: {} });
-  const positions = useMemo(() => {
-    const next = layoutGraph(shown, layoutDetailRows, shown.edges.filter((e) => !loopIndices.has(e)));
-    const prev = prevLayout.current;
-    const settled = !inDiff && prev.key === layoutKey && Object.keys(prev.positions).length
-      ? stableLayout(next, prev.positions, shown, layoutDetailRows) : next;
-    prevLayout.current = { key: layoutKey, positions: settled };
-    return settled;
-  }, [shown, layoutDetailKey, loopIndices, layoutKey, inDiff]); // eslint-disable-line react-hooks/exhaustive-deps
-  const rightEdge = Math.max(0, ...Object.values(positions).map(({ x }) => x + NODE_W));
-  const selId = selection.type === "node" ? selection.id : null;
-  const refSet = new Set(referencedIds);
-  const status = (id: string): RunNodeStatus => statuses[id] ?? "waiting";
-
   // Dragged positions are a per-browser view preference: merged over layoutGraph(),
   // persisted under graphKey, never written into the Graph. Locked in diff mode,
   // on legacy graphs, and while any node is running.
@@ -351,6 +334,31 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
       else localStorage.setItem(storageKey, JSON.stringify(pruned));
     } catch { /* storage unavailable: overrides stay in memory */ }
   }, [overrides, shownIds, storageKey, inDiff]);
+
+  // Incremental layout: keep nodes that were already on screen where they were
+  // when the graph gains or loses a node, instead of re-laying out everything.
+  const layoutKey = `${graphKey ?? shown.name}|${inDiff ? "diff" : "current"}`;
+  const prevLayout = useRef<{ key: string; positions: Record<string, XY> }>({ key: "", positions: {} });
+  const positions = useMemo(() => {
+    const next = layoutGraph(shown, layoutDetailRows, shown.edges.filter((e) => !loopIndices.has(e)));
+    const prev = prevLayout.current;
+    const useStable = !inDiff && prev.key === layoutKey && Object.keys(prev.positions).length > 0;
+    // Place new nodes against where cards actually are (drag overrides merged in),
+    // then restore pre-existing nodes to their pure layout spots: overrides stay an
+    // overlay, so Reset layout / diff mode still fall back to layoutGraph positions.
+    const placed = useStable
+      ? stableLayout(next, { ...prev.positions, ...effectiveOverrides }, shown, layoutDetailRows) : next;
+    const settled = useStable ? { ...placed } : placed;
+    if (useStable) for (const id of Object.keys(effectiveOverrides)) {
+      if (prev.positions[id]) settled[id] = { ...prev.positions[id]! };
+    }
+    prevLayout.current = { key: layoutKey, positions: settled };
+    return settled;
+  }, [shown, layoutDetailKey, loopIndices, layoutKey, inDiff]); // eslint-disable-line react-hooks/exhaustive-deps
+  const rightEdge = Math.max(0, ...Object.values(positions).map(({ x }) => x + NODE_W));
+  const selId = selection.type === "node" ? selection.id : null;
+  const refSet = new Set(referencedIds);
+  const status = (id: string): RunNodeStatus => statuses[id] ?? "waiting";
 
   // React Flow 13 drops the handle bounds when a controlled node is replaced without its
   // measurements. Carry them forward so status and selection updates don't erase edges.
@@ -591,7 +599,7 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
   }, [rectById, camDuration]);
   const cycleFind = useCallback((direction: number) => {
     if (!matches.length) return;
-    const next = ((findIndex + direction) % matches.length + matches.length) % matches.length;
+    const next = nextFindIndex(findIndex, matches.length, direction);
     setFindIndex(next);
     centerOn(matches[next]!);
   }, [matches, findIndex, centerOn]);
@@ -728,7 +736,7 @@ export function Canvas({ graph, statuses, selection, onSelect, referencedIds = [
       }}>
       {legacy && <div className="legacy-banner" role="note" title={legacy}>Legacy graph: display only</div>}
       {findOpen && (
-        <div className="canvas-find" role="search">
+        <div className={`canvas-find${diff && onModeChange ? " below-diff-bar" : ""}`} role="search">
           <input ref={findInputRef} value={findQuery} aria-label="Find node"
             placeholder="Find node: id, title, kind or status"
             onChange={(e) => { setFindQuery(e.target.value); setFindIndex(-1); }}

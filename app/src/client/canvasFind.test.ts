@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { findNodes, type FindNode } from "./canvasFind.ts";
+import { findNodes, nextFindIndex, type FindNode } from "./canvasFind.ts";
 
 const nodes: FindNode[] = [
   { id: "plan", title: "Plan the work", kind: "Command", status: "waiting" },
@@ -26,5 +26,25 @@ describe("findNodes", () => {
 
   it("returns nothing when no field matches", () => {
     expect(findNodes(nodes, "zzz")).toEqual([]);
+  });
+});
+
+describe("nextFindIndex", () => {
+  it("from no active match: forward goes to the first, backward to the last", () => {
+    expect(nextFindIndex(-1, 3, 1)).toBe(0);
+    expect(nextFindIndex(-1, 3, -1)).toBe(2);
+    expect(nextFindIndex(-1, 1, -1)).toBe(0);
+  });
+
+  it("steps and wraps at both ends", () => {
+    expect(nextFindIndex(0, 3, 1)).toBe(1);
+    expect(nextFindIndex(2, 3, 1)).toBe(0);
+    expect(nextFindIndex(0, 3, -1)).toBe(2);
+    expect(nextFindIndex(1, 3, -1)).toBe(0);
+  });
+
+  it("returns -1 when there are no matches", () => {
+    expect(nextFindIndex(-1, 0, 1)).toBe(-1);
+    expect(nextFindIndex(0, 0, -1)).toBe(-1);
   });
 });

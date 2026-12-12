@@ -244,6 +244,28 @@ describe("layout", () => {
       expect(stable).toEqual({ a: previous.a, b: previous.b });
     });
 
+    it("slots a new child below its parent's dragged position, not its layout position", () => {
+      const before = graph(["a", "b"], [{ from: "a", to: "b", label: "" }]);
+      const previous = layoutGraph(before);
+      const draggedB = { x: previous.b!.x + 1000, y: previous.b!.y + 500 };
+      const after = graph(["a", "b", "c"], [{ from: "a", to: "b", label: "" }, { from: "b", to: "c", label: "" }]);
+      const stable = stableLayout(layoutGraph(after), { ...previous, b: draggedB }, after);
+      expect(stable.c!.x).toBe(draggedB.x);
+      expect(stable.c!.y).toBe(draggedB.y + estimateNodeHeight("b") + ROW_GAP);
+    });
+
+    it("slides a new node clear of a dragged card sitting at its candidate spot", () => {
+      const before = graph(["a", "b", "d"], [{ from: "a", to: "b", label: "" }]);
+      const previous = layoutGraph(before);
+      const draggedB = { x: previous.b!.x, y: previous.b!.y + 500 };
+      const draggedD = { x: draggedB.x, y: draggedB.y + estimateNodeHeight("b") + ROW_GAP };
+      const after = graph(["a", "b", "c", "d"], [{ from: "a", to: "b", label: "" }, { from: "b", to: "c", label: "" }]);
+      const stable = stableLayout(layoutGraph(after), { ...previous, b: draggedB, d: draggedD }, after);
+      expect(stable.d).toEqual(draggedD);
+      expect(stable.c!.x).toBe(draggedB.x);
+      expect(stable.c!.y).toBeGreaterThanOrEqual(draggedD.y + estimateNodeHeight("d"));
+    });
+
     it("slides a colliding new node clear of an existing card", () => {
       const before = graph(["a"], []);
       const previous = layoutGraph(before);

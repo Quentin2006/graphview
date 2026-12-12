@@ -1,6 +1,8 @@
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
+import { symlinkSync } from "node:fs";
+import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { agent, deliveryFixture, edge, graphOf, milestone } from "../testing/delivery.ts";
+import { agent, deliveryFixture, edge, graphOf, milestone, until } from "../testing/delivery.ts";
 import { directiveModels } from "./directive-model.ts";
 
 let fixture: ReturnType<typeof deliveryFixture>;
@@ -73,6 +75,7 @@ it("routes a Fix to the node that owns the finding's file", async () => {
     ], [edge("a", "m"), edge("b", "m")]),
     bugbotModels(bugbotReply([
       { severity: "high", file: "b.txt", line: 1, title: "Injection in b", explanation: "unsafe command", suggestedFix: "escape it" },
+      { severity: "low", file: "a.txt", title: "Nit in a", explanation: "minor", suggestedFix: "" },
     ])),
   );
   await fixture.open();
@@ -85,5 +88,72 @@ it("routes a Fix to the node that owns the finding's file", async () => {
   expect(after.nodes.b.attempt).toBeGreaterThan(before.nodes.b.attempt ?? 0);
   expect(after.nodes.a.attempt).toBe(before.nodes.a.attempt);
   expect(after.nodes.m.bugbot?.findings[0]?.fixed).toBe(true);
+  expect(await fixture.engine.run.dismissBugbotFinding("delivery", "m", "bugbot-2")).toMatchObject({ ok: true });
+  expect((await fixture.view()).nodes.m.bugbot?.findings[1]?.dismissed).toBe(true);
   expect(await fixture.engine.run.dismissBugbotFinding("delivery", "m", "missing")).toMatchObject({ ok: false });
+});
+
+const toolText = (c: unknown): string => typeof c === "string" ? c : Array.isArray(c)
+  ? c.map((p: any) => (p?.type === "text" ? p.text : "")).join("") : "";
+
+/** Tool results in the current turn, oldest first. */
+const turnResults = (ctx: { messages: any[] }): string[] => {
+  const msgs = ctx.messages;
+  const lastUser = msgs.findLastIndex((m) => m.role === "user");
+  return msgs.slice(lastUser + 1).filter((m) => m.role === "toolResult").map((m) => toolText(m.content));
+};
+
+it("confines Bugbot's reads to the reviewed workspace, refusing absolute and symlink escapes", async () => {
+  const reply = (ctx: { messages: any[] }) => {
+    const results = turnResults(ctx);
+    const next = ["tracked.txt", "/etc/hosts", "escape-link"][results.length];
+    if (next) return fauxAssistantMessage(fauxToolCall("read", { path: next }), { stopReason: "toolUse" });
+    if (results.length === 3) return fauxAssistantMessage(fauxToolCall("submit_bugbot", { findings: [{
+      severity: "low", file: "tracked.txt", title: "read confinement",
+      explanation: `inside=${results[0]?.includes("initial")} abs=${results[1]?.includes("outside your workspace")} link=${results[2]?.includes("outside your workspace")}`,
+      suggestedFix: "",
+    }] }), { stopReason: "toolUse" });
+    return fauxAssistantMessage("review submitted.");
+  };
+  fixture = deliveryFixture(
+    graphOf([agent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]), withBugbot()], [edge("a", "m")]),
+    bugbotModels(reply),
+  );
+  symlinkSync("/etc/hosts", join(fixture.repo, "escape-link"));
+  await fixture.open();
+  await fixture.start();
+  await fixture.inbox("m", "held");
+  expect((await fixture.view()).nodes.m.bugbot?.findings[0]?.explanation).toBe("inside=true abs=true link=true");
+});
+
+it("does not cache a timed-out review: a retry runs Bugbot again on the same diff", async () => {
+  let reviews = 0;
+  const reply = (ctx: { messages: any[] }) => {
+    const results = turnResults(ctx);
+    if (results.length === 0) reviews += 1;
+    if (reviews === 1) return fauxAssistantMessage(fauxToolCall("read", { path: "tracked.txt" }), { stopReason: "toolUse" });
+    if (results.length === 0) return fauxAssistantMessage(fauxToolCall("submit_bugbot", { findings: [] }), { stopReason: "toolUse" });
+    return fauxAssistantMessage("review submitted.");
+  };
+  vi.stubEnv("GV_BUGOT_TIMEOUT_MS", "20");
+  try {
+    fixture = deliveryFixture(
+      graphOf([agent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]), withBugbot()], [edge("a", "m")]),
+      bugbotModels(reply),
+    );
+    await fixture.open();
+    await fixture.start();
+    await fixture.inbox("m", "held");
+    const first = await fixture.view();
+    expect(first.nodes.m.bugbot).toMatchObject({ status: "failed" });
+    expect(first.nodes.m.bugbot?.error).toContain("timed out");
+    const retry = await fixture.engine.run.retryNode("delivery", "m", { fresh: true });
+    expect(retry, JSON.stringify(retry)).toMatchObject({ ok: true });
+    const retried = await until("Bugbot review ok", async () => {
+      const v = await fixture.view();
+      return v?.nodes.m.bugbot?.status === "ok" ? v : undefined;
+    });
+    expect(retried.nodes.m.bugbot?.findings).toEqual([]);
+    expect(reviews).toBe(2);
+  } finally { vi.unstubAllEnvs(); }
 });

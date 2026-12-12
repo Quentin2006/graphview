@@ -94,4 +94,9 @@ describe("findingOwner", () => {
     expect(findingOwner(g, { a: rec("running", null), b: rec("done", "2026-01-02T00:00:00Z") }, "src/c.ts")).toBeNull();
     expect(findingOwner(g, { a: rec("done", "2026-01-01T00:00:00Z", ["other.md"]) }, "other.md")).toBe("a");
   });
+  it("restricts candidates to the milestone's upstream scope", () => {
+    const recs = { a: rec("done", "2026-01-03T00:00:00Z"), b: rec("done", "2026-01-02T00:00:00Z") };
+    expect(findingOwner(g, recs, "src/b.ts", new Set(["b"]))).toBe("b");
+    expect(findingOwner(g, recs, "src/b.ts", new Set())).toBeNull();
+  });
 });

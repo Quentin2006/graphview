@@ -2961,6 +2961,13 @@ export function createRunEngine(opts: RunEngineOptions): {
           return text(await nodeReadFile(id, String(a.path), a.offset, a.limit, hostReview.cwd));
         } catch (e) { return text(`error: ${(e as Error).message}`, true); }
       }
+      // Bugbot reviewer: confined to the reviewed project root, never the raw pi read below.
+      const bugbot = bugbotRuns.get(id);
+      if (bugbot) {
+        try {
+          return text(await nodeReadFile(id, String(a.path), a.offset, a.limit, bugbot.cwd));
+        } catch (e) { return text(`error: ${(e as Error).message}`, true); }
+      }
       const where = await lookupNode(id);
       const rec = where && (await readRun(where.graph))?.nodes[where.node];
       if (rec?.kind === "condition") {
@@ -3081,8 +3088,8 @@ export function createRunEngine(opts: RunEngineOptions): {
     },
   });
 
-  /** Live Bugbot conversations by id: the findings submit_bugbot recorded (null until it calls). */
-  const bugbotRuns = new Map<number, { findings: BugbotState["findings"] | null }>();
+  /** Live Bugbot conversations by id: confinement cwd + the findings submit_bugbot recorded (null until it calls). */
+  const bugbotRuns = new Map<number, { cwd: string; findings: BugbotState["findings"] | null }>();
 
   const submitBugbot = defineTool({
     name: "submit_bugbot",
@@ -3253,7 +3260,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       return failed(`Bugbot failed: ${(e as Error).message}`);
     }
     const convId = Number(conv.id);
-    bugbotRuns.set(convId, { findings: null });
+    bugbotRuns.set(convId, { cwd: projectDir, findings: null });
     setNodeFileRoots(convId, { readRoots: [projectDir], writeRoots: [] });
     try {
       await conv.submit({ type: "input", content: bugbotMessage({ graph, node: req.node, patch: review.patch, base: req.base, head: req.head }) }, ctx);
@@ -6360,7 +6367,18 @@ Do the work now.`;
       if (!doc || !rec || !finding) return { ok: false, error: "no such Bugbot finding" };
       if (finding.dismissed) return { ok: false, error: "the finding was dismissed" };
       if (finding.fixed) return { ok: false, error: "the finding was already sent for a fix" };
-      const target = findingOwner(graph, doc.nodes, finding.file);
+      // Only nodes upstream of this milestone can own a finding: a later finisher on a sibling
+      // branch did not produce the reviewed diff.
+      const upstreamOf = (g: Graph, at: string): Set<string> => {
+        const loops = new Set(backEdges(g));
+        const seen = new Set<string>();
+        const queue = [at];
+        for (let i = 0; i < queue.length; i++)
+          for (const e of g.edges)
+            if (!loops.has(e) && e.to === queue[i] && !seen.has(e.from)) { seen.add(e.from); queue.push(e.from); }
+        return seen;
+      };
+      const target = findingOwner(graph, doc.nodes, finding.file, upstreamOf(graph, node));
       if (!target) return { ok: false, error: `no finished node owns ${finding.file}; fix it in the graph yourself` };
       const message = `[Bugbot ${finding.severity}] ${finding.file}${finding.line ? `:${finding.line}` : ""} — ${finding.title}\n${finding.explanation}`
         + (finding.suggestedFix ? `\n\nSuggested fix: ${finding.suggestedFix}` : "")

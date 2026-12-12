@@ -137,15 +137,18 @@ Review this diff for correctness and security, then call submit_bugbot with your
 
 /**
  * The node that owns a finding's file: a finished non-milestone node whose declared or recorded
- * outputs cover it, latest finisher first (a deterministic id tie-break). Null when nobody owns it.
+ * outputs cover it, latest finisher first (a deterministic id tie-break). `scope`, when given,
+ * restricts candidates to nodes in the milestone's reviewed upstream set. Null when nobody owns it.
  */
 export function findingOwner(
   graph: Graph,
   nodes: Record<string, { status: string; finishedAt?: string | null; outputFiles?: string[] | null }>,
   file: string,
+  scope?: ReadonlySet<string>,
 ): string | null {
   const candidates: Array<{ id: string; at: string }> = [];
   for (const n of graph.nodes) {
+    if (scope && !scope.has(n.id)) continue;
     const kind = nodeKind(n);
     if (kind === "milestone" || kind === "condition") continue;
     const rec = nodes[n.id];

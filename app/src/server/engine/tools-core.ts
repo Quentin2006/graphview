@@ -544,7 +544,7 @@ export class NodeToolService {
       // Bugbot: an optional second review of the same patch, before the merge approval is raised.
       // It never blocks the approval by itself: a failed review is recorded and shown on the gate.
       let bugbot = rec.bugbot;
-      if (node.bugbot && this.host.runBugbotReview && (!bugbot || bugbot.diffKey !== reviewed.diffKey)) {
+      if (node.bugbot && this.host.runBugbotReview && (!bugbot || bugbot.diffKey !== reviewed.diffKey || bugbot.status !== "ok")) {
         bugbot = await this.host.runBugbotReview({
           graph: name, node, base: reviewed.base, head: reviewed.head, diffKey: reviewed.diffKey,
           parentConversationId: rec.conversationId, signal: context.abortSignal,

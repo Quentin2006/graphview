@@ -1,4 +1,5 @@
 import type { Graph } from "../shared/types.ts";
+import type { PreflightResult } from "../shared/preflight.ts";
 import type { LiveRunState } from "../shared/runstate.ts";
 import type { RunLineage } from "../shared/lineage.ts";
 import type { ProjectSummary } from "../shared/projects.ts";
@@ -72,7 +73,8 @@ async function json<T>(res: Response): Promise<T> {
   if (!res.ok) {
     const errors = (body as { errors?: string[] }).errors ?? [res.statusText];
     const unsaved = (body as { unsaved?: Array<{ kind: string; name: string; detail: string }> }).unsaved;
-    throw new ApiError(res.status, errors, unsaved);
+    const preflight = (body as { preflight?: PreflightResult }).preflight;
+    throw new ApiError(res.status, errors, unsaved, preflight);
   }
   return body as T;
 }
@@ -81,11 +83,14 @@ export class ApiError extends Error {
   errors: string[];
   /** Present when the server returns unsaved-work details (Finish / Reset guard). */
   unsaved?: Array<{ kind: string; name: string; detail: string }>;
-  constructor(status: number, errors: string[], unsaved?: Array<{ kind: string; name: string; detail: string }>) {
+  /** Present when the run was refused by preflight (A4): the sheet to show the user. */
+  preflight?: PreflightResult;
+  constructor(status: number, errors: string[], unsaved?: Array<{ kind: string; name: string; detail: string }>, preflight?: PreflightResult) {
     super(errors.join("; "));
     this.status = status;
     this.errors = errors;
     this.unsaved = unsaved;
+    this.preflight = preflight;
   }
 }
 
@@ -226,7 +231,11 @@ function makeProjectApi(projectId: string) {
     architectStream: (name: string) => `${graphPath(name)}/architect/stream`,
     approve: (name: string) => post(`${graphPath(name)}/proposal/approve`).then((r) => json<{ graph: Graph }>(r)),
     discard: (name: string) => post(`${graphPath(name)}/proposal/discard`).then((r) => json<{ ok: true }>(r)),
-    run: (name: string) => post(`${graphPath(name)}/run`).then((r) => json<{ ok: true }>(r)),
+    /** Preflight sheet for a run (A4): pass/warn/fail items with one-line fixes. */
+    preflight: (name: string) =>
+      fetch(`${graphPath(name)}/run/preflight`).then((r) => json<PreflightResult>(r)),
+    /** Start/resume a run. `force` overrides preflight warnings (never failures). */
+    run: (name: string, opts?: { force?: boolean }) => post(`${graphPath(name)}/run`, opts?.force ? { force: true } : undefined).then((r) => json<{ ok: true }>(r)),
     pause: (name: string) => post(`${graphPath(name)}/run/pause`).then((r) => json<{ ok: true }>(r)),
     /** Stop = pause server-side (run task aborted, status paused, completed nodes kept; Resume restarts it). */
     stop: (name: string) => post(`${graphPath(name)}/run/stop`).then((r) => json<{ ok: true; status: string }>(r)),

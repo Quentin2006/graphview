@@ -82,6 +82,10 @@ interface GraphRow {
 const allowHost = (args: CliArgs): { headers?: Record<string, string> } =>
   args.values["allow-host"] === true ? { headers: { "x-graphview-allow-host": "1" } } : {};
 
+/** --force: override run-preflight warnings on POST /run (the server still refuses failures). */
+const forceBody = (args: CliArgs): { force: true } | undefined =>
+  args.values.force === true ? { force: true } : undefined;
+
 async function commandRun(args: CliArgs): Promise<number> {
   const json = jsonFlag(args);
   const config = await loadConfig(args.values);
@@ -174,7 +178,7 @@ async function commandRun(args: CliArgs): Promise<number> {
   }
 
   try {
-    await api.json("POST", `${base}/graphs/${name}/run`, undefined, allowHost(args));
+    await api.json("POST", `${base}/graphs/${name}/run`, forceBody(args), allowHost(args));
   } catch (e) {
     // Already running: attach instead of failing.
     if (!(e instanceof CliError) || !/already running/.test(e.message)) throw e;
@@ -230,7 +234,7 @@ async function commandControl(args: CliArgs): Promise<number> {
   const base = projectBase(pid);
   const status = args.command === "pause" ? "paused" : "resumed";
   if (args.command === "pause") await api.json("POST", `${base}/graphs/${name}/run/pause`);
-  else await api.json("POST", `${base}/graphs/${name}/run`, undefined, allowHost(args));
+  else await api.json("POST", `${base}/graphs/${name}/run`, forceBody(args), allowHost(args));
   if (jsonFlag(args)) out(JSON.stringify(jsonEnvelope({ graph: name, status })));
   else out(`${name}  ${status}`);
   return EXIT.ok;

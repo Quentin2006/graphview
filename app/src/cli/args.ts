@@ -23,6 +23,7 @@ const OPTIONS = {
   json: { type: "boolean" },
   "approve-proposal": { type: "boolean" },
   "allow-host": { type: "boolean" },
+  force: { type: "boolean" },
   timeout: { type: "string" },
   "proposal-timeout": { type: "string" },
   project: { type: "string" },
@@ -100,7 +101,7 @@ Usage:
   graphview wait <name> [--timeout 45m] [--json]
   graphview status <name> [--json]
   graphview runs [--json]
-  graphview pause|resume <name> [--allow-host]
+  graphview pause|resume <name> [--allow-host] [--force]
   graphview retry <name> <node> [--fresh] [--allow-host]
   graphview answer <name> <node> --task-id N --text "..."
   graphview validate <goal.md|graph.json>
@@ -111,6 +112,7 @@ Usage:
 
 --json: every command except serve writes one {schemaVersion:1, ...} object (serve streams the server log).
 --allow-host: needed to start, resume or retry on a graph whose nodes can run on the host (admin token).
+--force: start/resume past run-preflight warnings (failures still block).
 
 Server: --url > GRAPHVIEW_URL > <config dir>/cli.json > http://127.0.0.1:4317
 Token:  GRAPHVIEW_TOKEN > <config dir>/cli-token (no --token flag: argv leaks into ps and shell history)

@@ -4,6 +4,8 @@ import { finishedCount } from "./status.ts";
 import { graphTitle } from "../shared/graphTitle.ts";
 import { firstSearchResult, graphStatusKind, isFinishedGraph, isNeverRunGraph, isSnoozedActive, searchGraphs, splitFlatGraphs, type FlatGraphEntry } from "./sidebarOrder.ts";
 import { holdEscape } from "./escapeOwnership.ts";
+import { PreflightSheet } from "./PreflightSheet.tsx";
+import type { PreflightResult } from "../shared/preflight.ts";
 
 /* ---- Inline SVG icons (stroke = currentColor; sized by svg.ic in styles.css) ---- */
 const Svg = ({ children }: { children: ReactNode }) => (
@@ -342,6 +344,7 @@ function GraphRow({ g, project, showProject, projectCaption = false, pinMarker =
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [unsaved, setUnsaved] = useState<UnsavedItem[]>([]);
+  const [preflightSheet, setPreflightSheet] = useState<PreflightResult | null>(null);
   const [snoozeOpen, setSnoozeOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
@@ -431,13 +434,15 @@ function GraphRow({ g, project, showProject, projectCaption = false, pinMarker =
 
   /** Run an action; if it fails with an ApiError that carries unsaved items, show them and let the user decide whether to force. */
   const run = async (fn: () => Promise<unknown>, clearOnSuccess: boolean) => {
-    setBusy(true); setError(""); setUnsaved([]);
+    setBusy(true); setError(""); setUnsaved([]); setPreflightSheet(null);
     try {
       await fn();
       if (clearOnSuccess) setConfirming("");
     } catch (e) {
       const items = e instanceof ApiError ? e.unsaved : undefined;
-      if (items?.length) {
+      const pre = e instanceof ApiError ? e.preflight : undefined;
+      if (pre) setPreflightSheet(pre);
+      else if (items?.length) {
         setUnsaved(items);
         // Keep the confirm box of the action that was refused so the user can Force it.
         setConfirming(confirming || (settled ? "reset" : "finish"));
@@ -597,6 +602,13 @@ function GraphRow({ g, project, showProject, projectCaption = false, pinMarker =
   if (confirming && !g.legacy) return renderConfirmBox(confirming);
   return (
     <>
+      {preflightSheet && (
+        <PreflightSheet preflight={preflightSheet} onClose={() => setPreflightSheet(null)}
+          {...(preflightSheet.ok ? { onStartAnyway: () => void run(async () => {
+            await client.run(g.name, { force: true });
+            onGraphStatusChanged(project.id, g.name, "running");
+          }, false) } : {})} />
+      )}
       <div ref={rowRef} role="button" tabIndex={0} aria-label={title} className={"trow" + (active ? " active" : "") + (settled ? " settled" : "")}
         onClick={() => { if (Date.now() - lpAt.current < 900) return; onOpen(project.id, g.name); }} title={tip}
         onTouchStart={(e) => {

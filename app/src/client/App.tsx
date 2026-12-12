@@ -20,6 +20,8 @@ import {
   type GraphSnapshot, type NotifyPermission,
 } from "./notifications.ts";
 import { ArchitectPanel, NewGraphPanel, NodePanel, PanelTabs, type PanelTab } from "./Panels.tsx";
+import { PreflightSheet } from "./PreflightSheet.tsx";
+import type { PreflightResult } from "../shared/preflight.ts";
 import { drawerVisible, phoneViewAfterSelect, useIsMobile, type PhoneView } from "./mobile.ts";
 import { escapeHeld } from "./escapeOwnership.ts";
 import { SettingsDialog, type SettingsTab } from "./SettingsDialog.tsx";
@@ -628,6 +630,7 @@ export function App() {
   /** Per-project graph-list load failures (cleared on the next successful list). */
   const [graphsError, setGraphsError] = useState<Record<string, string>>({});
   const [projectsError, setProjectsError] = useState("");
+  const [preflightSheet, setPreflightSheet] = useState<PreflightResult | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("models");
   const [settingsInvoker, setSettingsInvoker] = useState<HTMLElement | null>(null);
@@ -1412,10 +1415,35 @@ export function App() {
     if (effLive?.status !== "running" && noModel) { setError("No model connected. Add one in Settings → Models."); return; }
     try {
       const wasRunning = effLive?.status === "running";
-      if (wasRunning) await client.pause(name); else await client.run(name);
+      if (wasRunning) {
+        await client.pause(name);
+        await refresh();
+        announce("Run paused");
+        return;
+      }
+      // Preflight sheet before starting (A4): anything but all-pass asks first.
+      const pre = await client.preflight(name);
+      if (!pre.ok || pre.items.some((i) => i.status === "warn")) { setPreflightSheet(pre); return; }
+      await client.run(name);
       await refresh();
-      announce(wasRunning ? "Run paused" : "Run running");
-    } catch (e) { setError(humanError(e)); }
+      announce("Run running");
+    } catch (e) {
+      if (e instanceof ApiError && e.preflight) setPreflightSheet(e.preflight);
+      else setError(humanError(e));
+    }
+  };
+  /** The sheet's explicit override: warnings only (the server still refuses failures). */
+  const startAnyway = async () => {
+    if (!client || !name) return;
+    try {
+      await client.run(name, { force: true });
+      setPreflightSheet(null);
+      await refresh();
+      announce("Run running");
+    } catch (e) {
+      if (e instanceof ApiError && e.preflight) setPreflightSheet(e.preflight);
+      else { setPreflightSheet(null); setError(humanError(e)); }
+    }
   };
   // Stop (header): two-click arm, then POST /run/stop (= pauseRun server-side: scheduler task aborted,
   // status paused, completed nodes kept; Resume restarts the task). Palette stop below revalidates first.
@@ -2214,6 +2242,10 @@ export function App() {
           if (kind === "minimap") setMinimapPref(value);
           else setEdgeLabelPref(value === "off" ? "off" : "on");
         }} />}
+      {preflightSheet && (
+        <PreflightSheet preflight={preflightSheet} onClose={() => setPreflightSheet(null)}
+          {...(preflightSheet.ok ? { onStartAnyway: () => void startAnyway() } : {})} />
+      )}
       {connectOpen && (
         <ConnectModelSheet
           onClose={closeConnect}

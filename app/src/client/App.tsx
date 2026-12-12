@@ -12,6 +12,7 @@ import { parseDeepLink, stripDeepLink, type DeepLink } from "./deepLink.ts";
 import { api, ApiError, humanError, isNetworkError, projectApi, type FleetItem, type GraphData, type GraphSummary, type ProjectSummary } from "./api.ts";
 import { FleetInbox } from "./FleetInbox.tsx";
 import { Canvas, type CanvasMode, type FitPadding, type Selection } from "./Canvas.tsx";
+import { GraphOutline } from "./GraphOutline.tsx";
 import { buildPlanDiagramHtml } from "./PlanDiagram.tsx";
 import { graphAccessFlags } from "./proposalDiff.ts";
 import { diffGraph } from "../shared/graphdiff.ts";
@@ -39,6 +40,7 @@ const LS_SB_W = "graphview:sidebar-w";
 const LS_SIDEBAR = "graphview:sidebar-collapsed";
 const LS_MINIMAP = "graphview:minimap";
 const LS_EDGE_LABELS = "graphview:edgelabels";
+const LS_OUTLINE = "graphview:outline";
 type MinimapPref = "auto" | "on" | "off";
 type OnOff = "on" | "off";
 const HIDDEN_POLL_MS = 10_000;
@@ -451,6 +453,7 @@ const SHORTCUT_GROUPS: Array<{ group: string; rows: Array<[string, string]> }> =
     ["⌘,", "Settings"],
     ["⌘N", "New graph"],
     ["⌘B", "Toggle sidebar"],
+    ["⌘O", "Toggle the text outline of the graph"],
     ["⌘1–9, ⌘0", "Jump to graph 1–9 in the sidebar (⌘0 = 10th)"],
     ["?", "This list"],
     ["Esc", "Close dialogs"],
@@ -461,6 +464,12 @@ const SHORTCUT_GROUPS: Array<{ group: string; rows: Array<[string, string]> }> =
     ["Tab / Shift+Tab", "Next / previous in the palette"],
     ["Home / End", "First / last in the palette"],
     ["Enter", "Open the selection (filter: first result)"],
+  ] },
+  { group: "Outline", rows: [
+    ["↑↓", "Move between nodes"],
+    ["→ / ←", "Expand a subgraph / collapse or jump to its parent"],
+    ["Home / End", "First / last node"],
+    ["Enter", "Open the focused node"],
   ] },
   { group: "Canvas", rows: [
     ["⌘/Ctrl+F", "Find node (canvas focused); Esc closes"],
@@ -711,6 +720,15 @@ export function App() {
   const [sampleBusy, setSampleBusy] = useState(false);
   /** Canvas view when a proposal is pending. */
   const [canvasMode, setCanvasMode] = useState<CanvasMode>("current");
+  /** Text outline instead of the canvas (graphview:outline pref, ⌘O). */
+  const [outlineOpen, setOutlineOpenState] = useState(() => lsGet(LS_OUTLINE) === "on");
+  const setOutlineOpen = useCallback((v: boolean | ((prev: boolean) => boolean)) => {
+    setOutlineOpenState((prev) => {
+      const next = typeof v === "function" ? v(prev) : v;
+      lsSet(LS_OUTLINE, next ? "on" : "off");
+      return next;
+    });
+  }, []);
   const [seenProposalKey, setSeenProposalKey] = useState<string | null>(null);
   /** RF instance captured inside ReactFlowProvider (FlowCapture); null until the canvas mounts. */
   const flowRef = useRef<FlowInstance | null>(null);
@@ -1489,6 +1507,10 @@ export function App() {
   const statuses: Record<string, RunNodeStatus> = graph
     ? Object.fromEntries(graph.nodes.map((n) => [n.id, effLive?.nodes[n.id]?.status ?? "waiting"]))
     : NO_STATUSES;
+  // Outline statuses by qualified id, so subgraph children show their own run state (live.nodes keys them flattened).
+  const outlineStatuses: Record<string, RunNodeStatus> = effLive
+    ? { ...statuses, ...Object.fromEntries(Object.entries(effLive.nodes).map(([id, n]) => [id, n.status])) }
+    : statuses;
   const inbox = effLive?.inbox.filter((i) => !i.resolved) ?? [];
   const nodeById = (id: string) => graph?.nodes.find((n) => n.id === id);
   /** Nodes waiting on the user: an unresolved question or held command (failures are shown as failed). */
@@ -1713,6 +1735,11 @@ export function App() {
   paletteActions.push({ id: "library", label: "Open library", run: () => setLibraryOpen(true) });
   paletteActions.push({ id: "shortcuts", label: "Keyboard shortcuts", run: () => setShortcutsOpen(true) });
   paletteActions.push({ id: "toggle-sidebar", label: "Toggle sidebar", run: toggleCollapsed });
+  if (graph) paletteActions.push({
+    id: "toggle-outline", label: "Toggle text outline", hint: outlineOpen ? "outline on" : "canvas on",
+    keywords: "outline text accessible list tree keyboard screen reader",
+    run: () => setOutlineOpen((v) => !v),
+  });
   paletteActions.push({
     id: "toggle-minimap", label: "Toggle minimap", hint: `minimap ${minimapPref}`,
     run: () => setMinimapPref(minimapPref === "off" ? "on" : "off"),
@@ -1804,6 +1831,21 @@ export function App() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [openGraph, paletteOpen, projects, query, settingsOpen, mergedGraphs]);
+
+  // Ctrl/Cmd+O toggles the text outline (only with a graph open; ⌘K's contenteditable-only guard).
+  const hasGraph = !!graph;
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== "o") return;
+      if (!hasGraph || settingsOpen || paletteOpen || libraryOpen || shortcutsOpen || connectOpen) return;
+      const t = e.target as HTMLElement | null;
+      if (t?.isContentEditable) return;
+      e.preventDefault();
+      setOutlineOpen((v) => !v);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [hasGraph, settingsOpen, paletteOpen, libraryOpen, shortcutsOpen, connectOpen, setOutlineOpen]);
 
   // "?" (or F1) opens the shortcuts dialog when not typing (guard editable targets, like ⌘B);
   // "/" focuses the sidebar filter (uncollapsing/opening the drawer first when needed).
@@ -2177,6 +2219,8 @@ export function App() {
                 </span>)}
             </span>
           )}
+          <button type="button" className="sm" aria-pressed={outlineOpen}
+            title="Text outline of the graph (⌘O)" onClick={() => setOutlineOpen((v) => !v)}>Outline</button>
           {isMobile && (
             <div className="segmented phone-switch" role="group" aria-label="Phone view">
               <button type="button" className={phoneView === "canvas" ? "active" : ""} aria-pressed={phoneView === "canvas"}
@@ -2228,7 +2272,11 @@ export function App() {
           </div>
         )}
         <Workspace phoneView={phoneView}
-          canvas={<ReactFlowProvider key={projectId + graph.name}>
+          canvas={outlineOpen ? (
+            <GraphOutline key={projectId + graph.name} graph={graph} statuses={outlineStatuses} attention={attention}
+              selectedId={sel.type === "node" ? sel.id : null}
+              onSelect={(id) => select({ type: "node", id })} />
+          ) : <ReactFlowProvider key={projectId + graph.name}>
             <FlowCapture target={flowRef} />
             <Canvas graph={graph} statuses={statuses} selection={sel} onSelect={select}
               referencedIds={referencedIds.filter((id) => graph.nodes.some((n) => n.id === id))} onToggleRef={toggleRef}

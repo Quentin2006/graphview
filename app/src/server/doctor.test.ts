@@ -107,4 +107,36 @@ describe("environment doctor", () => {
     expect(body.checks.find((c) => c.id === "project")?.status).toBe("ok");
     await app.close();
   });
+
+  it("redacts credentials embedded in the origin remote URL", async () => {
+    const report = await runDoctor({
+      projectDir, port: 4317, nodeVersion: "v22.19.0",
+      exec: fakeExec({
+        "git --version": { ok: true, stdout: "git version 2.45.2\n" },
+        [`git -C ${projectDir} rev-parse --is-inside-work-tree`]: { ok: true, stdout: "true\n" },
+        [`git -C ${projectDir} remote get-url origin`]: { ok: true, stdout: "https://user:ghp_supersecret@github.com/example/repo.git\n" },
+        "podman info --format {{.Host.Security.Rootless}}": { ok: true, stdout: "true\n" },
+      }),
+      podman: availablePodman,
+      tailscale: async () => ({}),
+    });
+    const project = report.checks.find((c) => c.id === "project");
+    expect(project?.detail).toContain("github.com/example/repo.git");
+    expect(project?.detail).not.toContain("ghp_supersecret");
+    expect(project?.detail).not.toContain("user:");
+  });
+
+  it("forwards ?refresh=1 to the Podman probe", async () => {
+    const refreshes: boolean[] = [];
+    const seams: DoctorSeams = {
+      nodeVersion: "v22.19.0", exec: healthyExec(),
+      podman: async (refresh) => { refreshes.push(refresh); return { available: true, version: "5.3.1" }; },
+      tailscale: async () => ({ host: "machine.tailnet.ts.net" }),
+    };
+    const app = createApp({ projectDir, doctor: seams });
+    await app.request("/api/doctor");
+    await app.request("/api/doctor?refresh=1");
+    expect(refreshes).toEqual([false, true]);
+    await app.close();
+  });
 });

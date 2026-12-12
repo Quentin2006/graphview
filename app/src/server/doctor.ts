@@ -7,6 +7,7 @@ import type { DoctorCheck, DoctorReport } from "../shared/doctor.ts";
 import type { PodmanDetection } from "./engine/podman.ts";
 import { detectPodman, PODMAN_SETUP } from "./engine/podman.ts";
 import { configDir, dataRoot } from "./engine/paths.ts";
+import { redactSecrets } from "./export.ts";
 import { execTailscaleStatus, type TailscaleSelf } from "./remote.ts";
 
 /** The minimum Node version Graphview supports (app/package.json engines). */
@@ -151,7 +152,9 @@ async function checkProject(projectDir: string, exec: DoctorExec): Promise<Docto
   if (!remote.ok || !url) {
     return { id: "project", label: "Project repository", status: "warn", detail: `${projectDir} · git, no origin remote`, hint: "Add a remote (`git remote add origin …`) to open pull requests; otherwise PRs are recorded locally." };
   }
-  return { id: "project", label: "Project repository", status: "ok", detail: `${projectDir} · ${url}` };
+  // The origin URL can embed credentials (https://user:token@host/…); the report is served to
+  // every client that can reach /api/doctor, so redact it like exported run data.
+  return { id: "project", label: "Project repository", status: "ok", detail: `${projectDir} · ${String(redactSecrets(url))}` };
 }
 
 async function checkTailscale(detect: () => Promise<TailscaleSelf>): Promise<DoctorCheck> {

@@ -1167,23 +1167,32 @@ function ContainersTab({ settings, onSettings }: {
 
 /* ===================== Environment doctor ===================== */
 
-function DoctorTab({ projectId }: { projectId?: string | null }) {
+export function DoctorTab({ projectId }: { projectId?: string | null }) {
   const [report, setReport] = useState<DoctorReport | null>(null);
   const [error, setError] = useState("");
   const [checking, setChecking] = useState(false);
-  const check = async (refresh = false) => {
-    if (checking) return;
+  const inFlight = useRef<AbortController | null>(null);
+  const check = useCallback(async (refresh = false) => {
+    inFlight.current?.abort();
+    const controller = new AbortController();
+    inFlight.current = controller;
     setChecking(true); setError("");
-    try { setReport(await getDoctor(projectId, refresh)); }
-    catch (e) { setError(settingsErrText(e)); }
-    finally { setChecking(false); }
-  };
-  useEffect(() => { void check(); }, [projectId]);
+    try {
+      const next = await getDoctor(projectId, refresh, controller.signal);
+      if (!controller.signal.aborted) setReport(next);
+    } catch (e) { if (!controller.signal.aborted) setError(settingsErrText(e)); }
+    finally { if (!controller.signal.aborted) setChecking(false); }
+  }, [projectId]);
+  // A project switch must always re-check: abort the old request instead of skipping the new one.
+  useEffect(() => {
+    void check();
+    return () => inFlight.current?.abort();
+  }, [check]);
 
   return (
     <section className="set-sec">
       <h3>Environment doctor</h3>
-      <ScopeCaption text="Server · all projects" />
+      <ScopeCaption text="Server · this project's repository" />
       <p className="set-help">Checks the tools, paths and project repository Graphview needs. Warnings are optional features or setup that only some graphs use.</p>
       <div className="set-actions">
         <button type="button" className="sm" disabled={checking} onClick={() => void check(true)}>{checking ? "Checking…" : "Re-check"}</button>

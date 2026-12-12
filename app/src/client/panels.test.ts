@@ -17,6 +17,23 @@ const noop = () => {};
 const client = projectApi("test");
 
 describe("node and Architect controls", () => {
+  it("renders evidence as unverified when missing, corrupt or carrying failed reports", () => {
+    const agent: GraphNode = { id: "build", title: "Build", kind: "agent", prompt: "Build it", input: { files: [] }, output: { files: ["dist.txt"], summary: true } };
+    const graphWithAgent: Graph = { ...graph, nodes: [agent] };
+    const render = (evidence?: NonNullable<import("../shared/runstate.ts").LiveNode["evidence"]>) => renderToStaticMarkup(createElement(NodePanel, {
+      client, graph: graphWithAgent, node: agent, status: "done",
+      live: { status: "done", conversationId: null, outputFiles: ["dist.txt"], evidence },
+      inbox: [], onAction: noop, onBack: noop,
+    }));
+    const output = { path: "dist.txt", sha256: "a".repeat(64) };
+    expect(render()).toContain("unverified");
+    expect(render({ checks: [], outputs: [output], reports: [], verified: true })).toContain("verified</span>");
+    expect(render({ checks: [], outputs: [{ ...output, sha256: "not-a-hash" }], reports: [], verified: true })).toContain("unverified");
+    const failedReport = render({ checks: [], outputs: [output], reports: [{ path: "r.json", kind: "vitest", tests: 4, passed: 3, failed: 1 }], verified: true });
+    expect(failedReport).toContain("unverified");
+    expect(failedReport).toContain("1 failed");
+  });
+
   it("shows a running condition agent's conversation and Start fresh control", () => {
     const html = renderToStaticMarkup(createElement(NodePanel, {
       client, graph, node, status: "running", live: { status: "running", conversationId: 42 },
@@ -36,6 +53,30 @@ describe("node and Architect controls", () => {
     expect(html).toContain("Please fix the failing checks.");
     expect(html).not.toContain("Start fresh");
     expect(html).not.toContain("<textarea");
+  });
+
+  it("per-node control: Stop+steer while running, Skip while waiting/held, Resume when stopped, none when done", () => {
+    const agent: GraphNode = { id: "build", title: "Build it", prompt: "Build", input: { files: [] }, output: { files: ["out.txt"], summary: true } };
+    const g: Graph = { ...graph, nodes: [agent] };
+    const render = (status: "running" | "waiting" | "held" | "done", live: unknown, readOnly = false) =>
+      renderToStaticMarkup(createElement(NodePanel, { client, graph: g, node: agent, status, live: live as never, readOnly, inbox: [], onAction: noop, onBack: noop }));
+    const running = render("running", { status: "running", conversationId: 42 });
+    expect(running).toContain(">Stop node</button>");
+    expect(running).toContain('aria-label="Steer this node"');
+    expect(running).not.toContain(">Skip node</button>");
+    const waiting = render("waiting", { status: "waiting", conversationId: 42 });
+    expect(waiting).toContain(">Skip node</button>");
+    expect(waiting).not.toContain(">Stop node</button>");
+    const stopped = render("waiting", { status: "waiting", conversationId: 42, stopped: true, resumable: true });
+    expect(stopped).toContain("Stopped");
+    expect(stopped).toContain(">Resume node</button>");
+    expect(stopped).not.toContain(">Skip node</button>");
+    const done = render("done", { status: "done", conversationId: 42, summary: "ok" });
+    expect(done).not.toContain(">Stop node</button>");
+    expect(done).not.toContain(">Skip node</button>");
+    const legacy = render("running", { status: "running", conversationId: 42 }, true);
+    expect(legacy).not.toContain(">Stop node</button>");
+    expect(legacy).not.toContain("<textarea");
   });
 
   it("shows the provider cooldown notice for a waiting node blocked by the breaker", () => {

@@ -5,6 +5,7 @@ import { cpSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { publishScreenshot, waitForServer } from "./screenshot-lib.ts";
 
 const appDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const mobile = process.argv.includes("--mobile");
@@ -21,18 +22,17 @@ const server = spawn("node", ["src/server/index.ts"], {
 
 try {
   const url = `http://127.0.0.1:${port}/`;
-  for (let i = 0; i < 50; i++) {
-    if (await fetch(url).then((r) => r.ok, () => false)) break;
-    await new Promise((r) => setTimeout(r, 100));
-  }
+  await waitForServer(url, server);
   const out = join(appDir, mobile ? "screenshot-mobile.png" : "screenshot.png");
+  const temp = join(scratch, "shot.png");
   const size = mobile ? "--window-size=390,844" : "--window-size=1600,820";
   const r = spawnSync("google-chrome-stable", [
     "--headless", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
     "--user-data-dir=" + join(scratch, "chrome"),
-    size, "--virtual-time-budget=6000", `--screenshot=${out}`, url,
+    size, "--virtual-time-budget=6000", `--screenshot=${temp}`, url,
   ], { stdio: "inherit" });
   if (r.status !== 0) throw new Error("chrome exited " + r.status);
+  publishScreenshot(temp, out);
   console.log("wrote", out);
 } finally {
   server.kill();

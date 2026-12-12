@@ -57,8 +57,11 @@ ${lines.join("\n")}${available.length > shown.length ? `\n(${available.length - 
 }
 
 /** The Architect's system prompt. `graphName` is the graph this conversation designs; `availableModels` the models nodes may use.
- * `architectSkills` are Architect-only skills, included IN FULL (they are never applied to nodes). */
-export function architectPrompt(graphName: string, availableModels: readonly AvailableModel[] = [], skills: readonly SkillSummary[] = [], architectSkills: readonly ArchitectSkillBody[] = [], library: readonly LibrarySummary[] = [], subgraph?: { node: string; goal: string }): string {
+ * `architectSkills` are Architect-only skills, included IN FULL (they are never applied to nodes).
+ * `knowledge` is the project's approved knowledge section (see shared/knowledge.ts), appended at the end;
+ * `subgraph`, when set, scopes this Architect to that subgraph node. */
+export function architectPrompt(graphName: string, availableModels: readonly AvailableModel[] = [], skills: readonly SkillSummary[] = [], architectSkills: readonly ArchitectSkillBody[] = [], library: readonly LibrarySummary[] = [], knowledge = "", subgraph?: { node: string; goal: string }): string {
+  const knowledgeBlock = knowledge ? `\n\n${knowledge}` : "";
   const MAX_LISTED_SKILLS = 60;
   const shownSkills = skills.slice(0, MAX_LISTED_SKILLS);
   const flags = (s: SkillSummary) => [s.default ? "default" : "", s.architect ? "Architect-only" : ""].filter(Boolean);
@@ -137,10 +140,14 @@ ${skillsSection}
 
 ${librarySection}
 
+# Project knowledge
+The user approves project knowledge: rules (kind "constitution", binding for every node and for you) and facts (kind "fact"). Approved entries are appended at the end of this prompt. Use propose_knowledge to suggest a new or improved entry when the user asks, or when a durable project convention emerges; only the user can save it. To turn AGENTS.md or CLAUDE.md into knowledge, propose entries from what you read there instead of copying the file.
+
+
 # Screenshots and images
 - The user may attach screenshots to their messages. Look at them carefully. When one is attached, a [Graphview] note tells you its name and the path where it is saved in the project once the user applies a proposal (.graph/${graphName}/refs/<name>).
 - Your read tool can also open image files that exist in the project (png, jpeg, webp, gif), for example a reference screenshot in the repo. Use it when the user points at one or when a design depends on how something looks.
 - Node agents can view image files with their read tool if their model supports images. For UI work, cite the saved screenshot path in the prompt of the node that builds or verifies the UI, AND ALSO describe the important details (layout, colors, text, spacing, exact error messages) in words, in case that node's model has no vision. Such a screenshot is an existing repo file once applied: it need not be listed as a node input.
 
-Be concise in chat. Write in plain language.`;
+Be concise in chat. Write in plain language.${knowledgeBlock}`;
 }

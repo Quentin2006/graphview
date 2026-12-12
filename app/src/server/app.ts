@@ -34,6 +34,9 @@ import { generateGraphTitle, isReservedGraphName, sanitizeName, uniqueName, unre
 import { createSettingsApi, type SettingsApiDeps } from "./settings-api.ts";
 import { createPushApi, type PushApiDeps } from "./push-api.ts";
 import { SkillStore, skillProposalsPath } from "./skills.ts";
+import { sharedKnowledgeStore, knowledgeProposalsPath, type KnowledgeStore } from "./knowledge.ts";
+import { createGlobalKnowledgeApi, mountProjectKnowledge } from "./knowledge-api.ts";
+import type { KnowledgeProposal } from "../shared/knowledge.ts";
 import type { SkillProposal } from "../shared/skills.ts";
 import { createGlobalSkillsApi, mountProjectSkills } from "./skills-api.ts";
 import { LibraryError, LibraryStore } from "./library.ts";
@@ -88,6 +91,7 @@ interface ProjectContext {
   settings?: SettingsService;
   /** Skills on disk; the same store is shared by every project router. */
   skills: SkillStore;
+  knowledge: KnowledgeStore;
   /** Graph library on disk; the same store is shared by every project router. */
   library: LibraryStore;
   /** Scheduled graph runs; shared by every project router, scoped by `projectId` per record. Absent: routes answer 503. */
@@ -113,6 +117,8 @@ export interface AppOptions {
   push?: PushApiDeps;
   /** Skill store; a new SkillStore() (global config dir) is used when omitted. */
   skills?: SkillStore;
+  /** Project knowledge store for a project directory; one under the data dir is used when omitted. */
+  knowledge?: (projectDir: string) => KnowledgeStore;
   /** Library store; a new LibraryStore() (global config dir) is used when omitted. */
   library?: LibraryStore;
   /** Automation service (one per server, constructed and started by index.ts). Omitted: automation routes answer 503, like a missing engine. */
@@ -163,7 +169,7 @@ const sampleGraph = (name: string): Graph => ({
 });
 
 /** The graph routes of one project, relative to its mount point (/graphs, /graphs/:name/...). */
-function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultModel, resolveArchitectModel, models, settings, skills, library, automations, importFetch }: ProjectContext): Hono {
+function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultModel, resolveArchitectModel, models, settings, skills, knowledge, library, automations, importFetch }: ProjectContext): Hono {
     // One write per graph at a time: an approve, PUT or run cannot land between another's checks and write.
     // Shared with the Architect's edit_graph (graphlock.ts), which runs in the engine outside this router.
     const keyed = <T>(name: string, fn: () => Promise<T>): Promise<T> => withGraphLock(projectDir, name, fn);
@@ -297,6 +303,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       join(projectDir, ".graph", name, "graph.json"),
       ...architectStatePaths(projectDir, name),
       skillProposalsPath(projectDir, name),
+      knowledgeProposalsPath(projectDir, name),
     ];
     const stampOf = async (paths: string[]): Promise<string> => {
       const parts: string[] = [];
@@ -308,7 +315,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
     type SidebarFiles = {
       title?: string; pin: boolean; snoozeUntil: string | null; sample: boolean;
       graph: Graph | null; legacy?: string; continuedFrom?: unknown; meta: ArchitectMeta | null;
-      proposal: Proposal | null; skillProposals: SkillProposal[]; lastActivity: string;
+      proposal: Proposal | null; skillProposals: SkillProposal[]; knowledgeProposals: KnowledgeProposal[]; lastActivity: string;
     };
     const sidebarCache = new Map<string, { stamp: string; files: SidebarFiles | null }>();
     /** null: not a graph folder (no graph.json and no Architect), remembered so a poll does not retry it. */
@@ -324,8 +331,9 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       const meta = await readArchitect(projectDir, name);
       const proposal = await readProposal(projectDir, name).catch(() => null);
       const skillProposals = await skills.listSkillProposals(projectDir, name).catch(() => []);
+      const knowledgeProposals = await knowledge.listProposals(projectDir, name).catch(() => []);
       const files = graph || meta ? {
-        title, pin, snoozeUntil, sample, graph, ...(typeof graphMeta.lineage === "object" ? { continuedFrom: graphMeta.lineage } : {}), ...(loaded?.legacy ? { legacy: loaded.legacy } : {}), meta, proposal, skillProposals,
+        title, pin, snoozeUntil, sample, graph, ...(typeof graphMeta.lineage === "object" ? { continuedFrom: graphMeta.lineage } : {}), ...(loaded?.legacy ? { legacy: loaded.legacy } : {}), meta, proposal, skillProposals, knowledgeProposals,
         lastActivity: await lastActivity(name, proposal?.createdAt),
       } : null;
       sidebarCache.set(name, { stamp, files });
@@ -344,11 +352,11 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
           const files = await readSidebarFiles(name);
           if (!files) continue; // not a graph folder
           ({ title, pin, snoozeUntil } = files);
-          const { graph, meta, proposal, skillProposals, sample, legacy, continuedFrom } = files;
+          const { graph, meta, proposal, skillProposals, knowledgeProposals, sample, legacy, continuedFrom } = files;
           const live = await liveOf(name, true);
           if (!graph) {
             if (!meta) continue;
-            list.push({ name, title, pin, snoozeUntil, ...(sample ? { sample: true } : {}), goal: meta.goal, version: 0, status: "draft", counts: { waiting: 0 }, needYou: 1 + skillProposals.length,
+            list.push({ name, title, pin, snoozeUntil, ...(sample ? { sample: true } : {}), goal: meta.goal, version: 0, status: "draft", counts: { waiting: 0 }, needYou: 1 + skillProposals.length + knowledgeProposals.length,
               model: meta.model, draft: true, lastActivity: files.lastActivity });
             continue;
           }
@@ -362,7 +370,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
             name, title, pin, snoozeUntil, ...(sample ? { sample: true } : {}), goal: graph.goal, version: graph.version, status: live?.status ?? "draft",
             counts: Object.keys(counts).length ? counts : { waiting: graph.nodes.length },
             // A raise the Architect is still handling does not need the user yet.
-            needYou: open.length + (proposal ? 1 : 0) + skillProposals.length,
+            needYou: open.length + (proposal ? 1 : 0) + skillProposals.length + knowledgeProposals.length,
             ...(maxAttemptRaises.length ? { maxAttemptRaises } : {}),
             ...(open.length ? { userItems: open.map((i) => ({ id: i.id, node: i.node, ...(i.reason ? { reason: i.reason } : {}), text: i.text.slice(0, 300) })) } : {}),
             ...(recentActions.length ? { actions: recentActions } : {}),
@@ -384,6 +392,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
 
     const api = new Hono();
     mountProjectSkills(api, { projectDir, store: skills, engine });
+    mountProjectKnowledge(api, { projectDir, store: knowledge, engine });
     mountProjectLibrary(api, { projectDir, store: library });
 
     // Automations: one shared service, but every route is scoped to this project's id (forced from
@@ -469,13 +478,14 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         const meta = await readArchitect(projectDir, name);
         const proposal = await readProposal(projectDir, name).catch(() => null);
         const skillProposals = await skills.listSkillProposals(projectDir, name).catch(() => []);
+        const knowledgeProposals = await knowledge.listProposals(projectDir, name).catch(() => []);
         if (!graph) {
           if (!meta) return c.json({ errors: ["no such graph"] }, 404);
-          return c.json({ graph: draftGraph(name, meta.goal, meta.model), title, live: null, proposal, skillProposals, draft: true, architect: true, architectModel: meta.model, ...(sample ? { sample: true } : {}) });
+          return c.json({ graph: draftGraph(name, meta.goal, meta.model), title, live: null, proposal, skillProposals, knowledgeProposals, draft: true, architect: true, architectModel: meta.model, ...(sample ? { sample: true } : {}) });
         }
         const graphMeta = await readMeta(name);
         return c.json({
-          graph, title, live: await liveOf(name), proposal, skillProposals, draft: false, architect: meta !== null,
+          graph, title, live: await liveOf(name), proposal, skillProposals, knowledgeProposals, draft: false, architect: meta !== null,
           architectModel: meta?.model ?? graph.defaultModel ?? "",
           ...(typeof graphMeta.lineage === "object" ? { lineage: graphMeta.lineage } : {}),
           ...(sample ? { sample: true } : {}),
@@ -1831,7 +1841,7 @@ async function mapV1Error(c: Context<AppEnv>): Promise<void> {
   c.res = c.json({ error: { code: v1ErrorCode(res.status), message, ...(body.errors.length > 1 ? { details: body.errors.slice(1) } : {}) } }, res.status as V1Status);
 }
 
-export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, push, skills = new SkillStore(), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, doctor, tokens, devServers = new DevServerStore() }: AppOptions): GraphviewApp {
+export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, push, skills = new SkillStore(), knowledge = (dir) => sharedKnowledgeStore({ projectDir: dir }), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, doctor, tokens, devServers = new DevServerStore() }: AppOptions): GraphviewApp {
   const app = new Hono<AppEnv>() as GraphviewApp;
 
   // Local-only by default: refuse requests addressed to any other host name (DNS rebinding).
@@ -1871,7 +1881,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   const resolveArchitectModel = settings ? () => settings.settings.resolveArchitectModel() : undefined;
   const models = settings?.models;
   const runtimeSettings = settings?.settings;
-  const defaultApi = buildGraphApi({ projectId: projectId(projectDir), projectDir, engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, library, automations, importFetch });
+  const defaultApi = buildGraphApi({ projectId: projectId(projectDir), projectDir, engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, knowledge: knowledge(projectDir), library, automations, importFetch });
 
   // Without a registry (tests), the single project is the one given.
   const registry: Pick<Projects, "list" | "add" | "remove"> & { get(id: string): Promise<{ summary: ProjectSummary; projectDir: string; engine: Engine | null } | null> } = projects ?? (() => {
@@ -2073,7 +2083,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
       } else {
         let entry = subApps.get(pid);
         if (!entry || entry.engine !== handle.engine || entry.dir !== handle.projectDir) {
-          entry = { engine: handle.engine, dir: handle.projectDir, app: buildGraphApi({ projectId: pid, projectDir: handle.projectDir, engine: handle.engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, library, automations, importFetch }) };
+          entry = { engine: handle.engine, dir: handle.projectDir, app: buildGraphApi({ projectId: pid, projectDir: handle.projectDir, engine: handle.engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, knowledge: knowledge(handle.projectDir), library, automations, importFetch }) };
           subApps.set(pid, entry);
         }
         sub = entry.app;
@@ -2124,6 +2134,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   // legacy /api prefix: that is the default project's mount below, so /api/skills there
   // means the default project's merged skills — mounting globals at /api shadowed it (Q-117).
   app.route("/api/global", createGlobalSkillsApi(skills));
+  app.route("/api/global", createGlobalKnowledgeApi(knowledge(projectDir)));
 
   // Global library likewise (/api/global/library); project library routes are on the graph routers.
   app.route("/api/global", createGlobalLibraryApi(library));

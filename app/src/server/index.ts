@@ -7,7 +7,8 @@ import { createEngine, type Engine } from "./engine/engine.ts";
 import { SkillStore } from "./skills.ts";
 import { LibraryStore } from "./library.ts";
 import { AutomationService } from "./automations.ts";
-import { createProposeSkillHandler, createSaveLibraryEntryHandler } from "./architect.ts";
+import { createProposeKnowledgeHandler, createProposeSkillHandler, createSaveLibraryEntryHandler } from "./architect.ts";
+import { sharedKnowledgeStore } from "./knowledge.ts";
 import { createGraphviewModels } from "./engine/models.ts";
 import { initializeModelsRefreshedAt, refreshAllModels } from "./engine/model-refresh.ts";
 import { createProjects } from "./projects.ts";
@@ -27,6 +28,7 @@ const defaultModel = await settings.resolveArchitectModel().catch(() => undefine
 if (!defaultModel) console.log("[graphview] no model configured yet: open Settings in the browser to sign in");
 const skills = new SkillStore();
 const library = new LibraryStore();
+const knowledge = sharedKnowledgeStore({ projectDir });
 let engineRef: Engine | undefined;
 const engine = await createEngine({
   projectDir,
@@ -35,8 +37,10 @@ const engine = await createEngine({
   scheduler,
   skills,
   library,
+  knowledge,
   onPropose: createProposeHandler(projectDir, (m) => console.log(`[graphview] ${m}`), { models, settings, skills }),
   onProposeSkill: createProposeSkillHandler(projectDir, skills),
+  onProposeKnowledge: createProposeKnowledgeHandler(projectDir, knowledge),
   onSaveLibraryEntry: createSaveLibraryEntryHandler(projectDir, library, skills),
   graphOfConversation: async (id) => (await listArchitects(projectDir)).find(([, m]) => m.conversationId === id)?.[0] ?? null,
   conversationOfGraph: async (name) => (await readArchitect(projectDir, name))?.conversationId ?? null,
@@ -52,7 +56,7 @@ const engine = await createEngine({
 });
 engineRef = engine;
 
-const projects = createProjects({ defaultProjectDir: projectDir, models, settings, scheduler, defaultEngine: engine, skills, library });
+const projects = createProjects({ defaultProjectDir: projectDir, models, settings, scheduler, defaultEngine: engine, skills, library, knowledge: (dir) => sharedKnowledgeStore({ projectDir: dir }) });
 
 // One automation service for the whole server; the engine of a project is resolved lazily through
 // the projects registry (projects.get() creates a non-default project's engine on first use, which
@@ -81,6 +85,7 @@ const app = createApp({
   projects,
   skills,
   library,
+  knowledge: (dir) => sharedKnowledgeStore({ projectDir: dir }),
   automations,
   settings: { models, store, settings, modelsStore, scheduler },
   remote,

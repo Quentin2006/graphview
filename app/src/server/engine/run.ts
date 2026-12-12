@@ -394,6 +394,8 @@ export type NodeRunRec = {
   origin: NodeOrigin | null;
   /** Seq whose node_start hook already fired (persisted dedupe across restarts, like terminalHook); null/absent = none. */
   startHookSeq?: number | null;
+  /** Seq whose node_needs_input hook already fired; kept apart from terminalHook so neither overwrites the other. */
+  needsInputHookSeq?: number | null;
   /** Times a lost worker re-queued this node's lane (no attempt spent); capped by workerLossMaxRequeues. */
   workerRequeues: number;
   /** ISO of the first start (kept across retries); null until the node first runs. */
@@ -490,6 +492,8 @@ export type RunDocState = {
   nodeProposals?: NodeProposalRec[];
   /** ISO of the run's first start; null on old docs. */
   startedAt: string | null;
+  /** runId for which run_started already fired; a reopened run gets a new runId and so starts afresh. */
+  hookRunId?: string | null;
   /** Per-"provider/model" quota cooldown end (ISO), keyed by model ref; other providers keep running. */
   providerCooldowns: Record<string, string>;
   /** Canonical push-event ids already claimed for dispatch (event id → ISO), the PR2 dedupe ledger. */
@@ -519,7 +523,7 @@ const RUN_DOC_SCHEMA = 3;
 
 export const RunDoc = defineDocFamily<RunDocState, string>({
   kind: "gv.run", version: 1, scope: "session", family: true,
-  initial: () => ({ schemaVersion: RUN_DOC_SCHEMA, runTaskId: null, runId: null, status: "paused" as const, cleanup: null, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false, startedAt: null, providerCooldowns: {}, notifiedKeys: {}, subgraphs: {} }),
+  initial: () => ({ schemaVersion: RUN_DOC_SCHEMA, runTaskId: null, runId: null, status: "paused" as const, cleanup: null, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false, startedAt: null, hookRunId: null, providerCooldowns: {}, notifiedKeys: {}, subgraphs: {} }),
   checkpointWhen: () => false,
 });
 
@@ -755,6 +759,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     defHash: typeof r.defHash === "string" ? r.defHash : null,
     origin: r.origin && (r.origin.kind === "continued" || r.origin.kind === "grafted") && typeof r.origin.sha === "string" ? r.origin : null,
     startHookSeq: typeof r.startHookSeq === "number" ? r.startHookSeq : null,
+    needsInputHookSeq: typeof r.needsInputHookSeq === "number" ? r.needsInputHookSeq : null,
     workerRequeues: r.workerRequeues ?? 0,
     startedAt: typeof r.startedAt === "string" ? r.startedAt : null,
     segments: normalizeSegments(r.segments),
@@ -825,6 +830,7 @@ export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, pr
     } : undefined,
     nodeProposals: doc.nodeProposals ?? [],
     startedAt: typeof doc.startedAt === "string" ? doc.startedAt : null,
+    hookRunId: typeof doc.hookRunId === "string" ? doc.hookRunId : null,
     providerCooldowns: Object.fromEntries(Object.entries(doc.providerCooldowns ?? {}).filter(([, v]) => typeof v === "string")),
     notifiedKeys: Object.fromEntries(Object.entries(doc.notifiedKeys ?? {}).filter(([, v]) => typeof v === "string")),
     subgraphs: doc.subgraphs ?? {},
@@ -2142,7 +2148,9 @@ export function createRunEngine(opts: RunEngineOptions): {
       // healStuckSteer kept it) with an empty in-memory set. That set stays the fast path meanwhile.
       const alreadyFired = event === "node_start"
         ? rec.startHookSeq === rec.seq
-        : rec.terminalHook?.seq === rec.seq && rec.terminalHook.event === event;
+        : event === "node_needs_input"
+          ? rec.needsInputHookSeq === rec.seq
+          : rec.terminalHook?.seq === rec.seq && rec.terminalHook.event === event;
       if (alreadyFired) { markHookFired(key); return; }
       markHookFired(key);
       const persisted = await harness.commit(async (tx) => {
@@ -2151,6 +2159,9 @@ export function createRunEngine(opts: RunEngineOptions): {
         if (event === "node_start") {
           if (r.startHookSeq === rec.seq) return false;
           r.startHookSeq = rec.seq;
+        } else if (event === "node_needs_input") {
+          if (r.needsInputHookSeq === rec.seq) return false;
+          r.needsInputHookSeq = rec.seq;
         } else {
           if (r.terminalHook?.seq === rec.seq && r.terminalHook.event === event) return false;
           r.terminalHook = { seq: rec.seq, event };
@@ -5136,7 +5147,7 @@ Do the work now.`;
       resumes: 0, quotaResumes: 0, quotaParkedMs: 0, quotaParked: false, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
       isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
       lane: null, branch: null, inputsMerged: false, mergeConflict: null, usage: null, usageArchived: emptyNodeUsage(), reviewSnapshot: null, rejectedReview: null, milestoneResolver: null,
-      checkpointStartSha: null, checkpointLastSha: null, terminalHook: null, startHookSeq: null, workerRequeues: 0,
+      checkpointStartSha: null, checkpointLastSha: null, terminalHook: null, startHookSeq: null, needsInputHookSeq: null, workerRequeues: 0,
       specFp: null, inputFp: null, outputFp: null, fpVersion: 0, materialization: null,
       cacheState: null, invalidated: false, staleReasons: [], materializedAt: null,
       acceptedSha: null, defHash: null, origin: null,
@@ -5145,7 +5156,9 @@ Do the work now.`;
   }
 
   async function createRunTask(name: string): Promise<boolean> {
-    const wasStarted = Boolean((await readRun(name))?.startedAt);
+    const before = await readRun(name);
+    // A reopened run gets a fresh runId, so it is a new logical run: run_started, not run_resumed.
+    const wasStarted = Boolean(before?.startedAt) && before?.runId != null && before.hookRunId === before.runId;
     const created = await harness.commit(async (tx) => {
       const doc = await runDoc(tx, name);
       // A run that finished between the caller's check and this commit must not leave `finished`
@@ -5159,6 +5172,7 @@ Do the work now.`;
         doc.runId = randomUUID();
         doc.startedAt ??= new Date().toISOString();
       }
+      doc.hookRunId = doc.runId;
       doc.status = "running";
       // Expired cooldowns are history; keep only ones still in force.
       doc.providerCooldowns = Object.fromEntries(Object.entries(doc.providerCooldowns ?? {}).filter(([, v]) => Date.parse(v) > Date.now()));
@@ -5453,6 +5467,9 @@ Do the work now.`;
         d.cleanup = null;
         if (!cleanup.ok) d.notes = [...d.notes, cleanup.error];
       }, ctx);
+      // The crash interrupted finish after its cleanup intent was committed but before/while the
+      // run_finished hook fired: this commit is the terminal transition, so fire it here too.
+      fireRunHook("run_finished", name);
       await lockFor(name).reconcile(ctx);
       return;
     }

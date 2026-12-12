@@ -103,6 +103,69 @@ describe("lifecycle hooks", () => {
     expect(finished.finishedAt).toEqual(expect.any(String));
   });
 
+  it("fires run_paused and run_resumed when a paused run is started again", async () => {
+    await setup("HANG; WRITE src/a.ts|ok; SUBMIT", {
+      events: {
+        run_paused: [{ command: "node .graph/record.js" }],
+        run_resumed: [{ command: "node .graph/record.js" }],
+      },
+    });
+    writeRecorder();
+    expect(await startRun()).toBe(200);
+    await until("run running", async () => (await view())?.status === "running" ? true : null);
+    expect((await engine!.run.pauseRun("g")).ok).toBe(true);
+    await until("run_paused hook", async () => existsSync(join(dir, "hook-run_paused.json")) ? true : null);
+    await until("run paused", async () => (await view())?.status === "paused" ? true : null);
+    expect(await startRun()).toBe(200);
+    await until("run_resumed hook", async () => existsSync(join(dir, "hook-run_resumed.json")) ? true : null);
+    const resumed = JSON.parse(readFileSync(join(dir, "hook-run_resumed.json"), "utf8"));
+    expect(resumed).toMatchObject({ event: "run_resumed", graph: "g", status: "running" });
+    await engine!.run.pauseRun("g");
+  }, 120_000);
+
+  it("fires run_started, not run_resumed, after reopening a finished run", async () => {
+    await setup("WRITE src/a.ts|ok; SUBMIT", {
+      events: {
+        run_started: [{ command: "node .graph/record-run-event.js" }],
+        run_resumed: [{ command: "node .graph/record-run-event.js" }],
+      },
+    });
+    writeFileSync(join(dir, ".graph", "record-run-event.js"), `
+      const fs = require("fs");
+      let d = "";
+      process.stdin.on("data", (c) => { d += c; });
+      process.stdin.on("end", () => {
+        const p = JSON.parse(d);
+        fs.appendFileSync("hook-run-events.jsonl", JSON.stringify({ event: p.event, runId: p.runId }) + "\\n");
+      });
+    `);
+    const events = (): Array<{ event: string; runId: string }> => existsSync(join(dir, "hook-run-events.jsonl"))
+      ? readFileSync(join(dir, "hook-run-events.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+    expect(await startRun()).toBe(200);
+    await waitDone();
+    expect((await engine!.run.finishGraph("g", true)).ok).toBe(true);
+    expect((await engine!.run.reopenGraph("g")).ok).toBe(true);
+    expect(await startRun()).toBe(200);
+    await until("second run lifecycle hook", async () => events().length >= 2 ? true : null);
+    expect(events().map((e) => e.event)).toEqual(["run_started", "run_started"]);
+    expect(events()[0]!.runId).not.toBe(events()[1]!.runId);
+    await waitDone();
+  }, 120_000);
+
+  it("keeps node_needs_input out of the terminal hook dedupe slot", async () => {
+    await setup("ASK what now?", { events: { node_needs_input: [{ command: "node .graph/record.js" }] } });
+    writeRecorder();
+    expect(await startRun()).toBe(200);
+    await until("needs_input hook", async () => existsSync(join(dir, "hook-node_needs_input.json")) ? true : null);
+    await until("question in inbox", async () => (await view())?.inbox.some((i) => !i.resolved) ? true : null);
+    await sleep(500); // let the dedupe commit land before closing the store
+    await engine!.close();
+    engine = undefined;
+    const db = readFileSync(join(dataDir, "graphview.sqlite"), "utf8");
+    expect(db).toContain("needsInputHookSeq");
+    expect(db).not.toMatch(/"terminalHook"\s*:\s*\{[^}]*node_needs_input/);
+  }, 120_000);
+
   it("node_start and node_done shell hooks receive the node payload", async () => {
     await setup("WRITE src/a.ts|ok; SUBMIT", {
       events: {

@@ -45,4 +45,39 @@ describe("extended lifecycle hooks", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it("redacts JSON-escaped and URL-encoded echoes of a header secret", async () => {
+    const secret = 't3"st\\secret value';
+    const jsonEscaped = JSON.stringify(secret).slice(1, -1);
+    const urlEncoded = encodeURIComponent(secret);
+    const server = createServer((req, res) => {
+      const received = String(req.headers.authorization ?? "");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ decision: "allow", echoed: received, url: encodeURIComponent(received) }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("missing test server address");
+      const dir = project({ events: { tool_pre: [{ url: `http://127.0.0.1:${address.port}/`, headers: { authorization: { secret: "hook-token" } } }] } });
+      const credentialStore = { read: async () => ({ type: "api_key" as const, key: secret }) };
+      const results = await fireHooks(dir, "tool_pre", { event: "tool_pre" }, credentialStore);
+      const text = `${results[0]?.stderr ?? ""} ${hookOutputText(results)}`;
+      expect(text).toContain("[redacted]");
+      for (const form of [secret, jsonEscaped, urlEncoded]) expect(text).not.toContain(form);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("drops header names and values carrying control characters", async () => {
+    const dir = project({ events: { tool_pre: [{ url: "https://example.invalid/hook", headers: {
+      "x-good": "fine",
+      "x-crlf": "ok\r\nInjected: yes",
+      "x-nul": "a\0b",
+      "bad name": "no",
+    } }] } });
+    const config = await loadHooks(dir);
+    expect(config.events.tool_pre?.[0]?.headers).toEqual({ "x-good": "fine" });
+  });
 });

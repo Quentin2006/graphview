@@ -1,6 +1,6 @@
 // Reset-run tests: resetRun retires state while keeping graph.json and Architect conversation.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../app.ts";
@@ -188,6 +188,34 @@ describe("interrupted cleanup", () => {
       expect(recovered.finishedAt).toBeTruthy();
       // The finished graph can still be reopened deliberately (previous status is kept).
       expect(recovered.previousStatus).toBe("done");
+    } finally { delete process.env.GV_TEST_CRASH_AT; await lane.dispose(); }
+  });
+
+  it("fires run_finished when recovering an interrupted finish cleanup", async () => {
+    const lane = deliveryFixture(laneGraph());
+    const hookFile = join(lane.repo, "hook-run-finished.jsonl");
+    try {
+      writeFileSync(join(lane.repo, ".graph", "hooks.json"), JSON.stringify({ events: { run_finished: [{ command: "node .graph/record-finish.js" }] } }));
+      writeFileSync(join(lane.repo, ".graph", "record-finish.js"), `
+        const fs = require("fs");
+        let d = "";
+        process.stdin.on("data", (c) => { d += c; });
+        process.stdin.on("end", () => fs.appendFileSync("hook-run-finished.jsonl", d.trim() + "\\n"));
+      `);
+      await lane.open();
+      await lane.start();
+      await lane.done();
+
+      process.env.GV_TEST_CRASH_AT = "after-cleanup";
+      await expect(lane.engine.run.finishGraph("delivery", true)).rejects.toThrow(/test crash/);
+      delete process.env.GV_TEST_CRASH_AT;
+      rmSync(hookFile, { force: true }); // whatever the crashed finish managed to fire is not the recovery's
+
+      await lane.close();
+      await lane.open();
+      await lane.engine.run.reconcile();
+      await until("recovered run_finished hook", () => existsSync(hookFile));
+      expect((await lane.view()).status).toBe("finished");
     } finally { delete process.env.GV_TEST_CRASH_AT; await lane.dispose(); }
   });
 

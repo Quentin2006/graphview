@@ -38,6 +38,22 @@ const CAPTURE_CAP = 16_384;
 const clampTimeout = (v: unknown): number =>
   typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.min(v, HOOK_TIMEOUT_MAX_MS) : HOOK_TIMEOUT_DEFAULT_MS;
 const tail = (s: string, cap = CAPTURE_CAP): string => (s.length > cap ? s.slice(-cap) : s);
+/** Header values may not carry CR/LF/NUL or other C0 controls (tab is the one allowed whitespace). */
+const HEADER_VALUE_CTL = /[\u0000-\u0008\u000A-\u001F\u007F]/;
+const headerValueOk = (v: string): boolean => !HEADER_VALUE_CTL.test(v);
+
+/** Replace a secret and the encodings it commonly comes back in (JSON-escaped, URL-encoded). */
+function redactSecrets(text: string, secrets: string[]): string {
+  let out = text;
+  for (const secret of secrets) {
+    if (!secret) continue;
+    const forms = new Set([secret, JSON.stringify(secret).slice(1, -1), encodeURIComponent(secret)]);
+    for (const form of [...forms].sort((a, b) => b.length - a.length)) {
+      if (form) out = out.split(form).join("[redacted]");
+    }
+  }
+  return out;
+}
 const firstLine = (s: string): string => s.split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? "";
 
 // ---- config load: stat per fire, cached by (mtime,size); malformed warns once per file version ---------------
@@ -68,7 +84,7 @@ function parseConfig(raw: unknown, path: string): HookConfig {
       if (url && !command && o.headers && typeof o.headers === "object" && !Array.isArray(o.headers)) {
         for (const [name, value] of Object.entries(o.headers as Record<string, unknown>)) {
           if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)) { dropped++; continue; }
-          if (typeof value === "string") headers[name] = value;
+          if (typeof value === "string") { if (!headerValueOk(value)) { dropped++; continue; } headers[name] = value; }
           else if (value && typeof value === "object" && typeof (value as { secret?: unknown }).secret === "string" && (value as { secret: string }).secret) headers[name] = { secret: (value as { secret: string }).secret };
           else dropped++;
         }
@@ -205,14 +221,15 @@ export async function fireHooks(projectDir: string, event: HookEvent, payload: R
           else {
             const credential = await credentialStore.read(value.secret).catch(() => undefined);
             if (credential?.type !== "api_key" || !credential.key) throw new Error(`header secret "${value.secret}" is unavailable`);
+            if (!headerValueOk(credential.key)) throw new Error(`header secret "${value.secret}" contains invalid control characters`);
             headers[name] = credential.key;
             secrets.push(credential.key);
           }
         }
         const r = await runHttp(h.url, payloadJson, timeoutMs, event === "tool_pre", headers);
         for (const secret of secrets) {
-          r.body = r.body.split(secret).join("[redacted]");
-          if (r.error) r.error = r.error.split(secret).join("[redacted]");
+          r.body = redactSecrets(r.body, [secret]);
+          if (r.error) r.error = redactSecrets(r.error, [secret]);
         }
         let deny: string | undefined;
         if (event === "tool_pre" && r.status === 200 && r.body) {

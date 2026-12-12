@@ -4,10 +4,11 @@ import type { Graph, GraphNode } from "../shared/types.ts";
 import type { SkillProposal, SkillSummary } from "../shared/skills.ts";
 import type { LibrarySummary } from "../shared/library.ts";
 import { diffGraph, lineDiff } from "../shared/graphdiff.ts";
-import { graphAccessFlags } from "./proposalDiff.ts";
+import { graphAccessFlags, type AccessFlag } from "./proposalDiff.ts";
 import { PlanDiagram } from "./PlanDiagram.tsx";
-import type { ArchitectAction, GraphPrInfo, LiveInboxItem, LiveNode } from "../shared/runstate.ts";
+import type { ArchitectAction, GraphPrInfo, LiveInboxItem, LiveNode, NodeEvidence } from "../shared/runstate.ts";
 import { nodeKind, validateGraph } from "../shared/validate.ts";
+import { duplicateNode as duplicateNodeOp, removeNodes } from "../shared/graphEdit.ts";
 import { attemptLabel, conditionChoice, conditionRoutesLabel, joinModeLabel, kindLabel, milestoneSpecLabel, outputTail, pickByLabel, pickQuestionOptions, usageLabel, usageTitle, type LiveConditionFields } from "./kinds.ts";
 import type { ArchItem, StreamEvent } from "../shared/arch.ts";
 import { ApiError, humanError, type ProjectApi, type Proposal } from "./api.ts";
@@ -26,6 +27,8 @@ import { ArtifactViewer } from "./ArtifactViewer.tsx";
 import { HtmlPreview } from "./HtmlPreview.tsx";
 import { containerShortName, effectiveIsolation } from "./container.ts";
 import { createDraftPersist, type DraftPersist } from "./draftPersist.ts";
+import { latestOpenInterview, stripPlanningBlock } from "../shared/planning.ts";
+import { PlanningInterviewForm, ProposalHistory } from "./Planning.tsx";
 
 const errText = (e: unknown): string => humanError(e);
 
@@ -197,7 +200,7 @@ function ArchLine({ item, uploadUrl, skillNames = [] }: { item: PlainItem; uploa
       {item.queued && <div className="qlabel"><I.Clock />Queued</div>}
     </div>;
     }
-    case "ai": return <div className="msg ai"><Markdown text={item.text} /></div>;
+    case "ai": return <div className="msg ai"><Markdown text={stripPlanningBlock(item.text)} /></div>;
     case "sys": return <div className="msg sys">{item.text}</div>;
   }
 }
@@ -635,8 +638,27 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
     catch (e) { setError(errText(e)); }
     finally { setActing(false); }
   };
-  const send = async (ids: string[], mode: "queue" | "interrupt" = sendMode): Promise<boolean> => {
-    const t = text.trim();
+  // Structured planning interview: the latest unanswered Architect message with a questions block.
+  const openInterview = useMemo(() => latestOpenInterview(items), [items]);
+  const [submittedInterview, setSubmittedInterview] = useState<string | null>(null);
+  const showInterview = !readOnly && hasArchitect && openInterview && submittedInterview !== openInterview.itemId ? openInterview : null;
+  const [showHistory, setShowHistory] = useState(false);
+  const [history, setHistory] = useState<Proposal[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+  useEffect(() => {
+    if (!showHistory) return;
+    let dead = false;
+    setHistoryLoading(true); setHistoryError("");
+    client.proposalHistory(graph.name)
+      .then((h) => { if (!dead) setHistory(h); })
+      .catch((e) => { if (!dead) setHistoryError(errText(e)); })
+      .finally(() => { if (!dead) setHistoryLoading(false); });
+    return () => { dead = true; };
+  }, [client, graph.name, showHistory, proposal?.createdAt]);
+
+  const send = async (ids: string[], mode: "queue" | "interrupt" = sendMode, override?: string): Promise<boolean> => {
+    const t = (override ?? text).trim();
     if (readOnly || !t || sending) return false;
     if (!navigator.onLine) { setError("You're offline — message not sent"); return false; }
     if (noModel) { setError("no model configured: open Settings"); return false; }
@@ -648,7 +670,7 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
     // Busy + queue: the server queues it for the next turn; show it right away as a dimmed "Queued" bubble.
     // Interrupt bypasses the local queue: it goes to the server at once, whose inbox item shows in the stream.
     const key = busy && mode === "queue" ? queue.add(t) : null;
-    if (key) setText("");
+    if (key && override === undefined) setText("");
     scroll.follow();
     try {
       await client.architectMessage(graph.name, t, ids, nodes, mode === "interrupt" ? "interrupt" : undefined);
@@ -656,10 +678,11 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
         if (onRemoveReferenced) for (const id of nodes) onRemoveReferenced(id);
         else onClearReferenced?.();
       }
-      setText(""); return true;
+      if (override === undefined) setText("");
+      return true;
     }
     catch (e) {
-      if (key) { queue.remove(key); setText((cur) => (cur.trim() ? cur : t)); }
+      if (key) { queue.remove(key); if (override === undefined) setText((cur) => (cur.trim() ? cur : t)); }
       setError(errText(e));
       return false;
     }
@@ -686,7 +709,12 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
   // Server validation errors arrive as "header:\n- one\n- two": render each bullet as its own list line.
   const errorLines = (e: string): string[] => (e.includes("\n- ") ? e.split(/\n- /).map((s) => s.trim()).filter(Boolean) : [e]);
   const toggleWarnings = () => { setShowWarnings((v) => !v); if (!inProposed) onReview?.(); };
-  const jumpToWarning = (id: string) => { if (onJumpToNode) onJumpToNode(id); else toggleWarnings(); };
+  // Service flags are graph-wide (id "service:<kind>"), not a node: toggle the warning list instead of selecting "service".
+  const flagNodeId = (f: AccessFlag) => f.kind === "service" ? null : f.id.split(":")[0]!;
+  const jumpToWarning = (f: AccessFlag) => {
+    const id = flagNodeId(f);
+    if (id && onJumpToNode) onJumpToNode(id); else toggleWarnings();
+  };
 
   return (
     <aside className="panel" id="panel-chat" role="tabpanel" aria-labelledby="panel-tab-chat" hidden={hidden} aria-hidden={hidden || undefined} style={hidden ? { display: "none" } : undefined}>
@@ -696,11 +724,18 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
           {chip}
         </div>
         {!proposal && graph.nodes.length > 0 && <div className="meta">{graph.nodes.length} nodes</div>}
+        {hasArchitect && <button type="button" className="sm" aria-expanded={showHistory} onClick={() => setShowHistory((v) => !v)}>{showHistory ? "Hide proposal history" : "Proposal history"}</button>}
       </div>
       <div className="convo" ref={scroll.ref} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}>
         <div className="col">
           {items.length === 0 && !actions?.length && queue.visible.length === 0 && <div className="msg sys">{readOnly ? "No Architect history." : busy ? "The Architect is reading the project…" : "Send a message to plan your graph."}</div>}
           <Conversation items={items} actions={actions} raises={raises} locals={queue.visible} uploadUrl={client.uploadUrl} skillNames={skillNames} />
+          {showInterview && <PlanningInterviewForm interview={showInterview.interview} busy={sending}
+            onSubmit={async (formatted) => {
+              const ok = await send([], sendMode, formatted);
+              if (ok) setSubmittedInterview(showInterview.itemId);
+              return ok;
+            }} />}
           {skillProposals.map((p) => <SkillProposalCard key={p.id} proposal={p} busy={acting || readOnly}
             onDecide={(approve) => decideSkill(p, approve)} />)}
           {proposal && (
@@ -708,11 +743,11 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
               <PlanDiagram graph={proposal.graph} />
               <div className="chead"><I.Graph /><h4>Proposal v{proposal.graph.version} — {proposalCounts}</h4></div>
               {accessWarnings > 0 && <>
-                <button type="button" className="pdiff-card-note" style={{ color: "var(--attention)", background: "none", border: "none", padding: 0, cursor: "pointer", font: "inherit", textAlign: "left" }} title="Show host-access warnings" aria-expanded={showWarnings} onClick={() => jumpToWarning(warningFlags[0]!.id.split(":")[0]!)}>⚠ {accessWarnings} host-access warning{accessWarnings === 1 ? "" : "s"} — review before applying</button>
+                <button type="button" className="pdiff-card-note" style={{ color: "var(--attention)", background: "none", border: "none", padding: 0, cursor: "pointer", font: "inherit", textAlign: "left" }} title="Show host-access warnings" aria-expanded={showWarnings} onClick={() => jumpToWarning(warningFlags[0]!)}>⚠ {accessWarnings} host-access warning{accessWarnings === 1 ? "" : "s"} — review before applying</button>
                 {showWarnings && <ul className="pdiff-card-warnings">{warningFlags.map((f) => {
-                  const nodeId = f.id.split(":")[0]!;
-                  const nodeTitle = proposal.graph.nodes.find((n) => n.id === nodeId)?.title ?? nodeId;
-                  return <li key={f.id}><button type="button" className="pdiff-card-note" style={{ background: "none", border: "none", padding: 0, cursor: "pointer", font: "inherit", textAlign: "left" }} onClick={() => jumpToWarning(nodeId)}>{nodeTitle}: {f.text} — {f.detail}</button></li>;
+                  const nodeId = flagNodeId(f);
+                  const nodeTitle = nodeId ? proposal.graph.nodes.find((n) => n.id === nodeId)?.title ?? nodeId : "Graph services";
+                  return <li key={f.id}><button type="button" className="pdiff-card-note" style={{ background: "none", border: "none", padding: 0, cursor: "pointer", font: "inherit", textAlign: "left" }} onClick={() => jumpToWarning(f)}>{nodeTitle}: {f.text} — {f.detail}</button></li>;
                 })}</ul>}
               </>}
               <div className="cactions">
@@ -725,6 +760,7 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
               </div>
             </div>
           )}
+          {showHistory && <ProposalHistory history={history} loading={historyLoading} error={historyError} />}
           {notice && <div className="msg sys">{notice}</div>}
           {error && noModel && isNoModelError(error)
             ? <NoModelError onOpenSettings={onOpenSettings} />
@@ -1182,11 +1218,13 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
   const [steering, setSteering] = useState(false);
   const [editing, setEditing] = useState(false);
   const [rewindArm, setRewindArm] = useState(false);
+  const [stopArm, setStopArm] = useState(false);
+  const [skipArm, setSkipArm] = useState(false);
   const [deleteArmed, setDeleteArmed] = useState(false);
   const [nodeTab, setNodeTab] = useState<NodePanelTab>("run");
   const [outputSeg, setOutputSeg] = useState<"preview" | "changes">("preview");
   const [containerOpen, setContainerOpen] = useState(false);
-  useEffect(() => { setEditing(false); setRewindArm(false); setDeleteArmed(false); setRetryBlocked(false); setNodeTab("run"); setOutputSeg("preview"); setContainerOpen(false); }, [node.id]);
+  useEffect(() => { setEditing(false); setRewindArm(false); setStopArm(false); setSkipArm(false); setDeleteArmed(false); setRetryBlocked(false); setNodeTab("run"); setOutputSeg("preview"); setContainerOpen(false); }, [node.id]);
   const panelRef = useRef<HTMLElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const deepTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -1233,6 +1271,11 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
     const t = window.setTimeout(() => setDeleteArmed(false), 3000);
     return () => window.clearTimeout(t);
   }, [deleteArmed]);
+  useEffect(() => {
+    if (!stopArm && !skipArm) return;
+    const t = window.setTimeout(() => { setStopArm(false); setSkipArm(false); }, 3000);
+    return () => window.clearTimeout(t);
+  }, [stopArm, skipArm]);
   const runLocked = status === "running" || live?.status === "running";
   const canEdit = !readOnly && !legacyCommand && !runLocked && !graphRunning;
   const pageVisible = usePageVisible();
@@ -1287,6 +1330,19 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
     setRetryBlocked(false);
     void act(() => client.retryNode(graph.name, node.id, opts));
   };
+  // Two-click confirms like Rewind: stop one running node / skip a waiting-held node.
+  const stopNode = () => {
+    if (busy || status !== "running") return;
+    if (!stopArm) { setStopArm(true); return; }
+    setStopArm(false);
+    void act(() => client.stopNode(graph.name, node.id));
+  };
+  const skipNode = () => {
+    if (busy || !["waiting", "held", "needs-user"].includes(status)) return;
+    if (!skipArm) { setSkipArm(true); return; }
+    setSkipArm(false);
+    void act(() => client.skipNode(graph.name, node.id));
+  };
   // Two-click inline confirm: the first click arms the button ("Confirm rewind?") for 3 s.
   const rewind = () => {
     if (rewindUnavailable || busy) return;
@@ -1294,8 +1350,9 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
     setRewindArm(false);
     void act(() => client.rewindNode(graph.name, node.id));
   };
-  // PUT a whole-graph edit (delete/duplicate node). Client validation surfaces orphaned inputs
-  // inline before any PUT; the server re-validates and its 409-while-running is the backstop.
+  // PUT a whole-graph edit (delete/duplicate node). The shared ops and putEditedGraph both
+  // re-validate, so orphaned inputs surface inline before any PUT; the server re-validates and
+  // its 409-while-running is the backstop.
   const putEditedGraph = (next: Graph) => {
     const checked = validateGraph(next);
     if (!checked.ok) { setErrors(checked.errors); return; }
@@ -1306,37 +1363,13 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
     if (busy) return;
     if (!deleteArmed) { setDeleteArmed(true); return; }
     setDeleteArmed(false);
-    putEditedGraph({
-      ...graph,
-      nodes: graph.nodes.filter((n) => n.id !== node.id),
-      edges: graph.edges.filter((e) => e.from !== node.id && e.to !== node.id),
-    });
+    putEditedGraph(removeNodes(graph, [node.id]).graph);
   };
-  // Clone incoming edges (inputs still produced upstream); outgoing edges are NOT cloned —
-  // the copy would otherwise share the original's outputs and trip parallel-output validation.
   const duplicateNode = () => {
     if (busy) return;
-    const ids = new Set(graph.nodes.map((n) => n.id));
-    let copyId = `${node.id}-copy`;
-    for (let i = 2; ids.has(copyId); i++) copyId = `${node.id}-copy-${i}`;
-    const inEdges = graph.edges
-      .filter((e) => e.to === node.id && e.from !== node.id)
-      .map((e) => ({ ...e, to: copyId }));
-    const selfEdges = graph.edges
-      .filter((e) => e.from === node.id && e.to === node.id)
-      .map((e) => ({ ...e, from: copyId, to: copyId }));
-    // The clone produces no files yet (outputs stay with the original); inputs are cloned
-    // via the incoming edges above, so validation passes for mid-graph duplicates too.
-    const clone = { ...structuredClone(node), id: copyId, output: { ...structuredClone(node.output), files: [] as string[] } };
-    if (nodeKind(node) === "agent") {
-      // Agent outputs must declare >=1 file — give the clone a scratch output name.
-      clone.output.files = [`${copyId}.out`];
-    }
-    putEditedGraph({
-      ...graph,
-      nodes: [...graph.nodes, clone],
-      edges: [...graph.edges, ...inEdges, ...selfEdges],
-    });
+    const r = duplicateNodeOp(graph, node.id);
+    if (r.errors.length) { setErrors(r.errors); return; }
+    putEditedGraph(r.graph);
   };
   const open = (kind: LiveInboxItem["kind"]) => inbox.find((i) => !i.resolved && i.kind === kind);
   const question = open("question");
@@ -1460,7 +1493,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
               // Phone: tap title opens the editor focused on Title (true inline edit would bypass the save path).
               if (window.matchMedia("(max-width: 759px)").matches) { setEditing(true); setNodeTab("run"); }
             } : undefined}>{node.title}</h2>
-          <Chip color={st.color} label={stKey === "waiting" ? "Waiting" : st.label} spin={status === "running"} />
+          <Chip color={st.color} label={live?.stopped ? "Stopped" : stKey === "waiting" ? "Waiting" : st.label} spin={status === "running"} />
           {nodeKind(node) === "milestone" && <PrChip pr={graphPr} />}
         </div>
         {!editing && <div className="kindrow">
@@ -1501,6 +1534,17 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
               title="Remove this node and its edges from the graph"
               onClick={deleteNode}>{deleteArmed ? "Confirm delete node?" : "Delete node"}</button>
           </>}
+        </div>}
+        {!readOnly && !legacyCommand && !editing && (status === "running" || (live && ["waiting", "held", "needs-user"].includes(status))) && <div className="node-edit-bar">
+          {status === "running" && <button className="sm danger" disabled={busy}
+            title="Stop only this node; other running nodes keep going. It waits until you resume it."
+            onClick={stopNode}>{stopArm ? "Confirm stop?" : "Stop node"}</button>}
+          {live?.stopped && status === "waiting" && <button className="sm primary" disabled={busy}
+            title="Resume this stopped node where it left off"
+            onClick={() => retryNode()}>{retry.primary}</button>}
+          {["waiting", "held", "needs-user"].includes(status) && !live?.stopped && <button className="sm danger" disabled={busy}
+            title="Skip this node; nodes downstream of it alone are skipped too"
+            onClick={skipNode}>{skipArm ? "Confirm skip?" : "Skip node"}</button>}
         </div>}
         {!editing && <details className="fold">
           <summary>Spec</summary>
@@ -1549,6 +1593,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
           {isCondition && <ConditionResult node={node} live={live} />}
           {nodeKind(node) === "join" && <JoinResult node={node} live={live} />}
           {nodeKind(node) === "milestone" && <MilestoneResult live={live} />}
+          {status === "done" && <EvidenceBundle node={node} live={live} />}
           {legacyCommand && <LegacyTaskDetails node={node} live={live} />}
           {status === "skipped" && <SkippedNote />}
           {hasSession ? <>
@@ -1592,4 +1637,32 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
       </div></div>}
     </aside>
   );
+}
+
+function EvidenceBundle({ node, live }: { node: GraphNode; live?: LiveNode | null }) {
+  const evidence = live?.evidence;
+  const expected = live?.outputFiles ?? node.output.files;
+  const outputByPath = new Map<string, NodeEvidence["outputs"][number]>();
+  const outputCount = new Map<string, number>();
+  for (const output of evidence?.outputs ?? []) {
+    outputByPath.set(output.path, output);
+    outputCount.set(output.path, (outputCount.get(output.path) ?? 0) + 1);
+  }
+  const verified = evidence?.verified === true && evidence.outputs.length === expected.length
+    && expected.every((path) => outputCount.get(path) === 1)
+    && evidence.outputs.every((o) => /^[a-f0-9]{64}$/.test(o.sha256))
+    && evidence.reports.every((r) => r.failed === 0 && r.passed === r.tests)
+    && (!node.output.check || evidence.checks.some((c) => c.command === node.output.check && c.exitCode === 0));
+  return <section className="card evidence-bundle" aria-label="Evidence bundle">
+    <div className="chead"><I.Shield /><h4>Evidence bundle</h4><span className="cmeta">{verified ? "verified" : "unverified"}</span></div>
+    <div className="cbody">
+      {evidence?.checks.map((check, i) => <div key={`${i}-${check.command}`}><code>{check.command}</code> · exit {check.exitCode} · {check.durationMs} ms<pre>{check.outputTail}</pre></div>)}
+      {expected.map((path) => {
+        const output = outputByPath.get(path);
+        return <div key={path}>{path}: {output?.sha256 ?? "unverified"}</div>;
+      })}
+      {evidence?.reports.map((report) => <div key={report.path}>{report.path}: {report.passed}/{report.tests} passed, {report.failed} failed{report.failed > 0 ? " · failed" : ""}</div>)}
+      {!evidence && <div>Evidence is missing.</div>}
+    </div>
+  </section>;
 }

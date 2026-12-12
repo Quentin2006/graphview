@@ -504,6 +504,7 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
   if (typeof g.goal !== "string") errors.push("goal must be a string");
   if (!Number.isInteger(g.version) || (g.version as number) < 1) errors.push("version must be a positive integer");
   if (g.defaultModel !== undefined && typeof g.defaultModel !== "string") errors.push("defaultModel must be a string");
+  if (g.repoMap !== undefined && typeof g.repoMap !== "boolean") errors.push("repoMap must be true or false");
   if (g.parallelCap !== undefined) errors.push(`parallelCap was removed: ${REMOVED_HINT}`);
   if (g.services !== undefined) checkServices(g.services, errors);
   checkNoRunSettings(g, "graph", errors, ["parallelCap"]);

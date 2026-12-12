@@ -13,6 +13,7 @@ import { ConfineError, listFilesTool, readFileOrImage, searchTool } from "./conf
 import { acquireFileLock, LockHeldError } from "./filelock.ts";
 import { buildItems, createItemBuildState, diffItems, SYSTEM_TURN, takeNewEntries, USER_WITH_IMAGES, type ArchItem, type EntryLike, type StreamEvent } from "./items.ts";
 import { architectPrompt, listAvailableModels } from "./prompt.ts";
+import { buildRepoMap } from "./repomap.ts";
 import { projectDataDir, projectId } from "./paths.ts";
 import type { GlobalScheduler } from "./scheduler.ts";
 import { createRunEngine, type RaiseEvent, type RunApi } from "./run.ts";
@@ -713,12 +714,13 @@ Do not write a chat reply for the user unless you need to say something that not
       const skills = opts.skills ? await opts.skills.list(opts.projectDir).catch(() => []) : [];
       const architectSkills = opts.skills ? await opts.skills.architectSkills(opts.projectDir).catch(() => []) : [];
       const library = opts.library ? await opts.library.list(opts.projectDir).catch(() => []) : [];
+      const repoMap = await buildRepoMap(opts.projectDir);
       const knowledgeEntries = opts.knowledge ? await opts.knowledge.list().catch(() => []) : [];
       const c = await harness.createConversation(
         {
           ownership: { kind: "ownerless" },
           agent: {
-            model, instructions: architectPrompt(graphName, available, skills, architectSkills, library, knowledgeSection(knowledgeEntries), subgraph), cwd: opts.projectDir,
+            model, instructions: architectPrompt(graphName, available, skills, architectSkills, library, knowledgeSection(knowledgeEntries), subgraph, repoMap), cwd: opts.projectDir,
             // pi-durable: an unset maxTurns means unlimited (generation.js checks it before ending a run).
             // Architect tools only — never the node extension's bash/submit_output.
             extensions: [architectExtension] as any,

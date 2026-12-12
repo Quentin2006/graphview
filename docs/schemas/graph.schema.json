@@ -10,6 +10,7 @@
     "goal": { "type": "string" },
     "version": { "type": "integer", "minimum": 1 },
     "defaultModel": { "type": "string" },
+    "repoMap": { "type": "boolean", "description": "Include the compact repo map in agent and condition node prompts. Off by default." },
     "parallelCap": false,
     "services": {
       "type": "array",

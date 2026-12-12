@@ -1,6 +1,6 @@
 // Unit tests for the plan context in a node's first message (C1 / BUG-2).
 import { describe, expect, it } from "vitest";
-import { milestoneResolverInstructions, nodeFirstMessage } from "./run.ts";
+import { handoffEntry, milestoneResolverInstructions, nodeFirstMessage, nodePrompt, normalizeNodeRec, normalizeRunDoc, SUMMARY_TEMPLATE, upstreamHandoffEntries } from "./run.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 
 const node = (id: string, title = id, extra: Partial<GraphNode> = {}): GraphNode => ({
@@ -71,6 +71,93 @@ describe("nodeFirstMessage plan context", () => {
     expect(none).not.toContain(".graph/<graph>/refs/");
     expect(none).not.toContain("read tool can open image files");
     expect(none).toContain("# Milestone merge resolver rules");
+  });
+
+  it("writes the structured summary template into a node's fixed rules", () => {
+    const msg = nodePrompt(node("build", "Build"));
+    expect(msg).toContain("Write the summary for the next node in this shape");
+    expect(msg).toContain(SUMMARY_TEMPLATE.split("\n").map((line) => `  ${line}`).join("\n"));
+  });
+
+  it("handoff entries carry the delivering edge, route reason and an indented summary", () => {
+    const entry = handoffEntry({
+      node: node("check", "Check"),
+      edge: { from: "check", to: "fix", route: "fail", label: "fix handoff" },
+      routeReason: "auth test still fails",
+      summary: "## Done\nbroke auth\n## Next\nrerun tests",
+      files: ["src/auth.ts"],
+    });
+    expect(entry.split("\n")[0]).toBe('- Node "check" (Check) via route: fail; label: fix handoff');
+    expect(entry).toContain("  route reason: auth test still fails");
+    expect(entry).toContain("  summary:\n    ## Done\n    broke auth\n    ## Next\n    rerun tests");
+    expect(entry).toContain("  files: src/auth.ts");
+  });
+
+  it("handoff entries fall back to the node's declared files and (none)", () => {
+    const entry = handoffEntry({ node: node("a", "A", { output: { files: ["a.md"], summary: true } }) });
+    expect(entry).toBe('- Node "a" (A)\n  summary: (none)\n  files: a.md');
+  });
+
+  it("collapses a multi-line route reason into one line", () => {
+    const entry = handoffEntry({
+      node: node("check", "Check"),
+      edge: { from: "check", to: "fix", route: "fail", label: "fix handoff" },
+      routeReason: "line one\n  line two\r\nline three",
+      files: ["a.md"],
+    });
+    expect(entry.split("\n")).toEqual([
+      '- Node "check" (Check) via route: fail; label: fix handoff',
+      "  route reason: line one line two line three",
+      "  files: a.md",
+    ]);
+  });
+
+  it("wiring: one handoff per upstream node, with the delivering edge and reason", () => {
+    const g = graph(
+      [node("root", "Root"), node("check", "Check", { kind: "condition" }), node("fix", "Fix")],
+      [
+        { from: "root", to: "fix", fork: true, label: "fan out" },
+        { from: "root", to: "fix", fork: true, label: "duplicate edge" },
+        { from: "check", to: "fix", route: "fail", label: "fix handoff" },
+      ],
+    );
+    const doc = normalizeRunDoc({
+      nodes: {
+        root: normalizeNodeRec({ status: "done", summary: "## Done\nroot work" }),
+        check: normalizeNodeRec({ kind: "condition", status: "done", route: "fail", routeReason: "auth test\nstill fails", summary: "auth test\nstill fails" }),
+        fix: normalizeNodeRec({ status: "waiting" }),
+      },
+    });
+    const { handoffs, skipped } = upstreamHandoffEntries(g, "fix", doc);
+    // root is delivered by two parallel edges but gets a single handoff.
+    expect(handoffs).toHaveLength(2);
+    expect(handoffs[0]).toContain('- Node "root" (Root)');
+    expect(handoffs[0]).toContain("  summary:\n    ## Done\n    root work");
+    expect(handoffs[1]).toContain('- Node "check" (Check) via route: fail; label: fix handoff');
+    expect(handoffs[1]).toContain("  route reason: auth test still fails");
+    // The condition's summary is its reason: shown once.
+    expect(handoffs[1]).not.toContain("summary:");
+    expect(skipped).toEqual([]);
+  });
+
+  it("wiring: drops untaken route edges and names skipped upstream nodes", () => {
+    const g = graph(
+      [node("check", "Check", { kind: "condition" }), node("pass", "Pass"), node("fail", "Fail"), node("after", "After")],
+      [
+        { from: "check", to: "pass", route: "pass", label: "pass route" },
+        { from: "check", to: "fail", route: "fail", label: "fail route" },
+        { from: "pass", to: "after", label: "from pass" },
+      ],
+    );
+    const doc = normalizeRunDoc({
+      nodes: {
+        check: normalizeNodeRec({ kind: "condition", status: "done", route: "pass", routeReason: "ok" }),
+        pass: normalizeNodeRec({ status: "skipped" }),
+      },
+    });
+    const { handoffs, skipped } = upstreamHandoffEntries(g, "after", doc);
+    expect(handoffs).toEqual([]);
+    expect(skipped).toEqual(["pass (Pass)"]);
   });
 
   it("handles a graph with no edges and no goal", () => {

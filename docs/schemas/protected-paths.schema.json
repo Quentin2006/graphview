@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "protected-paths.schema.json",
+  "title": "Graphview .graph/protected-paths.json",
+  "description": "Shape of a project's .graph/protected-paths.json. Source of truth: app/src/server/engine/protected-paths.ts (parseProtectedPathsConfig). The loader is lenient: a missing or malformed file, or a non-array field, is ignored and the built-in defaults still apply. Entries that are not non-empty strings are dropped. Unknown fields (including \"$schema\") are ignored.",
+  "type": "object",
+  "properties": {
+    "paths": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Extra globs to protect, on top of the built-in defaults. picomatch syntax; dotfiles match."
+    },
+    "exclude": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Globs that suppress a hold even when a protected pattern matches."
+    }
+  }
+}

@@ -147,6 +147,7 @@ Check commands run in their own process groups. Pause, timeout and normal server
 - `docs/node-kinds.md` — the contract for graph authors: node kinds, conditions and route edges, fork edges, workspace rules and examples
 - `docs/schemas/graph.schema.json` / `docs/schemas/hooks.schema.json` — JSON Schemas (draft 2020-12) for `graph.json` and `.graph/hooks.json`, for editor autocomplete via the `$schema` field
 - `docs/container-isolation.md` — the container/branch/PR specification, including verified implementation deviations
+- `docs/protected-paths.md` — which files (hooks, container config, CI, env) need your approval before a node's change is committed, and how to configure them per project
 - `docs/skills.md` — reusable instructions: SKILL.md format, global/project skills, read-only `.agents/skills`, defaults, per-node skills and proposal diffs
 - `docs/plan.md` — the current MVP plan and the original design notes
 - `v1-full` — git tag with the old, full v1

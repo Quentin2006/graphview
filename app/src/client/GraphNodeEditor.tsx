@@ -405,9 +405,13 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
             : <label className="f">Out<span className="hint">One per line</span><textarea rows={3} aria-invalid={outputInvalid || undefined}
                 value={(Array.isArray(draft.output?.files) ? draft.output.files : []).join("\n")}
                 onChange={(e) => editDraft((d) => ({ ...d, output: { ...d.output, files: e.target.value.split("\n") } }))} /></label>}
-          {kind === "agent" && <label className="f check-row">then check:<input className="txt" value={draft.output?.check ?? ""}
-            placeholder="Optional check command"
-            onChange={(e) => editDraft((d) => ({ ...d, output: { ...d.output, check: e.target.value } }))} /></label>}
+          {kind === "agent" && (Array.isArray(draft.output?.check)
+            ? <div className="f"><span className="edge-sub">Checks</span>
+                {draft.output.check.map((c) => <div className="check" key={c.name}>{c.name}: <code>{c.command}</code>{c.cwd ? ` (cwd ${c.cwd})` : ""}</div>)}
+                <span className="hint">Named checks are read-only here; edit the graph JSON to change them.</span></div>
+            : <label className="f check-row">then check:<input className="txt" value={typeof draft.output?.check === "string" ? draft.output.check : ""}
+              placeholder="Optional check command"
+              onChange={(e) => editDraft((d) => ({ ...d, output: { ...d.output, check: e.target.value } }))} /></label>)}
         </div>
         {kind === "condition" && <div className="f"><span>Routes</span>
           {routes.map((r, i) => (

@@ -62,6 +62,14 @@ export type NodeUsage = ModelUsage & {
   known: boolean;
 };
 
+/** One named check's outcome from the last check run (B11). `out` is truncated at record time. */
+export type NamedCheckResult = {
+  name: string;
+  ok: boolean;
+  code?: number;
+  out?: string;
+};
+
 /** One continuous stretch of work on a node. An attempt can span pause → resume, so timing uses segments, not attempts. */
 export type RunSegment = {
   /** 1-based attempt this segment belongs to. */
@@ -140,6 +148,8 @@ export interface LiveNode {
   /** Back-edge pass counts keyed by target node ID on the source condition. */
   loopPasses?: Record<string, number>;
   checkFailures?: number;
+  /** Results of the last `output.check` run(s), by check name (B11). Absent on old runs. */
+  checks?: NamedCheckResult[];
   /** Workspace marker (tree/diff fingerprint) at the previous failed output check; null/absent on old runs. */
   lastCheckFailSha?: string | null;
   /** Consecutive check failures whose submission made no file changes since the previous failed check. */

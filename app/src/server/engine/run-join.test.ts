@@ -93,7 +93,7 @@ afterEach(async () => {
 function agent(id: string, directive: string, outputs: string[] = [], inputs: string[] = []): GraphNode {
   return { id, title: id, prompt: `DIRECTIVE: ${directive}`, input: { files: inputs }, output: { files: outputs, summary: true } };
 }
-function joinNode(directive: string, opts: GraphNode["join"], outputs: string[] = [], check?: string): GraphNode {
+function joinNode(directive: string, opts: GraphNode["join"], outputs: string[] = [], check?: GraphNode["output"]["check"]): GraphNode {
   return {
     id: "join", title: "Join", kind: "join", join: opts, prompt: `DIRECTIVE: ${directive}`,
     input: { files: [] }, output: { files: outputs, summary: true, ...(check ? { check } : {}) },
@@ -171,6 +171,18 @@ describe("legacy worktree joins", () => {
     expect(existsSync(worktreeDir("up", "left"))).toBe(false);
     expect(worktreeCount()).toBe(1);
     expect(git("status", "--porcelain").split("\n").filter(Boolean).sort()).toEqual(["?? .graph/", "?? base.txt", "?? left.txt", "?? right.txt"]);
+  }, 120_000);
+
+  it("runs a clean join's named checks in their cwd and records them (B11)", async () => {
+    await setup(forkGraph([
+      agent("left", "WRITE sub/left.txt|L; SUBMIT", ["sub/left.txt"]),
+      agent("right", "WRITE right.txt|R; SUBMIT", ["right.txt"]),
+    ], joinNode("", { mode: "merge-all" }, [], [{ name: "jc", command: "test -f left.txt && test -f ../right.txt", cwd: "sub" }])));
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    const v = await waitDone("g");
+    expect(v.status).toBe("done");
+    expect(v.nodes.join.status).toBe("done");
+    expect(v.nodes.join.checks).toEqual([expect.objectContaining({ name: "jc", ok: true })]);
   }, 120_000);
 
   it("pause during a clean join's long check kills the check process and waits for it", async () => {

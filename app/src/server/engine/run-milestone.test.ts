@@ -433,6 +433,118 @@ it("re-parks a risky check whose command changed while its gate was open, instea
   expect(fixture.podman.execs.some((e) => e.join(" ").includes("echo check-c1"))).toBe(false);
 });
 
+it("runs named multi-checks in order, honoring cwd, and records each result by name (B11)", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.output.check = [
+    { name: "first", command: "echo b11-first" },
+    { name: "second", command: "echo b11-second", cwd: "sub/dir" },
+  ];
+  fixture = deliveryFixture(withReview(m));
+  await fixture.open();
+  await fixture.start();
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  const i1 = fixture.podman.execs.findIndex((e) => e.includes("echo b11-first"));
+  const i2 = fixture.podman.execs.findIndex((e) => e.includes("echo b11-second"));
+  expect(i1).toBeGreaterThanOrEqual(0);
+  expect(i2).toBeGreaterThan(i1);
+  // cwd reaches the container exec as -w <worktree>/sub/dir (before the container name).
+  const execCall = fixture.podman.calls.find((c) => c[0] === "exec" && c.includes("echo b11-second"))!;
+  const wAt = execCall.indexOf("-w");
+  expect(wAt).toBeGreaterThanOrEqual(0);
+  expect(execCall[wAt + 1]).toMatch(/milestone-check-[^ ]*\/sub\/dir$/);
+  expect(run.nodes.m.checks).toEqual([
+    expect.objectContaining({ name: "first", ok: true }),
+    expect.objectContaining({ name: "second", ok: true }),
+  ]);
+});
+
+it("stops named multi-checks at the first failure and names it (B11)", async () => {
+  setRunSettings({ raiseAfter: 1, mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.output.check = [
+    { name: "first", command: "echo b11-out; false" },
+    { name: "second", command: "echo b11-never" },
+  ];
+  fixture = deliveryFixture(withReview(m));
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  await fixture.open();
+  await fixture.start();
+  const held = await fixture.inbox("m", "held");
+  expect(held.id).toMatch(/^held-check-host-/);
+  expect(held.text).toBe("echo b11-out; false");
+  await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m).toMatchObject({ status: "held", checkFailures: 1 });
+  expect(run.inbox.find((i) => i.kind === "raise")).toMatchObject({
+    reason: "check-failed", text: expect.stringContaining('Check "first" failed'),
+  });
+  expect(run.inbox.find((i) => i.kind === "raise")!.text).toContain("b11-out");
+  expect(run.inbox.find((i) => i.kind === "raise")!.text).not.toContain("second");
+  // Only the first check ran and was recorded; the second never executed (no second host gate).
+  expect(run.nodes.m.checks).toEqual([expect.objectContaining({ name: "first", ok: false })]);
+  expect(run.inbox.filter((i) => i.kind === "held")).toHaveLength(1);
+});
+
+it("runs an agent submit check in its cwd and records it by name (B11)", async () => {
+  setRunSettings({ raiseAfter: 1, mergeNeedsApproval: false });
+  fixture = deliveryFixture(graphOf([
+    agent("a", "WRITE sub/a.txt|good; SUBMIT", ["sub/a.txt"], {
+      output: { files: ["sub/a.txt"], summary: true, check: [{ name: "cwd-one", command: "grep -qx good a.txt", cwd: "sub" }] },
+    }),
+  ]));
+  await fixture.open();
+  await fixture.start();
+  const run = await fixture.done();
+  expect(run.nodes.a.status).toBe("done");
+  expect(run.nodes.a.checks).toEqual([expect.objectContaining({ name: "cwd-one", ok: true })]);
+});
+
+it("refuses a host check whose cwd is a symlink escaping the workspace (B11)", async () => {
+  setRunSettings({ raiseAfter: 1, mergeNeedsApproval: false });
+  fixture = deliveryFixture(graphOf([
+    agent("a", "WRITE a.txt|good; SUBMIT", ["a.txt"], {
+      output: { files: ["a.txt"], summary: true, check: [{ name: "escape", command: "touch pwned.txt", cwd: "esc" }] },
+    }),
+  ]));
+  const outside = join(fixture.root, "outside");
+  mkdirSync(outside, { recursive: true });
+  // Plant the escape symlink in the committed tree so the lane carries it (the bash tool
+  // itself refuses commands naming outside paths, so create it from the test).
+  symlinkSync(outside, join(fixture.repo, "esc"));
+  fixture.git(["add", "esc"]);
+  fixture.git(["commit", "-qm", "plant escape symlink"]);
+  await fixture.open();
+  await fixture.start();
+  const run = await fixture.done();
+  expect(run.nodes.a).toMatchObject({ status: "held", checkFailures: 1 });
+  expect(run.nodes.a.checks).toEqual([expect.objectContaining({ name: "escape", ok: false, code: 125 })]);
+  expect(run.inbox.find((i) => i.kind === "raise")!.text).toContain("escapes the workspace");
+  // The check never spawned outside the lane: no marker in the symlink target.
+  expect(existsSync(join(outside, "pwned.txt"))).toBe(false);
+});
+
+it("honors cwd on the milestone host fallback and shows it on the gate card (B11)", async () => {
+  setRunSettings({ raiseAfter: 1, mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.output.check = [{ name: "hf", command: "grep -qx visible a.txt", cwd: "sub" }];
+  fixture = deliveryFixture(graphOf([
+    agent("a", "WRITE sub/a.txt|visible; SUBMIT", ["sub/a.txt"]),
+    m,
+  ], [edge("a", "m")]));
+  vi.stubEnv("GV_TEST_FAKE_PODMAN", "missing");
+  await fixture.open();
+  await fixture.start();
+  const held = await fixture.inbox("m", "held");
+  expect(held.id).toMatch(/^held-check-host-/);
+  expect(held.text).toBe("grep -qx visible a.txt (cwd: sub)");
+  await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, true);
+  const run = await fixture.done();
+  expect(run.nodes.m.status).toBe("done");
+  expect(run.nodes.m.checks).toEqual([expect.objectContaining({ name: "hf", ok: true })]);
+});
+
 it("re-parks the milestone host fallback when the check changed after its gate opened", async () => {
   setRunSettings({ raiseAfter: 1, mergeNeedsApproval: false });
   const m = milestone("m");
@@ -610,6 +722,9 @@ it("re-prompts normally when a failed check follow-up actually edits files", asy
   const users = (await fixture.engine.items(run.nodes.a.conversationId!)).items
     .filter((i) => i.kind === "user").map((i) => String((i as any).text ?? ""));
   expect(users.some((t) => t.includes("made no file changes"))).toBe(false);
+  // Legacy string form: the failure message is the un-named original, byte for byte (B11).
+  expect(users.some((t) => t.includes("Check command failed (grep -qx good a.txt, exit 1):"))).toBe(true);
+  expect(users.some((t) => t.includes('Check "check" failed'))).toBe(false);
 });
 
 it("escalates after two consecutive check failures with no file changes", async () => {
@@ -653,6 +768,27 @@ it("resets the no-progress breaker after a fresh retry starts a new attempt", as
   expect(run.nodes.a.status).toBe("done");
   expect(run.nodes.a.noProgressChecks ?? 0).toBe(0);
   expect(run.inbox.filter((i) => i.kind === "raise" && !i.resolved)).toEqual([]);
+});
+
+it("clears recorded check results when a fresh retry starts a new attempt (B11)", async () => {
+  setRunSettings({ raiseAfter: 10, mergeNeedsApproval: false });
+  fixture = deliveryFixture(graphOf([
+    checkedAgent("WRITE a.txt|bad; SUBMIT; SUBMIT; SUBMIT"),
+  ]));
+  await fixture.open();
+  await fixture.start();
+  const held = await fixture.inbox("a", "raise");
+  expect(held.reason).toBe("check-failed");
+  expect((await fixture.view()).nodes.a.checks).toEqual([expect.objectContaining({ name: "check", ok: false })]);
+  // The new attempt parks on a question before any check runs: the panel must not
+  // still show the previous attempt's results.
+  fixture.graph.nodes[0].prompt = "DIRECTIVE: ASK ready?; WRITE a.txt|good; SUBMIT";
+  const saved = JSON.parse(readFileSync(join(fixture.repo, ".graph", "delivery", "graph.json"), "utf8"));
+  saved.nodes[0].prompt = fixture.graph.nodes[0].prompt;
+  writeFileSync(join(fixture.repo, ".graph", "delivery", "graph.json"), JSON.stringify(saved));
+  expect((await fixture.post("/nodes/a/retry", { fresh: true })).status).toBe(200);
+  await fixture.inbox("a", "question");
+  expect((await fixture.view()).nodes.a.checks ?? null).toBeNull();
 });
 
 it("does not hang or follow non-regular untracked entries when fingerprinting", async () => {

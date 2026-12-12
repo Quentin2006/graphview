@@ -51,7 +51,7 @@ export interface SpecFpInput {
   prompt: string;
   inputFiles: string[];
   outputFiles: string[];
-  check: string | null;
+  check: string | { name: string; command: string; cwd?: string }[] | null;
   join: { mode: string; pickBy: string | null; criteria: string | null } | null;
   condition: { routes: { name: string; description: string }[]; default: string | null } | null;
   isolation: string;

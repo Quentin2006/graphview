@@ -146,7 +146,25 @@
       "properties": {
         "files": { "type": "array", "items": { "type": "string" } },
         "summary": { "const": true },
-        "check": { "type": ["string", "null"] }
+        "check": {
+          "anyOf": [
+            { "type": ["string", "null"], "description": "Legacy single check command." },
+            {
+              "type": "array", "minItems": 1,
+              "description": "Named checks run in order; the node passes only when all pass. Validator enforces unique names and a cwd inside the lane root.",
+              "items": {
+                "type": "object",
+                "required": ["name", "command"],
+                "properties": {
+                  "name": { "type": "string", "minLength": 1 },
+                  "command": { "type": "string", "minLength": 1 },
+                  "cwd": { "type": "string", "description": "Relative to the lane root; must stay inside it (validator-enforced)." }
+                },
+                "additionalProperties": false
+              }
+            }
+          ]
+        }
       },
       "description": "Validator requires summary to be exactly true. Extra fields are ignored by the validator."
     },

@@ -658,6 +658,32 @@ describe("lane engine", () => {
     expect(started.body.errors.join(" ")).toMatch(/unsafe mount/);
   }, 90_000);
 
+  it("returns every blocking preflight finding in one sheet, with fixes", async () => {
+    await setup({ name: "g", goal: "preflight", version: 1, edges: [], nodes: [
+      node("a", "WRITE src/a.ts|A; SUBMIT", ["src/a.ts"], {
+        mounts: [{ path: "/etc/shadow", mode: "ro", why: "needs to read the shadow file" }],
+      }),
+    ] });
+    // A half-finished merge in the project checkout is the second blocking finding.
+    writeFileSync(join(dir, ".git", "MERGE_HEAD"), git(["rev-parse", "HEAD"]) + "\n");
+    const started = await post("/api/graphs/g/run");
+    expect(started.status).toBe(409);
+    expect(started.body.preflight.filter((f: any) => f.level === "block").map((f: any) => f.id)).toEqual(["mount-0", "git-merge"]);
+    expect(started.body.preflight.filter((f: any) => f.level === "block").every((f: any) => f.fix)).toBe(true);
+    expect(started.body.errors[0]).toMatch(/unsafe mount/i);
+    expect(started.body.errors[0]).toMatch(/Git merge in progress/);
+  }, 90_000);
+
+  it("warns about a dirty checkout but still starts the run, and notes it", async () => {
+    await setup({ name: "g", goal: "dirty", version: 1, edges: [], nodes: [
+      node("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]),
+    ] });
+    writeFileSync(join(dir, "scratch.txt"), "not committed\n");
+    expect((await post("/api/graphs/g/run")).status).toBe(200);
+    await waitDone("g");
+    expect((await view("g"))?.notes?.join("\n")).toMatch(/Uncommitted changes in the project/);
+  }, 90_000);
+
   it("Podman missing blocks a container run with setup instructions, not a host-only graph", async () => {
     process.env.GV_TEST_HOST_ISOLATION = "0";
     process.env.GV_TEST_FAKE_PODMAN = "missing";

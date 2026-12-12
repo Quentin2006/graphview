@@ -646,6 +646,16 @@ button.connect-keylink {
 button.connect-keylink:hover:not(:disabled) { background: none; text-decoration: none; }
 .connect-foot { margin: 12px 0 0; font-size: 12px; color: var(--muted); }
 
+/* --- Run preflight sheet (A4) --------------------------------------------- */
+.preflight-dialog { width: min(560px, 100%); }
+.preflight-row {
+  display: flex; flex-direction: column; gap: 2px; padding: 9px 0 10px;
+  border-bottom: 1px solid var(--line-soft); border-left: 2px solid var(--attention); padding-left: 10px;
+}
+.preflight-row.warn { border-left-color: var(--muted); }
+.preflight-fix { font-size: 12px; color: var(--text); opacity: .85; overflow-wrap: anywhere; }
+.preflight-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; padding-top: 12px; }
+
 /* --- Sample-graph banner + landing actions -------------------------------- */
 .sample-banner {
   flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;

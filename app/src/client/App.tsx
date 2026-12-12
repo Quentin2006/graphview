@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { ReactFlowProvider, useReactFlow } from "@xyflow/react";
 import { NODE_W } from "./layout.ts";
-import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runstate.ts";
+import { maxAttemptRaiseIds, needsUser, type LiveRunState, type PreflightFinding } from "../shared/runstate.ts";
 import { isHeldStatus, ST, type RunNodeStatus } from "./status.ts";
 import { graphTitle } from "../shared/graphTitle.ts";
 import { backEdges, validateGraph } from "../shared/validate.ts";
@@ -577,6 +577,47 @@ function ConnectModelSheet({ onClose, onProvider, onCustom }: {
 
 type FlowInstance = ReturnType<typeof useReactFlow>;
 
+/** Run preflight sheet (feature A4): every blocking finding of a refused Run click, with its fix. */
+export function PreflightSheet({ findings, onClose, onOpenSettings }: {
+  findings: PreflightFinding[];
+  onClose: () => void;
+  onOpenSettings: (tab: SettingsTab) => void;
+}) {
+  const downOnBackdrop = useRef(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useEscapeClose(onClose);
+  const actionTab: Record<NonNullable<PreflightFinding["action"]>, SettingsTab> = { models: "models", runtime: "containers", "run-limits": "run" };
+  const actionLabel: Record<NonNullable<PreflightFinding["action"]>, string> = {
+    models: "Settings → Models", runtime: "Settings → Runtime & Git", "run-limits": "Settings → Run limits",
+  };
+  const actions = [...new Set(findings.map((f) => f.action).filter((a): a is NonNullable<typeof a> => !!a))];
+  return (
+    <div className="connect-backdrop"
+      onMouseDown={(e) => { downOnBackdrop.current = e.target === e.currentTarget; }}
+      onClick={(e) => { if (e.target === e.currentTarget && downOnBackdrop.current) onClose(); }}>
+      <div className="connect-dialog preflight-dialog" role="dialog" aria-modal="true" aria-label="Run preflight" ref={dialogRef}
+        onKeyDown={(e) => trapTab(e, dialogRef.current)}>
+        <button type="button" className="iconbtn connect-x" aria-label="Close" title="Close" onClick={onClose}>×</button>
+        <h2>Fix these before running</h2>
+        <p className="connect-sub">The run did not start. Nothing in your project was changed.</p>
+        {findings.map((f) => (
+          <div className={"preflight-row " + f.level} key={f.id}>
+            <div className="connect-row-title">{f.title}</div>
+            <div className="connect-row-benefit">{f.detail}</div>
+            {f.fix && <div className="preflight-fix">{f.fix}</div>}
+          </div>
+        ))}
+        <div className="preflight-actions">
+          {actions.map((a) => (
+            <button key={a} type="button" className="sm" onClick={() => { onClose(); onOpenSettings(actionTab[a]); }}>{actionLabel[a]}</button>
+          ))}
+          <button type="button" className="sm primary" autoFocus onClick={onClose}>Close</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /** Renders nothing; captures the RF instance (App sits outside ReactFlowProvider) so proposal pan/fit can use it. */
 function FlowCapture({ target }: { target: { current: FlowInstance | null } }) {
   const inst = useReactFlow();
@@ -658,6 +699,8 @@ export function App() {
   };
   // Run-button no-model popover: Run stays clickable and explains itself (no disabled title).
   const [runHintOpen, setRunHintOpen] = useState(false);
+  /** A refused Run start's preflight sheet (A4); null when closed. */
+  const [preflight, setPreflight] = useState<PreflightFinding[] | null>(null);
   /** Header Stop two-click arm ("Stop run? Completed nodes are kept"); auto-disarms after 3 s / when not running. */
   const [stopArmed, setStopArmed] = useState(false);
   const runBtnRef = useRef<HTMLButtonElement>(null);
@@ -1415,7 +1458,11 @@ export function App() {
       if (wasRunning) await client.pause(name); else await client.run(name);
       await refresh();
       announce(wasRunning ? "Run paused" : "Run running");
-    } catch (e) { setError(humanError(e)); }
+    } catch (e) {
+      // A refused Run start carries the preflight sheet: show every finding with its fix at once.
+      if (e instanceof ApiError && e.preflight?.length) { setPreflight(e.preflight); return; }
+      setError(humanError(e));
+    }
   };
   // Stop (header): two-click arm, then POST /run/stop (= pauseRun server-side: scheduler task aborted,
   // status paused, completed nodes kept; Resume restarts the task). Palette stop below revalidates first.
@@ -1601,7 +1648,10 @@ export function App() {
       if (st === "running") await client.pause(name); else await client.run(name);
       await refresh();
       announce(st === "running" ? "Run paused" : "Run running");
-    } catch (e) { return humanError(e); }
+    } catch (e) {
+      if (e instanceof ApiError && e.preflight?.length) { setPreflight(e.preflight); return; }
+      return humanError(e);
+    }
   };
   const paletteStopRun = async (): Promise<void | string> => {
     if (legacy || !client || !name) return "Run is not available here";
@@ -2219,6 +2269,9 @@ export function App() {
           onClose={closeConnect}
           onProvider={openProviderFromSheet}
           onCustom={(invoker) => openSettings("endpoints", invoker)} />
+      )}
+      {preflight && (
+        <PreflightSheet findings={preflight} onClose={() => setPreflight(null)} onOpenSettings={(tab) => openSettings(tab)} />
       )}
       {libraryOpen && (
         <LibraryDialog

@@ -1,7 +1,8 @@
 // Automations core: pure scheduling helpers plus the service against a fake engine/library,
 // a temp config dir and an injected clock (no real timers fire: every nextRunAt is minutes ahead).
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "./testing/tmp.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AutomationService, type AutomationEngineHandle } from "./automations.ts";

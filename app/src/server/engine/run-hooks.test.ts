@@ -1,6 +1,7 @@
 // Lifecycle hooks (v1): project `.graph/hooks.json` fired by the run engine, exercised end-to-end with the faux model.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "../testing/tmp.ts";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

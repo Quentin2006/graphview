@@ -2,7 +2,8 @@
 import { agent as laneAgent, deliveryFixture, edge as laneEdge, graphOf } from "../testing/delivery.ts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "../testing/tmp.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";

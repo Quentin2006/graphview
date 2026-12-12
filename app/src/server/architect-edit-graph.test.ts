@@ -1,7 +1,8 @@
 // Q-144: edit_graph must not silently overwrite a concurrent PUT/Apply of graph.json.
 // The edit is held inside its validation (a gated models lookup) while the user's PUT lands,
 // then released: it must be refused, and the PUT's version must survive untouched.
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "./testing/tmp.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";

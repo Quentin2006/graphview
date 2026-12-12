@@ -1,7 +1,8 @@
 // Embedded HTML preview route: confined serving of a node's output files (entry page + assets)
 // under its lane workspace or the project dir, with a strict CSP/nosniff/no-store header set.
 import { beforeEach, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "./testing/tmp.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "./app.ts";

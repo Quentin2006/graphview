@@ -1,4 +1,5 @@
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "../testing/tmp.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ModelsStoreEntry } from "@earendil-works/pi-ai";

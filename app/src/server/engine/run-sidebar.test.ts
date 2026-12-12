@@ -2,7 +2,7 @@
 // run view from a fresh snapshot. sidebarView keeps the view current through a document watch, so
 // repeated polls take no snapshot read, while a run change still reaches the sidebar.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync } from "../testing/tmp.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";

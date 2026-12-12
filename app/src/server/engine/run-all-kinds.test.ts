@@ -1,7 +1,8 @@
 // One end-to-end unit run that exercises every node kind and edge type with the deterministic faux model.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "../testing/tmp.ts";
 import { tmpdir } from "node:os";
 import { join as pathJoin } from "node:path";
 import { directiveModels } from "./directive-model.ts";

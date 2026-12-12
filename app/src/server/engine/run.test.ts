@@ -1,7 +1,8 @@
 // Run-engine tests: a deterministic faux model in a plain temp folder (no git repo required).
 // Spawned workers make SIGKILL real: the process holding SQLite really dies and a second one resumes.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "../testing/tmp.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../app.ts";

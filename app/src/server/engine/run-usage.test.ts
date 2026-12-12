@@ -1,7 +1,8 @@
 // Token-usage accounting: the UsageDoc mirror on LiveNode/LiveRunState, the fresh-retry fold-in,
 // and the tokenStopAt budget pause at settle boundaries.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "../testing/tmp.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getSystemMessageText, type Message } from "@earendil-works/pi-ai";

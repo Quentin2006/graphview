@@ -3,7 +3,8 @@
 // its place in the queue between reading graph.json and writing proposal.json; without the
 // per-graph lock the apply/discard runs straight through that window.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "./testing/tmp.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applyProposal, createProposeHandler, deleteGraphState, discardProposal, readArchitect, readProposal, writeArchitect } from "./architect.ts";

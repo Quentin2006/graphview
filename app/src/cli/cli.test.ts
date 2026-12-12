@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "../server/testing/tmp.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseCliArgs, parseDuration, parseGoal } from "./args.ts";

@@ -2,7 +2,8 @@
 // Asserts the create -> list -> run-now -> delete flow and that records of another project are
 // invisible (and untouchable) through this project's routes.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
+import { mkdtempSync } from "./testing/tmp.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "./app.ts";

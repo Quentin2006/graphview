@@ -1,7 +1,8 @@
 // Legacy run docs: versions of Graphview before kind/workspace/join support stored a smaller RunDoc shape.
 // pi-durable does NOT merge initial() into an existing doc, so reads must normalize and startup must migrate.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "../testing/tmp.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";

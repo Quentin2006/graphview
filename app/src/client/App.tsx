@@ -585,7 +585,7 @@ function FlowCapture({ target }: { target: { current: FlowInstance | null } }) {
 }
 
 /** Renders nothing; mounts the notifier only once the first full load is done (the first diff is a silent baseline). */
-function Notifier({ snapshots, onOpen, onWaitBudget }: { snapshots: GraphSnapshot[]; onOpen: (key: string) => void; onWaitBudget: (key: string) => void }) {
+function Notifier({ snapshots, onOpen, onWaitBudget }: { snapshots: GraphSnapshot[]; onOpen: (key: string) => void; onWaitBudget: (key: string) => Promise<boolean> }) {
   useNotifier(snapshots, onOpen, onWaitBudget);
   return null;
 }
@@ -1827,13 +1827,13 @@ export function App() {
       maxAttemptRaises: g.maxAttemptRaises, userItems: g.userItems, actions: g.actions,
     }))), [mergedGraphs]);
   // Waiting-run budget (G2): a run that waits for the user past the budget is paused, never auto-answered.
-  const onWaitBudget = useCallback((key: string) => {
+  const onWaitBudget = useCallback((key: string): Promise<boolean> => {
     const slash = key.indexOf("/");
     const pid = key.slice(0, slash), graphName = key.slice(slash + 1);
-    if (!pid || !graphName) return;
-    void projectApi(pid).pause(graphName)
-      .then(() => { announce(`Paused ${graphName}: it waited for you past the budget`); void refreshProjectGraphs(pid); })
-      .catch(() => { /* already paused or gone: the next poll reflects it */ });
+    if (!pid || !graphName) return Promise.resolve(false);
+    return projectApi(pid).pause(graphName)
+      .then(() => { announce(`Paused ${graphName}: it waited for you past the budget`); void refreshProjectGraphs(pid); return true; })
+      .catch(() => false); // already paused or gone: let the budget retry instead of silently consuming it
   }, [announce, refreshProjectGraphs]);
   useEffect(() => {
     const need = snapshots.reduce((sum, g) => sum + g.needYou, 0);

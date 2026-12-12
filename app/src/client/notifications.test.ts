@@ -226,10 +226,25 @@ describe("prefs", () => {
     stubStorage({ "graphview:notify": JSON.stringify({ quietHours: { enabled: true, start: "25:00", end: "nope" } }) });
     expect(getNotifyPrefs().quietHours).toEqual({ enabled: true, start: "22:00", end: "08:00" });
   });
+
+  it("keeps the last valid clock when a time input is cleared", () => {
+    stubStorage({ "graphview:notify": JSON.stringify({ quietHours: { enabled: true, start: "23:30", end: "07:15" } }) });
+    expect(setNotifyPrefs({ quietHours: { enabled: true, start: "", end: "07:15" } }).quietHours)
+      .toEqual({ enabled: true, start: "23:30", end: "07:15" });
+    expect(setNotifyPrefs({ quietHours: { enabled: true, start: "23:30", end: "nope" } }).quietHours)
+      .toEqual({ enabled: true, start: "23:30", end: "07:15" });
+    expect(getNotifyPrefs().quietHours).toEqual({ enabled: true, start: "23:30", end: "07:15" });
+  });
+
 });
 
 describe("quiet hours", () => {
   const at = (h: number, m = 0) => new Date(2026, 0, 5, h, m);
+  // Held events are module state: drop whatever a test left queued so counts start clean.
+  afterEach(() => {
+    setNotifyPrefs({ enabled: false });
+    vi.unstubAllGlobals();
+  });
 
   it("handles a window that wraps midnight", () => {
     const q = { enabled: true, start: "22:00", end: "08:00" };
@@ -255,15 +270,40 @@ describe("quiet hours", () => {
     expect(quietEndsAt(at(12), q)).toBeNull();
   });
 
-  it("holds events during quiet hours and a snooze, but a needs-you event wakes a snooze", () => {
+  it("holds events during quiet hours and a snooze, but a graph that needs you, failed or is running wakes it", () => {
     const prefs = getNotifyPrefs();
     const quiet = { ...prefs, quietHours: { enabled: true, start: "22:00", end: "08:00" } };
     const now = at(23).getTime();
     expect(heldUntil(now, quiet)).toBe(new Date(2026, 0, 6, 8).getTime());
     const snooze = new Date(now + 3_600_000).toISOString();
-    expect(heldUntil(now, prefs, snooze, "done")).toBe(now + 3_600_000);
-    expect(heldUntil(now, prefs, snooze, "needs-you")).toBeNull();
+    // Same rule as the sidebar shelf: an idle snoozed graph holds, an awake one does not.
+    expect(heldUntil(now, prefs, snooze, { status: "paused" })).toBe(now + 3_600_000);
+    expect(heldUntil(now, prefs, snooze, { needYou: 1 })).toBeNull();
+    expect(heldUntil(now, prefs, snooze, { failed: 1 })).toBeNull();
+    expect(heldUntil(now, prefs, snooze, { status: "running" })).toBeNull();
     expect(heldUntil(now, prefs, new Date(now - 1000).toISOString())).toBeNull();
+  });
+
+  it("releases held events when quiet hours are turned off", () => {
+    stubStorage({ "graphview:notify": JSON.stringify({ enabled: true, onlyWhenHidden: false, quietHours: { enabled: true, start: "22:00", end: "08:00" } }) });
+    stubNotification("granted");
+    const now = at(23).getTime();
+    expect(showNotification({ id: "done:p/quiet", kind: "done", key: "p/quiet", title: "t", body: "b" }, () => {}, { now })).toBe(false);
+    expect(heldCount()).toBe(1);
+    setNotifyPrefs({ quietHours: { enabled: false, start: "22:00", end: "08:00" } });
+    expect(heldCount()).toBe(0);
+    vi.unstubAllGlobals();
+  });
+
+  it("drops held events when notifications are turned off", () => {
+    stubStorage({ "graphview:notify": JSON.stringify({ enabled: true, onlyWhenHidden: false, quietHours: { enabled: true, start: "22:00", end: "08:00" } }) });
+    stubNotification("granted");
+    const now = at(23).getTime();
+    expect(showNotification({ id: "done:p/off", kind: "done", key: "p/off", title: "t", body: "b" }, () => {}, { now })).toBe(false);
+    expect(heldCount()).toBe(1);
+    disableNotifications();
+    expect(heldCount()).toBe(0);
+    vi.unstubAllGlobals();
   });
 
   it("releases held notifications as one summary when the hold ends", () => {

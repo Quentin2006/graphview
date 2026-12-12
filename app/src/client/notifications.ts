@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { snoozeWakes } from "./sidebarOrder.ts";
 
 export interface GraphSnapshot {
   /** `${projectId}/${graphName}` */
@@ -188,14 +189,32 @@ export function quietEndsAt(now: Date | number, q: QuietHours): number | null {
   return out.getTime();
 }
 
+/** What a held event knows about its graph: enough to mirror the sidebar's snooze rule. */
+export interface HeldGraph {
+  snoozeUntil?: string | null;
+  status?: string;
+  failed?: number;
+  needYou?: number;
+  /** Fallback for callers with no graph state: needs-you / failure always wake a snooze. */
+  kind?: NotificationEvent["kind"];
+}
+
+/** The snooze wake time that still holds events, or null when the graph is awake (same rule as `isSnoozedActive`). */
+export function snoozeHolds(now: number, snoozeUntil?: string | null, g: HeldGraph = {}): number | null {
+  const until = snoozeUntil ? Date.parse(snoozeUntil) : NaN;
+  if (!Number.isFinite(until) || until <= now) return null;
+  // Same wake rule as the sidebar; the kind is only a fallback when no graph state is known.
+  if (snoozeWakes(g) || g.kind === "needs-you" || g.kind === "failed") return null;
+  return until;
+}
+
 /** ms until the event may be shown (quiet hours, or an active graph snooze), or null when it can show now. */
-export function heldUntil(now: number, prefs: NotifyPrefs, snoozeUntil?: string | null, kind?: NotificationEvent["kind"]): number | null {
+export function heldUntil(now: number, prefs: NotifyPrefs, snoozeUntil?: string | null, g: HeldGraph = {}): number | null {
   const times: number[] = [];
   const quiet = quietEndsAt(now, prefs.quietHours);
   if (quiet !== null) times.push(quiet);
-  // A snoozed graph wakes early when it needs you or fails (same rule as the sidebar shelf).
-  const snooze = snoozeUntil ? Date.parse(snoozeUntil) : NaN;
-  if (Number.isFinite(snooze) && snooze > now && kind !== "needs-you" && kind !== "failed") times.push(snooze);
+  const snooze = snoozeHolds(now, snoozeUntil, g);
+  if (snooze !== null) times.push(snooze);
   return times.length ? Math.max(...times) : null;
 }
 
@@ -240,14 +259,29 @@ export function mergeQuietHours(q: QuietHours, patch: Partial<QuietHours>): Quie
   };
 }
 
-/** Merge a patch into the stored prefs; returns the resulting prefs. A `quietHours` patch replaces the whole window. */
+/**
+ * Merge a patch into the stored prefs; returns the resulting prefs. A `quietHours` patch replaces the whole window,
+ * except that an empty or invalid clock keeps the last valid time (a cleared time input must not silently disable it).
+ */
 export function setNotifyPrefs(patch: Partial<NotifyPrefs>): NotifyPrefs {
-  const next = { ...getNotifyPrefs(), ...patch };
+  const cur = getNotifyPrefs();
+  const next = { ...cur, ...patch };
+  if (patch.quietHours) {
+    const q = patch.quietHours;
+    next.quietHours = {
+      enabled: q.enabled ?? cur.quietHours.enabled,
+      start: parseClock(q.start) !== null ? q.start! : cur.quietHours.start,
+      end: parseClock(q.end) !== null ? q.end! : cur.quietHours.end,
+    };
+  }
   try {
     globalThis.localStorage?.setItem(PREFS_KEY, JSON.stringify(next));
   } catch {
     // storage unavailable: ignore
   }
+  // Turning quiet hours or notifications off must not leave events queued until the old window ends.
+  if (!next.enabled) held.length = 0;
+  else if (!next.quietHours.enabled) flushHeld();
   return next;
 }
 
@@ -282,9 +316,11 @@ export function disableNotifications(): void {
 
 // ---------- held notifications (quiet hours / snooze) ----------
 
-interface HeldNotify { ev: NotificationEvent; onClick: (key: string) => void; until: number }
+interface HeldNotify { ev: NotificationEvent; onClick: (key: string) => void; until: number; graph: HeldGraph }
 
 const held: HeldNotify[] = [];
+/** The latest snapshot per graph, so queued events are re-evaluated when a snooze is cleared or a graph wakes. */
+const latest = new Map<string, GraphSnapshot>();
 
 /** How many notifications are waiting for quiet hours or a snooze to end. */
 export function heldCount(): number {
@@ -292,9 +328,9 @@ export function heldCount(): number {
 }
 
 /** Queue an event until `until`; a repeat of the same event id replaces the queued one. */
-function hold(ev: NotificationEvent, onClick: (key: string) => void, until: number): void {
+function hold(ev: NotificationEvent, onClick: (key: string) => void, until: number, graph: HeldGraph): void {
   const i = held.findIndex((h) => h.ev.id === ev.id);
-  const entry = { ev, onClick, until };
+  const entry = { ev, onClick, until, graph };
   if (i >= 0) held[i] = entry;
   else held.push(entry);
 }
@@ -316,15 +352,24 @@ export function summarizeHeld(events: NotificationEvent[]): NotificationEvent | 
 
 /**
  * Show one summary for the held events whose hold has ended and drop them from the queue.
- * Returns how many were released. Other held events stay queued.
+ * Re-evaluates every queued event against the current prefs and snooze, so clearing a
+ * snooze or turning quiet hours off releases them right away. Returns how many were released.
  */
 export function flushHeld(now: number = Date.now()): number {
-  const due = held.filter((h) => h.until <= now);
-  if (!due.length) return 0;
-  for (const h of due) {
+  const prefs = getNotifyPrefs();
+  const due: HeldNotify[] = [];
+  for (const h of [...held]) {
+    const g = latest.get(h.ev.key);
+    const until = heldUntil(now, prefs, g ? g.snoozeUntil : h.graph.snoozeUntil, { ...h.graph, ...g, kind: h.ev.kind });
+    if (until !== null) {
+      h.until = until;
+      continue;
+    }
     const i = held.indexOf(h);
     if (i >= 0) held.splice(i, 1);
+    due.push(h);
   }
+  if (!due.length) return 0;
   const summary = summarizeHeld(due.map((h) => h.ev));
   if (summary) showNotification(summary, () => due[0]!.onClick(due[0]!.ev.key), { now });
   return due.length;
@@ -401,7 +446,7 @@ function pageIsActive(): boolean {
 export function showNotification(
   ev: NotificationEvent,
   onClick: (key: string) => void,
-  opts: { now?: number; snoozeUntil?: string | null } = {},
+  opts: { now?: number; graph?: HeldGraph } = {},
 ): boolean {
   try {
     const prefs = getNotifyPrefs();
@@ -409,9 +454,10 @@ export function showNotification(
     if (notifyPermission() !== "granted") return false;
     if (prefs.onlyWhenHidden && pageIsActive()) return false;
     const now = opts.now ?? Date.now();
-    const until = heldUntil(now, prefs, opts.snoozeUntil, ev.kind);
+    const graph = { ...opts.graph, kind: ev.kind };
+    const until = heldUntil(now, prefs, opts.graph?.snoozeUntil, graph);
     if (until !== null) {
-      hold(ev, onClick, until);
+      hold(ev, onClick, until, graph);
       return false;
     }
     const n = new Notification(ev.title, { body: ev.body, tag: ev.id });
@@ -469,6 +515,52 @@ export function claimEvent(id: string, now: number, sticky = false): boolean {
   return true;
 }
 
+/** Called when a run waited past the budget. Returns whether it was paused, so a failed pause can retry. */
+export type WaitBudgetHandler = (key: string) => void | boolean | Promise<boolean>;
+
+interface NotifierState {
+  /** Open needs-you items by `${graphKey}:${itemId}`, for the escalation ladder. */
+  pending: Map<string, PendingNotify>;
+  /** Graph key -> when it started waiting for the user. */
+  waitingSince: Map<string, number>;
+  /** Graphs already paused by the budget: no repeat until they stop needing the user. */
+  budgetFired: Set<string>;
+}
+
+const LADDER_KEY = "graphview:notify:ladder";
+
+/**
+ * The ladder state survives a reload and the Notifier remount (`key={pollKey}`); otherwise a
+ * waiting run could escape the budget, and every escalation would restart at level 0.
+ */
+function loadNotifierState(): NotifierState {
+  try {
+    const raw = globalThis.sessionStorage?.getItem(LADDER_KEY);
+    const p = raw
+      ? (JSON.parse(raw) as { pending?: Array<[string, PendingNotify]>; waitingSince?: Array<[string, number]>; budgetFired?: string[] })
+      : null;
+    return {
+      pending: new Map(p?.pending ?? []),
+      waitingSince: new Map(p?.waitingSince ?? []),
+      budgetFired: new Set(p?.budgetFired ?? []),
+    };
+  } catch {
+    return { pending: new Map(), waitingSince: new Map(), budgetFired: new Set() };
+  }
+}
+
+function saveNotifierState(s: NotifierState): void {
+  try {
+    globalThis.sessionStorage?.setItem(LADDER_KEY, JSON.stringify({
+      pending: [...s.pending],
+      waitingSince: [...s.waitingSince],
+      budgetFired: [...s.budgetFired],
+    }));
+  } catch {
+    // storage unavailable: the ladder just does not survive a reload
+  }
+}
+
 /**
  * Watches the snapshots and fires notifications for new events. The first call establishes the baseline (no notifications), so
  * only start passing real data once the first load has finished.
@@ -477,38 +569,41 @@ export function claimEvent(id: string, now: number, sticky = false): boolean {
  * snooze end, unanswered needs-you items are re-announced, and a run that waits past the waiting budget is
  * handed to `onWaitBudget` (App pauses it).
  */
-export function useNotifier(snapshots: GraphSnapshot[], onOpen: (key: string) => void, onWaitBudget?: (key: string) => void): void {
+export function useNotifier(snapshots: GraphSnapshot[], onOpen: (key: string) => void, onWaitBudget?: WaitBudgetHandler): void {
   const prev = useRef<Map<string, GraphSnapshot> | null>(null);
   const open = useRef(onOpen);
   open.current = onOpen;
   const budget = useRef(onWaitBudget);
   budget.current = onWaitBudget;
-  /** Open needs-you items by id, for the escalation ladder. */
-  const pending = useRef(new Map<string, PendingNotify>());
-  /** Graph key -> when it started waiting for the user. */
-  const waitingSince = useRef(new Map<string, number>());
-  /** Graphs already paused by the budget: no repeat until they stop needing the user. */
-  const budgetFired = useRef(new Set<string>());
+  const state = useRef<NotifierState | null>(null);
+  if (state.current === null) state.current = loadNotifierState();
+  const { pending, waitingSince, budgetFired } = state.current;
 
   useEffect(() => {
     const events = diffSnapshots(prev.current, snapshots);
     prev.current = new Map(snapshots.map((g) => [g.key, g]));
+    latest.clear();
+    for (const g of snapshots) latest.set(g.key, g);
     const now = Date.now();
     for (const ev of events) {
       if (!claimEvent(ev.id, now, ev.sticky)) continue;
-      const snoozeUntil = snapshots.find((g) => g.key === ev.key)?.snoozeUntil;
-      showNotification(ev, (k) => open.current(k), { now, snoozeUntil });
+      showNotification(ev, (k) => open.current(k), { now, graph: snapshots.find((g) => g.key === ev.key) });
     }
     // Track what still waits for the user: escalation entries and the waiting budget.
     for (const g of snapshots) {
-      if (g.needYou > 0) {
-        if (!waitingSince.current.has(g.key)) waitingSince.current.set(g.key, now);
+      // Only a running graph can be paused by the budget; a paused one must not consume it.
+      if (g.needYou > 0 && g.status === "running") {
+        if (!waitingSince.has(g.key)) waitingSince.set(g.key, now);
       } else {
-        waitingSince.current.delete(g.key);
-        budgetFired.current.delete(g.key);
+        waitingSince.delete(g.key);
+        budgetFired.delete(g.key);
       }
     }
-    reconcilePending(pending.current, snapshots, now);
+    reconcilePending(pending, snapshots, now);
+    saveNotifierState(state.current!);
+    return () => {
+      for (const g of snapshots) latest.delete(g.key);
+    };
   }, [snapshots]);
 
   useEffect(() => {
@@ -516,20 +611,33 @@ export function useNotifier(snapshots: GraphSnapshot[], onOpen: (key: string) =>
       const now = Date.now();
       flushHeld(now);
       const prefs = getNotifyPrefs();
-      for (const due of dueEscalations(pending.current, now, prefs.escalateAfterMin)) {
-        const p = pending.current.get(due.id);
+      for (const due of dueEscalations(pending, now, prefs.escalateAfterMin)) {
+        const p = pending.get(due.id);
         if (!p) continue;
         p.at = now;
         p.level = due.level;
-        showNotification(escalated(p.ev, due.level, prefs.escalateAfterMin), (k) => open.current(k));
+        showNotification(escalated(p.ev, due.level, prefs.escalateAfterMin), (k) => open.current(k), { now, graph: latest.get(p.ev.key) });
       }
       if (prefs.waitBudgetMin > 0) {
-        for (const [key, since] of waitingSince.current) {
-          if (budgetFired.current.has(key) || now - since < prefs.waitBudgetMin * 60_000) continue;
-          budgetFired.current.add(key);
-          budget.current?.(key);
+        for (const [key, since] of waitingSince) {
+          if (budgetFired.has(key) || now - since < prefs.waitBudgetMin * 60_000) continue;
+          budgetFired.add(key);
+          const paused = budget.current?.(key);
+          if (paused === false) budgetFired.delete(key);
+          else if (paused && typeof (paused as Promise<boolean>).then === "function") {
+            void (paused as Promise<boolean>).then((ok) => {
+              if (!ok) {
+                budgetFired.delete(key);
+                saveNotifierState(state.current!);
+              }
+            }, () => {
+              budgetFired.delete(key);
+              saveNotifierState(state.current!);
+            });
+          }
         }
       }
+      saveNotifierState(state.current!);
     };
     const timer = setInterval(tick, 60_000);
     return () => clearInterval(timer);

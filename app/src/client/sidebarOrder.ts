@@ -34,13 +34,20 @@ export function splitGraphs(list: GraphSummary[]) {
 }
 
 /**
+ * Whether a graph wakes a snooze early: it needs the user, has failed nodes, is running,
+ * or is invalid. Shared by the sidebar shelf and the notification hold rule.
+ */
+export function snoozeWakes(g: { status?: string; needYou?: number; failed?: number; invalid?: boolean }): boolean {
+  return !!g.invalid || (g.needYou ?? 0) > 0 || (g.failed ?? 0) > 0 || g.status === "running";
+}
+
+/**
  * Whether a snooze is currently in effect: wake time still in the future and nothing
  * needs the user right now. A graph that needs you, failed, or is running wakes early.
  */
 export function isSnoozedActive(g: GraphSummary, now: number = Date.now()): boolean {
   const until = g.snoozeUntil ? Date.parse(g.snoozeUntil) : NaN;
-  return Number.isFinite(until) && until > now
-    && !g.invalid && g.needYou <= 0 && (g.counts.failed ?? 0) === 0 && g.status !== "running";
+  return Number.isFinite(until) && until > now && !snoozeWakes({ ...g, failed: g.counts.failed ?? 0 });
 }
 
 /** Which sidebar shelf a graph belongs to. Settled wins over snooze and pin. */

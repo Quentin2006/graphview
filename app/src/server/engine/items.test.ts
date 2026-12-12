@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildItems, createItemBuildState, diffItems, SYSTEM_TURN, takeNewEntries, type EntryLike } from "./items.ts";
+import { buildItems, createItemBuildState, diffItems, EXTERNAL_TURN, STEER_PREFIX, SYSTEM_TURN, takeNewEntries, type EntryLike } from "./items.ts";
 
 const entry = (id: number, kind: string, model?: any[], data?: unknown): EntryLike =>
   ({ id, kind, ...(model ? { model } : {}), ...(data === undefined ? {} : { data }) });
@@ -21,6 +21,17 @@ describe("incremental item building", () => {
     const incremental = buildItems(entries.slice(4), live, inbox, state);
 
     expect(incremental).toEqual(buildItems(entries, live, inbox));
+  });
+
+  it("shows external (PR babysitter) entries as system items, never as user steering", () => {
+    const items = buildItems([
+      entry(1, EXTERNAL_TURN, [{ role: "user", content: "[PR babysitter] New feedback on graph PR #42:\n\n- Comment by @a: hi" }]),
+      entry(2, "app.user", [{ role: "user", content: `${STEER_PREFIX}please use tabs` }]),
+    ], undefined);
+    expect(items).toEqual([
+      { id: "e1", kind: "sys", text: "[PR babysitter] New feedback on graph PR #42:\n\n- Comment by @a: hi" },
+      { id: "e2", kind: "user", text: "please use tabs" },
+    ]);
   });
 
   it("keeps the live answer out of the durable state", () => {

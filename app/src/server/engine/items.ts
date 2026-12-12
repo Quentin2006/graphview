@@ -22,6 +22,12 @@ export const USER_WITH_IMAGES = "app.user";
  */
 export const SYSTEM_TURN = "app.system";
 
+/**
+ * Kind of an external-evidence entry (PR babysitter feedback). The model sees the text, but it is
+ * NOT a user message: no `[User steering message]` prefix, and the chat shows it as a system item.
+ */
+export const EXTERNAL_TURN = "app.external";
+
 /** A short text for the image parts of a message, so a tool result that is only an image still shows something. */
 const imageNote = (content: unknown): string => {
   if (!Array.isArray(content)) return "";
@@ -238,6 +244,8 @@ export function buildItems(entries: readonly EntryLike[], live: any, inbox?: Inb
     if (e.kind === SYSTEM_TURN) continue;
     if (e.kind === "app.note") {
       items.push({ id: `e${e.id}`, kind: "sys", text: textOf(m?.content).replace(/^\[Graphview\]\s*/, "") });
+    } else if (e.kind === EXTERNAL_TURN) {
+      items.push({ id: `e${e.id}`, kind: "sys", text: textOf(m?.content) });
     } else if (m?.role === "user") {
       const images = imagesOf(e.data);
       const q = userToken(e.data);

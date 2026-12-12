@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cpSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -92,6 +92,71 @@ describe("TokenStore", () => {
 });
 
 describe("v1 auth", () => {
+  it("authenticates the digest, applies token project allowlists, and uses the cached run view", async () => {
+    const run = {
+      runView: async () => { throw new Error("digest must not use uncached runView"); },
+      sidebarView: async () => ({
+        status: "done", startedAt: "2026-01-01T00:00:00.000Z", finishedAt: "2026-01-01T01:00:00.000Z",
+        nodes: {}, inbox: [],
+      }),
+    };
+    const app = mount({ engine: { run } as any });
+    process.env.GRAPHVIEW_REQUIRE_API_TOKEN = "1";
+    expect((await app.request("/api/v1/digest?since=2025-12-31T00:00:00.000Z")).status).toBe(401);
+    // The UI path is the legacy family like every other UI call: headerless, even with token-required on.
+    const uiResponse = await app.request("/api/digest?since=2025-12-31T00:00:00.000Z");
+    expect(uiResponse.status).toBe(200);
+    expect((await uiResponse.json()).events.filter((event: { kind: string }) => event.kind === "run-completed")).toHaveLength(2);
+
+    const denied = await store.create({ name: "none", scopes: ["read"], projects: [] });
+    const deniedResponse = await app.request("/api/v1/digest?since=2025-12-31T00:00:00.000Z", { headers: bearer(denied.token) });
+    expect(deniedResponse.status).toBe(200);
+    expect((await deniedResponse.json()).events).toEqual([]);
+
+    const allowed = await store.create({ name: "one project", scopes: ["read"], projects: [pid()] });
+    const allowedResponse = await app.request("/api/v1/digest?since=2025-12-31T00:00:00.000Z", { headers: bearer(allowed.token) });
+    expect(allowedResponse.status).toBe(200);
+    expect((await allowedResponse.json()).events.filter((event: { kind: string }) => event.kind === "run-completed")).toHaveLength(2);
+  });
+
+  it("serves the UI digest headerless under token-required mode, like other legacy UI routes", async () => {
+    const run = {
+      sidebarView: async () => ({
+        status: "done", startedAt: "2026-01-01T00:00:00.000Z", finishedAt: "2026-01-01T01:00:00.000Z",
+        nodes: {}, inbox: [],
+      }),
+    };
+    const app = mount({ engine: { run } as any });
+    process.env.GRAPHVIEW_REQUIRE_API_TOKEN = "1";
+    const res = await app.request("/api/digest?since=2025-12-31T00:00:00.000Z");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.events.filter((event: { kind: string }) => event.kind === "run-completed")).toHaveLength(2);
+    // Event ids are keyed by project id, not name.
+    expect(body.events.every((event: { id: string }) => event.id.startsWith(`${pid()}/`))).toBe(true);
+    // The v1 route stays token-gated in the same mode.
+    expect((await app.request("/api/v1/digest?since=2025-12-31T00:00:00.000Z")).status).toBe(401);
+  });
+
+  it("digest never creates an engine: it only reads already-loaded ones", async () => {
+    const get = vi.fn(async () => { throw new Error("digest must not create engines"); });
+    const projects = {
+      list: async () => [{ id: pid(), name: "proj", path: dir, isDefault: true, missing: false }],
+      get,
+      peek: async () => null, // nothing loaded yet
+      add: async () => ({ ok: false as const, status: 400 as const, error: "nope" }),
+      remove: async () => ({ ok: false as const, status: 404 as const, error: "nope" }),
+      close: async () => {},
+    };
+    const app = mount({ projects: projects as any });
+    for (const path of ["/api/digest", "/api/v1/digest"]) {
+      const res = await app.request(`${path}?since=2025-12-31T00:00:00.000Z`);
+      expect(res.status).toBe(200);
+      expect((await res.json()).events).toEqual([]);
+    }
+    expect(get).not.toHaveBeenCalled();
+  });
+
   it("serves health publicly", async () => {
     const res = await mount().request("/api/v1/health");
     expect(res.status).toBe(200);

@@ -41,6 +41,8 @@ export type RemoveResult = { ok: true } | { ok: false; status: 404 | 409; error:
 export interface Projects {
   list(): Promise<ProjectSummary[]>;
   get(id: string): Promise<ProjectHandle | null>;
+  /** The handle only when the engine was already created; never creates one. */
+  peek(id: string): Promise<ProjectHandle | null>;
   add(path: string): Promise<AddResult>;
   remove(id: string): Promise<RemoveResult>;
   close(): Promise<void>;
@@ -153,6 +155,16 @@ export function createProjects(opts: ProjectsOptions): Projects {
     return { summary, projectDir: found.path, engine: await pending };
   };
 
+  const peek = async (id: string): Promise<ProjectHandle | null> => {
+    const pending = engines.get(id);
+    if (!pending) return null;
+    const found = await pathOf(id);
+    if (!found) return null;
+    const summary = await summarize(found.path, found.isDefault);
+    if (summary.missing) return null;
+    return { summary, projectDir: found.path, engine: await pending };
+  };
+
   const add = (path: string): Promise<AddResult> => serial(async () => {
     if (typeof path !== "string" || !isAbsolute(path)) return { ok: false, status: 400, error: "path must be absolute" };
     let real: string;
@@ -194,5 +206,5 @@ export function createProjects(opts: ProjectsOptions): Projects {
     await Promise.all([...engines.keys()].map(closeEngine));
   };
 
-  return { list, get, add, remove, close };
+  return { list, get, peek, add, remove, close };
 }

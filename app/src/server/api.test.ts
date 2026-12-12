@@ -26,6 +26,22 @@ const put = (name: string, body: unknown) =>
   app.request(`/api/graphs/${name}`, { method: "PUT", body: JSON.stringify(body), headers: { "content-type": "application/json" } });
 
 describe("API", () => {
+  it("serves a windowed cross-project digest and rejects invalid windows", async () => {
+    const completed = "2026-12-11T08:30:00.000Z";
+    app = createApp({ projectDir: dir, engine: { run: { runView: async () => ({
+      status: "done", startedAt: completed, finishedAt: completed,
+      nodes: { build: { status: "done", kind: "agent", conversationId: null, finishedAt: completed } },
+      inbox: [{ id: "question-1", kind: "question", node: "build", conversationId: 1, taskId: 2, text: "Approve?" }],
+    }) } } as any });
+    const response = await get(`/api/v1/digest?since=${encodeURIComponent("2026-12-11T08:00:00.000Z")}&until=${encodeURIComponent("2026-12-11T09:00:00.000Z")}`);
+    expect(response.status).toBe(200);
+    const kinds = (await response.json()).events.map((event: any) => event.kind);
+    expect(kinds.filter((kind: string) => kind === "node-finished")).toHaveLength(2);
+    expect(kinds.filter((kind: string) => kind === "run-completed")).toHaveLength(2);
+    expect(kinds.filter((kind: string) => kind === "question")).toHaveLength(2);
+    expect((await get("/api/v1/digest?since=nope")).status).toBe(400);
+  });
+
   it("lists the project's graphs in a simple switcher", async () => {
     const list = await (await get("/api/graphs")).json();
     expect(list.map((g: any) => g.name)).toEqual(["add-dark-mode", "recipe-app-v1"]);

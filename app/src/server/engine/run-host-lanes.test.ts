@@ -234,6 +234,22 @@ describe("host-lane engine", () => {
     expect(log).toMatch(/g\/b/);
   }, 90_000);
 
+  it("refuses to start a host-isolated subgraph child whose subgraph default runtime is external", async () => {
+    const child: Graph = {
+      name: "child", goal: "runtime", version: 1, defaultRuntime: "codex",
+      nodes: [hostNode("leaf", "WRITE a.txt|A; SUBMIT", ["a.txt"])], edges: [],
+    };
+    const sub: GraphNode = {
+      id: "sub", title: "Sub", prompt: "", input: { files: [] }, output: { files: ["a.txt"], summary: true },
+      kind: "subgraph", subgraph: { graph: child, exits: [{ node: "leaf" }] },
+    };
+    await setup({ name: "g", goal: "runtime", version: 1, edges: [], nodes: [sub] });
+    const started = await post("/api/graphs/g/run");
+    expect(started.status).toBe(409);
+    expect(started.body.errors.join(" ")).toMatch(/external runtime with host isolation/);
+    expect(await view("g")).toBeNull(); // nothing started
+  }, 90_000);
+
   it("refuses to start a host-isolated node when the settings default runtime is external", async () => {
     await setup({ name: "g", goal: "runtime", version: 1, edges: [], nodes: [hostNode("a", "WRITE a.txt|A; SUBMIT", ["a.txt"])] });
     // The graph declares no runtime, so only the settings default makes it external.

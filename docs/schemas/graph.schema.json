@@ -10,6 +10,10 @@
     "goal": { "type": "string" },
     "version": { "type": "integer", "minimum": 1 },
     "defaultModel": { "type": "string" },
+    "defaultRuntime": {
+      "enum": ["pi", "claude-code", "codex", "opencode", "pi-cli"],
+      "description": "Default agent runtime for this graph. Effective runtime is node -> graph -> settings -> pi; external runtimes require container isolation."
+    },
     "parallelCap": false,
     "extensions": {
       "type": "array",
@@ -30,6 +34,10 @@
         "input": { "$ref": "#/$defs/input" },
         "output": { "$ref": "#/$defs/output" },
         "model": { "type": "string" },
+        "runtime": {
+          "enum": ["pi", "claude-code", "codex", "opencode", "pi-cli"],
+          "description": "Agent nodes only. External runtimes require container isolation."
+        },
         "kind": {
           "anyOf": [
             { "enum": ["agent", "condition", "join", "milestone", "subgraph"] },
@@ -81,14 +89,14 @@
                 ]
               }
             },
-            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["skills"] }, { "required": ["subgraph"] }] }
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["isolation"] }, { "required": ["runtime"] }, { "required": ["mounts"] }, { "required": ["skills"] }, { "required": ["subgraph"] }] }
           }
         },
         {
           "if": { "properties": { "kind": { "const": "join" } }, "required": ["kind"] },
           "then": {
             "description": "join is optional here, matching validate.ts: when omitted the runtime defaults to {\"mode\":\"merge-all\"}. When present it must satisfy joinSpec.",
-            "not": { "anyOf": [{ "required": ["condition"] }, { "required": ["isolation"] }, { "required": ["subgraph"] }] }
+            "not": { "anyOf": [{ "required": ["condition"] }, { "required": ["isolation"] }, { "required": ["runtime"] }, { "required": ["subgraph"] }] }
           }
         },
         {
@@ -97,7 +105,7 @@
             "properties": {
               "output": { "type": "object", "required": ["files", "summary"], "properties": { "files": { "const": [] } } }
             },
-            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["skills"] }, { "required": ["subgraph"] }] }
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["runtime"] }, { "required": ["mounts"] }, { "required": ["skills"] }, { "required": ["subgraph"] }] }
           }
         },
         {
@@ -107,7 +115,7 @@
             "properties": {
               "output": { "allOf": [{ "properties": { "check": { "type": "null", "description": "Validator forbids a non-null check on subgraph nodes." } } }] }
             },
-            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["skills"] }] }
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["runtime"] }, { "required": ["mounts"] }, { "required": ["skills"] }] }
           }
         }
       ]

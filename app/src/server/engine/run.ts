@@ -5553,7 +5553,8 @@ Do the work now.`;
         const unsafe = unsafeGraphMount(graphForGit);
         if (unsafe) return { ok: false, error: `This graph declares an unsafe mount (${unsafe}); fix it in the graph before running.` };
         // The settings default is part of the effective runtime, so a graph saved before it changed must not start on the host.
-        const externalOnHost = hostExternalRuntime(graphForGit, settingsProvider().defaultNodeRuntime);
+        // Runtime checks must see subgraph children: flatten first, so their inherited runtimes are materialised.
+        const externalOnHost = hostExternalRuntime(flattenGraph(graphForGit).graph, settingsProvider().defaultNodeRuntime);
         if (externalOnHost) return { ok: false, error: `Node "${externalOnHost}" would run an external runtime with host isolation. External runtimes require container isolation: set the node's runtime to Pi or its isolation to container, then start again.` };
         if (legacyHostTests()) {
           // Historical test mode: plain folders without git, no containers, no setup.

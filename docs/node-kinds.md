@@ -7,7 +7,7 @@
 ### Graph root
 
 ```jsonc
-{ "name": string, "goal": string, "version": integer, "defaultModel": string?, "nodes": Node[], "edges": Edge[] }
+{ "name": string, "goal": string, "version": integer, "defaultModel": string?, "defaultRuntime": string?, "nodes": Node[], "edges": Edge[] }
 ```
 
 A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate.ts` ships at [`docs/schemas/graph.schema.json`](schemas/graph.schema.json). Paste `"$schema": "../../docs/schemas/graph.schema.json"` (relative to `.graph/<name>/graph.json`) at the top of a hand-edited `graph.json` for editor autocomplete; the app ignores the extra field — `checkShape` rejects unknown fields only inside mounts, conditions and routes, and there is no egress/network field on nodes or edges. Graph-wide rules (cycles, fork/join closure, upstream-produced inputs, overlapping parallel outputs, route/edge matching) are not expressible in JSON Schema and remain `validateGraph`'s job.
@@ -25,6 +25,7 @@ A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate
 | `output.check` | string \| null | no | Shell command run before `submit_output` accepts result |
 | `kind` | `"agent"\|"condition"\|"join"\|"milestone"\|"subgraph"` | no | Default `"agent"` when omitted |
 | `model` | string | no | Per-node model override; falls back to graph then engine default |
+| `runtime` | `"pi"\|"claude-code"\|"codex"\|"opencode"\|"pi-cli"` | no | **Agent nodes only**; effective runtime is node → graph (`defaultRuntime`) → settings → `pi`. External runtimes require container isolation |
 | `join` | JoinSpec | cond. yes | Required on join nodes |
 | `condition` | ConditionSpec | cond. yes | Required on condition nodes |
 | `skills` | `string[]` | no | Extra skill slugs for this node's conversation |
@@ -35,7 +36,7 @@ A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate
 
 #### Isolation and mounts (agent / join only)
 
-`isolation` is rejected on every kind except `agent`. `mounts` is rejected on every kind except `agent` and `join`. A `NodeMount` is exactly:
+`isolation` is rejected on every kind except `agent`. `runtime` is also agent-only, and an external runtime (anything but `pi`) is rejected with `isolation: "host"`. `mounts` is rejected on every kind except `agent` and `join`. A `NodeMount` is exactly:
 
 ```jsonc
 { "path": string, "mode": "ro" | "rw", "why": string }

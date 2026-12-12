@@ -116,6 +116,24 @@ describe("flattenGraph", () => {
     expect(flat.graph.nodes[0]!.model).toBe("child-model");
   });
 
+  it("materialises the child's defaultRuntime on agent nodes without one", () => {
+    const child: Graph = { ...graph([node("leaf", [], ["x.md"])]), defaultRuntime: "codex" };
+    const flat = flattenGraph(graph([sg("sub", child, ["leaf"])]));
+    expect(flat.graph.nodes[0]!.runtime).toBe("codex");
+  });
+
+  it("validates host isolation against a defaultRuntime inherited through nested subgraphs", () => {
+    const leaf: GraphNode = { ...node("leaf", [], ["x.md"]), isolation: "host" };
+    const mid: Graph = {
+      ...graph([sg("inner", graph([leaf]), ["leaf"], { output: { files: ["x.md"], summary: true } })]),
+      defaultRuntime: "codex",
+    };
+    const root = graph([sg("sub", mid, ["inner"], { output: { files: ["x.md"], summary: true } })]);
+    const r = validateGraph(root);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.errors.join("\n")).toMatch(/external runtimes require container isolation/);
+  });
+
   it("remaps flattened validation errors back to the subgraph path", () => {
     const child = graph(
       [node("e", [], ["e.md"]), node("b", ["c.md"], ["b.md"]), node("c", [], ["c.md"]), node("x", ["b.md", "c.md"], ["x.md"])],

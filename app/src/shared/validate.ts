@@ -973,6 +973,8 @@ export function flattenGraph(g: Graph): FlattenedGraph {
       const child = flattenInto(spec.graph, id + "--", depth + 1);
       if (spec.graph.defaultModel !== undefined)
         for (const cn of child.graph.nodes) cn.model ??= spec.graph.defaultModel;
+      if (spec.graph.defaultRuntime !== undefined)
+        for (const cn of child.graph.nodes) if (nodeKind(cn) === "agent") cn.runtime ??= spec.graph.defaultRuntime;
       nodes.push(...child.graph.nodes);
       internal.push(...child.graph.edges);
       // A loop's back edge is not a reason to call its target "not an entry".

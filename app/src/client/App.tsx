@@ -1622,7 +1622,7 @@ export function App() {
         failedRows.push(row("failed", why.slice(0, 120)));
       } else if (attention[n.id] || isHeldStatus(st)) {
         const it = inbox.find((i) => i.node === n.id && i.kind !== "failed");
-        const prefix = it && it.kind === "held" ? (it.reason === "graph PR merge" ? "Held merge: " : "Held command: ") : "";
+        const prefix = it && it.kind === "held" ? (it.reason === "graph PR merge" ? "Held merge: " : it.reason === "protected paths" ? "Held files: " : "Held command: ") : "";
         attentionRows.push(row("attention", it ? prefix + it.text.slice(0, 120) : ST[st]?.label ?? ""));
       } else if (st === "running") runningRows.push(row("running", ""));
       else if (st === "done") doneRows.push(row("done", ""));

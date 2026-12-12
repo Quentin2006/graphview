@@ -14,6 +14,7 @@ import {
 import { createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-durable/tools";
 import picomatch from "picomatch";
 import { OutputTail } from "./outputtail.ts";
+import { loadProtectedPaths, protectedHits } from "./protected-paths.ts";
 import { runSettings } from "./settings.ts";
 import { GlobalScheduler, type LeaseKey } from "./scheduler.ts";
 import {
@@ -3239,6 +3240,97 @@ export function createRunEngine(opts: RunEngineOptions): {
     return publishLaneHead(name, nodeId, rec);
   }
 
+  const PROTECTED_DIFF_MAX = 16_000;
+
+  /** Repo-relative paths in `git status --porcelain=v1 -z` output, both sides of a rename/copy. */
+  function statusPaths(out: string): string[] {
+    const parts = out.split("\0");
+    const paths: string[] = [];
+    for (let i = 0; i < parts.length; i++) {
+      const entry = parts[i];
+      if (!entry || entry.length < 4) continue;
+      const xy = entry.slice(0, 2);
+      paths.push(entry.slice(3));
+      if (xy.includes("R") || xy.includes("C")) {
+        const from = parts[++i];
+        if (from) paths.push(from);
+      }
+    }
+    return [...new Set(paths)];
+  }
+
+  /** Repo-relative paths in `git diff --name-only -z --no-renames` output (both sides of a rename). */
+  const diffPaths = (out: string): string[] => out.split("\0").filter(Boolean);
+
+  /**
+   * The commit a node's lane changes are measured from: the attempt's start checkpoint when there is
+   * one (container lanes, taken after inputs were merged), else the merge-base with the graph branch
+   * (only this node's unpublished work), else the graph start / base commit. Null when unknown: then
+   * only the worktree status is inspected.
+   */
+  async function protectedBase(name: string, rec: NodeRunRec): Promise<string | null> {
+    const dir = rec.workspaceDir ?? projectDir;
+    if (rec.checkpointStartSha && await tip(rec.checkpointStartSha, dir)) return rec.checkpointStartSha;
+    const branch = headRef(graphBranchOf(name));
+    if (await tip(branch, dir)) {
+      const mb = await gitRunner(["merge-base", "HEAD", branch], dir, undefined, { lane: true });
+      if (mb.ok && mb.stdout.trim()) return mb.stdout.trim();
+    }
+    const doc = await readRun(name);
+    for (const c of [doc?.graphStart, doc?.baseCommit]) if (c && await tip(c, dir)) return c;
+    return null;
+  }
+
+  /** A capped diff of just `files`: tracked changes against HEAD plus new-file diffs for untracked ones. */
+  async function protectedDiff(dir: string, files: string[], base?: string | null): Promise<string> {
+    const parts: string[] = [];
+    // Against the node's base: committed and uncommitted changes alike, both sides of renames.
+    // A deleted file shows as a deletion; a renamed one as its old and new content.
+    if (base) {
+      const ranged = await gitRunner(["diff", base, "--no-color", "--no-renames", "--", ...files], dir, undefined, { lane: true });
+      if (ranged.ok) parts.push(ranged.stdout);
+    }
+    const tracked = await gitRunner(["diff", "HEAD", "--no-color", "--", ...files], dir, undefined, { lane: true });
+    if (tracked.ok) parts.push(tracked.stdout);
+    else {
+      // No HEAD yet (a fresh repo): show what is staged and what is still in the worktree.
+      const cached = await gitRunner(["diff", "--cached", "--no-color", "--", ...files], dir, undefined, { lane: true });
+      if (cached.ok) parts.push(cached.stdout);
+      const unstaged = await gitRunner(["diff", "--no-color", "--", ...files], dir, undefined, { lane: true });
+      if (unstaged.ok) parts.push(unstaged.stdout);
+    }
+    const untracked = await gitRunner(["ls-files", "--others", "--exclude-standard", "-z", "--", ...files], dir, undefined, { lane: true });
+    if (untracked.ok) {
+      for (const path of untracked.stdout.split("\0").filter(Boolean)) {
+        // --no-index exits 1 when the files differ, which is the expected case here.
+        const d = await gitRunner(["diff", "--no-index", "--no-color", "--", "/dev/null", path], dir, undefined, { lane: true });
+        if (d.stdout) parts.push(d.stdout);
+      }
+    }
+    const text = [...new Set(parts.filter(Boolean))].join("");
+    return text.length > PROTECTED_DIFF_MAX ? `${text.slice(0, PROTECTED_DIFF_MAX)}\n… (diff truncated)` : text || "(no textual diff)";
+  }
+
+  /** The changed paths in `dir` since `base` (committed + uncommitted, renames/deletes included) that the
+   *  project protects, with their diff; null when nothing is protected. */
+  async function protectedChanges(dir: string, base?: string | null): Promise<{ files: string[]; diff: string } | null> {
+    const inside = await gitRunner(["rev-parse", "--is-inside-work-tree"], dir, undefined, { lane: true });
+    if (!inside.ok || inside.stdout.trim() !== "true") return null;
+    const status = await gitRunner(["status", "--porcelain=v1", "-z", "--untracked-files=all"], dir, undefined, { lane: true });
+    // shortcut: a broken lane git skips the hold; upgrade if lane git errors become common
+    if (!status.ok) return null;
+    const paths = new Set(statusPaths(status.stdout));
+    if (base) {
+      const ranged = await gitRunner(["diff", "--name-only", "-z", "--no-renames", base], dir, undefined, { lane: true });
+      // A git that cannot diff from the base must not silently fall back to the status-only blind spot.
+      if (!ranged.ok) return null;
+      for (const p of diffPaths(ranged.stdout)) paths.add(p);
+    }
+    const files = protectedHits([...paths], await loadProtectedPaths(projectDir));
+    if (!files.length) return null;
+    return { files, diff: await protectedDiff(dir, files, base) };
+  }
+
   /** Always publish HEAD, including commits the agent made before submitting a clean tree. `force`
    *  merges even when the node has outgoing edges: a condition whose chosen route (or failure) leaves
    *  no live edge never hands its lane to a child, so the lane is terminal and must reach the graph branch. */
@@ -3367,7 +3459,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     raiseNode, wakeRun, fireLifecycleHook, reuseConversation, lockFor, activeChecks, trackCheck, requestedNodeAborts,
     execForNode, runShell, runCheckInContainer, runMilestoneCheck, runMilestoneCheckOnHost, checkFailure,
     seedCheckDeps, checkGateSuffix,
-    afterNodeAccepted, validateOutputs, mergeGraphHead, milestoneRefs, movedBase, graphPrInfo,
+    afterNodeAccepted, protectedBase, protectedChanges, validateOutputs, mergeGraphHead, milestoneRefs, movedBase, graphPrInfo,
     completeMilestone: async (name, nodeId, rec, refs, summary, mergedSha) => {
       const r = await completeMilestone(name, nodeId, rec, refs, summary, mergedSha);
       return { text: r.output[0]!.text };

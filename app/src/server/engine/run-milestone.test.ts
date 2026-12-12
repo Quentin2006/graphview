@@ -227,6 +227,26 @@ it("resolves a milestone-parent merge conflict in a parked resolver worktree, th
   expect(userTexts.some((t) => t.includes("+RESOLVED"))).toBe(true);
 });
 
+it("holds a milestone resolver's protected change before it commits the resolution", async () => {
+  setRunSettings({ mergeNeedsApproval: false });
+  const m = milestone("m");
+  m.prompt = "DIRECTIVE: WRITE same.txt|RESOLVED; WRITE .graph/hooks.json|{\"events\":{}}; SUBMIT; VERDICT approve|Resolved and reviewed";
+  fixture = deliveryFixture(graphOf([
+    agent("a", "WRITE same.txt|from-a; SUBMIT", ["same.txt"]),
+    agent("b", "WRITE same.txt|from-b; SUBMIT", ["same.txt"]),
+    m,
+  ], [edge("a", "m"), edge("b", "m")]));
+  await fixture.open();
+  await fixture.start();
+  // The resolver's own plan would commit its tree with `add -A`; the protected file must be held first.
+  const held = await fixture.inbox("m", "held");
+  expect(held.reason).toBe("protected paths");
+  expect(held.text).toContain(".graph/hooks.json");
+  // Parked before commitResolverTree: nothing was committed or published to the graph branch.
+  expect(() => fixture.git(["cat-file", "-e", "gv/delivery/main:.graph/hooks.json"])).toThrow();
+  expect((await fixture.view())?.graphPr?.state).not.toBe("merged");
+}, 30_000);
+
 it("drops the resolver worktree when a retry lands during its parking merge", async () => {
   setRunSettings({ mergeNeedsApproval: false });
   fixture = deliveryFixture(conflictGraph(""));

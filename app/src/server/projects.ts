@@ -1,7 +1,9 @@
 // Registry of the projects this server can serve, plus one lazily created engine per project.
 // The default project is always present and never persisted; extra ones live in <configDir>/projects.json.
-import { realpath, stat, mkdir } from "node:fs/promises";
+import { realpath, stat, lstat, mkdir, writeFile, rm } from "node:fs/promises";
 import { basename, isAbsolute, join, resolve } from "node:path";
+import { execFile as execFileCb } from "node:child_process";
+import { promisify } from "node:util";
 import type { Models } from "@earendil-works/pi-ai";
 import type { SettingsService } from "./engine/settings.ts";
 import type { ProjectSummary } from "../shared/projects.ts";
@@ -31,11 +33,30 @@ export interface ProjectHandle { summary: ProjectSummary; projectDir: string; en
 
 export type AddResult = { ok: true; project: ProjectSummary } | { ok: false; status: 400 | 409; error: string };
 export type RemoveResult = { ok: true } | { ok: false; status: 404 | 409; error: string };
+export type BootstrapResult = { ok: true; project: ProjectSummary } | { ok: false; status: 400 | 409; error: string };
+
+const execFile = promisify(execFileCb);
+
+/** Accept HTTPS, SSH (URL or SCP syntax), and absolute local repository paths. */
+export function validGitSource(value: string): boolean {
+  if (!value || value.startsWith("-") || /[\0\r\n]/.test(value)) return false;
+  if (isAbsolute(value)) return true;
+  if (/^(?:ext|file|git|http|ftp)::/i.test(value)) return false;
+  try {
+    const parsed = new URL(value);
+    return (parsed.protocol === "https:" || parsed.protocol === "ssh:") && !!parsed.hostname && (parsed.protocol === "ssh:" || !parsed.username) && !parsed.password;
+  } catch {
+    return /^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[A-Za-z0-9_./~][^\s:\r\n]*$/.test(value);
+  }
+}
 
 export interface Projects {
   list(): Promise<ProjectSummary[]>;
   get(id: string): Promise<ProjectHandle | null>;
   add(path: string): Promise<AddResult>;
+  create(parent: string, name: string, starter?: boolean): Promise<BootstrapResult>;
+  clone(source: string, parent: string, name: string): Promise<BootstrapResult>;
+  setDefault(id: string): Promise<{ ok: true } | { ok: false; status: 400 | 404; error: string }>;
   remove(id: string): Promise<RemoveResult>;
   close(): Promise<void>;
 }
@@ -49,7 +70,7 @@ const isDir = async (p: string): Promise<boolean> => {
 export function createProjects(opts: ProjectsOptions): Projects {
   const log = (m: string) => console.log(`[graphview] ${m}`);
   const defaultDir = resolve(opts.defaultProjectDir);
-  const defaultId = projectId(defaultDir);
+  let defaultId = projectId(defaultDir);
   const skills = opts.skills ?? new SkillStore();
   const library = opts.library ?? new LibraryStore();
   const makeEngine = opts.makeEngine ?? ((projectDir: string) =>
@@ -84,13 +105,17 @@ export function createProjects(opts: ProjectsOptions): Projects {
     if (extras) return extras;
     const map = new Map<string, string>();
     try {
-      const file = await readJson<{ projects?: unknown }>(registryPath());
+      const file = await readJson<{ projects?: unknown; defaultProject?: unknown }>(registryPath());
       if (file && Array.isArray(file.projects)) {
         for (const p of file.projects) {
           if (typeof p !== "string" || !isAbsolute(p)) continue;
           const id = projectId(p);
-          if (id !== defaultId && !map.has(id)) map.set(id, p);
+          if (id !== projectId(defaultDir) && !map.has(id)) map.set(id, p);
         }
+      }
+      if (typeof file?.defaultProject === "string" && isAbsolute(file.defaultProject)) {
+        const savedDefaultId = projectId(file.defaultProject);
+        if (savedDefaultId === projectId(defaultDir) || map.has(savedDefaultId)) defaultId = savedDefaultId;
       }
     } catch {} // corrupt file: start empty
     return (extras = map);
@@ -98,11 +123,12 @@ export function createProjects(opts: ProjectsOptions): Projects {
 
   const save = async (map: Map<string, string>) => {
     await mkdir(configDir(), { recursive: true });
-    await writeAtomic(registryPath(), JSON.stringify({ projects: [...map.values()] }, null, 2) + "\n");
+    const defaultProject = defaultId === projectId(defaultDir) ? undefined : map.get(defaultId);
+    await writeAtomic(registryPath(), JSON.stringify({ projects: [...map.values()], ...(defaultProject ? { defaultProject } : {}) }, null, 2) + "\n");
   };
 
-  const summarize = async (path: string, isDefault: boolean): Promise<ProjectSummary> => ({
-    id: isDefault ? defaultId : projectId(path), name: basename(path), path, isDefault, missing: !(await isDir(path)),
+  const summarize = async (path: string, _isDefault: boolean): Promise<ProjectSummary> => ({
+    id: projectId(path), name: basename(path), path, isDefault: projectId(path) === defaultId, missing: !(await isDir(path)),
   });
 
   const list = async (): Promise<ProjectSummary[]> => {
@@ -111,8 +137,9 @@ export function createProjects(opts: ProjectsOptions): Projects {
   };
 
   const pathOf = async (id: string): Promise<{ path: string; isDefault: boolean } | null> => {
-    if (id === defaultId) return { path: defaultDir, isDefault: true };
-    const p = (await load()).get(id);
+    const map = await load();
+    if (id === projectId(defaultDir)) return { path: defaultDir, isDefault: id === defaultId };
+    const p = map.get(id);
     return p ? { path: p, isDefault: false } : null;
   };
 
@@ -141,11 +168,65 @@ export function createProjects(opts: ProjectsOptions): Projects {
     if (!(await isDir(real))) return { ok: false, status: 400, error: "path is not a directory" };
     const map = await load();
     const id = projectId(real);
-    if (id === defaultId || map.has(id)) return { ok: false, status: 409, error: "project is already added" };
+    if (id === projectId(defaultDir) || map.has(id)) return { ok: false, status: 409, error: "project is already added" };
     const next = new Map(map).set(id, real);
     await save(next);
     extras = next;
     return { ok: true, project: await summarize(real, false) };
+  });
+
+  const targetFor = async (parent: string, name: string): Promise<string | null> => {
+    if (typeof parent !== "string" || !isAbsolute(parent) || typeof name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._ -]{0,79}$/.test(name) || name === "." || name === "..") return null;
+    const realParent = await realpath(parent).catch(() => null);
+    return realParent && await isDir(realParent) ? join(realParent, name) : null;
+  };
+
+  const targetExists = async (path: string) => await lstat(path).then(() => true, () => false);
+
+  const create = async (parent: string, name: string, starter = true): Promise<BootstrapResult> => {
+    const target = await targetFor(parent, name);
+    if (!target) return { ok: false, status: 400, error: "choose an existing parent folder and a valid project name" };
+    if (await targetExists(target)) return { ok: false, status: 409, error: "the project folder already exists" };
+    try {
+      await mkdir(target);
+      await execFile("git", ["init", "--", target], { timeout: 30_000 });
+      if (starter) {
+        await writeFile(join(target, "README.md"), `# ${name}\n`, { flag: "wx" });
+        await writeFile(join(target, ".gitignore"), "\n", { flag: "wx" });
+      }
+      const added = await add(target);
+      if (!added.ok) throw new Error(added.error);
+      return { ok: true, project: added.project };
+    } catch (e) {
+      await rm(target, { recursive: true, force: true }).catch(() => {});
+      return { ok: false, status: 400, error: `could not create project: ${e instanceof Error ? e.message : String(e)}` };
+    }
+  };
+
+  const clone = async (source: string, parent: string, name: string): Promise<BootstrapResult> => {
+    if (typeof source !== "string" || !validGitSource(source)) return { ok: false, status: 400, error: "use an HTTPS or SSH Git URL" };
+    const target = await targetFor(parent, name);
+    if (!target) return { ok: false, status: 400, error: "choose an existing parent folder and a valid project name" };
+    if (await targetExists(target)) return { ok: false, status: 409, error: "the project folder already exists" };
+    try {
+      await mkdir(target);
+      await execFile("git", ["-c", "protocol.ext.allow=never", "clone", "--", source, target], { timeout: 120_000, maxBuffer: 2 * 1024 * 1024 });
+      const added = await add(target);
+      if (!added.ok) throw new Error(added.error);
+      return { ok: true, project: added.project };
+    } catch (e) {
+      await rm(target, { recursive: true, force: true }).catch(() => {});
+      return { ok: false, status: 400, error: `could not clone repository: ${e instanceof Error ? e.message : String(e)}` };
+    }
+  };
+
+  const setDefault = (id: string) => serial(async () => {
+    const map = await load();
+    const path = id === projectId(defaultDir) ? defaultDir : map.get(id);
+    if (!path || !(await isDir(path))) return { ok: false as const, status: 404 as const, error: "no such project" };
+    defaultId = id;
+    await save(map);
+    return { ok: true as const };
   });
 
   const closeEngine = async (id: string) => {
@@ -171,5 +252,5 @@ export function createProjects(opts: ProjectsOptions): Projects {
     await Promise.all([...engines.keys()].map(closeEngine));
   };
 
-  return { list, get, add, remove, close };
+  return { list, get, add, create, clone, setDefault, remove, close };
 }

@@ -119,6 +119,7 @@ export interface SidebarProps {
   current: { projectId: string; name: string | null } | null;
   onOpen: (projectId: string, graphName: string | null) => void;
   onProjectAdded: (p: ProjectSummary) => void;
+  onDefaultChanged?: () => void;
   onProjectRemoved: (projectId: string) => void;
   onGraphDeleted: (projectId: string, graphName: string) => void;
   /** Enter the "new graph" draft state for a project. */
@@ -172,6 +173,10 @@ function AddProject({ onAdded, onCancel, initialDir }: {
   const [error, setError] = useState("");
   const [trail, setTrail] = useState<string[]>([]);
   const [info, setInfo] = useState<FsInfo | null>(null);
+  const [mode, setMode] = useState<"existing" | "new" | "clone">("existing");
+  const [name, setName] = useState("");
+  const [source, setSource] = useState("");
+  const [starter, setStarter] = useState(true);
   const seq = useRef(0);
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -215,11 +220,16 @@ function AddProject({ onAdded, onCancel, initialDir }: {
     return () => { dead = true; };
   }, [listingPath]);
 
-  const canAdd = !!listing && !loading && normPath(input.trim()) === normPath(listing.path);
+  const canAdd = !!listing && !loading && normPath(input.trim()) === normPath(listing.path) && (mode === "existing" || (!!name.trim() && (mode !== "clone" || !!source.trim())));
   const add = async () => {
     if (busy || !canAdd || !listing) return;
     setBusy(true); setError("");
-    try { onAdded(await api.addProject(listing.path)); }
+    try {
+      const project = mode === "existing" ? await api.addProject(listing.path)
+        : mode === "new" ? await api.createProject(listing.path, name.trim(), starter)
+          : await api.cloneProject(source.trim(), listing.path, name.trim());
+      onAdded(project);
+    }
     catch (e) { setError(errText(e)); }
     finally { setBusy(false); }
   };
@@ -240,6 +250,14 @@ function AddProject({ onAdded, onCancel, initialDir }: {
             </div>
             <button type="button" className="iconbtn" aria-label="Close add project" title="Close" onClick={onCancel}><Icon.X /></button>
           </div>
+          <div className="row" role="group" aria-label="Project action">
+            <button type="button" className={mode === "existing" ? "primary sm" : "sm"} onClick={() => setMode("existing")}>Add existing</button>
+            <button type="button" className={mode === "new" ? "primary sm" : "sm"} onClick={() => setMode("new")}>New project</button>
+            <button type="button" className={mode === "clone" ? "primary sm" : "sm"} onClick={() => setMode("clone")}>Clone Git URL</button>
+          </div>
+          {mode !== "existing" && <input className="txt" aria-label="New project folder name" placeholder="Project folder name" value={name} onChange={(e) => setName(e.target.value)} />}
+          {mode === "clone" && <input className="txt" aria-label="Git URL" placeholder="https://… or git@host:path" value={source} onChange={(e) => setSource(e.target.value)} spellCheck={false} />}
+          {mode === "new" && <label className="chk"><input type="checkbox" checked={starter} onChange={(e) => setStarter(e.target.checked)} /> Add README.md and .gitignore</label>}
           <input className="txt" autoFocus value={input} placeholder="/absolute/path/to/folder" spellCheck={false}
             aria-label="Folder path"
             onChange={(e) => setInput(e.target.value)}
@@ -285,7 +303,7 @@ function AddProject({ onAdded, onCancel, initialDir }: {
             <div className="row">
               <button type="button" className="sm" onClick={onCancel}>Cancel</button>
               <button type="submit" className="primary sm" disabled={busy || !canAdd} title={listing?.path}>
-                {busy ? "Adding…" : "Add project"}
+                {busy ? (mode === "clone" ? "Cloning…" : "Adding…") : mode === "existing" ? "Add project" : mode === "new" ? "Create project" : "Clone project"}
               </button>
             </div>
             {error && <div className="errors">{error}</div>}
@@ -735,11 +753,12 @@ function RemoveProject({ project, onCancel, onRemoved }: {
 }
 
 /** Popover listing every project: switch to one, remove one, or add a new one (T3 project-scope control). */
-function ProjectMenu({ projects, currentProjectId, onSelect, onProjectAdded, onProjectRemoved, heading = "Projects", graphCounts, startDir }: {
+function ProjectMenu({ projects, currentProjectId, onSelect, onProjectAdded, onDefaultChanged, onProjectRemoved, heading = "Projects", graphCounts, startDir }: {
   projects: ProjectSummary[];
   currentProjectId: string | null;
   onSelect: (projectId: string) => void;
   onProjectAdded: (p: ProjectSummary) => void;
+  onDefaultChanged?: () => void;
   onProjectRemoved: (id: string) => void;
   /** "Projects" normally; "New graph in…" when opened from New graph with >1 project. */
   heading?: string;
@@ -750,6 +769,14 @@ function ProjectMenu({ projects, currentProjectId, onSelect, onProjectAdded, onP
 }) {
   const [adding, setAdding] = useState(false);
   const [removing, setRemoving] = useState<ProjectSummary | null>(null);
+  const [defaultError, setDefaultError] = useState("");
+  const [defaultBusy, setDefaultBusy] = useState<string | null>(null);
+  const makeDefault = async (id: string) => {
+    setDefaultBusy(id); setDefaultError("");
+    try { await api.setDefaultProject(id); onDefaultChanged?.(); }
+    catch (e) { setDefaultError(errText(e)); }
+    finally { setDefaultBusy(null); }
+  };
   return (
     <>
       <div className="project-menu" role="menu" aria-label={heading}>
@@ -770,10 +797,11 @@ function ProjectMenu({ projects, currentProjectId, onSelect, onProjectAdded, onP
                     {project.missing && <span className="pmissing">(missing folder)</span>}
                   </span>
                 </button>
-                {!project.isDefault && (
-                  <button type="button" className="iconbtn danger" title="Remove project" aria-label={`Remove project ${project.name}`}
-                    onClick={() => setRemoving(project)}><Icon.Trash /></button>
-                )}
+                <div className="pm-actions">
+                  {!project.isDefault && <button type="button" className="sm" disabled={defaultBusy !== null} onClick={() => void makeDefault(project.id)}>{defaultBusy === project.id ? "Saving…" : "Make default"}</button>}
+                  {!project.isDefault && <button type="button" className="iconbtn danger" title="Remove project" aria-label={`Remove project ${project.name}`}
+                    onClick={() => setRemoving(project)}><Icon.Trash /></button>}
+                </div>
               </div>
               {removing?.id === project.id && (
                 <RemoveProject project={project} onCancel={() => setRemoving(null)} onRemoved={onProjectRemoved} />
@@ -783,6 +811,7 @@ function ProjectMenu({ projects, currentProjectId, onSelect, onProjectAdded, onP
         })}
         {!projects.length && <div className="sb-note">No projects</div>}
         <div className="pm-sep" role="separator" />
+        {defaultError && <div className="errors">{defaultError}</div>}
         <button type="button" role="menuitem" className="pm-add" aria-expanded={adding} onClick={() => setAdding((a) => !a)}>
           <Icon.FolderPlus /> Add project
         </button>
@@ -1041,6 +1070,7 @@ export function Sidebar(p: SidebarProps) {
       startDir={(() => { const d = p.projects.find((x) => x.isDefault); return d ? parentOf(d.path) : undefined; })()}
       onSelect={(id) => { setMenuOpen(false); if (menuNew) p.onNewGraph(id); else p.onOpen(id, null); setMenuNew(false); }}
       onProjectAdded={p.onProjectAdded}
+      onDefaultChanged={p.onDefaultChanged}
       onProjectRemoved={p.onProjectRemoved} />
   );
 

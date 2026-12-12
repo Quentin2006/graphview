@@ -32,8 +32,11 @@ and prints `no model configured yet: open Settings in the browser to sign in`.
 ## 2. First project
 
 The default project is `PROJECT_DIR` (an absolute path) if set, otherwise
-the directory you started the server in. Add more projects from the sidebar
-when the server is running.
+the directory you started the server in. Open **Projects** in the sidebar to
+add an existing folder, create a new project (Graphview runs `git init` and
+can add a starter README and `.gitignore`), or clone an HTTPS/SSH Git URL.
+You can choose a registered project as the default selected project for later
+launches. Local repository paths are also accepted when cloning offline.
 
 Every graph needs a git repository: each lane is a clone, so a non-git
 project is blocked at run start — run `git init` in it first. Your
@@ -98,7 +101,7 @@ Outside the repo (never commit these):
   keys and OAuth tokens are stored.
 - `~/.config/graphview/settings.json` — models, custom endpoints, run
   settings; no secrets.
-- `~/.config/graphview/projects.json` — extra projects you added.
+- `~/.config/graphview/projects.json` — extra projects and the selected default project.
 - `~/.local/share/graphview/<project id>/` — run database, screenshot
   uploads, and per-lane git clones under `lanes/` (outside synced folders;
   copying a live SQLite file can corrupt it).

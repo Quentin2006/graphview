@@ -93,7 +93,7 @@ To run an existing graph, open the Library (sidebar) and use **Import graph bund
 
 Then open http://127.0.0.1:4317 and sign in under **Settings → Models → Connect a provider** (Anthropic or OpenAI subscription, an OpenAI API key, a GitHub Copilot subscription, one of the built-in OpenCode Go or OpenCode Zen cards, or a custom endpoint). OpenCode Go and Zen are API-key only: paste the key from opencode.ai on its card, or set `OPENCODE_API_KEY` in the environment when you start Graphview. You can also sign in from the terminal: `npm run login -- <provider>`, where `<provider>` is `anthropic`, `openai-codex` (the OpenAI subscription), `openai`, `opencode-go` or `opencode` (an API key), or `github-copilot` (GitHub Copilot subscription, sign-in via device code).
 
-The server listens on `127.0.0.1:4317` (`PORT` changes the port). The default project is `PROJECT_DIR` (an absolute path) or the directory you start it in; more projects can be added from the sidebar.
+The server listens on `127.0.0.1:4317` (`PORT` changes the port). The default project is `PROJECT_DIR` (an absolute path) or the directory you start it in. Open **Projects** in the sidebar to add an existing folder, create a new Git-initialized project with starter files, clone a repository from HTTPS or SSH, or choose which registered project Graphview should select by default on the next launch. Local repository paths are also accepted for offline cloning.
 
 ### Refreshing models
 

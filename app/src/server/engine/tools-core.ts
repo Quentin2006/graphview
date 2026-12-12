@@ -28,6 +28,8 @@ import type {
 } from "./run.ts";
 import { runSettings } from "./settings.ts";
 import type { Materialization } from "./fingerprint.ts";
+import { MAX_CHECKS, outputEvidence, outputTail } from "./evidence.ts";
+import { redactSecrets } from "../export.ts";
 
 /** What a core returns: the text to hand back to the model, or the signal keys to park on. */
 export type ToolResult = { text: string; isError?: boolean } | { park: unknown[] };
@@ -327,6 +329,16 @@ export class NodeToolService {
       const held = (await readRun(name))?.nodes[where.node]?.status === "held";
       return text(`${why}\n${held ? "This node is held." : "Graphview restarts the node automatically."} Stop here.`, true);
     };
+    const saveCheck = async (command: string, result: CheckResult, started: number) => {
+      await api.commit(async (tx) => {
+        const d = await runDoc(tx, name);
+        const r = d.nodes[where.node];
+        if (!r || r.seq !== rec.seq) return;
+        r.evidence ??= { checks: [], outputs: [], reports: [], verified: false };
+        r.evidence.checks.push({ command, exitCode: result.code, durationMs: Math.max(0, Date.now() - started), outputTail: outputTail(String(redactSecrets(result.out))) });
+        if (r.evidence.checks.length > MAX_CHECKS) r.evidence.checks.splice(0, r.evidence.checks.length - MAX_CHECKS);
+      }, context);
+    };
 
     const isolation = rec.isolation ?? nodeIsolation(node);
     // B11: checks run in order, stop at the first failure, each outcome recorded by name.
@@ -411,6 +423,7 @@ export class NodeToolService {
           try {
             const preCheckStatus = await resolverStatus(dir);
             for (const c of checks) {
+            const checkStarted = Date.now();
             let result = await trackCheck(Number(api.conversationId), runCheckInContainer(c.command, dir, context.abortSignal,
               { graph: name, node: where.node, dockerfileRefs: [state.head, state.target] }, seeded.mounts, c.cwd));
             if (result.containerUnavailable !== undefined) {
@@ -438,6 +451,7 @@ export class NodeToolService {
               result = resolved ? await trackCheck(Number(api.conversationId), runShell(c.command, checkTimeoutMs(), context.abortSignal, resolved))
                 : { ok: false, out: `Check cwd escapes the workspace: ${c.cwd}`, code: 125, killed: false, groupAlive: false };
             }
+            await saveCheck(c.command, result, checkStarted);
             pushResult(c, result);
             const failure = namedFailure(c, result);
             if (failure) { await recordRuns(); return failCheck(failure, result.groupAlive); }
@@ -542,6 +556,7 @@ export class NodeToolService {
         if (!held.granted) return park([Grant.key(held.key)]);
         try {
           for (const c of checks) {
+          const checkStarted = Date.now();
           let result = await trackCheck(Number(api.conversationId), runMilestoneCheck(c.command, reviewed.head, context.abortSignal,
             { graph: name, node: where.node, dockerfileRefs: [reviewed.head, reviewed.base] }, c.cwd));
           if (result.containerUnavailable !== undefined) {
@@ -567,6 +582,7 @@ export class NodeToolService {
             }
             result = await trackCheck(Number(api.conversationId), runMilestoneCheckOnHost(c.command, reviewed.head, context.abortSignal, c.cwd));
           }
+          await saveCheck(c.command, result, checkStarted);
           pushResult(c, result);
           const failure = namedFailure(c, result);
           if (failure) { await recordRuns(); return failCheck(failure, result.groupAlive); }
@@ -703,7 +719,9 @@ export class NodeToolService {
       if (checks.length) {
         for (const c of checks) {
           // An aborted conversation kills the check child; the await below keeps the lock until it exits.
+          const checkStarted = Date.now();
           const check = await execForNode(name, where.node, c.command, checkTimeoutMs(), context.abortSignal, undefined, c.cwd);
+          await saveCheck(c.command, check, checkStarted);
           pushResult(c, check);
           const failure = namedFailure(c, check);
           if (failure) { await recordRuns(); return failCheck(failure, check.groupAlive); }
@@ -735,9 +753,13 @@ export class NodeToolService {
       }
       await recordResolvedJoin?.();
       const materialization = await materializationFor?.(name, where.node, { summary: String(args.summary), files });
+      const captured = await outputEvidence(rec.workspaceDir ?? projectDir, files);
       await api.commit(async (tx) => {
         const d = await runDoc(tx, name);
-        if (d.nodes[where.node]?.status !== "running" || d.nodes[where.node]?.seq !== rec.seq) return;
+        const current = d.nodes[where.node];
+        if (current?.status !== "running" || current.seq !== rec.seq) return;
+        const checks = current.evidence?.checks ?? [];
+        current.evidence = { checks, ...captured, verified: captured.verified && (!node.output.check || (checks.length > 0 && normalizeChecks(node.output.check).every((c) => checks.some((e) => e.command === c.command && e.exitCode === 0)))) };
         markDone(d, where.node, args.summary, files, materialization ?? null);
       }, context);
       await fireLifecycleHook("node_done", name, where.node);

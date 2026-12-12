@@ -25,10 +25,11 @@ import {
   type NodeToolContext, type NodeToolHost, type ToolResult,
 } from "./tools-core.ts";
 import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
+import { outputEvidence, outputTail } from "./evidence.ts";
 import { backEdges, effectiveIsolation, flattenGraph, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NamedCheck, NodeKind, NodeMount } from "../../shared/types.ts";
 import { normalizeChecks } from "../../shared/types.ts";
-import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NamedCheckResult, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
+import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NamedCheckResult, NodeEvidence, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
 import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, pushNotifyLeg, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../../shared/push.ts";
 import type { NodeOrigin, RunLineage } from "../../shared/lineage.ts";
@@ -295,6 +296,7 @@ export type NodeRunRec = {
   finishedAt: string | null;
   summary: string | null;
   outputFiles: string[] | null;
+  evidence: NodeEvidence | null;
   failure: string | null;
   /** Increments per (re)start; the submission notify key `node.<id>.<seq>` derives from it. */
   seq: number;
@@ -700,6 +702,17 @@ export const tokenStopNote = (totalTokens: number, stopAt: number): string =>
  * through these helpers so an old run never crashes the sidebar, the scheduler or a retry.
  * `projectDir` is the default for a node's workspace folder (the "main" workspace).
  */
+function normalizeEvidence(raw: unknown): NodeEvidence | null {
+  if (!raw || typeof raw !== "object") return null;
+  const e = raw as Partial<NodeEvidence>;
+  if (!Array.isArray(e.checks) || !Array.isArray(e.outputs) || !Array.isArray(e.reports) || typeof e.verified !== "boolean") return null;
+  const checks = e.checks.filter((c) => c && typeof c.command === "string" && Number.isInteger(c.exitCode) && Number.isFinite(c.durationMs) && typeof c.outputTail === "string");
+  const outputs = e.outputs.filter((o) => o && typeof o.path === "string" && /^[a-f0-9]{64}$/.test(o.sha256));
+  const reports = e.reports.filter((r) => r && typeof r.path === "string" && (r.kind === "junit" || r.kind === "vitest") && Number.isInteger(r.tests) && Number.isInteger(r.passed) && Number.isInteger(r.failed));
+  if (checks.length !== e.checks.length || outputs.length !== e.outputs.length || reports.length !== e.reports.length) return null;
+  return { checks, outputs, reports, verified: e.verified };
+}
+
 export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, nodeId = "", projectDir = ""): NodeRunRec {
   const r = rec ?? {};
   const status = r.status ?? "waiting";
@@ -711,6 +724,7 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     finishedAt: r.finishedAt ?? null,
     summary: r.summary ?? null,
     outputFiles: r.outputFiles ?? null,
+    evidence: normalizeEvidence(r.evidence),
     failure: r.failure ?? null,
     seq: r.seq ?? 0,
     notifyKey: r.notifyKey ?? null,
@@ -2197,6 +2211,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     rec.stopped = false;
     rec.summary = summary;
     rec.outputFiles = files;
+    rec.evidence ??= { checks: [], outputs: [], reports: [], verified: false };
     rec.finishedAt = new Date().toISOString();
     rec.resumeNote = null;
     rec.lastCheckFailSha = null;
@@ -3346,6 +3361,8 @@ export function createRunEngine(opts: RunEngineOptions): {
       else if (d.graphPr?.headSha === refs.sha) d.graphPr.state = "merged";
       d.nodes[nodeId].branch = refs.head;
       d.notes = [...new Set([...d.notes, ...warnings])];
+      const evidence = d.nodes[nodeId].evidence;
+      if (evidence) evidence.verified = evidence.checks.length > 0 && evidence.checks.at(-1)?.exitCode === 0 && evidence.outputs.length === 0;
       markDone(d, nodeId, [summary, ...warnings].join("\n"), []);
     }, ctx);
     await fireLifecycleHook("node_done", name, nodeId);
@@ -4404,8 +4421,15 @@ export function createRunEngine(opts: RunEngineOptions): {
       try {
         const results: NamedCheckResult[] = [];
         for (const c of joinChecks) {
+          const checkStarted = Date.now();
           const result = await trackCheck(key, execForNode(name, node.id, c.command, checkTimeoutMs(), signal, undefined, c.cwd));
           if (signal.aborted) return null; // an abort is not a check failure; the paused node was already reset
+          await harness.commit(async (tx) => {
+            const current = (await runDoc(tx, name)).nodes[node.id];
+            if (!current || current.seq !== rec.seq) return;
+            current.evidence ??= { checks: [], outputs: [], reports: [], verified: false };
+            current.evidence.checks.push({ command: c.command, exitCode: result.code, durationMs: Math.max(0, Date.now() - checkStarted), outputTail: outputTail(result.out) });
+          }, ctx);
           results.push({ name: c.name, ok: result.ok && result.code === 0, code: result.code, out: result.out });
           let failure = checkFailure(c.command, result);
           if (failure && Array.isArray(node.output.check)) failure = failure.replace("Check command failed", `Check "${c.name}" failed`);
@@ -4430,8 +4454,12 @@ export function createRunEngine(opts: RunEngineOptions): {
       return delivered.error;
     }
     const materialization = await materializationFor(name, node.id, { summary: joinSummary(state), files: validated.files, picked: state.picked ?? null });
+    const captured = await outputEvidence(rec.workspaceDir ?? projectDir, validated.files);
     await harness.commit(async (tx) => {
       const d = await runDoc(tx, name);
+      const current = d.nodes[node.id];
+      const checks = current.evidence?.checks ?? [];
+      current.evidence = { checks, ...captured, verified: captured.verified && (!node.output.check || (checks.length > 0 && joinChecks.every((c) => checks.some((e) => e.command === c.command && e.exitCode === 0)))) };
       d.joins[node.id] = plain(state);
       markDone(d, node.id, joinSummary(state), validated.files, materialization);
     }, ctx);
@@ -4897,6 +4925,7 @@ Do the work now.`;
     r.failure = null;
     r.summary = null;
     r.outputFiles = null;
+    r.evidence = null;
     r.route = null;
     r.routeReason = null;
     r.loopPending = false;
@@ -5811,7 +5840,7 @@ Do the work now.`;
   function newNodeRec(node: GraphNode): NodeRunRec {
     return {
       status: "waiting", conversationId: null, conversationStarted: false, submitted: false, seq: 0,
-      finishedAt: null, summary: null, outputFiles: null, failure: null,
+      finishedAt: null, summary: null, outputFiles: null, evidence: null, failure: null,
       notifyKey: null, nextNotes: null,
       kind: nodeKind(node), workspace: "main", workspaceDir: projectDir,
       attempt: 0, maxAttempts: runSettings().maxAttempts, exitCode: null, commandTaskId: null,
@@ -5950,7 +5979,7 @@ Do the work now.`;
       return [id, { status: r.status, conversationId: r.conversationId, ...(r.startedAt ? { startedAt: r.startedAt } : {}),
         ...(r.segments.length ? { segments: r.segments } : {}), ...(r.segmentsTruncated ? { segmentsTruncated: true } : {}),
         finishedAt: r.finishedAt ?? undefined, summary: r.summary ?? undefined,
-        outputFiles: r.outputFiles ?? undefined, failure: r.failure ?? undefined, ...(r.kind ? { kind: r.kind } : {}),
+        outputFiles: r.outputFiles ?? undefined, evidence: normalizeEvidence(r.evidence) ?? undefined, failure: r.failure ?? undefined, ...(r.kind ? { kind: r.kind } : {}),
         ...(r.attempt ? { attempt: r.attempt, maxAttempts: runSettings().maxAttempts } : {}), ...(r.workspace ? { workspace: r.workspace } : {}),
         ...(r.workspaceDir ? { workspaceDir: r.workspaceDir } : {}), ...(r.exitCode != null ? { exitCode: r.exitCode } : {}),
         ...(r.route ? { route: r.route } : {}), ...(r.routeReason ? { routeReason: r.routeReason } : {}),
@@ -6825,7 +6854,7 @@ Do the work now.`;
           r.checkpointStartSha = null; r.checkpointLastSha = null;
           r.lastCheckFailSha = null; r.noProgressChecks = 0; r.lastCommand = null; r.sameCommandCount = 0;
           r.commandTaskId = null; r.failure = null; r.finishedAt = null;
-          r.summary = null; r.outputFiles = null;
+          r.summary = null; r.outputFiles = null; r.evidence = null;
           r.nextNotes = null; r.resumeNote = null;
           clearProvenance(r);
           r.inputsMerged = false; r.mergeConflict = null;
@@ -7184,7 +7213,7 @@ Do the work now.`;
             // rerun ancestor could be merged into the child lane on top of the stale seeded branch.
             if (seededOutputsCovered(node, rec.outputFiles) && !downgraded.some((id) => reachesFrom(id, node.id))) continue;
             downgraded.push(node.id);
-            rec.status = "waiting"; rec.finishedAt = null; rec.summary = null; rec.outputFiles = null; rec.checks = null;
+            rec.status = "waiting"; rec.finishedAt = null; rec.summary = null; rec.outputFiles = null; rec.checks = null; rec.evidence = null;
             rec.route = null; rec.routeReason = null; rec.branch = null; rec.acceptedSha = null; rec.origin = null;
             changed = true;
           }

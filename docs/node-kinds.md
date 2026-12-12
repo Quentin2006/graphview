@@ -154,6 +154,9 @@ When a back edge is taken:
 Any agent, join or milestone may declare `output.check` — a shell command evaluated in the node's workspace before `submit_output` is accepted. A milestone check runs in an ephemeral networkless container over a fresh worktree of the reviewed head; the host checkout's installed `node_modules` are linked into that worktree and mounted read-only, so ordinary dependency-using checks (e.g. `npm test`) work without installing anything. Installing new dependencies and commands that need `.git` metadata are not available there.
 
 `output.check` may instead be an array of named checks — `[{ "name": "unit", "command": "npm test" }, { "name": "lint", "command": "npm run lint", "cwd": "packages/app" }]` — which run in order and stop at the first failure; the node passes only when all pass. Names must be unique. Each check's outcome is recorded by name on the node and shown in the node panel. The optional `cwd` is relative to the lane root and must stay inside it (absolute paths and escapes such as `../` are rejected at save time).
+
+Completed nodes include a persisted evidence bundle in the node panel: check commands with exit code, duration and output tail; SHA-256 hashes for declared outputs; and summaries for declared JUnit XML or Vitest JSON outputs. Older runs, missing files, malformed reports, or incomplete evidence display as **unverified**. A successful node status does not imply its evidence bundle was verified.
+
 - Non-zero exit → engine **re-prompts the same node** with check output appended. Same attempt; no new attempt counted.
 - Node tracks a **check-failure counter** separate from loop counter.
 - Counter reaching `raiseAfter` (and every multiple) triggers raising. This limit applies to check failures only; loops use `loopBudget` instead.

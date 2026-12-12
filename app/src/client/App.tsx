@@ -9,7 +9,8 @@ import { openGraphState, startDraftState } from "./draft.ts";
 import { subscribeRunStream } from "./runStream.ts";
 import { createDraftPersist, type DraftPersist } from "./draftPersist.ts";
 import { parseDeepLink, stripDeepLink, type DeepLink } from "./deepLink.ts";
-import { api, ApiError, humanError, isNetworkError, projectApi, type GraphData, type GraphSummary, type ProjectSummary } from "./api.ts";
+import { api, ApiError, humanError, isNetworkError, projectApi, type FleetItem, type GraphData, type GraphSummary, type ProjectSummary } from "./api.ts";
+import { FleetInbox } from "./FleetInbox.tsx";
 import { Canvas, type CanvasMode, type FitPadding, type Selection } from "./Canvas.tsx";
 import { buildPlanDiagramHtml } from "./PlanDiagram.tsx";
 import { graphAccessFlags } from "./proposalDiff.ts";
@@ -686,6 +687,17 @@ export function App() {
     if (!settingsOpen) focusGoalOrInvoker(); // still in Settings: closeSettings returns focus instead
   }, [connectOpen, models.length, noModel, settingsOpen, focusGoalOrInvoker]);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  /** F1 fleet "needs you" inbox (all projects), polled like the sidebar lists. */
+  const [fleetOpen, setFleetOpen] = useState(false);
+  const [fleetItems, setFleetItems] = useState<FleetItem[] | null>(null);
+  const fleetSeq = useRef(0);
+  const refreshFleet = useCallback(async () => {
+    const seq = ++fleetSeq.current;
+    try {
+      const items = (await api.inbox()).items;
+      if (seq === fleetSeq.current) setFleetItems(items); // drop stale overlapping responses
+    } catch { /* keep last items/count */ }
+  }, []);
   /** Missing-project banner dismissed for this session only (not persisted). */
   const [missingDismissed, setMissingDismissed] = useState(false);
   /** Bumped by the header crumb to ask the Sidebar to open its Projects popover. */
@@ -995,6 +1007,16 @@ export function App() {
     document.addEventListener("visibilitychange", poll);
     return () => { clearInterval(timer); document.removeEventListener("visibilitychange", poll); };
   }, [pollKey, refreshProjectGraphs, refreshProjects, refresh]);
+
+  // Fleet aggregation is expensive (disk reads per project/graph): fetch it only while the
+  // dialog is open. Closed, the badge falls back to the sidebar needYou sums (polled above).
+  useEffect(() => {
+    if (!projectsLoaded || !fleetOpen) return;
+    const poll = () => { if (document.visibilityState !== "hidden") void refreshFleet(); };
+    poll();
+    const timer = setInterval(poll, 5000);
+    return () => clearInterval(timer);
+  }, [projectsLoaded, fleetOpen, refreshFleet]);
 
   // A missing folder (or a project removed in another tab) leaves the poll key, so its
   // graph list is never refreshed again: drop it, or its last needYou/failed counts stay
@@ -1826,6 +1848,8 @@ export function App() {
       key: `${pid}/${g.name}`, name: graphTitle(g.name, g.title), status: g.status, needYou: g.needYou, failed: g.counts.failed ?? 0,
       maxAttemptRaises: g.maxAttemptRaises, userItems: g.userItems, actions: g.actions,
     }))), [mergedGraphs]);
+  /** Header badge total: sidebar needYou sums while closed; the fetched fleet count while open. */
+  const fleetCount = fleetOpen && fleetItems ? fleetItems.length : snapshots.reduce((sum, g) => sum + g.needYou, 0);
   useEffect(() => {
     const need = snapshots.reduce((sum, g) => sum + g.needYou, 0);
     const failed = snapshots.reduce((sum, g) => sum + g.failed, 0);
@@ -1849,6 +1873,31 @@ export function App() {
   }, [projectId, name]); // eslint-disable-line react-hooks/exhaustive-deps
   const openFromNotificationRef = useRef(openFromNotification);
   openFromNotificationRef.current = openFromNotification;
+  /** F1: open a fleet item's graph (and node) from another project, like a notification. */
+  const openFleetItem = (item: FleetItem) => {
+    setFleetOpen(false);
+    if (item.node) pendingFocus.current = { key: `${item.projectId}/${item.graph}`, node: item.node, ...(item.inboxId ? { item: item.inboxId } : {}) };
+    openGraph(item.projectId, item.graph);
+  };
+  const fleetActions = {
+    onAnswer: async (item: FleetItem, text: string) => { await projectApi(item.projectId).answer(item.graph, item.node!, item.taskId!, text); await refreshFleet(); },
+    onDecideHeld: async (item: FleetItem, allow: boolean) => { await projectApi(item.projectId).decideHeld(item.graph, item.node!, item.taskId!, allow); await refreshFleet(); },
+    onRetry: async (item: FleetItem) => { await projectApi(item.projectId).retryNode(item.graph, item.node!); await refreshFleet(); },
+    onApprove: async (item: FleetItem) => {
+      const c = projectApi(item.projectId);
+      if (item.kind === "skill-proposal") await c.approveSkillProposal(item.graph, item.proposalId!);
+      else await c.approve(item.graph);
+      await refreshFleet();
+    },
+    onDiscard: async (item: FleetItem) => {
+      const c = projectApi(item.projectId);
+      if (item.kind === "skill-proposal") await c.rejectSkillProposal(item.graph, item.proposalId!);
+      else await c.discard(item.graph);
+      await refreshFleet();
+    },
+    onOpen: openFleetItem,
+    onClose: () => setFleetOpen(false),
+  };
   useEffect(() => {
     if (bootFocus.current && curKey && data && !(data.live && !effLive)) {
       // Only the graph named by the link may take its focus; a stale link must not hit a same-id node elsewhere.
@@ -2102,6 +2151,10 @@ export function App() {
             )}
           </div>
           <span className="spacer" />
+          <button type="button" className="sm" onClick={() => setFleetOpen(true)}
+            aria-label={`Needs you across all projects${fleetCount ? ` (${fleetCount} waiting)` : ""}`} title="Everything waiting on you, across all projects">
+            Needs you{fleetCount > 0 && <span className="fleet-badge">{fleetCount}</span>}
+          </button>
           {attentionPillText && firstFailed ? (
             <button type="button" className={"runstat " + effLive!.status} title="nodes run in the project folder; review with git diff"
               style={{ background: "none", border: "none", padding: 0, font: "inherit", cursor: "pointer" }}
@@ -2210,6 +2263,7 @@ export function App() {
       {notifierReady && (
         <Notifier key={pollKey} snapshots={snapshots} onOpen={(k) => openFromNotificationRef.current(k)} />
       )}
+      {fleetOpen && <FleetInbox items={fleetItems ?? []} actions={fleetActions} />}
       {settingsOpen && <SettingsDialog projectId={projectId} initialTab={settingsTab} invoker={settingsInvoker} focusAccount={settingsFocusAccount} scrollToId={settingsScrollTo} onClose={closeSettings}
         onViewPrefChange={(kind, value) => {
           if (kind === "minimap") setMinimapPref(value);

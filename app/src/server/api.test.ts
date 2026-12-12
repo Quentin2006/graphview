@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { createApp, resetSidebarBuildsForTests, sidebarBuildsForTests } from "./app.ts";
 import { sendArchitectMessage, writeArchitect } from "./architect.ts";
 import { projectId } from "./engine/paths.ts";
+import { createStorageMaintenanceGate } from "./engine/sqlite-housekeeping.ts";
 import type { Graph } from "../shared/types.ts";
 
 let app: ReturnType<typeof createApp>;
@@ -26,6 +27,77 @@ const put = (name: string, body: unknown) =>
   app.request(`/api/graphs/${name}`, { method: "PUT", body: JSON.stringify(body), headers: { "content-type": "application/json" } });
 
 describe("API", () => {
+  it("runs database housekeeping for the selected project", async () => {
+    const fake = {
+      run: { runView: async () => null },
+      maintainStorage: async () => ({ optimized: true, vacuumed: true, bytesBefore: 100, bytesAfter: 40 }),
+    };
+    app = createApp({ projectDir: dir, engine: fake as any });
+    const response = await app.request("/api/storage/housekeeping", { method: "POST" });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ optimized: true, vacuumed: true, bytesBefore: 100, bytesAfter: 40 });
+  });
+
+  it("does not let a run start overlap the housekeeping endpoint", async () => {
+    const gate = createStorageMaintenanceGate();
+    const order: string[] = [];
+    let finishMaintenance!: () => void;
+    const maintenanceDone = new Promise<void>((resolve) => { finishMaintenance = resolve; });
+    const fake = {
+      run: {
+        runView: async () => null,
+        startRun: async () => {
+          const release = await gate.acquireStart();
+          order.push("started");
+          release();
+          return { ok: true };
+        },
+      },
+      acquireStorageMaintenance: () => gate.acquireMaintenance(),
+      maintainStorage: async () => {
+        order.push("maintaining");
+        await maintenanceDone;
+        return { optimized: true, vacuumed: false, bytesBefore: 100, bytesAfter: 100 };
+      },
+    };
+    app = createApp({ projectDir: dir, engine: fake as any });
+    const responsePromise = app.request("/api/storage/housekeeping", { method: "POST" });
+    await vi.waitFor(() => expect(order).toContain("maintaining"));
+    const startPromise = fake.run.startRun();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(order).not.toContain("started");
+    finishMaintenance();
+    expect((await responsePromise).status).toBe(200);
+    await startPromise;
+    expect(order).toEqual(["maintaining", "started"]);
+  });
+
+  it("returns 503 when storage maintenance has no engine", async () => {
+    const response = await app.request("/api/storage/housekeeping", { method: "POST" });
+    expect(response.status).toBe(503);
+  });
+
+  it("returns 409 while any project graph is running or paused", async () => {
+    const fake = {
+      run: { runView: async (name: string) => name === "recipe-app-v1" ? { status: "paused", nodes: {}, inbox: [] } : null },
+      maintainStorage: vi.fn(async () => ({ optimized: true, vacuumed: false, bytesBefore: 100, bytesAfter: 100 })),
+    };
+    app = createApp({ projectDir: dir, engine: fake as any });
+    const response = await app.request("/api/storage/housekeeping", { method: "POST" });
+    expect(response.status).toBe(409);
+    expect(fake.maintainStorage).not.toHaveBeenCalled();
+  });
+
+  it("returns 500 when storage maintenance fails", async () => {
+    const fake = {
+      run: { runView: async () => null },
+      maintainStorage: async () => { throw new Error("disk failure"); },
+    };
+    app = createApp({ projectDir: dir, engine: fake as any });
+    const response = await app.request("/api/storage/housekeeping", { method: "POST" });
+    expect(response.status).toBe(500);
+  });
+
   it("lists the project's graphs in a simple switcher", async () => {
     const list = await (await get("/api/graphs")).json();
     expect(list.map((g: any) => g.name)).toEqual(["add-dark-mode", "recipe-app-v1"]);

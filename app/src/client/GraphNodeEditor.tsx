@@ -182,6 +182,8 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
   }, [graph, node]);
   const [errors, setErrors] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
+  const [checkSuggestions, setCheckSuggestions] = useState<string[]>([]);
+  const [checkSuggestError, setCheckSuggestError] = useState("");
   /** `version` is the graph version the snapshot was diffed against; a mismatch at Confirm recomputes. */
   const [preview, setPreview] = useState<{ diff: GraphDiff; draftGraph: Graph; version: number } | null>(null);
   const composingRef = useRef(false);
@@ -405,9 +407,12 @@ export function GraphNodeEditor({ client, graph, node, models, locked = false, o
             : <label className="f">Out<span className="hint">One per line</span><textarea rows={3} aria-invalid={outputInvalid || undefined}
                 value={(Array.isArray(draft.output?.files) ? draft.output.files : []).join("\n")}
                 onChange={(e) => editDraft((d) => ({ ...d, output: { ...d.output, files: e.target.value.split("\n") } }))} /></label>}
-          {kind === "agent" && <label className="f check-row">then check:<input className="txt" value={draft.output?.check ?? ""}
+          {kind === "agent" && <div className="f check-row"><label>then check:<input className="txt" value={draft.output?.check ?? ""}
             placeholder="Optional check command"
-            onChange={(e) => editDraft((d) => ({ ...d, output: { ...d.output, check: e.target.value } }))} /></label>}
+            onChange={(e) => editDraft((d) => ({ ...d, output: { ...d.output, check: e.target.value } }))} /></label>
+            <button type="button" className="sm" onClick={() => { void client.suggestCheckCommands().then((r) => { setCheckSuggestions(r.suggestions); setCheckSuggestError(""); }).catch((e) => setCheckSuggestError(e instanceof Error ? e.message : String(e))); }}>Suggest</button>
+            {checkSuggestions.length > 0 && <select aria-label="Suggested check commands" value="" onChange={(e) => { const value = e.target.value; if (value) editDraft((d) => ({ ...d, output: { ...d.output, check: value } })); }}><option value="">Choose…</option>{checkSuggestions.map((s) => <option key={s}>{s}</option>)}</select>}
+            {checkSuggestError && <span role="alert">{checkSuggestError}</span>}</div>}
         </div>
         {kind === "condition" && <div className="f"><span>Routes</span>
           {routes.map((r, i) => (

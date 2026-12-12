@@ -13,6 +13,7 @@ import { ConfineError, listFilesTool, readFileOrImage, searchTool } from "./conf
 import { acquireFileLock, LockHeldError } from "./filelock.ts";
 import { buildItems, createItemBuildState, diffItems, SYSTEM_TURN, takeNewEntries, USER_WITH_IMAGES, type ArchItem, type EntryLike, type StreamEvent } from "./items.ts";
 import { architectPrompt, listAvailableModels } from "./prompt.ts";
+import { suggestCheckCommands } from "../check-suggestions.ts";
 import { projectDataDir } from "./paths.ts";
 import { createRunEngine, type RaiseEvent, type RunApi } from "./run.ts";
 import type { GitRunner } from "./gitflow.ts";
@@ -611,11 +612,12 @@ Do not write a chat reply for the user unless you need to say something that not
       const skills = opts.skills ? await opts.skills.list(opts.projectDir).catch(() => []) : [];
       const architectSkills = opts.skills ? await opts.skills.architectSkills(opts.projectDir).catch(() => []) : [];
       const library = opts.library ? await opts.library.list(opts.projectDir).catch(() => []) : [];
+      const checks = await suggestCheckCommands(opts.projectDir).catch(() => []);
       const c = await harness.createConversation(
         {
           ownership: { kind: "ownerless" },
           agent: {
-            model, instructions: architectPrompt(graphName, available, skills, architectSkills, library), cwd: opts.projectDir,
+            model, instructions: architectPrompt(graphName, available, skills, architectSkills, library, checks), cwd: opts.projectDir,
             // pi-durable: an unset maxTurns means unlimited (generation.js checks it before ending a run).
             // Architect tools only — never the node extension's bash/submit_output.
             extensions: [architectExtension] as any,

@@ -5,6 +5,7 @@ import type { ProjectSummary } from "../shared/projects.ts";
 import type { BrowseEntry, BrowseResult } from "../shared/browse.ts";
 import type { SkillProposal } from "../shared/skills.ts";
 import type { PartEntry, TemplateEntry } from "../shared/library.ts";
+import type { DevServerConfig } from "../shared/preview.ts";
 import type { FleetItem } from "../shared/fleetInbox.ts";
 
 export type { FleetItem };
@@ -293,6 +294,14 @@ function makeProjectApi(projectId: string) {
     /** Import a graph JSON from an https URL; the server fetches it under a strict policy, then validates it. */
     importGraphFromUrl: (url: string) =>
       post(`${graphsPath}/import/url`, { url }).then((r) => json<{ name: string; title: string }>(r)),
+    /** This project's dev server port (null when unset). */
+    devServer: () => fetch(`${base}/dev-server`).then((r) => json<{ devServer: DevServerConfig | null }>(r)),
+    /** Set (or clear with null) the loopback port the /preview portal proxies to. */
+    setDevServer: (port: number | null) =>
+      fetch(`${base}/dev-server`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ port }) })
+        .then((r) => json<{ devServer: DevServerConfig | null }>(r)),
+    /** Authenticated preview portal URL: /preview/<projectId>/ (same origin, so phone access works too). */
+    previewPortalUrl: () => `/preview/${encodeURIComponent(projectId)}/`,
   };
 }
 

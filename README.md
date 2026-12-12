@@ -122,7 +122,12 @@ Settings -> Appearance offers four schemes: **System** follows your OS light/dar
 
   The Settings dialog edits all of these (the model picks and custom endpoints under Models, `prBackend` under Runtime & Git, and `hostReview` and `run` under Run limits). A model you did not set falls back to the newest Claude Sonnet when Anthropic is signed in, otherwise to the first available model. An old `{"defaultModel": …}` file is migrated on load.
 - `~/.config/graphview/projects.json`: the extra projects you added.
+- `~/.config/graphview/dev-servers.json`: per-project dev server ports used by the Preview button (no secrets).
 - `~/.local/share/graphview/<project id>/`: the run database, screenshot uploads, browser-verification evidence (`graphs/<graph>/evidence/`), and per-lane git clones (`lanes/`), outside the repo and synced folders — copying a live SQLite file can corrupt it. Lane clones and labelled containers are removed when you Finish a graph or forget it.
+
+### Preview portals
+
+Each project can point at a local dev server. In the Projects menu, click the preview icon next to a project (shift-click to change the port) and enter the port the dev server listens on at `127.0.0.1`. The button opens `/preview/<project id>/`, which Graphview's own authenticated server proxies to that port, so the preview also works from a phone on the tailnet. The proxy only ever connects to `127.0.0.1:<configured port>` (the URL never carries a host or port), forwards no Graphview credentials, and drops cookies in both directions. Graphview does not start the dev server: run it yourself. Apps that load assets from absolute paths (`/src/...`) need their dev server's base path set to the portal URL.
 
 ### Screenshots
 

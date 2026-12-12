@@ -16,6 +16,9 @@ import {
 } from "./architect.ts";
 import { maxUploadBytes, missingUpload, readUpload, saveUpload, UPLOAD_ID_RE, UploadError } from "./uploads.ts";
 import { isPreviewAsset, previewHeaders, readPreviewFile } from "./preview.ts";
+import { proxyToDevServer } from "./preview-portal.ts";
+import { DevServerStore } from "./dev-servers.ts";
+import { devServerPortProblem } from "../shared/preview.ts";
 import type { Engine } from "./engine/engine.ts";
 import type { Projects } from "./projects.ts";
 import { projectId } from "./engine/paths.ts";
@@ -120,6 +123,8 @@ export interface AppOptions {
   omarchyThemeDir?: string;
   /** Fetch used by import-from-URL; tests inject a stub. Default: global fetch. */
   importFetch?: typeof fetch;
+  /** Per-project dev server ports for the /preview proxy. Default: the global config-dir store. */
+  devServers?: DevServerStore;
   /** Command/detector overrides for GET /api/doctor; tests inject stubs so no real binaries run. */
   doctor?: DoctorSeams;
 }
@@ -1795,7 +1800,7 @@ async function mapV1Error(c: Context<AppEnv>): Promise<void> {
   c.res = c.json({ error: { code: v1ErrorCode(res.status), message, ...(body.errors.length > 1 ? { details: body.errors.slice(1) } : {}) } }, res.status as V1Status);
 }
 
-export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, push, skills = new SkillStore(), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, doctor, tokens }: AppOptions): GraphviewApp {
+export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, push, skills = new SkillStore(), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, doctor, tokens, devServers = new DevServerStore() }: AppOptions): GraphviewApp {
   const app = new Hono<AppEnv>() as GraphviewApp;
 
   // Local-only by default: refuse requests addressed to any other host name (DNS rebinding).
@@ -1950,6 +1955,65 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
     if (!removed.ok) return c.json({ errors: [removed.error] }, removed.status);
     subApps.delete(pid);
     return c.json({ ok: true });
+  });
+
+  // Per-project dev server port for the /preview proxy. The port is server-side config: the preview
+  // URL carries only the project id, never a host or port, so this can never become an open proxy.
+  const projectSummary = async (pid: string) => (await registry.list()).find((p) => p.id === pid);
+  app.get("/api/projects/:pid/dev-server", async (c) => {
+    const pid = c.req.param("pid");
+    if (!(await projectSummary(pid))) return c.json({ errors: ["no such project"] }, 404);
+    return c.json({ devServer: await devServers.get(pid) });
+  });
+  app.put("/api/projects/:pid/dev-server", async (c) => {
+    const pid = c.req.param("pid");
+    if (!(await projectSummary(pid))) return c.json({ errors: ["no such project"] }, 404);
+    let body: unknown;
+    try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
+    const port = (body as { port?: unknown } | null)?.port;
+    if (port === null || port === undefined) {
+      await devServers.set(pid, null);
+      return c.json({ devServer: null });
+    }
+    const problem = devServerPortProblem(port);
+    if (problem) return c.json({ errors: [problem] }, 400);
+    await devServers.set(pid, { port: port as number });
+    return c.json({ devServer: { port } });
+  });
+
+  // Preview portal: /preview/<projectId>/... proxies to that project's dev server on 127.0.0.1:<port>.
+  // Host-level auth (local bypass or an allowed Tailscale identity) already ran in the global middleware;
+  // a bearer token, when sent, is verified exactly like /api/v1 and never forwarded upstream.
+  const previewPrincipal = async (c: Context<AppEnv>): Promise<TokenPrincipal | Response | null> => {
+    const header = c.req.header("authorization");
+    if (header === undefined) {
+      if (process.env.GRAPHVIEW_REQUIRE_API_TOKEN === "1") return v1Error(c, 401, "unauthorized", "missing API token");
+      return null;
+    }
+    const bearer = /^Bearer\s+(.+)$/i.exec(header)?.[1]?.trim();
+    if (!bearer) return v1Error(c, 401, "unauthorized", "expected an Authorization: Bearer token");
+    const principal = tokens ? await tokens.verify(bearer) : null;
+    if (!principal) return v1Error(c, 401, "unauthorized", "invalid, expired or revoked API token");
+    // The portal forwards any method to the dev server, so the token's scope must cover it too:
+    // a read token may not POST/DELETE through it.
+    const needed = requiredScope(c.req.method, c.req.path);
+    if (!scopeAllows(principal.scopes, needed)) return v1Error(c, 403, "forbidden", `this token needs the "${needed}" scope`);
+    return principal;
+  };
+  app.get("/preview/:pid", (c) => c.redirect(`/preview/${c.req.param("pid")}/`));
+  app.all("/preview/:pid/*", async (c) => {
+    const pid = c.req.param("pid");
+    const principal = await previewPrincipal(c);
+    if (principal instanceof Response) return principal;
+    const summary = await projectSummary(pid);
+    if (!summary) return c.json({ errors: ["no such project"] }, 404);
+    if (summary.missing) return c.json({ errors: ["the project directory is missing"] }, 409);
+    if (principal?.projects !== null && principal?.projects !== undefined && !principal.projects.includes(pid)) {
+      return c.json({ errors: ["this token is not allowed for this project"] }, 403);
+    }
+    const devServer = await devServers.get(pid);
+    if (!devServer) return c.json({ errors: ["no dev server is configured for this project"] }, 404);
+    return proxyToDevServer(c.req.raw, devServer.port, `/preview/${pid}`);
   });
 
   // Host-executing v1 POSTs, matched against the same decoded, dot-segment-normalised path Hono routes on.

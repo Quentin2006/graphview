@@ -238,6 +238,12 @@ function makeProjectApi(projectId: string) {
     /** Retry a failed node. By default the existing conversation resumes; `fresh` starts a new one. */
     retryNode: (name: string, node: string, opts?: { fresh?: boolean }) =>
       post(`${nodePath(name, node)}/retry`, opts?.fresh ? { fresh: true } : undefined).then((r) => json<{ ok: true }>(r)),
+    /** Stop ONE running node; it waits until Retry/Resume. 404 unknown, 409 when not running. */
+    stopNode: (name: string, node: string) =>
+      post(`${nodePath(name, node)}/stop`, {}).then((r) => json<{ ok: true; live: LiveRunState | null }>(r)),
+    /** Skip a waiting/held node (dead downstream settles skipped too). 404 unknown, 409 when running/done. */
+    skipNode: (name: string, node: string) =>
+      post(`${nodePath(name, node)}/skip`, {}).then((r) => json<{ ok: true; skipped: string[]; live: LiveRunState | null }>(r)),
     /** Re-run this node and everything downstream of it (upstream results kept), starting the run. 404 unknown graph/node, 409 while running. */
     runFromHere: (name: string, node: string) =>
       post(`${nodePath(name, node)}/run-from-here`, {}).then((r) => json<{ ok: true; reset: string[] }>(r)),

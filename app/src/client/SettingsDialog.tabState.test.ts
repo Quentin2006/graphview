@@ -14,8 +14,8 @@ const endpoint = {
   models: [{ id: "m1" }], hasKey: false,
 };
 const settingsView: SettingsView = {
-  architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null,
-  effective: { architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null },
+  architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null, verifyModel: null,
+  effective: { architectModel: null, defaultNodeModel: null, titleModel: null, subagentModel: null, verifyModel: null },
   modelsRefreshedAt: null, ready: false, customEndpoints: [endpoint],
 };
 const project = { id: "project-a", name: "Project A", path: "/home/user/a", isDefault: true, missing: false };

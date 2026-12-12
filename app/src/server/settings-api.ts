@@ -17,6 +17,7 @@ import { lastRefreshedAt, refreshAllModels } from "./engine/model-refresh.ts";
 import { checkBaseUrl, loginOptions } from "./engine/providers.ts";
 import { SettingsError, checkApiKey, type SettingsService } from "./engine/settings.ts";
 import { readNotifyWebhookUrl, writeNotifyWebhookUrl } from "./engine/credentials.ts";
+import type { GlobalScheduler } from "./engine/scheduler.ts";
 
 /** Loopback, private, link-local and unspecified/this-network IPv4 ranges. */
 function isPrivateIpv4(a: number, b: number): boolean {
@@ -60,7 +61,7 @@ function isPrivateIpv6(g: number[]): boolean {
   return false;
 }
 
-function isPrivateHost(host: string): boolean {
+export function isPrivateHost(host: string): boolean {
   if (host === "localhost") return true;
   const family = isIP(host);
   if (family === 4) {
@@ -78,6 +79,7 @@ export interface SettingsApiDeps {
   models: MutableModels;
   store: CredentialStore;
   settings: SettingsService;
+  scheduler?: GlobalScheduler;
   modelsStore?: ModelsStore;
   /** For probe/test requests; tests inject a stub. Default: global fetch. */
   fetch?: typeof fetch;
@@ -221,6 +223,10 @@ export function createSettingsApi(deps: SettingsApiDeps): SettingsApi {
   // ---------------------------------------------------------------- settings + models
 
   api.get("/settings", async (c) => c.json(await settingsView()));
+  api.get("/scheduler", (c) => c.json({
+    enabled: settings.run().globalSchedulerEnabled,
+    ...(deps.scheduler?.stats(settings.run().globalParallelCap) ?? { running: 0, globalParallelCap: settings.run().globalParallelCap, graphs: 0 }),
+  }));
 
   api.put("/settings", async (c) => {
     const b = await body(c);

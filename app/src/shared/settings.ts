@@ -214,6 +214,8 @@ export type RunSettings = { [K in RunNumberKey]: number } & {
   replanOnDone: boolean;
   /** Agent nodes may propose new nodes (the Architect still adopts them). */
   allowNodeProposals: boolean;
+  /** Admit new nodes through the server-wide scheduler. Off preserves legacy per-graph admission. */
+  globalSchedulerEnabled: boolean;
   /** Delay before each automatic resume after a crash or rate limit; its length is the number of resumes. */
   resumeDelaysMs: number[];
   /** Container ports published to the host (127.0.0.1, random host port). */
@@ -222,7 +224,7 @@ export type RunSettings = { [K in RunNumberKey]: number } & {
   serviceSidecars: boolean;
 };
 
-export const RUN_SETTINGS_KEYS: readonly (keyof RunSettings)[] = [...RUN_NUMBER_KEYS, "mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "resumeDelaysMs", "publishedPorts", "serviceSidecars"];
+export const RUN_SETTINGS_KEYS: readonly (keyof RunSettings)[] = [...RUN_NUMBER_KEYS, "mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled", "resumeDelaysMs", "publishedPorts", "serviceSidecars"];
 
 export function defaultRunSettings(): RunSettings {
   const out: Record<string, unknown> = {};
@@ -230,6 +232,7 @@ export function defaultRunSettings(): RunSettings {
   out.mergeNeedsApproval = true;
   out.replanOnDone = false;
   out.allowNodeProposals = false;
+  out.globalSchedulerEnabled = false;
   out.resumeDelaysMs = [...DEFAULT_RESUME_DELAYS_MS];
   out.publishedPorts = [...DEFAULT_PUBLISHED_PORTS];
   out.serviceSidecars = false;
@@ -237,7 +240,7 @@ export function defaultRunSettings(): RunSettings {
 }
 
 /** Run settings whose value is a boolean. */
-export const RUN_BOOLEAN_KEYS: readonly (keyof RunSettings)[] = ["mergeNeedsApproval", "replanOnDone", "allowNodeProposals"];
+export const RUN_BOOLEAN_KEYS: readonly (keyof RunSettings)[] = ["mergeNeedsApproval", "replanOnDone", "allowNodeProposals", "globalSchedulerEnabled"];
 
 /** Why `value` is not a valid value of run setting `key`, or null. */
 export function runSettingProblem(key: keyof RunSettings, value: unknown): string | null {

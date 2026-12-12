@@ -1,7 +1,13 @@
 // ServerNotifier (design _11 PR2): canonical-event → webhook payload mapping, leg isolation,
-// and the notifiedKeys ledger claim. Web Push transport itself is PR3.
+// and the notifiedKeys ledger claim. Web Push transport/store/sender (PR3) below.
+import { mkdtemp, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { ServerNotifier, claimNotifiedKey, claimThenDispatch, drainServerNotifiesForTests, webhookPayloadFor } from "./push.ts";
+import {
+  MAX_PUSH_SUBSCRIPTIONS, PushStore, PushStoreError, ServerNotifier, claimNotifiedKey, claimThenDispatch,
+  drainServerNotifiesForTests, pushPayloadFor, sendPushEvent, webhookPayloadFor,
+} from "./push.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../shared/push.ts";
 
 const event = (over: Partial<PushEvent> = {}): PushEvent => ({
@@ -97,5 +103,117 @@ describe("claimNotifiedKey", () => {
     expect(dispatch).not.toHaveBeenCalled();
     expect(await claimThenDispatch(async () => true, dispatch)).toBe(true);
     expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("PushStore (design _11 PR3)", () => {
+  const sub = (endpoint = "https://push.example.com/abc") => ({ endpoint, keys: { p256dh: "p".repeat(87), auth: "a".repeat(22) } });
+  const tempStore = async () => {
+    const dir = await mkdtemp(join(tmpdir(), "gv-push-"));
+    return { dir, path: join(dir, "push.json"), store: new PushStore(join(dir, "push.json")) };
+  };
+
+  it("round-trips, upserts by endpoint, removes, and writes 0600 in a 0700 dir", async () => {
+    const { dir, path, store } = await tempStore();
+    expect(await store.status()).toEqual({ configured: false, devices: 0 });
+    expect(await store.add(sub())).toBe(1);
+    expect(await store.add(sub())).toBe(1); // idempotent upsert
+    const vapid = await store.vapid();
+    expect(vapid.publicKey).toBeTruthy();
+    expect(vapid.privateKey).toBeTruthy();
+    expect((await store.vapid()).publicKey).toBe(vapid.publicKey); // generated once
+    expect(await store.status()).toEqual({ configured: true, devices: 1 });
+    expect((await stat(path)).mode & 0o777).toBe(0o600);
+    expect((await stat(dir)).mode & 0o777).toBe(0o700);
+    expect(await store.remove(sub().endpoint)).toBe(0);
+  });
+
+  it("caps subscriptions", async () => {
+    const { store } = await tempStore();
+    for (let i = 0; i < MAX_PUSH_SUBSCRIPTIONS; i++) await store.add(sub(`https://push.example.com/${i}`));
+    await expect(store.add(sub("https://push.example.com/over"))).rejects.toBeInstanceOf(PushStoreError);
+  });
+
+  it("recovers from a corrupt file instead of throwing", async () => {
+    const { path } = await tempStore();
+    await writeFile(path, "{not json");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const store = new PushStore(path);
+      expect(await store.status()).toEqual({ configured: false, devices: 0 });
+      await store.add(sub());
+      expect((await store.status()).devices).toBe(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
+describe("sendPushEvent (design _11 PR3)", () => {
+  const sub = (endpoint: string) => ({ endpoint, keys: { p256dh: "p".repeat(87), auth: "a".repeat(22) } });
+  const withStore = async () => {
+    const store = new PushStore(join(await mkdtemp(join(tmpdir(), "gv-push-")), "push.json"));
+    await store.vapid();
+    return store;
+  };
+
+  it("payload is event content only (clipped, no endpoint or keys)", () => {
+    const p = pushPayloadFor(event({ body: `x${"y".repeat(400)}`, actions: [{ id: "yes", label: "Yes" }] }));
+    expect(p.body).toHaveLength(200);
+    expect(p).toMatchObject({ id: "ask-7", kind: "needs-you", actions: [{ id: "yes", label: "Yes" }] });
+    expect(JSON.stringify(p)).not.toContain("endpoint");
+  });
+
+  it("prunes a subscription on 410 and still sends to the rest", async () => {
+    const store = await withStore();
+    await store.add(sub("https://push.example.com/gone"));
+    await store.add(sub("https://push.example.com/ok"));
+    const sent: string[] = [];
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const result = await sendPushEvent(event(), {
+        store,
+        send: async (s) => {
+          if (s.endpoint.endsWith("gone")) throw Object.assign(new Error("gone"), { statusCode: 410 });
+          sent.push(s.endpoint);
+        },
+      });
+      expect(result).toEqual({ sent: 1, pruned: 1, failed: 0 });
+      expect(sent).toEqual(["https://push.example.com/ok"]);
+      expect((await store.status()).devices).toBe(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("retries 5xx with the configured delays, then drops; logs id and status only", async () => {
+    const store = await withStore();
+    await store.add(sub("https://push.example.com/flaky"));
+    const sleeps: number[] = [];
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      let calls = 0;
+      const result = await sendPushEvent(event(), {
+        store,
+        send: async () => { calls++; throw Object.assign(new Error("boom"), { statusCode: 503 }); },
+        sleep: async (ms) => { sleeps.push(ms); },
+        retryDelaysMs: [5, 30],
+      });
+      expect(result).toEqual({ sent: 0, pruned: 0, failed: 1 });
+      expect(calls).toBe(3);
+      expect(sleeps).toEqual([5, 30]);
+      const logged = warn.mock.calls.flat().join(" ");
+      expect(logged).toContain("HTTP 503");
+      expect(logged).not.toContain("push.example.com");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("is a no-op without subscriptions or VAPID keys", async () => {
+    const store = new PushStore(join(await mkdtemp(join(tmpdir(), "gv-push-")), "push.json"));
+    const send = vi.fn(async () => {});
+    expect(await sendPushEvent(event(), { store, send })).toEqual({ sent: 0, pruned: 0, failed: 0 });
+    expect(send).not.toHaveBeenCalled();
   });
 });

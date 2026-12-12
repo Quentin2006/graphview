@@ -150,6 +150,8 @@ export interface LiveNode {
   /** Lane checkpoint commit shas (start of current attempt / last boundary). Absent on old runs and host nodes. */
   checkpointStartSha?: string | null;
   checkpointLastSha?: string | null;
+  /** True when the user stopped this single node; it stays waiting until Retry/Resume. */
+  stopped?: boolean;
   /** Incremental re-run provenance: fingerprints of the spec, the inputs and the output. Absent on old runs. */
   specFp?: string;
   inputFp?: string;

@@ -13,7 +13,8 @@ import { ConfineError, listFilesTool, readFileOrImage, searchTool } from "./conf
 import { acquireFileLock, LockHeldError } from "./filelock.ts";
 import { buildItems, createItemBuildState, diffItems, SYSTEM_TURN, takeNewEntries, USER_WITH_IMAGES, type ArchItem, type EntryLike, type StreamEvent } from "./items.ts";
 import { architectPrompt, listAvailableModels } from "./prompt.ts";
-import { projectDataDir } from "./paths.ts";
+import { projectDataDir, projectId } from "./paths.ts";
+import type { GlobalScheduler } from "./scheduler.ts";
 import { createRunEngine, type RaiseEvent, type RunApi } from "./run.ts";
 import type { GitRunner } from "./gitflow.ts";
 import type { CliRunner } from "./podman.ts";
@@ -45,6 +46,8 @@ export interface EngineOptions {
   models: Models;
   /** Runtime settings: the default node model and the model list the Architect is told about. Optional (tests). */
   settings?: Pick<SettingsService, "resolveNodeModel">;
+  /** Shared admission broker; omitted in tests and standalone engines. */
+  scheduler?: GlobalScheduler;
   /** Defaults to ~/.local/share/graphview/<hash of the project path>. */
   dataDir?: string;
   /** Called by the propose_graph tool. The app validates and stores the proposal; the engine never writes graph.json. */
@@ -533,6 +536,7 @@ Do not write a chat reply for the user unless you need to say something that not
     ...(opts.podmanRunner ? { podmanRunner: opts.podmanRunner } : {}),
     ...(opts.hookFiredPerGraph ? { hookFiredPerGraph: opts.hookFiredPerGraph } : {}),
     ...(opts.settings ? { resolveNodeModel: () => opts.settings!.resolveNodeModel() } : {}),
+    ...(opts.scheduler ? { scheduler: opts.scheduler, projectId: projectId(opts.projectDir) } : {}),
     // A raise becomes a hidden background turn of the graph's Architect (no Architect: the user handles it).
     ...(opts.conversationOfGraph ? {
       onRaise: async (e: RaiseEvent) => {

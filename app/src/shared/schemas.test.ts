@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { validateGraph } from "./validate.ts";
+import { RUN_SETTINGS_KEYS } from "./settings.ts";
 
 // Guards docs/schemas/{graph,hooks}.schema.json against rotting away from
 // validate.ts / hooks.ts. No new dependency: a tiny structural checker for the
@@ -56,6 +57,7 @@ function check(s: Schema, v: unknown, root: any, at = "$"): string[] {
   if (v && typeof v === "object" && !Array.isArray(v)) {
     const o = v as Record<string, unknown>;
     for (const k of s.required ?? []) if (!(k in o)) bad(`missing required "${k}"`);
+    if (s.propertyNames !== undefined) for (const k of Object.keys(o)) errs.push(...check(s.propertyNames as Schema, k, root, `${at}.${k}`));
     const props = (s.properties ?? {}) as Record<string, Schema>;
     for (const [k, sub] of Object.entries(props)) if (k in o) errs.push(...check(sub, o[k], root, `${at}.${k}`));
     if (s.additionalProperties === false)
@@ -205,6 +207,16 @@ describe("JSON schemas vs code", () => {
     ((bad.nodes[1] as any).condition.routes[0] as any).exitCodes = [0]; // removed route field
     expect(schemaErrs(graphSchema, bad).join("\n")).toMatch(/minItems|forbidden|unknown field/);
     expect(validateGraph(bad).ok).toBe(false);
+  });
+
+  it("rejects global Run-setting fields on a graph and a node (propertyNames)", () => {
+    expect(graphSchema.$defs.globalOnlyField.enum).toEqual([...RUN_SETTINGS_KEYS, "resumeDelays"]);
+    for (const k of [...RUN_SETTINGS_KEYS, "resumeDelays"]) {
+      const onGraph = { name: "t", goal: "g", version: 1, nodes: [node({})], edges: [], [k]: 1 };
+      expect(schemaErrs(graphSchema, onGraph).join("\n"), `graph.${k}`).toContain("forbidden");
+      const onNode = { name: "t", goal: "g", version: 1, nodes: [node({ [k]: 1 })], edges: [] };
+      expect(schemaErrs(graphSchema, onNode).join("\n"), `node.${k}`).toContain("forbidden");
+    }
   });
 
   it("accepts a valid hooks.json sample and rejects a handler with neither command nor url", () => {

@@ -18,6 +18,24 @@ describe("spec-first", () => {
     expect(validateSpec({ ...spec, tasks: spec.tasks.map((t) => ({ ...t, dependsOn: t.id === "T1" ? ["T2"] : ["T1"] })) }).join(" ")).toMatch(/cycle/);
   });
 
+  it("returns errors instead of throwing on malformed specs (raw or on-disk input)", () => {
+    const task = spec.tasks[0]!;
+    const bad: unknown[] = [
+      null, "x", 42, [], {},
+      { ...spec, tasks: [{ ...task, dependsOn: undefined }] },
+      { ...spec, tasks: [{ ...task, dependsOn: "T1" }] },
+      { ...spec, tasks: [{ ...task, dependsOn: 42 }] },
+      { ...spec, tasks: [{ ...task, dependsOn: [42, null] }] },
+      { ...spec, tasks: [{ ...task, requirements: "R1", outputs: 7 }] },
+      { ...spec, tasks: [null, "T1", 42, []] },
+      { ...spec, requirements: [null, "R1", { id: ["R1"], text: "x" }] },
+      { ...spec, tasks: [{ ...task, id: ["T1"] }] },
+      { ...spec, design: "nope", requirements: "nope" },
+    ];
+    for (const value of bad) expect(validateSpec(value).length).toBeGreaterThan(0);
+    expect(validateSpec(bad[5])).toContain("tasks[0].dependsOn must be an array of task IDs");
+  });
+
   it("compiles stable task-linked nodes and dependencies into a graph", () => {
     const graph = compileSpec("guide", "Write and review", spec);
     expect(graph).toMatchObject({

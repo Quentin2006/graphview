@@ -39,14 +39,14 @@ export function validateSpec(value: unknown): string[] {
   if (!Array.isArray(s.tasks) || !s.tasks.length) errors.push("tasks must be a non-empty array");
   const reqs = new Set<string>();
   for (const [i, r] of (Array.isArray(s.requirements) ? s.requirements : []).entries()) {
-    if (!r || !ID.test(r.id) || !r.id.startsWith("R")) errors.push(`requirements[${i}].id must look like R1`);
+    if (!r || typeof r.id !== "string" || !ID.test(r.id) || !r.id.startsWith("R")) errors.push(`requirements[${i}].id must look like R1`);
     else if (reqs.has(r.id)) errors.push(`duplicate requirement ${r.id}`);
     else reqs.add(r.id);
     if (typeof r?.text !== "string" || !r.text.trim()) errors.push(`requirements[${i}].text must be non-empty`);
   }
   const tasks = new Map<string, SpecTask>();
   for (const [i, t] of (Array.isArray(s.tasks) ? s.tasks : []).entries()) {
-    if (!t || !ID.test(t.id) || !t.id.startsWith("T")) errors.push(`tasks[${i}].id must look like T1`);
+    if (!t || typeof t.id !== "string" || !ID.test(t.id) || !t.id.startsWith("T")) errors.push(`tasks[${i}].id must look like T1`);
     else if (tasks.has(t.id)) errors.push(`duplicate task ${t.id}`);
     else tasks.set(t.id, t);
     if (typeof t?.title !== "string" || !t.title.trim()) errors.push(`tasks[${i}].title must be non-empty`);
@@ -55,16 +55,19 @@ export function validateSpec(value: unknown): string[] {
     if (!Array.isArray(t?.dependsOn) || t.dependsOn.some((id) => typeof id !== "string")) errors.push(`tasks[${i}].dependsOn must be an array of task IDs`);
     if (!Array.isArray(t?.outputs) || !t.outputs.length || t.outputs.some((p) => typeof p !== "string" || !p.trim())) errors.push(`tasks[${i}].outputs must contain at least one file path`);
   }
+  // Malformed dependsOn already recorded an error above; never iterate it unchecked (raw/corrupt input).
+  const depsOf = (t: SpecTask | undefined): string[] => (Array.isArray(t?.dependsOn) ? t.dependsOn.filter((d) => typeof d === "string") : []);
   for (const task of tasks.values()) {
-    for (const dep of task.dependsOn) if (!tasks.has(dep)) errors.push(`${task.id} depends on unknown task ${dep}`);
-    if (task.dependsOn.includes(task.id)) errors.push(`${task.id} cannot depend on itself`);
+    const deps = depsOf(task);
+    for (const dep of deps) if (!tasks.has(dep)) errors.push(`${task.id} depends on unknown task ${dep}`);
+    if (deps.includes(task.id)) errors.push(`${task.id} cannot depend on itself`);
   }
   const visiting = new Set<string>(), visited = new Set<string>();
   const visit = (id: string) => {
     if (visiting.has(id)) { errors.push(`task dependency cycle includes ${id}`); return; }
     if (visited.has(id)) return;
     visiting.add(id);
-    for (const dep of tasks.get(id)?.dependsOn ?? []) if (tasks.has(dep)) visit(dep);
+    for (const dep of depsOf(tasks.get(id))) if (tasks.has(dep)) visit(dep);
     visiting.delete(id); visited.add(id);
   };
   for (const id of tasks.keys()) visit(id);

@@ -77,6 +77,19 @@ export const readChildArchitect = (projectDir: string, name: string, nodeId: str
 export const readSpecProposal = (projectDir: string, name: string) => readJson<ProjectSpec>(specProposalPath(projectDir, name));
 export const readSpec = (projectDir: string, name: string) => readJson<ProjectSpec>(specPath(projectDir, name));
 
+/**
+ * Delete spec-proposal.json only when it still holds exactly the spec the caller acted on.
+ * Callers (spec approve/reject) already hold the per-graph lock the propose_spec write takes;
+ * this exact-match guard also protects against a write that bypassed that lock (e.g. hand edit).
+ * Returns false (file left in place) when the on-disk spec differs or is gone/unreadable.
+ */
+export async function deleteSpecProposalIfUnchanged(projectDir: string, name: string, expected: unknown): Promise<boolean> {
+  const current = await readSpecProposal(projectDir, name).catch(() => null);
+  if (current === null || JSON.stringify(current) !== JSON.stringify(expected)) return false;
+  await rm(specProposalPath(projectDir, name), { force: true });
+  return true;
+}
+
 /** Save the Architect's spec as a pending, user-approval-required project artifact. */
 export function createProposeSpecHandler(projectDir: string) {
   return async (conversationId: number, raw: unknown): Promise<ProposeResult> => {
@@ -86,8 +99,15 @@ export function createProposeSpecHandler(projectDir: string) {
     if (!meta.specFirst) return { ok: false, text: "Spec-first mode is disabled for this graph." };
     const errors = validateSpec(raw);
     if (errors.length) return { ok: false, text: `The spec was rejected. Fix these errors and call propose_spec again:\n- ${errors.join("\n- ")}` };
-    await writeAtomic(specProposalPath(projectDir, name), JSON.stringify(raw, null, 2) + "\n");
-    return { ok: true, text: "spec saved for review. Wait for the user to approve or reject it before proposing a graph." };
+    // Same per-graph lock approve/reject hold (app.ts `keyed`): a propose_spec write can no
+    // longer land between their read of spec-proposal.json and their conditional delete below.
+    // (Not withProposalLock: approve calls the graph propose handler, which takes that lock itself.)
+    return withGraphLock(projectDir, name, async (): Promise<ProposeResult> => {
+      const current = await readArchitect(projectDir, name);
+      if (!current?.specFirst) return { ok: false, text: "Spec-first mode is disabled for this graph." };
+      await writeAtomic(specProposalPath(projectDir, name), JSON.stringify(raw, null, 2) + "\n");
+      return { ok: true, text: "spec saved for review. Wait for the user to approve or reject it before proposing a graph." };
+    });
   };
 }
 

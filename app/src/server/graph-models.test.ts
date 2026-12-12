@@ -267,6 +267,20 @@ describe("graph creation, Architect model switch and node models over HTTP", () 
     expect(graphView.body.coverage).toEqual([{ requirement: "R1", tasks: ["T1"], nodes: ["t1"], result: "pending" }]);
   });
 
+  it("approve returns 422, not 500, for a malformed on-disk spec proposal", async () => {
+    expect((await createGraph({ name: "bad-spec", goal: "Write a guide", specFirst: true })).status).toBe(201);
+    const proposalPath = join(dir, ".graph", "bad-spec", "spec-proposal.json");
+    writeFileSync(proposalPath, JSON.stringify({
+      requirements: [{ id: "R1", text: "Write a guide" }], design: ["Use one file"],
+      tasks: [{ id: "T1", title: "Draft", description: "Write it", requirements: ["R1"], outputs: ["guide.md"] }],
+    }) + "\n");
+    const approved = await call("POST", "/api/graphs/bad-spec/spec/approve");
+    expect(approved.status).toBe(422);
+    expect((approved.body.errors as string[]).join(" ")).toMatch(/dependsOn/);
+    expect(existsSync(proposalPath)).toBe(true); // left in place for the user to fix or reject
+    expect(existsSync(join(dir, ".graph", "bad-spec", "spec.json"))).toBe(false);
+  });
+
   describe("POST /graphs", () => {
     it("generates a name from the goal with the title model, and makes it unique", async () => {
       titles.setResponses(Array.from({ length: 5 }, () => fauxAssistantMessage("Dark Mode Toggle")));

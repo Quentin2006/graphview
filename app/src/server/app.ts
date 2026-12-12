@@ -11,7 +11,7 @@ import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runs
 import { readJson, writeAtomic } from "./fsutil.ts";
 import { createSseSender } from "./sse.ts";
 import {
-  applyProposal, architectStatePaths, createArchitectForGraph, createProposeHandler, deleteGraphState, discardProposal, ensureSubgraphArchitect, listArchitectNames, maxAttachments, readArchitect, readChildArchitect, readProposal, readProposalChecked,
+  applyProposal, architectStatePaths, createArchitectForGraph, createProposeHandler, deleteGraphState, deleteSpecProposalIfUnchanged, discardProposal, ensureSubgraphArchitect, listArchitectNames, maxAttachments, readArchitect, readChildArchitect, readProposal, readProposalChecked,
   readSpec, readSpecProposal, sendArchitectMessage, writeArchitect, writeChildArchitect, type ArchitectMeta, type Proposal,
 } from "./architect.ts";
 import { maxUploadBytes, missingUpload, readUpload, saveUpload, UPLOAD_ID_RE, UploadError } from "./uploads.ts";
@@ -508,8 +508,10 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         const propose = createProposeHandler(projectDir, () => {}, { specApproval: true, ...(models ? { models } : {}), ...(skills ? { skills } : {}), ...(settings ? { settings } : {}) });
         const result = await propose(meta.conversationId, checked.graph);
         if (!result.ok) return c.json({ errors: [result.text] }, 422);
+        // Delete only the exact proposal read above (the graph lock already excludes propose_spec
+        // writes; this guards a write that bypassed it). On mismatch, leave the new proposal pending.
+        if (!(await deleteSpecProposalIfUnchanged(projectDir, name, pending))) return c.json({ errors: ["spec proposal changed while approving; review the pending spec again"] }, 409);
         await writeAtomic(join(projectDir, ".graph", name, "spec.json"), JSON.stringify(pending, null, 2) + "\n");
-        await rm(join(projectDir, ".graph", name, "spec-proposal.json"), { force: true });
         if (engine) await engine.note(meta.conversationId, `The user approved the spec. It is saved at .graph/${name}/spec.json and has been compiled into a graph proposal. Task IDs are on each node as taskIds; the final milestone reviews requirement coverage.`).catch(() => {});
         return c.json({ ok: true, proposal: true });
       });
@@ -520,8 +522,9 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
       return keyed(name, async () => {
         if (!(await readArchitect(projectDir, name))?.specFirst) return c.json({ errors: ["spec-first mode is not enabled"] }, 409);
-        if (!(await readSpecProposal(projectDir, name).catch(() => null))) return c.json({ errors: ["no pending spec proposal"] }, 409);
-        await rm(join(projectDir, ".graph", name, "spec-proposal.json"), { force: true });
+        const pending = await readSpecProposal(projectDir, name).catch(() => null);
+        if (!pending) return c.json({ errors: ["no pending spec proposal"] }, 409);
+        if (!(await deleteSpecProposalIfUnchanged(projectDir, name, pending))) return c.json({ errors: ["spec proposal changed; review the pending spec again"] }, 409);
         return c.json({ ok: true });
       });
     });

@@ -14,6 +14,7 @@ import {
 import { createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-durable/tools";
 import picomatch from "picomatch";
 import { OutputTail } from "./outputtail.ts";
+import { classifyCheckFailure, type CheckFailureClass } from "./check-classify.ts";
 import { runSettings } from "./settings.ts";
 import { GlobalScheduler, type LeaseKey } from "./scheduler.ts";
 import {
@@ -342,6 +343,12 @@ export type NodeRunRec = {
   lastCheckFailSha: string | null;
   /** Consecutive check failures with no file changes since the previous failed check. */
   noProgressChecks: number;
+  /** Class of the latest failed check: an environment problem or the node's code. */
+  lastCheckClass: CheckFailureClass | null;
+  /** Consecutive environment-class check failures; they do not count toward raiseAfter. */
+  envCheckFailures: number;
+  /** Checks that failed once and passed on the fresh-container rerun; the submissions were accepted. */
+  flakyChecks: number;
   /** Continuation message queued for the next submission into the same conversation. */
   resumeNote: string | null;
   /** Start the next submission in a brand-new conversation (context overflow, missing/changed model, fresh Retry). */
@@ -735,6 +742,9 @@ export function normalizeNodeRec(rec: Partial<NodeRunRec> | undefined | null, no
     checkFailures: r.checkFailures ?? 0,
     lastCheckFailSha: r.lastCheckFailSha ?? null,
     noProgressChecks: r.noProgressChecks ?? 0,
+    lastCheckClass: r.lastCheckClass === "environment" || r.lastCheckClass === "code" ? r.lastCheckClass : null,
+    envCheckFailures: r.envCheckFailures ?? 0,
+    flakyChecks: r.flakyChecks ?? 0,
     isolation: r.isolation ?? "host",
     lane: r.lane ?? null,
     branch: r.branch ?? null,
@@ -1971,6 +1981,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       r.checkpointLastSha = null;
       r.lastCheckFailSha = null;
       r.noProgressChecks = 0;
+      r.envCheckFailures = 0;
       r.status = "waiting";
       r.stopped = false;
       r.failure = why;
@@ -2058,8 +2069,11 @@ export function createRunEngine(opts: RunEngineOptions): {
     } catch { return null; }
   }
 
-  /** Count check failures independently. The next submission is a continuation of the same attempt. */
-  async function recordCheckFailure(name: string, nodeId: string, seq: number, why: string, forceHold = false): Promise<void> {
+  /** Count check failures independently. The next submission is a continuation of the same attempt.
+   *  An environment-class failure (missing tool/deps, network, disk, timeout, container runtime) is
+   *  not the node's code: it does not spend the raiseAfter budget, and two in a row hold the node. */
+  async function recordCheckFailure(name: string, nodeId: string, seq: number, why: string, forceHold = false,
+    cls: CheckFailureClass = "code"): Promise<void> {
     const before = (await readRun(name))?.nodes[nodeId];
     let marker: string | null = null;
     if (before && before.status === "running" && before.seq === seq) {
@@ -2071,7 +2085,13 @@ export function createRunEngine(opts: RunEngineOptions): {
       const d = await runDoc(tx, name);
       const r = d.nodes[nodeId];
       if (r?.status !== "running" || r.seq !== seq || isSuperseded(name, nodeId, seq)) return;
-      r.checkFailures += 1;
+      r.lastCheckClass = cls;
+      if (cls === "environment") {
+        r.envCheckFailures = (r.envCheckFailures ?? 0) + 1;
+      } else {
+        r.checkFailures += 1;
+        r.envCheckFailures = 0;
+      }
       const noProgress = marker !== null && r.lastCheckFailSha !== null && marker === r.lastCheckFailSha;
       if (marker === null) {
         // Unknown workspace: drop the stale baseline and counter so the next known
@@ -2082,14 +2102,19 @@ export function createRunEngine(opts: RunEngineOptions): {
         r.lastCheckFailSha = marker;
         r.noProgressChecks = noProgress ? (r.noProgressChecks ?? 0) + 1 : 0;
       }
-      const escalate = noProgress && r.noProgressChecks >= 2;
-      const detail = escalate
-        ? `${why}\nNo progress: the last ${r.noProgressChecks} check failures made no file changes (workspace unchanged since the previous failed check).`
-        : why;
-      r.nextNotes = noProgress && !escalate
-        ? `The output check failed and your last submission made no file changes. Edit the project files to repair the problem, then call submit_output again.\n${why}`
-        : `The output check failed. Repair the problem and call submit_output again.\n${why}`;
-      if (forceHold || escalate || r.checkFailures % runSettings().raiseAfter === 0) raiseHeld(d, nodeId, "check-failed", detail);
+      const envHold = cls === "environment" && r.envCheckFailures >= 2;
+      const escalate = cls === "code" && noProgress && r.noProgressChecks >= 2;
+      const detail = envHold
+        ? `${why}\nEnvironment: the check failed for an environment reason ${r.envCheckFailures} times in a row (missing tool/dependency, network, disk, timeout or container runtime). Repair the environment, then Retry; do not rewrite working code.`
+        : escalate
+          ? `${why}\nNo progress: the last ${r.noProgressChecks} check failures made no file changes (workspace unchanged since the previous failed check).`
+          : why;
+      r.nextNotes = cls === "environment"
+        ? `The output check failed with an environment problem, not (necessarily) your code. Fix the environment (install the missing tool or dependency, restore the network/disk) if you can, or report exactly what is missing, then call submit_output again.\n${why}`
+        : noProgress && !escalate
+          ? `The output check failed and your last submission made no file changes. Edit the project files to repair the problem, then call submit_output again.\n${why}`
+          : `The output check failed. Repair the problem and call submit_output again.\n${why}`;
+      if (forceHold || envHold || escalate || (cls === "code" && r.checkFailures % runSettings().raiseAfter === 0)) raiseHeld(d, nodeId, "check-failed", detail);
       else if (r.conversationId !== null) {
         // The attempt continues in a new stretch: this one ends at the failed check, not across the wait.
         closeSegment(r, "failed");
@@ -2100,6 +2125,20 @@ export function createRunEngine(opts: RunEngineOptions): {
       }
     }, ctx);
     await wakeRun(name);
+  }
+
+  /** A check that failed once and passed on a fresh-container rerun was flaky, not a code failure:
+   *  record it and let the submission through. */
+  async function recordFlakyCheck(name: string, nodeId: string, seq: number, command: string): Promise<void> {
+    await harness.commit(async (tx) => {
+      const d = await runDoc(tx, name);
+      const r = d.nodes[nodeId];
+      if (r?.status !== "running" || r.seq !== seq || isSuperseded(name, nodeId, seq)) return;
+      r.flakyChecks = (r.flakyChecks ?? 0) + 1;
+      r.envCheckFailures = 0;
+      const note = `Node "${nodeId}": check "${command}" failed once and passed on a fresh-container rerun (flaky); the submission was accepted.`;
+      if (!d.notes.includes(note)) d.notes = [...d.notes, note];
+    }, ctx);
   }
 
   /** A finished or re-run node must not leave its old failure card in the user's inbox. */
@@ -2120,6 +2159,8 @@ export function createRunEngine(opts: RunEngineOptions): {
     rec.resumeNote = null;
     rec.lastCheckFailSha = null;
     rec.noProgressChecks = 0;
+    rec.lastCheckClass = null;
+    rec.envCheckFailures = 0;
     if (materialization) {
       rec.fpVersion = materialization.fpVersion;
       rec.outputFp = materialization.outputFp;
@@ -3109,7 +3150,26 @@ export function createRunEngine(opts: RunEngineOptions): {
     if (result.groupAlive) {
       return [`check process could not be stopped (pid ${result.pid}); kill it manually`, result.out].filter(Boolean).join("\n");
     }
-    return result.ok && result.code === 0 ? null : `Check command failed (${command}, exit ${result.code}):\n${result.out}`;
+    if (result.ok && result.code === 0) return null;
+    const cls = classifyCheckFailure(result);
+    return `Check command failed (${command}, exit ${result.code}${cls === "environment" ? ", environment" : ""}):\n${result.out}`;
+  }
+
+  /** Rerun a failed check once in a fresh ephemeral container (same image, same workspace), so a
+   *  flaky failure does not spend an attempt. Null when the node is not container-isolated. */
+  async function rerunCheckFresh(name: string, nodeId: string, command: string, signal?: AbortSignal): Promise<MilestoneCheckResult | null> {
+    if (signal?.aborted) return null;
+    const rec = (await readRun(name))?.nodes[nodeId];
+    if (!rec || rec.isolation !== "container" || !rec.lane || !rec.workspaceDir) return null;
+    const dir = rec.workspaceDir;
+    let linked: string[] = [];
+    try {
+      const seeded = await seedCheckDeps(dir);
+      linked = seeded.linked;
+      return await runCheckInContainer(command, dir, signal, { graph: name, node: nodeId }, seeded.mounts);
+    } finally {
+      if (linked.length) await unlinkDeps(dir).catch(() => undefined);
+    }
   }
 
   async function afterNodeAccepted(name: string, nodeId: string, summary: string) {
@@ -3250,6 +3310,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     recordFailure, recordCheckFailure, markDone, materializationFor, pushInbox, pushHeld, fireHeld, fireQuestion, closeSegment,
     raiseNode, wakeRun, fireLifecycleHook, reuseConversation, lockFor, activeChecks, trackCheck, requestedNodeAborts,
     execForNode, runShell, runCheckInContainer, runMilestoneCheck, runMilestoneCheckOnHost, checkFailure,
+    rerunCheckFresh, recordFlakyCheck,
     seedCheckDeps, checkGateSuffix,
     afterNodeAccepted, validateOutputs, mergeGraphHead, milestoneRefs, movedBase, graphPrInfo,
     completeMilestone: async (name, nodeId, rec, refs, summary, mergedSha) => {
@@ -4263,7 +4324,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         if (signal.aborted) return null; // an abort is not a check failure; the paused node was already reset
         const failure = checkFailure(node.output.check, result);
         if (failure) {
-          await recordCheckFailure(name, node.id, rec.seq, failure, result.groupAlive);
+          await recordCheckFailure(name, node.id, rec.seq, failure, result.groupAlive, classifyCheckFailure(result));
           return (await readRun(name))?.nodes[node.id]?.status === "running" ? failure : null;
         }
       } finally {
@@ -5665,7 +5726,7 @@ Do the work now.`;
       kind: nodeKind(node), workspace: "main", workspaceDir: projectDir,
       attempt: 0, maxAttempts: runSettings().maxAttempts, exitCode: null, commandTaskId: null,
       route: null, routeReason: null, loopPasses: {}, loopPending: false, loopNote: null, loopCompactionId: null, checkFailures: 0,
-      lastCheckFailSha: null, noProgressChecks: 0,
+      lastCheckFailSha: null, noProgressChecks: 0, lastCheckClass: null, envCheckFailures: 0, flakyChecks: 0,
 
       resumes: 0, quotaResumes: 0, quotaParkedMs: 0, quotaParked: false, resumeAt: null, lastModelError: null, conversationModel: null, resumeNote: null, freshNext: false,
       isolation: nodeKind(node) === "condition" || nodeKind(node) === "milestone" ? "host" : legacyHostTests() ? "host" : effectiveIsolation(node),
@@ -5805,6 +5866,7 @@ Do the work now.`;
         ...(r.route ? { route: r.route } : {}), ...(r.routeReason ? { routeReason: r.routeReason } : {}),
         ...(Object.keys(r.loopPasses).length ? { loopPasses: r.loopPasses } : {}), ...(r.checkFailures ? { checkFailures: r.checkFailures } : {}),
         ...(r.lastCheckFailSha ? { lastCheckFailSha: r.lastCheckFailSha } : {}), ...(r.noProgressChecks ? { noProgressChecks: r.noProgressChecks } : {}),
+        ...(r.lastCheckClass ? { lastCheckClass: r.lastCheckClass } : {}), ...(r.envCheckFailures ? { envCheckFailures: r.envCheckFailures } : {}), ...(r.flakyChecks ? { flakyChecks: r.flakyChecks } : {}),
         ...(j?.picked ? { picked: j.picked } : {}), ...(j?.merged.length ? { mergedBranches: j.merged } : {}), ...(j?.conflicts.length ? { conflicts: j.conflicts } : {}),
         ...(r.resumes ? { resumes: r.resumes } : {}), ...(r.quotaResumes ? { quotaResumes: r.quotaResumes } : {}),
         ...(r.quotaParked && r.resumeAt ? { quotaParked: true } : {}), ...(r.conversationModel ? { model: r.conversationModel } : {}),
@@ -6544,6 +6606,7 @@ Do the work now.`;
           r.checkpointLastSha = null;
           r.lastCheckFailSha = null;
           r.noProgressChecks = 0;
+          r.envCheckFailures = 0;
         }
         r.commandTaskId = null;
         r.failure = null;
@@ -6669,7 +6732,7 @@ Do the work now.`;
           // invalidated by the upstream re-run, so their attempt count restarts at 0.
           r.attempt = id === node ? (r.attempt > 0 ? r.attempt + 1 : 0) : 0;
           r.checkpointStartSha = null; r.checkpointLastSha = null;
-          r.lastCheckFailSha = null; r.noProgressChecks = 0;
+          r.lastCheckFailSha = null; r.noProgressChecks = 0; r.envCheckFailures = 0;
           r.commandTaskId = null; r.failure = null; r.finishedAt = null;
           r.summary = null; r.outputFiles = null;
           r.nextNotes = null; r.resumeNote = null;
@@ -6810,6 +6873,7 @@ Do the work now.`;
           r.checkpointLastSha = rewound.sha;
           r.lastCheckFailSha = null;
           r.noProgressChecks = 0;
+          r.envCheckFailures = 0;
           // The merge pass was discarded with the rest of the attempt: its bases/branchFiles no longer
           // describe this workspace, and a retried join would diff from a commit that is not an ancestor.
           delete d.joins[node];

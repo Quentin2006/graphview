@@ -64,6 +64,16 @@ the check output appended — it does not fail the node on the first failure.
 Only after repeated check failures (the global `raiseAfter` run setting)
 is the node held and raised to the Architect/inbox.
 
+Each failure is classified as an **environment** problem or a **code**
+failure (shown in the failure text). Environment failures (container
+runtime unavailable, the command never ran, killed or timed out, missing
+tool or dependency, network, disk or memory) do not count toward
+`raiseAfter`; two in a row hold the node instead. On a container-isolated
+node a failed check is rerun once in a fresh container: if that rerun
+passes, the check was flaky, the submission is accepted and the run notes
+and `flakyChecks` record it. If the rerun also fails, both outputs are
+shown.
+
 - Read the check output in the node panel: it is the exact command output
   the node received. Fix the code or the check itself.
 - If the check command is wrong (e.g. names a script that does not exist

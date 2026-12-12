@@ -14,6 +14,8 @@ export interface FakePodman {
   /** Extra stderr returned by the next `podman run` (port collision simulation). */
   failNextRuns: string[];
   containers: Map<string, { image: string; labels: Record<string, string>; stopped?: boolean }>;
+  /** Mutable: exit code of `exec` commands matching this predicate (tests flip it mid-run). */
+  execFail?: (cmd: string[]) => boolean;
 }
 
 /** Fake CLI runner: deterministic, scriptable, and fully observable. */
@@ -73,7 +75,7 @@ export function fakePodman(opts: {
         execs.push([name, ...cmd]);
         if (!containers.has(name)) return bad(`no container ${name}`);
         if (containers.get(name)?.stopped) return bad("can only create exec sessions on running containers: container state improper");
-        if (opts.execFail?.(cmd)) return bad("exec failed", 1);
+        if ((fake.execFail ?? opts.execFail)?.(cmd)) return bad("exec failed", 1);
         // A test command can produce output via a special marker; otherwise nothing.
         const echoed = cmd.at(-1) ?? "";
         return ok(echoed.startsWith("echo ") ? `${echoed.slice(5)}\n` : "");
@@ -101,7 +103,7 @@ export function fakePodman(opts: {
       default: return ok("");
     }
   };
-  const fake: FakePodman = { runner, calls, execs, containers, failNextRuns: [] };
+  const fake: FakePodman = { runner, calls, execs, containers, failNextRuns: [], ...(opts.execFail ? { execFail: opts.execFail } : {}) };
   return fake;
 }
 

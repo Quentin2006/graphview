@@ -17,11 +17,11 @@ describe("run settings form", () => {
       RUN_SETTINGS_KEYS.filter((k) => !(RUN_HIDDEN_KEYS as readonly string[]).includes(k)).sort());
     expect(RUN_GROUPS.map((g) => g.title)).toEqual(["Scheduling & approval", "Self-extending graphs", "Budgets", "Crash recovery & preview ports"]);
     expect(RUN_ADVANCED_GROUPS.map((g) => [g.title, g.keys.length])).toEqual([
-      ["File tools", 7], ["Inspect file counts", 2], ["Timeline", 1], ["Uploads", 2], ["Automations", 1], ["Subagents", 2], ["Warm containers", 1], ["Steward", 2], ["Workers", 1],
+      ["File tools", 7], ["Inspect file counts", 2], ["Timeline", 1], ["Uploads", 2], ["Automations", 1], ["Subagents", 2], ["Warm containers", 1], ["Steward", 2], ["Workers", 1], ["Browser verify", 2],
     ]);
   });
   it("keeps deleted fields out of the UI but in the specs and defaults", () => {
-    expect([...RUN_HIDDEN_KEYS]).toEqual([...DELETED_KEYS, ...FANOUT_HIDDEN_KEYS]);
+    expect([...RUN_HIDDEN_KEYS]).toEqual([...DELETED_KEYS, "serviceSidecars", ...FANOUT_HIDDEN_KEYS]);
     const rendered = [...RUN_GROUPS, ...RUN_ADVANCED_GROUPS].flatMap((g) => g.keys);
     const defaults = defaultRunSettings();
     for (const key of DELETED_KEYS) {

@@ -3,7 +3,7 @@
 // structured result, and diffSummaryLines reproduces the server's flat lines so
 // the server can switch over without changing its wire format.
 
-import type { Graph, GraphEdge, GraphNode, NodeMount } from "./types.ts";
+import type { Graph, GraphEdge, GraphNode, GraphService, NodeMount, ServiceKind } from "./types.ts";
 
 /** JSON with object keys sorted recursively, so equal objects stringify identically regardless of key insertion order. */
 export function stableStringify(v: unknown): string {
@@ -52,6 +52,28 @@ export interface MountChange {
   path: string;
   before?: { mode: NodeMount["mode"]; why: string };
   after?: { mode: NodeMount["mode"]; why: string };
+}
+
+/** A graph-level service added, removed or changed by a proposal. */
+export interface ServiceChange {
+  status: "added" | "removed" | "changed";
+  kind: ServiceKind;
+  before?: GraphService;
+  after?: GraphService;
+}
+
+/** Compare the services field; proposed order first, then removed kinds. */
+export function diffServices(before: Graph["services"], after: Graph["services"]): ServiceChange[] {
+  const b = new Map((before ?? []).map((s) => [s.kind, s]));
+  const a = new Map((after ?? []).map((s) => [s.kind, s]));
+  const out: ServiceChange[] = [];
+  for (const [kind, s] of a) {
+    const old = b.get(kind);
+    if (!old) out.push({ status: "added", kind, after: s });
+    else if (old.seed !== s.seed) out.push({ status: "changed", kind, before: old, after: s });
+  }
+  for (const [kind, s] of b) if (!a.has(kind)) out.push({ status: "removed", kind, before: s });
+  return out;
 }
 
 /** Per-node changes to the new isolation/review/mount fields, for approval highlights. */

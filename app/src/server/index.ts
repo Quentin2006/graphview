@@ -2,8 +2,8 @@ import { serve } from "@hono/node-server";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createApp } from "./app.ts";
-import { createEditGraphHandler, createProposeHandler, listArchitects, readArchitect } from "./architect.ts";
-import { createEngine } from "./engine/engine.ts";
+import { createEditGraphHandler, createProposeHandler, ensureSubgraphArchitect, listArchitectNames, listArchitects, listChildArchitects, readArchitect, readChildArchitect } from "./architect.ts";
+import { createEngine, type Engine } from "./engine/engine.ts";
 import { SkillStore } from "./skills.ts";
 import { LibraryStore } from "./library.ts";
 import { AutomationService } from "./automations.ts";
@@ -24,6 +24,7 @@ const defaultModel = await settings.resolveArchitectModel().catch(() => undefine
 if (!defaultModel) console.log("[graphview] no model configured yet: open Settings in the browser to sign in");
 const skills = new SkillStore();
 const library = new LibraryStore();
+let engineRef: Engine | undefined;
 const engine = await createEngine({
   projectDir,
   models,
@@ -35,8 +36,17 @@ const engine = await createEngine({
   onSaveLibraryEntry: createSaveLibraryEntryHandler(projectDir, library, skills),
   graphOfConversation: async (id) => (await listArchitects(projectDir)).find(([, m]) => m.conversationId === id)?.[0] ?? null,
   conversationOfGraph: async (name) => (await readArchitect(projectDir, name))?.conversationId ?? null,
+  conversationOfSubgraph: async (name, node) => (await readChildArchitect(projectDir, name, node).catch(() => null))?.conversationId ?? null,
+  ensureSubgraphArchitect: async (name, node) => engineRef ? (await ensureSubgraphArchitect(projectDir, name, node, engineRef))?.conversationId ?? null : null,
+  subgraphOfConversation: async (id) => {
+    for (const name of await listArchitectNames(projectDir)) {
+      for (const [node, meta] of await listChildArchitects(projectDir, name)) if (meta.conversationId === id) return { graph: name, node, prefix: `${node}--` };
+    }
+    return null;
+  },
   onEditGraph: createEditGraphHandler(projectDir, (m) => console.log(`[graphview] ${m}`), { models, skills, ...(settings ? { settings } : {}) }),
 });
+engineRef = engine;
 
 const projects = createProjects({ defaultProjectDir: projectDir, models, settings, defaultEngine: engine, skills, library });
 

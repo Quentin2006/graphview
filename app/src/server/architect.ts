@@ -20,7 +20,7 @@ import { projectDataDir, projectId } from "./engine/paths.ts";
 import { notifyDefault } from "./push.ts";
 import { pushEventUrl, type PushEvent } from "../shared/push.ts";
 import type { Models } from "@earendil-works/pi-ai";
-import { formatModel, type ModelRef, type SettingsService } from "./engine/settings.ts";
+import { formatModel, parseModel, type ModelRef, type SettingsService } from "./engine/settings.ts";
 import type { LiveRunState } from "../shared/runstate.ts";
 import { capReport, formatNode } from "./engine/inspect.ts";
 
@@ -63,9 +63,13 @@ const graphJsonPath = (projectDir: string, name: string) => join(graphDir(projec
 const stateGraphDir = (projectDir: string, name: string) => join(projectDataDir(projectDir), "graphs", name);
 const metaPath = (projectDir: string, name: string) => join(stateGraphDir(projectDir, name), "architect.json");
 const proposalPath = (projectDir: string, name: string) => join(stateGraphDir(projectDir, name), "proposal.json");
+// Child Architects live one level below the parent graph's state dir: listArchitectNames never sees them as graphs.
+const childStateDir = (projectDir: string, name: string, nodeId: string) => join(stateGraphDir(projectDir, name), "subgraphs", nodeId);
+const childMetaPath = (projectDir: string, name: string, nodeId: string) => join(childStateDir(projectDir, name, nodeId), "architect.json");
 
 export const readArchitect = (projectDir: string, name: string) => readJson<ArchitectMeta>(metaPath(projectDir, name));
 export const readProposal = (projectDir: string, name: string) => readJson<Proposal>(proposalPath(projectDir, name));
+export const readChildArchitect = (projectDir: string, name: string, nodeId: string) => readJson<ArchitectMeta>(childMetaPath(projectDir, name, nodeId));
 
 /**
  * The pending proposal for a decision path (apply, discard, run), with a corrupt proposal.json reported
@@ -83,6 +87,68 @@ export async function readProposalChecked(projectDir: string, name: string): Pro
 export async function writeArchitect(projectDir: string, name: string, meta: ArchitectMeta): Promise<void> {
   await mkdir(stateGraphDir(projectDir, name), { recursive: true, mode: 0o700 });
   await writeAtomic(metaPath(projectDir, name), JSON.stringify(meta, null, 2) + "\n");
+}
+
+export async function writeChildArchitect(projectDir: string, name: string, nodeId: string, meta: ArchitectMeta): Promise<void> {
+  await mkdir(childStateDir(projectDir, name, nodeId), { recursive: true, mode: 0o700 });
+  await writeAtomic(childMetaPath(projectDir, name, nodeId), JSON.stringify(meta, null, 2) + "\n");
+}
+
+/** Every child Architect of one graph, as [subgraph node id, meta]. */
+export async function listChildArchitects(projectDir: string, name: string): Promise<Array<[string, ArchitectMeta]>> {
+  const out: Array<[string, ArchitectMeta]> = [];
+  let dirs;
+  try { dirs = await readdir(join(stateGraphDir(projectDir, name), "subgraphs"), { withFileTypes: true }); } catch { return out; }
+  for (const d of dirs) {
+    if (!d.isDirectory()) continue;
+    const meta = await readChildArchitect(projectDir, name, d.name).catch(() => null);
+    if (meta && typeof meta.conversationId === "number") out.push([d.name, meta]);
+  }
+  return out;
+}
+
+// One in-process creation per (project, graph, node): a raise and a chat open can race, and the
+// meta file is written only after the conversation exists.
+const childCreations = new Map<string, Promise<ArchitectMeta | null>>();
+
+/**
+ * Lazy, idempotent child Architect: the meta file is the durable check, the promise map prevents
+ * double creation in one process. The goal is the child graph's goal, the subgraph node's prompt
+ * and one line of parent context; the model defaults to the parent Architect's.
+ */
+export function ensureSubgraphArchitect(
+  projectDir: string, name: string, nodeId: string, engine: Pick<Engine, "createArchitect">,
+): Promise<ArchitectMeta | null> {
+  const key = `${projectDir}\0${name}\0${nodeId}`;
+  const running = childCreations.get(key);
+  if (running) return running;
+  const run = (async (): Promise<ArchitectMeta | null> => {
+    const existing = await readChildArchitect(projectDir, name, nodeId).catch(() => null);
+    if (existing) return existing;
+    const graph = await readJson<Graph>(graphJsonPath(projectDir, name)).catch(() => null);
+    // nodeId is the qualified design id ("sub" or "sub--inner"): descend the inline child graphs.
+    let current: Graph | undefined = graph ?? undefined;
+    let node: GraphNode | undefined;
+    for (const part of nodeId.split("--")) {
+      node = current?.nodes.find((n) => n.id === part);
+      current = node?.subgraph?.graph;
+    }
+    if (!graph || !node?.subgraph) return null;
+    const parent = await readArchitect(projectDir, name).catch(() => null);
+    const model = parent?.model ?? graph.defaultModel;
+    if (!model) return null;
+    const goal = [
+      node.subgraph.graph.goal,
+      node.prompt,
+      `This subgraph is node "${nodeId}" of graph "${name}"; the parent Architect handles the rest of that graph.`,
+    ].filter((s) => s.trim() !== "").join("\n\n");
+    const conversationId = await engine.createArchitect({ graphName: name, model: parseModel(model), subgraph: { node: nodeId, goal } });
+    const meta: ArchitectMeta = { conversationId, goal, model };
+    await writeChildArchitect(projectDir, name, nodeId, meta);
+    return meta;
+  })().catch(() => null).finally(() => { childCreations.delete(key); });
+  childCreations.set(key, run);
+  return run;
 }
 
 /** Every graph that has Architect state, names only: the graph list needs no meta read (drafts included). */

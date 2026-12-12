@@ -1189,6 +1189,8 @@ export interface RaiseEvent {
   details: string;
   /** The inbox item of the raise. */
   itemId: string;
+  /** Subgraph design ids from the root to the deepest one containing the node (only when it came from a child). */
+  scope?: string[];
 }
 
 /** An action of the Architect to record and announce. */
@@ -2219,9 +2221,15 @@ export function createRunEngine(opts: RunEngineOptions): {
         return true;
       }, ctx);
       if (!claimed) continue;
+      // The subtree that contains the node, root first: a child Architect is preferred for its own raises.
+      const scope = Object.entries(doc.subgraphs ?? {})
+        .filter(([, info]) => item.node.startsWith(info.prefix))
+        .sort((a, b) => a[1].depth - b[1].depth)
+        .map(([id]) => id);
       const handle = await opts.onRaise({
         graph: name, node: item.node, nodeTitle: (graph && nodeOf(graph, item.node)?.title) || item.node,
         kind: (item.reason ?? "node-failed") as RaiseKind, details: item.text, itemId: item.id,
+        ...(scope.length ? { scope } : {}),
       }).catch(() => false as const);
       if (handle === false) {
         await harness.commit(async (tx) => {

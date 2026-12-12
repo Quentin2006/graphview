@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 import type { BugbotFinding, BugbotSeverity } from "../../shared/runstate.ts";
-import { covers, nodeKind } from "../../shared/validate.ts";
+import { backEdges, covers, nodeKind } from "../../shared/validate.ts";
 import type { GitRunner } from "./gitflow.ts";
 
 export type ReviewSnapshot = { head: string; base: string; diffKey: string };
@@ -166,6 +166,20 @@ export function bugbotMessage(args: { graph: Graph; node: GraphNode; patch: stri
 ${args.patch || "(no file changes)"}
 
 Review this diff for correctness and security, then call submit_bugbot with your findings.`;
+}
+
+/**
+ * Every node upstream of `at` over forward edges (a reverse BFS that never follows a loop's back
+ * edge). This is the set whose work can be part of the diff a milestone reviews.
+ */
+export function upstreamOf(graph: Graph, at: string): Set<string> {
+  const loops = new Set(backEdges(graph));
+  const seen = new Set<string>();
+  const queue = [at];
+  for (let i = 0; i < queue.length; i++)
+    for (const e of graph.edges)
+      if (!loops.has(e) && e.to === queue[i] && !seen.has(e.from)) { seen.add(e.from); queue.push(e.from); }
+  return seen;
 }
 
 /**

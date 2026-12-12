@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { symlinkSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { agent, deliveryFixture, edge, graphOf, milestone, until } from "../testing/delivery.ts";
@@ -20,7 +20,7 @@ const bugbotReply = (findings: FauxFinding[]) => (ctx: { messages: any[] }) => {
 
 /** The bugbot conversation gets its own system prompt (not a DIRECTIVE plan), so the directive
  *  model hands it to this responder (it is only called when the system prompt says "You are Bugbot"). */
-const bugbotModels = (reply: ReturnType<typeof bugbotReply>) => directiveModels(undefined, undefined, reply);
+const bugbotModels = (reply: ReturnType<typeof bugbotReply>, onSystem?: (text: string) => void) => directiveModels(undefined, onSystem, reply);
 
 const withBugbot = (bugbot: boolean | { model?: string } = true) => {
   const m = milestone("m");
@@ -29,12 +29,13 @@ const withBugbot = (bugbot: boolean | { model?: string } = true) => {
 };
 
 it("reviews the combined diff before approval and lists unresolved high findings on the gate", async () => {
+  const systems: string[] = [];
   fixture = deliveryFixture(
     graphOf([agent("a", "WRITE a.txt|visible diff; SUBMIT", ["a.txt"]), withBugbot()], [edge("a", "m")]),
     bugbotModels(bugbotReply([
       { severity: "high", file: "a.txt", line: 1, title: "Command injection", explanation: "the diff interpolates input into a shell", suggestedFix: "pass argv" },
       { severity: "low", file: "a.txt", title: "Naming nit", explanation: "minor", suggestedFix: "" },
-    ])),
+    ]), (s) => systems.push(s)),
   );
   await fixture.open();
   await fixture.start();
@@ -46,6 +47,8 @@ it("reviews the combined diff before approval and lists unresolved high findings
     status: "ok",
     findings: [{ id: "bugbot-1", severity: "high" }, { id: "bugbot-2", severity: "low" }],
   });
+  // The onSystem hook and the Bugbot responder are two different parameters: both must fire.
+  expect(systems.some((s) => s.includes("You are Bugbot"))).toBe(true);
   await fixture.engine.run.decideHeld("delivery", "m", held.taskId!, true);
   expect((await fixture.done()).status).toBe("done");
 });
@@ -82,15 +85,19 @@ it("routes a Fix to the node that owns the finding's file", async () => {
   await fixture.start();
   await fixture.inbox("m", "held");
   const before = await fixture.view();
+  expect(await fixture.engine.run.dismissBugbotFinding("delivery", "m", "bugbot-2")).toMatchObject({ ok: true });
+  expect((await fixture.view()).nodes.m.bugbot?.findings[1]?.dismissed).toBe(true);
+  expect(await fixture.engine.run.dismissBugbotFinding("delivery", "m", "missing")).toMatchObject({ ok: false });
   const fixed = await fixture.engine.run.fixBugbotFinding("delivery", "m", "bugbot-1");
   expect(fixed).toMatchObject({ ok: true, target: "b" });
   const after = await fixture.view();
   expect(after.nodes.b.attempt).toBeGreaterThan(before.nodes.b.attempt ?? 0);
   expect(after.nodes.a.attempt).toBe(before.nodes.a.attempt);
-  expect(after.nodes.m.bugbot?.findings[0]?.fixed).toBe(true);
-  expect(await fixture.engine.run.dismissBugbotFinding("delivery", "m", "bugbot-2")).toMatchObject({ ok: true });
-  expect((await fixture.view()).nodes.m.bugbot?.findings[1]?.dismissed).toBe(true);
-  expect(await fixture.engine.run.dismissBugbotFinding("delivery", "m", "missing")).toMatchObject({ ok: false });
+  // The pre-fix review and its parked approval are dropped, not marked fixed: the milestone
+  // re-merges the owner's new head and reviews it again.
+  expect(after.nodes.m.bugbot).toBeUndefined();
+  expect(["waiting", "running"]).toContain(after.nodes.m.status);
+  expect(after.inbox.some((i) => i.node === "m" && i.kind === "held" && !i.resolved)).toBe(false);
 });
 
 const toolText = (c: unknown): string => typeof c === "string" ? c : Array.isArray(c)
@@ -103,14 +110,14 @@ const turnResults = (ctx: { messages: any[] }): string[] => {
   return msgs.slice(lastUser + 1).filter((m) => m.role === "toolResult").map((m) => toolText(m.content));
 };
 
-it("confines Bugbot's reads to the reviewed workspace, refusing absolute and symlink escapes", async () => {
+it("reads the reviewed head, not the working tree, and refuses paths outside it", async () => {
   const reply = (ctx: { messages: any[] }) => {
     const results = turnResults(ctx);
-    const next = ["tracked.txt", "/etc/hosts", "escape-link"][results.length];
+    const next = ["tracked.txt", "/etc/hosts", "uncommitted.txt"][results.length];
     if (next) return fauxAssistantMessage(fauxToolCall("read", { path: next }), { stopReason: "toolUse" });
     if (results.length === 3) return fauxAssistantMessage(fauxToolCall("submit_bugbot", { findings: [{
       severity: "low", file: "tracked.txt", title: "read confinement",
-      explanation: `inside=${results[0]?.includes("initial")} abs=${results[1]?.includes("outside your workspace")} link=${results[2]?.includes("outside your workspace")}`,
+      explanation: `inside=${results[0]?.includes("initial")} abs=${results[1]?.includes("outside your workspace")} uncommitted=${results[2]?.includes("not in the reviewed head")}`,
       suggestedFix: "",
     }] }), { stopReason: "toolUse" });
     return fauxAssistantMessage("review submitted.");
@@ -119,11 +126,11 @@ it("confines Bugbot's reads to the reviewed workspace, refusing absolute and sym
     graphOf([agent("a", "WRITE a.txt|A; SUBMIT", ["a.txt"]), withBugbot()], [edge("a", "m")]),
     bugbotModels(reply),
   );
-  symlinkSync("/etc/hosts", join(fixture.repo, "escape-link"));
+  writeFileSync(join(fixture.repo, "uncommitted.txt"), "secret\n");
   await fixture.open();
   await fixture.start();
   await fixture.inbox("m", "held");
-  expect((await fixture.view()).nodes.m.bugbot?.findings[0]?.explanation).toBe("inside=true abs=true link=true");
+  expect((await fixture.view()).nodes.m.bugbot?.findings[0]?.explanation).toBe("inside=true abs=true uncommitted=true");
 });
 
 it("does not cache a timed-out review: a retry runs Bugbot again on the same diff", async () => {

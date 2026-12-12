@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { citedClauses, escalationText, findingOwner, graphMermaid, graphPrBody, graphPrInstructions, graphPrMessage, MERMAID_MAX_NODES, parseBugbotFindings, REVIEW_CONTRACT } from "./milestone.ts";
+import { citedClauses, escalationText, findingOwner, graphMermaid, graphPrBody, graphPrInstructions, graphPrMessage, MERMAID_MAX_NODES, parseBugbotFindings, REVIEW_CONTRACT, upstreamOf } from "./milestone.ts";
 import type { Graph } from "../../shared/types.ts";
 
 const node = (id: string, extra: Partial<Graph["nodes"][number]> = {}) => ({
@@ -98,6 +98,25 @@ describe("findingOwner", () => {
     const recs = { a: rec("done", "2026-01-03T00:00:00Z"), b: rec("done", "2026-01-02T00:00:00Z") };
     expect(findingOwner(g, recs, "src/b.ts", new Set(["b"]))).toBe("b");
     expect(findingOwner(g, recs, "src/b.ts", new Set())).toBeNull();
+  });
+});
+
+describe("upstreamOf", () => {
+  it("walks incoming forward edges only: no loop back edge, no unrelated sibling", () => {
+    const g = graph({ nodes: [
+      node("a"),
+      node("b"),
+      node("m", { kind: "milestone" }),
+      node("c", { kind: "condition", condition: { routes: [{ name: "again", description: "loop" }] } }),
+    ], edges: [
+      { from: "a", to: "m", label: "" },
+      { from: "m", to: "c", label: "" },
+      { from: "c", to: "m", label: "", route: "again" },
+    ] });
+    const up = upstreamOf(g, "m");
+    expect(up.has("a")).toBe(true);
+    expect(up.has("c")).toBe(false); // reached only over the loop's back edge
+    expect(up.has("b")).toBe(false); // unrelated sibling
   });
 });
 

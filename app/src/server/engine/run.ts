@@ -50,7 +50,7 @@ import {
   type ForkDoc, type GraphSetup, type WorkspaceMap,
 } from "./workspaces.ts";
 import { branchRoots, branchChanges, emptyJoinState, groupForJoin, joinInstructions, joinSummary, mergeBranch, pickerFirstMessage, resolverFirstMessage, type JoinState } from "./join.ts";
-import { bugbotInstructions, bugbotMessage, escalationText, findingOwner, graphPrBody, graphPrInstructions, graphPrMessage, parseBugbotFindings, reviewSnapshot, REVIEW_ESCALATE_AFTER, type ReviewHistoryEntry, type ReviewSnapshot } from "./milestone.ts";
+import { bugbotInstructions, bugbotMessage, escalationText, findingOwner, graphPrBody, graphPrInstructions, graphPrMessage, parseBugbotFindings, reviewSnapshot, upstreamOf, REVIEW_ESCALATE_AFTER, type ReviewHistoryEntry, type ReviewSnapshot } from "./milestone.ts";
 import { addWorktree, gitInfo, linkDeps, removeWorktree, snapshot, unlinkDeps } from "./worktree.ts";
 import { reopenSkipped, routeNames, routeInstructions, routingPass } from "./condition.ts";
 import {
@@ -3597,12 +3597,15 @@ export function createRunEngine(opts: RunEngineOptions): {
           return text(await nodeReadFile(id, String(a.path), a.offset, a.limit, hostReview.cwd));
         } catch (e) { return text(`error: ${(e as Error).message}`, true); }
       }
-      // Bugbot reviewer: confined to the reviewed project root, never the raw pi read below.
+      // Bugbot reviewer: reads the reviewed head snapshot, never the working tree or the raw pi read below.
+      // The diff is untrusted input, so a path outside the revision (absolute, ~, ..) is refused.
       const bugbot = bugbotRuns.get(id);
       if (bugbot) {
-        try {
-          return text(await nodeReadFile(id, String(a.path), a.offset, a.limit, bugbot.cwd));
-        } catch (e) { return text(`error: ${(e as Error).message}`, true); }
+        if (pathProblem(String(a.path))) return text("outside your workspace", true);
+        const shown = await gitRunner(["show", `${bugbot.head}:${a.path}`], projectDir);
+        return shown.ok
+          ? text(shown.stdout.slice(0, runSettings().readMaxBytes))
+          : text(`${String(a.path)} is not in the reviewed head`, true);
       }
       const where = await lookupNode(id);
       const rec = where && (await readRun(where.graph))?.nodes[where.node];
@@ -3724,8 +3727,8 @@ export function createRunEngine(opts: RunEngineOptions): {
     },
   });
 
-  /** Live Bugbot conversations by id: confinement cwd + the findings submit_bugbot recorded (null until it calls). */
-  const bugbotRuns = new Map<number, { cwd: string; findings: BugbotState["findings"] | null }>();
+  /** Live Bugbot conversations by id: the reviewed head + the findings submit_bugbot recorded (null until it calls). */
+  const bugbotRuns = new Map<number, { head: string; findings: BugbotState["findings"] | null }>();
 
   const submitBugbot = defineTool({
     name: "submit_bugbot",
@@ -3896,7 +3899,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       return failed(`Bugbot failed: ${(e as Error).message}`);
     }
     const convId = Number(conv.id);
-    bugbotRuns.set(convId, { cwd: projectDir, findings: null });
+    bugbotRuns.set(convId, { head: req.head, findings: null });
     setNodeFileRoots(convId, { readRoots: [projectDir], writeRoots: [] });
     try {
       await conv.submit({ type: "input", content: bugbotMessage({ graph, node: req.node, patch: review.patch, base: req.base, head: req.head }) }, ctx);
@@ -6786,6 +6789,8 @@ Do the work now.`;
         r.notifyKey = `node.${node}.${rec.seq + 1}`;
         // A retry is a new attempt: the previous attempt's fingerprints never describe it.
         clearProvenance(r);
+        // A milestone retry is a new review: the old Bugbot findings describe the old diff.
+        if (r.kind === "milestone" && fresh) r.bugbot = null;
         reuseConversation(r, fresh && r.kind !== "milestone" ? null : conv);
         if (foldedMain && discardConv !== null && r.conversationId === null) {
           r.usageArchived = foldedMain;
@@ -7261,15 +7266,6 @@ Do the work now.`;
       if (finding.fixed) return { ok: false, error: "the finding was already sent for a fix" };
       // Only nodes upstream of this milestone can own a finding: a later finisher on a sibling
       // branch did not produce the reviewed diff.
-      const upstreamOf = (g: Graph, at: string): Set<string> => {
-        const loops = new Set(backEdges(g));
-        const seen = new Set<string>();
-        const queue = [at];
-        for (let i = 0; i < queue.length; i++)
-          for (const e of g.edges)
-            if (!loops.has(e) && e.to === queue[i] && !seen.has(e.from)) { seen.add(e.from); queue.push(e.from); }
-        return seen;
-      };
       const target = findingOwner(graph, doc.nodes, finding.file, upstreamOf(graph, node));
       if (!target) return { ok: false, error: `no finished node owns ${finding.file}; fix it in the graph yourself` };
       const message = `[Bugbot ${finding.severity}] ${finding.file}${finding.line ? `:${finding.line}` : ""} — ${finding.title}\n${finding.explanation}`
@@ -7285,12 +7281,12 @@ Do the work now.`;
         if (!retried.ok) return { ok: false, error: retried.error };
         delivered = "continued";
       }
-      await harness.commit(async (tx) => {
-        const d = await runDoc(tx, name);
-        const f = d.nodes[node]?.bugbot?.findings.find((x) => x.id === findingId);
-        if (!f || f.dismissed) return;
-        f.fixed = true;
-      }, ctx);
+      // The held approval and Bugbot review describe the pre-fix head: restart the milestone so it
+      // re-merges the owner's new head and reviews it again. The scheduler keeps it waiting while
+      // the owner runs, and the retry drops the stale Bugbot state (nothing is marked fixed until
+      // the new diff passes review).
+      const restarted = await api.retryNode(name, node, { fresh: true });
+      if (!restarted.ok) return { ok: false, error: restarted.error };
       return { ok: true, target, delivered };
     },
 

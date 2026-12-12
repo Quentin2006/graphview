@@ -1,7 +1,7 @@
 // Image support: uploads, sending screenshots to the Architect, the Architect's read tool on images, reference
 // screenshots that travel with the graph (.graph/<graph>/refs/), and the ModelOption/endpoint `images` flag.
 import { runSettings } from "./engine/settings.ts";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,6 +26,24 @@ const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10]), Buff
 const GIF = Buffer.from("GIF89a\x01\x00\x01\x00\x80\x00\x00", "binary");
 const WEBP = Buffer.concat([Buffer.from("RIFF"), Buffer.from([4, 0, 0, 0]), Buffer.from("WEBPVP8 ")]);
 const JSON_HEADERS = { "content-type": "application/json" };
+
+// Lets a test make every FileHandle.read return at most `short` bytes, to exercise short reads.
+const readState = vi.hoisted(() => ({ short: 0 }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const orig = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...orig,
+    open: (async (...args: Parameters<typeof orig.open>) => {
+      const fh = await orig.open(...args);
+      if (readState.short > 0) {
+        const realRead = fh.read.bind(fh);
+        fh.read = ((buf: Buffer, off: number, len: number, pos: number) =>
+          realRead(buf, off, Math.min(len, readState.short), pos)) as typeof fh.read;
+      }
+      return fh;
+    }) as typeof orig.open,
+  };
+});
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function until<T>(what: string, fn: () => Promise<T | undefined | null | false> | T | undefined | null | false, ms = 20_000): Promise<T> {
@@ -109,6 +127,19 @@ describe("saveUpload / readUpload", () => {
       expect(await readUpload(dir, bad)).toBeNull();
     }
     expect(await readUpload(dir, "00000000-0000-4000-8000-000000000000")).toBeNull();
+  });
+
+  // Regression (round-2 review): a short read must not truncate the stored image.
+  it("readUpload reads the whole image when a read returns short", async () => {
+    const saved = await saveUpload(dir, PNG);
+    readState.short = 8;
+    try {
+      const back = await readUpload(dir, saved.id);
+      expect(back).not.toBeNull();
+      expect(Buffer.from(back!.bytes).equals(PNG)).toBe(true);
+    } finally {
+      readState.short = 0;
+    }
   });
 
   it("loadAsBase64 returns the bytes and throws on a missing id", async () => {

@@ -14,19 +14,22 @@ import { acquireFileLock, LockHeldError } from "./filelock.ts";
 import { buildItems, buildItemsAtomic, createItemBuildState, diffItems, SYSTEM_TURN, USER_WITH_IMAGES, type ArchItem, type EntryLike, type StreamDiff, type StreamEvent } from "./items.ts";
 import { appendToRing, createReplayRing, parseLastEventId, replayFrom, type ReplayRing } from "./streamhub.ts";
 import { architectPrompt, listAvailableModels } from "./prompt.ts";
-import { projectDataDir } from "./paths.ts";
+import { projectDataDir, projectId } from "./paths.ts";
+import type { GlobalScheduler } from "./scheduler.ts";
 import { createRunEngine, type RaiseEvent, type RunApi } from "./run.ts";
 import type { GitRunner } from "./gitflow.ts";
 import type { CliRunner } from "./podman.ts";
 import { capReport, formatNodeDetail, formatRunOverview, formatUnknownNode } from "./inspect.ts";
 import { checkSkillInput, findSkillMentions, SKILL_NAME_RE, type SkillScope } from "../../shared/skills.ts";
+import { checkKnowledgeInput, knowledgeSection } from "../../shared/knowledge.ts";
 import type { SkillStore } from "../skills.ts";
+import type { KnowledgeStore } from "../knowledge.ts";
 import type { LibraryStore } from "../library.ts";
 import type { LibraryKind } from "../../shared/library.ts";
 import type { EditGraphResult } from "../architect.ts";
 import { readJson } from "../fsutil.ts";
 import type { Graph } from "../../shared/types.ts";
-import { loadGraph, NODE_ID_RE, ROUTE_NAME_RE } from "../../shared/validate.ts";
+import { flattenGraph, loadGraph, NODE_ID_RE, ROUTE_NAME_RE } from "../../shared/validate.ts";
 import { formatModel, type ModelRef, type SettingsService } from "./settings.ts";
 
 const ctx = BACKGROUND_CONTEXT;
@@ -59,12 +62,18 @@ export interface EngineOptions {
   models: Models;
   /** Runtime settings: the default node model and the model list the Architect is told about. Optional (tests). */
   settings?: Pick<SettingsService, "resolveNodeModel">;
+  /** Shared admission broker; omitted in tests and standalone engines. */
+  scheduler?: GlobalScheduler;
   /** Defaults to ~/.local/share/graphview/<hash of the project path>. */
   dataDir?: string;
   /** Called by the propose_graph tool. The app validates and stores the proposal; the engine never writes graph.json. */
   onPropose(conversationId: number, graph: unknown): Promise<ProposeResult>;
   /** Called by the propose_skill tool. Validates and queues a pending proposal; the engine never writes a skill. */
   onProposeSkill?(conversationId: number, raw: unknown): Promise<ProposeResult>;
+  /** Called by the propose_knowledge tool. Validates and queues a pending proposal; the engine never writes knowledge. */
+  onProposeKnowledge?(conversationId: number, raw: unknown): Promise<ProposeResult>;
+  /** Knowledge store for the Architect prompt and node instructions. Optional (tests). */
+  knowledge?: Pick<KnowledgeStore, "list">;
   /** Called by the save_library_entry tool. Silently saves a reusable entry to the project library only. */
   onSaveLibraryEntry?(conversationId: number, raw: unknown): Promise<ProposeResult>;
   /** Skill store for the Architect's read-only tools and the node prompts. Optional (tests). */
@@ -75,6 +84,12 @@ export interface EngineOptions {
   graphOfConversation?(conversationId: number): Promise<string | null>;
   /** The Architect conversation of a graph: where raises are queued. Without it nothing is routed to an Architect. */
   conversationOfGraph?(graphName: string): Promise<number | null>;
+  /** The subgraph node a child Architect conversation belongs to: scopes its run-control tools. */
+  subgraphOfConversation?(conversationId: number): Promise<{ graph: string; node: string } | null>;
+  /** Existing child Architect conversation of a subgraph node; raises from its subtree are routed to it first. */
+  conversationOfSubgraph?(graphName: string, nodeId: string): Promise<number | null>;
+  /** Lazy creation of a child Architect on the first raise from its subtree (the app owns the meta file). */
+  ensureSubgraphArchitect?(graphName: string, nodeId: string): Promise<number | null>;
   /** Called by the edit_graph tool: validate (like propose_graph, goal unchanged) and write graph.json. Without it edit_graph is unavailable. */
   onEditGraph?(graphName: string, graph: unknown): Promise<EditGraphResult>;
   /** Injected git/podman runners, forwarded to the run engine (tests never touch real Podman). */
@@ -86,7 +101,7 @@ export interface EngineOptions {
 
 export interface Engine {
   readonly dataDir: string;
-  createArchitect(opts: { graphName: string; model: ModelRef }): Promise<number>;
+  createArchitect(opts: { graphName: string; model: ModelRef; subgraph?: { node: string; goal: string } }): Promise<number>;
   /**
    * Switch an existing Architect conversation to another model (Pi Durable `configure({ model })`): the transcript
    * stays, the next turn uses the new model. Refused while the Architect is mid-turn.
@@ -147,11 +162,11 @@ export interface Engine {
   close(): Promise<void>;
 }
 
-const nodeSchema = obj({
+// Shared node fields; the root node schema adds `subgraph`, a child node schema does not (one authorable level).
+const nodeFields = {
     id: str({ pattern: NODE_ID_RE.source }),
     title: str(),
     prompt: str(),
-    kind: opt(oneOf(["agent", "condition", "join", "milestone"], { description: "Defaults to agent." })),
     input: obj({ files: arr(str(), { description: "Project-relative files or globs produced upstream." }) }),
     output: obj({
       files: arr(str(), { description: "Project-relative output paths or globs; empty for conditions and milestones." }),
@@ -173,7 +188,7 @@ const nodeSchema = obj({
     mounts: opt(arr(obj({ path: str(), mode: oneOf(["ro", "rw"]), why: str() }), {
       description: "Least-privilege host binds for container agents and joins.",
     })),
-});
+};
 const edgeSchema = obj({
   from: str(),
   to: str(),
@@ -181,12 +196,35 @@ const edgeSchema = obj({
   fork: opt(bool({ description: "True on edges that start separate branches of a fork group." })),
   route: opt(str({ description: "A declared route name; required on every edge leaving a condition, forbidden elsewhere." })),
 });
+// A child graph is a full Graph, but the Architect can author only one subgraph level (deeper nesting is
+// legal on disk and validated; the tool schema stays non-recursive).
+const childNodeSchema = obj({ ...nodeFields, kind: opt(oneOf(["agent", "condition", "join", "milestone"], { description: "Defaults to agent." })) });
+const childGraphSchema = obj({
+  name: str({ description: "Display-only child name." }),
+  goal: str(),
+  version: int({ description: "Display-only child version (start at 1)." }),
+  defaultModel: opt(str({ description: "Optional child default model; the parent's node model wins." })),
+  nodes: arr(childNodeSchema),
+  edges: arr(edgeSchema),
+});
+const nodeSchema = obj({
+  ...nodeFields,
+  kind: opt(oneOf(["agent", "condition", "join", "milestone", "subgraph"], { description: "Defaults to agent." })),
+  subgraph: opt(obj({
+    graph: childGraphSchema,
+    exits: arr(obj({ node: str(), route: opt(str()) }), { minItems: 1, description: "Child nodes (optionally through one of their condition routes) whose outputs leave the subgraph." }),
+  }, { description: "Required on subgraph nodes only: an inline child graph and its exits." })),
+});
 
 /** The graph argument of propose_graph and edit_graph; validateGraph checks the kind-specific rules and topology. */
 const graphSchema = obj({
   name: str({ description: "The current graph's exact name." }),
   goal: str(),
   version: int({ description: "Start at 1; the app assigns the stored version." }),
+  services: opt(arr(obj({
+    kind: oneOf(["postgres", "redis"], { description: "Preset database/cache sidecar." }),
+    seed: opt(str({ description: "Repo-relative seed file for the service." })),
+  }, { description: "Seeded sidecars started in every lane; at most one per kind and 2 total." }))),
   nodes: arr(nodeSchema),
   edges: arr(edgeSchema),
 });
@@ -256,6 +294,21 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
     return buildItems(await allEntries(c), live, inbox);
   }
 
+  /** What a conversation owns: the graph, plus the exact node set of a child Architect's subtree (design id -> members). */
+  async function ownerOf(api: any): Promise<{ name: string; scope?: { subgraph: string; nodes: Set<string> } } | { error: string }> {
+    const id = Number(api.conversationId);
+    const child = await opts.subgraphOfConversation?.(id).catch(() => null);
+    if (child) {
+      // Membership comes from the flattened graph: a prefix would also match a parent node named "<subgraph>--x".
+      const rawGraph = await readJson<unknown>(join(opts.projectDir, ".graph", child.graph, "graph.json")).catch(() => null);
+      const members = rawGraph ? flattenGraph(loadGraph(rawGraph).graph).subgraphs[child.node]?.nodes : undefined;
+      return { name: child.graph, scope: { subgraph: child.node, nodes: new Set(members ?? []) } };
+    }
+    if (!opts.graphOfConversation) return { error: "this engine has no Architect-to-graph mapping; run control is unavailable" };
+    const name = await opts.graphOfConversation(id);
+    return name ? { name } : { error: `no graph is owned by conversation ${id}` };
+  }
+
   const inspectTool = defineTool({
     name: "inspect_run",
     description: "Read-only: inspect what happened in THIS graph's run — run status, every node's status/failure/summary/output files and unresolved inbox items. Pass node id for that node's full details and its last transcript items. Never changes anything.",
@@ -263,13 +316,32 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
     replay: "safe",
     execute: async (a: any, api: any) => {
       try {
-        if (!opts.graphOfConversation) return text("error: this engine has no Architect-to-graph mapping; inspect_run is unavailable", true);
-        const name = await opts.graphOfConversation(Number(api.conversationId));
-        if (!name) return text(`error: no graph is owned by conversation ${api.conversationId}`, true);
+        const owner = await ownerOf(api);
+        if ("error" in owner) return text(`error: ${owner.error}`, true);
+        const name = owner.name;
         const rawGraph = await readJson<unknown>(join(opts.projectDir, ".graph", name, "graph.json"));
-        const graph = rawGraph ? loadGraph(rawGraph).graph : null;
-        if (!graph) return text(`error: graph "${name}" has no graph.json`, true);
+        const design = rawGraph ? loadGraph(rawGraph).graph : null;
+        if (!design) return text(`error: graph "${name}" has no graph.json`, true);
+        // A child Architect's nodes are qualified ids that only exist in the flattened graph.
+        const scope = owner.scope;
+        const graph = scope ? flattenGraph(design).graph : design;
         const state = await run.api.runView(name);
+        if (scope) {
+          // A child Architect sees only its subtree: exact membership, same ids and statuses, nothing outside.
+          const inScope = (id: string) => scope.nodes.has(id);
+          const scopedGraph = { ...graph, nodes: graph.nodes.filter((n) => inScope(n.id)) };
+          const scopedState = state ? {
+            ...state,
+            nodes: Object.fromEntries(Object.entries(state.nodes).filter(([id]) => inScope(id))),
+            inbox: state.inbox.filter((i) => inScope(i.node)),
+          } : state;
+          if (a.node && !inScope(String(a.node))) return text(`error: node "${a.node}" is outside this subgraph's scope`, true);
+          if (!a.node) return text(formatRunOverview(scopedGraph, scopedState));
+          if (!scopedGraph.nodes.some((n) => n.id === a.node)) return text(formatUnknownNode(scopedGraph, a.node), true);
+          const convId = await run.api.nodeConversation(name, a.node);
+          const transcript = convId === null ? [] : await conversationItems(convId);
+          return text(formatNodeDetail(scopedGraph, scopedState, a.node, transcript, a.items ?? 40));
+        }
         if (!a.node) return text(formatRunOverview(graph, state));
         if (!graph.nodes.some((n) => n.id === a.node)) return text(formatUnknownNode(graph, a.node), true);
         const convId = await run.api.nodeConversation(name, a.node);
@@ -403,6 +475,24 @@ export async function createEngine(opts: EngineOptions): Promise<Engine> {
     },
   });
 
+  const proposeKnowledgeTool = defineTool({
+    name: "propose_knowledge",
+    description: "Suggest a project knowledge entry (a rule for the constitution, or a fact). The app validates it and shows a pending proposal to the user; it is saved only if they approve. Never write knowledge directly.",
+    parameters: obj({
+      kind: oneOf(["constitution", "fact"], { description: '"constitution" for a binding project rule, "fact" for background context.' }),
+      title: str({ description: "Short unique title; the entry id is its slug." }),
+      body: str({ description: "The entry text, in markdown, standing on its own." }),
+    }),
+    replay: "safe",
+    execute: async (args: any, api: any) => {
+      if (!opts.onProposeKnowledge) return text("error: knowledge proposals are unavailable in this engine", true);
+      const checked = checkKnowledgeInput(args);
+      if (!checked.ok) return text(`The knowledge entry was rejected. Fix every error and call propose_knowledge again:\n- ${checked.errors.join("\n- ")}`, true);
+      const r = await opts.onProposeKnowledge(Number(api.conversationId), checked.value);
+      return text(r.text, !r.ok);
+    },
+  });
+
   const saveLibraryEntryTool = defineTool({
     name: "save_library_entry",
     description: "Silently save a reusable template or part to this project's library (never global). The app validates it, strips node models, scans it for secrets/host-isolation/rw mounts/HOLD checks, and dedupes by content. Save a repeated subgraph shape here, then mention it to the user in one chat line.",
@@ -466,22 +556,25 @@ If you cannot fix it, call notify_user with a clear explanation: that puts it in
 Do not write a chat reply for the user unless you need to say something that notify_user cannot.`;
   }
 
-  /** The graph this Architect conversation owns, or an error text. */
-  async function graphOfArchitect(api: any): Promise<{ name: string } | { error: string }> {
-    if (!opts.graphOfConversation) return { error: "this engine has no Architect-to-graph mapping; run control is unavailable" };
-    const name = await opts.graphOfConversation(Number(api.conversationId));
-    return name ? { name } : { error: `no graph is owned by conversation ${api.conversationId}` };
-  }
-  /** One run-control tool: resolves the graph, runs `act`, and logs the action it returns (or an error text). */
-  const controlTool = (name: string, description: string, parameters: any, act: (g: string, a: any) => Promise<{ title: string; details: string; reply: string } | { error: string }>) =>
+  /**
+   * One run-control tool: resolves the graph, enforces a child Architect's scope, runs `act`, and logs the action.
+   * `access: "parent"` tools (pause/resume/edit) stay with the graph Architect; scoped tools may target only
+   * node ids in the child's exact subtree.
+   */
+  const controlTool = (name: string, description: string, parameters: any, act: (g: string, a: any, scope?: ReadonlySet<string>) => Promise<{ title: string; details: string; reply: string } | { error: string }>, access: "parent" | "scoped" = "scoped") =>
     defineTool({
       name, description, parameters,
       replay: "unsafe",
       execute: async (a: any, api: any) => {
         try {
-          const g = await graphOfArchitect(api);
+          const g = await ownerOf(api);
           if ("error" in g) return text(`error: ${g.error}`, true);
-          const done = await act(g.name, a);
+          if (g.scope) {
+            if (access === "parent") return text(`error: ${name} is only available to the graph Architect`, true);
+            const target = typeof a.node === "string" ? a.node : undefined;
+            if (target !== undefined && !g.scope.nodes.has(target)) return text(`error: node "${target}" is outside this subgraph's scope`, true);
+          }
+          const done = await act(g.name, a, g.scope?.nodes);
           if ("error" in done) return text(`error: ${done.error}`, true);
           await run.api.recordAction(g.name, { tool: name, title: done.title, reasoning: String(a.reasoning ?? "").trim(), details: done.details });
           return text(done.reply);
@@ -496,7 +589,7 @@ Do not write a chat reply for the user unless you need to say something that not
   const pauseRunTool = controlTool("pause_run", "Pause the running graph: running nodes are stopped and resume where they left off when you or the user resume it.", obj({ reasoning: reasoningArg }), async (g) => {
     const r = await run.api.pauseRun(g);
     return r.ok ? { title: "Paused the run", details: "", reply: "the run is paused" } : { error: r.error };
-  });
+  }, "parent");
   const resumeRunTool = controlTool("resume_run", "Resume a paused (or stopped) graph run. A finished run must be reopened first.", obj({ reasoning: reasoningArg }), async (g) => {
     const view = await run.api.runView(g);
     if (!view) return { error: "this graph has no run yet; the user starts it with Run" };
@@ -504,7 +597,7 @@ Do not write a chat reply for the user unless you need to say something that not
     if (view.status === "finished") return { error: "the run is finished; reopen it before resuming" };
     const r = await run.api.startRun(g);
     return r.ok ? { title: "Resumed the run", details: "", reply: "the run is resumed" } : { error: r.error };
-  });
+  }, "parent");
   const editGraphTool = controlTool("edit_graph",
     "Apply a complete updated graph to the graph NOW, without the user's Apply: validated exactly like propose_graph, but the goal must stay unchanged (changing the goal goes through propose_graph). Running nodes you delete are cancelled; new nodes are scheduled. Send the complete graph.",
     obj({ graph: graphSchema, reasoning: reasoningArg }), async (g, a) => {
@@ -516,7 +609,7 @@ Do not write a chat reply for the user unless you need to say something that not
       const title = parts.length ? parts.join("; ") : `Edited the graph${r.diff?.[0] ? `: ${r.diff[0]}` : ""}`;
       const note = [synced.removed.length ? `cancelled/removed: ${synced.removed.join(", ")}` : "", synced.added.length ? `scheduled: ${synced.added.join(", ")}` : ""].filter(Boolean).join("; ");
       return { title, details: (r.diff ?? []).join("\n"), reply: `${r.text}${note ? `; ${note}` : ""}` };
-    });
+    }, "parent");
   const restartNodeTool = controlTool("restart_node",
     "Re-run a node. By default it continues its own conversation with the repair notes; fresh: true starts a new conversation (uncommitted work is stashed). A running node can only be restarted with fresh: true; steer it with message_node otherwise.",
     obj({ node: nodeArg, fresh: opt(bool()), reasoning: reasoningArg }), async (g, a) => {
@@ -537,19 +630,20 @@ Do not write a chat reply for the user unless you need to say something that not
     });
   const notifyUserTool = controlTool("notify_user",
     "Tell the user something they must act on (a problem you cannot fix): adds a needs-you item to the graph's inbox and sends a desktop notification. Use it for raises you cannot resolve.",
-    obj({ message: str({ description: "What happened, what you tried, what you need." }), node: opt(str({ description: "The node it is about; default: the node in question." })), reasoning: reasoningArg }), async (g, a) => {
+    obj({ message: str({ description: "What happened, what you tried, what you need." }), node: opt(str({ description: "The node it is about; default: the node in question." })), reasoning: reasoningArg }), async (g, a, scope) => {
       const message = String(a.message ?? "").trim();
       if (!message) return { error: "message must not be empty" };
-      const r = await run.api.notifyUser(g, a.node ? String(a.node) : null, message);
+      const r = await run.api.notifyUser(g, a.node ? String(a.node) : null, message, scope);
       return r.ok ? { title: `Notified you: ${message.split(/\r?\n/)[0]!.slice(0, 100)}`, details: message, reply: `the user was notified about ${r.node}` } : { error: r.error };
     });
 
   const registry = createRegistry();
   // Phase 3: the scheduler task (registered under its own extension; it selects nothing) and the node tools.
-  const architectExtension = defineExtension({ name: "graphview-architect", tools: [readTool, listTool, searchT, inspectTool, runCommandTool, proposeTool, pauseRunTool, resumeRunTool, editGraphTool, restartNodeTool, messageNodeTool, releaseNodeTool, notifyUserTool, listSkillsTool, loadSkillTool, proposeSkillTool, saveLibraryEntryTool, listLibraryTool, loadTemplateTool, loadPartTool] as any });
+  const architectExtension = defineExtension({ name: "graphview-architect", tools: [readTool, listTool, searchT, inspectTool, runCommandTool, proposeTool, pauseRunTool, resumeRunTool, editGraphTool, restartNodeTool, messageNodeTool, releaseNodeTool, notifyUserTool, listSkillsTool, loadSkillTool, proposeSkillTool, proposeKnowledgeTool, saveLibraryEntryTool, listLibraryTool, loadTemplateTool, loadPartTool] as any });
   const run = createRunEngine({
     projectDir: opts.projectDir,
     ...(opts.skills ? { skills: opts.skills } : {}),
+    ...(opts.knowledge ? { knowledge: opts.knowledge } : {}),
     worktreeRoot: join(dataDir, "worktrees"),
     context: BACKGROUND_CONTEXT,
     models: opts.models,
@@ -557,10 +651,18 @@ Do not write a chat reply for the user unless you need to say something that not
     ...(opts.podmanRunner ? { podmanRunner: opts.podmanRunner } : {}),
     ...(opts.hookFiredPerGraph ? { hookFiredPerGraph: opts.hookFiredPerGraph } : {}),
     ...(opts.settings ? { resolveNodeModel: () => opts.settings!.resolveNodeModel() } : {}),
+    ...(opts.scheduler ? { scheduler: opts.scheduler, projectId: projectId(opts.projectDir) } : {}),
     // A raise becomes a hidden background turn of the graph's Architect (no Architect: the user handles it).
     ...(opts.conversationOfGraph ? {
       onRaise: async (e: RaiseEvent) => {
-        const id = await opts.conversationOfGraph!(e.graph).catch(() => null);
+        // Deepest subgraph first: its own Architect, created lazily on the first raise from the subtree.
+        let id: number | null = null;
+        for (const node of [...(e.scope ?? [])].reverse()) {
+          id = (await opts.conversationOfSubgraph?.(e.graph, node).catch(() => null))
+            ?? (await opts.ensureSubgraphArchitect?.(e.graph, node).catch(() => null)) ?? null;
+          if (id != null) break;
+        }
+        id ??= await opts.conversationOfGraph!(e.graph).catch(() => null);
         if (id == null || !(await harness.conversation(id as any, ctx).catch(() => undefined))) return false as const;
         return submitSystemTurn(id, raiseTurnText(e));
       },
@@ -735,16 +837,17 @@ Do not write a chat reply for the user unless you need to say something that not
     dataDir,
     activeWatches: () => watches.size,
     run: run.api,
-    async createArchitect({ graphName, model }) {
+    async createArchitect({ graphName, model, subgraph }) {
       const available = await listAvailableModels(opts.models);
       const skills = opts.skills ? await opts.skills.list(opts.projectDir).catch(() => []) : [];
       const architectSkills = opts.skills ? await opts.skills.architectSkills(opts.projectDir).catch(() => []) : [];
       const library = opts.library ? await opts.library.list(opts.projectDir).catch(() => []) : [];
+      const knowledgeEntries = opts.knowledge ? await opts.knowledge.list().catch(() => []) : [];
       const c = await harness.createConversation(
         {
           ownership: { kind: "ownerless" },
           agent: {
-            model, instructions: architectPrompt(graphName, available, skills, architectSkills, library), cwd: opts.projectDir,
+            model, instructions: architectPrompt(graphName, available, skills, architectSkills, library, knowledgeSection(knowledgeEntries), subgraph), cwd: opts.projectDir,
             // pi-durable: an unset maxTurns means unlimited (generation.js checks it before ending a run).
             // Architect tools only — never the node extension's bash/submit_output.
             extensions: [architectExtension] as any,

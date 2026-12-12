@@ -2157,6 +2157,8 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
     });
     // The SPA fallback is for client routes only: unmatched /api paths must 404 as JSON, not serve the app shell.
     const isApi = (path: string) => path === "/api" || path.startsWith("/api/");
+    // A missing asset must 404: serving the HTML shell as JS poisons the service-worker cache.
+    const isAsset = (path: string) => path.startsWith("/assets/") || /\.[a-z0-9]+$/i.test(path);
     // The app has no cookies, so an iframe overlay is the only way another site could click its
     // destructive buttons: refuse framing of every app page. The preview route above stays embeddable.
     app.use("*", async (c, next) => {
@@ -2169,7 +2171,11 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
     const files = serveStatic({ root: staticDir });
     const index = serveStatic({ path: join(staticDir, "index.html") });
     app.use("*", async (c, next) => (isApi(c.req.path) ? next() : files(c, next)));
-    app.get("*", async (c, next) => (isApi(c.req.path) ? c.json({ errors: ["not found"] }, 404) : index(c, next)));
+    app.get("*", async (c, next) => {
+      if (isApi(c.req.path)) return c.json({ errors: ["not found"] }, 404);
+      if (isAsset(c.req.path)) return c.text("not found", 404);
+      return index(c, next);
+    });
   }
   return app;
 }

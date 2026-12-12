@@ -56,6 +56,14 @@ describe("production SPA fallback", () => {
     }
   });
 
+  it("answers a missing static asset with 404, not index.html", async () => {
+    for (const path of ["/assets/index-OLDHASH.js", "/missing.js", "/assets/also-missing"]) {
+      const res = await app.request(path);
+      expect(res.status).toBe(404);
+      expect(res.headers.get("content-type")).not.toContain("text/html");
+    }
+  });
+
   it("still serves index.html for client routes and real static files", async () => {
     const route = await app.request("/p/project/g/graph/n/node?tab=chat");
     expect(route.status).toBe(200);

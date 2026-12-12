@@ -297,20 +297,32 @@ describe("Architect skill tools", () => {
 });
 
 describe("project knowledge in conversations", () => {
-  it("puts approved rules and facts in the Architect prompt and in every node's instructions", async () => {
+  it("puts approved rules and facts in the Architect prompt and in agent and condition node instructions", async () => {
     const knowledge = new KnowledgeStore({ dir: dataDir });
     await knowledge.save({ kind: "fact", title: "Test runner", body: "Tests run with vitest." });
     await knowledge.save({ kind: "constitution", title: "No emojis", body: "Never use emojis in code." });
     const { models, model } = modelsFor([{ name: "propose_knowledge", args: { kind: "constitution", title: "Use tabs", body: "Indent with tabs." } }]);
     const ref = `${model.provider}/${model.modelId}`;
     const graphName = "knowledge-graph";
-    const g = graph(ref, [node("agent", "PLAIN_NODE")]);
+    const g = graph(ref, [
+      // FINISH_AFTER_ROUTE is the faux model's cue to actually write its output file (final.txt).
+      node("agent", "PLAIN_NODE FINISH_AFTER_ROUTE", { output: { files: ["final.txt"], summary: true } }),
+      node("route", "ROUTE_WITHOUT_SKILLS KNOWLEDGE_CONDITION", {
+        kind: "condition", output: { files: [], summary: true },
+        condition: { routes: [{ name: "done", description: "work is complete" }, { name: "repeat", description: "work is incomplete" }] },
+      }),
+      node("finish", "FINISH_AFTER_ROUTE", { output: { files: ["final.txt"], summary: true } }),
+    ]);
+    g.edges = [
+      { from: "agent", to: "route", label: "final.txt" },
+      { from: "route", to: "finish", label: "continue", route: "done" },
+    ];
     g.name = graphName;
     execFileSync("git", ["init", "-q"], { cwd: projectDir });
     mkdirSync(join(projectDir, ".graph", graphName), { recursive: true });
     writeFileSync(join(projectDir, ".graph", graphName, "graph.json"), JSON.stringify(g));
     engine = await createEngine({
-      projectDir, models, knowledge, onPropose: async () => ({ ok: true, text: "stub" }),
+      projectDir, models, knowledge, skills: store, onPropose: async () => ({ ok: true, text: "stub" }),
       onProposeKnowledge: createProposeKnowledgeHandler(projectDir, knowledge),
       graphOfConversation: async () => graphName,
     });
@@ -342,5 +354,11 @@ describe("project knowledge in conversations", () => {
     expect(nodeSystem).toContain("# Project knowledge (approved by the user)");
     expect(nodeSystem).toContain("Never use emojis in code.");
     expect(nodeSystem).toContain("Tests run with vitest.");
+    // The condition branch (knowledge without skills, run.ts withSkills) gets the same knowledge.
+    const conditionSystem = capturedSystems.find((s) => s.includes("KNOWLEDGE_CONDITION")) ?? "";
+    expect(conditionSystem).toContain("# Project knowledge (approved by the user)");
+    expect(conditionSystem).toContain("Never use emojis in code.");
+    expect(conditionSystem).toContain("Tests run with vitest.");
+    expect(conditionSystem).not.toContain("# Skills");
   }, 90_000);
 });

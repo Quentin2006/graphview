@@ -8,7 +8,7 @@ import type { ProjectSummary } from "../shared/projects.ts";
 import { createEditGraphHandler, createProposeHandler, createProposeKnowledgeHandler, createProposeSkillHandler, createSaveLibraryEntryHandler, listArchitects, readArchitect } from "./architect.ts";
 import { SkillStore } from "./skills.ts";
 import { LibraryStore } from "./library.ts";
-import { KnowledgeStore } from "./knowledge.ts";
+import { sharedKnowledgeStore, type KnowledgeStore } from "./knowledge.ts";
 import { createEngine, type Engine } from "./engine/engine.ts";
 import { configDir, projectId } from "./engine/paths.ts";
 import { readJson, writeAtomic } from "./fsutil.ts";
@@ -58,24 +58,26 @@ export function createProjects(opts: ProjectsOptions): Projects {
   const defaultId = projectId(defaultDir);
   const skills = opts.skills ?? new SkillStore();
   const library = opts.library ?? new LibraryStore();
-  const knowledgeFor = opts.knowledge ?? ((projectDir: string) => new KnowledgeStore({ projectDir }));
-  const makeEngine = opts.makeEngine ?? ((projectDir: string) =>
-    createEngine({
+  const knowledgeFor = opts.knowledge ?? ((projectDir: string) => sharedKnowledgeStore({ projectDir }));
+  const makeEngine = opts.makeEngine ?? ((projectDir: string) => {
+    const knowledge = knowledgeFor(projectDir); // one store for the engine and the propose handler
+    return createEngine({
       projectDir,
       models: opts.models,
       ...(opts.settings ? { settings: opts.settings } : {}),
       ...(opts.scheduler ? { scheduler: opts.scheduler } : {}),
       skills,
       library,
-      knowledge: knowledgeFor(projectDir),
+      knowledge,
       onPropose: createProposeHandler(projectDir, log, { models: opts.models, skills, ...(opts.settings ? { settings: opts.settings } : {}) }),
       onProposeSkill: createProposeSkillHandler(projectDir, skills),
-      onProposeKnowledge: createProposeKnowledgeHandler(projectDir, knowledgeFor(projectDir)),
+      onProposeKnowledge: createProposeKnowledgeHandler(projectDir, knowledge),
       onSaveLibraryEntry: createSaveLibraryEntryHandler(projectDir, library, skills),
       graphOfConversation: async (id) => (await listArchitects(projectDir)).find(([, m]) => m.conversationId === id)?.[0] ?? null,
       conversationOfGraph: async (name) => (await readArchitect(projectDir, name))?.conversationId ?? null,
       onEditGraph: createEditGraphHandler(projectDir, log, { models: opts.models, skills, ...(opts.settings ? { settings: opts.settings } : {}) }),
-    }));
+    });
+  });
 
   // Extra (registered) projects: id -> real path, in insertion order.
   let extras: Map<string, string> | null = null;

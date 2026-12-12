@@ -33,9 +33,11 @@ export function createGlobalKnowledgeApi(store: KnowledgeStore): Hono {
   api.put("/knowledge/:id", async (c) => {
     const b = await body(c);
     if (!b.ok) return b.res;
-    const entry = await store.save(b.raw);
-    if (entry.id !== c.req.param("id")) throw new KnowledgeError(`the id is derived from the title ("${entry.id}")`, 400);
-    return c.json(entry);
+    const checked = checkKnowledgeInput(b.raw);
+    if (!checked.ok) return c.json({ errors: checked.errors }, 400);
+    const id = knowledgeId(checked.value.title);
+    if (id !== c.req.param("id")) return c.json({ errors: [`the id is derived from the title ("${id}")`] }, 400);
+    return c.json(await store.save(b.raw));
   });
   api.delete("/knowledge/:id", async (c) => {
     await store.remove(c.req.param("id"));
@@ -84,8 +86,9 @@ export function mountProjectKnowledge(api: Hono, { projectDir, store, engine }: 
     const proposal = (await store.listProposals(projectDir, graph)).find((p) => p.id === id);
     if (!proposal) return c.json({ errors: ["no such knowledge proposal"] }, 404);
     try {
-      if (approve) await store.approveProposal(projectDir, graph, id);
-      else await store.rejectProposal(projectDir, graph, id);
+      // The proposal may have been replaced or decided since the read above: a no-op decide is a 404, not a success.
+      const decided = approve ? await store.approveProposal(projectDir, graph, id) : await store.rejectProposal(projectDir, graph, id);
+      if (!decided) return c.json({ errors: ["no such knowledge proposal"] }, 404);
     } catch (e) { return fail(c, e); }
     if (engine) {
       const meta = await readMeta(projectDir, graph);

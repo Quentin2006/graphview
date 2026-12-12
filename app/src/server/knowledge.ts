@@ -69,21 +69,24 @@ export class KnowledgeStore {
   async save(raw: unknown, origin: KnowledgeOrigin = "user", graph?: string): Promise<KnowledgeEntry> {
     const checked = checkKnowledgeInput(raw);
     if (!checked.ok) throw new KnowledgeError(checked.errors);
-    return this.serialize(async () => {
-      const file = await this.load();
-      const id = knowledgeId(checked.value.title);
-      const now = new Date().toISOString();
-      const previous = file.entries.find((e) => e.id === id);
-      if (!previous && file.entries.length >= KNOWLEDGE_MAX_ENTRIES)
-        throw new KnowledgeError(`the project already has ${KNOWLEDGE_MAX_ENTRIES} knowledge entries; delete some first`, 409);
-      const entry: KnowledgeEntry = {
-        id, ...checked.value, origin: previous?.origin ?? origin,
-        ...(graph ?? previous?.graph ? { graph: graph ?? previous?.graph } : {}),
-        createdAt: previous?.createdAt ?? now, updatedAt: now,
-      };
-      await this.write({ version: 1, entries: [...file.entries.filter((e) => e.id !== id), entry] });
-      return entry;
-    });
+    return this.serialize(() => this.saveLocked(checked.value, origin, graph));
+  }
+
+  /** save() without taking the queue. Callers already inside serialize() (proposal approval) use this. */
+  private async saveLocked(value: Pick<KnowledgeEntry, "kind" | "title" | "body">, origin: KnowledgeOrigin, graph?: string): Promise<KnowledgeEntry> {
+    const file = await this.load();
+    const id = knowledgeId(value.title);
+    const now = new Date().toISOString();
+    const previous = file.entries.find((e) => e.id === id);
+    if (!previous && file.entries.length >= KNOWLEDGE_MAX_ENTRIES)
+      throw new KnowledgeError(`the project already has ${KNOWLEDGE_MAX_ENTRIES} knowledge entries; delete some first`, 409);
+    const entry: KnowledgeEntry = {
+      id, ...value, origin: previous?.origin ?? origin,
+      ...(graph ?? previous?.graph ? { graph: graph ?? previous?.graph } : {}),
+      createdAt: previous?.createdAt ?? now, updatedAt: now,
+    };
+    await this.write({ version: 1, entries: [...file.entries.filter((e) => e.id !== id), entry] });
+    return entry;
   }
 
   async remove(id: string): Promise<boolean> {
@@ -102,20 +105,27 @@ export class KnowledgeStore {
     const checked = checkKnowledgeInput(raw);
     if (!checked.ok) throw new KnowledgeError(checked.errors);
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(graph)) throw new KnowledgeError("bad graph name");
-    const path = knowledgeProposalsPath(projectDir, graph);
     const id = knowledgeId(checked.value.title);
-    const existing = (await this.list()).find((e) => e.id === id);
-    const proposal: KnowledgeProposal = {
-      id: randomUUID(), entry: checked.value, graph, createdAt: new Date().toISOString(),
-      ...(existing ? { previous: { id: existing.id, kind: existing.kind, title: existing.title, body: existing.body } } : {}),
-    };
-    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-    // One pending proposal per title: a newer proposal replaces the older one.
-    await writeAtomic(path, JSON.stringify({ proposals: [...(await this.listProposals(projectDir, graph)).filter((p) => p.entry.title !== proposal.entry.title), proposal] }, null, 2) + "\n");
-    return proposal;
+    // Read-modify-write inside the shared queue, so a racing approve/reject cannot drop this proposal.
+    return this.serialize(async () => {
+      const existing = (await this.load()).entries.find((e) => e.id === id);
+      const proposal: KnowledgeProposal = {
+        id: randomUUID(), entry: checked.value, graph, createdAt: new Date().toISOString(),
+        ...(existing ? { previous: { id: existing.id, kind: existing.kind, title: existing.title, body: existing.body } } : {}),
+      };
+      // One pending proposal per title: a newer proposal replaces the older one.
+      const all = await this.loadProposals(projectDir, graph);
+      await this.writeProposals(projectDir, graph, [...all.filter((p) => p.entry.title !== proposal.entry.title), proposal]);
+      return proposal;
+    });
   }
 
   async listProposals(projectDir: string, graph: string): Promise<KnowledgeProposal[]> {
+    return this.loadProposals(projectDir, graph);
+  }
+
+  /** Proposal file read. No queue: reads only; mutation callers hold the queue while using it. */
+  private async loadProposals(projectDir: string, graph: string): Promise<KnowledgeProposal[]> {
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(graph)) return [];
     const raw = await readJson<{ proposals?: unknown }>(knowledgeProposalsPath(projectDir, graph)).catch(() => null);
     const list = Array.isArray(raw?.proposals) ? raw.proposals : [];
@@ -125,19 +135,23 @@ export class KnowledgeStore {
 
   /** Approve: save the proposed entry and drop the proposal. Returns it (or undefined when unknown). */
   async approveProposal(projectDir: string, graph: string, id: string): Promise<KnowledgeProposal | undefined> {
-    const all = await this.listProposals(projectDir, graph);
-    const proposal = all.find((p) => p.id === id);
-    if (!proposal) return undefined;
-    await this.save(proposal.entry, "architect", graph);
-    await this.writeProposals(projectDir, graph, all.filter((p) => p.id !== id));
-    return proposal;
+    return this.serialize(async () => {
+      const all = await this.loadProposals(projectDir, graph);
+      const proposal = all.find((p) => p.id === id);
+      if (!proposal) return undefined;
+      await this.saveLocked(proposal.entry, "architect", graph);
+      await this.writeProposals(projectDir, graph, all.filter((p) => p.id !== id));
+      return proposal;
+    });
   }
 
   async rejectProposal(projectDir: string, graph: string, id: string): Promise<boolean> {
-    const all = await this.listProposals(projectDir, graph);
-    if (!all.some((p) => p.id === id)) return false;
-    await this.writeProposals(projectDir, graph, all.filter((p) => p.id !== id));
-    return true;
+    return this.serialize(async () => {
+      const all = await this.loadProposals(projectDir, graph);
+      if (!all.some((p) => p.id === id)) return false;
+      await this.writeProposals(projectDir, graph, all.filter((p) => p.id !== id));
+      return true;
+    });
   }
 
   private async writeProposals(projectDir: string, graph: string, proposals: KnowledgeProposal[]): Promise<void> {
@@ -179,6 +193,21 @@ export class KnowledgeStore {
     await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
     await writeAtomic(this.file, JSON.stringify({ version: 1, entries: file.entries }, null, 2) + "\n");
   }
+}
+
+const sharedStores = new Map<string, KnowledgeStore>();
+
+/** The one store (hence one queue) per knowledge file. The engine, the propose handler and the API
+ *  must all hold this instance for a project, or their proposal mutations race each other. */
+export function sharedKnowledgeStore(opts: { projectDir?: string; dir?: string }): KnowledgeStore {
+  const dir = opts.dir ?? (opts.projectDir ? projectDataDir(resolve(opts.projectDir)) : undefined);
+  if (dir === undefined || dir.trim() === "") throw new KnowledgeError("knowledge store needs a projectDir or dir");
+  const key = join(resolve(dir), "knowledge.json");
+  const hit = sharedStores.get(key);
+  if (hit) return hit;
+  const created = new KnowledgeStore({ dir });
+  sharedStores.set(key, created);
+  return created;
 }
 
 const byKindThenTitle = (a: KnowledgeEntry, b: KnowledgeEntry): number =>

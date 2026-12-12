@@ -29,7 +29,7 @@ import { generateGraphTitle, isReservedGraphName, sanitizeName, uniqueName, unre
 import { createSettingsApi, type SettingsApiDeps } from "./settings-api.ts";
 import { createPushApi, type PushApiDeps } from "./push-api.ts";
 import { SkillStore, skillProposalsPath } from "./skills.ts";
-import { KnowledgeStore, knowledgeProposalsPath } from "./knowledge.ts";
+import { sharedKnowledgeStore, knowledgeProposalsPath, type KnowledgeStore } from "./knowledge.ts";
 import { createGlobalKnowledgeApi, mountProjectKnowledge } from "./knowledge-api.ts";
 import type { KnowledgeProposal } from "../shared/knowledge.ts";
 import type { SkillProposal } from "../shared/skills.ts";
@@ -1679,7 +1679,7 @@ async function mapV1Error(c: Context<AppEnv>): Promise<void> {
   c.res = c.json({ error: { code: v1ErrorCode(res.status), message, ...(body.errors.length > 1 ? { details: body.errors.slice(1) } : {}) } }, res.status as V1Status);
 }
 
-export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, push, skills = new SkillStore(), knowledge = (dir) => new KnowledgeStore({ projectDir: dir }), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, tokens }: AppOptions): GraphviewApp {
+export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, push, skills = new SkillStore(), knowledge = (dir) => sharedKnowledgeStore({ projectDir: dir }), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, tokens }: AppOptions): GraphviewApp {
   const app = new Hono<AppEnv>() as GraphviewApp;
 
   // Local-only by default: refuse requests addressed to any other host name (DNS rebinding).

@@ -6,7 +6,7 @@ import {
   checkKnowledgeFile, checkKnowledgeInput, knowledgeId, knowledgeSection,
   KNOWLEDGE_MAX_ENTRIES, KNOWLEDGE_PROMPT_MAX_CHARS, type KnowledgeEntry,
 } from "../shared/knowledge.ts";
-import { KnowledgeStore, knowledgeProposalsPath } from "./knowledge.ts";
+import { KnowledgeStore, knowledgeProposalsPath, sharedKnowledgeStore } from "./knowledge.ts";
 import { createApp } from "./app.ts";
 import { writeArchitect } from "./architect.ts";
 
@@ -77,6 +77,17 @@ describe("shared knowledge helpers", () => {
     const many = Array.from({ length: 40 }, (_, i) => ({ ...entries[1]!, id: `r${i}`, title: `r${i}`, body: "x".repeat(1000) }));
     expect(knowledgeSection(many).length).toBeLessThan(KNOWLEDGE_PROMPT_MAX_CHARS + 500);
   });
+
+  it("skips only an oversized entry, keeps later ones, and says so", () => {
+    const big: KnowledgeEntry = { id: "big", kind: "constitution", title: "Big rule", body: "x".repeat(KNOWLEDGE_PROMPT_MAX_CHARS + 1), origin: "user", createdAt: "x", updatedAt: "x" };
+    const small: KnowledgeEntry = { id: "small", kind: "fact", title: "Small fact", body: "still here", origin: "user", createdAt: "x", updatedAt: "x" };
+    const section = knowledgeSection([big, small]);
+    expect(section).toContain("Fact: Small fact");
+    expect(section).not.toContain("Big rule");
+    expect(section).toContain("1 knowledge entry omitted");
+    // Nothing fits: no bare section header.
+    expect(knowledgeSection([big])).toBe("");
+  });
 });
 
 describe("KnowledgeStore", () => {
@@ -122,6 +133,28 @@ describe("KnowledgeStore", () => {
     expect((await store.list()).map((e) => e.id)).toEqual(["no-emojis"]);
   });
 
+  it("shares one store per project and serializes concurrent proposal mutations", async () => {
+    mkdirSync(join(projectDir, ".graph", "g"), { recursive: true });
+    const a = sharedKnowledgeStore({ projectDir });
+    const b = sharedKnowledgeStore({ projectDir });
+    expect(b).toBe(a);
+    // Racing proposes of different titles must all survive (unserialized read-modify-write dropped some).
+    const proposed = await Promise.all([1, 2, 3, 4, 5].map((i) => a.propose(projectDir, "g", entry({ title: `Rule ${i}` }))));
+    expect((await a.listProposals(projectDir, "g")).map((p) => p.id).sort()).toEqual(proposed.map((p) => p.id).sort());
+    // Racing approve + reject of different proposals must lose neither decision.
+    const [approved, rejected] = await Promise.all([
+      b.approveProposal(projectDir, "g", proposed[0]!.id),
+      a.rejectProposal(projectDir, "g", proposed[1]!.id),
+    ]);
+    expect(approved?.id).toBe(proposed[0]!.id);
+    expect(rejected).toBe(true);
+    expect((await a.listProposals(projectDir, "g")).map((p) => p.id).sort()).toEqual(proposed.slice(2).map((p) => p.id).sort());
+    expect((await a.list()).map((e) => e.id)).toEqual(["rule-1"]);
+    // A decided proposal cannot be decided again.
+    expect(await a.approveProposal(projectDir, "g", proposed[0]!.id)).toBeUndefined();
+    expect(await a.rejectProposal(projectDir, "g", proposed[1]!.id)).toBe(false);
+  });
+
   it("reads AGENTS.md and CLAUDE.md when present", async () => {
     expect(await store.importSources(projectDir)).toEqual([]);
     writeFileSync(join(projectDir, "AGENTS.md"), "# Rules\nBe nice.\n");
@@ -145,6 +178,29 @@ describe("knowledge API", () => {
     expect((await call(app, "PUT", `${base}/knowledge/no-emojis`, entry({ kind: "rule" }))).status).toBe(400);
     expect((await call(app, "DELETE", `${base}/knowledge/no-emojis`)).status).toBe(200);
     expect((await call(app, "DELETE", `${base}/knowledge/no-emojis`)).status).toBe(404);
+  });
+
+  it("rejects a mismatched id on the global PUT without saving anything", async () => {
+    const app = createApp({ projectDir });
+    expect((await call(app, "PUT", "/global/knowledge/not-the-slug", entry())).status).toBe(400);
+    expect((await call(app, "GET", "/global/knowledge")).body).toEqual([]);
+    expect((await call(app, "PUT", "/global/knowledge/no-emojis", entry())).body).toMatchObject({ id: "no-emojis" });
+    expect((await call(app, "GET", "/global/knowledge")).body.map((e: any) => e.id)).toEqual(["no-emojis"]);
+  });
+
+  it("answers 404 (and does not notify) when a proposal vanishes between the read and the decide", async () => {
+    const proposal = { id: "123e4567-e89b-42d3-a456-426614174000", entry: { kind: "constitution", title: "No emojis", body: "Never." }, graph: "g", createdAt: "x" };
+    const notified: string[] = [];
+    const stub = {
+      list: async () => [], listProposals: async () => [proposal],
+      approveProposal: async () => undefined, rejectProposal: async () => false,
+    };
+    const engine = { notify: async (_id: number, text: string) => { notified.push(text); }, run: { runView: async () => null } };
+    const app = createApp({ projectDir, engine: engine as any, knowledge: (() => stub) as any });
+    const pid = (await (await app.request("/api/projects")).json())[0].id;
+    expect((await call(app, "POST", `/projects/${pid}/graphs/g/knowledge-proposals/${proposal.id}/approve`)).status).toBe(404);
+    expect((await call(app, "POST", `/projects/${pid}/graphs/g/knowledge-proposals/${proposal.id}/reject`)).status).toBe(404);
+    expect(notified).toEqual([]);
   });
 
   it("includes knowledge proposals in graph views and notifies the Architect", async () => {

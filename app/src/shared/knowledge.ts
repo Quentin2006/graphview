@@ -94,13 +94,16 @@ export function knowledgeSection(entries: readonly KnowledgeEntry[], kinds: read
   if (!picked.length) return "";
   const parts: string[] = [];
   let used = 0;
+  let skipped = 0;
   for (const e of picked) {
     const block = `## ${e.kind === "constitution" ? "Rule" : "Fact"}: ${e.title}\n${e.body.trim()}`;
-    if (used + block.length > KNOWLEDGE_PROMPT_MAX_CHARS) break;
+    // Skip only this entry: a later, smaller one may still fit (an oversized entry must not hide the rest).
+    if (used + block.length > KNOWLEDGE_PROMPT_MAX_CHARS) { skipped++; continue; }
     parts.push(block);
     used += block.length;
   }
+  if (!parts.length) return "";
   return `# Project knowledge (approved by the user)
 The user approved the following knowledge for this project. The rules are binding: follow them, and flag a conflict instead of silently breaking them.
-${parts.join("\n\n")}`;
+${parts.join("\n\n")}${skipped ? `\n\n[${skipped} knowledge ${skipped === 1 ? "entry" : "entries"} omitted: over the prompt budget for project knowledge]` : ""}`;
 }

@@ -48,6 +48,8 @@ import { decideHost, originAllowed, type RemoteConfig } from "./remote.ts";
 import { hostRiskyNodeIds, projectIdOfPath, requiredScope, scopeAllows, type TokenPrincipal, type TokenStore } from "./api-tokens.ts";
 import { setIsolationSettingsProvider } from "./engine/run.ts";
 import { systemGitRunner } from "./engine/gitflow.ts";
+import type { GhRunner } from "./engine/github.ts";
+import { fetchIssueBrief, githubOrigin, resolveBase } from "./github-intake.ts";
 import { analyzeLanes } from "../shared/lanes.ts";
 import { fetchGraphFromUrl } from "./url-import.ts";
 import { collectFleetInbox } from "./fleet-inbox.ts";
@@ -96,6 +98,10 @@ interface ProjectContext {
   automations?: AutomationService | null;
   /** Fetch used by import-from-URL; tests inject a stub. Default: global fetch. */
   importFetch?: typeof fetch;
+  /** gh runner used by GitHub intake; tests inject a stub. Default: real gh. */
+  ghRunner?: GhRunner;
+  /** Fetch used by GitHub issue intake; tests inject a stub. Default: global fetch. */
+  intakeFetch?: typeof fetch;
 }
 
 export interface AppOptions {
@@ -129,6 +135,10 @@ export interface AppOptions {
   omarchyThemeDir?: string;
   /** Fetch used by import-from-URL; tests inject a stub. Default: global fetch. */
   importFetch?: typeof fetch;
+  /** gh runner used by GitHub intake; tests inject a stub. Default: real gh. */
+  ghRunner?: GhRunner;
+  /** Fetch used by GitHub issue intake; tests inject a stub. Default: global fetch. */
+  intakeFetch?: typeof fetch;
   /** Per-project dev server ports for the /preview proxy. Default: the global config-dir store. */
   devServers?: DevServerStore;
   /** Command/detector overrides for GET /api/doctor; tests inject stubs so no real binaries run. */
@@ -167,7 +177,7 @@ const sampleGraph = (name: string): Graph => ({
 });
 
 /** The graph routes of one project, relative to its mount point (/graphs, /graphs/:name/...). */
-function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultModel, resolveArchitectModel, models, settings, skills, knowledge, library, automations, importFetch }: ProjectContext): Hono {
+function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultModel, resolveArchitectModel, models, settings, skills, knowledge, library, automations, importFetch, ghRunner, intakeFetch }: ProjectContext): Hono {
     // One write per graph at a time: an approve, PUT or run cannot land between another's checks and write.
     // Shared with the Architect's edit_graph (graphlock.ts), which runs in the engine outside this router.
     const keyed = <T>(name: string, fn: () => Promise<T>): Promise<T> => withGraphLock(projectDir, name, fn);
@@ -773,6 +783,24 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
       return importRecord(c, raw);
     });
 
+    // GitHub issue intake: fetch an issue (gh when available, else public REST) and return a
+    // brief for the Architect. The URL/number is validated in github-intake.ts; no host is fetched
+    // except api.github.com, and gh runs with an argument array (never a shell).
+    api.post("/github/issue", async (c) => {
+      let body: unknown;
+      try { body = await c.req.json(); } catch { return c.json({ errors: ["body is not valid JSON"] }, 400); }
+      const issue = (typeof body === "object" && body !== null && !Array.isArray(body)) ? (body as { issue?: unknown }).issue : undefined;
+      if (typeof issue !== "string" || !issue.trim()) return c.json({ errors: ["issue must be a GitHub issue URL or number"] }, 400);
+      const origin = await githubOrigin(projectDir, systemGitRunner);
+      const fetched = await fetchIssueBrief({
+        raw: issue, origin, cwd: projectDir,
+        ...(ghRunner ? { ghRunner } : {}),
+        ...(intakeFetch ? { fetchImpl: intakeFetch } : {}),
+      });
+      if (!fetched.ok) return c.json({ errors: [fetched.error] }, 400);
+      return c.json(fetched.value);
+    });
+
     // Switch the Architect of a graph to another model. Pi Durable can reconfigure a conversation's model in place,
     // so the transcript is kept (no recap or new conversation needed).
     api.post("/graphs/:name/architect/model", async (c) => {
@@ -1342,8 +1370,24 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         const { proposal, error } = await readProposalChecked(projectDir, name);
         if (error) return c.json({ errors: [`the pending proposal is unreadable (${error}) — discard it first`] }, 409);
         if (proposal) return c.json({ errors: ["there is a pending proposal — apply or discard it first"] }, 409);
+        // Optional base: start the graph from an existing branch or PR head instead of HEAD.
+        let body: { fromBranch?: unknown; fromPr?: unknown } = {};
+        try { body = await c.req.json(); } catch { /* no base */ }
+        if (body?.fromBranch !== undefined && typeof body.fromBranch !== "string") return c.json({ errors: ["fromBranch must be a branch name"] }, 400);
+        if (body?.fromPr !== undefined && typeof body.fromPr !== "number" && typeof body.fromPr !== "string") return c.json({ errors: ["fromPr must be a PR number or URL"] }, 400);
+        if (body?.fromBranch !== undefined && body?.fromPr !== undefined) return c.json({ errors: ["choose a branch or a pull request, not both"] }, 400);
+        let base: { sha: string; branch: string; label: string } | null = null;
+        if (body?.fromBranch !== undefined || body?.fromPr !== undefined) {
+          const resolved = await resolveBase({
+            projectDir,
+            ...(body.fromBranch !== undefined ? { branch: body.fromBranch as string } : { pr: body.fromPr as string | number }),
+            ...(ghRunner ? { ghRunner } : {}),
+          });
+          if (!resolved.ok) return c.json({ errors: [resolved.error] }, 400);
+          base = resolved.value;
+        }
         const before = await engine.run.runView(name).catch(() => null);
-        const started = await engine.run.startRun(name);
+        const started = await engine.run.startRun(name, base ? { base } : undefined);
         if (!started.ok) return c.json({ errors: [started.error] }, 409);
         // The run starts: the Architect carries a compact summary of the plan, the goal and what the user wants into supervising it.
         // In the background (a summary is one model call); a failure leaves the transcript as it was.
@@ -1810,7 +1854,7 @@ async function mapV1Error(c: Context<AppEnv>): Promise<void> {
   c.res = c.json({ error: { code: v1ErrorCode(res.status), message, ...(body.errors.length > 1 ? { details: body.errors.slice(1) } : {}) } }, res.status as V1Status);
 }
 
-export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, push, skills = new SkillStore(), knowledge = (dir) => sharedKnowledgeStore({ projectDir: dir }), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, doctor, tokens, devServers = new DevServerStore() }: AppOptions): GraphviewApp {
+export function createApp({ projectDir, staticDir, engine = null, defaultModel, projects, settings, push, skills = new SkillStore(), knowledge = (dir) => sharedKnowledgeStore({ projectDir: dir }), library = new LibraryStore(), automations, omarchyThemeDir = defaultOmarchyThemeDir(), remote = { enabled: false, hosts: [], users: [] }, importFetch, ghRunner, intakeFetch, doctor, tokens, devServers = new DevServerStore() }: AppOptions): GraphviewApp {
   const app = new Hono<AppEnv>() as GraphviewApp;
 
   // Local-only by default: refuse requests addressed to any other host name (DNS rebinding).
@@ -1850,7 +1894,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   const resolveArchitectModel = settings ? () => settings.settings.resolveArchitectModel() : undefined;
   const models = settings?.models;
   const runtimeSettings = settings?.settings;
-  const defaultApi = buildGraphApi({ projectId: projectId(projectDir), projectDir, engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, knowledge: knowledge(projectDir), library, automations, importFetch });
+  const defaultApi = buildGraphApi({ projectId: projectId(projectDir), projectDir, engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, knowledge: knowledge(projectDir), library, automations, importFetch, ghRunner, intakeFetch });
 
   // Without a registry (tests), the single project is the one given.
   const registry: Pick<Projects, "list" | "add" | "remove"> & { get(id: string): Promise<{ summary: ProjectSummary; projectDir: string; engine: Engine | null } | null> } = projects ?? (() => {
@@ -2052,7 +2096,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
       } else {
         let entry = subApps.get(pid);
         if (!entry || entry.engine !== handle.engine || entry.dir !== handle.projectDir) {
-          entry = { engine: handle.engine, dir: handle.projectDir, app: buildGraphApi({ projectId: pid, projectDir: handle.projectDir, engine: handle.engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, knowledge: knowledge(handle.projectDir), library, automations, importFetch }) };
+          entry = { engine: handle.engine, dir: handle.projectDir, app: buildGraphApi({ projectId: pid, projectDir: handle.projectDir, engine: handle.engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, knowledge: knowledge(handle.projectDir), library, automations, importFetch, ghRunner, intakeFetch }) };
           subApps.set(pid, entry);
         }
         sub = entry.app;

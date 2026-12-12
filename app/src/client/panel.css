@@ -372,3 +372,6 @@ aside.panel.full { flex: 1 1 auto; width: auto; border-left: none; }
 .panel .proposal-history-row { display: flex; align-items: center; gap: 8px; margin: 4px 0; cursor: pointer; }
 .panel .proposal-compare { border-top: 1px solid var(--line-soft); margin-top: 8px; padding-top: 8px; }
 .panel .proposal-compare-node h5 { margin: 10px 0 4px; }
+/* GitHub issue intake row above the New graph composer. */
+.panel .issue-row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+.panel .issue-row .txt { flex: 1; min-width: 0; }

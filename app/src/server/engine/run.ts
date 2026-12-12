@@ -1713,7 +1713,7 @@ export interface RaiseEvent {
 export type ActionInput = Omit<ArchitectAction, "id" | "time">;
 
 export interface RunApi {
-  startRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
+  startRun(name: string, opts?: { base?: { sha: string; branch: string; label: string } }): Promise<{ ok: true } | { ok: false; error: string }>;
   seedRecords(name: string, seeds: Array<{ node: string; summary: string | null; outputFiles: string[] | null; route: string | null; routeReason: string | null; sha: string; defHash: string; usageArchived?: NodeUsage }>, lineage: RunLineage, base?: { baseBranch: string | null; baseCommit: string | null; graphStart: string | null }, dropped?: string[]): Promise<{ ok: true } | { ok: false; error: string }>;
   continueGraph(source: string, child: string, fromNode?: string): Promise<{ ok: true; seeded: string[]; dropped: string[] } | { ok: false; error: string }>;
   pauseRun(name: string): Promise<{ ok: true } | { ok: false; error: string }>;
@@ -6233,7 +6233,7 @@ Do the work now.`;
       return { ok: true, seeded: seeds.map((s) => s.node), dropped: selected.dropped };
     },
 
-    async startRun(name) {
+    async startRun(name, startOpts) {
       forgetSidebarMiss(name);
       const unrunnable = await unrunnableReason(name);
       if (unrunnable) return { ok: false, error: unrunnable };
@@ -6242,6 +6242,11 @@ Do the work now.`;
         return { ok: false, error: `the graph is still finishing a ${pendingCleanup.kind} cleanup; restart the server to complete it` };
       // Reopen is the only way out of `finished`: starting would leave finishedAt/previousStatus behind.
       if ((await readRun(name))?.status === "finished") return { ok: false, error: FINISHED_START_ERROR };
+      const base = startOpts?.base;
+      if (base) {
+        const existingBase = (await readRun(name))?.baseBranch;
+        if (existingBase) return { ok: false, error: `this graph already started from ${existingBase}; reset the run before starting from ${base.label}` };
+      }
       const graphForGit = await readGraph(name);
       if (graphForGit) {
         const unsafe = unsafeGraphMount(graphForGit);
@@ -6256,18 +6261,19 @@ Do the work now.`;
           // persisted with ??= below): refuse a detached-HEAD start rather than storing "HEAD". A graph that
           // already started from a named branch keeps its persisted base and may resume from any HEAD.
           const savedBase = (await readRun(name))?.baseBranch;
-          if (graphForGit.nodes.some((n) => nodeKind(n) === "milestone") && !(savedBase && savedBase !== "HEAD")
+          const namedBase = base?.branch ?? savedBase;
+          if (graphForGit.nodes.some((n) => nodeKind(n) === "milestone") && !(namedBase && namedBase !== "HEAD")
             && (!baseRef.ok || !baseRef.stdout.trim()))
             return { ok: false, error: "This graph has a milestone, which needs a named base branch, but the project is on a detached HEAD. Check out a branch (such as main) and start the graph again." };
-          const setup = await setupGraph({ graph: graphForGit, projectDir, dataDir, gitRunner, podmanRunner });
+          const setup = await setupGraph({ graph: graphForGit, projectDir, dataDir, gitRunner, podmanRunner, ...(base ? { base: { sha: base.sha, label: base.label } } : {}) });
           if (!setup.ok) return { ok: false, error: setup.error };
-          const baseHead = await gitRunner(["rev-parse", "HEAD"], projectDir);
+          const baseHead = base ? null : await gitRunner(["rev-parse", "HEAD"], projectDir);
           await harness.commit(async (tx) => {
             const d = await runDoc(tx, name);
             d.graphBranch = setup.branch;
-            d.baseCommit ??= baseHead.ok ? baseHead.stdout.trim() : setup.head;
+            d.baseCommit ??= base ? base.sha : baseHead?.ok ? baseHead.stdout.trim() : setup.head;
             if (setup.created || !d.graphStart) d.graphStart = setup.head;
-            d.baseBranch = d.baseBranch ?? (baseRef.ok ? baseRef.stdout.trim() || "HEAD" : "HEAD");
+            d.baseBranch = d.baseBranch ?? (base ? base.branch : baseRef.ok ? baseRef.stdout.trim() || "HEAD" : "HEAD");
             d.notes = [...new Set([...(d.notes ?? []), ...setup.notes])];
           }, ctx);
           // Cache handles for other lanes; the active lane is probed and started by dispatch.

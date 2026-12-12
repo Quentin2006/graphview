@@ -240,7 +240,8 @@ function makeProjectApi(projectId: string) {
       fetch(`${graphPath(name)}/proposal/history`).then((r) => json<{ history: Proposal[] }>(r)).then((b) => b.history),
     approve: (name: string) => post(`${graphPath(name)}/proposal/approve`).then((r) => json<{ graph: Graph }>(r)),
     discard: (name: string) => post(`${graphPath(name)}/proposal/discard`).then((r) => json<{ ok: true }>(r)),
-    run: (name: string) => post(`${graphPath(name)}/run`).then((r) => json<{ ok: true }>(r)),
+    run: (name: string, opts?: { fromBranch?: string; fromPr?: string | number }) =>
+      post(`${graphPath(name)}/run`, opts ?? {}).then((r) => json<{ ok: true }>(r)),
     pause: (name: string) => post(`${graphPath(name)}/run/pause`).then((r) => json<{ ok: true }>(r)),
     /** Stop = pause server-side (run task aborted, status paused, completed nodes kept; Resume restarts it). */
     stop: (name: string) => post(`${graphPath(name)}/run/stop`).then((r) => json<{ ok: true; status: string }>(r)),
@@ -302,6 +303,9 @@ function makeProjectApi(projectId: string) {
     /** Import a graph JSON from an https URL; the server fetches it under a strict policy, then validates it. */
     importGraphFromUrl: (url: string) =>
       post(`${graphsPath}/import/url`, { url }).then((r) => json<{ name: string; title: string }>(r)),
+    /** Fetch a GitHub issue (URL or number for the project's origin) as an untrusted-data brief for the Architect. */
+    fetchIssue: (issue: string) =>
+      post(`${base}/github/issue`, { issue }).then((r) => json<{ owner: string; repo: string; number: number; title: string; brief: string; source: "gh" | "rest" }>(r)),
     /** This project's dev server port (null when unset). */
     devServer: () => fetch(`${base}/dev-server`).then((r) => json<{ devServer: DevServerConfig | null }>(r)),
     /** Set (or clear with null) the loopback port the /preview portal proxies to. */

@@ -879,6 +879,8 @@ export function NewGraphPanel({ client, onCreated, onCreatedAndDraft, onOpenSett
   initialTemplate?: string | null;
 }) {
   const [text, setText] = useState("");
+  const [issue, setIssue] = useState("");
+  const [issuePending, setIssuePending] = useState(false);
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [choice, setChoice] = useState<string | null>(null);
@@ -920,8 +922,23 @@ export function NewGraphPanel({ client, onCreated, onCreatedAndDraft, onOpenSett
   const genRef = useRef(0);
   useEffect(() => { genRef.current++; return () => { genRef.current++; }; }, [client]);
 
-  const send = async (ids: string[], dispatch = false): Promise<boolean> => {
-    const goal = text.trim();
+  // Fetch a GitHub issue and seed the goal box with its untrusted-data brief; the user still sends it.
+  const loadIssue = async () => {
+    const raw = issue.trim();
+    if (!raw || creating || issuePending) return;
+    setIssuePending(true); setError("");
+    try {
+      const fetched = await client.fetchIssue(raw);
+      setText(fetched.brief);
+      setIssue("");
+    } catch (e) {
+      setError(humanError(e));
+    } finally {
+      setIssuePending(false);
+    }
+  };
+
+  const send = async (ids: string[], dispatch = false): Promise<boolean> => {    const goal = text.trim();
     if (!goal || creating) return false;
     if (!navigator.onLine) { setError("You're offline — message not sent"); return false; }
     // Preflight blocks sending before this point (canSend); never POST, and no post-fail error for no-model.
@@ -991,6 +1008,15 @@ export function NewGraphPanel({ client, onCreated, onCreatedAndDraft, onOpenSett
           <button type="button" className="sm primary"
             onClick={(e) => onConnectModel ? onConnectModel(e.currentTarget) : onOpenSettings?.("models", e.currentTarget)}>Connect a model</button>
         </div>}
+        <div className="issue-row">
+          <input className="txt" aria-label="GitHub issue URL or number" placeholder="GitHub issue URL or #123"
+            value={issue} disabled={creating || issuePending}
+            onChange={(e) => setIssue(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); void loadIssue(); } }} />
+          <button type="button" className="sm" onClick={() => void loadIssue()} disabled={!issue.trim() || creating || issuePending}>
+            {issuePending ? "Loading…" : "Load issue"}
+          </button>
+        </div>
         <Composer value={text} onChange={setText} onSend={send} canSend={!creating && !noModel && !!text.trim()}
           sendTitle={noModel ? NO_MODEL_REASON : undefined}
           onDispatch={onCreatedAndDraft ? (ids) => send(ids, true) : undefined}

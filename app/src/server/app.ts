@@ -9,6 +9,7 @@ import { loadGraph, NODE_ID_RE, stripGlobalRunSettings, validateGraph } from "..
 import type { Graph } from "../shared/types.ts";
 import { maxAttemptRaiseIds, needsUser, type LiveRunState } from "../shared/runstate.ts";
 import { readJson, writeAtomic } from "./fsutil.ts";
+import { ensureGraphRevision, getGraphRevision, graphHash, listGraphRevisions, recordGraphRevision, revisionMeta } from "./graph-revisions.ts";
 import { createSseSender } from "./sse.ts";
 import {
   applyProposal, architectStatePaths, createArchitectForGraph, deleteGraphState, discardProposal, ensureSubgraphArchitect, listArchitectNames, maxAttachments, readArchitect, readChildArchitect, readProposal, readProposalChecked,
@@ -600,7 +601,9 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         if (!checked.ok) return c.json({ errors: checked.errors }, 500);
         try {
           await mkdir(graphDir, { recursive: true });
-          await writeAtomic(join(graphDir, "graph.json"), JSON.stringify(checked.graph ?? sampleGraph(name), null, 2) + "\n");
+          const sample = checked.graph ?? sampleGraph(name);
+          await writeAtomic(join(graphDir, "graph.json"), JSON.stringify(sample, null, 2) + "\n");
+          await recordGraphRevision(projectDir, name, sample, "user");
           await writeAtomic(metaPath(name), JSON.stringify({ title, sample: true }, null, 2) + "\n");
         } catch (e) {
           await rm(graphDir, { recursive: true, force: true }).catch(() => {});
@@ -645,6 +648,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
             await mkdir(destDir); // non-recursive: an existing destination is an error, never an overwrite
             created = true;
             await writeAtomic(join(destDir, "graph.json"), JSON.stringify(checked.graph, null, 2) + "\n");
+            await recordGraphRevision(projectDir, newName, checked.graph, "user");
             await writeAtomic(metaPath(newName), JSON.stringify({ title }, null, 2) + "\n");
           } catch (e) {
             if (created) await rm(destDir, { recursive: true, force: true }).catch(() => {});
@@ -690,6 +694,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
             await mkdir(childDir); // non-recursive: an existing destination is an error, never an overwrite
             created = true;
             await writeAtomic(join(childDir, "graph.json"), JSON.stringify(checked.graph, null, 2) + "\n");
+            await recordGraphRevision(projectDir, newName, checked.graph, "user");
             const lineage = { parent: { graph: name, runId: from.runId, ...(input.fromNode ? { fromNode: input.fromNode } : {}) } };
             await writeAtomic(metaPath(newName), JSON.stringify({ title: humanizeGraphId(newName), lineage }, null, 2) + "\n");
             const seeded = await engine.run.continueGraph(name, newName, input.fromNode as string | undefined);
@@ -732,6 +737,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
           await mkdir(destDir); // non-recursive: an existing destination is an error, never an overwrite
           created = true;
           await writeAtomic(join(destDir, "graph.json"), JSON.stringify(checked.graph, null, 2) + "\n");
+          await recordGraphRevision(projectDir, newName, checked.graph, "user");
           await writeAtomic(metaPath(newName), JSON.stringify({ title }, null, 2) + "\n");
         } catch (e) {
           if (created) await rm(destDir, { recursive: true, force: true }).catch(() => {});
@@ -826,6 +832,7 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         const version = Number.isInteger(graph.version) && graph.version >= 1 ? graph.version : 1;
         const next: Graph = { ...graph, version: version + 1, nodes: graph.nodes.map((n, i) => (i === index ? (wanted ? { ...rest, model: wanted } : rest) : n)) };
         await writeAtomic(path, JSON.stringify(next, null, 2) + "\n");
+        await recordGraphRevision(projectDir, name, next, "user");
         return c.json({ ok: true, graph: next });
       });
     };
@@ -1281,10 +1288,59 @@ function buildGraphApi({ projectId: ctxProjectId, projectDir, engine, defaultMod
         const next = { ...graph, version: currentVersion + 1 };
         await mkdir(graphDir, { recursive: true });
         await writeAtomic(join(graphDir, "graph.json"), JSON.stringify(next, null, 2) + "\n");
+        await recordGraphRevision(projectDir, name, next, "user");
         // Mirror the Architect's edit_graph path: reconcile run records with the new node set. syncGraph
         // no-ops when there is no run yet, so this is safe for never-started graphs.
         if (engine && typeof engine.run.syncGraph === "function") await engine.run.syncGraph(name);
         return c.json({ graph: next, live });
+      });
+    });
+
+    // B13 revision history: list (newest first, metas only), view one, restore one.
+    // Restore writes graph.json as a NEW revision (source "restore"); history is never rewritten.
+    api.get("/graphs/:name/revisions", async (c) => {
+      const name = c.req.param("name");
+      if (!NAME_RE.test(name)) return c.json({ errors: ["bad graph name"] }, 400);
+      let graph: Graph | null;
+      try { graph = (await readLoaded(name))?.graph ?? null; }
+      catch (e) { return c.json({ errors: [`graph files are unreadable: ${(e as Error).message}`] }, 422); }
+      if (!graph) return c.json({ errors: ["no such graph"] }, 404);
+      await ensureGraphRevision(projectDir, name, graph).catch(() => {}); // backfill pre-B13 / hand-edited graphs
+      const revisions = (await listGraphRevisions(projectDir, name)).map(revisionMeta).reverse();
+      return c.json({ revisions, currentHash: graphHash(graph), currentVersion: graph.version });
+    });
+
+    api.get("/graphs/:name/revisions/:id", async (c) => {
+      const name = c.req.param("name");
+      const id = c.req.param("id");
+      if (!NAME_RE.test(name) || !/^[A-Za-z0-9_-]+$/.test(id)) return c.json({ errors: ["bad graph name or revision id"] }, 400);
+      if (!(await readJson<Graph>(join(projectDir, ".graph", name, "graph.json")).catch(() => null))) return c.json({ errors: ["no such graph"] }, 404);
+      const revision = await getGraphRevision(projectDir, name, id);
+      return revision ? c.json({ revision }) : c.json({ errors: ["no such revision"] }, 404);
+    });
+
+    api.post("/graphs/:name/revisions/:id/restore", async (c) => {
+      const name = c.req.param("name");
+      const id = c.req.param("id");
+      if (!NAME_RE.test(name) || !/^[A-Za-z0-9_-]+$/.test(id)) return c.json({ errors: ["bad graph name or revision id"] }, 400);
+      return keyed(name, async () => {
+        const graphDir = join(projectDir, ".graph", name);
+        let onDisk: Graph | null;
+        try { onDisk = (await readLoaded(name))?.graph ?? null; }
+        catch (e) { return c.json({ errors: [`graph files are unreadable: ${(e as Error).message}`] }, 422); }
+        if (!onDisk) return c.json({ errors: ["no such graph"] }, 404);
+        const live = await liveOf(name);
+        const running = live?.status === "running" || Object.values(live?.nodes ?? {}).some((n) => n.status === "running");
+        if (running) return c.json({ errors: ["graph is running — pause it to restore a revision"] }, 409);
+        const revision = await getGraphRevision(projectDir, name, id);
+        if (!revision) return c.json({ errors: ["no such revision"] }, 404);
+        const currentVersion = Number.isInteger(onDisk.version) && onDisk.version >= 1 ? onDisk.version : 1;
+        const checked = validateGraph({ ...revision.graph, name, version: currentVersion + 1 });
+        if (!checked.ok || !checked.graph) return c.json({ errors: checked.ok ? ["invalid revision graph"] : checked.errors }, 400);
+        await writeAtomic(join(graphDir, "graph.json"), JSON.stringify(checked.graph, null, 2) + "\n");
+        const restored = await recordGraphRevision(projectDir, name, checked.graph, "restore", { restoredFrom: revision.id });
+        if (engine && typeof engine.run.syncGraph === "function") await engine.run.syncGraph(name);
+        return c.json({ graph: checked.graph, revision: revisionMeta(restored) });
       });
     });
 

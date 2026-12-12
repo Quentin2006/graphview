@@ -17,6 +17,7 @@ import { configDir, projectDataDir } from "./engine/paths.ts";
 import { runSettings } from "./engine/settings.ts";
 import { sanitizeName, uniqueName, unreservedSlug } from "./engine/titles.ts";
 import { readJson, writeAtomic } from "./fsutil.ts";
+import { recordGraphRevision } from "./graph-revisions.ts";
 import type { LibraryStore } from "./library.ts";
 
 /** Bad input to the automation service; `errors` go to the client as {errors} (next slice's routes). */
@@ -556,6 +557,7 @@ export class AutomationService {
           if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
         }
         await writeAtomic(join(dir, "graph.json"), `${JSON.stringify(checked.graph, null, 2)}\n`);
+        await recordGraphRevision(handle.projectDir, instance, checked.graph, "user");
         // No Architect conversation is created for the instance (see outcome message; next slice decides).
         const r = await run.startRun(instance);
         if (!r.ok) return { outcome: outcome("error", r.error, instance), handle };

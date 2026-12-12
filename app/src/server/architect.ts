@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { canonical, readJson, writeAtomic } from "./fsutil.ts";
+import { recordGraphRevision } from "./graph-revisions.ts";
 import { withGraphLock } from "./graphlock.ts";
 import { runSettings } from "./engine/settings.ts";
 import { validateGraph } from "../shared/validate.ts";
@@ -367,6 +368,7 @@ export function createEditGraphHandler(projectDir: string, log: (msg: string) =>
       const graph = { ...checked.graph, version: versionOf(current) + 1 };
       const diff = diffGraphs(onDisk, graph);
       await writeAtomic(graphJsonPath(projectDir, graphName), JSON.stringify(graph, null, 2) + "\n");
+      await recordGraphRevision(projectDir, graphName, graph, "architect");
       log(`graph "${graphName}" edited by the Architect: v${graph.version}`);
       return { ok: true, text: `graph edited (v${graph.version}, ${graph.nodes.length} nodes, ${graph.edges.length} edges)`, graph, diff };
     });
@@ -435,6 +437,7 @@ async function applyProposalLocked(
   const graph = checked.graph;
   await mkdir(graphDir(projectDir, name), { recursive: true });
   await writeAtomic(graphJsonPath(projectDir, name), JSON.stringify(graph, null, 2) + "\n");
+  await recordGraphRevision(projectDir, name, graph, "apply");
   await rm(proposalPath(projectDir, name), { force: true });
   // Mirror PUT /graphs/:name and edit_graph: reconcile the run with the new node set — added nodes get
   // records so the scheduler starts them, removed nodes lose theirs (and their inbox items). No-op without a run.

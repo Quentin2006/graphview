@@ -32,6 +32,8 @@ import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, Li
 import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, pushNotifyLeg, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../../shared/push.ts";
 import type { NodeOrigin, RunLineage } from "../../shared/lineage.ts";
+import { ensureGraphRevision, pinForRevision } from "../graph-revisions.ts";
+import type { GraphRevisionPin } from "../../shared/graph-revisions.ts";
 import { selectSeedSet, seededOutputsCovered, type SeedNodeRecord } from "./lineage.ts";
 
 export { sendNotifyWebhook, drainNotifyWebhooksForTests, clipNotifyText, type NotifyWebhookPayload } from "../push.ts";
@@ -502,6 +504,8 @@ export type RunDocState = {
   nodeProposals?: NodeProposalRec[];
   /** ISO of the run's first start; null on old docs. */
   startedAt: string | null;
+  /** Revision (B13) this run started from; absent on old runs. The graph itself lives in the revision history. */
+  graphPin?: GraphRevisionPin | null;
   /** Per-"provider/model" quota cooldown end (ISO), keyed by model ref; other providers keep running. */
   providerCooldowns: Record<string, string>;
   /** Canonical push-event ids already claimed for dispatch (event id → ISO), the PR2 dedupe ledger. */
@@ -854,6 +858,10 @@ export function normalizeRunDoc(doc: Partial<RunDocState> | undefined | null, pr
     } : undefined,
     nodeProposals: doc.nodeProposals ?? [],
     startedAt: typeof doc.startedAt === "string" ? doc.startedAt : null,
+    // Old runs have no pin; a malformed one is dropped rather than breaking the view.
+    graphPin: doc.graphPin && typeof doc.graphPin.hash === "string" && typeof doc.graphPin.revisionId === "string"
+      ? { hash: doc.graphPin.hash, revisionId: doc.graphPin.revisionId, version: doc.graphPin.version ?? 0, at: doc.graphPin.at ?? "" }
+      : null,
     providerCooldowns: Object.fromEntries(Object.entries(doc.providerCooldowns ?? {}).filter(([, v]) => typeof v === "string")),
     notifiedKeys: Object.fromEntries(Object.entries(doc.notifiedKeys ?? {}).filter(([, v]) => typeof v === "string")),
     subgraphs: doc.subgraphs ?? {},
@@ -5835,6 +5843,13 @@ Do the work now.`;
         doc.runId = randomUUID();
         doc.startedAt ??= new Date().toISOString();
       }
+      // B13: pin the revision this run starts from (raw graph.json, not the flattened one). An
+      // already-pinned run keeps its pin across pause/resume; pre-B13 runs pin on their next start.
+      if (!doc.graphPin) {
+        const raw = await readJson<unknown>(graphJsonPath(name));
+        const rawGraph = raw ? loadGraph(raw).graph : null;
+        if (rawGraph) doc.graphPin = pinForRevision(await ensureGraphRevision(projectDir, name, rawGraph));
+      }
       doc.status = "running";
       // Expired cooldowns are history; keep only ones still in force.
       doc.providerCooldowns = Object.fromEntries(Object.entries(doc.providerCooldowns ?? {}).filter(([, v]) => Date.parse(v) > Date.now()));
@@ -5986,6 +6001,8 @@ Do the work now.`;
       status: doc.status,
       ...(doc.runId ? { runId: doc.runId } : {}),
       ...(doc.startedAt ? { startedAt: doc.startedAt } : {}),
+      // The pin (hash/id/version) is the run record; the graph lives in revision history for diffing.
+      ...(doc.graphPin?.hash ? { graphPin: { hash: doc.graphPin.hash, revisionId: doc.graphPin.revisionId, version: doc.graphPin.version, at: doc.graphPin.at } } : {}),
       ...(doc.lineage ? { lineage: doc.lineage } : {}),
       nodes: viewNodes,
       inbox: doc.inbox,
@@ -7349,6 +7366,10 @@ Do the work now.`;
         // A reopened finished run starts as a new logical run: new id and fresh timing.
         d.runId = randomUUID();
         d.startedAt = new Date().toISOString();
+        // New logical run, new pin (B13): the graph as it stands at reopen.
+        const raw = await readJson<unknown>(graphJsonPath(name));
+        const rawGraph = raw ? loadGraph(raw).graph : null;
+        d.graphPin = rawGraph ? pinForRevision(await ensureGraphRevision(projectDir, name, rawGraph)) : null;
         for (const rec of Object.values(d.nodes)) { rec.startedAt = null; rec.segments = []; rec.segmentsTruncated = false; }
       }, ctx);
       return { ok: true, status: status === "running" ? "paused" : status };

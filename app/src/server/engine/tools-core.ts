@@ -88,7 +88,7 @@ export interface NodeToolHost {
   serialize<T>(key: string, work: () => Promise<T>): Promise<T>;
   checkTimeoutMs(): number;
   classify(command: string): Classified;
-  nodeIsolation(node: GraphNode): "container" | "host";
+  nodeIsolation(node: GraphNode, graph?: Graph | null): "container" | "host";
   legacyHostTests(): boolean;
   testMode(): boolean;
   nap(ms: number): Promise<unknown>;
@@ -309,7 +309,7 @@ export class NodeToolService {
       }, context);
     };
 
-    const isolation = rec.isolation ?? nodeIsolation(node);
+    const isolation = rec.isolation ?? nodeIsolation(node, graph);
     // Container nodes have no command gate and no graph lock; checks run inside the lane container.
     // Milestone checks run in an ephemeral container, but fall back to the host only through this
     // same gate (below), so they always take it.

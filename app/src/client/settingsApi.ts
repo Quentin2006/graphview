@@ -3,6 +3,7 @@ import type {
   CustomEndpoint, EndpointApi, EndpointInput, EndpointPatch, HostReview, LoginAnswer, LoginStarted, LoginState, LoginType, ModelOption, ModelsRefreshResult,
   PodmanStatus, PrBackend, ProbeInput, ProbeResult, ProviderStatus, SettingsPatch, SettingsView, TestResult, RunSettings, WebhookStatus,
 } from "../shared/settings.ts";
+import type { RuntimeId } from "../shared/runtime.ts";
 import type { AutomationCreateInput, AutomationPatch, AutomationRecord } from "../shared/automations.ts";
 import type { DoctorReport } from "../shared/doctor.ts";
 import type { LibraryListResult } from "./libraryApi.ts";
@@ -13,6 +14,7 @@ export type {
   CustomEndpoint, EndpointInput, EndpointPatch, HostReview, LoginAnswer, LoginState, LoginType, ModelOption,
   PodmanStatus, PrBackend, ProbeInput, ProbeResult, ProviderStatus, SettingsPatch, SettingsView, TestResult, WebhookStatus,
 };
+export type { RuntimeId } from "../shared/runtime.ts";
 export type {
   EndpointApi, EndpointModel, LoginEvent, LoginPrompt, ModelRole, ModelSettings,
 } from "../shared/settings.ts";

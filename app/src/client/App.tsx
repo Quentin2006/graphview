@@ -462,6 +462,7 @@ const SHORTCUT_GROUPS: Array<{ group: string; rows: Array<[string, string]> }> =
     ["Enter", "Open the selection (filter: first result)"],
   ] },
   { group: "Canvas", rows: [
+    ["⌘/Ctrl+F", "Find node (canvas focused); Esc closes"],
     ["+ / −", "Zoom (canvas focused)"],
     ["f / 0", "Fit view"],
     ["←↑→↓", "Move between nodes (node focused)"],

@@ -160,8 +160,9 @@ exist, each handler needs a non-empty `command` or `url`, and edits take
 effect on the next event (re-stat'ed per fire, no restart needed).
 ## Managing storage
 
-Open **Settings → Storage** to see disk usage for lane worktrees, uploads, container image
-build stamps, Git checkpoint objects, and data left for projects whose folders are gone.
-**Clean up** first previews the orphaned project directories that can be removed. Confirming
-the action removes only directories for missing projects without an active engine lock. Lane
-worktrees, uploads, images, and checkpoints are reported for visibility and are retained.
+Open **Settings → Storage** to see disk usage for lane worktrees (including per-graph totals),
+uploads, image build cache files, Git checkpoint objects, databases, and data left for projects
+whose folders are gone.
+**Clean up** first previews the orphaned project data that can be removed. Confirming
+the action removes only data from missing projects without an active engine lock or persisted
+database/lane state. Saved databases and lane checkpoints are always kept.

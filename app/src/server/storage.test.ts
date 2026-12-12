@@ -24,25 +24,34 @@ describe("storage manager", () => {
     const upload = join(root, projectRow.id, "uploads", "upload.png");
     const checkpoint = join(root, projectRow.id, "lanes", projectRow.id, "graph", "lane", ".git", "objects", "pack", "pack.bin");
     const images = join(root, projectRow.id, "images", "podman", "tag", "built");
+    const database = join(root, projectRow.id, "graphview.sqlite");
     const orphan = join(root, "aaaaaaaaaaaaaaaa", "uploads", "old.png");
     const locked = join(root, "bbbbbbbbbbbbbbbb");
-    for (const [path, bytes] of [[lane, 5], [upload, 3], [checkpoint, 7], [images, 2], [orphan, 11]] as const) {
+    const paused = join(root, "cccccccccccccccc");
+    for (const [path, bytes] of [[lane, 5], [upload, 3], [checkpoint, 7], [images, 2], [database, 4], [orphan, 11]] as const) {
       mkdirSync(join(path, ".."), { recursive: true });
       writeFileSync(path, Buffer.alloc(bytes));
     }
     mkdirSync(locked, { recursive: true });
     writeFileSync(join(locked, "graphview.lock"), "active");
     writeFileSync(join(locked, "held.bin"), "paused run");
+    mkdirSync(paused, { recursive: true });
+    writeFileSync(join(paused, "graphview.sqlite"), "r");
+    const pausedCheckpoint = join(paused, "lanes", "graph", "lane", ".git", "objects", "current");
+    mkdirSync(join(pausedCheckpoint, ".."), { recursive: true });
+    writeFileSync(pausedCheckpoint, "checkpoint");
 
     const before = await storageReport(projects);
-    expect(before.bytes).toMatchObject({ lanes: 5, uploads: 3, images: 2, checkpoints: 7, orphanedProjects: 27 });
+    expect(before.bytes).toMatchObject({ lanes: 5, uploads: 3, images: 2, checkpoints: 7, databases: 4, orphanedProjects: 38 });
+    expect(before.graphs).toEqual([{ projectId: projectRow.id, graph: "graph", bytes: 5 }]);
     expect(before.cleanup).toEqual([{ id: "aaaaaaaaaaaaaaaa", bytes: 11 }]);
     await collectOrphanedProjectData(projects, true);
     expect(existsSync(orphan)).toBe(true);
     const after = await collectOrphanedProjectData(projects, false);
-    expect(after.bytes.orphanedProjects).toBe(16);
+    expect(after.bytes.orphanedProjects).toBe(27);
     expect(existsSync(orphan)).toBe(false);
     expect(existsSync(join(locked, "held.bin"))).toBe(true);
+    expect(existsSync(pausedCheckpoint)).toBe(true);
     expect(existsSync(lane)).toBe(true);
     expect(existsSync(checkpoint)).toBe(true);
   });

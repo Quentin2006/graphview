@@ -269,13 +269,17 @@ function StorageTab() {
     ["Uploads", report?.bytes.uploads],
     ["Images", report?.bytes.images],
     ["Checkpoints", report?.bytes.checkpoints],
+    ["Databases", report?.bytes.databases],
     ["Orphaned project data", report?.bytes.orphanedProjects],
   ] as const;
   return <section className="set-sec">
     <h3>Storage usage</h3>
-    <p className="set-note">Usage across projects. Cleanup only removes data for project folders that are gone and have no active engine lock.</p>
+    <p className="set-note">Usage across projects. Cleanup previews data for missing project folders; saved databases and lane checkpoints are always kept.</p>
     {error && <div className="errors" role="alert">{error}</div>}
     <dl className="set-storage-list">{rows.map(([label, bytes]) => <div key={label}><dt>{label}</dt><dd>{bytes === undefined ? "Loading…" : humanizeBytes(bytes)}</dd></div>)}</dl>
+    {!!report?.graphs.length && <div className="set-storage-graphs"><strong>Lane worktrees by graph</strong>
+      {report.graphs.map((item) => <div key={item.projectId + item.graph}><span>{item.graph}</span><span>{humanizeBytes(item.bytes)}</span></div>)}
+    </div>}
     <p className="set-note">Total: {report ? humanizeBytes(report.bytes.total) : "Loading…"}</p>
     {preview ? <div className="set-confirm">
       <p>Remove {preview.cleanup.length} orphaned project {preview.cleanup.length === 1 ? "directory" : "directories"} ({humanizeBytes(preview.cleanup.reduce((sum, item) => sum + item.bytes, 0))})?</p>

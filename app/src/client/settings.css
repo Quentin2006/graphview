@@ -47,6 +47,9 @@ button.set-x { position: sticky; top: 10px; z-index: 5; display: flex; margin: -
 .set-storage-list > div { display: contents; }
 .set-storage-list dt { color: var(--muted); }
 .set-storage-list dd { margin: 0; font-variant-numeric: tabular-nums; }
+.set-storage-graphs { display: grid; gap: 6px; font-size: 12px; }
+.set-storage-graphs > div { display: flex; justify-content: space-between; gap: 16px; color: var(--muted); }
+.set-storage-graphs > div span:first-child { overflow-wrap: anywhere; }
 .set-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .set-confirm p { flex: 1 1 100%; margin: 0; }
 .set-note { font-size: 12px; color: var(--muted); padding: 4px 0; }

@@ -54,8 +54,9 @@ export const putSettings = (patch: SettingsPatch) => send("PUT", "/api/settings"
 export const putRunSettings = (patch: NonNullable<SettingsPatch["run"]>) =>
   send("PUT", "/api/settings/run", patch).then((r) => json<RunSettings>(r));
 export interface StorageReport {
-  bytes: { lanes: number; uploads: number; images: number; checkpoints: number; orphanedProjects: number; total: number };
+  bytes: { lanes: number; uploads: number; images: number; checkpoints: number; databases: number; orphanedProjects: number; total: number };
   cleanup: { id: string; bytes: number }[];
+  graphs: { projectId: string; graph: string; bytes: number }[];
 }
 export const getStorageReport = (signal?: AbortSignal) => send("GET", "/api/storage", undefined, signal).then((r) => json<StorageReport>(r));
 export const cleanOrphanedStorage = (dryRun: boolean) =>

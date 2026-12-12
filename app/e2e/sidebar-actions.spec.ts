@@ -122,6 +122,35 @@ test("Enter on the focused Keep button closes the confirm immediately (Q-183)", 
   await expect(page.locator(".trow").filter({ hasText: name }).first()).toBeVisible();
 });
 
+test("clicking elsewhere during rename does not steal focus back to the row (Q-140)", async ({ page, createGraph }) => {
+  const name = await createGraph(qaQuestion, "sidebar-rename-focus");
+  await page.reload();
+  const row = page.locator(".trow").filter({ hasText: name }).first();
+  await expect(row).toBeVisible();
+  await row.hover();
+  await page.getByRole("button", { name: `More actions for ${name}` }).click();
+  await page.getByRole("menuitem", { name: `Rename graph ${name}` }).click();
+  const input = page.getByRole("textbox", { name: `Rename graph ${name}` });
+  await expect(input).toBeVisible();
+  await expect(input).toBeFocused();
+  // Real mouse click: mousedown focuses the search field, blur commits the rename.
+  const search = page.getByRole("searchbox", { name: "Search graphs across all projects" });
+  await search.click();
+  await expect(input).toHaveCount(0);
+  await page.waitForTimeout(300); // let any rAF focus-steal land before asserting
+  await expect(search).toBeFocused();
+
+  // Keyboard commit still returns focus to the row.
+  await row.hover();
+  await page.getByRole("button", { name: `More actions for ${name}` }).click();
+  await page.getByRole("menuitem", { name: `Rename graph ${name}` }).click();
+  const input2 = page.getByRole("textbox", { name: `Rename graph ${name}` });
+  await expect(input2).toBeFocused();
+  await input2.press("Enter");
+  await expect(input2).toHaveCount(0);
+  await expect(row).toBeFocused();
+});
+
 test("a parked question marks its row with the needYou bang and tooltip", async ({ page, createGraph, api }) => {
   const name = await createGraph(qaQuestion, "sidebar-need-you");
   await post(api, name, "run");

@@ -101,6 +101,25 @@ export class FileCredentialStore implements CredentialStore {
 
 export { configDir };
 
+// ---------------------------------------------------------------- account slots
+
+/** Primary account slots keep the bare provider id; extra slots append `~<12 hex>`. */
+export const SLOT_SEPARATOR = "~";
+const EXTRA_SLOT_RE = /^[0-9a-f]{12}$/;
+
+/** The provider a slot belongs to (`anthropic~3f9a1c2b7d40` -> `anthropic`). */
+export function providerOfSlot(slot: string): string {
+	const i = slot.indexOf(SLOT_SEPARATOR);
+	return i < 0 ? slot : slot.slice(0, i);
+}
+
+/** Whether a slot id belongs to `provider` and is well formed (bare id or `provider~<12 hex>`). */
+export function isSlotOf(provider: string, slot: string): boolean {
+	if (slot === provider) return true;
+	const rest = slot.slice(provider.length + 1);
+	return slot.startsWith(`${provider}${SLOT_SEPARATOR}`) && EXTRA_SLOT_RE.test(rest);
+}
+
 /**
  * The server-side notify webhook URL lives in this store (never settings.json), under an
  * api_key-shaped entry like a provider key. Presence of a stored URL = webhooks enabled.

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  deleteProfile, interpolateParams, missingRequiredParams, paramDefaults, readProfiles, resolveGraphParams, saveProfile,
+  deleteProfile, interpolateParams, missingRequiredParams, paramDefaults, readProfiles, resolveGraphParams, sameParams, saveProfile,
 } from "./params.ts";
 import type { GraphParam } from "./types.ts";
 
@@ -31,6 +31,26 @@ describe("graph parameters", () => {
     const result = resolveGraphParams(params, { note: "x", typo: "y" });
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.errors).toEqual(['unknown parameter "typo"']);
+  });
+
+  it("fills defaults without enforcing required when resuming an older run", () => {
+    const result = resolveGraphParams(params, undefined, { enforceRequired: false });
+    expect(result).toEqual({ ok: true, values: { target: "src" } });
+    expect(resolveGraphParams(params, undefined).ok).toBe(false);
+  });
+
+  it("compares values regardless of key order", () => {
+    expect(sameParams({ a: "1", b: "2" }, { b: "2", a: "1" })).toBe(true);
+    expect(sameParams({ a: "1" }, { a: "2" })).toBe(false);
+    expect(sameParams({ a: "1" }, { a: "1", b: "2" })).toBe(false);
+  });
+
+  it("keeps a __proto__ value as an own key instead of dropping it", () => {
+    const values = Object.create(null) as Record<string, string>;
+    values.__proto__ = "x";
+    const resolved = resolveGraphParams([{ name: "__proto__" }], values);
+    expect(resolved.ok).toBe(true);
+    if (resolved.ok) expect(interpolateParams("${__proto__}", resolved.values)).toBe("x");
   });
 
   it("starts the form from defaults and reports what is still required", () => {

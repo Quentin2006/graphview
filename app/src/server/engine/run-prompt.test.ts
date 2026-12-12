@@ -1,6 +1,8 @@
 // Unit tests for the plan context in a node's first message (C1 / BUG-2).
 import { describe, expect, it } from "vitest";
 import { milestoneResolverInstructions, nodeFirstMessage, nodePrompt } from "./run.ts";
+import { joinInstructions } from "./join.ts";
+import { graphPrInstructions } from "./milestone.ts";
 import type { Graph, GraphNode } from "../../shared/types.ts";
 
 const node = (id: string, title = id, extra: Partial<GraphNode> = {}): GraphNode => ({
@@ -80,6 +82,15 @@ describe("nodeFirstMessage plan context", () => {
     expect(msg).toContain("Goal: Ship src");
     expect(msg).toContain('Role: agent — "Build src"');
     expect(nodePrompt(build, undefined, undefined, { target: "src" })).toContain("Edit src/x.ts and keep ${HOME}");
+  });
+
+  it("interpolates launch parameters in join and milestone instructions", () => {
+    const j = node("j", "J", { kind: "join", join: { mode: "merge-all" } });
+    expect(joinInstructions(j, "Join ${target}", { target: "src" })).toContain("Join src");
+    expect(graphPrInstructions("Review ${target}", { target: "src" })).toContain("Review src");
+    const m = node("m", "M", { kind: "milestone", prompt: "Milestone ${target}" });
+    expect(milestoneResolverInstructions(m, "/home/user/data/milestone-resolver/tree", undefined, { target: "src" }))
+      .toContain("Milestone src");
   });
 
   it("handles a graph with no edges and no goal", () => {

@@ -17,9 +17,16 @@ export function interpolateParams(text: string, values?: ParamValues): string {
 
 /** The form's starting values: every declared default. */
 export function paramDefaults(params: readonly GraphParam[] | undefined): ParamValues {
-  const out: ParamValues = {};
+  const out: ParamValues = Object.create(null);
   for (const p of params ?? []) if (p.default !== undefined) out[p.name] = p.default;
   return out;
+}
+
+/** Same values regardless of key order (a stored doc and a fresh resolve may differ only in insertion order). */
+export function sameParams(a: ParamValues, b: ParamValues): boolean {
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length
+    && keys.every((k) => Object.prototype.hasOwnProperty.call(b, k) && a[k] === b[k]);
 }
 
 /** Declared parameters that still need a non-empty value. */
@@ -30,20 +37,23 @@ export function missingRequiredParams(params: readonly GraphParam[] | undefined,
 /**
  * Check and fill launch values against a graph's declarations: unknown names are rejected, defaults
  * fill omitted fields, and required parameters must have a value. Returns only declared names.
+ * `enforceRequired: false` fills defaults for an existing run that was started before the graph
+ * gained a required parameter, instead of refusing to resume it.
  */
 export function resolveGraphParams(
   params: readonly GraphParam[] | undefined,
   values: ParamValues | undefined,
+  opts: { enforceRequired?: boolean } = {},
 ): { ok: true; values: ParamValues } | { ok: false; errors: string[] } {
   const declared = params ?? [];
   const byName = new Map(declared.map((p) => [p.name, p]));
   const errors: string[] = [];
   for (const name of Object.keys(values ?? {})) if (!byName.has(name)) errors.push(`unknown parameter "${name}"`);
-  const out: ParamValues = {};
+  const out: ParamValues = Object.create(null);
   for (const p of declared) {
     const value = values?.[p.name] ?? p.default;
     if (value !== undefined) out[p.name] = value;
-    if (p.required && p.default === undefined && !value?.trim()) errors.push(`parameter "${p.name}" is required`);
+    if (opts.enforceRequired !== false && p.required && p.default === undefined && !value?.trim()) errors.push(`parameter "${p.name}" is required`);
   }
   return errors.length ? { ok: false, errors } : { ok: true, values: out };
 }
@@ -67,7 +77,7 @@ export function readProfiles(storage: ProfileStorage, key: string): LaunchProfil
     if (!Array.isArray(parsed)) return [];
     return parsed.flatMap((p) => {
       if (!isRecord(p) || typeof p.name !== "string" || !p.name.trim() || !isRecord(p.values)) return [];
-      const values: ParamValues = {};
+      const values: ParamValues = Object.create(null);
       for (const [k, v] of Object.entries(p.values)) if (typeof v === "string") values[k] = v;
       return [{ name: p.name, values }];
     });

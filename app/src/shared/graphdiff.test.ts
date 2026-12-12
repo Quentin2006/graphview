@@ -147,6 +147,12 @@ describe("diffGraph new graph / graph-level changes", () => {
     expect(diff.graph).toEqual([{ field: "goal", before: "old goal", after: "new goal" }]);
     expect(diff.counts).toEqual({ added: 0, removed: 0, changed: 0, unchanged: 1 });
   });
+
+  it("reports a params-only change", () => {
+    const before = graph([node("a", "A")], [], { params: [{ name: "target", default: "src" }] });
+    const after = graph([node("a", "A")], [], { params: [{ name: "target", default: "lib" }] });
+    expect(diffGraph(before, after).graph.map((c) => c.field)).toEqual(["params"]);
+  });
 });
 
 describe("lineDiff", () => {

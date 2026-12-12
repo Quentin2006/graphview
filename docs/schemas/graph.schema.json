@@ -134,7 +134,7 @@
       "type": "object",
       "required": ["name"],
       "properties": {
-        "name": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$" },
+        "name": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$", "not": { "const": "__proto__" } },
         "label": { "type": "string" },
         "description": { "type": "string" },
         "default": { "type": "string" },

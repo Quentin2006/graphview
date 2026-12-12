@@ -285,6 +285,24 @@ describe("MVP run engine", () => {
     expect(done.params).toEqual({ target: "src", note: "hello" });
   }, 120_000);
 
+  it("resumes a run that started before the graph added a required parameter", async () => {
+    await setup({
+      name: "p", goal: "resume without stored params", version: 1,
+      nodes: [node("a", "A", "BASH sleep 2; SUBMIT", [])], edges: [],
+    });
+    expect((await post("/api/graphs/p/run")).status).toBe(200);
+    await until("the node to run", async () => (await view("p"))?.status === "running");
+    expect((await post("/api/graphs/p/run/pause")).status).toBe(200);
+    await until("the run to pause", async () => (await view("p"))?.status === "paused");
+    // The graph gains a required parameter after the run started, so the run has no stored value.
+    const path = join(dir, ".graph", "p", "graph.json");
+    const g = JSON.parse(readFileSync(path, "utf8"));
+    g.params = [{ name: "note", required: true }];
+    writeFileSync(path, JSON.stringify(g));
+    expect((await post("/api/graphs/p/run")).status).toBe(200);
+    expect((await waitDone("p")).status).toBe("done");
+  }, 120_000);
+
   it("schedules a wide waiting graph without re-reading the run doc once per node", async () => {
     setRunSettings({ parallelCap: 4, maxAttempts: 1 });
     const width = 200;

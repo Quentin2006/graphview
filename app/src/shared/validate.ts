@@ -515,6 +515,7 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
       g.params.forEach((p: unknown, i: number) => {
         if (!isObj(p) || typeof p.name !== "string" || !PARAM_NAME_RE.test(p.name))
           return void errors.push(`params[${i}] must be {name} with a name matching ${PARAM_NAME_RE}`);
+        if (p.name === "__proto__") return void errors.push(`params[${i}]: "__proto__" is not a valid parameter name`);
         if (names.has(p.name)) return void errors.push(`params[${i}]: duplicate parameter name "${p.name}"`);
         names.add(p.name);
         for (const f of ["label", "description", "default"] as const)
@@ -1236,6 +1237,8 @@ function validateSubgraphs(g: Graph, depth: number, path: string[], designIds = 
     const shape: string[] = [];
     checkShape(child, shape);
     if (shape.length) { errors.push(...shape.map((e) => `${label}: ${e}`)); continue; }
+    if (child.params?.length)
+      errors.push(`${label}: the child graph cannot declare params; declare them on the root graph`);
     if (byteLength(JSON.stringify(child)) > SUBGRAPH_MAX_BYTES)
       errors.push(`${label}: the child graph must be at most ${SUBGRAPH_MAX_BYTES / 1024} KB serialized`);
     // A loop's back edge is not a reason to call its target "not an entry".

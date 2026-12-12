@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { LaunchParamsDialog } from "./LaunchParamsDialog.tsx";
+import { LaunchParamsDialog, needsLaunchForm } from "./LaunchParamsDialog.tsx";
 import type { Graph } from "../shared/types.ts";
 
 const graph: Graph = {
@@ -43,5 +43,14 @@ describe("LaunchParamsDialog", () => {
     expect(html).toContain("Load a profile…");
     expect(html).toContain(">small<");
     expect(html).toContain("Delete small");
+  });
+
+  it("opens the launch form for a paused run without stored params", () => {
+    expect(needsLaunchForm(graph, null)).toBe(true);
+    expect(needsLaunchForm(graph, { status: "draft" })).toBe(true);
+    expect(needsLaunchForm(graph, { status: "paused" })).toBe(true);
+    expect(needsLaunchForm(graph, { status: "paused", params: { target: "src", note: "x" } })).toBe(false);
+    expect(needsLaunchForm(graph, { status: "running", params: { target: "src" } })).toBe(false);
+    expect(needsLaunchForm({ ...graph, params: [] }, { status: "paused" })).toBe(false);
   });
 });

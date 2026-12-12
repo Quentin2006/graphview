@@ -27,7 +27,7 @@ import {
 import { FileCredentialStore, readNotifyWebhookUrl } from "./credentials.ts";
 import { backEdges, effectiveIsolation, flattenGraph, loadGraph, loopBody, mountProblem, nodeKind, normalizePath, pathProblem, withoutBackEdges } from "../../shared/validate.ts";
 import type { Graph, GraphEdge, GraphNode, NodeKind, NodeMount } from "../../shared/types.ts";
-import { interpolateParams, resolveGraphParams, type ParamValues } from "../../shared/params.ts";
+import { interpolateParams, resolveGraphParams, sameParams, type ParamValues } from "../../shared/params.ts";
 import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, LiveRunState, ModelUsage, NodeUsage, NodeStatus, RunSegment } from "../../shared/runstate.ts";
 import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, pushNotifyLeg, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../../shared/push.ts";
@@ -1404,8 +1404,8 @@ export function nodePrompt(node: GraphNode, workspaceDir?: string, refsDir?: str
   const kind = nodeKind(node);
   const container = nodeIsolation(node) === "container";
   const base = baseNodePrompt(node, workspaceDir, container, refsDir);
-  const out = kind === "join" ? joinInstructions(node, base)
-    : kind === "milestone" ? graphPrInstructions(base)
+  const out = kind === "join" ? joinInstructions(node, base, params)
+    : kind === "milestone" ? graphPrInstructions(base, params)
     : kind === "condition" ? [node.prompt, routeInstructions(node)].filter(Boolean).join("\n\n")
     : base;
   return interpolateParams(out, params);
@@ -1453,12 +1453,12 @@ ${refsNote}`;
 }
 
 /** Prompt for the milestone merge resolver, which runs in a worktree under the data dir (never the host checkout). */
-export function milestoneResolverInstructions(node: GraphNode, dir: string, refsDir: string | undefined): string {
-  return `${baseNodePrompt(node, dir, false, refsDir)}
+export function milestoneResolverInstructions(node: GraphNode, dir: string, refsDir: string | undefined, params?: ParamValues): string {
+  return interpolateParams(`${baseNodePrompt(node, dir, false, refsDir)}
 # Milestone merge resolver rules
 - The engine parked a conflicted merge of an incoming graph branch into the graph branch in this resolver workspace. Repair the conflicted files with read/write/edit/bash; keep changes limited to the files listed in your first message.
 - NEVER run git commit, git merge --continue, checkout, branch or worktree commands: submitting commits the pending merge for you and publishes it to the graph branch.
-- Call submit_output(files, summary) to finish this resolver phase. Afterwards Graphview restarts this milestone to review the updated graph diff in a new message.`;
+- Call submit_output(files, summary) to finish this resolver phase. Afterwards Graphview restarts this milestone to review the updated graph diff in a new message.`, params);
 }
 
 /** The node's first message: its input contract, upstream summaries, and repair notes on a retry. */
@@ -4360,7 +4360,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     let state = doc.joins[nodeId] ?? emptyJoinState(group.source);
     if (!doc.joins[nodeId]) await harness.commit(async (tx) => { (await runDoc(tx, name)).joins[nodeId] = plain(state); }, ctx);
     const handoffs = (await upstreamHandoffs(graph, nodeId)).handoffs;
-    const instructions = joinInstructions(node, baseNodePrompt(node, rec.workspaceDir, undefined, refsDir(name)));
+    const instructions = joinInstructions(node, baseNodePrompt(node, rec.workspaceDir, undefined, refsDir(name)), doc.params);
     const heads = joinHeads(graph, nodeId, doc, group);
     const branchDirs = Object.fromEntries(group.branches.map((b) => [b.root,
       graph.edges.filter((e) => e.to === nodeId && b.nodes.includes(e.from)).map((e) => doc.nodes[e.from]?.workspaceDir).filter(Boolean).join(", ")]));
@@ -4451,7 +4451,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         summaries[root] = upstream ? (snap.nodes[upstream.from]?.summary ?? "(none)") : "(none)";
       }
       await startConversation(name, nodeId, runTaskId, {
-        instructions: joinInstructions(node, baseNodePrompt(node, workspaceDir, undefined, refsDir(name))),
+        instructions: joinInstructions(node, baseNodePrompt(node, workspaceDir, undefined, refsDir(name)), snap.params),
         firstMessage: pickerFirstMessage({ graph, node, state, group, branchDirs: fork.branches, changes, summaries, upstreamSummaries: handoffs.handoffs, attempt: rec.attempt }),
       });
       return;
@@ -4487,7 +4487,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       d.joins[nodeId] = plain({ ...state, resolverStarted: true });
     }, ctx);
     await startConversation(name, nodeId, runTaskId, {
-      instructions: joinInstructions(node, baseNodePrompt(node, workspaceDir, undefined, refsDir(name))),
+      instructions: joinInstructions(node, baseNodePrompt(node, workspaceDir, undefined, refsDir(name)), snap.params),
       firstMessage: resolverFirstMessage({ graph, node, state, group, branchDirs: fork.branches, upstreamSummaries: handoffs.handoffs, checkFailure, attempt: rec.attempt }),
     });
   }
@@ -4547,7 +4547,7 @@ Do the work now.`;
    * and start this milestone's conversation there. "merged" means the merge raced clean and was
    * already published, so the caller can simply retry the remaining heads.
    */
-  async function parkMilestoneResolver(name: string, nodeId: string, rec: NodeRunRec, head: string, runTaskId: number): Promise<"parked" | "merged" | "failed"> {
+  async function parkMilestoneResolver(name: string, nodeId: string, rec: NodeRunRec, head: string, runTaskId: number, params?: ParamValues): Promise<"parked" | "merged" | "failed"> {
     const graph = await readGraph(name);
     const node = graph && nodeOf(graph, nodeId);
     if (!graph || !node) return "failed";
@@ -4586,7 +4586,7 @@ Do the work now.`;
       }, ctx);
       if (!recorded) { await cleanup(); return "failed"; }
       await startConversation(name, nodeId, runTaskId, {
-        instructions: milestoneResolverInstructions(node, dir, refsDir(name)),
+        instructions: milestoneResolverInstructions(node, dir, refsDir(name), params),
         firstMessage: milestoneResolverMessage(graph, node, state, rec.attempt),
         resumeMessage: `[Graphview] ${milestoneResolverNote(state)}`,
       });
@@ -4622,7 +4622,7 @@ Do the work now.`;
           r.workspaceDir = parked.dir;
         }, ctx);
         await startConversation(name, nodeId, runTaskId, {
-          instructions: milestoneResolverInstructions(node, parked.dir, refsDir(name)),
+          instructions: milestoneResolverInstructions(node, parked.dir, refsDir(name), doc.params),
           firstMessage: milestoneResolverMessage(graph, node, parked, rec.attempt),
           resumeMessage: `[Graphview] ${milestoneResolverNote(parked)}`,
         });
@@ -4633,7 +4633,7 @@ Do the work now.`;
       const merged = await mergeGraphHead(name, head);
       if (merged.ok) continue;
       if (!merged.conflicted.length) { await raiseNode(name, nodeId, "conflict", merged.error, rec.seq); return; }
-      const parked = await parkMilestoneResolver(name, nodeId, rec, head, runTaskId);
+      const parked = await parkMilestoneResolver(name, nodeId, rec, head, runTaskId, doc.params);
       if (parked === "parked") return;
       if (parked === "merged") continue;
       await raiseNode(name, nodeId, "conflict", merged.error, rec.seq);
@@ -4664,7 +4664,7 @@ Do the work now.`;
     const message = graphPrMessage({ graph, node, patch: review.patch, base: refs.base, head: refs.head,
       approval: runSettings().mergeNeedsApproval, summaries: (await upstreamHandoffs(graph, nodeId)).handoffs });
     await startConversation(name, nodeId, runTaskId, {
-      instructions: graphPrInstructions(baseNodePrompt(node, undefined, false, refsDir(name))), tools: milestoneTools,
+      instructions: graphPrInstructions(baseNodePrompt(node, undefined, false, refsDir(name)), doc.params), tools: milestoneTools,
       firstMessage: message, resumeMessage: message,
     });
   }
@@ -6071,6 +6071,9 @@ Do the work now.`;
         baseBranch: sourceDoc.baseBranch, baseCommit: sourceDoc.baseCommit, graphStart: sourceDoc.graphStart,
       }, selected.dropped);
       if (!seeded.ok) return seeded;
+      // A continued run keeps the source's launch values so a paused child resumes without the form.
+      if (sourceDoc.params)
+        await harness.commit(async (tx) => { (await runDoc(tx, child)).params = plain(sourceDoc.params!); }, ctx);
       return { ok: true, seeded: seeds.map((s) => s.node), dropped: selected.dropped };
     },
 
@@ -6084,12 +6087,17 @@ Do the work now.`;
       // Reopen is the only way out of `finished`: starting would leave finishedAt/previousStatus behind.
       if ((await readRun(name))?.status === "finished") return { ok: false, error: FINISHED_START_ERROR };
       const graphForGit = await readGraph(name);
-      const existingParams = (await readRun(name))?.params;
+      const existingDoc = await readRun(name);
+      const existingParams = existingDoc?.params;
+      // A paused/continued run started before this graph gained a required parameter has no stored
+      // params: fill defaults instead of refusing to resume it. The launch form can still supply values.
+      const resuming = !!existingDoc && existingParams === undefined && params === undefined
+        && (existingDoc.runTaskId !== null || Object.keys(existingDoc.nodes).length > 0);
       const resolved = params !== undefined || !existingParams
-        ? resolveGraphParams(graphForGit?.params, params)
+        ? resolveGraphParams(graphForGit?.params, params, { enforceRequired: !resuming })
         : { ok: true as const, values: existingParams };
       if (!resolved.ok) return { ok: false, error: resolved.errors.join("; ") };
-      if (existingParams && JSON.stringify(existingParams) !== JSON.stringify(resolved.values))
+      if (existingParams && !sameParams(existingParams, resolved.values))
         return { ok: false, error: "parameters cannot change after the run has started; reset the run to start again with new values" };
       const launchParams = Object.keys(resolved.values).length ? resolved.values : undefined;
       if (graphForGit) {

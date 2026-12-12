@@ -29,6 +29,7 @@ describe("validateGraph", () => {
     expect(errs({ ...g, params: [{ name: "not a name" }] }).join("\n")).toMatch(/name matching/);
     expect(errs({ ...g, params: [{ name: "x", default: 1 }] }).join("\n")).toMatch(/default must be a string/);
     expect(errs({ ...g, params: [{ name: "x", required: "yes" }] }).join("\n")).toMatch(/required must be a boolean/);
+    expect(errs({ ...g, params: [{ name: "__proto__" }] }).join("\n")).toMatch(/__proto__.*not a valid parameter name/);
   });
 
   it("accepts the shipped fixtures", () => {
@@ -1453,6 +1454,12 @@ describe("subgraph nodes", () => {
     const c = child([node("leaf", [], ["x.md"])]);
     expect(errs(base([withKind(node("n", [], ["n.md"]), { subgraph: { graph: c, exits: [{ node: "leaf" }] } })], [])).join("\n"))
       .toMatch(/"subgraph" is only allowed on subgraph nodes/);
+  });
+
+  it("rejects params on an embedded subgraph graph", () => {
+    const c = { ...child([node("leaf", [], ["x.md"])]), params: [{ name: "target" }] };
+    expect(errs(base([sg("sub", c, ["leaf"], { output: { files: ["x.md"], summary: true } })], [])).join("\n"))
+      .toMatch(/subgraph "sub": the child graph cannot declare params/);
   });
 
   it("rejects fields that need a runtime node", () => {

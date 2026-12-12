@@ -6,6 +6,17 @@ import {
 import { useEscapeClose } from "./modalEscape.ts";
 
 /**
+ * Whether Run should open the launch form instead of starting directly: a graph with parameters
+ * before a fresh run, or resuming a run that has no stored values (paused before the feature, or a
+ * continued child) so a required parameter can still be supplied.
+ */
+export function needsLaunchForm(graph: Graph | undefined, live: { status: string; params?: ParamValues } | null | undefined): boolean {
+  if (!graph?.params?.length) return false;
+  if (!live || live.status === "draft") return true;
+  return live.status === "paused" && !live.params;
+}
+
+/**
  * Launch form for a graph's parameters. Values start from the last run (or defaults), and named
  * profiles are kept in this browser per graph.
  */

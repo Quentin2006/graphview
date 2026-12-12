@@ -23,7 +23,7 @@ import { ArchitectPanel, NewGraphPanel, NodePanel, PanelTabs, type PanelTab } fr
 import { drawerVisible, phoneViewAfterSelect, useIsMobile, type PhoneView } from "./mobile.ts";
 import { escapeHeld } from "./escapeOwnership.ts";
 import { SettingsDialog, type SettingsTab } from "./SettingsDialog.tsx";
-import { LaunchParamsDialog } from "./LaunchParamsDialog.tsx";
+import { LaunchParamsDialog, needsLaunchForm } from "./LaunchParamsDialog.tsx";
 import type { ParamValues } from "../shared/params.ts";
 import { useEscapeClose } from "./modalEscape.ts";
 import { useModels } from "./settingsApi.ts";
@@ -1417,22 +1417,38 @@ export function App() {
     try {
       const wasRunning = effLive?.status === "running";
       if (wasRunning) await client.pause(name);
-      else if ((!effLive || effLive.status === "draft") && graph?.params?.length) { setLaunch({ initial: effLive?.params, rerun: false }); return; }
+      else if (needsLaunchForm(graph, effLive)) { setLaunch({ initial: effLive?.params, rerun: false }); return; }
       else await client.run(name);
       await refresh();
       announce(wasRunning ? "Run paused" : "Run running");
     } catch (e) { setError(humanError(e)); }
   };
-  // Launch form submit. A finished run is reset first so the new values start a fresh run.
+  // Launch form submit. A finished run is reset first so the new values start a fresh run. The dialog
+  // stays open until the run actually starts, so a failure never loses the entered values.
   const runWithParams = async (values: ParamValues) => {
     if (!client || !name) return;
-    setLaunch(null);
     try {
-      if (effLive?.status === "finished") await client.resetRun(name);
-      await client.run(name, values);
-      await refresh();
-      announce("Run running");
-    } catch (e) { setError(humanError(e)); }
+      if (effLive?.status === "finished") {
+        // The start refusal is checked before anything is retired: only a finished-run refusal resets.
+        try {
+          await client.run(name, values);
+        } catch (e) {
+          if (!(e instanceof ApiError) || !e.errors.some((x) => /graph is finished/.test(x))) throw e;
+          try {
+            await client.resetRun(name);
+          } catch (reset) {
+            if (!(reset instanceof ApiError) || !reset.unsaved?.length) throw reset;
+            const detail = reset.unsaved.map((u) => `${u.kind} ${u.name}: ${u.detail}`).join("\n");
+            if (!window.confirm(`Discard unsaved work and run again?\n\n${detail}`)) return;
+            await client.resetRun(name, { force: true });
+          }
+          await client.run(name, values);
+        }
+      } else await client.run(name, values);
+    } catch (e) { setError(humanError(e)); return; }
+    setLaunch(null);
+    await refresh();
+    announce("Run running");
   };
   // Stop (header): two-click arm, then POST /run/stop (= pauseRun server-side: scheduler task aborted,
   // status paused, completed nodes kept; Resume restarts the task). Palette stop below revalidates first.

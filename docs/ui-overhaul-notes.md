@@ -27,7 +27,7 @@ Use **Settings → Models → Refresh models** to check for catalog changes and 
 
 Settings -> Endpoints -> **Add endpoint**. OpenCode Go and OpenCode Zen are built in already — use the Accounts tab for them, do not add them here. Fields: name, base URL, API (OpenAI-compatible by default), an optional key (write-only, stored in `credentials.json`), "no key needed" for local servers, and a list of models. Each model has an id, an optional display name and an **images** checkbox. Tick it only if the model can read screenshots; otherwise the Architect and nodes get the written description only. After saving, the models appear in every model picker as `<endpoint id>/<model id>`.
 
-The **Local server** buttons (Ollama, LM Studio, llama.cpp, vLLM) fill the name, base URL and "no key needed" for that server's default port; then press **Fetch models** to list what it has loaded.
+The **Local server** buttons (Ollama, LM Studio, llama.cpp, vLLM) fill the name, base URL and "no key needed" for that server's default port; then press **Fetch models** to list what it has loaded. They only appear when adding a new endpoint, so they cannot overwrite an existing one, and they clear a typed API key.
 
 | Server | Base URL | Model ids | Key |
 | --- | --- | --- | --- |

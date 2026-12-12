@@ -1314,21 +1314,25 @@ function EndpointForm({ initial, onChanged, onClose }: { initial: CustomEndpoint
   /** Fill the form from a local server preset; models stay as they are (Fetch models lists them). */
   const applyPreset = (p: LocalModelPreset) => {
     setName(p.name); setBaseUrl(p.baseUrl); setApi(p.api); setKeyless(p.keyless);
+    setKey(""); // a typed key draft must not be saved for a keyless local server
     setError(""); setInfo("");
   };
 
   return (
     <form className="set-sec set-form" onSubmit={(e) => void save(e)}>
       <h3>{initial ? `Edit ${initial.name}` : "Add endpoint"}</h3>
-      <div className="set-field">
-        <span>Local server</span>
-        <div className="set-actions">
-          {LOCAL_MODEL_PRESETS.map((p) => (
-            <button key={p.id} type="button" className="sm" title={p.baseUrl} onClick={() => applyPreset(p)}>{p.name}</button>
-          ))}
+      {/* Presets overwrite name, URL and keyless mode, so only offer them for a new endpoint. */}
+      {!initial && (
+        <div className="set-field">
+          <span>Local server</span>
+          <div className="set-actions">
+            {LOCAL_MODEL_PRESETS.map((p) => (
+              <button key={p.id} type="button" className="sm" title={p.baseUrl} onClick={() => applyPreset(p)}>{p.name}</button>
+            ))}
+          </div>
+          <div className="set-help">Fills the name, base URL and "no key needed" for the server's default port. Then use Fetch models.</div>
         </div>
-        <div className="set-help">Fills the name, base URL and "no key needed" for the server's default port. Then use Fetch models.</div>
-      </div>
+      )}
       <p className="set-help">
         Examples: LM Studio (<code>http://localhost:1234/v1</code>), Ollama (<code>http://localhost:11434/v1</code>),
         or any OpenAI-compatible URL. OpenCode Go and Zen are built in; use Connect a provider above for them.

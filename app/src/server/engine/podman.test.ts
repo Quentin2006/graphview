@@ -13,6 +13,7 @@ import {
   cachedRuntime,
   canonicalMountPath,
   containerFingerprint,
+  delegatedControllers,
   DOCKER_PROFILE,
   DOCKER_SETUP,
   detectPodman,
@@ -183,6 +184,25 @@ describe("buildRunArgs", () => {
 
   it("passes no cap arguments when nothing is delegated", () => {
     setDelegatedCgroupControllers(new Set());
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const args = buildRunArgs({ name: "n", image: "i", laneDir: "/l", workdir: "/l", mounts: [], labels: {}, publishedPorts: [] });
+      expect(args).not.toContain("--memory");
+      expect(args).not.toContain("--cpus");
+      expect(args).not.toContain("--pids-limit");
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally { warn.mockRestore(); }
+  });
+
+  it("treats a root-owned cgroup as not delegated, however many controllers it lists", async () => {
+    const dir = await temp();
+    await writeFile(join(dir, "cgroup.controllers"), "cpu memory pids\n");
+    const uid = process.getuid?.();
+    // Availability inherited from the parent is not delegation: another owner cannot hand it down.
+    expect(delegatedControllers(dir, (uid ?? 0) + 1)).toBeUndefined();
+    if (uid !== undefined) expect(delegatedControllers(dir, uid)).toEqual(new Set(["cpu", "memory", "pids"]));
+    // The non-delegated path skips every cap with the usual warning.
+    setDelegatedCgroupControllers(delegatedControllers(dir, (uid ?? 0) + 1) ?? new Set());
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       const args = buildRunArgs({ name: "n", image: "i", laneDir: "/l", workdir: "/l", mounts: [], labels: {}, publishedPorts: [] });

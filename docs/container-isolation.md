@@ -483,7 +483,9 @@ and a read-only rootfs are not enforced yet.
 
 A cap is only passed when the host delegates its cgroup controller (`memory`, `cpu`, `pids`) to
 the user: on cgroup v2 that is the controller list in this process's own
-`cgroup.controllers` (read once per process, like the runtime detection), and on cgroup v1 or an
+`cgroup.controllers`, but only when that cgroup is owned by the process's uid (read once per
+process, like the runtime detection). A root-owned cgroup (CI runner, systemd system service)
+lists every controller while delegating none, so it counts as no delegation. On cgroup v1 or an
 unreadable hierarchy nothing is assumed. A cap the runtime cannot enforce makes `podman run` fail
 for the whole lane, so undelegated caps are skipped instead, with one warning per process listing
 what was skipped and why (common on rootless hosts without systemd delegation, and on CI runners

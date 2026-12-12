@@ -5,7 +5,7 @@
 import { runSettings } from "./settings.ts";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { readFileSync, realpathSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
@@ -214,9 +214,24 @@ const detectionCache = new Map<ContainerRuntime, RuntimeDetection>();
 const delegatedCgroups: { probed: boolean; controllers?: ReadonlySet<string> } = { probed: false };
 let skippedCapsWarned = false;
 
+/**
+ * Controllers this process can actually hand to a child cgroup in `dir`, or undefined when the
+ * cgroup is not delegated to us. `cgroup.controllers` only lists what the PARENT's subtree_control
+ * makes available: in a root-owned cgroup (CI runner, systemd system service) it lists everything
+ * while we cannot create children or set limits, so ownership decides delegation. Root (`uid` 0)
+ * owning the cgroup is real delegation.
+ */
+export function delegatedControllers(dir: string, uid: number | undefined = process.getuid?.()): ReadonlySet<string> | undefined {
+  try {
+    if (uid === undefined || statSync(dir).uid !== uid) return undefined;
+    return new Set(readFileSync(join(dir, "cgroup.controllers"), "utf8").split(/\s+/).filter(Boolean));
+  } catch { return undefined; }
+}
+
 /** cgroup v2 controllers delegated to this process, probed once; undefined on cgroup v1 or when
- *  unreadable. Our own cgroup's `cgroup.controllers` is what the runtime can hand a container
- *  (it may be narrower than Podman's own slice, which only ever skips a cap, never breaks one). */
+ *  unreadable or not delegated. Our own cgroup's `cgroup.controllers` is what the runtime can hand
+ *  a container (it may be narrower than Podman's own slice, which only ever skips a cap, never
+ *  breaks one). */
 export function delegatedCgroupControllers(): ReadonlySet<string> | undefined {
   if (!delegatedCgroups.probed) {
     delegatedCgroups.probed = true;
@@ -224,8 +239,7 @@ export function delegatedCgroupControllers(): ReadonlySet<string> | undefined {
       const unified = readFileSync("/proc/self/cgroup", "utf8").split("\n").find((line) => line.startsWith("0::"));
       if (unified) {
         const relative = unified.slice(3).replace(/^\/+|\/+$/g, "");
-        const controllers = readFileSync(join("/sys/fs/cgroup", relative, "cgroup.controllers"), "utf8");
-        delegatedCgroups.controllers = new Set(controllers.split(/\s+/).filter(Boolean));
+        delegatedCgroups.controllers = delegatedControllers(join("/sys/fs/cgroup", relative));
       }
     } catch { /* no cgroup v2 hierarchy: unknown, so no cap is passed */ }
   }

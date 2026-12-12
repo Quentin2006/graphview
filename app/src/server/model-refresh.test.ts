@@ -48,7 +48,7 @@ afterEach(async () => {
 
 const post = (body?: unknown) => app.request("/api/models/refresh", { method: "POST", ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }) });
 
-describe("model refresh API", () => {
+describe("model refresh API", { timeout: 30_000 }, () => {
   it("diffs the live OpenCode list, reports skipped providers, and exposes updated models and timestamp without secrets", async () => {
     await built.store.modify("opencode", async () => ({ type: "api_key", key: secret }));
     const old = built.models.getModels("opencode").map((m) => `opencode/${m.id}`);

@@ -1559,6 +1559,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
           {isCondition && <ConditionResult node={node} live={live} />}
           {nodeKind(node) === "join" && <JoinResult node={node} live={live} />}
           {nodeKind(node) === "milestone" && <MilestoneResult live={live} />}
+          {status === "done" && <EvidenceBundle node={node} live={live} />}
           {legacyCommand && <LegacyTaskDetails node={node} live={live} />}
           {status === "skipped" && <SkippedNote />}
           {hasSession ? <>
@@ -1601,4 +1602,25 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
       </div></div>}
     </aside>
   );
+}
+
+function EvidenceBundle({ node, live }: { node: GraphNode; live?: LiveNode | null }) {
+  const evidence = live?.evidence;
+  const expected = live?.outputFiles ?? node.output.files;
+  const verified = evidence?.verified === true && evidence.outputs.length === expected.length
+    && expected.every((path) => evidence.outputs.filter((o) => o.path === path).length === 1)
+    && evidence.outputs.every((o) => /^[a-f0-9]{64}$/.test(o.sha256))
+    && (!node.output.check || evidence.checks.some((c) => c.command === node.output.check && c.exitCode === 0));
+  return <section className="card evidence-bundle" aria-label="Evidence bundle">
+    <div className="chead"><I.Shield /><h4>Evidence bundle</h4><span className="cmeta">{verified ? "verified" : "unverified"}</span></div>
+    <div className="cbody">
+      {evidence?.checks.map((check, i) => <div key={`${i}-${check.command}`}><code>{check.command}</code> · exit {check.exitCode} · {check.durationMs} ms<pre>{check.outputTail}</pre></div>)}
+      {expected.map((path) => {
+        const output = evidence?.outputs.find((o) => o.path === path);
+        return <div key={path}>{path}: {output?.sha256 ?? "unverified"}</div>;
+      })}
+      {evidence?.reports.map((report) => <div key={report.path}>{report.path}: {report.passed}/{report.tests} passed, {report.failed} failed</div>)}
+      {!evidence && <div>Evidence is missing.</div>}
+    </div>
+  </section>;
 }

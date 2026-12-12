@@ -17,6 +17,18 @@ const noop = () => {};
 const client = projectApi("test");
 
 describe("node and Architect controls", () => {
+  it("renders a missing evidence bundle as unverified and a complete one as verified", () => {
+    const agent: GraphNode = { id: "build", title: "Build", kind: "agent", prompt: "Build it", input: { files: [] }, output: { files: ["dist.txt"], summary: true } };
+    const graphWithAgent: Graph = { ...graph, nodes: [agent] };
+    const render = (evidence?: NonNullable<import("../shared/runstate.ts").LiveNode["evidence"]>) => renderToStaticMarkup(createElement(NodePanel, {
+      client, graph: graphWithAgent, node: agent, status: "done",
+      live: { status: "done", conversationId: null, outputFiles: ["dist.txt"], evidence },
+      inbox: [], onAction: noop, onBack: noop,
+    }));
+    expect(render()).toContain("unverified");
+    expect(render({ checks: [], outputs: [{ path: "dist.txt", sha256: "a".repeat(64) }], reports: [], verified: true })).toContain("verified</span>");
+  });
+
   it("shows a running condition agent's conversation and Start fresh control", () => {
     const html = renderToStaticMarkup(createElement(NodePanel, {
       client, graph, node, status: "running", live: { status: "running", conversationId: 42 },

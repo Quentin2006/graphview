@@ -313,6 +313,10 @@ describe("MVP run engine", () => {
       // A stayed done from before the kill; B re-ran its check and reached done after the restart.
       if (before?.nodes?.a) expect(done.nodes.a.conversationId).toBe(before.nodes.a.conversationId);
       expect(done.nodes.b.outputFiles).toContain("src/b.ts");
+      expect(done.nodes.b.evidence?.verified).toBe(true);
+      expect(done.nodes.b.evidence?.checks.length).toBeGreaterThanOrEqual(1);
+      expect(done.nodes.b.evidence?.checks.every((c: NonNullable<LiveRunState["nodes"][string]["evidence"]>["checks"][number]) => c.command === "npm test" && c.exitCode === 0 && c.durationMs >= 0 && typeof c.outputTail === "string")).toBe(true);
+      expect(done.nodes.b.evidence?.outputs).toContainEqual({ path: "src/b.ts", sha256: expect.stringMatching(/^[a-f0-9]{64}$/) });
       expect(startCount()).toBeGreaterThanOrEqual(2);
     } finally { await stopWorker(second.proc); }
   }, 180_000);

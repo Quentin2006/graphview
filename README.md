@@ -151,6 +151,7 @@ Check commands run in their own process groups. Pause, timeout and normal server
 
 - `app/` — the application (`scripts/login.ts` is the login helper)
 - `docs/quickstart.md` — install, first project, first Architect goal, run, and where files live
+- `docs/deep-links.md` — shareable project, graph, node and panel URLs, including browser history behaviour
 - `docs/troubleshooting.md` — common failure modes (server/port, auth, checks, Podman, validation, hooks) and their fixes
 - `docs/node-kinds.md` — the contract for graph authors: node kinds, conditions and route edges, fork edges, workspace rules and examples
 - `docs/schemas/graph.schema.json` / `docs/schemas/hooks.schema.json` — JSON Schemas (draft 2020-12) for `graph.json` and `.graph/hooks.json`, for editor autocomplete via the `$schema` field

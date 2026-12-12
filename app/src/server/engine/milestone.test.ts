@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { graphMermaid, graphPrBody, MERMAID_MAX_NODES } from "./milestone.ts";
+import { citedClauses, escalationText, graphMermaid, graphPrBody, graphPrInstructions, graphPrMessage, MERMAID_MAX_NODES, REVIEW_CONTRACT } from "./milestone.ts";
 import type { Graph } from "../../shared/types.ts";
 
 const node = (id: string, extra: Partial<Graph["nodes"][number]> = {}) => ({
@@ -51,5 +51,47 @@ describe("graphPrBody", () => {
     expect(body).toContain("```mermaid\nflowchart TD");
     expect(body).toContain("```");
     expect(body).not.toContain("Diagram truncated");
+  });
+});
+
+describe("review contract", () => {
+  it("lists every numbered clause and requires a changes verdict to cite one", () => {
+    const instructions = graphPrInstructions("Base rules");
+    for (const [id] of REVIEW_CONTRACT) expect(instructions).toContain(`- ${id} `);
+    expect(instructions).toContain("MUST cite at least one clause");
+  });
+
+  it("reads only known clauses from a summary", () => {
+    expect(citedClauses("C2: the retry path has no test")).toEqual(["C2"]);
+    expect(citedClauses("[C1] and C3 both stand")).toEqual(["C1", "C3"]);
+    expect(citedClauses("C9 is not a clause, c2 is")).toEqual([]);
+    expect(citedClauses("no clause at all")).toEqual([]);
+  });
+
+  it("passes prior rounds into the next review message", () => {
+    const g = graph();
+    const message = graphPrMessage({ graph: g, node: g.nodes[3]!, patch: "diff", summaries: [],
+      base: "main", head: "gv/main", approval: false,
+      history: [{ diffKey: "a", details: "C2: first" }, { diffKey: "b", details: "C3: second" }] });
+    expect(message).toContain("# Prior review rounds");
+    expect(message).toContain("Round 1: C2: first");
+    expect(message).toContain("Round 2: C3: second");
+  });
+
+  it("omits the prior-rounds section on a first review", () => {
+    const g = graph();
+    expect(graphPrMessage({ graph: g, node: g.nodes[3]!, patch: "diff", summaries: [],
+      base: "main", head: "gv/main", approval: false })).not.toContain("# Prior review rounds");
+  });
+
+  it("escalates with the round history and the latest feedback", () => {
+    const text = escalationText([
+      { diffKey: "a", details: "C2: one" }, { diffKey: "b", details: "C3: two" }, { diffKey: "c", details: "C2: three" },
+    ], "C2: still broken");
+    expect(text).toContain("Escalated");
+    expect(text).toContain("3 review rounds");
+    expect(text).toContain("Round 1: C2: one");
+    expect(text).toContain("Round 3: C2: three");
+    expect(text).toContain("Latest: C2: still broken");
   });
 });

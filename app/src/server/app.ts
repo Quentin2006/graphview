@@ -1683,7 +1683,7 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
   const defaultApi = buildGraphApi({ projectId: projectId(projectDir), projectDir, engine, defaultModel, resolveArchitectModel, models, settings: runtimeSettings, skills, library, automations, importFetch });
 
   // Without a registry (tests), the single project is the one given.
-  const registry: Pick<Projects, "list" | "add" | "remove"> & { get(id: string): Promise<{ summary: ProjectSummary; projectDir: string; engine: Engine | null } | null> } = projects ?? (() => {
+  const registry: Pick<Projects, "list" | "add" | "remove"> & { get(id: string): Promise<{ summary: ProjectSummary; projectDir: string; engine: Engine | null } | null>; peek(id: string): Promise<{ summary: ProjectSummary; projectDir: string; engine: Engine | null } | null> } = projects ?? (() => {
     const summary = async (): Promise<ProjectSummary> => ({
       id: projectId(projectDir), name: basename(resolve(projectDir)), path: resolve(projectDir), isDefault: true,
       missing: !existsSync(projectDir),
@@ -1691,6 +1691,8 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
     return {
       list: async () => [await summary()],
       get: async (id: string) => { const s = await summary(); return id === s.id && !s.missing ? { summary: s, projectDir, engine } : null; },
+      // The injected engine is already loaded; peek never creates one (there is no factory here).
+      peek: async (id: string) => { const s = await summary(); return id === s.id && !s.missing ? { summary: s, projectDir, engine } : null; },
       add: async () => ({ ok: false as const, status: 400 as const, error: "this server was started without a project registry" }),
       remove: async (id: string) => id === projectId(projectDir)
         ? { ok: false as const, status: 409 as const, error: "the default project cannot be removed" }
@@ -1715,8 +1717,11 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
 
   app.get("/api/projects", async (c) => c.json(await registry.list()));
 
-  // Cross-project digest is v1-only so it inherits API authentication and the read scope.
-  app.get("/api/v1/digest", async (c) => {
+  // One digest handler, two mounts: /api/v1/digest for notification clients (behind authorizeV1,
+  // read scope + project allowlist) and legacy /api/digest for the browser UI, which authenticates
+  // exactly like every other UI call (the legacy /api surface, no bearer token). The legacy mount
+  // exposes the same all-projects view the UI already gets from /api/projects.
+  const digestHandler = async (c: Context<AppEnv>, principal: TokenPrincipal) => {
     const now = new Date();
     const rawSince = c.req.query("since");
     const since = rawSince ? new Date(rawSince) : new Date(now.getTime() - 24 * 60 * 60 * 1000);
@@ -1724,30 +1729,34 @@ export function createApp({ projectDir, staticDir, engine = null, defaultModel, 
     const until = rawUntil ? new Date(rawUntil) : now;
     if (!Number.isFinite(since.getTime()) || !Number.isFinite(until.getTime()) || since > until)
       return c.json({ errors: ["since and until must be valid ISO timestamps with since <= until"] }, 400);
-    const snapshots: Array<{ project: string; graph: string; live: LiveRunState | null }> = [];
-    const principal = c.get("apiToken") ?? LOCAL_PRINCIPAL;
+    const snapshots: Array<{ projectId: string; project: string; graph: string; live: LiveRunState | null }> = [];
     for (const project of await registry.list()) {
       if (principal.projects !== null && !principal.projects.includes(project.id)) continue;
       if (project.missing) continue;
-      let handle: Awaited<ReturnType<typeof registry.get>>;
-      try { handle = await registry.get(project.id); } catch { continue; }
-      if (!handle?.engine) continue;
+      // Graph names come from disk first: a project with no graphs must not spin up an engine.
       let names: string[] = [];
       try {
-        names = (await readdir(join(handle.projectDir, ".graph"), { withFileTypes: true }))
+        names = (await readdir(join(project.path, ".graph"), { withFileTypes: true }))
           .filter((entry) => entry.isDirectory() && !isReservedGraphName(entry.name) && NAME_RE.test(entry.name))
           .map((entry) => entry.name);
       } catch { continue; }
+      if (names.length === 0) continue;
+      // Only already-loaded engines: a digest request must never initialize every project's engine.
+      let handle: Awaited<ReturnType<typeof registry.peek>>;
+      try { handle = await registry.peek(project.id); } catch { continue; }
+      if (!handle?.engine) continue;
       for (const graph of names) {
         try {
           const run = handle.engine.run;
-          snapshots.push({ project: project.name, graph, live: await (run.sidebarView ? run.sidebarView(graph) : run.runView(graph)) });
+          snapshots.push({ projectId: project.id, project: project.name, graph, live: await (run.sidebarView ? run.sidebarView(graph) : run.runView(graph)) });
         }
-        catch { snapshots.push({ project: project.name, graph, live: null }); }
+        catch { snapshots.push({ projectId: project.id, project: project.name, graph, live: null }); }
       }
     }
     return c.json({ since: since.toISOString(), until: until.toISOString(), events: buildDigest(snapshots, since, until) });
-  });
+  };
+  app.get("/api/v1/digest", (c) => digestHandler(c, c.get("apiToken") ?? LOCAL_PRINCIPAL));
+  app.get("/api/digest", (c) => digestHandler(c, LOCAL_PRINCIPAL));
 
   // Read-only folder browser for the "add project" dialog.
   app.get("/api/fs/dirs", async (c) => {

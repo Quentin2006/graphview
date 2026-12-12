@@ -8,7 +8,7 @@ describe("buildDigest", () => {
   it("summarizes windowed node results, completed runs, merges, milestones, and open questions", () => {
     const from = "2026-12-11T08:00:00.000Z";
     const to = "2026-12-11T09:00:00.000Z";
-    const events = buildDigest([{ project: "alpha", graph: "release", live: live({
+    const events = buildDigest([{ projectId: "id-alpha", project: "alpha", graph: "release", live: live({
       startedAt: to,
       finishedAt: to,
       nodes: {
@@ -21,16 +21,31 @@ describe("buildDigest", () => {
     }) }], new Date(from), new Date(to));
     expect(events.map((event) => event.kind)).toEqual(["node-failed", "node-finished", "merge", "question", "milestone", "run-completed"]);
     expect(events.find((event) => event.kind === "question")?.title).toContain("Approve deploy?");
+    // Event ids carry the project id, not the (possibly colliding) project name.
+    expect(events.every((event) => event.id.startsWith("id-alpha/"))).toBe(true);
+    expect(events.find((event) => event.kind === "question")?.project).toBe("alpha");
+  });
+
+  it("keeps event ids distinct for two projects with the same name", () => {
+    const run = { project: "same-name", graph: "g", live: live({ status: "done", finishedAt: "2026-12-11T08:30:00Z", nodes: {}, inbox: [] }) };
+    const events = buildDigest([
+      { projectId: "id-one", ...run },
+      { projectId: "id-two", ...run },
+    ], new Date("2026-12-11T08:00:00Z"), new Date("2026-12-11T09:00:00Z"));
+    expect(events.map((e) => e.id)).toEqual([
+      "id-one/g/run/2026-12-11T08:30:00Z",
+      "id-two/g/run/2026-12-11T08:30:00Z",
+    ]);
   });
 
   it("returns no events for a run outside the requested window", () => {
-    expect(buildDigest([{ project: "p", graph: "g", live: live({
+    expect(buildDigest([{ projectId: "id-p", project: "p", graph: "g", live: live({
       status: "done", finishedAt: "2026-12-11T10:00:00Z", nodes: {}, inbox: [],
     }) }], new Date("2026-12-11T08:00:00Z"), new Date("2026-12-11T09:00:00Z"))).toEqual([]);
   });
 
   it("excludes open questions when the run started outside the requested window", () => {
-    const events = buildDigest([{ project: "p", graph: "g", live: live({
+    const events = buildDigest([{ projectId: "id-p", project: "p", graph: "g", live: live({
       startedAt: "2026-12-11T10:00:00Z",
       inbox: [{ id: "q", kind: "question", node: "build", conversationId: 1, taskId: 2, text: "Later?" }],
     }) }], new Date("2026-12-11T08:00:00Z"), new Date("2026-12-11T09:00:00Z"));

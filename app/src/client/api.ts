@@ -128,7 +128,7 @@ const projectPath = (id: string) => `/api/projects/${encodeURIComponent(id)}`;
 /** Project-level calls (not tied to one project's graphs). */
 export const api = {
   projects: () => fetch("/api/projects").then((r) => json<ProjectSummary[]>(r)),
-  digest: (since: string) => fetch(`/api/v1/digest?${new URLSearchParams({ since })}`).then((r) => json<{ since: string; until: string; events: DigestEvent[] }>(r)),
+  digest: (since: string) => fetch(`/api/digest?${new URLSearchParams({ since })}`).then((r) => json<{ since: string; until: string; events: DigestEvent[] }>(r)),
   addProject: (path: string) => post("/api/projects", { path }).then((r) => json<ProjectSummary>(r)),
   /** List sub-folders of an absolute path (home directory when omitted). */
   browse: (path?: string, hidden?: boolean, signal?: AbortSignal) => {

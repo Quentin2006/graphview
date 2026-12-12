@@ -1,7 +1,7 @@
 // Pure graph-to-lanes analysis. No I/O, no git: lanes are maximal chains of nodes
 // between divergences, and each lane maps to one clone/container and one target branch.
 
-import { withoutBackEdges } from "./validate.ts";
+import { effectiveEgress, effectiveIsolation, normalizeEgressHost, withoutBackEdges } from "./validate.ts";
 import type { Graph } from "./types.ts";
 
 export interface Lane {
@@ -26,6 +26,43 @@ export interface Lane {
 export interface LaneAnalysis {
   lanes: Lane[];
   laneOf: Record<string, string>;
+}
+
+/** The effective egress of a lane: the most restrictive policy of its nodes. */
+export type LaneEgress =
+  | { mode: "open" }
+  | { mode: "offline" }
+  | { mode: "allowlist"; hosts: string[] };
+
+/**
+ * The egress policy a lane's single container runs under: offline if any node is offline, else
+ * the union of allowlist hosts, else open. Throws on malformed data or a non-open policy on a
+ * host-isolation node, so a hand-edited graph.json can never silently widen access.
+ */
+export function laneEgress(graph: Graph, laneId: string): LaneEgress {
+  const { laneOf } = analyzeLanes(graph);
+  let offline = false;
+  const hosts = new Set<string>();
+  for (const n of graph.nodes) {
+    if (laneOf[n.id] !== laneId) continue;
+    const e = effectiveEgress(n);
+    if (e.mode === "open") continue;
+    if (e.mode !== "offline" && e.mode !== "allowlist") throw new Error(`node "${n.id}": malformed egress`);
+    if (effectiveIsolation(n) === "host")
+      throw new Error(`node "${n.id}": egress is only enforceable in containers; remove it or use container isolation`);
+    if (e.mode === "offline") {
+      offline = true;
+      continue;
+    }
+    if (!Array.isArray(e.hosts) || e.hosts.length === 0) throw new Error(`node "${n.id}": malformed egress`);
+    for (const h of e.hosts) {
+      const norm = normalizeEgressHost(h);
+      if (norm === null) throw new Error(`node "${n.id}": malformed egress host "${String(h)}"`);
+      hosts.add(norm);
+    }
+  }
+  if (offline) return { mode: "offline" };
+  return hosts.size ? { mode: "allowlist", hosts: [...hosts].sort() } : { mode: "open" };
 }
 
 const slug = (s: string): string =>

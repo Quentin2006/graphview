@@ -101,7 +101,10 @@ Outside the repo (never commit these):
   keys and OAuth tokens are stored.
 - `~/.config/graphview/settings.json` — models, custom endpoints, run
   settings; no secrets.
-- `~/.config/graphview/projects.json` — extra projects and the selected default project.
+- `~/.config/graphview/projects.json` — extra projects you added and the
+  selected default project.
+- `~/.config/graphview/dev-servers.json` — per-project dev server ports for
+  the Preview button (no secrets).
 - `~/.local/share/graphview/<project id>/` — run database, screenshot
   uploads, and per-lane git clones under `lanes/` (outside synced folders;
   copying a live SQLite file can corrupt it).

@@ -122,9 +122,10 @@ describe("redactSecrets", () => {
     expect(out.text).toContain("[redacted]");
   });
 
-  it("redacts Bearer tokens, URL passwords and prose secrets, keeping label/host", () => {
+  it("redacts Bearer tokens, URL credentials and prose secrets, keeping label/host", () => {
     expect(redactSecrets({ t: "Authorization: Bearer abc123token" })).toEqual({ t: "Authorization: Bearer [redacted]" });
     expect(redactSecrets("see https://user:hunter2@example.com/path")).toBe("see https://[redacted]@example.com/path");
+    expect(redactSecrets("see https://ghp_token123@github.com/org/repo.git")).toBe("see https://[redacted]@github.com/org/repo.git");
     expect(redactSecrets("the password is hunter2")).toBe("the password is [redacted]");
   });
 

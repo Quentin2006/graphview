@@ -40,7 +40,7 @@ if [[ "$MODE" == all || "$MODE" == typecheck ]]; then
   printf '{"status":"%s"}\n' "$([[ ${entries[-1]} == 0 ]] && echo pass || echo fail)" > "$OUT/typecheck.json"
 fi
 if [[ "$MODE" == all || "$MODE" == coverage ]]; then
-  run coverage "$OUT/vitest.json" npx vitest run --coverage --reporter=json --outputFile="$OUT/vitest.json" "${vitest_args[@]}"
+  run coverage "$OUT/vitest.json" npx vitest run --coverage --reporter=json --reporter=default --outputFile="$OUT/vitest.json" "${vitest_args[@]}"
 fi
 if [[ "$MODE" == all || "$MODE" == build || "$MODE" == chromium || "$MODE" == visual ]]; then
   run build "$OUT/build.json" npm run build

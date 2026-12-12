@@ -1811,9 +1811,9 @@ export function createRunEngine(opts: RunEngineOptions): {
    *  rest of the process environment stay out. Session/desktop, SSH agent, proxy/CA and project
    *  (GV_/GRAPHVIEW_) variables pass through.
    *  The Architect's run_command is the one shell that keeps full inheritance (documented in README). */
-  const nodeShellEnv = (source: NodeJS.ProcessEnv = process.env): Record<string, string> => {
+  const nodeShellEnv = (source: NodeJS.ProcessEnv = process.env, home: string | undefined = source.HOME): Record<string, string> => {
     const keep = [
-      "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_MESSAGES",
+      "PATH", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_MESSAGES",
       "TERM", "TMPDIR", "TZ", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
       // Session/desktop plumbing (Wayland, Hyprland, X11, DBus) and the SSH agent are not provider secrets.
       "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "HYPRLAND_INSTANCE_SIGNATURE", "DBUS_SESSION_BUS_ADDRESS",
@@ -1827,6 +1827,14 @@ export function createRunEngine(opts: RunEngineOptions): {
     // shortcut: a fixed allowlist; a project that needs another variable exports it in its own command.
     const env: Record<string, string> = {};
     for (const key of keep) if (source[key] !== undefined) env[key] = source[key]!;
+    // HOME stays out of the allowlist above: host shells get the lane/workspace dir, never the
+    // server user's home (which holds the credential store at ~/.config/graphview/credentials.json).
+    if (home !== undefined) {
+      env.HOME = home;
+      // XDG_CONFIG_HOME defaults to ~/.config; keep it under the same dir when the server sets it,
+      // or the credential store stays reachable through it.
+      env.XDG_CONFIG_HOME = join(home, ".config");
+    }
     for (const [key, value] of Object.entries(source))
       if ((key.startsWith("GV_") || key.startsWith("GRAPHVIEW_")) && value !== undefined) env[key] = value;
     env.PATH ??= "/usr/bin:/bin";
@@ -2493,7 +2501,8 @@ export function createRunEngine(opts: RunEngineOptions): {
     onOutput?: (chunk: string) => void): Promise<{ ok: boolean; out: string; code: number; killed: boolean; groupAlive: boolean; pid?: number }> {
     const rec = (await readRun(name))?.nodes[nodeId];
     if (rec?.isolation !== "container" || !rec.lane) {
-      const r = await runShell(command, timeoutMs, signal, rec?.workspaceDir ?? projectDir);
+      const dir = rec?.workspaceDir ?? projectDir;
+      const r = await runShell(command, timeoutMs, signal, dir, undefined, nodeShellEnv(process.env, dir));
       return { ...r, killed: r.killed };
     }
     let handle: LaneHandle;
@@ -2561,7 +2570,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     try {
       await addWorktree(projectDir, dir, head);
       await seedCheckDeps(dir);
-      return await runShell(command, checkTimeoutMs(), signal, dir);
+      return await runShell(command, checkTimeoutMs(), signal, dir, undefined, nodeShellEnv(process.env, dir));
     } catch (err) {
       signal?.throwIfAborted();
       return { ok: false, out: (err as Error).message, code: 125, killed: false, groupAlive: false };
@@ -2892,7 +2901,7 @@ export function createRunEngine(opts: RunEngineOptions): {
       const env = api.env;
       if (!env) return text("no shell environment", true);
       const result = await env.exec(command, {
-        cwd: env.cwd, env: nodeShellEnv(), inheritEnv: false,
+        cwd: env.cwd, env: nodeShellEnv(process.env, env.cwd), inheritEnv: false,
         timeout: timeoutSec ?? 600,
         onOutput: (chunk: string, _c: Context, _info: { stream: string }) => { void Promise.resolve(api.output(chunk)).catch(() => {}); },
       }, context);

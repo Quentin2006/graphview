@@ -186,6 +186,32 @@ describe("host-lane engine", () => {
     expect(readFileSync(join(lane.dir, "src/b.txt"), "utf8")).toBe("done");
   }, 90_000);
 
+  it("host node shells keep the credential store out of reach: HOME is the workspace, not the server user's home", async () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), "gv-host-home-"));
+    mkdirSync(join(fakeHome, ".config", "graphview"), { recursive: true });
+    writeFileSync(join(fakeHome, ".config", "graphview", "credentials.json"), '{"secret":"sk-test-should-not-leak"}');
+    const realHome = process.env.HOME;
+    const realXdgConfig = process.env.XDG_CONFIG_HOME;
+    process.env.HOME = fakeHome;
+    process.env.XDG_CONFIG_HOME = join(fakeHome, ".config");
+    try {
+      await setup({ name: "g", goal: "host home", version: 1, edges: [],
+        nodes: [
+          hostNode("a", "BASH echo \"$HOME\" > probe.txt && cat ~/.config/graphview/credentials.json \"$XDG_CONFIG_HOME/graphview/credentials.json\" >> probe.txt 2>&1 || true; SUBMIT", ["probe.txt"]),
+        ] });
+      expect((await post("/api/graphs/g/run")).status).toBe(200);
+      const done = await waitDone("g");
+      expect(done.nodes.a.status).toBe("done");
+      const lane = done.lanes![Object.keys(done.lanes!)[0]!]!;
+      const probe = readFileSync(join(lane.dir, "probe.txt"), "utf8");
+      expect(probe).not.toContain("sk-test-should-not-leak");
+      expect(probe.split("\n")[0]).not.toBe(fakeHome);
+    } finally {
+      if (realHome === undefined) delete process.env.HOME; else process.env.HOME = realHome;
+      if (realXdgConfig === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = realXdgConfig;
+    }
+  }, 90_000);
+
   it("mixed container and host nodes in same lane; both merge into graph branch", async () => {
     const fake = await setup({ name: "g", goal: "mixed lane", version: 1, 
       edges: [{ from: "a", to: "b", label: "b" }],

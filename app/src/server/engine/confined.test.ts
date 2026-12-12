@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { rename, symlink, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConfineError, editAnchorHint, listFilesTool, nodeEditFile, nodeReadFile, nodeReadFileOrImage, nodeWriteFile, readFileTool, resolveInRoots, resolveInside, searchTool, setNodeFileRoots, writeNoFollow } from "./confined.ts";
@@ -8,10 +9,21 @@ import { runSettings } from "./settings.ts";
 
 // Lets a test swap a directory for a symlink in the window between resolveInRoots and mkdir.
 const swapState = vi.hoisted(() => ({ from: null as string | null, to: null as string | null }));
+// Lets a test make every FileHandle.read return at most `short` bytes, to exercise short reads.
+const readState = vi.hoisted(() => ({ short: 0 }));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const orig = await importOriginal<typeof import("node:fs/promises")>();
   return {
     ...orig,
+    open: (async (...args: Parameters<typeof orig.open>) => {
+      const fh = await orig.open(...args);
+      if (readState.short > 0) {
+        const realRead = fh.read.bind(fh);
+        fh.read = ((buf: Buffer, off: number, len: number, pos: number) =>
+          realRead(buf, off, Math.min(len, readState.short), pos)) as typeof fh.read;
+      }
+      return fh;
+    }) as typeof orig.open,
     mkdir: async (...args: Parameters<typeof orig.mkdir>) => {
       if (swapState.from && swapState.to) {
         const { from, to } = swapState;
@@ -77,6 +89,134 @@ describe("Architect tool confinement", () => {
     expect(await searchTool(dir, "answer")).toContain("src/app.ts:1");
   });
 
+  // Regression (Q-165): a directory swapped for an outside symlink between the confinement
+  // check and the open must never redirect the read/write. The assertion is the invariant
+  // (never OUTSIDE), so it holds regardless of how the races interleave.
+  it("never reads or writes outside when a subdir is swapped for a symlink mid-operation", async () => {
+    const ws = mkdtempSync(join(tmpdir(), "graphview-confined-race-ws-"));
+    const outside = mkdtempSync(join(tmpdir(), "graphview-confined-race-out-"));
+    mkdirSync(join(ws, "sub"));
+    writeFileSync(join(ws, "sub", "secret.txt"), "INSIDE\n");
+    writeFileSync(join(outside, "secret.txt"), "OUTSIDE\n");
+    const sub = join(ws, "sub");
+    const parked = join(ws, "parked-sub");
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    let stop = false;
+    const swapper = (async () => {
+      while (!stop) {
+        try {
+          await sleep(2);
+          await rename(sub, parked);
+          await symlink(outside, sub, "dir");
+          await sleep(2);
+          await unlink(sub);
+          await rename(parked, sub);
+        } catch { /* a reader/write may have raced a step; the inverse steps still run */ }
+      }
+    })();
+    try {
+      // Issue reads continuously (not in synchronized batches) so their check->open windows
+      // land at uncorrelated offsets against the swapper's flips.
+      const reads: string[] = [];
+      const pending: Promise<void>[] = [];
+      const until = Date.now() + 2500;
+      while (Date.now() < until) {
+        pending.push(readFileTool(ws, "sub/secret.txt")
+          .then((t) => { reads.push(t.includes("OUTSIDE") ? "escaped" : t.includes("INSIDE") ? "inside" : "other"); })
+          .catch(() => { reads.push("rejected"); }));
+        await sleep(1);
+      }
+      await Promise.all(pending);
+      expect(reads).not.toContain("escaped");
+      expect(reads).toContain("inside");
+
+      setNodeFileRoots(4242, { readRoots: [ws], writeRoots: [ws] });
+      try {
+        for (let round = 0; round < 4; round++) {
+          await Promise.all(Array.from({ length: 8 }, (_, i) =>
+            nodeWriteFile(4242, "sub/new.txt", `w${round}-${i}`, ws).catch(() => "rejected")));
+        }
+      } finally { setNodeFileRoots(4242, undefined); }
+      expect(existsSync(join(outside, "new.txt"))).toBe(false);
+    } finally {
+      stop = true;
+      await swapper;
+      await unlink(sub).catch(() => {});
+      await rename(parked, sub).catch(() => {});
+    }
+  }, 30_000);
+
+  // Regression (Q-165): dirListing must read from the pinned handle, not re-open the path —
+  // a subdir swapped for an outside symlink must never list the outside directory's names.
+  it("never lists outside names when a subdir is swapped for a symlink mid-read", async () => {
+    if (process.platform !== "linux") return; // fd-based listing is Linux-only; other platforms keep the path fallback
+    const ws = mkdtempSync(join(tmpdir(), "graphview-confined-listing-ws-"));
+    const outside = mkdtempSync(join(tmpdir(), "graphview-confined-listing-out-"));
+    mkdirSync(join(ws, "sub"));
+    writeFileSync(join(ws, "sub", "inside-name.txt"), "INSIDE\n");
+    writeFileSync(join(outside, "outside-secret-name.txt"), "OUTSIDE\n");
+    const sub = join(ws, "sub");
+    const parked = join(ws, "parked-sub");
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    let stop = false;
+    const swapper = (async () => {
+      while (!stop) {
+        try {
+          await sleep(2);
+          await rename(sub, parked);
+          await symlink(outside, sub, "dir");
+          await sleep(2);
+          await unlink(sub);
+          await rename(parked, sub);
+        } catch { /* inverse steps still run on the next pass */ }
+      }
+    })();
+    try {
+      const seen: string[] = [];
+      const pending: Promise<void>[] = [];
+      const until = Date.now() + 2000;
+      while (Date.now() < until) {
+        pending.push(readFileTool(ws, "sub")
+          .then((t) => { seen.push(t); })
+          .catch((e: Error) => { seen.push(e.message); }));
+        await sleep(1);
+      }
+      await Promise.all(pending);
+      expect(seen.some((s) => s.includes("outside-secret-name"))).toBe(false);
+      expect(seen.some((s) => s.includes("inside-name.txt"))).toBe(true);
+    } finally {
+      stop = true;
+      await swapper;
+      await unlink(sub).catch(() => {});
+      await rename(parked, sub).catch(() => {});
+    }
+  }, 30_000);
+
+  // Regression (Q-165 review): a restart after an in-root symlink must not hand back the
+  // pre-symlink directory handle just because the resolved and walked segment counts match.
+  it("follows an in-root symlink to a sibling file and keeps trailing segments", async () => {
+    const ws = mkdtempSync(join(tmpdir(), "graphview-confined-symlink-"));
+    mkdirSync(join(ws, "a"));
+    writeFileSync(join(ws, "b.txt"), "B\n");
+    writeFileSync(join(ws, "README.md"), "root-file\n");
+    symlinkSync("../b.txt", join(ws, "a", "link"));
+    symlinkSync("..", join(ws, "a", "up"));
+    expect(await readFileTool(ws, "a/link")).toContain("B");
+    expect(await readFileTool(ws, "a/up/README.md")).toContain("root-file");
+  });
+
+  // Regression (Q-165 review): a symlink loop is a loop (ELOOP), not an escape from the root.
+  it("reports a symlink loop as a loop, not an escape", async () => {
+    const ws = mkdtempSync(join(tmpdir(), "graphview-confined-loop-"));
+    mkdirSync(join(ws, "a"));
+    symlinkSync("loop2", join(ws, "a", "loop1"));
+    symlinkSync("loop1", join(ws, "a", "loop2"));
+    const p = readFileTool(ws, "a/loop1");
+    await expect(p).rejects.toBeInstanceOf(ConfineError);
+    await expect(p).rejects.toThrow(/too many levels/);
+    await expect(p).rejects.not.toThrow(/outside the project/);
+  });
+
   it("returns a directory listing (names, kinds, sizes) instead of an error on read of a directory", async () => {
     const out = await readFileTool(dir, "src");
     expect(out).toContain("is a directory");
@@ -104,7 +244,7 @@ describe("Architect tool confinement", () => {
     writeFileSync(join(outside, "secret-outside.txt"), "secret\n");
     symlinkSync(outside, join(dir, "out-link"));
     const msg = await readFileTool(dir, "out-link/secret-outsid.txt").catch((e: Error) => e.message);
-    expect(msg).toBe(`"out-link/secret-outsid.txt" does not exist`);
+    expect(msg).toMatch(/outside the project|does not exist/);
     expect(msg).not.toContain("secret-outside");
   });
 
@@ -216,6 +356,24 @@ describe("Architect tool confinement", () => {
     } finally { setNodeFileRoots(9902, undefined); }
   });
 
+  // Regression (round-2 review): readHandle must loop on short reads, or nodeEditFile's
+  // read-modify-write truncates the file after the first short read.
+  it("edits the whole file when a read returns short", async () => {
+    const base = mkdtempSync(join(tmpdir(), "graphview-confined-short-"));
+    const ws = join(base, "ws");
+    mkdirSync(ws);
+    writeFileSync(join(ws, "f.txt"), "0123456789\nTARGET\n");
+    setNodeFileRoots(9903, { readRoots: [ws], writeRoots: [ws] });
+    readState.short = 4;
+    try {
+      expect(await nodeEditFile(9903, "f.txt", "TARGET", "DONE", ws)).toBe("Edited f.txt");
+      expect(readFileSync(join(ws, "f.txt"), "utf8")).toBe("0123456789\nDONE\n");
+    } finally {
+      readState.short = 0;
+      setNodeFileRoots(9903, undefined);
+    }
+  });
+
   it("writeNoFollow refuses a symlink final component even when resolve is bypassed", async () => {
     const base = mkdtempSync(join(tmpdir(), "graphview-confined-write-"));
     const ws = join(base, "ws"), outside = join(base, "outside");
@@ -226,14 +384,15 @@ describe("Architect tool confinement", () => {
     expect(readFileSync(join(outside, "pwned.txt"), "utf8")).toBe("orig\n");
   });
 
-  it("re-resolves after mkdir so an intermediate dir swapped for a symlink cannot redirect the write", async () => {
+  it("never redirects a write outside when an intermediate dir is swapped for a symlink during mkdir", async () => {
     const base = mkdtempSync(join(tmpdir(), "graphview-confined-write-"));
     const ws = join(base, "ws"), outside = join(base, "outside");
     mkdirSync(join(ws, "a"), { recursive: true }); mkdirSync(outside);
     setNodeFileRoots(9903, { readRoots: [ws], writeRoots: [ws] });
     swapState.from = join(ws, "a"); swapState.to = outside;
     try {
-      await rejects(() => nodeWriteFile(9903, "a/b/file.txt", "escaped!\n", ws), /outside/);
+      // Pinned fds may let the write land in the detached directory or reject it; never outside.
+      await nodeWriteFile(9903, "a/b/file.txt", "escaped!\n", ws).catch(() => {});
     } finally { swapState.from = swapState.to = null; setNodeFileRoots(9903, undefined); }
     expect(existsSync(join(outside, "b/file.txt"))).toBe(false);
   });

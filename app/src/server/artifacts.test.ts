@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { createApp } from "./app.ts";
+import { ARTIFACT_MAX_BYTES } from "./artifacts.ts";
 import type { Engine } from "./engine/engine.ts";
 import { projectId } from "./engine/paths.ts";
 
@@ -72,6 +73,47 @@ describe("node output artifact endpoint", () => {
     // The same declared path in projectDir is not an allowed root for this container node.
     const noLane = createApp({ projectDir: project, engine: engine(join(project, "missing")) });
     expect((await noLane.request(`${base()}/out/note.md`)).status).toBe(404);
+  });
+
+  it("rejects engine-excluded paths even when a broad glob declares them", async () => {
+    const host = graph("host");
+    host.nodes[0]!.output.files = ["**"];
+    writeFileSync(join(project, ".graph", "g", "graph.json"), JSON.stringify(host));
+    mkdirSync(join(project, ".git"), { recursive: true });
+    writeFileSync(join(project, ".git", "config"), "[core]");
+    mkdirSync(join(project, "node_modules", "pkg"), { recursive: true });
+    writeFileSync(join(project, "node_modules", "pkg", "index.md"), "dep");
+    const app = createApp({ projectDir: project, engine: engine(project, "host") });
+    for (const suffix of [".graph/g/graph.json", ".git/config", "node_modules/pkg/index.md"]) {
+      expect((await app.request(`${base()}/${suffix}`)).status, suffix).toBe(403);
+    }
+  });
+
+  it("serves a host node from its project root", async () => {
+    const host = graph("host");
+    host.nodes[0]!.output.files = ["out/**"];
+    writeFileSync(join(project, ".graph", "g", "graph.json"), JSON.stringify(host));
+    const app = createApp({ projectDir: project, engine: engine(project, "host") });
+    const res = await app.request(`${base()}/out/note.md`);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("project file must not be served");
+  });
+
+  it("rejects a file over the size cap", async () => {
+    writeFileSync(join(lane, "out", "big.md"), Buffer.alloc(ARTIFACT_MAX_BYTES + 1));
+    const app = createApp({ projectDir: project, engine: engine(lane) });
+    expect((await app.request(`${base()}/out/big.md`)).status).toBe(413);
+  });
+
+  it("rejects absolute, NUL and intermediate-symlink paths", async () => {
+    const broad = graph();
+    broad.nodes[0]!.output.files = ["**"];
+    writeFileSync(join(project, ".graph", "g", "graph.json"), JSON.stringify(broad));
+    symlinkSync(outside, join(lane, "linkdir"));
+    const app = createApp({ projectDir: project, engine: engine(lane) });
+    expect((await app.request(`${base()}/%2Fetc%2Fpasswd`)).status).toBe(400);
+    expect((await app.request(`${base()}/out/note.md%00.md`)).status).toBe(400);
+    expect((await app.request(`${base()}/linkdir/secret.md`)).status).toBe(403);
   });
 
   it("rejects a valid but undeclared path", async () => {

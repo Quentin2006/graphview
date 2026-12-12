@@ -5,6 +5,7 @@ import type {
 } from "../shared/settings.ts";
 import type { RuntimeId } from "../shared/runtime.ts";
 import type { AutomationCreateInput, AutomationPatch, AutomationRecord } from "../shared/automations.ts";
+import type { DoctorReport } from "../shared/doctor.ts";
 import type { LibraryListResult } from "./libraryApi.ts";
 
 export type { AutomationCreateInput, AutomationPatch, AutomationRecord } from "../shared/automations.ts";
@@ -65,6 +66,14 @@ export const refreshModels = (providers?: string[]) => send("POST", "/api/models
 /** Cached Podman detection; `refresh` forces a recheck (the dialog's Re-check button). */
 export const getPodmanStatus = (refresh = false, signal?: AbortSignal) =>
   send("GET", `/api/podman/status${refresh ? "?refresh=1" : ""}`, undefined, signal).then((r) => json<PodmanStatus>(r));
+/** Environment doctor report for the current (or given) project; `refresh` re-probes the runtime. */
+export const getDoctor = (projectId?: string | null, refresh = false, signal?: AbortSignal) => {
+  const q = new URLSearchParams();
+  if (projectId) q.set("project", projectId);
+  if (refresh) q.set("refresh", "1");
+  const query = q.toString();
+  return send("GET", `/api/doctor${query ? `?${query}` : ""}`, undefined, signal).then((r) => json<DoctorReport>(r));
+};
 export const getProviders = (signal?: AbortSignal) => send("GET", "/api/providers", undefined, signal).then((r) => json<ProviderStatus[]>(r));
 export const putProviderKey = (id: string, key: string) =>
   send("PUT", `/api/providers/${enc(id)}/key`, { key }).then((r) => json<ProviderStatus & { warning?: string }>(r));

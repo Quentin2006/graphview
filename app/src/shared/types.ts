@@ -76,6 +76,16 @@ export interface NodeMount {
 }
 
 /**
+ * Network egress of a node. Omitted means "open" (no restriction). "offline" disables networking;
+ * "allowlist" only reaches the listed hosts (through the lane's proxy). A lane takes the most
+ * restrictive policy of its nodes.
+ */
+export type Egress =
+  | { mode: "open" }
+  | { mode: "offline" }
+  | { mode: "allowlist"; hosts: string[]; why: string };
+
+/**
  * Running environment of a node. Omitted means "container" (Podman rootless, root inside maps to the host user).
  * "host" runs in the server process with today's command gate and lock; it exists only for tasks that need the
  * real machine (desktop/Hyprland, ~/.config, hardware). Allowed on agent nodes.
@@ -112,6 +122,11 @@ export interface GraphNode {
    * only; at most 10. The container's lane clone is always mounted rw and needs no entry here.
    */
   mounts?: NodeMount[];
+  /**
+   * Network egress policy. Agent and join nodes only; omitted means open. A non-open policy is
+   * only enforceable in container isolation.
+   */
+  egress?: Egress;
 }
 
 export interface GraphEdge {
@@ -123,6 +138,16 @@ export interface GraphEdge {
   fork?: boolean;
   /** Route an edge leaving a condition belongs to; forbidden on other edges. */
   route?: string;
+}
+
+/** Preset services a graph may declare. Only these two kinds exist; no image, port or password fields. */
+export type ServiceKind = "postgres" | "redis";
+
+/** One graph-level service. Each lane gets its own sidecar, network, volume and generated credentials. */
+export interface GraphService {
+  kind: ServiceKind;
+  /** Optional repo-relative seed file: .sql for postgres, redis command lines for redis. */
+  seed?: string;
 }
 
 /** An extension a graph was applied with, pinned by manifest digest so an edit cannot swap it silently. */
@@ -141,6 +166,8 @@ export interface Graph {
   defaultRuntime?: RuntimeId;
   nodes: GraphNode[];
   edges: GraphEdge[];
+  /** At most one per kind, at most 2 total. Absent means no services (old graphs stay valid). */
+  services?: GraphService[];
   /** Extensions this graph's ext: kinds/tools come from. Stamped at Apply. */
   extensions?: GraphExtensionPin[];
 }

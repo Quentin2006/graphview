@@ -1,7 +1,8 @@
 import picomatch from "picomatch";
-import type { Graph, GraphEdge, GraphNode, Isolation, NodeKind, NodeMount, SubgraphExit } from "./types.ts";
+import type { Egress, Graph, GraphEdge, GraphNode, Isolation, NodeKind, NodeMount, SubgraphExit } from "./types.ts";
 import { SKILL_NAME_RE } from "./skills.ts";
 import { RUNTIME_ID_LIST, isRuntimeId, type RuntimeId } from "./runtime.ts";
+import { RUN_SETTINGS_KEYS } from "./settings.ts";
 import { EXTENSION_CONFIG_MAX_CHARS, EXTENSION_ID_RE, isExtKind, parseExtKind, validateConfigValue, type KindRegistry } from "./extensions.ts";
 
 export type { ConditionRoute, ConditionSpec, NodeKind } from "./types.ts";
@@ -32,6 +33,11 @@ export function hostExternalRuntime(graph: Pick<Graph, "nodes" | "defaultRuntime
     if (effectiveIsolation(n) === "host") return n.id;
   }
   return undefined;
+}
+
+/** The effective network egress of a node: omitted means open. */
+export function effectiveEgress(node: GraphNode): Egress {
+  return node.egress ?? { mode: "open" };
 }
 
 /** A fork group's computed workspace information. */
@@ -264,6 +270,9 @@ const PROTECTED_MOUNT_DIRS = [
 // authoritative mirror in server/engine/podman.ts, which applies them to the resolved path.
 export const PROTECTED_MOUNT_SUBTREES = [
   "/proc", "/sys", "/root",
+  // Host runtime state and sockets: session D-Bus, Wayland, keyring/gnupg agents, podman/libpod.
+  // "/var/run" is the legacy symlink to "/run"; the server canonicalises it, this lexical mirror lists it.
+  "/run", "/var/run",
   "/etc/ssh", "/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/sudoers.d", "/etc/ssl/private",
 ] as const;
 
@@ -275,6 +284,22 @@ export const PROTECTED_HOME_SUBTREES = [
 
 const insideOrEqual = (root: string, p: string): boolean => p === root || p.startsWith(root + "/");
 
+const mountHome = (home?: string): string =>
+  normalizePath(home ?? (typeof process !== "undefined" ? process.env.HOME ?? "/root" : "/root")) || "/";
+
+/**
+ * Lexical canonical form of a mount path: expand a leading `~`, collapse `//`, `.` segments and
+ * trailing slashes. No fs in the browser, so this is purely lexical; the server's
+ * canonicalMountPath additionally resolves symlinks before applying the same rules.
+ */
+function canonicalMount(path: string, homeRoot: string): string {
+  const expanded = path === "~" ? homeRoot
+    : path.startsWith("~/") || path.startsWith("~\\") ? homeRoot + "/" + path.slice(2)
+    : path;
+  const segs = normalizePath(expanded).split("/").filter((s) => s !== "" && s !== ".");
+  return expanded.startsWith("/") ? "/" + segs.join("/") : segs.join("/");
+}
+
 /**
  * Why a host mount path is unsafe, or null. Unlike pathProblem() this accepts absolute and "~" paths:
  * mounts are host paths deliberately bind-mounted into containers at the same absolute path.
@@ -282,20 +307,15 @@ const insideOrEqual = (root: string, p: string): boolean => p === root || p.star
 export function mountProblem(
   path: string,
   // `process` does not exist in the browser, where validateGraph also runs.
-  home: string = typeof process !== "undefined" ? process.env.HOME ?? "/root" : "/root",
+  home: string = mountHome(),
 ): string | null {
   if (typeof path !== "string" || path.trim() === "") return "is empty";
   if (path.includes("\0")) return "contains a NUL character";
   if (!path.startsWith("/") && !path.startsWith("~")) return "must be absolute or start with ~";
   if (path.split(/[\\/]/).includes("..")) return 'contains a ".." segment';
-  const homeRoot = normalizePath(home);
-  const expanded = path === "~" ? homeRoot
-    : path.startsWith("~/") || path.startsWith("~\\") ? homeRoot + "/" + path.slice(2)
-    : path;
-  // Lexical only (no fs in the browser): collapse "//", "." and trailing slashes. The server's
-  // canonicalMountPath resolves symlinks before applying the same rules.
-  const normalized = normalizePath(expanded) || "/";
-  if (normalized === "/" || normalized === "~" || normalized === homeRoot) return "is the home directory or filesystem root";
+  const homeRoot = mountHome(home);
+  const normalized = canonicalMount(path, homeRoot);
+  if (normalized === "/" || normalized === homeRoot) return "is the home directory or filesystem root";
   for (const dir of PROTECTED_MOUNT_DIRS) {
     if (normalized === dir) return `is the protected system directory "${dir}"`;
     // A parent of a protected directory would expose it (e.g. mounting "/" or "/us").
@@ -317,7 +337,7 @@ export function mountProblem(
   // Both the directory itself and any parent of it would expose the credentials.
   const configDir = typeof process !== "undefined" ? process.env.GRAPHVIEW_CONFIG_DIR : undefined;
   if (configDir) {
-    const cfg = normalizePath(configDir);
+    const cfg = canonicalMount(configDir, homeRoot);
     if (insideOrEqual(cfg, normalized) || cfg.startsWith(normalized + "/"))
       return "is Graphview's config directory or a parent of it";
   }
@@ -331,6 +351,7 @@ function checkMounts(value: unknown, w: string, errors: string[]): void {
     return;
   }
   if (value.length > 10) errors.push(`${w}: mounts must have at most 10 entries`);
+  const home = mountHome();
   const byPath = new Map<string, NodeMount>();
   for (const [i, raw] of value.entries()) {
     const at = `${w}: mounts[${i}]`;
@@ -342,8 +363,9 @@ function checkMounts(value: unknown, w: string, errors: string[]): void {
       errors.push(`${at}.why must be a non-empty sentence (at least 8 characters with a space)`);
     for (const k of Object.keys(raw)) if (k !== "path" && k !== "mode" && k !== "why") errors.push(`${at}: unknown field "${k}" in mount`);
     if (typeof raw.path === "string" && !problem) {
-      if (byPath.has(raw.path)) errors.push(`${w}: duplicate mount path "${raw.path}"`);
-      else byPath.set(raw.path, raw as unknown as NodeMount);
+      const canonical = canonicalMount(raw.path, home);
+      if (byPath.has(canonical)) errors.push(`${w}: duplicate mount path "${canonical}"`);
+      else byPath.set(canonical, raw as unknown as NodeMount);
     }
   }
   // A parent mount may only widen access if every descendant mount is at least as permissive.
@@ -356,6 +378,118 @@ function checkMounts(value: unknown, w: string, errors: string[]): void {
   }
 }
 
+// ---- egress hosts --------------------------------------------------------
+/**
+ * True when a resolver would read the whole host as an IPv4 address: a strict dotted quad, or any
+ * inet_aton form (integer, octal, hex or abbreviated), like 2130706433, 0177.0.0.1, 0x7f.1 or 127.1.
+ * Every label being a number covers all of them, and a numeric-only name is never a real hostname.
+ */
+const isIpLiteral = (host: string): boolean => host.split(".").every((l) => /^(?:0x[0-9a-f]+|\d+)$/.test(l));
+
+/**
+ * Canonical form of an egress host entry: lowercase `host`, `host:port`, `*.host` or
+ * `*.host:port`, or null when invalid. No port means both 80 and 443. Rejects schemes,
+ * userinfo, paths, whitespace, bare or non-leading wildcards, IP literals and localhost.
+ * Shared with lanes.ts so a hand-edited graph is aggregated by the same grammar.
+ */
+export function normalizeEgressHost(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const s = raw.toLowerCase();
+  if (s !== s.trim() || /\s/.test(s)) return null;
+  if (/[/@[\]?#\\]/.test(s)) return null;
+  let hostPart = s;
+  let port: number | undefined;
+  const colon = s.indexOf(":");
+  if (colon !== -1) {
+    if (s.indexOf(":", colon + 1) !== -1) return null; // IPv6 literal or extra colon
+    hostPart = s.slice(0, colon);
+    const portStr = s.slice(colon + 1);
+    if (!/^\d{1,5}$/.test(portStr)) return null;
+    port = Number(portStr);
+    if (port < 1 || port > 65535) return null;
+  }
+  let wildcard = false;
+  if (hostPart.startsWith("*.")) {
+    wildcard = true;
+    hostPart = hostPart.slice(2);
+  } else if (hostPart.includes("*")) return null;
+  if (!hostPart || hostPart.length > 253) return null;
+  for (const label of hostPart.split(".")) {
+    if (label.length > 63 || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label)) return null;
+  }
+  if (isIpLiteral(hostPart)) return null;
+  if (hostPart === "localhost" || hostPart.endsWith(".localhost")) return null;
+  return `${wildcard ? "*." : ""}${hostPart}${port !== undefined ? `:${port}` : ""}`;
+}
+
+/** Validate the egress field of a node; returns errors in the same style as checkShape. */
+function checkEgress(value: unknown, w: string, errors: string[]): void {
+  const at = `${w}: egress`;
+  if (!isObj(value)) {
+    errors.push(`${at} must be an object`);
+    return;
+  }
+  for (const k of Object.keys(value)) if (k !== "mode" && k !== "hosts" && k !== "why") errors.push(`${at}: unknown field "${k}"`);
+  if (value.mode !== "open" && value.mode !== "offline" && value.mode !== "allowlist") {
+    errors.push(`${at}.mode must be "open", "offline" or "allowlist"`);
+    return;
+  }
+  if (value.mode !== "allowlist") {
+    if (value.hosts !== undefined) errors.push(`${at}.hosts is only allowed with mode "allowlist"`);
+    if (value.why !== undefined) errors.push(`${at}.why is only allowed with mode "allowlist"`);
+    return;
+  }
+  if (!Array.isArray(value.hosts)) errors.push(`${at}.hosts must be an array`);
+  else {
+    if (value.hosts.length === 0) errors.push(`${at}.hosts must have at least one entry`);
+    if (value.hosts.length > 20) errors.push(`${at}.hosts must have at most 20 entries`);
+    const seen = new Set<string>();
+    for (const [i, h] of value.hosts.entries()) {
+      const norm = normalizeEgressHost(h);
+      if (norm === null)
+        errors.push(`${at}.hosts[${i}] must be a host, host:port or *.host wildcard (no scheme, path or IP address)`);
+      else if (seen.has(norm)) errors.push(`${at}.hosts[${i}] duplicates "${norm}" after normalisation`);
+      else seen.add(norm);
+    }
+  }
+  if (typeof value.why !== "string" || value.why.trim().length < 8 || !value.why.trim().includes(" "))
+    errors.push(`${at}.why must be a non-empty sentence (at least 8 characters with a space)`);
+}
+
+/** Why a service seed is not a literal file path, or null. Existence is checked when the lane starts. */
+function seedProblem(p: string): string | null {
+  if (!isLiteral(p)) return "must be a literal file path, not a glob";
+  const last = p.split(/[\\/]/).at(-1) ?? "";
+  if (last === "" || last === "." || last === "..") return "must name a file, not a directory";
+  return null;
+}
+
+/** Validate the graph-level services field; returns errors in the same style as checkShape. */
+function checkServices(value: unknown, errors: string[]): void {
+  if (!Array.isArray(value)) {
+    errors.push("services must be an array");
+    return;
+  }
+  if (value.length > 2) errors.push("services must have at most 2 entries");
+  const kinds = new Set<string>();
+  for (const [i, raw] of value.entries()) {
+    const at = `services[${i}]`;
+    if (!isObj(raw)) { errors.push(`${at} must be an object`); continue; }
+    if (raw.kind !== "postgres" && raw.kind !== "redis") errors.push(`${at}.kind must be "postgres" or "redis"`);
+    else if (kinds.has(raw.kind)) errors.push(`services: duplicate service kind "${raw.kind}"`);
+    else kinds.add(raw.kind);
+    if (raw.seed !== undefined) {
+      if (typeof raw.seed !== "string") errors.push(`${at}.seed must be a string`);
+      else {
+        const problem = pathProblem(raw.seed) ?? seedProblem(raw.seed);
+        if (problem) errors.push(`${at}.seed ${problem}`);
+        else if (raw.kind === "postgres" && !raw.seed.endsWith(".sql")) errors.push(`${at}.seed must end with .sql for postgres`);
+      }
+    }
+    for (const k of Object.keys(raw)) if (k !== "kind" && k !== "seed") errors.push(`${at}: unknown field "${k}" in service`);
+  }
+}
+
 // ---- shape ---------------------------------------------------------------
 const KIND_FIELDS = ["join", "condition", "subgraph"] as const;
 
@@ -364,6 +498,19 @@ export const REMOVED_NODE_FIELDS = ["command", "timeoutSec", "maxAttempts", "rev
 const REMOVED_HINT = "limits and command execution are not part of the graph (limits live in the global Run settings)";
 /** Command-based routing fields: removed from nodes, edges and condition routes. loadGraph keeps them for display. */
 const REMOVED_ROUTE_FIELDS = ["exitCodes", "match"] as const;
+
+/**
+ * Names that only belong to the global Run settings. None may appear on a graph or a node; the engine
+ * ignores them there and reads runSettings() instead. `resumeDelays` is the old name of `resumeDelaysMs`.
+ */
+export const GLOBAL_ONLY_FIELDS: readonly string[] = [...RUN_SETTINGS_KEYS, "resumeDelays"];
+
+/** Reject global Run-setting fields on `o`. `handled` names fields with a more specific error already. */
+function checkNoRunSettings(o: Record<string, unknown>, where: string, errors: string[], handled: readonly string[] = []): void {
+  for (const k of GLOBAL_ONLY_FIELDS)
+    if (!handled.includes(k) && o[k] !== undefined)
+      errors.push(`${where}: "${k}" is a global Run setting and cannot be set here (set it in Settings → Run)`);
+}
 
 export function checkShape(g: unknown, errors: string[], opts: ValidateOptions = {}): g is Graph {
   if (!isObj(g)) {
@@ -377,6 +524,8 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
   if (g.defaultModel !== undefined && typeof g.defaultModel !== "string") errors.push("defaultModel must be a string");
   if (g.defaultRuntime !== undefined && !isRuntimeId(g.defaultRuntime)) errors.push(`defaultRuntime must be one of ${RUNTIME_ID_LIST}`);
   if (g.parallelCap !== undefined) errors.push(`parallelCap was removed: ${REMOVED_HINT}`);
+  if (g.services !== undefined) checkServices(g.services, errors);
+  checkNoRunSettings(g, "graph", errors, ["parallelCap"]);
   if (g.extensions !== undefined) {
     if (!Array.isArray(g.extensions)) errors.push("extensions must be an array");
     else {
@@ -407,6 +556,7 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
           errors.push(f === "milestone"
             ? `${w}: "milestone" was removed: a milestone has no options (it reviews the whole graph branch and opens the graph PR)`
             : `${w}: "${f}" was removed: ${REMOVED_HINT}`);
+      checkNoRunSettings(n, w, errors, REMOVED_NODE_FIELDS);
       for (const f of REMOVED_ROUTE_FIELDS)
         if (n[f] !== undefined) errors.push(`${w}: "${f}" was removed: ${REMOVED_HINT}`);
 
@@ -416,6 +566,7 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
           errors.push(`${w}: isolation must be "container" or "host"`);
       }
       if (n.mounts !== undefined) checkMounts(n.mounts, w, errors);
+      if (n.egress !== undefined) checkEgress(n.egress, w, errors);
 
       // kind and per-kind fields
       const kindId = (n.kind ?? "agent") as string;
@@ -456,6 +607,10 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
       if (runtime !== undefined && runtime !== "pi" && (n.isolation ?? "container") === "host") errors.push(`${w}: external runtimes require container isolation`);
       if (n.mounts !== undefined && kind !== "agent" && kind !== "join")
         errors.push(`${w}: mounts are only allowed on agent and join nodes (kind is "${kindId}")`);
+      if (n.egress !== undefined && kind !== "agent" && kind !== "join")
+        errors.push(`${w}: egress is only allowed on agent and join nodes (kind is "${kind}")`);
+      if (n.egress !== undefined && n.isolation === "host" && isObj(n.egress) && n.egress.mode !== undefined && n.egress.mode !== "open")
+        errors.push(`${w}: egress is only enforceable in containers; remove it or use container isolation`);
       if (n.skills !== undefined) {
         if (kind !== "agent" && kind !== "join") errors.push(`${w}: skills are only allowed on agent and join nodes (kind is "${kindId}")`);
         if (!Array.isArray(n.skills) || n.skills.length > 20 || n.skills.some((s: unknown) => typeof s !== "string" || !SKILL_NAME_RE.test(s))) {
@@ -583,6 +738,14 @@ function validateGraphBase(input: unknown, opts: ValidateOptions = {}): Validati
   if (!checkShape(input, errors, opts)) return { ok: false, errors };
   const g = input;
   const kinds = opts.kinds;
+
+  // Services run as lane sidecars on a private network: host nodes cannot reach them.
+  if (g.services?.length) {
+    const workers = g.nodes.filter((n) => (n.kind ?? "agent") === "agent" || n.kind === "join");
+    const host = workers.filter((n) => effectiveIsolation(n) === "host");
+    if (host.length) errors.push(`services are not available to host nodes: ${host.map((n) => `"${n.id}"`).join(", ")} must run in a container`);
+    if (!workers.some((n) => effectiveIsolation(n) === "container")) errors.push("services require at least one container agent or join node");
+  }
 
   const ids = new Set<string>();
   for (const n of g.nodes) {
@@ -1483,7 +1646,7 @@ export interface LoadGraphOptions {
 
 /**
  * Turn a parsed graph.json into a Graph without validating it. Fields that were silently dropped from the
- * model (parallelCap, maxAttempts, review, milestone.approve/scope) are removed. Graphs that use command
+ * model (global Run settings, review, milestone.approve/scope) are removed. Graphs that use command
  * nodes, timeoutSec, exitCodes or match are flagged `legacy` with a reason: they are shown read-only and
  * must never be started or resumed. An ext: kind whose extension is not pinned, not available, has no
  * digest to verify, or whose digest changed is flagged the same way. The input is not modified.
@@ -1492,34 +1655,8 @@ export function loadGraph(raw: unknown, opts: LoadGraphOptions = {}): LoadedGrap
   const graph = structuredClone(raw) as Graph;
   if (!isObj(graph)) return { graph };
   const g = graph as unknown as Record<string, unknown>;
-  delete g.parallelCap;
   const found: string[] = [];
-  for (const n of Array.isArray(g.nodes) ? g.nodes : []) {
-    if (!isObj(n)) continue;
-    const id = typeof n.id === "string" ? n.id : "?";
-    delete n.maxAttempts;
-    delete n.review;
-    if (isObj(n.milestone)) {
-      delete n.milestone.approve;
-      delete n.milestone.scope;
-      if (Object.keys(n.milestone).length === 0) delete n.milestone;
-    }
-    if (n.kind === "command" || n.command !== undefined) found.push(`command node "${id}"`);
-    if (n.timeoutSec !== undefined) found.push(`timeoutSec on "${id}"`);
-    for (const f of REMOVED_ROUTE_FIELDS)
-      if (n[f] !== undefined) found.push(`${f} on "${id}"`);
-    const routes = isObj(n.condition) && Array.isArray(n.condition.routes) ? n.condition.routes : [];
-    for (const r of routes) {
-      if (!isObj(r)) continue;
-      if (r.exitCodes !== undefined) found.push(`exitCodes on route "${String(r.name)}" of "${id}"`);
-      if (r.match !== undefined) found.push(`match on route "${String(r.name)}" of "${id}"`);
-    }
-  }
-  for (const e of Array.isArray(g.edges) ? g.edges : []) {
-    if (!isObj(e)) continue;
-    for (const f of REMOVED_ROUTE_FIELDS)
-      if (e[f] !== undefined) found.push(`${f} on edge ${String(e.from)} → ${String(e.to)}`);
-  }
+  cleanGraph(g, found);
   const shown = found.slice(0, 4).join(", ") + (found.length > 4 ? `, and ${found.length - 4} more` : "");
   const legacy = found.length
     ? `This graph uses features that no longer exist (${shown}). It is shown read-only and cannot be run; ask the Architect to rebuild it.`
@@ -1548,4 +1685,53 @@ export function loadGraph(raw: unknown, opts: LoadGraphOptions = {}): LoadedGrap
   const shownExt = extProblems.slice(0, 4).join(", ") + (extProblems.length > 4 ? `, and ${extProblems.length - 4} more` : "");
   const extMessage = `This graph uses extensions that are not installed or enabled (${shownExt}). It is shown read-only and cannot be run; install or enable them, or ask the Architect to rebuild it.`;
   return { graph, legacy: legacy ? `${legacy} ${extMessage}` : extMessage };
+}
+
+/**
+ * Drop removed fields from a graph and its subgraph children, in place, recording legacy features in `found`.
+ * `full` also drops review and milestone.approve/scope; import and duplicate pass false so those still fail validation.
+ */
+function cleanGraph(g: Record<string, unknown>, found: string[], prefix = "", full = true): void {
+  for (const k of GLOBAL_ONLY_FIELDS) delete g[k];
+  for (const n of Array.isArray(g.nodes) ? g.nodes : []) {
+    if (!isObj(n)) continue;
+    const id = prefix + (typeof n.id === "string" ? n.id : "?");
+    for (const k of GLOBAL_ONLY_FIELDS) delete n[k];
+    if (full) {
+      delete n.review;
+      if (isObj(n.milestone)) {
+        delete n.milestone.approve;
+        delete n.milestone.scope;
+        if (Object.keys(n.milestone).length === 0) delete n.milestone;
+      }
+      if (n.kind === "command" || n.command !== undefined) found.push(`command node "${id}"`);
+      if (n.timeoutSec !== undefined) found.push(`timeoutSec on "${id}"`);
+      for (const f of REMOVED_ROUTE_FIELDS)
+        if (n[f] !== undefined) found.push(`${f} on "${id}"`);
+      const routes = isObj(n.condition) && Array.isArray(n.condition.routes) ? n.condition.routes : [];
+      for (const r of routes) {
+        if (!isObj(r)) continue;
+        if (r.exitCodes !== undefined) found.push(`exitCodes on route "${String(r.name)}" of "${id}"`);
+        if (r.match !== undefined) found.push(`match on route "${String(r.name)}" of "${id}"`);
+      }
+    }
+    if (isObj(n.subgraph) && isObj(n.subgraph.graph)) cleanGraph(n.subgraph.graph as Record<string, unknown>, found, `${id} › `, full);
+  }
+  if (!full) return;
+  for (const e of Array.isArray(g.edges) ? g.edges : []) {
+    if (!isObj(e)) continue;
+    for (const f of REMOVED_ROUTE_FIELDS)
+      if (e[f] !== undefined) found.push(`${f} on edge ${prefix}${String(e.from)} → ${String(e.to)}`);
+  }
+}
+
+/**
+ * Old-graph tolerance for import and duplicate: drop global Run-setting fields only, recursively, so a graph
+ * saved before the validator rejected them still imports. Other removed fields (review, milestone, command...)
+ * are left in place and still rejected by validateGraph.
+ */
+export function stripGlobalRunSettings<T>(graph: T): T {
+  const g = structuredClone(graph) as Record<string, unknown>;
+  if (isObj(g)) cleanGraph(g, [], "", false);
+  return g as T;
 }

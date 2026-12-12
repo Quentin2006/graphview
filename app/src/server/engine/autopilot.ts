@@ -13,15 +13,144 @@ export type AutopilotDecision = { allow: true; rule: string } | { allow: false; 
 const DESTRUCTIVE: ReadonlyArray<readonly [RegExp, string]> = [
   [/\bgit\s+push\b[^;&|]*(?:--force(?:-with-lease)?\b|\s-[a-z]*f[a-z]*\b)/i, "force-push"],
   [/\bgit\s+push\b[^;&|]*(?:\bmain\b|\bmaster\b|HEAD:(?:main|master)\b)/i, "push to main branch"],
-  [/\brm\s+-[a-z]*r[a-z]*f\b[^;&|]*\s(?:\/|~|\.\.|\$HOME\b|\.(?:\s|$|[;&|]))/i, "recursive delete of a root/home/parent path"],
-  [/\brm\s+-[a-z]*f[a-z]*r\b[^;&|]*\s(?:\/|~|\.\.|\$HOME\b|\.(?:\s|$|[;&|]))/i, "recursive delete of a root/home/parent path"],
   [/\bmkfs(?:\.\w+)?\b/i, "filesystem creation"],
 ];
+
+/**
+ * One shell line as argv, or null when it uses anything a shell would act on beyond a single
+ * simple command: chaining, pipes, redirections, substitutions, expansions, globs, comments,
+ * escapes or leading assignments. Quoted text is literal (except $ and ` in double quotes).
+ */
+function simpleCommands(text: string): string[][] | null {
+  const commands: string[][] = [];
+  let words: string[] = [];
+  let word = "";
+  let hasWord = false;
+  const pushWord = () => { if (hasWord) { words.push(word); word = ""; hasWord = false; } };
+  const pushCommand = () => { pushWord(); if (words.length) commands.push(words); words = []; };
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (c === "'") {
+      hasWord = true;
+      for (i++; i < text.length && text[i] !== "'"; i++) word += text[i];
+      if (i >= text.length) return null; // unterminated quote
+      continue;
+    }
+    if (c === '"') {
+      hasWord = true;
+      for (i++; i < text.length && text[i] !== '"'; i++) {
+        if (text[i] === "\\" && i + 1 < text.length) { word += text[++i]; continue; }
+        if (text[i] === "$" || text[i] === "`") return null; // expansion / substitution
+        word += text[i];
+      }
+      if (i >= text.length) return null;
+      continue;
+    }
+    if (c === "\\") return null; // escapes make the argv ambiguous
+    if (c === "$" || c === "`" || c === "~" || c === "*" || c === "?" || c === "[" || c === "]") return null; // expansion / glob
+    if (/\s/.test(c)) {
+      if (c === "\n") return null; // a second line is chaining
+      pushWord();
+      continue;
+    }
+    if (";&|()<>{}".includes(c)) return null; // chaining, redirection or grouping
+    if (c === "#" && !hasWord) return null; // comment: refuse rather than guess what runs
+    hasWord = true;
+    word += c;
+  }
+  pushCommand();
+  if (commands.length === 0) return null;
+  if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(commands[0]![0] ?? "")) return null; // VAR=value prefix
+  return commands;
+}
+
+const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish"]);
+
+/** The script body of `sh -c …`, `bash -lc …` or `eval …`, or undefined when argv is not that. */
+function scriptBody(argv: string[]): string | undefined {
+  const name = (argv[0] ?? "").split("/").pop()!;
+  if (name === "eval") return argv.slice(1).join(" ");
+  if (!SHELLS.has(name)) return undefined;
+  for (let i = 1; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a === "--" || !a.startsWith("-") || a === "-") return undefined;
+    if (/^-[A-Za-z]*c[A-Za-z]*$/.test(a)) return argv[i + 1];
+  }
+  return undefined;
+}
+
+/** Every simple command in `text`, with shell script bodies unwrapped. Null when unparseable. */
+function simpleArgv(text: string, depth = 0): string[][] | null {
+  if (depth > 4) return null;
+  const parsed = simpleCommands(text);
+  if (!parsed) return null;
+  const out: string[][] = [];
+  for (const argv of parsed) {
+    const body = scriptBody(argv);
+    if (body === undefined) { out.push(argv); continue; }
+    const inner = simpleArgv(body, depth + 1);
+    if (!inner) return null;
+    out.push(...inner);
+  }
+  return out;
+}
+
+/** Why a recursive-force rm is destructive (root, home, parent, cwd, glob or .git), or null. */
+function rmWordsReason(words: string[]): string | null {
+  const at = words.findIndex((w) => /^(?:.*\/)?rm$/.test(w));
+  if (at < 0) return null;
+  let recursive = false;
+  let force = false;
+  const targets: string[] = [];
+  for (let i = at + 1; i < words.length; i++) {
+    const w = words[i]!;
+    if (w === "--") { targets.push(...words.slice(i + 1)); break; }
+    if (w.length > 2 && w.startsWith("--")) {
+      if ("--recursive".startsWith(w)) recursive = true;
+      else if ("--force".startsWith(w)) force = true;
+    } else if (/^-[A-Za-z]+$/.test(w)) {
+      if (/[rR]/.test(w)) recursive = true;
+      if (w.includes("f")) force = true;
+    } else targets.push(w);
+  }
+  if (!recursive || !force) return null;
+  const dangerous = (t: string) =>
+    t === "." || t === ".." || t === "/" || t === "~"
+    || t.startsWith("./") || t.startsWith("../") || t.startsWith("/") || t.startsWith("~")
+    || /^\$(?:\{?HOME)/.test(t) || t.includes(".git") || /[*?[]/.test(t);
+  return targets.some(dangerous) ? "recursive delete of a root/home/parent path" : null;
+}
+
+/** rm check over the raw line, so $HOME/${…} targets are still seen when argv parsing refuses it. */
+function rmReason(text: string): string | null {
+  for (const segment of text.replace(/[<>]+&?/g, " ").split(/[;&|\n()`]/)) {
+    const words = segment.trim().split(/\s+/).filter(Boolean)
+      .map((w) => w.replace(/^\\/, "").replace(/^["']+/, "").replace(/["']+$/, ""));
+    const reason = rmWordsReason(words);
+    if (reason) return reason;
+  }
+  return null;
+}
 
 /** Why `text` must never be auto-approved, or null. */
 export function destructiveReason(text: string): string | null {
   for (const [re, label] of DESTRUCTIVE) if (re.test(text)) return label;
+  const raw = rmReason(text);
+  if (raw) return raw;
+  const commands = simpleArgv(text);
+  if (commands) for (const argv of commands) {
+    const reason = rmWordsReason(argv);
+    if (reason) return reason;
+  }
   return null;
+}
+
+const equalArgv = (a: string[], b: string[]) => a.length === b.length && a.every((w, i) => w === b[i]);
+
+/** An allowlist entry is usable only when it parses to exactly one simple command. */
+function allowlistArgv(pattern: string): string[] | null {
+  const parsed = simpleArgv(pattern);
+  return parsed && parsed.length === 1 ? parsed[0]! : null;
 }
 
 /**
@@ -44,10 +173,18 @@ export function decideAutopilot(
   }
   const destructive = destructiveReason(gate.text);
   if (destructive) return { allow: false, reason: `destructive command (${destructive}) is never auto-approved` };
-  const match = policy.autopilotAllowlist.find((p) => p && gate.text.includes(p));
-  return match
-    ? { allow: true, rule: `allowlist:${match}` }
-    : { allow: false, reason: "no allowlist pattern matches" };
+  const commands = simpleArgv(gate.text);
+  if (!commands) return { allow: false, reason: "not one plain command: chaining, substitution, redirection or expansion is never auto-approved" };
+  let rule: string | undefined;
+  for (const argv of commands) {
+    const hit = policy.autopilotAllowlist.find((p) => {
+      const want = p ? allowlistArgv(p) : null;
+      return want !== null && equalArgv(want, argv);
+    });
+    if (!hit) return { allow: false, reason: "no allowlist entry matches the whole command" };
+    rule ??= hit;
+  }
+  return rule ? { allow: true, rule: `allowlist:${rule}` } : { allow: false, reason: "no allowlist entry matches the whole command" };
 }
 
 /** Stored log entries: anything malformed is dropped (old docs carry none). */
@@ -76,7 +213,7 @@ export function normalizeAutopilot(raw: unknown): AutopilotRec[] {
 /**
  * Undo a local milestone merge: put the base ref back at its pre-merge tip. Refuses when the
  * base moved since (tip no longer the merge commit — undoing would drop someone else's work)
- * or when the base branch is checked out in this repo (moving its ref would corrupt the worktree).
+ * or when any worktree has the base checked out (moving its ref would leave that worktree dirty).
  */
 export async function undoLocalMerge(args: {
   repo: string; base: string; baseSha: string; mergeSha: string; runner: GitRunner;
@@ -88,9 +225,10 @@ export async function undoLocalMerge(args: {
   const tip = await runner(["rev-parse", "--verify", ref], repo);
   if (!tip.ok || tip.stdout.trim() !== mergeSha)
     return { ok: false, error: `base ${base} moved since the auto-merge; undo refused` };
-  const head = await runner(["symbolic-ref", "-q", "HEAD"], repo);
-  if (head.ok && head.stdout.trim() === ref)
-    return { ok: false, error: `base ${base} is checked out in ${repo}; undo refused` };
+  const listed = await runner(["worktree", "list", "--porcelain", "-z"], repo);
+  if (!listed.ok) return { ok: false, error: `git worktree list failed: ${listed.stderr.trim() || listed.stdout.trim()}` };
+  if (listed.stdout.split("\0\0").some((entry) => entry.split("\0").includes(`branch ${ref}`)))
+    return { ok: false, error: `base ${base} is checked out in a worktree; undo refused` };
   const moved = await runner(["update-ref", ref, baseSha, mergeSha], repo);
   if (!moved.ok) return { ok: false, error: `git update-ref failed: ${moved.stderr.trim() || moved.stdout.trim()}` };
   return { ok: true };

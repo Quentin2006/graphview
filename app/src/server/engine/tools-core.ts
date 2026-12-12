@@ -573,6 +573,18 @@ export class NodeToolService {
         if (state.merged) return completeMilestone(name, where.node, rec, refs, "The graph PR was already merged.", state.merged);
       }
       if (runSettings().mergeNeedsApproval && decision === undefined) {
+        // Re-read the base before policy answers: a base that moved in the meantime must park,
+        // not spend an auto-approval (and the per-run cap) on a merge that then holds.
+        if (prNumber) {
+          const base = await fetchRemoteBase(refs.base);
+          if (!base.ok) return hold("base-moved", base.error);
+          if (base.sha !== refs.baseSha) {
+            const current = await findGraphPr({ hostRepo: projectDir, ...refs, runner: ghRunner });
+            if (current.ok && current.pr?.state === "MERGED" && current.pr.mergeCommit?.oid)
+              return completeMilestone(name, where.node, rec, refs, "The graph PR was already merged.", current.pr.mergeCommit.oid);
+            return hold("base-moved", movedBase(refs));
+          }
+        } else if (await tip(headRef(refs.base)) !== refs.baseSha) return hold("base-moved", movedBase(refs));
         // Past this point the reviewer approved and the milestone check passed: policy may answer.
         const mergeText = `Merge graph PR ${prUrl ?? ""} from ${refs.head} into ${refs.base}?`;
         const rule = await this.host.tryAutopilot(name, where.node, "milestone-merge", mergeText,

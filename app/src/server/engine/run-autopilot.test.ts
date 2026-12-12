@@ -13,7 +13,7 @@ afterEach(async () => {
 it("auto-approves an allowlisted held command and logs the rule in the run view", async () => {
   setRunSettings({ autopilotEnabled: true, autopilotAllowlist: ["rm -rf scratch"], autopilotMaxPerRun: 10, mergeNeedsApproval: false });
   fixture = deliveryFixture(graphOf([
-    agent("a", "BASH rm -rf scratch && echo pilot-ran; WRITE a.txt|ok; SUBMIT", ["a.txt"]),
+    agent("a", "BASH rm -rf scratch; WRITE a.txt|ok; SUBMIT", ["a.txt"]),
   ]));
   await fixture.open();
   await fixture.start();
@@ -29,7 +29,7 @@ it("never auto-approves a destructive command, even when allowlisted: it parks f
   // `rm -rf .` is held by the classifier but destructive under auto-pilot policy.
   setRunSettings({ autopilotEnabled: true, autopilotAllowlist: ["rm -rf"], autopilotMaxPerRun: 10, mergeNeedsApproval: false });
   fixture = deliveryFixture(graphOf([
-    agent("a", "BASH rm -rf . && echo pilot-ran; WRITE a.txt|ok; SUBMIT", ["a.txt"]),
+    agent("a", "BASH rm -rf .; WRITE a.txt|ok; SUBMIT", ["a.txt"]),
   ]));
   await fixture.open();
   await fixture.start();
@@ -47,7 +47,7 @@ it("never auto-approves a destructive command, even when allowlisted: it parks f
 it("parks when the per-run cap is zero, and approves normally after the user allows", async () => {
   setRunSettings({ autopilotEnabled: true, autopilotAllowlist: ["rm -rf scratch"], autopilotMaxPerRun: 0, mergeNeedsApproval: false });
   fixture = deliveryFixture(graphOf([
-    agent("a", "BASH rm -rf scratch && echo pilot-ran; WRITE a.txt|ok; SUBMIT", ["a.txt"]),
+    agent("a", "BASH rm -rf scratch; WRITE a.txt|ok; SUBMIT", ["a.txt"]),
   ]));
   await fixture.open();
   await fixture.start();

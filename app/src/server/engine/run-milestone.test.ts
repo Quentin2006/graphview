@@ -125,6 +125,39 @@ it("pausing a milestone with a parked approval cannot leave a dead verdict or ap
   expect((await fixture.done()).nodes.m.status).toBe("done");
 });
 
+it("parks before auto-approving a merge when the base moved after the milestone read it", async () => {
+  setRunSettings({ autopilotEnabled: true, autopilotMilestone: true, autopilotMaxPerRun: 10, mergeNeedsApproval: true });
+  fixture = deliveryFixture(withReview());
+  const graphHead = `refs/heads/${fixture.branch}^{commit}`;
+  let sawGraphHead = false;
+  let reads = 0;
+  let armed = false;
+  const gitRunner: GitRunner = async (args, cwd, env, opts) => {
+    if (cwd === fixture.repo && args[0] === "rev-parse" && args[1] === "--verify") {
+      if (args[2] === graphHead) sawGraphHead = true;
+      else if (sawGraphHead && args[2] === "refs/heads/main^{commit}") {
+        sawGraphHead = false;
+        // The review takes the first snapshot; the submission takes the second.
+        if (++reads === 2) armed = true;
+      }
+    }
+    const result = await systemGitRunner(args, cwd, env, opts);
+    // Advance main right after the submission's snapshot, before it checks ancestry, so every
+    // later step still sees the stale baseSha but the real branch has moved.
+    if (armed && cwd === fixture.repo && args[0] === "merge-base" && args[1] === "--is-ancestor") {
+      armed = false;
+      writeFileSync(join(fixture.repo, "tracked.txt"), "user advanced base\n");
+      fixture.git(["commit", "-qam", "User commit"]);
+    }
+    return result;
+  };
+  await fixture.open({ gitRunner });
+  await fixture.start();
+  const run = await fixture.done();
+  expect(run.inbox.find((i) => i.kind === "raise")).toMatchObject({ reason: "base-moved" });
+  expect(run.autopilot ?? []).toEqual([]);
+}, 20_000);
+
 it("raises if the base moves while awaiting approval and leaves the checkout untouched", async () => {
   fixture = deliveryFixture(withReview());
   await fixture.open();

@@ -16,7 +16,7 @@ export class LocalLaneBackend {
     this.podmanRunner = podmanRunner;
   }
 
-  attachClone(args: Parameters<typeof attachLaneClone>[0]) { return attachLaneClone(args); }
+  attachClone(args: Omit<Parameters<typeof attachLaneClone>[0], "runner">) { return attachLaneClone({ ...args, runner: this.gitRunner }); }
   attachContainer(name: string): Promise<LaneHandle | null> { return attachLaneContainer(name, this.podmanRunner); }
   startContainer(args: Omit<StartLaneArgs, "runner">) { return startLaneContainer({ ...args, runner: this.podmanRunner }); }
   exec(handle: LaneHandle, argv: string[], opts: Parameters<LaneHandle["exec"]>[1]) { return handle.exec(argv, opts); }

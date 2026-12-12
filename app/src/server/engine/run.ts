@@ -2386,7 +2386,7 @@ export function createRunEngine(opts: RunEngineOptions): {
     const base = (parentHeads[0] ? await tip(parentHeads[0]) : null) ?? doc.graphStart ?? headRef(graphBranchOf(name));
     const previousOwner = priorLaneOwner(doc, lane);
     const branch = rec.branch ?? previousOwner?.branch ?? (graph.edges.some((e) => e.fork && e.to === nodeId) ? `gv/${name}/f/${nodeId}` : `gv/${name}/l/${lane}`);
-    const attached = await laneBackend.attachClone({ hostRepo: projectDir, laneDir: dir, branch, from: base, runner: gitRunner, reattach: Boolean(rec.branch || previousOwner?.branch) });
+    const attached = await laneBackend.attachClone({ hostRepo: projectDir, laneDir: dir, branch, from: base, reattach: Boolean(rec.branch || previousOwner?.branch) });
     if (!attached.ok) return attached;
 
     const prior = doc.lanes[lane];

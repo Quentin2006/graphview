@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Graph } from "../shared/types.ts";
-import { NODE_GAP_X, NODE_H, NODE_W, ROW_GAP, edgeLabelAnchor, estimateNodeHeight, laneRootIds, layoutGraph, makeRectIndex } from "./layout.ts";
+import { NODE_GAP_X, NODE_H, NODE_W, ROW_GAP, edgeLabelAnchor, estimateNodeHeight, laneRootIds, layoutGraph, makeRectIndex, stableLayout } from "./layout.ts";
 import { LOOP_LABEL_MAX_WIDTH, loopChannelX } from "./shapes.ts";
 
 const node = (id: string, title: string) => ({
@@ -218,5 +218,38 @@ describe("layout", () => {
     expect(pos["prep-dough"]!.y).toBeLessThan(pos["prep-sauce"]!.y);
     expect(pos["prep-sauce"]!.y).toBeGreaterThan(pos.chop!.y);
     expect(pos.cook!.y).toBeGreaterThan(pos["prep-sauce"]!.y);
+  });
+
+  describe("stableLayout", () => {
+    const graph = (ids: string[], edges: Graph["edges"]): Graph => ({
+      name: "stable", goal: "", version: 1, nodes: ids.map((id) => node(id, id)), edges,
+    });
+
+    it("keeps existing positions when a node is added", () => {
+      const before = graph(["a", "b"], [{ from: "a", to: "b", label: "" }]);
+      const previous = layoutGraph(before);
+      const after = graph(["a", "b", "c"], [{ from: "a", to: "b", label: "" }, { from: "b", to: "c", label: "" }]);
+      const stable = stableLayout(layoutGraph(after), previous, after);
+      expect(stable.a).toEqual(previous.a);
+      expect(stable.b).toEqual(previous.b);
+      expect(stable.c!.y).toBeGreaterThan(stable.b!.y);
+      expect(stable.c!.x).toBe(stable.b!.x);
+    });
+
+    it("keeps remaining positions when a node is removed", () => {
+      const before = graph(["a", "b", "c"], [{ from: "a", to: "b", label: "" }, { from: "b", to: "c", label: "" }]);
+      const previous = layoutGraph(before);
+      const after = graph(["a", "b"], [{ from: "a", to: "b", label: "" }]);
+      const stable = stableLayout(layoutGraph(after), previous, after);
+      expect(stable).toEqual({ a: previous.a, b: previous.b });
+    });
+
+    it("slides a colliding new node clear of an existing card", () => {
+      const before = graph(["a"], []);
+      const previous = layoutGraph(before);
+      const after = graph(["a", "b"], []);
+      const stable = stableLayout({ a: previous.a!, b: { ...previous.a! } }, previous, after);
+      expect(stable.b!.y).toBeGreaterThanOrEqual(stable.a!.y + estimateNodeHeight("a"));
+    });
   });
 });

@@ -54,7 +54,7 @@ describe("Q-29 canvas render cost", () => {
   });
   it("dagre layout keys on structural detail rows, not the live status word", () => {
     expect(canvas).toContain("const layoutDetailRows");
-    expect(canvas).toContain("[shown, layoutDetailKey, loopIndices]");
+    expect(canvas).toContain("[shown, layoutDetailKey, loopIndices, layoutKey, inDiff]");
     expect(canvas).not.toContain("[shown, detailKey, loopIndices]");
   });
   it("edge anchors are computed from a memoized rect index, not rescanned per render", () => {

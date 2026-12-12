@@ -481,6 +481,15 @@ and `lanePidsLimit` (default 2048) become `--memory <n>m`, `--cpus <n>` and `--p
 Container lanes and apply to every lane, including warm-pool and remote-worker lanes. Disk quotas
 and a read-only rootfs are not enforced yet.
 
+A cap is only passed when the host delegates its cgroup controller (`memory`, `cpu`, `pids`) to
+the user: on cgroup v2 that is the controller list in this process's own
+`cgroup.controllers` (read once per process, like the runtime detection), and on cgroup v1 or an
+unreadable hierarchy nothing is assumed. A cap the runtime cannot enforce makes `podman run` fail
+for the whole lane, so undelegated caps are skipped instead, with one warning per process listing
+what was skipped and why (common on rootless hosts without systemd delegation, and on CI runners
+with no user manager). Lanes then run with the runtime's defaults for those resources. Set a cap
+to 0 to silence its warning.
+
 ### 3.5 Handles and start/attach
 
 ```ts

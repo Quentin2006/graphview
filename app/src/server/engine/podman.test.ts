@@ -5,7 +5,7 @@ import { chmod, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } fro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   attachLaneContainer,
   buildRunArgs,
@@ -36,6 +36,7 @@ import {
   resolveRuntime,
   runEphemeralCheck,
   runtimeProfile,
+  setDelegatedCgroupControllers,
   startLaneContainer,
   systemPodmanRunner,
   type CliResult,
@@ -54,6 +55,8 @@ afterEach(async () => {
   resetPodmanCache();
   for (const dir of tempDirs.splice(0)) await rm(dir, { recursive: true, force: true });
 });
+// The caps depend on the host's cgroup delegation: pin full delegation for the unit suite.
+beforeEach(() => setDelegatedCgroupControllers(new Set(["cpu", "memory", "pids"])));
 
 const ok = (stdout = "", stderr = ""): CliResult => ({ ok: true, code: 0, stdout, stderr });
 const fail = (stderr: string, code = 125): CliResult => ({ ok: false, code, stdout: "", stderr });
@@ -159,6 +162,35 @@ describe("buildRunArgs", () => {
       expect(off).not.toContain("--cpus");
       expect(off).not.toContain("--pids-limit");
     } finally { setRunSettings(undefined); }
+  });
+
+  it("skips a cap the host does not delegate, warning once about what was skipped", () => {
+    const base = { name: "n", image: "i", laneDir: "/l", workdir: "/l", mounts: [], labels: {}, publishedPorts: [] };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      setDelegatedCgroupControllers(new Set(["memory"]));
+      const args = buildRunArgs(base).join(" ");
+      expect(args).toContain("--memory 4096m");
+      expect(args).not.toContain("--cpus");
+      expect(args).not.toContain("--pids-limit");
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]?.[0])).toMatch(/--cpus \(cpu\), --pids-limit \(pids\)/);
+      // One warning per process, not one per container.
+      buildRunArgs(base);
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally { warn.mockRestore(); }
+  });
+
+  it("passes no cap arguments when nothing is delegated", () => {
+    setDelegatedCgroupControllers(new Set());
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const args = buildRunArgs({ name: "n", image: "i", laneDir: "/l", workdir: "/l", mounts: [], labels: {}, publishedPorts: [] });
+      expect(args).not.toContain("--memory");
+      expect(args).not.toContain("--cpus");
+      expect(args).not.toContain("--pids-limit");
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally { warn.mockRestore(); }
   });
 
   it("threads --network only when set, so default lane args are unchanged", () => {
@@ -1021,6 +1053,8 @@ integration("podman integration (GV_PODMAN_TESTS=1)", () => {
   beforeAll(async () => {
     if (!await podmanAvailable()) throw new Error("GV_PODMAN_TESTS=1 but Podman is not available (podman version failed); install Podman or unset GV_PODMAN_TESTS");
   });
+  // Real containers: use this host's actual cgroup delegation, not the unit suite's pin.
+  beforeEach(() => setDelegatedCgroupControllers(null));
   it("two lane containers serve port 3000 simultaneously and are reachable through fresh host ports", async () => {
     const root = await temp();
     const data = join(root, "data");

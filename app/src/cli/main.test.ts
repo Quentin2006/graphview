@@ -3,8 +3,8 @@
  * spawned as a child process, so exit codes, stdout and the requests it makes are the product's.
  */
 import { afterEach, describe, expect, it } from "vitest";
-import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { execFile, spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -253,4 +253,92 @@ describe("answer", () => {
     expect(result.stderr).toContain("task-id");
     expect(requests).toEqual([]);
   });
+});
+
+const runCli = (args: string[], options: { env?: NodeJS.ProcessEnv; timeout?: number } = {}): Promise<Result> =>
+  new Promise((done) => {
+    execFile(process.execPath, [MAIN, ...args], { env: { ...process.env, ...options.env }, timeout: options.timeout ?? 20_000 }, (error, stdout, stderr) => {
+      done({ code: error ? ((error as { code?: number }).code ?? 1) : 0, stdout, stderr });
+    });
+  });
+
+/** No ambient HOME or git identity, so anything that works had to configure itself locally. */
+function isolatedEnv(root: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: join(root, "home"),
+    XDG_CONFIG_HOME: join(root, "home", ".config"),
+    XDG_DATA_HOME: join(root, "home", ".local", "share"),
+    TMPDIR: join(root, "tmp"),
+    GRAPHVIEW_TAILSCALE: "0",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: join(root, "home", ".gitconfig"),
+    GIT_CONFIG_SYSTEM: "/dev/null",
+  };
+  for (const key of Object.keys(env)) if (/^GIT_(AUTHOR|COMMITTER)_/.test(key)) delete env[key];
+  return env;
+}
+
+describe("demo", () => {
+  it("--help wins over --demo", async () => {
+    const result = await runCli(["--demo", "--help"]);
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("Usage:");
+    expect(result.stdout).toContain("--demo");
+  });
+
+  it("still rejects an unknown subcommand when --demo is passed", async () => {
+    const result = await runCli(["--demo", "bogus"], { timeout: 15_000 });
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('unknown command "bogus"');
+  });
+
+  it("runs a graph with an isolated HOME and removes the temp project on SIGINT", async () => {
+    const root = mkdtempSync(join(tmpdir(), "gv-demo-test-"));
+    mkdirSync(join(root, "home"), { recursive: true });
+    mkdirSync(join(root, "tmp"), { recursive: true });
+    writeFileSync(join(root, "goal.md"), "Create a small welcome page\n");
+    const env = isolatedEnv(root);
+    const demo = spawn(process.execPath, [MAIN, "--demo", "--port", "0"], { cwd: root, env });
+    let stdout = "";
+    let stderr = "";
+    demo.stdout.on("data", (chunk) => { stdout += String(chunk); });
+    demo.stderr.on("data", (chunk) => { stderr += String(chunk); });
+    const exited = new Promise<number | null>((done) => demo.on("exit", (code) => done(code)));
+    try {
+      const port = await new Promise<string>((ready, fail) => {
+        const inspect = (): void => {
+          const match = /Graphview server on http:\/\/127\.0\.0\.1:(\d+)/.exec(stdout);
+          if (match) { clearTimeout(timer); ready(match[1]!); }
+        };
+        const timer = setTimeout(() => fail(new Error(`demo did not start:\n${stdout}\n${stderr}`)), 45_000);
+        demo.stdout.on("data", inspect);
+        demo.on("exit", (code) => { clearTimeout(timer); fail(new Error(`demo exited early (${code}):\n${stdout}\n${stderr}`)); });
+      });
+      expect(stdout).toContain("Graphview DEMO mode");
+
+      // The temp project carries its own git identity, so the run works with no global config.
+      const repo = readdirSync(join(root, "tmp")).find((name) => name.startsWith("graphview-demo-"))!;
+      const project = join(root, "tmp", repo);
+      const identity = spawnSync("git", ["-C", project, "var", "GIT_AUTHOR_IDENT"], { env, encoding: "utf8" });
+      expect(identity.status, identity.stderr).toBe(0);
+      expect(identity.stdout).toContain("Graphview Demo");
+
+      const args = ["run", join(root, "goal.md"), "--name", "welcome", "--approve-proposal", "--allow-host", "--wait", "--project", project, "--url", `http://127.0.0.1:${port}`, "--json"];
+      const runOptions = { env: { ...env, GRAPHVIEW_CONFIG_DIR: join(root, "client-config") }, timeout: 60_000 };
+      let run = await runCli(args, runOptions);
+      // The CLI can race the Architect's fast faux turn (graph polled before the proposal, turn state
+      // polled after it). A second run attaches to the same graph, finds the stored proposal and proceeds.
+      for (let attempt = 0; attempt < 2 && run.code === 3; attempt++) run = await runCli(args, runOptions);
+      expect(run.code, `${run.stdout}\n${run.stderr}\n--- demo ---\n${stdout}\n${stderr}`).toBe(0);
+      expect(existsSync(join(project, "index.html"))).toBe(true);
+
+      demo.kill("SIGINT");
+      expect(await exited).toBe(130);
+      expect(readdirSync(join(root, "tmp")).filter((name) => name.startsWith("graphview-demo-"))).toEqual([]);
+    } finally {
+      if (demo.exitCode === null && demo.signalCode === null) demo.kill("SIGKILL");
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 120_000);
 });

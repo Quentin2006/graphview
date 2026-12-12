@@ -7,6 +7,7 @@ import { createApp, resetSidebarBuildsForTests, sidebarBuildsForTests } from "./
 import { sendArchitectMessage, writeArchitect } from "./architect.ts";
 import { projectId } from "./engine/paths.ts";
 import type { Graph } from "../shared/types.ts";
+import type { RunRecord } from "../shared/observability.ts";
 
 let app: ReturnType<typeof createApp>;
 let dir: string;
@@ -30,6 +31,32 @@ describe("API", () => {
     const list = await (await get("/api/graphs")).json();
     expect(list.map((g: any) => g.name)).toEqual(["add-dark-mode", "recipe-app-v1"]);
     expect(list.every((g: any) => !g.archived && g.status === "draft")).toBe(true);
+  });
+
+  it("diffs two archived runs by id, validating both ids", async () => {
+    const beforeId = "11111111-1111-4111-8111-111111111111";
+    const afterId = "22222222-2222-4222-8222-222222222222";
+    const graph: Graph = { name: "recipe-app-v1", goal: "g", version: 1, edges: [],
+      nodes: [{ id: "a", title: "A", prompt: "a", input: { files: [] }, output: { files: [], summary: true } }] };
+    const usage = { input: 5, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 5, costTotal: 0.01, known: true, byModel: {} };
+    const base = { schema: 1 as const, graph, graphHash: "h", startedAt: "2026-01-01T00:00:00Z", finishedAt: "2026-01-01T00:00:10Z", actions: [] };
+    const before: RunRecord = { ...base, runId: beforeId, status: "done",
+      nodes: { a: { title: "A", kind: "agent", status: "done", outputFiles: [], segments: [], usage } } };
+    const after: RunRecord = { ...base, runId: afterId, status: "attention",
+      nodes: { a: { title: "A", kind: "agent", status: "failed", outputFiles: [], failure: "boom", segments: [], usage: { ...usage, totalTokens: 9 } } } };
+    const fake = { run: { getRunRecord: async (_name: string, id: string) => id === beforeId ? before : id === afterId ? after : null } };
+    app = createApp({ projectDir: dir, engine: fake as any });
+
+    const res = await get(`/api/graphs/recipe-app-v1/runs/${afterId}/diff?against=${beforeId}`);
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.before.runId).toBe(beforeId);
+    expect(body.after.runId).toBe(afterId);
+    expect(body.diff.nodes[0]).toMatchObject({ id: "a", statusBefore: "done", statusAfter: "failed", failureAppeared: "boom" });
+    expect(body.diff.totals.delta.tokens).toBe(4);
+
+    expect((await get(`/api/graphs/recipe-app-v1/runs/not-a-run/diff?against=${beforeId}`)).status).toBe(400);
+    expect((await get(`/api/graphs/recipe-app-v1/runs/${afterId}/diff?against=33333333-3333-4333-8333-333333333333`)).status).toBe(404);
   });
 
   it("sidebar counts skip subgraph rollup entries so children are not counted twice", async () => {

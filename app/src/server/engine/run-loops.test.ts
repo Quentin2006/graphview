@@ -216,7 +216,12 @@ it("holds at loopBudget (ignoring raiseAfter) and raises again on the next pass 
   expect(events.indexOf("independent:first")).toBeGreaterThan(events.indexOf("gate:first"));
   await fixture.restart();
   expect((await view())?.nodes.gate.loopPasses).toEqual({ build: 2 });
+  // The attention lifetime was sealed under its own id: retrying must start a new one, never
+  // overwrite that sealed record under the same runId.
+  const heldLifetime = (await view())!.runId;
+  expect(heldLifetime).toBeTruthy();
   expect((await fixture.run.retryNode(graph.name, "gate")).ok).toBe(true);
+  expect((await view())?.runId).not.toBe(heldLifetime);
   // Pass 3 (gate route 3) loops again, so it must raise again rather than run uncapped past the budget.
   await vi.waitFor(async () => expect(await view()).toMatchObject({ nodes: {
     gate: { status: "held", loopPasses: { build: 3 } }, publish: { status: "waiting" },

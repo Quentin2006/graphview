@@ -32,6 +32,9 @@ import type { ArchitectAction, AskOption, GraphPrInfo, GraphStatus, LaneInfo, Li
 import { ServerNotifier, claimNotifiedKey, claimThenDispatch, clipNotifyText, pushNotifyLeg, sendNotifyWebhook, trackServerNotify, type NotifyWebhookPayload } from "../push.ts";
 import { pushEventUrl, pushEventActions, type PushEvent } from "../../shared/push.ts";
 import type { NodeOrigin, RunLineage } from "../../shared/lineage.ts";
+import type { RunHistoryDoc, RunRecord } from "../../shared/observability.ts";
+import { upsertRunRecord } from "../../shared/observability.ts";
+import { stableStringify } from "../../shared/graphdiff.ts";
 import { selectSeedSet, seededOutputsCovered, type SeedNodeRecord } from "./lineage.ts";
 
 export { sendNotifyWebhook, drainNotifyWebhooksForTests, clipNotifyText, type NotifyWebhookPayload } from "../push.ts";
@@ -535,6 +538,11 @@ export const RunDoc = defineDocFamily<RunDocState, string>({
   kind: "gv.run", version: 1, scope: "session", family: true,
   initial: () => ({ schemaVersion: RUN_DOC_SCHEMA, runTaskId: null, runId: null, status: "paused" as const, cleanup: null, pokeSeq: 0, nodes: {}, inbox: [], forks: {}, joins: {}, pendingJoins: [], cleanedJoins: [], lanes: {}, notes: [], graphBranch: null, baseBranch: null, baseCommit: null, graphStart: null, graphPr: null, finishedAt: null, previousStatus: null, actions: [], tokenStopLatched: false, startedAt: null, providerCooldowns: {}, notifiedKeys: {}, subgraphs: {} }),
   checkpointWhen: () => false,
+});
+
+export const RunHistoryDocFamily = defineDocFamily<RunHistoryDoc, string>({
+  kind: "gv.run-history", version: 1, scope: "session", family: true,
+  initial: () => ({ schema: 1, runs: [] }), checkpointWhen: () => false,
 });
 
 /** Retained timing segments per node; a long retry run must not grow the doc without bound. */
@@ -1725,6 +1733,8 @@ export interface RunApi {
   /** Skip a waiting/held/needs-user node; dead downstream settles as skipped via routingPass. */
   skipNode(name: string, node: string): Promise<{ ok: true; skipped: string[] } | { ok: false; error: string; unknown?: boolean }>;
   runView(name: string): Promise<LiveRunState | null>;
+  runHistory(name: string): Promise<RunRecord[]>;
+  getRunRecord(name: string, runId: string): Promise<RunRecord | null>;
   /** Same view, kept current by a document watch: a poll of every graph costs no snapshot read. Optional so fakes without it fall back to runView. */
   sidebarView?(name: string): Promise<LiveRunState | null>;
   watchRun(name: string, listener: (run: LiveRunState | null) => void): Promise<() => Promise<void>>;
@@ -1962,6 +1972,52 @@ export function createRunEngine(opts: RunEngineOptions): {
     }
     doc.schemaVersion = RUN_DOC_SCHEMA;
     return doc;
+  }
+
+  async function sealRun(name: string, source?: RunDocState, approximate = false): Promise<void> {
+    const doc = source ?? await readRun(name);
+    const graph = await readGraph(name);
+    if (!doc || !graph) return;
+    const runId = doc.runId ?? randomUUID();
+    const nodes = Object.fromEntries(Object.entries(doc.nodes).map(([id, rec]) => [id, {
+      title: graph.nodes.find((n) => n.id === id)?.title ?? id, kind: rec.kind, status: rec.status, segments: rec.segments ?? [],
+      ...(recUsageView(rec) ? { usage: recUsageView(rec)! } : {}),
+      ...(rec.summary ? { summary: rec.summary } : {}), ...(rec.failure ? { failure: rec.failure } : {}),
+      ...(rec.route !== undefined ? { route: rec.route } : {}), outputFiles: rec.outputFiles ?? [], conversationId: rec.conversationId,
+    }]));
+    const record: RunRecord = redactSecrets({ schema: 1, runId, graph, graphHash: createHash("sha256").update(stableStringify(graph)).digest("hex"),
+      startedAt: doc.startedAt, finishedAt: doc.finishedAt, status: doc.status, ...(approximate ? { approximate: true } : {}), nodes,
+      ...(graphNodeUsage(doc) ? { usage: graphNodeUsage(doc)! } : {}), actions: doc.actions }) as RunRecord;
+    await harness.commit(async (tx) => {
+      const live = await runDoc(tx, name);
+      if (live.runId === null) { live.runId = runId; live.startedAt ??= record.startedAt ?? new Date().toISOString(); }
+      const history = await tx.doc(RunHistoryDocFamily, name, name);
+      history.schema = 1;
+      history.runs = upsertRunRecord(history.runs, record);
+    }, ctx);
+  }
+
+  /** Seal is best-effort at a terminal step: a lost history record must never fail a finish or reset,
+   *  and reconcile re-seals a stale one later (resealIfStale). */
+  async function sealSafely(name: string, source?: RunDocState, approximate = false): Promise<void> {
+    try { await sealRun(name, source, approximate); }
+    catch (e) { console.warn(`[graphview] graph "${name}": sealing the run history failed: ${(e as Error).message}`); }
+  }
+
+  /** Resuming a terminal run is a new lifetime: a fresh id keeps the sealed record of the finished one. */
+  function beginLifetime(d: RunDocState): void {
+    if (d.status !== "done" && d.status !== "attention") return;
+    d.runId = randomUUID();
+    d.startedAt = new Date().toISOString();
+  }
+
+  /** Re-seal a terminal run whose history record is missing or older than the doc: the crash window
+   *  between the terminal status commit and the seal commit. Running/paused docs are never sealed. */
+  async function resealIfStale(name: string, doc: RunDocState | undefined): Promise<void> {
+    if (!doc || doc.runId === null || !["finished", "done", "attention"].includes(doc.status)) return;
+    const history = await harness.snapshot(RunHistoryDocFamily, name, ctx);
+    const record = history?.runs?.find((r) => r.runId === doc.runId);
+    if (!record || record.status !== doc.status || record.finishedAt !== doc.finishedAt) await sealRun(name, doc);
   }
 
   /** Drop nodes no longer in graph.json: records, join/fork state and their unresolved inbox items. */
@@ -5764,6 +5820,9 @@ Do the work now.`;
           // A done/attention graph is no longer runnable: drop its waker so a later wake-all cannot reopen it.
           if (completed) releaseSchedulerGraph(name);
           if (terminalPoke !== null) {
+            // Archive this lifetime now: a later retry, reopen or reset overwrites the doc, and the
+            // record would otherwise be lost. Best-effort: reconcile re-seals a stale run on restart.
+            await sealSafely(name, await readRun(name, context));
             // Post-commit terminal fire (once per terminal poke, via the notifiedKeys ledger):
             // finished when allDone; on attention only when no unresolved inbox item explains it
             // (the item's own needs-you fire, or the Architect's in-flight raise/handBack, covers it).
@@ -5845,6 +5904,7 @@ Do the work now.`;
         doc.runId = randomUUID();
         doc.startedAt ??= new Date().toISOString();
       }
+      beginLifetime(doc);
       doc.status = "running";
       // Expired cooldowns are history; keep only ones still in force.
       doc.providerCooldowns = Object.fromEntries(Object.entries(doc.providerCooldowns ?? {}).filter(([, v]) => Date.parse(v) > Date.now()));
@@ -6113,7 +6173,7 @@ Do the work now.`;
   };
 
   /** Retire the run state, its node indexes and (if held) the lock, keeping graph.json and the Architect. */
-  async function retireRun(name: string, doc: RunDocState): Promise<void> {
+  async function retireRun(name: string, doc: RunDocState, purgeHistory = false): Promise<void> {
     for (const rec of Object.values(doc.nodes)) { await abortConversation(rec); }
     const hasLock = (await harness.snapshot(LockDoc, name, ctx)) !== undefined;
     await harness.commit(async (tx) => {
@@ -6121,6 +6181,7 @@ Do the work now.`;
         if (rec.conversationId !== null) await tx.retireDoc(NodeIndex, String(rec.conversationId));
       }
       await tx.retireDoc(RunDoc, name);
+      if (purgeHistory) await tx.retireDoc(RunHistoryDocFamily, name);
       if (hasLock) await tx.retireDoc(LockDoc, name);
     }, ctx);
   }
@@ -6143,7 +6204,8 @@ Do the work now.`;
       return;
     }
     const latest = await readRun(name);
-    if (latest) await retireRun(name, latest);
+    if (latest) await retireRun(name, latest, intent.kind === "forget");
+    else if (intent.kind === "forget") await harness.commit(async (tx) => { await tx.retireDoc(RunHistoryDocFamily, name); }, ctx);
   }
 
   const api: RunApi = {
@@ -6295,6 +6357,14 @@ Do the work now.`;
       }, ctx);
       if (!(await createRunTask(name))) return { ok: false, error: FINISHED_START_ERROR };
       return { ok: true };
+    },
+
+    async runHistory(name) {
+      const raw = await harness.snapshot(RunHistoryDocFamily, name, ctx);
+      return raw?.runs ?? [];
+    },
+    async getRunRecord(name, runId) {
+      return (await this.runHistory(name)).find((r) => r.runId === runId) ?? null;
     },
 
     async pauseRun(name) {
@@ -6578,7 +6648,7 @@ Do the work now.`;
             if (!d.nodes[node].loopPending || d.nodes[node].seq !== rec.seq) return;
             clearedResolvers = resetLoop(d, graph, node, backs);
             d.providerCooldowns = clearProviderCooldowns(d.providerCooldowns, [d.nodes[node]?.conversationModel]);
-            if (d.status !== "paused") d.status = "running";
+            if (d.status !== "paused") { beginLifetime(d); d.status = "running"; }
           }, ctx);
           for (const c of clearedResolvers) await discardClearedResolver(name, c);
           if (doc.status !== "paused") await wakeRun(name);
@@ -6711,7 +6781,7 @@ Do the work now.`;
         delete d.joins[node];
         for (const item of d.inbox) if (item.node === node && !item.resolved &&
           !(rec.rejectedReview && item.kind === "raise" && item.reason === "changes-requested")) item.resolved = true;
-        if (d.status === "attention" || d.status === "done") d.status = "running";
+        if (d.status === "attention" || d.status === "done") { beginLifetime(d); d.status = "running"; }
         return true;
       }, ctx);
       if (!committed) {
@@ -6839,7 +6909,7 @@ Do the work now.`;
           if (d.nodes[id]) { d.nodes[id].status = "waiting"; d.nodes[id].stopped = false; }
           if (!seen.has(id)) { seen.add(id); reset.push(id); }
         }
-        if (d.status === "attention" || d.status === "done") d.status = "running";
+        if (d.status === "attention" || d.status === "done") { beginLifetime(d); d.status = "running"; }
         return true;
       }, ctx);
       if (!committed) {
@@ -7193,7 +7263,7 @@ Do the work now.`;
           const rec = d.nodes[node.id]!;
           if (rec.status === "waiting" && rec.conversationId === null) rec.kind = nodeKind(node); // an edit may change the kind of a node that has not started
         }
-        if ((removed.length || added.length || downgraded.length) && (d.status === "done" || d.status === "attention")) d.status = "running";
+        if ((removed.length || added.length || downgraded.length) && (d.status === "done" || d.status === "attention")) { beginLifetime(d); d.status = "running"; }
       }, ctx);
       // Mounts drive the container file tools' confinement roots: apply the edited graph to running
       // conversations now, not only at their next start (a removed rw mount must stop being writable).
@@ -7274,7 +7344,8 @@ Do the work now.`;
       await cleanupRun(name, "forget", doc);
       crashAfterCleanup();
       const latest = await readRun(name);
-      if (latest) await retireRun(name, latest);
+      if (latest) await retireRun(name, latest, true);
+      else await harness.commit(async (tx) => { await tx.retireDoc(RunHistoryDocFamily, name); }, ctx);
       releaseSchedulerGraph(name);
       evictGraphCaches(name);
     },
@@ -7313,6 +7384,7 @@ Do the work now.`;
         if (!cleanup.ok) d.notes = [...d.notes, cleanup.error];
       }, ctx);
       releaseSchedulerGraph(name);
+      await sealSafely(name, await readRun(name));
       // The run's conversations are no longer live: release their file roots (a reopen re-sets them on start).
       for (const rec of Object.values(current?.nodes ?? doc.nodes)) dropConversationRoots(rec.conversationId);
       evictGraphCaches(name);
@@ -7333,6 +7405,7 @@ Do the work now.`;
         if (!guard.ok) return { ok: false, error: "cannot reset: there is unsaved work", unsaved: guard.unsaved };
       }
       const previous: GraphStatus = doc.status;
+      await sealSafely(name, doc, doc.runId === null);
       await beginCleanup(name, "reset", previous);
       await removeMilestoneResolvers(await readRun(name) ?? doc);
       const cleanup = await cleanupRun(name, "reset", doc);
@@ -7472,6 +7545,7 @@ Do the work now.`;
           if (doc?.cleanup) {
             await recoverCleanup(name, doc);
             releaseSchedulerGraph(name);
+            await resealIfStale(name, await readRun(name));
             continue;
           }
           const graph = await readGraph(name);
@@ -7539,6 +7613,7 @@ Do the work now.`;
               }
             }
             if (doc) await lockFor(name).reconcile(ctx);
+            await resealIfStale(name, doc);
             primeScheduler(name, await readRun(name));
             continue;
           }

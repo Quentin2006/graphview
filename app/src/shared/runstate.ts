@@ -136,9 +136,16 @@ export interface LiveNode {
   /** Lane checkpoint commit shas (start of current attempt / last boundary). Absent on old runs and host nodes. */
   checkpointStartSha?: string | null;
   checkpointLastSha?: string | null;
+  /** Incremental re-run provenance: fingerprints of the spec, the inputs and the output. Absent on old runs. */
+  specFp?: string;
+  inputFp?: string;
+  outputFp?: string;
+  /** True when this node's result was reused instead of executed. */
+  cached?: boolean;
+  /** Why this node can no longer be reused (reason codes only; cleared when it runs again). */
+  staleReasons?: string[];
   /** Set when this node's result was seeded from a continued run or a grafted donor. */
   origin?: NodeOrigin;
-
 }
 
 export type LiveInboxKind = "question" | "held" | "failed" | "raise";

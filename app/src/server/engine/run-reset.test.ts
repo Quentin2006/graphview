@@ -279,4 +279,51 @@ describe("run history", () => {
       expect(history[0]).toMatchObject({ status: "finished", finishedAt: expect.any(String) });
     } finally { delete process.env.GV_TEST_CRASH_AT; await lane.dispose(); vi.unstubAllEnvs(); }
   });
+
+  it("a seal failure never fails finish or reset", async () => {
+    const lane = deliveryFixture(oneNode());
+    // An unreadable graph.json makes sealRun throw: the finish and reset themselves must still complete.
+    const graphFile = join(lane.repo, ".graph", "delivery", "graph.json");
+    const saved = readFileSync(graphFile, "utf8");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await lane.open();
+      await lane.start();
+      await lane.done();
+
+      writeFileSync(graphFile, "{ not json");
+      expect(await lane.engine.run.finishGraph("delivery", true)).toMatchObject({ ok: true });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("sealing the run history failed"));
+      expect((await lane.view()).status).toBe("finished");
+
+      expect(await lane.engine.run.resetRun("delivery", true)).toMatchObject({ ok: true });
+      expect(warn).toHaveBeenCalledTimes(2);
+    } finally {
+      writeFileSync(graphFile, saved);
+      await lane.dispose(); vi.unstubAllEnvs();
+    }
+  });
+
+  it("purges the history of a forget that crashed after its cleanup", async () => {
+    const lane = deliveryFixture(oneNode());
+    try {
+      await lane.open();
+      await lane.start();
+      await lane.done();
+      // Finish seals the run, so the forgot run does have history to purge.
+      expect(await lane.engine.run.finishGraph("delivery", true)).toMatchObject({ ok: true });
+      expect(await lane.engine.run.runHistory("delivery")).toHaveLength(1);
+
+      process.env.GV_TEST_CRASH_AT = "after-cleanup";
+      await expect(lane.engine.run.forgetGraph("delivery")).rejects.toThrow(/test crash/);
+      delete process.env.GV_TEST_CRASH_AT;
+      expect(await lane.engine.run.runHistory("delivery")).toHaveLength(1);
+
+      // Reconcile finishes the interrupted forget: nothing of the run may survive it, history included.
+      await lane.close();
+      await lane.open();
+      await lane.engine.run.reconcile();
+      expect(await lane.engine.run.runHistory("delivery")).toEqual([]);
+    } finally { delete process.env.GV_TEST_CRASH_AT; await lane.dispose(); vi.unstubAllEnvs(); }
+  });
 });

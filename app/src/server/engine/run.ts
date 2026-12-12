@@ -1464,6 +1464,13 @@ export function createRunEngine(opts: RunEngineOptions): {
     }, ctx);
   }
 
+  /** Seal is best-effort at a terminal step: a lost history record must never fail a finish or reset,
+   *  and reconcile re-seals a stale one later (resealIfStale). */
+  async function sealSafely(name: string, source?: RunDocState, approximate = false): Promise<void> {
+    try { await sealRun(name, source, approximate); }
+    catch (e) { console.warn(`[graphview] graph "${name}": sealing the run history failed: ${(e as Error).message}`); }
+  }
+
   /** Re-seal a terminal run whose history record is missing or older than the doc: the crash window
    *  between the terminal status commit and the seal commit. Running/paused docs are never sealed. */
   async function resealIfStale(name: string, doc: RunDocState | undefined): Promise<void> {
@@ -5485,7 +5492,7 @@ Do the work now.`;
       return;
     }
     const latest = await readRun(name);
-    if (latest) await retireRun(name, latest);
+    if (latest) await retireRun(name, latest, intent.kind === "forget");
   }
 
   const api: RunApi = {
@@ -6469,7 +6476,7 @@ Do the work now.`;
         for (const r of Object.values(d.nodes)) closeSegment(r, "interrupted");
         if (!cleanup.ok) d.notes = [...d.notes, cleanup.error];
       }, ctx);
-      await sealRun(name, await readRun(name));
+      await sealSafely(name, await readRun(name));
       // The run's conversations are no longer live: release their file roots (a reopen re-sets them on start).
       for (const rec of Object.values(current?.nodes ?? doc.nodes)) dropConversationRoots(rec.conversationId);
       evictGraphCaches(name);
@@ -6490,7 +6497,7 @@ Do the work now.`;
         if (!guard.ok) return { ok: false, error: "cannot reset: there is unsaved work", unsaved: guard.unsaved };
       }
       const previous: GraphStatus = doc.status;
-      await sealRun(name, doc, doc.runId === null);
+      await sealSafely(name, doc, doc.runId === null);
       await beginCleanup(name, "reset", previous);
       await removeMilestoneResolvers(await readRun(name) ?? doc);
       const cleanup = await cleanupRun(name, "reset", doc);

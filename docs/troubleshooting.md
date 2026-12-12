@@ -131,7 +131,8 @@ node/edge and the rule. The usual causes, all enforced by
   condition's `output.files` must be `[]` (agents need ≥1 output).
 - **Bad paths**: input/output paths must be relative, non-empty, no `..`,
   no negation; mounts must be absolute/`~`, not home or a protected system
-  directory (or its parent), at most 10, each with a `why` sentence.
+  directory (or its parent), not inside a protected subtree such as `/run`,
+  at most 10, each with a `why` sentence.
 - **Bad ids/names**: node `id` must match `^[a-z0-9][a-z0-9-]{0,62}$`,
   route names `^[a-z0-9][a-z0-9-]{0,31}$`, graph `name` a simple identifier.
 

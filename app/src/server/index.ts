@@ -13,6 +13,7 @@ import { initializeModelsRefreshedAt, refreshAllModels } from "./engine/model-re
 import { createProjects } from "./projects.ts";
 import { loadRemoteConfig, phoneUrl } from "./remote.ts";
 import { TokenStore } from "./api-tokens.ts";
+import { GlobalScheduler } from "./engine/scheduler.ts";
 
 const appDir = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 // The default project: PROJECT_DIR if set, otherwise the directory Graphview was started in.
@@ -20,6 +21,8 @@ const projectDir = process.env.PROJECT_DIR ? resolve(process.env.PROJECT_DIR) : 
 
 // The server starts even with no provider configured, so the user can open Settings and log in.
 const { models, store, settings, modelsStore } = createGraphviewModels();
+const scheduler = new GlobalScheduler();
+settings.onRunSettingsChanged(() => scheduler.wakeAll());
 const defaultModel = await settings.resolveArchitectModel().catch(() => undefined);
 if (!defaultModel) console.log("[graphview] no model configured yet: open Settings in the browser to sign in");
 const skills = new SkillStore();
@@ -29,6 +32,7 @@ const engine = await createEngine({
   projectDir,
   models,
   settings,
+  scheduler,
   skills,
   library,
   onPropose: createProposeHandler(projectDir, (m) => console.log(`[graphview] ${m}`), { models, settings, skills }),
@@ -48,7 +52,7 @@ const engine = await createEngine({
 });
 engineRef = engine;
 
-const projects = createProjects({ defaultProjectDir: projectDir, models, settings, defaultEngine: engine, skills, library });
+const projects = createProjects({ defaultProjectDir: projectDir, models, settings, scheduler, defaultEngine: engine, skills, library });
 
 // One automation service for the whole server; the engine of a project is resolved lazily through
 // the projects registry (projects.get() creates a non-default project's engine on first use, which
@@ -78,7 +82,7 @@ const app = createApp({
   skills,
   library,
   automations,
-  settings: { models, store, settings, modelsStore },
+  settings: { models, store, settings, modelsStore, scheduler },
   remote,
   tokens,
 });

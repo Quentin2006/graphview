@@ -4,7 +4,10 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 
 /** DIRECTIVE: WRITE path|content; BASH command; ASKOPT question|a,b; PICK branch|reason; VERDICT approve|summary; SUBMIT; NOCHANGE summary. */
-export function directiveModels(architect?: (ctx: { messages: Message[] }) => ReturnType<typeof fauxAssistantMessage> | Promise<ReturnType<typeof fauxAssistantMessage>>) {
+export function directiveModels(
+  architect?: (ctx: { messages: Message[] }) => ReturnType<typeof fauxAssistantMessage> | Promise<ReturnType<typeof fauxAssistantMessage>>,
+  onSystem?: (text: string) => void,
+) {
   const faux = fauxProvider();
   const models = createModels();
   models.setProvider(faux.provider);
@@ -16,6 +19,7 @@ export function directiveModels(architect?: (ctx: { messages: Message[] }) => Re
     const msgs = ctx.messages;
     const sys = msgs.find((m) => m.role === "system");
     const sysText = sys ? getSystemMessageText(sys as any) : "";
+    onSystem?.(sysText);
     // The Architect's conversation shares the model: a scripted responder plays it.
     if (architect && (sysText.includes("You are the Architect in Graphview") || sysText.startsWith("You name software projects.") || (!sysText && textOf(msgs[0]?.content).startsWith("Goal: ")))) return architect(ctx);
     const plan = (/DIRECTIVE: (.*)/.exec(sysText)?.[1] ?? "");

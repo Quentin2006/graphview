@@ -4,8 +4,14 @@ import type { RunLineage } from "../shared/lineage.ts";
 import type { ProjectSummary } from "../shared/projects.ts";
 import type { BrowseEntry, BrowseResult } from "../shared/browse.ts";
 import type { SkillProposal } from "../shared/skills.ts";
+import type { KnowledgeProposal } from "../shared/knowledge.ts";
 import type { PartEntry, TemplateEntry } from "../shared/library.ts";
+import type { DevServerConfig } from "../shared/preview.ts";
+import type { FleetItem } from "../shared/fleetInbox.ts";
+
+export type { FleetItem };
 import { projectSkills } from "./skillsApi.ts";
+import { projectKnowledge } from "./knowledgeApi.ts";
 import { projectLibrary } from "./libraryApi.ts";
 
 export type { ProjectSummary, BrowseEntry, BrowseResult };
@@ -64,6 +70,8 @@ export interface GraphData {
   legacy?: string;
   /** Skill edits proposed by the Architect, awaiting approval. */
   skillProposals?: SkillProposal[];
+  /** Knowledge entries proposed by the Architect, awaiting approval. */
+  knowledgeProposals?: KnowledgeProposal[];
   lineage?: RunLineage;
 }
 
@@ -138,12 +146,15 @@ export const api = {
   },
   removeProject: (id: string) =>
     fetch(projectPath(id), { method: "DELETE" }).then((r) => json<{ ok: true }>(r)),
+  /** Fleet "needs you" inbox across all projects (F1). */
+  inbox: () => fetch("/api/inbox").then((r) => json<{ items: FleetItem[]; total: number }>(r)),
 };
 
 function makeProjectApi(projectId: string) {
   const base = projectPath(projectId);
   /** Effective skills (project overrides global), plus proposal decisions. */
   const skills = projectSkills(base);
+  const knowledge = projectKnowledge(base);
   const library = projectLibrary(base);
   const graphsPath = `${base}/graphs`;
   const graphPath = (name: string) => `${graphsPath}/${encodeURIComponent(name)}`;
@@ -223,7 +234,15 @@ function makeProjectApi(projectId: string) {
       const rel = relpath.replace(/^\/+/, "").split("/").map(encodeURIComponent).join("/");
       return `${graphPath(graphName)}/files/${rel}${nodeId ? `?node=${encodeURIComponent(nodeId)}` : ""}`;
     },
+    /** URL of a node-scoped output artifact (the server enforces the node's output contract). */
+    artifactUrl: (graphName: string, nodeId: string, relpath: string) => {
+      const rel = relpath.replace(/^\/+/, "").split("/").map(encodeURIComponent).join("/");
+      return `${nodePath(graphName, nodeId)}/outputs/${rel}`;
+    },
     architectStream: (name: string) => `${graphPath(name)}/architect/stream`,
+    /** Past proposals for this graph, newest first (the pending one included when present). */
+    proposalHistory: (name: string) =>
+      fetch(`${graphPath(name)}/proposal/history`).then((r) => json<{ history: Proposal[] }>(r)).then((b) => b.history),
     approve: (name: string) => post(`${graphPath(name)}/proposal/approve`).then((r) => json<{ graph: Graph }>(r)),
     discard: (name: string) => post(`${graphPath(name)}/proposal/discard`).then((r) => json<{ ok: true }>(r)),
     run: (name: string) => post(`${graphPath(name)}/run`).then((r) => json<{ ok: true }>(r)),
@@ -269,6 +288,9 @@ function makeProjectApi(projectId: string) {
     removeSkill: skills.remove,
     approveSkillProposal: skills.approveProposal,
     rejectSkillProposal: skills.rejectProposal,
+    /** Approved project knowledge (rules and facts) and the Architect's pending knowledge proposals. */
+    approveKnowledgeProposal: knowledge.approveProposal,
+    rejectKnowledgeProposal: knowledge.rejectProposal,
     /** Library templates usable in this project (merged project > global > builtin), summaries only. */
     listTemplates: library.listTemplates,
     /** One full library part entry (GET /library/part/:name) for the insert splice. */
@@ -285,6 +307,14 @@ function makeProjectApi(projectId: string) {
     /** Import a graph JSON from an https URL; the server fetches it under a strict policy, then validates it. */
     importGraphFromUrl: (url: string) =>
       post(`${graphsPath}/import/url`, { url }).then((r) => json<{ name: string; title: string }>(r)),
+    /** This project's dev server port (null when unset). */
+    devServer: () => fetch(`${base}/dev-server`).then((r) => json<{ devServer: DevServerConfig | null }>(r)),
+    /** Set (or clear with null) the loopback port the /preview portal proxies to. */
+    setDevServer: (port: number | null) =>
+      fetch(`${base}/dev-server`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ port }) })
+        .then((r) => json<{ devServer: DevServerConfig | null }>(r)),
+    /** Authenticated preview portal URL: /preview/<projectId>/ (same origin, so phone access works too). */
+    previewPortalUrl: () => `/preview/${encodeURIComponent(projectId)}/`,
   };
 }
 

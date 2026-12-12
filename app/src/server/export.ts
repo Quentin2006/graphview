@@ -39,13 +39,14 @@ const SECRET_RES = SECRET_PATTERNS.map(([, re]) =>
 /**
  * Extra value patterns the library list misses, applied before it (they keep their label/host):
  * whole PEM blocks including the base64 body (plus an unterminated BEGIN-to-end fallback, since a
- * truncated block's body is still secret), Bearer tokens, passwords embedded in URLs, and
+ * truncated block's body is still secret), Bearer tokens, credentials embedded in URLs (user:pass
+ * or a token-only userinfo), and
  * assignment-free prose secrets (`the password is hunter2`, `token: abc…`) where only the value
  * is replaced. The library's own `label[:=]value` pattern remains as a backstop afterwards.
  */
 const PEM_RE = /-----BEGIN [A-Z][A-Z0-9 ]*-----[\s\S]*?-----END [A-Z][A-Z0-9 ]*-----/g;
 const PEM_OPEN_RE = /-----BEGIN [A-Z][A-Z0-9 ]*-----[\s\S]*$/g;
-const URL_CREDENTIALS_RE = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/:@]+:[^\s/@]+@/gi;
+const URL_CREDENTIALS_RE = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi;
 const BEARER_RE = /\b(Bearer\s+)\S+/gi;
 const PROSE_SECRET_RE = /\b(passwords?|passwd|secrets?|tokens?|credentials?|api[_ -]?key)(\s+is\s+|\s*[:=]\s*)(\S{4,})/gi;
 

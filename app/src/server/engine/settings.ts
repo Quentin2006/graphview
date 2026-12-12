@@ -175,12 +175,17 @@ export function parseSettings(text: string): { settings: Settings; migrated: boo
     if (!checked.ok) console.warn(`[graphview] ignoring workers in settings.json: ${checked.errors.join("; ")}`);
     else if (checked.value.length) settings.workers = checked.value;
   }
+  // MCP servers are additive too: one bad entry is skipped with a warning, the rest are kept.
   if (raw.mcpServers !== undefined) {
     const checked = checkMcpServers(raw.mcpServers);
-    if (!checked.ok) console.warn(`[graphview] ignoring invalid MCP servers in settings.json: ${checked.errors.join("; ")}`);
-    else if (checked.value.length) settings.mcpServers = checked.value;
+    if (!checked.ok) console.warn(`[graphview] ignoring MCP servers in settings.json: ${checked.errors.join("; ")}`);
+    else {
+      if (checked.errors.length) console.warn(`[graphview] skipping invalid MCP servers in settings.json: ${checked.errors.join("; ")}`);
+      if (checked.value.length) settings.mcpServers = checked.value;
+    }
   }
-  if (typeof raw.mcpServer === "object" && raw.mcpServer !== null && !Array.isArray(raw.mcpServer) && typeof (raw.mcpServer as Record<string, unknown>).enabled === "boolean")
+  if (typeof raw.mcpServer === "object" && raw.mcpServer !== null && !Array.isArray(raw.mcpServer)
+    && Object.keys(raw.mcpServer).length === 1 && typeof (raw.mcpServer as Record<string, unknown>).enabled === "boolean")
     settings.mcpServer = { enabled: (raw.mcpServer as { enabled: boolean }).enabled };
   else if (raw.mcpServer !== undefined) console.warn("[graphview] ignoring invalid mcpServer in settings.json");
   // reviewRounds and reviewModel were removed: silently ignored (and not written back).

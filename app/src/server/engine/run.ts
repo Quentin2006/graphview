@@ -16,7 +16,7 @@ import picomatch from "picomatch";
 import { OutputTail } from "./outputtail.ts";
 import { runSettings } from "./settings.ts";
 import {
-  FP_MAX_OUTPUT_FILES, FP_VERSION, inputFingerprint, outputFingerprint, specFingerprint, textSha,
+  canonical as fpCanonical, FP_MAX_OUTPUT_FILES, FP_VERSION, inputFingerprint, outputFingerprint, specFingerprint, textSha,
   type Materialization, type ParentFp,
 } from "./fingerprint.ts";
 import {
@@ -51,7 +51,7 @@ import { addWorktree, gitInfo, linkDeps, removeWorktree, snapshot, unlinkDeps } 
 import { reopenSkipped, routeNames, routeInstructions, routingPass } from "./condition.ts";
 import {
   attachLaneClone, commitAll, createCheckpointCommit, deleteGraphBranches, fetchToHost,
-  ensureGraphBranchAt, mergeInLane, mergeIntoTarget, preserveRef, pruneRunRefs, rewindLane, stashLane, syncRemoteBranch, systemGitRunner, type GitRunner,
+  ensureGraphBranchAt, mergeInLane, mergeIntoTarget, pinCacheRef, preserveRef, pruneCacheRefs, pruneRunRefs, rewindLane, stashLane, syncRemoteBranch, systemGitRunner, type GitRunner,
 } from "./gitflow.ts";
 import { detectUnsavedWork, type UnsavedItem } from "./finish-guard.ts";
 import { ensureLaneDeps } from "./deps-cache.ts";
@@ -1207,8 +1207,8 @@ export interface RunApi {
   decideHeld(name: string, node: string, taskId: number, allow: boolean): Promise<boolean>;
   /** Re-run a node: by default continue its conversation; `fresh: true` starts a new one. */
   retryNode(name: string, node: string, opts?: { fresh?: boolean }): Promise<{ ok: true } | { ok: false; error: string }>;
-  /** Re-run a node and its transitive downstream over forward edges (upstream untouched), then start the run. Target attempt+1 like retry (only if it had attempts); downstream attempt resets to 0 and conversations are discarded (usage folded). No run record yet: behaves like startRun. Refused while the graph is running; `unknown` for a missing graph/node. Previous lane outputs remain on disk until overwritten. */
-  runFromNode(name: string, node: string): Promise<{ ok: true; reset: string[] } | { ok: false; error: string; unknown?: boolean }>;
+  /** Re-run a node and its transitive downstream over forward edges (upstream untouched), then start the run. Target attempt+1 like retry (only if it had attempts); downstream attempt resets to 0 and conversations are discarded (usage folded), or with incremental re-run kept as candidates to restore. `force` is today's full reset. No run record yet: behaves like startRun. Refused while the graph is running; `unknown` for a missing graph/node. Previous lane outputs remain on disk until overwritten. */
+  runFromNode(name: string, node: string, opts?: { force?: boolean }): Promise<{ ok: true; reset: string[] } | { ok: false; error: string; unknown?: boolean }>;
   /** Rewind a container lane's files to its current-attempt start checkpoint and discard its conversation (fresh-retry style), leaving the node waiting and retry-ready. Refused for a done node (downstream may have built on it), while the graph or a lane-mate is running. */
   rewindNode(name: string, node: string): Promise<{ ok: true } | { ok: false; error: string }>;
   nodeConversation(name: string, node: string): Promise<number | null>;
@@ -1223,8 +1223,8 @@ export interface RunApi {
    * message left queued in pi.inbox. A node that finished during the interrupt is dropped, never resurrected.
    */
   sendNodeMessage(name: string, node: string, text: string, mode?: "queue" | "interrupt"): Promise<{ ok: true } | { ok: false; reason: "unknown" | "not_running" | "question" | "held"; error: string }>;
-  /** Architect: a complete graph.json was just written by edit_graph. Cancels running nodes that were deleted and schedules new ones. */
-  syncGraph(name: string): Promise<{ removed: string[]; added: string[] }>;
+  /** Architect: a complete graph.json was just written by edit_graph. Cancels running nodes that were deleted and schedules new ones. `stale` lists done nodes whose spec changed (marked, never re-started here). */
+  syncGraph(name: string): Promise<{ removed: string[]; added: string[]; stale?: string[] }>;
   /** Architect: let a held (or needs-user) node continue in its own conversation. Refused for any other status. */
   releaseNode(name: string, node: string): Promise<{ ok: true } | { ok: false; error: string }>;
   /** Architect: tell the user. Hands the node's raise items to the user and adds a needs-you notice. */
@@ -2685,6 +2685,12 @@ export function createRunEngine(opts: RunEngineOptions): {
   const mergeGraphHead = (name: string, head: string) => serialize(`graph:${name}`, () =>
     mergeIntoTarget({ hostRepo: projectDir, target: graphBranchOf(name), head, runner: gitRunner }));
 
+  /** Cache pins die with the run (Finish/Reset/Forget). Best-effort: a kept ref is never a failed cleanup. */
+  async function pruneCachePins(name: string): Promise<void> {
+    const pruned = await pruneCacheRefs({ hostRepo: projectDir, graph: name, runner: gitRunner }).catch(() => null);
+    if (pruned && !pruned.ok) console.warn(`[graphview] graph "${name}": cache pins not removed: ${pruned.error}`);
+  }
+
   async function fetchRemoteBase(base: string) {
     const remoteRef = `refs/remotes/origin/${base}`;
     const fetched = await gitRunner(["fetch", "origin", `+${headRef(base)}:${remoteRef}`], projectDir);
@@ -3497,8 +3503,13 @@ export function createRunEngine(opts: RunEngineOptions): {
         continue;
       }
       if (status !== "done") return { ok: false as const, reason: "parent-unsettled" };
+      // Sequential nodes share a lane, so a parent's live head also contains its children's
+      // output: the parent's own recorded output blobs are the stable handoff then.
+      const childLane = doc.nodes[node.id]?.lane ?? null;
+      const sharedLane = childLane !== null && parent?.lane === childLane && !!parent?.materialization;
       let treeSha: string | null = null;
-      if (parent?.branch) {
+      if (sharedLane) treeSha = `lane:${textSha(fpCanonical(parent!.materialization!.outputBlobs))}`;
+      else if (parent?.branch) {
         const out = await gitRunner(["rev-parse", "--verify", `${headRef(parent.branch)}^{tree}`], projectDir);
         if (out.ok) treeSha = out.stdout.trim();
       } else if (parent?.workspaceDir) {
@@ -3506,7 +3517,7 @@ export function createRunEngine(opts: RunEngineOptions): {
         if (out.ok) treeSha = out.stdout.trim();
       }
       if (!treeSha) return { ok: false as const, reason: "parent-tree" };
-      parents.push({ from: edge.from, route, status, treeSha, outputFp: parent?.outputFp ?? null, summarySha: parent?.summary != null ? textSha(parent.summary) : null });
+      parents.push({ from: edge.from, route, status, treeSha, outputFp: sharedLane ? null : parent?.outputFp ?? null, summarySha: parent?.summary != null ? textSha(parent.summary) : null });
     }
     return inputFingerprint({ graph: graph.name, specFp, parents });
   }
@@ -3569,8 +3580,15 @@ export function createRunEngine(opts: RunEngineOptions): {
       const routeReason = part.routeReason ?? rec.routeReason ?? null;
       const output = outputFingerprint({ tree, summary: part.summary, files: outputBlobs, route, routeReason, picked: part.picked ?? null });
       if (!output.ok) return null;
+      // Pin the accepted commit BEFORE the completion commit that writes this record: a crash can then
+      // leave an orphan ref, never a record pointing at a pin that does not exist.
+      const inputFp = rec.inputFp ?? null;
+      if (inputFp) {
+        const pinned = await pinCacheRef({ hostRepo: projectDir, graph: name, node: nodeId, inputFp, sha: commit, runner: gitRunner });
+        if (!pinned.ok) console.warn(`[graphview] graph "${name}": pinning the result of node "${nodeId}" failed: ${pinned.error}`);
+      }
       return {
-        fpVersion: FP_VERSION, specFp: rec.specFp ?? null, inputFp: rec.inputFp ?? null, outputFp: output.fp,
+        fpVersion: FP_VERSION, specFp: rec.specFp ?? null, inputFp, outputFp: output.fp,
         commit, tree, outputBlobs, attempt: rec.attempt, route, routeReason,
         containerFp: rec.lane ? doc.lanes[rec.lane]?.fingerprint ?? null : null,
         recordedAt: new Date().toISOString(),
@@ -3578,6 +3596,169 @@ export function createRunEngine(opts: RunEngineOptions): {
     } catch (e) {
       console.warn(`[graphview] graph "${name}": recording the materialization of node "${nodeId}" failed: ${(e as Error).message}`);
       return null;
+    }
+  }
+
+  // ---- incremental re-run: invalidation and dispatch-time restore -------------------------------
+
+  type StaleReason = "upstream-rerun" | "upstream-retry" | "spec-changed";
+
+  /** Keep a done node's record, conversation and summary, but make it a re-run candidate. */
+  function invalidateCandidate(id: string, r: NodeRunRec, why: StaleReason): void {
+    r.status = "waiting";
+    r.invalidated = true;
+    r.staleReasons = [...new Set([...(r.staleReasons ?? []), why])];
+    r.inputsMerged = false;
+    r.seq = (r.seq ?? 0) + 1;
+    r.notifyKey = `node.${id}.${r.seq}`;
+    r.attempt = 0;
+  }
+
+  /** Invalidate every DONE node strictly downstream of `roots` (forward edges only). Returns their ids. */
+  function invalidateDownstream(d: RunDocState, graph: Graph, roots: readonly string[], why: StaleReason): string[] {
+    const rootSet = new Set(roots);
+    const seen = new Set(roots);
+    const queue = [...roots];
+    for (let i = 0; i < queue.length; i++)
+      for (const e of withoutBackEdges(graph).edges) if (e.from === queue[i] && !seen.has(e.to)) { seen.add(e.to); queue.push(e.to); }
+    const changed: string[] = [];
+    for (const id of queue) {
+      if (rootSet.has(id)) continue;
+      const r = d.nodes[id];
+      if (!r || r.status !== "done") continue;
+      invalidateCandidate(id, r, why);
+      changed.push(id);
+    }
+    return changed;
+  }
+
+  /** Only a plain agent/condition result in a container lane, never a loop, join, milestone or host node. */
+  function restorable(graph: Graph, node: GraphNode, rec: NodeRunRec): boolean {
+    const kind = nodeKind(node);
+    if (kind !== "agent" && kind !== "condition") return false;
+    if (nodeIsolation(node) !== "container" || !rec.lane) return false;
+    if (rec.mergeConflict || rec.nextNotes || rec.resumeNote || rec.loopNote) return false;
+    if (rec.loopPending || Object.keys(rec.loopPasses ?? {}).length) return false;
+    return !backEdges(graph).some((e) => e.from === node.id || e.to === node.id);
+  }
+
+  /** Every recorded output exists at the lane HEAD with the recorded blob id (one ls-tree per candidate). */
+  async function recordedOutputsAtHead(dir: string, m: Materialization): Promise<boolean> {
+    for (const o of m.outputBlobs) if (!safeFile(dir, o.path)) return false;
+    if (!m.outputBlobs.length) return true;
+    const listed = await gitRunner(["ls-tree", "-r", "-z", "HEAD"], dir, undefined, { lane: true });
+    if (!listed.ok) return false;
+    const at = new Map<string, string>();
+    for (const entry of listed.stdout.split("\0")) {
+      const tab = entry.indexOf("\t");
+      if (tab < 0) continue;
+      const sha = entry.slice(0, tab).split(" ")[2];
+      if (sha) at.set(entry.slice(tab + 1), sha);
+    }
+    return m.outputBlobs.every((o) => at.get(o.path) === o.blobSha);
+  }
+
+  /** Verify at HEAD, or fast-forward a recreated lane that is behind the pin. Never rewinds later work. */
+  async function pinAtHead(dir: string, m: Materialization): Promise<boolean> {
+    if (await recordedOutputsAtHead(dir, m)) return true;
+    const head = await gitRunner(["rev-parse", "HEAD"], dir, undefined, { lane: true });
+    if (!head.ok || !head.stdout.trim()) return false;
+    const ancestor = await gitRunner(["merge-base", "--is-ancestor", head.stdout.trim(), m.commit], dir, undefined, { lane: true });
+    if (!ancestor.ok) return false;
+    const ff = await gitRunner(["merge", "--ff-only", m.commit], dir, undefined, { lane: true });
+    return ff.ok && await recordedOutputsAtHead(dir, m);
+  }
+
+  /**
+   * Dispatch-time reuse: a waiting, invalidated node whose live input fingerprint matches its
+   * recorded one and whose outputs still verify becomes done without a conversation. A mismatch
+   * clears the invalidation and forces the normal start to begin fresh. Returns whether it committed.
+   */
+  async function restoreCandidate(name: string, graph: Graph, node: GraphNode): Promise<boolean> {
+    const doc = await readRun(name);
+    if (!doc || doc.status !== "running") return false;
+    const rec = doc.nodes[node.id];
+    const m = rec?.materialization ?? null;
+    if (!rec || rec.status !== "waiting" || !rec.invalidated || !m) return false;
+    if (rec.fpVersion !== FP_VERSION || m.fpVersion !== FP_VERSION || !m.specFp || !m.inputFp) return false;
+    if (!restorable(graph, node, rec)) return false;
+    // Same admission rule as the start loop: settled parents and at least one live incoming edge.
+    const incoming = withoutBackEdges(graph).edges.filter((e) => e.to === node.id);
+    if (incoming.length) {
+      const settled = (id: string) => ["done", "skipped"].includes(doc.nodes[id]?.status ?? "waiting");
+      const anyLive = incoming.some((e) => doc.nodes[e.from]?.status === "done" && (e.route === undefined || doc.nodes[e.from]?.route === e.route));
+      if (!incoming.every((e) => settled(e.from)) || !anyLive) return false;
+    }
+    let specFp: string;
+    let inputFp: string;
+    try {
+      const spec = await fingerprintSpec(doc, graph, node, rec);
+      if (!spec.ok) return false;
+      const input = await fingerprintInputs(doc, graph, node, spec.fp);
+      // An unsettled parent (or a tree we cannot read) is not a verdict yet: keep the candidate.
+      if (!input.ok) return false;
+      specFp = spec.fp;
+      inputFp = input.fp;
+    } catch { return false; }
+    const seq = rec.seq;
+    const dir = rec.workspaceDir ?? projectDir;
+    const hit = specFp === rec.specFp && inputFp === rec.inputFp && await pinAtHead(dir, m);
+    let committed = false;
+    await harness.commit(async (tx) => {
+      const d = await runDoc(tx, name);
+      const r = d.nodes[node.id];
+      if (!r || r.status !== "waiting" || r.seq !== seq || d.status !== "running") return;
+      if (hit) {
+        r.status = "done";
+        r.outputFiles = m.outputBlobs.map((o) => o.path);
+        r.route = m.route;
+        r.routeReason = m.routeReason;
+        r.attempt = m.attempt;
+        r.specFp = m.specFp;
+        r.inputFp = m.inputFp;
+        r.outputFp = m.outputFp;
+        r.cacheState = "materialized";
+        r.materializedAt = new Date().toISOString();
+        clearInvalidation(r);
+        resolveFailItems(d, node.id);
+        const note = `Reused the recorded result of node "${node.id}" (its inputs did not change).`;
+        if (!d.notes.includes(note)) d.notes = [...d.notes, note];
+      } else {
+        clearInvalidation(r);
+        r.freshNext = true;
+        r.summary = null;
+        r.outputFiles = null;
+        r.route = null;
+        r.routeReason = null;
+      }
+      committed = true;
+    }, ctx);
+    return committed;
+  }
+
+  /** Parents before children over forward edges (back edges are loops, not order). */
+  function topologicalNodes(graph: Graph): GraphNode[] {
+    const incoming = new Map<string, string[]>();
+    for (const e of withoutBackEdges(graph).edges) incoming.set(e.to, [...(incoming.get(e.to) ?? []), e.from]);
+    const out: GraphNode[] = [];
+    const seen = new Set<string>();
+    const visit = (n: GraphNode): void => {
+      if (seen.has(n.id)) return;
+      seen.add(n.id);
+      for (const p of incoming.get(n.id) ?? []) { const pn = graph.nodes.find((x) => x.id === p); if (pn) visit(pn); }
+      out.push(n);
+    };
+    for (const n of graph.nodes) visit(n);
+    return out;
+  }
+
+  /** Repeat to a fixpoint so a restored parent is visible to its child in the same pass. */
+  async function restorePass(name: string, graph: Graph): Promise<void> {
+    if (!runSettings().incrementalRerun) return;
+    for (let pass = 0; pass < graph.nodes.length + 2; pass++) {
+      let changed = false;
+      for (const node of graph.nodes) if (await restoreCandidate(name, graph, node)) changed = true;
+      if (!changed) return;
     }
   }
 
@@ -4911,6 +5092,9 @@ Do the work now.`;
         const spaces = spacesFor(graph, name);
         const pendingForks = await prepareForks(name, graph, spaces, (await readRun(name, context)) ?? doc, context);
         await finishDeferredLoops(name, graph, context);
+        // Reuse unchanged downstream results before starting anything new (early cutoff falls out:
+        // a restored child never wakes its own children).
+        await restorePass(name, graph);
         const afterFails = (await readRun(name, context)) ?? doc;
         const statusOf = (id: string): NodeStatus => afterFails.nodes[id]?.status ?? "waiting";
         // Route edges and skipped nodes: settle dead paths in this same pass, including whole skip chains.
@@ -5586,6 +5770,38 @@ Do the work now.`;
       const doc = await readRun(name);
       if (doc?.runTaskId && (await taskState(doc.runTaskId)) === "live") return { ok: true };
       await reconcileSubgraphDoc(name);
+      // A spec edit (graph.json changed, or an Architect edit) makes affected results stale. Mark
+      // them here, topologically, so the start pass can restore or re-run each one exactly once.
+      if (runSettings().incrementalRerun) {
+        const graph = await readGraph(name);
+        const now = await readRun(name);
+        if (graph && now && now.status !== "running") {
+          const forward = withoutBackEdges(graph);
+          const dirty = new Set<string>();
+          for (const node of topologicalNodes(graph)) {
+            const r = now.nodes[node.id];
+            if (!r || r.status !== "done") continue;
+            if (r.invalidated || (r.staleReasons?.length ?? 0) || forward.edges.some((e) => e.to === node.id && dirty.has(e.from))) {
+              dirty.add(node.id);
+              continue;
+            }
+            // Legacy records (fpVersion 0) stay untouched unless a real upstream change reaches them.
+            if (r.fpVersion !== FP_VERSION || !r.specFp) continue;
+            try {
+              const spec = await fingerprintSpec(now, graph, node, r);
+              if (spec.ok && spec.fp !== r.specFp) dirty.add(node.id);
+            } catch { /* a fingerprint must never block Run */ }
+          }
+          if (dirty.size) await harness.commit(async (tx) => {
+            const d = await runDoc(tx, name);
+            if (d.status === "running") return;
+            for (const id of dirty) {
+              const r = d.nodes[id];
+              if (r && r.status === "done") invalidateCandidate(id, r, "spec-changed");
+            }
+          }, ctx);
+        }
+      }
       if (!(await createRunTask(name))) return { ok: false, error: FINISHED_START_ERROR };
       return { ok: true };
     },
@@ -5905,6 +6121,8 @@ Do the work now.`;
         delete d.joins[node];
         for (const item of d.inbox) if (item.node === node && !item.resolved &&
           !(rec.rejectedReview && item.kind === "raise" && item.reason === "changes-requested")) item.resolved = true;
+        // A retried DONE node changes what its children build on: keep them as restore candidates too.
+        if (graph && rec.status === "done" && runSettings().incrementalRerun) invalidateDownstream(d, graph, [node], "upstream-retry");
         if (d.status === "attention" || d.status === "done") d.status = "running";
       }, ctx);
       for (const resolver of abandonedResolver) {
@@ -5915,7 +6133,7 @@ Do the work now.`;
       return { ok: true };
     },
 
-    async runFromNode(name, node) {
+    async runFromNode(name, node, opts) {
       const unrunnable = await unrunnableReason(name);
       if (unrunnable) return { ok: false, error: unrunnable };
       const graph = await readGraph(name);
@@ -5935,9 +6153,19 @@ Do the work now.`;
       const forward = withoutBackEdges(graph);
       const reset = child ? child.nodes.filter((id) => doc!.nodes[id]) : [node];
       if (!reset.length) return { ok: false, error: `subgraph "${node}" has no run records to reset` };
+      // The selected roots are always fully reset, exactly as today.
+      const roots = new Set(reset);
       const seen = new Set(reset);
       for (let i = 0; i < reset.length; i++)
         for (const e of forward.edges) if (e.from === reset[i] && !seen.has(e.to)) { seen.add(e.to); reset.push(e.to); }
+      // Incremental re-run keeps a downstream DONE node as a candidate instead of discarding it:
+      // the scheduler restores it if the re-run reproduces the same inputs, else it starts fresh.
+      const invalidate = new Set<string>();
+      if (runSettings().incrementalRerun && !opts?.force)
+        for (const id of reset) {
+          const r = doc.nodes[id];
+          if (!roots.has(id) && r?.status === "done" && r.materialization && r.fpVersion === FP_VERSION) invalidate.add(id);
+        }
       // A Run can start while the folds below await (another client, the Architect, an automation).
       // Snapshot every record the commit may rewrite so it can refuse instead of resetting a node
       // the scheduler already restarted (rewindNode does the same).
@@ -5954,6 +6182,7 @@ Do the work now.`;
       // starts with a clean first message built from its (possibly new) upstream handoffs.
       const folds = new Map<string, { conv: number; usage: NodeUsage }>();
       for (const id of reset) {
+        if (invalidate.has(id)) continue;
         const conv = doc.nodes[id]?.conversationId;
         if (conv !== null && conv !== undefined) folds.set(id, { conv, usage: await foldedArchivedUsage(name, id, conv) });
       }
@@ -5969,6 +6198,7 @@ Do the work now.`;
       // checks) before the reset commit points the record at a new one, exactly like retryNode.
       const marks: [string, number][] = [];
       for (const id of reset) {
+        if (invalidate.has(id)) continue;
         const rec = doc.nodes[id];
         if (!rec || rec.conversationId === null) continue;
         markSuperseded(name, id, rec.seq);
@@ -5990,6 +6220,7 @@ Do the work now.`;
         for (const id of reset) {
           const r = d.nodes[id];
           if (!r) continue;
+          if (invalidate.has(id)) { invalidateCandidate(id, r, "upstream-rerun"); continue; }
           closeSegment(r, "superseded");
           r.status = "waiting";
           r.route = null; r.routeReason = null; r.loopPending = false; r.submitted = false;
@@ -6253,10 +6484,21 @@ Do the work now.`;
       const flattened = await readFlattened(name);
       const graph = flattened?.graph;
       const doc = await readRun(name);
-      if (!graph || !doc) return { removed: [], added: [] };
+      if (!graph || !doc) return { removed: [], added: [], stale: [] };
       const inGraph = new Set(graph.nodes.map((n) => n.id));
       const removed = Object.keys(doc.nodes).filter((id) => !inGraph.has(id));
       const added = graph.nodes.filter((n) => !doc.nodes[n.id]).map((n) => n.id);
+      // Mark done results whose spec changed. Never re-start them here: a paused graph stays
+      // paused; the next Run flips them through startRun.
+      const stale: string[] = [];
+      if (runSettings().incrementalRerun) for (const node of graph.nodes) {
+        const rec = doc.nodes[node.id];
+        if (!rec || rec.status !== "done" || rec.fpVersion !== FP_VERSION || !rec.specFp) continue;
+        try {
+          const spec = await fingerprintSpec(doc, graph, node, rec);
+          if (spec.ok && spec.fp !== rec.specFp) stale.push(node.id);
+        } catch { /* a fingerprint must never fail an edit */ }
+      }
       const downgraded: string[] = [];
       const loops = new Set(backEdges(graph));
       const reachesFrom = (ancestor: string, id: string): boolean => {
@@ -6301,6 +6543,10 @@ Do the work now.`;
           const rec = d.nodes[node.id]!;
           if (rec.status === "waiting" && rec.conversationId === null) rec.kind = nodeKind(node); // an edit may change the kind of a node that has not started
         }
+        for (const id of stale) {
+          const r = d.nodes[id];
+          if (r && r.status === "done") r.staleReasons = [...new Set([...(r.staleReasons ?? []), "spec-changed"])];
+        }
         if ((removed.length || added.length || downgraded.length) && (d.status === "done" || d.status === "attention")) d.status = "running";
       }, ctx);
       // Mounts drive the container file tools' confinement roots: apply the edited graph to running
@@ -6314,7 +6560,7 @@ Do the work now.`;
       if (removed.length) await lockFor(name).reconcile(ctx);
       const after = await readRun(name);
       if ((removed.length || added.length || downgraded.length) && after && ["running"].includes(after.status)) await wakeRun(name);
-      return { removed, added };
+      return { removed, added, stale };
     },
 
     async releaseNode(name, node) {
@@ -6381,6 +6627,7 @@ Do the work now.`;
       crashAfterCleanup();
       const latest = await readRun(name);
       if (latest) await retireRun(name, latest);
+      await pruneCachePins(name);
       evictGraphCaches(name);
     },
 
@@ -6419,6 +6666,7 @@ Do the work now.`;
       }, ctx);
       // The run's conversations are no longer live: release their file roots (a reopen re-sets them on start).
       for (const rec of Object.values(current?.nodes ?? doc.nodes)) dropConversationRoots(rec.conversationId);
+      await pruneCachePins(name);
       evictGraphCaches(name);
       return { ok: true, previousStatus: previous, ...(!cleanup.ok ? { warning: cleanup.error } : {}) };
     },
@@ -6444,6 +6692,7 @@ Do the work now.`;
       // Retire RunDoc/NodeIndex/LockDoc but KEEP graph.json and Architect conversation (like forgetGraph).
       const docForRetire = await readRun(name);
       if (docForRetire) await retireRun(name, docForRetire);
+      await pruneCachePins(name);
       evictGraphCaches(name);
       return { ok: true, previousStatus: previous, ...(!cleanup.ok ? { warning: cleanup.error } : {}) };
     },

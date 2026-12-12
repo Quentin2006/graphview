@@ -52,6 +52,7 @@ export function runFieldInfo(key: Key): { label: string; help: string } {
   if (key === "allowNodeProposals") return { label: "Let agent steps propose new steps", help: "A running agent can propose extra steps; the Architect decides whether to adopt them. Off by default." };
   if (key === "resumeDelaysMs") return { label: "Resume delays after crash / rate limit", help: "Comma-separated milliseconds. Each entry is one resume after a crash or rate limit." };
   if (key === "publishedPorts") return { label: "Preview ports published from containers", help: "Comma-separated, distinct ports. Leave empty to publish none." };
+  if (key === "incrementalRerun") return { label: "Reuse unchanged results on re-run", help: "After a re-run, a downstream step whose inputs did not change is reused instead of run again. Off by default." };
   const spec: NumberSpec = RUN_NUMBER_SPECS[key];
   const range = `${spec.min.toLocaleString()}–${spec.max.toLocaleString()}${spec.unit ? ` ${spec.unit}` : ""}.`;
   if (key === "maxAttempts") return { label: spec.label, help: `Retry a failed step up to this many times. ${range}` };

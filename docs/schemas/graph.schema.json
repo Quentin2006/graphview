@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "graph.schema.json",
   "title": "Graphview graph.json",
-  "description": "Shape of .graph/<name>/graph.json. Source of truth: app/src/shared/validate.ts (checkShape) and app/src/shared/types.ts. The validator checks unknown fields where noted below (mounts, condition, routes) and rejects every global Run-setting name on a graph or node; elsewhere extra fields (including \"$schema\") are ignored. Graph-wide rules JSON Schema cannot express -- duplicate ids/edges, dangling edges, cycles, inputs produced upstream, overlapping parallel outputs, fork/join closure, condition routes naming real edges -- are enforced by validateGraph at Apply/run time, not by this schema.",
+  "description": "Shape of .graph/<name>/graph.json. Source of truth: app/src/shared/validate.ts (checkShape) and app/src/shared/types.ts. The validator checks unknown fields where noted below (mounts, condition, routes, egress) and rejects every global Run-setting name on a graph or node; elsewhere extra fields (including \"$schema\") are ignored. Graph-wide rules JSON Schema cannot express -- duplicate ids/edges, dangling edges, cycles, inputs produced upstream, overlapping parallel outputs, fork/join closure, condition routes naming real edges -- are enforced by validateGraph at Apply/run time, not by this schema.",
   "type": "object",
   "required": ["name", "goal", "version", "nodes", "edges"],
   "properties": {
@@ -63,6 +63,7 @@
         },
         "isolation": { "enum": ["container", "host"] },
         "mounts": { "type": "array", "maxItems": 10, "items": { "$ref": "#/$defs/mount" } },
+        "egress": { "$ref": "#/$defs/egress" },
         "command": false,
         "timeoutSec": false,
         "maxAttempts": false,
@@ -93,7 +94,7 @@
                 ]
               }
             },
-            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["skills"] }, { "required": ["subgraph"] }] }
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["egress"] }, { "required": ["skills"] }, { "required": ["subgraph"] }] }
           }
         },
         {
@@ -109,7 +110,7 @@
             "properties": {
               "output": { "type": "object", "required": ["files", "summary"], "properties": { "files": { "const": [] } } }
             },
-            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["skills"] }, { "required": ["subgraph"] }] }
+            "not": { "anyOf": [{ "required": ["join"] }, { "required": ["condition"] }, { "required": ["model"] }, { "required": ["isolation"] }, { "required": ["mounts"] }, { "required": ["egress"] }, { "required": ["skills"] }, { "required": ["subgraph"] }] }
           }
         },
         {
@@ -229,6 +230,17 @@
         "why": { "type": "string", "minLength": 8, "pattern": "\\s", "description": "A sentence: at least 8 characters containing a space (validator rule)." }
       }
     },
+    "egress": {
+      "type": "object",
+      "required": ["mode"],
+      "additionalProperties": false,
+      "properties": {
+        "mode": { "enum": ["open", "offline", "allowlist"] },
+        "hosts": { "type": "array", "minItems": 1, "maxItems": 20, "items": { "type": "string" } },
+        "why": { "type": "string", "minLength": 8, "pattern": "\\s", "description": "A sentence: at least 8 characters containing a space (validator rule)." }
+      },
+      "description": "Agent and join nodes only; a non-open policy requires container isolation. hosts and why are only allowed with mode allowlist. Host grammar (host, host:port, *.host or *.host:port; no scheme, path, IP literal, localhost or duplicate after normalisation) is enforced by normalizeEgressHost in validate.ts."
+    },
     "service": {
       "type": "object",
       "required": ["kind"],
@@ -251,7 +263,7 @@
         "fork": { "type": "boolean" },
         "route": { "type": "string", "description": "Only on edges leaving a condition node; must name one of that condition's routes (validator rule)." }
       },
-      "description": "Extra fields on an edge are ignored by the validator. There is no egress/network field on nodes or edges."
+      "description": "Extra fields on an edge are ignored by the validator. There is no egress/network field on edges (nodes have one)."
     }
   }
 }

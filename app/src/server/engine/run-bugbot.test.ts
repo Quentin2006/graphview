@@ -20,7 +20,7 @@ const bugbotReply = (findings: FauxFinding[]) => (ctx: { messages: any[] }) => {
 
 /** The bugbot conversation gets its own system prompt (not a DIRECTIVE plan), so the directive
  *  model hands it to this responder (it is only called when the system prompt says "You are Bugbot"). */
-const bugbotModels = (reply: ReturnType<typeof bugbotReply>) => directiveModels(undefined, reply);
+const bugbotModels = (reply: ReturnType<typeof bugbotReply>) => directiveModels(undefined, undefined, reply);
 
 const withBugbot = (bugbot: boolean | { model?: string } = true) => {
   const m = milestone("m");

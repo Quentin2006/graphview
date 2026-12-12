@@ -6,6 +6,7 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 /** DIRECTIVE: WRITE path|content; BASH command; ASKOPT question|a,b; PICK branch|reason; VERDICT approve|summary; SUBMIT. */
 export function directiveModels(
   architect?: (ctx: { messages: Message[] }) => ReturnType<typeof fauxAssistantMessage> | Promise<ReturnType<typeof fauxAssistantMessage>>,
+  onSystem?: (text: string) => void,
   bugbot?: (ctx: { messages: Message[] }) => ReturnType<typeof fauxAssistantMessage>,
 ) {
   const faux = fauxProvider();
@@ -19,6 +20,7 @@ export function directiveModels(
     const msgs = ctx.messages;
     const sys = msgs.find((m) => m.role === "system");
     const sysText = sys ? getSystemMessageText(sys as any) : "";
+    onSystem?.(sysText);
     // The Architect's conversation shares the model: a scripted responder plays it.
     if (architect && (sysText.includes("You are the Architect in Graphview") || sysText.startsWith("You name software projects.") || (!sysText && textOf(msgs[0]?.content).startsWith("Goal: ")))) return architect(ctx);
     if (bugbot && sysText.includes("You are Bugbot")) return bugbot(ctx);

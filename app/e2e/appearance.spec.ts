@@ -50,9 +50,14 @@ test("Omarchy without an available theme falls back to system", async ({ page })
   const dialog = page.getByRole("dialog", { name: "Settings" });
   await dialog.getByRole("tab", { name: "Appearance" }).click();
   const omarchy = dialog.getByRole("radiogroup", { name: "Color scheme" }).getByRole("radio", { name: "Omarchy" });
-  await omarchy.click();
-  await expect(dialog.getByText(/Omarchy theme not found:.*Using System for now/)).toBeAttached();
-  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  // The fallback follows prefers-color-scheme, so pin it instead of relying on the
+  // browser default, and prove both values resolve rather than a constant.
+  for (const colorScheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme });
+    await omarchy.click();
+    await expect(dialog.getByText(/Omarchy theme not found:.*Using System for now/)).toBeAttached();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", colorScheme);
+  }
 });
 
 test("sidebar and Settings controls are keyboard accessible", async ({ page }) => {

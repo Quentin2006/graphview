@@ -268,6 +268,8 @@ const HISTORY_KEY = "graphview:notify-history";
 const READ_KEY = "graphview:notify-read";
 const HISTORY_MAX = 50;
 
+const HISTORY_KINDS = new Set<NotificationEvent["kind"]>(["needs-you", "failed", "done", "architect"]);
+
 /** Entries kept in the notification center, newest first. Never throws. */
 export function getHistory(): NotificationLogEntry[] {
   try {
@@ -276,7 +278,9 @@ export function getHistory(): NotificationLogEntry[] {
     if (!Array.isArray(list)) return [];
     return list
       .filter((e): e is NotificationLogEntry =>
-        !!e && typeof e === "object" && typeof e.id === "string" && typeof e.title === "string" && typeof e.time === "number")
+        !!e && typeof e === "object"
+        && typeof e.id === "string" && typeof e.title === "string" && typeof e.time === "number"
+        && typeof e.key === "string" && typeof e.body === "string" && HISTORY_KINDS.has(e.kind))
       .slice(0, HISTORY_MAX);
   } catch {
     return [];
@@ -295,7 +299,7 @@ export function recordEvent(ev: NotificationEvent, time = Date.now()): Notificat
   try {
     globalThis.localStorage?.setItem(HISTORY_KEY, JSON.stringify(list));
   } catch {
-    // storage unavailable: the center still works for this page (the hook keeps its own copy)
+    // storage unavailable: nothing is persisted, so the hook's next getHistory() re-read drops this event
   }
   emitHistory();
   return list;

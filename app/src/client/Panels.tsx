@@ -209,8 +209,8 @@ function ArchLine({ item, uploadUrl, skillNames = [] }: { item: PlainItem; uploa
 }
 
 /** The conversation: user bubbles, flat assistant text, and one collapsible timeline per run of tool/reasoning items. */
-function Conversation({ items, actions, raises, locals, uploadUrl, skillNames = [] }: {
-  items: ArchItem[]; actions?: ArchitectAction[]; raises?: LiveInboxItem[]; locals: LocalMessage[]; uploadUrl: (id: string) => string; skillNames?: string[];
+export function Conversation({ items, actions, raises, locals, uploadUrl, skillNames = [], visible = true }: {
+  items: ArchItem[]; actions?: ArchitectAction[]; raises?: LiveInboxItem[]; locals: LocalMessage[]; uploadUrl: (id: string) => string; skillNames?: string[]; visible?: boolean;
 }) {
   const blocks = useMemo(() => weaveActions(items, actions), [items, actions]);
   const markers = useMemo(() => raisedMarkers(raises), [raises]);
@@ -234,19 +234,27 @@ function Conversation({ items, actions, raises, locals, uploadUrl, skillNames = 
   };
   const step = (dir: 1 | -1) => setActive(stepMatch(matches, active, dir));
 
-  // Ctrl/Cmd+F opens find while the reader is in a conversation (not the composer).
+  // Ctrl/Cmd+F opens find in the visible conversation, unless the user is typing or a modal is open.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f")) return;
+      if (!visible) return;
       const el = document.activeElement;
-      if (!(el instanceof Element) || !el.closest(".convo")) return;
+      if (el instanceof HTMLElement && (el.isContentEditable || el.closest("input, textarea, select"))) return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       e.preventDefault();
       setFindOpen(true);
-      requestAnimationFrame(() => findInput.current?.select());
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, []);
+  }, [visible]);
+
+  // Find opens from the button or the shortcut: focus the input so Enter/Escape work right away.
+  useEffect(() => {
+    if (!findOpen) return;
+    findInput.current?.focus();
+    findInput.current?.select();
+  }, [findOpen]);
 
   // Bring the current find match or outline target into view.
   useEffect(() => {
@@ -282,11 +290,10 @@ function Conversation({ items, actions, raises, locals, uploadUrl, skillNames = 
           </div>
         )}
         {findOpen ? (
-          <div className="conv-find" role="search">
+          <div className="conv-find" role="search" onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); closeFind(); } }}>
             <input ref={findInput} value={query} onChange={(e) => onQuery(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter") { e.preventDefault(); step(e.shiftKey ? -1 : 1); }
-                else if (e.key === "Escape") { e.preventDefault(); closeFind(); }
               }}
               placeholder="Find in conversation" aria-label="Find in conversation" />
             <span className="cf-count" aria-live="polite">{query ? `${pos >= 0 ? pos + 1 : 0}/${matches.length}` : ""}</span>
@@ -800,7 +807,7 @@ export function ArchitectPanel({ client, graph, proposal, actions, raises, skill
       <div className="convo" ref={scroll.ref} onScroll={scroll.onScroll} onClickCapture={scroll.onClickCapture}>
         <div className="col">
           {items.length === 0 && !actions?.length && queue.visible.length === 0 && <div className="msg sys">{readOnly ? "No Architect history." : busy ? "The Architect is reading the project…" : "Send a message to plan your graph."}</div>}
-          <Conversation items={items} actions={actions} raises={raises} locals={queue.visible} uploadUrl={client.uploadUrl} skillNames={skillNames} />
+          <Conversation items={items} actions={actions} raises={raises} locals={queue.visible} uploadUrl={client.uploadUrl} skillNames={skillNames} visible={!hidden} />
           {skillProposals.map((p) => <SkillProposalCard key={p.id} proposal={p} busy={acting || readOnly}
             onDecide={(approve) => decideSkill(p, approve)} />)}
           {proposal && (
@@ -1658,7 +1665,7 @@ export function NodePanel({ client, graph, node, status, live, graphPr, provider
           {status === "skipped" && <SkippedNote />}
           {hasSession ? <>
             {stream.items.length === 0 && <div className="msg sys">{stream.connected ? "No conversation items yet." : "reconnecting…"}</div>}
-            <Conversation items={stream.items} locals={queue.visible} uploadUrl={client.uploadUrl} />
+            <Conversation items={stream.items} locals={queue.visible} uploadUrl={client.uploadUrl} visible={!hidden && nodeTab === "run"} />
           </> : notRunYet && <div className="msg sys">Not run yet — this node's agent session and container start when it runs.{onRunGraph && !readOnly && <>{" "}<button type="button" className="sm" onClick={onRunGraph}>Run graph</button></>}</div>}
           </>}
         </div>

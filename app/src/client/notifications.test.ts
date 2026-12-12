@@ -322,6 +322,14 @@ describe("in-app history", () => {
   it("ignores corrupt storage and entries with the wrong shape", () => {
     stubStorage({ "graphview:notify-history": JSON.stringify([{ id: 1 }, { id: "ok", title: "T", time: 5, kind: "done", key: "p/a", body: "" }]) });
     expect(getHistory().map((e) => e.id)).toEqual(["ok"]);
+    // Older/corrupt entries missing key, kind or body would render but throw when opened.
+    stubStorage({ "graphview:notify-history": JSON.stringify([
+      { id: "no-key", title: "T", time: 5, kind: "done", body: "" },
+      { id: "no-kind", title: "T", time: 5, key: "p/a", body: "" },
+      { id: "no-body", title: "T", time: 5, kind: "done", key: "p/a" },
+      { id: "bad-kind", title: "T", time: 5, kind: "nope", key: "p/a", body: "" },
+    ]) });
+    expect(getHistory()).toEqual([]);
     stubStorage({ "graphview:notify-history": "{nope" });
     expect(getHistory()).toEqual([]);
   });

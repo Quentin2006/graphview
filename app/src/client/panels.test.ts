@@ -55,6 +55,16 @@ describe("node and Architect controls", () => {
     expect(html).not.toContain("<textarea");
   });
 
+  it("shows a plan-first node's plan and whether it is approved", () => {
+    const agent: GraphNode = { id: "build", title: "Build it", prompt: "Build", input: { files: [] }, output: { files: [], summary: true } };
+    const g: Graph = { ...graph, nodes: [agent] };
+    const render = (live: unknown) => renderToStaticMarkup(createElement(NodePanel, {
+      client, graph: g, node: agent, status: "running", live: live as never, inbox: [], onAction: noop, onBack: noop,
+    }));
+    expect(render({ status: "running", conversationId: 1, plan: "Change a.ts", planApproved: false })).toContain("Plan awaiting approval");
+    expect(render({ status: "running", conversationId: 1, plan: "Change a.ts", planApproved: true })).toContain("Plan approved");
+  });
+
   it("per-node control: Stop+steer while running, Skip while waiting/held, Resume when stopped, none when done", () => {
     const agent: GraphNode = { id: "build", title: "Build it", prompt: "Build", input: { files: [] }, output: { files: ["out.txt"], summary: true } };
     const g: Graph = { ...graph, nodes: [agent] };

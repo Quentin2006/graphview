@@ -893,6 +893,12 @@ describe("node conversation resume", () => {
     });
     expect(skipped.nodes.w.stopped).toBeFalsy();
     expect(skipped.nodes.z.status).toBe("done");
+    // Let the scheduler pass that route-skipped w finish before retrying again: a retry racing that
+    // pass can be re-skipped after it reopens (the pass decides from a pre-retry snapshot).
+    await until("run settled after the route skip", async () => {
+      const v = await view("g");
+      return v && (v.status === "done" || v.status === "attention") ? v : null;
+    });
     // Retry the condition back to w's route: reopenSkipped reopens w and it must be startable.
     flaky.setRoute("yes");
     expect((await post("/api/graphs/g/nodes/c/retry", { fresh: true })).status).toBe(200);

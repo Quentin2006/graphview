@@ -180,6 +180,21 @@ describe("formatNodeDetail", () => {
     expect(out).toContain("S".repeat(7999) + "…");
   });
 
+  it("shows a plan-first node's plan and whether it is approved", () => {
+    const pending = formatNodeDetail(graph([node("a")]), run({
+      status: "running", nodes: { a: { status: "running", conversationId: 1, plan: "Change a.ts", planApproved: false } },
+    }), "a", [], 10);
+    expect(pending).toContain("plan (awaiting approval):\nChange a.ts");
+    const approved = formatNodeDetail(graph([node("a")]), run({
+      status: "running", nodes: { a: { status: "running", conversationId: 1, plan: "Change a.ts", planApproved: true } },
+    }), "a", [], 10);
+    expect(approved).toContain("plan (approved):\nChange a.ts");
+    // The overview stays short: the plan is detail-only.
+    expect(formatRunOverview(graph([node("a")]), run({
+      nodes: { a: { status: "running", conversationId: 1, plan: "Change a.ts", planApproved: true } },
+    }))).not.toContain("Change a.ts");
+  });
+
   it("says when a node has no conversation yet", () => {
     const out = formatNodeDetail(graph([node("cmd")]), run({
       status: "done", nodes: { cmd: { status: "done", conversationId: null, exitCode: 0, summary: "all tests passed" } },

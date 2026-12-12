@@ -530,6 +530,7 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
       if (typeof n.title !== "string" || !n.title.trim()) errors.push(`${w}: title must be a non-empty string`);
       if (typeof n.prompt !== "string" || (((n.kind ?? "agent") === "agent") && !n.prompt.trim())) errors.push(`${w}: prompt must be a string`);
       if (n.model !== undefined && typeof n.model !== "string") errors.push(`${w}: model must be a string`);
+      if (n.planFirst !== undefined && typeof n.planFirst !== "boolean") errors.push(`${w}: planFirst must be a boolean`);
 
       for (const f of REMOVED_NODE_FIELDS)
         if (n[f] !== undefined)
@@ -582,6 +583,8 @@ export function checkShape(g: unknown, errors: string[], opts: ValidateOptions =
       if (n.model !== undefined && kind === "subgraph") errors.push(`${w}: model is not allowed on subgraph nodes`);
       if (n.isolation !== undefined && kind !== "agent")
         errors.push(`${w}: isolation is only allowed on agent nodes (kind is "${kindId}")`);
+      if (n.planFirst !== undefined && kindId !== "agent")
+        errors.push(`${w}: planFirst is only allowed on agent nodes (kind is "${kindId}")`);
       if (n.mounts !== undefined && kind !== "agent" && kind !== "join")
         errors.push(`${w}: mounts are only allowed on agent and join nodes (kind is "${kindId}")`);
       if (n.egress !== undefined && kind !== "agent" && kind !== "join")

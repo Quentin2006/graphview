@@ -30,6 +30,7 @@ A JSON Schema (draft 2020-12) mirroring `checkShape` in `app/src/shared/validate
 | `join` | JoinSpec | cond. yes | Required on join nodes |
 | `condition` | ConditionSpec | cond. yes | Required on condition nodes |
 | `skills` | `string[]` | no | Extra skill slugs for this node's conversation |
+| `planFirst` | boolean | no | **Agent nodes only**; the node must get a plan approved before it may edit files or submit output |
 | `isolation` | `"host"\|"container"` | no | **Agent nodes only**; default `"container"` |
 | `mounts` | `NodeMount[]` | no | **Agent and join nodes only**; host-path binds for container mode; see NodeMount below |
 | `egress` | `Egress` | no | Network policy: `{ "mode": "open" }` (default), `{ "mode": "offline" }`, or `{ "mode": "allowlist", "hosts": string[], "why": string }` (1–20 hosts). Agent and join nodes only; a non-open policy requires container isolation. A lane takes the most restrictive policy of its nodes: offline if any node is offline, else the union of allowlist hosts, else open. Hosts are `host`, `host:port`, `*.host` or `*.host:port` (no scheme, path, IP literal or localhost; no duplicates after normalisation). |
@@ -55,6 +56,17 @@ Enforcement: `checkMounts` / `mountProblem` and the per-kind checks in `app/src/
 #### Agent node
 
 Runs a full LLM conversation (optional `model`, read-write tools in its lane workspace). Reads `prompt`, `input.files` and upstream summaries, finishes with `submit_output(files, summary)`.
+
+#### Plan-first phase (agent only)
+
+`planFirst: true` makes the node agree a plan with the user before it changes anything:
+
+1. The node explores with the read-only tools and calls `submit_plan(plan)`. The plan appears in the user's inbox as a question with **Approve plan** / **Request changes**.
+2. Until the plan is approved, `write`, `edit`, `bash`, `pick_branch` and `submit_output` are refused; `read`, `list`, `walk`, `search`, `ask_user` and `load_skill` keep working.
+3. On approval the node continues in the **same conversation** with its full toolset and finishes with `submit_output`.
+4. On "request changes" the node is told to ask what should change and call `submit_plan` again with a revised plan.
+
+The approval is stored on the node's run record, so it survives a pause/resume; it is cleared when the conversation is discarded (fresh Retry, Run from here, Rewind). `planFirst` is rejected on `condition`, `join`, `milestone` and `subgraph` nodes.
 
 #### Condition node (= agent)
 

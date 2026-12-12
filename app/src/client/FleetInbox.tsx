@@ -33,6 +33,20 @@ export function FleetInbox({ items, actions }: { items: FleetItem[]; actions: Fl
   const [error, setError] = useState("");
   const indexRef = useRef(index);
   indexRef.current = index;
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  // Focus the dialog on open (so Escape/Enter work before any click inside) and restore focus on close.
+  useEffect(() => {
+    const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialogRef.current?.focus();
+    return () => { if (prev && prev !== document.body) prev.focus(); };
+  }, []);
+  useEffect(() => { if (tour) dialogRef.current?.focus(); }, [tour]);
+  useEffect(() => {
+    const onEscape = (e: KeyboardEvent) => { if (e.key === "Escape") actions.onClose(); };
+    document.addEventListener("keydown", onEscape);
+    return () => document.removeEventListener("keydown", onEscape);
+  }, [actions]);
   const clamped = clampTourIndex(index, items.length);
   const current = tour ? items[clamped] : undefined;
 
@@ -63,11 +77,12 @@ export function FleetInbox({ items, actions }: { items: FleetItem[]; actions: Fl
     if (!tour) return;
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null;
-      // Typing in the answer box handles its own Enter; a focused button's Enter clicks it natively.
+      // Typing in the answer box handles its own Enter; an item button's Enter clicks it natively.
+      // Buttons outside the item (tour toggle, close, header) must not: Enter acts on the tour item.
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT")) return;
       const action = tourKeyAction(e.key);
       if (!action) return;
-      if (t?.tagName === "BUTTON" && action === "act") return;
+      if (t?.tagName === "BUTTON" && t.closest(".fleet-item") && action === "act") return;
       e.preventDefault();
       if (action === "act") { const it = items[clampTourIndex(indexRef.current, items.length)]; if (it) primary(it); }
       else setIndex(tourStep(indexRef.current, action, items.length));
@@ -135,9 +150,8 @@ export function FleetInbox({ items, actions }: { items: FleetItem[]; actions: Fl
 
   return (
     <div className="fleet-backdrop" onClick={actions.onClose}>
-      <div className="fleet-dialog" role="dialog" aria-modal="true" aria-label="Needs you across all projects"
-        onClick={(e) => e.stopPropagation()}
-        onKeyDown={(e) => { if (e.key === "Escape") actions.onClose(); }}>
+      <div ref={dialogRef} tabIndex={-1} className="fleet-dialog" role="dialog" aria-modal="true" aria-label="Needs you across all projects"
+        onClick={(e) => e.stopPropagation()}>
         <div className="fleet-top">
           <h2>Needs you <span className="fleet-count" aria-label={`${items.length} waiting`}>{items.length}</span></h2>
           <span className="fleet-tour-ctl">

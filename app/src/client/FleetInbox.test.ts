@@ -84,4 +84,42 @@ describe("FleetInbox", () => {
     });
     expect(container!.textContent).toContain("1/4");
   });
+
+  it("Enter acts on the tour item even when a non-item button has focus; item buttons keep native Enter", async () => {
+    const actions = await setup();
+    await act(async () => { button("Attention tour")!.click(); });
+    await key("j"); // held item (2/4)
+    // Real-use case review flagged: focus is on the "Exit tour" toggle (clicked), not the document.
+    await act(async () => { (button("Exit tour") as HTMLButtonElement).focus(); });
+    expect(document.activeElement).toBe(button("Exit tour"));
+    await act(async () => {
+      button("Exit tour")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(actions.onDecideHeld).toHaveBeenCalledWith(expect.objectContaining({ taskId: 3 }), true);
+    expect(container!.textContent).toContain("2/4"); // tour did not toggle off
+    // A button inside the current item still owns its Enter (native click), so no double primary act.
+    await act(async () => { (button("Deny") as HTMLButtonElement).focus(); });
+    await act(async () => {
+      button("Deny")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(actions.onDecideHeld).toHaveBeenCalledTimes(1);
+  });
+
+  it("focuses the dialog on open, closes on Escape from outside, and restores focus on close", async () => {
+    const outside = document.createElement("button");
+    outside.textContent = "Needs you (header)";
+    document.body.appendChild(outside);
+    outside.focus();
+    const actions = await setup();
+    const dialog = container!.querySelector(".fleet-dialog");
+    expect(document.activeElement).toBe(dialog);
+    await act(async () => {
+      outside.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(actions.onClose).toHaveBeenCalledTimes(1);
+    await act(async () => { root!.unmount(); });
+    root = null; // afterEach must not unmount twice
+    expect(document.activeElement).toBe(outside);
+    outside.remove();
+  });
 });

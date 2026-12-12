@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "./app.ts";
+import { TokenStore } from "./api-tokens.ts";
 import { createProjects, type Projects } from "./projects.ts";
 import { projectDataDir } from "./engine/paths.ts";
 import type { Engine } from "./engine/engine.ts";
@@ -49,7 +50,7 @@ beforeEach(async () => {
       inbox: [{ id: "h1", kind: "held", node: "n1", conversationId: 1, taskId: 3, text: "make deploy" }],
     })),
   });
-  app = createApp({ projectDir: defaultDir, engine: defaultEngine, defaultModel: model, projects });
+  app = createApp({ projectDir: defaultDir, engine: defaultEngine, defaultModel: model, projects, tokens: new TokenStore() });
   const list = (await (await app.request("/api/projects")).json()) as Array<{ id: string }>;
   defaultId = list[0]!.id;
   const added = await app.request("/api/projects", {
@@ -89,5 +90,27 @@ describe("GET /api/inbox", () => {
   it("answers the same on /api/v1/inbox and an empty inbox for a graph-less server", async () => {
     const empty = (await (await app.request("/api/v1/inbox")).json()) as { items: unknown[]; total: number };
     expect(empty).toEqual({ items: [], total: 0 });
+  });
+
+  it("filters /api/v1/inbox by the token's project allowlist (never leaks another project)", async () => {
+    writeGraph(defaultDir, "alpha");
+    writeGraph(otherDir, "beta");
+    const tokens = new TokenStore();
+    const scoped = await tokens.create({ name: "alpha-only", scopes: ["read"], projects: [defaultId] });
+    const none = await tokens.create({ name: "no-projects", scopes: ["read"], projects: [] });
+    const bearer = (token: string) => ({ authorization: `Bearer ${token}` });
+
+    const res = await app.request("/api/v1/inbox", { headers: bearer(scoped.token) });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { items: Array<Record<string, unknown>>; total: number };
+    expect(body.items).toMatchObject([
+      { kind: "question", projectId: defaultId, graph: "alpha", taskId: 7 },
+    ]);
+    expect(body.items.every((i) => i.projectId === defaultId)).toBe(true);
+    expect(body.total).toBe(body.items.length);
+
+    const emptyRes = await app.request("/api/v1/inbox", { headers: bearer(none.token) });
+    expect(emptyRes.status).toBe(200);
+    expect(await emptyRes.json()).toEqual({ items: [], total: 0 });
   });
 });

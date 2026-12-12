@@ -689,8 +689,13 @@ export function App() {
   /** F1 fleet "needs you" inbox (all projects), polled like the sidebar lists. */
   const [fleetOpen, setFleetOpen] = useState(false);
   const [fleetItems, setFleetItems] = useState<FleetItem[] | null>(null);
+  const fleetSeq = useRef(0);
   const refreshFleet = useCallback(async () => {
-    try { setFleetItems((await api.inbox()).items); } catch { /* badge keeps its last count */ }
+    const seq = ++fleetSeq.current;
+    try {
+      const items = (await api.inbox()).items;
+      if (seq === fleetSeq.current) setFleetItems(items); // drop stale overlapping responses
+    } catch { /* keep last items/count */ }
   }, []);
   /** Missing-project banner dismissed for this session only (not persisted). */
   const [missingDismissed, setMissingDismissed] = useState(false);
@@ -1002,15 +1007,15 @@ export function App() {
     return () => { clearInterval(timer); document.removeEventListener("visibilitychange", poll); };
   }, [pollKey, refreshProjectGraphs, refreshProjects, refresh]);
 
-  // Fleet inbox poll (same cadence/visibility rule as the sidebar poll above; the open
-  // graph's SSE stream already drives its own snapshot, this covers every other project).
+  // Fleet aggregation is expensive (disk reads per project/graph): fetch it only while the
+  // dialog is open. Closed, the badge falls back to the sidebar needYou sums (polled above).
   useEffect(() => {
-    if (!projectsLoaded) return;
+    if (!projectsLoaded || !fleetOpen) return;
     const poll = () => { if (document.visibilityState !== "hidden") void refreshFleet(); };
     poll();
     const timer = setInterval(poll, 5000);
     return () => clearInterval(timer);
-  }, [projectsLoaded, refreshFleet]);
+  }, [projectsLoaded, fleetOpen, refreshFleet]);
 
   // A missing folder (or a project removed in another tab) leaves the poll key, so its
   // graph list is never refreshed again: drop it, or its last needYou/failed counts stay
@@ -1842,8 +1847,8 @@ export function App() {
       key: `${pid}/${g.name}`, name: graphTitle(g.name, g.title), status: g.status, needYou: g.needYou, failed: g.counts.failed ?? 0,
       maxAttemptRaises: g.maxAttemptRaises, userItems: g.userItems, actions: g.actions,
     }))), [mergedGraphs]);
-  /** Header badge total: the fleet endpoint's count once loaded, else the sidebar sums. */
-  const fleetCount = fleetItems ? fleetItems.length : snapshots.reduce((sum, g) => sum + g.needYou, 0);
+  /** Header badge total: sidebar needYou sums while closed; the fetched fleet count while open. */
+  const fleetCount = fleetOpen && fleetItems ? fleetItems.length : snapshots.reduce((sum, g) => sum + g.needYou, 0);
   useEffect(() => {
     const need = snapshots.reduce((sum, g) => sum + g.needYou, 0);
     const failed = snapshots.reduce((sum, g) => sum + g.failed, 0);
@@ -2145,7 +2150,7 @@ export function App() {
             )}
           </div>
           <span className="spacer" />
-          <button type="button" className="sm" onClick={() => { setFleetOpen(true); void refreshFleet(); }}
+          <button type="button" className="sm" onClick={() => setFleetOpen(true)}
             aria-label={`Needs you across all projects${fleetCount ? ` (${fleetCount} waiting)` : ""}`} title="Everything waiting on you, across all projects">
             Needs you{fleetCount > 0 && <span className="fleet-badge">{fleetCount}</span>}
           </button>
